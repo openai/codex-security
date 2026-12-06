@@ -1399,14 +1399,18 @@ export async function runOsvScan(
   let localReferences: ScaUnresolvedReference[] = [];
   let repository = options.repositoryPath;
   let selected: ScaInput[] = [];
-  const reportMatching = (currentInput: string | null = null): void => {
+  const reportMatching = (
+    currentInput: string | null = null,
+    failures?: number,
+  ): void => {
     notify(() =>
       options.onProgress?.({
         phase: "matching",
         inputsTotal: selected.length,
         inputsProcessed: scanner.invocations!.length,
-        inputsFailed: selected.filter((input) => input.status === "failed")
-          .length,
+        inputsFailed:
+          failures ??
+          selected.filter((input) => input.status === "failed").length,
         currentInput,
         components: result.components.length,
         matches: result.matches.length,
@@ -1420,7 +1424,7 @@ export async function runOsvScan(
   const reconciledSources = new Set<string>();
   const rawSources: unknown[] = [];
   const stderrOutputs: string[] = [];
-  const emptyOutputPaths = new Set<string>();
+  let effectiveExitCode: number | null | undefined;
   let unresolvedPackages = 0;
   let normalizedMatchCount = 0;
   const consumeOutput = (raw: unknown, stderr: string, input: ScaInput) => {
@@ -1537,6 +1541,7 @@ export async function runOsvScan(
         `OSV version check failed with exit code ${version.exitCode}: ${version.stderr}`,
       );
     scanner.version = version.stdout.trim() || null;
+    let failures = 0;
     for (const [index, input] of selected.entries()) {
       options.signal?.throwIfAborted();
       // Positional files remain literal; OSV's --lockfile StringSliceFlag splits commas.
@@ -1567,7 +1572,7 @@ export async function runOsvScan(
         writeFile(invocation.rawOutputPath, ""),
         writeFile(invocation.stderrPath, ""),
       ]);
-      reportMatching(input.path);
+      reportMatching(input.path, failures);
       scanner.invocations!.push(invocation);
       if (index === 0) scanner.argv = invocation.argv;
       pending = { input, invocation };
@@ -1583,23 +1588,17 @@ export async function runOsvScan(
       const emptyInput =
         output.exitCode === 128 && output.stderr.includes(emptyInputReceipt);
       if (emptyInput) {
-        emptyOutputPaths.add(invocation.rawOutputPath);
         input.reason = "OSV extracted no packages from this lockfile.";
+      } else if (
+        effectiveExitCode === undefined ||
+        effectiveExitCode === 0 ||
+        (effectiveExitCode === 1 && output.exitCode !== 0)
+      ) {
+        // Keep the first execution error, otherwise prefer findings (1) over clean (0).
+        effectiveExitCode = output.exitCode;
       }
-      const effectiveCodes = scanner
-        .invocations!.filter(
-          (call) => !emptyOutputPaths.has(call.rawOutputPath),
-        )
-        .map((call) => call.exitCode);
-      const errorCode = effectiveCodes.find((code) => code !== 0 && code !== 1);
       scanner.exitCode =
-        errorCode !== undefined
-          ? errorCode
-          : effectiveCodes.length === 0
-            ? 128
-            : effectiveCodes.includes(1)
-              ? 1
-              : 0;
+        effectiveExitCode === undefined ? 128 : effectiveExitCode;
       await Promise.all([
         writeFile(invocation.rawOutputPath, output.stdout),
         writeFile(invocation.stderrPath, output.stderr),
@@ -1655,7 +1654,8 @@ export async function runOsvScan(
         input.reason =
           "Scanner execution or matching was incomplete; inspect diagnostics and retained output.";
       }
-      reportMatching();
+      if (input.status === "failed") failures++;
+      reportMatching(null, failures);
     }
     try {
       const current = await discoverScaInputs(

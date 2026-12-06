@@ -40,7 +40,6 @@ export function captureWorkerLaunches(
   originalSpawn: typeof childProcess.spawn,
   fixture: FakeCodexFixture,
   permissionProfile?: (configPath: string | undefined) => object,
-  selectedExecutable = process.execPath,
 ) {
   const launches: WorkerLaunch[] = [];
   childProcess.spawn = ((
@@ -63,8 +62,9 @@ export function captureWorkerLaunches(
       );
     launches.push({ command, args, environment, markerPath });
     return originalSpawn(
-      command === selectedExecutable ? process.execPath : command,
-      command === selectedExecutable ||
+      command === fixture.executablePath ? process.execPath : command,
+      command === fixture.executablePath ||
+        command === process.execPath ||
         command === path.toNamespacedPath(process.execPath)
         ? [fixture.executablePath, ...args]
         : args,
@@ -73,27 +73,6 @@ export function captureWorkerLaunches(
   }) as typeof childProcess.spawn;
   syncBuiltinESMExports();
   return launches;
-}
-
-export function workerLaunchForModel(
-  launches: WorkerLaunch[],
-  model: string | undefined,
-  selectedExecutable = process.execPath,
-) {
-  const launch = launches.find(({ args }) =>
-    model === undefined
-      ? !args.includes("--model")
-      : args[args.indexOf("--model") + 1] === model,
-  );
-  assert.ok(launch, `missing worker launch for ${model}`);
-  assert.equal(
-    launch.command,
-    process.platform === "win32"
-      ? path.toNamespacedPath(process.execPath)
-      : selectedExecutable,
-  );
-  assert.equal(launch.environment.CODEX_CLI_PATH, selectedExecutable);
-  return launch;
 }
 
 export function assertWorkerPermissionProfile(

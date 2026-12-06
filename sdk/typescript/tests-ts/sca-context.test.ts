@@ -104,7 +104,12 @@ async function fixture() {
 }
 
 test("resolves exact pnpm transitive source and an introduction chain without executing package code", async () => {
-  const { result, leaf } = await fixture();
+  const { result, leaf, parent } = await fixture();
+  await packageAt(
+    join(dirname(parent), "node_modules/@synthetic/leaf"),
+    "@synthetic/leaf",
+    "3.0.0",
+  );
   const contexts = await dependencyPackageContexts(result);
   expect(contexts[0]).toMatchObject({
     projectName: "synthetic-project",
@@ -124,6 +129,21 @@ test("resolves exact pnpm transitive source and an introduction chain without ex
   expect(dependencyInventorySummary(result).join("\n")).toContain(
     "Local chain:",
   );
+});
+
+test("an optional dependency overrides the same runtime declaration", async () => {
+  const { repository, result } = await fixture();
+  const declaration = { "synthetic-parent": "2.0.0" };
+  await writeFile(
+    join(repository, "package.json"),
+    JSON.stringify({
+      dependencies: declaration,
+      optionalDependencies: declaration,
+    }),
+  );
+  expect(
+    (await dependencyPackageContexts(result))[0]?.dependencyGroups,
+  ).toEqual(["optional"]);
 });
 
 test("does not attribute a different installed version to a scanner match", async () => {

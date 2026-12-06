@@ -77,6 +77,10 @@ async function resolvePackage(
 ): Promise<Package | null> {
   let directory = from;
   while (!relativePathIsOutside(relative(repository, directory))) {
+    if (basename(directory) === "node_modules") {
+      directory = dirname(directory);
+      continue;
+    }
     const modules = join(directory, "node_modules");
     const candidate = join(modules, name);
     if (relativePathIsOutside(relative(modules, candidate))) return null;
@@ -122,6 +126,10 @@ async function workspacePaths(
     // Optional workspace metadata can be absent or unreadable independently of installed source.
     return [];
   }
+}
+
+function packageKey(pkg: { name: string; version: string | null }): string {
+  return JSON.stringify([pkg.name, pkg.version]);
 }
 
 /** Resolve installed npm evidence without importing code, installing, or using the network. */
@@ -187,6 +195,9 @@ export async function dependencyPackageContexts(
     }));
     const visited = new Set<string>();
     const visitedProjects = new Set<string>();
+    const pending = Map.groupBy(selected, ({ component }) =>
+      packageKey(component),
+    );
     for (let index = 0; index < queue.length; index++) {
       signal?.throwIfAborted();
       const { pkg, project, chain, group } = queue[index]!;
@@ -201,13 +212,9 @@ export async function dependencyPackageContexts(
           path: relative(repository, pkg.path) || ".",
         },
       ];
-      for (const { component, context } of selected) {
-        if (
-          group !== null &&
-          context.installedPath === null &&
-          component.name === pkg.name &&
-          component.version === pkg.version
-        ) {
+      if (group !== null) {
+        const key = packageKey(pkg);
+        for (const { context } of pending.get(key) ?? []) {
           context.installedPath = relative(repository, pkg.path);
           setProject(context, project);
           context.dependencyChain = current;
@@ -215,14 +222,21 @@ export async function dependencyPackageContexts(
             ...new Set([...context.dependencyGroups, group]),
           ];
         }
+        pending.delete(key);
+        if (!pending.size) break;
       }
-      if (selected.every(({ context }) => context.installedPath !== null))
-        break;
+      const optional = pkg.manifest["optionalDependencies"];
       for (const [field, fieldGroup] of dependencyFields) {
         if (group !== null && fieldGroup === "dev") continue;
         const dependencies = pkg.manifest[field];
         if (!isRecord(dependencies)) continue;
         for (const name of Object.keys(dependencies)) {
+          if (
+            field === "dependencies" &&
+            isRecord(optional) &&
+            Object.hasOwn(optional, name)
+          )
+            continue;
           const dependency = await resolvePackage(pkg.path, name, repository);
           if (dependency !== null && !visited.has(dependency.path))
             queue.push({
