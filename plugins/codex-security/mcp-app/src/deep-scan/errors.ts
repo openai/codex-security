@@ -35,9 +35,47 @@ const USAGE_LIMIT_MESSAGES = new Set([
   "You hit your spend cap set by the owner of your workspace. Ask an owner to increase your spend cap to continue.",
 ]);
 
+// Codex exec exposes a message on turn.failed. A streamed denial uses the
+// default message, HTTP 400 surfaces the API body, and HTTP 403 adds metadata.
+function isPermanentAccessDenial(reason: string): boolean {
+  if (reason === "Your workspace inference hook blocked this request.")
+    return true;
+  const forbidden =
+    /^unexpected status 403 Forbidden: (\{.*\}|.*?)(?:, url: https?:\/\/\S|, (?:cf-ray|request id|auth error(?: code)?): \S|$)/s.exec(
+      reason,
+    );
+  const body = forbidden?.[1] ?? reason;
+  if (
+    body === "The requested access program is not enabled." ||
+    body === "The requested access program cannot be used with this model."
+  )
+    return true;
+  // On 403 Codex checks detail.code, then error.code, then the auth header.
+  const headerDenial =
+    forbidden !== null &&
+    reason.endsWith(", auth error code: access_program_not_enabled");
+  if (!body.trimStart().startsWith("{")) return headerDenial;
+  try {
+    const payload = asRecord(JSON.parse(body));
+    const detail = forbidden && asRecord(payload?.detail)?.code;
+    const code =
+      typeof detail === "string" ? detail : asRecord(payload?.error)?.code;
+    if (typeof code !== "string") return headerDenial;
+    return (
+      code === "access_program_not_enabled" ||
+      code === "invalid_access_program" ||
+      code === "unsupported_access_program"
+    );
+  } catch {
+    return headerDenial;
+  }
+}
+
 // Classify only terminal turn failures; diagnostics can contain arbitrary output.
 export function codexWorkerTurnError(message: string): Error {
   const reason = message.replace(/^Error running remote compact task: /, "");
+  if (isPermanentAccessDenial(reason))
+    return new DeepScanNonRetryableError(message);
   if (
     CYBERSECURITY_POLICY_REFUSAL_MESSAGES.has(message) ||
     USAGE_LIMIT_MESSAGES.has(reason) ||
