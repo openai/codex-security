@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import JSON5 from "json5";
 import { parse } from "yaml";
+import { isRecord } from "../src/record.ts";
 import { isMain } from "./is-main.mjs";
 
 const configurationDirectories = [".devcontainer", ".ona"];
@@ -22,11 +23,23 @@ type Lockfile = { features: Record<string, Feature> };
 type PackageVersion = { name: string; created_at?: string };
 type Request = (url: string, init: RequestInit) => Promise<Response>;
 
-export function configuredFeatures(source: string): string[] {
-  const manifest = JSON5.parse(source) as {
-    features?: Record<string, unknown>;
-  };
-  return Object.keys(manifest.features ?? {}).filter(
+export function configuredFeatures(
+  source: string,
+  path = "devcontainer.json",
+): string[] {
+  let manifest: unknown;
+  try {
+    manifest = JSON5.parse(source);
+  } catch (cause) {
+    if (!(cause instanceof SyntaxError)) throw cause;
+    throw new SyntaxError(`${path}: ${cause.message}`, { cause });
+  }
+  if (!isRecord(manifest))
+    throw new Error(`${path}: the manifest must be an object.`);
+  const { features = {} } = manifest;
+  if (!isRecord(features))
+    throw new Error(`${path}: features must be an object.`);
+  return Object.keys(features).filter(
     (name) =>
       !name.startsWith("./") &&
       !name.startsWith("../") &&
@@ -126,7 +139,7 @@ export async function configuredFeatureChanges(
     const features = featuresToCheck(
       previousLock(lockPath),
       current,
-      configuredFeatures(source),
+      configuredFeatures(source, manifestPath),
       changedPaths,
     );
     if (features.length > 0) changes.push({ manifestPath, features });
