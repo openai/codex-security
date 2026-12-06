@@ -20,7 +20,13 @@ Resolve the authorized target and scope. For a scoped directory, use that direct
 
 For a new target, call `inspect_codex_security_setup({ targetPath, scope: ".", mode: "deep", projectConfigPath? })`. Show the effective settings and their sources. Pass a project file only when the user selected it.
 
-Call `start_codex_security_deep_scan({ scanId, handoffClaimToken? })` for an existing scan or `start_codex_security_deep_scan({ targetPath, scope: ".", userContext?, projectConfigPath? })` for a new target. Reuse the project file selected at setup. The coordinator owns worker setup, progress and completion. Use the returned `completion` and link the generated `report.md` and canonical artifacts. Use `completion.scan.usage` and any separate cost estimate to report usage per `<plugin_dir>/references/final-report.md`.
+Before starting a newly handed-off scan, ask for confirmation if its loaded context lists any `otherRunningDeepScans`. For a new target, ask if the launch returns `confirmationRequired`, using the returned `otherRunningDeepScans`.
+
+In an interactive session, show the other scans’ targets, phases and start times in chat and explain the additional CPU, memory and token use. Ask “Start another Deep Scan?” with **Cancel (Recommended)** first and **Continue** second. Use `request_user_input_async` and wait for the user's later message. If the host tool is unavailable, use `request_codex_security_user_input`, then chat if the form is unavailable. A preselected option, dismissal, timeout or unclear reply leaves the decision pending. In a headless session report the pending confirmation to the caller.
+
+Call `start_codex_security_deep_scan({ scanId, handoffClaimToken? })` for an existing scan or `start_codex_security_deep_scan({ targetPath, scope: ".", userContext?, projectConfigPath? })` for a new target. Reuse the project file selected at setup. If confirmation is pending, proceed only on explicit **Continue**, preserving the original arguments. For a target-based request, also pass the scan IDs from the confirmation result as `confirmedConcurrentScanIds`. If the launch asks again because the active scans changed, get a fresh choice. On explicit **Cancel**, call `cancel_codex_security_scan` only for the newly handed-off scan ID. For a target-based request, stop without retrying.
+
+The coordinator owns worker setup, progress and completion. Use the returned `completion` and link the generated `report.md` and canonical artifacts. Use `completion.scan.usage` and any separate cost estimate to report usage per `<plugin_dir>/references/final-report.md`.
 
 ## checkpoints
 
