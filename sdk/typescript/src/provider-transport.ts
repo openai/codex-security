@@ -15,30 +15,34 @@ interface Translation {
   response?: (value: unknown) => unknown;
 }
 
-/** Read complete SSE frames, including CR, LF, or CRLF split across chunks. */
+/** Split each chunk once, even when a tool payload spans thousands of reads. */
 async function* compatFrames(body: AsyncIterable<Uint8Array>) {
-  let buffer = "";
   const decoder = new TextDecoder();
+  const data: string[] = [];
+  let partial = "";
+  let afterCR = false;
   for await (const chunk of body) {
-    buffer += decoder.decode(chunk, { stream: true });
-    let boundary: RegExpExecArray | null;
-    // A CRLF is one line ending, even when its bytes arrive separately.
-    while ((boundary = /(?:\r\n|\r(?!\n)|\n){2}/.exec(buffer)) !== null) {
-      const frame = buffer.slice(0, boundary.index);
-      buffer = buffer.slice(boundary.index + boundary[0].length);
-      const data = frame
-        .split(/\r\n|\r|\n/)
-        .filter((line) => line === "data" || line.startsWith("data:"))
-        .map((line) => line.slice(5).replace(/^ /, ""))
-        .join("\n");
-      if (data === "[DONE]") return;
-      if (!data) continue;
-      const event: unknown = JSON.parse(data);
+    let text = decoder.decode(chunk, { stream: true });
+    if (!text) continue;
+    if (afterCR && text.startsWith("\n")) text = text.slice(1);
+    afterCR = text.endsWith("\r");
+    const lines = text.split(/\r\n?|\n/);
+    lines[0] = partial + lines[0]!;
+    partial = lines.pop()!;
+    for (const line of lines) {
+      if (line === "data" || line.startsWith("data:"))
+        data.push(line.slice(5).replace(/^ /, ""));
+      if (line || !data.length) continue;
+      const payload = data.join("\n");
+      data.length = 0;
+      if (payload === "[DONE]") return;
+      if (!payload) continue;
+      const event: unknown = JSON.parse(payload);
       if (!isRecord(event)) throw new Error("Invalid provider stream event.");
       yield event;
     }
   }
-  if ((buffer + decoder.decode()).trim())
+  if (data.length || (partial + decoder.decode()).trim())
     throw new Error("Incomplete provider stream.");
 }
 
@@ -72,9 +76,12 @@ const connectionHeaders = [
 ];
 
 function forwardedHeaders(
-  source: Iterable<[string, string]>,
+  source: Iterable<[string, string | string[] | undefined]>,
 ): Record<string, string> {
-  const result = new Headers([...source]);
+  const result = new Headers();
+  for (const [name, value] of source)
+    if (value !== undefined)
+      result.append(name, Array.isArray(value) ? value.join(", ") : value);
   for (const name of (result.get("connection") ?? "").split(","))
     if (name.trim()) result.delete(name.trim());
   for (const name of connectionHeaders) result.delete(name);
@@ -118,17 +125,13 @@ export async function startProviderTransport(
       if (!isRecord(parsed))
         throw new Error("Expected a JSON Responses request.");
       const translation = translate(parsed);
-      const headers = new Headers();
-      for (const [name, value] of Object.entries(request.headers))
-        if (value !== undefined)
-          headers.set(name, Array.isArray(value) ? value.join(", ") : value);
       const target = new URL(upstreamUrl.href);
       for (const [name, value] of url.searchParams)
         target.searchParams.append(name, value);
       errorStatus = 502;
       const result = await fetch(target, {
         method: "POST",
-        headers: forwardedHeaders(headers),
+        headers: forwardedHeaders(Object.entries(request.headers)),
         body: JSON.stringify(translation.body),
         dispatcher,
         signal: controller.signal,
