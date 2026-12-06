@@ -1,5 +1,5 @@
 import { chmod, mkdir, stat, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { CodexSecurity } from "../src/api.js";
 import { main } from "../src/cli.js";
@@ -32,13 +32,17 @@ async function scanFixture() {
 }
 
 describe("CLI output directory permissions", () => {
-  test.each(["file", "dangling link"])(
+  test.each(["file", "file before ..", "dangling link"])(
     "identifies the %s blocking a nested output directory",
     async (kind) => {
       const { root, repository, output, deps } = await scanFixture();
-      if (kind === "file") await writeFile(output, "existing file");
+      if (kind !== "dangling link") await writeFile(output, "existing file");
       else await symlink(join(root, "missing"), output, "junction");
-      const requested = join(output, "team", "scan");
+      // Preserve the traversal spelling until the CLI handles it.
+      const requested =
+        kind === "file before .."
+          ? [output, "team", "..", "scan"].join(sep)
+          : join(output, "team", "scan");
       const cli = createCliTest(main);
       expect(
         await cli.runCli(

@@ -1286,7 +1286,7 @@ export async function resolveScanOutputPath(
     }
     return path;
   } catch (error) {
-    throw outputInspectionError(outputDirectory, error);
+    return failOutputInspection(outputDirectory, error);
   }
 }
 
@@ -1303,15 +1303,7 @@ export async function validateOutputDir(
       outputDirectory,
       validateTraversalLink,
     );
-    let blocked: unknown;
-    const missingOrBlocked = (error: unknown) => {
-      // Inspect ancestors to identify the file that caused ENOTDIR.
-      if (nodeErrorCode(error) !== "ENOTDIR")
-        return nullIfMissingFileError(error);
-      blocked ??= error;
-      return null;
-    };
-    const metadata = await lstat(path).catch(missingOrBlocked);
+    const metadata = await lstat(path).catch(nullIfMissingFileError);
     if (metadata !== null) {
       if (!metadata.isDirectory()) {
         throw new OutputDirectoryError(
@@ -1327,42 +1319,57 @@ export async function validateOutputDir(
       return canonical;
     }
 
-    for (const parent of pathAncestors(dirname(path))) {
-      const entry = await lstat(parent).catch(missingOrBlocked);
-      if (entry === null) continue;
-      const ancestor = entry.isSymbolicLink()
-        ? await stat(parent).catch(missingOrBlocked)
-        : entry;
-      if (!ancestor?.isDirectory()) {
-        throw new OutputDirectoryError(
-          `Scan output parent is not a directory: ${parent}`,
-          { cause: blocked },
-        );
-      }
-      if (blocked) throw blocked;
-      const canonical = resolve(await realpath(parent), relative(parent, path));
-      requireModelSafeOutputDir(canonical);
-      await requireSecureOutputAncestry(canonical);
-      return canonical;
-    }
-    throw new OutputDirectoryError(
-      `Unable to create scan output directory: ${path}`,
-    );
+    const parent = await nearestOutputParent(path);
+    const canonical = resolve(await realpath(parent), relative(parent, path));
+    requireModelSafeOutputDir(canonical);
+    await requireSecureOutputAncestry(canonical);
+    return canonical;
   } catch (error) {
-    throw outputInspectionError(outputDirectory, error);
+    return failOutputInspection(outputDirectory, error);
   }
 }
 
-function outputInspectionError(
+async function nearestOutputParent(path: string, blocked?: unknown) {
+  const missingOrBlocked = (error: unknown) =>
+    blocked && nodeErrorCode(error) === "ENOTDIR"
+      ? null
+      : nullIfMissingFileError(error);
+  for (const parent of pathAncestors(dirname(path))) {
+    const entry = await lstat(parent).catch(missingOrBlocked);
+    if (entry === null) continue;
+    const ancestor = entry.isSymbolicLink()
+      ? await stat(parent).catch(missingOrBlocked)
+      : entry;
+    if (!ancestor?.isDirectory()) {
+      throw new OutputDirectoryError(
+        `Scan output parent is not a directory: ${parent}`,
+        { cause: blocked },
+      );
+    }
+    return parent;
+  }
+  throw new OutputDirectoryError(
+    `Unable to create scan output directory: ${path}`,
+  );
+}
+
+async function failOutputInspection(
   outputDirectory: string,
   cause: unknown,
-): OutputDirectoryError {
-  return cause instanceof OutputDirectoryError
-    ? cause
-    : new OutputDirectoryError(
-        `Unable to inspect scan output directory: ${outputDirectory}`,
-        { cause },
-      );
+): Promise<never> {
+  if (cause instanceof OutputDirectoryError) throw cause;
+  if (nodeErrorCode(cause) === "ENOTDIR") {
+    // Diagnose the original spelling even if resolving ".." failed.
+    try {
+      await nearestOutputParent(resolveInputPath(outputDirectory), cause);
+    } catch (error) {
+      if (error instanceof OutputDirectoryError) throw error;
+    }
+  }
+  throw new OutputDirectoryError(
+    `Unable to inspect scan output directory: ${outputDirectory}`,
+    { cause },
+  );
 }
 
 /** Check each traversed directory link at its physical location, including linked targets. */
