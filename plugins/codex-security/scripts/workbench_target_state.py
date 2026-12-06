@@ -248,10 +248,11 @@ def _repository_worktree_location(target: Path) -> tuple[Path, str] | None:
 
 def same_repository_worktree(before: Path, after: Path) -> bool:
     before_location = _repository_worktree_location(before)
+    if before_location is None:
+        return False
     after_location = _repository_worktree_location(after)
     return (
-        before_location is not None
-        and after_location is not None
+        after_location is not None
         and before_location[1] == after_location[1]
         and _same_existing_path(before_location[0], after_location[0])
     )
