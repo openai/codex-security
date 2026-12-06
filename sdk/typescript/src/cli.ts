@@ -3637,7 +3637,7 @@ export async function main(
           description: "Diff two sealed scan directories by path.",
         },
       ],
-      hint: "Matches findings by findingId. Title and summary changes do not count as new. Does not call the model; use scans compare for root-cause matching. Exits 0 when the diff is produced, including when AFTER has new findings, and 2 when a scan cannot be read. Inspect summary.new in JSON for a CI gate.",
+      hint: "Matches findings by findingId. Title and summary changes do not count as new. Does not call the model; use scans compare for root-cause matching. Exits 0 when the diff is produced, including when AFTER has new findings, and 2 when a scan cannot be read. For a CI gate require completionVerified and inspect summary.new. Use explicit paths (./scan, ./findings.json) for filesystem inputs. Detached findings have unverified completion.",
       args: z.object({
         beforeId: z
           .string()
@@ -3658,7 +3658,11 @@ export async function main(
           await history(async () => {
             const before = await loadScanDiffInput(args.beforeId);
             const after = await loadScanDiffInput(args.afterId);
-            return diffScanFindings(before, after) as unknown as JsonObject;
+            return {
+              ...diffScanFindings(before, after),
+              completionVerified:
+                before.completionVerified && after.completionVerified,
+            };
           }),
           "diff",
           format,
@@ -3667,7 +3671,7 @@ export async function main(
     });
   const loadScanDiffInput = async (
     reference: string,
-  ): Promise<ScanDiffInput> => {
+  ): Promise<ScanDiffInput & { completionVerified: boolean }> => {
     const fromPath = await tryLoadScanDiffFromPath(
       reference,
       dependencies.currentDirectory(),
@@ -3695,6 +3699,7 @@ export async function main(
     return {
       scanId: scan.scanId,
       findings,
+      completionVerified: true,
       ...(typeof targetId === "string" && { targetId }),
     };
   };

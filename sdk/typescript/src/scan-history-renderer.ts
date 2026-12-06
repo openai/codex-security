@@ -506,6 +506,8 @@ export function renderScanHistory(
     const identity = result["identity"] as JsonObject | undefined;
     if (command === "diff" && typeof identity?.["rule"] === "string") {
       wrap(identity["rule"], 2);
+      if (result["completionVerified"] === false)
+        wrap("Scan completion is unverified for detached findings.", 2);
     }
     const groups = Map.groupBy(result["findings"] as JsonObject[], (entry) =>
       entry["status"] === "unknown" &&

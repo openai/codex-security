@@ -1,5 +1,12 @@
 import { copyCompletedScanFixture } from "./plugin-root.js";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  readFile,
+  mkdir,
+  mkdtemp,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -133,6 +140,27 @@ describe("saved scan fixtures", () => {
     );
     expect(fromDirectory?.scanId).toBe("scan_example_001");
     expect(fromDirectory?.findings).toHaveLength(1);
+    expect(fromDirectory?.completionVerified).toBe(true);
+    const findingsPath = join(directory, "findings.json");
+    expect(await tryLoadScanDiffFromPath(findingsPath, directory)).toEqual(
+      fromDirectory,
+    );
+    const manifestPath = join(directory, "scan-manifest.json");
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    manifest.scan.status = "interrupted";
+    await writeFile(manifestPath, JSON.stringify(manifest));
+    for (const path of [directory, findingsPath])
+      await expect(tryLoadScanDiffFromPath(path, directory)).rejects.toThrow();
+    manifest.scan.status = "completed";
+    await writeFile(manifestPath, JSON.stringify(manifest));
+    await writeFile(
+      findingsPath,
+      JSON.stringify({ scanId: manifest.scan.id, findings: [] }),
+    );
+    await expect(
+      tryLoadScanDiffFromPath(directory, directory),
+    ).rejects.toThrow();
+    expect(fromFile?.completionVerified).toBe(false);
     expect(fromFile?.scanId).toBe("scan_diff_fixture_b");
     expect(fromFile?.findings.map(findingIdentityKey)).toEqual([
       "csf_852f90d6e1177502ff113d4a",

@@ -43,6 +43,7 @@ describe("CLI scans diff", () => {
     ).toBe(0);
     expect(calls).toEqual([]);
     expect(JSON.parse(stdout.text())).toEqual({
+      completionVerified: false,
       beforeScanId: "scan_diff_fixture_a",
       afterScanId: "scan_diff_fixture_b",
       identity: {
@@ -128,6 +129,7 @@ describe("CLI scans diff", () => {
       ["get-scan", "--scan-id", "scan-after"],
     ]);
     expect(JSON.parse(stdout.text())).toMatchObject({
+      completionVerified: true,
       beforeScanId: "scan-before",
       afterScanId: "scan-after",
       summary: { new: 0, not_observed: 0, persisting: 1 },
@@ -155,6 +157,7 @@ describe("CLI scans diff", () => {
     ).toBe(0);
     expect(stdout.text()).toContain("SCAN DIFF");
     expect(stdout.text()).toContain("findingId");
+    expect(stdout.text()).toContain("completion is unverified");
     for (const status of ["new", "not observed", "persisting"]) {
       expect(stdout.text()).toContain(`1 ${status}`);
     }

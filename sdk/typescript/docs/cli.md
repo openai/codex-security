@@ -2581,12 +2581,13 @@ to update campaign receipts. Individual resume does not update `results.jsonl`.
 ### Diffing saved scans
 
 Use `scans diff BEFORE AFTER` to compare two already-saved scans without calling
-the model. Each argument is a completed scan ID, a sealed scan directory, or
-an explicit `findings.json` path. For directories, the CLI verifies the seal
-and completed status. Prefix a local directory name with `./` to distinguish
-it from a saved scan ID. If both scans have recorded target IDs, they must
-match. An explicit file compares only the records provided. Any declared
-document type and schema version must identify `codex-security.findings` 1.0.
+the model. A scan ID selects a completed scan from the catalog. Use an explicit
+path such as `./scan-a` to compare completed scan directories. The CLI validates
+the manifest and findings together, including when selecting `./scan-a/findings.json`.
+An explicit `./findings.json` without an adjacent manifest is a detached document.
+The comparison still runs and reports `completionVerified: false`.
+Any declared document type and schema version must identify `codex-security.findings` 1.0.
+If both scans have recorded target IDs, they must match.
 
 Findings match when they share `findingId`. That ID is derived from the scan
 target, `ruleId`, `identity.anchor`, and optional `identity.instance`. Title and
@@ -2619,7 +2620,10 @@ Exit codes follow other history commands rather than `git diff`:
 - `130` / `143` — interrupted by Ctrl-C or SIGTERM
 
 A successful diff with new findings still exits `0`, matching `scans compare`
-and the default scan policy. Gate CI on `summary.new` in the JSON output.
+and the default scan policy. Gate CI on a successful exit and
+`.completionVerified and .summary.new == 0` in the JSON output. The SDK’s
+`diffScanFindings` compares supplied records in memory. Its caller owns verification
+of input provenance and scan completion.
 
 For root-cause matching that can use the model and save decisions, use
 `scans compare` below.

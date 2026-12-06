@@ -1,8 +1,13 @@
 import { bundledPluginRoot } from "./bundled-plugin.js";
 import { loadContract } from "./contract.js";
-import { lstat, realpath } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { readRegularInputFile } from "./prompt-files.js";
-import { resolveInputPath, type ProcessEnvironment } from "./runtime.js";
+import {
+  resolveInputPath,
+  resolveParentTraversal,
+  type ProcessEnvironment,
+} from "./runtime.js";
 import { CodexSecurityError } from "./errors.js";
 import { isRecord as isJsonObject } from "./record.js";
 
@@ -35,7 +40,7 @@ export interface ScanDiffInput {
   findings: readonly ScanDiffFinding[];
 }
 
-export interface ScanDiffEntry {
+export type ScanDiffEntry = {
   status: ScanDiffStatus;
   findingId: string;
   title: string;
@@ -45,7 +50,7 @@ export interface ScanDiffEntry {
   afterOccurrenceId?: string;
   beforeOccurrenceIds?: string[];
   afterOccurrenceIds?: string[];
-}
+};
 
 export interface ScanDiffResult {
   beforeScanId: string;
@@ -138,9 +143,11 @@ export async function tryLoadScanDiffFromPath(
   reference: string,
   cwd: string,
   environment?: ProcessEnvironment,
-): Promise<ScanDiffInput | undefined> {
+): Promise<(ScanDiffInput & { completionVerified: boolean }) | undefined> {
   if (!isPathReference(reference)) return undefined;
-  const path = resolveInputPath(reference, cwd, environment);
+  const path = await resolveParentTraversal(
+    resolveInputPath(reference, cwd, environment),
+  );
   const stats = await lstat(path, { bigint: true }).catch(
     (error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
@@ -150,26 +157,47 @@ export async function tryLoadScanDiffFromPath(
       );
     },
   );
-  if (stats.isDirectory()) {
-    const { manifest, findings } = await loadContract(await realpath(path), {
-      pluginRoot: await bundledPluginRoot(),
-    });
-    if (manifest.scan.status !== "completed")
-      throw new CodexSecurityError(`Scan ${reference} is not complete.`);
-    return {
-      scanId: findings.scanId,
-      targetId: manifest.scan.target.targetId,
-      findings: findings.findings,
-    };
+  let directory = path;
+  if (!stats.isDirectory()) {
+    if (!stats.isFile() || !isFindingsFileName(path)) {
+      throw new CodexSecurityError(
+        `Expected a scan directory or findings.json file at ${path}.`,
+      );
+    }
+    directory = dirname(path);
+    try {
+      await lstat(join(directory, "scan-manifest.json"));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      const text = await readRegularInputFile(path, cwd, stats);
+      return {
+        ...parseSavedScanFindings(text, path),
+        completionVerified: false,
+      };
+    }
+    // A differently cased file can be a distinct file on this filesystem.
+    if (basename(path) !== "findings.json") {
+      const canonical = await lstat(join(directory, "findings.json"), {
+        bigint: true,
+      });
+      if (canonical.dev !== stats.dev || canonical.ino !== stats.ino)
+        throw new CodexSecurityError(
+          `${path} is not the manifest's findings.json.`,
+        );
+    }
   }
-  if (!stats.isFile() || !isFindingsFileName(path))
-    throw new CodexSecurityError(
-      `Saved scan ${reference} is not a findings.json file or scan directory.`,
-    );
-  return parseSavedScanFindings(
-    await readRegularInputFile(path, cwd, stats),
-    path,
-  );
+  const { manifest, findings } = await loadContract(directory, {
+    pluginRoot: await bundledPluginRoot(),
+  });
+  const { id: scanId, status } = manifest.scan;
+  if (status !== "completed")
+    throw new CodexSecurityError(`Scan ${scanId} is not complete (${status}).`);
+  return {
+    scanId,
+    findings: findings.findings,
+    targetId: manifest.scan.target.targetId,
+    completionVerified: true,
+  };
 }
 
 function parseSavedScanFindings(text: string, source: string): ScanDiffInput {
