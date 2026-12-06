@@ -484,8 +484,12 @@ def _level_mix(findings: list[dict[str, Any]], field: str, order: dict[str, int]
 
 def review_warnings(manifest: dict[str, Any], coverage: dict[str, Any]) -> list[str]:
     """Collect deferred work and scan diagnostics for exported reports."""
-    reasons = (item["reason"] for item in coverage["deferred"])
-    return list(dict.fromkeys(chain(reasons, manifest["scan"].get("warnings", []))))
+    # SARIF reports one notification per deferred unit, even when reasons coincide.
+    reasons = [item["reason"] for item in coverage["deferred"]]
+    warnings = dict.fromkeys(manifest["scan"].get("warnings", []))
+    for reason in reasons:
+        warnings.pop(reason, None)
+    return [*reasons, *warnings]
 
 
 def _empty_findings_message(scan: dict[str, Any], note: str = "") -> str:
@@ -1128,7 +1132,8 @@ def build_html_projection(
     if not items:
         rows.append(f'<tr><td colspan="3">{_empty_findings_message(scan)}</td></tr>')
     warnings = "".join(
-        f"<li>{escape(message)}</li>" for message in review_warnings(manifest, coverage)
+        f"<li>{escape(message)}</li>"
+        for message in dict.fromkeys(review_warnings(manifest, coverage))
     )
     if warnings:
         warnings = f"<aside><h2>Review warnings</h2><ul>{warnings}</ul></aside>"
