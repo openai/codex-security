@@ -160,8 +160,8 @@ def test_unscoped_complete_observation_keeps_known_gap_identity(workbench_api) -
     assert not resolved["usage"].get("missingThreadCount")
 
 
-def test_refresh_reconciles_legacy_directory_gap_scope(workbench_api) -> None:
-    merge = workbench_api["_WORKBENCH_DB_CONTEXT"].scan_usage.merge_scan_usage_fields
+def test_stored_and_refreshed_usage_reconcile_legacy_directory_gap_scope(workbench_api) -> None:
+    scan_usage = workbench_api["_WORKBENCH_DB_CONTEXT"].scan_usage
     previous = {
         **scoped_usage("codex_rollout", ["parent"], 0, 10),
         "coverage": "partial",
@@ -174,5 +174,8 @@ def test_refresh_reconciles_legacy_directory_gap_scope(workbench_api) -> None:
         "coverageScope": ["thread:parent", "worker-receipts"],
         "observedAt": "2026-01-01T00:00:01Z",
     }
+    decoded = scan_usage.stored_scan_cost_fields(json.dumps({"usage": previous}))
+    assert decoded["usage"] == {**previous, "coverageScope": observed["coverageScope"]}
+    merge = scan_usage.merge_scan_usage_fields
     assert merge({"usage": previous}, {"usage": observed})["usage"] == observed
     assert merge({"usage": observed}, {"usage": previous})["usage"] == observed
