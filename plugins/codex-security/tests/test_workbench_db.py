@@ -1892,3 +1892,93 @@ def test_large_patch_preview_preserves_digest_checks(
     captured = capfd.readouterr()
     assert captured.out.removeprefix("\ufeff").strip(" \t\r\n") == ""
     assert captured.err.removeprefix("\ufeff") == ""
+
+
+def saved_patch_preview(api, directory, patch):
+    (directory / "remediation.patch").write_bytes(patch)
+    digest = f"sha256:{hashlib.sha256(patch).hexdigest()}"
+    return api["patch_artifact_preview"](directory, "remediation.patch", digest)
+
+
+@pytest.mark.cross_platform
+def test_patch_preview_counts_hunk_lines_that_look_like_file_headers(tmp_path, workbench_api):
+    patch = (
+        b"From " + b"0" * 40 + b" Mon Sep 17 00:00:00 2001\n"
+        b"Subject: [PATCH] Update query\n\n+++ code example\n@@ -1,900 +1,1 @@\n"
+        b"diff --git a/query.sql b/query.sql\nThis line quotes a command.\n"
+        b"diff --git a/example b/example\n--- a/example\n+++ b/example\n"
+        b"@@ -1,20 +1,30 @@\n-old example\n+new example\n"
+        b"---\n query.sql | 4 ++--\n 1 file changed, 2 insertions(+), 2 deletions(-)\n"
+        b" mode change 100644 => 100755 query.sql\n\n"
+        b"diff --git a/query.sql b/query.sql\n"
+        b"--- a/query.sql\n"
+        b"+++ b/query.sql\n"
+        b"@@ -1," + b"0" * 5000 + b"2 +1,2 @@\n"
+        b"--- returns every account\n"
+        b"-SELECT * FROM accounts;\n"
+        b"+++ returns the caller's accounts\n"
+        b"+SELECT * FROM accounts WHERE owner_id = ?;\n"
+        b"-- \n---\n 1 file changed\n\ndiff --git a/other b/other\n--- a/other\n+++ b/other\n"
+    )
+    _, stats = saved_patch_preview(workbench_api, tmp_path, patch)
+    assert stats == {"additions": 2, "deletions": 2, "fileCount": 1, "previewTruncated": False}
+
+
+@pytest.mark.cross_platform
+def test_patch_preview_resumes_counting_at_next_file_after_short_hunk(tmp_path, workbench_api):
+    patch = (
+        b"diff --git a/first b/first\n--- a/first\n+++ b/first\n"
+        b"@@ -1,9 +1,9 @@\n-old\n+new\n"
+        b"diff --git a/next b/next\n--- a/next\n+++ b/next\n"
+        b"@@ -1 +1 @@\n-old\n+new\n"
+    )
+    _, stats = saved_patch_preview(workbench_api, tmp_path, patch)
+    assert stats == {"fileCount": 2, "deletions": 2, "additions": 2, "previewTruncated": False}
+
+
+@pytest.mark.cross_platform
+def test_patch_preview_keeps_displaying_malformed_hunk_counts(tmp_path, workbench_api):
+    patch = b"--- a/file\n+++ b/file\n@@ -1," + b"9" * 5000 + b" +1 @@\n-old\n+new\n"
+    preview, _ = saved_patch_preview(workbench_api, tmp_path, patch)
+    assert preview == patch.decode()
+
+
+@pytest.mark.cross_platform
+def test_patch_preview_counts_a_unified_file_after_a_git_hunk_without_path_headers(
+    tmp_path, workbench_api
+):
+    patch = (
+        b"diff --git a/f b/f\nindex 2df..4ad 100644\n"
+        b"@@ -1,2 +1,2 @@\n--- foo\n-old\n+++ bar\n+new\n"
+        b"--- a/y\n+++ b/y\n@@ -1 +1 @@\n-old\n+new\n"
+    )
+    workbench_api["remediation_state"].require_valid_patch(tmp_path, patch)
+    _, stats = saved_patch_preview(workbench_api, tmp_path, patch)
+    assert stats == {"fileCount": 2, "deletions": 3, "additions": 3, "previewTruncated": False}
+
+
+@pytest.mark.cross_platform
+def test_patch_preview_counts_plain_unified_patch_in_mail(tmp_path, workbench_api):
+    patch = (
+        b"From " + b"0" * 40 + b" Mon Sep 17 00:00:00 2001\n"
+        b"Subject: [PATCH] Change\n\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n"
+    )
+    workbench_api["remediation_state"].require_valid_patch(tmp_path, patch)
+    _, stats = saved_patch_preview(workbench_api, tmp_path, patch)
+    assert stats == {"fileCount": 1, "deletions": 1, "additions": 1, "previewTruncated": False}
+
+
+@pytest.mark.cross_platform
+def test_patch_preview_counts_each_commit_in_a_format_patch_series(tmp_path, workbench_api):
+    repo = tmp_path / "repo"
+    initialize_git_repository(repo)
+    for name in ("one", "two"):
+        (repo / name).write_text("added\n")
+        git_in(repo, "add", name)
+        git_in(repo, "commit", "-qm", name)
+    patch = subprocess.check_output(
+        ["git", "format-patch", "--stdout", "--no-signature", "-2"], cwd=repo
+    )
+    workbench_api["remediation_state"].require_valid_patch(repo, patch)
+    _, stats = saved_patch_preview(workbench_api, tmp_path, patch)
+    assert stats == {"fileCount": 2, "additions": 2, "deletions": 0, "previewTruncated": False}
