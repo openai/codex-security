@@ -98,7 +98,7 @@ function fixture() {
     source = join(root, "source");
   mkdirSync(temp);
   mkdirSync(source);
-  const config = join(root, "profile,west.yml"),
+  const config = join(root, "profile,west,qa.yml"),
     jar = join(root, "Cx Flow.jar");
   writeFileSync(config, "{}");
   makeJar(jar);
@@ -278,7 +278,7 @@ test.each([false, true])(
       "-jar",
       jar,
       "--spring.config.location=" +
-        pathToFileURL(config).href.replace(",", "%2C"),
+        pathToFileURL(config).href.replaceAll(",", "%2C"),
       "--logging.config=classpath:logback-spring.xml",
       "--logging.file.path=" + cwd,
       "--logging.file.name=" + join(cwd, "cx-flow.log"),

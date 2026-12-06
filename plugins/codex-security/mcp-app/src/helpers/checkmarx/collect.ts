@@ -1,4 +1,4 @@
-import type { ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import { constants } from "node:os";
@@ -6,7 +6,12 @@ import { join } from "node:path";
 import { filesystemErrorMessage, fsPath } from "../helper-files";
 import { spawnTool } from "../inventory-git";
 import { regular, windows } from "../inventory-paths";
-import { windowsEnvironment, createCapture, sourceBoundary } from "./paths";
+import {
+  windowsEnvironment,
+  createCapture,
+  installedFile,
+  sourceBoundary,
+} from "./paths";
 import { request, usage } from "./products";
 
 function start(
@@ -15,45 +20,43 @@ function start(
   env: Record<string, string>,
   blocked: ReturnType<typeof sourceBoundary>,
 ) {
-  // libuv's execvp can interpret a damaged native image as a script.
-  if (!windows) {
-    if (fs.existsSync("/bin/bash") && !blocked("/bin/bash")) {
-      // Bash checks the binary header on ENOEXEC and preserves byte paths.
-      args.unshift("-p", "-c", 'unset PWD SHLVL; exec "$@"', "bash", command);
-      command = "/bin/bash";
-    } else {
-      const values = [command, ...args, ...Object.values(env)];
-      if (!process.execve || values.some((value) => !value.isWellFormed()))
-        throw new Error(
-          "Use Node.js 22.15+ with UTF-8 arguments and environment, or install /bin/bash.",
-        );
-      // Some Node versions abort on execve failure, so disable core files.
-      const exec = "process.execve(process.argv[1],process.argv.slice(1))";
-      args.unshift(
-        process.execPath,
-        "--no-warnings",
-        "-e",
-        exec,
-        "--",
-        command,
-      );
-      args.unshift("-c", 'ulimit -c 0 && exec "$@"', "sh");
-      command = "/bin/sh";
-    }
-  }
   const { TEMP, TMP, TMPDIR, HOME = "", CX_CONFIG_FILE_PATH = "" } = env;
-  return spawnTool(
-    command,
-    args,
-    {
-      cwd: TEMP,
-      env,
-      stdio: ["ignore", 2, 2],
-      detached: !windows,
-      windowsHide: true,
-    },
-    { TEMP, TMP, TMPDIR, HOME, CX_CONFIG_FILE_PATH },
-  ).child;
+  const stdio: ["ignore", 2, 2] = ["ignore", 2, 2];
+  const options = {
+    cwd: TEMP,
+    env,
+    stdio,
+    detached: !windows,
+    windowsHide: true,
+  };
+  if (windows) return spawn(command, args, options);
+
+  // libuv's execvp can interpret a damaged native image as a script.
+  // Bash checks the binary header on ENOEXEC and preserves byte paths.
+  const bash = fs.existsSync("/bin/bash") && !blocked("/bin/bash");
+  const shell = installedFile(bash ? "/bin/bash" : "/bin/sh", blocked);
+  if (bash) {
+    return spawnTool(
+      shell,
+      ["-p", "-c", 'unset PWD SHLVL; exec "$@"', "bash", command, ...args],
+      options,
+      { TEMP, TMP, TMPDIR, HOME, CX_CONFIG_FILE_PATH },
+    ).child;
+  }
+
+  const values = [command, ...args, ...Object.values(env)];
+  if (!process.execve || values.some((value) => !value.isWellFormed()))
+    throw new Error(
+      "Use Node.js 22.15+ with UTF-8 arguments and environment, or install /bin/bash.",
+    );
+  // Some Node versions abort on execve failure, so disable core files.
+  const exec = "process.execve(process.argv[1],process.argv.slice(1))";
+  const node = [process.execPath, "--no-warnings", "-e", exec, "--"];
+  return spawn(
+    shell,
+    ["-c", 'ulimit -c 0 && exec "$@"', "sh", ...node, command, ...args],
+    options,
+  );
 }
 
 export async function collectCheckmarxCommand(args: string[]) {
