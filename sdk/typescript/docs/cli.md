@@ -418,8 +418,8 @@ The SDK accepts `codexOverrides: { model_provider: "huggingface", model:
 `env_key`, `base_url`, and `http_headers`, still apply. For organization
 billing, set `model_providers.huggingface.http_headers` with `X-HF-Bill-To`.
 A custom gateway can authenticate through a static or environment-backed header.
-To send `HF_TOKEN` alongside supplemental headers on a custom gateway, set
-`env_key = "HF_TOKEN"` in its provider table.
+The implicit `HF_TOKEN` applies only to the hosted router. To send that token
+to a custom gateway, set `env_key = "HF_TOKEN"` in its provider table.
 
 The hosted HTTP router uses a private loopback adapter with the scan’s
 HTTP(S) proxy and bypass settings on the upstream connection. Custom

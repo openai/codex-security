@@ -5360,6 +5360,7 @@ export class CodexSecurity {
           options.auth,
           modelProvider,
           providerEnvKey,
+          requestedConfig,
         );
       if (
         options.safetyIdentifier !== undefined &&
@@ -6981,7 +6982,7 @@ export function scanAuthentication(
       verified: false,
     };
   }
-  const provider = isExternalModelProvider(modelProvider)
+  const provider = isExternalModelProvider(modelProvider, config)
     ? EXTERNAL_CODEX_PROVIDERS[modelProvider]
     : undefined;
   const selectedKey = providerEnvKey ?? provider?.env_key;
@@ -7039,6 +7040,7 @@ export async function runtimeScanAuthentication(
   auth: ScanAuthMode = "auto",
   modelProvider?: unknown,
   providerEnvKey?: string,
+  config?: JsonObject,
 ): Promise<ScanAuthentication> {
   const authentication = scanAuthentication(
     environment,
@@ -7047,6 +7049,7 @@ export async function runtimeScanAuthentication(
     false,
     false,
     providerEnvKey,
+    config,
   );
   if (authentication.method !== "stored_credentials") return authentication;
 
@@ -7121,6 +7124,8 @@ export function huggingFaceEnvironment(
     providerEnvKey ??
     settings["env_key"] ??
     (provider === "huggingface" &&
+    config &&
+    isExternalModelProvider(provider, config) &&
     settings["auth"] == null &&
     huggingFaceCredentialField(settings) === undefined
       ? key
@@ -7143,7 +7148,7 @@ export function selectedScanEnvironment(
   config?: JsonObject,
   providerKeys: "selected" | "declared" = "declared",
 ): ProcessEnvironment {
-  const standardProviderKey = isExternalModelProvider(modelProvider)
+  const standardProviderKey = isExternalModelProvider(modelProvider, config)
     ? EXTERNAL_CODEX_PROVIDERS[modelProvider].env_key
     : null;
   const selectedProviderKey = providerEnvKey ?? standardProviderKey;
@@ -7758,7 +7763,7 @@ export function scanPreflightCodexConfig(config: JsonObject): JsonObject {
     if (Object.keys(sanitized).length > 0) result["profiles"] = sanitized;
   }
   const modelProvider = scanModelProvider(result);
-  if (isExternalModelProvider(modelProvider)) {
+  if (isExternalModelProvider(modelProvider, resolved)) {
     result["model_providers"] = {
       [modelProvider]: { ...EXTERNAL_CODEX_PROVIDERS[modelProvider] },
     };

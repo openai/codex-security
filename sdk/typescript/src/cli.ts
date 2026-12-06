@@ -235,6 +235,7 @@ import {
   deepMerge,
   EXTERNAL_CODEX_PROVIDERS,
   huggingFaceProviderDefaults,
+  usesHuggingFaceRouter,
   huggingFaceCredentialSource,
   isExternalModelProvider,
   mergeCodexOverrides,
@@ -2058,6 +2059,8 @@ async function runCodexSkillProcess(
           codexHome,
           output.auth,
           provider,
+          undefined,
+          resolved.config,
         );
         if (output.appServer !== undefined) {
           const controller = new AbortController();
@@ -2154,7 +2157,10 @@ async function runCodexSkillProcess(
           ),
         ];
       }
-      if (provider === "huggingface") {
+      if (
+        provider === "huggingface" &&
+        usesHuggingFaceRouter(providerConfiguration)
+      ) {
         const definition = {
           ...huggingFaceProviderDefaults(providerConfiguration),
           ...providerConfiguration,
@@ -12263,6 +12269,10 @@ async function chooseInteractiveAuthentication(
     dependencies.environment,
     auth,
     scanModelProvider(config),
+    false,
+    false,
+    undefined,
+    config,
   );
   if (authentication.method !== "api_key") return auth;
   const prompt =
@@ -14526,7 +14536,10 @@ function requireExternalProviderModel(
   provider: unknown,
   command?: "info",
 ): void {
-  if (isExternalModelProvider(provider) || provider === "amazon-bedrock") {
+  if (
+    isExternalModelProvider(provider, config) ||
+    provider === "amazon-bedrock"
+  ) {
     const selectedModel = scanModel(config);
     if (typeof selectedModel !== "string" || !selectedModel.trim()) {
       throw new CodexSecurityError(

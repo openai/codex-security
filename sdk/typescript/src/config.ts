@@ -44,6 +44,22 @@ export const HUGGINGFACE_CODEX_PROVIDER = {
   wire_api: "responses",
 } as const satisfies JsonObject;
 
+/** A named native gateway owns its endpoint, credentials and wire protocol. */
+export function usesHuggingFaceRouter(definition: unknown): boolean {
+  if (!isObject(definition) || definition["base_url"] === undefined)
+    return true;
+  const url = definition["base_url"];
+  return (
+    url === HUGGINGFACE_CODEX_PROVIDER.base_url ||
+    url === HUGGINGFACE_CODEX_PROVIDER.base_url + "/"
+  );
+}
+
+function huggingFaceTable(config: Readonly<JsonObject>) {
+  const providers = resolveCodexProfile(config)["model_providers"];
+  return isObject(providers) ? providers["huggingface"] : undefined;
+}
+
 /** Credential field read by the native provider. Other headers, such as billing, can accompany HF_TOKEN. */
 export function huggingFaceCredentialField(
   native: unknown,
@@ -52,10 +68,6 @@ export function huggingFaceCredentialField(
     return undefined;
   if (typeof native["experimental_bearer_token"] === "string")
     return "experimental_bearer_token";
-  const customGateway =
-    typeof native["base_url"] === "string" &&
-    native["base_url"].replace(/\/+$/u, "") !==
-      HUGGINGFACE_CODEX_PROVIDER.base_url;
   for (const field of ["http_headers", "env_http_headers"] as const) {
     const headers = native[field];
     if (
@@ -63,7 +75,8 @@ export function huggingFaceCredentialField(
       Object.keys(headers).some(
         (name) =>
           /^(?:authorization|(?:x-)?api-key)$/iu.test(name) ||
-          (customGateway && name.toLowerCase() !== "x-hf-bill-to"),
+          (!usesHuggingFaceRouter(native) &&
+            name.toLowerCase() !== "x-hf-bill-to"),
       )
     )
       return field;
@@ -76,13 +89,11 @@ export function huggingFaceCredentialSource(
   config: Readonly<JsonObject>,
 ): string | undefined {
   if (scanModelProvider(config) !== "huggingface") return undefined;
-  const providers = resolveCodexProfile(config)["model_providers"];
-  return isObject(providers)
-    ? huggingFaceCredentialField(providers["huggingface"])
-    : undefined;
+  return huggingFaceCredentialField(huggingFaceTable(config));
 }
 
 export function huggingFaceProviderDefaults(native: unknown): JsonObject {
+  if (!usesHuggingFaceRouter(native)) return {};
   const preset: JsonObject = { ...HUGGINGFACE_CODEX_PROVIDER };
   if (
     isObject(native) &&
@@ -102,7 +113,14 @@ export type ExternalModelProvider = keyof typeof EXTERNAL_CODEX_PROVIDERS;
 
 export function isExternalModelProvider(
   provider: unknown,
+  config?: Readonly<JsonObject>,
 ): provider is ExternalModelProvider {
+  if (
+    provider === "huggingface" &&
+    config &&
+    !usesHuggingFaceRouter(huggingFaceTable(config))
+  )
+    return false;
   return (
     typeof provider === "string" &&
     Object.hasOwn(EXTERNAL_CODEX_PROVIDERS, provider)
@@ -294,7 +312,9 @@ export function scanProviderEnvKey(
     selected === "huggingface" &&
     isObject(provider) &&
     provider["env_key"] == null &&
-    (provider["auth"] != null || huggingFaceCredentialField(provider))
+    (!usesHuggingFaceRouter(provider) ||
+      provider["auth"] != null ||
+      huggingFaceCredentialField(provider))
   )
     return undefined;
   return isObject(provider) && typeof provider["env_key"] === "string"
@@ -566,16 +586,16 @@ export async function mergedCodexConfig(
       isObject(layer["model_providers"]["huggingface"]),
   );
   if (modelProvider === "huggingface" || declaresHuggingFace) {
-    const providers =
-      resolveCodexProfile(effectiveOverrides)["model_providers"];
-    const hf = isObject(providers) ? providers["huggingface"] : undefined;
-    defaults["model_providers"] = {
-      huggingface: huggingFaceProviderDefaults(hf),
-    };
-  }
-  if (modelProvider === "huggingface") {
-    defaults["web_search"] = "disabled";
-    defaults["model_reasoning_summary"] = "none";
+    const hf = huggingFaceTable(effectiveOverrides);
+    if (usesHuggingFaceRouter(hf)) {
+      defaults["model_providers"] = {
+        huggingface: huggingFaceProviderDefaults(hf),
+      };
+      if (modelProvider === "huggingface") {
+        defaults["web_search"] = "disabled";
+        defaults["model_reasoning_summary"] = "none";
+      }
+    }
   }
   validateNativeMultiAgentV2Overrides(effectiveOverrides);
   if (modelProvider === "amazon-bedrock") {

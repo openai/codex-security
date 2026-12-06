@@ -632,7 +632,7 @@ async function startReadOnlyCodexThread(
   )["features"] as JsonObject | undefined;
   const modelProvider = scanModelProvider(providerConfig);
   const nativeKey =
-    !commandAuth && !isExternalModelProvider(modelProvider)
+    !commandAuth && !isExternalModelProvider(modelProvider, providerConfig)
       ? scanProviderEnvKey(providerConfig)
       : undefined;
   const environment = await comparisonEnvironment(

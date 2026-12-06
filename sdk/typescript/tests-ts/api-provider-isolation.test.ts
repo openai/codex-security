@@ -852,7 +852,17 @@ for (const mode of ["standard", "deep"] as const) {
             }
           : { [providerKey]: "synthetic-file-key" }),
       };
+      const proxyEnvironment =
+        providerId === "huggingface"
+          ? {
+              NO_PROXY: "127.0.0.1",
+              ...(process.platform === "win32"
+                ? {}
+                : { no_proxy: "127.0.0.1" }),
+            }
+          : {};
       const workerEnvironment = {
+        ...proxyEnvironment,
         ...headerEnvironment,
         ...inactiveEnvironment,
         ...alternateAccountEnvironment,
@@ -861,7 +871,10 @@ for (const mode of ["standard", "deep"] as const) {
       const provider = {
         name: "Synthetic file provider",
         wire_api: "responses",
-        base_url: "https://provider.example.test/v1",
+        base_url:
+          providerId === "huggingface"
+            ? HUGGINGFACE_CODEX_PROVIDER.base_url
+            : "https://provider.example.test/v1",
         env_key: providerKey,
         ...(gatewayHeader === "OPENAI_API_KEY"
           ? { requires_openai_auth: true }
@@ -957,7 +970,16 @@ for (const mode of ["standard", "deep"] as const) {
                         profileConfigOverrides(settings.config),
                         settings.nativeProfile,
                       ),
-                    ).toMatchObject(provider);
+                    ).toMatchObject(
+                      providerId === "huggingface"
+                        ? {
+                            ...provider,
+                            base_url: expect.stringMatching(
+                              /^http:\/\/127\.0\.0\.1:/,
+                            ),
+                          }
+                        : provider,
+                    );
                     const status = await nativeRequest(
                       environment,
                       repository,
@@ -1044,6 +1066,7 @@ for (const mode of ["standard", "deep"] as const) {
         );
         if (mode === "deep" && "CODEX_API_KEY" in alternateAccountEnvironment) {
           expectedWorkerEnvironment = {
+            ...proxyEnvironment,
             ...headerEnvironment,
             ...inactiveEnvironment,
             [providerKey]: "synthetic-file-key",

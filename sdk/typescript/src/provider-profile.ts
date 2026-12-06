@@ -9,6 +9,7 @@ import { CodexSecurityError } from "./errors.js";
 import {
   resolveCodexProfile,
   HUGGINGFACE_CODEX_PROVIDER,
+  usesHuggingFaceRouter,
   deepMerge,
   modelProviderConfigOverride,
   inlineToml,
@@ -123,7 +124,7 @@ export async function adaptHuggingFaceProviders(
   const upstream = HUGGINGFACE_CODEX_PROVIDER.base_url;
   if (
     !isRecord(hf) ||
-    (hf["base_url"] !== upstream && hf["base_url"] !== upstream + "/") ||
+    !usesHuggingFaceRouter(hf) ||
     (hf["wire_api"] ?? "responses") !== "responses" ||
     hf["supports_websockets"] === true
   )

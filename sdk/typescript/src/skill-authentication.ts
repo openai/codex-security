@@ -49,7 +49,7 @@ export function resolveSkillAuthentication(
       : undefined;
   const commandAuth = providerConfiguration?.["auth"] != null;
   const explicitChatgpt =
-    options.auth === "chatgpt" && !isExternalModelProvider(provider);
+    options.auth === "chatgpt" && !isExternalModelProvider(provider, config);
   const providerBearer =
     typeof providerConfiguration?.["experimental_bearer_token"] === "string";
   const providerKeyConfigured =
@@ -89,7 +89,7 @@ export function resolveSkillAuthentication(
   }
   if (
     authentication.method === "stored_credentials" &&
-    isExternalModelProvider(provider)
+    isExternalModelProvider(provider, config)
   ) {
     const externalProvider = EXTERNAL_CODEX_PROVIDERS[provider];
     throw new AuthenticationRequiredError(

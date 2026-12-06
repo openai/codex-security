@@ -1370,10 +1370,34 @@ test("HF defaults disable hosted search without overriding explicit settings", a
   expect(scanProviderEnvKey(selected)).toBeUndefined();
   expect(selected["model_providers"]).toEqual({
     huggingface: {
-      name: "Hugging Face",
-      wire_api: "responses",
       base_url: "https://private.example.test/v1",
       auth: { command: "private-token" },
     },
   });
+});
+
+test("native Hugging Face gateways keep their declared authentication", async () => {
+  const base_url = "https://custom.example.test/v1";
+  for (const credentials of [
+    {},
+    { env_key: "HF_TOKEN" },
+    { env_key: "CUSTOM_TOKEN" },
+  ] as const) {
+    const provider = {
+      name: "Custom gateway",
+      base_url,
+      wire_api: "responses",
+      ...credentials,
+    };
+    const config = await mergedCodexConfig({
+      codexOverrides: {
+        model_provider: "huggingface",
+        model_providers: { huggingface: provider },
+      },
+    });
+    expect(config["model_providers"]).toEqual({ huggingface: provider });
+    expect(scanProviderEnvKey(config)).toBe(
+      "env_key" in credentials ? credentials.env_key : undefined,
+    );
+  }
 });
