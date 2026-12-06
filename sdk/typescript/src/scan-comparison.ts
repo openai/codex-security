@@ -18,6 +18,7 @@ import {
   scanAuthentication,
   selectedScanEnvironment,
   supplementalProviderEnvironment,
+  providerHelperEnvironment,
   definedEnvironment,
   type CodexSecuritySurface,
   type ScanAuthMode,
@@ -192,6 +193,8 @@ export interface ReadOnlyCodexOptions {
   config?: CodexSecurityConfig;
   /** @internal Private native profile owned by the calling scan. */
   nativeProfile?: Omit<ProviderProfile, "cleanup">;
+  /** @internal Declared provider credentials restored only at model launch. */
+  nativeProviderEnvironment?: Record<string, string>;
   /** @internal */
   codex?: ReadOnlyCodex;
   environment?: NodeJS.ProcessEnv;
@@ -210,12 +213,14 @@ export interface ScanComparisonOptions extends ReadOnlyCodexOptions {
 
 interface CompletedScanMatchingOptions extends Pick<
   ScanComparisonOptions,
-  "config" | "environment" | "model" | "signal"
+  | "config"
+  | "environment"
+  | "model"
+  | "signal"
+  | "nativeProfile"
+  | "nativeProviderEnvironment"
+  | "cyberAccessProgram"
 > {
-  /** @internal Private native profile owned by the calling scan. */
-  nativeProfile?: ReadOnlyCodexOptions["nativeProfile"];
-  /** @internal Cyber access program already selected by the calling scan. */
-  cyberAccessProgram?: CyberAccessProgram;
   scanId: string;
   repository: string;
   previousFindings: readonly Record<string, unknown>[];
@@ -304,7 +309,6 @@ export async function matchScanFindingsInternal(
   runtimeOptions: {
     surface: CodexSecuritySurface;
     singleTurn?: boolean;
-    nativeProviderEnvironment?: Record<string, string>;
   },
 ): Promise<ScanComparisonResult> {
   options.signal?.throwIfAborted();
@@ -520,9 +524,7 @@ export async function matchScanFindingsInternal(
 
 async function startReadOnlyCodexThread(
   options: ReadOnlyCodexOptions,
-  runtimeOptions: Parameters<typeof runReadOnlyCodex>[3] & {
-    nativeProviderEnvironment?: Record<string, string>;
-  },
+  runtimeOptions: Parameters<typeof runReadOnlyCodex>[3],
 ): Promise<{
   thread: ReturnType<ReadOnlyCodex["startThread"]>;
   cleanup?: () => Promise<void>;
@@ -644,11 +646,15 @@ async function startReadOnlyCodexThread(
     nativeKey,
     options.auth,
   );
-  const command = resolveCodexCommand(environment);
+  const helperEnvironment = providerHelperEnvironment(
+    environment,
+    providerConfig,
+  );
+  const command = resolveCodexCommand(helperEnvironment);
   const codexOptions: CodexOptions = {
     configOverrides: [requestContext.configOverride],
     codexPathOverride: executablePathForSpawn(command.command),
-    env: environment,
+    env: helperEnvironment,
     // The SDK forwards its apiKey option as CODEX_API_KEY for Codex exec.
     apiKey:
       nativeKey !== undefined || modelProvider === "huggingface"
@@ -662,7 +668,7 @@ async function startReadOnlyCodexThread(
       mcp_servers: await disabledMcpServers(
         await providerPreflightCommand(command, providerSettings),
         config,
-        environment,
+        helperEnvironment,
         options,
       ),
       allow_login_shell: false,
@@ -722,31 +728,11 @@ async function startReadOnlyCodexThread(
       codexOptions.configOverrides = permissions.configOverrides;
       requestedPermissionProfile = permissions.permissionProfileId;
     }
-    const nativeEnvironment = runtimeOptions.nativeProviderEnvironment;
-    if (nativeEnvironment !== undefined) {
-      if (commandAuth || modelProvider === "huggingface") {
-        codexOptions.env = {
-          ...environment,
-          ...supplementalProviderEnvironment(providerConfig, nativeEnvironment),
-        };
-      } else if (nativeKey !== undefined) {
-        codexOptions.env = {
-          ...definedEnvironment(
-            scopedProviderEnvironment(
-              nativeEnvironment,
-              providerConfig,
-              modelProvider,
-              nativeKey,
-            ),
-          ),
-          ...environment,
-        };
-      }
-    }
-    if (profile?.loopback) {
-      const env = codexOptions.env ?? environment;
-      codexOptions.env = { ...env, ...profileProxyExclusions(profile, env) };
-    }
+    codexOptions.env = {
+      ...environment,
+      ...options.nativeProviderEnvironment,
+      ...profileProxyExclusions(profile, environment),
+    };
     const codex =
       profile === undefined
         ? new Codex(codexOptions)
@@ -889,6 +875,7 @@ export async function matchCompletedScan(
     environment: options.environment,
     model: options.model,
     nativeProfile: options.nativeProfile,
+    nativeProviderEnvironment: options.nativeProviderEnvironment,
     signal: options.signal,
     workingDirectory: options.repository,
   });

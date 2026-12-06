@@ -4112,6 +4112,7 @@ export class CodexSecurity {
       if (isRecord(inferenceFeatures)) delete inferenceFeatures["plugins"];
       const inferenceOptions = {
         environment,
+        nativeProviderEnvironment: session.nativeProviderEnvironment,
         nativeProfile: runtime.providerProfile,
         config: {
           codexOverrides: {
@@ -4177,7 +4178,6 @@ export class CodexSecurity {
                 {
                   surface: this.#surface,
                   singleTurn: options.maxCostUsd !== undefined,
-                  nativeProviderEnvironment: session.nativeProviderEnvironment,
                 },
               ),
             ...inferenceOptions,
@@ -5056,12 +5056,7 @@ export class CodexSecurity {
         ? undefined
         : this.#codexCommand().command;
     let sdkEnvironment = definedEnvironment({
-      ...scopedProviderEnvironment(
-        session.nativeProviderEnvironment ?? {},
-        session.effectiveConfig,
-        modelProvider,
-        providerEnvKey,
-      ),
+      ...session.nativeProviderEnvironment,
       ...withoutOpenAiApiKeys(environment),
       ...(providerEnvKey === undefined ? {} : { [providerEnvKey]: apiKey! }),
     });
@@ -5378,27 +5373,28 @@ export class CodexSecurity {
         );
       }
       notifyObserver(options, "onAuthentication")(authentication);
-      let nativeProviderEnvironment: Record<string, string> | undefined;
-      if (commandAuth || modelProvider === "huggingface") {
-        nativeProviderEnvironment = supplementalProviderEnvironment(
-          effectiveConfig,
-          this.#dependencies.environment,
-        );
-      } else if (
+      const source = this.#dependencies.environment;
+      const nativeProviderEnvironment =
+        modelProvider !== "huggingface" &&
         providerEnvKey !== undefined &&
         apiKey !== null &&
         !isExternalModelProvider(modelProvider)
-      ) {
-        nativeProviderEnvironment = {
-          ...declaredProviderEnvironment(providers, {
-            ...(options.auth === "chatgpt"
-              ? withoutOpenAiApiKeys(this.#dependencies.environment)
-              : this.#dependencies.environment),
-            ...withoutOpenAiApiKeys(runtime.environment),
-          }),
-          [providerEnvKey]: apiKey,
-        };
-      }
+          ? {
+              ...declaredProviderEnvironment(
+                providers,
+                scopedProviderEnvironment(
+                  {
+                    ...(options.auth === "chatgpt"
+                      ? withoutOpenAiApiKeys(source)
+                      : source),
+                    ...withoutOpenAiApiKeys(runtime.environment),
+                  },
+                  effectiveConfig,
+                ),
+              ),
+              [providerEnvKey]: apiKey,
+            }
+          : supplementalProviderEnvironment(effectiveConfig, source);
       const helperEnvironment = withoutProviderKey(
         withoutProviderKey(scanEnvironment, HUGGINGFACE_CODEX_PROVIDER.env_key),
         providerEnvKey,
@@ -7083,14 +7079,35 @@ export function supplementalProviderEnvironment(
 ) {
   const provider = selectedProviderTable(config);
   if (!provider) return {};
-  const headers =
-    scanModelProvider(config) === "huggingface"
-      ? provider["env_http_headers"]
-      : undefined;
-  return declaredProviderEnvironment(
-    { selected: { auth: provider["auth"], env_http_headers: headers } },
+  const key = HUGGINGFACE_CODEX_PROVIDER.env_key;
+  const headers = declaredProviderEnvironment(
+    {
+      selected: {
+        auth: provider["auth"],
+        env_http_headers: provider["env_http_headers"],
+      },
+    },
     scopedProviderEnvironment(environment, config),
-    HUGGINGFACE_CODEX_PROVIDER.env_key,
+    key,
+  );
+  return scanModelProvider(config) === "huggingface"
+    ? headers
+    : Object.fromEntries(
+        Object.entries(headers).filter(([name]) => name.toUpperCase() === key),
+      );
+}
+
+export function providerHelperEnvironment<Value extends string | undefined>(
+  environment: Record<string, Value>,
+  config: JsonObject,
+) {
+  const headers = supplementalProviderEnvironment(config, environment);
+  const names = new Set(Object.keys(headers).map((name) => name.toUpperCase()));
+  names.add(HUGGINGFACE_CODEX_PROVIDER.env_key);
+  return Object.fromEntries(
+    Object.entries(environment).filter(
+      ([name]) => !names.has(name.toUpperCase()),
+    ),
   );
 }
 
@@ -7118,6 +7135,8 @@ export function selectedScanEnvironment(
     modelProvider,
     providerEnvKey,
   );
+  if (config && providerKeys === "selected")
+    environment = providerHelperEnvironment(environment, config);
   if (auth !== "chatgpt" && selectedProviderKey === null && !bedrockProvider) {
     return environment;
   }
@@ -7160,18 +7179,11 @@ export function selectedScanEnvironment(
       ),
     );
   }
-  if (config && modelProvider === "huggingface") {
-    const headers = supplementalProviderEnvironment(config, environment);
-    if (providerKeys === "declared") Object.assign(selected, headers);
-    else {
-      const names = new Set(
-        Object.keys(headers).map((name) => name.toUpperCase()),
-      );
-      for (const name of Object.keys(selected)) {
-        if (names.has(name.toUpperCase())) delete selected[name];
-      }
-    }
-  }
+  if (config && providerKeys === "declared")
+    Object.assign(
+      selected,
+      supplementalProviderEnvironment(config, environment),
+    );
   return selected;
 }
 
