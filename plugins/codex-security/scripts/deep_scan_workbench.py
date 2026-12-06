@@ -474,39 +474,6 @@ def deep_scan_state(connection: sqlite3.Connection, scan_id: str) -> dict[str, A
     }
 
 
-def independent_review_progress(
-    connection: sqlite3.Connection, scan_id: str, *, parent_running: bool
-) -> dict[str, int | str] | None:
-    """Return completed and allowed review counts and the consolidation state, or None for a missing run."""
-    run = connection.execute(
-        """
-        SELECT completion_sequence, phase, updated_at, max_discovery_runs
-        FROM deep_scan_runs
-        WHERE scan_id = ?
-        """,
-        (scan_id,),
-    ).fetchone()
-    if run is None:
-        return None
-    active, buffered = connection.execute(
-        """
-        SELECT COUNT(*) FILTER (WHERE status IN ('queued', 'running')),
-               COUNT(*) FILTER (WHERE status = 'succeeded' AND merge_state = 'buffered')
-        FROM deep_scan_workers
-        WHERE scan_id = ? AND kind = 'discovery'
-        """,
-        (scan_id,),
-    ).fetchone()
-    consolidating = run["phase"] in {"reducing", "terminal"} or (active == 0 and buffered > 0)
-    return {
-        "active": int(active),
-        "completed": int(run["completion_sequence"]),
-        "maximum": int(run["max_discovery_runs"]),
-        "consolidating": parent_running and consolidating,
-        "updatedAt": str(run["updated_at"]),
-    }
-
-
 def deep_scan_worker_state(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"],

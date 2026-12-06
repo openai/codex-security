@@ -27,6 +27,7 @@ from report_projection import SEVERITY_ORDER
 from review_state import review_state
 from workbench_constants import ARTIFACTS, FINDINGS_PAGE_MAX, PRIMARY_FINDING_LOCATION_SQL
 from workbench_scan_usage import stored_scan_cost_fields
+from workbench_schema import PROGRESS_SNAPSHOT
 from workbench_source_scopes import public_scan_recipe
 from workbench_target import (
     require_remediation_target,
@@ -419,17 +420,12 @@ JOIN scan_lifecycles AS lifecycle ON lifecycle.scan_id = scans.id
 
 def scan_with_progress(connection: sqlite3.Connection, scan_id: str) -> sqlite3.Row:
     return connection.execute(
-        """
-        SELECT scans.*, lifecycle.snapshot AS lifecycle_json, progress.updated_at AS progress_updated_at,
-               progress.scope_file_count, progress.reportable_findings_count,
-               progress.review_items_total, progress.review_items_completed, progress.deep_review_pass,
-               progress.phase_items_total, progress.phase_items_completed, progress.phase_progress_unit,
-               progress.preflight_checks_total, progress.preflight_checks_completed,
-               progress.preflight_issues_json
-        FROM scans
-        JOIN scan_progress AS progress ON progress.scan_id = scans.id
+        f"""
+        WITH progress AS ({PROGRESS_SNAPSHOT})
+        SELECT scans.*, lifecycle.snapshot AS lifecycle_json, progress.*
+        FROM progress
+        JOIN scans ON scans.id = progress.scan_id
         JOIN scan_lifecycles AS lifecycle ON lifecycle.scan_id = scans.id
-        WHERE scans.id = ?
         """,
         (scan_id,),
     ).fetchone()

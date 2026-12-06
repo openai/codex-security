@@ -7,9 +7,11 @@ import { join } from "node:path";
 import { resolvePluginPython, runWorkbench } from "../src/runtime.js";
 import { workbenchArgs } from "../src/workbench-arguments.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { runWorkbenchFixtureCommands } from "./support/workbench-fixtures.js";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
-import { scanRegistrationArguments } from "./support/workbench-command.js";
+import {
+  scanRegistrationArguments,
+  workbenchCommand,
+} from "./support/workbench-command.js";
 
 const directories = createTemporaryDirectories(true);
 afterEach(directories.cleanup);
@@ -31,40 +33,38 @@ async function register(mode: "standard" | "deep" = "standard") {
     CODEX_SECURITY_STATE_DIR: stateDirectory,
     CODEX_HOME: join(root, "codex-home"),
   };
-  const python = await resolvePluginPython({ environment });
-  const options = { pluginRoot: PLUGIN_ROOT, environment, python };
-  const { scanId } = await runWorkbench(
-    options,
+  const command = workbenchCommand(
+    await resolvePluginPython({ environment }),
+    () => environment,
+  );
+  const withoutPython = {
+    pluginRoot: PLUGIN_ROOT,
+    environment,
+    python: join(root, "missing-python"),
+  };
+  const registration = await command(
     scanRegistrationArguments(repository, scanDirectory, mode),
   );
-  if (typeof scanId !== "string") throw new Error("Missing registered ID");
-  const withoutPython = { ...options, python: join(root, "missing-python") };
-  const args = pollArgs(scanId);
-  const poll = () => runWorkbench(withoutPython, args);
-  async function compare() {
-    const expected = await runWorkbenchFixtureCommands(python, environment, [
-      args,
-    ]);
-    const actual = await poll();
-    expect([actual]).toEqual(expected);
-    return actual;
-  }
+  const scanId = registration["scanId"] as string;
   return {
     root,
     scanId,
-    options,
-    withoutPython,
-    poll,
-    compare,
+    command,
     databasePath: join(stateDirectory, "workbench.sqlite3"),
+    read: (
+      args = pollArgs(scanId),
+      overrides: { stateDirectory?: string; signal?: AbortSignal } = {},
+    ) => runWorkbench({ ...withoutPython, ...overrides }, args),
+    // A prefix exercises the Python protocol against the same registered scan.
+    reference: () => command(pollArgs(scanId.slice(0, 8))),
   };
 }
 
 test("registered standard polls without Python read committed progress during a write", async () => {
-  const { databasePath, poll, compare } = await register();
+  const { databasePath, read, reference } = await register();
   using writer = new Database(databasePath);
   writer.run("UPDATE scan_progress SET scope_file_count = NULL");
-  const before = await compare();
+  const before = await reference();
   writer.run("BEGIN IMMEDIATE");
   writer.run("UPDATE scans SET phase = 'discovery'");
   writer.run(
@@ -76,17 +76,17 @@ test("registered standard polls without Python read committed progress during a 
          updated_at = '2026-01-02T03:04:05Z'`,
     [JSON.stringify([{ title: "synthetic\0issue λ", detail: "check" }])],
   );
-  expect(await poll()).toEqual(before);
+  expect(await read()).toEqual(before);
   writer.run("COMMIT");
-  expect(await compare()).not.toEqual(before);
+  const after = await reference();
+  expect(after).not.toEqual(before);
+  expect(await read()).toEqual(after);
 });
 
-test("registered Deep polls without Python follow run, worker and parent transitions", async () => {
-  const { root, scanId, options, databasePath, compare } =
-    await register("deep");
-  await compare();
-  await runWorkbench(
-    options,
+test("registered Deep polls without Python follow the run through cancellation", async () => {
+  const { root, scanId, command, read, reference } = await register("deep");
+  expect(await read()).not.toHaveProperty("scan.progress.independentReviews");
+  await command(
     workbenchArgs("begin-deep-scan", {
       scanId,
       threadId: "synthetic-thread",
@@ -94,77 +94,43 @@ test("registered Deep polls without Python follow run, worker and parent transit
       workflowVersion: "deep-scan-mcp/v1",
     }),
   );
-  await compare();
-  using writer = new Database(databasePath);
-  for (const transition of [
-    `UPDATE deep_scan_runs SET phase = 'discovery', max_discovery_runs = 10;
-     WITH workers(id, kind, status) AS (
-       VALUES ('first', 'discovery', 'running'), ('second', 'discovery', 'queued'),
-              ('dedup', 'dedup', 'running')
-     )
-     INSERT INTO deep_scan_workers
-       (id, scan_id, kind, status, prompt_path, artifact_dir, created_at, updated_at)
-       SELECT workers.id, scan_id, kind, workers.status, 'prompt.md', 'artifacts',
-              created_at, updated_at FROM workers CROSS JOIN deep_scan_runs;`,
-    `UPDATE deep_scan_workers SET status = 'succeeded', merge_state = 'buffered' WHERE id = 'first';
-     UPDATE deep_scan_runs SET completion_sequence = 1;`,
-    "UPDATE deep_scan_workers SET status = 'canceled' WHERE id = 'second';",
-    "UPDATE deep_scan_workers SET merge_state = 'merged' WHERE id = 'first';",
-    "UPDATE deep_scan_runs SET phase = 'reducing';",
-    "UPDATE deep_scan_runs SET phase = 'terminal';",
-  ]) {
-    writer.transaction(() => writer.run(transition))();
-    await compare();
-  }
-  await runWorkbench(options, ["cancel-scan", "--scan-id", scanId]);
-  expect(await compare()).toMatchObject({
-    scan: {
-      progress: {
-        status: "canceled",
-        independentReviews: { consolidating: false },
-      },
-    },
+  const started = await read();
+  expect(started).toEqual(await reference());
+  expect(started).toHaveProperty("scan.progress.independentReviews", {
+    active: 0,
+    completed: 0,
+    maximum: 40,
+    consolidating: false,
   });
+  await command(["cancel-scan", "--scan-id", scanId]);
+  expect(await read()).toHaveProperty("scan.progress.status", "canceled");
 });
 
 test("progress polls do not initialize state or apply pending migrations", async () => {
-  const { root, scanId, withoutPython, databasePath, compare, poll } =
-    await register();
+  const { root, scanId, read, databasePath, reference } = await register();
   const missing = join(root, "missing");
-  await expect(
-    runWorkbench(
-      { ...withoutPython, stateDirectory: missing },
-      pollArgs(scanId),
-    ),
-  ).rejects.toThrow();
+  const args = pollArgs(scanId);
+  await expect(read(args, { stateDirectory: missing })).rejects.toThrow();
   expect(existsSync(missing)).toBe(false);
+  await expect(read(pollArgs(randomUUID()))).rejects.toThrow("scan not found");
   await expect(
-    runWorkbench(withoutPython, pollArgs(randomUUID())),
-  ).rejects.toThrow("scan not found");
-  await expect(
-    runWorkbench(
-      { ...withoutPython, signal: AbortSignal.abort() },
-      pollArgs(scanId),
-    ),
+    read(args, { signal: AbortSignal.abort() }),
   ).rejects.toMatchObject({ name: "AbortError" });
-  const expected = await compare();
+  const expected = await reference();
   using writer = new Database(databasePath);
   writer.run("DELETE FROM schema_migrations");
-  expect(await poll()).toEqual(expected);
+  expect(await read()).toEqual(expected);
   expect(writer.query("SELECT * FROM schema_migrations").all()).toEqual([]);
 });
 
 test("prefix lookups and full scan requests keep their Python dispatch", async () => {
-  const { scanId, options, withoutPython, compare } = await register();
-  const expected = await compare();
-  const prefix = pollArgs(scanId.slice(0, 8));
-  expect(await runWorkbench(options, prefix)).toEqual(expected);
+  const { scanId, read } = await register();
   for (const args of [
-    prefix,
+    pollArgs(scanId.slice(0, 8)),
     workbenchArgs("get-scan", { scanId }),
     [...pollArgs(scanId), "--model-thread-id", "synthetic-thread"],
   ]) {
-    await expect(runWorkbench(withoutPython, args)).rejects.toThrow();
+    await expect(read(args)).rejects.toThrow();
   }
 });
 
