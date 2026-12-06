@@ -177,6 +177,7 @@ test("snapshot Git keeps credentials out of checkout-filtered blobs and preserve
     NATS_URL: "nats://synthetic@queue.example.test",
     MYSQL_PWD: "synthetic-database-password",
     AWS_BEARER_TOKEN_BEDROCK: "synthetic-service-token",
+    AZURE_DEVOPS_EXT_PAT: "synthetic-personal-access-token",
     TF_TOKEN_registry_example_test: "synthetic-terraform-token",
     PIP_INDEX_URL: "https://fixture:synthetic@packages.example.test/simple",
     pip_extra_index_url:

@@ -761,9 +761,18 @@ test.each([
     const startup = {
       PYTHONPATH: directory,
       PYTHONNOUSERSITE: "0",
+      KRB5_CONFIG: "transport.conf",
+      GSS_MECH_CONFIG: "transport.mech",
       NODE_PATH: directory,
       BUNDLE_GEMFILE: join(directory, "Gemfile"),
       BUNDLE_PATH: directory,
+      RHOME: directory,
+      R_ENVIRON: directory,
+      R_ENVIRON_USER: directory,
+      R_PROFILE: directory,
+      R_PROFILE_USER: directory,
+      R_LIBS_USER: directory,
+      R_TESTS: directory,
       BUNDLER_SETUP: join(directory, "setup.rb"),
       ...(process.platform === "linux" && { GCONV_PATH: directory }),
       OPENSSL_CONF: join(directory, "synthetic.cnf"),
@@ -779,7 +788,7 @@ test.each([
     await writeFile(startup.OPENSSL_CONF, "");
     const script =
       `const inherited = Object.entries(${JSON.stringify(startup)}).some(([key, value]) => process.env[key] === value);\n` +
-      'const isolated = !inherited && process.env.PYTHONNOUSERSITE === "1" && process.env.ZDOTDIR === require("node:os").devNull;\n' +
+      'const isolated = !inherited && process.env.PYTHONNOUSERSITE === "1" && ["ZDOTDIR", "R_ENVIRON_USER", "R_PROFILE_USER"].every(key => process.env[key] === require("node:os").devNull);\n' +
       'const phase = isolated ? process.env.PATCH_SSH_PHASE : "inherited";\n' +
       'require("node:fs").appendFileSync(process.env.PATCH_SSH_MARKER, phase + ":" + process.argv[2] + "\\n");\n';
     const checkoutScript = join(directory, name).replaceAll("\\", "/");

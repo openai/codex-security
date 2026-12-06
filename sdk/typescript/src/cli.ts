@@ -2336,6 +2336,8 @@ async function windowsGitConfigRuntime(options: PluginPythonOptions) {
 
 function isPatchStartupOverride(name: string): boolean {
   return (
+    // Kerberos profiles and GSS mechanism lists can both select native modules.
+    /^(?:KRB5_CONFIG|GSS_MECH_CONFIG)$/iu.test(name) ||
     /^OPENSSL_(?:CONF(?:_INCLUDE)?|MODULES|ENGINES)$/iu.test(name) ||
     /^(?:TCL_LIBRARY|TK_LIBRARY|TCLLIBPATH|TCL\d+[._]\d+_TM_PATH)$/iu.test(
       name,
@@ -2346,6 +2348,7 @@ function isPatchStartupOverride(name: string): boolean {
     // Bundler settings select Gemfiles and gem stores. BUNDLER_ORIG_* can
     // also restore interpreter overrides in a wrapper's children.
     /^BUNDLER?_/iu.test(name) ||
+    /^(?:RHOME$|R_)/iu.test(name) ||
     /^(?:NODE_(?:OPTIONS|PATH)|BUN_OPTIONS|PERL(?:5?LIB|5OPT)|GITPERLLIB|RUBY(?:LIB|OPT)|RUBYGEMS_GEMDEPS|GEM_(?:HOME|PATH)|BASH_ENV|ENV|ZDOTDIR|BASH_FUNC_.+%%)$/iu.test(
       name,
     ) ||
@@ -2600,6 +2603,9 @@ export async function runRepositoryCommand(
     environment["PYTHONNOUSERSITE"] = "1";
     // Zsh reads $HOME/.zshenv even for a script when ZDOTDIR is unset.
     environment["ZDOTDIR"] = devNull;
+    // Unset user selectors make R search the checkout for .Renviron and .Rprofile.
+    environment["R_ENVIRON_USER"] = devNull;
+    environment["R_PROFILE_USER"] = devNull;
     await restrictRepositoryLoader(
       environment,
       protectedRoots,
