@@ -9,6 +9,7 @@ import { canonicalJson, isRecord } from "./record.js";
 import {
   array,
   normalizeRecords,
+  parsePackageUrl,
   scannerJsonReader,
   record,
   reportableScannerSeverity,
@@ -292,23 +293,6 @@ const nameVersionForges = new Map([
   ["crates", "cargo"],
 ]);
 
-function packageUrlName(ecosystem: string, parts: string[]) {
-  if (parts.some((part) => !part || part.includes("/"))) return;
-  if (ecosystem === "github" && parts.length === 2)
-    return parts.join("/").toLowerCase();
-  if (ecosystem === "maven" || ecosystem === "composer")
-    return parts.length === 2
-      ? parts.join(ecosystem === "maven" ? ":" : "/")
-      : undefined;
-  if (
-    parts.length === 1 ||
-    ecosystem === "golang" ||
-    ecosystem === "generic" ||
-    (parts.length === 2 && ecosystem === "npm" && parts[0]!.startsWith("@"))
-  )
-    return parts.join("/");
-}
-
 function originPackage(row: Record<string, unknown>) {
   const origin = text(row["componentVersionOriginName"])?.toLowerCase();
   const id = text(row["componentVersionOriginId"]) ?? "";
@@ -336,38 +320,20 @@ function originPackage(row: Record<string, unknown>) {
 function blackDuckPackages(row: Record<string, unknown>) {
   const origin = originPackage(row);
   const fallback = origin ? [origin] : [];
-  const purl =
-    /^pkg:([a-z][a-z0-9.+-]*)\/((?:@[^/@?#]+\/)?[^@?#]+)(?:@([^@?#]+))?(?:[?#].*)?$/iu.exec(
-      text(row["packageUrl"]) ?? "",
-    );
-  if (purl) {
-    try {
-      const ecosystem = purl[1]!.toLowerCase();
-      const name = packageUrlName(
-        ecosystem,
-        purl[2]!.split("/").map(decodeURIComponent),
-      );
-      if (name) {
-        if (!purl[3] && origin?.ecosystem === ecosystem && origin.name === name)
-          return { packages: fallback };
-        const pkg = {
-          name,
-          ecosystem,
-          installed_version: purl[3]
-            ? decodeURIComponent(purl[3])
-            : text(row["componentVersionName"]),
-        };
-        // Retain the origin coordinate if the qualified owner/repository PURL exceeds a Cloud limit.
-        return ecosystem === "github" && name.includes("/")
-          ? { packages: fallback, enrichment: { packages: [pkg] } }
-          : { packages: [pkg] };
-      }
-    } catch {
-      // A malformed escape does not invalidate the native origin coordinate.
-    }
-  }
-
-  return { packages: fallback };
+  const purl = parsePackageUrl(row["packageUrl"]);
+  if (!purl) return { packages: fallback };
+  const { ecosystem, name, version } = purl;
+  if (!version && origin?.ecosystem === ecosystem && origin.name === name)
+    return { packages: fallback };
+  const pkg = {
+    name,
+    ecosystem,
+    installed_version: version ?? text(row["componentVersionName"]),
+  };
+  // Retain the origin coordinate if the qualified owner/repository PURL exceeds a Cloud limit.
+  return ecosystem === "github" && name.includes("/")
+    ? { packages: fallback, enrichment: { packages: [pkg] } }
+    : { packages: [pkg] };
 }
 
 export function normalizeBlackDuckFindings(

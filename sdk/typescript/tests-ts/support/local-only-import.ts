@@ -17,12 +17,12 @@ import { scopedTemporaryDirectory } from "./temporary-directories.js";
 type Source = {
   provider: keyof typeof LOCAL_ONLY_PROVIDERS;
   sourceKey: string;
-  sourceRepositoryUrl: string;
+  sourceRepositoryUrl?: string;
 };
 
 export function fileReader(
   read: (file: string, url: string) => Promise<ExternalFindings>,
-  source: Source,
+  source: Required<Source>,
 ) {
   return async (report: unknown) => {
     await using directory = await scopedTemporaryDirectory(
@@ -41,6 +41,7 @@ export async function localOnlyPreview(
     environment,
   }: Awaited<ReturnType<typeof localReportFixture>>,
   source: Source,
+  count = 1,
 ): Promise<ExternalFindings> {
   const { provider, sourceKey, sourceRepositoryUrl } = source;
   const cli = createCliTest(main);
@@ -54,7 +55,9 @@ export async function localOnlyPreview(
       "--format=json",
       `--provider=${provider}`,
       `--source-key=${sourceKey}`,
-      `--source-repository-url=${sourceRepositoryUrl}`,
+      ...(sourceRepositoryUrl
+        ? [`--source-repository-url=${sourceRepositoryUrl}`]
+        : []),
       `--repository=${repository}`,
     ],
     dependencies({ environment }),
@@ -64,10 +67,10 @@ export async function localOnlyPreview(
   expect(preview).toMatchObject({
     dryRun: true,
     source: { provider, source_key: sourceKey },
-    read: 1,
+    read: count,
     excluded: [],
   });
-  expect(preview.findings).toHaveLength(1);
+  expect(preview.findings).toHaveLength(count);
 
   const unexpected = mock(async () => {
     throw new Error("Unexpected Cloud access");
@@ -89,7 +92,7 @@ export async function localOnlyPreview(
   // Either the report or one retained native row is sufficient to detect relabeling.
   for (const input of [
     { ...empty, report: preview.report },
-    { read: 1, findings: preview.findings, excluded: [] },
+    { read: count, findings: preview.findings, excluded: [] },
   ])
     await expect(
       prepareNormalizedExternalPublication(

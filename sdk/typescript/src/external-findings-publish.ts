@@ -26,9 +26,6 @@ import { readCloudCredentials } from "./cloud-publish.js";
 import type { LocalExternalImportOptions } from "./external-findings-import.js";
 import { armorCodeRepositoryUrl } from "./armorcode-findings.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
-import { tenableReportFormat } from "./tenable-findings.js";
-import { crowdstrikeReportFormat } from "./crowdstrike-findings.js";
-import { tenzaiReportFormat } from "./tenzai-findings.js";
 import {
   guardianFindingId,
   guardianFindingRepository,
@@ -44,6 +41,7 @@ import {
   EXTERNAL_FINDINGS_PROVIDERS,
   readExternalFindings,
   requireCloudReader,
+  retainedLocalProvider,
   semgrepSarifRepositories,
   snykFileRepositories,
   type CloudFindingsReader,
@@ -573,12 +571,8 @@ function checkFindingProvider(
   provider: Provider,
 ): void {
   function checkFormat(format: unknown) {
-    if (format === tenableReportFormat)
-      requireCloudReader({ provider: "tenable" });
-    if (format === crowdstrikeReportFormat)
-      requireCloudReader({ provider: "crowdstrike" });
-    if (format === tenzaiReportFormat)
-      requireCloudReader({ provider: "tenzai" });
+    const local = retainedLocalProvider(format);
+    if (local) requireCloudReader({ provider: local });
     if (format === guardianSelectionFormat && provider !== "semgrep")
       throw new CodexSecurityError(
         "Use the semgrep provider for Guardian findings.",

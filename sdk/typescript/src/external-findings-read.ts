@@ -6,9 +6,16 @@ import type {
 import { readScannerJson, sarifRunRepositories } from "./scanner-import.js";
 import type { Provider } from "./external-import-models.js";
 import { CodexSecurityError } from "./errors.js";
-import { readTenableFindings } from "./tenable-findings.js";
-import { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
-import { readTenzaiFindings } from "./tenzai-findings.js";
+import {
+  readTenableFindings,
+  tenableReportFormat,
+} from "./tenable-findings.js";
+import {
+  readCrowdStrikeFindings,
+  crowdstrikeReportFormat,
+} from "./crowdstrike-findings.js";
+import { readGrypeFindings, grypeReportFormat } from "./grype-findings.js";
+import { readTenzaiFindings, tenzaiReportFormat } from "./tenzai-findings.js";
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
 import {
@@ -39,13 +46,24 @@ import { isRecord } from "./record.js";
 import { readWizSelection, wizFindingRepository } from "./wiz-findings.js";
 import { normalizeArmorCodeFindings } from "./armorcode-findings.js";
 
-/** Readers whose findings Cloud does not accept, with their display names. */
+/** Identify local-only evidence even when a caller changes the provider label. */
 export const LOCAL_ONLY_PROVIDERS = {
-  tenable: "Tenable",
-  crowdstrike: "CrowdStrike",
-  tenzai: "Tenzai",
+  tenable: { label: "Tenable", format: tenableReportFormat },
+  crowdstrike: { label: "CrowdStrike", format: crowdstrikeReportFormat },
+  grype: { label: "Grype", format: grypeReportFormat },
+  tenzai: { label: "Tenzai", format: tenzaiReportFormat },
 } as const;
 type LocalOnlyProvider = keyof typeof LOCAL_ONLY_PROVIDERS;
+
+const localProvidersByFormat = new Map<unknown, LocalOnlyProvider>(
+  Object.entries(LOCAL_ONLY_PROVIDERS).map(([provider, { format }]) => [
+    format,
+    provider as LocalOnlyProvider,
+  ]),
+);
+export function retainedLocalProvider(format: unknown) {
+  return localProvidersByFormat.get(format);
+}
 
 export type LocalFindingProvider = Provider | LocalOnlyProvider;
 
@@ -68,6 +86,7 @@ export const EXTERNAL_FINDINGS_PROVIDERS = {
   checkmarx: "checkmarx",
   tenable: "tenable",
   crowdstrike: "crowdstrike",
+  grype: "grype",
   tenzai: "tenzai",
 } as const satisfies Record<string, LocalFindingProvider>;
 
@@ -84,7 +103,7 @@ export function requireCloudReader(
 } {
   if (Object.hasOwn(LOCAL_ONLY_PROVIDERS, options.provider))
     throw new CodexSecurityError(
-      `${LOCAL_ONLY_PROVIDERS[options.provider as LocalOnlyProvider]} findings require a local import (--to local).`,
+      `${LOCAL_ONLY_PROVIDERS[options.provider as LocalOnlyProvider].label} findings require a local import (--to local).`,
     );
 }
 
@@ -196,24 +215,29 @@ export async function readExternalFindings(
   target: ExternalImportTarget = "cloud",
   references: readonly ExternalSourceRepository[] = [],
 ): Promise<ReadExternalFindings> {
+  if (target === "cloud") requireCloudReader(options);
   const { provider } = options;
   const url = options.sourceRepositoryUrl ?? "";
   if (provider === "tenable") {
-    if (target === "cloud") requireCloudReader(options);
     return { findings: await readTenableFindings(path, url) };
   }
   if (provider === "tenzai") {
-    if (target === "cloud") requireCloudReader(options);
     return { findings: await readTenzaiFindings(path, url) };
   }
   if (provider === "crowdstrike") {
-    if (target === "cloud") requireCloudReader(options);
     return {
       findings: await readCrowdStrikeFindings(
         path,
         options.sourceRepositoryUrl,
       ),
     };
+  }
+  if (provider === "grype") {
+    if (options.sourceRepositoryUrl !== undefined)
+      throw new CodexSecurityError(
+        "Grype reports record no source repository; do not supply --source-repository-url.",
+      );
+    return { findings: await readGrypeFindings(path) };
   }
   if (provider === "sonar") {
     const findings = await readSonarFindings(path, url, target);
