@@ -157,7 +157,15 @@ def restore_v53_schema(state_dir: Path) -> None:
     database = state_dir / "workbench.sqlite3"
     with historical_database(54) as snapshot:
         snapshot.execute("ATTACH DATABASE ? AS current", (str(database),))
-        for table in ("security_targets", "workspaces", "scans", "scan_progress", "deep_scan_runs"):
+        snapshot.execute("BEGIN")
+        snapshot.execute("PRAGMA defer_foreign_keys = ON")
+        # Copy thread history before worker inserts trigger an INSERT OR IGNORE into it.
+        tables = snapshot.execute(
+            "SELECT name FROM main.sqlite_master WHERE type='table'"
+            " AND name NOT IN ('schema_migrations', 'sqlite_sequence')"
+            " ORDER BY name = 'deep_scan_workers'"
+        )
+        for (table,) in tables:
             columns = ", ".join(
                 row["name"] for row in snapshot.execute(f"PRAGMA main.table_info({table})")
             )
@@ -995,9 +1003,13 @@ def test_sdk_scan_begin_claims_its_existing_scan(tmp_path: Path) -> None:
     assert begun["scanId"] == scan_id
     assert begun["scanDir"] == str(scan_dir)
     assert begun["userContext"] == user_context
+    scan = DeepScan(state_dir, codex_home, scan_id, scan_dir)
+    scan.upsert_worker(new_worker(scan_dir, "worker"), thread_id="worker-thread")
     restore_v53_schema(state_dir)
     # An existing run from a host without tier metadata keeps using its config.
-    assert resume("sdk-thread", "--service-tier", "default")["deepScan"]["serviceTier"] is None
+    resumed = resume("sdk-thread", "--service-tier", "default")["deepScan"]
+    assert resumed["serviceTier"] is None
+    assert resumed["workers"][0]["sdkThreadId"] == "worker-thread"
     reject("owning Codex thread", resume, "another-thread")
     with workbench_transaction(state_dir) as connection:
         assert connection.execute("SELECT COUNT(*) FROM scans").fetchone() == (1,)
@@ -1212,10 +1224,13 @@ def test_v53_headless_target_recovers_its_unfinished_result_after_upgrade(
     run = begin()["deepScan"]
     scan_id = run["scanId"]
     if already_complete:
-        assert complete_target_scan(state_dir, run)["reportAvailable"]
+        completed = complete_target_scan(state_dir, run)
+        assert completed["reportAvailable"]
+        [finding] = completed["findings"]
     restore_v53_schema(state_dir)
     if already_complete:
         assert begin()["startDisposition"] == "created"
+        assert get_scan(state_dir, scan_id)["scan"]["findings"] == [finding]
         return
 
     assert begin()["deepScan"]["scanId"] == scan_id
