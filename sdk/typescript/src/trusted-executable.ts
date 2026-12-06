@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { constants } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { access, realpath, stat } from "node:fs/promises";
+import { access, open, realpath, stat } from "node:fs/promises";
 import {
   basename,
   delimiter,
@@ -133,8 +133,27 @@ function searchPath(
   );
 }
 
+// Discovery runs before the worktree is known. Require the OS executable
+// format so a shell cannot load checkout startup files on the first lookup.
+async function nativeExecutable(path: string) {
+  const file = await open(path, "r");
+  try {
+    const header = Buffer.alloc(4);
+    await file.read(header, 0, header.length, 0);
+    if (process.platform === "win32") return header.readUInt16BE() === 0x4d5a;
+    if (process.platform === "darwin")
+      return [0xfeedfacf, 0xcffaedfe, 0xcafebabe, 0xcafebabf].includes(
+        header.readUInt32BE(),
+      );
+    return header.readUInt32BE() === 0x7f454c46;
+  } finally {
+    await file.close();
+  }
+}
+
 interface HostLookup {
   hostDirectory: string;
+  nativeOnly?: boolean;
 }
 
 export async function resolveTrustedExecutable(
@@ -324,6 +343,13 @@ export async function inspectTrustedExecutable(
         process.platform === "win32" ? constants.F_OK : constants.X_OK,
       );
       if (!(await stat(canonical)).isFile()) continue;
+      if (
+        lookup &&
+        "nativeOnly" in lookup &&
+        lookup.nativeOnly &&
+        !(await nativeExecutable(canonical))
+      )
+        continue;
       // Keep the launcher's name for virtualenvs and other argv[0]-sensitive tools.
       const launcher =
         pathLike || options

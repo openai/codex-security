@@ -3043,10 +3043,14 @@ directories granted to patch turns for writing. Install those tools outside
 the patch's writable roots.
 
 Automatic publication checks the host's user home and configuration directories
-before launching Git, including on resume. It checks the paths again against
-the discovered checkout before contacting the remote. Keep these directories, C
-shell startup files such as `.cshrc` and `.tcshrc`, and Fish user configuration
-and snippets outside the checkout and the patch's writable roots. The check
+before launching the Git selected on `PATH`, including on resume. If local
+metadata can redirect the worktree, the CLI first uses native Git from a
+standard installation directory to identify the checkout. If discovery fails
+with a custom installation or repository format, set `GIT_WORK_TREE` to the
+absolute checkout path. The CLI checks the paths again before contacting the
+remote. Keep these directories, C shell startup files such as `.cshrc` and
+`.tcshrc`, and Fish user configuration and snippets outside the checkout and
+the patch's writable roots. The check
 follows symlinks. A relative home must also be safe from the volume root,
 where pinned Git helpers run. The check includes `fish_function_path`. Host
 commands clear inherited `fish_user_paths`.
@@ -3070,6 +3074,9 @@ parents for a Gemfile, and hosting clients run in the checkout.
 They point `ZDOTDIR` at the system null device so Zsh wrappers skip user startup
 files such as `~/.zshenv` and clear `FPATH` to avoid user-selected autoload
 functions. Put required settings in the trusted wrapper.
+For Erlang wrappers, the CLI clears `ERL_LIBS`, `ERL_AFLAGS`, `ERL_FLAGS`,
+`ERL_ZFLAGS`, versioned flags such as `ERL_OTP27_FLAGS`, and `ESCRIPT_EMULATOR`.
+Set required module paths and VM arguments in the trusted wrapper.
 R wrappers start with `RHOME` and inherited `R_*` settings cleared. The CLI
 points `R_ENVIRON_USER` and `R_PROFILE_USER` at the null device so R skips
 `.Renviron` and `.Rprofile` in the checkout and home directory.
