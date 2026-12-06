@@ -9,7 +9,6 @@ import sys
 import unittest
 from pathlib import Path
 
-import pytest
 from workbench_test_support import ScanFixtureTestCase, load_script
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
@@ -17,19 +16,6 @@ EXAMPLE_SCAN = PLUGIN_ROOT / "examples" / "legacy-completed-scan"
 
 
 VALIDATOR = load_script("validate_scan_contract")
-
-
-@pytest.mark.parametrize("missing", ["mode", "review"])
-def test_inline_manifest_requires_mode_and_review(tmp_path: Path, missing: str) -> None:
-    scan_dir = shutil.copytree(PLUGIN_ROOT / "examples" / "completed-scan", tmp_path / "scan")
-    manifest = VALIDATOR.validate_contract(scan_dir)["manifest"]
-    del manifest["scan"][missing]
-    (scan_dir / "scan-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-
-    with pytest.raises(VALIDATOR.FINALIZER.ContractError) as error:
-        VALIDATOR.validate_contract(scan_dir)
-    assert error.value.reason == "missing_required_field"
-    assert error.value.location == f"scan-manifest.schema.scan.{missing}"
 
 
 class ValidateScanContractTest(ScanFixtureTestCase):
@@ -78,6 +64,16 @@ class ValidateScanContractTest(ScanFixtureTestCase):
             json.loads(structured.stdout),
             {"status": "invalid", "reason": "missing_artifact", "location": "report.md"},
         )
+
+    def test_inline_manifest_requires_mode_and_review(self) -> None:
+        inline = PLUGIN_ROOT / "examples" / "completed-scan"
+        self.scan_dir = shutil.copytree(inline, self.scan_dir.with_name("inline"))
+        for key in ("mode", "review"):
+            with self.subTest(key=key):
+                manifest = VALIDATOR.validate_contract(inline)["manifest"]
+                del manifest["scan"][key]
+                self.write_json("scan-manifest.json", manifest)
+                self.assert_rejection("missing_required_field", f"scan-manifest.schema.scan.{key}")
 
     def test_completion_field_rejections(self) -> None:
         manifest = self.read_json("scan-manifest.json")
