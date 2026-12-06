@@ -130,7 +130,11 @@ def test_git_directory_inventory_keeps_nested_bare_repository_contents(tmp_path)
     assert api.directory_content_digest(target) != before
 
 
-def test_excerpt_uses_target_relative_committed_path(tmp_path: Path) -> None:
+@pytest.mark.cross_platform
+def test_excerpt_uses_target_relative_committed_path_across_checkout_change(tmp_path, monkeypatch):
+    excerpt = load_script("workbench_source_excerpt").finding_source_excerpt
+    from workbench_source_scopes import git_worktree_context
+
     target = tmp_path / "target"
     initialize_git_repository(target)
     (target / "app.py").write_text("root version\n")
@@ -144,11 +148,16 @@ def test_excerpt_uses_target_relative_committed_path(tmp_path: Path) -> None:
         "target_snapshot_digest": None,
         "diff_target_kind": "commit",
     }
+
+    def resolve_then_attach(path):
+        context = git_worktree_context(path)
+        # A nested checkout of the same revision maps app.py to the root version.
+        (nested / ".git").write_text("gitdir: ../.git\n")
+        return context
+
+    monkeypatch.setattr("workbench_source_scopes.git_worktree_context", resolve_then_attach)
     assert (
-        load_script("workbench_source_excerpt").finding_source_excerpt(
-            scan, nested, [{"path": "app.py", "startLine": 1}], ["."]
-        )
-        == "1  package version"
+        excerpt(scan, nested, [{"path": "app.py", "startLine": 1}], ["."]) == "1  package version"
     )
 
 
