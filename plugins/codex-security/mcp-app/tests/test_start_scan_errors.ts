@@ -11,7 +11,7 @@ import { temporaryDirectory } from "./support/temporary-directories.ts";
 test("scan startup failures reach the MCP caller", async (t) => {
   const root = await temporaryDirectory("workbench-start-errors-", true);
   t.after(() => rm(root, { recursive: true, force: true }));
-  const bundle = join(root, "server.cjs");
+  const bundle = join(root, "mcp", "server.cjs");
   await buildServer(bundle);
   await mkdir(join(root, "scripts"));
   const server = startRpcServer({

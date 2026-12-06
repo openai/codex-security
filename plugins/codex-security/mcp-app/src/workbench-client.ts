@@ -9,6 +9,7 @@ import {
 } from "./python_command.js";
 import { WORKBENCH_PYTHON } from "./server/workbench-process.js";
 import { resolvedPathText } from "./helpers/helper-files.js";
+import { sameFile } from "./helpers/inventory-paths.js";
 import { codexSecurityStateDirectory } from "./workbench/state-directory.js";
 
 const execFileAsync = promisify(execFile);
@@ -24,20 +25,22 @@ export const PLUGIN_ROOT =
 
 export async function scanRoot(): Promise<string> {
   const windows = process.platform === "win32";
+  const home = windows ? process.env.USERPROFILE : process.env.HOME;
   const override = CONFIGURED_SCAN_ROOT || process.env.CODEX_SECURITY_STATE_DIR;
-  const base =
-    override ||
-    process.env.CODEX_HOME ||
-    process.env[windows ? "USERPROFILE" : "HOME"];
+  const base = override || process.env.CODEX_HOME || home;
   // The workbench expands relative paths from PLUGIN_ROOT and follows links
   // before '..'. Use the shared state selector for normalized absolute inputs.
-  if (base && resolve(base) === base && (!windows || /^[a-z]:\\/i.test(base))) {
+  if (
+    typeof __dirname === "string" &&
+    sameFile(PLUGIN_ROOT, resolve(__dirname, "..")) &&
+    base &&
+    resolve(base) === base &&
+    (!windows || /^[a-z]:\\/i.test(base))
+  ) {
     try {
+      const path = override || codexSecurityStateDirectory();
       // Windows non-strict realpath cannot follow a dangling junction.
-      const directory = resolvedPathText(
-        override || codexSecurityStateDirectory(),
-        windows,
-      );
+      const directory = resolvedPathText(path, windows);
       return CONFIGURED_SCAN_ROOT ? directory : join(directory, "scans");
     } catch {
       // Python allows blocked persistent roots when preparing temporary storage.
