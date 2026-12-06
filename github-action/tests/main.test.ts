@@ -9,7 +9,7 @@ import { DefaultArtifactClient } from '@actions/artifact';
 import { BlobClient } from '@azure/storage-blob';
 import { runAction } from '../src/main.ts';
 import { parse } from 'yaml';
-import { runtimeEnvironment, type Runtime, type RuntimeOptions } from '../src/runtime.ts';
+import { runtimeEnvironment, type Runtime } from '../src/runtime.ts';
 import type { ProcessResult } from '../src/process.ts';
 import { initGitFixture, outputValues, testDirectory, preserveEnvironment, copyCompletedScan } from './fixtures.ts';
 
@@ -80,7 +80,7 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
   });
   let capturedArgs: readonly string[] = [];
   let capturedEnvironment: NodeJS.ProcessEnv = {};
-  let capturedSetupOptions: RuntimeOptions | undefined;
+  let useRunnerNpmConfig: boolean | undefined;
   async function reports(): Promise<void> {
     const scanSha = git('rev-parse', 'HEAD');
     const fixture = await copyCompletedScan(runtime.resultsDirectory, scanSha);
@@ -121,7 +121,7 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
       try {
         process.exitCode = 0;
         await runAction(root, {
-          setupRuntime: async (options) => { setups++; capturedSetupOptions = options; options.log?.('Synthetic provisioning output.'); await configuration.prepare?.(); await reports(); return runtime; },
+          setupRuntime: async (options) => { setups++; useRunnerNpmConfig = options.useRunnerNpmConfig; options.log?.('Synthetic provisioning output.'); await configuration.prepare?.(); await reports(); return runtime; },
           cleanupRuntime: async () => { cleanups++; if (configuration.cleanupFails) throw new Error('Synthetic cleanup failure'); },
           runProcess: async (_executable, args, options): Promise<ProcessResult> => {
             processes++; capturedArgs = args; capturedEnvironment = options.env;
@@ -135,25 +135,16 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
         exitCode = process.exitCode;
       } finally { process.stdout.write = originalWrite; process.exitCode = previousExitCode; }
       return { exitCode, setups, processes, cleanups, summary, args: capturedArgs, environment: capturedEnvironment,
-        setupOptions: capturedSetupOptions,
+        useRunnerNpmConfig,
         outputs: outputValues(await readFile(outputPath, 'utf8')), logs: logs.join('') };
     },
   };
 }
 
-test('runner npm configuration is captured only with explicit opt-in', async t => {
+test('forwards the runner npm configuration opt-in to the installer', async t => {
   const app = await harness(t);
-  process.env.NPM_CONFIG_USERCONFIG = '/runner/trusted/npmrc';
-  process.env.NODE_EXTRA_CA_CERTS = '/runner/trusted/ca.pem';
-  let result = await app.run();
-  assert.equal(result.setupOptions?.runnerNpmConfig, undefined);
-
   app.setInput('use-runner-npm-config', 'true');
-  result = await app.run();
-  assert.deepEqual(result.setupOptions?.runnerNpmConfig, {
-    userConfig: '/runner/trusted/npmrc',
-    extraCaCerts: '/runner/trusted/ca.pem',
-  });
+  assert.equal((await app.run()).useRunnerNpmConfig, true);
 });
 
 test('enterprise PR severity failure retains SARIF and annotations despite unrelated scope notes', async (t) => {

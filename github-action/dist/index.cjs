@@ -54777,7 +54777,8 @@ async function regularFile(path6) {
   if (!info2.isFile()) throw new Error("Runtime prerequisite must be a regular file.");
   return target;
 }
-async function runnerConfigurationFile(path6, name) {
+async function runnerConfigurationFile(name) {
+  const path6 = process.env[name];
   if (path6 === void 0) return void 0;
   const invalid = `${name} must be an absolute path to a regular file.`;
   if (!(0, import_node_path4.isAbsolute)(path6)) throw new Error(invalid);
@@ -54899,8 +54900,10 @@ async function setupRuntime(options) {
   const runnerLibraryPath = process.env.LD_LIBRARY_PATH;
   const tempRoot = await (0, import_promises3.realpath)(options.tempRoot);
   const actionRoot = await (0, import_promises3.realpath)(options.actionRoot);
-  const runnerUserConfig = await runnerConfigurationFile(options.runnerNpmConfig?.userConfig, "NPM_CONFIG_USERCONFIG");
-  const runnerCaCerts = await runnerConfigurationFile(options.runnerNpmConfig?.extraCaCerts, "NODE_EXTRA_CA_CERTS");
+  const [runnerUserConfig, runnerCaCerts] = options.useRunnerNpmConfig ? await Promise.all([
+    runnerConfigurationFile("NPM_CONFIG_USERCONFIG"),
+    runnerConfigurationFile("NODE_EXTRA_CA_CERTS")
+  ]) : [];
   const npmPath = await resolveTool("npm", runnerPath);
   const pythonPath = await resolveTool("python3", runnerPath);
   const nodePath = process.execPath;
@@ -54930,9 +54933,7 @@ async function setupRuntime(options) {
     const globalConfig = (0, import_node_path4.join)(root, "npm-global.conf");
     if (!runnerUserConfig) await (0, import_promises3.writeFile)(userConfig, "", { mode: 384, flag: "wx" });
     await (0, import_promises3.writeFile)(globalConfig, "", { mode: 384, flag: "wx" });
-    const installEnv = { ...env };
-    if (runnerUserConfig) installEnv.NPM_CONFIG_USERCONFIG = runnerUserConfig;
-    if (runnerCaCerts) installEnv.NODE_EXTRA_CA_CERTS = runnerCaCerts;
+    const installEnv = runnerCaCerts ? { ...env, NODE_EXTRA_CA_CERTS: runnerCaCerts } : env;
     const install = await runProcess(
       npmPath,
       [
@@ -98319,10 +98320,6 @@ async function runAction(actionRoot, overrides = {}) {
   try {
     inputs = parseInputs((name) => getInput(name, { trimWhitespace: false }), process.env.GITHUB_WORKSPACE ?? "");
     const credentials = scanCredentials(inputs.provider, process.env);
-    const runnerNpmConfig = inputs.useRunnerNpmConfig ? {
-      userConfig: process.env.NPM_CONFIG_USERCONFIG,
-      extraCaCerts: process.env.NODE_EXTRA_CA_CERTS
-    } : void 0;
     const event = await context5();
     target = await resolveTarget(inputs, event);
     setOutput("scanned-sha", target.scannedSha);
@@ -98351,7 +98348,7 @@ async function runAction(actionRoot, overrides = {}) {
           repository: target.repository,
           provider: inputs.provider,
           model: inputs.model,
-          runnerNpmConfig,
+          useRunnerNpmConfig: inputs.useRunnerNpmConfig,
           log: inputs.verbose ? info : void 0
         });
       } finally {

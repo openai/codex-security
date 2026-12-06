@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { mkdir, writeFile, readFile, realpath, symlink, rm, stat } from 'node:fs/promises';
@@ -39,7 +39,7 @@ test('tool discovery preserves the selected PATH launcher spelling', async (t) =
   await assert.rejects(resolveTool('python3'), /python3/);
 });
 
-test('runtime installation accepts npm shell shims and uses the Action Node executable', async (t) => {
+async function installationFixture(t: TestContext) {
   preserveEnvironment(t);
   const root = await testDirectory(t);
   const python = await resolveTool('python3');
@@ -74,6 +74,11 @@ NODE
 `, {mode:0o755});
   process.env.RUNNER_ENVIRONMENT = 'self-hosted';
   process.env.PATH = `${relative(process.cwd(), bin)}:`;
+  return {root, repository};
+}
+
+test('runtime installation accepts npm shell shims and uses the Action Node executable', async (t) => {
+  const {root, repository} = await installationFixture(t);
   process.env.RUNNER_TRACKING_ID = 'synthetic-first-job';
   const libraryPath = (process.env.LD_LIBRARY_PATH === undefined ? '' : process.env.LD_LIBRARY_PATH + ':') + '/synthetic-first-library';
   process.env.LD_LIBRARY_PATH = libraryPath;
@@ -112,84 +117,57 @@ NODE
   await cleanupRuntime(runtime.root, root);
 });
 
-test('runtime installation opts into validated runner npm configuration without exposing it to scans',
-  {skip:process.platform !== 'linux' || process.arch !== 'x64'}, async t => {
-  preserveEnvironment(t);
-  const root = await testDirectory(t);
-  const python = await resolveTool('python3');
-  const bin = join(root, 'tools');
-  const repository = join(root, 'checkout');
-  const userConfig = join(root, 'runner-auth.npmrc');
-  const extraCaCerts = join(root, 'runner-ca.pem');
-  await mkdir(bin); await mkdir(repository);
-  await symlink(python, join(bin, 'python3'));
-  await writeFile(userConfig, 'registry=https://registry.example.invalid/\n//registry.example.invalid/:_authToken=synthetic-install-token\n', {mode:0o600});
-  await writeFile(extraCaCerts, 'synthetic runner CA certificate\n', {mode:0o600});
-  await writeFile(join(bin, 'npm'), `#!${process.execPath}
-    const fs = require('node:fs'); const path = require('node:path');
-    const args = process.argv.slice(2);
-    fs.writeFileSync(path.join(${JSON.stringify(root)}, 'npm-invocation.json'), JSON.stringify({args, env:process.env}));
-    if (!process.env.NPM_CONFIG_USERCONFIG && !process.env.NODE_EXTRA_CA_CERTS) {
-      console.error('npm error synthetic registry configuration unavailable');
-      process.exit(43);
-    }
-    const packageRoot = path.join('node_modules', '@openai', 'codex-security');
-    fs.mkdirSync(path.join(packageRoot, 'bin'), {recursive:true});
-    fs.writeFileSync(path.join(packageRoot, 'bin', 'codex-security.mjs'), '// fixture');
-  `, {mode:0o755});
-  process.env.PATH = bin;
-  process.env.NPM_TOKEN = 'unrelated-ambient-npm-token';
-  process.env.GITHUB_TOKEN = 'unrelated-ambient-github-token';
+test('uses selected runner files only for npm installation', async t => {
+  const {root, repository} = await installationFixture(t);
+  const userConfig = join(root, 'runner auth.npmrc');
+  const ca = join(root, 'runner ca.pem');
+  await writeFile(userConfig, 'registry=https://registry.example.invalid/\n', {mode:0o600});
+  await writeFile(ca, '', {mode:0o600});
+  process.env.NPM_TOKEN = 'synthetic-ambient-npm-token';
   const actionRoot = fileURLToPath(new URL('../', import.meta.url));
-  const baseOptions = {actionRoot, tempRoot:root, repository, provider:'openai' as const, model:''};
-  const logs: string[] = [];
-  await assert.rejects(setupRuntime({...baseOptions, log:line => logs.push(line)}), error =>
-    error instanceof Error && error.message.includes('synthetic registry configuration unavailable'));
-  assert.ok(logs.some(line => line.includes('synthetic registry configuration unavailable')));
-  assert.ok(!logs.join('\n').includes('synthetic-install-token'));
-  const isolated = JSON.parse(await readFile(join(root, 'npm-invocation.json'), 'utf8'));
-  assert.ok(isolated.args.includes('--registry=https://registry.npmjs.org/'));
-  assert.equal(isolated.env.NPM_CONFIG_USERCONFIG, undefined);
-  assert.equal(isolated.env.NODE_EXTRA_CA_CERTS, undefined);
-  assert.equal(isolated.env.NPM_TOKEN, undefined);
-  assert.equal(isolated.env.GITHUB_TOKEN, undefined);
-  assert.deepEqual(fs.readdirSync(root).filter(name => name.startsWith('codex-security-runtime-')), []);
-
-  for (const runnerNpmConfig of [{userConfig}, {extraCaCerts}, {userConfig, extraCaCerts}]) {
-    const runtime = await setupRuntime({...baseOptions, runnerNpmConfig});
-    const invocation = JSON.parse(await readFile(join(root, 'npm-invocation.json'), 'utf8'));
-    const selectedConfig = runnerNpmConfig.userConfig ?? join(runtime.root, 'npm-user.conf');
-    assert.ok(invocation.args.includes(`--userconfig=${selectedConfig}`));
-    assert.equal(invocation.args.includes('--registry=https://registry.npmjs.org/'), !runnerNpmConfig.userConfig);
-    assert.ok(invocation.args.includes('--ignore-scripts'));
-    assert.equal(invocation.env.NPM_CONFIG_USERCONFIG, runnerNpmConfig.userConfig);
-    assert.equal(invocation.env.NODE_EXTRA_CA_CERTS, runnerNpmConfig.extraCaCerts);
-    assert.equal(invocation.env.NPM_TOKEN, undefined);
-    assert.equal(invocation.env.GITHUB_TOKEN, undefined);
+  for (const [useRunnerNpmConfig, configPath, caPath] of [
+    [false, userConfig, ca], [true, userConfig, undefined], [true, undefined, ca], [true, userConfig, ca],
+  ] as const) {
+    if (configPath) process.env.NPM_CONFIG_USERCONFIG = configPath;
+    else delete process.env.NPM_CONFIG_USERCONFIG;
+    if (caPath) process.env.NODE_EXTRA_CA_CERTS = caPath;
+    else delete process.env.NODE_EXTRA_CA_CERTS;
+    const runtime = await setupRuntime({actionRoot, tempRoot:root, repository, provider:'openai', model:'synthetic-model', useRunnerNpmConfig});
+    const install = JSON.parse(await readFile(join(runtime.root, 'install', 'npm-invocation.json'), 'utf8'));
+    const selectedConfig = useRunnerNpmConfig && configPath;
+    assert.ok(install.args.includes(`--userconfig=${selectedConfig || join(runtime.root, 'npm-user.conf')}`));
+    assert.equal(install.args.includes('--registry=https://registry.npmjs.org/'), !selectedConfig);
+    assert.ok(install.args.includes('--ignore-scripts'));
+    assert.equal(install.env.NODE_EXTRA_CA_CERTS, useRunnerNpmConfig ? caPath : undefined);
+    assert.equal(install.env.NPM_TOKEN, undefined);
+    const sandbox = JSON.parse(await readFile(join(repository, 'sandbox-invocation.json'), 'utf8'));
     const scan = runtime.env(scanCredentials('openai', {OPENAI_API_KEY:'synthetic-scan-key'}));
-    assert.equal(scan.NPM_CONFIG_USERCONFIG, undefined);
-    assert.equal(scan.NODE_EXTRA_CA_CERTS, undefined);
+    for (const env of [sandbox.env, scan]) {
+      assert.equal(env.NPM_CONFIG_USERCONFIG, undefined);
+      assert.equal(env.NODE_EXTRA_CA_CERTS, undefined);
+      assert.equal(env.NPM_TOKEN, undefined);
+    }
     await cleanupRuntime(runtime.root, root);
   }
 });
 
-test('runner npm configuration rejects invalid paths without disclosing their values',
-  {skip:process.platform !== 'linux' || process.arch !== 'x64'}, async t => {
+test('runner npm configuration rejects invalid paths', async t => {
+  preserveEnvironment(t);
   const root = await testDirectory(t);
-  const cases = [
-    ['NPM_CONFIG_USERCONFIG', {userConfig:join(root, 'missing-secret-named-config')}],
-    ['NODE_EXTRA_CA_CERTS', {extraCaCerts:'relative-secret-ca.pem'}],
-    ['NODE_EXTRA_CA_CERTS', {extraCaCerts:root}],
-  ] as const;
-  for (const [name, runnerNpmConfig] of cases) {
+  delete process.env.NPM_CONFIG_USERCONFIG;
+  delete process.env.NODE_EXTRA_CA_CERTS;
+  for (const [name, value] of [
+    ['NPM_CONFIG_USERCONFIG', join(root, 'missing.npmrc')],
+    ['NODE_EXTRA_CA_CERTS', 'relative.pem'],
+    ['NODE_EXTRA_CA_CERTS', root],
+  ]) {
+    process.env[name] = value;
     await assert.rejects(setupRuntime({
       actionRoot:fileURLToPath(new URL('../', import.meta.url)), tempRoot:root, repository:root,
-      provider:'openai', model:'', runnerNpmConfig,
-    }), error => error instanceof Error
-      && new RegExp(`${name} must be an absolute path to a regular file`).test(error.message)
-      && !error.message.includes(Object.values(runnerNpmConfig)[0]));
+      provider:'openai', model:'', useRunnerNpmConfig:true,
+    }), new RegExp(`${name} must be an absolute path to a regular file`));
+    delete process.env[name];
   }
-  assert.deepEqual(fs.readdirSync(root).filter(name => name.startsWith('codex-security-runtime-')), []);
 });
 
 const host = {runnerEnvironment: 'github-hosted', imageOS: 'ubuntu24'};

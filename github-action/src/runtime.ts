@@ -40,12 +40,8 @@ export interface RuntimeOptions {
   repository: string;
   provider: ScanCredentials['provider'];
   model: string;
-  runnerNpmConfig?: RunnerNpmConfig;
+  useRunnerNpmConfig?: boolean;
   log?: (line: string) => void;
-}
-export interface RunnerNpmConfig {
-  userConfig?: string;
-  extraCaCerts?: string;
 }
 export interface Runtime {
   nodePath: string;
@@ -103,7 +99,8 @@ async function regularFile(path: string): Promise<string> {
   return target;
 }
 
-async function runnerConfigurationFile(path: string | undefined, name: 'NPM_CONFIG_USERCONFIG' | 'NODE_EXTRA_CA_CERTS'): Promise<string | undefined> {
+async function runnerConfigurationFile(name: 'NPM_CONFIG_USERCONFIG' | 'NODE_EXTRA_CA_CERTS'): Promise<string | undefined> {
+  const path = process.env[name];
   if (path === undefined) return undefined;
   const invalid = `${name} must be an absolute path to a regular file.`;
   if (!isAbsolute(path)) throw new Error(invalid);
@@ -232,8 +229,10 @@ export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
   const runnerLibraryPath = process.env.LD_LIBRARY_PATH;
   const tempRoot = await realpath(options.tempRoot);
   const actionRoot = await realpath(options.actionRoot);
-  const runnerUserConfig = await runnerConfigurationFile(options.runnerNpmConfig?.userConfig, 'NPM_CONFIG_USERCONFIG');
-  const runnerCaCerts = await runnerConfigurationFile(options.runnerNpmConfig?.extraCaCerts, 'NODE_EXTRA_CA_CERTS');
+  const [runnerUserConfig, runnerCaCerts] = options.useRunnerNpmConfig ? await Promise.all([
+    runnerConfigurationFile('NPM_CONFIG_USERCONFIG'),
+    runnerConfigurationFile('NODE_EXTRA_CA_CERTS'),
+  ]) : [];
   const npmPath = await resolveTool('npm', runnerPath);
   const pythonPath = await resolveTool('python3', runnerPath);
   const nodePath = process.execPath;
@@ -263,9 +262,7 @@ export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
     const globalConfig = join(root, 'npm-global.conf');
     if (!runnerUserConfig) await writeFile(userConfig, '', { mode: 0o600, flag: 'wx' });
     await writeFile(globalConfig, '', { mode: 0o600, flag: 'wx' });
-    const installEnv = {...env};
-    if (runnerUserConfig) installEnv.NPM_CONFIG_USERCONFIG = runnerUserConfig;
-    if (runnerCaCerts) installEnv.NODE_EXTRA_CA_CERTS = runnerCaCerts;
+    const installEnv = runnerCaCerts ? {...env, NODE_EXTRA_CA_CERTS: runnerCaCerts} : env;
     const install = await runProcess(npmPath, ['ci', '--ignore-scripts', '--include=optional',
       ...(!runnerUserConfig ? [`--registry=${REGISTRY}`] : []),
       `--userconfig=${userConfig}`, `--globalconfig=${globalConfig}`, `--cache=${join(root, 'npm-cache')}`,
