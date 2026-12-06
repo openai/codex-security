@@ -1,4 +1,3 @@
-import { reviewSurface } from "./scan-draft-fixture.ts";
 import { fixturePython } from "./support/python.ts";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -6,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { TestContext } from "node:test";
 import { promisify } from "node:util";
 
 import type { JsonObject } from "../src/types.js";
@@ -19,28 +19,25 @@ type FixtureRuntime = typeof import("../src/deep-scan/artifacts.js") &
   typeof import("../src/artifact-context.js") &
   typeof import("../src/artifact-scan-draft.js");
 
+export type DiscoveryAttempt = (context: {
+  resumed: boolean;
+  output: string;
+  scanDir: string;
+  record: (
+    draft: JsonObject,
+  ) => ReturnType<typeof recordCodexSecurityWorkerScanDraft>;
+}) => Promise<void>;
+
 interface CoverageFixtureOptions {
-  resume?: boolean;
-  continueAfterResume?: boolean;
-  outcome?: "completion" | "recovery" | "no parent" | "frozen recovery";
-  receiptRetry?: boolean;
-  firstCheckpointReceipt?: "shared" | "worker";
-  sameAttemptCloseout?: boolean;
-  extraReceiptRetry?: boolean;
-  rewriteReturnedCoverage?: boolean;
-  sameNamedNewSurface?: boolean;
-  closeRetriedSurface?: boolean;
-  receiptOwnershipRetry?: "ordinary" | "candidate" | "unrelated";
-  receiptSpelling?: "worker" | "scan" | "active scan" | "shared scan";
-  activeReceiptSpelling?: "worker" | "scan" | "equivalent scan";
-  sharedReceipt?: boolean;
-  receiptCollision?: boolean;
-  emptyReceipt?: boolean;
-  retryPending?: boolean;
-  retryCoverage?: JsonObject[];
-  otherWorkerCandidateIds?: string[];
-  retryFindings?: JsonObject[][];
-  questionRows?: (string | JsonObject)[];
+  // Prepopulate an accepted legacy reducer from the first N discovery workers.
+  acceptedWorkers?: number;
+  acceptedFindings?: JsonObject[];
+  outcome?:
+    | "completion"
+    | "recovery"
+    | "no parent"
+    | "frozen recovery"
+    | "cancellation";
 }
 interface ProjectedRecord {
   id?: string;
@@ -61,7 +58,7 @@ interface PublishedCoverage {
     surfaceIds: string[];
   })[];
   resolvedDeferred?: { id: string; reason: string }[];
-  explicitExclusions: ProjectedRecord[];
+  explicitExclusions: (ProjectedRecord & { pattern: string })[];
   openQuestions: (ProjectedRecord & {
     question: string;
     followUpPrompt?: string;
@@ -108,72 +105,26 @@ const {
     resolveDir: path.join(pluginRoot, "mcp-app"),
   },
   define: { "import.meta.url": JSON.stringify(bundledMcpServerUrl) },
-  loader: { ".md": "text" },
 })) as FixtureRuntime;
-async function writeReceipt(file: string, contents: string) {
+export async function writeReceipt(
+  root: string,
+  ref: string,
+  contents: string,
+) {
+  const file = path.join(root, ref);
   await mkdir(path.dirname(file), { recursive: true });
   await writeFile(file, contents);
 }
 
-export async function publishReceiptFixture(options: CoverageFixtureOptions) {
-  const root = await temporaryDirectory("retry-coverage-receipts-");
-  try {
-    await publishCoverageFixture(root, "complete", options);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-}
-
-export async function publishCoverageFixture(
+export function createWorkbenchRunner(
   root: string,
-  completeness: string,
-  {
-    resume = false,
-    continueAfterResume = false,
-    outcome = "completion",
-    receiptRetry = false,
-    firstCheckpointReceipt,
-    sameAttemptCloseout = false,
-    extraReceiptRetry = false,
-    rewriteReturnedCoverage = false,
-    sameNamedNewSurface = false,
-    closeRetriedSurface = false,
-    receiptOwnershipRetry,
-    receiptSpelling = "worker",
-    activeReceiptSpelling = "worker",
-    sharedReceipt = false,
-    receiptCollision = false,
-    emptyReceipt = false,
-    retryPending = false,
-    retryCoverage,
-    otherWorkerCandidateIds = ["candidate-1"],
-    retryFindings,
-    questionRows,
-  }: CoverageFixtureOptions = {},
+  interruptFinalization: boolean,
+  signal?: AbortSignal,
 ) {
-  const targetPath = path.join(root, "target");
-  const codexHome = path.join(root, "codex-home");
-  const scanRoot = path.join(root, "scans");
-  const threadId = "coverage-fixture-owner";
-  const statuses =
-    completeness === "partial"
-      ? ["partial", "complete", "unknown"]
-      : completeness === "unknown"
-        ? ["unknown", "complete", "complete"]
-        : ["complete"];
-  await mkdir(scanRoot, { mode: 0o700 });
-  await mkdir(targetPath, { recursive: true });
-  await mkdir(path.join(codexHome, "codex-security"), { recursive: true });
-  await writeFile(path.join(targetPath, "source.py"), "# Synthetic source\n");
-  await writeFile(
-    path.join(codexHome, "codex-security", "config.toml"),
-    `[deep_scan]\nworkers = 1\nsubagents = 0\nstop_after_no_new = ${statuses.length}\nmax_discovery_runs = ${statuses.length}\n`,
-  );
-  const workbenchAbort = new AbortController();
-  const runWorkbench = async (args: string[]) => {
+  return async (args: string[], input?: string | Buffer) => {
     const workbenchPath = path.join(pluginRoot, "scripts", "workbench_db.py");
     const command = [workbenchPath, ...args];
-    if (outcome === "frozen recovery" && args[0] === "fail-scan") {
+    if (interruptFinalization && args[0] === "fail-scan") {
       command.unshift(
         "-c",
         `
@@ -190,16 +141,48 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 `,
       );
     }
-    const { stdout } = await exec(fixturePython, command, {
-      signal: workbenchAbort.signal,
+    const execution = exec(fixturePython, command, {
+      signal,
       env: {
         ...process.env,
-        CODEX_HOME: codexHome,
+        CODEX_HOME: path.join(root, "codex-home"),
         CODEX_SECURITY_STATE_DIR: path.join(root, "state"),
       },
     });
-    return JSON.parse(stdout);
+    execution.child.stdin!.end(input);
+    return JSON.parse((await execution).stdout);
   };
+}
+
+export async function publishCoverageFixture(
+  t: TestContext,
+  discovery: DiscoveryAttempt[][],
+  {
+    acceptedWorkers = 0,
+    acceptedFindings = [],
+    outcome = "completion",
+  }: CoverageFixtureOptions = {},
+) {
+  const root = await temporaryDirectory("coverage-publication-", true);
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 10 }));
+  const targetPath = path.join(root, "target");
+  const codexHome = path.join(root, "codex-home");
+  const scanRoot = path.join(root, "scans");
+  const threadId = "coverage-fixture-owner";
+  await mkdir(scanRoot, { mode: 0o700 });
+  await mkdir(targetPath, { recursive: true });
+  await mkdir(path.join(codexHome, "codex-security"), { recursive: true });
+  await writeFile(path.join(targetPath, "source.py"), "# Synthetic source\n");
+  await writeFile(
+    path.join(codexHome, "codex-security", "config.toml"),
+    `[deep_scan]\nworkers = 1\nsubagents = 0\nstop_after_no_new = ${discovery.length}\nmax_discovery_runs = ${discovery.length}\n`,
+  );
+  const workbenchAbort = new AbortController();
+  const runWorkbench = createWorkbenchRunner(
+    root,
+    outcome === "frozen recovery",
+    workbenchAbort.signal,
+  );
   const store = new WorkbenchDeepScanStore(runWorkbench);
   let run = await store.begin({
     targetPath,
@@ -210,454 +193,60 @@ runpy.run_path(sys.argv[0], run_name="__main__")
   const context = await createScanArtifactContext(run.scanId, runWorkbench, {
     requireRunning: true,
   });
-  const recordWorkerDraft = (root: string, draft: JsonObject) =>
-    recordCodexSecurityWorkerScanDraft(
-      { root, layout: "worker", repoRoot: targetPath, scanId: run.scanId },
-      { scanId: run.scanId, ...draft },
-    );
   const rawSources = new Map<string, string>();
-  const writeReceiptAttempt = async (artifactDir: string) => {
-    if (retryCoverage) {
-      await mkdir(artifactDir, { recursive: true });
-      await recordWorkerDraft(artifactDir, {
-        complete: false,
-        findings: retryFindings?.[0] ?? [],
-        reviewState: retryCoverage[0],
-      });
-      return;
+  const attempts = discovery.map(() => 0);
+  function archivePath(output: string, attempt: number) {
+    return path.join(path.dirname(output), "attempts", `attempt-0${attempt}`);
+  }
+  async function writeAttempt(index: number, output: string, resumed = false) {
+    const attempt = ++attempts[index];
+    // A fresh thread starts with an empty output directory. A resumed thread
+    // continues writing the current result and its existing checkpoints.
+    if (attempt > 1 && !resumed) {
+      const archive = archivePath(output, attempt - 1);
+      for (const [file, bytes] of rawSources) {
+        if (!file.startsWith(output + path.sep)) continue;
+        rawSources.delete(file);
+        rawSources.set(path.join(archive, path.relative(output, file)), bytes);
+      }
     }
-    await writeReceipt(
-      path.join(artifactDir, "artifacts", "prior.txt"),
-      emptyReceipt ? "" : "Archived receipt.\n",
-    );
-    if (receiptCollision) {
-      await writeReceipt(
-        path.join(run.scanDir, "artifacts", "prior.txt"),
-        "Synthetic unrelated parent review.\n",
-      );
-    }
-    const archivedRef = `${path.relative(run.scanDir, path.dirname(artifactDir)).split(path.sep).join("/")}/attempts/attempt-01/artifacts/prior.txt`;
-    const sharedPrior = "artifacts/01_context/false_positive_feedback.json";
-    if (receiptSpelling === "shared scan") {
-      await writeReceipt(
-        path.join(run.scanDir, sharedPrior),
-        emptyReceipt ? "" : "Archived receipt.\n",
-      );
-    }
-    const receiptRef =
-      receiptSpelling === "shared scan"
-        ? sharedPrior
-        : receiptSpelling === "worker"
-          ? "artifacts/prior.txt"
-          : receiptSpelling === "scan"
-            ? archivedRef
-            : `${path.relative(run.scanDir, artifactDir).split(path.sep).join("/")}/artifacts/prior.txt`;
-    if (receiptOwnershipRetry || closeRetriedSurface) {
-      await recordWorkerDraft(artifactDir, {
-        complete: false,
-        findings: [],
-        reviewState: {
-          completeness: "partial",
-          surfaces: [
-            {
-              id: "current",
-              label: "Current review",
-              disposition:
-                receiptOwnershipRetry === "unrelated"
-                  ? "no_issue_found"
-                  : "needs_follow_up",
-              ...(receiptOwnershipRetry === "candidate"
-                ? { candidateId: "prior-candidate" }
-                : {}),
-              receiptRefs: [receiptRef],
-            },
-            ...(receiptOwnershipRetry === "unrelated"
-              ? [
-                  reviewSurface(
-                    "closed",
-                    "Separate review",
-                    "needs_follow_up",
-                    [receiptRef],
-                  ),
-                ]
-              : []),
-          ],
-          explicitExclusions: [],
-          deferred:
-            receiptOwnershipRetry === "ordinary"
-              ? []
-              : [
-                  {
-                    id: "prior-gap",
-                    ...(receiptOwnershipRetry === "candidate"
-                      ? { candidateId: "prior-candidate" }
-                      : {}),
-                    reason: "Verify the earlier boundary.",
-                    surfaceIds: [
-                      receiptOwnershipRetry === "unrelated"
-                        ? "closed"
-                        : "current",
-                    ],
-                  },
-                ],
-        },
-      });
-      return;
-    }
-    await recordWorkerDraft(artifactDir, {
-      complete: false,
-      findings: [],
-      reviewState: {
-        completeness: "partial",
-        surfaces: [
+    await mkdir(output, { recursive: true });
+    await discovery[index][attempt - 1]({
+      resumed,
+      output,
+      scanDir: run.scanDir,
+      async record(draft) {
+        const saved = await recordCodexSecurityWorkerScanDraft(
           {
-            id: "prior",
-            label: "Prior review",
-            disposition: "needs_follow_up",
-            candidateId: "shared-prior-candidate",
-            receiptRefs: [receiptRef],
+            root: output,
+            layout: "worker",
+            repoRoot: targetPath,
+            scanId: run.scanId,
           },
-          {
-            id: "prior-second",
-            label: "Prior second surface",
-            disposition: "needs_follow_up",
-            candidateId: "shared-prior-candidate",
-            receiptRefs: [
-              receiptSpelling === "worker"
-                ? receiptRef
-                : receiptRef.replace("artifacts/", "artifacts/./"),
-            ],
-          },
-        ],
-        explicitExclusions: [],
-        deferred: [
-          {
-            id: "prior-gap",
-            candidateId: "shared-prior-candidate",
-            reason: "Verify the earlier attempt's unresolved boundary.",
-            surfaceIds: ["prior", "prior-second"],
-          },
-          {
-            id: "prior-gap-2",
-            candidateId: "shared-prior-candidate",
-            reason: "Verify the same candidate's second boundary.",
-            surfaceIds: ["prior", "prior-second"],
-          },
-        ],
+          { scanId: run.scanId, findings: [], ...draft },
+        );
+        const files = (await readdir(path.join(output, "checkpoints"))).map(
+          (name) => path.join("checkpoints", name),
+        );
+        for (const name of [...files, "result.json"]) {
+          const destination = path.join(output, name);
+          if (name === "result.json" || !rawSources.has(destination)) {
+            rawSources.set(
+              destination,
+              await readFile(path.join(output, name), "utf8"),
+            );
+          }
+        }
+        return saved;
       },
     });
-  };
-  const writeDiscovery = async (
-    artifactDir: string,
-    index: number,
-    complete = true,
-  ) => {
-    const status = statuses[index];
-    if (firstCheckpointReceipt) {
-      await mkdir(artifactDir, { recursive: true });
-      const firstRef =
-        firstCheckpointReceipt === "shared"
-          ? "artifacts/01_context/false_positive_feedback.json"
-          : "artifacts/first.txt";
-      const firstRoot =
-        firstCheckpointReceipt === "shared" ? run.scanDir : artifactDir;
-      await writeReceipt(
-        path.join(firstRoot, firstRef),
-        "Synthetic first checkpoint.\n",
-      );
-      if (firstCheckpointReceipt === "worker") {
-        await writeReceipt(
-          path.join(run.scanDir, firstRef),
-          "Synthetic unrelated parent checkpoint.\n",
-        );
-      }
-      await recordWorkerDraft(artifactDir, {
-        complete: false,
-        findings: [],
-        reviewState: {
-          completeness: "partial",
-          surfaces: [
-            {
-              id: "first",
-              label: "First checkpoint",
-              disposition: sameAttemptCloseout
-                ? "needs_follow_up"
-                : "no_issue_found",
-              receiptRefs: [firstRef],
-              provenance: { scanReceiptRefs: [firstRef] },
-            },
-          ],
-          explicitExclusions: [],
-          deferred: sameAttemptCloseout
-            ? [
-                {
-                  id: "first-gap",
-                  reason: "Verify the same boundary.",
-                  surfaceIds: ["first"],
-                },
-              ]
-            : [],
-        },
-      });
-      for (const name of await readdir(path.join(artifactDir, "checkpoints"))) {
-        const checkpoint = path.join(artifactDir, "checkpoints", name);
-        rawSources.set(checkpoint, await readFile(checkpoint, "utf8"));
-      }
-      const nextRef = receiptCollision ? firstRef : "artifacts/later.txt";
-      await writeReceipt(
-        path.join(artifactDir, nextRef),
-        "Synthetic later checkpoint.\n",
-      );
-      await recordWorkerDraft(artifactDir, {
-        complete,
-        findings: [],
-        reviewState: {
-          completeness: status,
-          surfaces: [
-            reviewSurface(
-              sameAttemptCloseout ? "first" : "later",
-              sameAttemptCloseout ? "First checkpoint" : "Later checkpoint",
-              "no_issue_found",
-              [nextRef],
-            ),
-          ],
-          explicitExclusions: [],
-          deferred: [],
-          ...(sameAttemptCloseout
-            ? {
-                resolvedDeferred: [
-                  { id: "first-gap", reason: "The same boundary is verified." },
-                ],
-              }
-            : {}),
-        },
-      });
-      const resultPath = path.join(artifactDir, "result.json");
-      rawSources.set(resultPath, await readFile(resultPath, "utf8"));
-      return;
-    }
-    const pending = completeness === "partial" && status !== "complete";
-    const coverage: JsonObject = {
-      completeness: status,
-      reviews: [
-        { workerId: "untrusted-worker", attempt: 99, completeness: "complete" },
-      ],
-      surfaces: [
-        reviewSurface(
-          "shared-surface",
-          "Archive route",
-          pending ? "needs_follow_up" : "no_issue_found",
-          ["artifacts/review.md"],
-        ),
-        reviewSurface("shared-surface", "Archive settings", "no_issue_found", [
-          "artifacts/review.md",
-        ]),
-      ],
-      explicitExclusions: [
-        { pattern: "vendor/", reason: "External dependency." },
-      ],
-      deferred: pending
-        ? otherWorkerCandidateIds.map((candidateId, gapIndex) => ({
-            id: gapIndex === 0 ? "same-id" : `same-id-${gapIndex}`,
-            candidateId,
-            reason:
-              index === 0
-                ? "Verify entry boundaries."
-                : "Verify symbolic links.",
-            paths: ["source.py"],
-            surfaceIds: ["shared-surface"],
-          }))
-        : [],
-      openQuestions:
-        questionRows ??
-        (pending ? [{ question: `Deployment question ${index + 1}.` }] : []),
-      ...(retryCoverage && index === 0
-        ? structuredClone(retryCoverage[1])
-        : {}),
-    };
-    for (const field of [
-      "surfaces",
-      "explicitExclusions",
-      "deferred",
-      "openQuestions",
-    ]) {
-      for (const item of coverage[field] as (string | JsonObject)[]) {
-        if (typeof item === "string") continue;
-        item.provenance = {
-          description: `Original ${field} context.`,
-          details: { evidence: ["source review"] },
-          workerId: "untrusted-worker",
-          attempt: 99,
-          sourceId: "untrusted-source",
-          candidateId: "untrusted-candidate",
-        };
-      }
-    }
-    await writeReceipt(
-      path.join(artifactDir, "artifacts", "review.md"),
-      emptyReceipt ? "" : "Synthetic review evidence.\n",
-    );
-    if (receiptCollision) {
-      await writeReceipt(
-        path.join(run.scanDir, "artifacts", "review.md"),
-        "Synthetic unrelated parent review.\n",
-      );
-    }
-    if (receiptRetry && receiptCollision && receiptSpelling === "shared scan") {
-      const collision = path.join(
-        artifactDir,
-        "artifacts",
-        "01_context",
-        "false_positive_feedback.json",
-      );
-      await writeReceipt(collision, "Synthetic unrelated retry receipt.\n");
-    }
-    const activeQualifiedRef = `${path.relative(run.scanDir, artifactDir).split(path.sep).join("/")}/artifacts/review.md`;
-    const sharedRef = "artifacts/01_context/false_positive_feedback.json";
-    if (sharedReceipt) {
-      await writeReceipt(
-        path.join(run.scanDir, sharedRef),
-        emptyReceipt ? "" : "Synthetic review evidence.\n",
-      );
-    }
-    if (sameNamedNewSurface) {
-      const local = path.join(artifactDir, sharedRef);
-      await writeReceipt(local, "Synthetic review evidence.\n");
-    }
-    const closureReceiptRef = receiptCollision
-      ? receiptSpelling === "shared scan"
-        ? sharedRef
-        : "artifacts/prior.txt"
-      : "artifacts/review.md";
-    if (closeRetriedSurface) {
-      const local = path.join(artifactDir, closureReceiptRef);
-      await writeReceipt(local, "Synthetic review evidence.\n");
-    }
-    const activeReceiptRef = closeRetriedSurface
-      ? closureReceiptRef
-      : sameNamedNewSurface || sharedReceipt
-        ? sharedRef
-        : activeReceiptSpelling === "worker"
-          ? "artifacts/review.md"
-          : activeReceiptSpelling === "scan"
-            ? activeQualifiedRef
-            : activeQualifiedRef.replace("artifacts/", "artifacts/./");
-    const resultPath = path.join(artifactDir, "result.json");
-    if (receiptOwnershipRetry) {
-      const local = path.join(artifactDir, closureReceiptRef);
-      await writeReceipt(local, "Synthetic review evidence.\n");
-      const current = {
-        id: "current",
-        label: "Current review",
-        disposition:
-          receiptOwnershipRetry === "candidate" ? "rejected" : "no_issue_found",
-        ...(receiptOwnershipRetry === "candidate"
-          ? { candidateId: "prior-candidate" }
-          : {}),
-        receiptRefs: [closureReceiptRef],
-      };
-      if (receiptOwnershipRetry === "unrelated") {
-        current.receiptRefs = [
-          receiptSpelling === "shared scan"
-            ? sharedRef
-            : `${path.relative(run.scanDir, path.dirname(artifactDir)).split(path.sep).join("/")}/attempts/attempt-01/artifacts/prior.txt`,
-        ];
-      }
-      await recordWorkerDraft(artifactDir, {
-        complete,
-        findings: [],
-        reviewState: {
-          completeness: status,
-          surfaces: [
-            current,
-            ...(receiptOwnershipRetry === "unrelated"
-              ? [
-                  reviewSurface("closed", "Separate review", "no_issue_found", [
-                    closureReceiptRef,
-                  ]),
-                ]
-              : []),
-          ],
-          explicitExclusions: [],
-          deferred: [],
-          ...(receiptOwnershipRetry === "unrelated"
-            ? {
-                resolvedDeferred: [
-                  {
-                    id: "prior-gap",
-                    reason: "The separate boundary is verified.",
-                  },
-                ],
-              }
-            : {}),
-        },
-      });
-      rawSources.set(resultPath, await readFile(resultPath, "utf8"));
-      return;
-    }
-    if (receiptRetry) {
-      const saved = await recordWorkerDraft(artifactDir, {
-        complete,
-        findings: [],
-        reviewState: {
-          completeness: retryPending ? "partial" : status,
-          surfaces: [
-            {
-              id: "current",
-              label: "Current review",
-              disposition: "no_issue_found",
-              receiptRefs: [activeReceiptRef],
-              ...(receiptCollision
-                ? { provenance: { scanReceiptRefs: [activeReceiptRef] } }
-                : {}),
-            },
-          ],
-          explicitExclusions: [],
-          ...(closeRetriedSurface
-            ? {
-                resolvedDeferred: [
-                  { id: "prior-gap", reason: "The boundary is verified." },
-                ],
-              }
-            : {}),
-          deferred: retryPending
-            ? [
-                {
-                  id: "prior-gap",
-                  candidateId: "shared-prior-candidate",
-                  reason: "The earlier boundary still needs verification.",
-                  surfaceIds: ["prior", "prior-second"],
-                },
-              ]
-            : [],
-        },
-      });
-
-      if (rewriteReturnedCoverage && index === 0) {
-        await recordWorkerDraft(artifactDir, {
-          complete,
-          findings: [],
-          reviewState: structuredClone(saved.reviewState),
-        });
-      }
-    } else {
-      await recordWorkerDraft(artifactDir, {
-        complete: true,
-        findings: index === 0 ? (retryFindings?.[1] ?? []) : [],
-        coverage,
-      });
-      for (const name of await readdir(path.join(artifactDir, "checkpoints"))) {
-        const checkpointPath = path.join(artifactDir, "checkpoints", name);
-        rawSources.set(checkpointPath, await readFile(checkpointPath, "utf8"));
-      }
-    }
-    if (complete)
-      rawSources.set(resultPath, await readFile(resultPath, "utf8"));
-  };
-  if (resume) {
+    return attempt < discovery[index].length
+      ? archivePath(output, attempt)
+      : undefined;
+  }
+  if (acceptedWorkers) {
     const workers = [];
-    const seeded = continueAfterResume ? statuses.slice(0, -1) : statuses;
-    for (const index of seeded.keys()) {
+    for (let index = 0; index < acceptedWorkers; index++) {
       const workerRoot = path.join(
         run.scanDir,
         "artifacts",
@@ -672,23 +261,12 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         kind: "discovery" as const,
         promptPath: path.join(workerRoot, "prompt.md"),
         artifactDir,
-        attempt: index === 0 ? (extraReceiptRetry ? 3 : 2) : 1,
+        attempt: discovery[index].length,
       };
-      if (receiptRetry || (retryCoverage && index === 0)) {
-        await writeReceiptAttempt(artifactDir);
-        await archiveDirectory(
-          artifactDir,
-          path.join(workerRoot, "attempts", "attempt-01"),
-        );
+      for (const _ of discovery[index]) {
+        const archive = await writeAttempt(index, artifactDir);
+        if (archive) await archiveDirectory(artifactDir, archive);
       }
-      if (extraReceiptRetry && index === 0) {
-        await writeDiscovery(artifactDir, index, false);
-        await archiveDirectory(
-          artifactDir,
-          path.join(workerRoot, "attempts", "attempt-02"),
-        );
-      }
-      await writeDiscovery(artifactDir, index);
       await writeFile(worker.promptPath, "Synthetic discovery prompt.\n");
       for (const status of ["queued", "running", "succeeded"] as const) {
         await store.updateWorker({
@@ -715,7 +293,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     const id = randomUUID();
     const resultManifestPath = path.join(artifactDir, "result.json");
     // Legacy accepted reducers omitted coverage entirely.
-    const findings = retryFindings?.flat() ?? [];
+    const findings = acceptedFindings;
     await writeFile(
       resultManifestPath,
       JSON.stringify({ scanId: run.scanId, findings }),
@@ -734,19 +312,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     });
     run = await store.get(run.scanId, threadId);
   }
-  let discoveryCalls = 0;
+  let modelCalls = 0;
   const executor = {
     async run(request: CodexWorkerRequest) {
-      assert.equal(
-        resume && !continueAfterResume,
-        false,
-        "accepted legacy sources should resume without new model work",
-      );
+      modelCalls++;
       assert.ok(request.artifactContext);
       const thread = request.resumeThreadId ?? randomUUID();
       await request.onThreadStarted?.(thread);
       if (request.kind === "discovery") {
-        discoveryCalls++;
         const index =
           Number(
             path
@@ -754,19 +327,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
               .split("-")
               .at(-1),
           ) - 1;
-        if (index === 0 && discoveryCalls === 1) {
-          if (receiptRetry || (retryCoverage && index === 0)) {
-            await writeReceiptAttempt(request.artifactContext.root);
-          }
-          return {
-            threadId: thread,
-            finalResponse: "Continue the unfinished audit.",
-          };
-        }
-        await writeDiscovery(
-          request.artifactContext.root,
+        await writeAttempt(
           index,
-          !(extraReceiptRetry && index === 0 && discoveryCalls === 2),
+          request.artifactContext.root,
+          !!request.resumeThreadId,
         );
       }
       return { threadId: thread, finalResponse: "Audit finished." };
@@ -779,7 +343,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     executor,
     pluginRoot,
     threadId,
-    retryDelaysMs: extraReceiptRetry ? [1, 1] : [1],
+    retryDelaysMs: [1, 1],
     onComplete: async (draft, signal, publication) => {
       if (outcome === "no parent")
         throw new Error("Synthetic stop before parent draft.");
@@ -806,21 +370,16 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     outcome === "no parent" ? "failed" : "succeeded",
     terminal.error ?? "Unexpected Deep Scan terminal status.",
   );
-  if (!retryFindings) {
-    assert.equal(
-      terminal.noNewStreak,
-      statuses.length,
-      "source coverage must not change stopping policy",
-    );
-  }
-  assert.equal(
-    discoveryCalls,
-    resume
-      ? continueAfterResume
-        ? 1
-        : 0
-      : statuses.length + (extraReceiptRetry ? 2 : 1),
+  assert.deepEqual(
+    attempts,
+    discovery.map((worker) => worker.length),
   );
+  if (acceptedWorkers === discovery.length)
+    assert.equal(
+      modelCalls,
+      0,
+      "accepted legacy sources should resume without new model work",
+    );
   const accepted = await store.get(run.scanId, threadId);
   for (const worker of (accepted.persistedWorkers ?? []).filter(
     (worker) => worker.kind === "dedup",
@@ -835,7 +394,19 @@ runpy.run_path(sys.argv[0], run_name="__main__")
       "v1 reducers remain readable by earlier binaries",
     );
   }
-  if (outcome === "no parent") {
+  const beforeCancellation =
+    outcome === "cancellation"
+      ? await readFixtureCoverage(run.scanDir)
+      : undefined;
+  if (outcome === "cancellation")
+    await runWorkbench([
+      "cancel-scan",
+      "--scan-id",
+      run.scanId,
+      "--thread-id",
+      threadId,
+    ]);
+  else if (outcome === "no parent") {
     const recovered = await runWorkbench([
       "recover-scan-results",
       "--scan-id",
@@ -879,194 +450,13 @@ runpy.run_path(sys.argv[0], run_name="__main__")
   }
   for (const [file, bytes] of rawSources)
     assert.equal(await readFile(file, "utf8"), bytes);
-  if (firstCheckpointReceipt) {
-    const coverage = await readFixtureCoverage(run.scanDir);
-    assert.deepEqual(
-      coverage.deferred.map((row) => row.id),
-      outcome === "completion" ? [] : ["scan-stopped"],
-    );
-    if (sameAttemptCloseout) {
-      assert.deepEqual(
-        coverage.resolvedDeferred,
-        coverage.reviews.map(({ workerId, attempt }) => ({
-          id: `${workerId}-attempt-${attempt}-resolved-first-gap`,
-          reason: "The same boundary is verified.",
-        })),
-      );
-      const surface = coverage.surfaces.find(
-        (row) => row.label === "First checkpoint",
-      );
-      assert.ok(surface);
-      assert.equal(surface.disposition, "no_issue_found");
-      assert.equal(surface.receiptRefs.length, 2);
-      const receipts = await Promise.all(
-        surface.receiptRefs.map((ref) =>
-          readFile(path.join(run.scanDir, ref), "utf8"),
-        ),
-      );
-      assert.deepEqual(
-        receipts.sort(),
-        [
-          "Synthetic first checkpoint.\n",
-          "Synthetic later checkpoint.\n",
-        ].sort(),
-      );
-      assert.equal(
-        Object.hasOwn(surface.provenance ?? {}, "scanReceiptRefs"),
-        false,
-      );
-      return { scanDir: run.scanDir, threadId, terminal };
-    }
-    for (const [label, expected] of [
-      ["First checkpoint", "Synthetic first checkpoint.\n"],
-      ["Later checkpoint", "Synthetic later checkpoint.\n"],
-    ]) {
-      const surface = coverage.surfaces.find((row) => row.label === label);
-      assert.ok(surface);
-      assert.equal(surface.receiptRefs.length, 1);
-      assert.equal(
-        await readFile(path.join(run.scanDir, surface.receiptRefs[0]), "utf8"),
-        expected,
-        "Each checkpoint keeps its observed receipt owner before any attempt archive exists.",
-      );
-      assert.equal(
-        Object.hasOwn(surface.provenance ?? {}, "scanReceiptRefs"),
-        false,
-      );
-    }
-    return { scanDir: run.scanDir, threadId, terminal };
-  }
-  if (receiptOwnershipRetry) {
-    const coverage = await readFixtureCoverage(run.scanDir);
-    const current = coverage.surfaces.find(
-      (surface) => surface.label === "Current review",
-    );
-    assert.ok(current);
-    assert.equal(
-      current.disposition,
-      receiptOwnershipRetry === "candidate" ? "rejected" : "no_issue_found",
-    );
-    assert.equal(current.receiptRefs.length, 1);
-    assert.equal(
-      await readFile(path.join(run.scanDir, current.receiptRefs[0]), "utf8"),
-      receiptOwnershipRetry === "unrelated"
-        ? "Archived receipt.\n"
-        : "Synthetic review evidence.\n",
-      "Published receipt retains the source context of its actual observation.",
-    );
-    if (receiptOwnershipRetry === "unrelated") {
-      const closed = coverage.surfaces.find(
-        (surface) => surface.label === "Separate review",
-      );
-      assert.ok(closed);
-      const bytes = await Promise.all(
-        closed.receiptRefs.map((ref) =>
-          readFile(path.join(run.scanDir, ref), "utf8"),
-        ),
-      );
-      assert.deepEqual(
-        bytes.sort(),
-        ["Archived receipt.\n", "Synthetic review evidence.\n"].sort(),
-      );
-    }
-    assert.deepEqual(coverage.deferred, []);
-    return { scanDir: run.scanDir, threadId, terminal };
-  }
-  if (closeRetriedSurface) {
-    const coverage = await readFixtureCoverage(run.scanDir);
-    assert.deepEqual(coverage.deferred, []);
-    assert.equal(coverage.surfaces.length, 1);
-    const surface = coverage.surfaces[0];
-    assert.equal(surface.label, "Current review");
-    assert.equal(surface.disposition, "no_issue_found");
-    assert.equal(
-      surface.receiptRefs.length,
-      2,
-      "Closing a saved surface keeps both source-context receipts.",
-    );
-    const receipts = await Promise.all(
-      surface.receiptRefs.map((ref) =>
-        readFile(path.join(run.scanDir, ref), "utf8"),
-      ),
-    );
-    assert.deepEqual(
-      receipts.sort(),
-      ["Archived receipt.\n", "Synthetic review evidence.\n"].sort(),
-    );
-    assert.equal(new Set(surface.receiptRefs).size, 2);
-    return { scanDir: run.scanDir, threadId, terminal };
-  }
-  if (receiptRetry) {
-    const coverage = await readFixtureCoverage(run.scanDir);
-    for (const surface of coverage.surfaces) {
-      assert.equal(
-        Object.hasOwn(surface.provenance ?? {}, "scanReceiptRefs"),
-        false,
-        "host receipt ownership is not exposed as model-authored provenance",
-      );
-    }
-    const current = coverage.surfaces.filter(
-      (surface) => surface.label === "Current review",
-    );
-    assert.equal(current.length, 1);
-    if (sharedReceipt)
-      assert.equal(
-        current[0].receiptRefs[0],
-        "artifacts/01_context/false_positive_feedback.json",
-      );
-    else
-      assert.match(
-        current[0].receiptRefs[0],
-        sameNamedNewSurface
-          ? /\/output\/artifacts\/01_context\/false_positive_feedback\.json$/
-          : /\/output\/artifacts\/review\.md$/,
-      );
-    assert.equal(
-      await readFile(path.join(run.scanDir, current[0].receiptRefs[0]), "utf8"),
-      emptyReceipt ? "" : "Synthetic review evidence.\n",
-    );
-    const prior = coverage.surfaces.filter((surface) =>
-      surface.label.startsWith("Prior "),
-    );
-    assert.equal(prior.length, 2);
-    assert.equal(prior[0].disposition, "needs_follow_up");
-    const pending = coverage.deferred.filter(
-      (item) => item.provenance?.candidateId === "shared-prior-candidate",
-    );
-    assert.equal(pending.length, 2);
-    for (const item of pending) {
-      assert.equal(item.candidateId, prior[0].candidateId);
-      assert.deepEqual(
-        item.surfaceIds,
-        prior.map((surface) => surface.id),
-      );
-      assert.ok(
-        prior.every((surface) => surface.candidateId === item.candidateId),
-      );
-    }
-    assert.deepEqual(
-      pending.map((item) => item.reason).sort(),
-      [
-        retryPending
-          ? "The earlier boundary still needs verification."
-          : "Verify the earlier attempt's unresolved boundary.",
-        "Verify the same candidate's second boundary.",
-      ].sort(),
-    );
-    for (const surface of prior) {
-      const [ref] = surface.receiptRefs;
-      if (receiptSpelling === "shared scan")
-        assert.equal(ref, "artifacts/01_context/false_positive_feedback.json");
-      else
-        assert.match(
-          ref,
-          /\/(?:attempts|archived-receipts)\/attempt-01\/artifacts\/prior\.txt$/,
-        );
-      assert.equal(
-        await readFile(path.join(run.scanDir, ref), "utf8"),
-        emptyReceipt ? "" : "Archived receipt.\n",
-      );
-    }
-  }
-  return { scanDir: run.scanDir, threadId, terminal };
+  return {
+    scanDir: run.scanDir,
+    beforeCancellation,
+    coverage: await readFixtureCoverage(run.scanDir),
+    workers: accepted.persistedWorkers!.filter(
+      (worker) => worker.kind === "discovery",
+    ),
+    terminal,
+  };
 }

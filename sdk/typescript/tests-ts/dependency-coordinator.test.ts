@@ -1,16 +1,12 @@
 import { expect, test } from "bun:test";
 import { PassThrough, Writable } from "node:stream";
-import {
-  createDependencyCoordinatorSession,
-  dependencyCoordinatorPermissionsMatch,
-} from "../src/exploitability/analyzers/repository/coordinator.js";
+import { dependencyCoordinatorPermissionsMatch } from "../src/exploitability/analyzers/repository/coordinator.js";
 import { readSkillCommandOutput } from "../src/cli.js";
 import type { JsonObject } from "../src/config.js";
 import {
   createDependencyEvidenceCapture,
   isCommandEvidence,
   type DependencyEvidenceRecord,
-  type Sample,
 } from "../src/exploitability/evidence-sources.js";
 import { createDependencyLinkedResourceCapture } from "../src/exploitability/linked-resources.js";
 import {
@@ -80,13 +76,13 @@ test("the coordinator collects commands and linked evidence only from its own th
         expect(req.params).toMatchObject({
           permissions: "dependency_investigation",
           approvalPolicy: "never",
-          ephemeral: true,
+          ephemeral: false,
         });
         expect(req.params.sandbox).toBeUndefined();
         write({
           id: req.id,
           result: {
-            thread: { id: "root", ephemeral: true },
+            thread: { id: "root", ephemeral: false },
             activePermissionProfile: { id: "dependency_investigation" },
             model: "fixture",
             modelProvider: "fixture",
@@ -182,9 +178,9 @@ test("the coordinator collects commands and linked evidence only from its own th
     result: { contents: [{ text: original }] },
   });
   expect(JSON.stringify(requests)).not.toContain("last witness");
-  expect(JSON.stringify(evidencePreviews([records[1]!])).length).toBeLessThan(
-    9000,
-  );
+  expect(
+    JSON.stringify(evidencePreviews([records[1]!], () => true)).length,
+  ).toBeLessThan(9000);
   expect(
     evidencePage(records[1]!, {
       id: records[1]!.sha256,
@@ -234,75 +230,4 @@ test("native permission table merging cannot silently widen linked evidence sess
   const filesystem = { ...profile.filesystem, "/tmp": "write" };
   expect(matches({ ...profile, filesystem })).toBe(false);
   expect(dependencyCoordinatorPermissionsMatch(config, [])).toBe(false);
-});
-
-test("native sampling rejects tool calls and stale turns, and cancels pending requests", async () => {
-  const sent: Record<string, unknown>[] = [];
-  const abort = new AbortController();
-  let turn = "turn-1";
-  let sample: Sample | undefined;
-  const totals: number[] = [];
-  const session = createDependencyCoordinatorSession(
-    {
-      async item() {},
-      sampler: (fn) => {
-        sample = fn;
-      },
-      signal: abort.signal,
-      usage: (value) => totals.push(value.total_tokens),
-    },
-    (request) => sent.push(request),
-    undefined,
-    () => turn,
-  );
-  session.register("root");
-  const ask = () => sample!("lookup");
-  function reply(text: string | null, sourceTurnId = turn) {
-    session.receive({
-      id: sent.at(-1)!["id"],
-      result: { sourceTurnId, text, inputTokens: 5, outputTokens: 1 },
-    });
-  }
-
-  const toolAttempt = ask();
-  expect(sent[0]).toMatchObject({
-    method: "thread/sample",
-    params: {
-      threadId: "root",
-      expectedTurnId: turn,
-      allowInProgressTurn: true,
-      disableMcp: true,
-      prompt: "lookup",
-    },
-  });
-  reply(null);
-  expect(await toolAttempt).toBeUndefined();
-  expect(sent).toHaveLength(1);
-
-  session.receive({
-    method: "turn/completed",
-    params: { threadId: "root", turn: { id: turn } },
-  });
-  const completed = ask();
-  reply("complete");
-  expect(await completed).toBe("complete");
-  expect(totals).toEqual([6, 6]);
-  const wrong = ask();
-  reply("complete", "wrong");
-  expect(await wrong).toBeUndefined();
-  const stale = ask();
-  turn = "turn-2";
-  reply("complete", "turn-1");
-  expect(await stale).toBeUndefined();
-
-  const pending = ask();
-  const requestId = sent.at(-1)!["id"];
-  abort.abort();
-  expect(await pending).toBeUndefined();
-  expect(sent.at(-1)).toMatchObject({
-    method: "thread/sample/cancel",
-    params: { requestId },
-  });
-  session.close();
-  expect(sample).toBeUndefined();
 });

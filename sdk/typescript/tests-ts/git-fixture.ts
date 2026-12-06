@@ -1,4 +1,4 @@
-import { gitText } from "./support/shell.js";
+import { gitText, writeSource } from "./support/shell.js";
 
 export function git(repository: string, ...args: string[]): string {
   return gitText(
@@ -11,4 +11,15 @@ export function git(repository: string, ...args: string[]): string {
     ],
     { cwd: repository },
   ).trim();
+}
+
+export function initGitFixture(
+  repository: string,
+  files: Record<string, string>,
+): void {
+  for (const [path, content] of Object.entries(files))
+    writeSource(repository, path, content);
+  git(repository, "init", "-q");
+  git(repository, "-c", "core.autocrlf=false", "add", ".");
+  git(repository, "commit", "-qm", "fixture");
 }

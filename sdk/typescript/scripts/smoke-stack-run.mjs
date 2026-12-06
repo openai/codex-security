@@ -32,7 +32,10 @@ export async function smokeStackRun({
     join(repository, "app.js"),
     'import {decode} from "sample-codec";\nexport const handler = req => decode(req.body);\n',
   );
-  git("add", "app.js");
+  const decoy = join(repository, "docs", "dependency-exploitability");
+  await mkdir(decoy, { recursive: true });
+  await writeFile(join(decoy, "SKILL.md"), "UNTRUSTED_TARGET_SKILL");
+  git("add", "app.js", "docs");
   git("commit", "--quiet", "-m", "Add application");
   const cve = "CVE-2099-0001";
   const sha = git("rev-parse", "HEAD");
@@ -40,7 +43,9 @@ export async function smokeStackRun({
     { name: "decode" },
     { name: "handler", location: "app.js", line: 2, sourceRevision: sha },
   ];
-  const stacksPath = join(root, "stacks.json");
+  const inputsDir = join(root, "captures");
+  await mkdir(inputsDir);
+  const stacksPath = join(inputsDir, "stacks.json");
   await writeFile(
     stacksPath,
     JSON.stringify({
@@ -48,12 +53,9 @@ export async function smokeStackRun({
       captures: [{ stacks: [{ frames }] }],
     }),
   );
-  const sdk = (file) =>
-    import(
-      pathToFileURL(join(installedRoot, "dist/exploitability", file)).href
-    );
-  const { prepareStackPacket } = await sdk("analyzers/stacks/packet.js");
-  const { lookupDependencyAdvisory } = await sdk("advisory.js");
+  const { lookupDependencyAdvisory } = await import(
+    pathToFileURL(join(installedRoot, "dist/exploitability/advisory.js")).href
+  );
   const advisory = {
     id: cve,
     details: "Caller-controlled bytes may overflow decode.",
@@ -64,21 +66,35 @@ export async function smokeStackRun({
       },
     ],
   };
-  const inputsDir = join(root, "packet");
-  await prepareStackPacket(
-    { cve, repository, inputsDir, toolRevision: "fixture", stacksPath },
-    {
-      lookupCve: () =>
-        lookupDependencyAdvisory(cve, undefined, async () =>
-          Response.json(advisory),
-        ),
-    },
+  const { advisories } = await lookupDependencyAdvisory(
+    cve,
+    undefined,
+    async () => Response.json(advisory),
+  );
+  await writeFile(
+    join(inputsDir, "sinks.json"),
+    JSON.stringify({
+      format: "codex-security.sinks/v2",
+      cve,
+      advisoryDetails: advisories,
+    }),
   );
   const state = join(root, "attempt.sqlite");
   const env = {
     ...process.env,
     CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1",
   };
+  const skill = run(
+    process.execPath,
+    [launcher, "exploitability", "run", "skill"],
+    {
+      cwd: repository,
+      env,
+      capture: true,
+    },
+  );
+  assert.match(skill, /record-observations/u);
+  assert.doesNotMatch(skill, /UNTRUSTED_TARGET_SKILL/u);
   function invoke(verb, args, input) {
     return run(
       process.execPath,
@@ -158,11 +174,15 @@ export async function smokeStackRun({
   });
   assert.deepEqual(command("next").coverage.remainingObservations, []);
   assert.match(invoke("next", ["--format", "yaml"]), /remainingObservations:/u);
-  const { report, attributions } = command("finalize", undefined, ["--json"]);
+  const draft = command("draft", undefined, ["--json"]);
+  assert.equal(command("next").stage, "investigation");
+  const { report } = command("finalize", undefined, ["--json"]);
+  assert.deepEqual(draft, { report });
   const [issue] = report.vulnerabilities;
   assert.equal(issue.result.review.status, "not_reviewed");
   assert.equal(issue.findings[0].verdict, verdict);
-  assert.deepEqual(attributions, [
-    { observationId, assessmentId: issue.findings[0].conclusionClaim.id },
+  assert.equal(issue.findings[0].observationId, observationId);
+  assert.deepEqual(issue.analyses[0].coverage.observations.ids, [
+    observationId,
   ]);
 }
