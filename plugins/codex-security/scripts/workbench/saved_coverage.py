@@ -342,8 +342,9 @@ class SavedCoverageProjection:
             or worker["merge_state"] != "merged"
         ):
             return False
+        worker_attempt = (worker["id"], worker["attempt"])
         return any(
-            _coverage_worker_attempt(review) == (worker["id"], worker["attempt"])
+            _coverage_worker_attempt(review) == worker_attempt
             for review in _coverage_rows(canonical, "reviews")
         )
 

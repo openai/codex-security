@@ -178,14 +178,13 @@ def test_recovery_links_deferred_to_saved_surface_only_for_integer_attempt(
     # The worker has no surface row of its own. Only the saved parent can link it.
     draft = scan.worker_draft(completeness="partial", surfaces=[], deferred=[deferred])
     write_result_draft(result, draft, mtime_ns=300)
-    surface = {
-        **review_surface("saved-surface", "Saved boundary"),
-        "provenance": {
-            "workerId": worker_id,
-            "attempt": provenance_attempt,
-            "sourceId": "source-surface",
-        },
-    }
+    surface = projected_row(
+        worker_id,
+        review_surface("source-surface", "Saved boundary"),
+        "surface-1",
+        attempt=provenance_attempt,
+    )
+    surface["id"] = "saved-surface"
     parent_coverage(
         scan, mtime_ns=200, surfaces=[surface], deferred=[], reviews=[partial_review(worker_id)]
     )
