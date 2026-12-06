@@ -171,7 +171,7 @@ describe("read-only finding verification", () => {
     [true, true],
     [false, true],
   ])(
-    "renders agent activity for one request (CI=%s, saved scan=%s)",
+    "renders agent activity for one request (CI=%p, saved scan=%p)",
     async (ci, saved) => {
       const result = fakeResult(["high", "high"]);
       const expected = saved
@@ -657,7 +657,7 @@ lines.once("line", () => process.stdout.write(JSON.stringify({
   );
 
   test.each([false, true])(
-    "delivers selection failures before stderr, waiting for omitted diagnostics (token count=%s)",
+    "delivers selection failures before stderr, waiting for omitted diagnostics (token count=%p)",
     async (tokenCount) => {
       const delivered: string[] = [];
       const stdout = new Writable({
@@ -722,7 +722,7 @@ lines.once("line", () => process.stdout.write(JSON.stringify({
   );
 
   test.each([true, false])(
-    "awaits a failing worker's text diagnostic (batched=%s)",
+    "awaits a failing worker's text diagnostic (batched=%p)",
     async (batched) => {
       const signals = new FakeSignals();
       const message = "Synthetic worker failure.\n";

@@ -28,7 +28,7 @@ test.each([
   ["trusted", "verify-fix", ["synthetic", "user-configured"]],
   ["trusted", "conflicting-user-server", undefined],
 ] as const)(
-  "preserves project trust and protects verification (%s, %s)",
+  "preserves project trust and protects verification (%p, %s)",
   async (trust, mode, servers) => {
     await using temp = await scopedTemporaryDirectory("patch-trust-");
     const repository = join(temp.path, "repository");
@@ -89,7 +89,7 @@ test.each([
 );
 
 test.each(["openai", undefined])(
-  "app-server preserves explicit and native providers during ephemeral API-key login (%s)",
+  "app-server preserves explicit and native providers during ephemeral API-key login (%p)",
   async (modelProvider) => {
     await using temp = await scopedTemporaryDirectory("key-login-");
     const environment = {

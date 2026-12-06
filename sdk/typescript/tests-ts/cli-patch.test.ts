@@ -154,7 +154,7 @@ async function runWorkflow(
 
 describe("scan and patch workflow", () => {
   test.each([false, true])(
-    "inline patch accepts evidence only from the host (validate=%s)",
+    "inline patch accepts evidence only from the host (validate=%p)",
     async (validate) => {
       const root = await temporaryDirectory();
       const repository = join(root, "repo");
@@ -239,7 +239,7 @@ describe("scan and patch workflow", () => {
   });
 
   test.each([true, false])(
-    "uses completion validation after an early HEAD drift warning (restored: %s)",
+    "uses completion validation after an early HEAD drift warning (restored: %p)",
     async (restored) => {
       const root = await temporaryDirectory("scan-head-warning-");
       const repository = join(root, "repository");

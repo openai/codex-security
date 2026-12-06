@@ -52,7 +52,7 @@ const remoteConfig = {
 };
 
 test.each([undefined, "true", " 1"])(
-  "uses the bundled rubric for imported findings without remote opt-in (%j)",
+  "uses the bundled rubric for imported findings without remote opt-in (%p)",
   async (value) => {
     using request = spyOn(globalThis, "fetch").mockResolvedValue(
       Response.json(remoteConfig),
@@ -328,9 +328,9 @@ test.each([
   [2, new Error("review failed"), "review failed"],
   [3, "invalid JSON", "invalid assessment"],
   [10, { ...assessed, findingId: "other" }, "invalid assessment"],
-  [3, { ...assessed, rubricLabel: null }, "invalid assessment"],
+  [4, { ...assessed, rubricLabel: null }, "invalid assessment"],
 ] as const)(
-  "rejects a partial vote after failure on review %s",
+  "rejects a partial vote after failure on review %i",
   async (failedRun, failure, message) => {
     const { codex, calls } = recordingCodex((run: number) => {
       if (run !== failedRun) return assessed;

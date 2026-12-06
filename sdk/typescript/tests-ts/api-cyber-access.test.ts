@@ -27,7 +27,7 @@ test.each([
   [false, true, true],
   [false, null, false],
 ] as const)(
-  "preserves root gate %s with profile override %s",
+  "preserves root gate %p with profile override %p",
   (root, selected, expected) => {
     const gate = "api_key_cyber_access_programs";
     const config = scanCyberAccessConfig(
@@ -91,7 +91,7 @@ const cases: [ScanOptions["cyberAccessProgram"], JsonObject, JsonObject][] = [
 ];
 
 test.each(cases)(
-  "forwards %s and preserves API-key gates %j",
+  "forwards %p and preserves API-key gates %j",
   async (program, overrides, expected) => {
     const root = await fixtures.temporaryDirectory();
     const repository = join(root, "repository");
