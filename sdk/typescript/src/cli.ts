@@ -6849,7 +6849,7 @@ export async function main(
                     const history = await dependencies.runWorkbench(
                       workbenchArgs("list-scans", { scanRoot: scanDir }),
                       undefined,
-                      controller.signal,
+                      prompts.signal,
                     );
                     const scan = (history["scans"] as SavedScan[]).find(
                       (scan) => resolve(scan.scanDir) === scanDir,
@@ -6860,7 +6860,7 @@ export async function main(
                       const contract = await loadContract(scanDir, {
                         pluginRoot: await bundledPluginRoot(),
                         expectedScanId: scan.scanId,
-                        signal: controller.signal,
+                        signal: prompts.signal,
                       });
                       return {
                         alreadyCompleted: true,
@@ -6880,7 +6880,7 @@ export async function main(
                         allowUnavailable: true,
                       }),
                       undefined,
-                      controller.signal,
+                      prompts.signal,
                     );
                     if (typeof saved["unavailable"] === "string") {
                       errorOutput.write(
@@ -6930,7 +6930,7 @@ export async function main(
                         safetyIdentifier: recipe.safetyIdentifier,
                         postScanPrompt:
                           recipe.postScanPrompt ?? prompts.postScanPrompt,
-                        signal: controller.signal,
+                        signal: prompts.signal,
                       });
                     } finally {
                       await security.close();

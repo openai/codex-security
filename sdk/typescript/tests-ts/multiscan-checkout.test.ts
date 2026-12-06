@@ -1,3 +1,5 @@
+import { Database } from "bun:sqlite";
+import { renameSync, writeFileSync } from "node:fs";
 import { collidingInodes } from "./support/colliding-inodes.js";
 import { nodeCommand } from "./support/shell.js";
 import { parseJsonLines, readJsonLines } from "./support/json.js";
@@ -18,7 +20,7 @@ import {
 } from "node:fs/promises";
 import * as filesystem from "node:fs/promises";
 import { hostname } from "node:os";
-import { delimiter, join } from "node:path";
+import { basename, delimiter, join } from "node:path";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { buildGitHubCredentialArgs, runMultiscan } from "../src/multiscan.js";
 import { gitOutput, normalizeTarget } from "../src/targets.js";
@@ -46,6 +48,12 @@ const testPosix = process.platform === "win32" ? test.skip : test;
 
 afterEach(cleanup);
 
+function saveInterruptedAttempt(paths: Parameters<typeof options>[0]) {
+  return runMultiscan(
+    options(paths, client(rejecting("Interrupted scan")), { maxAttempts: 1 }),
+  );
+}
+
 function failRemoval(path: string, before?: () => Promise<void>) {
   const remove = filesystem.rm;
   return spyOn(filesystem, "rm").mockImplementation(async (...args) => {
@@ -63,9 +71,14 @@ const executable = (path: string, script: string) =>
 const linkDirectory = (target: string, path: string) =>
   symlink(target, path, process.platform === "win32" ? "junction" : "dir");
 
-// Simulate distinct Windows file IDs that round to the same Number.
 const alreadyRunning = "A multiscan supervisor is already running.";
 const deadPid = 999_999_999;
+async function replaceSupervisor(lock: string, owner: string) {
+  await rename(lock, lock + ".stale");
+  await mkdir(lock, { mode: 0o700 });
+  await writeFile(join(lock, "owner.json"), owner, { mode: 0o600 });
+}
+
 const expire = (path: string) => {
   const old = new Date(performance.timeOrigin - 120_000);
   return utimes(path, old, old);
@@ -331,6 +344,12 @@ describe("multiscan", () => {
       processStartedAt: performance.timeOrigin,
     };
     const replacement = { ...identity, ownerId: "another supervisor" };
+    const progress = mock<NonNullable<MultiscanOptions["onProgress"]>>(
+      ({ warning }) => {
+        if (warning) writeFileSync(ownerPath, JSON.stringify(replacement));
+      },
+    );
+    let aborted = false;
     const run: SecurityClient["run"] = async (checkout, scan) => {
       expect(JSON.parse(await readFile(ownerPath, "utf8"))).toEqual({
         ...identity,
@@ -344,19 +363,230 @@ describe("multiscan", () => {
       await expect(
         runMultiscan(options(paths, client(completeRun))),
       ).rejects.toThrow(alreadyRunning);
-      await rename(lock, join(paths.output, ".lock.stale-interrupted"));
-      await mkdir(lock);
-      await writeFile(ownerPath, JSON.stringify(replacement));
+      scan?.onWarning?.("First worker warning");
+      aborted = scan?.signal?.aborted === true;
+      scan?.onWarning?.("Late worker warning");
       return completeRun(checkout, scan);
     };
-    const summary = await runMultiscan(
-      options(paths, client(run), { maxAttempts: 1 }),
-    );
-    expect(await results(summary.resultsPath)).toMatchObject([
-      { status: "completed" },
+    await expect(
+      runMultiscan(
+        options(paths, client(run), { maxAttempts: 1, onProgress: progress }),
+      ),
+    ).rejects.toThrow("no longer holds the output lock");
+    expect(aborted).toBe(true);
+    expect(progress.mock.calls.map(([event]) => event.warning)).toEqual([
+      undefined,
+      "First worker warning",
     ]);
+    await expect(
+      lstat(join(paths.output, "results.jsonl")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
     expect(JSON.parse(await readFile(ownerPath, "utf8"))).toEqual(replacement);
   });
+
+  test("cancels a running sibling when a worker cannot verify lock ownership", async () => {
+    const { paths, source } = await repositoryFixture("first");
+    await appendFile(paths.input, `next,${source.path},${source.revision}\n`);
+    const entered = Promise.withResolvers<void>();
+    const run: SecurityClient["run"] = async (checkout, scan) => {
+      if (basename(checkout) === "first") {
+        const signal = scan!.signal!;
+        entered.resolve();
+        await new Promise((resolve) =>
+          signal.addEventListener("abort", resolve, { once: true }),
+        );
+        signal.throwIfAborted();
+      }
+      await entered.promise;
+      await filesystem.link(
+        join(paths.output, ".lock", "owner.json"),
+        join(paths.output, "linked-owner"),
+      );
+      return completeRun(checkout, scan);
+    };
+    await expect(
+      runMultiscan(options(paths, client(run), { workers: 2 })),
+    ).rejects.toThrow("Invalid multiscan lock file");
+    await expect(
+      lstat(join(paths.output, "results.jsonl")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  test.each([false, true])(
+    "preserves the replacement lock and checkout without writing a receipt (recover: %p)",
+    async (recover) => {
+      const { paths } = await repositoryFixture("replacement");
+      const ledger = join(paths.output, "results.jsonl");
+      if (recover) await saveInterruptedAttempt(paths);
+      const before = recover ? await readFile(ledger, "utf8") : undefined;
+      const lock = join(paths.output, ".lock");
+      const owner = join(lock, "owner.json");
+      const takeOver = () => replaceSupervisor(lock, "replacement");
+      const open = filesystem.open;
+      using _open = spyOn(filesystem, "open").mockImplementation(
+        async (...args) => {
+          if (recover && args[0] === ledger) await takeOver();
+          return open(...args);
+        },
+      );
+      const settings = options(
+        paths,
+        client(async (...args) => {
+          if (!recover) await takeOver();
+          return completeRun(...args);
+        }),
+        recover ? { recoverScan: async () => undefined } : {},
+      );
+      await expect(runMultiscan(settings)).rejects.toThrow(
+        "no longer holds the output lock",
+      );
+      if (before !== undefined)
+        expect(await readFile(ledger, "utf8")).toBe(before);
+      else
+        await expect(lstat(ledger)).rejects.toMatchObject({ code: "ENOENT" });
+      const checkout = recover
+        ? join(paths.output, "recovery-checkouts", "replacement", "attempt-2")
+        : join(paths.output, "checkouts", "replacement");
+      expect((await lstat(checkout)).isDirectory()).toBe(true);
+      expect(await readFile(owner, "utf8")).toBe("replacement");
+    },
+  );
+
+  test("preserves unrelated lock files and SQLite journals", async () => {
+    const { paths } = await repositoryFixture("occupied");
+    await mkdir(paths.output, { mode: 0o700 });
+    for (const suffix of ["", "-journal"]) {
+      const file = join(paths.output, ".lock.sqlite3" + suffix);
+      await writeFile(file, "keep");
+      await expect(
+        runMultiscan(options(paths, client(completeRun))),
+      ).rejects.toThrow("Invalid multiscan lock file");
+      expect(await readFile(file, "utf8")).toBe("keep");
+      await rm(file);
+    }
+    const lock = join(paths.output, ".lock");
+    const foreign = join(paths.root, "foreign");
+    await mkdir(lock);
+    await writeFile(foreign, JSON.stringify({ pid: deadPid }));
+    await filesystem.link(foreign, join(lock, "owner.json"));
+    await expect(
+      runMultiscan(options(paths, client(completeRun))),
+    ).rejects.toThrow("Invalid multiscan lock file");
+    expect((await lstat(foreign)).nlink).toBe(2);
+  });
+
+  test("cancellation unwinds a contended guard and leaves the lease recoverable", async () => {
+    const { paths } = await repositoryFixture("canceled");
+    await mkdir(paths.output, { mode: 0o700 });
+    using contender = new Database(join(paths.output, ".lock.sqlite3"));
+    const controller = new AbortController();
+    const reason = new Error(
+      "Canceled while another supervisor holds the guard",
+    );
+    const run: SecurityClient["run"] = async (...args) => {
+      const result = await completeRun(...args);
+      contender.exec("BEGIN EXCLUSIVE");
+      controller.abort(reason);
+      return result;
+    };
+    await expect(
+      runMultiscan(options(paths, client(run), { signal: controller.signal })),
+    ).rejects.toBe(reason);
+    await expect(
+      lstat(join(paths.output, "results.jsonl")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+
+    contender.exec("ROLLBACK");
+    await expire(join(paths.output, ".lock", "owner.json"));
+    await expect(
+      runMultiscan(
+        options(paths, client(completeRun), {
+          recoverScan: async () => undefined,
+        }),
+      ),
+    ).resolves.toMatchObject({ completed: 1 });
+  });
+
+  test("defers expired lease takeover during checkout removal and receipt writes", async () => {
+    const { paths } = await repositoryFixture("busy");
+    const settings = options(paths, client(completeRun));
+    const owner = join(paths.output, ".lock", "owner.json");
+    const checked: string[] = [];
+    let contending = false;
+    const contend = async (operation: string) => {
+      if (contending) return;
+      contending = true;
+      const current = await readFile(owner, "utf8");
+      // Present a stale lease from another process while this write is pending.
+      await writeFile(
+        owner,
+        JSON.stringify({ ...JSON.parse(current), hostname: "expired" }),
+      );
+      await utimes(owner, 1, 1);
+      try {
+        await expect(runMultiscan(settings)).rejects.toThrow(alreadyRunning);
+        checked.push(operation);
+      } finally {
+        contending = false;
+        await writeFile(owner, current);
+      }
+    };
+    const remove = filesystem.rm;
+    using _remove = spyOn(filesystem, "rm").mockImplementation(
+      async (...args) => {
+        if (args[0] === join(paths.output, "checkouts", "busy"))
+          await contend("remove");
+        return remove(...args);
+      },
+    );
+    const open = filesystem.open;
+    using _open = spyOn(filesystem, "open").mockImplementation(
+      async (...args) => {
+        const file = await open(...args);
+        if (args[0] === join(paths.output, "results.jsonl")) {
+          const write = file.writeFile.bind(file);
+          file.writeFile = async (...args) => {
+            await contend("write");
+            return write(...args);
+          };
+        }
+        return file;
+      },
+    );
+    expect(await runMultiscan(settings)).toMatchObject({ completed: 1 });
+    expect(checked).toEqual(["remove", "write"]);
+  });
+
+  test.each(["before", "during"])(
+    "does not reserve another attempt when the lock is lost %s recovery",
+    async (when) => {
+      const { paths } = await repositoryFixture("abandoned");
+      await saveInterruptedAttempt(paths);
+      const artifacts = join(paths.output, "artifacts", "abandoned");
+      await mkdir(join(artifacts, "attempt-1"), {
+        recursive: true,
+        mode: 0o700,
+      });
+      const lock = join(paths.output, ".lock");
+      const loseLock = () => renameSync(lock, lock + ".stale");
+      const recoverScan = mock(async () => {
+        if (when === "during") loseLock();
+        return undefined;
+      });
+      const settings = options(paths, client(completeRun), {
+        recoverScan,
+        onProgress: ({ status, attempt }) => {
+          if (when === "before" && status === "started" && attempt === 1)
+            loseLock();
+        },
+      });
+      await expect(runMultiscan(settings)).rejects.toThrow(
+        "no longer holds the output lock",
+      );
+      expect(recoverScan).toHaveBeenCalledTimes(when === "during" ? 1 : 0);
+      expect(await readdir(artifacts)).toEqual(["attempt-1"]);
+    },
+  );
 
   const oldOwner = {
     pid: process.pid,
@@ -367,6 +597,7 @@ describe("multiscan", () => {
   test.each([
     ["incomplete", undefined],
     ["null", null],
+    ["invalid legacy PID", { pid: Number.MAX_SAFE_INTEGER }],
     ["legacy live PID", { pid: process.pid }],
     [
       "reused PID",
@@ -392,7 +623,7 @@ describe("multiscan", () => {
         (await readdir(paths.output)).filter((name) =>
           name.startsWith(".lock"),
         ),
-      ).toEqual([]);
+      ).toEqual([".lock.sqlite3"]);
     },
   );
 
