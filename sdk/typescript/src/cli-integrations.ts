@@ -53,14 +53,33 @@ const formatOptions = {
   "token-limit": string,
   "token-offset": string,
 };
-const outputOptions = {
-  ...formatOptions,
+const inspectionOptions = {
   help: { ...boolean, short: "h" },
   schema: boolean,
   version: boolean,
   llms: boolean,
   "llms-full": boolean,
 };
+
+export const OUTPUT_OPTION = new RegExp(
+  `^(--(?:${Object.keys(formatOptions).join("|")}))(?:=(.*))?$`,
+  "su",
+);
+
+function formatFlags(type: "boolean" | "string") {
+  return Object.entries(formatOptions)
+    .filter(([, option]) => option.type === type)
+    .map(([key]) => "--" + key);
+}
+export const FRAMEWORK_VALUE_OPTIONS = new Set(formatFlags("string"));
+export const OUTPUT_SWITCHES = formatFlags("boolean");
+export const INSPECTION_FLAGS = Object.entries(inspectionOptions).flatMap(
+  ([key, option]) => {
+    const flag = "--" + key;
+    return "short" in option ? ["-" + option.short, flag] : [flag];
+  },
+);
+const outputOptions = { ...formatOptions, ...inspectionOptions };
 const options = {
   ...outputOptions,
   depth: string,
@@ -220,7 +239,7 @@ function integrationGroups(
         const result = await registerMcp(
           cliName,
           options,
-          cliOptions.mcp!.command!,
+          cliOptions.mcp ? (cliOptions.mcp.command ?? "") : "",
           projectScope(options),
         );
         if (plain)
