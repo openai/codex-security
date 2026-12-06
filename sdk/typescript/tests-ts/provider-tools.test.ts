@@ -42,6 +42,22 @@ const flat = prepareProviderTools({ tools, input: [call, edit] }).body[
   "input"
 ] as { name: string; arguments: string }[];
 
+test("moves a Responses Lite catalog from the prefix and ignores retired declarations", () => {
+  const catalog = { type: "additional_tools", role: "developer", tools };
+  const request = { input: [catalog, call, edit] };
+  const { body, output } = prepareProviderTools(request);
+  expect(body).toEqual(
+    prepareProviderTools({ tools, input: [call, edit] }).body,
+  );
+  expect(flat.map((item) => output(item))).toEqual([call, edit]);
+  const current = prepareProviderTools({ ...request, tools: [plain] });
+  expect(current.body["tools"]).toEqual([plain]);
+  expect(() => current.output(flat[0]!)).toThrow(/unknown tool/);
+  expect(() =>
+    prepareProviderTools({ input: [catalog, call, catalog] }),
+  ).toThrow(/incremental_tools=false/);
+});
+
 test("round-trips tools and preserves call IDs, choices and historical aliases", () => {
   const { body, output } = prepareProviderTools({
     tools,

@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { json } from "node:stream/consumers";
 import { pipeline } from "node:stream/promises";
+import tls from "node:tls";
 import { environmentEntry } from "./auth.js";
 import { errorMessage } from "./errors.js";
 import { isRecord } from "./record.js";
@@ -48,9 +50,10 @@ async function* compatFrames(body: AsyncIterable<Uint8Array>) {
 
 async function* encodeEvents(events: AsyncIterable<Item | null>) {
   const frame = (value: Item) => `data: ${JSON.stringify(value)}\n\n`;
+  // Codex measures idle time between parsed events. SSE comments are discarded.
+  const progress = frame({ type: "response.in_progress" });
   try {
-    for await (const event of events)
-      yield event ? frame(event) : ": upstream\n\n";
+    for await (const event of events) yield event ? frame(event) : progress;
   } catch (error) {
     yield frame({
       type: "response.failed",
@@ -104,11 +107,26 @@ export async function startProviderTransport(
     "";
   // Load only for adapted providers. The explicit path avoids Bun’s partial built-in undici shim.
   const { EnvHttpProxyAgent, fetch } = await import("undici/index.js");
+  const caPath =
+    environmentEntry(environment, "CODEX_CA_CERTIFICATE") ||
+    environmentEntry(environment, "SSL_CERT_FILE");
+  const trust = caPath
+    ? {
+        ca: [
+          ...(tls.getCACertificates?.("default") ?? tls.rootCertificates),
+          await readFile(caPath, "utf8"),
+        ],
+      }
+    : undefined;
+  const secure = upstreamUrl.protocol === "https:";
+  const proxy =
+    setting(secure ? "HTTPS_PROXY" : "HTTP_PROXY") || setting("ALL_PROXY");
   const dispatcher = new EnvHttpProxyAgent({
-    httpProxy: setting("HTTP_PROXY") || setting("ALL_PROXY"),
-    httpsProxy: setting("HTTPS_PROXY") || setting("ALL_PROXY"),
+    httpProxy: secure ? "" : proxy,
+    httpsProxy: secure ? proxy : "",
     noProxy: setting("NO_PROXY"),
     proxyTunnel: false,
+    ...(trust && { connect: trust, requestTls: trust, proxyTls: trust }),
   });
   const path = `/${randomUUID()}/v1`;
   const server = createServer(async (request, response) => {

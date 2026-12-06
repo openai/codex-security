@@ -95,7 +95,8 @@ async function readEvents(response: Response) {
     .trim()
     .split("\n\n")
     .filter((frame) => frame.startsWith("data: "))
-    .map((item) => JSON.parse(item.slice(6)));
+    .map((item) => JSON.parse(item.slice(6)))
+    .filter((event) => event.type !== "response.in_progress");
 }
 
 test("streaming preserves headers and restores empty, completed and repeated tool calls", async () => {

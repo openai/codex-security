@@ -135,7 +135,23 @@ export function prepareProviderTools(request: Item) {
       };
     });
   }
-  const { tools: declared, input, tool_choice: choice } = request;
+  const { tool_choice: choice } = request;
+  let { tools: declared, input } = request;
+  if (Array.isArray(input)) {
+    const isCatalog = (item: unknown) =>
+      isRecord(item) && item["type"] === "additional_tools";
+    // Responses Lite can prefix the request with the full current catalog.
+    // Incremental histories can also contain retired declarations.
+    const catalogs = input.filter(isCatalog);
+    if (catalogs.length && !Array.isArray(declared)) {
+      if (catalogs.length !== 1 || !isCatalog(input[0]))
+        throw new Error(
+          "The provider adapter requires a complete tool catalog. Start a new scan with features.incremental_tools=false.",
+        );
+      declared = catalogs[0]["tools"];
+    }
+    if (catalogs.length) input = input.filter((item) => !isCatalog(item));
+  }
   const flattened = tools(Array.isArray(declared) ? declared : []);
   const body: Item = { ...request, tools: flattened };
   if (Array.isArray(input)) body["input"] = input.map(replayInput);
