@@ -11,6 +11,7 @@ import { nodeCommand } from "./support/shell.js";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { writeFileSync } from "node:fs";
 import * as filesystem from "node:fs/promises";
 import { CodexSecurityError } from "../src/errors.js";
 import {
@@ -1493,6 +1494,57 @@ describe("connected Linear publication", () => {
     ]);
     expect(result.counts).toEqual({ findings: 4, created: 2, failed: 2 });
   });
+
+  test.each([
+    ["conflicting nested key", { issue: { identifier: "SEC-2" } }, true],
+    [
+      "different workspace",
+      { url: "https://linear.app/other/issue/SEC-1" },
+      true,
+    ],
+    [
+      "same issue",
+      { url: "http://linear.app/example/issue/SEC-1/slug" },
+      false,
+    ],
+  ] as const)(
+    "rechecks a replacement handoff during recovery (%s)",
+    async (_name, edit, append) => {
+      const publication = preparedPublication();
+      const issue = publication.issues[0]!;
+      const verified = handoffRecord(publication, issue, {
+        url: "https://linear.app/example/issue/SEC-1",
+      });
+      const replacement = { ...verified, ...edit };
+      let file = "";
+      let invocations = 0;
+      await expect(
+        publish(
+          publication,
+          {
+            ...OPTIONS,
+            onProgress(event) {
+              if (event.type === "issue_completed")
+                writeFileSync(file, JSON.stringify(replacement));
+            },
+          },
+          {
+            runCodex: async (_command, _args, input) => {
+              invocations++;
+              file = publicationData(input).handoffFile;
+              await writeHandoff(input, [verified]);
+              return successfulCodexResult(issueEvent(issue));
+            },
+            recordPublishedIssues: rejecting("History unavailable"),
+          },
+        ),
+      ).rejects.toThrow("History unavailable");
+      expect(invocations).toBe(1);
+      expect(await readJsonLines(file)).toEqual(
+        append ? [replacement, verified] : [replacement],
+      );
+    },
+  );
 
   test("retains verified issue mappings after model-authored failures if the publication database fails", async () => {
     const publication = preparedPublication(2);
