@@ -1,9 +1,9 @@
 import { lstat, realpath } from "node:fs/promises";
-import { realpathSync } from "node:fs";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { protectedHostPathResolver } from "../helpers/inventory-git.js";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { isWithin } from "../trusted-executable.js";
 import { isRecord } from "../record.js";
-import { modelFilePath } from "./model-file-inputs.js";
+import { modelFilePath, modelFileSettings } from "./model-file-inputs.js";
 
 function missing(error: unknown): boolean {
   return ["ENOENT", "ENOTDIR"].includes(
@@ -11,55 +11,55 @@ function missing(error: unknown): boolean {
   );
 }
 
-function existingPath(path: string) {
-  return realpath(path).catch((error: unknown) => {
-    if (!missing(error)) throw error;
-  });
+async function physicalPath(path: string): Promise<string> {
+  try {
+    return await realpath(path);
+  } catch (error) {
+    const parent = dirname(path);
+    if (!missing(error) || parent === path) throw error;
+    // A missing source can still belong to a checkout beneath a directory alias.
+    return resolve(await physicalPath(parent), basename(path));
+  }
 }
 
-/** Include the parent that supplied the source and any enclosing checkout, including worktrees. */
+/** Protect the scan target, selected files, and the checkouts supplying worker inputs. */
 export async function workerExecutableRoots(
-  target: string | undefined,
   sources: readonly string[],
-  checkoutSources: readonly string[] = [],
 ): Promise<string[]> {
   const roots = new Set<string>();
-  const add = async (directory: string, includeDirectory: boolean) => {
-    if (includeDirectory) roots.add(directory);
-    for (let parent = directory; ; parent = dirname(parent)) {
+  const visited = new Set<string>();
+  async function addCheckouts(path: string) {
+    for (let parent = path; !visited.has(parent); parent = dirname(parent)) {
+      visited.add(parent);
       try {
         await lstat(resolve(parent, ".git"));
         roots.add(parent);
       } catch (error) {
         if (!missing(error)) throw error;
       }
-      if (parent === dirname(parent)) break;
     }
-  };
-  const directSources = new Set([...(target ? [target] : []), ...sources]);
-  for (const path of new Set([...directSources, ...checkoutSources])) {
+  }
+  for (const path of new Set(sources)) {
     if (!isAbsolute(path))
       throw new Error(
         "Deep Scan executable protection requires absolute source paths.",
       );
-    const directory = path === target ? path : dirname(path);
-    const includeDirectory = directSources.has(path);
-    await add(resolve(directory), includeDirectory);
-    const physicalDirectory = await existingPath(directory);
-    if (physicalDirectory && physicalDirectory !== resolve(directory))
-      await add(physicalDirectory, includeDirectory);
-    const physical = await existingPath(path);
-    if (physical && physical !== path)
-      await add(
-        path === target ? physical : dirname(physical),
-        includeDirectory,
-      );
+    const directory = await physicalPath(dirname(path));
+    // A symlink can be supplied from one checkout and resolve into another.
+    for (const location of [
+      resolve(path),
+      resolve(directory, basename(path)),
+      await physicalPath(path),
+    ]) {
+      roots.add(location);
+      await addCheckouts(location);
+    }
   }
   return [...roots];
 }
 
-/** Find nested Codex file inputs without treating standalone document directories as checkouts. */
-export function workerConfigCheckoutSources(
+/** Collect model and nested configuration paths using their source directory. */
+export function workerConfigSourcePaths(
   config: Record<string, unknown>,
   directory: string,
 ): string[] {
@@ -74,6 +74,7 @@ export function workerConfigCheckoutSources(
         : modelFilePath(value, directory);
     paths.push(path);
   };
+  for (const key of modelFileSettings) add(config[key]);
   if (isRecord(config.agents))
     for (const agent of Object.values(config.agents))
       if (isRecord(agent)) add(agent.config_file);
@@ -99,17 +100,15 @@ export function workerConfigCheckoutSources(
 }
 
 export function outsideExecutableRoots(
-  path: string,
   roots: readonly string[],
-): boolean {
-  if (roots.length === 0) return true;
-  const outside = (value: string) =>
-    !roots.some((root) => isWithin(root, value));
-  if (!outside(resolve(path))) return false;
-  try {
-    return outside(realpathSync.native(path));
-  } catch (error) {
-    if (missing(error)) return true;
-    throw error;
-  }
+): (path: string) => boolean {
+  if (roots.length === 0) return () => true;
+  const resolveHostPath = protectedHostPathResolver(process.cwd(), roots);
+  return (path) => {
+    const absolute = resolve(path);
+    return (
+      !roots.some((root) => isWithin(root, absolute)) &&
+      resolveHostPath(path) !== null
+    );
+  };
 }

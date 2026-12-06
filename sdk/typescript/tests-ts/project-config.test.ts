@@ -654,6 +654,16 @@ test("Deep preflight excludes executables from each checkout supplying its confi
     };
     await expectProtected(model, instructions);
     await expectProtected(model, join(canonical, "bin", "codex.exe"));
+    await expectProtected(
+      { codexOverrides: { skills: { config: [{ path: instructions }] } } },
+      instructions,
+    );
+
+    const relay = join(canonical, "bin", "relay");
+    const launcher = join(root, "launcher");
+    await symlink(instructions, relay);
+    await symlink(relay, launcher);
+    commands.push(launcher);
   }
   const skill = {
     codexOverrides: { skills: { config: [{ path: file, enabled: true }] } },

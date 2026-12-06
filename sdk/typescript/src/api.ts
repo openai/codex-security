@@ -2964,9 +2964,8 @@ export class CodexSecurity {
       )
         await requireDeepScanExecutable(
           this.#codexCommand().command,
-          configPaths.model,
+          [...configPaths.model, ...configPaths.nested],
           signal,
-          configPaths.nested,
         );
       const sqliteHome = workerRuntimeConfig["sqlite_home"];
       const sqliteEnvironment: Record<string, string> =
@@ -5680,9 +5679,8 @@ export class CodexSecurity {
         if (model.length || nested.length)
           await requireDeepScanExecutable(
             this.#codexCommand().command,
-            model,
+            [...model, ...nested],
             signal,
-            nested,
           );
       }
       const commandAuth = hasCommandAuth(requestedConfig);

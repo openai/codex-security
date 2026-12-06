@@ -56,7 +56,7 @@ export async function testExecutorExecutablePinning() {
   }
   try {
     await testWindowsExecutableSuffixes();
-    for (const kind of ["project", "agent", "skill", "tls"] as const)
+    for (const kind of ["project", "agent", "skill", "model", "tls"] as const)
       await testConfigCheckoutExcluded(kind);
     await testExecutorRetriesInitialMissingExecutable();
     await testExecutorPinsCodexExecutableAcrossWorkers();
@@ -69,7 +69,7 @@ export async function testExecutorExecutablePinning() {
   }
 
   async function testConfigCheckoutExcluded(
-    kind: "project" | "agent" | "skill" | "tls",
+    kind: "project" | "agent" | "skill" | "model" | "tls",
   ) {
     await withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
       await writeFile(promptPath, "synthetic executable selection");
@@ -111,8 +111,9 @@ export async function testExecutorExecutablePinning() {
                 ]),
               ),
             },
+            model: { model_catalog_json: sources[1]! },
             skill: {
-              skills: { config: sources.map((file) => ({ path: file })) },
+              skills: { config: [{ path: selected }, { path: sources[1]! }] },
             },
             tls: {
               otel: {
@@ -128,9 +129,12 @@ export async function testExecutorExecutablePinning() {
             },
           };
           const text = stringifyToml(configs[kind]);
-          if (kind === "skill") {
+          if (kind === "skill" || kind === "model") {
             // A native MCP launch can inherit the Codex home with no SDK snapshot.
-            const home = path.join(fixture.root, "codex-home");
+            const home = path.join(
+              kind === "model" ? selected : fixture.root,
+              "codex-home",
+            );
             await mkdir(home);
             await writeFile(path.join(home, "config.toml"), text);
             process.env.CODEX_HOME = home;
@@ -140,6 +144,14 @@ export async function testExecutorExecutablePinning() {
             await writeFile(snapshot, text);
             process.env.CODEX_SECURITY_CONFIG_PATH = snapshot;
           }
+        }
+        if (kind === "project") {
+          const standalone = path.join(
+            path.dirname(trusted),
+            "standalone.yaml",
+          );
+          await writeFile(standalone, "scan: {mode: deep}");
+          sources.push(standalone);
         }
         const configSourcePaths = kind === "project" ? sources : undefined;
         for (const checkout of [selected, destination]) {
@@ -177,6 +189,13 @@ export async function testExecutorExecutablePinning() {
           await realpath(invocation.executablePath),
           fixture.executablePath,
         );
+        if (kind === "project") {
+          await mkdir(path.join(path.dirname(trusted), ".git"));
+          await assert.rejects(
+            executor.run(request),
+            /protected scan or configuration checkout/,
+          );
+        }
       } finally {
         restoreEnv("PATH", previousPath);
         restoreEnv("CODEX_SECURITY_CONFIG_PATH", previousConfigPath);
@@ -245,7 +264,14 @@ export async function testExecutorExecutablePinning() {
 
   async function testExecutorRetriesInitialMissingExecutable() {
     await withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
-      const executor = new CodexSdkWorkerExecutor({ parentSandbox });
+      const checkout = path.join(fixture.root, "config-source");
+      const source = path.join(checkout, "config", "settings.yaml");
+      await mkdir(path.dirname(source), { recursive: true });
+      await writeFile(source, "scan: {mode: deep}");
+      const executor = new CodexSdkWorkerExecutor({
+        parentSandbox,
+        configSourcePaths: [source],
+      });
       const request = workerRequest(promptPath, workingDirectory);
       const parkedExecutable = `${fixture.executablePath}.parked`;
       await rename(fixture.executablePath, parkedExecutable);
@@ -253,9 +279,32 @@ export async function testExecutorExecutablePinning() {
         name: "Error",
         code: "ENOENT",
       });
+      // The source becomes a checkout between the first lookup and its retry.
+      const gitMarker = path.join(checkout, ".git");
+      const blocked = path.join(
+        checkout,
+        path.basename(fixture.executablePath),
+      );
+      await mkdir(gitMarker);
+      await copyFile(parkedExecutable, blocked);
+      process.env.CODEX_CLI_PATH = blocked;
+      const protectedCheckout = /protected scan or configuration checkout/;
+      await assert.rejects(executor.run(request), protectedCheckout);
+      await rm(gitMarker, { recursive: true });
+      await assert.rejects(executor.run(request), protectedCheckout);
+      if (process.platform !== "win32") {
+        // Both endpoints are external, but the checkout controls the middle link.
+        const alias = path.join(fixture.root, "launcher");
+        await rm(blocked);
+        await symlink(parkedExecutable, blocked);
+        await symlink(blocked, alias);
+        process.env.CODEX_CLI_PATH = alias;
+        await assert.rejects(executor.run(request), protectedCheckout);
+      }
       await assert.rejects(readFile(fixture.preflightMarkerPath), {
         code: "ENOENT",
       });
+      process.env.CODEX_CLI_PATH = fixture.executablePath;
       await rename(parkedExecutable, fixture.executablePath);
       assert.equal((await executor.run(request)).threadId, "fixture-thread-id");
     });

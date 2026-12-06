@@ -12270,13 +12270,13 @@ async function chooseInteractiveAuthentication(
       ...(options.deepScan.executableSourcePaths ?? []),
       ...(legacy.sourcePaths ?? []),
       ...model,
+      ...nested,
     ];
-    if (paths.length || nested.length)
+    if (paths.length)
       await requireDeepScanExecutable(
         resolveCodexCommand(dependencies.environment).command,
         paths,
         signal,
-        nested,
       );
   }
   if (!(await abortable(() => hasStoredSignIn(signal), signal))) return auth;
