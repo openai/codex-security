@@ -34,12 +34,15 @@ async function destination(actionRoot, name) {
   let path = actionRoot;
   for (const piece of pieces.slice(0, -1)) {
     path = join(path, piece);
-    try { await mkdir(path); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+    await mkdir(path, { recursive: true });
     assert.ok((await lstat(path)).isDirectory(), `${path} must be a directory`);
   }
   const target = join(path, pieces.at(-1));
-  try { assert.ok((await lstat(target)).isFile(), `${name} destination must be a regular file`); }
-  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  try {
+    assert.ok((await lstat(target)).isFile(), `${name} destination must be a regular file`);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
   return target;
 }
 
@@ -51,9 +54,14 @@ export async function promote(expectedDigest, payloadPath, actionRoot, env = pro
   assert.deepEqual(payload.identity, identity(env), 'Verified distribution belongs to a different release/run');
   assert.deepEqual(Object.keys(payload.files).sort(), [...distributionFiles].sort(), 'Unexpected verified file set');
   assert.ok((await lstat(actionRoot)).isDirectory(), 'Action root must be a directory');
-  const targets = new Map();
-  for (const name of distributionFiles) targets.set(name, await destination(actionRoot, name));
-  for (const name of distributionFiles) await writeFile(targets.get(name), Buffer.from(payload.files[name], 'base64'));
+  const distribution = new Map();
+  for (const name of distributionFiles) {
+    const encoded = payload.files[name];
+    const contents = Buffer.from(encoded, 'base64');
+    assert.ok(contents.toString('base64') === encoded, `Invalid encoding for ${name}`);
+    distribution.set(await destination(actionRoot, name), contents);
+  }
+  for (const [path, contents] of distribution) await writeFile(path, contents);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

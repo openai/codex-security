@@ -423,7 +423,7 @@ test.each([
   ],
   ["src/index.ts", "changed", "outside release packaging"],
 ] as const)(
-  "both jobs reject unauthorized edits in %s (%j)",
+  "each job rejects unauthorized edits in %s (%j)",
   (file, content, error) => {
     const release = fixture();
     release.distribution(() => release.json(action + file, content));

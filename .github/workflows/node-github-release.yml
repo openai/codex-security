@@ -611,17 +611,18 @@ jobs:
           EXISTING: ${{ steps.distribution.outputs.existing }}
         run: |
           set -euo pipefail
+          files=(
+            github-action/package.json github-action/package-lock.json
+            github-action/runtime/package.json github-action/runtime/package-lock.json
+            github-action/dist/index.cjs github-action/dist/post.cjs
+          )
           if [[ "$EXISTING" != true ]]; then
-            git add github-action/package.json github-action/package-lock.json \
-              github-action/runtime/package.json github-action/runtime/package-lock.json \
-              github-action/dist/index.cjs github-action/dist/post.cjs
+            git add "${files[@]}"
             git -c user.name='github-actions[bot]' \
               -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
               -c commit.gpgsign=false commit --allow-empty -m "chore(release): package Action $RELEASE_VERSION"
           fi
-          for file in github-action/package.json github-action/package-lock.json \
-            github-action/runtime/package.json github-action/runtime/package-lock.json \
-            github-action/dist/index.cjs github-action/dist/post.cjs; do
+          for file in "${files[@]}"; do
             if ! git cat-file blob "HEAD:$file" | cmp -s - "$file"; then
               echo "Promoted Action distribution differs from its commit: $file" >&2
               exit 1
