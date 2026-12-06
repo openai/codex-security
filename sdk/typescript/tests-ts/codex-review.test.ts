@@ -371,6 +371,8 @@ const nativeErrors = [
   ["misalignmentPolicyViolation", blocked],
   ["other", flagged],
   ["other", contentMessage],
+  ["other", "Error running remote compact task: " + contentMessage],
+  ["other", "Error running remote compact task: " + bioMessage],
   [undefined, bioMessage],
   [undefined, policyText],
 ] as const;

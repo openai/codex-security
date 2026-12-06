@@ -22,6 +22,15 @@ export function isReviewRefusal(
   )
     return false;
   const text = message.trim();
+  const nativeReason = text.replace(
+    /^Error running remote compact task: /u,
+    "",
+  );
+  if (
+    nativeReason === "This content was flagged for possible biological risk." ||
+    nativeReason === "The input was rejected by the content policy."
+  )
+    return true;
   const policyRefusal =
     /\b(?:cybersecurity|cyber|content|safety)[ _-]*policy\s*:\s*(?:(?:this|the|your)\s+)?(?:request|review)\s+(?:(?:is|was|has been)\s+)?(?:refused|blocked)\b([\s\S]*)$/iu.exec(
       text,
@@ -34,12 +43,10 @@ export function isReviewRefusal(
     );
   }
   return [
-    /^This content was flagged for possible biological risk\.$/u,
     /\bflagged for possible cybersecurity risk\b/iu,
     /\bflagged for potentially high-risk cyber activity\b/iu,
     /\bcyber[_\s-]?policy\b/iu,
     /\b(?:cybersecurity|cyber)[ _-]*policy[ _-]*(?:violation|refusal|refused)\b/iu,
-    /^The input was rejected by the content policy\.$/u,
     /^(?:content|safety) policy (?:violation|refusal)[.!]?$/iu,
     /(?:^(?:refusal|refused)|\b(?:request|review)\s+(?:refusal|(?:(?:is|was|has been)\s+)?(?:refused|blocked)))\s+(?:under|by|due to|because of|because (?:it|this request) violates|for violating|in accordance with)\s+(?:(?:the|a)\s+)?(?:cybersecurity|cyber|content|safety)[ _-]*policy\b/iu,
     /^(?:(?:this|the|your)\s+)?(?:request|review)(?:\s+(?:is|was|has been))?\s+(?:refusal|refused|blocked)\s*:\s*(?:(?:the|a)\s+)?(?:cybersecurity|cyber|content|safety)[ _-]*policy(?:[.!](?:\s+(?:I can offer|Please ask)\b[^\n]*)?)?$/iu,
