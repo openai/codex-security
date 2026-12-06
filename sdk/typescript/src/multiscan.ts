@@ -1196,17 +1196,22 @@ async function prepareManifest(
     };
 }
 
-function parseReceipt(
+function recordReceipt(
   line: string,
   campaignIds: ReadonlyMap<string, string>,
-): MultiscanReceipt {
+  receipts: Map<string, MultiscanHistory>,
+): void {
   const saved = JSON.parse(line);
   if (!isValidTaskId(saved?.id))
     throw new Error("Expected a receipt with a valid task id");
-  const taskId = campaignIds.get(saved.id.toLowerCase());
+  const id = saved.id.toLowerCase();
+  const taskId = campaignIds.get(id);
   if (taskId === undefined)
     throw new Error("Receipt task id is absent from the campaign manifest");
+  const previous = receipts.get(id);
+  // Older recovery used the prior scan number, or zero before the first scan.
   const legacyPreflightFailure =
+    previous?.scan === undefined &&
     saved.status === "failed" &&
     saved.attempt === 0 &&
     typeof saved.error === "string" &&
@@ -1255,7 +1260,15 @@ function parseReceipt(
   saved.warnings = Array.isArray(saved.warnings)
     ? saved.warnings.filter((warning: unknown) => typeof warning === "string")
     : undefined;
-  return saved as MultiscanReceipt;
+  if (legacyPreflightFailure) return;
+  receipts.set(id, {
+    maxAttempt: Math.max(previous?.maxAttempt ?? 0, saved.attempt),
+    // Pre-scan failures reserve an attempt but leave the last scan recoverable.
+    scan:
+      saved.knowledgeBaseFailure || saved.checkoutOccupied
+        ? previous?.scan
+        : saved,
+  });
 }
 
 async function openCampaignLedger(
@@ -1278,27 +1291,14 @@ async function openCampaignLedger(
   const receipts = new Map<string, MultiscanHistory>();
   for (const [index, line] of lines.entries()) {
     if (!line) continue;
-    let receipt: MultiscanReceipt;
     try {
-      receipt = parseReceipt(line, campaignIds);
+      recordReceipt(line, campaignIds, receipts);
     } catch (cause) {
       throw new Error(
         `${path}:${index + 1}: ${errorMessage(cause)}. Restore a complete ledger backup that includes every committed attempt, or start a separate campaign in a new --output-dir.`,
         { cause },
       );
     }
-    // Older recovery preflights could fail before allocating their first attempt.
-    if (receipt.attempt === 0) continue;
-    const id = receipt.id.toLowerCase();
-    const previous = receipts.get(id);
-    receipts.set(id, {
-      maxAttempt: Math.max(previous?.maxAttempt ?? 0, receipt.attempt),
-      // Pre-scan failures reserve an attempt but leave the last scan recoverable.
-      scan:
-        receipt.knowledgeBaseFailure || receipt.checkoutOccupied
-          ? previous?.scan
-          : receipt,
-    });
   }
   // Bind repaired inputs only once every committed receipt is valid. An
   // incompatible manifest must likewise leave the interrupted tail intact.

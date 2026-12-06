@@ -488,6 +488,13 @@ describe("multiscan", () => {
       }),
       ...[
         ...[undefined, "1", 0, 1.5, 2 ** 53].map((attempt) => ({ attempt })),
+        {
+          status: "failed",
+          attempt: 0,
+          error: "interrupted",
+          policyFailed: undefined,
+          outputDir: join(paths.output, "artifacts", "repo", "attempt-0"),
+        },
         { id: " " },
         { id: " repo " },
         { id: "repo." },
