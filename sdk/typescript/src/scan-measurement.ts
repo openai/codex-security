@@ -29,9 +29,7 @@ export function combineMeasurements(
   pricingContext?: ScanPricingContext,
 ): ScanUsageMeasurement {
   const total = new TokenUsageSum();
-  for (const value of values) {
-    if (value.usage !== null) total.add(value.usage);
-  }
+  for (const value of values) total.add(value.usage);
   const usage = total.usage;
   const warnings = new Set(values.flatMap((value) => value.warnings ?? []));
   if (total.overflowed) warnings.add("token_usage_overflow");

@@ -206,9 +206,9 @@ export class TokenUsageSum {
     });
   }
 
-  add(next: ScanTokenUsage) {
+  add(next: ScanTokenUsage | null) {
     const previous = this.#total;
-    if (previous === "overflow") return null;
+    if (previous === "overflow" || next === null) return null;
     const usage = this.read(
       previous === null
         ? next

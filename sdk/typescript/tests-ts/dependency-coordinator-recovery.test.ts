@@ -1,3 +1,4 @@
+import { TokenUsageSum } from "../src/cost-model.js";
 import { expect, test } from "bun:test";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { readFileSync } from "node:fs";
@@ -15,13 +16,16 @@ const receipt = {
 
 async function investigate(
   scenario: string,
-  review?: (answer: string, tokens: number) => Promise<string | undefined>,
+  review?: (
+    answer: string,
+    tokens: number | null,
+  ) => Promise<string | undefined>,
 ) {
   await using repo = await scopedTemporaryDirectory("investigation-");
   await using state = await scopedTemporaryDirectory("state-");
   const stdout = capture();
   const evidence: unknown[] = [];
-  let tokens = 0;
+  const usage = new TokenUsageSum();
   const execution = runCodexSkillCommand(
     [fixture, repo.path, scenario],
     {
@@ -38,16 +42,15 @@ async function investigate(
         threadSource: "security_validation",
         cyberAccessProgram: "standard",
         ...(review && {
-          onCoordinatorAnswer: (text: string) => review(text, tokens),
+          onCoordinatorAnswer: (text: string) =>
+            review(text, usage.usage?.total_tokens ?? null),
         }),
         linkedEvidence: {
           async item(event) {
             const { item } = event["params"] as { item: { result?: unknown } };
             if (item.result) evidence.push(item.result);
           },
-          usage(value) {
-            tokens += value.total_tokens;
-          },
+          usage,
         },
       },
     },
@@ -130,8 +133,8 @@ for (const scenario of [
   });
 }
 
-test("successive corrections and their token deltas arrive on one coordinator thread", async () => {
-  const submissions: [string, number][] = [];
+test("successive corrections share one thread and retain exact token deltas until overflow", async () => {
+  const submissions: [string, number | null][] = [];
   const run = await investigate("feedback", async (text, tokens) => {
     submissions.push([text, tokens]);
     if (submissions.length < 5) return "Check citation " + submissions.length;
@@ -143,7 +146,7 @@ test("successive corrections and their token deltas arrive on one coordinator th
     ["Submission 2", 10],
     ["Submission 3", 15],
     ["Submission 4", 20],
-    ["Submission 5", 25],
+    ["Submission 5", null],
   ]);
   expect(run.threads).toEqual([start]);
   expect(run.prompts).toEqual([

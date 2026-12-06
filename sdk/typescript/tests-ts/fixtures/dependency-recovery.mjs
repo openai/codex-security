@@ -102,6 +102,8 @@ for await (const raw of createInterface({ input: process.stdin })) {
     log({ method, prompt });
     turnCount++;
     if (scenario === "feedback") {
+      const inputTokens =
+        turnCount === 5 ? Number.MAX_SAFE_INTEGER : turnCount * 4;
       activeTurn = "turn-" + turnCount;
       result(id, { turn: { id: activeTurn } });
       send({
@@ -109,7 +111,7 @@ for await (const raw of createInterface({ input: process.stdin })) {
         params: {
           threadId: "original-thread",
           tokenUsage: {
-            total: { inputTokens: turnCount * 4, outputTokens: turnCount },
+            total: { inputTokens, outputTokens: turnCount },
           },
         },
       });
