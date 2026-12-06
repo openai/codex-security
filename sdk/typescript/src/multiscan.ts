@@ -418,7 +418,7 @@ async function runCampaign(
       await resumePluginRoot(),
       options.signal,
     );
-    if (findings === undefined || !(await hasArtifacts(artifactOutput))) {
+    if (findings === undefined) {
       rejectedCompleted.add(artifactOutput);
       pending.push(task);
       continue;
@@ -445,16 +445,16 @@ async function runCampaign(
           );
         }
       } catch {}
-    }
-    if (receipt.status !== "failed" && receipt.warnings?.length) {
-      warnings.push({ repository: task.id, warnings: receipt.warnings });
-      for (const warning of receipt.warnings) {
-        notifyProgress(options, {
-          repository: task.id,
-          status: "completed",
-          attempt: receipt.attempt,
-          warning,
-        });
+      if (receipt.warnings?.length) {
+        warnings.push({ repository: task.id, warnings: receipt.warnings });
+        for (const warning of receipt.warnings) {
+          notifyProgress(options, {
+            repository: task.id,
+            status: "completed",
+            attempt: receipt.attempt,
+            warning,
+          });
+        }
       }
     }
     policyFailed ||=
@@ -1325,18 +1325,6 @@ async function readReceipts(
   return receipts;
 }
 
-async function hasArtifacts(path: string): Promise<boolean> {
-  try {
-    if (!(await lstat(path)).isDirectory()) return false;
-    for (const artifact of REQUIRED_ARTIFACTS) {
-      if (!(await lstat(join(path, artifact))).isFile()) return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function failsSeverityPolicy(
   findings: ScanResult["findings"],
   threshold: ScanSettings["failureSeverity"],
@@ -1356,7 +1344,12 @@ async function loadCompletedFindings(
       pluginRoot,
       signal,
     });
-    if (manifest.scan.status === "completed") return findings;
+    if (manifest.scan.status !== "completed") return;
+    if (!(await lstat(path)).isDirectory()) return;
+    for (const artifact of REQUIRED_ARTIFACTS) {
+      if (!(await lstat(join(path, artifact))).isFile()) return;
+    }
+    return findings;
   } catch (error) {
     signal?.throwIfAborted();
     if (error instanceof ContractSchemaError) throw error;

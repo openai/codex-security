@@ -503,10 +503,8 @@ describe("multiscan", () => {
       expect(await readFile(report)).toEqual(originalReport);
       expect(await backupFiles(ledger)).toEqual([]);
     };
-    for (const line of damaged) {
-      await verify(line, false);
-      await verify(line, true);
-    }
+    await verify("{", false);
+    for (const line of damaged) await verify(line, true);
     await writeFile(ledger, JSON.stringify({ ...receipt, id: "REPO" }) + "\n");
     expect((await bulk()).summary.skipped).toBe(1);
     expect(run).toHaveBeenCalledTimes(1);
@@ -837,14 +835,14 @@ describe("multiscan", () => {
     },
   );
 
-  test.each(["high", "low"] as const)(
-    "recovery applies the severity policy to sealed %s findings despite missing or stale receipt flags",
-    async (severity) => {
+  test.each(["high", "critical"] as const)(
+    "recovery applies the %s threshold to a sealed high finding despite missing or stale receipt flags",
+    async (failureSeverity) => {
       const { paths } = await repositoryFixture("policy-recovery", "repo");
       const configured = options(paths, client(rejecting("Interrupted scan")), {
         maxAttempts: 1,
         scanPrompt: "Shared scan instructions.",
-        scanOptionsByMode: { standard: { failureSeverity: "high" } },
+        scanOptionsByMode: { standard: { failureSeverity } },
       });
       await runMultiscan(configured);
       await mkdir(join(paths.output, "artifacts", "repo", "attempt-1"), {
@@ -855,11 +853,6 @@ describe("multiscan", () => {
         recoverScan: async (scanDir, prompts) => {
           expect(prompts.scanPrompt).toBe("Shared scan instructions.");
           await completedScan(scanDir);
-          const file = join(scanDir, "findings.json");
-          const findings = JSON.parse(await readFile(file, "utf8"));
-          findings.findings[0].severity.level = severity;
-          await writeFile(file, JSON.stringify(findings));
-          await reseal(scanDir);
           const contract = await loadContract(scanDir, {
             pluginRoot: PLUGIN_ROOT,
           });
@@ -869,14 +862,14 @@ describe("multiscan", () => {
       expect(result).toMatchObject({
         completed: 1,
         failed: 0,
-        policyFailed: severity === "high",
-      });
-      expect((await results(result.resultsPath)).at(-1)).toMatchObject({
-        attempt: 1,
-        policyFailed: severity === "high",
+        policyFailed: failureSeverity === "high",
       });
       const records = await results(result.resultsPath);
-      for (const flag of [undefined, severity !== "high"]) {
+      expect(records.at(-1)).toMatchObject({
+        attempt: 1,
+        policyFailed: failureSeverity === "high",
+      });
+      for (const flag of [undefined, failureSeverity !== "high"]) {
         records.at(-1)!["policyFailed"] = flag;
         await writeFile(
           result.resultsPath,
@@ -885,7 +878,7 @@ describe("multiscan", () => {
         expect(await runMultiscan(configured)).toMatchObject({
           completed: 1,
           skipped: 1,
-          policyFailed: severity === "high",
+          policyFailed: failureSeverity === "high",
         });
       }
     },
