@@ -43,7 +43,7 @@ export function patchCredentialKind(
   )
     return "file";
   const secret =
-    /(?:^|_)(?:TOKEN|PASSWORD|SECRET|CREDENTIALS?|AUTHORIZATION|(?:API|ACCESS|SECRET|PRIVATE|SOPS_AGE)_KEY|AUTH_SOCK|DOCKER_AUTH_CONFIG)(_FILE)?$/iu.exec(
+    /(?:^|_)(?:TOKEN|PAT|PASSWORD|SECRET|CREDENTIALS?|AUTHORIZATION|(?:API|ACCESS|SECRET|PRIVATE|SOPS_AGE)_KEY|AUTH_SOCK|DOCKER_AUTH_CONFIG)(_FILE)?$/iu.exec(
       name,
     );
   if (secret) return secret[1] ? "file" : "value";

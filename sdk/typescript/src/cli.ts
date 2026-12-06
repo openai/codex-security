@@ -2207,6 +2207,8 @@ async function windowsGitConfigRuntime(options: PluginPythonOptions) {
 function isPatchStartupOverride(name: string): boolean {
   return (
     isGitLoaderOverride(name) ||
+    // Kerberos profiles and GSS mechanism lists can both select native modules.
+    /^(?:KRB5_CONFIG|GSS_MECH_CONFIG)$/iu.test(name) ||
     /^OPENSSL_(?:CONF(?:_INCLUDE)?|MODULES|ENGINES)$/iu.test(name) ||
     /^(?:TCL_LIBRARY|TK_LIBRARY|TCLLIBPATH|TCL\d+[._]\d+_TM_PATH)$/iu.test(
       name,

@@ -751,6 +751,8 @@ test.each([
     const startup = {
       PYTHONPATH: directory,
       PYTHONNOUSERSITE: "0",
+      KRB5_CONFIG: "transport.conf",
+      GSS_MECH_CONFIG: "transport.mech",
       NODE_PATH: directory,
       BUNDLE_GEMFILE: join(directory, "Gemfile"),
       BUNDLE_PATH: directory,
