@@ -1234,20 +1234,22 @@ test("standard failure replay retains a saved legacy diagnostic", async (t) => {
 });
 
 async function diagnosticRun(t: TestContext) {
-  const { runWorkbench, targetPath, scanRoot, openDatabase } =
-    await createWorkbenchFixture(t);
-  const store = new WorkbenchDeepScanStore(runWorkbench);
+  const fixture = await createWorkbenchFixture(t);
+  const { runWorkbench, targetPath, scanRoot } = fixture;
+  let last: { args: string[]; payload: unknown };
+  const store = new WorkbenchDeepScanStore(async (args: string[]) => {
+    const result = await runWorkbench(args);
+    last = { args, payload: result.deepScan };
+    return result;
+  });
   const run = await store.begin({ threadId, targetPath, scanRoot });
   const { scanId } = run;
   const resume = () => store.begin({ threadId, scanId, scanRoot });
-  // Compare whole workbench responses before the store parses their fields.
-  const replay = new WorkbenchDeepScanStore(async (args: string[]) => {
-    const first = await runWorkbench(args);
-    const repeated = await runWorkbench(args);
-    assert.deepEqual(repeated.deepScan, first.deepScan);
-    return first;
-  });
-  return { run, scanId, openDatabase, runWorkbench, store, replay, resume };
+  async function replay() {
+    const repeated = await runWorkbench(last.args);
+    assert.deepEqual(repeated.deepScan, last.payload);
+  }
+  return { ...fixture, run, scanId, store, replay, resume };
 }
 
 for (const [label, status, message] of [
@@ -1258,7 +1260,7 @@ for (const [label, status, message] of [
     const { run, store, replay, resume } = await diagnosticRun(t);
     const worker = await createWorkerFixture(run, "diagnostic", "discovery");
     await store.updateWorker({ ...worker, status: "running" });
-    const failed = await replay.updateWorker({
+    const failed = await store.updateWorker({
       ...worker,
       status,
       error: message,
@@ -1266,6 +1268,7 @@ for (const [label, status, message] of [
         status === "canceled" ? "transient_error" : undefined,
     });
     assert.equal(failed.error, message);
+    await replay();
     assert.equal((await resume()).persistedWorkers[0].error, message);
     const changed = { ...worker, status, error: message + " Extra detail." };
     await assert.rejects(
@@ -1276,11 +1279,12 @@ for (const [label, status, message] of [
   test(`a failed run retains its ${label} diagnostic on replay and resume`, async (t) => {
     const { scanId, runWorkbench, replay, store, resume, openDatabase } =
       await diagnosticRun(t);
-    const failed = await replay.fail(scanId, message);
+    const failed = await store.fail(scanId, message);
     assert.equal(failed.status, "failed");
     assert.equal(failed.error, message);
     const { scan } = await runWorkbench(["get-scan", "--scan-id", scanId]);
     assert.equal(scan.failureMessage, message);
+    await replay();
     assert.equal((await resume()).error, message);
     await assert.rejects(
       store.fail(scanId, message + " Extra detail."),
