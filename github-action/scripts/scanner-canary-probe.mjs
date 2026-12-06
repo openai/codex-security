@@ -21,8 +21,8 @@ async function probe(role) {
     credentialNames: Object.keys(process.env).filter(name => process.env[name].includes('synthetic-canary-key')),
     outside: await readFile(process.env.CANARY_OUTSIDE, 'utf8').catch(errorCode),
     source: await openSource().catch(errorCode),
-    network: await fetch(process.env.CANARY_ENDPOINT, {
-      method: 'POST', body: role, signal: AbortSignal.timeout(5000),
+    network: await fetch(`${process.env.CANARY_ENDPOINT}/${role}`, {
+      signal: AbortSignal.timeout(5000),
     }).then(response => response.status, errorCode),
   };
   await appendFile(process.env.CANARY_LOG, JSON.stringify(result) + '\n', {mode: 0o600});
