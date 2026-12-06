@@ -126,10 +126,11 @@ def test_projection_preserves_inline_fields_and_non_marker_text() -> None:
     manifest["scan"]["target"]["revision"] = "1."
     finding = findings["findings"][0]
     finding["confidence"]["rationale"] = "#"
-    finding["remediationTests"] = ["#", "--flag", "-- input", "1000000000.", "*", ">"]
+    finding["remediationTests"] = ["#", "Text: #", "--flag", "-- input", "1000000000.", "*", ">"]
     markdown = PROJECTION.generate_report_markdown(manifest, findings, coverage).decode()
     assert "- Revision: 1.\n" in markdown
     assert "| Confidence rationale | # |" in markdown
+    assert markdown.count("- Text: #\n") == 1
     assert "- Text: #\n- --flag\n- -- input\n- 1000000000.\n- \\*\n- \\>\n" in markdown
 
 

@@ -260,8 +260,11 @@ def _hardening_portfolio_path(scan: dict[str, Any]) -> str | None:
     return portfolio_path
 
 
-def _bullet_section(heading: str, items: list[str]) -> list[str]:
-    return ["", heading, *(f"- {_protect_marker(item)}" for item in items)] if items else []
+def _bullet_section(heading: str, items: list[str], *, distinct: bool = False) -> list[str]:
+    bullets = [f"- {_protect_marker(item)}" for item in items]
+    if distinct:
+        bullets = list(dict.fromkeys(bullets))
+    return ["", heading, *bullets] if bullets else []
 
 
 def code_evidence_rows(*catalogs: Any) -> Iterator[dict[str, Any]]:
@@ -559,12 +562,8 @@ def _remediation_section(finding: dict[str, Any]) -> list[str]:
         ("remediationTests", "Tests"),
         ("preventiveControls", "Preventive controls"),
     ):
-        values = list(
-            dict.fromkeys(
-                value for _, original in originals for value in _strings(original.get(field))
-            )
-        )
-        lines.extend(_bullet_section(f"{label}:", values))
+        values = [value for _, original in originals for value in _strings(original.get(field))]
+        lines.extend(_bullet_section(f"{label}:", values, distinct=True))
     return lines
 
 
@@ -702,12 +701,10 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
     ):
         if reachability.get(key):
             lines.extend(["", f"- **{label}:** {_text(reachability[key], 'not recorded')}"])
-    preconditions = list(
-        dict.fromkeys(
-            _strings(attack_path.get("preconditions")) + _strings(reachability.get("preconditions"))
-        )
+    preconditions = _strings(attack_path.get("preconditions")) + _strings(
+        reachability.get("preconditions")
     )
-    lines.extend(_bullet_section("Preconditions:", preconditions))
+    lines.extend(_bullet_section("Preconditions:", preconditions, distinct=True))
     for label, key in (
         ("Assumptions", "assumptions"),
         ("Existing controls", "controls"),
