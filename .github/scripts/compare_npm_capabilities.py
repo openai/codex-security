@@ -322,13 +322,21 @@ def capability_map(value: object) -> dict:
     return value
 
 
-def manifest_capabilities(manifest: dict) -> dict:
+def manifest_capabilities(snapshot: dict) -> dict:
+    manifest = snapshot["manifest"]
     scripts = manifest.get("scripts", {})
     if not isinstance(scripts, dict) or len(scripts) > MAX_CAPABILITY_ENTRIES:
         raise ValueError("Malformed or oversized manifest scripts")
     lifecycle = capability_map(
         {key: scripts[key] for key in LIFECYCLE if key in scripts}
     )
+    if (
+        "binding.gyp" in snapshot["digests"]
+        and manifest.get("gypfile") is not False
+        and not scripts.get("preinstall")
+        and not scripts.get("install")
+    ):
+        lifecycle["install"] = "node-gyp rebuild"
     bins = manifest.get("bin", {})
     if isinstance(bins, str):
         bins = {manifest["name"]: bins}
@@ -355,7 +363,7 @@ def compare(old: dict, new: dict) -> dict:
     a, b = old["manifest"], new["manifest"]
     if a["name"] != b["name"]:
         raise ValueError("Package identity changed")
-    old_caps, new_caps = manifest_capabilities(a), manifest_capabilities(b)
+    old_caps, new_caps = manifest_capabilities(old), manifest_capabilities(new)
 
     def added_signals(before, after):
         return [after[k] for k in sorted(after.keys() - before.keys())]

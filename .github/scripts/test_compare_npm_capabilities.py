@@ -54,6 +54,24 @@ def inspect(data, version="1.0.0"):
 
 
 class CapabilityReviewTests(unittest.TestCase):
+    def test_reports_effective_native_install_hook(self):
+        old = inspect(archive(manifest()))
+        for filename, fields, expected in (
+            ("binding.gyp", {}, "node-gyp rebuild"),
+            ("nested/binding.gyp", {}, None),
+            ("binding.gyp", {"gypfile": False}, None),
+            ("binding.gyp", {"scripts": {"preinstall": "prepare"}}, None),
+            ("binding.gyp", {"scripts": {"install": "custom"}}, "custom"),
+        ):
+            with self.subTest(filename=filename, fields=fields):
+                new = inspect(
+                    archive(manifest(**fields), record(f"package/{filename}"))
+                )
+                hooks = review.compare(old, new)["manifest_changes"].get(
+                    "lifecycle", {}
+                )
+                self.assertEqual(hooks.get("install", {}).get("new"), expected)
+
     def test_reports_changes_with_source_locations_and_lifecycle_hooks(self):
         old = inspect(archive(manifest(), record("package/index.js", b"process.env.A")))
         scripts = {"postinstall": "node setup.js", "prepublish": "build"}
