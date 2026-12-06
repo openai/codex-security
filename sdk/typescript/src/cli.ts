@@ -256,7 +256,6 @@ import {
   type JsonValue,
 } from "./config.js";
 import { formatUsd, type ScanCost } from "./cost.js";
-import { batchScanBudget } from "./batch-cost.js";
 import {
   formatScanCost,
   formatScanCostTokens,
@@ -6909,10 +6908,7 @@ export async function main(
                       currentDirectory,
                       dependencies.environment,
                     );
-                    const budget = batchScanBudget(
-                      prompts.reserveResumeBudget(),
-                      recipe,
-                    );
+                    const budget = prompts.reserveResumeBudget(recipe);
                     const security = dependencies.createSecurity({
                       pluginPath: options.pluginPath,
                       pythonPath: options.python,

@@ -120,7 +120,9 @@ export interface MultiscanOptions extends ScanPromptSettings {
     prompts: ScanPromptSettings &
       Pick<ScanOptions, "onMeasurement" | "onTelemetry"> & {
         /** Reserve budget only when resuming execution of a saved scan. */
-        reserveResumeBudget: () => number | undefined;
+        reserveResumeBudget: (
+          settings: Parameters<typeof batchScanBudget>[1],
+        ) => ReturnType<typeof batchScanBudget>;
         knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
         /** @internal Preserve correlation when the resumed SDK has no saved binding. */
         telemetryContext?: { operationId: string; parentAttemptId?: string };
@@ -556,6 +558,13 @@ async function runCampaign(
         };
         let threatModelPath: string | null | undefined;
         let exhaustedBudget = false;
+        const startAttempt = (maxCostUsd: number | undefined) =>
+          notifyProgress(options, {
+            repository: task.id,
+            attempt,
+            status: "started",
+            maxCostUsd,
+          });
         const reserveBudget = () => {
           if (!pool) return undefined;
           try {
@@ -601,18 +610,17 @@ async function runCampaign(
               );
               if (retained !== undefined) protectedRoot = retainedCheckout;
               attemptedResume = true;
-              notifyProgress(options, {
-                repository: task.id,
-                attempt,
-                status: "started",
-              });
               if (knowledge?.failure !== undefined) {
                 knowledgeBaseFailure = true;
                 throw knowledge.failure.error;
               }
               result = await options.recoverScan(scanDir, {
                 ...options,
-                reserveResumeBudget: reserveBudget,
+                reserveResumeBudget(settings) {
+                  const resumed = batchScanBudget(reserveBudget(), settings);
+                  startAttempt(resumed.maxCostUsd);
+                  return resumed;
+                },
                 knowledgeBaseSnapshot: knowledge?.snapshot,
                 ...observers,
                 ...(operationId === undefined
@@ -627,12 +635,7 @@ async function runCampaign(
             const maxCostUsd = reserveBudget() ?? budget.maxCostUsd;
             if (options.recoverScan !== undefined) attempt = nextAttempt();
             scanDir = join(artifactRoot, `attempt-${attempt}`);
-            notifyProgress(options, {
-              repository: task.id,
-              attempt,
-              status: "started",
-              maxCostUsd,
-            });
+            startAttempt(maxCostUsd);
             if (options.recoverScan === undefined)
               await validateOutputDir(scanDir);
             if (knowledge?.failure !== undefined) {
