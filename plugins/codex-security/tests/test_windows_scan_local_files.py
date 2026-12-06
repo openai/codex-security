@@ -439,7 +439,11 @@ def test_root_probe_distinguishes_path_changes_from_storage_errors(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires native Win32 file APIs")
-@pytest.mark.parametrize("name", ["a" * 255, ".0123456789abcdef.tmp"])
+@pytest.mark.parametrize(
+    "name",
+    ["界" * 255, ".0123456789abcdef.tmp", ".0123456789ABCDEF.TMP"],
+    ids=["long-unicode-name", "exact-collision", "case-insensitive-collision"],
+)
 def test_stage_and_replace_valid_artifact_names(tmp_path, monkeypatch, name):
     monkeypatch.setattr(WINDOWS_FILES.secrets, "token_hex", lambda _: "0123456789abcdef")
     destination = Path(WINDOWS_FILES._extended_path(tmp_path / name))
