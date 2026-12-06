@@ -3054,6 +3054,11 @@ and set `BUNDLE_GEMFILE` to its absolute Gemfile path before loading
 parents for a Gemfile, and hosting clients run in the checkout.
 They point `ZDOTDIR` at the system null device so Zsh wrappers skip user startup
 files such as `~/.zshenv`. Put required settings in the trusted wrapper.
+R wrappers start with `RHOME` and inherited `R_*` settings cleared. The CLI
+points `R_ENVIRON_USER` and `R_PROFILE_USER` at the null device so R skips
+`.Renviron` and `.Rprofile` in the checkout and home directory.
+Kerberos and GSS use the installed configuration. The CLI clears
+`KRB5_CONFIG` and `GSS_MECH_CONFIG` before launching host commands.
 On all platforms they clear `OPENSSL_CONF`, `OPENSSL_CONF_INCLUDE`,
 `OPENSSL_MODULES`, and `OPENSSL_ENGINES` so host tools use their default
 OpenSSL configuration and module directories. Configure required cryptographic
@@ -3135,6 +3140,11 @@ and `rclone/rclone.conf` under `XDG_CONFIG_HOME` or Windows `APPDATA`.
 Set `RCLONE_CONFIG` to protect a custom path, including a portable config
 beside the rclone executable. Delegates lose that selector, `RCLONE_CONFIG_PASS`,
 `RCLONE_PASSWORD_COMMAND`, and recognized rclone key and password settings.
+For Vault, the rules cover `~/.vault-token`, its temporary file, and the files
+selected by `VAULT_CLIENT_CERT` and `VAULT_CLIENT_KEY`. For Kerberos, they
+cover file caches, directory collections and keytabs selected by `KRB5CCNAME`,
+`KRB5_KTNAME` and `KRB5_CLIENT_KTNAME`. Git delegates drop those selectors and
+personal access token variables such as `AZURE_DEVOPS_EXT_PAT`.
 Additional protected locations include Git Credential Manager’s plaintext
 store and token caches, SOPS age identities, AWS CLI role, login and SSO
 caches, and Azure CLI token files. Package-manager rules cover credential

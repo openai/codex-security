@@ -18,7 +18,7 @@ export function patchCredentialKind(
 ): "file" | "value" | "kerberos" | undefined {
   if (/^KRB5(?:CCNAME|_(?:CLIENT_)?KTNAME)$/iu.test(name)) return "kerberos";
   if (
-    /^(?:GIT_(?:PROXY_)?SSL_(?:KEY|CERT)|NETRC|MYSQL_TEST_LOGIN_FILE|PG(?:PASSFILE|SERVICEFILE|SSLCERT|SSLKEY))$/iu.test(
+    /^(?:(?:GIT_(?:PROXY_)?SSL|VAULT_CLIENT)_(?:KEY|CERT)|NETRC|MYSQL_TEST_LOGIN_FILE|PG(?:PASSFILE|SERVICEFILE|SSLCERT|SSLKEY))$/iu.test(
       name,
     ) ||
     /^(?:RATTLER_AUTH_FILE|ANACONDA_CONFIG_TOML|ANACONDA_(?:AUTH|CLOUD)_KEYRING_PATH)$/iu.test(
