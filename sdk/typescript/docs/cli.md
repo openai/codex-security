@@ -284,12 +284,10 @@ comparisons, and deduplication preserve that selection. Relative helper paths an
 `auth.cwd` resolve from `CODEX_HOME` (default `~/.codex`). Comparisons and reviews
 also honor the selected command provider in that home's `config.toml`.
 
-To check a native profile, run its scan command with `--dry-run --json`.
-Check `modelProvider`, `model` and the credential variable in
-`authentication.source` when using an environment key. This checks local
-selection. To exercise streaming and namespaced tools, use a small repository
-you can share with the provider, remove `--dry-run` and add `--full-output`.
-Check that `data.manifest.scan.status` is `completed` and open `data.reportPath`.
+`--dry-run --json` shows the selected `modelProvider`, `model` and
+`authentication.source`. To test streaming and namespaced tools on a small
+repository you can share, replace `--dry-run` with `--full-output`. Check for
+`completed` in `data.manifest.scan.status` and open `data.reportPath`.
 
 For OrcaRouter, save this profile in `$CODEX_HOME/orcarouter.config.toml`
 (default `~/.codex/orcarouter.config.toml`), then run
@@ -334,6 +332,7 @@ For MartLLM, save this profile in `$CODEX_HOME/martllm.config.toml`
 ```toml
 model_provider = "martllm"
 model = "deepseek/deepseek-v4.1-flash"
+web_search = "disabled"
 
 [model_providers.martllm]
 name = "MartLLM"
