@@ -255,6 +255,45 @@ test("archive members keep separate identities and point to the outer checkout f
   );
 });
 
+test("Grype Java archive coordinates survive changes in report format", () => {
+  const java = (location: Record<string, string>, virtualPath?: string) =>
+    findingFor({
+      vulnerability: { id: "CVE-2099-0001" },
+      artifact: {
+        type: "java-archive",
+        name: "parser",
+        locations: [location],
+        metadata: {
+          virtualPath,
+          pomGroupID: "org.example",
+          pomArtifactID: "parser",
+        },
+      },
+    });
+  const path = "dist/app.war";
+  const legacy = "dist/app.war:lib/a.jar:b.jar";
+  const fullPath = "dist/app.war!/lib/a.jar!/b.jar";
+  const modern = java({ path, fullPath });
+  expect(modern.evidence.packages![0]).toMatchObject({
+    ecosystem: "maven",
+    name: "org.example:parser",
+  });
+  for (const copy of [
+    java({ path }, legacy + ":org.example:parser"),
+    java({ path: "/build/" + path, accessPath: "/" + legacy }),
+    java({ path: "/build/" + path, accessPath: "/" + fullPath }),
+  ]) {
+    expect(copy.source_finding_id).toBe(modern.source_finding_id);
+    expect(copy.evidence.locations).toEqual([{ path, line: null }]);
+  }
+  expect(
+    java({ path }, "dist/app.war:lib/other.jar").source_finding_id,
+  ).not.toBe(modern.source_finding_id);
+  expect(
+    java({ path }, "dist/app.war:org.example:parser").source_finding_id,
+  ).toBe(java({ path }).source_finding_id);
+});
+
 test("keeps distinct Maven groups for the same short artifact name and advisory", () => {
   const native = match();
   const rows = ["org.first", "org.second"].map((group) => ({

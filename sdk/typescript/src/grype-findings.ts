@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import { CodexSecurityError } from "./errors.js";
 import type { ExternalFindings } from "./external-findings.js";
 import { validateExternalEvidence } from "./external-import-contract.js";
@@ -29,12 +30,21 @@ function parseMatch(value: unknown, directory: boolean) {
   const advisory = requiredText(vulnerability["id"], "Grype vulnerability id");
   const artifactName = requiredText(artifact["name"], "Grype artifact name");
   const purl = text(artifact["purl"]);
-  const name = parsePackageUrl(purl)?.name ?? artifactName;
+  const metadata = asRecord(artifact["metadata"]);
+  const group = text(metadata?.["pomGroupID"]);
+  const artifactId = text(metadata?.["pomArtifactID"]);
+  const coordinate = group && artifactId ? group + ":" + artifactId : null;
+  const name = parsePackageUrl(purl)?.name ?? coordinate ?? artifactName;
   const ecosystem =
     purl?.match(/^pkg:([a-z][a-z\d.+-]*)\//iu)?.[1]?.toLowerCase() ??
+    (coordinate ? "maven" : null) ??
     text(artifact["language"]) ??
     text(artifact["type"]);
-  const { paths, coordinates } = artifactLocations(artifact, directory);
+  const { paths, coordinates } = artifactLocations(
+    artifact,
+    directory,
+    coordinate,
+  );
   const architecture =
     text(artifact["architecture"]) ??
     URL.parse(purl ?? "")?.searchParams.get("arch");
@@ -68,9 +78,38 @@ function parseMatch(value: unknown, directory: boolean) {
   };
 }
 
-function artifactLocations(artifact: NativeRecord, directory: boolean) {
+// Older Syft Java catalogers appended ":entry" to the access path of the
+// outer archive. Its directory prefix can differ from the resolved path.
+function archiveSuffix(
+  path: string | null,
+  nested: string | null,
+  java: boolean,
+): string {
+  if (!path || !nested || posix.join("/", nested) === posix.join("/", path))
+    return "";
+  const basename = posix.basename(path);
+  for (const separator of java ? ["!/", ":"] : ["!/"]) {
+    if (nested.startsWith(path + separator)) return nested.slice(path.length);
+    const index = ("/" + nested).indexOf("/" + basename + separator);
+    if (index >= 0) return nested.slice(index + basename.length);
+  }
+  return "";
+}
+
+function artifactLocations(
+  artifact: NativeRecord,
+  directory: boolean,
+  coordinate: string | null,
+) {
   const paths = new Set<string>();
   const coordinates = new Set<string>();
+  // Grype 0.80 serialized only coordinates, leaving Java members in
+  // metadata.virtualPath. Shaded entries append their Maven coordinate.
+  const metadata = asRecord(artifact["metadata"]);
+  let virtualPath = text(metadata?.["virtualPath"]);
+  if (coordinate && virtualPath?.endsWith(":" + coordinate))
+    virtualPath = virtualPath.slice(0, -coordinate.length - 1);
+  const java = artifact["type"] === "java-archive" || !!virtualPath;
   for (const value of array(
     artifact["locations"] ?? [],
     "Grype artifact locations",
@@ -78,13 +117,13 @@ function artifactLocations(artifact: NativeRecord, directory: boolean) {
     const location = record(value, "Grype location");
     const raw = text(location["path"]);
     let access = text(location["accessPath"]);
-    // Syft's path names the outer file. fullPath and accessPath can extend
-    // it with !/member segments. Preserve literal !/ in the outer name.
-    const full = text(location["fullPath"]) ?? access;
-    const member =
-      raw && full?.startsWith(raw + "!/") ? full.slice(raw.length) : "";
-    if (member && access?.endsWith(member))
-      access = access.slice(0, -member.length);
+    const full = text(location["fullPath"]);
+    const suffix = archiveSuffix(raw, full ?? access ?? virtualPath, java);
+    if (suffix && access?.endsWith(suffix))
+      access = access.slice(0, -suffix.length);
+    const member = suffix.startsWith(":")
+      ? suffix.replaceAll(":", "!/")
+      : suffix;
     const path = directory
       ? (repositoryFilePath(raw) ??
         repositoryFilePath(access?.replace(/^\//u, "")))
