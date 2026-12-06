@@ -262,10 +262,9 @@ def _indexed_findings(
             occurrences,
             key=lambda row: (timestamp_key(row["created_at"]), row["occurrence_id"]),
         )
-        finding_id = latest["finding_id"]
         if (
             finding_id_sha256 is not None
-            and hashlib.sha256(finding_id.encode("utf-8")).hexdigest() != finding_id_sha256
+            and hashlib.sha256(latest["finding_id"].encode()).hexdigest() != finding_id_sha256
         ):
             continue
         decision = max(
