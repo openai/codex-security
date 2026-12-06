@@ -73,7 +73,6 @@ export interface ParentScanState {
 }
 
 export interface CoordinatorOptions {
-  initialRequest?: AbortSignal;
   run: DeepScanRunState;
   store: DeepScanStore;
   executor: CodexWorkerExecutor;
@@ -173,10 +172,9 @@ export class DeepScanCoordinator {
     this.terminalResult = Promise.withResolvers<DeepScanRunState>();
   }
 
-  start(): void {
+  start(initialRequest?: AbortSignal): void {
     if (this.started) return;
     this.started = true;
-    const { initialRequest } = this.options;
     const onAbort = () => {
       if (this.terminal) return;
       // The MCP SDK stringifies the reason, prefixing an Error with "Error: ".

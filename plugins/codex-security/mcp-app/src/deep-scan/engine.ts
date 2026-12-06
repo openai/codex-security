@@ -35,6 +35,7 @@ export function startDeepScanEngine(options: {
   const { run, runWorkbench, pluginRoot, threadId, handoffClaimToken } =
     options;
   return startOrJoinDeepScanCoordinator({
+    initialRequest: options.initialRequest,
     run,
     registry: options.registry,
     options: {
@@ -60,7 +61,6 @@ export function startDeepScanEngine(options: {
       pluginRoot,
       log: options.log,
       onStart: options.onStart,
-      initialRequest: options.initialRequest,
       handoffClaimToken,
       threadId,
       checkFreshTarget: (state, signal) =>
