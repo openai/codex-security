@@ -275,9 +275,7 @@ test.each(["returned", "matches", "no_match"] as const)(
   async (result) => {
     const gap = "No evidence from the configured sources.";
     const input = report([]);
-    const batch = repositoryBatch({ ...input, limitations: [gap] });
-    const searches = batch.vulnerabilities[0]!.analyses[0]!.coverage!.searches;
-    const failed: (typeof searches)[number] = {
+    const failed: (typeof input.searches)[number] = {
       source: "builds",
       tool: "MCP startup",
       scope: [],
@@ -289,7 +287,7 @@ test.each(["returned", "matches", "no_match"] as const)(
       evidenceReferences: [],
     };
     const lookup = { ...failed, tool: "lookup", details: [] };
-    searches.push(
+    input.searches.push(
       { ...failed, details: ["Earlier startup failure."] },
       failed,
       {
@@ -301,6 +299,8 @@ test.each(["returned", "matches", "no_match"] as const)(
       },
       { ...lookup, result: "unknown", completeness: "error" },
     );
+    const batch = repositoryBatch({ ...input, limitations: [gap] });
+    const original = structuredClone(input.searches);
     const first = terminalSummary(reviewedBatch(input.cve, batch));
     expect(first).toContain(gap);
     expect(first.split("builds · unavailable at startup")).toHaveLength(2);
@@ -308,11 +308,9 @@ test.each(["returned", "matches", "no_match"] as const)(
     expect(first).toContain("Startup failed.");
     expect(first).toContain("deployments · skipped · No lookup.");
 
-    const later = repositoryBatch(input);
-    later.vulnerabilities[0]!.analyses[0]!.coverage!.searches.push({
-      ...lookup,
-      result,
-      completeness: "unknown",
+    const later = repositoryBatch({
+      ...input,
+      searches: [{ ...lookup, result, completeness: "unknown" }],
     });
     const raw = await runPreparedAnalyzers(
       [
@@ -333,7 +331,7 @@ test.each(["returned", "matches", "no_match"] as const)(
     expect(blocked).not.toContain("builds");
     expect(blocked).toContain("deployments · skipped · No lookup.");
     expect(raw.vulnerabilities[0]!.analyses[0]!.coverage!.searches).toEqual(
-      searches,
+      original,
     );
   },
 );
