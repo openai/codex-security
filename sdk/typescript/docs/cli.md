@@ -342,8 +342,8 @@ tool calling and streaming. Verification covered profile loading and a request t
 a local Responses endpoint.
 See [Opper's Codex setup guide](https://docs.opper.ai/integrations/coding-agents/codex).
 
-For MartLLM, save this profile in `$CODEX_HOME/martllm.config.toml`
-(default `~/.codex/martllm.config.toml`):
+To try MartLLM, save this profile in `$CODEX_HOME/martllm.config.toml`
+(default `~/.codex/martllm.config.toml`).
 
 ```toml
 model_provider = "martllm"
@@ -356,11 +356,11 @@ wire_api = "responses"
 env_key = "MARTLLM_API_KEY"
 ```
 
-Set `MARTLLM_API_KEY` in your environment and run
-`codex-security scan . --codex 'profile="martllm"'`. The example model handled a
-shell tool call over the Responses API. A full scan also requires support for
-Codex Security's namespaced completion tool, which has yet to be verified on MartLLM.
-See [MartLLM's Codex setup guide](https://martllm.com/docs/codex).
+Set `MARTLLM_API_KEY` and check the selected model and credential with
+`codex-security scan . --codex 'profile="martllm"' --dry-run`. Profile selection
+passed this check. Omit `--dry-run` to try a full scan, which requires streaming
+and namespaced completion tools. Live scan completion with this model remains
+unverified. [MartLLM setup](https://martllm.com/docs/codex)
 
 ### xAI Responses API through a local gateway
 
