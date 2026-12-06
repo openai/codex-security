@@ -2775,10 +2775,7 @@ def build_sarif_projection(
     manifest, findings, coverage, _ = _read_sealed_scan(scan_dir, schema_dir, "SARIF projection")
     sarif = build_sarif(manifest, findings, source_root)
     execution_successful = manifest["scan"]["status"] == "completed"
-    messages = [item["reason"] for item in coverage["deferred"]]
-    for warning in manifest["scan"].get("warnings", []):
-        if warning not in messages:
-            messages.append(warning)
+    messages = report_projection.review_warnings(manifest, coverage)
     if not execution_successful or messages:
         run = sarif["runs"][0]
         run["invocations"] = [
@@ -2929,7 +2926,7 @@ def build_findings_export(
     if export_format == "json":
         return findings_bytes
     if export_format == "html":
-        return report_projection.build_html_projection(manifest, findings)
+        return report_projection.build_html_projection(manifest, findings, coverage)
     if export_format == "servicenow-avit":
         if avit_template is None:
             raise ContractError("--export-format servicenow-avit requires --avit-template")

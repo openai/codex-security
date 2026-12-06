@@ -905,6 +905,17 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertNotIn('<img src="x"', html)
         self.assertIn("src/&lt;b&gt;.py:7-9", html)
 
+    def test_html_export_preserves_warnings_for_completed_scan_without_findings(self) -> None:
+        self.findings["findings"] = []
+        reason = "Review of <route> is pending."
+        self.coverage["deferred"] = [{"id": "review", "reason": reason}]
+        self.manifest["scan"]["warnings"] = [reason, "Source unavailable."]
+        self.write_sealed_scan()
+        report = FINALIZER.build_findings_export(self.scan_dir, "html").decode()
+        self.assertEqual(report.count("<li>Review of &lt;route&gt; is pending.</li>"), 1)
+        self.assertIn("<li>Source unavailable.</li>", report)
+        self.assertIn("0 findings", report)
+
     def test_html_export_distinguishes_empty_stopped_scans(self) -> None:
         self.findings["findings"] = []
         for status in ("completed", "failed", "interrupted", "canceled"):

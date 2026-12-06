@@ -482,6 +482,22 @@ def _level_mix(findings: list[dict[str, Any]], field: str, order: dict[str, int]
     return ", ".join(f"{level}: {counts[level]}" for level in order if counts[level]) or "none"
 
 
+def review_warnings(manifest: dict[str, Any], coverage: dict[str, Any]) -> list[str]:
+    """Collect deferred work and scan diagnostics for exported reports."""
+    messages = [item["reason"] for item in coverage["deferred"]]
+    for warning in manifest["scan"].get("warnings", []):
+        if warning not in messages:
+            messages.append(warning)
+    return messages
+
+
+def _empty_findings_message(scan: dict[str, Any], note: str = "") -> str:
+    if scan.get("status") in {"failed", "canceled", "interrupted"}:
+        message = note or "No findings were retained before the scan stopped."
+        return message + " The scan did not complete. No vulnerability conclusion can be drawn."
+    return note or "No findings were reported."
+
+
 def primary_finding_location(finding: dict[str, Any]) -> dict[str, Any]:
     return next(
         (location for location in finding["locations"] if location.get("role") == "root_control"),
@@ -981,20 +997,8 @@ def build_report_markdown(
             else:
                 lines.extend(["", *_finding_section(number, finding)])
     else:
-        stopped = manifest.get("scan", {}).get("status") in {
-            "failed",
-            "canceled",
-            "interrupted",
-        }
         heading = "### No reportable findings" if informational_note else "### No findings"
-        message = informational_note or (
-            "No findings were retained before the scan stopped."
-            if stopped
-            else "No findings were reported."
-        )
-        if stopped:
-            message += " The scan did not complete. No vulnerability conclusion can be drawn."
-        lines.extend([heading, "", message])
+        lines.extend([heading, "", _empty_findings_message(scan, informational_note)])
     if hardening_portfolio_path is not None:
         lines.extend(
             [
@@ -1075,7 +1079,9 @@ def build_report_markdown(
     return "\n".join(lines).rstrip() + "\n"
 
 
-def build_html_projection(manifest: dict[str, Any], findings: dict[str, Any]) -> bytes:
+def build_html_projection(
+    manifest: dict[str, Any], findings: dict[str, Any], coverage: dict[str, Any]
+) -> bytes:
     """Render a standalone HTML export from a validated, sealed scan."""
     scan = manifest["scan"]
     heading = "Codex Security findings — " + escape(scan["target"]["displayName"])
@@ -1113,12 +1119,12 @@ def build_html_projection(manifest: dict[str, Any], findings: dict[str, Any]) ->
             f"{description}</dl></article>"
         )
     if not items:
-        message = (
-            "No findings were reported."
-            if scan["status"] == "completed"
-            else "No findings were retained before the scan stopped. No vulnerability conclusion can be drawn."
-        )
-        rows.append(f'<tr><td colspan="3">{message}</td></tr>')
+        rows.append(f'<tr><td colspan="3">{_empty_findings_message(scan)}</td></tr>')
+    warnings = "".join(
+        f"<li>{escape(message)}</li>" for message in review_warnings(manifest, coverage)
+    )
+    if warnings:
+        warnings = f"<aside><h2>Review warnings</h2><ul>{warnings}</ul></aside>"
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1129,7 +1135,8 @@ def build_html_projection(manifest: dict[str, Any], findings: dict[str, Any]) ->
 </head>
 <body>
 <header><h1>{heading}</h1><p>{meta}</p>
-<p>This sealed snapshot excludes triage status and review coverage.</p><p>{summary}</p></header>
+<p>This sealed snapshot excludes triage status and detailed review coverage.</p><p>{summary}</p></header>
+{warnings}
 <table>
 <thead><tr><th>Severity</th><th>Finding</th><th>Location</th></tr></thead>
 <tbody>{"".join(rows)}</tbody>
