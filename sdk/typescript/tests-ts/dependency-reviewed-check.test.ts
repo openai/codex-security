@@ -25,8 +25,8 @@ import {
   dependencyAgentPrompt,
   evidencePreviews,
 } from "../src/exploitability/investigation-session";
-import { renderDependencyReport } from "../src/exploitability/report/renderer";
 import { prepareDependencyReport } from "../src/exploitability/report/model";
+import { renderDependencyReport } from "../src/exploitability/report/renderer";
 import { renderDependencyReportMarkdown } from "../src/exploitability/report/text";
 import {
   runPreparedAnalyzers,

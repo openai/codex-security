@@ -168,8 +168,13 @@ test("saved legacy traces group omissions once across search details and limitat
         "2 structural trace entries and 1 text match groups.",
       ],
     }),
+    partialSearch({
+      tool: "trace-code",
+      details: ["Source search omission: path=a.test.ts"],
+    }),
   );
   const summary = summarizeDependencyReport(prepareDependencyReport(raw));
+  expect(summary).not.toContain("3 source search omissions");
   expect(summary.split(aggregate)).toHaveLength(2);
   expect(summary.split(gap)).toHaveLength(2);
   expect(summary.split("src/caller.ts")).toHaveLength(2);
