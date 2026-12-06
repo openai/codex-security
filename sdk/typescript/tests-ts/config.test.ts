@@ -1378,17 +1378,13 @@ test("HF defaults disable hosted search without overriding explicit settings", a
 
 test("native Hugging Face gateways keep their declared authentication", async () => {
   const base_url = "https://custom.example.test/v1";
-  for (const credentials of [
-    {},
-    { env_key: "HF_TOKEN" },
-    { env_key: "CUSTOM_TOKEN" },
-  ] as const) {
-    const provider = {
+  for (const key of [undefined, "HF_TOKEN", "CUSTOM_TOKEN"]) {
+    const provider: JsonObject = {
       name: "Custom gateway",
       base_url,
       wire_api: "responses",
-      ...credentials,
     };
+    if (key) provider["env_key"] = key;
     const config = await mergedCodexConfig({
       codexOverrides: {
         model_provider: "huggingface",
@@ -1396,8 +1392,29 @@ test("native Hugging Face gateways keep their declared authentication", async ()
       },
     });
     expect(config["model_providers"]).toEqual({ huggingface: provider });
-    expect(scanProviderEnvKey(config)).toBe(
-      "env_key" in credentials ? credentials.env_key : undefined,
-    );
+    expect(scanProviderEnvKey(config)).toBe(key);
   }
 });
+
+test.each([
+  "model_providers.huggingface.base_url",
+  "model_providers.huggingface",
+  " model_providers.huggingface.base_url ",
+  "model_providers=",
+])(
+  "rejects an ambiguous Hugging Face override %s before launch",
+  async (key) => {
+    const selected = {
+      model_provider: "huggingface",
+      [key]: "https://custom.example.test/v1",
+    };
+    for (const codexOverrides of [
+      selected,
+      { profile: "review", profiles: { review: selected } },
+    ] as JsonObject[]) {
+      await expect(mergedCodexConfig({ codexOverrides })).rejects.toThrow(
+        "nested model_providers table",
+      );
+    }
+  },
+);

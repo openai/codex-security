@@ -57,7 +57,21 @@ export function usesHuggingFaceRouter(definition: unknown): boolean {
 }
 
 function huggingFaceTable(config: Readonly<JsonObject>) {
-  const providers = resolveCodexProfile(config)["model_providers"];
+  const resolved = resolveCodexProfile(config);
+  // The native SDK flattens literal keys into CLI overrides, which outrank
+  // the private file profile. A second provider path could redirect HF_TOKEN.
+  for (const name of Object.keys(resolved)) {
+    const [table, provider] = name.split("=", 1)[0]!.split(".");
+    if (
+      name !== "model_providers" &&
+      table?.trim() === "model_providers" &&
+      (provider === undefined || provider.trim() === "huggingface")
+    )
+      throw new ConfigurationError(
+        "Use a nested model_providers table for Hugging Face settings so the endpoint and credentials resolve together.",
+      );
+  }
+  const providers = resolved["model_providers"];
   return isObject(providers) ? providers["huggingface"] : undefined;
 }
 
