@@ -94,12 +94,21 @@ async function prepareSarif(root: string): Promise<void> {
   await processReportFile(root, 'exports/results.sarif', (bytes) => {
     const sarif: unknown = JSON.parse(bytes.toString('utf8'));
     assertSafeSarif(sarif);
-    // upload-sarif applies its category only when automationDetails is absent.
-    // The CLI's scan UUID must not override the workflow's stable scope category.
-    if (isRecord(sarif) && Array.isArray(sarif.runs)) {
-      for (const run of sarif.runs) if (isRecord(run)) delete run.automationDetails;
+    // Migrate older CLI scan IDs so upload-sarif can assign the workflow category.
+    if (!isRecord(sarif) || !Array.isArray(sarif.runs)) return bytes;
+    let changed = false;
+    for (const run of sarif.runs) {
+      if (!isRecord(run) || run.automationDetails === undefined) continue;
+      const details = run.automationDetails;
+      if (isRecord(details) && typeof details.id === 'string') {
+        const properties = isRecord(run.properties) ? run.properties : {};
+        properties.codexSecurityScanId ??= details.id;
+        run.properties = properties;
+      }
+      delete run.automationDetails;
+      changed = true;
     }
-    return Buffer.from(JSON.stringify(sarif));
+    return changed ? Buffer.from(JSON.stringify(sarif)) : bytes;
   });
 }
 

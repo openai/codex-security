@@ -211,16 +211,22 @@ test('accepted relative path spellings preserve findings and SARIF', async t => 
   }
 });
 
-test('SARIF preparation removes only automationDetails and preserves the published bytes', async t => {
+test('SARIF preparation migrates legacy scan IDs and preserves current exports', async t => {
   const {value, analyze} = await fixture(t);
   const expected = JSON.parse(await readFile(value.sarifPath, 'utf8'));
   assert.ok(expected.runs[0].automationDetails.id);
-  for (const run of expected.runs) delete run.automationDetails;
+  for (const run of expected.runs) {
+    run.properties.codexSecurityScanId = run.automationDetails.id;
+    delete run.automationDetails;
+  }
   const result = await analyze();
   const bytes = await readFile(result.paths.sarifPath);
   assert.deepEqual(JSON.parse(bytes.toString()), expected);
   assert.deepEqual((await collectReports(result)).get('exports/results.sarif'), bytes);
-  assert.equal((await analyze()).sarifUploadReady, true, 'preparation is repeatable');
+  const current = JSON.stringify(expected, null, 2);
+  await writeFile(value.sarifPath, current);
+  assert.equal((await analyze()).sarifUploadReady, true);
+  assert.equal(await readFile(value.sarifPath, 'utf8'), current);
 });
 
 test('SARIF preparation never rewrites linked report files', async t => {
