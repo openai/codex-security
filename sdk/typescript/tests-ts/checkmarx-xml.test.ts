@@ -63,24 +63,21 @@ test("retains native triage and ordered flow with snippets for each CxSAST resul
   expect(JSON.stringify(evidence)).not.toContain("report owner");
 });
 
-test("names predefined CxSAST result states and keeps other state IDs", () => {
-  const verdict = (state: string) =>
-    normalize(
-      report(
-        result(13).replace(
-          'FalsePositive="True" state="1"',
-          `FalsePositive="False" state="${state}"`,
-        ),
-      ),
-    ).findings[0]!.evidence.details?.scanner_verdict;
-  expect(["0", "1", "2", "3", "4", "5"].map(verdict)).toEqual([
-    "TO_VERIFY",
-    "NOT_EXPLOITABLE",
-    "CONFIRMED",
-    "URGENT",
-    "PROPOSED_NOT_EXPLOITABLE",
-    "5",
-  ]);
+test.each([
+  ["0", "TO_VERIFY"],
+  ["1", "NOT_EXPLOITABLE"],
+  ["2", "CONFIRMED"],
+  ["3", "URGENT"],
+  ["4", "PROPOSED_NOT_EXPLOITABLE"],
+  ["5", "5"],
+])("projects CxSAST state %s as %s", (id, verdict) => {
+  const xml = result(13).replace(
+    'FalsePositive="True" state="1"',
+    `state="${id}"`,
+  );
+  const { evidence } = normalize(report(xml)).findings[0]!;
+  expect(evidence.details?.scanner_verdict).toBe(verdict);
+  expect(evidence.source_data?.["result"]).toMatchObject({ state: id });
 });
 
 test("retains optional CxSAST project and team names without changing occurrence IDs", () => {

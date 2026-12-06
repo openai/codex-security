@@ -206,6 +206,7 @@ export function checkmarxXmlId(source: Record<string, unknown>): string {
 
 // Checkmarx One names for the predefined CxSAST result state IDs. Custom state
 // IDs pass through unchanged.
+// https://github.com/checkmarx-ts/CxUtils/blob/master/cx-sast-shell-tools/SAST-Update-Multiple-Result_States.ps1#L83-L87
 const resultStates = new Map<string | undefined, string>([
   ["0", "TO_VERIFY"],
   ["1", "NOT_EXPLOITABLE"],
