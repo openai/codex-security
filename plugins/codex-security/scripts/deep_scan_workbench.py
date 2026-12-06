@@ -385,15 +385,21 @@ def resumable_interruption(run: sqlite3.Row, scan: sqlite3.Row) -> bool:
     )
 
 
-def interruption_message(connection: sqlite3.Connection, scan: sqlite3.Row) -> str | None:
-    """Read a resumable quota pause without loading the worker artifacts."""
-    if scan["mode"] == "deep" and scan["status"] == "running":
-        run = connection.execute(
-            "SELECT status, error_message FROM deep_scan_runs WHERE scan_id = ?", (scan["id"],)
-        ).fetchone()
-        if run is not None and resumable_interruption(run, scan):
-            return run["error_message"]
-    return None
+def parent_continuation(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict[str, Any]:
+    """Identify saved work that the initial SDK parent must preserve on failure."""
+    if scan["mode"] != "deep" or scan["status"] != "running":
+        return {}
+    run = connection.execute(
+        "SELECT status, error_message, quota_resume_generation FROM deep_scan_runs WHERE scan_id = ?",
+        (scan["id"],),
+    ).fetchone()
+    if run is None:
+        return {}
+    if resumable_interruption(run, scan):
+        return {"deepScanInterruption": run["error_message"]}
+    if run["quota_resume_generation"] is not None and run["status"] in {"running", "succeeded"}:
+        return {"deepScanResumed": True}
+    return {}
 
 
 def deep_scan_state(connection: sqlite3.Connection, scan_id: str) -> dict[str, Any]:
@@ -837,6 +843,7 @@ def begin_deep_scan_for_scan(
                 connection.execute(
                     "UPDATE deep_scan_runs SET status = 'running', cancel_requested = 0, "
                     "error_message = NULL, completed_at = NULL, "
+                    "quota_resume_generation = coordinator_generation + 1, "
                     "coordinator_generation = coordinator_generation + 1, updated_at = ? "
                     "WHERE scan_id = ?",
                     (dependencies().now(), scan_id),

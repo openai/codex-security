@@ -601,5 +601,12 @@
       "ALTER TABLE scans ADD COLUMN finalized_review_json TEXT;",
       "ALTER TABLE scans ADD COLUMN completed_scope_file_count INTEGER CHECK (completed_scope_file_count >= 0);"
     ]
+  },
+  {
+    "version": 83,
+    "name": "track deep scan ownership after quota resume",
+    "statements": [
+      "ALTER TABLE deep_scan_runs ADD COLUMN quota_resume_generation INTEGER CHECK (quota_resume_generation >= 2);"
+    ]
   }
 ]

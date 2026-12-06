@@ -21,11 +21,18 @@ import type { JsonObject } from "../src/config.js";
 const { temporaryDirectory, cleanup } = createApiTestFixtures();
 afterEach(cleanup);
 
-test.each(["direct", "owner", "locked owner read"] as const)(
-  "quota interruption keeps the scan resumable and skips follow-ups (%s)",
+test.each([
+  "direct",
+  "owner",
+  "locked owner read",
+  "already resumed",
+  "locked then resumed",
+] as const)(
+  "quota interruption preserves the continuation and skips follow-ups (%s)",
   async (caller) => {
     const direct = caller === "direct";
-    const locked = caller === "locked owner read";
+    const locked = caller.startsWith("locked");
+    const resumed = caller.endsWith("resumed");
     const root = await temporaryDirectory();
     const repository = join(root, "repository");
     const codexHome = join(root, "codex-home");
@@ -35,6 +42,9 @@ test.each(["direct", "owner", "locked owner read"] as const)(
     await mkdir(scanDir, { mode: 0o700 });
     const commands: string[] = [];
     const diagnostic = "Quota exceeded. Check your plan and billing details.";
+    const state: JsonObject = resumed
+      ? { deepScanResumed: true }
+      : { deepScanInterruption: diagnostic };
     const followUp = mock(async () => ({ events: completedEvents("owner") }));
     const client = new TestClient(
       {},
@@ -65,7 +75,7 @@ test.each(["direct", "owner", "locked owner read"] as const)(
           if (args[0] === "get-scan") {
             if (locked) throw new Error("database is locked");
             return {
-              deepScanInterruption: diagnostic,
+              ...state,
               scan: {
                 mode: "deep",
                 continuationThreadId: "owner",
@@ -77,7 +87,7 @@ test.each(["direct", "owner", "locked owner read"] as const)(
             args[0] === "fail-scan" &&
             args.includes("--preserve-deep-interruption")
           )
-            return { deepScanInterruption: diagnostic };
+            return state;
           return mockWorkbench(args, input);
         },
       },
@@ -89,11 +99,17 @@ test.each(["direct", "owner", "locked owner read"] as const)(
           postScanPrompt: "Summarize the completed scan.",
         })
         .catch((error: unknown) => error);
-      expect(failure).toBeInstanceOf(DeepScanInterruptedError);
-      expect((failure as Error).message).toContain(diagnostic);
-      expect((failure as Error).message).toContain(
-        "scans resume scan_example_001",
-      );
+      if (resumed) {
+        expect((failure as Error).message).toContain(
+          "scans show scan_example_001",
+        );
+      } else {
+        expect(failure).toBeInstanceOf(DeepScanInterruptedError);
+        expect((failure as Error).message).toContain(diagnostic);
+        expect((failure as Error).message).toContain(
+          "scans resume scan_example_001",
+        );
+      }
       expect(commands.includes("fail-scan")).toBe(locked);
       expect(commands).not.toContain("complete-scan");
       expect(followUp).not.toHaveBeenCalled();

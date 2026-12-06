@@ -986,6 +986,39 @@ def test_parent_failure_terminates_a_paused_deep_scan(tmp_path: Path) -> None:
 
 
 @pytest.mark.cross_platform
+@pytest.mark.parametrize("transition", ["quota resume", "legacy quota resume", "expired lease"])
+def test_original_parent_cleanup_after_coordinator_replacement(tmp_path: Path, transition: str):
+    deep = start_target_scan(tmp_path)
+    args = ()
+    if transition != "legacy quota resume":
+        generation = deep.claim()["deepScan"]["coordinatorGeneration"]
+        args = ("--coordinator-generation", str(generation))
+    cleanup = partial(
+        deep.command, "fail-scan", "--preserve-deep-interruption", "--message", "Owner failed."
+    )
+    if transition == "expired lease":
+        deep.expire()
+        assert deep.claim()["coordinatorDisposition"] == "adopted"
+        cleanup()
+        assert deep.read()["status"] == "failed"
+        return
+
+    deep.command("fail-deep-scan", "--deep-status", "usage_limit", "--message", "Quota.", *args)
+    resumed = deep.command("begin-deep-scan", "--thread-id", "thread-deep-scan")["deepScan"]
+    assert resumed["status"] == "running"
+    cleanup()
+    assert deep.read() == resumed
+    # The parent is still running between coordinator success and a sealed report.
+    deep.seed_success("capped")
+    succeeded = deep.read()
+    cleanup()
+    assert deep.read() == succeeded
+    assert deep.command("get-scan")["scan"]["progress"]["status"] == "running"
+    deep.command("fail-scan", "--message", "Explicit owner failure.")
+    assert deep.command("get-scan")["scan"]["progress"]["status"] == "failed"
+
+
+@pytest.mark.cross_platform
 def test_expired_generation_cannot_mutate_recovered_scan(tmp_path: Path) -> None:
     deep = start_target_scan(tmp_path, config="[deep_scan]\nstop_after_no_new = 1\n")
     deep.claim()

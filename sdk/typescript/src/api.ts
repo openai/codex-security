@@ -4301,6 +4301,32 @@ export class CodexSecurity {
         options.mode === "deep" &&
         !signal.aborted &&
         !(failure instanceof ScanCostLimitExceededError);
+      const savedContinuation = (scanId: string, saved?: JsonObject) => {
+        if (!preserveDeepInterruption) return;
+        const turnError = errorMessage(failure);
+        if (
+          saved?.["deepScanResumed"] === true &&
+          options.resumeScanId === undefined
+        )
+          return new ScanInterruptedError(
+            `${turnError}\nThe saved scan was resumed. Check its status with codex-security scans show ${scanId}.`,
+            scanDir,
+            { cause: failure },
+          );
+        const pause = saved?.["deepScanInterruption"];
+        if (
+          typeof pause !== "string" ||
+          failure instanceof DeepScanInterruptedError
+        )
+          return;
+        const diagnostic =
+          options.resumeScanId !== undefined && pause !== turnError
+            ? `${turnError}\nSaved Deep Scan interruption: ${pause}`
+            : pause;
+        return new DeepScanInterruptedError(diagnostic, scanId, scanDir);
+      };
+      let continuation: ScanInterruptedError | undefined =
+        failure instanceof DeepScanInterruptedError ? failure : undefined;
       if (activeScan !== null && scanTurnStatus !== null) {
         try {
           const cleanupOptions = { ...activeScan.options, signal: undefined };
@@ -4323,22 +4349,9 @@ export class CodexSecurity {
                 completedScan,
                 terminalTurnStatus,
               );
-          } else if (
-            preserveDeepInterruption &&
-            typeof saved["deepScanInterruption"] === "string" &&
-            !(failure instanceof DeepScanInterruptedError)
-          ) {
-            const pause = saved["deepScanInterruption"];
-            const turnError = errorMessage(failure);
-            const diagnostic =
-              options.resumeScanId !== undefined && pause !== turnError
-                ? `${turnError}\nSaved Deep Scan interruption: ${pause}`
-                : pause;
-            failure = new DeepScanInterruptedError(
-              diagnostic,
-              activeScan.id,
-              scanDir,
-            );
+          } else {
+            continuation =
+              savedContinuation(activeScan.id, saved) ?? continuation;
           }
         } catch (cleanupError) {
           notifyObserver(
@@ -4378,7 +4391,7 @@ export class CodexSecurity {
       // A resumed Deep Scan persists its own terminal status.
       if (
         activeScan !== null &&
-        !(failure instanceof DeepScanInterruptedError) &&
+        !continuation &&
         (options.resumeScanId === undefined ||
           releaseStandardScan !== undefined)
       ) {
@@ -4396,7 +4409,7 @@ export class CodexSecurity {
           const measured =
             measuredScanCost(snapshot?.measurement ?? latestMeasurement) ??
             snapshot?.cost;
-          const pause = await stopRegisteredScan(
+          const stopped = await stopRegisteredScan(
             workbench,
             activeScan,
             options,
@@ -4412,21 +4425,12 @@ export class CodexSecurity {
                 : snapshot?.cost),
             preserveDeepInterruption,
           );
-          if (pause !== undefined)
-            failure = new DeepScanInterruptedError(
-              pause,
-              activeScan.id,
-              scanDir,
-            );
+          continuation = savedContinuation(activeScan.id, stopped);
           activeScan = null;
         } catch {}
       }
       stopHeadDriftMonitor?.();
-      if (
-        runPostScan !== null &&
-        !signal.aborted &&
-        !(failure instanceof DeepScanInterruptedError)
-      ) {
+      if (runPostScan !== null && !signal.aborted && !continuation) {
         scanProgressTracker?.stop();
         try {
           for await (const event of (await runPostScan()).events) {
@@ -4443,6 +4447,7 @@ export class CodexSecurity {
           );
         }
       }
+      if (continuation) failure = continuation;
       if (this.#closed) this.#requireOpen();
       if (
         signal.aborted &&
@@ -7133,7 +7138,7 @@ async function stopRegisteredScan(
   error: unknown,
   cost?: Readonly<ScanCost> | ReturnType<typeof measuredScanCost>,
   preserveDeepInterruption = false,
-): Promise<string | undefined> {
+): Promise<JsonObject | undefined> {
   const cleanupOptions = { ...activeScan.options, signal: undefined };
   const costArgs = cost ? ["--cost-json", JSON.stringify(cost)] : [];
   if (canceled) {
@@ -7182,9 +7187,8 @@ async function stopRegisteredScan(
       throw cause;
     failed = await workbench(cleanupOptions, args);
   }
-  if (typeof failed["deepScanInterruption"] === "string")
-    return failed["deepScanInterruption"];
   notifyScanLifecycle(options, failed["scan"], true);
+  return failed;
 }
 
 function observeSettledScan(
