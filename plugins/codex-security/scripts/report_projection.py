@@ -49,9 +49,7 @@ def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
     return None
 
 
-def _escape_markdown(value: str) -> str:
-    if MARKDOWN_ESCAPE_RE.search(value) is None:
-        return value
+def _url_spans(value: str) -> list[tuple[int, int]]:
     # Locate whole URLs before matching code spans: a URL can contain backticks.
     urls = [match.span() for match in re.finditer(WWW_LINK_RE, value)]
     # Preserve protocol-relative and fuzzy links without a domain/TLD table.
@@ -60,6 +58,13 @@ def _escape_markdown(value: str) -> str:
         dot = token.split("/", 1)[0].find(".")
         if "//" in token or (dot >= 0 and re.search(r"[/?#]", token[dot + 1 :])):
             urls.append(match.span())
+    return urls
+
+
+def _escape_markdown(value: str) -> str:
+    if MARKDOWN_ESCAPE_RE.search(value) is None:
+        return value
+    urls = _url_spans(value) if "&" in value else []
 
     def escape(match: re.Match[str]) -> str:
         if match.lastgroup == "code":
