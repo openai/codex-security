@@ -158,3 +158,21 @@ def test_unscoped_complete_observation_keeps_known_gap_identity(workbench_api) -
     )
     assert resolved["usage"]["coverage"] == "complete"
     assert not resolved["usage"].get("missingThreadCount")
+
+
+def test_refresh_reconciles_legacy_directory_gap_scope(workbench_api) -> None:
+    merge = workbench_api["_WORKBENCH_DB_CONTEXT"].scan_usage.merge_scan_usage_fields
+    previous = {
+        **scoped_usage("codex_rollout", ["parent"], 0, 10),
+        "coverage": "partial",
+        "coverageScope": ["thread:parent", "thread:worker-receipts", "worker-receipts"],
+        "missingThreadCount": 1,
+        "warnings": ["worker_usage_receipt_unavailable"],
+    }
+    observed = {
+        **previous,
+        "coverageScope": ["thread:parent", "worker-receipts"],
+        "observedAt": "2026-01-01T00:00:01Z",
+    }
+    assert merge({"usage": previous}, {"usage": observed})["usage"] == observed
+    assert merge({"usage": observed}, {"usage": previous})["usage"] == observed

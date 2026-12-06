@@ -194,6 +194,10 @@ def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) ->
         previous, observed = observed, previous
     previous_scope = previous.get("coverageScope")
     observed_scope = observed.get("coverageScope")
+    # Older collectors also recorded the receipt directory gap as a missing
+    # thread. Use the newer observation's labels for that same directory gap.
+    if "worker-receipts" in (previous_scope or ()) and "worker-receipts" in (observed_scope or ()):
+        previous_scope = [label for label in previous_scope if label != "thread:worker-receipts"]
     covers_previous = (
         previous_scope is not None
         and observed_scope is not None
