@@ -380,6 +380,7 @@ interface SessionUsage {
   previousUsage: ScanTokenUsage | null;
   responseIds: Set<string>;
   responseTurns: Set<string | null>;
+  confirmedLegacyPrefix: number;
   responseTokens: number;
   expectedResponseTokens: number | null;
   responseRanges: { start: number; end: number; at: number | null }[];
@@ -503,6 +504,7 @@ function createSessionUsage(observeUsage: boolean): SessionUsage {
     previousUsage: null,
     responseIds: new Set(),
     responseTurns: new Set(),
+    confirmedLegacyPrefix: 0,
     responseTokens: 0,
     expectedResponseTokens: 0,
     responseRanges: [],
@@ -3022,7 +3024,11 @@ export class ScanCostTracker {
         const remainder = tokenUsageRemainder(selected, session.usage);
         if (remainder.total_tokens > 0) {
           usages.set(threadId, addTokenUsage(session.usage, remainder));
-          if (session.responseTurns.size > 0) incomplete.add(threadId);
+          if (
+            session.responseTurns.size > 0 &&
+            remainder.total_tokens > session.confirmedLegacyPrefix
+          )
+            incomplete.add(threadId);
         }
       }
       if (
@@ -4012,6 +4018,7 @@ function readSessionEvent(
     session.usageAtCounterBoundary = session.usage;
     // Later counter epochs cannot account for missing earlier scan receipts.
     if (missingResponseTokens(session)) session.incompleteResponseEpoch = true;
+    session.confirmedLegacyPrefix = 0;
     session.responseTokens = 0;
     session.expectedResponseTokens = 0;
     session.responseRanges = [];
@@ -4080,25 +4087,35 @@ function readSessionEvent(
       )
     )
       return;
+    // A first native receipt can corroborate the preceding untagged turn.
+    // Shrink the covered prefix if delayed native receipts start inside it.
+    if (
+      turnId !== null &&
+      attribution === null &&
+      cumulative &&
+      payload["thread_id"] === session.threadId
+    ) {
+      const prior = subtractTokenUsage(cumulative, usage);
+      if (
+        !responseUsageObserved &&
+        prior &&
+        session.legacyTurnUsage.size === 0 &&
+        isDeepStrictEqual(prior, session.usage)
+      )
+        session.confirmedLegacyPrefix = prior.total_tokens;
+      else
+        session.confirmedLegacyPrefix = Math.min(
+          session.confirmedLegacyPrefix,
+          prior?.total_tokens ?? 0,
+        );
+    }
     session.responseEpochUsageObserved = true;
     session.responseTurns.add(turnId);
     session.regressedTurns.delete(turnId);
     if (!responseUsageObserved) {
       // Only counters from a different identified turn are independent of this receipt.
-      // An unnamed legacy turn is independent when the cumulative native
-      // receipt exactly bridges the previous counter and this response.
-      const previous = session.usage;
-      const bridged =
-        turnId !== null &&
-        previous &&
-        cumulative &&
-        session.legacyTurnUsage.size === 0 &&
-        isDeepStrictEqual(addTokenUsage(previous, usage), cumulative);
-      if (bridged) session.responseTokens += previous.total_tokens;
-      else {
-        session.usage = null;
-        session.modelUsage.clear();
-      }
+      session.usage = null;
+      session.modelUsage.clear();
       if (turnId === null) session.legacyTurnUsage.clear();
       else session.legacyTurnUsage.delete(turnId);
       for (const models of session.legacyTurnUsage.values()) {
@@ -4864,7 +4881,8 @@ function missingResponseTokens(session: SessionUsage): boolean {
         (range.end < end &&
           range.at !== null &&
           range.at !== window.at(-1)?.at) ||
-        (range.end < end &&
+        (range.end !== end &&
+          range.start < end &&
           window.some(
             (previous) =>
               range.start < previous.end && range.end > previous.start,
@@ -4880,7 +4898,7 @@ function missingResponseTokens(session: SessionUsage): boolean {
     session.expectedResponseTokens = prior + end;
   }
   if (session.responseTokens >= session.expectedResponseTokens) return false;
-  let accounted = session.responseTokens;
+  let accounted = session.responseTokens + session.confirmedLegacyPrefix;
   for (const models of session.legacyTurnUsage.values())
     for (const usage of models.values()) accounted += usage.total_tokens;
   return accounted < session.expectedResponseTokens;

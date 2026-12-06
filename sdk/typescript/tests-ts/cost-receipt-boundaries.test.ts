@@ -12,13 +12,14 @@ function tokens(input: number) {
   return { input_tokens: input, output_tokens: 0, total_tokens: input };
 }
 test.each([
-  "reset-gap",
-  "no-reset",
-  "legacy-baseline",
-  "receipt-baseline",
+  ["reset-gap", 40, true],
+  ["overlapping-window", 110, true],
+  ["no-reset", 120, false],
+  ["legacy-baseline", 920, false],
+  ["receipt-baseline", 920, false],
 ] as const)(
   "preserves SDK and Python receipt completeness across windows: %s",
-  async (scenario) => {
+  async (scenario, cumulative, gap) => {
     const home = await temporaryDirectory();
     await mkdir(join(home, "sessions"));
     const path = join(home, "sessions", "owner.jsonl");
@@ -69,12 +70,8 @@ test.each([
         timestamp: at,
         payload: { turn_id: "owned-turn", model: "gpt-5.6-sol" },
       },
-      ...(baseline
-        ? [receipt(20, 920, "new")]
-        : [
-            receipt(100, 100, "first"),
-            receipt(20, scenario === "reset-gap" ? 40 : 120, "second"),
-          ]),
+      ...(baseline ? [] : [receipt(100, 100, "first")]),
+      receipt(20, cumulative, "last"),
     ];
     await writeFile(
       path,
@@ -126,7 +123,7 @@ test.each([
         baseline ? 20 : 120,
       );
       expect(py.usage.inputTokens).toBe(baseline ? 20 : 120);
-      if (scenario === "reset-gap") {
+      if (gap) {
         expect(sdk.usage).toHaveProperty("coverage", "partial");
         expect(py.warnings).toContain("token_receipts_incomplete");
       } else {

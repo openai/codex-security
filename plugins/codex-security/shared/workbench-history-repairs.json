@@ -1,11 +1,14 @@
 [
   [
-    "-- Move recognized Deep Scan preview receipts before repairing the released history.",
+    "-- Move recognized preview receipts before repairing the released history.",
     "WITH history AS (",
     "    SELECT json_extract(value, '$.version') AS destination, json_extract(value, '$.name') AS name",
     "    FROM json_each(:history)",
-    "    -- The writer owns this migration. Vacate its older slots without running its backfill.",
+    "    -- Vacate overlapping preview slots without running another feature's migration.",
     "    UNION SELECT 88, 'preserve original deep scan discovery context'",
+    "    UNION SELECT 89, 'retain fixed revisions for finding triage decisions'",
+    "    UNION SELECT 90, 'keep triage revisions consistent with recorded decisions'",
+    "    UNION SELECT 91, 'stabilize macOS repository generations'",
     ")",
     "SELECT 'sql' AS operation,",
     "    CASE WHEN EXISTS (SELECT 1 FROM schema_migrations AS newer",
@@ -16,6 +19,9 @@
     "FROM schema_migrations AS receipt JOIN history USING (name)",
     "WHERE (destination BETWEEN 83 AND 86 AND (version BETWEEN 44 AND 77 OR version = destination - 1))",
     "    OR (destination = 88 AND (version BETWEEN 44 AND 77 OR version = 86))",
+    "    OR (destination = 89 AND version IN (73, 80, 83))",
+    "    OR (destination = 90 AND version IN (81, 84))",
+    "    OR (destination = 91 AND version = 83)",
     "    OR (destination = 57 AND version IN (47, 49, 50, 51, 53, 54, 55, 56))",
     "-- Vacate higher preview numbers before moving another receipt into their slots.",
     "ORDER BY destination DESC;"

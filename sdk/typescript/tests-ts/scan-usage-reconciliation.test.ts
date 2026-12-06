@@ -517,6 +517,7 @@ test("late exact receipts replace an overlapping legacy counter without adding i
     type: "token_usage_record",
     payload: {
       thread_id: "worker",
+      turn_id: id,
       response_id: id,
       model: "gpt-5.6-sol",
       usage: usage(count),
@@ -536,6 +537,7 @@ test("late exact receipts replace an overlapping legacy counter without adding i
           info: { total_token_usage: usage(100) },
         },
       },
+      { type: "turn_context", payload: { turn_id: "new" } },
       receipt("new", 10, 110),
       receipt("old", 100, 100),
       {
