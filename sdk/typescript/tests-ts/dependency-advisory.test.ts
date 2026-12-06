@@ -101,6 +101,10 @@ test("blocked OSV falls back to published GitHub records for this CVE and keeps 
         vulnerable_functions: [],
       },
       {
+        package: { ecosystem: "pip", name: "exact" },
+        vulnerable_version_range: "= 1.2.0",
+      },
+      {
         package: { ecosystem: "pip", name: "other" },
         vulnerable_version_range: "before the patch",
       },
@@ -142,41 +146,13 @@ test("blocked OSV falls back to published GitHub records for this CVE and keeps 
   });
   expect(check("1.3.0")).toMatchObject({ affected: false });
   expect(check("1.2.0", "PyPI:other")).toMatchObject({ affected: null });
-});
-
-test("GitHub single-version ranges match exact PyPI versions", async () => {
-  const ghsa = "GHSA-dddd-eeee-ffff";
-  const { advisories } = await lookupDependencyAdvisory(
-    cve,
-    undefined,
-    async (url) =>
-      url.startsWith("https://api.osv.dev/")
-        ? new Response(null, { status: 404 })
-        : Response.json([
-            {
-              ghsa_id: ghsa,
-              cve_id: cve,
-              identifiers: [{ type: "CVE", value: cve }],
-              html_url: `https://github.com/advisories/${ghsa}`,
-              summary: record.summary,
-              description: record.details,
-              withdrawn_at: null,
-              vulnerabilities: [
-                {
-                  package: { ecosystem: "pip", name: "sample-codec" },
-                  vulnerable_version_range: "= 1.2.0",
-                },
-              ],
-            },
-          ]),
-  );
-  const frozen = frozenDependencyAdvisorySchema.parse(advisories[0]);
-  const tool = versionTools.find((t) => t.name === "is-version-affected")!;
-  const check = (version: string) =>
-    tool.run({ package: "PyPI:sample-codec", version }, [frozen]);
-  expect(check("1.2.0")).toMatchObject({ affected: true });
-  expect(check("1.2")).toMatchObject({ affected: true });
-  expect(check("1.2.1")).toMatchObject({ affected: false });
+  expect(check("1.2.0", "PyPI:exact")).toMatchObject({
+    affected: true,
+    advisories: [{ id: ghsa, vulnerableVersionRange: "= 1.2.0" }],
+  });
+  expect(check("1.2", "PyPI:exact")).toMatchObject({ affected: true });
+  expect(check("1.2+local", "PyPI:exact")).toMatchObject({ affected: true });
+  expect(check("1.2.1", "PyPI:exact")).toMatchObject({ affected: false });
 });
 
 test.each(["not found", "unreachable"])(
