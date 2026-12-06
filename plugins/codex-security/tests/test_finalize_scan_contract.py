@@ -913,7 +913,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
     def test_html_export_preserves_warnings_for_completed_scan_without_findings(self) -> None:
         self.findings["findings"] = []
         reason = "Review of <route> is pending."
-        self.coverage["deferred"] = [{"id": "review", "reason": reason}]
+        self.coverage["deferred"] = [{"id": unit, "reason": reason} for unit in ("a", "b")]
         self.manifest["scan"]["warnings"] = [reason, "Source unavailable."]
         self.write_sealed_scan()
         report = FINALIZER.build_findings_export(self.scan_dir, "html").decode()

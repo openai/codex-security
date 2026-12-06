@@ -484,11 +484,8 @@ def _level_mix(findings: list[dict[str, Any]], field: str, order: dict[str, int]
 
 def review_warnings(manifest: dict[str, Any], coverage: dict[str, Any]) -> list[str]:
     """Collect deferred work and scan diagnostics for exported reports."""
-    messages = [item["reason"] for item in coverage["deferred"]]
-    for warning in manifest["scan"].get("warnings", []):
-        if warning not in messages:
-            messages.append(warning)
-    return messages
+    reasons = (item["reason"] for item in coverage["deferred"])
+    return list(dict.fromkeys(chain(reasons, manifest["scan"].get("warnings", []))))
 
 
 def _empty_findings_message(scan: dict[str, Any], note: str = "") -> str:

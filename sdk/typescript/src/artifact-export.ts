@@ -34,10 +34,10 @@ export type ArtifactOutput = Pick<NodeJS.WriteStream, "write">;
 export const ARTIFACT_EXPORT_FILENAMES = {
   csv: "findings.csv",
   html: "findings.html",
-  "servicenow-avit": "servicenow-avit.csv",
   json: "findings.json",
   sarif: "results.sarif",
   md: "threatmodel.md",
+  "servicenow-avit": "servicenow-avit.csv",
 } as const;
 export type ExportFormat = keyof typeof ARTIFACT_EXPORT_FILENAMES;
 export type ExportArtifactKind = "findings" | "threat-model";
