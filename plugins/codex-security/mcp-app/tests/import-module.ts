@@ -1,11 +1,22 @@
 import { build, type BuildOptions } from "esbuild";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+// Resolve packaged schemas when a source fixture runs from a temporary bundle.
+export const bundledMcpServerUrl = pathToFileURL(
+  join(
+    process.env["CODEX_SECURITY_TEST_PLUGIN_ROOT"] ??
+      fileURLToPath(
+        new URL("../../../../sdk/typescript/_bundled_plugin", import.meta.url),
+      ),
+    "mcp/server.mjs",
+  ),
+).href;
+
+const applicationRoot = fileURLToPath(new URL("../", import.meta.url));
 const moduleDirectory = mkdtempSync(
   join(tmpdir(), "codex-security-test-modules-"),
 );
@@ -23,7 +34,6 @@ export async function importModule(options: BuildOptions) {
     bundle: true,
     format: "esm",
     platform: "node",
-    nodePaths: [resolve(import.meta.dirname, "../node_modules")],
     write: false,
     ...options,
   });
@@ -39,56 +49,20 @@ export async function importModule(options: BuildOptions) {
 }
 
 export function importSource(entryPoint: string, options: BuildOptions = {}) {
-  return importModule({ entryPoints: [entryPoint], ...options });
-}
-
-export function importNativeModule(options: BuildOptions) {
-  const root =
-    process.env["CODEX_SECURITY_TEST_PLUGIN_ROOT"] ??
-    resolve(import.meta.dirname, "../../../../sdk/typescript/_bundled_plugin");
   return importModule({
+    absWorkingDir: applicationRoot,
+    entryPoints: [entryPoint],
     ...options,
-    define: {
-      ...options.define,
-      "import.meta.url": JSON.stringify(
-        pathToFileURL(join(root, "mcp", "server.mjs")).href,
-      ),
-    },
   });
 }
 
-export function importNativeSource(
-  entryPoint: string,
-  options: BuildOptions = {},
-) {
-  return importNativeModule({ entryPoints: [entryPoint], ...options });
+export function bundledMcpUrl(entry: "helpers" | "server") {
+  return new URL(
+    `../../../../sdk/typescript/_bundled_plugin/mcp/${entry}.mjs`,
+    import.meta.url,
+  );
 }
 
-export async function importCoordinatorServer(fixture: string) {
-  const applicationRoot = fileURLToPath(new URL("../", import.meta.url));
-  const server = new URL("../server.ts", import.meta.url);
-  const source = await readFile(server, "utf8");
-  return importModule({
-    banner: {
-      js: `const require = process.getBuiltinModule("node:module").createRequire(${JSON.stringify(server.href)});`,
-    },
-    stdin: {
-      contents: source
-        .replace(
-          "const deepScanCoordinators = new DeepScanCoordinatorRegistry();",
-          `const deepScanCoordinators = globalThis.${fixture}.registry;`,
-        )
-        .replace(
-          'import { PLUGIN_ROOT, runWorkbench, scanRoot } from "./src/workbench-client.js";',
-          `import { PLUGIN_ROOT, scanRoot } from "./src/workbench-client.js";\nconst runWorkbench = (...args) => globalThis.${fixture}.workbench(...args);`,
-        ),
-      loader: "ts",
-      resolveDir: applicationRoot,
-    },
-    define: {
-      __dirname: JSON.stringify(applicationRoot),
-      "import.meta.url": JSON.stringify(server.href),
-    },
-    loader: { ".md": "text" },
-  });
+export function bundledMcpDefine(entry: "helpers" | "server") {
+  return { "import.meta.url": JSON.stringify(bundledMcpUrl(entry).href) };
 }

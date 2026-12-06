@@ -20,7 +20,6 @@ import {
 } from "./legacy-accepted-finding.ts";
 
 const { startDeepScanEngine } = await importSource("src/deep-scan/engine.ts", {
-  loader: { ".md": "text" },
   define: {
     "import.meta.url": JSON.stringify(
       new URL("../src/deep-scan/engine.ts", import.meta.url).href,

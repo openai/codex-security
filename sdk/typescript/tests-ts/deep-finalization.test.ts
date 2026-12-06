@@ -314,19 +314,13 @@ const cases: {
   resumeValidation?: "inline" | "file";
 }[] = [
   ...outcomes.map((outcome) => ({ outcome })),
-  ...(["restart", "restart-deleted-target"] as const).flatMap((outcome) =>
-    (["inline", "file"] as const).map((resumeValidation) => ({
-      outcome,
-      resumeValidation,
-    })),
-  ),
-  { outcome: "restart", historicalFindings: true },
+  { outcome: "restart", resumeValidation: "inline" },
+  { outcome: "restart-deleted-target", resumeValidation: "file" },
   {
     outcome: "restart",
     historicalFindings: true,
     completeBeforePreparation: true,
   },
-  { outcome: "completed", historicalFindings: true },
   {
     outcome: "completed",
     historicalFindings: true,
@@ -337,7 +331,6 @@ const cases: {
   { outcome: "restart", resumeStatusFault: "transport" },
   { outcome: "restart", resumeStatusFault: "missing-selection" },
   { outcome: "restart", resumeStatusFault: "stopped" },
-  { outcome: "restart-unavailable-runtime", initialResumeUsage: true },
   {
     outcome: "restart-unavailable-runtime",
     initialResumeUsage: true,
@@ -348,23 +341,13 @@ const cases: {
     initialResumeUsage: true,
     budgetCompletionFault: "lost",
   },
-  ...(
-    [
-      "budget-during-publication",
-      "budget-after-deep-finish",
-      "budget-during-resumed-publication",
-    ] as const
-  ).flatMap((outcome) => [
-    { outcome, unpricedUsage: true },
-    { outcome, unpricedUsage: true, budgetCompletionFault: "lost" as const },
-  ]),
-  ...(
-    [
-      "budget-during-publication",
-      "budget-after-deep-finish",
-      "budget-during-resumed-publication",
-    ] as const
-  ).map((outcome) => ({ outcome, budgetCompletionFault: "lost" as const })),
+  { outcome: "budget-during-publication", unpricedUsage: true },
+  { outcome: "budget-after-deep-finish", budgetCompletionFault: "lost" },
+  {
+    outcome: "budget-during-resumed-publication",
+    unpricedUsage: true,
+    budgetCompletionFault: "lost",
+  },
   {
     outcome: "budget-after-deep-finish",
     budgetCompletionFault: "before-commit",

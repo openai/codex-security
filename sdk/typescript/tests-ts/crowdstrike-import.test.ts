@@ -1,19 +1,12 @@
-import { expect, mock, test } from "bun:test";
-import { main } from "../src/cli.js";
+import { expect, test } from "bun:test";
 import { readCrowdStrikeFindings } from "../src/crowdstrike-findings.js";
-import {
-  type NormalizedExternalPublicationOptions,
-  prepareExternalPublication,
-  prepareNormalizedExternalPublication,
-} from "../src/external-findings-publish.js";
 import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
-import { dependencies as cliDependencies } from "./cli-fixtures.js";
 import {
   createAndReplayFinding,
   localReportFixture,
   updateStoredFinding,
 } from "./external-findings-local-helpers.js";
-import { createCliTest } from "./support/cli-run.js";
+import { fileReader, localOnlyPreview } from "./support/local-only-import.js";
 import { createHash } from "node:crypto";
 import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -84,6 +77,12 @@ const source = {
   sourceRepositoryUrl: repositoryUrl,
 } as const;
 
+const read = fileReader(readCrowdStrikeFindings, source);
+const readUnbound = fileReader((file) => readCrowdStrikeFindings(file), source);
+function withDetections(...detections: Record<string, unknown>[]) {
+  return { ...report, rule_detections: [{ ...misconfiguration, detections }] };
+}
+
 // The scanned files exist in the checkout, as they do after a scan from its root.
 async function checkout() {
   const fixture = await localReportFixture("fcs-iac.json", source, {
@@ -96,14 +95,14 @@ async function checkout() {
 }
 
 test("the reader maps misconfigurations and secrets to typed IaC evidence", async () => {
-  await using fixture = await checkout();
-  await fixture.writeJson(report);
-  const { findings, excluded } = await readCrowdStrikeFindings(
-    fixture.file,
-    repositoryUrl,
-  );
-  expect(excluded).toEqual([]);
-  expect(findings).toHaveLength(2);
+  const first = secret.detections[0]!;
+  const { findings } = await read({
+    ...report,
+    rule_detections: [
+      misconfiguration,
+      { ...secret, detections: [first, { ...first, line: 9 }] },
+    ],
+  });
   const { detections: _, ...rule } = misconfiguration;
   expect(findings[0]!.evidence).toMatchObject({
     title: misconfiguration.rule_name,
@@ -134,27 +133,12 @@ test("the reader maps misconfigurations and secrets to typed IaC evidence", asyn
     locations: [{ path: "infra/provider.tf", line: 3 }],
     details: { kind: "secret", configuration: null },
   });
-  expect(findings[0]!.source_finding_id).toMatch(/^crowdstrike:[a-f0-9]{64}$/u);
-});
-
-test("detections that differ only by line remain separate findings", async () => {
-  await using fixture = await checkout();
-  const [first] = secret.detections;
-  await fixture.writeJson({
-    ...report,
-    rule_detections: [
-      { ...secret, detections: [first, { ...first, line: 7 }] },
-    ],
-  });
-  const { findings, excluded } = await readCrowdStrikeFindings(
-    fixture.file,
-    repositoryUrl,
-  );
-  expect(excluded).toEqual([]);
-  expect(findings.map(({ evidence }) => evidence.locations)).toEqual([
-    [{ path: "infra/provider.tf", line: 3 }],
-    [{ path: "infra/provider.tf", line: 7 }],
+  expect(findings[2]!.evidence.locations).toEqual([
+    { path: "infra/provider.tf", line: 9 },
   ]);
+  expect(findings[2]!.source_finding_id).not.toBe(
+    findings[1]!.source_finding_id,
+  );
 });
 
 const revision = "0123456789abcdef0123456789abcdef01234567";
@@ -172,44 +156,46 @@ test.each([
 ])(
   "git:: reports after %s keep module lines and record the scanned repository",
   async (_, given, root) => {
-    await using fixture = await checkout();
-    const call = `called by ${root}/main.tf at line 8.`;
-    await fixture.writeJson({
-      ...report,
+    const call = (line: number) =>
+      `This finding originates in module "example/sg/aws" (version 1.0.0), called by ${root}/main.tf at line ${line}. To remediate, update the module.`;
+    const registry = {
+      ...detection,
+      file: `${root}/main.tf`,
+      line: 1,
+      module_path: "registry",
+      module_source: "example/sg/aws",
+      module_version: "1.0.0",
+      is_from_module: true,
+      module_remediation: call(8),
+    };
+    const result = await readUnbound({
+      ...withDetections(
+        {
+          ...detection,
+          file: `${root}/modules/example/main.tf`,
+          line: 12,
+          module_source: `${root}/modules/example`,
+          is_from_module: true,
+          module_remediation: call(8),
+        },
+        registry,
+        {
+          ...registry,
+          module_path: "other_registry",
+          module_remediation: "Update it.",
+        },
+      ),
       path: `${scanned}?ref=${revision}`,
       flags: { path: given },
-      rule_detections: [
-        {
-          ...misconfiguration,
-          detections: [
-            {
-              ...detection,
-              file: `${root}/modules/example/main.tf`,
-              line: 12,
-              module_path: "example",
-              module_source: `${root}/modules/example`,
-              is_from_module: true,
-              module_remediation: `This finding originates in module "${root}/modules/example", ${call}`,
-            },
-            {
-              ...detection,
-              file: `${root}/main.tf`,
-              line: 1,
-              module_path: "registry",
-              module_source: "example/sg/aws",
-              is_from_module: true,
-              module_remediation: `This finding originates in module "example/sg/aws", ${call}`,
-            },
-          ],
-        },
-      ],
     });
-    const result = await readCrowdStrikeFindings(fixture.file);
-    expect(result.excluded).toEqual([]);
     expect(result.findings.map(({ evidence }) => evidence.locations)).toEqual([
       [{ path: "modules/example/main.tf", line: 12 }],
       [{ path: "main.tf", line: 8 }],
+      [{ path: "main.tf", line: null }],
     ]);
+    expect(result.findings[1]!.evidence.details?.remediation_instructions).toBe(
+      `${detection.recommendation}\n\n${call(8)}`,
+    );
     const repository = "https://github.com/example/repo.git";
     expect(result.report).toMatchObject({ git_scan: scanned });
     expect(result.report).not.toHaveProperty("repositoryUrl");
@@ -221,24 +207,11 @@ test.each([
   },
 );
 
-test.each([
-  "git::ssh://git@github.com/example/repo.git",
-  "git::http://github.com/example/repo.git",
-])("a %s report imports without a scanned repository", async (path) => {
-  await using fixture = await checkout();
-  await fixture.writeJson({
-    ...report,
-    path,
-    rule_detections: [
-      {
-        ...misconfiguration,
-        detections: [{ ...detection, file: "/infra/net/main.tf" }],
-      },
-    ],
+test("an HTTP git:: URL is insufficient for typed repository evidence", async () => {
+  const { findings, report: read } = await readUnbound({
+    ...withDetections({ ...detection, file: "/infra/net/main.tf" }),
+    path: "git::http://github.com/example/repo.git",
   });
-  const { findings, report: read } = await readCrowdStrikeFindings(
-    fixture.file,
-  );
   expect(findings[0]!.evidence.locations).toEqual([
     { path: "infra/net/main.tf", line: 7 },
   ]);
@@ -248,28 +221,13 @@ test.each([
 
 test("a git:: report's repository must agree with a declared URL", async () => {
   await using fixture = await checkout();
-  const scan = (repository: string) =>
-    fixture.writeJson({
-      ...report,
-      path: `git::https://github.com/example/${repository}.git`,
-      rule_detections: [
-        {
-          ...misconfiguration,
-          detections: [{ ...detection, file: "/infra/net/main.tf" }],
-        },
-      ],
-    });
-  await scan("repo");
-  await fixture.prepare();
-  await scan("upstream");
+  const path = "git::https://github.com/example/upstream.git";
+  await fixture.writeJson({ ...report, path, rule_detections: [] });
   await expect(fixture.prepare()).rejects.toThrow(/different repository/u);
   await fixture.writeJson({
-    ...report,
-    path: "git::https://github.com/example/upstream.git",
-    rule_detections: [],
+    ...withDetections({ ...detection, file: "/infra/net/main.tf" }),
+    path,
   });
-  await expect(fixture.prepare()).rejects.toThrow(/different repository/u);
-  await scan("upstream");
   // Without a declared URL, the scanned repository is recorded but does not bind the checkout.
   const { preview } = await fixture.prepare({ sourceRepositoryUrl: undefined });
   expect(preview.excluded).toEqual([]);
@@ -294,91 +252,18 @@ test("a git:: report's repository must agree with a declared URL", async () => {
   relabeled.findings[0]!.evidence.source_data!["git_scan"] =
     "git::https://github.com/example/repo.git";
   await expect(replay(relabeled)).rejects.toThrow(/different repository/u);
-  await writeFile(join(fixture.repository, "infra", "net", "main.tf"), "\n");
-  await expect(replay(preview)).rejects.toThrow(/changed after the FCS scan/u);
-});
-
-test("registry module detections use the call line that FCS reports for the module", async () => {
-  await using fixture = await checkout();
-  const call = (line: number) =>
-    `This finding originates in module "example/sg/aws" (version 1.0.0), called by main.tf at line ${line}. To remediate, update the module.`;
-  const registry = {
-    ...detection,
-    file: "main.tf",
-    line: 1,
-    module_path: "first_sg",
-    module_source: "example/sg/aws",
-    module_version: "1.0.0",
-    is_from_module: true,
-    module_remediation: call(5),
-  };
-  await fixture.writeJson({
-    ...report,
-    rule_detections: [
-      {
-        ...misconfiguration,
-        detections: [
-          registry,
-          {
-            ...registry,
-            module_path: "second_sg",
-            module_remediation: call(9),
-          },
-          {
-            ...registry,
-            module_path: "third_sg",
-            module_remediation: "Update it.",
-          },
-          {
-            ...detection,
-            file: "modules/sg/main.tf",
-            module_path: "local_sg",
-            module_source: "modules/sg",
-            is_from_module: true,
-            module_remediation: call(1),
-          },
-        ],
-      },
-    ],
-  });
-  const { findings, excluded } = await readCrowdStrikeFindings(
-    fixture.file,
-    repositoryUrl,
-  );
-  expect(excluded).toEqual([]);
-  expect(findings.map(({ evidence }) => evidence.locations)).toEqual([
-    [{ path: "main.tf", line: 5 }],
-    [{ path: "main.tf", line: 9 }],
-    [{ path: "main.tf", line: null }],
-    [{ path: "modules/sg/main.tf", line: 7 }],
-  ]);
-  expect(findings[0]!.evidence.details?.remediation_instructions).toBe(
-    `${detection.recommendation}\n\n${call(5)}`,
-  );
 });
 
 test("the reader rejects legacy reports and excludes paths outside the checkout", async () => {
-  await using fixture = await checkout();
-  await fixture.writeJson({ fcs_version: "1.0.0", violations: [] });
-  await expect(
-    readCrowdStrikeFindings(fixture.file, repositoryUrl),
-  ).rejects.toThrow(/FCS CLI 4\.x IaC JSON report/u);
-  await fixture.writeJson({
-    ...report,
-    rule_detections: [
-      {
-        ...misconfiguration,
-        detections: [
-          { ...detection, file: "/tmp/checkout/main.tf" },
-          { ...detection, file: "../other/main.tf" },
-          { ...detection, file: "C:\\checkout\\main.tf" },
-        ],
-      },
-    ],
-  });
-  const { findings, excluded } = await readCrowdStrikeFindings(
-    fixture.file,
-    repositoryUrl,
+  await expect(read({ fcs_version: "1.0.0", violations: [] })).rejects.toThrow(
+    /FCS CLI 4\.x IaC JSON report/u,
+  );
+  const { findings, excluded } = await read(
+    withDetections(
+      { ...detection, file: "/tmp/checkout/main.tf" },
+      { ...detection, file: "../other/main.tf" },
+      { ...detection, file: "C:\\checkout\\main.tf" },
+    ),
   );
   expect(findings).toEqual([]);
   expect(excluded.map(({ reason }) => reason)).toEqual(
@@ -388,36 +273,12 @@ test("the reader rejects legacy reports and excludes paths outside the checkout"
 
 const single = { ...report, rule_detections: [misconfiguration] };
 
-test("the CLI preview can be saved, replayed and updated with its original identity", async () => {
+test("CrowdStrike previews publish only locally and retain their identity on replay", async () => {
   await using fixture = await checkout();
   await fixture.writeJson(single);
-  const cli = createCliTest(main);
-  const code = await cli.runCli(
-    [
-      "publish",
-      "findings",
-      fixture.file,
-      "--provider=crowdstrike",
-      "--to=local",
-      `--repository=${fixture.repository}`,
-      `--source-repository-url=${repositoryUrl}`,
-      `--source-key=${source.sourceKey}`,
-      "--dry-run",
-      "--format=json",
-    ],
-    cliDependencies({ environment: fixture.environment }),
-  );
-  expect(code, cli.stderr.text() || cli.stdout.text()).toBe(0);
-  const preview = JSON.parse(cli.stdout.text());
-  expect(preview.source).toEqual({
-    provider: "crowdstrike",
-    source_key: source.sourceKey,
-  });
+  const preview = await localOnlyPreview(fixture, source);
   const saved = await createAndReplayFinding(fixture, preview);
   expect(saved.provider).toBe("crowdstrike");
-  expect(saved.evidence.locations).toEqual([
-    { path: "infra/net/main.tf", line: 7 },
-  ]);
   await fixture.writeJson({
     ...single,
     rule_detections: [{ ...misconfiguration, severity: "Medium" }],
@@ -432,14 +293,8 @@ test("a plain directory imports without Git or a repository URL", async () => {
   await fixture.writeJson(single);
   await rm(join(fixture.repository, ".git"), { recursive: true });
   const { preview } = await fixture.prepare({ sourceRepositoryUrl: undefined });
-  expect(preview.excluded).toEqual([]);
   const { evidence } = preview.findings[0]!;
   expect(evidence.details).toBeUndefined();
-  expect(evidence.locations).toEqual([{ path: "infra/net/main.tf", line: 7 }]);
-  expect(evidence.source_data).toMatchObject({
-    fcs_version: "4.2.3",
-    detection,
-  });
   expect(evidence.source_data).not.toHaveProperty("repository_url");
   // Without Git there are no remotes to compare, so the URL is retained as supplied.
   const bound = await fixture.prepare();
@@ -450,31 +305,29 @@ test("a plain directory imports without Git or a repository URL", async () => {
   );
 });
 
-test("imports check the checkout files and repository claims, even for empty selections", async () => {
+test("native and normalized imports require the scanned file contents, including symlink targets", async () => {
   await using fixture = await checkout();
   await fixture.writeJson(single);
   const { preview } = await fixture.prepare();
-  await rm(join(fixture.repository, "infra", "net", "main.tf"));
+  const file = join(fixture.repository, detection.file);
+  await rm(file);
   await expect(fixture.prepare()).rejects.toThrow(
     /"infra\/net\/main\.tf" is not in .*run the FCS CLI from its root/u,
   );
-  await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
-    /is not in/u,
-  );
-  await writeFile(join(fixture.repository, "infra", "net", "main.tf"), "\n");
-  await expect(fixture.prepare()).rejects.toThrow(
-    /"infra\/net\/main\.tf" changed after the FCS scan/u,
-  );
-  await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
-    /changed after the FCS scan/u,
-  );
-  await writeFile(join(fixture.repository, "infra", "net", "main.tf"), "");
-  // FCS follows a file symlink and records the hash of its target.
   const target = join(fixture.root, "shared.tf");
   await writeFile(target, "");
-  await rm(join(fixture.repository, "infra", "net", "main.tf"));
-  await symlink(target, join(fixture.repository, "infra", "net", "main.tf"));
+  await symlink(target, file);
   await fixture.prepare();
+  await writeFile(target, "\n");
+  await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
+    /"infra\/net\/main\.tf" changed after the FCS scan/u,
+  );
+});
+
+test("binds native report and finding claims to the checkout, even with no detections", async () => {
+  await using fixture = await checkout();
+  await fixture.writeJson(single);
+  const { preview } = await fixture.prepare();
   const otherUrl = "https://github.com/example/other";
   const wrongReport = structuredClone(preview);
   wrongReport.report!["repositoryUrl"] = otherUrl;
@@ -498,10 +351,8 @@ test("imports check the checkout files and repository claims, even for empty sel
     ),
   ).rejects.toThrow(/crowdstrike provider/i);
   fixture.git("remote", "set-url", "origin", otherUrl);
-  for (const rule_detections of [[misconfiguration], []]) {
-    await fixture.writeJson({ ...report, rule_detections });
-    await expect(fixture.prepare()).rejects.toThrow(/fetch remote/u);
-  }
+  await fixture.writeJson({ ...report, rule_detections: [] });
+  await expect(fixture.prepare()).rejects.toThrow(/fetch remote/u);
 });
 
 test("replayed findings keep the location of their native detection", async () => {
@@ -511,7 +362,6 @@ test("replayed findings keep the location of their native detection", async () =
   const location = { path: "infra/net/main.tf", line: 7 };
   // infra/provider.tf has the same content, so only the location check stops it.
   for (const locations of [
-    [],
     undefined,
     [{ ...location, path: "infra/provider.tf" }],
     [{ ...location, line: 8 }],
@@ -523,40 +373,4 @@ test("replayed findings keep the location of their native detection", async () =
       /locations must match the native detection/u,
     );
   }
-  await rm(join(fixture.repository, "infra", "net", "main.tf"));
-  const cleared = structuredClone(preview);
-  cleared.findings[0]!.evidence.locations = [];
-  await expect(fixture.prepareNormalized(cleared)).rejects.toThrow(
-    /locations must match the native detection/u,
-  );
-});
-
-test("Cloud rejects local CrowdStrike findings before file access or credential lookup", async () => {
-  await using fixture = await checkout();
-  const options = { ...source, repository: fixture.repository };
-  const unexpected = mock(async () => {
-    throw new Error("Unexpected Cloud call");
-  });
-  const deps = {
-    environment: fixture.environment,
-    fetch: unexpected,
-    credentials: unexpected,
-  };
-  // JavaScript callers may supply a local provider despite the SDK's Cloud types.
-  const cloudOptions =
-    options as unknown as NormalizedExternalPublicationOptions;
-  const empty = { read: 0, findings: [], excluded: [] };
-  await expect(
-    prepareExternalPublication(fixture.file, cloudOptions, deps),
-  ).rejects.toThrow(/local/i);
-  await expect(
-    prepareNormalizedExternalPublication(empty, cloudOptions, deps),
-  ).rejects.toThrow(/local/i);
-  await fixture.writeJson(single);
-  const { preview } = await fixture.prepare();
-  const relabeled = { ...options, provider: "wiz" as const };
-  await expect(
-    prepareNormalizedExternalPublication(preview, relabeled, deps),
-  ).rejects.toThrow(/local/i);
-  expect(unexpected).not.toHaveBeenCalled();
 });

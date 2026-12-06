@@ -93,7 +93,6 @@ generate().then((models) => {
     "config-errors",
     "private-config",
     "session-lines",
-    "windows-credential-acl",
     "workbench-arguments",
     "executable-path",
     "contract-values",

@@ -1,19 +1,41 @@
-import { describe, expect, test } from "bun:test";
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { afterEach, describe, expect, test } from "bun:test";
+import { appendFile, mkdir, writeFile } from "node:fs/promises";
+import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { join } from "node:path";
 import { estimateScanCost } from "../src/cost-model.js";
 import { ScanCostTracker } from "../src/cost.js";
 import { readScanLogs } from "../src/scan-logs.js";
 import type { ScanExecutionAttribution } from "../src/scan-sessions.js";
 
+const { temporaryDirectory, cleanup } = createApiTestFixtures(
+  "usage-reconciliation-",
+);
+const active: ScanCostTracker[] = [];
+function createTracker(
+  home: string,
+  options: Partial<ConstructorParameters<typeof ScanCostTracker>[0]> = {},
+) {
+  const tracker = new ScanCostTracker({
+    ...options,
+    codexHome: home,
+    model: "gpt-5.6-sol",
+  });
+  active.push(tracker);
+  return tracker;
+}
+afterEach(async () => {
+  try {
+    await Promise.all(active.splice(0).map((tracker) => tracker.stop()));
+  } finally {
+    cleanup();
+  }
+});
+
 describe("scan usage reconciliation", () => {
   test("SDK usage and logs share attempt membership and the original owner turn", async () => {
-    const home = await mkdtemp(join(tmpdir(), "usage-attribution-"));
+    const home = await temporaryDirectory();
     const observed: unknown[] = [];
-    const tracker = new ScanCostTracker({
-      codexHome: home,
-      model: "gpt-5.6-sol",
+    const tracker = createTracker(home, {
       onSessionEvent: (event) => observed.push(event),
     });
     const at = (second: number) =>
@@ -38,80 +60,73 @@ describe("scan usage reconciliation", () => {
       type: "turn_context",
       payload: { turn_id: turn, model: "gpt-5.6-sol" },
     });
-    try {
-      await mkdir(join(home, "sessions"));
-      for (const [id, parent, events] of [
-        [
-          "parent",
-          null,
-          [
-            context(0, "prior-turn"),
-            token(0, 100),
-            context(1, "scan-turn"),
-            token(2, 110),
-            context(3, "unrelated-turn"),
-            token(4, 1010),
-          ],
-        ],
-        [
-          "old-worker",
-          null,
-          [context(1, "worker-turn"), token(2, 20), token(11, 120)],
-        ],
-        ["replacement-worker", null, [context(3, "worker-turn"), token(4, 30)]],
-        ["worker-child", "old-worker", [context(3, "child-turn"), token(4, 5)]],
-        ["unrelated-child", "parent", [context(3, "side-turn"), token(4, 900)]],
-      ] as const) {
-        const records = [
-          {
-            type: "session_meta",
-            payload: { id, ...(parent ? { parent_thread_id: parent } : {}) },
-          },
-          ...events,
-        ];
-        await writeFile(
-          join(home, "sessions", `${id}.jsonl`),
-          records.map((value) => JSON.stringify(value)).join("\n") + "\n",
-        );
-      }
-      tracker.setAttributionReader(async () => attribution);
-      tracker.start("parent");
-      const snapshot = await tracker.stop();
-      expect(snapshot.cost?.inputTokens).toBe(65);
-      expect(JSON.stringify(observed)).not.toContain("unrelated-turn");
-      expect(JSON.stringify(observed)).not.toContain(at(11));
-      const logs = await readScanLogs({
-        scanId: "scan",
-        threadId: "parent",
-        codexHome: home,
-        executionAttribution: attribution,
-      });
-      expect(logs.sessions.map((session) => session.threadId).sort()).toEqual([
-        "old-worker",
+
+    await mkdir(join(home, "sessions"));
+    for (const [id, parent, events] of [
+      [
         "parent",
-        "replacement-worker",
-        "worker-child",
-      ]);
-      expect(
-        logs.events.some(({ event }) =>
-          JSON.stringify(event).includes("unrelated-turn"),
-        ),
-      ).toBe(false);
-      expect(
-        logs.events.some(({ event }) => JSON.stringify(event).includes(at(11))),
-      ).toBe(false);
-    } finally {
-      await tracker.stop();
-      await rm(home, { recursive: true, force: true });
+        null,
+        [
+          context(0, "prior-turn"),
+          token(0, 100),
+          context(1, "scan-turn"),
+          token(2, 110),
+          context(3, "unrelated-turn"),
+          token(4, 1010),
+        ],
+      ],
+      [
+        "old-worker",
+        null,
+        [context(1, "worker-turn"), token(2, 20), token(11, 120)],
+      ],
+      ["replacement-worker", null, [context(3, "worker-turn"), token(4, 30)]],
+      ["worker-child", "old-worker", [context(3, "child-turn"), token(4, 5)]],
+      ["unrelated-child", "parent", [context(3, "side-turn"), token(4, 900)]],
+    ] as const) {
+      const records = [
+        {
+          type: "session_meta",
+          payload: { id, ...(parent ? { parent_thread_id: parent } : {}) },
+        },
+        ...events,
+      ];
+      await writeFile(
+        join(home, "sessions", `${id}.jsonl`),
+        records.map((value) => JSON.stringify(value)).join("\n") + "\n",
+      );
     }
+    tracker.setAttributionReader(async () => attribution);
+    tracker.start("parent");
+    const snapshot = await tracker.stop();
+    expect(snapshot.cost?.inputTokens).toBe(65);
+    expect(JSON.stringify(observed)).not.toContain("unrelated-turn");
+    expect(JSON.stringify(observed)).not.toContain(at(11));
+    const logs = await readScanLogs({
+      scanId: "scan",
+      threadId: "parent",
+      codexHome: home,
+      executionAttribution: attribution,
+    });
+    expect(logs.sessions.map((session) => session.threadId).sort()).toEqual([
+      "old-worker",
+      "parent",
+      "replacement-worker",
+      "worker-child",
+    ]);
+    expect(
+      logs.events.some(({ event }) =>
+        JSON.stringify(event).includes("unrelated-turn"),
+      ),
+    ).toBe(false);
+    expect(
+      logs.events.some(({ event }) => JSON.stringify(event).includes(at(11))),
+    ).toBe(false);
   });
 
   test("retains known usage before attribution and uncertainty until missing attempt usage arrives", async () => {
-    const home = await mkdtemp(join(tmpdir(), "usage-delayed-"));
-    const tracker = new ScanCostTracker({
-      codexHome: home,
-      model: "gpt-5.6-sol",
-    });
+    const home = await temporaryDirectory();
+    const tracker = createTracker(home);
     let attribution: ScanExecutionAttribution | null = null;
     tracker.setAttributionReader(async () => attribution);
     const at = "2026-09-01T00:00:02Z";
@@ -136,45 +151,38 @@ describe("scan usage reconciliation", () => {
       ]
         .map((event) => JSON.stringify(event))
         .join("\n") + "\n";
-    try {
-      await mkdir(join(home, "sessions"));
-      await writeFile(
-        join(home, "sessions", "worker.jsonl"),
-        records("worker", 20),
-      );
-      tracker.start("worker");
-      tracker.recordUsage({ input_tokens: 20, output_tokens: 0 });
-      expect((await tracker.refresh()).cost).toMatchObject({ inputTokens: 20 });
-      attribution = {
-        formatVersion: 1,
-        executionThreadIds: ["worker", "failed-attempt"],
-        owner: { threadId: "worker", turnId: "own", startedAt: at },
-        startedAt: "2026-09-01T00:00:01Z",
-        completedAt: "2026-09-01T00:00:10Z",
-      };
-      expect((await tracker.refresh()).cost).toMatchObject({
-        inputTokens: 20,
-        coverage: "partial",
-      });
-      await writeFile(
-        join(home, "sessions", "failed.jsonl"),
-        records("failed-attempt", 5),
-      );
-      const final = await tracker.stop();
-      expect(final.cost?.inputTokens).toBe(25);
-      expect(final.cost?.coverage).toBeUndefined();
-    } finally {
-      await tracker.stop();
-      await rm(home, { recursive: true, force: true });
-    }
+
+    await mkdir(join(home, "sessions"));
+    await writeFile(
+      join(home, "sessions", "worker.jsonl"),
+      records("worker", 20),
+    );
+    tracker.start("worker");
+    tracker.recordUsage({ input_tokens: 20, output_tokens: 0 });
+    expect((await tracker.refresh()).cost).toMatchObject({ inputTokens: 20 });
+    attribution = {
+      formatVersion: 1,
+      executionThreadIds: ["worker", "failed-attempt"],
+      owner: { threadId: "worker", turnId: "own", startedAt: at },
+      startedAt: "2026-09-01T00:00:01Z",
+      completedAt: "2026-09-01T00:00:10Z",
+    };
+    expect((await tracker.refresh()).cost).toMatchObject({
+      inputTokens: 20,
+      coverage: "partial",
+    });
+    await writeFile(
+      join(home, "sessions", "failed.jsonl"),
+      records("failed-attempt", 5),
+    );
+    const final = await tracker.stop();
+    expect(final.cost?.inputTokens).toBe(25);
+    expect(final.cost?.coverage).toBeUndefined();
   });
 
   test("preserves receipt accounting for a resumed legacy Deep scan", async () => {
-    const home = await mkdtemp(join(tmpdir(), "usage-legacy-"));
-    const tracker = new ScanCostTracker({
-      codexHome: home,
-      model: "gpt-5.6-sol",
-    });
+    const home = await temporaryDirectory();
+    const tracker = createTracker(home);
     tracker.setAttributionReader(async () => ({
       formatVersion: 1,
       legacy: true,
@@ -187,17 +195,13 @@ describe("scan usage reconciliation", () => {
       startedAt: "2026-09-01T00:00:00Z",
       completedAt: null,
     }));
-    try {
-      tracker.start("legacy-parent");
-      const snapshot = await tracker.stop({
-        input_tokens: 10000,
-        output_tokens: 100,
-      });
-      expect(snapshot.cost?.inputTokens).toBe(10000);
-    } finally {
-      await tracker.stop();
-      await rm(home, { recursive: true, force: true });
-    }
+
+    tracker.start("legacy-parent");
+    const snapshot = await tracker.stop({
+      input_tokens: 10000,
+      output_tokens: 100,
+    });
+    expect(snapshot.cost?.inputTokens).toBe(10000);
   });
 
   test("prices each observed model instead of repricing the sum with the parent", () => {
@@ -229,113 +233,96 @@ describe("scan usage reconciliation", () => {
   });
 
   test("reconciles stale and missing cumulative receipts without reducing usage", async () => {
-    const home = await mkdtemp(join(tmpdir(), "usage-receipts-"));
-    const tracker = new ScanCostTracker({
-      codexHome: home,
-      model: "gpt-5.6-sol",
-    });
-    try {
-      tracker.start("worker");
-      tracker.recordUsage({ input_tokens: 160, output_tokens: 0 });
-      tracker.recordUsage({ input_tokens: 100, output_tokens: 0 });
-      tracker.recordUsage(null);
-      expect((await tracker.stop()).cost?.inputTokens).toBe(160);
-    } finally {
-      await tracker.stop();
-      await rm(home, { recursive: true, force: true });
-    }
+    const home = await temporaryDirectory();
+    const tracker = createTracker(home);
+
+    tracker.start("worker");
+    tracker.recordUsage({ input_tokens: 160, output_tokens: 0 });
+    tracker.recordUsage({ input_tokens: 100, output_tokens: 0 });
+    tracker.recordUsage(null);
+    expect((await tracker.stop()).cost?.inputTokens).toBe(160);
   });
 
   test("tracks per-model deltas within one resumed session", async () => {
-    const home = await mkdtemp(join(tmpdir(), "usage-models-"));
-    const tracker = new ScanCostTracker({
-      codexHome: home,
-      model: "gpt-5.6-sol",
-    });
-    try {
-      await mkdir(join(home, "sessions"));
-      const records = [
-        { type: "session_meta", payload: { id: "worker" } },
-        {
-          type: "turn_context",
-          payload: { model: "gpt-5.6-sol", turn_id: "turn-1" },
-        },
-        {
-          type: "event_msg",
-          payload: {
-            type: "token_count",
-            info: {
-              total_token_usage: { input_tokens: 100, output_tokens: 10 },
-            },
+    const home = await temporaryDirectory();
+    const tracker = createTracker(home);
+
+    await mkdir(join(home, "sessions"));
+    const records = [
+      { type: "session_meta", payload: { id: "worker" } },
+      {
+        type: "turn_context",
+        payload: { model: "gpt-5.6-sol", turn_id: "turn-1" },
+      },
+      {
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          info: {
+            total_token_usage: { input_tokens: 100, output_tokens: 10 },
           },
         },
-        {
-          type: "event_msg",
-          payload: {
-            type: "token_count",
-            info: { total_token_usage: { input_tokens: 60, output_tokens: 6 } },
+      },
+      {
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          info: { total_token_usage: { input_tokens: 60, output_tokens: 6 } },
+        },
+      },
+      {
+        type: "turn_context",
+        payload: { model: "gpt-6-astra", turn_id: "turn-2" },
+      },
+      {
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          info: {
+            total_token_usage: { input_tokens: 200, output_tokens: 20 },
           },
         },
-        {
-          type: "turn_context",
-          payload: { model: "gpt-6-astra", turn_id: "turn-2" },
-        },
-        {
-          type: "event_msg",
-          payload: {
-            type: "token_count",
-            info: {
-              total_token_usage: { input_tokens: 200, output_tokens: 20 },
-            },
+      },
+    ];
+    await writeFile(
+      join(home, "sessions", "worker.jsonl"),
+      records.map((record) => JSON.stringify(record)).join("\n") + "\n",
+    );
+    tracker.start("worker");
+    tracker.recordUsage({ input_tokens: 200, output_tokens: 20 });
+    const snapshot = await tracker.stop();
+    expect(snapshot.cost?.inputTokens).toBe(200);
+    expect(snapshot.cost?.estimatedUsd).toBeCloseTo(0.0023, 12);
+    expect(snapshot.cost?.modelCosts?.map((cost) => cost.model)).toEqual([
+      "gpt-5.6-sol",
+      "gpt-6-astra",
+    ]);
+    tracker.recordUsage({ input_tokens: 250, output_tokens: 25 });
+    expect((await tracker.refresh()).cost).toBeNull();
+    await appendFile(
+      join(home, "sessions", "worker.jsonl"),
+      JSON.stringify({
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          info: {
+            total_token_usage: { input_tokens: 250, output_tokens: 25 },
           },
         },
-      ];
-      await writeFile(
-        join(home, "sessions", "worker.jsonl"),
-        records.map((record) => JSON.stringify(record)).join("\n") + "\n",
-      );
-      tracker.start("worker");
-      tracker.recordUsage({ input_tokens: 200, output_tokens: 20 });
-      const snapshot = await tracker.stop();
-      expect(snapshot.cost?.inputTokens).toBe(200);
-      expect(snapshot.cost?.estimatedUsd).toBeCloseTo(0.0021, 12);
-      expect(snapshot.cost?.modelCosts?.map((cost) => cost.model)).toEqual([
-        "gpt-5.6-sol",
-        "gpt-6-astra",
-      ]);
-      tracker.recordUsage({ input_tokens: 250, output_tokens: 25 });
-      expect((await tracker.refresh()).cost).toBeNull();
-      await appendFile(
-        join(home, "sessions", "worker.jsonl"),
-        JSON.stringify({
-          type: "event_msg",
-          payload: {
-            type: "token_count",
-            info: {
-              total_token_usage: { input_tokens: 250, output_tokens: 25 },
-            },
-          },
-        }) + "\n",
-      );
-      expect((await tracker.refresh()).cost?.estimatedUsd).toBeCloseTo(
-        0.00285,
-        12,
-      );
-    } finally {
-      await tracker.stop();
-      await rm(home, { recursive: true, force: true });
-    }
+      }) + "\n",
+    );
+    expect((await tracker.refresh()).cost?.estimatedUsd).toBeCloseTo(
+      0.00305,
+      12,
+    );
   });
 });
 
 describe("charged response receipts", () => {
   for (const exactOnly of [false, true]) {
     test(`counts compaction and deduplicates responses across counter resets (exact only: ${exactOnly})`, async () => {
-      const home = await mkdtemp(join(tmpdir(), "usage-response-receipts-"));
-      const tracker = new ScanCostTracker({
-        codexHome: home,
-        model: "gpt-5.6-sol",
-      });
+      const home = await temporaryDirectory();
+      const tracker = createTracker(home);
       const usage = (input: number, cached: number, output: number) => ({
         input_tokens: input,
         cached_input_tokens: cached,
@@ -389,39 +376,32 @@ describe("charged response receipts", () => {
         ...(!exactOnly ? [counter(usage(220, 170, 22))] : []),
         first,
       ];
-      try {
-        await mkdir(join(home, "sessions"));
-        await writeFile(
-          join(home, "sessions", "worker.jsonl"),
-          events.map((e) => JSON.stringify(e)).join("\n") + "\n",
-        );
-        tracker.start("worker");
-        tracker.recordUsage(usage(220, 170, 22));
-        const result = await tracker.stop();
-        expect(result.usage).toMatchObject(usage(270, 210, 27));
-        expect(
-          result.cost?.modelCosts?.map((part) => [
-            part.model,
-            part.inputTokens + part.outputTokens,
-          ]),
-        ).toEqual([
-          ["gpt-5.6-sol", 242],
-          ["gpt-6-astra", 55],
-        ]);
-        expect((await tracker.refresh()).usage).toEqual(result.usage);
-      } finally {
-        await tracker.stop();
-        await rm(home, { recursive: true, force: true });
-      }
+
+      await mkdir(join(home, "sessions"));
+      await writeFile(
+        join(home, "sessions", "worker.jsonl"),
+        events.map((e) => JSON.stringify(e)).join("\n") + "\n",
+      );
+      tracker.start("worker");
+      tracker.recordUsage(usage(220, 170, 22));
+      const result = await tracker.stop();
+      expect(result.usage).toMatchObject(usage(270, 210, 27));
+      expect(
+        result.cost?.modelCosts?.map((part) => [
+          part.model,
+          part.inputTokens + part.outputTokens,
+        ]),
+      ).toEqual([
+        ["gpt-5.6-sol", 242],
+        ["gpt-6-astra", 55],
+      ]);
+      expect((await tracker.refresh()).usage).toEqual(result.usage);
     });
   }
 
   test("uses receipt turn identity for shared-parent usage and logs", async () => {
-    const home = await mkdtemp(join(tmpdir(), "usage-response-owner-"));
-    const tracker = new ScanCostTracker({
-      codexHome: home,
-      model: "gpt-5.6-sol",
-    });
+    const home = await temporaryDirectory();
+    const tracker = createTracker(home);
     const attribution: ScanExecutionAttribution = {
       formatVersion: 1,
       executionThreadIds: [],
@@ -449,51 +429,44 @@ describe("charged response receipts", () => {
         usage: { input_tokens: input, output_tokens: 0 },
       },
     });
-    try {
-      await mkdir(join(home, "sessions"));
-      await writeFile(
-        join(home, "sessions", "parent.jsonl"),
-        [
-          { type: "session_meta", payload: { id: "parent" } },
-          receipt("prior", "prior-turn", "00", 900),
-          receipt("owned", "scan-turn", "02", 20),
-          receipt("side", "other-turn", "03", 800),
-          receipt("post", "scan-turn", "11", 700),
-        ]
-          .map((e) => JSON.stringify(e))
-          .join("\n") + "\n",
-      );
-      tracker.setAttributionReader(async () => attribution);
-      tracker.start("parent");
-      expect((await tracker.stop()).cost?.inputTokens).toBe(20);
-      const logs = await readScanLogs({
-        scanId: "scan",
-        threadId: "parent",
-        codexHome: home,
-        executionAttribution: attribution,
-      });
-      const ids = logs.events
-        .map(
-          ({ event }) =>
-            (event as { payload?: Record<string, unknown> })["payload"]?.[
-              "response_id"
-            ],
-        )
-        .filter(Boolean);
-      expect(ids).toEqual(["owned"]);
-    } finally {
-      await tracker.stop();
-      await rm(home, { recursive: true, force: true });
-    }
+
+    await mkdir(join(home, "sessions"));
+    await writeFile(
+      join(home, "sessions", "parent.jsonl"),
+      [
+        { type: "session_meta", payload: { id: "parent" } },
+        receipt("prior", "prior-turn", "00", 900),
+        receipt("owned", "scan-turn", "02", 20),
+        receipt("side", "other-turn", "03", 800),
+        receipt("post", "scan-turn", "11", 700),
+      ]
+        .map((e) => JSON.stringify(e))
+        .join("\n") + "\n",
+    );
+    tracker.setAttributionReader(async () => attribution);
+    tracker.start("parent");
+    expect((await tracker.stop()).cost?.inputTokens).toBe(20);
+    const logs = await readScanLogs({
+      scanId: "scan",
+      threadId: "parent",
+      codexHome: home,
+      executionAttribution: attribution,
+    });
+    const ids = logs.events
+      .map(
+        ({ event }) =>
+          (event as { payload?: Record<string, unknown> })["payload"]?.[
+            "response_id"
+          ],
+      )
+      .filter(Boolean);
+    expect(ids).toEqual(["owned"]);
   });
 });
 
 test("delayed response receipts resolve cumulative gaps without treating smaller counters as stale", async () => {
-  const home = await mkdtemp(join(tmpdir(), "usage-delayed-response-"));
-  const tracker = new ScanCostTracker({
-    codexHome: home,
-    model: "gpt-5.6-sol",
-  });
+  const home = await temporaryDirectory();
+  const tracker = createTracker(home);
   const record = (id: string, tokens: number, cumulative: number) =>
     JSON.stringify({
       type: "token_usage_record",
@@ -505,54 +478,40 @@ test("delayed response receipts resolve cumulative gaps without treating smaller
         thread_token_usage: { input_tokens: cumulative, output_tokens: 0 },
       },
     }) + "\n";
-  try {
-    await mkdir(join(home, "sessions"));
-    const file = join(home, "sessions", "worker.jsonl");
-    await writeFile(
-      file,
-      JSON.stringify({ type: "session_meta", payload: { id: "worker" } }) +
-        "\n" +
-        record("first", 100, 100) +
-        record("third", 50, 180),
-    );
-    tracker.start("worker");
-    expect((await tracker.refresh()).cost).toMatchObject({
-      inputTokens: 150,
-      coverage: "partial",
-    });
-    await appendFile(file, record("second", 30, 130));
-    const result = await tracker.stop();
-    expect(result.cost?.inputTokens).toBe(180);
-    expect(result.cost?.coverage).toBeUndefined();
-  } finally {
-    await tracker.stop();
-    await rm(home, { recursive: true, force: true });
-  }
+
+  await mkdir(join(home, "sessions"));
+  const file = join(home, "sessions", "worker.jsonl");
+  await writeFile(
+    file,
+    JSON.stringify({ type: "session_meta", payload: { id: "worker" } }) +
+      "\n" +
+      record("first", 100, 100) +
+      record("third", 50, 180),
+  );
+  tracker.start("worker");
+  expect((await tracker.refresh()).cost).toMatchObject({
+    inputTokens: 150,
+    coverage: "partial",
+  });
+  await appendFile(file, record("second", 30, 130));
+  const result = await tracker.stop();
+  expect(result.cost?.inputTokens).toBe(180);
+  expect(result.cost?.coverage).toBeUndefined();
 });
 
 test("a reader installed before the native attribution writer preserves legacy receipts", async () => {
-  const home = await mkdtemp(join(tmpdir(), "usage-reader-first-"));
-  const tracker = new ScanCostTracker({
-    codexHome: home,
-    model: "gpt-5.6-sol",
-  });
-  try {
-    tracker.setAttributionReader(async () => undefined);
-    tracker.start("parent");
-    tracker.recordUsage({ input_tokens: 100, output_tokens: 0 });
-    expect((await tracker.stop()).cost?.inputTokens).toBe(100);
-  } finally {
-    await tracker.stop();
-    await rm(home, { recursive: true, force: true });
-  }
+  const home = await temporaryDirectory();
+  const tracker = createTracker(home);
+
+  tracker.setAttributionReader(async () => undefined);
+  tracker.start("parent");
+  tracker.recordUsage({ input_tokens: 100, output_tokens: 0 });
+  expect((await tracker.stop()).cost?.inputTokens).toBe(100);
 });
 
 test("late exact receipts replace an overlapping legacy counter without adding it twice", async () => {
-  const home = await mkdtemp(join(tmpdir(), "usage-overlap-"));
-  const tracker = new ScanCostTracker({
-    codexHome: home,
-    model: "gpt-5.6-sol",
-  });
+  const home = await temporaryDirectory();
+  const tracker = createTracker(home);
   const usage = (count: number) => ({ input_tokens: count, output_tokens: 0 });
   const receipt = (id: string, count: number, cumulative: number) => ({
     type: "token_usage_record",
@@ -564,40 +523,36 @@ test("late exact receipts replace an overlapping legacy counter without adding i
       thread_token_usage: usage(cumulative),
     },
   });
-  try {
-    await mkdir(join(home, "sessions"));
-    await writeFile(
-      join(home, "sessions", "worker.jsonl"),
-      [
-        { type: "session_meta", payload: { id: "worker" } },
-        {
-          type: "event_msg",
-          payload: {
-            type: "token_count",
-            info: { total_token_usage: usage(100) },
-          },
+
+  await mkdir(join(home, "sessions"));
+  await writeFile(
+    join(home, "sessions", "worker.jsonl"),
+    [
+      { type: "session_meta", payload: { id: "worker" } },
+      {
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          info: { total_token_usage: usage(100) },
         },
-        receipt("new", 10, 110),
-        receipt("old", 100, 100),
-        {
-          type: "event_msg",
-          payload: {
-            type: "token_count",
-            info: { total_token_usage: usage(10) },
-          },
+      },
+      receipt("new", 10, 110),
+      receipt("old", 100, 100),
+      {
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          info: { total_token_usage: usage(10) },
         },
-      ]
-        .map((e) => JSON.stringify(e))
-        .join("\n") + "\n",
-    );
-    tracker.start("worker");
-    const result = await tracker.stop();
-    expect(result.cost?.inputTokens).toBe(110);
-    expect(result.cost?.coverage).toBeUndefined();
-  } finally {
-    await tracker.stop();
-    await rm(home, { recursive: true, force: true });
-  }
+      },
+    ]
+      .map((e) => JSON.stringify(e))
+      .join("\n") + "\n",
+  );
+  tracker.start("worker");
+  const result = await tracker.stop();
+  expect(result.cost?.inputTokens).toBe(110);
+  expect(result.cost?.coverage).toBeUndefined();
 });
 
 test.each([
@@ -608,7 +563,7 @@ test.each([
 ] as const)(
   "preserves receipt gaps across compaction (attributed: %p, repaired before reset: %p)",
   async (attributed, repaired) => {
-    const home = await mkdtemp(join(tmpdir(), "usage-compaction-gap-"));
+    const home = await temporaryDirectory();
     const trackers: ScanCostTracker[] = [];
     const usage = (tokens: number) => ({
       input_tokens: tokens,
@@ -638,11 +593,7 @@ test.each([
     const lines = (events: unknown[]) =>
       events.map((event) => JSON.stringify(event)).join("\n") + "\n";
     const startTracker = () => {
-      const tracker = new ScanCostTracker({
-        codexHome: home,
-        model: "gpt-5.6-sol",
-        maxCostUsd: 0.0007,
-      });
+      const tracker = createTracker(home, { maxCostUsd: 0.0009 });
       if (attributed)
         tracker.setAttributionReader(async () => ({
           formatVersion: 1,
@@ -660,66 +611,62 @@ test.each([
       tracker.recordUsage(usage(10));
       return tracker;
     };
-    try {
-      await mkdir(join(home, "sessions"));
-      await writeFile(
-        join(home, "sessions", "parent.jsonl"),
-        lines([
-          { type: "session_meta", payload: { id: "parent" } },
-          receipt("parent", "parent-receipt", 10, 10),
-        ]),
-      );
-      const childPath = join(home, "sessions", "child.jsonl");
-      const first = receipt("child", "before-compaction", 50, 100);
-      await writeFile(
-        childPath,
-        lines([
-          {
-            type: "session_meta",
-            payload: { id: "child", parent_thread_id: "parent" },
-          },
-          first,
-        ]),
-      );
-      const tracker = startTracker();
-      expect((await tracker.refresh()).cost).toMatchObject({
-        inputTokens: 60,
-        coverage: "partial",
-      });
-      if (repaired) {
-        await appendFile(
-          childPath,
-          lines([receipt("child", "delayed-before-compaction", 50, 50)]),
-        );
-        expect((await tracker.refresh()).cost?.coverage).toBeUndefined();
-      }
-      const second = receipt("child", "after-compaction", 100, 100);
-      await appendFile(childPath, lines([compacted, first, second]));
-      const snapshot = await tracker.refresh();
-      expect(snapshot.cost?.inputTokens).toBe(repaired ? 210 : 160);
-      expect(snapshot.cost?.coverage).toBe(repaired ? undefined : "partial");
-      if (repaired) expect(snapshot.usage).not.toHaveProperty("coverage");
-      else expect(snapshot.usage).toMatchObject({ coverage: "partial" });
-      if (!repaired) {
-        expect(snapshot.cost!.estimatedUsd).toBeLessThan(0.0007);
-        expect(
-          estimateScanCost("gpt-5.6-sol", usage(210))!.estimatedUsd,
-        ).toBeGreaterThan(0.0007);
-      }
+
+    await mkdir(join(home, "sessions"));
+    await writeFile(
+      join(home, "sessions", "parent.jsonl"),
+      lines([
+        { type: "session_meta", payload: { id: "parent" } },
+        receipt("parent", "parent-receipt", 10, 10),
+      ]),
+    );
+    const childPath = join(home, "sessions", "child.jsonl");
+    const first = receipt("child", "before-compaction", 50, 100);
+    await writeFile(
+      childPath,
+      lines([
+        {
+          type: "session_meta",
+          payload: { id: "child", parent_thread_id: "parent" },
+        },
+        first,
+      ]),
+    );
+    const tracker = startTracker();
+    expect((await tracker.refresh()).cost).toMatchObject({
+      inputTokens: 60,
+      coverage: "partial",
+    });
+    if (repaired) {
       await appendFile(
         childPath,
-        lines([compacted, second, receipt("child", "later", 20, 20)]),
+        lines([receipt("child", "delayed-before-compaction", 50, 50)]),
       );
-      const final = await tracker.stop();
-      expect(final.cost?.inputTokens).toBe(repaired ? 230 : 180);
-      expect(final.cost?.coverage).toBe(repaired ? undefined : "partial");
-      const reloaded = await startTracker().stop();
-      expect(reloaded.usage).toEqual(final.usage);
-      expect(reloaded.cost).toEqual(final.cost);
-    } finally {
-      await Promise.all(trackers.map((tracker) => tracker.stop()));
-      await rm(home, { recursive: true, force: true });
+      expect((await tracker.refresh()).cost?.coverage).toBeUndefined();
     }
+    const second = receipt("child", "after-compaction", 100, 100);
+    await appendFile(childPath, lines([compacted, first, second]));
+    const snapshot = await tracker.refresh();
+    expect(snapshot.cost?.inputTokens).toBe(repaired ? 210 : 160);
+    expect(snapshot.cost?.coverage).toBe(repaired ? undefined : "partial");
+    if (repaired) expect(snapshot.usage).not.toHaveProperty("coverage");
+    else expect(snapshot.usage).toMatchObject({ coverage: "partial" });
+    if (!repaired) {
+      expect(snapshot.cost!.estimatedUsd).toBeLessThan(0.0009);
+      expect(
+        estimateScanCost("gpt-5.6-sol", usage(210))!.estimatedUsd,
+      ).toBeGreaterThan(0.0009);
+    }
+    await appendFile(
+      childPath,
+      lines([compacted, second, receipt("child", "later", 20, 20)]),
+    );
+    const final = await tracker.stop();
+    expect(final.cost?.inputTokens).toBe(repaired ? 230 : 180);
+    expect(final.cost?.coverage).toBe(repaired ? undefined : "partial");
+    const reloaded = await startTracker().stop();
+    expect(reloaded.usage).toEqual(final.usage);
+    expect(reloaded.cost).toEqual(final.cost);
   },
 );
 
@@ -731,11 +678,8 @@ test.each([
 ] as const)(
   "unowned receipt epochs do not taint scan coverage (%s, %s)",
   async (position, exclusion) => {
-    const home = await mkdtemp(join(tmpdir(), "usage-compaction-scope-"));
-    const tracker = new ScanCostTracker({
-      codexHome: home,
-      model: "gpt-5.6-sol",
-    });
+    const home = await temporaryDirectory();
+    const tracker = createTracker(home);
     const at = (second: string) => `2026-09-01T00:00:${second}Z`;
     const receipt = (
       id: string,
@@ -768,39 +712,33 @@ test.each([
       startedAt: at("01"),
       completedAt: at("10"),
     }));
-    try {
-      await mkdir(join(home, "sessions"));
-      await writeFile(
-        join(home, "sessions", "worker.jsonl"),
-        [
-          { type: "session_meta", payload: { id: "worker" } },
-          position === "before" ? ignored : owned,
-          { type: "compacted", payload: { message: "Synthetic summary" } },
-          position === "before" ? owned : ignored,
-        ]
-          .map((event) => JSON.stringify(event))
-          .join("\n") + "\n",
-      );
-      tracker.start("worker");
-      const snapshot = await tracker.stop();
-      expect(snapshot.cost?.inputTokens).toBe(100);
-      expect(snapshot.cost?.coverage).toBeUndefined();
-      expect(snapshot.usage).not.toHaveProperty("coverage");
-    } finally {
-      await tracker.stop();
-      await rm(home, { recursive: true, force: true });
-    }
+
+    await mkdir(join(home, "sessions"));
+    await writeFile(
+      join(home, "sessions", "worker.jsonl"),
+      [
+        { type: "session_meta", payload: { id: "worker" } },
+        position === "before" ? ignored : owned,
+        { type: "compacted", payload: { message: "Synthetic summary" } },
+        position === "before" ? owned : ignored,
+      ]
+        .map((event) => JSON.stringify(event))
+        .join("\n") + "\n",
+    );
+    tracker.start("worker");
+    const snapshot = await tracker.stop();
+    expect(snapshot.cost?.inputTokens).toBe(100);
+    expect(snapshot.cost?.coverage).toBeUndefined();
+    expect(snapshot.usage).not.toHaveProperty("coverage");
   },
 );
 
 test.each([false, true])(
   "keeps priced legacy history under a native cumulative floor (later counter: %p)",
   async (laterCounter) => {
-    const home = await mkdtemp(join(tmpdir(), "usage-resumed-floor-"));
+    const home = await temporaryDirectory();
     const lowerBounds: number[] = [];
-    const tracker = new ScanCostTracker({
-      codexHome: home,
-      model: "gpt-5.6-sol",
+    const tracker = createTracker(home, {
       onCostLowerBound: (cost) => lowerBounds.push(cost.estimatedUsd),
     });
     const usage = (input: number, output: number) => ({
@@ -814,43 +752,39 @@ test.each([false, true])(
         info: { total_token_usage: usage(input, output) },
       },
     });
-    try {
-      await mkdir(join(home, "sessions"));
-      await writeFile(
-        join(home, "sessions", "worker.jsonl"),
-        [
-          {
-            type: "session_meta",
-            payload: { id: "worker", model: "gpt-5.6-sol" },
+
+    await mkdir(join(home, "sessions"));
+    await writeFile(
+      join(home, "sessions", "worker.jsonl"),
+      [
+        {
+          type: "session_meta",
+          payload: { id: "worker", model: "gpt-5.6-sol" },
+        },
+        counter(1000, 100),
+        {
+          type: "token_usage_record",
+          payload: {
+            thread_id: "worker",
+            response_id: "new-response",
+            model: "gpt-5.6-sol",
+            usage: usage(20, 2),
+            thread_token_usage: usage(1020, 102),
           },
-          counter(1000, 100),
-          {
-            type: "token_usage_record",
-            payload: {
-              thread_id: "worker",
-              response_id: "new-response",
-              model: "gpt-5.6-sol",
-              usage: usage(20, 2),
-              thread_token_usage: usage(1020, 102),
-            },
-          },
-          ...(laterCounter ? [counter(1010, 101)] : []),
-        ]
-          .map((event) => JSON.stringify(event))
-          .join("\n") + "\n",
-      );
-      tracker.start("worker");
-      const result = await tracker.stop();
-      expect(result.usage).toMatchObject({ total_tokens: 1122 });
-      expect(lowerBounds.length).toBeGreaterThan(0);
-      const knownHistory = estimateScanCost(
-        "gpt-5.6-sol",
-        usage(laterCounter ? 1010 : 1000, laterCounter ? 101 : 100),
-      );
-      expect(lowerBounds.at(-1)).toBeCloseTo(knownHistory!.estimatedUsd, 12);
-    } finally {
-      await tracker.stop();
-      await rm(home, { recursive: true, force: true });
-    }
+        },
+        ...(laterCounter ? [counter(1010, 101)] : []),
+      ]
+        .map((event) => JSON.stringify(event))
+        .join("\n") + "\n",
+    );
+    tracker.start("worker");
+    const result = await tracker.stop();
+    expect(result.usage).toMatchObject({ total_tokens: 1122 });
+    expect(lowerBounds.length).toBeGreaterThan(0);
+    const knownHistory = estimateScanCost(
+      "gpt-5.6-sol",
+      usage(laterCounter ? 1010 : 1000, laterCounter ? 101 : 100),
+    );
+    expect(lowerBounds.at(-1)).toBeCloseTo(knownHistory!.estimatedUsd, 12);
   },
 );

@@ -13,8 +13,10 @@ import { createTemporaryDirectories } from "./support/temporary-directories.js";
 const directories = createTemporaryDirectories();
 afterEach(directories.cleanup);
 
-async function installedFixture(cliVersion: string) {
-  const consumer = await directories.create("published smoke ");
+async function installedFixture(cliVersion: string, suffix = "&") {
+  const consumer = await directories.create(
+    `published smoke %SystemRoot% ${suffix} `,
+  );
   const installedRoot = join(
     consumer,
     "node_modules",
@@ -109,10 +111,29 @@ test("fails when the installed CLI cannot start", async () => {
   );
 });
 
+test.skipIf(process.platform !== "win32").each(["&", "^"])(
+  "rejects npm's unquoted Windows shim before launch in a directory containing %s",
+  async (suffix) => {
+    const { consumer, shim } = await installedFixture("99.1.2", suffix);
+    await writeFile(
+      shim,
+      "@echo off\r\necho started > started\r\nSET dp0=%~dp0\r\n",
+    );
+    await expect(verifyInstalledPackage(consumer, process.env)).rejects.toThrow(
+      "Set TEMP to a path without '&' or '^'",
+    );
+    await expect(readFile(join(consumer, "started"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  },
+);
+
 test.each(["node", "./scripts/launch_codex_security_mcp"])(
   "initializes an installed plugin using %s",
   async (command) => {
-    const pluginRoot = await directories.create("published plugin smoke ");
+    const pluginRoot = await directories.create(
+      "published plugin smoke %SystemRoot% & ",
+    );
     await mkdir(join(pluginRoot, "mcp"));
     await mkdir(join(pluginRoot, "scripts"));
     await writeFile(

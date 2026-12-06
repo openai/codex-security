@@ -13,6 +13,7 @@ export type RunArtifactWorkbench = (
 
 export interface ScanArtifactContextOptions {
   requireRunning?: boolean;
+  command?: "get-scan" | "prepare-scan-draft";
   requireClaim?: boolean;
   /** Selected publication only uses the saved target contract, without reading its checkout. */
   requireCurrentTarget?: boolean;
@@ -37,7 +38,10 @@ export async function createScanArtifactContext(
   }
 
   const result = await runWorkbench(
-    workbenchArgs("get-scan", { scanId, modelThreadId: options.modelThreadId }),
+    workbenchArgs(options.command ?? "get-scan", {
+      scanId,
+      modelThreadId: options.modelThreadId,
+    }),
   );
   const scan = scanRecord(result, scanId);
   const progress = asRecord(scan.progress);

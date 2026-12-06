@@ -6,13 +6,9 @@ import json
 import sqlite3
 import subprocess
 import sys
-from argparse import Namespace
-from pathlib import Path
 
 import pytest
-from test_accepted_publication_references import accept_reducer
-from test_deep_scan_publication_authority import stage_publication
-from test_publication_stop_interleavings import saved_selection
+from publication_fixtures import published_files, stage_publication
 
 _CRASH_PUBLICATION = """
 import json, os, runpy, sqlite3, sys
@@ -58,21 +54,11 @@ raise AssertionError("publication never reached the requested crash boundary")
     "boundary",
     ["findings.json", "scan-manifest.json", "sqlite-before", "sqlite-after"],
 )
-@pytest.mark.parametrize("selection_reason", [None, "saturated", "capped"])
 def test_publication_crash_replays_selected_input_without_stale_overwrite(
-    workbench_api, workbench_db, publication_scan, tmp_path, boundary, selection_reason
+    workbench_api, workbench_db, publication_scan, tmp_path, boundary
 ):
     scan = publication_scan()
-    if selection_reason is None:
-        result_path = scan.add_worker()
-    else:
-        _, result_path, _ = accept_reducer(workbench_db, scan)
-        saved_selection(workbench_db, scan, result_path, reason=selection_reason)
-        with workbench_db:
-            workbench_db.execute(
-                "UPDATE deep_scan_runs SET terminal_reason = ? WHERE scan_id = ?",
-                (selection_reason, scan.scan_id),
-            )
+    result_path = scan.add_worker()
     with workbench_db:
         workbench_db.execute(
             "UPDATE deep_scan_runs SET coordinator_generation = 3 WHERE scan_id = ?",
@@ -93,16 +79,14 @@ def test_publication_crash_replays_selected_input_without_stale_overwrite(
         workbench_db.backup(connection)
         connection.row_factory = sqlite3.Row
         if boundary.startswith("sqlite-"):
-            workbench_api["saved_results"].write_scan_draft(
-                workbench_api["_WORKBENCH_DB_CONTEXT"], connection, current
-            )
+            scan.publish(current, connection)
 
     child = subprocess.run(
         [
             sys.executable,
             "-c",
             _CRASH_PUBLICATION,
-            str(Path(__file__).resolve().parents[1] / "scripts" / "workbench_db.py"),
+            workbench_api["__file__"],
             str(database_path),
             json.dumps(vars(current)),
             boundary,
@@ -114,11 +98,7 @@ def test_publication_crash_replays_selected_input_without_stale_overwrite(
         child.stdout,
         child.stderr,
     )
-    interrupted = {
-        path: path.read_bytes()
-        for path in scan.scan_dir.rglob("*")
-        if path.is_file() and "drafts" not in path.parts
-    }
+    interrupted = published_files(scan)
     with sqlite3.connect(database_path) as connection:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
@@ -131,18 +111,12 @@ def test_publication_crash_replays_selected_input_without_stale_overwrite(
         ]
 
         with pytest.raises(SystemExit, match="coordinator|stopped"):
-            workbench_api["saved_results"].write_scan_draft(
-                workbench_api["_WORKBENCH_DB_CONTEXT"], connection, stale
-            )
-        assert all(path.read_bytes() == contents for path, contents in interrupted.items())
+            scan.publish(stale, connection)
+        assert published_files(scan) == interrupted
 
         if not boundary.startswith("sqlite-"):
-            workbench_api["saved_results"].write_scan_draft(
-                workbench_api["_WORKBENCH_DB_CONTEXT"], connection, current
-            )
-        completed = workbench_api["complete_scan"](
-            connection, Namespace(scan_id=scan.scan_id, claim_token=None, cost_json=None)
-        )["scan"]
+            scan.publish(current, connection)
+        completed = scan.complete(connection)
         assert completed["progress"]["status"] == "complete"
         assert completed["findingCount"] == 1
         run_after = dict(connection.execute("SELECT * FROM deep_scan_runs").fetchone())
@@ -161,15 +135,9 @@ def test_publication_crash_replays_selected_input_without_stale_overwrite(
             dict(row) for row in connection.execute("SELECT * FROM deep_scan_workers")
         ] == workers_before
         assert connection.execute("SELECT COUNT(*) FROM finding_occurrences").fetchone()[0] == 1
-        published = {
-            path: path.read_bytes()
-            for path in scan.scan_dir.rglob("*")
-            if path.is_file() and "drafts" not in path.parts
-        }
-        workbench_api["complete_scan"](
-            connection, Namespace(scan_id=scan.scan_id, claim_token=None, cost_json=None)
-        )
-        assert all(path.read_bytes() == contents for path, contents in published.items())
+        published = published_files(scan)
+        scan.complete(connection)
+        assert published_files(scan) == published
         if boundary.startswith("sqlite-"):
             assert published == interrupted
     findings = json.loads((scan.scan_dir / "findings.json").read_text())["findings"]

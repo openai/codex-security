@@ -15,7 +15,7 @@ from test_workbench_scan_usage import (
 def test_resumed_owner_reconciles_crash_and_failed_reconnect_only_with_matching_thread_usage(
     tmp_path: Path, cumulative_input: int | None
 ) -> None:
-    fixture = _start_scan(tmp_path, dedicated=True)
+    fixture = _start_scan(tmp_path, registered=True)
     at = fixture.started_at
     thread_id = "scan-parent"
     fixture.command("set-scan-thread", "--thread-id", thread_id)

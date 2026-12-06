@@ -1,6 +1,7 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { replaceArtifactText } from "../artifact-io.js";
 import { errorMessage } from "./errors.js";
 import { readSealedScanFile as readScanFile } from "../sealed-contract.js";
 export type DeepScanArtifacts = ReturnType<typeof createDeepScanArtifacts>;
@@ -46,13 +47,8 @@ export async function writeJsonAtomic(
   payload: unknown,
 ): Promise<string> {
   await fs.mkdir(dirname(path), { recursive: true });
-  const temporaryPath = `${path}.${randomUUID()}.tmp`;
-  const contents = `${JSON.stringify(payload, null, 2)}\n`;
-  await fs.writeFile(temporaryPath, contents, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
-  await fs.rename(temporaryPath, path);
+  const contents = JSON.stringify(payload, null, 2) + "\n";
+  await replaceArtifactText(path, contents);
   return contents;
 }
 

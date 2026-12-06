@@ -1,6 +1,7 @@
+import { isWithin } from "../trusted-executable.js";
 import { promises as fs } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, sep, win32 } from "node:path";
+import { isAbsolute, join, sep, win32 } from "node:path";
 import type { CodexOptions, CyberAccessProgram } from "@openai/codex-sdk";
 import { parse as parseToml } from "smol-toml";
 import {
@@ -10,7 +11,6 @@ import {
   type JsonObject,
 } from "../codex-profile.js";
 import { writeCodexConfig } from "../private-config.js";
-import { requirePrivateWindowsDirectory } from "../windows-credential-acl.js";
 import { parentSessionEvents } from "./parent-session.js";
 import {
   resolveCodexPath,
@@ -165,15 +165,9 @@ export async function captureDeepScanExecutionSettings(
       );
       await fs.mkdir(runtimeDirectory, { recursive: true, mode: 0o700 });
       const canonicalRuntimeDirectory = await fs.realpath(runtimeDirectory);
-      if (!within(privateHome, canonicalRuntimeDirectory)) {
+      if (!isWithin(privateHome, canonicalRuntimeDirectory)) {
         throw new Error(
           "The worker settings directory is outside the protected Codex home.",
-        );
-      }
-      if (process.platform === "win32") {
-        await requirePrivateWindowsDirectory(
-          canonicalRuntimeDirectory,
-          "credential home",
         );
       }
       runtimeConfigPath = join(canonicalRuntimeDirectory, `${digest}.toml`);
@@ -217,14 +211,6 @@ export async function captureDeepScanExecutionSettings(
   });
 }
 
-function within(root: string, child: string): boolean {
-  const suffix = relative(root, child);
-  return (
-    suffix === "" ||
-    (!isAbsolute(suffix) && suffix !== ".." && !suffix.startsWith(`..${sep}`))
-  );
-}
-
 async function protectedRuntimeHome(
   codexHome: string,
   sandbox: DeepWorkerParentSandbox,
@@ -237,7 +223,7 @@ async function protectedRuntimeHome(
   for (const denied of literalDenials) {
     try {
       const canonical = await fs.realpath(denied);
-      if (within(canonical, home) && (await fs.stat(canonical)).isDirectory())
+      if (isWithin(canonical, home) && (await fs.stat(canonical)).isDirectory())
         return home;
     } catch (error) {
       if (

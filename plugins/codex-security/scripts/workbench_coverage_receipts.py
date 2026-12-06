@@ -14,7 +14,7 @@ from finalize_scan_contract import (
     _require_portable_relative_path,
     _require_str,
     _validate_schema_node,
-    finding_in_scope,
+    finding_within_scope,
     open_scan_local_file_descriptor,
 )
 from workbench.saved_coverage import _project_worker_coverage_row, _saved_coverage_id
@@ -66,7 +66,7 @@ def retain_recorded_receipt_ownership(
     sources: list[tuple[str, dict[str, Any], str | None]],
     digest: Callable[[Any], str],
     include_paths: Sequence[str],
-    finding_scope: Sequence[tuple[str, bool]] | None = None,
+    finding_scope: Sequence[tuple[str, bool]],
     exclusions: Sequence[str] = (),
 ) -> None:
     # Checkpoints are written by the host tool; direct result files can be authored
@@ -74,9 +74,6 @@ def retain_recorded_receipt_ownership(
     def payload_digest(draft: dict[str, Any]) -> str:
         return digest({key: value for key, value in draft.items() if key != "handoffClaimToken"})
 
-    scope = (
-        finding_scope if finding_scope is not None else [(path, False) for path in include_paths]
-    )
     recorded: dict[Path, set[str]] = {}
     for relative, draft, worker_id in sources:
         directory = Path(relative).parent
@@ -88,7 +85,8 @@ def retain_recorded_receipt_ownership(
                 scoped = [
                     finding
                     for finding in draft["findings"]
-                    if isinstance(finding, dict) and finding_in_scope(finding, scope, exclusions)
+                    if isinstance(finding, dict)
+                    and finding_within_scope(finding, finding_scope, exclusions)
                 ]
                 payloads.add(payload_digest({**draft, "findings": scoped}))
     for relative, draft, worker_id in sources:

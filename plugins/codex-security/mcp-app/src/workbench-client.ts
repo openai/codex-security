@@ -30,33 +30,23 @@ export async function scanRoot(): Promise<string> {
   return result.scanRoot;
 }
 
-interface WorkbenchOptions {
+export interface WorkbenchOptions {
+  operation?:
+    "with_execution_settings" | "release_coordinator" | "select_finalization";
   isolatedPython?: boolean;
+  signal?: AbortSignal;
 }
 
 export async function runWorkbench(
   args: string[],
   input?: string | Buffer,
-  selectFinalization: boolean | WorkbenchOptions = false,
-  withExecutionSettings = false,
-  signal?: AbortSignal,
-  releaseCoordinator = false,
-  isolatedPython = false,
+  options: WorkbenchOptions = {},
 ): Promise<JsonObject> {
   const pythonCommand = await resolvePythonCommand({
     workingDirectory: PLUGIN_ROOT,
   });
   try {
-    return await executeWorkbench(
-      pythonCommand,
-      args,
-      input,
-      selectFinalization,
-      withExecutionSettings,
-      signal,
-      releaseCoordinator,
-      isolatedPython,
-    );
+    return await executeWorkbench(pythonCommand, args, input, options);
   } catch (error) {
     const message =
       missingPythonHelperMessage(error, pythonCommand) ??
@@ -95,6 +85,7 @@ function workbenchTimeout(args: string[]): number {
     "get-workspace",
     "inspect-setup",
     "list-findings",
+    "prepare-scan-draft",
     "preserve-scan-results",
     "recover-scan-results",
     "request-finding-remediation",
@@ -114,36 +105,20 @@ async function executeWorkbench(
   pythonCommand: string,
   args: string[],
   input?: string | Buffer,
-  selectFinalization: boolean | WorkbenchOptions = false,
-  withExecutionSettings = false,
-  signal?: AbortSignal,
-  releaseCoordinator = false,
-  isolatedPython = false,
+  options: WorkbenchOptions = {},
 ): Promise<JsonObject> {
-  if (typeof selectFinalization === "object") {
-    isolatedPython = selectFinalization.isolatedPython ?? isolatedPython;
-    selectFinalization = false;
-  }
-  const internalOption = releaseCoordinator
-    ? "release_coordinator"
-    : selectFinalization
-      ? "select_finalization"
-      : withExecutionSettings
-        ? "with_execution_settings"
-        : undefined;
   const timeout = workbenchTimeout(args);
   const execution = execFileAsync(
     pythonCommand,
     [
-      ...(isolatedPython ? ["-I", "-X", "utf8"] : []),
+      ...(options.isolatedPython ? ["-I", "-X", "utf8"] : []),
       "-B",
       "-c",
       WORKBENCH_PYTHON,
       workbenchScriptPath(),
-      ...(internalOption === undefined ? [] : [internalOption]),
+      ...(options.operation ? [options.operation] : []),
     ],
     {
-      signal,
       cwd: PLUGIN_ROOT,
       windowsHide: true,
       env: {
@@ -154,6 +129,7 @@ async function executeWorkbench(
       encoding: "utf8" as const,
       maxBuffer: Infinity,
       timeout,
+      signal: options.signal,
     },
   );
   execution.child.stdin!.on("error", () => {

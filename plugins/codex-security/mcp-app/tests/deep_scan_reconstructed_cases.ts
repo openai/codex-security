@@ -1,3 +1,4 @@
+import type { WorkbenchOptions } from "../src/workbench-client.js";
 import assert from "node:assert/strict";
 import childProcess, { spawnSync, type SpawnOptions } from "node:child_process";
 import {
@@ -238,17 +239,17 @@ export async function testReconstructedWorkers() {
     const runWorkbench = async (
       args: string[],
       input?: string,
-      _selectFinalization?: boolean,
-      withExecutionSettings?: boolean,
+      { operation }: WorkbenchOptions = {},
     ) => {
-      const pythonArgs = withExecutionSettings
-        ? [
-            "-c",
-            "import runpy, sys; script = sys.argv.pop(1); runpy.run_path(script)['main'](with_execution_settings=True)",
-            workbenchPath,
-            ...args,
-          ]
-        : [workbenchPath, ...args];
+      const pythonArgs =
+        operation === "with_execution_settings"
+          ? [
+              "-c",
+              "import runpy, sys; script = sys.argv.pop(1); runpy.run_path(script)['main'](with_execution_settings=True)",
+              workbenchPath,
+              ...args,
+            ]
+          : [workbenchPath, ...args];
       const result = spawnSync(
         process.env.PYTHON?.trim() || "python3",
         pythonArgs,

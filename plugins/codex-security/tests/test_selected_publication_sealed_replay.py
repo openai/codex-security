@@ -50,7 +50,7 @@ def test_sealed_budget_replay_keeps_accepted_projection(
         )
         budget(workbench_db, args)
     manifest_path = scan.scan_dir / "scan-manifest.json"
-    assert json.loads(manifest_path.read_text())["scan"]["sealedAt"]
+    assert json.loads(manifest_path.read_text())["scan"]["artifacts"]
     assert workbench_db.execute("SELECT status FROM scans").fetchone()[0] == "running"
     selected_before = json.loads(
         workbench_db.execute("SELECT finalization_input_json FROM deep_scan_runs").fetchone()[0]

@@ -12,7 +12,7 @@ import {
 import path from "node:path";
 import { afterEach, test } from "node:test";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
-import { importNativeModule as importModule } from "./import-module.ts";
+import { importModule } from "./import-module.ts";
 
 const module = await importModule({
   stdin: {

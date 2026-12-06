@@ -1,4 +1,5 @@
 """Synthetic accepted workers for the installed finalization/SDK contract test."""
+
 import hashlib
 import json
 import sqlite3
@@ -19,10 +20,15 @@ with sqlite3.connect(payload["database"]) as connection:
         "coordinator_generation = 2, phase = 'reducing', "
         "discovery_runs_dispatched = 2, completion_sequence = 2, "
         "consecutive_no_new = 2, stop_after_no_new = 2, max_discovery_runs = 2 "
-        "WHERE scan_id = ?", (scan_id,),
+        "WHERE scan_id = ?",
+        (scan_id,),
     )
     discoveries = []
-    for kind, label in [("discovery", "review-1"), ("discovery", "review-2"), ("dedup", "merge-1")]:
+    for kind, label in [
+        ("discovery", "review-1"),
+        ("discovery", "review-2"),
+        ("dedup", "merge-1"),
+    ]:
         draft = dict(payload["draft"])
         if kind == "dedup":
             draft["sourceCoverage"] = draft.pop("coverage")
@@ -44,8 +50,19 @@ with sqlite3.connect(payload["database"]) as connection:
             "(id, scan_id, kind, status, merge_state, prompt_path, artifact_dir, "
             "result_manifest_path, attempt, completion_sequence, created_at, updated_at, completed_at) "
             "VALUES (?, ?, ?, 'succeeded', ?, ?, ?, ?, 1, ?, ?, ?, ?)",
-            (worker_id, scan_id, kind, "merged" if kind == "discovery" else "none",
-             str(prompt), str(output), str(result), sequence, timestamp, timestamp, timestamp),
+            (
+                worker_id,
+                scan_id,
+                kind,
+                "merged" if kind == "discovery" else "none",
+                str(prompt),
+                str(output),
+                str(result),
+                sequence,
+                timestamp,
+                timestamp,
+                timestamp,
+            ),
         )
         connection.execute(
             "INSERT INTO deep_scan_attempts "

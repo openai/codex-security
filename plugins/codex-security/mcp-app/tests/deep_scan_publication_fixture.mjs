@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import { workbenchArgs } from "../src/workbench-arguments.ts";
 import { readJson } from "./support/json.ts";
 import { fixturePython } from "./support/python.ts";
-import { importNativeModule } from "./import-module.ts";
+import { importModule } from "./import-module.ts";
 
 const pluginRoot = fileURLToPath(new URL("../../", import.meta.url));
 const exec = promisify(execFile);
@@ -24,7 +24,7 @@ const {
   recordCodexSecurityWorkerScanDraft,
   mergeBatch,
   saveScanDraftCheckpoint,
-} = await importNativeModule({
+} = await importModule({
   stdin: {
     contents: [
       'export { DeepScanCoordinator } from "./src/deep-scan/coordinator.ts";',
@@ -74,13 +74,13 @@ export async function publishCoverageFixture(
     path.join(codexHome, "codex-security", "config.toml"),
     `[deep_scan]\nworkers = 1\nsubagents = 0\nstop_after_no_new = ${statuses.length}\nmax_discovery_runs = ${statuses.length}\n`,
   );
-  const runWorkbench = async (args, input, selectFinalization = false) => {
+  const runWorkbench = async (args, input, { operation } = {}) => {
     const script = path.join(pluginRoot, "scripts", "workbench_db.py");
     const pythonArgs = [
       "-c",
       WORKBENCH_PYTHON,
       script,
-      ...(selectFinalization ? ["select_finalization"] : []),
+      ...(operation ? [operation] : []),
     ];
     const execution = exec(fixturePython, pythonArgs, {
       env: {
@@ -101,7 +101,10 @@ export async function publishCoverageFixture(
     workflowVersion: "deep-scan-mcp/v1",
   });
   let run = selectedRecovery
-    ? await store.begin(input)
+    ? await store.begin({
+        ...input,
+        executionSettings: { codexPath: process.execPath, codexHome },
+      })
     : parseDeepScan(await runWorkbench(legacy));
   assert.equal(
     run.workflowVersion,

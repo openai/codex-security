@@ -38,8 +38,7 @@ def assert_budget_seal_receipt(scan, before_json, after_json):
             }
         )
     sealed.append(coverage)
-    for timestamp in ("completedAt", "sealedAt"):
-        del sealed[0]["scan"][timestamp]
+    del sealed[0]["scan"]["completedAt"]
     canonical = json.dumps(sealed, sort_keys=True, separators=(",", ":")).encode()
     seal_digest = hashlib.sha256(canonical).hexdigest()
     if seal_digest != before["publicationSha256"]:
@@ -653,7 +652,7 @@ os._exit(87)
     }
     sealed_bytes = published_bytes(scan) if cut == "after-seal" else None
     if sealed_bytes is not None:
-        assert json.loads((scan.scan_dir / "scan-manifest.json").read_text())["scan"]["sealedAt"]
+        assert json.loads((scan.scan_dir / "scan-manifest.json").read_text())["scan"]["artifacts"]
     with sqlite3.connect(database) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
@@ -785,7 +784,7 @@ def test_budget_sealed_replay_keeps_integrity_and_ownership_guards(
         )
         budget(workbench_db, args)
     manifest = scan.scan_dir / "scan-manifest.json"
-    assert json.loads(manifest.read_text())["scan"]["sealedAt"]
+    assert json.loads(manifest.read_text())["scan"]["artifacts"]
     if state in {"changed-findings", "wrong-scan"}:
         path = scan.scan_dir / (
             "findings.json" if state == "changed-findings" else "scan-manifest.json"

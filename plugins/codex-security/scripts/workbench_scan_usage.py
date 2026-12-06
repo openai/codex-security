@@ -45,6 +45,14 @@ class RolloutSession:
 
 
 @dataclass
+class _ResponseCounterRecord:
+    start: int
+    end: int
+    timestamp: datetime
+    kind: str
+
+
+@dataclass
 class RolloutUsage:
     """Collect token counts, their update time, warnings, and account rate-limit observations for a rollout."""
 
@@ -228,12 +236,15 @@ def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) ->
     return merged
 
 
+def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool]:
+    return usage.get("totalTokens", -1), usage.get("cacheWriteInputTokensReported") is not False
+
+
 def _usage_quality(
     usage: Mapping[str, Any], *, observed_at: datetime | None = None
 ) -> tuple[int, bool, datetime]:
     return (
-        usage.get("totalTokens", -1),
-        usage.get("cacheWriteInputTokensReported") is not False,
+        *_token_quality(usage),
         observed_at
         or _timestamp(usage.get("observedAt"))
         or datetime.min.replace(tzinfo=timezone.utc),
@@ -270,27 +281,19 @@ def collect_scan_usage(
     the window, Codex state, or relevant threads cannot be established.
     """
 
+    owners, workers = _scan_threads(connection, scan)
+    parents = _thread_ids(thread_id, *owners)
+    roots = _thread_ids(*parents, *workers)
+    parent_ids = set(parents)
     completion_thread_id = thread_id
     attribution = scan_execution_attribution(connection, scan)
     if attribution and attribution.get("legacy"):
         attribution = None
-    roots = (
-        list(
-            dict.fromkeys(
-                [
-                    *(
-                        [attribution["owner"]["threadId"]]
-                        if attribution["owner"].get("threadId")
-                        else []
-                    ),
-                    *attribution["executionThreadIds"],
-                ]
-            )
+    execution_roots = set(attribution["executionThreadIds"]) if attribution else None
+    if attribution:
+        roots = _thread_ids(
+            attribution["owner"].get("threadId"), *attribution["executionThreadIds"]
         )
-        if attribution
-        else _scan_root_thread_ids(connection, scan, thread_id)
-    )
-    parent_ids = set(_scan_root_thread_ids(connection, scan, thread_id, include_workers=False))
     if validation_thread_id:
         roots.append(validation_thread_id)
         parent_ids.add(validation_thread_id)
@@ -318,15 +321,19 @@ def collect_scan_usage(
                 pass
     groups = [(current_database, roots)]
     worker_roots: set[str] = set()
+    recorded_roots: set[str] = set()
     if worker_codex_home is not None:
-        worker_roots = set(
-            _scan_root_thread_ids(connection, scan, None, include_owner_threads=False)
+        worker_roots = set(_thread_ids(*workers))
+        recorded_roots = worker_roots | (
+            {attribution["owner"]["threadId"]}
+            if attribution and attribution["owner"].get("threadId")
+            else set()
         )
         # Workers retain their Codex home, but inherit an explicit current
         # SQLite home. Their earlier and resumed sessions can be in either index.
         worker_database = _codex_state_database(worker_codex_home)
         if worker_database != current_database:
-            groups.append((worker_database, [root for root in roots if root in worker_roots]))
+            groups.append((worker_database, [root for root in roots if root in recorded_roots]))
     started_at = _timestamp(scan["started_at"])
     observed_at = datetime.now(timezone.utc)
     stopped_at = _timestamp(completed_at or scan["completed_at"]) or observed_at
@@ -373,10 +380,14 @@ def collect_scan_usage(
                 copies.append(session)
             seen_thread_ids.add(session.thread_id)
 
-    if worker_codex_home is not None and worker_roots:
+    if worker_codex_home is not None and recorded_roots:
         # An external SQLite location can change on recovery. Native rollouts
         # still live in the recorded worker home; they retain their lineage.
-        for session in _discover_recorded_worker_sessions(worker_codex_home, worker_roots):
+        for session in _discover_recorded_worker_sessions(
+            worker_codex_home,
+            recorded_roots,
+            descendant_roots=execution_roots,
+        ):
             copies = sessions.setdefault(session.thread_id, [])
             if session not in copies:
                 copies.append(session)
@@ -500,13 +511,7 @@ def collect_scan_usage(
     for receipt_thread_id, receipt in receipts.items():
         native = measured_threads.get(receipt_thread_id)
         extends_native = native is None or receipt.tokens["totalTokens"] > native["totalTokens"]
-        fills_cache_write_usage = (
-            native is not None
-            and receipt.tokens["totalTokens"] == native["totalTokens"]
-            and native.get("cacheWriteInputTokensReported") is False
-            and receipt.tokens.get("cacheWriteInputTokensReported") is not False
-        )
-        if extends_native or fills_cache_write_usage:
+        if native is None or _token_quality(receipt.tokens) > _token_quality(native):
             measured_threads[receipt_thread_id] = receipt.tokens
             thread_models.pop(receipt_thread_id, None)
             accepted_thread_ids.add(receipt_thread_id)
@@ -541,7 +546,7 @@ def collect_scan_usage(
         _add_token_usage(role, tokens)
         role["threadCount"] += 1
     if any(
-        usage["cachedInputTokens"] + usage["cacheWriteInputTokens"] > usage["inputTokens"]
+        _uncached_input(usage) < 0
         or usage["totalTokens"] != usage["inputTokens"] + usage["outputTokens"]
         for usage in by_role.values()
     ):
@@ -554,7 +559,7 @@ def collect_scan_usage(
     result: dict[str, Any] = {
         "coverage": "partial" if missing_thread_ids or warnings else "complete",
         "source": "codex_runtime" if runtime_receipts_used else "codex_rollout",
-        **{key: sum(role[key] for role in by_role.values()) for key in TOKEN_FIELDS.values()},
+        **_empty_token_usage(),
         "threadCount": len(measured_threads),
         "coverageScope": sorted(
             receipt_scope
@@ -569,8 +574,8 @@ def collect_scan_usage(
         "observedAt": observed_at.isoformat(),
         "accountRateLimits": [rate_limits[key] for key in sorted(rate_limits)],
     }
-    if any(role.get("cacheWriteInputTokensReported") is False for role in by_role.values()):
-        result["cacheWriteInputTokensReported"] = False
+    for role in by_role.values():
+        _add_token_usage(result, role)
     if tokens_updated_at is not None:
         result["tokensUpdatedAt"] = tokens_updated_at.isoformat()
     if missing_thread_ids:
@@ -697,15 +702,13 @@ def _worker_usage_receipts(
             attempts.add(attempt_id)
             scope.add(f"worker-attempt:{attempt_id}")
             thread_id = receipt.get("threadId")
-            if isinstance(thread_id, str) and thread_id:
-                scope.add(f"thread:{thread_id}")
+            if not isinstance(thread_id, str) or not thread_id:
+                missing.add(f"worker-attempt:{attempt_id}")
+                continue
+            scope.add(f"thread:{thread_id}")
             tokens = _usage_counts(receipt.get("usage"))
-            if not isinstance(thread_id, str) or not thread_id or tokens is None:
-                missing.add(
-                    thread_id
-                    if isinstance(thread_id, str) and thread_id
-                    else f"worker-attempt:{attempt_id}"
-                )
+            if tokens is None:
+                missing.add(thread_id)
                 continue
             previous = receipts.get(thread_id)
             if previous is None or _usage_quality(tokens, observed_at=observed) > _usage_quality(
@@ -724,28 +727,23 @@ def _worker_usage_receipts(
     return receipts, missing, scope
 
 
-def _scan_root_thread_ids(
-    connection: sqlite3.Connection,
-    scan: sqlite3.Row,
-    supplied_thread_id: str | None,
-    *,
-    include_owner_threads: bool = True,
-    include_workers: bool = True,
-) -> list[str]:
-    candidates: list[str | None] = [supplied_thread_id]
-    if include_owner_threads:
-        if "continuation_thread_id" in scan.keys():
-            candidates.append(scan["continuation_thread_id"])
-        if "deep_scan_owner_thread_id" in scan.keys():
-            candidates.append(scan["deep_scan_owner_thread_id"])
-        workspace = connection.execute(
-            "SELECT thread_id FROM workspaces WHERE id = ?",
-            (scan["workspace_id"],),
-        ).fetchone()
-        if workspace is not None:
-            candidates.append(workspace["thread_id"])
-    if include_workers and scan["mode"] == "deep":
-        candidates.extend(
+def _thread_ids(*ids: str | None) -> list[str]:
+    return list(dict.fromkeys(value for value in ids if isinstance(value, str) and value.strip()))
+
+
+def _scan_threads(
+    connection: sqlite3.Connection, scan: sqlite3.Row
+) -> tuple[list[str | None], list[str | None]]:
+    owner_fields = ("continuation_thread_id", "deep_scan_owner_thread_id")
+    owners = [scan[key] for key in owner_fields if key in scan.keys()]
+    workspace = connection.execute(
+        "SELECT thread_id FROM workspaces WHERE id = ?", (scan["workspace_id"],)
+    ).fetchone()
+    if workspace is not None:
+        owners.append(workspace["thread_id"])
+    workers = []
+    if scan["mode"] == "deep":
+        workers = [
             row["sdk_thread_id"]
             for row in connection.execute(
                 """
@@ -759,27 +757,23 @@ def _scan_root_thread_ids(
                 """,
                 (scan["id"], scan["id"], scan["id"]),
             )
-        )
-    roots: dict[str, None] = {}
-    for candidate in candidates:
-        if isinstance(candidate, str) and candidate.strip():
-            roots[candidate] = None
-    return list(roots)
+        ]
+    return owners, workers
 
 
-def _scan_execution_thread_ids(connection: sqlite3.Connection, scan: sqlite3.Row) -> list[str]:
+def scan_thread_fields(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict[str, list[str]]:
+    owners, workers = _scan_threads(connection, scan)
     # CLI recipes identify dedicated executions; Desktop continuations can be shared.
-    return _scan_root_thread_ids(
-        connection,
-        scan,
-        scan["continuation_thread_id"] if scan["recipe_json"] is not None else None,
-        include_owner_threads=False,
-    )
+    execution = scan["continuation_thread_id"] if scan["recipe_json"] is not None else None
+    return {
+        "threadIds": _thread_ids(*owners, *workers),
+        "executionThreadIds": _thread_ids(execution, *workers),
+    }
 
 
 def capture_scan_usage_owner(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict[str, Any]:
     """Bind the active native turn once; joining a scan does not bind later conversation work."""
-    roots = _scan_root_thread_ids(connection, scan, None)
+    roots = scan_thread_fields(connection, scan)["threadIds"]
     owner = roots[0] if roots else None
     result = {
         "threadId": owner,
@@ -830,7 +824,7 @@ def scan_execution_attribution(
     legacy = False
     if owner_json is None:
         legacy = True
-        roots = _scan_root_thread_ids(connection, scan, None)
+        roots = scan_thread_fields(connection, scan)["threadIds"]
         owner = {
             "threadId": roots[0] if roots else None,
             "turnId": None,
@@ -839,7 +833,7 @@ def scan_execution_attribution(
         }
     else:
         owner = json.loads(owner_json)
-    executions = _scan_execution_thread_ids(connection, scan)
+    executions = scan_thread_fields(connection, scan)["executionThreadIds"]
     if owner.get("dedicated") and owner.get("threadId") not in executions:
         executions.append(owner["threadId"])
     from deep_scan_workbench import (
@@ -869,8 +863,8 @@ def scan_execution_attribution(
 
 def scan_execution_fields(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict[str, Any]:
     return {
-        "threadIds": _scan_root_thread_ids(connection, scan, None),
-        "executionThreadIds": _scan_execution_thread_ids(connection, scan),
+        "threadIds": scan_thread_fields(connection, scan)["threadIds"],
+        "executionThreadIds": scan_thread_fields(connection, scan)["executionThreadIds"],
         "executionAttribution": scan_execution_attribution(connection, scan),
     }
 
@@ -1142,15 +1136,17 @@ def _discover_rollout_sessions(
         database.close()
 
 
-def _discover_recorded_worker_sessions(codex_home: Path, roots: set[str]) -> list[RolloutSession]:
+def _discover_recorded_worker_sessions(
+    codex_home: Path, roots: set[str], *, descendant_roots: set[str] | None = None
+) -> list[RolloutSession]:
     codex_home = codex_home.resolve()
     recorded: dict[str, list[RolloutSession]] = {}
     children: dict[str, set[str]] = {}
     for candidate in sorted(
-        candidate
+        path
         for directory in ("sessions", "archived_sessions")
-        for candidate in (codex_home / directory).rglob("*.jsonl*")
-        if candidate.name.endswith((".jsonl", ".jsonl.zst"))
+        for path in (codex_home / directory).rglob("*.jsonl*")
+        if path.name.endswith((".jsonl", ".jsonl.zst"))
     ):
         path = _rollout_path(str(candidate))
         if path is None:
@@ -1186,6 +1182,12 @@ def _discover_recorded_worker_sessions(codex_home: Path, roots: set[str]) -> lis
                     session.path,
                 )
             )
+        if (
+            descendant_roots is not None
+            and thread_id in roots
+            and thread_id not in descendant_roots
+        ):
+            continue
         for child_id in sorted(children.get(thread_id, set()) - included):
             included.add(child_id)
             pending.append(child_id)
@@ -1363,7 +1365,74 @@ def _read_rollout_usage_with_extent(
     response_ids: set[str] = set()
     response_tokens = 0
     expected_response_tokens = 0
-    response_epoch_owned = False
+    response_baseline_tokens = 0
+    response_counter_baseline: tuple[int, datetime] | None = None
+    response_counter_records: dict[str, _ResponseCounterRecord] = {}
+
+    def record_receipt_counter(
+        response_id: str, tokens: int, cumulative: int, timestamp: datetime, kind: str
+    ) -> None:
+        response_counter_records.setdefault(
+            response_id, _ResponseCounterRecord(cumulative - tokens, cumulative, timestamp, kind)
+        )
+
+    def reconcile_receipt_counters() -> None:
+        nonlocal response_baseline_tokens, expected_response_tokens, excluded_response_tokens
+        timeline = [
+            (identity, record, False) for identity, record in response_counter_records.items()
+        ]
+        if response_counter_baseline is not None:
+            tokens, baseline_timestamp = response_counter_baseline
+            timeline.insert(
+                0,
+                (
+                    None,
+                    _ResponseCounterRecord(tokens, tokens, baseline_timestamp, "baseline"),
+                    True,
+                ),
+            )
+        # Native timestamps place delayed receipts in the original reset window.
+        timeline.sort(key=lambda item: item[1].timestamp)
+        offset = window_tokens = baseline = expected = 0
+        intervals: list[_ResponseCounterRecord] = []
+        excluded: dict[str, tuple[int, int]] = {}
+        for identity, record, anchor in timeline:
+            if anchor:
+                if record.end < window_tokens:
+                    offset += window_tokens
+                    intervals = []
+                window_tokens = record.end
+                baseline = offset + record.end
+                continue
+            if (
+                record.end < window_tokens
+                and (not intervals or record.timestamp != intervals[-1].timestamp)
+            ) or (
+                record.start < window_tokens
+                and any(
+                    record.start < prior.end and record.end > prior.start for prior in intervals
+                )
+            ):
+                offset += window_tokens
+                if expected == 0:
+                    # The closed epoch precedes all owned receipts.
+                    baseline = offset
+                window_tokens = 0
+                intervals = []
+            intervals.append(record)
+            window_tokens = max(window_tokens, record.end)
+            end = offset + record.end
+            if record.kind == "baseline":
+                baseline = max(baseline, end)
+            elif record.kind == "owned":
+                expected = max(expected, end)
+            else:
+                excluded[identity] = (record.end - record.start, end)
+        response_baseline_tokens = baseline
+        expected_response_tokens = expected
+        excluded_response_tokens = excluded
+
+    excluded_response_tokens: dict[str, tuple[int, int]] = {}
     finished_total = _empty_token_usage()
     finished_models: dict[str | None, dict[str, int]] = {}
     completed_turn_measured = False
@@ -1459,6 +1528,9 @@ def _read_rollout_usage_with_extent(
                             previous = baseline
                             prefix_unclassified = _uncached_input(baseline)
                             prefix_missing_cache = missing_cache
+                        timestamp = _timestamp(event.get("timestamp"))
+                        if timestamp is not None:
+                            response_counter_baseline = (inherited_usage["totalTokens"], timestamp)
                 if not boundary_reached:
                     continue
             if event.get("type") == "event_msg" and payload.get("type") == "task_started":
@@ -1537,13 +1609,6 @@ def _read_rollout_usage_with_extent(
                     and not turn.has_receipts
                 ):
                     warnings.add("compaction_usage_unavailable")
-                # Later receipt counters describe a new compaction epoch and cannot
-                # account for missing receipts from the earlier one.
-                if response_epoch_owned and expected_response_tokens > response_tokens:
-                    warnings.add("token_receipts_incomplete")
-                response_tokens = 0
-                expected_response_tokens = 0
-                response_epoch_owned = False
                 continue
             if (
                 event.get("type") == "session_meta"
@@ -1593,10 +1658,18 @@ def _read_rollout_usage_with_extent(
                 _add_token_usage(receipt_turn.response_usage, usage)
                 cumulative = _usage_counts(payload.get("thread_token_usage"))
                 if cumulative is not None and turn_usage is None:
-                    expected_response_tokens = max(
-                        expected_response_tokens, cumulative["totalTokens"]
+                    record_receipt_counter(
+                        response_id,
+                        usage["totalTokens"],
+                        cumulative["totalTokens"],
+                        timestamp,
+                        "baseline"
+                        if timestamp < started_at
+                        else "excluded"
+                        if owner_turn_id is not None
+                        and payload.get("turn_id", current_turn_id) != owner_turn_id
+                        else "owned",
                     )
-                response_tokens += usage["totalTokens"]
                 if isinstance(receipt_turn_id, str):
                     measured_turns.add(receipt_turn_id)
                 if timestamp < started_at:
@@ -1616,8 +1689,7 @@ def _read_rollout_usage_with_extent(
                         for key in TOKEN_FIELDS.values()
                     ):
                         warnings.add("token_record_incomplete")
-                else:
-                    response_epoch_owned = True
+                response_tokens += usage["totalTokens"]
                 if completed_turn_id is not None and receipt_turn_id == completed_turn_id:
                     completed_turn_measured = True
                 if not receipt_turn.has_receipts:
@@ -1726,13 +1798,15 @@ def _read_rollout_usage_with_extent(
             turn.exact_at_reconnect = None
             if past_scan_end(timestamp, current_turn_id):
                 continue
-            if owner_turn_id is not None and current_turn_id != owner_turn_id:
-                continue
             if isinstance(current_turn_id, str):
                 measured_turns.add(current_turn_id)
             if timestamp < started_at:
+                response_counter_baseline = (snapshot["totalTokens"], timestamp)
+                response_counter_records.clear()
                 prefix_unclassified = _uncached_input(baseline)
                 prefix_missing_cache = missing_cache
+                continue
+            if owner_turn_id is not None and current_turn_id != owner_turn_id:
                 continue
             if completed_turn_id is not None and current_turn_id == completed_turn_id:
                 completed_turn_measured = True
@@ -1838,8 +1912,19 @@ def _read_rollout_usage_with_extent(
     if any(turn.ambiguous_model and not turn.has_receipts for turn in turns.values()):
         finished_models = {None: finished_total}
 
-    if response_epoch_owned and expected_response_tokens > response_tokens:
-        warnings.add("token_receipts_incomplete")
+    reconcile_receipt_counters()
+    if (
+        expected_response_tokens
+        - response_baseline_tokens
+        - sum(
+            tokens
+            for tokens, cumulative in excluded_response_tokens.values()
+            if response_baseline_tokens < cumulative <= expected_response_tokens
+        )
+        > response_tokens
+    ):
+        if "token_record_incomplete" not in warnings:
+            warnings.add("token_receipts_incomplete")
     if model_usage is not None:
         for model, usage in finished_models.items():
             _add_token_usage(model_usage.setdefault(model, _empty_token_usage()), usage)
@@ -1938,10 +2023,7 @@ def _retain_cache_baseline(
         and snapshot["outputTokens"] >= previous["outputTokens"]
     ):
         baseline = {**snapshot, **{key: previous[key] for key in missing}}
-        if (
-            baseline["cachedInputTokens"] + baseline["cacheWriteInputTokens"]
-            > baseline["inputTokens"]
-        ):
+        if _uncached_input(baseline) < 0:
             return None
     if (
         baseline["inputTokens"] == previous["inputTokens"]
@@ -2012,36 +2094,25 @@ def _token_snapshot(payload: Mapping[str, Any]) -> dict[str, int] | None:
 
 
 def _usage_counts(usage: object) -> dict[str, int] | None:
-    if not isinstance(usage, dict):
+    required = {"input_tokens", "output_tokens", "total_tokens"}
+    if not isinstance(usage, dict) or not required <= usage.keys():
         return None
-    cache_write = usage.get("cache_write_input_tokens", usage.get("cache_write_tokens", 0))
-    legacy_cache_write = usage.get("cache_write_tokens")
-    input_tokens = usage.get("input_tokens")
-    cached_input_tokens = usage.get("cached_input_tokens", 0)
+    result = {name: usage.get(key, 0) for key, name in TOKEN_FIELDS.items()}
+    legacy_writes = usage.get("cache_write_tokens", 0)
+    if "cache_write_input_tokens" not in usage:
+        result["cacheWriteInputTokens"] = legacy_writes
+    if any(type(value) is not int or value < 0 for value in result.values()):
+        return None
+    uncached = _uncached_input(result)
+    if uncached < 0:
+        return None
+    # Some receipts put the actual count beside an explicit zero placeholder.
     if (
-        type(cache_write) is int
-        and cache_write == 0
-        and type(legacy_cache_write) is int
-        and legacy_cache_write > 0
-        and type(input_tokens) is int
-        and type(cached_input_tokens) is int
-        and cached_input_tokens + legacy_cache_write <= input_tokens
+        result["cacheWriteInputTokens"] == 0
+        and type(legacy_writes) is int
+        and 0 < legacy_writes <= uncached
     ):
-        cache_write = legacy_cache_write
-    result: dict[str, int] = {}
-    for source_key, result_key in TOKEN_FIELDS.items():
-        value = (
-            cache_write if source_key == "cache_write_input_tokens" else usage.get(source_key, 0)
-        )
-        if type(value) is not int or value < 0:
-            return None
-        if source_key in {"input_tokens", "output_tokens", "total_tokens"} and (
-            source_key not in usage
-        ):
-            return None
-        result[result_key] = value
-    if result["cachedInputTokens"] + result["cacheWriteInputTokens"] > result["inputTokens"]:
-        return None
+        result["cacheWriteInputTokens"] = legacy_writes
     result["totalTokens"] = result["inputTokens"] + result["outputTokens"]
     if (
         usage.get("cache_write_input_tokens_reported") is False

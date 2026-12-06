@@ -16,23 +16,8 @@ import {
 
 /** Private SDK entry point. The child process isolates each scan's environment. */
 export async function runCliDeepScan(): Promise<void> {
-  const runWorkbench = (
-    args: string[],
-    input?: string | Buffer,
-    selectFinalization?: boolean,
-    withExecutionSettings?: boolean,
-    signal?: AbortSignal,
-    releaseCoordinator?: boolean,
-  ) =>
-    runWorkbenchCommand(
-      args,
-      input,
-      selectFinalization,
-      withExecutionSettings,
-      signal,
-      releaseCoordinator,
-      true,
-    );
+  const runWorkbench: typeof runWorkbenchCommand = (args, input, options) =>
+    runWorkbenchCommand(args, input, { ...options, isolatedPython: true });
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const registry = new DeepScanCoordinatorRegistry();
   const controller = new AbortController();

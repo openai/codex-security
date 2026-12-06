@@ -88,6 +88,8 @@ def test_original_usage_turn_survives_join_and_coordinator_recovery(tmp_path: Pa
         "shared-parent",
         "--target-path",
         str(other_target),
+        "--confirmed-concurrent-scan-id",
+        begun["scanId"],
         "--scope",
         ".",
         "--scan-root",

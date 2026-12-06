@@ -10,8 +10,19 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from test_workbench_deep_scan import DeepScan, begin_target_scan, start_empty_target_scan
+from test_workbench_deep_scan import DeepScan, Worker, begin_target_scan, start_target_scan
 from workbench_test_support import run_workbench, worker_paths
+
+
+def record_iteration(deep, name, input_worker_ids, new_findings_count, coordinator_generation=None):
+    previous = deep.read()
+    streak = 0 if new_findings_count else previous["noNewStreak"] + len(input_worker_ids)
+    return deep.record_iteration(
+        input_worker_ids,
+        streak,
+        reducer=deep.prepare_reducer(name),
+        coordinator_generation=coordinator_generation,
+    )["deepScan"]
 
 
 def test_state_snapshot_does_not_mix_concurrent_acceptance(
@@ -96,24 +107,19 @@ def test_replaced_attempts_retain_observed_sessions_and_accepted_result(tmp_path
     deep = DeepScan(state, home, run["scanId"], Path(run["scanDir"]))
     worker_id = str(uuid.uuid4())
     prompt, artifacts, result = worker_paths(Path(run["scanDir"]), "discovery-1")
-    mutation = dict(
-        worker_id=worker_id,
-        kind="discovery",
-        prompt_path=prompt,
-        artifact_dir=artifacts,
-    )
-    deep.upsert_worker(**mutation, status="running", attempt=1, thread_id="old-session")
+    worker = Worker(worker_id, prompt, artifacts, result)
+    deep.upsert_worker(worker, status="running", attempt=1, thread_id="old-session")
     deep.upsert_worker(
-        **mutation,
+        worker,
         status="running",
         attempt=1,
         thread_id="old-session",
         error="Artifact validation failed",
     )
-    deep.upsert_worker(**mutation, status="running", attempt=2, thread_id="new-session")
+    deep.upsert_worker(worker, status="running", attempt=2, thread_id="new-session")
     result.write_text('{"findings": []}\n')
     accepted = deep.upsert_worker(
-        **mutation,
+        worker,
         status="succeeded",
         attempt=2,
         thread_id="new-session",
@@ -134,7 +140,7 @@ def test_replaced_attempts_retain_observed_sessions_and_accepted_result(tmp_path
     assert Path(attempts[1]["acceptedResultPath"]).read_text() == result.read_text()
     result.unlink()
     replayed = deep.upsert_worker(
-        **mutation,
+        worker,
         status="succeeded",
         attempt=2,
         thread_id="new-session",
@@ -155,7 +161,8 @@ def test_merge_replay_returns_original_operation_after_later_work(tmp_path: Path
         )[0]
         for index in range(2)
     ]
-    committed = deep.record_iteration(
+    committed = record_iteration(
+        deep,
         name="dedup-1",
         input_worker_ids=inputs,
         new_findings_count=0,
@@ -173,7 +180,8 @@ def test_merge_replay_returns_original_operation_after_later_work(tmp_path: Path
     later = deep.dispatch_discovery_worker(
         name="discovery-2",
     )[0]
-    second_commit = deep.record_iteration(
+    second_commit = record_iteration(
+        deep,
         name="dedup-2",
         input_worker_ids=[later],
         new_findings_count=1,
@@ -206,12 +214,12 @@ def test_merge_replay_returns_original_operation_after_later_work(tmp_path: Path
 
 @pytest.mark.parametrize("kind", ["discovery", "dedup"])
 def test_iteration_refuses_to_bind_unsigned_legacy_result(tmp_path: Path, kind: str) -> None:
-    deep = start_empty_target_scan(tmp_path)
+    deep = start_target_scan(tmp_path)
     source, _, _, mutable = deep.dispatch_discovery_worker(name="discovery-1")
     unbound = source
     if kind == "dedup":
-        previous = deep.record_iteration(
-            name="dedup-1", input_worker_ids=[source], new_findings_count=0
+        previous = record_iteration(
+            deep, name="dedup-1", input_worker_ids=[source], new_findings_count=0
         )
         reducer = next(worker for worker in previous["workers"] if worker["kind"] == "dedup")
         unbound = reducer["id"]
@@ -223,7 +231,7 @@ def test_iteration_refuses_to_bind_unsigned_legacy_result(tmp_path: Path, kind: 
         json.dumps({"scanId": deep.id, "findings": [], "threatModel": {"summary": "replacement"}})
     )
     with pytest.raises(subprocess.CalledProcessError) as rejected:
-        deep.record_iteration(name="later", input_worker_ids=[source], new_findings_count=0)
+        record_iteration(deep, name="later", input_worker_ids=[source], new_findings_count=0)
     assert "recorded result digest" in rejected.value.stderr
     later_output = deep.directory / "artifacts" / "deep_discovery" / "later"
     assert not list(later_output.glob("accepted-*.json"))
@@ -242,11 +250,12 @@ def test_iteration_refuses_to_bind_unsigned_legacy_result(tmp_path: Path, kind: 
 def test_coordinator_binds_results_accepted_before_attempt_tracking(
     tmp_path: Path, workflow: str
 ) -> None:
-    from test_workbench_deep_scan import claim_deep_scan_coordinator
 
-    deep = start_empty_target_scan(tmp_path)
+    deep = start_target_scan(tmp_path)
     original, _, _, discovery = deep.dispatch_discovery_worker(name="discovery-1")
-    first = deep.record_iteration(name="dedup-1", input_worker_ids=[original], new_findings_count=0)
+    first = record_iteration(
+        deep, name="dedup-1", input_worker_ids=[original], new_findings_count=0
+    )
     reducer = next(worker for worker in first["workers"] if worker["kind"] == "dedup")
     buffered = deep.dispatch_discovery_worker(name="discovery-2")[0]
     with sqlite3.connect(deep.state_dir / "workbench.sqlite3") as db:
@@ -262,7 +271,7 @@ def test_coordinator_binds_results_accepted_before_attempt_tracking(
             ("2020-01-01T00:00:00Z",) * 3,
         )
 
-    claimed = claim_deep_scan_coordinator(deep.state_dir, deep.codex_home, deep.id)["deepScan"]
+    claimed = deep.claim()["deepScan"]
     if workflow == "deep-security-scan/v2":
         assert not claimed["attempts"]
         return
@@ -274,7 +283,8 @@ def test_coordinator_binds_results_accepted_before_attempt_tracking(
         assert worker["acceptedResultSha256"] == hashlib.sha256(expected).hexdigest()
     discovery.unlink()
     Path(reducer["resultManifestPath"]).unlink()
-    result = deep.record_iteration(
+    result = record_iteration(
+        deep,
         name="dedup-2",
         input_worker_ids=[buffered],
         new_findings_count=0,
@@ -291,13 +301,13 @@ def test_coordinator_binds_results_accepted_before_attempt_tracking(
 def test_legacy_claims_retain_exact_worker_bytes_without_attempts(
     tmp_path: Path, workbench_api, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    deep = start_empty_target_scan(tmp_path)
+    deep = start_target_scan(tmp_path)
     source = deep.dispatch_discovery_worker(name="discovery-1")[0]
-    first = deep.record_iteration(name="dedup-1", input_worker_ids=[source], new_findings_count=0)
+    first = record_iteration(deep, name="dedup-1", input_worker_ids=[source], new_findings_count=0)
     reducer = first["dedupInputs"][0]["dedupWorkerId"]
     second_source = deep.dispatch_discovery_worker(name="discovery-2")[0]
-    committed = deep.record_iteration(
-        name="dedup-2", input_worker_ids=[second_source], new_findings_count=0
+    committed = record_iteration(
+        deep, name="dedup-2", input_worker_ids=[second_source], new_findings_count=0
     )
     predecessor = next(
         claim for claim in committed["mergeClaims"] if claim["previousWorkerId"] == reducer
@@ -335,26 +345,21 @@ def test_native_usage_keeps_replaced_failed_canceled_attempts_and_descendants(
     run = begin_target_scan(state, home, target, tmp_path / "scans")["deepScan"]
     deep = DeepScan(state, home, run["scanId"], Path(run["scanDir"]))
     worker_id = str(uuid.uuid4())
-    prompt, artifacts, _ = worker_paths(Path(run["scanDir"]), "discovery-1")
-    mutation = dict(
-        worker_id=worker_id,
-        kind="discovery",
-        prompt_path=prompt,
-        artifact_dir=artifacts,
-    )
-    deep.upsert_worker(**mutation, status="running", attempt=1, thread_id="old")
-    deep.upsert_worker(**mutation, status="running", attempt=2, thread_id="old")
+    prompt, artifacts, result = worker_paths(Path(run["scanDir"]), "discovery-1")
+    worker = Worker(worker_id, prompt, artifacts, result)
+    deep.upsert_worker(worker, status="running", attempt=1, thread_id="old")
+    deep.upsert_worker(worker, status="running", attempt=2, thread_id="old")
     deep.upsert_worker(
-        **mutation,
+        worker,
         status="running",
         attempt=2,
         thread_id="old",
         error="fixture failure",
     )
-    deep.upsert_worker(**mutation, status="running", attempt=3, thread_id="replacement")
-    terminal = deep.upsert_worker(
-        **mutation, status="canceled", attempt=3, thread_id="replacement"
-    )["deepScan"]
+    deep.upsert_worker(worker, status="running", attempt=3, thread_id="replacement")
+    terminal = deep.upsert_worker(worker, status="canceled", attempt=3, thread_id="replacement")[
+        "deepScan"
+    ]
     assert [item["status"] for item in terminal["attempts"]] == ["replaced", "failed", "canceled"]
     environment = {
         "CODEX_HOME": str(home),
@@ -452,14 +457,8 @@ def test_acceptance_reuses_authoritative_checkpoint_without_rewriting(tmp_path: 
     deep = DeepScan(state, home, run["scanId"], Path(run["scanDir"]))
     worker_id = str(uuid.uuid4())
     prompt, artifacts, result = worker_paths(Path(run["scanDir"]), "discovery")
-    mutation = dict(
-        worker_id=worker_id,
-        kind="discovery",
-        prompt_path=prompt,
-        artifact_dir=artifacts,
-        attempt=1,
-    )
-    deep.upsert_worker(**mutation, status="running")
+    worker = Worker(worker_id, prompt, artifacts, result)
+    deep.upsert_worker(worker, status="running")
     draft = {"scanId": run["scanId"], "findings": [], "coverage": {}}
     content = json.dumps(draft, indent=2).encode() + b"\n"
     checkpoint = artifacts / "checkpoints" / f"{hashlib.sha256(content).hexdigest()}.json"
@@ -467,11 +466,11 @@ def test_acceptance_reuses_authoritative_checkpoint_without_rewriting(tmp_path: 
     checkpoint.write_bytes(content)
     (artifacts / "checkpoint-head.json").write_text(json.dumps({"checkpoint": checkpoint.name}))
     result.write_text(json.dumps({**draft, "handoffClaimToken": "synthetic-claim"}))
-    accepted = deep.upsert_worker(**mutation, status="succeeded", result_path=result)["deepScan"]
+    accepted = deep.upsert_worker(worker, status="succeeded", result_path=result)["deepScan"]
     assert accepted["attempts"][0]["acceptedResultPath"] == str(checkpoint)
     assert accepted["attempts"][0]["acceptedResultSha256"] == hashlib.sha256(content).hexdigest()
     result.unlink()
-    deep.upsert_worker(**mutation, status="succeeded", result_path=result)
+    deep.upsert_worker(worker, status="succeeded", result_path=result)
     assert list(checkpoint.parent.iterdir()) == [checkpoint]
     assert checkpoint.read_bytes() == content
     assert not (artifacts / "accepted").exists()
@@ -484,14 +483,8 @@ def test_acceptance_rejects_mutable_result_behind_checkpoint_head(tmp_path: Path
     deep = DeepScan(state, home, run["scanId"], Path(run["scanDir"]))
     worker_id = str(uuid.uuid4())
     prompt, artifacts, result = worker_paths(Path(run["scanDir"]), "discovery")
-    mutation = dict(
-        worker_id=worker_id,
-        kind="discovery",
-        prompt_path=prompt,
-        artifact_dir=artifacts,
-        attempt=1,
-    )
-    deep.upsert_worker(**mutation, status="running")
+    worker = Worker(worker_id, prompt, artifacts, result)
+    deep.upsert_worker(worker, status="running")
     draft = {"scanId": run["scanId"], "findings": [], "coverage": {"deferred": ["unresolved"]}}
     content = json.dumps(draft).encode()
     checkpoint = artifacts / "checkpoints" / f"{hashlib.sha256(content).hexdigest()}.json"
@@ -500,7 +493,7 @@ def test_acceptance_rejects_mutable_result_behind_checkpoint_head(tmp_path: Path
     (artifacts / "checkpoint-head.json").write_text(json.dumps({"checkpoint": checkpoint.name}))
     result.write_text(json.dumps({**draft, "coverage": {}}))
     with pytest.raises(subprocess.CalledProcessError) as failure:
-        deep.upsert_worker(**mutation, status="succeeded", result_path=result)
+        deep.upsert_worker(worker, status="succeeded", result_path=result)
     assert "does not match its current checkpoint head" in failure.value.stderr
     assert checkpoint.read_bytes() == content
 
@@ -617,12 +610,9 @@ def test_accepted_result_does_not_reopen_replaced_path(
 
 @pytest.mark.parametrize("heartbeat", ["absent", "ordinary", "released", "other-generation"])
 def test_artifact_release_does_not_override_current_persisted_lease(tmp_path, heartbeat):
-    from test_workbench_deep_scan import claim_deep_scan_coordinator
 
-    state, home, target = tmp_path / "state", tmp_path / "codex", tmp_path / "target"
-    target.mkdir()
-    initial = begin_target_scan(state, home, target, tmp_path / "scans")["deepScan"]
-    claimed = claim_deep_scan_coordinator(state, home, initial["scanId"])["deepScan"]
+    deep = start_target_scan(tmp_path)
+    claimed = deep.claim()["deepScan"]
     assert claimed["coordinatorGeneration"] == 2
     if heartbeat != "absent":
         record = {
@@ -639,7 +629,7 @@ def test_artifact_release_does_not_override_current_persisted_lease(tmp_path, he
         )
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(record))
-    rejoined = claim_deep_scan_coordinator(state, home, initial["scanId"])
+    rejoined = deep.claim()
     assert rejoined["coordinatorDisposition"] == "observing"
     assert rejoined["deepScan"]["coordinatorGeneration"] == 2
 
@@ -648,14 +638,11 @@ def test_artifact_release_does_not_override_current_persisted_lease(tmp_path, he
 def test_host_release_preserves_lease_owner_and_generation(tmp_path, release):
     import os
 
-    from test_workbench_deep_scan import claim_deep_scan_coordinator
     from workbench_test_support import SCRIPT
 
-    state, home, target = tmp_path / "state", tmp_path / "codex", tmp_path / "target"
-    target.mkdir()
-    initial = begin_target_scan(state, home, target, tmp_path / "scans")["deepScan"]
-    scan_id = initial["scanId"]
-    claimed = claim_deep_scan_coordinator(state, home, scan_id)["deepScan"]
+    deep = start_target_scan(tmp_path)
+    state, home, scan_id = deep.state_dir, deep.codex_home, deep.id
+    claimed = deep.claim()["deepScan"]
     assert claimed["coordinatorGeneration"] == 2
 
     def host_release(thread="thread-deep-scan", generation=2):
@@ -681,7 +668,7 @@ def test_host_release_preserves_lease_owner_and_generation(tmp_path, release):
     if release == "wrong-owner":
         rejected = host_release("different-synthetic-owner")
         assert rejected.returncode != 0
-        observed = claim_deep_scan_coordinator(state, home, scan_id)
+        observed = deep.claim()
         assert observed["coordinatorDisposition"] == "observing"
         assert observed["deepScan"]["coordinatorGeneration"] == 2
         return
@@ -690,13 +677,13 @@ def test_host_release_preserves_lease_owner_and_generation(tmp_path, release):
     if release == "repeat":
         repeated = host_release()
         assert repeated.returncode == 0, repeated.stderr
-    adopted = claim_deep_scan_coordinator(state, home, scan_id)
+    adopted = deep.claim()
     assert adopted["coordinatorDisposition"] == "adopted"
     assert adopted["deepScan"]["coordinatorGeneration"] == 3
     if release == "stale-generation":
         rejected = host_release()
         assert rejected.returncode != 0
         assert "newer generation" in rejected.stderr
-    observed = claim_deep_scan_coordinator(state, home, scan_id)
+    observed = deep.claim()
     assert observed["coordinatorDisposition"] == "observing"
     assert observed["deepScan"]["coordinatorGeneration"] == 3

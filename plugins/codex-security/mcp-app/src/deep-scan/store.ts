@@ -1,5 +1,11 @@
+import type { WorkbenchOptions } from "../workbench-client.js";
 import { workbenchArgs } from "../workbench-arguments.js";
 import { readDeepScanProjectConfig } from "./project-config.js";
+import { bindValidationProviderConfiguration } from "../validation-provider.js";
+import {
+  validationProviderFromConfiguration,
+  type ValidationProviderConfiguration,
+} from "#validation-runtime";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { writeJsonAtomic } from "./artifacts.js";
@@ -7,6 +13,12 @@ import type { DeepScanExecutionSettings } from "./recovery-settings.js";
 import { parseDeepScan, parseWorker } from "./response.js";
 
 export { parseDeepScan };
+
+export class ConcurrentDeepScanConfirmation extends Error {
+  constructor(readonly activeScans: unknown[]) {
+    super("Confirm before starting another Deep Scan.");
+  }
+}
 import {
   deepScanErrorMessage,
   DeepScanNonRetryableError,
@@ -26,10 +38,7 @@ type JsonObject = Record<string, unknown>;
 export type WorkbenchRunner = (
   args: string[],
   input?: string,
-  selectFinalization?: boolean,
-  withExecutionSettings?: boolean,
-  signal?: AbortSignal,
-  releaseCoordinator?: boolean,
+  options?: WorkbenchOptions,
 ) => Promise<JsonObject>;
 
 const WORKFLOW_VERSION = "deep-security-scan/v2";
@@ -136,6 +145,7 @@ export class WorkbenchDeepScanStore {
     scanId?: string;
     targetPath?: string;
     scope?: string;
+    confirmedConcurrentScanIds?: string[];
     userContext?: string;
     projectConfigPath?: string;
     handoffClaimToken?: string;
@@ -146,7 +156,7 @@ export class WorkbenchDeepScanStore {
     modelThreadId?: string;
     scanRoot: string;
     executionSettings?: DeepScanExecutionSettings | null;
-  }): Promise<DeepScanRunState> {
+  }): Promise<DeepScanRunState & { validationNotice?: string }> {
     const userContext = input.userContext;
     const payload =
       input.executionSettings === undefined
@@ -162,6 +172,7 @@ export class WorkbenchDeepScanStore {
       targetPath: input.targetPath || undefined,
       projectConfigPath: input.projectConfigPath,
       scope: input.scope || undefined,
+      confirmedConcurrentScanId: input.confirmedConcurrentScanIds,
       userContextStdin:
         Boolean(userContext) && input.executionSettings === undefined,
       claimToken: input.handoffClaimToken || undefined,
@@ -171,15 +182,17 @@ export class WorkbenchDeepScanStore {
       scanRoot: input.scanRoot,
       workflowVersion: WORKFLOW_VERSION,
     };
+    const options: WorkbenchOptions | undefined =
+      input.executionSettings === undefined
+        ? undefined
+        : { operation: "with_execution_settings" };
     let result = await this.enqueueWrite(
       workbenchArgs("begin-deep-scan", {
         ...args,
         joinOnly: input.projectConfigPath !== undefined,
       }),
-      false,
       payload,
-      false,
-      input.executionSettings !== undefined,
+      options,
     );
     if (
       input.projectConfigPath !== undefined &&
@@ -189,24 +202,45 @@ export class WorkbenchDeepScanStore {
         input.projectConfigPath,
         result.newScanTarget,
       );
+      if (project?.validation)
+        validationProviderFromConfiguration(project.validation);
       result = await this.enqueueWrite(
         workbenchArgs("begin-deep-scan", {
           ...args,
           targetPath: result.newScanTarget,
           deepScanProjectJson: JSON.stringify(project),
         }),
-        false,
         payload,
-        false,
-        input.executionSettings !== undefined,
+        options,
       );
     }
+    if (
+      result.confirmationRequired === true &&
+      Array.isArray(result.otherRunningDeepScans)
+    )
+      throw new ConcurrentDeepScanConfirmation(result.otherRunningDeepScans);
     const run = parseDeepScan(result);
     const startDisposition = result.startDisposition;
     if (startDisposition !== "created" && startDisposition !== "joined") {
       throw new Error(
         "Codex Security workbench returned an invalid Deep Scan start disposition.",
       );
+    }
+    if (result.validationProviderConfiguration !== undefined) {
+      const validationNotice = await bindValidationProviderConfiguration(
+        run.scanId,
+        result.validationProviderConfiguration as ValidationProviderConfiguration,
+        startDisposition === "created",
+        input.projectConfigPath === undefined
+          ? undefined
+          : {
+              file: input.projectConfigPath,
+              target: run.targetPath,
+              mode: "deep",
+            },
+      );
+      if (validationNotice)
+        return { ...run, startDisposition, validationNotice };
     }
     return { ...run, startDisposition };
   }
@@ -216,8 +250,7 @@ export class WorkbenchDeepScanStore {
       await this.runWorkbench(
         workbenchArgs("get-deep-scan", { scanId, threadId }),
         undefined,
-        false,
-        true,
+        { operation: "with_execution_settings" },
       ),
     );
     const generation =
@@ -244,10 +277,8 @@ export class WorkbenchDeepScanStore {
         coordinatorGeneration: this.coordinatorGeneration(input.scanId),
         claimToken: input.handoffClaimToken || undefined,
       }),
-      false,
       undefined,
-      false,
-      true,
+      { operation: "with_execution_settings" },
     );
     const run = parseDeepScan(result);
     const disposition = result.coordinatorDisposition;
@@ -312,11 +343,8 @@ export class WorkbenchDeepScanStore {
           ? ["--claim-token", lease.input.handoffClaimToken]
           : []),
       ],
-      false,
       undefined,
-      false,
-      false,
-      true,
+      { operation: "release_coordinator" },
     );
   }
 
@@ -380,7 +408,6 @@ export class WorkbenchDeepScanStore {
           ? ["--replaceable-failure-kind", update.replaceableFailureKind]
           : []),
       ],
-      true,
       update.validatedResultSha256,
     );
     return parseWorker(result, update.id);
@@ -406,7 +433,6 @@ export class WorkbenchDeepScanStore {
           consecutiveErrors: input.consecutiveErrors,
           coordinatorGeneration: this.coordinatorGeneration(input.scanId),
         }),
-        false,
         input.validatedResultSha256,
       ),
     );
@@ -441,9 +467,8 @@ export class WorkbenchDeepScanStore {
             workerId,
           ]),
         ],
-        true,
         JSON.stringify({ resultPath: input.resultPath ?? null }),
-        true,
+        { operation: "select_finalization" },
       ),
     );
   }
@@ -558,25 +583,14 @@ export class WorkbenchDeepScanStore {
    */
   private enqueueWrite(
     args: string[],
-    retryTransientFailure = false,
     input?: string,
-    selectFinalization = false,
-    withExecutionSettings = false,
-    releaseCoordinator = false,
+    options?: WorkbenchOptions,
   ): Promise<JsonObject> {
     const operation = this.writeTail.then(async () => {
       try {
-        return retryTransientFailure ||
-          RETRYABLE_PERSISTENCE_COMMANDS.has(args[0])
-          ? await this.runIdempotentPersistence(args, input, selectFinalization)
-          : await this.runWorkbench(
-              args,
-              input,
-              selectFinalization,
-              withExecutionSettings,
-              undefined,
-              releaseCoordinator,
-            );
+        return RETRYABLE_PERSISTENCE_COMMANDS.has(args[0])
+          ? await this.runIdempotentPersistence(args, input, options)
+          : await this.runWorkbench(args, input, options);
       } catch (error) {
         const scanId = argumentValue(args, "--scan-id");
         const lease = scanId ? this.coordinatorLeases.get(scanId) : undefined;
@@ -611,12 +625,12 @@ export class WorkbenchDeepScanStore {
   private async runIdempotentPersistence(
     args: string[],
     input?: string,
-    selectFinalization = false,
+    options?: WorkbenchOptions,
   ): Promise<JsonObject> {
     const startedAt = Date.now();
     for (let attempt = 1; ; attempt += 1) {
       try {
-        return await this.runWorkbench(args, input, selectFinalization);
+        return await this.runWorkbench(args, input, options);
       } catch (error) {
         if (!isTransientPersistenceError(error)) {
           throw error;

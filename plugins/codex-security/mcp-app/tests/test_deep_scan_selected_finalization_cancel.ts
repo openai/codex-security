@@ -1,10 +1,11 @@
+import type { WorkbenchOptions } from "../src/workbench-client.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { spawn } from "node:child_process";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
-import { importNativeModule as importModule } from "./import-module.ts";
+import { importModule } from "./import-module.ts";
 import type { ScanDraftInput } from "../src/artifact-scan-draft.ts";
 import type { DeepScanRunState } from "../src/deep-scan/types.ts";
 import type { DeepScanPublication } from "../src/artifact-scan-draft.ts";
@@ -57,18 +58,9 @@ for (const phase of [
     const runWorkbench = async (
       args: string[],
       input?: string,
-      selection = false,
-      withSettings = false,
-      signal?: AbortSignal,
-      releaseCoordinator = false,
+      { operation, signal }: WorkbenchOptions = {},
     ) => {
-      const invocation = releaseCoordinator
-        ? "release_coordinator=True"
-        : selection
-          ? "select_finalization=True"
-          : withSettings
-            ? "with_execution_settings=True"
-            : undefined;
+      const invocation = operation && operation + "=True";
       const pythonArgs = invocation
         ? [
             "-c",
@@ -214,9 +206,7 @@ for (const phase of [
           await runWorkbench(
             ["complete-scan", "--scan-id", run.scanId, "--thread-id", threadId],
             undefined,
-            false,
-            false,
-            signal,
+            { signal },
           );
           seals++;
         },

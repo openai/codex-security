@@ -207,7 +207,11 @@ def test_competing_creation_and_observer_cannot_replace_original_settings(tmp_pa
         assert path.read_bytes() == before
         other = finish(
             start_process(
-                tmp_path, settings(tmp_path, "other"), *begin_args(tmp_path, name="other-target")
+                tmp_path,
+                settings(tmp_path, "other"),
+                *begin_args(tmp_path, name="other-target"),
+                "--confirmed-concurrent-scan-id",
+                paused["scanId"],
             )
         )
         assert json.loads(snapshot(other["deepScan"]["scanDir"]).read_bytes())[
