@@ -1241,6 +1241,8 @@ async function collectCredentialPointers(
       ".yarnrc.yml",
       ".condarc",
       ".pypirc",
+      ".vault-token",
+      ".vault-token.tmp",
       join(".gcm", "msal.cache"),
       join(".gcm", "msal", "app.cache"),
       join(".local", ".IdentityService", "msal.cache"),
