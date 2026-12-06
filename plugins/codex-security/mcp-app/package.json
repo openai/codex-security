@@ -23,6 +23,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
+    "ajv-formats": "3.0.1",
     "esbuild": "^0.28.2",
     "prettier": "3.10.1",
     "typescript": "^7.0.2"

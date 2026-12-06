@@ -123,18 +123,22 @@ afterEach(temporaryDirectories.cleanup);
 
 describe("bundled plugin build", () => {
   test("ships Cloud, Python, schema and compatibility files with their source bytes", async () => {
-    const paths = (await shippedFiles()).filter(
+    const required = [
+      ".app.json",
+      ".mcp.json",
+      "skills/cloud-findings/SKILL.md",
+      "skills/cloud-findings/agents/openai.yaml",
+    ];
+    const shipped = await shippedFiles();
+    expect(shipped).toEqual(expect.arrayContaining(required));
+    const paths = shipped.filter(
       (path) =>
+        required.includes(path) ||
         (path.startsWith("scripts/") && path.endsWith(".py")) ||
         path.startsWith("schemas/") ||
         path.startsWith("examples/legacy-completed-scan/"),
     );
-    for (const path of [
-      ".app.json",
-      "skills/cloud-findings/SKILL.md",
-      "skills/cloud-findings/agents/openai.yaml",
-      ...paths,
-    ]) {
+    for (const path of paths) {
       expect(await readFile(join(PLUGIN_ROOT, path)), path).toEqual(
         await readFile(join(plugin, path)),
       );

@@ -1,10 +1,13 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { decodeUtf8 } from "../../src/helpers/utf8.ts";
+
+export async function readText(file: string, ...parts: string[]) {
+  return decodeUtf8(await readFile(parts.length ? join(file, ...parts) : file));
+}
 
 export async function readJson(file: string, ...parts: string[]) {
-  return JSON.parse(
-    await readFile(parts.length ? join(file, ...parts) : file, "utf8"),
-  );
+  return JSON.parse(await readText(file, ...parts));
 }
 
 export async function snapshotScanDraft(scanDirectory: string) {
