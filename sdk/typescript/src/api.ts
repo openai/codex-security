@@ -61,6 +61,7 @@ import {
   createProviderProfile,
   privateReplayOverrides,
   providerPreflightCommand,
+  profileProxyExclusions,
   type ProviderProfile,
 } from "./provider-profile.js";
 
@@ -69,6 +70,9 @@ import {
   accountStatus,
   configuredCodexHome,
   environmentEntry,
+  declaredProviderEnvironment,
+  withoutProviderKey,
+  scopedProviderEnvironment,
   CodexLoginHandle,
   loginApiKey as persistApiKey,
   prepareLoginConfig,
@@ -84,6 +88,9 @@ import {
 import {
   CODEX_AUTH_CONFIG_KEYS,
   EXTERNAL_CODEX_PROVIDERS,
+  HUGGINGFACE_CODEX_PROVIDER,
+  selectedProviderTable,
+  huggingFaceCredentialSource,
   inlineToml,
   isExternalModelProvider,
   hasCommandAuth,
@@ -1843,6 +1850,7 @@ export class CodexSecurity {
         hasCommandAuth(configuration),
         true,
         scanProviderEnvKey(configuration),
+        configuration,
       ),
       ...model,
       ...(typeof modelProvider === "string" ? { modelProvider } : {}),
@@ -2498,28 +2506,44 @@ export class CodexSecurity {
       }
       checkOpen();
 
-      const workerProviderEnvironment = {
-        ...withoutOpenAiApiKeys(
-          selectedScanEnvironment(
-            runtime.environment,
-            options.auth,
-            modelProvider,
-            session.providerEnvKey,
-          ),
+      const workerProviderEnvironment = withoutOpenAiApiKeys(
+        selectedScanEnvironment(
+          runtime.environment,
+          options.auth,
+          modelProvider,
+          session.providerEnvKey,
+          effectiveConfig,
+          "selected",
         ),
+      );
+      const selectedWorkerCredentials = {
+        ...session.nativeProviderEnvironment,
         ...(session.apiKey === null
           ? {}
           : {
               [session.providerEnvKey ?? "CODEX_API_KEY"]: session.apiKey,
             }),
       };
+      let alternateProviderEnvironment: ProcessEnvironment | undefined;
+      if (
+        mode === "deep" &&
+        (options.auth !== "chatgpt" ||
+          authentication.method !== "stored_credentials")
+      ) {
+        alternateProviderEnvironment =
+          options.auth !== "chatgpt" && authentication.method === "api_key"
+            ? this.#dependencies.environment
+            : withoutOpenAiApiKeys(this.#dependencies.environment);
+      }
       const { environment: workerEnvironment, ...workerRuntimeConfig } =
         selectedWorkerRuntimeConfig(
           effectiveConfig,
           modelProvider,
           scanDir,
           workerProviderEnvironment,
-          session.nativeProviderEnvironment,
+          selectedWorkerCredentials,
+          alternateProviderEnvironment,
+          runtime.providerProfile,
         );
       const sqliteHome = workerRuntimeConfig["sqlite_home"];
       const sqliteEnvironment: Record<string, string> =
@@ -4088,6 +4112,7 @@ export class CodexSecurity {
       if (isRecord(inferenceFeatures)) delete inferenceFeatures["plugins"];
       const inferenceOptions = {
         environment,
+        nativeProviderEnvironment: session.nativeProviderEnvironment,
         nativeProfile: runtime.providerProfile,
         config: {
           codexOverrides: {
@@ -4153,7 +4178,6 @@ export class CodexSecurity {
                 {
                   surface: this.#surface,
                   singleTurn: options.maxCostUsd !== undefined,
-                  nativeProviderEnvironment: session.nativeProviderEnvironment,
                 },
               ),
             ...inferenceOptions,
@@ -4972,6 +4996,8 @@ export class CodexSecurity {
                 auth,
                 modelProvider,
                 providerEnvKey,
+                session.effectiveConfig,
+                "selected",
               ),
             ),
           ),
@@ -5070,7 +5096,10 @@ export class CodexSecurity {
         ? {}
         : { nativeProfile: runtime.providerProfile.name }),
       configOverrides: [...configOverrides, requestContext.configOverride],
-      env: sdkEnvironment,
+      env: {
+        ...sdkEnvironment,
+        ...profileProxyExclusions(runtime.providerProfile, sdkEnvironment),
+      },
       config: sdkCodexConfig as NonNullable<CodexOptions["config"]>,
     };
     const codex = await this.#dependencies.createCodex(codexOptions);
@@ -5179,9 +5208,11 @@ export class CodexSecurity {
         commandAuth,
         false,
         providerEnvKey,
+        requestedConfig,
       );
       const apiKey =
-        authentication.method === "api_key"
+        authentication.method === "api_key" &&
+        !huggingFaceCredentialSource(requestedConfig)
           ? environmentApiKey(
               this.#dependencies.environment,
               modelProvider,
@@ -5195,6 +5226,8 @@ export class CodexSecurity {
         options.auth,
         modelProvider,
         providerEnvKey,
+        requestedConfig,
+        "selected",
       );
       let credentialHome: string | undefined;
       if (this.#dependencies.prepareRuntime === undefined) {
@@ -5265,6 +5298,7 @@ export class CodexSecurity {
         runtime.providerProfile = await createProviderProfile(
           runtimeHome,
           effectiveConfig,
+          { environment: runtime.environment },
         );
       } else {
         delete runtime.providerProfile;
@@ -5313,19 +5347,18 @@ export class CodexSecurity {
       }
       if (
         !runtime.credentialsAvailable &&
-        apiKey === null &&
-        !commandAuth &&
-        authentication.method !== "aws_credentials"
+        authentication.method === "stored_credentials"
       ) {
         throw new AuthenticationRequiredError(NO_CREDENTIALS_MESSAGE);
       }
-      if (!commandAuth)
+      if (authentication.method === "stored_credentials")
         authentication = await runtimeScanAuthentication(
           this.#dependencies.environment,
           runtime.codexHome,
           options.auth,
           modelProvider,
           providerEnvKey,
+          requestedConfig,
         );
       if (
         options.safetyIdentifier !== undefined &&
@@ -5340,8 +5373,30 @@ export class CodexSecurity {
         );
       }
       notifyObserver(options, "onAuthentication")(authentication);
+      const source = this.#dependencies.environment;
+      const nativeProviderEnvironment =
+        modelProvider !== "huggingface" &&
+        providerEnvKey !== undefined &&
+        apiKey !== null &&
+        !isExternalModelProvider(modelProvider)
+          ? {
+              ...declaredProviderEnvironment(
+                providers,
+                scopedProviderEnvironment(
+                  {
+                    ...(options.auth === "chatgpt"
+                      ? withoutOpenAiApiKeys(source)
+                      : source),
+                    ...withoutOpenAiApiKeys(runtime.environment),
+                  },
+                  effectiveConfig,
+                ),
+              ),
+              [providerEnvKey]: apiKey,
+            }
+          : supplementalProviderEnvironment(effectiveConfig, source);
       const helperEnvironment = withoutProviderKey(
-        scanEnvironment,
+        withoutProviderKey(scanEnvironment, HUGGINGFACE_CODEX_PROVIDER.env_key),
         providerEnvKey,
       );
       const python = await (
@@ -5367,20 +5422,7 @@ export class CodexSecurity {
           runtime.environment,
         ),
         providerEnvKey,
-        nativeProviderEnvironment:
-          providerEnvKey !== undefined &&
-          apiKey !== null &&
-          !isExternalModelProvider(modelProvider)
-            ? {
-                ...declaredProviderEnvironment(providers, {
-                  ...(options.auth === "chatgpt"
-                    ? withoutOpenAiApiKeys(this.#dependencies.environment)
-                    : this.#dependencies.environment),
-                  ...withoutOpenAiApiKeys(runtime.environment),
-                }),
-                [providerEnvKey]: apiKey,
-              }
-            : undefined,
+        nativeProviderEnvironment,
         apiKey,
         scanEnvironment: helperEnvironment,
         authentication,
@@ -5894,6 +5936,8 @@ export class CodexSecurity {
       auth,
       modelProvider,
       providerEnvKey,
+      requestedConfig,
+      "selected",
     );
     let bootstrapWorkspace: string | undefined;
     let deepScanConfigDirectory: string | undefined;
@@ -5922,14 +5966,20 @@ export class CodexSecurity {
       throwIfAborted(signal);
       const codexCommand =
         await this.#providerPreflightCommand(requestedConfig);
+      const bootstrapEnvironment = withoutCodexHome(
+        withoutProviderKey(
+          processEnvironment,
+          HUGGINGFACE_CODEX_PROVIDER.env_key,
+        ),
+      );
       await (this.#dependencies.probeCodexSandbox ?? probeCodexSandbox)(
         codexCommand,
-        { ...withoutCodexHome(processEnvironment), CODEX_HOME: codexHome },
+        { ...bootstrapEnvironment, CODEX_HOME: codexHome },
         signal,
       );
       const plugin = await bootstrapPlugin(codexHome, pluginRoot, {
         codexCommand,
-        environment: withoutCodexHome(processEnvironment),
+        environment: bootstrapEnvironment,
         signal,
       });
       if (await pluginSupportsIsolatedDeepScanConfig(plugin.pluginRoot)) {
@@ -5943,6 +5993,7 @@ export class CodexSecurity {
           : join(deepScanConfigDirectory, "deep-scan-config.toml");
       const credentialsAvailable =
         hasCommandAuth(requestedConfig) ||
+        huggingFaceCredentialSource(requestedConfig) ||
         providerEnvKey !== undefined ||
         modelProvider === "amazon-bedrock"
           ? false
@@ -6899,6 +6950,7 @@ export function scanAuthentication(
   commandAuth = false,
   preflight = false,
   providerEnvKey?: string,
+  config?: JsonObject,
 ): ScanAuthentication {
   if (!SCAN_AUTH_MODES.includes(auth)) {
     throw new TypeError(
@@ -6906,6 +6958,13 @@ export function scanAuthentication(
     );
   }
   if (commandAuth) return { method: "command", verified: false };
+  const nativeSource = config && huggingFaceCredentialSource(config);
+  if (nativeSource !== undefined)
+    return {
+      method: "api_key",
+      source: nativeSource,
+      verified: false,
+    };
   if (modelProvider === "amazon-bedrock") {
     const sources = [
       "AWS_BEARER_TOKEN_BEDROCK",
@@ -6922,7 +6981,7 @@ export function scanAuthentication(
       verified: false,
     };
   }
-  const provider = isExternalModelProvider(modelProvider)
+  const provider = isExternalModelProvider(modelProvider, config)
     ? EXTERNAL_CODEX_PROVIDERS[modelProvider]
     : undefined;
   const selectedKey = providerEnvKey ?? provider?.env_key;
@@ -6980,6 +7039,7 @@ export async function runtimeScanAuthentication(
   auth: ScanAuthMode = "auto",
   modelProvider?: unknown,
   providerEnvKey?: string,
+  config?: JsonObject,
 ): Promise<ScanAuthentication> {
   const authentication = scanAuthentication(
     environment,
@@ -6988,6 +7048,7 @@ export async function runtimeScanAuthentication(
     false,
     false,
     providerEnvKey,
+    config,
   );
   if (authentication.method !== "stored_credentials") return authentication;
 
@@ -7011,17 +7072,43 @@ export async function runtimeScanAuthentication(
   return authentication;
 }
 
-/** Local helpers do not authenticate model requests. */
-function withoutProviderKey(
+/** Recover selected native headers and command credentials for model processes. */
+export function supplementalProviderEnvironment(
+  config: JsonObject,
   environment: ProcessEnvironment,
-  key: string | undefined,
-): ProcessEnvironment {
-  if (key === undefined) return environment;
-  const child = { ...environment };
-  for (const name of Object.keys(child)) {
-    if (name.toUpperCase() === key.toUpperCase()) delete child[name];
-  }
-  return child;
+) {
+  const provider = selectedProviderTable(config);
+  if (!provider) return {};
+  const key = HUGGINGFACE_CODEX_PROVIDER.env_key;
+  const headers = declaredProviderEnvironment(
+    {
+      selected: {
+        auth: provider["auth"],
+        env_http_headers: provider["env_http_headers"],
+      },
+    },
+    scopedProviderEnvironment(environment, config),
+    key,
+  );
+  return scanModelProvider(config) === "huggingface"
+    ? headers
+    : Object.fromEntries(
+        Object.entries(headers).filter(([name]) => name.toUpperCase() === key),
+      );
+}
+
+export function providerHelperEnvironment<Value extends string | undefined>(
+  environment: Record<string, Value>,
+  config: JsonObject,
+) {
+  const headers = supplementalProviderEnvironment(config, environment);
+  const names = new Set(Object.keys(headers).map((name) => name.toUpperCase()));
+  names.add(HUGGINGFACE_CODEX_PROVIDER.env_key);
+  return Object.fromEntries(
+    Object.entries(environment).filter(
+      ([name]) => !names.has(name.toUpperCase()),
+    ),
+  );
 }
 
 /** @internal */
@@ -7031,12 +7118,21 @@ export function selectedScanEnvironment(
   modelProvider?: unknown,
   providerEnvKey?: string,
   config?: JsonObject,
+  providerKeys: "selected" | "declared" = "declared",
 ): ProcessEnvironment {
-  const standardProviderKey = isExternalModelProvider(modelProvider)
+  const standardProviderKey = isExternalModelProvider(modelProvider, config)
     ? EXTERNAL_CODEX_PROVIDERS[modelProvider].env_key
     : null;
   const selectedProviderKey = providerEnvKey ?? standardProviderKey;
   const bedrockProvider = modelProvider === "amazon-bedrock";
+  environment = scopedProviderEnvironment(
+    environment,
+    config,
+    modelProvider,
+    providerEnvKey,
+  );
+  if (config && providerKeys === "selected")
+    environment = providerHelperEnvironment(environment, config);
   if (auth !== "chatgpt" && selectedProviderKey === null && !bedrockProvider) {
     return environment;
   }
@@ -7065,6 +7161,7 @@ export function selectedScanEnvironment(
     }),
   );
   if (
+    providerKeys === "declared" &&
     config !== undefined &&
     providerEnvKey !== undefined &&
     standardProviderKey === null &&
@@ -7078,6 +7175,11 @@ export function selectedScanEnvironment(
       ),
     );
   }
+  if (config && providerKeys === "declared")
+    Object.assign(
+      selected,
+      supplementalProviderEnvironment(config, environment),
+    );
   return selected;
 }
 
@@ -7624,7 +7726,7 @@ export function scanPreflightCodexConfig(config: JsonObject): JsonObject {
     if (Object.keys(sanitized).length > 0) result["profiles"] = sanitized;
   }
   const modelProvider = scanModelProvider(result);
-  if (isExternalModelProvider(modelProvider)) {
+  if (isExternalModelProvider(modelProvider, resolved)) {
     result["model_providers"] = {
       [modelProvider]: { ...EXTERNAL_CODEX_PROVIDERS[modelProvider] },
     };
@@ -7694,53 +7796,42 @@ async function requireCurrentDeepScanPlugin(
   }
 }
 
-function declaredProviderEnvironment(
-  providers: unknown,
-  environment: ProcessEnvironment,
-): Record<string, string> {
-  const names = isRecord(providers)
-    ? Object.values(providers)
-        .flatMap((providerConfig) =>
-          isRecord(providerConfig)
-            ? [
-                providerConfig["env_key"],
-                ...(isRecord(providerConfig["env_http_headers"])
-                  ? Object.values(providerConfig["env_http_headers"])
-                  : []),
-              ]
-            : [],
-        )
-        .filter((name): name is string => typeof name === "string")
-    : [];
-  return Object.fromEntries(
-    names.flatMap((name) => {
-      const key =
-        process.platform === "win32"
-          ? Object.keys(environment)
-              .sort()
-              .find((key) => key.toUpperCase() === name.toUpperCase())
-          : name;
-      const value = key === undefined ? undefined : environment[key];
-      return value === undefined ? [] : [[name, value]];
-    }),
-  );
-}
-
 function selectedWorkerRuntimeConfig(
   config: JsonObject,
   selectedProvider: unknown,
   workingDirectory: string,
   environment: ProcessEnvironment,
-  nativeProviderEnvironment?: Record<string, string>,
+  selectedCredentials: Record<string, string>,
+  alternateProviderEnvironment?: ProcessEnvironment,
+  profile?: ProviderProfile,
 ): JsonObject {
   const provider =
     typeof selectedProvider === "string" ? selectedProvider : undefined;
   const resolved = resolveCodexProfile(config);
   resolveNestedConfigPaths(resolved, workingDirectory);
   const providers = resolved["model_providers"];
-  const providerEnvironment =
-    nativeProviderEnvironment ??
-    declaredProviderEnvironment(providers, environment);
+  const alternateProviders =
+    isRecord(providers) && alternateProviderEnvironment !== undefined
+      ? Object.fromEntries(
+          Object.entries(providers).filter(([id]) => id !== provider),
+        )
+      : undefined;
+  const providerEnvironment = {
+    // Only declared credentials enter the snapshot. The parent provider's
+    // prepared values take precedence over credentials for alternate workers.
+    ...declaredProviderEnvironment(
+      alternateProviders,
+      alternateProviderEnvironment ?? {},
+      HUGGINGFACE_CODEX_PROVIDER.env_key,
+    ),
+    ...declaredProviderEnvironment(providers, environment),
+    ...declaredProviderEnvironment(
+      providers,
+      selectedCredentials,
+      HUGGINGFACE_CODEX_PROVIDER.env_key,
+    ),
+    ...profileProxyExclusions(profile, environment),
+  };
   // Workers use separate directories; preserve the parent scan's native paths.
   for (const key of [...MODEL_FILE_SETTINGS, "sqlite_home"]) {
     const file = resolved[key];

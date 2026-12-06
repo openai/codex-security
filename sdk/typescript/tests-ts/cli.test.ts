@@ -48,6 +48,7 @@ import { scanPreflightCodexConfig } from "../src/api.js";
 import { CODEX_EXECUTABLE_VERSION, CODEX_SDK_VERSION } from "../src/version.js";
 import {
   FIREWORKS_CODEX_PROVIDER,
+  HUGGINGFACE_CODEX_PROVIDER,
   OPENROUTER_CODEX_PROVIDER,
   mergedCodexConfig,
 } from "../src/config.js";
@@ -458,7 +459,13 @@ describe("CLI", () => {
             minLength: 1,
           },
           provider: {
-            enum: ["openai", "openrouter", "fireworks", "amazon-bedrock"],
+            enum: [
+              "openai",
+              "openrouter",
+              "fireworks",
+              "huggingface",
+              "amazon-bedrock",
+            ],
           },
           failOnSeverity: { enum: ["critical", "high", "medium", "low"] },
           patch: { type: "boolean" },
@@ -2241,6 +2248,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
       "accounts/fireworks/models/gpt-oss-120b",
       FIREWORKS_CODEX_PROVIDER,
     ],
+    ["huggingface", "synthetic/model", HUGGINGFACE_CODEX_PROVIDER],
     ["amazon-bedrock", "openai.gpt-5.6-luna", undefined],
   ] as const)("routes scans through %s", async (provider, model, custom) => {
     const onConfig = mock<(_config: CodexSecurityConfig) => void>();
@@ -2472,6 +2480,31 @@ CodexSecurity.prototype.run = async (repository, options) => {
       expect(() => parseCodexOverrides([`${key}=1`])).toThrow(
         "Invalid --codex key",
       );
+    }
+  });
+
+  test("Hugging Face CLI overrides preserve explicit provider authentication", () => {
+    for (const [field, literal] of [
+      ["env_key", '"CUSTOM_HF_TOKEN"'],
+      ["experimental_bearer_token", '"synthetic-bearer"'],
+      ["http_headers", '{AuThOrIzAtIoN="Bearer synthetic"}'],
+      ["env_http_headers", '{Authorization="CUSTOM_AUTHORIZATION"}'],
+      ["auth", '{command="token-helper"}'],
+    ]) {
+      const config = parseCodexOverrides(
+        [`model_providers.huggingface.${field}=${literal}`],
+        "test-model",
+        undefined,
+        "huggingface",
+      );
+      const provider = (config["model_providers"] as JsonObject)[
+        "huggingface"
+      ] as JsonObject;
+      expect(provider["base_url"]).toBe("https://router.huggingface.co/v1");
+      expect(provider["env_key"]).toBe(
+        field === "env_key" ? "CUSTOM_HF_TOKEN" : undefined,
+      );
+      expect(provider[field!]).toBeDefined();
     }
   });
 

@@ -18,6 +18,7 @@ import {
   scanPricingContext,
   scanModelConfiguration,
   scanModelProvider,
+  scanProviderEnvKey,
 } from "../src/config.js";
 import {
   ConfigurationError,
@@ -1312,3 +1313,111 @@ ca-certificate = "~/metrics-ca.pem"
     },
   );
 });
+
+test("HF defaults disable hosted search without overriding explicit settings", async () => {
+  const config = await mergedCodexConfig({
+    codexOverrides: { model_provider: "huggingface" },
+  });
+  expect(config["web_search"]).toBe("disabled");
+  expect(config["model_reasoning_summary"]).toBe("none");
+  expect(scanProviderEnvKey(config)).toBe("HF_TOKEN");
+  const alternate = resolveCodexProfile(
+    await mergedCodexConfig({
+      codexOverrides: {
+        model_provider: "openrouter",
+        model_providers: { huggingface: { env_key: "WORKER_TOKEN" } },
+      },
+    }),
+  );
+  expect(alternate["model_providers"]).toMatchObject({
+    huggingface: {
+      wire_api: "responses",
+      base_url: "https://router.huggingface.co/v1",
+      env_key: "WORKER_TOKEN",
+    },
+  });
+  expect(alternate["web_search"]).toBeUndefined();
+  expect(config["model_providers"]).toMatchObject({
+    huggingface: {
+      name: "Hugging Face",
+      base_url: "https://router.huggingface.co/v1",
+      env_key: "HF_TOKEN",
+      wire_api: "responses",
+    },
+  });
+  const selected = resolveCodexProfile(
+    await mergedCodexConfig({
+      codexOverrides: {
+        profile: "selected",
+        profiles: {
+          selected: {
+            model_provider: "huggingface",
+            web_search: "live",
+            model_reasoning_summary: "auto",
+            model_providers: {
+              huggingface: {
+                base_url: "https://private.example.test/v1",
+                auth: { command: "private-token" },
+              },
+            },
+          },
+        },
+      },
+    }),
+  );
+  expect(selected["web_search"]).toBe("live");
+  expect(selected["model_reasoning_summary"]).toBe("auto");
+  expect(scanProviderEnvKey(selected)).toBeUndefined();
+  expect(selected["model_providers"]).toEqual({
+    huggingface: {
+      base_url: "https://private.example.test/v1",
+      auth: { command: "private-token" },
+    },
+  });
+});
+
+test.each(["https://custom.example.test/v1", undefined])(
+  "native Hugging Face gateways keep their declared authentication with endpoint %s",
+  async (url) => {
+    for (const key of [undefined, "HF_TOKEN", "CUSTOM_TOKEN"]) {
+      const provider: JsonObject = {
+        name: "Custom gateway",
+        wire_api: "responses",
+      };
+      if (url !== undefined) provider["base_url"] = url;
+      if (key !== undefined) provider["env_key"] = key;
+      const config = await mergedCodexConfig({
+        codexOverrides: {
+          model_provider: "huggingface",
+          model_providers: { huggingface: provider },
+        },
+      });
+      expect(config["model_providers"]).toEqual({ huggingface: provider });
+      expect(scanProviderEnvKey(config)).toBe(key);
+    }
+  },
+);
+
+test.each([
+  "model_providers.huggingface.base_url",
+  "model_providers.huggingface",
+  " model_providers.huggingface.base_url ",
+  "\u0085model_providers.huggingface.base_url",
+  "model_providers=",
+])(
+  "rejects an ambiguous Hugging Face override %s before launch",
+  async (key) => {
+    const selected = {
+      model_provider: "huggingface",
+      [key]: "https://custom.example.test/v1",
+    };
+    for (const codexOverrides of [
+      selected,
+      { profile: "review", profiles: { review: selected } },
+    ] as JsonObject[]) {
+      await expect(mergedCodexConfig({ codexOverrides })).rejects.toThrow(
+        "nested model_providers table",
+      );
+    }
+  },
+);

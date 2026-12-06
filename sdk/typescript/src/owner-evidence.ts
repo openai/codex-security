@@ -1,3 +1,4 @@
+import { withoutModelCredentials } from "./codex-sdk-environment.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { join, relative } from "node:path";
@@ -62,7 +63,7 @@ export async function ownerRepository(
     })) ?? repository;
   const executable = await resolveTrustedExecutable(
     "git",
-    environment,
+    withoutModelCredentials(environment),
     repository,
   );
   if (executable === null)

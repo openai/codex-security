@@ -37,16 +37,104 @@ export const FIREWORKS_CODEX_PROVIDER = {
   wire_api: "responses",
 } as const satisfies JsonObject;
 
+export const HUGGINGFACE_CODEX_PROVIDER = {
+  name: "Hugging Face",
+  base_url: "https://router.huggingface.co/v1",
+  env_key: "HF_TOKEN",
+  wire_api: "responses",
+} as const satisfies JsonObject;
+
+/** A named native gateway owns its endpoint, credentials and wire protocol. */
+export function usesHuggingFaceRouter(definition: unknown): boolean {
+  if (!isObject(definition)) return true;
+  const url = definition["base_url"];
+  // A native provider requires a name, but its URL can be implicit. Preserve
+  // that destination. Unnamed overrides can extend the hosted preset.
+  if (url === undefined) return definition["name"] === undefined;
+  return (
+    typeof url === "string" &&
+    URL.parse(url)?.href.replace(/\/$/u, "") ===
+      HUGGINGFACE_CODEX_PROVIDER.base_url
+  );
+}
+
+export function selectedProviderTable(
+  config: Readonly<JsonObject>,
+  selected = scanModelProvider(config),
+): JsonObject | undefined {
+  if (typeof selected !== "string") return undefined;
+  const preset = selected === "huggingface" ? selected : undefined;
+  const providers = resolveCodexProfile(config, preset)["model_providers"];
+  const table = isObject(providers) ? providers[selected] : undefined;
+  return isObject(table) ? table : undefined;
+}
+
+/** Credential field read by the native provider. Other headers, such as billing, can accompany HF_TOKEN. */
+export function huggingFaceCredentialField(
+  native: unknown,
+): string | undefined {
+  if (!isObject(native) || native["auth"] != null || native["env_key"] != null)
+    return undefined;
+  if (typeof native["experimental_bearer_token"] === "string")
+    return "experimental_bearer_token";
+  for (const field of ["http_headers", "env_http_headers"] as const) {
+    const headers = native[field];
+    if (
+      isObject(headers) &&
+      Object.keys(headers).some(
+        (name) =>
+          /^(?:authorization|(?:x-)?api-key)$/iu.test(name) ||
+          (!usesHuggingFaceRouter(native) &&
+            name.toLowerCase() !== "x-hf-bill-to"),
+      )
+    )
+      return field;
+  }
+  return undefined;
+}
+
+/** Native Codex reads this credential directly from the selected private profile. */
+export function huggingFaceCredentialSource(
+  config: Readonly<JsonObject>,
+): string | undefined {
+  if (scanModelProvider(config) !== "huggingface") return undefined;
+  return huggingFaceCredentialField(
+    selectedProviderTable(config, "huggingface"),
+  );
+}
+
+export function huggingFaceProviderDefaults(
+  native: unknown,
+): JsonObject & { env_key?: string } {
+  if (!usesHuggingFaceRouter(native)) return {};
+  if (
+    isObject(native) &&
+    (native["auth"] != null || huggingFaceCredentialField(native))
+  ) {
+    const { env_key: _, ...defaults } = HUGGINGFACE_CODEX_PROVIDER;
+    return defaults;
+  }
+  return { ...HUGGINGFACE_CODEX_PROVIDER };
+}
+
 export const EXTERNAL_CODEX_PROVIDERS = {
   openrouter: OPENROUTER_CODEX_PROVIDER,
   fireworks: FIREWORKS_CODEX_PROVIDER,
+  huggingface: HUGGINGFACE_CODEX_PROVIDER,
 } as const;
 
 export type ExternalModelProvider = keyof typeof EXTERNAL_CODEX_PROVIDERS;
 
 export function isExternalModelProvider(
   provider: unknown,
+  config?: Readonly<JsonObject>,
 ): provider is ExternalModelProvider {
+  if (
+    provider === "huggingface" &&
+    config &&
+    !usesHuggingFaceRouter(selectedProviderTable(config, "huggingface"))
+  )
+    return false;
   return (
     typeof provider === "string" &&
     Object.hasOwn(EXTERNAL_CODEX_PROVIDERS, provider)
@@ -225,31 +313,26 @@ export function scanPricingContext(
 /** @internal Use the selected native provider's configured credential key. */
 export function scanProviderEnvKey(
   config: Readonly<JsonObject>,
+  selected = scanModelProvider(config),
 ): string | undefined {
-  const selected = scanModelProvider(config);
   if (
     typeof selected !== "string" ||
     ["openai", "ollama", "lmstudio", "amazon-bedrock"].includes(selected)
   )
     return undefined;
-  const providers = resolveCodexProfile(config)["model_providers"];
-  const provider = isObject(providers) ? providers[selected] : undefined;
-  return isObject(provider) && typeof provider["env_key"] === "string"
-    ? provider["env_key"]
-    : isExternalModelProvider(selected)
-      ? EXTERNAL_CODEX_PROVIDERS[selected].env_key
-      : undefined;
+  const provider = selectedProviderTable(config, selected);
+  if (isObject(provider) && typeof provider["env_key"] === "string")
+    return provider["env_key"];
+  if (selected === "huggingface")
+    return huggingFaceProviderDefaults(provider).env_key;
+  return isExternalModelProvider(selected)
+    ? EXTERNAL_CODEX_PROVIDERS[selected].env_key
+    : undefined;
 }
 
 /** @internal Native Codex validates the auth table, including invalid selections. */
 export function hasCommandAuth(config: Readonly<JsonObject>): boolean {
-  const selected = scanModelProvider(config);
-  const providers = resolveCodexProfile(config)["model_providers"];
-  const provider =
-    typeof selected === "string" && isObject(providers)
-      ? providers[selected]
-      : undefined;
-  return isObject(provider) && provider["auth"] != null;
+  return selectedProviderTable(config)?.["auth"] != null;
 }
 
 /** @internal Keep host-side helpers independent of the source checkout. */
@@ -339,12 +422,41 @@ export function selectedScanProfile(
   return isObject(configuredProfile) ? configuredProfile : undefined;
 }
 
-export function resolveCodexProfile(config: JsonObject): JsonObject {
+export function resolveCodexProfile(
+  config: JsonObject,
+  preset?: string,
+): JsonObject {
   const normalized = parse(serializeCodexConfig(config)) as JsonObject;
   const resolved = deepMerge(normalized, selectedScanProfile(normalized) ?? {});
   delete resolved["profile"];
   delete resolved["profiles"];
+  const providers = resolved["model_providers"];
+  const ids = isObject(providers) ? Object.keys(providers) : [];
+  if (preset) ids.push(preset);
+  if (ids.length) validateProviderPaths(resolved, ids);
   return resolved;
+}
+
+// The SDK flattens literal keys into CLI overrides that outrank private
+// provider tables. Compare the resulting paths using native Unicode trimming.
+function validateProviderPaths(config: JsonObject, ids: string[]) {
+  const trim = (s: string) =>
+    s.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+  for (const key of Object.keys(config)) {
+    if (key === "model_providers" || !key.includes("model_providers")) continue;
+    const [table, id] = key
+      .split("=", 1)[0]!
+      .split(".")
+      .map(trim)
+      .filter(Boolean);
+    if (
+      table === "model_providers" &&
+      (!id || ids.some((name) => trim(name) === id))
+    )
+      throw new ConfigurationError(
+        "Use a nested model_providers table so the provider endpoint and credentials resolve together.",
+      );
+  }
 }
 
 /** @internal */
@@ -493,8 +605,29 @@ export async function mergedCodexConfig(
       await readCodexAuthConfig(profileHome, purpose === "login"),
     );
   const effectiveOverrides = deepMerge(nativeProfile, overrides);
+  const modelProvider = scanModelProvider(effectiveOverrides);
+  const declaresHuggingFace = [
+    effectiveOverrides,
+    selectedScanProfile(effectiveOverrides),
+  ].some(
+    (layer) =>
+      isObject(layer?.["model_providers"]) &&
+      isObject(layer["model_providers"]["huggingface"]),
+  );
+  if (modelProvider === "huggingface" || declaresHuggingFace) {
+    const hf = selectedProviderTable(effectiveOverrides, "huggingface");
+    if (usesHuggingFaceRouter(hf)) {
+      defaults["model_providers"] = {
+        huggingface: huggingFaceProviderDefaults(hf),
+      };
+      if (modelProvider === "huggingface") {
+        defaults["web_search"] = "disabled";
+        defaults["model_reasoning_summary"] = "none";
+      }
+    }
+  }
   validateNativeMultiAgentV2Overrides(effectiveOverrides);
-  if (scanModelProvider(effectiveOverrides) === "amazon-bedrock") {
+  if (modelProvider === "amazon-bedrock") {
     // Bedrock models can reject reasoning.summary before the scan starts.
     defaults["model_reasoning_summary"] = "none";
   }

@@ -65,6 +65,7 @@ function providerFamily(provider: unknown): string {
     case "amazon-bedrock":
     case "openrouter":
     case "fireworks":
+    case "huggingface":
     case "ollama":
     case "lmstudio":
       return provider;

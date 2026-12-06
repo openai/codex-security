@@ -1667,6 +1667,28 @@ describe("CLI authentication", () => {
 });
 
 describe("skill authentication", () => {
+  test.each(["chatgpt", "api-key"] as const)(
+    "%s authentication preserves a native gateway's mapped Hub header",
+    async (auth) => {
+      const result = await runProviderSkill(stateDirectory, {
+        auth,
+        storedCredentials: auth === "chatgpt",
+        overrides: ['model_provider="gateway"'],
+        ambientConfig: [
+          ...GATEWAY_TABLE,
+          "requires_openai_auth=true",
+          'env_http_headers.X-Billing="HF_TOKEN"',
+        ].join("\n"),
+        environment: {
+          OPENAI_API_KEY: "SYNTHETIC_ACCOUNT",
+          HF_TOKEN: "SYNTHETIC_BILLING",
+        },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.launch.environment["HF_TOKEN"]).toBe("SYNTHETIC_BILLING");
+    },
+  );
+
   test.each(["patch", "verify-fix"] as const)(
     "%s inherits ambient command authentication through a null optional override",
     async (command) => {
@@ -1687,6 +1709,26 @@ describe("skill authentication", () => {
       );
     },
   );
+
+  test("standalone validation loads the HF transport from its isolated home", async () => {
+    const result = await runProviderSkill(stateDirectory, {
+      command: "validate",
+      overrides: [
+        'model_provider="huggingface"',
+        'model="synthetic/model"',
+        'model_providers.huggingface.http_headers={ "X-HF-Bill-To" = "synthetic-organization" }',
+      ],
+      environment: { HF_TOKEN: "SYNTHETIC_HF_KEY" },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.launch?.args.join(" ")).not.toContain(
+      "synthetic-organization",
+    );
+    expect(result.launch?.config).toContain("synthetic-organization");
+    expect(result.launch?.config).toContain("http://127.0.0.1:");
+    expect(result.launch?.config).not.toContain("SYNTHETIC_HF_KEY");
+    expect(result.launch?.args).not.toContain("--ignore-user-config");
+  });
 
   test.each([
     ["validate", "auto", "gateway"],

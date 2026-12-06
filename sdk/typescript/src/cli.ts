@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { withoutModelCredentials } from "./codex-sdk-environment.js";
 import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { severityRubricSchema } from "./severity-rubric.js";
 import { explicitlyCanceled } from "./scan-executor.js";
@@ -13,9 +14,11 @@ import type { DependencyAgentRequest } from "./exploitability/cli.js";
 import { investigationSkill } from "./exploitability/instructions.js";
 import {
   providerPreflightCommand,
+  profileProxyExclusions,
   restoreProviderProfile,
   withCodexPreflightLock,
 } from "./provider-profile.js";
+import { startHuggingFaceAdapter } from "./huggingface-responses.js";
 import { isNonEmptyString, notify, parseJson } from "./value.js";
 import { compareTimestamps } from "./timestamps.js";
 
@@ -116,7 +119,6 @@ import {
   SCAN_AUTH_MODES,
   scanAuthentication,
   runtimeScanAuthentication,
-  selectedScanEnvironment,
   type DeepScanOptions,
   type ScanAuthMode,
   type ScanAuthentication,
@@ -232,6 +234,9 @@ import {
   DEFAULT_CODEX_CONFIG,
   deepMerge,
   EXTERNAL_CODEX_PROVIDERS,
+  huggingFaceProviderDefaults,
+  usesHuggingFaceRouter,
+  huggingFaceCredentialSource,
   isExternalModelProvider,
   mergeCodexOverrides,
   hasCommandAuth,
@@ -580,7 +585,7 @@ const POST_SCAN_PROMPT_OPTION = optionalValue(
 ).describe("Run FILE after each scan, including failures.");
 const EXPORT_DEFAULT_OUTPUTS = ARTIFACT_EXPORT_FILENAMES;
 const PROVIDER_OPTION = z
-  .enum(["openai", "openrouter", "fireworks", "amazon-bedrock"])
+  .enum(["openai", "openrouter", "fireworks", "huggingface", "amazon-bedrock"])
   .optional()
   .describe("Inference provider for scans.");
 const positiveInteger = z.number().int().positive();
@@ -1664,7 +1669,10 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
     }
     const result = execFile(executable.executable, [...args], {
       cwd: repository,
-      env: { ...executable.environment, ...options?.environment },
+      env: withoutModelCredentials({
+        ...executable.environment,
+        ...options?.environment,
+      }),
       windowsHide: true,
       maxBuffer: Infinity,
     });
@@ -1945,10 +1953,13 @@ async function runCodexSkillProcess(
   processEnvironment: NodeJS.ProcessEnv,
   input?: string,
 ): Promise<number> {
+  let adapter: Awaited<ReturnType<typeof startHuggingFaceAdapter>>;
+  let validationHome: string | undefined;
   let releaseCredentialHome: (() => Promise<void>) | undefined;
   let stackHome: string | undefined;
   try {
     let apiKey: string | undefined;
+    let threadProviderConfig: JsonObject | undefined;
     let authentication: ScanAuthentication | null = null;
     let modelProvider: string | undefined;
     // runSkill selects auth; other process callers supply their own environment.
@@ -2051,6 +2062,8 @@ async function runCodexSkillProcess(
           codexHome,
           output.auth,
           provider,
+          undefined,
+          resolved.config,
         );
         if (output.appServer !== undefined) {
           const controller = new AbortController();
@@ -2081,7 +2094,7 @@ async function runCodexSkillProcess(
         apiKey = environmentValue(selected, authentication.source)?.trim();
         // Match the SDK's key selection for native and nested plugin workers.
         selected = {
-          ...selectedScanEnvironment(selected, "chatgpt"),
+          ...withoutOpenAiApiKeys(selected),
           CODEX_API_KEY: apiKey,
         };
         if (output.appServer !== undefined) {
@@ -2146,6 +2159,75 @@ async function runCodexSkillProcess(
               : ["--config", `${key}=${inlineToml(authConfig[key])}`],
           ),
         ];
+      }
+      if (
+        provider === "huggingface" &&
+        usesHuggingFaceRouter(providerConfiguration)
+      ) {
+        const definition = {
+          ...huggingFaceProviderDefaults(providerConfiguration),
+          ...providerConfiguration,
+        };
+        adapter = await startHuggingFaceAdapter(definition, selected);
+        if (adapter) {
+          definition["base_url"] = adapter.baseUrl;
+          selected = {
+            ...selected,
+            ...profileProxyExclusions({ loopback: true }, selected),
+          };
+        }
+        const config: JsonObject = {
+          model_providers: { huggingface: definition },
+          web_search: resolved.config["web_search"] ?? "disabled",
+          model_reasoning_summary:
+            resolved.config["model_reasoning_summary"] ?? "none",
+        };
+        // The provider table can contain static credentials. Never put it in argv.
+        const isProviderFlag = (i: number) =>
+          args[i] === "--config" && args[i + 1]?.startsWith("model_providers=");
+        args = args.filter(
+          (_, i) => !isProviderFlag(i) && !isProviderFlag(i - 1),
+        );
+        if (output.appServer === undefined) {
+          // Native exec ignores file profiles with --ignore-user-config. Its
+          // isolated home contains only this invocation's provider settings.
+          const directory = await realpath(output.directory ?? process.cwd());
+          const checkout = await gitMarkerRoot(
+            directory,
+            output.signal,
+            "outermost",
+          );
+          validationHome = await createIsolatedHome(undefined, (path) =>
+            requireOutputOutsideRepositories(
+              [checkout ?? directory],
+              path,
+              "runtime",
+            ),
+          );
+          const homeConfig = resolveCommandAuthConfig(
+            config,
+            configuredCodexHome(selected),
+          );
+          await writeCodexConfig(
+            join(validationHome, "config.toml"),
+            homeConfig,
+          );
+          selected = { ...selected, CODEX_HOME: validationHome };
+          args = args.filter((value) => value !== "--ignore-user-config");
+        } else {
+          // App-server has no --profile option. Register the provider at startup
+          // and send its private transport definition over the thread/start pipe.
+          threadProviderConfig = config;
+          args = [
+            ...args,
+            "--config",
+            ...modelProviderConfigOverride({
+              model_providers: {
+                huggingface: { name: "Hugging Face", wire_api: "responses" },
+              },
+            }),
+          ];
+        }
       }
       if (output.appServer === undefined && !output.stackTarget)
         await releaseCredentialHome?.();
@@ -2301,6 +2383,7 @@ async function runCodexSkillProcess(
                       ...output.appServer,
                       apiKey,
                       modelProvider,
+                      providerConfig: threadProviderConfig,
                       onThreadStarted: releaseCredentialHome,
                       recovery,
                       input: invocation.stdin!,
@@ -2417,7 +2500,13 @@ async function runCodexSkillProcess(
       }
     }
   } finally {
-    await releaseCredentialHome?.();
+    await Promise.all([
+      adapter?.close(),
+      validationHome === undefined
+        ? undefined
+        : cleanupSdkDirectory(validationHome),
+      releaseCredentialHome?.(),
+    ]);
     if (stackHome) await rm(stackHome, { recursive: true, force: true });
   }
 }
@@ -11503,6 +11592,7 @@ export async function readSkillCommandOutput(
   appServer?: {
     readonly apiKey?: string;
     readonly modelProvider?: string;
+    readonly providerConfig?: JsonObject;
     readonly onThreadStarted?: () => Promise<void>;
     readonly directory?: string;
     readonly prompt: string;
@@ -11671,7 +11761,9 @@ export async function readSkillCommandOutput(
         ...(!resumeId && config["daybreak"] === true
           ? { daybreakEnabled: true }
           : {}),
-        ...(threadConfig === undefined ? {} : { config: threadConfig }),
+        ...(appServer?.providerConfig || threadConfig
+          ? { config: { ...appServer?.providerConfig, ...threadConfig } }
+          : {}),
       },
     });
   };
@@ -12162,6 +12254,7 @@ async function chooseInteractiveAuthentication(
   if (
     errorOutput.isTTY !== true ||
     hasCommandAuth(config) ||
+    huggingFaceCredentialSource(config) ||
     scanProviderEnvKey(config) !== undefined ||
     (auth !== undefined && auth !== "auto")
   )
@@ -12170,6 +12263,10 @@ async function chooseInteractiveAuthentication(
     dependencies.environment,
     auth,
     scanModelProvider(config),
+    false,
+    false,
+    undefined,
+    config,
   );
   if (authentication.method !== "api_key") return auth;
   const prompt =
@@ -12414,9 +12511,18 @@ async function executeScan(
       )?.[provider];
       providerOptions = {
         provider,
-        providerConfiguration: isExternalModelProvider(provider)
-          ? { ...EXTERNAL_CODEX_PROVIDERS[provider], ...providerConfiguration }
-          : providerConfiguration,
+        providerConfiguration:
+          provider === "huggingface"
+            ? {
+                ...huggingFaceProviderDefaults(providerConfiguration),
+                ...providerConfiguration,
+              }
+            : isExternalModelProvider(provider)
+              ? {
+                  ...EXTERNAL_CODEX_PROVIDERS[provider],
+                  ...providerConfiguration,
+                }
+              : providerConfiguration,
       };
     }
     selectedAuthentication = arguments_.mock
@@ -12428,6 +12534,7 @@ async function executeScan(
           hasCommandAuth(effectiveConfiguration),
           arguments_.dryRun,
           scanProviderEnvKey(effectiveConfiguration),
+          effectiveConfiguration,
         );
     diagnostic("scan.configuration", {
       cli_version: VERSION,
@@ -14257,6 +14364,7 @@ async function parseScanCodexOverrides(
   const providers = profile["model_providers"];
   if (
     isExternalModelProvider(provider) &&
+    provider !== "huggingface" &&
     isJsonObject(providers) &&
     isJsonObject(providers[provider])
   ) {
@@ -14295,6 +14403,28 @@ export function parseCodexOverrides(
   );
   const effective = defaults ? mergeCodexOverrides(defaults, result) : result;
   requireExternalProviderModel(effective, scanModelProvider(effective));
+  if (provider === "huggingface") {
+    const declared = resolveCodexProfile(effective)["model_providers"];
+    const baseProviders = resolveCodexProfile(defaults ?? {})[
+      "model_providers"
+    ];
+    const base = isJsonObject(baseProviders)
+      ? baseProviders["huggingface"]
+      : undefined;
+    const preset = huggingFaceProviderDefaults(
+      isJsonObject(declared) ? declared["huggingface"] : undefined,
+    );
+    if (isJsonObject(base)) {
+      for (const key of Object.keys(base)) delete preset[key];
+    }
+    const explicit = result["model_providers"];
+    result["model_providers"] = mergeCodexOverrides(
+      {
+        huggingface: preset,
+      },
+      isJsonObject(explicit) ? explicit : {},
+    );
+  }
   return result;
 }
 
@@ -14310,9 +14440,11 @@ function parseCodexOverrideValues(
   if (effort !== undefined) result["model_reasoning_effort"] = effort;
   if (isExternalModelProvider(provider)) {
     result["model_provider"] = provider;
-    result["model_providers"] = {
-      [provider]: { ...EXTERNAL_CODEX_PROVIDERS[provider] },
-    };
+    if (provider !== "huggingface") {
+      result["model_providers"] = {
+        [provider]: { ...EXTERNAL_CODEX_PROVIDERS[provider] },
+      };
+    }
   } else if (provider !== undefined) {
     result["model_provider"] = provider;
   }
@@ -14398,7 +14530,10 @@ function requireExternalProviderModel(
   provider: unknown,
   command?: "info",
 ): void {
-  if (isExternalModelProvider(provider) || provider === "amazon-bedrock") {
+  if (
+    isExternalModelProvider(provider, config) ||
+    provider === "amazon-bedrock"
+  ) {
     const selectedModel = scanModel(config);
     if (typeof selectedModel !== "string" || !selectedModel.trim()) {
       throw new CodexSecurityError(
