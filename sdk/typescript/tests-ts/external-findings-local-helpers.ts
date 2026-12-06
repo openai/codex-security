@@ -1,5 +1,8 @@
 import { expect } from "bun:test";
-import type { ExternalFindings } from "../src/external-findings.js";
+import type {
+  ExternalFindings,
+  ExternalSourceRepository,
+} from "../src/external-findings.js";
 import { EXTERNAL_FINDINGS_PROVIDERS } from "../src/external-findings-read.js";
 import {
   prepareLocalExternalImport,
@@ -14,29 +17,33 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { sonarGitTestEnvironment } from "./support/sonar-import-fixtures.js";
 
 /** Real Git checkout and separate state, shared by normalized and vendor import tests. */
 type Checkout = {
+  repositoryName?: string;
   remote?: string;
   environment?: NodeJS.ProcessEnv;
-  isolatedGit?: boolean;
 };
 
 export async function localFindingsFixture(options: Checkout = {}) {
   const root = await mkdtemp(
     join(await realpath(tmpdir()), "codex-security-external-local-"),
   );
-  const repository = join(root, "repository");
-  const env = sonarGitTestEnvironment(options.environment);
-  if (options.isolatedGit) {
-    env.GIT_CONFIG_GLOBAL = join(root, "global.gitconfig");
-    await writeFile(env.GIT_CONFIG_GLOBAL, "");
-  }
+  const repository = join(root, options.repositoryName ?? "repository");
+  const env = {
+    ...Object.fromEntries(
+      Object.entries(options.environment ?? process.env).filter(
+        ([name]) => !name.toUpperCase().startsWith("GIT_"),
+      ),
+    ),
+    GIT_CONFIG_GLOBAL: join(root, "global.gitconfig"),
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
   const dispose = () => rm(root, { recursive: true, force: true });
   const git = (...args: string[]) =>
     execFileSync("git", ["-C", repository, ...args], { env, encoding: "utf8" });
   try {
+    await writeFile(env.GIT_CONFIG_GLOBAL, "");
     await mkdir(repository);
     git("init", "--quiet");
     if (options.remote !== undefined)
@@ -60,6 +67,12 @@ export async function localFindingsFixture(options: Checkout = {}) {
   };
 }
 
+type ImportOverrides = {
+  repository?: string;
+  sourceRepositoryUrl?: string;
+  sourceRepositories?: readonly ExternalSourceRepository[];
+};
+
 export async function localReportFixture(
   filename: string,
   source: Omit<LocalExternalImportOptions, "repository">,
@@ -78,27 +91,23 @@ export async function localReportFixture(
     file,
     sourceKey: source.sourceKey,
     writeJson: (report: unknown) => writeFile(file, JSON.stringify(report)),
-    prepare: (overrides: Pick<typeof source, "sourceRepositoryUrl"> = {}) =>
+    prepare: ({ sourceRepositories, ...overrides }: ImportOverrides = {}) =>
       prepareLocalExternalImport(
         file,
         { ...options, ...overrides },
-        dependencies,
+        { ...dependencies, sourceRepositories },
       ),
-    prepareNormalized: (input: ExternalFindings) =>
-      prepareNormalizedLocalImport(input, normalizedOptions, dependencies),
+    prepareNormalized: (
+      input: ExternalFindings,
+      { sourceRepositories, ...overrides }: ImportOverrides = {},
+    ) =>
+      prepareNormalizedLocalImport(
+        input,
+        { ...normalizedOptions, ...overrides },
+        { ...dependencies, sourceRepositories },
+      ),
     read: () => listLocalExternalFindings(options, dependencies),
   };
-}
-
-export function isolatedGitReportFixture(
-  filename: string,
-  source: Omit<LocalExternalImportOptions, "repository">,
-  checkout: Checkout = {},
-) {
-  return localReportFixture(filename, source, {
-    ...checkout,
-    isolatedGit: true,
-  });
 }
 
 type LocalReportFixture = Awaited<ReturnType<typeof localReportFixture>>;

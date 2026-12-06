@@ -752,7 +752,7 @@ export function createCodexSecurityServer(): McpServer {
     {
       title: "Request Codex Security User Input",
       description:
-        "Use only in interactive sessions when the host's async question tool is unavailable. Ask one to three non-sensitive multiple-choice questions via an MCP form and wait for the reply.",
+        "Use only in interactive sessions when the host's question tool is unavailable. Ask one to three non-sensitive multiple-choice questions via an MCP form and wait for the reply.",
       inputSchema: requestUserInputSchema,
       annotations: { ...readingAnnotations, idempotentHint: false },
       _meta: modelActionMeta,
