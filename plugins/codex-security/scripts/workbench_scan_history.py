@@ -370,20 +370,20 @@ def _same_repository(
     ):
         return before_stored is None or after_stored is None
     if before_state.repository is None or after_state.repository is None:
-        if same_repository_worktree(Path(before_state.target_path), Path(after_state.target_path)):
+        first = Path(before_state.target_path)
+        second = Path(after_state.target_path)
+        # Probe the uncertain checkout first so a missing worktree skips its peer.
+        if before_state.repository is not None:
+            first, second = second, first
+        if same_repository_worktree(first, second):
             return True
-        relative = repository_relative_path(Path(before_state.target_path))
-        if relative is None or relative != repository_relative_path(Path(after_state.target_path)):
+        relative = repository_relative_path(first)
+        if relative is None or relative != repository_relative_path(second):
             return False
-    else:
-        before_identity = before_state.live_identity
-        after_identity = after_state.live_identity
-        if before_identity is None or after_identity is None:
-            return False
-        if before_identity == after_identity:
-            return True
-        if before_state.repository.relative_path != after_state.repository.relative_path:
-            return False
+    elif before_state.live_identity == after_state.live_identity:
+        return True
+    elif before_state.repository.relative_path != after_state.repository.relative_path:
+        return False
 
     after_origin = identities.origin(after_state)
     return after_origin is not None and identities.origin(before_state) == after_origin
