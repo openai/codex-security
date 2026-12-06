@@ -2,7 +2,7 @@ import { promises as fs } from "node:fs";
 import { randomUUID } from "node:crypto";
 import type { ScanDraftInput } from "../artifact-scan-draft.js";
 import { dirname, join } from "node:path";
-import { validateDiscoveryArtifacts } from "./artifact-validation.js";
+import { readAcceptedDiscovery } from "./artifact-validation.js";
 import { archiveDirectory, writePrivateFile } from "./artifacts.js";
 import type { DeepScanArtifacts } from "./artifacts.js";
 import {
@@ -37,6 +37,7 @@ export interface AcceptedDiscovery {
   id: string;
   resultPath: string;
   result: ScanDraftInput;
+  coverage?: ScanDraftInput["reviewState"];
   attempt?: number;
 }
 
@@ -65,7 +66,7 @@ type FinalAttemptStatus = "succeeded" | "failed" | "canceled";
 type WorkerAttemptOutcome =
   | {
       status: "validated";
-      result: ScanDraftInput;
+      discovery: AcceptedDiscovery;
       attempt: number;
       threadId?: string;
       finish: (status: FinalAttemptStatus) => Promise<void>;
@@ -191,12 +192,7 @@ export class DeepScanWorkerRunner {
     });
     return {
       status: "succeeded",
-      worker: {
-        id: workerId,
-        resultPath,
-        result: outcome.result,
-        attempt: persisted.attempt,
-      },
+      worker: { ...outcome.discovery, attempt: persisted.attempt },
     };
   }
 
@@ -216,11 +212,11 @@ export class DeepScanWorkerRunner {
     let executionPromptPath = promptPath;
     for (let attempt = 1; ; attempt += 1) {
       let outcome: WorkerAttemptOutcome["status"] = "failed";
-      let draft: ScanDraftInput | undefined;
+      let discovery: AcceptedDiscovery | undefined;
       const cancel = async (threadId: string | undefined) => {
         outcome = "canceled";
         await this.cancelAttempt(worker, attempt, threadId);
-        return { status: "canceled", validated: Boolean(draft) } as const;
+        return { status: "canceled", validated: Boolean(discovery) } as const;
       };
       if (signal.aborted) return await cancel(lastThreadId);
       let validationStarted = false;
@@ -388,10 +384,9 @@ export class DeepScanWorkerRunner {
         if (signal.aborted) return await cancel(activeThreadId);
         await persistUsage();
         validationStarted = true;
-        // Keep the validation promise boundary so a pending abort can precede acceptance.
-        draft = await validateDiscoveryArtifacts(
+        discovery = await readAcceptedDiscovery(
           artifacts,
-          resultPath,
+          { id: workerId, resultPath, attempt },
           scanId,
           run,
         ).catch((validationError) => {
@@ -401,7 +396,7 @@ export class DeepScanWorkerRunner {
         outcome = "validated";
         return {
           status: "validated",
-          result: draft,
+          discovery,
           finish: finishAttempt,
           attempt,
           threadId: activeThreadId,
@@ -444,24 +439,21 @@ export class DeepScanWorkerRunner {
           ...baseMutation,
           error: deepScanErrorMessage(normalized),
         });
-        if (
-          validationStarted &&
-          !draft &&
-          activeThreadId &&
-          isMissingWorkerResult(normalized, artifactDir)
-        ) {
+        const missingResult =
+          validationStarted && isMissingWorkerResult(normalized, artifactDir);
+        if (activeThreadId && (!validationStarted || missingResult)) {
           // A missing result does not establish whether source review finished.
           // Resume the conversation to finish review or save blocked progress.
           resumableThreadId = activeThreadId;
-          continuationPrompt = standardScanCompletionContinuation(attempt);
-        } else if (!validationStarted && activeThreadId) {
-          resumableThreadId = activeThreadId;
-          continuationPrompt = undefined;
+          continuationPrompt = missingResult
+            ? standardScanCompletionContinuation(attempt)
+            : undefined;
+          await this.archiveWorkerAttempt(artifactDir, attempt, true);
         } else {
           resumableThreadId = undefined;
           continuationPrompt = undefined;
           await this.archiveWorkerAttempt(artifactDir, attempt);
-          if (validationStarted && !draft) {
+          if (validationStarted) {
             executionPromptPath = await writeValidationRetryPrompt({
               basePromptPath: promptPath,
               destinationPath: join(
@@ -506,15 +498,17 @@ export class DeepScanWorkerRunner {
     }
   }
 
-  private async archiveWorkerAttempt(artifactDir: string, attempt: number) {
-    await archiveDirectory(
-      artifactDir,
-      join(
-        dirname(artifactDir),
-        "attempts",
-        `attempt-${String(attempt).padStart(2, "0")}`,
-      ),
+  private async archiveWorkerAttempt(
+    artifactDir: string,
+    attempt: number,
+    resuming = false,
+  ) {
+    const attemptRoot = join(
+      dirname(artifactDir),
+      "attempts",
+      `attempt-${String(attempt).padStart(2, "0")}`,
     );
+    await archiveDirectory(artifactDir, attemptRoot, resuming);
   }
 
   private cancelAttempt(

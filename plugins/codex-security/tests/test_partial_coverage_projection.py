@@ -443,16 +443,22 @@ def test_missing_projection_keeps_surface_links_and_independent_reviews(
     assert "completeness" not in coverage
 
 
-@pytest.mark.parametrize("attempt", [1, 2])
-def test_previous_attempt_resolution_does_not_clear_current_gap(
-    publication_scan, attempt, stopped_coverage
+@pytest.mark.parametrize(("attempt", "retained_origin"), [(1, False), (2, False), (2, True)])
+def test_parent_resolution_uses_only_current_or_verified_inherited_attempt(
+    publication_scan, attempt, retained_origin, stopped_coverage
 ):
     scan = publication_scan()
     result = scan.add_worker(attempt=attempt)
     worker_id = result.parent.name
     deferred = {"candidateId": "candidate-1", "reason": "Validate the current attempt."}
     result.write_text(json.dumps(scan.worker_draft(completeness="partial", deferred=[deferred])))
-    original = result.read_bytes()
+    originals = {result: result.read_bytes()}
+    if retained_origin:
+        archived = result.parent / "attempts/attempt-01/result.json"
+        archived.parent.mkdir(parents=True)
+        archived.write_text(json.dumps({**json.loads(result.read_text()), "complete": False}))
+        originals[archived] = archived.read_bytes()
+        os.utime(archived, ns=(0, 0))
     parent_path = scan.scan_dir / "coverage.json"
     parent_path.write_text(
         json.dumps(
@@ -480,8 +486,8 @@ def test_previous_attempt_resolution_does_not_clear_current_gap(
     os.utime(parent_path, ns=(200, 200))
     coverage = stopped_coverage(scan)
     pending = [item for item in coverage["deferred"] if item.get("reason") == deferred["reason"]]
-    assert len(pending) == (0 if attempt == 1 else 1)
-    assert result.read_bytes() == original
+    assert len(pending) == (0 if attempt == 1 or retained_origin else 1)
+    assert all(path.read_bytes() == contents for path, contents in originals.items())
 
 
 @pytest.mark.parametrize("selected_checkpoint", [False, True])

@@ -247,3 +247,36 @@ for (const [outcome, acceptedWorkers] of [
     }
   });
 }
+
+for (const [workflowVersion, outcome] of [
+  ["deep-scan-mcp/v1", "completion"],
+  ["deep-security-scan/v2", "no parent"],
+] as const) {
+  test(`stream retry preserves receipt ownership through ${outcome} on ${workflowVersion}`, async (t) => {
+    const first: DiscoveryAttempt = async (context) => {
+      await firstCheckpoint(context);
+      throw new Error(
+        "stream disconnected before completion: websocket closed by server before response.completed",
+      );
+    };
+    const resumed: DiscoveryAttempt = async (context) => {
+      assert.equal(context.resumed, true);
+      await finish(context);
+    };
+    const result = await publishCoverageFixture(t, [[first, resumed]], {
+      workflowVersion,
+      outcome,
+    });
+    const owners = Object.fromEntries(
+      result.coverage.surfaces.map((row) => [
+        row.label,
+        row.provenance.attempt,
+      ]),
+    );
+    assert.deepEqual(owners, { local: 1, retained: 1, closed: 2, fresh: 2 });
+    const bytes = await evidence(result);
+    assert.deepEqual(bytes.retained, ["no_issue_found", "shared checkpoint"]);
+    assert.deepEqual(bytes.fresh, ["no_issue_found", "local closeout"]);
+    assert.ok(bytes.local.includes("local checkpoint"));
+  });
+}

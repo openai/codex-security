@@ -381,6 +381,26 @@ test("each worker attempt retains its own closed tasks and distinct threat model
     { workerId: "b", attempt: 1 },
     { workerId: "a", attempt: 2, threatModel: other },
   ]);
+  const next = {
+    id: "retried",
+    attempt: 2,
+    resultPath: "worker/output/result.json",
+    result: draft([], { threatModel: other }),
+  };
+  const cached = scanCoverage(next, ".");
+  const reviews = [
+    { workerId: next.id, attempt: 2 },
+    { workerId: next.id, attempt: 1 },
+  ];
+  cached.reviews = structuredClone(reviews);
+  addScanCoverage(aggregate, { ...next, coverage: cached }, ".");
+  const cachedReviews = aggregate.sourceCoverage?.reviews;
+  assert.ok(Array.isArray(cachedReviews));
+  assert.deepEqual(cachedReviews.slice(-2), [
+    { ...reviews[0], threatModel: other },
+    reviews[1],
+  ]);
+  assert.deepEqual(cached.reviews, reviews);
 });
 
 test("unpublishable exclusions are rejected before replacing a valid checkpoint", async (t) => {
