@@ -58,13 +58,7 @@ test("a repository can store persistent artifacts in a sibling, including one sh
   const repo = path.join(root, "repository");
   await fs.mkdir(repo);
   const context = (target: string, scanRoot: string, storage = "persistent") =>
-    standaloneArtifactContext(
-      target,
-      async () => ({ targetPath: target }),
-      true,
-      scanRoot,
-      storage,
-    );
+    standaloneArtifactContext(target, noWorkbench, true, scanRoot, storage);
   const sibling = repo + "-scans";
   const result = await context(repo, sibling);
   assert.equal(path.dirname(path.dirname(result.root)), sibling);
