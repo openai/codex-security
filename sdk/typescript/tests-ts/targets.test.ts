@@ -634,7 +634,7 @@ describe("scan target normalization", () => {
     );
     await utimes(join(repo, "src", "app.ts"), new Date(0), new Date(0));
 
-    const result = validateCommittedDiffWithCredentialConfig(repo, {
+    const modelKeys = {
       MiniMax_API_Key: "synthetic-model-key",
       OPENAI_API_KEY: "synthetic-model-key",
       OPPER_API_KEY: "synthetic-model-key",
@@ -642,9 +642,20 @@ describe("scan target normalization", () => {
       MARTLLM_API_KEY: "synthetic-model-key",
       MORSE_API_KEY: "synthetic-model-key",
       GATEWAY_API_KEY: "synthetic-model-key",
-    });
+    };
 
+    const result = validateCommittedDiffWithCredentialConfig(repo, modelKeys);
     expect(result.status).toBe(0);
+    expect(existsSync(leaked)).toBe(false);
+    await rm(executed);
+    await writeFile(
+      join(repo, "src", "app.ts"),
+      "export const patched = true;\n",
+    );
+    const { runRepositoryCommand } = await import("../src/cli.js");
+    await runRepositoryCommand("git", ["add", "--all"], repo, {
+      environment: modelKeys,
+    });
     expect(existsSync(executed)).toBe(true);
     expect(existsSync(leaked)).toBe(false);
   });
