@@ -45,12 +45,12 @@ def record_fix(state: Path, occurrence: str, revision: str, note: str) -> dict:
     )
 
 
-@pytest.mark.parametrize("preview_slot", [73, 80])
+@pytest.mark.parametrize("preview_slot", [73, 80, 83])
 def test_revision_preview_receipts_upgrade_without_colliding_with_main(preview_slot: int) -> None:
     migrations = {version: (name, sql) for version, name, sql in SCHEMA.MIGRATIONS}
-    history = [(preview_slot, *migrations[83])]
-    if preview_slot == 80:
-        history.append((81, *migrations[84]))
+    history = [(preview_slot, *migrations[89])]
+    if preview_slot != 73:
+        history.append((preview_slot + 1, *migrations[90]))
     with historical_database(73) as connection:
         apply_historical_migrations(connection, history, "preview-time")
         apply_migrations(connection)
@@ -62,8 +62,8 @@ def test_revision_preview_receipts_upgrade_without_colliding_with_main(preview_s
         assert {version: name for version, (name, _) in rows.items()} == {
             version: migrations[version][0] for version in migrations if version > 72
         }
-        assert rows[83][1] == "preview-time"
-        assert (rows[84][1] == "preview-time") is (preview_slot == 80)
+        assert rows[89][1] == "preview-time"
+        assert (rows[90][1] == "preview-time") is (preview_slot != 73)
 
 
 def write_legacy_triage(
@@ -119,7 +119,7 @@ def test_legacy_decisions_do_not_reuse_superseded_fix_evidence(
         connection.execute("UPDATE finding_decisions SET id = 'z-original'")
         if before_upgrade:
             connection.execute("DROP TRIGGER IF EXISTS retain_finding_decision_revision")
-            connection.execute("DELETE FROM schema_migrations WHERE version = 84")
+            connection.execute("DELETE FROM schema_migrations WHERE version = 90")
     if change == "reopen":
         write_legacy_triage(state, occurrence, "open", None, timestamp)
     elif change == "rationale":

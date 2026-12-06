@@ -8,7 +8,7 @@
     "SELECT 'sql' AS operation,",
     "    'UPDATE schema_migrations SET version = ' || destination || ' WHERE version = ' || version AS value",
     "FROM schema_migrations JOIN history USING (name)",
-    "WHERE (destination = 83 AND version IN (73, 80)) OR (destination = 84 AND version = 81);"
+    "WHERE (destination = 89 AND version IN (73, 80, 83)) OR (destination = 90 AND version IN (81, 84));"
   ],
   [
     "WITH input AS (SELECT :history AS history),",

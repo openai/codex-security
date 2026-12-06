@@ -603,7 +603,7 @@
     ]
   },
   {
-    "version": 83,
+    "version": 89,
     "name": "retain fixed revisions for finding triage decisions",
     "statements": [
       "ALTER TABLE finding_triage ADD COLUMN fixed_revision TEXT;",
@@ -611,7 +611,7 @@
     ]
   },
   {
-    "version": 84,
+    "version": 90,
     "name": "keep triage revisions consistent with recorded decisions",
     "statements": [
       "UPDATE finding_triage\nSET fixed_revision = (\n    SELECT fixed_revision FROM finding_decisions\n    WHERE occurrence_id = finding_triage.occurrence_id\n    ORDER BY rowid DESC LIMIT 1\n);",
