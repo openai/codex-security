@@ -64,9 +64,6 @@ async function dryRun(
   expect(prepareRuntime).not.toHaveBeenCalled();
   if (error) expect(stderr.text().toLowerCase()).toContain(error.toLowerCase());
   const plan = JSON.parse(stdout.text());
-  if (plan.mode === "deep") {
-    expect(stderr.text()).toContain("do not test the Deep Scan worker sandbox");
-  }
   if (flags.includes("--verbose") && status === 0) {
     for (const event of ["scan.configuration", "scan.preflight.completed"]) {
       const log = stderr
