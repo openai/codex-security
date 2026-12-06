@@ -49,6 +49,25 @@ def advisory_ids(match):
     }
 
 
+def related_advisories(matches, selected):
+    # Records from different namespaces can describe the same advisory under different IDs.
+    neighbors = {}
+    for match in matches:
+        primary = match["vulnerability"]["id"]
+        for related in match.get("relatedVulnerabilities", []):
+            alias = related["id"]
+            neighbors.setdefault(primary, set()).add(alias)
+            neighbors.setdefault(alias, set()).add(primary)
+    ids = set(selected)
+    pending = list(ids)
+    while pending:
+        for alias in neighbors.get(pending.pop(), ()):
+            if alias not in ids:
+                pending.append(alias)
+                ids.add(alias)
+    return ids
+
+
 def image_snapshot(sbom, scan, advisories, package, package_type, identity_key=None):
     if sbom["source"]["type"] != "image" or scan["source"]["type"] != "image":
         raise ValueError("Expected image reports")
@@ -71,12 +90,15 @@ def image_snapshot(sbom, scan, advisories, package, package_type, identity_key=N
         )
 
     matches = scan["matches"]
-    active = [m for m in matches if selected(m, identity_key)]
     if identity_key is None:
-        keys = {package_identity(m["artifact"]) for m in active}
+        keys = {package_identity(m["artifact"]) for m in matches if selected(m, None)}
         if len(keys) != 1:
             raise ValueError("Select one baseline advisory and package identity")
         identity_key = keys.pop()
+        advisories = related_advisories(
+            (m for m in matches if selected_package(m["artifact"], identity_key)), advisories
+        )
+    active = [m for m in matches if selected(m, identity_key)]
     installed = [a for a in sbom["artifacts"] if selected_package(a, identity_key)]
     versions = sorted({required_text(a["version"], "installed version") for a in installed})
     summary = {
@@ -107,6 +129,21 @@ def database_identity(scan):
     }
 
 
+def fingerprint(value):
+    data = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def tool_identity(report, tool):
+    descriptor = report["descriptor"]
+    if descriptor["name"] != tool:
+        raise ValueError(f"Expected a {tool} report")
+    return {
+        "version": required_text(descriptor["version"], f"{tool} version"),
+        "configuration_sha256": fingerprint(descriptor["configuration"]),
+    }
+
+
 def reported_fixes(match):
     fix = match["vulnerability"].get("fix") or {}
     versions = fix.get("versions") if fix.get("state") == "fixed" else []
@@ -116,14 +153,14 @@ def reported_fixes(match):
 
 
 def compare(before_sbom, before_scan, after_sbom, after_scan, advisory, package, package_type):
+    tools = {}
     for before, after, tool in [
         (before_sbom, after_sbom, "syft"),
         (before_scan, after_scan, "grype"),
     ]:
-        for key in ("name", "version", "configuration"):
-            value = before["descriptor"][key]
-            if value != after["descriptor"][key] or (key == "name" and value != tool):
-                raise ValueError(f"Incomparable {tool} {key}")
+        tools[tool] = tool_identity(before, tool)
+        if tools[tool] != tool_identity(after, tool):
+            raise ValueError(f"Incomparable {tool} version or configuration")
     database = database_identity(before_scan)
     if database != database_identity(after_scan):
         raise ValueError("Incomparable Grype databases")
@@ -168,6 +205,10 @@ def compare(before_sbom, before_scan, after_sbom, after_scan, advisory, package,
             {v for versions in fix_sets for v in versions if version_key(v) in fixes}
         ),
         "database_built": database["built"],
+        "database_schema_version": database["schemaVersion"],
+        "database_providers": sorted(database["providers"] or {}),
+        "database_identity_sha256": fingerprint(database),
+        "tools": tools,
         "before": before,
         "after": after,
         "deployment": "unverified",

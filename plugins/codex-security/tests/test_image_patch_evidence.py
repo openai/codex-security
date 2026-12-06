@@ -75,6 +75,39 @@ def test_installed_fix_and_disappeared_match(advisory):
     assert result["deployment"] == "unverified"
 
 
+def test_evidence_identifies_tools_configuration_and_database_without_copying_secrets():
+    items = reports()
+    before, after = items[1]["descriptor"], items[3]["descriptor"]
+    before["configuration"] = {"mode": "test", "auth": "synthetic-secret"}
+    after["configuration"] = {"auth": "synthetic-secret", "mode": "test"}
+    for descriptor in (before, after):
+        descriptor["version"] = "2"
+        descriptor["db"]["status"]["from"] = "synthetic-secret"
+    result = run(items)
+    assert result["tools"] == {
+        "syft": {
+            "version": "1",
+            "configuration_sha256": hashlib.sha256(b'{"search":{"scope":"squashed"}}').hexdigest(),
+        },
+        "grype": {
+            "version": "2",
+            "configuration_sha256": hashlib.sha256(
+                b'{"auth":"synthetic-secret","mode":"test"}'
+            ).hexdigest(),
+        },
+    }
+    assert result["database_schema_version"] == "1"
+    assert result["database_providers"] == ["example"]
+    assert (
+        result["database_identity_sha256"]
+        == hashlib.sha256(
+            b'{"built":"2099-01-01T00:00:00Z","from":"synthetic-secret",'
+            b'"providers":{"example":{"input":"synthetic"}},"schemaVersion":"1"}'
+        ).hexdigest()
+    )
+    assert "synthetic-secret" not in json.dumps(result)
+
+
 @pytest.mark.parametrize(
     "case", ["missing package", "namespace", "unlisted version", "suppressed", "still active"]
 )
@@ -313,7 +346,7 @@ def test_baseline_alias_selects_residual_matches(bucket, relation):
         after["artifacts"].append(deepcopy(residual["artifact"]))
     scanned[bucket] = [residual]
     result = run(items, "npm", "GHSA-xxxx-xxxx-xxxx")
-    assert result["before"]["selected_matches"] == 1
+    assert result["before"]["selected_matches"] == (2 if relation == "same advisory" else 1)
     expected = "reported_fix_present"
     if relation == "same advisory":
         expected = "still_reported" if bucket == "matches" else "inconclusive"
@@ -324,3 +357,19 @@ def test_baseline_alias_selects_residual_matches(bucket, relation):
     assert result["after"]["selected_ignored_matches"] == (
         relation == "same advisory" and bucket == "ignoredMatches"
     )
+
+
+def test_competing_fixes_across_chained_baseline_aliases_are_inconclusive():
+    items = reports()
+    matches = items[1]["matches"]
+    for primary, related, version in [("alias", "other", "2"), ("other", "third", "3")]:
+        match = deepcopy(matches[0])
+        match["vulnerability"]["id"] = primary
+        match["vulnerability"]["fix"]["versions"] = [version]
+        match["relatedVulnerabilities"] = [{"id": related}]
+        matches.append(match)
+    for advisory in ("test-advisory", "third"):
+        result = run(items, advisory=advisory)
+        assert result["before"]["selected_matches"] == 3
+        assert result["reported_fixed_versions"] == []
+        assert result["scanner_evidence"] == "inconclusive"
