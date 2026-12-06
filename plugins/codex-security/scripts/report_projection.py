@@ -30,7 +30,7 @@ DISPOSITION_LABELS = {
 }
 WRITEUP_REPORT_PATH_RE = re.compile(r"^findings/([a-z0-9][a-z0-9._-]*)/\1\.md$")
 INLINE_CODE_RE = r"(?<!`)`[^`\n]+`(?!`)"
-ENTITY_AMP_RE = re.compile(r"&(?=(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);)")
+ENTITY_AMP_RE = r"&(?=(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);)"
 # Whole tokens with // or a dotted host and /, ? or #. A bare www link can also
 # start just inside Markdown punctuation.
 URL_TOKEN_RE = re.compile(
@@ -38,7 +38,7 @@ URL_TOKEN_RE = re.compile(
     r"|(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
 )
 PUNCTUATION = r"[\\`*_\[\]<>]"
-MARKDOWN_ESCAPE_RE = re.compile(f"{PUNCTUATION}|{ENTITY_AMP_RE.pattern}")
+MARKDOWN_ESCAPE_RE = re.compile(f"{PUNCTUATION}|{ENTITY_AMP_RE}")
 MARKDOWN_SPAN_RE = re.compile(f"(?P<code>{INLINE_CODE_RE})|{MARKDOWN_ESCAPE_RE.pattern}")
 
 
@@ -57,21 +57,21 @@ def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
 def _escape_markdown(value: str) -> str:
     if MARKDOWN_ESCAPE_RE.search(value) is None:
         return value
-    url_entities: set[int] | None = None
+    # GFM keeps a literal backslash inside URLs. Walk URLs and escapes in
+    # source order, advancing the URL iterator only for an entity outside code.
+    urls = URL_TOKEN_RE.finditer(value)
+    url = None
 
     def escape(match: re.Match[str]) -> str:
-        nonlocal url_entities
+        nonlocal url
         if match.lastgroup == "code":
             return match[0]
         if match[0] == "&":
-            # GFM keeps a literal backslash inside URLs. Locate their entities on first use.
-            if url_entities is None:
-                url_entities = {
-                    entity.start()
-                    for url in URL_TOKEN_RE.finditer(value)
-                    for entity in ENTITY_AMP_RE.finditer(value, url.start(), url.end())
-                }
-            if match.start() in url_entities:
+            while url is None or url.end() <= match.start():
+                url = next(urls, None)
+                if url is None:
+                    break
+            if url and url.start() <= match.start():
                 return "&"
         return "\\" + match[0]
 
@@ -106,7 +106,7 @@ def _path_label(value: str, *, ensure_ascii: bool = False) -> str:
 
 def _path_text(value: str, *, ensure_ascii: bool = False) -> str:
     label = _path_label(value, ensure_ascii=ensure_ascii)
-    if label != value or ENTITY_AMP_RE.search(value):
+    if label != value or re.search(ENTITY_AMP_RE, value):
         marker = _code_fence(label, minimum=1)
         padding = " " if label.startswith("`") or label.endswith("`") else ""
         return f"{marker}{padding}{label}{padding}{marker}"
