@@ -14,7 +14,8 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { importModule } from "./import-module.ts";
 import {
@@ -102,6 +103,41 @@ async function testJoiningCallerAdmission(
   const joiner = new WorkbenchDeepScanStore(runWorkbench);
   const threadId = "admission-thread";
   const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
+  execFileSync("git", ["init", "-q", targetPath]);
+  await writeFile(
+    path.join(targetPath, ".git", "info", "exclude"),
+    "*.ignored\n",
+  );
+  await writeFile(path.join(targetPath, "cache.ignored"), "");
+  const source = path.join(targetPath, "fixture.py");
+  if (scenario !== "resumed-empty") await rm(source);
+  if (scenario === "fresh-empty") {
+    // Only host Git can identify the ignored file. The probe must exclude
+    // the unusable Git executable in this workbench's other saved target.
+    const historical = path.join(path.dirname(targetPath), "historical");
+    await mkdir(historical);
+    const name = process.platform === "win32" ? "git.exe" : "git";
+    await writeFile(path.join(historical, name), "", { mode: 0o755 });
+    const previous = await owner.begin({
+      targetPath: historical,
+      threadId: "other",
+      scanRoot,
+    });
+    await owner.claimCoordinator({
+      scanId: previous.scanId,
+      threadId: "other",
+    });
+    await owner.fail(previous.scanId, "Historical fixture", "interrupted");
+    const originalPath = process.env.PATH!;
+    const originalGit = process.env.CODEX_SECURITY_GIT;
+    t.after(() => {
+      process.env.PATH = originalPath;
+      if (originalGit !== undefined)
+        process.env.CODEX_SECURITY_GIT = originalGit;
+    });
+    delete process.env.CODEX_SECURITY_GIT;
+    process.env.PATH = historical + path.delimiter + originalPath;
+  }
   const created = await owner.begin({ targetPath, threadId, scanRoot });
   const lease = { scanId: created.scanId, threadId };
   // Admission uses the later claim, even if the owner entered discovery before it expired.
@@ -114,6 +150,7 @@ async function testJoiningCallerAdmission(
   if (scenario !== "fresh-empty") {
     const claimed = await owner.claimCoordinator(lease);
     assert.equal(claimed.acquired, true);
+    assert.equal("workbenchDatabasePath" in claimed.run, false);
     await owner.updateProgress(discoveryProgress);
     const observer = await joiner.claimCoordinator(lease);
     assert.equal(observer.acquired, false);
@@ -121,8 +158,8 @@ async function testJoiningCallerAdmission(
     assert.equal(observer.run.dispatchedCount, 0);
     expireLease(openDatabase(), created.scanId);
   }
-  if (scenario !== "resumed-with-source")
-    await rm(path.join(targetPath, "fixture.py"));
+  if (scenario === "resumed-with-source") await writeFile(source, "");
+  if (scenario === "resumed-empty") await rm(source);
   const coordinator = await startCoordinator(
     joined,
     joiner,
@@ -152,6 +189,10 @@ async function testJoiningCallerAdmission(
       assert.equal(persisted.status, "failed");
       assert.deepEqual(persisted.persistedWorkers, []);
       assert.equal(persisted.dispatchedCount, 0);
+      for (const artifact of ["scan-manifest.json", "report.md"])
+        await assert.rejects(stat(path.join(created.scanDir, artifact)), {
+          code: "ENOENT",
+        });
     }
   } finally {
     coordinator.cancel("fixture cleanup");
