@@ -113,7 +113,7 @@ test(
       replaceEnvironment({ PATH: bin, MINIMAX_API_KEY: "synthetic-key" }),
     );
     const result = await localProvider(root).run(search, signal);
-    assert.equal(result.complete, true, result.reason);
+    assert.equal(result.complete, true, result.reason ?? "incomplete scope");
   },
 );
 
