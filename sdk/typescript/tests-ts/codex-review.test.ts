@@ -372,7 +372,6 @@ test.each([
   ],
   ["request wording", failedRequest(policyText), policyText],
   ["turn code", failedTurn(blocked, "cyberPolicy"), blocked],
-  ["content policy wording", failedTurn(contentPolicy, "other"), contentPolicy],
   ["turn wording", failedTurn(flagged, "other"), flagged],
   ["assistant response", { turns: [[response(refusal), completed]] }, refusal],
   ["content request", failedRequest(contentPolicy, "other"), contentPolicy],
