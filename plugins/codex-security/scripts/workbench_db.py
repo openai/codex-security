@@ -2717,18 +2717,14 @@ def scan_result(
     artifact_rows = connection.execute(
         "SELECT kind, path FROM scan_artifacts WHERE scan_id = ?", (scan["id"],)
     )
+    scan_dir = Path(scan["scan_dir"])
+    paths = {row["kind"]: Path(row["path"]) for row in artifact_rows if row["kind"] in ARTIFACTS}
+    paths["sarifReport"] = scan_dir / "exports" / "results.sarif"
     artifacts = {}
-    for row in artifact_rows:
-        if row["kind"] not in ARTIFACTS:
-            continue
-        path = available_artifact_path(Path(scan["scan_dir"]), Path(row["path"]))
+    for kind, candidate in paths.items():
+        path = available_artifact_path(scan_dir, candidate)
         if path is not None:
-            artifacts[row["kind"]] = str(path)
-    sarif_path = available_artifact_path(
-        Path(scan["scan_dir"]), Path(scan["scan_dir"]) / "exports" / "results.sarif"
-    )
-    if sarif_path is not None:
-        artifacts["sarifReport"] = str(sarif_path)
+            artifacts[kind] = str(path)
     model_fields = saved_results.threat_model_fields(_WORKBENCH_DB_CONTEXT, scan)
     if path := model_fields.get("threatModelPath"):
         artifacts["threatModel"] = path
