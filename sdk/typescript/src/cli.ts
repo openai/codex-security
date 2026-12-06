@@ -12052,10 +12052,16 @@ async function verifyPatchStartup(
     (await gitMarkerRoot(directory, undefined, "nearest")) ?? directory,
   ];
   const selected = environmentEntry(dependencies.environment, "GIT_WORK_TREE");
-  if (selected)
+  const root =
+    selected && (await realpath(resolveGitControlPath(directory, selected)));
+  const gitDir = environmentEntry(dependencies.environment, "GIT_DIR");
+  if (root) protectedRoots.push(root);
+  else if (gitDir) {
+    const metadata = await realpath(resolveGitControlPath(directory, gitDir));
     protectedRoots.push(
-      await canonicalConfigPath(resolveGitControlPath(directory, selected)),
+      (await gitMarkerRoot(metadata, undefined, "nearest")) ?? metadata,
     );
+  }
   await bindPatchStartupPaths(repository, dependencies, {
     directory,
     protectedRoots,
