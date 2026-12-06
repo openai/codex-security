@@ -1034,6 +1034,7 @@ function selectClientFiles(
     [null, ["PREFIX", "NPM_CONFIG_PREFIX"], npmGlobal],
     [null, ["DOCKER_CERT_PATH"], "cert.pem", "key.pem"],
     [".cargo", ["CARGO_HOME"], "credentials", "credentials.toml"],
+    [".checkmarx", [], "checkmarxcli.yaml"],
     [null, ["POETRY_CONFIG_DIR"], "auth.toml", "config.toml"],
     [null, ["UV_CREDENTIALS_DIR"], "credentials.toml"],
     [".rye", ["RYE_HOME"], "credentials", "config.toml"],
@@ -1235,6 +1236,7 @@ async function collectCredentialPointers(
     }
     selectFile(home, join(".continuum", "anaconda-client"), binstarDirs);
     selectFile(home, ".gnupg", paths.directories);
+    selectFile(home, ".oci", paths.directories);
     if (process.platform === "win32")
       selectFile(home, join("AppData", "Roaming", "gnupg"), paths.directories);
     protectCodexHome(home, ".codex");

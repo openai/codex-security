@@ -31,6 +31,7 @@ export function patchCredentialKind(
     /^(?:ANACONDA_CONFIG_TOML|ANACONDA_(?:AUTH|CLOUD)_KEYRING_PATH)$/iu.test(
       name,
     ) ||
+    /^(?:OCI_CLI_(?:CONFIG|KEY)_FILE|CX_CONFIG_FILE_PATH)$/iu.test(name) ||
     /^(?:BOTO_CONFIG|CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE|GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_GHA_CREDS_PATH|AZURE_CLIENT_CERTIFICATE_PATH|DATABRICKS_(?:CONFIG_FILE|OIDC_TOKEN_FILEPATH)|TERRAFORM_CONFIG|TF_CLI_CONFIG_FILE|RCLONE_CONFIG)$/iu.test(
       name,
     ) ||
@@ -57,10 +58,13 @@ export function patchCredentialKind(
     /(?:^|_)(?:TOKEN|(?:ACCESS|API|AUTH|BEARER|ID|OIDC|REFRESH)_?TOKENS?|JWT|PAT)$/iu.test(
       base,
     ) ||
-    /(?:^|_)(?:PASSWORDS?|SECRETS?|CREDENTIALS?|AUTH(?:ORIZATION|_SOCK)?|DOCKER_AUTH_CONFIG)$/iu.test(
+    /(?:^|_)(?:PASS_?(?:WORDS?|PHRASES?)|SECRETS?|CREDENTIALS?|AUTH(?:ORIZATION|_SOCK)?|DOCKER_AUTH_CONFIG)$/iu.test(
       base,
     ) ||
-    /(?:^|_)(?:API|ACCESS|SECRET|PRIVATE|SSH|TLS|SOPS_AGE)_KEYS?$/iu.test(base)
+    /(?:^|_)(?:(?:API|ACCESS|SECRET|PRIVATE|SSH|TLS|SOPS_AGE)_?KEYS?|KEY_CONTENT)$/iu.test(
+      base,
+    ) ||
+    /^AZURE_STORAGE_(?:KEY|CONNECTION_STRING)$/iu.test(base)
   )
     return name === withoutFile ? "value" : "file";
   if (

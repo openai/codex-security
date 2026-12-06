@@ -3124,8 +3124,13 @@ and clean filters. Unset custom secrets before running `patch --create-pr`.
 The CLI removes AWS container and Alibaba Cloud credential URIs, AWS and
 Google metadata endpoint overrides, and Azure managed identity endpoints and headers
 from Git delegates. With network access enabled, delegates can reach metadata
-services at known addresses. For Oracle resource principals, delegates lose
-the session token, private key and passphrase, including access to files
+services at known addresses. Git delegates also strip Azure Storage account
+keys and connection strings, Checkmarx One API keys and Oracle Cloud CLI
+signing keys and passphrases. The filesystem rules cover the Checkmarx profile
+at `~/.checkmarx/checkmarxcli.yaml` or `CX_CONFIG_FILE_PATH`, the `~/.oci`
+directory and files selected by `OCI_CLI_CONFIG_FILE`, `OCI_CLI_KEY_FILE`
+or `OCI_CLI_SECURITY_TOKEN_FILE`. For Oracle resource principals, delegates
+lose the session token, private key and passphrase, including access to files
 selected by absolute paths.
 For credential file selectors such as `GIT_SSL_KEY`, `REGISTRY_AUTH_FILE`, and
 `AWS_WEB_IDENTITY_TOKEN_FILE`, delegates lose the selector and filesystem
