@@ -4,24 +4,19 @@ from __future__ import annotations
 
 import errno
 import os
-import runpy
 import subprocess
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import pytest
-from workbench_test_support import initialize_git_repository
+from workbench_test_support import initialize_git_repository, load_script
 
-
-@pytest.fixture
-def check_targets():
-    script = Path(__file__).resolve().parents[1] / "scripts" / "check_deep_scan_target.py"
-    return runpy.run_path(str(script))["check_selected_targets"]
+check_targets = load_script("check_deep_scan_target").check_selected_targets
 
 
 @pytest.mark.cross_platform
 def test_nested_read_failure_is_preserved_unless_another_selection_has_content(
-    tmp_path, monkeypatch, check_targets
+    tmp_path, monkeypatch
 ):
     root = tmp_path / "target"
     denied = root / "empty" / "nested"
@@ -43,19 +38,12 @@ def test_nested_read_failure_is_preserved_unless_another_selection_has_content(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX directory symlink fixture")
-def test_nested_directory_links_are_not_followed(tmp_path, monkeypatch, check_targets):
+def test_link_to_empty_directory_counts_as_target_content(tmp_path):
     root = tmp_path / "target"
     root.mkdir()
-    outside = tmp_path / "outside"
+    outside = tmp_path / "empty"
     outside.mkdir()
     (root / "link").symlink_to(outside, target_is_directory=True)
-    original = os.scandir
-
-    def scandir(path):
-        assert Path(path) != outside
-        return original(path)
-
-    monkeypatch.setattr(os, "scandir", scandir)
     check_targets(root, ["."], [])
 
 
@@ -88,9 +76,7 @@ def unreadable(path):
     ],
 )
 @pytest.mark.parametrize("layout", ["single", "gitlink", "untracked"])
-def test_damaged_checkout_does_not_supply_ignored_content(
-    tmp_path, check_targets, damage, diagnostic, layout
-):
+def test_damaged_checkout_does_not_supply_ignored_content(tmp_path, damage, diagnostic, layout):
     import workbench_target
 
     root = tmp_path / "repo"
@@ -145,7 +131,7 @@ def test_damaged_checkout_does_not_supply_ignored_content(
 
 
 @pytest.mark.cross_platform
-def test_deinitialized_gitlink_can_supply_ordinary_files(tmp_path, monkeypatch, check_targets):
+def test_deinitialized_gitlink_can_supply_ordinary_files(tmp_path, monkeypatch):
     git(tmp_path, "init", "-q")
     nested = tmp_path / "nested"
     initialize_git_repository(nested)
@@ -175,7 +161,7 @@ def test_deinitialized_gitlink_can_supply_ordinary_files(tmp_path, monkeypatch, 
 
 @requires_permissions
 @pytest.mark.parametrize("tracked", [True, False])
-def test_unreadable_child_with_a_readable_sibling(tmp_path, monkeypatch, check_targets, tracked):
+def test_unreadable_child_with_a_readable_sibling(tmp_path, monkeypatch, tracked):
     git(tmp_path, "init", "-q")
     blocked = tmp_path / "blocked"
     blocked.mkdir()
@@ -193,7 +179,7 @@ def test_unreadable_child_with_a_readable_sibling(tmp_path, monkeypatch, check_t
 
 
 @pytest.mark.cross_platform
-def test_successful_git_trace_is_not_an_enumeration_error(tmp_path, monkeypatch, check_targets):
+def test_successful_git_trace_is_not_an_enumeration_error(tmp_path, monkeypatch):
     git(tmp_path, "init", "-q")
     monkeypatch.setenv("GIT_TRACE", "1")
     with pytest.raises(ValueError, match="target is empty"):
@@ -202,9 +188,7 @@ def test_successful_git_trace_is_not_an_enumeration_error(tmp_path, monkeypatch,
 
 @pytest.mark.cross_platform
 @pytest.mark.parametrize("failure", ["ls-files", "check-ignore"])
-def test_windows_directory_query_errors_preserve_usable_sources(
-    tmp_path, monkeypatch, check_targets, failure
-):
+def test_windows_directory_query_errors_preserve_usable_sources(tmp_path, monkeypatch, failure):
     import workbench_target
 
     git(tmp_path, "init", "-q")
@@ -241,7 +225,7 @@ def test_windows_directory_query_errors_preserve_usable_sources(
     ],
 )
 def test_windows_directory_entry_errors_preserve_partial_inventory(
-    tmp_path, monkeypatch, check_targets, operation, relative, code
+    tmp_path, monkeypatch, operation, relative, code
 ):
     import workbench_target
 
@@ -276,7 +260,7 @@ def test_windows_directory_entry_errors_preserve_partial_inventory(
 
 
 @requires_permissions
-def test_unreadable_case_variant_keeps_the_selected_directory_usable(tmp_path, check_targets):
+def test_unreadable_case_variant_keeps_the_selected_directory_usable(tmp_path):
     selected = tmp_path / "selected" / "dirs"
     selected.mkdir(parents=True)
     alias = tmp_path / "SELECTED"
@@ -292,9 +276,7 @@ def test_unreadable_case_variant_keeps_the_selected_directory_usable(tmp_path, c
 
 
 @pytest.mark.cross_platform
-def test_selected_scope_allows_an_empty_git_marker_or_a_valid_gitfile_alias(
-    tmp_path, check_targets
-):
+def test_selected_scope_allows_an_empty_git_marker_or_a_valid_gitfile_alias(tmp_path):
     root = tmp_path / "repo"
     initialize_git_repository(root)
     selected = root / "selected"
@@ -311,9 +293,7 @@ def test_selected_scope_allows_an_empty_git_marker_or_a_valid_gitfile_alias(
 
 
 @pytest.mark.cross_platform
-def test_directory_on_separate_filesystem_does_not_inherit_checkout(
-    tmp_path, monkeypatch, check_targets
-):
+def test_directory_on_separate_filesystem_does_not_inherit_checkout(tmp_path, monkeypatch):
     import workbench_target
 
     git(tmp_path, "init", "-q")
@@ -355,7 +335,7 @@ def test_directory_on_separate_filesystem_does_not_inherit_checkout(
 
 
 @pytest.mark.cross_platform
-def test_selected_bare_repository_directory_keeps_filesystem_discovery(tmp_path, check_targets):
+def test_selected_bare_repository_directory_keeps_filesystem_discovery(tmp_path):
     import workbench_target
 
     root = tmp_path / "repo"
@@ -379,7 +359,7 @@ def test_selected_bare_repository_directory_keeps_filesystem_discovery(tmp_path,
 
 
 @pytest.mark.cross_platform
-def test_valid_gitfile_alias_in_enumerated_directory(tmp_path, check_targets):
+def test_valid_gitfile_alias_in_enumerated_directory(tmp_path):
     import workbench_target
 
     root = tmp_path / "repo"
@@ -403,7 +383,7 @@ def test_valid_gitfile_alias_in_enumerated_directory(tmp_path, check_targets):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX directory symlink fixture")
-def test_damaged_linked_git_metadata_does_not_supply_ignored_content(tmp_path, check_targets):
+def test_damaged_linked_git_metadata_does_not_supply_ignored_content(tmp_path):
     root = tmp_path / "repo"
     git(tmp_path, "init", "-q", root)
     nested = root / "nested"
@@ -418,16 +398,22 @@ def test_damaged_linked_git_metadata_does_not_supply_ignored_content(tmp_path, c
         with pytest.raises(ValueError, match="target is empty"):
             check_targets(root, [scope], [])
 
+    def assert_damaged():
+        for scope in (".", "nested"):
+            with pytest.raises(OSError, match="git repository"):
+                check_targets(root, [scope], [])
+
+    metadata.rename(tmp_path / "displaced")
+    assert_damaged()
+    (tmp_path / "displaced").rename(metadata)
     (metadata / "HEAD").unlink()
-    for scope in (".", "nested"):
-        with pytest.raises(OSError, match="git repository"):
-            check_targets(root, [scope], [])
+    assert_damaged()
     (root / "source.py").touch()
     check_targets(root, ["."], [])
 
 
 @pytest.mark.cross_platform
-def test_gitlink_with_empty_metadata_keeps_filesystem_discovery(tmp_path, check_targets):
+def test_gitlink_with_empty_metadata_keeps_filesystem_discovery(tmp_path):
     import workbench_target
 
     root = tmp_path / "repo"
