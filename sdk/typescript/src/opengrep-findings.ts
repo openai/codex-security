@@ -133,9 +133,8 @@ function projectOpenGrepResults(
     const rows = [];
     for (const trace of observations) {
       try {
-        const result = structuredClone(trace.parsed.result);
+        const { result } = trace.parsed;
         measureSource({ results: [result] });
-        trace.parsed.result = result;
         rows.push({ trace, key: canonicalJson(result) });
       } catch (error) {
         exclude(trace.position, id, error);
@@ -152,9 +151,7 @@ function projectOpenGrepResults(
       severity: () => "unknown",
       additionalCloudBytes: rawBytes ?? 0,
       sourceData: (result) =>
-        rawBytes === undefined
-          ? structuredClone(sourceDataFor([result]))
-          : sourceDataFor([]),
+        sourceDataFor(rawBytes === undefined ? [result] : []),
       target,
     });
   }
@@ -216,7 +213,11 @@ function projectOpenGrepResults(
   for (const [index, value] of values.entries()) {
     let id: string | null = null;
     try {
-      const parsed = parseNativeJsonResult(value, "OpenGrep", nativeResultPath);
+      const parsed = parseNativeJsonResult(
+        structuredClone(value),
+        "OpenGrep",
+        nativeResultPath,
+      );
       // Native fingerprint counters change when another analysis pass adds matches.
       // A source move creates a new occurrence; this is not cross-revision matching.
       id = stableId("opengrep-location", [

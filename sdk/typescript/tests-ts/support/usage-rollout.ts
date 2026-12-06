@@ -261,12 +261,7 @@ export function readPythonRolloutUsage(
   return JSON.parse(result.stdout) as unknown;
 }
 
-export const parentFields = [
-  "source",
-  "parent_thread_id",
-  "forked_from_id",
-] as const;
-type SessionParentField = (typeof parentFields)[number];
+type SessionParentField = "source" | "parent_thread_id" | "forked_from_id";
 
 export function parentMetadata(
   parentThreadId: string,
@@ -281,7 +276,19 @@ export function parentMetadata(
     : { [field]: parentThreadId };
 }
 
-export async function writeSession(
+export async function writeRollout(
+  home: string,
+  threadId: string,
+  rows: readonly unknown[],
+) {
+  const directory = join(home, "sessions", "2026", "07", "26");
+  await mkdir(directory, { recursive: true });
+  const path = join(directory, `rollout-${threadId}.jsonl`);
+  await writeFile(path, jsonLines(rows) + "\n");
+  return path;
+}
+
+export function writeSession(
   home: string,
   threadId: string,
   usage: Record<string, number>,
@@ -297,24 +304,16 @@ export async function writeSession(
     parentField?: SessionParentField;
   } = {},
 ): Promise<string> {
-  const directory = join(home, "sessions", "2026", "07", "26");
-  await mkdir(directory, { recursive: true });
-  const path = join(directory, `rollout-${threadId}.jsonl`);
-  await writeFile(
-    path,
-    [
-      JSON.stringify({
-        type: "session_meta",
-        payload: {
-          id: threadId,
-          ...(cwd === undefined ? {} : { cwd }),
-          ...(timestamp === undefined ? {} : { timestamp }),
-          ...(parent === undefined ? {} : parentMetadata(parent, parentField)),
-        },
-      }),
-      JSON.stringify(legacyUsageRecord(usage)),
-      "",
-    ].join("\n"),
-  );
-  return path;
+  return writeRollout(home, threadId, [
+    {
+      type: "session_meta",
+      payload: {
+        id: threadId,
+        cwd,
+        timestamp,
+        ...(parent === undefined ? {} : parentMetadata(parent, parentField)),
+      },
+    },
+    legacyUsageRecord(usage),
+  ]);
 }

@@ -735,20 +735,24 @@ function savedContext(
       `Expected ${SNYK_REST_ISSUES_FORMAT} for API version ${snykRestApiVersion}.`,
     );
   const selected = scope(document, document["apiOrigin"]);
+  const projectJson = requiredText(
+    document["projectJson"],
+    "Snyk original project",
+  );
   const project = record(
-    parseHostedScannerJson(
-      requiredText(document["projectJson"], "Snyk original project"),
-    ),
+    parseHostedScannerJson(projectJson),
     "Snyk project resource",
   );
   const context = projectContext(project, selected);
-  const target = parseHostedScannerJson(
-    requiredText(document["targetJson"], "Snyk original target"),
+  const targetJson = requiredText(
+    document["targetJson"],
+    "Snyk original target",
   );
+  const target = parseHostedScannerJson(targetJson);
   const remote = checkTarget(target, selected, context, references);
   return {
-    project,
-    target,
+    projectJson,
+    targetJson,
     source: {
       ...formatVersion,
       ...selected,
@@ -774,8 +778,8 @@ function savedReport(
   const asset = savedContext(record(value, "Snyk report context"), references);
   const fields = Object.entries({
     ...asset.source,
-    projectJson: stringifyHostedResponse(asset.project),
-    targetJson: stringifyHostedResponse(asset.target),
+    projectJson: asset.projectJson,
+    targetJson: asset.targetJson,
   });
   return { asset, fields };
 }
