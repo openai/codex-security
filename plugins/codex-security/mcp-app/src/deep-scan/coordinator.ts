@@ -886,7 +886,7 @@ export class DeepScanCoordinator {
         try {
           return await this.compareReports(prompt, schema);
         } catch (error) {
-          // Finish checkpointing accepted workers before stopping discovery.
+          // Prevent further comparison calls once the provider stops the run.
           if (error instanceof DeepScanNonRetryableError) stop = error;
           throw error;
         }
@@ -900,6 +900,8 @@ export class DeepScanCoordinator {
         });
       },
     );
+    // Leave this batch buffered so the resumed run can finish its comparison.
+    if (stop instanceof DeepScanUsageLimitError) throw stop;
     return { counts, stop };
   }
 

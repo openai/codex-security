@@ -1419,11 +1419,23 @@ async function testComparisonStopCondition(
   const { fixture, store } = await coordinatorFixture({
     workers: 2,
     stopAfterNoNew: 3,
-    maxDiscoveryRuns: 6,
+    maxDiscoveryRuns: mode === "quota" ? 2 : 6,
   });
   const worker = new FakeExecutor({ discoveryCandidateId: "candidate-1" });
   if (mode === "deadline") t.mock.timers.enable({ apis: ["setTimeout"] });
   let comparisons = 0;
+  const merged = JSON.stringify({
+    uncertain: [],
+    defects: [
+      {
+        path: "fixture.py",
+        operation: "query",
+        failure: "check",
+        reports: [0, 1].map((id) => ({ id, evidence: 0 })),
+      },
+    ],
+  });
+  const { drafts, onComplete } = captureDrafts();
   const terminal = await runCoordinator(
     fixture,
     store,
@@ -1449,39 +1461,29 @@ async function testComparisonStopCondition(
           );
         t.mock.timers.tick(500);
         signal.throwIfAborted();
-        return JSON.stringify({
-          uncertain: [],
-          defects: [
-            {
-              path: "fixture.py",
-              operation: "query",
-              failure: "check",
-              reports: [0, 1].map((id) => ({ id, evidence: 0 })),
-            },
-          ],
-        });
+        return merged;
       },
     },
     {
+      onComplete,
       ...(mode === "deadline" && { discoveryTimeoutMs: 500 }),
     },
   );
   assert.equal(comparisons, 1);
   assert.equal(worker.discoveryCalls, 2);
-  assert.equal(store.iterations.length, 1);
-  assert.equal(store.iterations[0].workerIds.length, 2);
   assert.equal(
     terminal?.status,
     mode === "quota" ? "interrupted" : "succeeded",
     terminal?.error,
   );
-  const checkpoint = await readJson(store.iterations[0].resultPath);
-  assert.equal(checkpoint.findings.length, mode === "quota" ? 2 : 1);
   if (mode === "quota") {
     assert.match(terminal.error ?? "", /Quota exceeded/);
     assert.equal(store.finishCalls.length, 0);
+    assert.equal(store.iterations.length, 0);
+    const buffered = [...store.workers.values()];
+    assert.equal(buffered.length, 2);
+    assert.ok(buffered.every((w) => w.mergeState === "buffered"));
     await assertNoPublishedCandidates(fixture.run.scanDir);
-    const saved = await readFile(store.iterations[0].resultPath, "utf8");
     // The workbench reactivates the same run and fences the old coordinator.
     Object.assign(store.run, {
       status: "running",
@@ -1490,24 +1492,29 @@ async function testComparisonStopCondition(
       coordinatorGeneration: 3,
       resumeAvailable: undefined,
     });
-    const replacement = new FakeExecutor();
-    const { drafts, onComplete } = captureDrafts();
-    const continued = await runCoordinator(fixture, store, replacement, {
-      onComplete,
-      run: await store.get(),
-    });
+    const continued = await runCoordinator(
+      fixture,
+      store,
+      {
+        run: (request) => worker.run(request),
+        async compareFindings() {
+          comparisons++;
+          return merged;
+        },
+      },
+      { onComplete, run: await store.get() },
+    );
     assert.equal(continued?.status, "succeeded", continued?.error);
     assert.equal(continued.scanId, terminal.scanId);
-    assert.ok(replacement.discoveryCalls > 0);
-    assert.ok(
-      replacement.attempts.every(
-        ({ label }) => label !== "discovery-0001" && label !== "discovery-0002",
-      ),
-    );
-    assert.equal(await readFile(store.iterations[0].resultPath, "utf8"), saved);
-    const [manifest] = drafts;
-    assert.equal(manifest.findings.length, 2);
+    assert.equal(comparisons, 2);
+    assert.equal(worker.discoveryCalls, 2);
   }
+  assert.equal(store.iterations.length, 1);
+  assert.equal(store.iterations[0].workerIds.length, 2);
+  assert.equal(store.iterations[0].noNewStreak, 1);
+  const checkpoint = await readJson(store.iterations[0].resultPath);
+  assert.equal(checkpoint.findings.length, 1);
+  assert.equal(drafts[0].findings.length, 1);
 }
 
 test("a result committed just before the deadline is included even when acceptance returns after it", async (t) => {
@@ -1751,9 +1758,10 @@ after(() => temporaryDirectories.cleanup());
 test("Deep Scan lifecycle", testDeepScanLifecycle);
 test(testWorkerUsageWithoutHostDirectory);
 test(testSharedReceiptSurvivesWorkerRetry);
-for (const mode of ["quota", "deadline"] as const)
-  test(`${mode} during comparison preserves the committed checkpoint`, (t) =>
-    testComparisonStopCondition(t, mode));
+test("resuming after a quota pause replays the interrupted comparison at the discovery cap", (t) =>
+  testComparisonStopCondition(t, "quota"));
+test("the discovery deadline lets the current comparison finish", (t) =>
+  testComparisonStopCondition(t, "deadline"));
 for (const limit of [1, 2])
   test(`restart replays mixed outcomes in dispatch order with error limit ${limit}`, () =>
     testRestartRestoresDispatchOrderAfterMixedResults(limit));
