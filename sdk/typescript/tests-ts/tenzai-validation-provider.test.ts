@@ -378,7 +378,7 @@ test("a rejected test start is reported per finding with Tenzai's answer", async
   expect(service.tests.size).toBe(0);
 });
 
-test("a rejected POST with a broken diagnostic stream can be retried", async () => {
+test("a rate-limited POST with broken diagnostics retries only on the next invocation", async () => {
   const service = tenzai();
   let reject = true;
   const { validate } = await fixture(service, {
@@ -390,7 +390,10 @@ test("a rejected POST with a broken diagnostic stream can be retried", async () 
             controller.error(new Error("stream interrupted"));
           },
         });
-        return new Response(body, { status: 403 });
+        return new Response(body, {
+          status: 429,
+          headers: { "retry-after": "0" },
+        });
       }
       return service.fetch(url, init);
     },
@@ -398,7 +401,7 @@ test("a rejected POST with a broken diagnostic stream can be retried", async () 
   const first = await validate();
   const second = await validate();
   expect(second.disposition).toBe("reportable");
-  expect(first.unavailable).toContain("HTTP 403");
+  expect(first.unavailable).toContain("HTTP 429");
   expect(first.unavailable).toContain("stream interrupted");
   expect(started(service)).toHaveLength(1);
 });
@@ -639,6 +642,24 @@ test("only an explicit retry can replace a paid blocked test, even with concurre
   });
   expect(after.disposition).toBe("reportable");
   expect(started(service)).toHaveLength(2);
+});
+
+test("a refreshed result clears an earlier request for a paid restart", async () => {
+  const service = tenzai({
+    outcome: () => ({ status: "ERROR", lead: { status: "BLOCKED" } }),
+  });
+  const { validate } = await fixture(service);
+  expect((await validate()).record?.restartRequired).toBe(true);
+  for (const state of service.tests.values()) {
+    state.status = "SUCCESS";
+    state.lead = { status: "INVALIDATED" };
+  }
+  expect((await validate()).disposition).toBe("suppressed");
+  const result = await validate({
+    restartFailedOccurrences: new Set([finding().occurrenceId]),
+  });
+  expect(started(service)).toHaveLength(1);
+  expect(result.disposition).toBe("suppressed");
 });
 
 test.each(["permission", "rejection"])(

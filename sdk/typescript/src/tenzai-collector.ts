@@ -2,7 +2,6 @@ import { CodexSecurityError } from "./errors.js";
 import {
   hostedScannerHttp,
   scannerEnvironmentValue,
-  stringifyHostedEvidence,
   type HostedScannerHttpOptions,
 } from "./hosted-scanner-http.js";
 import { isRecord } from "./record.js";
@@ -99,9 +98,11 @@ export function tenzaiOrigin(configured: string, label: string): string {
 }
 
 export function tenzaiConnection(
-  environment: NodeJS.ProcessEnv,
+  dependencies: HostedScannerHttpOptions,
   suppliedToken?: string,
+  callerSignal?: AbortSignal,
 ) {
+  const environment = dependencies.environment ?? process.env;
   const origin = tenzaiOrigin(
     scannerEnvironmentValue(environment, "TENZAI_API_URL") ?? TENZAI_API_ORIGIN,
     "Tenzai API origin",
@@ -115,7 +116,14 @@ export function tenzaiConnection(
     throw new Error(
       "TENZAI_SERVICE_ACCOUNT_TOKEN cannot contain a NUL or line break.",
     );
-  return { origin, authorization: `Bearer ${token}` };
+  const authorization = `Bearer ${token}`;
+  const { signal, requestText } = hostedScannerHttp(dependencies, callerSignal);
+  async function call(path: string, body?: object): Promise<unknown> {
+    return JSON.parse(
+      await requestText(new URL(path, origin), authorization, body),
+    );
+  }
+  return { origin, signal, call };
 }
 
 export function tenzaiTest(
@@ -140,34 +148,23 @@ export async function collectTenzaiFindings(
   options: TenzaiCollectionOptions,
   dependencies: HostedScannerHttpOptions = {},
 ): Promise<TenzaiCollectionReport> {
-  const environment = dependencies.environment ?? process.env;
-  const { origin, authorization } = tenzaiConnection(
-    environment,
+  const { origin, call, signal } = tenzaiConnection(
+    dependencies,
     options.token,
+    options.signal,
   );
   const testId = tenzaiId(options.testId, "Tenzai Test ID");
-  const { getJson, signal } = hostedScannerHttp(dependencies, options.signal);
-  const base = `${origin}/v1/tests/${encodeURIComponent(testId)}`;
-  // Collectors keep vendor numbers exact on the wire; Tenzai findings carry
-  // only small scores and line numbers, so plain JSON is what the reader takes.
-  const get = async (url: URL) =>
-    JSON.parse(
-      stringifyHostedEvidence(await getJson(url, authorization)),
-    ) as unknown;
-
-  const test = tenzaiTest(await get(new URL(base)), testId);
+  const base = `/v1/tests/${testId}`;
+  const test = tenzaiTest(await call(base), testId);
   const appId = text(test["applicationId"])?.toLowerCase();
 
   const collected: Record<string, unknown>[] = [];
   const seen = new Set<string>();
   let expected: number | undefined;
   for (let page = 1; ; page++) {
-    const endpoint = new URL(`${base}/findings`);
-    endpoint.search = new URLSearchParams({
-      page: String(page),
-      size: String(PAGE_SIZE),
-    }).toString();
-    const document = await get(endpoint);
+    const document = await call(
+      `${base}/findings?page=${page}&size=${PAGE_SIZE}`,
+    );
     if (!isRecord(document))
       throw new CodexSecurityError("Tenzai returned an invalid findings page.");
     const total = document["total"];

@@ -3,7 +3,10 @@ import { readFile, realpath, rm } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import { scannerHttpError } from "./hosted-scanner-http.js";
+import {
+  ScannerHttpError,
+  type HostedScannerHttpOptions,
+} from "./hosted-scanner-http.js";
 import { commandGitProtectionRoots } from "./local-git-metadata.js";
 import type { Finding } from "./models.js";
 import { withPublicationLock, writeAtomicJson } from "./publication-state.js";
@@ -52,7 +55,6 @@ const DEFAULT_WAIT_MINUTES = 120;
 const POLL_INTERVAL_MS = 60_000;
 
 type AnyFinding = Finding | Record<string, unknown>;
-type Fetch = (url: URL, init: RequestInit) => Promise<Response>;
 
 export interface TenzaiValidationOptions {
   /** Base URL of the running application the findings are tested against. */
@@ -64,7 +66,7 @@ export interface TenzaiValidationOptions {
   consoleBaseUrl?: string;
   token?: string;
   environment?: NodeJS.ProcessEnv;
-  fetch?: Fetch;
+  fetch?: HostedScannerHttpOptions["fetch"];
   now?: () => Date;
   delay?: (milliseconds: number, signal?: AbortSignal) => Promise<void>;
   /** Private host state; defaults to the Codex Security state directory. */
@@ -79,7 +81,7 @@ const receipt = z.object({
   restartRequired: z.literal(true).optional(),
 });
 type Submission = z.infer<typeof receipt> & {
-  markRestartRequired: () => Promise<void>;
+  setRestartRequired: (required?: true) => Promise<void>;
 };
 
 function text(value: unknown): string | undefined {
@@ -188,48 +190,7 @@ function consoleOrigin(apiOrigin: string): string | undefined {
   return url.origin;
 }
 
-class HttpError extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-  ) {
-    super(message);
-  }
-}
-
-function connect(options: TenzaiValidationOptions, signal: AbortSignal) {
-  const { origin, authorization } = tenzaiConnection(
-    options.environment ?? process.env,
-    options.token,
-  );
-  const request = options.fetch ?? fetch;
-  return {
-    origin,
-    async call(path: string, body?: TenzaiLeadRequest): Promise<unknown> {
-      signal.throwIfAborted();
-      const method = body ? "POST" : "GET";
-      const url = new URL(path, origin);
-      const response = await request(url, {
-        method,
-        headers: {
-          authorization,
-          accept: "application/json",
-          ...(body && { "content-type": "application/json" }),
-        },
-        ...(body && { body: JSON.stringify({ profileConfig: body }) }),
-        redirect: "error",
-        signal,
-      });
-      if (!response.ok) {
-        // Keep the status for receipt recovery even if the diagnostic stream is aborted.
-        const error = await scannerHttpError(method, url, response);
-        throw new HttpError(response.status, `Tenzai ${error.message}`);
-      }
-      return response.json();
-    },
-  };
-}
-type Api = ReturnType<typeof connect>;
+type Api = ReturnType<typeof tenzaiConnection>;
 
 const page = z.object({
   total: z.number().int(),
@@ -340,7 +301,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
     let api: Api;
     let submit;
     try {
-      api = connect(this.#options, signal);
+      api = tenzaiConnection(this.#options, this.#options.token, signal);
       submit = await this.#submitter(api, context, signal, now);
     } catch (error) {
       context.signal?.throwIfAborted();
@@ -372,6 +333,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
         const item = items[i] as AnyFinding;
         try {
           const result = await this.#poll(item, submission, api);
+          await submission.setRestartRequired(result?.record?.restartRequired);
           if (!result) {
             results[i] = this.#pending(item, waiting, submission);
             continue;
@@ -381,7 +343,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
           results[i] = this.#pending(item, error, submission);
           if (
             error instanceof TypeError ||
-            (error instanceof HttpError && error.status >= 500)
+            (error instanceof ScannerHttpError && error.status >= 500)
           )
             continue;
         }
@@ -436,25 +398,26 @@ export class TenzaiValidationProvider implements ValidationProvider {
         ]),
       );
       const path = join(state, `${key}.receipt.json`);
-      const read = () => readFile(path, "utf8").catch(nullIfMissingFile);
-      const locked = <T>(action: () => Promise<T>) =>
-        withPublicationLock(state, key, signal, action);
+      const locked = <T>(operation: () => Promise<T>) =>
+        withPublicationLock(state, key, signal, operation);
+      const read = async () => {
+        const saved = await readFile(path, "utf8").catch(nullIfMissingFile);
+        if (saved == null) return;
+        const data: unknown = JSON.parse(saved);
+        if (isRecord(data) && data["pending"] === true)
+          throw new Error(
+            `Tenzai may have accepted this test. Check the application before removing ${path} to authorize another paid test.`,
+          );
+        return receipt.parse(data);
+      };
       const accepted = await locked(async () => {
-        const saved = await read();
-        let previous;
-        if (saved != null) {
-          const data: unknown = JSON.parse(saved);
-          if (isRecord(data) && data["pending"] === true)
-            throw new Error(
-              `Tenzai may have accepted this test. Check the application before removing ${path} to authorize another paid test.`,
-            );
-          previous = receipt.parse(data);
-          if (
-            !previous.restartRequired ||
-            !context.restartFailedOccurrences?.has(occurrenceId)
-          )
-            return previous;
-        }
+        const previous = await read();
+        if (
+          previous &&
+          (!previous.restartRequired ||
+            !context.restartFailedOccurrences?.has(occurrenceId))
+        )
+          return previous;
         const submittedAt = now().toISOString();
         // The POST has no idempotency key. Preserve uncertainty across lost responses and crashes.
         await writeAtomicJson(path, { pending: true, submittedAt });
@@ -465,7 +428,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
           sending = true;
           const created = await api.call(
             `/v1/applications/${applicationId}/tests`,
-            lead,
+            { profileConfig: lead },
           );
           const accepted = {
             testId: z.object({ id }).parse(created).id,
@@ -475,7 +438,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
           return accepted;
         } catch (error) {
           const rejected =
-            error instanceof HttpError &&
+            error instanceof ScannerHttpError &&
             error.status >= 400 &&
             error.status < 500 &&
             error.status !== 408;
@@ -486,18 +449,20 @@ export class TenzaiValidationProvider implements ValidationProvider {
           throw error;
         }
       });
-      return {
+      const submission: Submission = {
         ...accepted,
-        markRestartRequired: () =>
-          locked(async () => {
-            const saved = await read();
-            if (saved && JSON.parse(saved).testId === accepted.testId)
-              await writeAtomicJson(path, {
-                ...accepted,
-                restartRequired: true,
-              });
-          }),
+        async setRestartRequired(restartRequired) {
+          if (this.restartRequired === restartRequired) return;
+          await locked(async () => {
+            const current = await read();
+            if (current?.testId === this.testId) {
+              await writeAtomicJson(path, { ...current, restartRequired });
+              this.restartRequired = restartRequired;
+            }
+          });
+        },
       };
+      return submission;
     };
   }
 
@@ -612,7 +577,6 @@ export class TenzaiValidationProvider implements ValidationProvider {
     const closed = text(lead?.["closedReason"]);
     const reason = statusMessage ?? closed;
     if ((failed && (!lead || state === "OPEN")) || state === "BLOCKED") {
-      if (!submission.restartRequired) await submission.markRestartRequired();
       const pending = this.#pending(item, restart, submission);
       Object.assign(pending.record!, {
         verdict: "INCONCLUSIVE",
