@@ -1,0 +1,14 @@
+diff --git a/node_modules/is-unsafe/src/contexts/xml.js b/node_modules/is-unsafe/src/contexts/xml.js
+--- a/node_modules/is-unsafe/src/contexts/xml.js
++++ b/node_modules/is-unsafe/src/contexts/xml.js
+@@ -66,8 +66,8 @@
+   },
+   {
+     id: 'xml-comment-close',
+-    description: '--> closes an enclosing XML comment',
+-    pattern: /-->/,
++    description: '--> closes a markup comment and HTML also accepts --!>',
++    pattern: /--!?>/,
+   },
+   {
+     id: 'xml-pi-close',
