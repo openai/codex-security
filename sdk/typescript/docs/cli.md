@@ -357,12 +357,12 @@ wire_api = "responses"
 env_key = "MORSE_API_KEY"
 ```
 
-Set `MORSE_API_KEY` and check the selected model and credential source with
-`codex-security scan . --codex 'profile="morse"' --dry-run --json`. Omit
-`--dry-run --json` to start a scan. A live scan also requires streaming and
-support for Codex Security's namespaced completion tool. End-to-end completion
-with this model remains unverified.
-See [Morse's Codex setup guide](https://trymorse.ai/inference/docs/tools/codex).
+Set `MORSE_API_KEY` and run
+`codex-security scan . --codex 'profile="morse"' --dry-run --json`.
+Check that `modelProvider` is `morse`, `model` matches the profile and
+`authentication.source` is `MORSE_API_KEY`. Omit `--dry-run` to try a scan.
+Live completion with streaming and namespaced tools remains unverified for
+this model. [Morse setup](https://trymorse.ai/inference/docs/tools/codex)
 
 ### xAI Responses API through a local gateway
 
