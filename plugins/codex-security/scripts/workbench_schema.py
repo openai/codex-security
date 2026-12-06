@@ -5,7 +5,6 @@ import json
 import sqlite3
 from collections import deque
 from collections.abc import Callable
-from itertools import count
 from pathlib import Path
 
 _SHARED = Path(__file__).resolve().parents[1] / "shared"
@@ -335,22 +334,20 @@ def repair_repository_identity_migration(connection: sqlite3.Connection) -> bool
         normalize_pre_release_repository_identities(connection)
     repair_schema(connection, 67)
 
-    from workbench_scan_history import _scan_completion_order
+    unsequenced = connection.execute(
+        "SELECT id, started_at, completed_at FROM scans "
+        "WHERE status = 'complete' AND completion_sequence IS NULL"
+    ).fetchall()
+    if unsequenced:
+        from workbench_scan_history import _scan_completion_order
 
-    if connection.execute(
-        "SELECT 1 FROM scans WHERE status = 'complete' AND completion_sequence IS NULL LIMIT 1"
-    ).fetchone():
-        # SQL preserves the recorded sequence. Both projections omit it so the merge
-        # compares each pending row with the timestamp of the next recorded completion.
+        # Keep the recorded order even when timestamps run backwards. Omitting the
+        # sequence from both projections lets us compare their completion times.
         recorded = connection.execute(
             "SELECT id, started_at, completed_at FROM scans "
             "WHERE status = 'complete' AND completion_sequence IS NOT NULL "
             "ORDER BY completion_sequence"
-        ).fetchall()
-        unsequenced = connection.execute(
-            "SELECT id, started_at, completed_at FROM scans "
-            "WHERE status = 'complete' AND completion_sequence IS NULL"
-        ).fetchall()
+        )
         pending = deque(sorted(unsequenced, key=_scan_completion_order))
         completed_ids = []
         for scan in recorded:
@@ -364,7 +361,7 @@ def repair_repository_identity_migration(connection: sqlite3.Connection) -> bool
         ).fetchone()[0]
         connection.executemany(
             "UPDATE scans SET completion_sequence = ? WHERE id = ?",
-            zip(count(sequence + 1), completed_ids),
+            enumerate(completed_ids, start=sequence + 1),
         )
     return identity_changed
 
