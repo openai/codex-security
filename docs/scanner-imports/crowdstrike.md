@@ -55,7 +55,8 @@ Remove `--dry-run` and confirm to save. Run `codex-security findings imported /p
 
 ## Publish to Cloud
 
-Run from the directory where you ran FCS. For a remote scan, use the matching
+Keep the absolute path to the saved JSON report in `report`. Run from the
+directory where you ran FCS. For a remote scan, use the matching
 checkout directory, such as `"$checkout/infra"` for `.git//infra?ref=...`.
 Set `repository_url` to the connected repository’s verified HTTPS clone URL.
 

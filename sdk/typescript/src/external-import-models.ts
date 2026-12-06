@@ -19,7 +19,6 @@ export type Provider =
   | "checkmarx"
   | "trivy"
   | "armorcode"
-  | "tenable"
   | "crowdstrike";
 export type SourceKey = string;
 export type ClientId = string;

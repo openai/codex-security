@@ -8,15 +8,12 @@ import type {
 } from "./external-findings.js";
 import {
   repositoryUrlKey,
-  type ExternalImportTarget,
   validateExternalEvidence,
 } from "./external-import-contract.js";
 import {
-  appendFinding,
   readScannerJson,
   repositoryFilePath,
   scannerSeverity,
-  text,
 } from "./scanner-import.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 
@@ -63,12 +60,8 @@ function findingLocations(rawPath?: string, rawLine?: number | string) {
   return [{ path, line }];
 }
 
-function assertRepository(
-  claim: unknown,
-  expected: string,
-  target: ExternalImportTarget,
-) {
-  const url = declaredScannerRepositoryUrl(claim, "Tenable", target);
+function assertRepository(claim: unknown, expected: string) {
+  const url = declaredScannerRepositoryUrl(claim, "Tenable", "local");
   if (repositoryUrlKey(url) !== repositoryUrlKey(expected))
     throw new CodexSecurityError(
       "Tenable repository URL does not match --source-repository-url.",
@@ -78,37 +71,24 @@ function assertRepository(
 
 /** Verify retained identities when importing a normalized selection through the SDK. */
 export function tenableSourceRepository(
-  input: Pick<ExternalFindings, "findings" | "report">,
+  input: ExternalFindings,
   declared: string | undefined,
   references: readonly ExternalSourceRepository[],
-  target: ExternalImportTarget = "local",
 ): ExternalSourceRepository {
-  const first =
-    target === "cloud" ? input.findings[0]?.evidence.source_data : undefined;
-  const header = input.report ?? first;
-  const asset = asRecord(header?.["asset"]);
+  const url = declaredScannerRepositoryUrl(declared, "Tenable", "local");
+  const asset = asRecord(input.report?.["asset"]);
   if (
-    header?.["format"] !== tenableReportFormat ||
+    input.report?.["format"] !== tenableReportFormat ||
     asset?.["asset_class"] !== "CODE_REPOSITORY" ||
-    !(target === "cloud" ? assetId : nonblank).safeParse(asset["asset_id"])
-      .success
+    !nonblank.safeParse(asset["asset_id"]).success
   )
     throw new CodexSecurityError(
       "Tenable imports require a report for one code repository asset.",
     );
-  const url = declaredScannerRepositoryUrl(
-    declared ??
-      (target === "cloud"
-        ? (input.report?.["repositoryUrl"] ?? first?.["repository_url"])
-        : undefined),
-    "Tenable",
-    target,
-  );
-  if (input.report)
-    assertRepository(input.report["repositoryUrl"], url, target);
-  for (const ref of references) assertRepository(ref.url, url, target);
+  assertRepository(input.report["repositoryUrl"], url);
+  for (const ref of references) assertRepository(ref.url, url);
   for (const { source_finding_id, evidence } of input.findings) {
-    validateExternalEvidence(evidence, target);
+    validateExternalEvidence(evidence, "local");
     const data = evidence.source_data;
     const rowAsset = asRecord(data?.["asset"]);
     const finding = asRecord(data?.["finding"]);
@@ -122,9 +102,9 @@ export function tenableSourceRepository(
       throw new CodexSecurityError(
         "Tenable findings must retain their native finding ID and one code repository asset.",
       );
-    assertRepository(data["repository_url"], url, target);
+    assertRepository(data["repository_url"], url);
     if (evidence.details?.repository?.url !== undefined)
-      assertRepository(evidence.details.repository.url, url, target);
+      assertRepository(evidence.details.repository.url, url);
   }
   const { hostname } = new URL(url);
   return {
@@ -140,27 +120,20 @@ export function tenableSourceRepository(
 export async function readTenableFindings(
   path: string,
   sourceRepositoryUrl: string,
-  target: ExternalImportTarget = "local",
 ): Promise<ExternalFindings> {
   const declared = declaredScannerRepositoryUrl(
     sourceRepositoryUrl,
     "Tenable",
-    target,
+    "local",
   );
   const {
     asset,
     repository_url,
     findings: rows,
   } = selection.parse(await readScannerJson(path));
-  const repository = assertRepository(repository_url, declared, target);
+  const repository = assertRepository(repository_url, declared);
   const ids = new Set<string>();
-  const result: ExternalFindings = {
-    read: rows.length,
-    report: { format: tenableReportFormat, repositoryUrl: repository, asset },
-    findings: [],
-    excluded: [],
-  };
-  for (const [index, finding] of rows.entries()) {
+  const findings = rows.map((finding) => {
     if (finding.asset_id !== asset.asset_id)
       throw new Error(
         "Every Tenable finding must belong to the selected Code Repository asset.",
@@ -169,19 +142,19 @@ export async function readTenableFindings(
       throw new Error(`Duplicate Tenable finding ID: ${finding.finding_id}`);
     ids.add(finding.finding_id);
     const severity = finding.severity.trim().toLowerCase();
-    const locations = findingLocations(
-      finding.code_file_path,
-      finding.code_line_number,
-    );
-    const evidence = () =>
-      validateExternalEvidence(
+    return {
+      source_finding_id: finding.finding_id,
+      evidence: validateExternalEvidence(
         {
           title: finding.finding_name,
           severity: scannerSeverity(
             severity === "info" ? "informational" : severity,
           ),
-          description: text(finding.description),
-          locations,
+          description: finding.description,
+          locations: findingLocations(
+            finding.code_file_path,
+            finding.code_line_number,
+          ),
           source_data: {
             format: tenableReportFormat,
             repository_url,
@@ -189,15 +162,14 @@ export async function readTenableFindings(
             finding,
           },
         },
-        target,
-      );
-    if (target === "cloud")
-      appendFinding(result, index + 1, finding.finding_id, evidence);
-    else
-      result.findings.push({
-        source_finding_id: finding.finding_id,
-        evidence: evidence(),
-      });
-  }
-  return result;
+        "local",
+      ),
+    };
+  });
+  return {
+    read: rows.length,
+    report: { format: tenableReportFormat, repositoryUrl: repository, asset },
+    findings,
+    excluded: [],
+  };
 }
