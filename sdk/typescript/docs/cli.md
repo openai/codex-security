@@ -1530,12 +1530,13 @@ or `1` if findings meet a configured failure threshold.
 
 When a worker turn fails with a known policy refusal or an exhausted usage
 limit, Deep Scan stops retries and replacements, cancels active siblings, and
-retains completed worker artifacts. Deep Scan recognizes Codex's
-`The input was rejected by the content policy.` message as a refusal when it
-ends a worker turn. A capability check can succeed before a later request is
-refused. Use `scans show SCAN_ID` to inspect the failed scan and its retained
-results. To run it again from a saved recipe, use `scans rerun SCAN_ID`, which
-starts fresh discovery.
+retains completed worker artifacts. Known refusals include the default Codex
+diagnostic `The input was rejected by the content policy.`
+
+A capability check can succeed
+before a later request is refused. Use `scans show SCAN_ID` to inspect the failed
+scan and its retained results. To run it again from a saved recipe, use
+`scans rerun SCAN_ID`, which starts fresh discovery.
 
 At 80% of a single interactive scan's limit, the dashboard offers a higher total
 budget. Enter a larger total, or leave it blank/press Escape to keep the limit.

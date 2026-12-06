@@ -2617,6 +2617,7 @@ async function testWorkerTerminalEvents() {
     ]);
     for (const [message, permanent, resumeThreadId] of [
       [policy, true, undefined],
+      ["The input was rejected by the content policy.", true, "prior"],
       ["Error running remote compact task: " + quota, true, "prior"],
       ["429 Too Many Requests: " + policy, false, "prior"],
     ] as const) {
