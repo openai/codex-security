@@ -69,14 +69,6 @@ function stringMap(values: Snapshot): Snapshot {
   return values;
 }
 
-function sourceDigests(evaluator: Snapshot, source: Snapshot) {
-  return {
-    evaluatorSha256: hashSnapshotMap(evaluator),
-    fixturesModuleSha256: evaluator["fixtures.mts"] ?? null,
-    sourceSha256: hashSnapshotMap(source),
-  };
-}
-
 type BaselineCase = SourceCase & { fileSha256: string };
 function corpusCases(entries: BaselineCase[], source: Snapshot) {
   const ids = new Set<string>();
@@ -84,7 +76,9 @@ function corpusCases(entries: BaselineCase[], source: Snapshot) {
     check(!!id.trim() && !ids.has(id), `Invalid or duplicate case ID: ${id}`);
     ids.add(id);
     check(
-      Object.hasOwn(source, path) && source[path] === fileSha256,
+      typeof path === "string" &&
+        Object.hasOwn(source, path) &&
+        source[path] === fileSha256,
       `Case ${id} source mismatch.`,
     );
     check(
@@ -138,62 +132,65 @@ function count(value: number) {
   return value;
 }
 
+function verifyFields(
+  declared: Record<string, unknown>,
+  measured: Record<string, unknown>,
+  message: string,
+) {
+  for (const [key, value] of Object.entries(measured))
+    check.deepEqual(declared[key], value, `${message}: ${key}`);
+}
+
 function checkedReport(
   report: Score,
   positives: BaselineCase[],
   controls: Set<string>,
 ) {
-  const {
-    expectedCount,
-    foundCount,
-    passed,
-    needsAdjudication,
-    safeControlAccusations,
-    safeControlFindings,
-  } = report;
+  const { passed, needsAdjudication, safeControlAccusations } = report;
   const cases = report.cases.map(({ id, found }) => ({ id, found }));
   check(
-    expectedCount === positives.length &&
-      cases.length === expectedCount &&
+    cases.length === positives.length &&
       cases.every(
-        (entry, i) =>
-          entry.id === positives[i]!.id && typeof entry.found === "boolean",
+        ({ id, found }, i) =>
+          id === positives[i]!.id && typeof found === "boolean",
       ),
     "Run cases do not match corpus positives.",
   );
+  check(
+    Array.isArray(safeControlAccusations),
+    "Invalid safe-control accusations.",
+  );
+  for (const ids of safeControlAccusations)
+    check(
+      Array.isArray(ids) && ids.length && ids.every((id) => controls.has(id)),
+      "Invalid safe-control accusations.",
+    );
+
+  // Check the saved metrics against their underlying observations before
+  // comparison. Derive them once for both validation and the portable report.
   const matchedIds = cases
     .filter((entry) => entry.found)
     .map((entry) => entry.id);
-  check(
-    isDeepStrictEqual(matchedIds, report.matchedIds) &&
-      foundCount === matchedIds.length,
-    "Run matches disagree with cases.",
-  );
-  check(
-    safeControlFindings === safeControlAccusations.length &&
-      safeControlAccusations.every(
-        (ids) =>
-          Array.isArray(ids) &&
-          ids.length > 0 &&
-          ids.every((id) => controls.has(id)),
-      ),
-    "Invalid safe-control accusations.",
-  );
+  const measured = {
+    matchedIds,
+    foundCount: matchedIds.length,
+    expectedCount: cases.length,
+    recall: matchedIds.length / cases.length,
+    safeControlFindings: safeControlAccusations.length,
+  };
+  verifyFields(report, measured, "Run metric mismatch");
   const unmatchedFindingsCount = count(report.unmatchedFindingsCount);
   check(
     typeof passed === "boolean" &&
       typeof needsAdjudication === "boolean" &&
-      (needsAdjudication || !(safeControlFindings || unmatchedFindingsCount)),
+      (needsAdjudication ||
+        !(measured.safeControlFindings || unmatchedFindingsCount)),
     "Invalid grading status.",
-  );
-  check(
-    report.recall === foundCount / expectedCount,
-    "Run recall disagrees with cases.",
   );
   const evidenceErrorsCount = count(report.evidenceErrorsCount);
   check(
     !passed ||
-      (foundCount === expectedCount &&
+      (measured.foundCount === measured.expectedCount &&
         !needsAdjudication &&
         !evidenceErrorsCount),
     "Passing run has missing cases or grading issues.",
@@ -202,12 +199,8 @@ function checkedReport(
     passed,
     needsAdjudication,
     cases,
-    matchedIds,
-    foundCount,
-    expectedCount,
-    recall: report.recall,
+    ...measured,
     duplicateFindings: count(report.duplicateFindings),
-    safeControlFindings,
     safeControlAccusations,
     unmatchedFindingsCount,
     evidenceErrorsCount,
@@ -290,13 +283,12 @@ function checkedRuns(
 }
 
 function projectExperiment(experiment: SavedExperiment) {
-  const { source, evaluator, plugin, sdk, codexExecutable } = experiment;
+  const { plugin, sdk, codexExecutable } = experiment;
   return {
     ...experiment,
     reasoningEffort: experiment.reasoningEffort ?? null,
     packageVersions: experiment.packageVersions ?? {},
     digests: {
-      ...sourceDigests(evaluator, source),
       pluginSha256: plugin ? hashSnapshotMap(plugin) : null,
       sdkSha256: sdk ? hashSnapshotMap(sdk) : null,
       codexExecutableSha256:
@@ -324,7 +316,7 @@ export function createReleaseBaseline({
   );
   const cases = (entries: SourceCase[]) =>
     entries.map((entry) => ({ ...entry, fileSha256: files[entry.path] }));
-  return validateReleaseBaseline({
+  return prepareBaseline({
     schemaVersion: BASELINE_SCHEMA_VERSION,
     experiment: projectExperiment(experiment),
     corpus: {
@@ -335,9 +327,7 @@ export function createReleaseBaseline({
   });
 }
 
-export type ReleaseBaseline = ReturnType<typeof validateReleaseBaseline>;
-
-export function validateReleaseBaseline(input: unknown) {
+function prepareBaseline(input: unknown) {
   const value = input as {
     schemaVersion: number;
     experiment: ReturnType<typeof projectExperiment>;
@@ -364,13 +354,6 @@ export function validateReleaseBaseline(input: unknown) {
       "Invalid fixture file path.",
     );
   const evaluator = stringMap(value.experiment.evaluator);
-  const hashes = sourceDigests(evaluator, source);
-  check(
-    Object.entries(hashes).every(
-      ([key, hash]) => digests[key as keyof typeof hashes] === hash,
-    ),
-    "Baseline snapshot digest mismatch.",
-  );
   const positives = corpusCases(value.corpus.positives, source);
   const controls = corpusCases(value.corpus.controls, source);
   check(positives.length > 0, "Missing positive cases.");
@@ -383,7 +366,9 @@ export function validateReleaseBaseline(input: unknown) {
       reasoningEffort,
       packageVersions: stringMap(packageVersions),
       digests: {
-        ...hashes,
+        evaluatorSha256: hashSnapshotMap(evaluator),
+        fixturesModuleSha256: evaluator["fixtures.mts"] ?? null,
+        sourceSha256: hashSnapshotMap(source),
         pluginSha256:
           digests.pluginSha256 === null ? null : digest(digests.pluginSha256),
         sdkSha256:
@@ -394,6 +379,18 @@ export function validateReleaseBaseline(input: unknown) {
     corpus: { positives, controls },
     runs: checkedRuns(value.runs, config.pairs, positives, controls),
   };
+}
+
+export type ReleaseBaseline = ReturnType<typeof prepareBaseline>;
+
+export function validateReleaseBaseline(input: unknown) {
+  const baseline = prepareBaseline(input);
+  verifyFields(
+    (input as ReleaseBaseline).experiment.digests,
+    baseline.experiment.digests,
+    "Baseline snapshot digest mismatch",
+  );
+  return baseline;
 }
 
 export async function loadBaseline(path: string) {
