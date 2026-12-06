@@ -105,9 +105,9 @@ export function relativeFile(
   return [name, path];
 }
 
-function readScopeContents(path: string): string {
+function readScopeLines(path: string): string[] {
   const bytes = readFile(path);
-  return windows ? decodeUtf8(bytes) : decodePosixBytes(bytes);
+  return (windows ? decodeUtf8(bytes) : decodePosixBytes(bytes)).split("\n");
 }
 
 function normalizeScope(
@@ -398,10 +398,13 @@ export async function normalizeCandidateBatch(
   input: CandidateNormalizationInput,
 ) {
   const { diffTarget, repoRoot, scopePath, candidates } = input;
-  const scopeContents = readScopeContents(scopePath);
+  const lines = readScopeLines(scopePath);
   let sources;
   if (diffTarget) {
-    const paths = scopeContents.split(/\r?\n/u).filter(Boolean);
+    // Resolve both spellings against the selected source for normalizeScope's CRLF check.
+    const paths = lines.filter(Boolean);
+    for (const path of lines)
+      if (path.endsWith("\r") && path !== "\r") paths.push(path.slice(0, -1));
     const locations = candidates.flatMap((candidate, index) => {
       try {
         return candidate.locations.map((location) =>
@@ -417,7 +420,7 @@ export async function normalizeCandidateBatch(
   }
   const normalizer = createCandidateNormalizer(
     repoRoot,
-    scopeContents.split("\n"),
+    lines,
     !!diffTarget,
     sources,
   );
@@ -497,7 +500,7 @@ export function normalizeCandidatesCommand(
       throw new Error("--out: must not replace --in-scope-files");
     const normalizer = createCandidateNormalizer(
       root,
-      readScopeContents(scopePath).split("\n"),
+      readScopeLines(scopePath),
       values["allow-missing-in-scope"] ?? false,
     );
     let rowCount = 0;

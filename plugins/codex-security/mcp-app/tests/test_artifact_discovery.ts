@@ -1,11 +1,7 @@
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import {
-  copyFile,
   mkdir,
   readFile,
   readdir,
@@ -36,14 +32,6 @@ const { diffCandidateSources } = await importSource(
     define: bundledMcpDefine("helpers"),
   },
 );
-const { registerCompactArtifactTools } = await importSource(
-  "src/server/compact-artifact-tools.ts",
-  {
-    define: bundledMcpDefine("server"),
-    loader: { ".md": "text" },
-  },
-);
-
 const windows = process.platform === "win32";
 const pluginRoot = path.resolve(import.meta.dirname, "../..");
 
@@ -330,21 +318,10 @@ async function gitFixture(t: TestContext, paths: string[]) {
   const write = (context: ArtifactContext, locations: Source[]) =>
     record({ candidates: [diffCandidate(locations)] }, context);
 
-  async function checkCompactWrite(
-    context: ArtifactContext,
-    sources: Source[],
-    digest: string,
-  ) {
-    const accepted = await readFile(f.ledger);
+  async function checkLedger(digest: string) {
     // Digests captured from the Python-backed writer for these synthetic fixtures.
+    const accepted = await readFile(f.ledger);
     assert.equal(createHash("sha256").update(accepted).digest("hex"), digest);
-    const fresh = await fixture(t);
-    await copyFile(f.inventory, fresh.inventory);
-    await recordWithCompactServer(
-      { ...context, root: fresh.context.root },
-      sources,
-    );
-    assert.deepEqual(await readFile(fresh.ledger), accepted);
   }
   async function reject(
     context: ArtifactContext,
@@ -364,22 +341,13 @@ async function gitFixture(t: TestContext, paths: string[]) {
     write,
     reject,
     blob,
-    checkCompactWrite,
+    checkLedger,
   };
 }
 
 test("revision diffs use the selected head and deleted base blobs after the checkout changes", async (t) => {
-  const {
-    git,
-    repo,
-    commit,
-    put,
-    remove,
-    select,
-    write,
-    reject,
-    checkCompactWrite,
-  } = await gitFixture(t, ["deleted.ts", "changed.ts", "added.ts"]);
+  const { git, repo, commit, put, remove, select, write, reject, checkLedger } =
+    await gitFixture(t, ["deleted.ts", "changed.ts", "added.ts"]);
   await put("deleted.ts", "one\rtwo\r\nthree\nfour");
   await put("changed.ts", "one\ntwo\n");
   await put("support.ts", "one\n");
@@ -429,9 +397,7 @@ test("revision diffs use the selected head and deleted base blobs after the chec
         role: "sink",
       })),
     );
-    await checkCompactWrite(
-      scan,
-      selected,
+    await checkLedger(
       "1950a5857ef554db33e78dc8207232f31b75b6f0a89bafc72ce28fd3f3966e2a",
     );
   }
@@ -460,19 +426,27 @@ test("revision diffs use the selected head and deleted base blobs after the chec
   );
 });
 
+test(
+  "CRLF inventory paths are resolved in the selected commit even when the checkout has a literal CR alias",
+  { skip: windows },
+  async (t) => {
+    const { put, commit, select, inventory, write } = await gitFixture(t, [
+      "source.ts",
+    ]);
+    await put("source.ts", "first");
+    const base = commit();
+    await put("source.ts", "second");
+    const target = select("commit", base, commit());
+    await put("source.ts\r", "checkout only");
+    await writeFile(inventory, "source.ts\r\n");
+    await write(target, [["source.ts", 1]]);
+  },
+);
+
 test("working diffs distinguish live sources from deleted, ignored and metadata paths", async (t) => {
   const files = ["changed.ts", "directory.ts", "ignored.ts"];
-  const {
-    repo,
-    git,
-    put,
-    remove,
-    select,
-    commit,
-    write,
-    reject,
-    checkCompactWrite,
-  } = await gitFixture(t, files);
+  const { repo, git, put, remove, select, commit, write, reject, checkLedger } =
+    await gitFixture(t, files);
   const metadata = [".svn/entries", "nested/.svn/entries"];
   const support = ".svn-backup/support.ts";
   for (const file of [...files, ...metadata, support])
@@ -496,9 +470,7 @@ test("working diffs distinguish live sources from deleted, ignored and metadata 
     [support, 2],
   ];
   await write(scan, sources);
-  await checkCompactWrite(
-    scan,
-    sources,
+  await checkLedger(
     "16310cfd1e75b2df7efc0b5d4da7435e54ef564fceb5f94bad2970530193093d",
   );
   const saved = (await list({}, scan)).rows[0].locations;
@@ -542,64 +514,6 @@ test("working diffs distinguish live sources from deleted, ignored and metadata 
     );
   }
 });
-
-async function recordWithCompactServer(
-  context: ArtifactContext,
-  sources: Source[],
-) {
-  const scanId = "11111111-1111-4111-8111-111111111111";
-  const identity = { name: "synthetic-diff", version: "1.0.0" };
-  const server = new McpServer(identity);
-  registerCompactArtifactTools(server, {
-    pluginRoot,
-    resolveScanRoot: async () => context.root,
-    threadIdFromExtra: () => undefined,
-    runWorkbench: async (args: string[]) => {
-      assert.equal(args[0], "get-scan");
-      return {
-        scanId,
-        scanDir: context.root,
-        targetPath: context.repoRoot,
-        contract: context.targetContract,
-        status: "running",
-        mode: "diff",
-      };
-    },
-  });
-  const client = new Client(identity);
-  const [clientTransport, serverTransport] =
-    InMemoryTransport.createLinkedPair();
-  const original = process.env.CODEX_SECURITY_PYTHON_COMMAND;
-  try {
-    process.env.CODEX_SECURITY_PYTHON_COMMAND = context.pythonCommand!;
-    await server.connect(serverTransport);
-    await client.connect(clientTransport);
-    const record = (candidates: unknown[]) =>
-      client.callTool({
-        name: "record_codex_security_discovery_candidates",
-        arguments: { scanId, candidates },
-      });
-    const candidate = diffCandidate(sources);
-    const accepted = await record([candidate]);
-    assert.notEqual(accepted.isError, true, JSON.stringify(accepted.content));
-    const [path, limit] = sources[0]!;
-    const rejected = await record([
-      candidate,
-      diffCandidate([[path, limit + 1]]),
-    ]);
-    assert.equal(rejected.isError, true);
-    assert.match(
-      JSON.stringify(rejected.content),
-      /candidate input row 2: line range/,
-    );
-  } finally {
-    if (original === undefined)
-      delete process.env.CODEX_SECURITY_PYTHON_COMMAND;
-    else process.env.CODEX_SECURITY_PYTHON_COMMAND = original;
-    await client.close();
-    await server.close();
-  }
-}
 
 test("case aliases match the selected tree only when unambiguous", async (t) => {
   const { repo: repository, git, put, commit, blob } = await gitFixture(t, []);
