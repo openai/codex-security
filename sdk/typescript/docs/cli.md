@@ -1528,7 +1528,7 @@ the manifest's `scan.scope.limitations` record that validation was deferred.
 Reaching a configured limit with a valid finalized report returns `0` by default,
 or `1` if findings meet a configured failure threshold.
 
-When a worker turn fails with a known cybersecurity policy refusal or an
+When a worker turn fails with a known policy refusal or an
 exhausted usage limit, Deep Scan stops retries and replacements, cancels active
 siblings, and retains completed worker artifacts. A capability check can succeed
 before a later request is refused. Use `scans show SCAN_ID` to inspect the failed
