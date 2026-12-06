@@ -516,6 +516,7 @@ test.skipIf(windows)(
       NODE_V8_COVERAGE: source,
       NODE_COMPILE_CACHE: source,
       NODE_DEBUG: "child_process",
+      OPENSSL_CONF: hook,
     });
     const result = run(one);
     expect(result.status, result.stderr).toBe(0);

@@ -7,8 +7,15 @@ Use a supplied One CLI JSON or CxSAST XML report directly. For collection, confi
 - Use a trusted session and a private working and temporary directory outside the source tree, for both local and Cloud imports. Set the working directory **before** starting a process. Use a noninteractive, non-login system shell such as `/bin/sh` with `login: false`.
 - If an IDE or build supplies checkout-controlled startup settings, use a known-clean session or a saved export. A trusted host can exclude `LD_*`, `DYLD_*`, `BASH_ENV` and `ENV` before launching a shell or interpreter. Keep existing exclusions and account for restored shell snapshots. Never start a suspect shell to unset variables or source project files. [Codex shell environment policy](https://developers.openai.com/codex/config-advanced/)
 - Resolve the installed plugin, native Node.js 22.13+ executable and vendor tools to trusted absolute paths outside the source tree. Use trusted system tools to inspect executables and resolve symlinks without running them. Ask for native installation paths if given a shim or shell launcher.
-- On POSIX use the commands below with the verified Node executable. The launcher clears Node preload, cache and debugging settings before startup. Node 22.13–22.14 and non-UTF-8 arguments need `/bin/bash` for native vendor dispatch. On Windows, run `Remove-Item Env:NODE_OPTIONS, Env:NODE_PATH, Env:NODE_COMPILE_CACHE, Env:NODE_V8_COVERAGE, Env:NODE_DEBUG -ErrorAction SilentlyContinue` in the private session, then invoke `& $node_path "$plugin_dir/mcp/helpers.mjs" collect-checkmarx` followed by the same arguments.
+- On POSIX use the commands below with the verified Node executable. The launcher clears Node preload, cache and debugging settings and OpenSSL configuration overrides before startup. Node 22.13–22.14 and non-UTF-8 arguments need `/bin/bash` for native vendor dispatch.
 - Pass the absolute checkout or unpacked source as `--source-root` before the product. Omit it only when there is no local source tree.
+
+On Windows, run these commands in the private PowerShell session before invoking `& $node_path "$plugin_dir/mcp/helpers.mjs" collect-checkmarx` with the same arguments.
+
+```powershell
+Remove-Item Env:NODE_OPTIONS, Env:NODE_PATH, Env:NODE_COMPILE_CACHE, Env:NODE_V8_COVERAGE, Env:NODE_DEBUG -ErrorAction SilentlyContinue
+Remove-Item Env:OPENSSL_CONF, Env:OPENSSL_CONF_INCLUDE, Env:OPENSSL_MODULES, Env:OPENSSL_ENGINES -ErrorAction SilentlyContinue
+```
 
 ## Checkmarx One
 

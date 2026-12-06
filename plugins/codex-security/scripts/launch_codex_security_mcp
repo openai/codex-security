@@ -14,6 +14,8 @@ if [ "${1:-}" = "--helper" ]; then
   server_path=$launcher_dir/../mcp/helpers.mjs
   if [ "${2:-}" = collect-checkmarx ]; then
     unset NODE_OPTIONS NODE_PATH NODE_COMPILE_CACHE NODE_V8_COVERAGE NODE_DEBUG
+    # Node initializes OpenSSL providers before the helper can check paths.
+    unset OPENSSL_CONF OPENSSL_CONF_INCLUDE OPENSSL_MODULES OPENSSL_ENGINES
     # Node resets inherited signal dispositions at startup. A noninteractive
     # shell cannot trap a signal inherited as ignored. Probe in a child shell
     # before the background pipeline itself starts ignoring interrupts.
