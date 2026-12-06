@@ -458,8 +458,10 @@ def finish_after_crashes(deadline_scan, tmp_path):
             completed = scan.complete(connection)
         assert completed["progress"]["status"] == "complete"
         coverage, findings = publication()
-        for previous in publications:
-            assert previous == (coverage, findings)
+        for draft_coverage, draft_findings in publications:
+            assert "receiptSealVersion" not in draft_coverage
+            assert coverage == {**draft_coverage, "receiptSealVersion": 1}
+            assert findings == draft_findings
         assert all(path.read_bytes() == contents for path, (contents, _) in inputs.items())
         return completed, coverage
 

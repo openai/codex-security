@@ -1,3 +1,4 @@
+import { asRecord } from "../src/record.ts";
 import { testSharedReceiptSurvivesWorkerRetry } from "./deep_scan_receipt_cases.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import {
@@ -1296,6 +1297,7 @@ test("recovery skips an unfinished reducer and scopes publication without rewrit
     reason: "Candidate validation remains pending.",
     candidate: { evidence: "The fixture handler needs review." },
   };
+  const generic = { reason: "General follow-up work." };
   store.iterationResponseGate = Promise.withResolvers<void>();
   const original = startCoordinator(fixture, store, {
     async run(request) {
@@ -1305,6 +1307,7 @@ test("recovery skips an unfinished reducer and scopes publication without rewrit
           ? "background jobs/job.py"
           : "private/secret.py";
       const draft = standardScanDraft(store.run.scanId, file, workerLabel);
+      draft.reviewState.deferred = [pendingCandidate, generic];
       draft.findings[0].locations[0].path = file;
       await writeJson(
         path.join(request.workingDirectory, "result.json"),
@@ -1345,6 +1348,24 @@ test("recovery skips an unfinished reducer and scopes publication without rewrit
     drafts[0].findings.map((f) => f.locations[0].path),
     ["background jobs/job.py"],
   );
+  const { deferred } = drafts[0].reviewState;
+  const owners = store.iterations[0].workerIds;
+  assert.equal(deferred.length, 2 * owners.length);
+  for (const workerId of owners) {
+    const rows = deferred.filter(
+      (row) => asRecord(row.provenance)?.workerId === workerId,
+    );
+    assert.equal(rows.length, 2);
+    const owned = rows.find((row) => row.candidateId);
+    assert.ok(owned);
+    assert.equal(
+      asRecord(owned.provenance)?.candidateId,
+      pendingCandidate.candidateId,
+    );
+    assert.equal(owned.reason, pendingCandidate.reason);
+    assert.deepEqual(owned.candidate, pendingCandidate.candidate);
+    assert.equal(rows.find((row) => !row.candidateId)?.reason, generic.reason);
+  }
   assert.deepEqual(await bytes(), before);
 });
 

@@ -714,9 +714,9 @@ test("standard checkpoints assign and retain task identities through phase chang
     extensions: { candidateId },
   };
   const adapter = { reason: "Check adapter.", paths: ["src/fixture.py"] };
-  const pending = { candidateId: "query", reason: "Trace query." };
+  const pending = { candidateId: "review/auth", reason: "Trace query." };
   const owned = {
-    id: "query",
+    id: "review/auth",
     candidateId: "caller",
     reason: "Check caller.",
   };
@@ -769,10 +769,10 @@ test("standard checkpoints assign and retain task identities through phase chang
   }>(recordDraft, checkpoint);
   const generated = { ...adapter, id: initial.assignedDeferred[0].id };
   assert.equal(typeof generated.id, "string");
-  const remaining = [owned, { ...pending, id: "query-2" }];
+  const remaining = [owned, { ...pending, id: "review/auth-2" }];
   const assignments = [
     { index: 0, id: generated.id },
-    { index: 2, id: "query-2" },
+    { index: 2, id: "review/auth-2" },
   ];
   assert.deepEqual(initial.assignedDeferred, assignments);
   const resumed = await tools.call(recordDraft, {

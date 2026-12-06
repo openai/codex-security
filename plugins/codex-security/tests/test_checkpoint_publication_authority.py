@@ -1676,6 +1676,7 @@ def test_tied_rejection_requires_valid_surface_before_removing_finding(
         ("present", 300),
         ("present-relative", 400),
         ("shared", 300),
+        ("shared-unmarked", 300),
         ("shared-collision", 400),
     ],
 )
@@ -1691,6 +1692,10 @@ def test_rejection_receipt_is_verified_before_suppressing_accepted_finding(
         "./artifacts/review.txt" if receipt_state == "present-relative" else "artifacts/review.txt"
     ]
     if receipt_state.startswith("shared"):
+        if receipt_state != "shared-unmarked":
+            rejected["coverage"]["surfaces"][0]["provenance"] = {
+                "scanReceiptRefs": ["artifacts/review.txt"]
+            }
         prior_ref = (
             "artifacts/Review.txt"
             if receipt_state == "shared-collision"
@@ -1714,7 +1719,7 @@ def test_rejection_receipt_is_verified_before_suppressing_accepted_finding(
         path: path.read_bytes() for path in (result, result.parent / "checkpoint-head.json")
     }
     stopped = scan.fail("Audit stopped.")
-    unverified = receipt_state in {"missing", "shared-collision"}
+    unverified = receipt_state in {"missing", "shared-unmarked", "shared-collision"}
     assert stopped["findingCount"] == int(unverified)
     coverage = read_review_state(workbench_db, scan.scan_dir)
     assert ("needs_follow_up" if unverified else "rejected") in {
