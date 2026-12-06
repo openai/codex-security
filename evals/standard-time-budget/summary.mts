@@ -23,10 +23,18 @@ export function mapFields<K extends string, V>(
   >;
 }
 
-export function mean(values: number[]) {
-  return values.length
-    ? values.reduce((total, value) => total + value, 0) / values.length
-    : null;
+export function rate(numerator: number | null, denominator: number) {
+  return numerator === null || denominator === 0
+    ? null
+    : numerator / denominator;
+}
+
+export function delta(base: number | null, cand: number | null) {
+  return base === null || cand === null ? null : cand - base;
+}
+
+export function mean(values: (number | null)[]) {
+  return rate(sumKnown(values), values.length);
 }
 
 function usageValue(record: Pick<RunRecord, "usage">, field: UsageField) {
@@ -42,10 +50,13 @@ function totalTokens(record: Pick<RunRecord, "usage">) {
 }
 
 export function sumKnown(values: (number | null)[]) {
-  return values.length &&
-    values.every((value): value is number => value !== null)
-    ? values.reduce((total, value) => total + value, 0)
-    : null;
+  if (!values.length) return null;
+  let total = 0;
+  for (const value of values) {
+    if (value === null) return null;
+    total += value;
+  }
+  return total;
 }
 
 function summarizeUsage(records: Pick<RunRecord, "usage">[]) {
@@ -68,7 +79,7 @@ export function summarizeAttempts(
     attempted: records.length,
     completed,
     failed: records.length - completed,
-    successRate: records.length ? completed / records.length : null,
+    successRate: rate(completed, records.length),
     meanElapsedMs: mean(records.map((record) => record.elapsedMs)),
     usage: summarizeUsage(records),
   };
@@ -110,20 +121,12 @@ export function summarizeRuns(records: RunRecord[]) {
     (pair): pair is Record<Variant, CompletedRunRecord> =>
       variants.every((variant) => pair[variant]?.status === "completed"),
   );
-  const meanDelta = (
-    getValue: (record: CompletedRunRecord) => number | null,
-  ) => {
-    const deltas = completedPairs.map((pair) => {
-      const baseline = getValue(pair.baseline);
-      const timeAware = getValue(pair["time-aware"]);
-      return baseline === null || timeAware === null
-        ? null
-        : timeAware - baseline;
-    });
-    return deltas.every((delta): delta is number => delta !== null)
-      ? mean(deltas)
-      : null;
-  };
+  const meanDelta = (getValue: (record: CompletedRunRecord) => number | null) =>
+    mean(
+      completedPairs.map((pair) =>
+        delta(getValue(pair.baseline), getValue(pair["time-aware"])),
+      ),
+    );
   return {
     arms: mapFields(variants, (variant) =>
       summarizeArm(records.filter((record) => record.variant === variant)),

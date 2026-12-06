@@ -11,8 +11,10 @@ import {
 } from "./experiment.mts";
 import type { Fixture, SourceCase } from "./fixtures.mts";
 import {
+  delta,
   mapFields,
   mean,
+  rate,
   sumKnown,
   summarizeAttempts,
   usageFields,
@@ -447,27 +449,24 @@ function diffCorpus(base: ReleaseBaseline, cand: ReleaseBaseline) {
 type Corpus = ReturnType<typeof diffCorpus>;
 type ScoreReport = ReturnType<typeof checkedReport>;
 
-function rate(numerator: number | null, denominator: number) {
-  return numerator === null || denominator === 0
-    ? null
-    : numerator / denominator;
-}
-
-function delta(base: number | null, cand: number | null) {
-  return base === null || cand === null ? null : cand - base;
-}
-
 function recall(counts: number[], size: number) {
-  const found = size ? sumKnown(counts) : null;
-  const expected = counts.length * size || null;
+  const expected = counts.length * size;
+  let found = 0;
+  let min = size;
+  let max = 0;
+  for (const count of counts) {
+    found += count;
+    min = Math.min(min, count);
+    max = Math.max(max, count);
+  }
   return {
-    found,
-    expected,
+    found: expected ? found : null,
+    expected: expected || null,
     // Divide once so equivalent fractions yield identical rates across runs.
     score: {
-      mean: rate(found, expected ?? 0),
-      min: expected ? Math.min(...counts) / size : null,
-      max: expected ? Math.max(...counts) / size : null,
+      mean: rate(found, expected),
+      min: expected ? min / size : null,
+      max: expected ? max / size : null,
     },
   };
 }
