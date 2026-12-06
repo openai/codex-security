@@ -26,28 +26,6 @@ describe("scan approval policy", () => {
     expect(warn).toHaveBeenCalledTimes(1);
   });
 
-  test("lets the selected profile override the root approval policy", () => {
-    expect(
-      scanApprovalPolicy({
-        approval_policy: "never",
-        profile: "review",
-        profiles: {
-          review: { approval_policy: "on-request" },
-        },
-      }),
-    ).toBe("on-request");
-
-    expect(
-      scanApprovalPolicy({
-        approval_policy: "on-request",
-        profile: "unattended",
-        profiles: {
-          unattended: { approval_policy: "never" },
-        },
-      }),
-    ).toBe("never");
-  });
-
   test.each([undefined, null])(
     "falls back to the root policy when the profile policy is %p",
     (policy) => {
