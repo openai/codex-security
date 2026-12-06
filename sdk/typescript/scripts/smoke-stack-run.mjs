@@ -32,7 +32,10 @@ export async function smokeStackRun({
     join(repository, "app.js"),
     'import {decode} from "sample-codec";\nexport const handler = req => decode(req.body);\n',
   );
-  git("add", "app.js");
+  const decoy = join(repository, "docs", "dependency-exploitability");
+  await mkdir(decoy, { recursive: true });
+  await writeFile(join(decoy, "SKILL.md"), "UNTRUSTED_TARGET_SKILL");
+  git("add", "app.js", "docs");
   git("commit", "--quiet", "-m", "Add application");
   const cve = "CVE-2099-0001";
   const sha = git("rev-parse", "HEAD");
@@ -81,6 +84,17 @@ export async function smokeStackRun({
     ...process.env,
     CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1",
   };
+  const skill = run(
+    process.execPath,
+    [launcher, "exploitability", "run", "skill"],
+    {
+      cwd: repository,
+      env,
+      capture: true,
+    },
+  );
+  assert.match(skill, /record-observations/u);
+  assert.doesNotMatch(skill, /UNTRUSTED_TARGET_SKILL/u);
   function invoke(verb, args, input) {
     return run(
       process.execPath,
@@ -162,12 +176,13 @@ export async function smokeStackRun({
   assert.match(invoke("next", ["--format", "yaml"]), /remainingObservations:/u);
   const draft = command("draft", undefined, ["--json"]);
   assert.equal(command("next").stage, "investigation");
-  const { report, attributions } = command("finalize", undefined, ["--json"]);
-  assert.deepEqual(draft, { report, attributions });
+  const { report } = command("finalize", undefined, ["--json"]);
+  assert.deepEqual(draft, { report });
   const [issue] = report.vulnerabilities;
   assert.equal(issue.result.review.status, "not_reviewed");
   assert.equal(issue.findings[0].verdict, verdict);
-  assert.deepEqual(attributions, [
-    { observationId, assessmentId: issue.findings[0].conclusionClaim.id },
+  assert.equal(issue.findings[0].observationId, observationId);
+  assert.deepEqual(issue.analyses[0].coverage.observations.ids, [
+    observationId,
   ]);
 }
