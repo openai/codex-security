@@ -306,6 +306,18 @@ test('missing RUNNER_TEMP fails with setup guidance', async (t) => {
   assert.match(result.summary, /RUNNER_TEMP is required\./);
 });
 
+test('oversized setup failures keep a summary and the full diagnostic in logs', async (t) => {
+  const app = await harness(t);
+  const message = 'Setup failed: ' + '&'.repeat(220_000) + 'details';
+  app.configure({prepare: () => { throw new Error(message); }});
+  const result = await app.run();
+  assert.equal(result.exitCode, 1);
+  assert.ok(Buffer.byteLength(result.summary) <= 1024 * 1024);
+  assert.match(result.summary, /<pre>Setup failed: /);
+  assert.match(result.summary, /<\/pre>.*full diagnostic/s);
+  assert.ok(result.logs.includes(message));
+});
+
 test('cleanup failure fails the job and appears in the summary and final error', async (t) => {
   const app = await harness(t); app.configure({cleanupFails: true});
   const result = await app.run();

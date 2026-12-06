@@ -10,9 +10,12 @@ export function plain(value: string, limit?: number): string {
   const codePoint = text.codePointAt(prefix.length - 1);
   return codePoint !== undefined && codePoint > 0xffff ? prefix.slice(0, -1) : prefix;
 }
+function escapeHtml(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/@/g, '&#64;');
+}
 function html(value: string): string {
   // Inline HTML still parses Markdown; entities keep report fields literal.
-  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/@/g, '&#64;').replace(/\r/g, '&#13;').replace(/\n/g, '&#10;')
+  return escapeHtml(value).replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/\r/g, '&#13;').replace(/\n/g, '&#10;')
     .replace(/[\\`*_\[\]~]/g, character => `&#${character.charCodeAt(0)};`);
 }
 export function resultTitle(result: ScanResults, inputs: Inputs): string {
@@ -23,6 +26,13 @@ export function resultTitle(result: ScanResults, inputs: Inputs): string {
   return 'Scan completed. No findings meet the failure threshold.';
 }
 export const STEP_SUMMARY_BYTES = 1024 * 1024;
+
+export function failureSummary(message: string, maxBytes: number): string {
+  const complete = `<pre>${escapeHtml(message)}</pre>`;
+  if (Buffer.byteLength(complete) <= maxBytes) return complete;
+  return `<pre>${escapeHtml(plain(message, 4000))}</pre>\n\nSee the action logs for the full diagnostic.`;
+}
+
 export function resultSummary(result: ScanResults, inputs: Inputs, target: Target, artifactUrl?: string, maxBytes = STEP_SUMMARY_BYTES): string {
   const esc = (value: string, limit = 4000) => html(plain(value, limit));
   const counts = result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(' · ') : 'unavailable';

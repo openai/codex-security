@@ -98145,8 +98145,11 @@ function plain(value, limit) {
   const codePoint = text.codePointAt(prefix2.length - 1);
   return codePoint !== void 0 && codePoint > 65535 ? prefix2.slice(0, -1) : prefix2;
 }
+function escapeHtml(value) {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/@/g, "&#64;");
+}
 function html(value) {
-  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;").replace(/@/g, "&#64;").replace(/\r/g, "&#13;").replace(/\n/g, "&#10;").replace(/[\\`*_\[\]~]/g, (character) => `&#${character.charCodeAt(0)};`);
+  return escapeHtml(value).replace(/"/g, "&quot;").replace(/'/g, "&#39;").replace(/\r/g, "&#13;").replace(/\n/g, "&#10;").replace(/[\\`*_\[\]~]/g, (character) => `&#${character.charCodeAt(0)};`);
 }
 function resultTitle(result, inputs) {
   if (result.scanStatus !== "completed") return "Scan could not complete.";
@@ -98156,6 +98159,13 @@ function resultTitle(result, inputs) {
   return "Scan completed. No findings meet the failure threshold.";
 }
 var STEP_SUMMARY_BYTES = 1024 * 1024;
+function failureSummary(message, maxBytes) {
+  const complete = `<pre>${escapeHtml(message)}</pre>`;
+  if (Buffer.byteLength(complete) <= maxBytes) return complete;
+  return `<pre>${escapeHtml(plain(message, 4e3))}</pre>
+
+See the action logs for the full diagnostic.`;
+}
 function resultSummary(result, inputs, target, artifactUrl, maxBytes = STEP_SUMMARY_BYTES) {
   const esc = (value, limit = 4e3) => html(plain(value, limit));
   const counts = result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(" \xB7 ") : "unavailable";
@@ -98244,6 +98254,7 @@ var summaryHeader = (title) => `## Codex Security
 **${title}**
 
 `;
+var summaryBudget = (title) => STEP_SUMMARY_BYTES - Buffer.byteLength(summaryHeader(title + cleanupTitle) + cleanupNote);
 var SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 };
 var OUTPUT_NAMES = [
   "sarif-path",
@@ -98438,8 +98449,7 @@ async function runAction(actionRoot, overrides = {}) {
           findings: [...result.findings].sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity])
         };
         const title = resultTitle(result, inputs);
-        const budget = STEP_SUMMARY_BYTES - Buffer.byteLength(summaryHeader(title + cleanupTitle) + cleanupNote);
-        finalSummary = resultSummary(displayResult, inputs, target, artifactUrl, budget);
+        finalSummary = resultSummary(displayResult, inputs, target, artifactUrl, summaryBudget(title));
         if (inputs.annotations) emitAnnotations(displayResult);
         success = result.reportStatus !== "failed" && result.scanStatus === "completed" && result.policyStatus === "passed";
         finalTitle = title;
@@ -98447,7 +98457,7 @@ async function runAction(actionRoot, overrides = {}) {
     }
   } catch (error2) {
     const message = plain(error2 instanceof Error ? error2.message : "Unexpected action failure.");
-    finalSummary = `<pre>${message.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/@/g, "&#64;")}</pre>`;
+    finalSummary = failureSummary(message, summaryBudget(finalTitle));
     setOutput("sarif-upload-ready", "false");
     error(message);
   } finally {

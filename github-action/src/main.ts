@@ -6,11 +6,13 @@ import { SUPPORTED_CLI_VERSION, setupRuntime, cleanupRuntime, runtimeEnvironment
 import { runProcess, safeLogLines } from './process.ts';
 import { analyzeResults, type ScanResults, type Severity } from './results.ts';
 import { collectReports, uploadReports } from './artifacts.ts';
-import { STEP_SUMMARY_BYTES, resultSummary, emitAnnotations, plain, resultTitle } from './reporting.ts';
+import { STEP_SUMMARY_BYTES, failureSummary, resultSummary, emitAnnotations, plain, resultTitle } from './reporting.ts';
 
 const cleanupTitle = ' Runtime cleanup failed.';
 const cleanupNote = '\n\nTemporary runtime cleanup failed; inspect this dedicated runner before reuse.';
 const summaryHeader = (title: string) => `## Codex Security\n\n**${title}**\n\n`;
+
+const summaryBudget = (title: string) => STEP_SUMMARY_BYTES - Buffer.byteLength(summaryHeader(title + cleanupTitle) + cleanupNote);
 
 const SEVERITY_RANK: Record<Severity, number> = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 };
 
@@ -177,8 +179,7 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
         };
         // GitHub allows 1 MiB per step, including the header and any cleanup failure.
         const title = resultTitle(result, inputs);
-        const budget = STEP_SUMMARY_BYTES - Buffer.byteLength(summaryHeader(title + cleanupTitle) + cleanupNote);
-        finalSummary = resultSummary(displayResult, inputs, target, artifactUrl, budget);
+        finalSummary = resultSummary(displayResult, inputs, target, artifactUrl, summaryBudget(title));
         if (inputs.annotations) emitAnnotations(displayResult);
         success = result.reportStatus !== 'failed' && result.scanStatus === 'completed' && result.policyStatus === 'passed';
         finalTitle = title;
@@ -186,7 +187,7 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
     }
   } catch (error) {
     const message = plain(error instanceof Error ? error.message : 'Unexpected action failure.');
-    finalSummary = `<pre>${message.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/@/g, '&#64;')}</pre>`;
+    finalSummary = failureSummary(message, summaryBudget(finalTitle));
     core.setOutput('sarif-upload-ready', 'false');
     core.error(message);
   } finally {
