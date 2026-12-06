@@ -763,6 +763,9 @@ test.each([
       R_PROFILE_USER: directory,
       R_LIBS_USER: directory,
       R_TESTS: directory,
+      AWKPATH: directory,
+      AWKLIBPATH: directory,
+      GAWK_PERSIST_FILE: join(directory, "heap"),
       BUNDLER_SETUP: join(directory, "setup.rb"),
       ...(process.platform === "linux" && { GCONV_PATH: directory }),
       OPENSSL_CONF: join(directory, "synthetic.cnf"),
@@ -778,7 +781,7 @@ test.each([
     await writeFile(startup.OPENSSL_CONF, "");
     const script =
       `const inherited = Object.entries(${JSON.stringify(startup)}).some(([key, value]) => process.env[key] === value);\n` +
-      'const isolated = !inherited && process.env.PYTHONNOUSERSITE === "1" && ["ZDOTDIR", "R_ENVIRON_USER", "R_PROFILE_USER"].every(key => process.env[key] === require("node:os").devNull);\n' +
+      'const isolated = !inherited && process.env.PYTHONNOUSERSITE === "1" && ["ZDOTDIR", "R_ENVIRON_USER", "R_PROFILE_USER", "AWKPATH"].every(key => process.env[key] === require("node:os").devNull);\n' +
       'const phase = isolated ? process.env.PATCH_SSH_PHASE : "inherited";\n' +
       'require("node:fs").appendFileSync(process.env.PATCH_SSH_MARKER, phase + ":" + process.argv[2] + "\\n");\n';
     const checkoutScript = join(directory, name).replaceAll("\\", "/");

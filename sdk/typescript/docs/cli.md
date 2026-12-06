@@ -3057,6 +3057,9 @@ files such as `~/.zshenv`. Put required settings in the trusted wrapper.
 R wrappers start with `RHOME` and inherited `R_*` settings cleared. The CLI
 points `R_ENVIRON_USER` and `R_PROFILE_USER` at the null device so R skips
 `.Renviron` and `.Rprofile` in the checkout and home directory.
+For GNU awk, the CLI clears `AWKLIBPATH` and `GAWK_PERSIST_FILE` and
+sets `AWKPATH` to the null device to suppress source lookup in the working
+directory. Use absolute paths for scripts and `@include` files in host wrappers.
 Kerberos and GSS use the installed configuration. The CLI clears
 `KRB5_CONFIG` and `GSS_MECH_CONFIG` before launching host commands.
 On all platforms they clear `OPENSSL_CONF`, `OPENSSL_CONF_INCLUDE`,
