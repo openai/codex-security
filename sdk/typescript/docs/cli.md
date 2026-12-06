@@ -214,10 +214,14 @@ Codex session, including an explicit Standard selection. Discovery workers retai
 persisted turn context, workers use their runner configuration; CLI and SDK scans
 use the explicit scan settings above.
 
-Daybreak requires the built-in OpenAI provider and compatible account or API
+The Daybreak toggle requires the built-in OpenAI provider and compatible account or API
 project access. Codex selects the available program; this setting does not
 grant access. An explicit [Cyber access program](#select-a-cyber-access-program)
 takes precedence over the toggle for that turn.
+
+On Amazon Bedrock, set `AWS_REGION` and pass
+`--provider amazon-bedrock --model <mantle-model-id>` for your provisioned model.
+See [Daybreak model IDs and Mantle regions](https://github.com/openai/codex-security/blob/main/docs/bedrock.md#daybreak-blue-and-red).
 
 ### Daybreak Blue with an API key
 
@@ -1518,15 +1522,13 @@ Node.js decoder bundled with the plugin.
 Missing or unreadable usage fails budget verification. Without a limit, usage
 reporting remains best effort.
 
-When Deep discovery has finished at a cost stop and usage is verified, the scan
-retains a sealed report and unvalidated candidates as follow-up work. The saved
-report and the manifest's `scan.scope.limitations` record that validation was
-deferred. The manifest uses `scan.status: "failed"`, SARIF reports
-`executionSuccessful: false`, and the CLI emits `scan.failed` with
-`classification="cost_limit_exceeded"` and exits `2`. This is the same
-machine-readable stopped outcome used when the limit is reached before discovery
-finishes; retained findings remain available, but absent findings are
-inconclusive.
+When a Deep Scan exceeds its cost limit, the CLI emits `scan.failed` with
+`classification="cost_limit_exceeded"` and exits `2`. If discovery finished
+and usage is verified, the scan seals a report with the accepted findings and
+lists unvalidated candidates for follow-up. Both the report and the manifest's
+`scan.scope.limitations` identify the deferred validation. The manifest records
+`scan.status: "failed"` and SARIF records `executionSuccessful: false`.
+An empty findings list in a stopped scan is inconclusive.
 
 When a worker turn fails with a known cybersecurity policy refusal or an
 exhausted usage limit, Deep Scan stops retries and replacements, cancels active

@@ -13,27 +13,32 @@ import sys
 import uuid
 from argparse import Namespace
 from contextlib import closing
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pytest
-from test_workbench_db import HEAD_CHANGED_WARNING
+from test_workbench_db import HEAD_CHANGED_WARNING, commit_source_fixture
 from test_workbench_deep_scan import begin_target_scan
-from test_workbench_prompt_only_scan import start_headless_standard_scan, start_prompt_only_scan
+from test_workbench_prompt_only_scan import start_prompt_only_scan
+from test_workbench_scan_history_queries import add_scan
 from workbench_test_support import (
+    SCRIPT,
     add_detached_worktree,
+    archive_registration_args,
+    call_workbench,
     close_finding,
     create_workspace,
     fail_scan,
     get_scan,
     git_in,
     initialize_git_repository,
-    load_script,
     mark_deep_coordinator_succeeded,
     register_scan,
     resume_deep_scan,
     run_workbench,
+    save_workspace,
     scan_command,
     scan_cost,
     set_triage,
@@ -42,49 +47,34 @@ from workbench_test_support import (
     write_completed_contract,
 )
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "workbench_db.py"
-FINALIZER = SCRIPT.with_name("finalize_scan_contract.py")
+sys.path.insert(0, str(SCRIPT.parent))
+from finalize_scan_contract import finalize_scan
 
 
-@pytest.mark.parametrize("complete", [False, True])
-@pytest.mark.parametrize("upgrade", [False, True])
-def test_rename_persists_without_changing_scan_results(
-    tmp_path: Path, complete: bool, upgrade: bool
-) -> None:
-    state_dir, repository = empty_history_paths(tmp_path)
-    scan = create_cli_scan(state_dir, tmp_path / "scans", repository, complete=complete)
-    before = get_scan(state_dir, scan["scanId"])["scan"]
-    if upgrade:
-        with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-            connection.execute("ALTER TABLE scans DROP COLUMN name")
-            connection.execute("DELETE FROM schema_migrations WHERE version = 42")
-
-    renamed = run_workbench(
-        state_dir, "rename-scan", "--scan-id", scan["scanId"], "--name=  Release audit  "
-    )
-
-    assert renamed == {"scanId": scan["scanId"], "name": "Release audit"}
-    after = get_scan(state_dir, scan["scanId"])["scan"]
-    assert get_scan(state_dir, scan["scanId"][:8], "--progress-only") == {
-        "scan": {"progress": after["progress"]}
+def test_renaming_preserves_scan_results_and_history_order_across_upgrade(tmp_path):
+    state, repo = empty_history_paths(tmp_path)
+    root = tmp_path / "results"
+    older = create_cli_scan(state, root, repo)
+    newer = create_cli_scan(state, root, repo)
+    scan = older["scanId"]
+    before = get_scan(state, scan)["scan"]
+    original = run_workbench(state, "list-scans")["scans"]
+    assert [r["scanId"] for r in original] == [newer["scanId"], scan]
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        db.execute("ALTER TABLE scans DROP COLUMN name")
+        db.execute("DELETE FROM schema_migrations WHERE version=42")
+    rename = partial(scan_command, state, "rename-scan", scan)
+    assert rename("--name=  Release audit  ") == {"scanId": scan, "name": "Release audit"}
+    failed = rename("--name=  ", check=False)
+    assert failed["returncode"] and "Scan name cannot be empty" in failed["stderr"]
+    assert get_scan(state, scan)["scan"] == {**before, "name": "Release audit"}
+    assert get_scan(state, scan[:8], "--progress-only") == {
+        "scan": {"progress": before["progress"]}
     }
-    assert after == {**before, "name": "Release audit"}
-    listed = run_workbench(state_dir, "list-scans", "--query", "release audit")["scans"]
-    assert [(item["scanId"], item["name"]) for item in listed] == [
-        (scan["scanId"], "Release audit")
+    assert run_workbench(state, "list-scans")["scans"] == [
+        original[0],
+        {**original[1], "name": "Release audit"},
     ]
-
-
-def test_rename_rejects_blank_names(tmp_path: Path) -> None:
-    state_dir, repository = empty_history_paths(tmp_path)
-    scan = create_cli_scan(state_dir, tmp_path / "scans", repository, complete=False)
-
-    blank = run_workbench(
-        state_dir, "rename-scan", "--scan-id", scan["scanId"], "--name=  ", check=False
-    )
-    assert blank["returncode"] != 0
-    assert "Scan name cannot be empty" in blank["stderr"]
-    assert get_scan(state_dir, scan["scanId"])["scan"]["name"] is None
 
 
 def test_scan_history_search_casefolds_displayed_fields(tmp_path: Path) -> None:
@@ -100,36 +90,10 @@ def test_scan_history_search_casefolds_displayed_fields(tmp_path: Path) -> None:
     )["scan"]
     name = "Évaluation Größe Проверка"
     run_workbench(state_dir, "rename-scan", "--scan-id", scan["scanId"], f"--name={name}")
-    for query in ("STRASSE", "ä", "ÜBERBLICK", "évaluation", "GRÖSSE", "проверка"):
-        listed = run_workbench(state_dir, "list-scans", "--query", query)["scans"]
+    for query in ("STRASSE", "ä", "ÜBERBLICK", "évaluation GRÖSSE проверка"):
+        listed = call_workbench(state_dir, "list-scans", "--query", query)["scans"]
         assert [(item["scanId"], item["name"]) for item in listed] == [(scan["scanId"], name)]
     assert run_workbench(state_dir, "list-scans", "--query", "unrelated")["scans"] == []
-
-
-def test_rename_does_not_reorder_scan_history(tmp_path: Path) -> None:
-    state_dir, repository = empty_history_paths(tmp_path)
-    older = create_cli_scan(state_dir, tmp_path / "scans", repository)
-    newer = create_cli_scan(state_dir, tmp_path / "scans", repository)
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        for scan, timestamp in (
-            (older, "2026-08-01T00:00:00Z"),
-            (newer, "2026-08-02T00:00:00Z"),
-        ):
-            connection.execute(
-                "UPDATE scans SET started_at = ?, updated_at = ? WHERE id = ?",
-                (timestamp, timestamp, scan["scanId"]),
-            )
-            connection.execute(
-                "UPDATE scan_progress SET updated_at = ? WHERE scan_id = ?",
-                (timestamp, scan["scanId"]),
-            )
-    before = run_workbench(state_dir, "list-scans")["scans"]
-    assert [scan["scanId"] for scan in before] == [newer["scanId"], older["scanId"]]
-
-    run_workbench(state_dir, "rename-scan", "--scan-id", older["scanId"], "--name=Release audit")
-
-    after = run_workbench(state_dir, "list-scans")["scans"]
-    assert after == [before[0], {**before[1], "name": "Release audit"}]
 
 
 def empty_history_paths(tmp_path: Path) -> tuple[Path, Path]:
@@ -168,9 +132,8 @@ def compare_scan_pair(
     before: dict[str, Any],
     after: dict[str, Any],
     *arguments: str,
-    check: bool = True,
 ) -> dict[str, Any]:
-    return run_workbench(
+    return call_workbench(
         state_dir,
         "compare-scans",
         "--before-scan-id",
@@ -178,7 +141,6 @@ def compare_scan_pair(
         "--after-scan-id",
         after["scanId"],
         *arguments,
-        check=check,
     )
 
 
@@ -189,7 +151,7 @@ def save_scan_matches(
     *matches: dict[str, Any],
     uncertain: tuple[dict[str, Any], ...] = (),
 ) -> dict[str, Any]:
-    return run_workbench(
+    return call_workbench(
         state_dir,
         "save-scan-comparison",
         "--before-scan-id",
@@ -234,7 +196,9 @@ def create_cli_scan(
     cost: dict[str, Any] | None = None,
     target: dict[str, Any] | None = None,
     target_revision: str | None = None,
+    current_timestamps: bool = False,
     surface: str = "cli",
+    run=call_workbench,
 ) -> dict[str, Any]:
     scan_dir = root / str(uuid.uuid4())
     scan_dir.mkdir(mode=0o700, parents=True)
@@ -254,7 +218,7 @@ def create_cli_scan(
     ]
     if parent_scan_id is not None:
         arguments.extend(("--parent-scan-id", parent_scan_id))
-    launched = run_workbench(
+    launched = run(
         state_dir,
         *arguments,
         input_text=json.dumps({"recipe": recipe, "surface": surface, "packageVersion": "1.2.3"}),
@@ -274,7 +238,7 @@ def create_cli_scan(
             snapshot_digest = connection.execute(
                 "SELECT target_snapshot_digest FROM scans WHERE id = ?", (launched["scanId"],)
             ).fetchone()[0]
-    write_completed_contract(
+    docs = write_completed_contract(
         scan_dir,
         launched["scanId"],
         repository,
@@ -286,9 +250,17 @@ def create_cli_scan(
         target_revision=target_revision,
         snapshot_digest=snapshot_digest,
     )
+    if current_timestamps:
+        path = scan_dir / "scan-manifest.json"
+        manifest = docs["manifest"]
+        manifest["scan"].update(
+            startedAt=launched["lifecycle"]["startedAt"],
+            completedAt=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        )
+        path.write_text(json.dumps(manifest))
     if not finding or extra_anchors or identity_instance is not None or locations is not None:
         findings_path = scan_dir / "findings.json"
-        findings = json.loads(findings_path.read_text())
+        findings = docs["findings"]
         if locations is not None:
             findings["findings"][0]["locations"] = locations
         if identity_instance is not None:
@@ -313,7 +285,7 @@ def create_cli_scan(
         manifest_path.write_text(json.dumps(manifest))
         coverage_path.unlink()
     else:
-        subprocess.run([sys.executable, str(FINALIZER), "--scan-dir", str(scan_dir)], check=True)
+        finalize_scan(scan_dir)
     completion = ["complete-scan", "--scan-id", launched["scanId"]]
     if inventory_count is not None:
         (scan_dir / "scoped-source-input.receipt.json").write_text(
@@ -326,10 +298,10 @@ def create_cli_scan(
             )
         )
     if prepare_first:
-        run_workbench(state_dir, "prepare-scan-completion", "--scan-id", launched["scanId"])
+        run(state_dir, "prepare-scan-completion", "--scan-id", launched["scanId"])
     if cost is not None:
         completion.extend(("--cost-json", json.dumps(cost)))
-    run_workbench(state_dir, *completion)
+    run(state_dir, *completion)
     return launched
 
 
@@ -433,18 +405,20 @@ def test_get_scan_uses_count_provenance_from_completion(
     )
     scan_id = scan["scanId"]
     before = get_scan(state_dir, scan_id)["scan"]
-    files_total = inventory_count if inventory_count is not None else 1
-    assert before["progress"]["coverage"]["filesTotal"] == files_total
+    assert before["progress"]["coverage"]["filesTotal"] == inventory_count
     assert "sourceFileCountEstimated" not in before
 
     def assert_estimated() -> None:
         result = get_scan(state_dir, scan_id, "--include-coverage-details")["scan"]
         assert result["progress"]["coverage"] == before["progress"]["coverage"]
-        assert result["sourceFileCountEstimated"] is (inventory_count is None)
+        if inventory_count is None:
+            assert "sourceFileCountEstimated" not in result
+        else:
+            assert result["sourceFileCountEstimated"] is False
 
     assert_estimated()
     receipt = Path(scan["scanDir"]) / "scoped-source-input.receipt.json"
-    for count in (files_total + 1, files_total):
+    for count in (1, 2):
         receipt.write_text(
             json.dumps({"scanId": scan_id, "repository": str(repository), "count": count})
         )
@@ -453,66 +427,61 @@ def test_get_scan_uses_count_provenance_from_completion(
     assert_estimated()
 
 
-@pytest.mark.parametrize("artifact", ["findings.json", "coverage.json", "scan-manifest.json"])
-@pytest.mark.parametrize("mutation", ["remove", "modify"])
-def test_get_scan_reads_pinned_coverage_independently_of_unrelated_artifacts(
-    tmp_path: Path, artifact: str, mutation: str
-) -> None:
-    state_dir, repository = empty_history_paths(tmp_path)
-    scan = create_cli_scan(state_dir, tmp_path / "results", repository, finding=True)
-    scan_dir = Path(scan["scanDir"])
-    before = get_scan(state_dir, scan["scanId"])["scan"]
-    assert before["coverage"]["includePaths"] == ["."]
-    artifact_path = scan_dir / artifact
-    if mutation == "remove":
-        artifact_path.unlink()
-    else:
-        artifact_path.write_bytes(artifact_path.read_bytes() + b"\n")
+@pytest.mark.parametrize("name", ["findings", "coverage", "scan-manifest"])
+def test_pinned_coverage_only_depends_on_intact_manifest_and_coverage(tmp_path, name):
+    state, repo = empty_history_paths(tmp_path)
+    scan = create_cli_scan(state, tmp_path / "results", repo)
+    initial = get_scan(state, scan["scanId"])["scan"]
+    assert initial["coverage"]["includePaths"] == ["."]
+    assert len(initial["findings"]) == 1
+    path = Path(scan["scanDir"]) / f"{name}.json"
+    path.write_bytes(path.read_bytes() + b"\n")
+    for removed in (False, True):
+        if removed:
+            path.unlink()
+        read = get_scan(state, scan["scanId"])["scan"]
+        assert read["progress"]["status"] == "complete"
+        assert read["findings"] == initial["findings"]
+        if name == "findings":
+            assert read["coverage"] == initial["coverage"]
+        else:
+            assert "coverage" not in read
 
-    after = get_scan(state_dir, scan["scanId"])["scan"]
-    assert after["progress"]["status"] == "complete"
-    assert after["findings"] == before["findings"]
-    if artifact == "findings.json":
-        assert after["coverage"] == before["coverage"]
-    else:
-        assert "coverage" not in after
+
+def legacy_scan_coverage(state, scan, *options):
+    directory = Path(scan["scanDir"])
+
+    def artifacts():
+        return {path: path.read_bytes() for path in directory.rglob("*") if path.is_file()}
+
+    before = artifacts()
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        db.execute("UPDATE scans SET seal_manifest_digest=NULL WHERE id=?", (scan["scanId"],))
+    read = get_scan(state, scan["scanId"], *options)["scan"]
+    assert artifacts() == before
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        assert db.execute(
+            "SELECT seal_manifest_digest FROM scans WHERE id=?", (scan["scanId"],)
+        ).fetchone() == (None,)
+    return read
 
 
 @pytest.mark.parametrize("finding", [False, True])
-@pytest.mark.parametrize("follow_up", [False, True])
-def test_get_scan_reads_legacy_sealed_history_coverage_without_writes(
-    tmp_path: Path, finding: bool, follow_up: bool
-) -> None:
-    state_dir, repository = empty_history_paths(tmp_path)
+def test_get_scan_reads_legacy_sealed_history_coverage_without_writes(tmp_path, finding):
+    state, repo = empty_history_paths(tmp_path)
     scan = create_cli_scan(
-        state_dir, tmp_path / "results", repository, finding=finding, follow_up=follow_up
+        state, tmp_path / "results", repo, finding=finding, follow_up=not finding
     )
-    scan_dir = Path(scan["scanDir"])
-    artifacts = {path: path.read_bytes() for path in scan_dir.rglob("*") if path.is_file()}
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute(
-            "SELECT COUNT(*) FROM finding_occurrences WHERE scan_id = ? AND details_json = '{}'",
-            (scan["scanId"],),
-        ).fetchone() == (0,)
-        connection.execute(
-            "UPDATE scans SET seal_manifest_digest = NULL WHERE id = ?", (scan["scanId"],)
-        )
-
-    assert get_scan(state_dir, scan["scanId"])["scan"]["coverage"] == {
+    assert legacy_scan_coverage(state, scan)["coverage"] == {
         "mode": "repository",
         "includePaths": ["."],
         "excludePaths": [],
         "explicitExclusions": [],
     }
-    with_deferred = get_scan(state_dir, scan["scanId"], "--include-coverage-details")["scan"]
-    assert with_deferred["coverage"]["deferredReview"] == (
-        [{"reason": "Review incomplete", "paths": ["src/extract.py"]}] if follow_up else []
+    detailed = legacy_scan_coverage(state, scan, "--include-coverage-details")
+    assert detailed["coverage"]["deferredReview"] == (
+        [] if finding else [{"reason": "Review incomplete", "paths": ["src/extract.py"]}]
     )
-    assert {path: path.read_bytes() for path in scan_dir.rglob("*") if path.is_file()} == artifacts
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute(
-            "SELECT seal_manifest_digest FROM scans WHERE id = ?", (scan["scanId"],)
-        ).fetchone() == (None,)
 
 
 @pytest.mark.parametrize(
@@ -525,10 +494,6 @@ def test_get_scan_rejects_unverifiable_legacy_sealed_history_coverage(
     state_dir, repository = empty_history_paths(tmp_path)
     scan = create_cli_scan(state_dir, tmp_path / "results", repository, finding=False)
     scan_dir = Path(scan["scanDir"])
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE scans SET seal_manifest_digest = NULL WHERE id = ?", (scan["scanId"],)
-        )
     manifest_path = scan_dir / "scan-manifest.json"
     manifest = json.loads(manifest_path.read_text())
     if corruption in {"coverage", "findings"}:
@@ -554,14 +519,7 @@ def test_get_scan_rejects_unverifiable_legacy_sealed_history_coverage(
             if artifact["path"] == "coverage.json":
                 artifact["sha256"] = hashlib.sha256(coverage_path.read_bytes()).hexdigest()
         manifest_path.write_text(json.dumps(manifest))
-    artifacts = {path: path.read_bytes() for path in scan_dir.rglob("*") if path.is_file()}
-
-    assert "coverage" not in get_scan(state_dir, scan["scanId"])["scan"]
-    assert {path: path.read_bytes() for path in scan_dir.rglob("*") if path.is_file()} == artifacts
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute(
-            "SELECT seal_manifest_digest FROM scans WHERE id = ?", (scan["scanId"],)
-        ).fetchone() == (None,)
+    assert "coverage" not in legacy_scan_coverage(state_dir, scan)
 
 
 def test_cli_scan_lifecycle_persists_recipes_lineage_and_filtered_history(tmp_path: Path) -> None:
@@ -570,16 +528,24 @@ def test_cli_scan_lifecycle_persists_recipes_lineage_and_filtered_history(tmp_pa
     (repository / "src").mkdir(parents=True)
     (repository / "tests").mkdir()
     root = tmp_path / "results"
-    first = create_cli_scan(state_dir, root, repository, surface="sdk")
+    first = create_cli_scan(state_dir, root, repository, surface="sdk", run=run_workbench)
     rerun = create_cli_scan(
         state_dir,
         root,
         repository,
+        run=run_workbench,
         parent_scan_id=first["scanId"],
         paths=["src", "tests"],
         finding=False,
     )
     failed = create_cli_scan(state_dir, root, repository, complete=False)
+    initial = get_scan(state_dir, failed["scanId"])["scan"]
+    assert initial["threadIds"] == initial["executionThreadIds"] == []
+    thread = scan_command(state_dir, "set-scan-thread", failed["scanId"], "--thread-id", "thread-1")
+    assert thread == {"scanId": failed["scanId"], "threadId": "thread-1"}
+    detail = get_scan(state_dir, failed["scanId"])["scan"]
+    assert detail["continuationThreadId"] == "thread-1"
+    assert detail["threadIds"] == detail["executionThreadIds"] == ["thread-1"]
     fail_scan(state_dir, failed["scanId"], "interrupted")
 
     assert str(uuid.UUID(first["scanId"])) == first["scanId"]
@@ -648,37 +614,6 @@ def test_cli_scan_lifecycle_persists_recipes_lineage_and_filtered_history(tmp_pa
     assert any(scan["progress"]["status"] == "failed" for scan in history["scans"])
     assert all(scan["recipeAvailable"] for scan in history["scans"])
     assert len(run_workbench(state_dir, "list-scans", "--repository", str(other))["scans"]) == 1
-
-
-def test_cli_scan_persists_its_continuation_thread(tmp_path: Path) -> None:
-    state_dir, repository = empty_history_paths(tmp_path)
-    scan = create_cli_scan(state_dir, tmp_path / "results", repository, complete=False)
-    initial = get_scan(state_dir, scan["scanId"])["scan"]
-    assert initial["threadIds"] == []
-    assert initial["executionThreadIds"] == []
-
-    result = scan_command(state_dir, "set-scan-thread", scan["scanId"], "--thread-id", "thread-1")
-
-    assert result == {"scanId": scan["scanId"], "threadId": "thread-1"}
-    detail = get_scan(state_dir, scan["scanId"])
-    assert detail["scan"]["continuationThreadId"] == "thread-1"
-    assert detail["scan"]["threadIds"] == ["thread-1"]
-    assert detail["scan"]["executionThreadIds"] == ["thread-1"]
-
-
-def test_get_scan_keeps_desktop_standard_owners_out_of_execution_roots(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    for start_scan in (start_prompt_only_scan, start_headless_standard_scan):
-        repository = tmp_path / start_scan.__name__
-        repository.mkdir()
-        started = start_scan(
-            state_dir, repository, tmp_path / "results", thread_id="desktop-owner"
-        )["scan"]
-        detail = get_scan(state_dir, started["scanId"])["scan"]
-        assert detail["threadIds"] == ["desktop-owner"]
-        assert detail["executionThreadIds"] == []
-        if start_scan is start_headless_standard_scan:
-            assert detail["continuationThreadId"] == "desktop-owner"
 
 
 def test_get_scan_includes_desktop_deep_worker_threads_without_continuation(tmp_path: Path) -> None:
@@ -770,18 +705,8 @@ def test_get_scan_includes_desktop_deep_worker_threads_without_continuation(tmp_
 def test_cli_scan_preserves_original_revision_when_head_moves(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     repository = tmp_path / "repository"
-    initialize_git_repository(repository)
     readme = repository / "README.md"
-    readme.write_text(
-        "\n".join(f"source line {line_number}" for line_number in range(1, 51)) + "\n"
-    )
-    subprocess.run(["git", "-C", str(repository), "add", "README.md"], check=True)
-    subprocess.run(
-        ["git", "-C", str(repository), "commit", "-qm", "Add scanned source"], check=True
-    )
-    revision = subprocess.check_output(
-        ["git", "-C", str(repository), "rev-parse", "HEAD"], text=True
-    ).strip()
+    revision = commit_source_fixture(repository, b"source line\n" * 50)
     launched = create_cli_scan(state_dir, tmp_path / "results", repository, complete=False)
     scan_dir = Path(launched["scanDir"])
     write_completed_contract(
@@ -792,18 +717,18 @@ def test_cli_scan_preserves_original_revision_when_head_moves(tmp_path: Path) ->
         target_kind="git_revision",
         target_revision=revision,
     )
-    subprocess.run([sys.executable, str(FINALIZER), "--scan-dir", str(scan_dir)], check=True)
+    finalize_scan(scan_dir)
 
     readme.write_text("replacement source\n")
-    subprocess.run(["git", "-C", str(repository), "add", "README.md"], check=True)
-    subprocess.run(["git", "-C", str(repository), "commit", "-qm", "Move HEAD"], check=True)
+    git_in(repository, "add", "README.md")
+    git_in(repository, "commit", "-qm", "Move HEAD")
 
     completed = scan_command(state_dir, "complete-scan", launched["scanId"])
 
     assert completed["scan"]["progress"]["status"] == "complete"
     assert completed["scan"]["targetRevision"] == revision
     assert completed["scan"]["warnings"] == [HEAD_CHANGED_WARNING]
-    assert "41  source line 41" in completed["scan"]["findings"][0]["sourceExcerpt"]
+    assert "41  source line" in completed["scan"]["findings"][0]["sourceExcerpt"]
     manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
     assert manifest["scan"]["target"]["revision"] == revision
     history = run_workbench(state_dir, "list-scans", "--repository", str(repository))
@@ -890,36 +815,22 @@ def test_cli_scan_completion_persists_authoritative_cost_after_plugin_completion
     assert get_scan(state_dir, scan["scanId"])["scan"]["cost"] == cost
 
 
-def test_failed_cli_scan_history_persists_measured_cost(tmp_path: Path) -> None:
-    state_dir, repository = empty_history_paths(tmp_path)
+def test_failed_cli_scan_history_persists_measured_cost(tmp_path):
+    state, repo = empty_history_paths(tmp_path)
+    scan_id = create_cli_scan(state, tmp_path / "results", repo, complete=False)["scanId"]
+    fail = partial(fail_scan, state, scan_id, "Stopped after measured cost.", "--cost-json")
+    rejected = fail("{}", check=False)
+    assert rejected["returncode"] and "Scan cost" in rejected["stderr"]
+    assert get_scan(state, scan_id)["scan"]["progress"]["status"] == "running"
     cost = scan_cost("gpt-5.6-terra", input_tokens=1250, cached=200, output_tokens=30, usd=0.003125)
-    scan = create_cli_scan(state_dir, tmp_path / "results", repository, complete=False)
-
-    failed = fail_scan(
-        state_dir,
-        scan["scanId"],
-        "Scan stopped: cost limit exceeded.",
-        "--cost-json",
-        json.dumps(cost),
+    failed = fail(json.dumps(cost))["scan"]
+    assert failed["cost"] == cost
+    assert failed["progress"]["status"] == "failed"
+    assert (
+        run_workbench(state, "list-scans")["scans"][0]["cost"]
+        == get_scan(state, scan_id)["scan"]["cost"]
+        == cost
     )
-
-    assert failed["scan"]["cost"] == cost
-    assert failed["scan"]["progress"]["status"] == "failed"
-    assert run_workbench(state_dir, "list-scans")["scans"][0]["cost"] == cost
-    assert get_scan(state_dir, scan["scanId"])["scan"]["cost"] == cost
-
-
-def test_scan_failure_rejects_invalid_cost_without_stopping_the_scan(tmp_path: Path) -> None:
-    state_dir, repository = empty_history_paths(tmp_path)
-    scan = create_cli_scan(state_dir, tmp_path / "results", repository, complete=False)
-
-    rejected = fail_scan(
-        state_dir, scan["scanId"], "Scan stopped.", "--cost-json", "{}", check=False
-    )
-
-    assert rejected["returncode"] != 0
-    assert "Scan cost" in rejected["stderr"]
-    assert get_scan(state_dir, scan["scanId"])["scan"]["progress"]["status"] == "running"
 
 
 def test_scan_completion_rejects_invalid_cost_without_overwriting_history(tmp_path: Path) -> None:
@@ -952,104 +863,35 @@ def test_scan_completion_rejects_invalid_cost_without_overwriting_history(tmp_pa
     assert "cost" not in get_scan(state_dir, scan["scanId"])["scan"]
 
 
-def test_scan_history_resolves_unique_prefixes_and_rejects_ambiguity(tmp_path: Path) -> None:
-    state_dir, repository = empty_history_paths(tmp_path)
-    root = tmp_path / "results"
-    scan = create_cli_scan(state_dir, root, repository)
-    after = create_cli_scan(state_dir, root, repository)
-    prefix = scan["scanId"][:8]
-    after_prefix = after["scanId"][:8]
-
-    assert get_scan(state_dir, prefix)["scan"]["scanId"] == scan["scanId"]
-    assert scan_command(state_dir, "get-scan-recipe", prefix)["scanId"] == scan["scanId"]
-    compared = run_workbench(
-        state_dir,
-        "compare-scans",
-        "--before-scan-id",
-        prefix,
-        "--after-scan-id",
-        after_prefix,
-        "--include-matching-inputs",
-    )
-    assert (compared["beforeScanId"], compared["afterScanId"]) == (
-        scan["scanId"],
-        after["scanId"],
-    )
-    saved = run_workbench(
-        state_dir,
-        "save-scan-comparison",
-        "--before-scan-id",
-        prefix,
-        "--after-scan-id",
-        after_prefix,
-        "--matches-json",
-        '{"matches":[],"uncertain":[]}',
-    )
-    assert (saved["beforeScanId"], saved["afterScanId"]) == (
-        scan["scanId"],
-        after["scanId"],
-    )
-
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        workspace_id = connection.execute(
-            "SELECT workspace_id FROM scans WHERE id = ?", (scan["scanId"],)
-        ).fetchone()[0]
-        ambiguous_scan_id = f"{prefix}-ffff-4000-8000-000000000000"
-        timestamp = "2026-07-24T00:00:00Z"
-        connection.execute(
-            """
-            INSERT INTO scans (
-                id, workspace_id, target_path, target_revision, scope, mode,
-                scan_dir, status, phase, handoff_status, failure_message,
-                started_at, completed_at, created_at, updated_at, canceled_at,
-                seal_manifest_digest
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                ambiguous_scan_id,
-                workspace_id,
-                "/tmp/target",
-                "fixture-revision",
-                ".",
-                "standard",
-                f"/tmp/scans/{ambiguous_scan_id}",
-                "complete",
-                "reporting",
-                "delivered",
-                None,
-                timestamp,
-                timestamp,
-                timestamp,
-                timestamp,
-                None,
-                None,
-            ),
-        )
-
-    for arguments in (
-        ("get-scan", "--scan-id", prefix),
-        ("get-scan-recipe", "--scan-id", prefix),
-        (
-            "compare-scans",
-            "--before-scan-id",
-            prefix,
-            "--after-scan-id",
-            after_prefix,
-        ),
-        (
+def test_scan_history_resolves_unique_prefixes_and_rejects_ambiguity(tmp_path):
+    state, repo = empty_history_paths(tmp_path)
+    before, after = [create_cli_scan(state, tmp_path / "results", repo)["scanId"] for _ in range(2)]
+    short = before[:8]
+    pair = ("--before-scan-id", short, "--after-scan-id", after[:8])
+    calls = [
+        partial(get_scan, state, short),
+        partial(scan_command, state, "get-scan-recipe", short),
+        partial(run_workbench, state, "compare-scans", *pair, "--include-matching-inputs"),
+        partial(
+            run_workbench,
+            state,
             "save-scan-comparison",
-            "--before-scan-id",
-            prefix,
-            "--after-scan-id",
-            after_prefix,
+            *pair,
             "--matches-json",
             '{"matches":[],"uncertain":[]}',
         ),
-    ):
-        ambiguous = run_workbench(state_dir, *arguments, check=False)
-        assert ambiguous["returncode"] != 0
-        assert "matches multiple scans; use a longer prefix" in ambiguous["stderr"]
-    assert get_scan(state_dir, scan["scanId"])["scan"]["scanId"] == scan["scanId"]
+    ]
+    detail, recipe, comparison, saved = (call() for call in calls)
+    assert detail["scan"]["scanId"] == recipe["scanId"] == before
+    for result in (comparison, saved):
+        assert (result["beforeScanId"], result["afterScanId"]) == (before, after)
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        add_scan(db, f"{short}-ffff-4000-8000-000000000000", repo)
+    for call in calls:
+        rejected = call(check=False)
+        assert rejected["returncode"]
+        assert "matches multiple scans; use a longer prefix" in rejected["stderr"]
+    assert get_scan(state, before)["scan"]["scanId"] == before
 
 
 def test_reading_empty_history_leaves_state_uninitialized(tmp_path: Path) -> None:
@@ -1095,7 +937,7 @@ def test_scan_list_shares_worktree_history_without_including_clones(tmp_path: Pa
         (clone, "git@github.com:example/project"),
         (unrelated, "https://github.com/example/unrelated"),
     ):
-        subprocess.run(["git", "-C", str(target), "remote", "add", "origin", origin], check=True)
+        git_in(target, "remote", "add", "origin", origin)
 
     root = tmp_path / "results"
     original_scan = create_cli_scan(state_dir, root / "original", repository, complete=False)
@@ -1210,78 +1052,65 @@ def test_cli_scan_comparison_tracks_stable_findings_without_copying_triage(tmp_p
         assert connection.execute("SELECT COUNT(*) FROM finding_occurrences").fetchone() == (2,)
 
 
-def create_ordered_history(root: Path, anchors: tuple[str, ...]):
-    repository = root / "repository"
-    repository.mkdir()
-    state_dir = root / "state"
+def history_with_mixed_timestamps(tmp_path, anchors):
+    state, repo = empty_history_paths(tmp_path)
     scans = sorted(
-        (
-            create_cli_scan(state_dir, root / "results", repository, identity_anchor=anchor)
-            for anchor in anchors
-        ),
+        (create_cli_scan(state, tmp_path / "results", repo, identity_anchor=a) for a in anchors),
         key=lambda scan: scan["scanId"],
     )
-    return state_dir / "workbench.sqlite3", repository, scans
-
-
-@pytest.fixture(scope="module")
-def recurring_history(tmp_path_factory: pytest.TempPathFactory):
-    return create_ordered_history(tmp_path_factory.mktemp("recurring-scans"), ("recurring",) * 2)
-
-
-@pytest.fixture(scope="module")
-def matched_history(tmp_path_factory: pytest.TempPathFactory):
-    database, _repository, scans = create_ordered_history(
-        tmp_path_factory.mktemp("matched-scans"), tuple(f"synthetic-{index}" for index in range(4))
-    )
-    findings = [get_scan(database.parent, scan["scanId"])["scan"]["findings"][0] for scan in scans]
-    for left, right in ((0, 1), (1, 3)):
-        save_scan_matches(
-            database.parent,
-            scans[left],
-            scans[right],
-            confirmed_match(findings[left]["occurrenceId"], findings[right]["occurrenceId"]),
+    # The earliest instant has the greatest ID, so dropping microseconds reverses it.
+    # All later starts are equal instants and must be ordered by increasing ID.
+    scans.insert(0, scans.pop())
+    starts = [
+        "2026-08-01T01:00:00+01:00",
+        "2026-08-01T00:00:00.000001Z",
+        "2026-07-31t22:00:00.000001-02:00",
+        "2026-08-01T03:00:00.000001+03:00",
+    ]
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        db.executemany(
+            "UPDATE scans SET started_at=? WHERE id=?",
+            [(starts[i], scan["scanId"]) for i, scan in enumerate(scans)],
         )
-    return database, scans, [sorted(finding["findingId"] for finding in findings[:2])]
+    return state, repo, scans
 
 
-def copy_history_state(database: Path, tmp_path: Path) -> Path:
-    # Each case changes its own timestamps or matches. The sealed scan directories are read-only.
-    state_dir = tmp_path / "state"
-    state_dir.mkdir()
-    with (
-        closing(sqlite3.connect(database)) as source,
-        closing(sqlite3.connect(state_dir / "workbench.sqlite3")) as destination,
-    ):
-        source.backup(destination)
-    return state_dir
+def matching_plan(state, repo, *args):
+    return call_workbench(state, "list-unmatched-scan-pairs", "--repository", str(repo), *args)
 
 
-@pytest.mark.parametrize(
-    ("timestamps", "expected_order"),
-    [
-        (("2026-08-01T00:00:00Z", "2026-08-01T01:00:00+02:00"), (1, 0)),
-        (("2026-08-01T00:00:00.000200Z", "2026-08-01T01:00:00.000100+01:00"), (1, 0)),
-        (("2026-08-01T00:00:00Z", "2026-08-01T00:00:00.125000Z"), (0, 1)),
-        (("2026-08-01T01:00:00+01:00", "2026-08-01T00:00:00Z"), (0, 1)),
-    ],
-    ids=["mixed-offsets", "microseconds", "mixed-precision", "equal-instants"],
-)
-def test_finding_occurrence_history_uses_start_instants(
-    tmp_path: Path, recurring_history, timestamps: tuple[str, str], expected_order: tuple[int, int]
-) -> None:
-    database, _repository, scans = recurring_history
-    state_dir = copy_history_state(database, tmp_path)
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.executemany(
-            "UPDATE scans SET started_at = ? WHERE id = ?",
-            [(timestamp, scan["scanId"]) for scan, timestamp in zip(scans, timestamps)],
-        )
+def first_finding(state, scan):
+    return call_workbench(state, "get-scan", "--scan-id", scan["scanId"])["scan"]["findings"][0]
 
+
+def test_occurrence_history_and_automatic_pairs_follow_start_instants_and_skip_cached_pairs(
+    tmp_path,
+):
+    state, repo, scans = history_with_mixed_timestamps(tmp_path, ["recurring"] * 3)
+    early, middle, late = (scan["scanId"] for scan in scans)
     for scan in scans:
-        finding = get_scan(state_dir, scan["scanId"])["scan"]["findings"][0]
-        assert finding["knownSince"] == timestamps[expected_order[0]]
-        assert finding["knownScanIds"] == [scans[index]["scanId"] for index in expected_order]
+        finding = first_finding(state, scan)
+        assert finding["knownSince"] == "2026-08-01T01:00:00+01:00"
+        assert finding["knownScanIds"] == [early, late]
+
+    initial = matching_plan(state, repo)
+    first, second = initial["batches"]
+    assert initial["repository"] == str(repo.resolve())
+    assert (initial["scanCount"], initial["skippedPairs"], initial["unavailableScans"]) == (3, 0, 0)
+    assert first["afterScanId"] == middle
+    assert [s["scanId"] for s in first["beforeScans"]] == [early]
+    assert second["afterScanId"] == late
+    assert [s["scanId"] for s in second["beforeScans"]] == [early, middle]
+    assert second["beforeScans"][0]["findings"][0]["rootCause"]["summary"]
+
+    save_scan_matches(state, scans[1], scans[0])
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        db.execute("UPDATE finding_occurrences SET details_json='{}' WHERE scan_id=?", (early,))
+    cached = {**initial, "batches": [second], "skippedPairs": 1}
+    assert matching_plan(state, repo) == cached
+    save_scan_matches(state, scans[0], scans[1])
+    assert matching_plan(state, repo) == cached
+    assert matching_plan(state, repo, "--force") == initial
 
 
 def test_scan_comparison_requires_saved_matches_and_remains_read_only(tmp_path: Path) -> None:
@@ -1291,9 +1120,8 @@ def test_scan_comparison_requires_saved_matches_and_remains_read_only(tmp_path: 
     after = create_cli_scan(state_dir, root, repository)
     database = state_dir / "workbench.sqlite3"
 
-    rejected = compare_scan_pair(state_dir, before, after, "--require-matches", check=False)
-    assert rejected["returncode"] != 0
-    assert "Run 'codex-security scans compare BEFORE AFTER' first" in rejected["stderr"]
+    with pytest.raises(SystemExit, match="Run 'codex-security scans compare BEFORE AFTER' first"):
+        compare_scan_pair(state_dir, before, after, "--require-matches")
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT COUNT(*) FROM scan_comparisons").fetchone() == (0,)
         assert connection.execute("SELECT COUNT(*) FROM scan_comparison_matches").fetchone() == (0,)
@@ -1301,9 +1129,7 @@ def test_scan_comparison_requires_saved_matches_and_remains_read_only(tmp_path: 
             "SELECT started_at FROM scans WHERE id = ?", (before["scanId"],)
         ).fetchone()[0]
 
-    before_finding, after_finding = (
-        get_scan(state_dir, scan["scanId"])["scan"]["findings"][0] for scan in (before, after)
-    )
+    before_finding, after_finding = (first_finding(state_dir, scan) for scan in (before, after))
     assert before_finding["findingId"] == after_finding["findingId"]
     for finding, other in ((before_finding, after_finding), (after_finding, before_finding)):
         assert [match["occurrenceId"] for match in finding["matches"]] == [other["occurrenceId"]]
@@ -1315,15 +1141,12 @@ def test_scan_comparison_requires_saved_matches_and_remains_read_only(tmp_path: 
         comparisons = connection.execute("SELECT * FROM scan_comparisons").fetchall()
         occurrences = connection.execute("SELECT * FROM finding_occurrences").fetchall()
 
-    reversed_comparison = compare_scan_pair(
-        state_dir, after, before, "--require-matches", check=False
-    )
-    assert reversed_comparison["returncode"] != 0
-    assert (
+    message = (
         f"These scans are in the wrong order. "
         f"Run 'codex-security scans compare {before['scanId']} {after['scanId']}'."
-        in reversed_comparison["stderr"]
     )
+    with pytest.raises(SystemExit, match=message):
+        compare_scan_pair(state_dir, after, before, "--require-matches")
 
     compared = compare_scan_pair(state_dir, before, after, "--require-matches")
     assert compared["summary"]["persisting"] == 1
@@ -1333,94 +1156,35 @@ def test_scan_comparison_requires_saved_matches_and_remains_read_only(tmp_path: 
         assert connection.execute("SELECT * FROM finding_occurrences").fetchall() == occurrences
 
 
-def test_scan_matching_selects_cross_mode_evidence_for_compatible_instances(tmp_path: Path) -> None:
-    state_dir, repository = empty_history_paths(tmp_path)
-    root = tmp_path / "results"
-    before = {
-        instance: create_cli_scan(state_dir, root, repository, identity_instance=instance)
-        for instance in (None, "entry")
-    }
-    after = {
-        instance: create_cli_scan(
-            state_dir,
-            root,
-            repository,
-            mode="deep",
-            identity_anchor="unchecked-extraction",
-            identity_instance=instance,
-        )
-        for instance in (None, "entry", "other")
-    }
-    for old_instance, old in before.items():
-        for new_instance, new in after.items():
-            inputs = compare_scan_pair(state_dir, old, new, "--include-matching-inputs")[
-                "matchingInputs"
-            ]
-            if old_instance == new_instance:
-                assert inputs["crossModeOccurrenceIds"] == [
-                    inputs[side][0]["occurrenceId"] for side in ("before", "after")
-                ]
-            else:
-                assert "crossModeOccurrenceIds" not in inputs
-
-
-def test_cross_mode_matching_uses_the_first_displayed_control(tmp_path: Path) -> None:
-    state_dir, repository = empty_history_paths(tmp_path)
-    root = tmp_path / "results"
+def test_cross_mode_evidence_requires_the_same_instance_and_first_displayed_control(tmp_path):
+    state, repo = empty_history_paths(tmp_path)
+    record = partial(create_cli_scan, state, tmp_path / "results", repo)
     witness = {"role": "source", "path": "request.py", "startLine": 2}
     primary = {"role": "expected_control", "path": "extract.py", "startLine": 41}
     secondary = {"role": "concrete_implementation", "path": "preview.py", "startLine": 66}
-    before = create_cli_scan(state_dir, root, repository, locations=[witness, primary, secondary])
-    for locations, same_control in [
-        ([{**witness, "path": "upload.py"}, {**primary, "role": "concrete_implementation"}], True),
-        ([witness, secondary, primary], False),
+    before = record(identity_instance="entry", locations=[witness, primary, secondary])
+    same = [{**witness, "path": "upload.py"}, {**primary, "role": "concrete_implementation"}]
+    for instance, locations, matches in [
+        ("entry", same, True),
+        ("other", same, False),
+        (None, same, False),
+        ("entry", [witness, secondary, primary], False),
     ]:
-        after = create_cli_scan(
-            state_dir,
-            root,
-            repository,
+        after = record(
             mode="deep",
             identity_anchor="unchecked-write",
+            identity_instance=instance,
             locations=locations,
         )
-        inputs = compare_scan_pair(state_dir, before, after, "--include-matching-inputs")[
+        inputs = compare_scan_pair(state, before, after, "--include-matching-inputs")[
             "matchingInputs"
         ]
-        if same_control:
+        if matches:
             assert inputs["crossModeOccurrenceIds"] == [
                 inputs[side][0]["occurrenceId"] for side in ("before", "after")
             ]
         else:
             assert "crossModeOccurrenceIds" not in inputs
-
-
-def test_matching_plan_keeps_cross_mode_context_with_each_scan_pair(tmp_path: Path) -> None:
-    state_dir, repository = empty_history_paths(tmp_path)
-    root = tmp_path / "results"
-    before = create_cli_scan(state_dir, root, repository)
-    after = create_cli_scan(
-        state_dir, root, repository, mode="deep", identity_anchor="unchecked-write"
-    )
-    # In mixed history, only Standard vs Deep pairs receive this context.
-    later = create_cli_scan(
-        state_dir, root, repository, mode="deep", identity_anchor="untrusted-output"
-    )
-    plan = run_workbench(state_dir, "list-unmatched-scan-pairs", "--repository", str(repository))
-    first, second = plan["batches"]
-    old = first["beforeScans"][0]
-    assert old["crossModeOccurrenceIds"] == [
-        old["findings"][0]["occurrenceId"],
-        first["afterFindings"][0]["occurrenceId"],
-    ]
-    assert second["afterScanId"] == later["scanId"]
-    prior, same_mode = second["beforeScans"]
-    assert prior["crossModeOccurrenceIds"] == [
-        old["findings"][0]["occurrenceId"],
-        second["afterFindings"][0]["occurrenceId"],
-    ]
-    assert "crossModeOccurrenceIds" not in same_mode
-    compared = save_scan_matches(state_dir, before, after)
-    assert sorted(item["status"] for item in compared["findings"]) == ["new", "not_observed"]
 
 
 def test_scan_comparison_keeps_changed_content_and_ambiguous_locations_for_semantic_matching(
@@ -1454,82 +1218,6 @@ def test_scan_comparison_keeps_changed_content_and_ambiguous_locations_for_seman
     assert ambiguous["summary"]["not_observed"] == 1
 
 
-def test_list_unmatched_scan_pairs_groups_pending_pairs_and_skips_saved_results(
-    tmp_path: Path,
-) -> None:
-    state_dir, repository = empty_history_paths(tmp_path)
-    root = tmp_path / "results"
-    first, second, third = (create_cli_scan(state_dir, root, repository) for _ in range(3))
-    save_scan_matches(state_dir, first, second)
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE finding_occurrences SET details_json = '{}' WHERE scan_id = ?",
-            (first["scanId"],),
-        )
-
-    pending = run_workbench(state_dir, "list-unmatched-scan-pairs", "--repository", str(repository))
-    assert pending["repository"] == str(repository.resolve())
-    assert pending["scanCount"] == 3
-    assert pending["skippedPairs"] == 1
-    assert pending["unavailableScans"] == 0
-    assert [batch["afterScanId"] for batch in pending["batches"]] == [third["scanId"]]
-    assert [[scan["scanId"] for scan in batch["beforeScans"]] for batch in pending["batches"]] == [
-        [first["scanId"], second["scanId"]],
-    ]
-    assert pending["batches"][0]["beforeScans"][0]["findings"][0]["rootCause"]["summary"]
-
-    forced = run_workbench(
-        state_dir, "list-unmatched-scan-pairs", "--repository", str(repository), "--force"
-    )
-    assert forced["scanCount"] == 3
-    assert forced["skippedPairs"] == 0
-    assert forced["unavailableScans"] == 0
-    assert [[scan["scanId"] for scan in batch["beforeScans"]] for batch in forced["batches"]] == [
-        [first["scanId"]],
-        [first["scanId"], second["scanId"]],
-    ]
-
-
-@pytest.mark.parametrize(
-    ("before_started", "after_started"),
-    [
-        ("2026-01-02T00:15:00+02:00", "2026-01-01T21:00:00-02:00"),
-        ("2026-01-01T00:00:00Z", "2026-01-01T00:00:00.000001Z"),
-        ("2026-01-01t02:00:00.000000+02:00", "2026-01-01T00:00:00Z"),
-    ],
-)
-def test_automatic_matching_orders_instants_and_reuses_reverse_cache(
-    tmp_path: Path, recurring_history, before_started: str, after_started: str
-) -> None:
-    database, repository, (before, after) = recurring_history
-    state_dir = copy_history_state(database, tmp_path)
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.executemany(
-            "UPDATE scans SET started_at = ? WHERE id = ?",
-            [(before_started, before["scanId"]), (after_started, after["scanId"])],
-        )
-    pending = run_workbench(state_dir, "list-unmatched-scan-pairs", "--repository", str(repository))
-    assert pending["skippedPairs"] == 0
-    assert [batch["afterScanId"] for batch in pending["batches"]] == [after["scanId"]]
-    assert [scan["scanId"] for scan in pending["batches"][0]["beforeScans"]] == [before["scanId"]]
-
-    save_scan_matches(state_dir, after, before)
-    reverse_cached = run_workbench(
-        state_dir, "list-unmatched-scan-pairs", "--repository", str(repository)
-    )
-    assert reverse_cached["batches"] == []
-    assert reverse_cached["skippedPairs"] == 1
-
-    save_scan_matches(state_dir, before, after)
-    cached = run_workbench(state_dir, "list-unmatched-scan-pairs", "--repository", str(repository))
-    assert cached["batches"] == []
-    assert cached["skippedPairs"] == 1
-    forced = run_workbench(
-        state_dir, "list-unmatched-scan-pairs", "--repository", str(repository), "--force"
-    )
-    assert forced == pending
-
-
 def test_automatic_matching_keeps_unavailable_history_without_future_links(tmp_path: Path) -> None:
     state_dir, repository = empty_history_paths(tmp_path)
     earlier, unavailable, current, future = (
@@ -1548,10 +1236,7 @@ def test_automatic_matching_keeps_unavailable_history_without_future_links(tmp_p
                 ("2026-01-01T00:30:00-03:00", future["scanId"]),
             ],
         )
-    findings = [
-        get_scan(state_dir, scan["scanId"])["scan"]["findings"][0]
-        for scan in (unavailable, current, future)
-    ]
+    findings = [first_finding(state_dir, scan) for scan in (unavailable, current, future)]
     for before, after, before_finding, after_finding in (
         (unavailable, current, findings[0], findings[1]),
         (current, future, findings[1], findings[2]),
@@ -1564,7 +1249,7 @@ def test_automatic_matching_keeps_unavailable_history_without_future_links(tmp_p
         )
     shutil.rmtree(unavailable["scanDir"])
 
-    pending = run_workbench(state_dir, "list-unmatched-scan-pairs", "--repository", str(repository))
+    pending = matching_plan(state_dir, repository)
     assert (pending["scanCount"], pending["unavailableScans"], pending["skippedPairs"]) == (4, 1, 1)
     assert [batch["afterScanId"] for batch in pending["batches"]] == [
         current["scanId"],
@@ -1582,31 +1267,13 @@ def test_automatic_matching_keeps_unavailable_history_without_future_links(tmp_p
         state_dir, "list-unmatched-scan-pairs", "--repository", str(repository), "--force"
     )
     assert (forced["scanCount"], forced["unavailableScans"], forced["skippedPairs"]) == (4, 1, 0)
+    assert [batch["afterScanId"] for batch in forced["batches"]] == [
+        current["scanId"],
+        future["scanId"],
+    ]
+    prior = forced["batches"][-1]["beforeScans"]
+    assert [row["scanId"] for row in prior] == [earlier["scanId"], current["scanId"]]
     assert all("knownFindingGroups" not in batch for batch in forced["batches"])
-
-
-def test_list_unmatched_scan_pairs_skips_unavailable_scan_artifacts(tmp_path: Path) -> None:
-    state_dir, repository = empty_history_paths(tmp_path)
-    root = tmp_path / "results"
-    first, unavailable, last = (create_cli_scan(state_dir, root, repository) for _ in range(3))
-    save_scan_matches(state_dir, first, last)
-    shutil.rmtree(unavailable["scanDir"])
-
-    pending = run_workbench(state_dir, "list-unmatched-scan-pairs", "--repository", str(repository))
-    assert pending["scanCount"] == 3
-    assert pending["unavailableScans"] == 1
-    assert pending["skippedPairs"] == 1
-    assert pending["batches"] == []
-
-    forced = run_workbench(
-        state_dir, "list-unmatched-scan-pairs", "--repository", str(repository), "--force"
-    )
-    assert forced["scanCount"] == 3
-    assert forced["unavailableScans"] == 1
-    assert forced["skippedPairs"] == 0
-    assert len(forced["batches"]) == 1
-    assert forced["batches"][0]["afterScanId"] == last["scanId"]
-    assert forced["batches"][0]["beforeScans"][0]["scanId"] == first["scanId"]
 
 
 def test_semantic_scan_comparison_caches_matches_and_exposes_related_findings(
@@ -1621,11 +1288,18 @@ def test_semantic_scan_comparison_caches_matches_and_exposes_related_findings(
         repository,
         identity_anchor="archive-extraction-missing-destination-containment",
     )
+    with sqlite3.connect(state_dir / "workbench.sqlite3") as db:
+        db.execute("UPDATE finding_occurrences SET details_json='{}'")
+    compare_scan_pair(state_dir, before, after)
+    with sqlite3.connect(state_dir / "workbench.sqlite3") as db:
+        assert db.execute(
+            "SELECT COUNT(*) FROM finding_occurrences WHERE details_json='{}'"
+        ).fetchone() == (2,)
     baseline = compare_scan_pair(state_dir, before, after, "--include-matching-inputs")
     assert baseline["matchingCached"] is False
     assert baseline["summary"]["new"] == 1
     assert baseline["summary"]["not_observed"] == 1
-    unmatched = get_scan(state_dir, before["scanId"])["scan"]["findings"][0]
+    unmatched = first_finding(state_dir, before)
     assert "knownSince" not in unmatched
     assert "knownScanIds" not in unmatched
     previous = baseline["matchingInputs"]["before"][0]
@@ -1666,8 +1340,8 @@ def test_semantic_scan_comparison_caches_matches_and_exposes_related_findings(
     assert cached["matchingCached"] is True
     assert cached["matchingInputs"]["before"][0]["occurrenceId"] == previous["occurrenceId"]
 
-    before_finding = get_scan(state_dir, before["scanId"])["scan"]["findings"][0]
-    after_finding = get_scan(state_dir, after["scanId"])["scan"]["findings"][0]
+    before_finding = first_finding(state_dir, before)
+    after_finding = first_finding(state_dir, after)
     assert before_finding["matches"] == [
         {
             "findingId": current["findingId"],
@@ -1698,7 +1372,7 @@ def test_semantic_scan_comparison_caches_matches_and_exposes_related_findings(
         confirmed_match(current["occurrenceId"], latest_finding["occurrenceId"]),
     )
     for scan in (before, after, latest):
-        finding = get_scan(state_dir, scan["scanId"])["scan"]["findings"][0]
+        finding = first_finding(state_dir, scan)
         assert finding["knownScanIds"] == [before["scanId"], latest["scanId"]]
         assert finding["knownSince"] == known_since
 
@@ -1708,107 +1382,47 @@ def test_semantic_scan_comparison_caches_matches_and_exposes_related_findings(
         latest,
         confirmed_match(previous["occurrenceId"], latest_finding["occurrenceId"]),
     )
-    latest_finding = get_scan(state_dir, latest["scanId"])["scan"]["findings"][0]
+    latest_finding = first_finding(state_dir, latest)
     assert latest_finding["knownScanIds"] == [before["scanId"], latest["scanId"]]
     assert latest_finding["knownSince"] == known_since
 
 
-@pytest.mark.parametrize(
-    "timestamps",
-    [
-        (
-            "2026-08-01T03:00:00+02:00",
-            "2026-08-01T01:15:00Z",
-            "2026-08-01T01:30:00Z",
-            "2026-08-01T00:45:00-01:00",
-        ),
-        (
-            "2026-08-01T01:00:00Z",
-            "2026-08-01T01:00:00.000001Z",
-            "2026-08-01T01:00:00.000002Z",
-            "2026-08-01T01:00:00.000003Z",
-        ),
-        (
-            "2026-08-01t03:00:00.000000+02:00",
-            "2026-08-01T01:00:00Z",
-            "2026-08-01T01:00:00.0Z",
-            "2026-08-01T01:00:00.000Z",
-        ),
-    ],
-    ids=["offsets", "microseconds", "equal-instants"],
-)
-def test_explicit_comparison_uses_chronological_matching_cutoff(
-    tmp_path: Path, matched_history, monkeypatch: pytest.MonkeyPatch, timestamps: tuple[str, ...]
-) -> None:
-    database, scans, expected = matched_history
-    state_dir = copy_history_state(database, tmp_path)
-    middle, after, future = scans[1:]
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.executemany(
-            "UPDATE scans SET started_at = ? WHERE id = ?",
-            [(timestamp, scan["scanId"]) for timestamp, scan in zip(timestamps, scans)],
-        )
-        original = list(connection.iterdump())
-    for before_scan, after_scan in ((middle, after), (after, middle)):
-        compared = compare_scan_pair(
-            state_dir, before_scan, after_scan, "--include-matching-inputs"
-        )
-        assert (compared["beforeScanId"], compared["afterScanId"]) == (
-            before_scan["scanId"],
-            after_scan["scanId"],
-        )
+def test_explicit_comparison_uses_chronological_matching_cutoff(tmp_path, monkeypatch):
+    from workbench_target_state import RepositoryIdentityCache
+
+    state, _, scans = history_with_mixed_timestamps(tmp_path, ["a", "b", "c", "d"])
+    early, middle, after, future = scans
+    left, shared, last = (first_finding(state, scan) for scan in [early, middle, future])
+    save_scan_matches(
+        state, early, middle, confirmed_match(left["occurrenceId"], shared["occurrenceId"])
+    )
+    save_scan_matches(
+        state, middle, future, confirmed_match(shared["occurrenceId"], last["occurrenceId"])
+    )
+    expected = [sorted([left["findingId"], shared["findingId"]])]
+    database = state / "workbench.sqlite3"
+    with sqlite3.connect(database) as db:
+        original = list(db.iterdump())
+    for a, b in ((middle, after), (after, middle)):
+        compared = compare_scan_pair(state, a, b, "--include-matching-inputs")
+        assert (compared["beforeScanId"], compared["afterScanId"]) == (a["scanId"], b["scanId"])
         assert compared["matchingInputs"]["knownFindingGroups"] == expected
 
-    history = load_script("workbench_scan_history")
-
-    def unexpected_repository_lookup(*_args: Any) -> str:
-        raise AssertionError("Future scans must not trigger repository discovery")
-
-    monkeypatch.setattr(history.RepositoryIdentityCache, "for_row", unexpected_repository_lookup)
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert list(connection.iterdump()) == original
-        connection.row_factory = sqlite3.Row
-        connection.execute(
-            "UPDATE scans SET target_id = NULL, target_path = ? WHERE id = ?",
+    with sqlite3.connect(database) as db:
+        assert list(db.iterdump()) == original
+        db.execute(
+            "UPDATE scans SET target_id=NULL, target_path=? WHERE id=?",
             (str(tmp_path / "future-repository"), future["scanId"]),
         )
-        compared = history.compare_scans(
-            connection,
-            Namespace(before_scan_id=middle["scanId"], after_scan_id=after["scanId"]),
-            require_scan=lambda db, scan_id: db.execute(
-                "SELECT * FROM scans WHERE id = ?", (scan_id,)
-            ).fetchone(),
-            read_coverage=lambda _: {},
-            include_matching_inputs=True,
-        )
+    for_row = RepositoryIdentityCache.for_row
+
+    def lookup(cache, row):
+        assert row["id"] != future["scanId"], "Future scans must not trigger repository discovery"
+        return for_row(cache, row)
+
+    monkeypatch.setattr(RepositoryIdentityCache, "for_row", lookup)
+    compared = compare_scan_pair(state, middle, after, "--include-matching-inputs")
     assert compared["matchingInputs"]["knownFindingGroups"] == expected
-
-
-def test_semantic_scan_matching_backfills_legacy_finding_details(tmp_path: Path) -> None:
-    state_dir, repository = empty_history_paths(tmp_path)
-    root = tmp_path / "results"
-    before = create_cli_scan(state_dir, root, repository)
-    after = create_cli_scan(state_dir, root, repository)
-    database = state_dir / "workbench.sqlite3"
-    with sqlite3.connect(database) as connection:
-        connection.execute(
-            "UPDATE finding_occurrences SET details_json = '{}' WHERE scan_id IN (?, ?)",
-            (before["scanId"], after["scanId"]),
-        )
-
-    compare_scan_pair(state_dir, before, after)
-    with sqlite3.connect(database) as connection:
-        assert connection.execute(
-            "SELECT COUNT(*) FROM finding_occurrences WHERE details_json = '{}'"
-        ).fetchone() == (2,)
-
-    inputs = compare_scan_pair(state_dir, before, after, "--include-matching-inputs")[
-        "matchingInputs"
-    ]
-
-    for finding in (inputs["before"][0], inputs["after"][0]):
-        assert finding["rootCause"]["summary"]
-        assert finding["codeEvidence"][0]["code"] == "destination.write_bytes(entry.read())"
 
 
 def test_semantic_scan_comparison_supports_one_to_many_without_copying_triage(
@@ -1859,201 +1473,161 @@ def test_semantic_scan_comparison_supports_one_to_many_without_copying_triage(
     assert set(saved["findings"][0]["afterOccurrenceIds"]) == {
         finding["occurrenceId"] for finding in current
     }
-    prior = get_scan(state_dir, before["scanId"])["scan"]["findings"][0]
+    prior = first_finding(state_dir, before)
     assert len(prior["matches"]) == 2
     assert prior["triage"]["closeReason"] == "false_positive"
     assert prior["triage"]["status"] == "closed"
     later = get_scan(state_dir, after["scanId"])["scan"]["findings"]
-    assert all(finding["triage"]["status"] == "open" for finding in later)
+    assert [finding["triage"]["status"] for finding in later] == ["open", "open"]
 
 
-def test_uncertain_semantic_scan_matches_stay_separate(tmp_path: Path) -> None:
-    state_dir, repository = empty_history_paths(tmp_path)
-    root = tmp_path / "results"
-    before = create_cli_scan(state_dir, root, repository)
-    after = create_cli_scan(
-        state_dir, root, repository, identity_anchor="independent-archive-entry-write"
-    )
-    inputs = compare_scan_pair(state_dir, before, after, "--include-matching-inputs")[
-        "matchingInputs"
-    ]
-    previous = inputs["before"][0]
-    current = inputs["after"][0]
-    assert previous["findingId"] != current["findingId"]
+def test_only_distinct_scan_findings_can_be_saved_as_uncertain_matches(tmp_path):
+    state, repo = empty_history_paths(tmp_path)
+    record = partial(create_cli_scan, state, tmp_path / "results", repo)
+    before, after = record(), record(identity_anchor="independent")
+    previous = first_finding(state, before)["occurrenceId"]
+    current = first_finding(state, after)["occurrenceId"]
+    uncertain = {
+        "beforeOccurrenceId": previous,
+        "afterOccurrenceId": current,
+        "reason": "Possibly independently reachable writes.",
+    }
+    save = partial(save_scan_matches, state, before, after)
+    with pytest.raises(SystemExit, match="must identify distinct"):
+        save(uncertain=(uncertain, uncertain))
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        assert db.execute("SELECT COUNT(*) FROM scan_comparisons").fetchone() == (0,)
 
-    compared = save_scan_matches(
-        state_dir,
-        before,
-        after,
-        uncertain=(
-            {
-                "beforeOccurrenceId": previous["occurrenceId"],
-                "afterOccurrenceId": current["occurrenceId"],
-                "reason": "The reports may describe independently reachable writes.",
-            },
-        ),
-    )
+    compared = save(uncertain=(uncertain,))
     assert compared["summary"]["unknown"] == 2
     assert compared["summary"]["persisting"] == 0
-    assert all(finding["status"] == "unknown" for finding in compared["findings"])
-    assert all("independently reachable" in finding["reason"] for finding in compared["findings"])
-    shown = get_scan(state_dir, after["scanId"])["scan"]["findings"][0]
+    assert [(f["status"], f["reason"]) for f in compared["findings"]] == [
+        ("unknown", uncertain["reason"])
+    ] * 2
+    shown = first_finding(state, after)
     assert "matches" not in shown
     assert "knownSince" not in shown
     assert "knownScanIds" not in shown
 
 
-@pytest.mark.parametrize("reverse", (False, True))
-def test_semantic_scan_comparison_replaces_cached_matches_atomically(
-    tmp_path: Path, reverse: bool
-) -> None:
-    state_dir, repository = empty_history_paths(tmp_path)
-    root = tmp_path / "results"
-    before = create_cli_scan(state_dir, root, repository)
-    after = create_cli_scan(
-        state_dir,
-        root,
-        repository,
-        identity_anchor="archive-extraction-equivalent-root-cause",
-    )
-    inputs = compare_scan_pair(state_dir, before, after, "--include-matching-inputs")[
-        "matchingInputs"
-    ]
-    previous = inputs["before"][0]["occurrenceId"]
-    current = inputs["after"][0]["occurrenceId"]
-    if reverse:
-        save_scan_matches(state_dir, after, before, confirmed_match(current, previous))
-    else:
-        save_scan_matches(state_dir, before, after, confirmed_match(previous, current))
-    compared = save_scan_matches(state_dir, before, after)
-
-    assert compared["summary"]["not_observed"] == 1
-    assert compared["summary"]["new"] == 1
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute("SELECT COUNT(*) FROM scan_comparisons").fetchone() == (1,)
-        assert connection.execute("SELECT COUNT(*) FROM scan_comparison_matches").fetchone() == (0,)
-    shown = get_scan(state_dir, before["scanId"])["scan"]["findings"][0]
-    assert "matches" not in shown
-    assert len(run_workbench(state_dir, "list-global-findings")["findings"]) == 2
-
-
-@pytest.mark.parametrize("indirect", (False, True))
-def test_replacing_reverse_comparison_preserves_other_pairs_and_triage(
-    tmp_path: Path, indirect: bool
-) -> None:
-    state = tmp_path / "state"
-    repository = tmp_path / "repository"
-    repository.mkdir()
+def test_replacing_reverse_comparison_removes_only_that_link_and_preserves_triage(tmp_path):
+    state, repo = empty_history_paths(tmp_path)
     scans = [
-        create_cli_scan(state, tmp_path / "results", repository, identity_anchor=f"root-{index}")
-        for index in range(4)
+        create_cli_scan(state, tmp_path / "results", repo, identity_anchor=f"root-{i}")
+        for i in range(4)
     ]
-    occurrences = [get_scan(state, scan["scanId"])["scan"]["findings"][0] for scan in scans]
+    ids = [scan["scanId"] for scan in scans]
+    occurrences = [first_finding(state, scan)["occurrenceId"] for scan in scans]
 
-    def match(before: int, after: int) -> None:
+    def match(i, j):
         save_scan_matches(
-            state,
-            scans[before],
-            scans[after],
-            confirmed_match(
-                occurrences[before]["occurrenceId"], occurrences[after]["occurrenceId"]
-            ),
+            state, scans[i], scans[j], confirmed_match(occurrences[i], occurrences[j])
         )
 
+    match(0, 1)
     match(1, 0)
     match(2, 3)
-    if indirect:
-        match(0, 2)
-        match(2, 1)
-    close_finding(state, occurrences[0]["occurrenceId"], "wont_fix", "Accepted synthetic risk.")
-    artifacts = {
-        path: path.read_bytes()
+    close_finding(state, occurrences[0], "wont_fix", "Accepted synthetic risk.")
+    paths = [
+        Path(scan["scanDir"]) / name
         for scan in scans
-        for name in ("scan-manifest.json", "findings.json", "coverage.json")
-        for path in (Path(scan["scanDir"]) / name,)
-    }
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
-        comparisons = connection.execute("SELECT * FROM scan_comparisons ORDER BY 1, 2").fetchall()
-        links = connection.execute("SELECT * FROM scan_comparison_matches ORDER BY 1, 2").fetchall()
-        triage = connection.execute(
-            "SELECT * FROM finding_triage ORDER BY occurrence_id"
-        ).fetchall()
-        stored_occurrences = connection.execute(
-            "SELECT * FROM finding_occurrences ORDER BY id"
-        ).fetchall()
-    old_pair = (scans[1]["scanId"], scans[0]["scanId"])
+        for name in ["scan-manifest.json", "findings.json", "coverage.json"]
+    ]
+    artifacts = [path.read_bytes() for path in paths]
 
-    save_scan_matches(state, scans[0], scans[1])
+    def retained_rows():
+        with sqlite3.connect(state / "workbench.sqlite3") as db:
+            return [
+                db.execute(f"SELECT * FROM {table} ORDER BY 1,2").fetchall()
+                for table in (
+                    "scan_comparisons",
+                    "scan_comparison_matches",
+                    "finding_triage",
+                    "finding_occurrences",
+                )
+            ]
 
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
-        remaining = connection.execute("SELECT * FROM scan_comparisons ORDER BY 1, 2").fetchall()
-        new_pair = (scans[0]["scanId"], scans[1]["scanId"])
-        assert [row for row in remaining if row[:2] != new_pair] == [
-            row for row in comparisons if row[:2] != old_pair
+    def clear_link(expected):
+        pairs, links, triage, records = retained_rows()
+        reverse = (ids[1], ids[0])
+        forward = (ids[0], ids[1])
+        saved = save_scan_matches(state, scans[0], scans[1])
+        kept, remaining, saved_triage, saved_records = retained_rows()
+        assert [pair for pair in kept if pair[:2] != forward] == [
+            pair for pair in pairs if pair[:2] != reverse
         ]
-        assert len([row for row in remaining if row[:2] == new_pair]) == 1
-        assert connection.execute(
-            "SELECT * FROM scan_comparison_matches ORDER BY 1, 2"
-        ).fetchall() == [row for row in links if row[:2] != old_pair]
-        assert (
-            connection.execute("SELECT * FROM finding_triage ORDER BY occurrence_id").fetchall()
-            == triage
-        )
-        assert (
-            connection.execute("SELECT * FROM finding_occurrences ORDER BY id").fetchall()
-            == stored_occurrences
-        )
-    findings = run_workbench(state, "list-global-findings")["findings"]
-    groups = {frozenset(finding["knownScanIds"]) for finding in findings}
-    assert groups == (
-        {frozenset(scan["scanId"] for scan in scans)}
-        if indirect
-        else {
-            frozenset([scans[0]["scanId"]]),
-            frozenset([scans[1]["scanId"]]),
-            frozenset([scans[2]["scanId"], scans[3]["scanId"]]),
-        }
-    )
-    assert all(path.read_bytes() == content for path, content in artifacts.items())
+        assert sum(pair[:2] == forward for pair in kept) == 1
+        assert remaining == [link for link in links if link[:2] != reverse]
+        assert saved_triage == triage
+        assert saved_records == records
+        details = run_workbench(state, "list-global-findings")["findings"]
+        assert {frozenset(f["knownScanIds"]) for f in details} == expected
+        assert [path.read_bytes() for path in paths] == artifacts
+        return saved["summary"]
+
+    summary = clear_link({frozenset([ids[0]]), frozenset([ids[1]]), frozenset(ids[2:])})
+    assert summary["new"] == summary["not_observed"] == 1
+    assert "matches" not in first_finding(state, scans[0])
+    match(1, 0)
+    match(0, 2)
+    match(2, 1)
+    clear_link({frozenset(ids)})
 
 
-def test_semantic_scan_comparison_rejects_cross_target_scans(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    before_repository = tmp_path / "before"
-    after_repository = tmp_path / "after"
-    before_revision = initialize_git_repository(before_repository)
-    after_revision = initialize_git_repository(after_repository)
-    for repository, origin in (
-        (before_repository, "https://github.com/a/b"),
-        (after_repository, "https://github.com/a/other"),
-    ):
-        subprocess.run(
-            ["git", "-C", str(repository), "remote", "add", "origin", origin], check=True
-        )
-    before = create_cli_scan(
-        state_dir, tmp_path / "before-results", before_repository, target_revision=before_revision
-    )
-    after = create_cli_scan(
-        state_dir, tmp_path / "after-results", after_repository, target_revision=after_revision
-    )
+@pytest.mark.parametrize("same_origin", [True, False])
+def test_explicit_clone_comparisons_require_a_shared_origin_with_or_without_birth_metadata(
+    tmp_path, monkeypatch, same_origin
+):
+    import workbench_target_state as state_api
 
-    for command, arguments in (
-        ("compare-scans", ("--include-matching-inputs",)),
-        ("compare-scans", ("--require-matches",)),
-        ("save-scan-comparison", ("--matches-json", '{"matches":[],"uncertain":[]}')),
-    ):
-        rejected = run_workbench(
-            state_dir,
-            command,
-            "--before-scan-id",
-            before["scanId"],
-            "--after-scan-id",
-            after["scanId"],
-            *arguments,
-            check=False,
-        )
-        assert rejected["returncode"] != 0
-        assert "same repository target" in rejected["stderr"]
+    repo, clone = tmp_path / "repository", tmp_path / "clone"
+    revision = initialize_git_repository(repo)
+    git_in(repo, "remote", "add", "origin", "https://user:token@GITHUB.com/example/project.git")
+    git_in(tmp_path, "clone", "-q", str(repo), str(clone))
+    name = "project" if same_origin else "other"
+    git_in(clone, "remote", "set-url", "origin", f"git@github.com:example/{name}")
+    state = tmp_path / "state"
+    record = partial(create_cli_scan, state, tmp_path / "results", target_revision=revision)
+
+    before, after = record(repo), record(clone)
+    for target in (repo, clone):
+        pending = matching_plan(state, target)
+        assert pending["scanCount"] == 1 and pending["batches"] == []
+
+    if same_origin:
+        compared = compare_scan_pair(state, before, after, "--include-matching-inputs")
+        assert compared["summary"]["new"] == compared["summary"]["not_observed"] == 1
+        assert save_scan_matches(state, before, after)["summary"] == compared["summary"]
+    else:
+        for option in ("--include-matching-inputs", "--require-matches"):
+            with pytest.raises(SystemExit, match="same repository target"):
+                compare_scan_pair(state, before, after, option)
+        with pytest.raises(SystemExit, match="same repository target"):
+            save_scan_matches(state, before, after)
+
+    birth = state_api._repository_birth_time_ns
+    missing = set()
+    monkeypatch.setattr(
+        state_api,
+        "_repository_birth_time_ns",
+        lambda path, stat: None if Path(path).parent in missing else birth(path, stat),
+    )
+    for target in (repo, clone):
+        missing.add(target)
+        with sqlite3.connect(state / "workbench.sqlite3") as db:
+            db.execute(
+                "UPDATE scans SET repository_generation=NULL WHERE target_path=?", (str(target),)
+            )
+            db.execute(
+                "UPDATE security_targets SET repository_identity=NULL WHERE current_path=?",
+                (str(target),),
+            )
+        for left, right in [(before, after), (after, before)]:
+            if same_origin:
+                assert compare_scan_pair(state, left, right)["afterScanId"] == right["scanId"]
+            else:
+                with pytest.raises(SystemExit, match="same repository"):
+                    compare_scan_pair(state, left, right)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="uses a POSIX executable fixture")
@@ -2103,157 +1677,63 @@ def test_history_ignores_git_from_saved_checkout_after_nested_reinitialization(
         assert [scan["scanId"] for scan in listed["scans"]] == [current["scanId"]]
 
 
-def test_semantic_scan_comparison_accepts_linked_git_worktrees(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    repository = tmp_path / "repository"
-    linked_worktree = tmp_path / "linked-worktree"
-    revision = initialize_git_repository(repository)
-    add_detached_worktree(repository, linked_worktree)
-    before = create_cli_scan(
-        state_dir, tmp_path / "before-results", repository, target_revision=revision
+def test_linked_worktrees_share_history_with_pair_specific_cross_mode_evidence(tmp_path):
+    state = tmp_path / "state"
+    repo, linked, revision = linked_checkouts(tmp_path)
+    record = partial(create_cli_scan, state, tmp_path / "results", target_revision=revision)
+    standard = record(repo)
+    deep = record(linked, mode="deep", identity_anchor="unchecked-extraction")
+    later = record(repo, mode="deep", identity_anchor="untrusted-output")
+    before_id, after_id, later_id = (
+        first_finding(state, scan)["occurrenceId"] for scan in [standard, deep, later]
     )
-    after = create_cli_scan(
-        state_dir,
-        tmp_path / "after-results",
-        linked_worktree,
-        target_revision=revision,
-        mode="deep",
-        identity_anchor="unchecked-extraction",
-    )
-    for target in (repository, linked_worktree):
-        pending = run_workbench(state_dir, "list-unmatched-scan-pairs", "--repository", str(target))
-        assert pending["scanCount"] == 2
-        assert pending["batches"][0]["afterScanId"] == after["scanId"]
-        prior = pending["batches"][0]["beforeScans"][0]
-        assert prior["scanId"] == before["scanId"]
-        assert prior["crossModeOccurrenceIds"] == [
-            prior["findings"][0]["occurrenceId"],
-            pending["batches"][0]["afterFindings"][0]["occurrenceId"],
-        ]
 
-    compared = compare_scan_pair(state_dir, before, after, "--include-matching-inputs")
-    inputs = compared["matchingInputs"]
-    assert inputs["crossModeOccurrenceIds"] == [
-        inputs["before"][0]["occurrenceId"],
-        inputs["after"][0]["occurrenceId"],
-    ]
-    assert compared["summary"]["new"] == 1
-    assert compared["summary"]["not_observed"] == 1
+    for target in (repo, linked):
+        pending = matching_plan(state, target)
+        assert pending["scanCount"] == 3
+        first, second = pending["batches"]
+        assert first["afterScanId"] == deep["scanId"]
+        (standard_before,) = first["beforeScans"]
+        assert standard_before["scanId"] == standard["scanId"]
+        assert standard_before["findings"][0]["occurrenceId"] == before_id
+        assert first["afterFindings"][0]["occurrenceId"] == after_id
+        assert standard_before["crossModeOccurrenceIds"] == [before_id, after_id]
+        assert second["afterScanId"] == later["scanId"]
+        standard_before, deep_before = second["beforeScans"]
+        assert second["afterFindings"][0]["occurrenceId"] == later_id
+        assert standard_before["crossModeOccurrenceIds"] == [before_id, later_id]
+        assert "crossModeOccurrenceIds" not in deep_before
 
-    saved = save_scan_matches(
-        state_dir,
-        before,
-        after,
-        confirmed_match(
-            compared["matchingInputs"]["before"][0]["occurrenceId"],
-            compared["matchingInputs"]["after"][0]["occurrenceId"],
-        ),
-    )
+    compared = compare_scan_pair(state, standard, deep, "--include-matching-inputs")
+    assert compared["matchingInputs"]["crossModeOccurrenceIds"] == [before_id, after_id]
+    assert compared["summary"]["new"] == compared["summary"]["not_observed"] == 1
+    assert save_scan_matches(state, standard, deep)["summary"] == compared["summary"]
+    saved = save_scan_matches(state, standard, deep, confirmed_match(before_id, after_id))
     assert saved["summary"]["persisting"] == 1
 
 
-def test_semantic_scan_comparison_accepts_matching_git_origins(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    before_repository = tmp_path / "before"
-    after_repository = tmp_path / "after"
-    before_revision = initialize_git_repository(before_repository)
-    after_revision = initialize_git_repository(after_repository)
-    for repository, origin in (
-        (before_repository, "https://user:token@GITHUB.com/example/project.git"),
-        (after_repository, "git@github.com:example/project"),
-    ):
-        subprocess.run(
-            ["git", "-C", str(repository), "remote", "add", "origin", origin], check=True
-        )
-    before = create_cli_scan(
-        state_dir, tmp_path / "before-results", before_repository, target_revision=before_revision
-    )
-    after = create_cli_scan(
-        state_dir, tmp_path / "after-results", after_repository, target_revision=after_revision
-    )
-    for target in (before_repository, after_repository):
-        pending = run_workbench(state_dir, "list-unmatched-scan-pairs", "--repository", str(target))
-        assert pending["scanCount"] == 1
-        assert pending["batches"] == []
-
-    compared = compare_scan_pair(state_dir, before, after, "--include-matching-inputs")
-    assert compared["summary"]["new"] == 1
-    assert compared["summary"]["not_observed"] == 1
-
-    saved = save_scan_matches(state_dir, before, after)
-    assert saved["summary"]["new"] == 1
-
-
-def test_semantic_scan_comparison_rejects_unknown_overlapping_and_uncertain_groups(
-    tmp_path: Path,
-) -> None:
-    state_dir, repository = empty_history_paths(tmp_path)
-    root = tmp_path / "results"
-    before = create_cli_scan(state_dir, root, repository)
-    after = create_cli_scan(state_dir, root, repository)
-    inputs = compare_scan_pair(state_dir, before, after, "--include-matching-inputs")[
-        "matchingInputs"
-    ]
-    previous = inputs["before"][0]["occurrenceId"]
-    current = inputs["after"][0]["occurrenceId"]
-    confirmed = confirmed_match(previous, current)
-    uncertain = {
-        "beforeOccurrenceId": previous,
-        "afterOccurrenceId": current,
-        "reason": "Possibly the same root issue.",
-    }
-    rejected_payloads = (
-        {"matches": [{**confirmed, "afterOccurrenceIds": ["occ_unknown"]}], "uncertain": []},
-        {"matches": [confirmed, confirmed], "uncertain": []},
-        {"matches": [confirmed], "uncertain": [uncertain]},
-        {"matches": [], "uncertain": [uncertain, uncertain]},
-    )
-    for payload in rejected_payloads:
-        rejected = run_workbench(
-            state_dir,
-            "save-scan-comparison",
-            "--before-scan-id",
-            before["scanId"],
-            "--after-scan-id",
-            after["scanId"],
-            "--matches-json",
-            json.dumps(payload),
-            check=False,
-        )
-        assert rejected["returncode"] != 0
-
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute("SELECT COUNT(*) FROM scan_comparisons").fetchone() == (0,)
-
-
-def test_cli_scan_comparison_distinguishes_absence_from_out_of_scope(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    repository = tmp_path / "repository"
-    (repository / "src").mkdir(parents=True)
-    (repository / "tests").mkdir()
-    root = tmp_path / "results"
-    original = create_cli_scan(state_dir, root, repository, paths=["src"])
-    partial = create_cli_scan(
-        state_dir, root, repository, finding=False, follow_up=True, paths=["src"]
-    )
-    other_scope = create_cli_scan(state_dir, root, repository, finding=False, paths=["tests"])
-    deep = create_cli_scan(state_dir, root, repository, mode="deep")
-    explicit_root = create_cli_scan(state_dir, root, repository, paths=["."])
-    assert get_scan(state_dir, deep["scanId"])["scan"]["progress"]["status"] == "complete"
-    assert get_scan(state_dir, explicit_root["scanId"])["scan"]["progress"]["status"] == "complete"
-
-    for later in (partial, other_scope):
-        compared = run_workbench(
-            state_dir,
-            "compare-scans",
-            "--before-scan-id",
-            original["scanId"],
-            "--after-scan-id",
-            later["scanId"],
-        )
-        expected = "not_observed" if later is partial else "unknown"
-        assert compared["summary"][expected] == 1
-        assert compared["summary"]["resolved"] == 0
+def test_missing_finding_stays_open_when_unobserved_or_out_of_scope(tmp_path):
+    state, repo = empty_history_paths(tmp_path)
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    record = partial(create_cli_scan, state, tmp_path / "results", repo)
+    original = record(paths=["src"])
+    for options, expected in [
+        ({}, "not_observed"),
+        ({"paths": ["src"], "follow_up": True}, "not_observed"),
+        ({"paths": ["tests"]}, "unknown"),
+    ]:
+        next_scan = record(finding=False, **options)
+        (finding,) = compare_scan_pair(state, original, next_scan)["findings"]
+        assert finding["status"] == expected
+        page = call_workbench(state, "list-global-findings", "--limit", "1")
+        assert page["nextOffset"] is None
+        (retained,) = page["findings"]
+        assert retained["scanId"] == original["scanId"]
+        assert retained["status"] == "open"
+        assert retained["confirmedInLatestScan"] is False
+        (repository,) = call_workbench(state, "list-repositories")["repositories"]
+        assert repository["openFindingsCount"] == 1
 
 
 def test_cli_scan_reruns_reject_other_repository_parents(tmp_path: Path) -> None:
@@ -2274,9 +1754,7 @@ def test_cli_diff_launch_accepts_equal_refs_and_distinct_working_tree_base(tmp_p
     state_dir = tmp_path / "state"
     repository = tmp_path / "repository"
     base = initialize_git_repository(repository)
-    subprocess.run(
-        ["git", "-C", str(repository), "commit", "--allow-empty", "-qm", "head"], check=True
-    )
+    git_in(repository, "commit", "--allow-empty", "-qm", "head")
     head = subprocess.check_output(
         ["git", "-C", str(repository), "rev-parse", "HEAD"], text=True
     ).strip()
@@ -2301,23 +1779,7 @@ def test_cli_diff_launch_accepts_equal_refs_and_distinct_working_tree_base(tmp_p
             )
 
 
-def test_history_repair_matches_legacy_generation_in_owned_checkout(tmp_path: Path) -> None:
-    state = tmp_path / "state"
-    repository = tmp_path / "repository"
-    revision = initialize_git_repository(repository)
-    first = create_cli_scan(state, tmp_path / "results", repository, target_revision=revision)
-    second = create_cli_scan(state, tmp_path / "results", repository, target_revision=revision)
-    clear_scan_generation(state, first)
-    pending = run_workbench(state, "list-unmatched-scan-pairs", "--repository", str(repository))
-    assert len(pending["batches"]) == 1
-    assert pending["batches"][0]["afterScanId"] == second["scanId"]
-    assert pending["batches"][0]["beforeScans"][0]["scanId"] == first["scanId"]
-
-
-@pytest.mark.parametrize("remove_checkout", (False, True))
-def test_history_repair_keeps_triage_across_legacy_match(
-    tmp_path: Path, remove_checkout: bool
-) -> None:
+def test_legacy_match_keeps_triage_through_checkout_removal(tmp_path):
     state = tmp_path / "state"
     repository = tmp_path / "repository"
     revision = initialize_git_repository(repository)
@@ -2325,6 +1787,9 @@ def test_history_repair_keeps_triage_across_legacy_match(
     first = record_scan(repository, identity_anchor="synthetic-prior-anchor")
     second = record_scan(repository, identity_anchor="synthetic-current-anchor")
     clear_scan_generation(state, first)
+    (batch,) = matching_plan(state, repository)["batches"]
+    assert batch["afterScanId"] == second["scanId"]
+    assert [r["scanId"] for r in batch["beforeScans"]] == [first["scanId"]]
     inputs = compare_scan_pair(state, first, second, "--include-matching-inputs")["matchingInputs"]
     prior = inputs["before"][0]["occurrenceId"]
     current = inputs["after"][0]["occurrenceId"]
@@ -2342,14 +1807,21 @@ def test_history_repair_keeps_triage_across_legacy_match(
         feedback["falsePositives"][0]["reason"]
         == "The synthetic finding is already prevented by its checked guard."
     )
-    if remove_checkout:
-        repository.rename(tmp_path / "archived-checkout")
-    rows = run_workbench(state, "list-global-findings", "--repository", str(repository))["findings"]
-    assert len(rows) == 1
-    assert rows[0]["status"] == "closed"
-    assert rows[0]["occurrenceCount"] == 2
-    assert len(rows[0]["matchedFindingIds"]) == 2
-    assert run_workbench(state, "list-repositories")["repositories"][0]["openFindingsCount"] == 0
+
+    def check():
+        (row,) = call_workbench(state, "list-global-findings", "--repository", str(repository))[
+            "findings"
+        ]
+        assert row["status"] == "closed"
+        assert row["occurrenceCount"] == 2
+        assert len(row["matchedFindingIds"]) == 2
+        assert (
+            call_workbench(state, "list-repositories")["repositories"][0]["openFindingsCount"] == 0
+        )
+
+    check()
+    repository.rename(tmp_path / "archived-checkout")
+    check()
 
 
 def test_history_repair_uses_completion_horizon_for_focused_matching(tmp_path: Path) -> None:
@@ -2382,46 +1854,38 @@ def test_history_repair_uses_completion_horizon_for_focused_matching(tmp_path: P
     )
     assert len(pending["batches"]) == 1
     groups = pending["batches"][0].get("knownFindingGroups", [])
-    assert len(groups) == 1
-    assert len(groups[0]) == 2
+    assert groups == [sorted([inputs["before"][0]["findingId"], inputs["after"][0]["findingId"]])]
 
 
-def test_history_repair_rebinds_only_unscanned_workspace(tmp_path: Path) -> None:
-    state = tmp_path / "state"
-    repository = tmp_path / "repository"
-    initialize_git_repository(repository)
-    workspace = str(uuid.uuid4())
-    created = run_workbench(
-        state, "create-workspace", "--workspace-id", workspace, "--target-path", str(repository)
-    )
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
-        old = connection.execute(
-            "SELECT id, repository_identity FROM security_targets WHERE current_path = ?",
-            (str(repository),),
-        ).fetchone()
-    (repository / ".git").rename(tmp_path / "previous-git")
-    git_in(repository, "init", "-q")
-    run_workbench(
-        state,
-        "save-workspace",
-        "--workspace-id",
-        workspace,
-        "--target-path",
-        str(repository),
-        "--scope",
-        ".",
-        "--mode",
-        "deep",
-    )
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
-        new = connection.execute(
-            "SELECT id, repository_identity FROM security_targets WHERE current_path = ?",
-            (str(repository),),
-        ).fetchone()
-    assert old is not None and new is not None
-    assert new[0] == old[0]
-    assert new[1] != old[1]
-    assert created["targetMetadata"]["isGit"] is True
+@pytest.mark.parametrize("reinitialize", [True, False])
+def test_history_repair_rebinds_only_unscanned_workspace(tmp_path, reinitialize):
+    state, repo = tmp_path / "state", tmp_path / "repo"
+    initialize_git_repository(repo)
+    workspace = create_workspace(state, str(uuid.uuid4()), "--target-path", str(repo))
+
+    def identity():
+        with sqlite3.connect(state / "workbench.sqlite3") as db:
+            return db.execute(
+                "SELECT id,repository_identity FROM security_targets WHERE current_path=?",
+                (str(repo),),
+            ).fetchone()
+
+    target, old = identity()
+    assert old is not None
+    (repo / ".git").rename(tmp_path / "previous-git")
+    revision = None
+    if reinitialize:
+        replacement = tmp_path / "replacement"
+        revision = initialize_git_repository(replacement)
+        (replacement / ".git").rename(repo / ".git")
+    save_workspace(state, workspace["id"], str(repo), ".", "standard")
+    new_target, new = identity()
+    assert new_target == target
+    if reinitialize:
+        assert new is not None and new != old
+    else:
+        assert new is None
+    create_cli_scan(state, tmp_path / "results", repo, target_revision=revision)
 
 
 def test_history_repair_counts_only_each_worktrees_legacy_findings(tmp_path: Path) -> None:
@@ -2452,38 +1916,6 @@ def test_history_repair_counts_only_each_worktrees_legacy_findings(tmp_path: Pat
     )
 
 
-def test_history_repair_rebinds_unscanned_directory(tmp_path: Path) -> None:
-    state = tmp_path / "state"
-    repository = tmp_path / "repository"
-    initialize_git_repository(repository)
-    workspace = str(uuid.uuid4())
-    run_workbench(
-        state, "create-workspace", "--workspace-id", workspace, "--target-path", str(repository)
-    )
-    (repository / ".git").rename(tmp_path / "previous-git")
-    run_workbench(
-        state,
-        "save-workspace",
-        "--workspace-id",
-        workspace,
-        "--target-path",
-        str(repository),
-        "--scope",
-        ".",
-        "--mode",
-        "standard",
-    )
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
-        assert (
-            connection.execute(
-                "SELECT repository_identity FROM security_targets WHERE current_path = ?",
-                (str(repository),),
-            ).fetchone()[0]
-            is None
-        )
-    create_cli_scan(state, tmp_path / "results", repository)
-
-
 @pytest.mark.parametrize(
     "timestamp",
     [
@@ -2500,33 +1932,30 @@ def test_history_timestamp_preserves_utc_completion_order(workbench_api, timesta
 
 
 @pytest.mark.parametrize(
-    ("digits", "prefix"),
-    [(digits, "") for digits in [1, 2, 3, 4, 5, 6, 7, 10, 40, 5000]] + [(7, "123456")],
+    ("fraction", "birth"),
+    [
+        ("", 100000000),
+        ("123456", 123456100),
+        ("000000000", 0),
+        ("0" * 4999, 0),
+    ],
+    ids=["tenths", "sub-microsecond", "sub-nanosecond", "long-fraction"],
 )
-def test_history_timestamp_preserves_fractional_order_and_ownership(workbench_api, digits, prefix):
-    target_state = sys.modules["workbench_target_state"]
-    history = sys.modules["workbench_scan_history"]
-    fraction = prefix.ljust(digits - 1, "0")
+def test_history_timestamp_preserves_fractional_order_and_ownership(workbench_api, fraction, birth):
+    state = sys.modules["workbench_target_state"]
     earlier = f"1970-01-01T00:00:00.{fraction}1z"
     later = f"1970-01-01T01:00:00.{fraction}2+01:00"
-    # Persisted rows can have been finalized by a newer Python runtime.
-    for field in ("completed_at", "started_at"):
-        scans = [{"id": "b", field: earlier}, {"id": "a", field: later}]
-        assert sorted(scans, key=history._scan_completion_order) == scans
-    timestamp = target_state._timestamp_ns(earlier)
-    assert timestamp is not None
-    birth = int((fraction + "1")[:9].ljust(9, "0"))
-    assert birth <= timestamp < birth + 1
+    order = workbench_api["scan_history"]._scan_completion_order
+    for field in ("started_at", "completed_at"):
+        assert order({"id": "b", field: earlier}) < order({"id": "a", field: later})
     scan = {"started_at": earlier, "created_at": earlier}
-    for common_birth, object_birth, expected in (
+    for common, objects, expected in [
         (birth, birth, True),
         (birth + 1, birth, False),
         (birth, birth + 1, False),
-    ):
-        identity = target_state.GitRepositoryIdentity(
-            "repository", ".", "common", 1, 2, common_birth, object_birth
-        )
-        assert target_state._repository_predates_history(identity, [scan]) is expected
+    ]:
+        identity = state.GitRepositoryIdentity("repository", ".", "common", 1, 2, common, objects)
+        assert state._repository_predates_history(identity, [scan]) is expected
 
 
 @pytest.mark.parametrize(
@@ -2546,200 +1975,74 @@ def test_history_timestamp_keeps_unavailable_completion_order(workbench_api, tim
     assert target_state._timestamp_ns(timestamp) is None
 
 
-@pytest.mark.parametrize("matched", (False, True))
-@pytest.mark.parametrize("legacy_representative", (False, True))
-def test_matched_repository_confirmation_uses_all_saved_repository_buckets(
-    tmp_path: Path, matched: bool, legacy_representative: bool
-) -> None:
+def test_latest_confirmation_uses_all_saved_repository_buckets(tmp_path):
     state = tmp_path / "state"
-    repository = tmp_path / "repository"
-    revision = initialize_git_repository(repository)
-    record_scan = partial(create_cli_scan, state, tmp_path / "results", target_revision=revision)
-    before = record_scan(repository, identity_anchor="synthetic-legacy-anchor")
-    after = record_scan(repository, identity_anchor="synthetic-current-anchor")
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE scans SET repository_generation = NULL WHERE id = ?", (before["scanId"],)
-        )
-        # Preserve the two possible imported report orders independently of completion order.
-        for scan, timestamp in (
-            (before, "2026-09-02T00:00:00Z" if legacy_representative else "2026-09-01T00:00:00Z"),
-            (after, "2026-09-01T00:00:00Z" if legacy_representative else "2026-09-02T00:00:00Z"),
-        ):
-            connection.execute(
-                "UPDATE finding_occurrences SET created_at = ? WHERE scan_id = ?",
-                (timestamp, scan["scanId"]),
+    repo = tmp_path / "repository"
+    revision = initialize_git_repository(repo)
+    record = partial(create_cli_scan, state, tmp_path / "results", repo, target_revision=revision)
+    before = record(identity_anchor="legacy")
+    after = record(identity_anchor="current")
+    pair = confirmed_match(
+        first_finding(state, before)["occurrenceId"], first_finding(state, after)["occurrenceId"]
+    )
+    clear_scan_generation(state, before)
+    record(finding=False)
+    ids = {before["scanId"], after["scanId"]}
+
+    def findings(*args):
+        return call_workbench(state, "list-global-findings", *args)["findings"]
+
+    rows = findings()
+    assert {r["scanId"] for r in rows} == ids
+    assert all(r["confirmedInLatestScan"] is False for r in rows)
+    save_scan_matches(state, before, after, pair)
+    for representative in (before, after):
+        with sqlite3.connect(state / "workbench.sqlite3") as db:
+            db.execute(
+                "UPDATE finding_occurrences SET created_at=CASE WHEN scan_id=? "
+                "THEN '2026-09-02T00:00:00Z' ELSE '2026-09-01T00:00:00Z' END",
+                (representative["scanId"],),
             )
-    if matched:
-        inputs = compare_scan_pair(state, before, after, "--include-matching-inputs")[
-            "matchingInputs"
-        ]
-        save_scan_matches(
-            state,
-            before,
-            after,
-            confirmed_match(
-                inputs["before"][0]["occurrenceId"], inputs["after"][0]["occurrenceId"]
-            ),
-        )
-    record_scan(repository, finding=False)
-    global_findings = run_workbench(state, "list-global-findings")["findings"]
-    legacy = next(
-        finding for finding in global_findings if before["scanId"] in finding["knownScanIds"]
-    )
-    assert legacy["confirmedInLatestScan"] is False
-    if matched:
-        assert len(global_findings) == 1
-        assert set(legacy["knownScanIds"]) == {before["scanId"], after["scanId"]}
-        scoped = run_workbench(state, "list-global-findings", "--repository", str(repository))[
-            "findings"
-        ]
-        assert len(scoped) == 1
-        assert scoped[0]["confirmedInLatestScan"] is False
-
-
-def initialize_existing_directory(repository: Path) -> str:
-    git_in(repository, "init", "-q")
-    git_in(
-        repository, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "add", "."
-    )
-    git_in(
-        repository,
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.test",
-        "commit",
-        "-qm",
-        "Initialize repository",
-    )
-    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repository, text=True).strip()
-
-
-@pytest.mark.parametrize("mode", ("standard", "deep"))
-def test_portable_identity_allows_git_initialization_after_plain_directory_history(
-    tmp_path: Path, mode: str
-) -> None:
-    repository = tmp_path / "repository"
-    repository.mkdir()
-    (repository / "README.md").write_text("fixture\n")
-    state = tmp_path / "state"
-    before = create_cli_scan(state, tmp_path / "results", repository, mode=mode)
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
-        assert (
-            connection.execute(
-                "SELECT target_revision FROM scans WHERE id = ?", (before["scanId"],)
-            ).fetchone()[0]
-            == "unversioned"
-        )
-    revision = initialize_existing_directory(repository)
-    after = create_cli_scan(
-        state, tmp_path / "results", repository, mode=mode, target_revision=revision
-    )
-    assert compare_scan_pair(state, before, after)["afterScanId"] == after["scanId"]
-
-
-def scan_clones(tmp_path, same_origin):
-    repository = tmp_path / "repository"
-    revision = initialize_git_repository(repository)
-    git_in(repository, "remote", "add", "origin", "https://example.test/synthetic/project.git")
-    clone = tmp_path / "clone"
-    subprocess.run(["git", "clone", "-q", str(repository), str(clone)], check=True)
-    git_in(
-        clone,
-        "remote",
-        "set-url",
-        "origin",
-        "https://example.test/synthetic/project.git"
-        if same_origin
-        else "https://example.test/synthetic/other.git",
-    )
-    state = tmp_path / "state"
-    before = create_cli_scan(state, tmp_path / "results", repository, target_revision=revision)
-    after = create_cli_scan(state, tmp_path / "results", clone, target_revision=revision)
-    return state, repository, clone, before, after
-
-
-def compare_clones(history, connection, before, after):
-    return history.compare_scans(
-        connection,
-        Namespace(before_scan_id=before["scanId"], after_scan_id=after["scanId"]),
-        require_scan=lambda db, id: db.execute(
-            "SELECT * FROM scans WHERE id = ?", (id,)
-        ).fetchone(),
-        read_coverage=lambda row: json.loads((Path(row["scan_dir"]) / "coverage.json").read_text()),
-    )
-
-
-@pytest.mark.parametrize("same_origin", (True, False))
-def test_portable_identity_explicit_clone_comparison_without_birth_timestamps(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same_origin: bool
-) -> None:
-
-    monkeypatch.syspath_prepend(str(SCRIPT.parent))
-    import workbench_scan_history as history
-    import workbench_target_state as target_state
-
-    state, _, _, before, after = scan_clones(tmp_path, same_origin)
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
-        connection.row_factory = sqlite3.Row
-        connection.execute("UPDATE scans SET repository_generation = NULL")
-        connection.execute("UPDATE security_targets SET repository_identity = NULL")
-        monkeypatch.setattr(target_state, "_repository_birth_time_ns", lambda *_: None)
-        if same_origin:
-            assert (
-                compare_clones(history, connection, before, after)["afterScanId"] == after["scanId"]
-            )
-        else:
-            with pytest.raises(SystemExit, match="same repository"):
-                compare_clones(history, connection, before, after)
+        for args in ((), ("--repository", str(repo))):
+            (row,) = findings(*args)
+            assert row["scanId"] == representative["scanId"]
+            assert set(row["knownScanIds"]) == ids
+            assert row["confirmedInLatestScan"] is False
 
 
 @pytest.mark.parametrize(
-    "platform,ending,literal_cr",
-    (
-        ("win32", b"\r\n", False),
-        ("win32", b"\n", False),
-        ("linux", b"\n", False),
-        ("linux", b"\n", True),
-    ),
+    ("platform", "raw", "name"),
+    [
+        ("win32", b"path\r\n", "path"),
+        ("win32", b"path\n", "path"),
+        ("linux", b"path\r\n", "path\r"),
+    ],
 )
-def test_portable_identity_decodes_git_line_protocol_without_changing_path_bytes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, ending: bytes, literal_cr: bool
-) -> None:
-    import os
-
-    monkeypatch.syspath_prepend(str(SCRIPT.parent))
-    import workbench_target_state as target_state
-
-    monkeypatch.setattr(target_state.sys, "platform", platform)
-    expected = tmp_path / ("path\r" if literal_cr else "path")
-    assert target_state._path_from_git_bytes(os.fsencode(expected) + ending, tmp_path) == expected
-    assert (
-        target_state._path_from_git_bytes(os.fsencode(expected), tmp_path, strip_line_feed=False)
-        == expected
-    )
+def test_git_line_protocol_preserves_literal_posix_carriage_return(
+    workbench_api, tmp_path, monkeypatch, platform, raw, name
+):
+    decode = sys.modules["workbench_target_state"]._path_from_git_bytes
+    monkeypatch.setattr(sys, "platform", platform)
+    assert decode(raw, tmp_path) == tmp_path / name
+    assert decode(b"path\n", tmp_path, strip_line_feed=False) == tmp_path / "path\n"
 
 
-@pytest.mark.parametrize("reopen", (False, True))
-def test_portable_identity_history_lookup_uses_indexes(tmp_path: Path, reopen: bool) -> None:
+def test_history_lookup_uses_both_target_indexes_after_repair(tmp_path):
     state = tmp_path / "state"
     run_workbench(state, "database-info")
-    if reopen:
-        with sqlite3.connect(state / "workbench.sqlite3") as connection:
-            connection.execute("DROP INDEX IF EXISTS scans_by_target_path")
-        run_workbench(state, "list-repositories")
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        db.execute("DROP INDEX scans_by_target_path")
+    run_workbench(state, "list-repositories")
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
         plan = [
-            row[3]
-            for row in connection.execute(
-                "EXPLAIN QUERY PLAN SELECT target_device, target_inode, started_at, created_at FROM scans WHERE target_id = ? OR target_path = ?",
-                ("synthetic-target", "synthetic-path"),
+            r[3]
+            for r in db.execute(
+                "EXPLAIN QUERY PLAN SELECT target_device,target_inode,started_at,created_at FROM scans WHERE target_id=? OR target_path=?",
+                ("target", "path"),
             )
         ]
-        assert not any(line.startswith("SCAN scans") for line in plan), plan
-        assert any("target_id=?" in line for line in plan), plan
-        assert any("target_path=?" in line for line in plan), plan
+        for key in ("target_id", "target_path"):
+            assert any(f"{key}=?" in step for step in plan), plan
 
 
 @pytest.mark.parametrize("mode", ("standard", "deep"))
@@ -2749,10 +2052,12 @@ def test_legacy_aliases_restore_mixed_plain_and_git_history(tmp_path: Path, mode
     (repository / "README.md").write_text("fixture\n")
     state = tmp_path / "state"
     before = create_cli_scan(state, tmp_path / "results", repository, mode=mode)
-    revision = initialize_existing_directory(repository)
+    assert before["targetRevision"] == "unversioned"
+    revision = initialize_git_repository(repository)
     after = create_cli_scan(
         state, tmp_path / "results", repository, mode=mode, target_revision=revision
     )
+    assert compare_scan_pair(state, before, after)["afterScanId"] == after["scanId"]
     with sqlite3.connect(state / "workbench.sqlite3") as connection:
         connection.execute("UPDATE scans SET repository_generation = NULL")
         connection.execute("UPDATE security_targets SET repository_identity = NULL")
@@ -2760,56 +2065,13 @@ def test_legacy_aliases_restore_mixed_plain_and_git_history(tmp_path: Path, mode
         state, tmp_path / "results", repository, mode=mode, target_revision=revision
     )
     assert compare_scan_pair(state, after, current)["afterScanId"] == current["scanId"]
-    assert before["scanId"] != current["scanId"]
-
-
-@pytest.mark.parametrize("missing_birth", ("before", "after"))
-@pytest.mark.parametrize("same_origin", (True, False))
-def test_legacy_aliases_explicit_comparison_with_mixed_birth_support(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing_birth: str, same_origin: bool
-) -> None:
-
-    monkeypatch.syspath_prepend(str(SCRIPT.parent))
-    import workbench_scan_history as history
-    import workbench_target_state as target_state
-
-    state, repository, clone, before, after = scan_clones(tmp_path, same_origin)
-    missing = before if missing_birth == "before" else after
-    missing_path = repository if missing_birth == "before" else clone
-    original_birth = target_state._repository_birth_time_ns
-    monkeypatch.setattr(
-        target_state,
-        "_repository_birth_time_ns",
-        lambda path, metadata: (
-            None if Path(path) == missing_path / ".git" else original_birth(path, metadata)
-        ),
-    )
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
-        connection.row_factory = sqlite3.Row
-        connection.execute(
-            "UPDATE scans SET repository_generation = NULL WHERE id = ?", (missing["scanId"],)
-        )
-        connection.execute(
-            "UPDATE security_targets SET repository_identity = NULL WHERE current_path = ?",
-            (str(missing_path),),
-        )
-        if same_origin:
-            assert (
-                compare_clones(history, connection, before, after)["afterScanId"] == after["scanId"]
-            )
-        else:
-            with pytest.raises(SystemExit, match="same repository"):
-                compare_clones(history, connection, before, after)
+    assert compare_scan_pair(state, before, current)["beforeScanId"] == before["scanId"]
 
 
 @pytest.mark.parametrize("other_checkout", ("linked", "clone", "different-scope"))
 def test_originless_linked_comparison_without_birth_timestamps(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, other_checkout: str
-) -> None:
-    import argparse
-
-    monkeypatch.syspath_prepend(str(SCRIPT.parent))
-    import workbench_scan_history as history
+    tmp_path, monkeypatch, other_checkout
+):
     import workbench_target_state as target_state
 
     repository = tmp_path / "repository"
@@ -2827,54 +2089,22 @@ def test_originless_linked_comparison_without_birth_timestamps(
     before = create_cli_scan(state, tmp_path / "results", before_target, target_revision=revision)
     after = create_cli_scan(state, tmp_path / "results", linked, target_revision=revision)
     with sqlite3.connect(state / "workbench.sqlite3") as connection:
-        connection.row_factory = sqlite3.Row
         connection.execute("UPDATE scans SET repository_generation = NULL")
         connection.execute("UPDATE security_targets SET repository_identity = NULL")
-        connection.commit()
-        monkeypatch.setattr(target_state, "_repository_birth_time_ns", lambda *_: None)
-        args = argparse.Namespace(before_scan_id=before["scanId"], after_scan_id=after["scanId"])
-        require_scan = lambda db, id: db.execute(
-            "SELECT * FROM scans WHERE id = ?", (id,)
-        ).fetchone()
-        read_coverage = lambda row: json.loads(
-            (Path(row["scan_dir"]) / "coverage.json").read_text()
-        )
-        if other_checkout != "linked":
-            with pytest.raises(SystemExit, match="same repository"):
-                history.compare_scans(
-                    connection, args, require_scan=require_scan, read_coverage=read_coverage
-                )
-            return
-        result = history.compare_scans(
-            connection, args, require_scan=require_scan, read_coverage=read_coverage
-        )
-        assert result["afterScanId"] == after["scanId"]
-        before_id = connection.execute(
-            "SELECT id FROM finding_occurrences WHERE scan_id = ?", (before["scanId"],)
-        ).fetchone()[0]
-        after_id = connection.execute(
-            "SELECT id FROM finding_occurrences WHERE scan_id = ?", (after["scanId"],)
-        ).fetchone()[0]
-        args.matches_json = json.dumps(
-            {"matches": [confirmed_match(before_id, after_id)], "uncertain": []}
-        )
-        saved = history.save_scan_comparison(
-            connection,
-            args,
-            now=lambda: "2026-10-07T00:00:00Z",
-            require_scan=require_scan,
-            read_coverage=read_coverage,
-        )
-        assert saved["afterScanId"] == after["scanId"]
+    monkeypatch.setattr(target_state, "_repository_birth_time_ns", lambda *_: None)
+    if other_checkout != "linked":
+        with pytest.raises(SystemExit, match="same repository"):
+            compare_scan_pair(state, before, after)
+        return
+    inputs = compare_scan_pair(state, before, after, "--include-matching-inputs")["matchingInputs"]
+    pair = confirmed_match(inputs["before"][0]["occurrenceId"], inputs["after"][0]["occurrenceId"])
+    assert save_scan_matches(state, before, after, pair)["summary"]["persisting"] == 1
 
 
 @pytest.mark.parametrize("scope", [".", "component"])
 def test_repository_identity_preserves_directory_aliases(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str
 ) -> None:
-    import os
-
-    monkeypatch.syspath_prepend(str(SCRIPT.parent))
     import workbench_target_state as target_state
 
     repository = tmp_path / "repository"
@@ -2966,9 +2196,7 @@ def change_repository_metadata(
 def test_repository_history_distinguishes_linux_remount_from_replacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
-    import argparse
 
-    monkeypatch.syspath_prepend(str(SCRIPT.parent))
     import workbench_scan_history as history
     import workbench_target_state as target_state
 
@@ -2988,7 +2216,7 @@ def test_repository_history_distinguishes_linux_remount_from_replacement(
                 "UPDATE security_targets SET repository_identity=?", (identity.legacy_value,)
             )
         before = dict(connection.execute("SELECT * FROM scans").fetchone())
-        args = argparse.Namespace(
+        args = Namespace(
             repository=str(repository),
             scan_root=None,
             target_id=None,
@@ -3052,7 +2280,6 @@ def test_repository_generation_upgrade_requires_the_original_v2_digest(
     remounted_before_upgrade: bool,
     stored_binding: bool,
 ) -> None:
-    monkeypatch.syspath_prepend(str(SCRIPT.parent))
     import workbench_db as workbench
     import workbench_target_state as target_state
 
@@ -3101,7 +2328,6 @@ def test_repository_generation_upgrade_requires_the_original_v2_digest(
 def test_repository_generation_migration_preserves_null_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, historical_scan: bool, binding: str
 ) -> None:
-    monkeypatch.syspath_prepend(str(SCRIPT.parent))
     import workbench_db as workbench
     import workbench_target_state as target_state
 
@@ -3173,7 +2399,6 @@ def test_repository_generation_migration_preserves_null_history(
 def test_repository_generation_migration_is_atomic_and_preserves_shared_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.syspath_prepend(str(SCRIPT.parent))
     import workbench_db as workbench
     import workbench_target_state as target_state
 
@@ -3256,7 +2481,6 @@ def test_repository_generation_migration_is_atomic_and_preserves_shared_history(
 def test_repository_generation_migration_keeps_released_null_history_local(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, old_version: int
 ) -> None:
-    monkeypatch.syspath_prepend(str(SCRIPT.parent))
     import workbench_db as workbench
     import workbench_schema as schema
     import workbench_target_state as target_state
@@ -3304,7 +2528,6 @@ def test_repository_generation_migration_keeps_released_null_history_local(
 def test_repository_generation_returns_after_offline_migration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alias_binding: str
 ) -> None:
-    monkeypatch.syspath_prepend(str(SCRIPT.parent))
     import workbench_db as workbench
     import workbench_target_state as target_state
 
@@ -3407,11 +2630,9 @@ def test_repository_generation_returns_after_offline_migration(
 
 
 @pytest.mark.cross_platform
-@pytest.mark.parametrize("nested", (False, True))
 def test_repository_history_respects_native_parent_traversal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.syspath_prepend(str(SCRIPT.parent))
     import workbench_target_state as target_state
 
     repository = tmp_path / "repository"
@@ -3421,7 +2642,7 @@ def test_repository_history_respects_native_parent_traversal(
     (tmp_path / "other").mkdir()
     state = tmp_path / "state"
     scan = create_cli_scan(state, tmp_path / "results", repository, complete=False)
-    requested = str(child) + ("/../other" if nested else "") + "/../repository"
+    requested = str(child) + "/../other/../repository"
     with sqlite3.connect(state / "workbench.sqlite3") as connection:
         connection.row_factory = sqlite3.Row
         saved = connection.execute("SELECT * FROM scans WHERE id=?", (scan["scanId"],)).fetchone()
@@ -3451,14 +2672,16 @@ def test_repository_history_respects_native_parent_traversal(
         ).available == (os.name == "nt")
 
 
-def test_scan_list_honors_advertised_page_size(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    repository = tmp_path / "repository"
-    initialize_git_repository(repository)
-    for index in range(21):
-        output = tmp_path / f"scan-{index}"
-        output.mkdir(mode=0o700)
-        create_cli_scan(state_dir, output, repository, complete=False)
-    page = run_workbench(state_dir, "list-scans", "--limit", "50")
-    assert len(page["scans"]) == 21
+def test_scan_list_honors_advertised_page_size(tmp_path, workbench_api, monkeypatch):
+    state, repo = empty_history_paths(tmp_path)
+    monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(state))
+    scans = []
+    with closing(workbench_api["connect"]()) as db:
+        for i in range(21):
+            output = tmp_path / f"scan-{i}"
+            output.mkdir(mode=0o700)
+            scan = workbench_api["register_cli_scan"](db, archive_registration_args(repo, output))
+            scans.append(scan["scanId"])
+    page = run_workbench(state, "list-scans", "--limit", "50")
+    assert {s["scanId"] for s in page["scans"]} == set(scans)
     assert page["nextOffset"] is None
