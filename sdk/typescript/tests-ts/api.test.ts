@@ -570,7 +570,7 @@ describe("CodexSecurity orchestration", () => {
   test("rejects invalid settings during preflight", async () => {
     const { repository } = await repositoryDirectories();
     const invalid: [JsonObject, ScanOptions, string | RegExp][] = [
-      [{ model: "unpriced" }, { maxCostUsd: 1 }, "cost limit is not available"],
+      [{ model: "unpriced" }, { maxCostUsd: 1 }, /unpriced.*token prices/],
       [{ model: "" }, {}, /model/i],
       [{ model_reasoning_effort: false }, {}, /reasoning effort/i],
       [

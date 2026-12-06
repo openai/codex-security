@@ -6777,7 +6777,7 @@ function validateScanCostLimit(
     const detail =
       region === null
         ? " Set the Bedrock billing region to check its regional price."
-        : "";
+        : " Codex Security lacks the token prices needed to estimate the scan cost.";
     throw new CodexSecurityError(
       `A scan cost limit is not available for the configured model: ${model}${location}.${detail}`,
     );
