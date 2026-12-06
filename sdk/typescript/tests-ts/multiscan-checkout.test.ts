@@ -378,7 +378,7 @@ describe("multiscan", () => {
     expect(JSON.parse(await readFile(ownerPath, "utf8"))).toEqual(replacement);
   });
 
-  test("cancels a running sibling when a worker detects supervisor takeover", async () => {
+  test("cancels a running sibling when a worker cannot verify lock ownership", async () => {
     const { paths, source } = await repositoryFixture("first");
     await appendFile(paths.input, `next,${source.path},${source.revision}\n`);
     const entered = Promise.withResolvers<void>();
@@ -392,12 +392,15 @@ describe("multiscan", () => {
         signal.throwIfAborted();
       }
       await entered.promise;
-      await writeFile(join(paths.output, ".lock", "owner.json"), "replacement");
+      await filesystem.link(
+        join(paths.output, ".lock", "owner.json"),
+        join(paths.output, "linked-owner"),
+      );
       return completeRun(checkout, scan);
     };
     await expect(
       runMultiscan(options(paths, client(run), { workers: 2 })),
-    ).rejects.toThrow("no longer holds the output lock");
+    ).rejects.toThrow("Invalid multiscan lock file");
     await expect(
       lstat(join(paths.output, "results.jsonl")),
     ).rejects.toMatchObject({ code: "ENOENT" });

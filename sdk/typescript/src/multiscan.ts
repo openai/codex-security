@@ -557,7 +557,7 @@ async function runCampaign(
         else if (retry === 0) attempt = recoveryAttempt;
         let scanDir = join(artifactRoot, `attempt-${attempt}`);
         let checkout = join(output, "checkouts", task.id);
-        let reserved = false;
+        let checkoutReserved = false;
         let attemptedResume = false;
         let failure: string | undefined;
         let cleanupFailure: string | undefined;
@@ -672,7 +672,7 @@ async function runCampaign(
                 );
               }
               checkout = destination;
-              reserved = true;
+              checkoutReserved = true;
               // Claim the fresh checkout before Git or the scanner can fail.
               const marker = await checkoutMarker(checkout, scanDir);
               await mkdir(join(checkout, ".git"), { mode: 0o700 });
@@ -767,7 +767,7 @@ async function runCampaign(
             ? `Bulk attempt directory is not empty: ${scanDir}. Existing artifacts were preserved. Run the same bulk-scan command with --recover to recover interrupted scans or retry failed scans in new attempt directories.`
             : errorMessage(error);
         } finally {
-          if (options.recoverScan === undefined && reserved) {
+          if (options.recoverScan === undefined && checkoutReserved) {
             cleanupFailure = await removeCheckout(checkout, scanDir, lock);
           }
         }
@@ -784,7 +784,7 @@ async function runCampaign(
             signal: options.signal?.aborted ? undefined : options.signal,
           });
         const cleanupRecovery =
-          reserved &&
+          checkoutReserved &&
           options.recoverScan !== undefined &&
           failure === undefined;
         const receipt: MultiscanReceipt = {
@@ -1065,11 +1065,16 @@ async function acquireLock(
   const lost = new AbortController();
   const ownsLock = () => readLockOwner(ownerPath)?.owner === owner;
   const requireOwner = () => {
-    if (!ownsLock())
-      lost.abort(
-        new Error("This multiscan supervisor no longer holds the output lock."),
-      );
     lost.signal.throwIfAborted();
+    try {
+      if (!ownsLock())
+        throw new Error(
+          "This multiscan supervisor no longer holds the output lock.",
+        );
+    } catch (error) {
+      lost.abort(error);
+      throw error;
+    }
   };
   let active = 0;
   async function mutate(operation: () => Promise<void>): Promise<void> {
