@@ -424,8 +424,10 @@ test("usage-limit pauses retain the original CLI resume context", async () => {
     resumeAvailable: true,
   });
   const resumed = await f.scanCommand("get-cli-scan-resume");
+  const { canPreserveDeepInterruption, ...context } = f.registration;
+  expect(canPreserveDeepInterruption).toBe(true);
   expect(resumed).toMatchObject({
-    ...f.registration,
+    ...context,
     recipe: f.recipe,
     threadId: f.threadId,
   });

@@ -1757,6 +1757,7 @@ def register_cli_scan(
         "contract": scan_contract(scan),
         "lifecycle": json.loads(scan["lifecycle_json"]),
         **({"phase": scan["phase"]} if mode == "standard" else {}),
+        **({"canPreserveDeepInterruption": True} if mode == "deep" else {}),
         **(
             {"canSaveTimeBudgetStart": True}
             if "maxTimeMinutes" in recipe and mode in {"standard", "diff"}

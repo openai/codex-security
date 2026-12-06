@@ -2299,6 +2299,7 @@ export class CodexSecurity {
     let runPostScan: (() => ReturnType<CodexThreadLike["runStreamed"]>) | null =
       null;
     let activeScan: {
+      canPreserveDeepInterruption: boolean;
       id: string;
       options: WorkbenchCommandOptions;
     } | null = null;
@@ -3263,7 +3264,12 @@ export class CodexSecurity {
       );
       if (targetKind === "git_revision")
         targetInstructions.push("Omit scan.target.snapshotDigest.");
-      activeScan = { id: scanId, options: workbenchOptions };
+      activeScan = {
+        id: scanId,
+        options: workbenchOptions,
+        canPreserveDeepInterruption:
+          registration["canPreserveDeepInterruption"] === true,
+      };
       await this.#operationTelemetry?.bindScan(scanId);
       if (options.resumeScanId === undefined)
         notifyScanLifecycle(options, registration);
@@ -4423,7 +4429,7 @@ export class CodexSecurity {
               (failure instanceof ScanCostLimitExceededError
                 ? failure.cost
                 : snapshot?.cost),
-            preserveDeepInterruption,
+            preserveDeepInterruption && activeScan.canPreserveDeepInterruption,
           );
           continuation = savedContinuation(activeScan.id, stopped);
           activeScan = null;
@@ -7164,29 +7170,14 @@ async function stopRegisteredScan(
         throw cause;
     }
   }
-  const args = [
+  const failed = await workbench(cleanupOptions, [
     "fail-scan",
     "--scan-id",
     activeScan.id,
     `--message=${errorMessage(error)}`,
     ...costArgs,
-  ];
-  const flag = "--preserve-deep-interruption";
-  let failed;
-  try {
-    failed = await workbench(
-      cleanupOptions,
-      preserveDeepInterruption ? [...args, flag] : args,
-    );
-  } catch (cause) {
-    // External workbenches predating quota pauses still accept ordinary cleanup.
-    if (
-      !preserveDeepInterruption ||
-      !errorMessage(cause).includes(`unrecognized arguments: ${flag}`)
-    )
-      throw cause;
-    failed = await workbench(cleanupOptions, args);
-  }
+    ...(preserveDeepInterruption ? ["--preserve-deep-interruption"] : []),
+  ]);
   notifyScanLifecycle(options, failed["scan"], true);
   return failed;
 }

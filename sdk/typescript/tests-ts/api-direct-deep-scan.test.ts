@@ -21,6 +21,17 @@ import type { JsonObject } from "../src/config.js";
 const { temporaryDirectory, cleanup } = createApiTestFixtures();
 afterEach(cleanup);
 
+async function scanDirectories() {
+  const root = await temporaryDirectory();
+  const repository = join(root, "repository");
+  const codexHome = join(root, "codex-home");
+  const scanDir = join(root, "scan");
+  await mkdir(repository);
+  await mkdir(codexHome);
+  await mkdir(scanDir, { mode: 0o700 });
+  return { root, repository, codexHome, scanDir };
+}
+
 test.each([
   "direct",
   "owner",
@@ -33,20 +44,14 @@ test.each([
     const direct = caller === "direct";
     const locked = caller.startsWith("locked");
     const resumed = caller.endsWith("resumed");
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const codexHome = join(root, "codex-home");
-    const scanDir = join(root, "scan");
-    await mkdir(repository);
-    await mkdir(codexHome);
-    await mkdir(scanDir, { mode: 0o700 });
+    const { root, repository, codexHome, scanDir } = await scanDirectories();
     const commands: string[] = [];
     const diagnostic = "Quota exceeded. Check your plan and billing details.";
     const state: JsonObject = resumed
       ? { deepScanResumed: true }
       : { deepScanInterruption: diagnostic };
     const followUp = mock(async () => ({ events: completedEvents("owner") }));
-    const client = new TestClient(
+    await using client = new TestClient(
       {},
       {
         ...scanRuntimeDependencies(codexHome, scanDir),
@@ -74,15 +79,13 @@ test.each([
           commands.push(args[0]!);
           if (args[0] === "get-scan") {
             if (locked) throw new Error("database is locked");
-            return {
-              ...state,
-              scan: {
-                mode: "deep",
-                continuationThreadId: "owner",
-                progress: { status: "running" },
-              },
-            };
+            return state;
           }
+          if (args[0] === "register-cli-scan")
+            return {
+              ...mockWorkbench(args, input),
+              canPreserveDeepInterruption: true,
+            };
           if (
             args[0] === "fail-scan" &&
             args.includes("--preserve-deep-interruption")
@@ -92,45 +95,35 @@ test.each([
         },
       },
     );
-    try {
-      const failure = await client
-        .run(repository, {
-          mode: "deep",
-          postScanPrompt: "Summarize the completed scan.",
-        })
-        .catch((error: unknown) => error);
-      if (resumed) {
-        expect((failure as Error).message).toContain(
-          "scans show scan_example_001",
-        );
-      } else {
-        expect(failure).toBeInstanceOf(DeepScanInterruptedError);
-        expect((failure as Error).message).toContain(diagnostic);
-        expect((failure as Error).message).toContain(
-          "scans resume scan_example_001",
-        );
-      }
-      expect(commands.includes("fail-scan")).toBe(locked);
-      expect(commands).not.toContain("complete-scan");
-      expect(followUp).not.toHaveBeenCalled();
-    } finally {
-      await client.close();
+    const failure = await client
+      .run(repository, {
+        mode: "deep",
+        postScanPrompt: "Summarize the completed scan.",
+      })
+      .catch((error: unknown) => error);
+    if (resumed) {
+      expect((failure as Error).message).toContain(
+        "scans show scan_example_001",
+      );
+    } else {
+      expect(failure).toBeInstanceOf(DeepScanInterruptedError);
+      expect((failure as Error).message).toContain(diagnostic);
+      expect((failure as Error).message).toContain(
+        "scans resume scan_example_001",
+      );
     }
+    expect(commands.includes("fail-scan")).toBe(locked);
+    expect(commands).not.toContain("complete-scan");
+    expect(followUp).not.toHaveBeenCalled();
   },
 );
 
 test.each([undefined, "Summarize the completed scan."])(
   "Deep Scan preserves worker usage and the finalized report with post-scan prompt %p",
   async (postScanPrompt) => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const codexHome = join(root, "codex-home");
-    const scanDir = join(root, "scan");
+    const { root, repository, codexHome, scanDir } = await scanDirectories();
     const bootstrapWorkspace = join(root, "bootstrap");
     await mkdir(bootstrapWorkspace);
-    await mkdir(repository);
-    await mkdir(codexHome);
-    await mkdir(scanDir, { mode: 0o700 });
     const finalReport =
       "# Final scan report\n\nFinalized synthetic findings.\n";
     const commands: string[] = [];
@@ -308,13 +301,7 @@ test.each([undefined, "Summarize the completed scan."])(
 );
 
 test("Bun Deep Scans retain the parent route and managed Node configuration", async () => {
-  const root = await temporaryDirectory();
-  const repository = join(root, "repository");
-  const codexHome = join(root, "codex-home");
-  const scanDir = join(root, "scan");
-  await mkdir(repository);
-  await mkdir(codexHome);
-  await mkdir(scanDir, { mode: 0o700 });
+  const { root, repository, codexHome, scanDir } = await scanDirectories();
   const inheritedTools = join(root, "operator-tools");
   await mkdir(inheritedTools);
   const runtimeEnvironment = { XDG_CACHE_HOME: join(root, "managed-cache") };
