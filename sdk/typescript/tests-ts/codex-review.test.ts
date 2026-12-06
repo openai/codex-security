@@ -406,6 +406,13 @@ test.each([
     flagged,
   ],
   [
+    "unauthorized biological policy turn",
+    failedTurn(bioPolicy, denied),
+    "model",
+    modelReason,
+    bioPolicy,
+  ],
+  [
     "unknown model error",
     failedTurn("Unknown failure", "other"),
     "model",

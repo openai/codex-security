@@ -21,6 +21,8 @@ export function isReviewRefusal(
   )
     return false;
   const text = message.trim();
+  if (text === "This content was flagged for possible biological risk.")
+    return true;
   const policyRefusal =
     /\b(?:cybersecurity|cyber|content|safety)[ _-]*policy\s*:\s*(?:(?:this|the|your)\s+)?(?:request|review)\s+(?:(?:is|was|has been)\s+)?(?:refused|blocked)\b([\s\S]*)$/iu.exec(
       text,
@@ -34,7 +36,6 @@ export function isReviewRefusal(
   }
   return [
     /\bflagged for possible cybersecurity risk\b/iu,
-    /^This content was flagged for possible biological risk\.$/u,
     /\bflagged for potentially high-risk cyber activity\b/iu,
     /\bcyber[_\s-]?policy\b/iu,
     /\b(?:cybersecurity|cyber)[ _-]*policy[ _-]*(?:violation|refusal|refused)\b/iu,
