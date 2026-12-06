@@ -12,12 +12,12 @@ import type {
 import type { DependencyAgentRequest } from "./exploitability/cli.js";
 import { investigationSkill } from "./exploitability/instructions.js";
 import {
-  adaptHuggingFaceProviders,
   providerPreflightCommand,
   profileProxyExclusions,
   restoreProviderProfile,
   withCodexPreflightLock,
 } from "./provider-profile.js";
+import { startHuggingFaceAdapter } from "./huggingface-responses.js";
 import { isNonEmptyString, notify, parseJson } from "./value.js";
 import { compareTimestamps } from "./timestamps.js";
 
@@ -1950,7 +1950,7 @@ async function runCodexSkillProcess(
   processEnvironment: NodeJS.ProcessEnv,
   input?: string,
 ): Promise<number> {
-  let closeAdapter: (() => Promise<void>) | undefined;
+  let adapter: Awaited<ReturnType<typeof startHuggingFaceAdapter>>;
   let validationHome: string | undefined;
   let releaseCredentialHome: (() => Promise<void>) | undefined;
   let stackHome: string | undefined;
@@ -2165,34 +2165,25 @@ async function runCodexSkillProcess(
           ...huggingFaceProviderDefaults(providerConfiguration),
           ...providerConfiguration,
         };
-        const adapted = await adaptHuggingFaceProviders(
-          {
-            huggingface: definition,
-          },
-          selected,
-        );
-        selected = {
-          ...selected,
-          ...profileProxyExclusions(adapted, selected),
-        };
-        closeAdapter = adapted.cleanup;
+        adapter = await startHuggingFaceAdapter(definition, selected);
+        if (adapter) {
+          definition["base_url"] = adapter.baseUrl;
+          selected = {
+            ...selected,
+            ...profileProxyExclusions({ loopback: true }, selected),
+          };
+        }
         const config: JsonObject = {
-          model_providers: adapted.providers,
+          model_providers: { huggingface: definition },
           web_search: resolved.config["web_search"] ?? "disabled",
           model_reasoning_summary:
             resolved.config["model_reasoning_summary"] ?? "none",
         };
         // The provider table can contain static credentials. Never put it in argv.
+        const isProviderFlag = (i: number) =>
+          args[i] === "--config" && args[i + 1]?.startsWith("model_providers=");
         args = args.filter(
-          (value, index, all) =>
-            !(
-              value === "--config" &&
-              all[index + 1]?.startsWith("model_providers=")
-            ) &&
-            !(
-              all[index - 1] === "--config" &&
-              value.startsWith("model_providers=")
-            ),
+          (_, i) => !isProviderFlag(i) && !isProviderFlag(i - 1),
         );
         if (output.appServer === undefined) {
           // Native exec ignores file profiles with --ignore-user-config. Its
@@ -2507,7 +2498,7 @@ async function runCodexSkillProcess(
     }
   } finally {
     await Promise.all([
-      closeAdapter?.(),
+      adapter?.close(),
       validationHome === undefined
         ? undefined
         : cleanupSdkDirectory(validationHome),

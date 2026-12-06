@@ -1,3 +1,4 @@
+import { HUGGINGFACE_CODEX_PROVIDER, usesHuggingFaceRouter } from "./config.js";
 import { prepareProviderTools } from "./provider-tools.js";
 import { startProviderTransport } from "./provider-transport.js";
 import { isRecord } from "./record.js";
@@ -56,6 +57,23 @@ function translate(parsed: Record<string, unknown>) {
   }
 
   return { body, events };
+}
+
+export async function startHuggingFaceAdapter(
+  definition: unknown,
+  environment?: NodeJS.ProcessEnv,
+) {
+  if (
+    !isRecord(definition) ||
+    !usesHuggingFaceRouter(definition) ||
+    (definition["wire_api"] ?? "responses") !== "responses" ||
+    definition["supports_websockets"] === true
+  )
+    return;
+  return startHuggingFaceResponsesAdapter(
+    HUGGINGFACE_CODEX_PROVIDER.base_url,
+    environment,
+  );
 }
 
 export function startHuggingFaceResponsesAdapter(

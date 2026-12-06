@@ -8,8 +8,6 @@ import { configuredCodexHome, environmentEntry } from "./auth.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   resolveCodexProfile,
-  HUGGINGFACE_CODEX_PROVIDER,
-  usesHuggingFaceRouter,
   deepMerge,
   modelProviderConfigOverride,
   inlineToml,
@@ -18,7 +16,7 @@ import {
   type JsonObject,
 } from "./config.js";
 import { isRecord } from "./record.js";
-import { startHuggingFaceResponsesAdapter } from "./huggingface-responses.js";
+import { startHuggingFaceAdapter } from "./huggingface-responses.js";
 import { nativeCodexLaunch } from "./codex-sdk-environment.js";
 import {
   bundledPluginRoot,
@@ -115,31 +113,6 @@ export function privateReplayOverrides(
   return result;
 }
 
-/** A worker can select the HF declaration even when its parent uses another provider. */
-export async function adaptHuggingFaceProviders(
-  providers: JsonObject,
-  environment?: ProcessEnvironment,
-) {
-  const hf = providers["huggingface"];
-  const upstream = HUGGINGFACE_CODEX_PROVIDER.base_url;
-  if (
-    !isRecord(hf) ||
-    !usesHuggingFaceRouter(hf) ||
-    (hf["wire_api"] ?? "responses") !== "responses" ||
-    hf["supports_websockets"] === true
-  )
-    return { providers, loopback: false, cleanup: async () => {} };
-  const adapter = await startHuggingFaceResponsesAdapter(upstream, environment);
-  return {
-    providers: {
-      ...providers,
-      huggingface: { ...hf, base_url: adapter.baseUrl },
-    },
-    loopback: true,
-    cleanup: adapter.close,
-  };
-}
-
 /** Provider definitions use a native file layer, never process arguments. */
 export async function createProviderProfile(
   codexHome: string,
@@ -163,23 +136,28 @@ export async function createProviderProfile(
     return { name, path, cleanup: () => rm(path, { force: true }) };
   }
   const providers = resolveCodexProfile(config)["model_providers"];
-  const adapted = await adaptHuggingFaceProviders(
-    isRecord(providers) ? providers : {},
+  // Workers can select the HF definition independently of the parent.
+  // resolveCodexProfile returns a fresh copy, so the route stays private.
+  const definitions = isRecord(providers) ? providers : {};
+  const definition = definitions["huggingface"];
+  const adapter = await startHuggingFaceAdapter(
+    definition,
     options.environment,
   );
+  if (adapter && isRecord(definition)) definition["base_url"] = adapter.baseUrl;
   try {
-    await writeCodexConfig(path, { model_providers: adapted.providers });
+    await writeCodexConfig(path, { model_providers: definitions });
   } catch (error) {
-    await adapted.cleanup();
+    await adapter?.close();
     throw error;
   }
   return {
     name,
     path,
-    loopback: adapted.loopback,
+    loopback: adapter !== undefined,
     cleanup: async () => {
       try {
-        await adapted.cleanup();
+        await adapter?.close();
       } finally {
         await rm(path, { force: true });
       }
