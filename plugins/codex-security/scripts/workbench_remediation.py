@@ -117,7 +117,7 @@ def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
             remaining = 0
             files += not mail
             git_header = True
-            bare_git_diff = not mail
+            bare_git_diff = True
             old_header = False
             continue
         if mail and git_header and re.match(_GIT_FILE_METADATA, line):
@@ -126,6 +126,7 @@ def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
         if mail and not files:
             continue
         if hunk := _HUNK_HEADER.match(line):
+            bare_git_diff = old_header = False
             remaining = 0
             with suppress(ValueError):
                 remaining = _hunk_count(hunk[1]) + _hunk_count(hunk[2])
@@ -138,12 +139,12 @@ def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
         elif mail and line == b"-- ":
             signature = True
         elif line.startswith(b"--- "):
-            old_header = not (mail or bare_git_diff)
+            old_header = not bare_git_diff
             bare_git_diff = False
         elif line.startswith(b"+++ "):
             files += old_header
             old_header = False
-        elif bare_git_diff:
+        elif bare_git_diff and not mail:
             # Legacy previews can contain changes immediately after a bare Git header.
             additions += line.startswith(b"+")
             deletions += line.startswith(b"-")

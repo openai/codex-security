@@ -1948,3 +1948,19 @@ def test_patch_preview_keeps_displaying_malformed_hunk_counts(tmp_path: Path) ->
         tmp_path, "remediation.patch", digest, lambda *_: io.BytesIO(patch)
     )
     assert preview == patch.decode()
+
+
+@pytest.mark.cross_platform
+def test_patch_preview_counts_a_unified_file_after_a_git_hunk_without_path_headers(tmp_path):
+    remediation = load_script("workbench_remediation")
+    patch = (
+        b"diff --git a/f b/f\nindex 2df..4ad 100644\n"
+        b"@@ -1,2 +1,2 @@\n--- foo\n-old\n+++ bar\n+new\n"
+        b"--- a/y\n+++ b/y\n@@ -1 +1 @@\n-old\n+new\n"
+    )
+    remediation.require_valid_patch(tmp_path, patch)
+    digest = f"sha256:{hashlib.sha256(patch).hexdigest()}"
+    _, stats = remediation.patch_artifact_preview(
+        tmp_path, "remediation.patch", digest, lambda *_: io.BytesIO(patch)
+    )
+    assert stats == {"fileCount": 2, "deletions": 3, "additions": 3, "previewTruncated": False}
