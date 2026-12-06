@@ -212,12 +212,10 @@ test("a long finding crossing the request budget keeps its bytes and pools vecto
 });
 
 test("splits bulk requests at the provider input count limit", async () => {
-  const sizes: number[] = [];
   const embedding = vector();
-  const { embed } = provider({
+  const { embed, observations } = provider({
     request: async (_, init) => {
       const input: number[][] = JSON.parse(String(init.body)).input;
-      sizes.push(input.length);
       const response = new Response();
       response.json = async () => ({
         model: EMBEDDING_MODEL,
@@ -229,7 +227,7 @@ test("splits bulk requests at the provider input count limit", async () => {
   // Small inputs reach the count limit before the token budget.
   const findings = Array<Finding>(2049).fill({ findingId: "a" } as Finding);
   expect(await embed(findings)).toHaveLength(2049);
-  expect(sizes).toEqual([2048, 1]);
+  expect(observations.map(({ inputCount }) => inputCount)).toEqual([2048, 1]);
 });
 
 test("omitted and invalid provider usage stay unknown", async () => {
