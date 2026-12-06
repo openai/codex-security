@@ -778,3 +778,14 @@ def test_projection_normalizes_invalid_legacy_code_evidence_bounds(
         ],
     )
     assert rendered_location in markdown
+
+
+def test_projection_distinguishes_adjacent_url_and_prose_entities() -> None:
+    source = "&lt; (www.example.com?x=&lt;&y=&gt;) &gt; //host/path?x=&amp;"
+    expected = r"\&lt; (www.example.com?x=&lt;&y=&gt;) \&gt; //host/path?x=&amp;"
+    assert expected in report_with_finding(summary=source)
+
+
+def test_projection_preserves_literals_after_repeated_schemes() -> None:
+    url = "https://example.org/a_b/" * 8
+    assert url + r"\_tail\[tag\]" in report_with_finding(summary=url + "_tail[tag]")

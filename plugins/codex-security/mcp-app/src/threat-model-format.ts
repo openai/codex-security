@@ -15,26 +15,30 @@ function collapse(value: string): string {
 const urlTokens =
   /(?<![^ <>])(?:[^ <>]*\/\/|[^./ <>]*\.[^ <>]*[/?#])[^ <>]*|(?<![^ *_~(])www\.[^ <>]+/giu;
 const webLink =
-  /(?:(?<![a-z])https?:\/\/|(?<![^ ("'])www\.)[a-z0-9.:-]+[/?#][^ <>\\`*\[\]|"]+(?=$|[ "])/i;
-const wordUnderscore = /(?<=[A-Za-z0-9])_(?=[A-Za-z0-9])/gu;
+  /(?:(?<![a-z])https?:\/\/|(?<![^ ("'])www\.)[a-z0-9.:-]+[/?#][^ <>\\`*\[\]|"]+/i;
+const emphasisUnderscore = /(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/gu;
 const inlineCode = /(?<!`)`[^`\n]+`(?!`)/u;
 const punctuation = /[\\`*_\[\]<>]/u;
 // ASCII case folding keeps the web link scheme and host in sync with Python.
 const markdown = new RegExp(
-  `${inlineCode.source}|(${webLink.source})|(${wordUnderscore.source})|${punctuation.source}|${entityAmp.source}`,
+  `${inlineCode.source}|(${webLink.source})|(${emphasisUnderscore.source})|${punctuation.source}|${entityAmp.source}`,
   "gi",
 );
 const linkLabel = new RegExp("[_~]|" + entityAmp.source, "gu");
 
 /** Match report_projection._escape_markdown, including bare web link handling. */
 function escapeMarkdown(value: string): string {
+  if (!punctuation.test(value) && !entityAmp.test(value)) return value;
   const inUrl = new Uint8Array(value.length);
   for (const match of value.matchAll(urlTokens)) {
     inUrl.fill(1, match.index, match.index + match[0].length);
   }
-  return value.replace(markdown, (match, link, word, offset: number) => {
+  return value.replace(markdown, (match, link, emphasis, offset: number) => {
     if (link !== undefined) {
-      if (!match.replace(wordUnderscore, "").includes("_")) return match;
+      if (match.search(emphasisUnderscore) === -1) return match;
+      const next = value[offset + match.length];
+      if (next && next !== " " && next !== '"')
+        return match.replace(emphasisUnderscore, "\\_");
       let extra = 0;
       for (const char of match) {
         if (char === ")") extra++;
@@ -55,7 +59,9 @@ function escapeMarkdown(value: string): string {
       return `[${label}](<${target.replaceAll("&", "&amp;")}>)${match.slice(end)}`;
     }
     return match.length > 1 ||
-      ((match === "&" || word !== undefined) && inUrl[offset])
+      ((match === "&" || match === "_") &&
+        emphasis === undefined &&
+        inUrl[offset])
       ? match
       : "\\" + match;
   });

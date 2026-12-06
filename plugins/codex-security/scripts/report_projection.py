@@ -33,16 +33,18 @@ INLINE_CODE_RE = r"(?<!`)`[^`\n]+`(?!`)"
 ENTITY_AMP_RE = r"&(?=(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);)"
 # Whole tokens with // or a dotted host and /, ? or #. A bare www link can also
 # start just inside Markdown punctuation.
-URL_TOKEN_RE = (
+URL_TOKEN_RE = re.compile(
     r"(?<![^\s<>])(?:[^\s<>]*//|[^./\s<>]*\.[^\s<>]*[/?#])[^\s<>]*"
     r"|(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
 )
+PUNCTUATION = r"[\\`*_\[\]<>]"
+MARKDOWN_ESCAPE_RE = re.compile(f"{PUNCTUATION}|{ENTITY_AMP_RE}")
 # Match complete, plain web links without consuming Markdown syntax or parenthetical wrappers.
-WEB_LINK_RE = r'(?ai:(?<![a-z])https?://|(?<![^\s("\x27])www\.)[A-Za-z0-9.:-]+[/?#][^\s<>\\`*[\]|"]+(?=$|[\s"])'
-WORD_UNDERSCORE_RE = r"(?<=[A-Za-z0-9])_(?=[A-Za-z0-9])"
-MARKDOWN_RE = re.compile(
-    rf"(?P<code>{INLINE_CODE_RE})|(?P<link>{WEB_LINK_RE})|(?P<word>{WORD_UNDERSCORE_RE})"
-    rf"|[\\`*_\[\]<>]|{ENTITY_AMP_RE}"
+WEB_LINK_RE = r'(?ai:(?<![a-z])https?://|(?<![^\s("\x27])www\.)[A-Za-z0-9.:-]+[/?#][^\s<>\\`*[\]|"]+'
+EMPHASIS_UNDERSCORE_RE = re.compile(r"(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])")
+MARKDOWN_SPAN_RE = re.compile(
+    rf"(?P<code>{INLINE_CODE_RE})|(?P<link>{WEB_LINK_RE})|(?P<emphasis>{EMPHASIS_UNDERSCORE_RE.pattern})"
+    rf"|{MARKDOWN_ESCAPE_RE.pattern}"
 )
 
 
@@ -59,18 +61,23 @@ def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
 
 
 def _escape_markdown(value: str, *, link_label: bool = False) -> str:
-    # Locate whole URLs before matching code spans: a URL can contain backticks.
-    in_url = bytearray(len(value))
-    for match in re.finditer(URL_TOKEN_RE, value):
-        in_url[match.start() : match.end()] = b"\x01" * len(match[0])
+    if MARKDOWN_ESCAPE_RE.search(value) is None:
+        return value
+    urls = URL_TOKEN_RE.finditer(value)
+    current = None
 
     def escape(match: re.Match[str]) -> str:
+        nonlocal current
         if match.lastgroup == "code":
             return match[0]
         if match.lastgroup == "link":
             token = match[0]
-            if "_" not in re.sub(WORD_UNDERSCORE_RE, "", token):
+            if not EMPHASIS_UNDERSCORE_RE.search(token):
                 return token
+            # Consume the whole prefix before testing the terminator. A lookahead
+            # would rescan every embedded scheme on a malformed link.
+            if match.end() < len(value) and value[match.end()] not in ' "':
+                return EMPHASIS_UNDERSCORE_RE.sub(r"\\_", token)
             # Parentheses can occur in a URL or wrap it in prose.
             extra = token.count(")") - token.count("(")
             end = len(token)
@@ -91,11 +98,16 @@ def _escape_markdown(value: str, *, link_label: bool = False) -> str:
             return f"[{label}](<{target.replace('&', '&amp;')}>)" + token[end:]
         # GFM autolinks retain backslashes literally, including in query strings.
         # An underscore between ASCII letters or digits cannot delimit emphasis.
-        if (match[0] == "&" or match.lastgroup == "word") and in_url[match.start()]:
-            return match[0]
+        if match[0] in "&_" and match.lastgroup != "emphasis":
+            while current is None or current.end() <= match.start():
+                current = next(urls, None)
+                if current is None:
+                    break
+            if current and current.start() <= match.start():
+                return match[0]
         return "\\" + match[0]
 
-    return MARKDOWN_RE.sub(escape, value)
+    return MARKDOWN_SPAN_RE.sub(escape, value)
 
 
 def _text(value: Any, fallback: str, *, link_label: bool = False) -> str:
@@ -130,7 +142,7 @@ def _path_text(value: str, *, ensure_ascii: bool = False) -> str:
         marker = _code_fence(label, minimum=1)
         padding = " " if label.startswith("`") or label.endswith("`") else ""
         return f"{marker}{padding}{label}{padding}{marker}"
-    return re.sub(r"([\\`*_\[\]<>])", r"\\\1", value)
+    return re.sub(PUNCTUATION, r"\\\g<0>", value)
 
 
 def _cell(value: Any, *, link_label: bool = False) -> str:
