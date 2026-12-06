@@ -13,8 +13,6 @@ Honor explicit `callerScope` boundaries and label supplied assumptions. A scope 
 
 ## Shared evidence
 
-Cite a pip pin and its backslash-continued `--hash` lines together. If multiple archives are allowed, check which one the build selected.
-
 When a conclusion depends on a Git copy, cite evidence linking it to `gitRepository`. A matching package or directory name alone cannot establish that link.
 
 Keep the selected version when the input to a known sink is uncertain. If the path ends at another service whose copy is unknown, cite the handoff, end the trace with a gap, omit the sink and report version null.
