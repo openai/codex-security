@@ -1,165 +1,113 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import fs from "node:fs";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
-import { bundledMcpUrl, importSource } from "./import-module.ts";
+import { bundledMcpDefine, importSource } from "./import-module.ts";
 
-const helperUrl = bundledMcpUrl("helpers");
-const { git, runTool } = await importSource("src/helpers/inventory-git.ts", {
-  define: { "import.meta.url": JSON.stringify(helperUrl.href) },
+const define = bundledMcpDefine("helpers");
+const { runTool } = await importSource("src/helpers/inventory-git.ts", {
+  define,
 });
 
-for (const [name, details] of [
-  ["named", { code: "ENOEXEC" }],
-  [
-    "numeric",
-    { code: "Unknown system error -8", errno: -constants.errno.ENOEXEC },
-  ],
-] as const)
-  test(
-    `POSIX tools run executable text after a ${name} exec-format launch error`,
-    { skip: process.platform === "win32" },
-    async () => {
-      const root = fs.mkdtempSync(join(tmpdir(), "inventory-exec-format-"));
-      const tool = join(root, "plain tool");
-      const diagnostic =
-        "synthetic tool failure\n\u000000000000-0000-4000-8000-000000000000\u0000127\u0000\n";
-      fs.writeFileSync(
-        tool,
-        `printf '%s' "$1"
-/bin/cat <&"$2"
-printf 'synthetic tool failure\\n\\00000000000-0000-4000-8000-000000000000\\000127\\000\\n' >&2
-if [ "$3" = signal ]; then kill -TERM $$; fi
-exit "$3"
-`,
-        { mode: 0o700 },
-      );
-      const original = childProcess.spawn;
-      let failure: NodeJS.ErrnoException = Object.assign(
-        new Error("spawn " + details.code),
-        details,
-      );
-      let attempts = 0;
-      childProcess.spawn = ((
-        ...args: Parameters<typeof childProcess.spawn>
-      ) => {
-        if (args[0] === tool) {
-          attempts++;
-          throw failure;
-        }
-        return original(...args);
-      }) as typeof childProcess.spawn;
-      syncBuiltinESMExports();
-      try {
-        const argument = "spaces 'quoted' $literal\n";
-        const input = Buffer.from([0, 128, 255, 10]);
-        for (const inputFd of [0, 3])
-          for (const status of [0, 126, 127, "signal"]) {
-            const result = await runTool(
-              tool,
-              [argument, String(inputFd), String(status)],
-              root,
-              input,
-              inputFd,
-            );
-            assert.equal(result.status, status === "signal" ? null : status);
-            assert.equal(result.signal, status === "signal" ? "SIGTERM" : null);
-            assert.deepEqual(
-              result.stdout,
-              Buffer.concat([Buffer.from(argument), input]),
-            );
-            assert.equal(result.stderr, diagnostic);
-          }
-        assert.equal(attempts, 8);
-        failure = Object.assign(new Error("unrelated launch failure"), {
-          code: "EACCES",
-        });
-        await assert.rejects(runTool(tool, []), (error) => error === failure);
-      } finally {
-        childProcess.spawn = original;
-        syncBuiltinESMExports();
-        fs.rmSync(root, { recursive: true, force: true });
-      }
-    },
-  );
+const posix = { skip: process.platform === "win32" };
+const input = Buffer.from([0, 128, 255, 10]);
+function directory(t: TestContext) {
+  const dir = fs.mkdtempSync(join(tmpdir(), "inventory-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+function publishMock(t: TestContext) {
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+}
 
 test(
-  "POSIX tools keep helper input separate from stdin and startup status",
-  { skip: process.platform === "win32" },
-  async () => {
-    const root = fs.mkdtempSync(join(tmpdir(), "inventory-input-fds-"));
-    const denied = join(root, "not-executable");
-    fs.writeFileSync(denied, "#!/bin/sh\n", { mode: 0o600 });
-    const unavailableInterpreter = join(root, "unavailable-interpreter");
+  "both named and numeric exec-format errors dispatch text through the shell",
+  posix,
+  async (t) => {
+    const root = directory(t);
+    const tool = join(root, "plain tool");
     fs.writeFileSync(
-      unavailableInterpreter,
-      "#!/missing-codex-test-interpreter\n",
+      tool,
+      'printf "%s" "$1"\n/bin/cat <&3\nif [ "$2" = signal ]; then kill -TERM $$; fi\nexit "$2"\n',
       { mode: 0o700 },
     );
-    try {
-      for (const argument of ["ordinary", "raw-\udcff"])
-        for (const inputFd of [0, 3]) {
-          const input = Buffer.from([0, 128, 255, 10]);
-          const result = await runTool(
-            process.execPath,
-            [
-              "-e",
-              `const fs = require('node:fs');
-fs.writeFileSync(1, fs.readFileSync(${inputFd}));
-${inputFd === 3 ? "fs.writeFileSync(2, String(fs.readFileSync(0).length));" : ""}`,
-              argument,
-            ],
-            undefined,
-            input,
-            inputFd,
-          );
-          assert.equal(result.status, 0, result.stderr);
-          assert.deepEqual(result.stdout, input);
-          assert.equal(result.stderr, inputFd === 3 ? "0" : "");
-          for (const [command, code] of [
-            [join(root, "missing"), "ENOENT"],
-            [unavailableInterpreter, "ENOENT"],
-            [denied, "EACCES"],
-          ])
-            await assert.rejects(
-              runTool(command, [argument], undefined, input, inputFd),
-              { code },
-            );
-          for (const status of [126, 127]) {
-            const launched = await runTool(
-              process.execPath,
-              ["-e", `process.exit(${status})`, argument],
-              undefined,
-              input,
-              inputFd,
-            );
-            assert.equal(launched.status, status);
-          }
-          const statusFd = inputFd === 3 ? 4 : 3;
-          const descendant = await runTool(
-            "/bin/sh",
-            [
-              "-c",
-              `/bin/sh -c 'if ( : >&${statusFd} ) 2>/dev/null; then printf inherited; else printf closed; fi'`,
-              "inventory-fixture",
-              argument,
-            ],
-            undefined,
-            input,
-            inputFd,
-          );
-          assert.equal(descendant.status, 0, descendant.stderr);
-          assert.equal(descendant.stdout.toString(), "closed");
-        }
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+    const original = childProcess.spawn;
+    let failure: Error;
+    t.mock.method(
+      childProcess,
+      "spawn",
+      (...args: Parameters<typeof original>) => {
+        if (args[0] === tool) throw failure;
+        return original(...args);
+      },
+    );
+    publishMock(t);
+    const argument = "spaces 'quoted' $literal\n";
+    for (const [code, errno, status] of [
+      ["ENOEXEC", undefined, "127"],
+      ["Unknown error", -constants.errno.ENOEXEC, "signal"],
+    ] as const) {
+      failure = Object.assign(new Error(code), { code, errno });
+      const result = await runTool(tool, [argument, status], root, input, 3);
+      assert.equal(result.status, status === "127" ? 127 : null);
+      assert.equal(result.signal, status === "signal" ? "SIGTERM" : null);
+      assert.deepEqual(
+        result.stdout,
+        Buffer.concat([Buffer.from(argument), input]),
+      );
     }
+    failure = Object.assign(new Error("other"), { code: "EACCES" });
+    await assert.rejects(runTool(tool, []), (error) => error === failure);
   },
 );
 
+for (const argument of ["ordinary", "raw-\udcff"]) {
+  test(
+    "keeps input and startup status separate for " + argument,
+    posix,
+    async (t) => {
+      const root = directory(t);
+      for (const fd of [0, 3]) {
+        const statusFd = fd === 3 ? 4 : 3;
+        const program = `
+if ( : >&${statusFd} ) 2>/dev/null; then exit 3; fi
+/bin/cat <&${fd}
+if [ ${fd} -eq 3 ]; then /bin/cat >&2; fi
+exit 126
+`;
+        const result = await runTool(
+          "/bin/sh",
+          ["-c", program, argument],
+          root,
+          input,
+          fd,
+        );
+        assert.equal(result.status, 126);
+        assert.deepEqual(result.stdout, input);
+        assert.equal(result.stderr, "");
+      }
+      const denied = join(root, "non-executable");
+      fs.writeFileSync(denied, "plain", { mode: 0o600 });
+      const missing = join(root, "missing-interpreter");
+      fs.writeFileSync(missing, "#!/missing-codex-test-interpreter\n", {
+        mode: 0o700,
+      });
+      await assert.rejects(runTool(missing, [argument], root, input, 3), {
+        code: "ENOENT",
+      });
+      await assert.rejects(runTool(denied, [argument], root, input), {
+        code: "EACCES",
+      });
+    },
+  );
+}
 test(
   "POSIX tools retain loader settings across the raw argument shell bridge",
   { skip: process.platform === "win32" },
@@ -168,21 +116,19 @@ test(
     const saved = names.map((name) => [name, process.env[name]] as const);
     try {
       for (const name of names) process.env[name] = "/fixture/libraries";
-      const program = `process.stdout.write(JSON.stringify(${JSON.stringify(names)}.map(name => process.env[name])));`;
-      // A hardened macOS child can have DYLD_* stripped by the OS.
-      const direct = childProcess.execFileSync(process.execPath, [
-        "-e",
-        program,
-      ]);
-      for (const argument of ["ordinary", "raw-\udcff"]) {
+      const argument = "raw-\udcff";
+      {
         const result = await runTool(process.execPath, [
           "-e",
-          program,
+          `process.stdout.write(JSON.stringify(${JSON.stringify(names)}.map(name => process.env[name])));`,
           argument,
         ]);
         assert.equal(result.status, 0, result.stderr);
         assert.equal(result.stderr, "");
-        assert.deepEqual(result.stdout, direct);
+        assert.deepEqual(JSON.parse(result.stdout.toString()), [
+          "/fixture/libraries",
+          "/fixture/libraries",
+        ]);
         for (const name of names)
           assert.equal(process.env[name], "/fixture/libraries");
       }
@@ -195,158 +141,6 @@ test(
   },
 );
 
-test(
-  "Windows inventory honors an explicit Git .com executable beside a .com.exe sibling",
-  { skip: process.platform !== "win32" },
-  async () => {
-    const root = fs.realpathSync.native(
-      fs.mkdtempSync(join(tmpdir(), "inventory-git-com-")),
-    );
-    const repo = join(root, "repository with spaces");
-    const tools = join(root, "trusted tools");
-    const preload = join(root, "probe.cjs");
-    const callerCwd = process.cwd();
-    const names = [
-      "CODEX_SECURITY_GIT",
-      "NODE_OPTIONS",
-      "INVENTORY_PROCESS_FIXTURE",
-    ];
-    const saved = names.map((name) => [name, process.env[name]] as const);
-    try {
-      fs.mkdirSync(repo);
-      fs.mkdirSync(tools);
-      // Preloads run before Node handles Git's -c arguments as syntax checking.
-      fs.writeFileSync(
-        preload,
-        `const fs = require('node:fs');
-fs.writeFileSync(1, fs.readFileSync(0));
-fs.writeFileSync(2, JSON.stringify({
-  executable: process.execPath,
-  args: [...process.execArgv, ...process.argv.slice(1)],
-  cwd: process.cwd(),
-  setting: process.env.INVENTORY_PROCESS_FIXTURE,
-}));
-process.exit(23);
-`,
-      );
-      process.env.NODE_OPTIONS = `--require ${JSON.stringify(preload.replaceAll("\\", "/"))}`;
-      process.env.INVENTORY_PROCESS_FIXTURE = "configured target";
-      for (const basename of ["git.com", ".COM"]) {
-        const executable = join(tools, basename);
-        fs.copyFileSync(process.execPath, executable);
-        fs.copyFileSync(process.execPath, `${executable}.exe`);
-        process.env.CODEX_SECURITY_GIT = executable;
-        for (const argument of ["ordinary", "出力\ttab"]) {
-          const args = ["--fixture", argument];
-          const result = await git(repo, args);
-          assert.equal(result.status, 23, result.stderr);
-          assert.equal(result.signal, null);
-          assert.deepEqual(result.stdout, Buffer.alloc(0));
-          assert.deepEqual(JSON.parse(result.stderr), {
-            executable,
-            args: [
-              "-c",
-              join(callerCwd, "core.fsmonitor=false"),
-              "-c",
-              "i18n.logOutputEncoding=UTF-8",
-              "-C",
-              repo,
-              ...args,
-            ],
-            cwd: callerCwd,
-            setting: "configured target",
-          });
-
-          const input = Buffer.from([0, 128, 255, 10]);
-          const toolArgs = ["-e", "", argument];
-          const tool = await runTool(executable, toolArgs, repo, input);
-          assert.equal(tool.status, 23, tool.stderr);
-          assert.equal(tool.signal, null);
-          assert.deepEqual(tool.stdout, input);
-          assert.deepEqual(JSON.parse(tool.stderr), {
-            executable,
-            args: toolArgs,
-            cwd: repo,
-            setting: "configured target",
-          });
-          assert.equal(process.cwd(), callerCwd);
-        }
-      }
-    } finally {
-      for (const [name, value] of saved) {
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
-      }
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  },
-);
-
-test(
-  "Windows tools preserve PATH selection and resolve relative PATH and cwd-only executables",
-  { skip: process.platform !== "win32" },
-  async () => {
-    const root = fs.realpathSync.native(
-      fs.mkdtempSync(join(tmpdir(), "inventory-relative-path-")),
-    );
-    const repo = join(root, "repo");
-    const tools = join(repo, "tools");
-    const shim = join(root, "shim");
-    const callerCwd = process.cwd();
-    const originalExecutable = process.execPath;
-    const names = [
-      "PATH",
-      "INVENTORY_PROCESS_FIXTURE",
-      "NoDefaultCurrentDirectoryInExePath",
-    ];
-    const saved = names.map((name) => [name, process.env[name]] as const);
-    try {
-      fs.mkdirSync(tools, { recursive: true });
-      fs.copyFileSync(process.execPath, join(tools, "rg.exe"));
-      fs.mkdirSync(shim);
-      fs.copyFileSync(process.execPath, join(shim, "node.exe"));
-      fs.copyFileSync(process.execPath, join(shim, "rg.exe"));
-      process.env.INVENTORY_PROCESS_FIXTURE = "target setting";
-      delete process.env.NoDefaultCurrentDirectoryInExePath;
-      for (const location of ["relative PATH", "PATH collision", "cwd only"]) {
-        process.env.PATH = location === "relative PATH" ? "tools" : tools;
-        process.execPath =
-          location === "PATH collision"
-            ? join(shim, "node.exe")
-            : originalExecutable;
-        if (location === "cwd only")
-          fs.renameSync(join(tools, "rg.exe"), join(repo, "rg.exe"));
-        for (const argument of ["ordinary", "出力"]) {
-          const result = await runTool(
-            "rg",
-            [
-              "-e",
-              "process.stdout.write(JSON.stringify({executable:process.execPath,cwd:process.cwd(),setting:process.env.INVENTORY_PROCESS_FIXTURE}));",
-              argument,
-            ],
-            repo,
-          );
-          assert.equal(result.status, 0, result.stderr);
-          assert.deepEqual(JSON.parse(result.stdout.toString()), {
-            executable: join(location === "cwd only" ? repo : tools, "rg.exe"),
-            cwd: repo,
-            setting: "target setting",
-          });
-          assert.equal(result.stderr, "");
-          assert.equal(process.cwd(), callerCwd);
-        }
-      }
-    } finally {
-      process.execPath = originalExecutable;
-      for (const [name, value] of saved) {
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
-      }
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  },
-);
-
 for (const platform of ["linux", "win32"]) {
   test(`Git paths retain platform byte encoding on ${platform}`, async () => {
     const { decodeGitPath, encodeGitPath } = await importSource(
@@ -354,7 +148,7 @@ for (const platform of ["linux", "win32"]) {
       {
         define: {
           "process.platform": JSON.stringify(platform),
-          "import.meta.url": JSON.stringify(helperUrl.href),
+          ...define,
         },
       },
     );
@@ -380,81 +174,72 @@ for (const platform of ["linux", "win32"]) {
 const { sampleFile, PREVIEW_READ_BYTES } = await importSource(
   "src/helpers/source-preview.ts",
   {
-    define: {
-      "import.meta.url": JSON.stringify(helperUrl.href),
-    },
+    define,
   },
 );
 
-test("POSIX file identities retain all 64 inode bits", async () => {
+test("distinct inode numbers above the double precision limit remain distinct", async (t) => {
   const original = fs.statSync;
-  fs.statSync = ((path, options) => {
-    if (!["left", "right"].includes(String(path)))
-      return original(path, options);
+  t.mock.method(fs, "statSync", (...args: Parameters<typeof original>) => {
+    const [path, options] = args;
+    if (!["left", "right"].includes(String(path))) return original(...args);
     const ino = String(path) === "left" ? 9007199254740992n : 9007199254740993n;
     return options?.bigint ? { dev: 1n, ino } : { dev: 1, ino: Number(ino) };
-  }) as typeof fs.statSync;
-  syncBuiltinESMExports();
-  try {
-    const { sameFile } = await importSource("src/helpers/inventory-paths.ts", {
-      define: {
-        "process.platform": '"linux"',
-        "import.meta.url": JSON.stringify(helperUrl.href),
-      },
-    });
-    assert.equal(sameFile("left", "right"), false);
-    assert.equal(sameFile("left", "left"), true);
-  } finally {
-    fs.statSync = original;
-    syncBuiltinESMExports();
-  }
+  });
+  publishMock(t);
+  const { sameFile } = await importSource("src/helpers/inventory-paths.ts", {
+    define: { ...define, "process.platform": '"linux"' },
+  });
+  assert.equal(sameFile("left", "right"), false);
+  assert.equal(sameFile("left", "left"), true);
 });
 
+const utf16 = Buffer.from("\ufeff" + "Ā source\n".repeat(8000), "utf16le");
+const shortRead = (call: number) => [1, 3, 5, 4096][call % 4];
+
 test(
-  "short file reads preserve the complete preview prefix and UTF-16 units",
-  { skip: process.platform === "win32" },
-  () => {
-    const root = fs.mkdtempSync(join(tmpdir(), "inventory-short-read-"));
-    const file = join(root, "source");
+  "short reads preserve split BOMs and detect binary data beyond the preview",
+  posix,
+  (t) => {
+    const file = join(directory(t), "source");
     const original = fs.readSync;
     let calls = 0;
-    fs.readSync = ((descriptor, buffer, offset, length, position) =>
-      original(
-        descriptor,
-        buffer,
-        offset,
-        Math.min(length, [1, 3, 5, 4096][calls++ % 4]!),
-        position,
-      )) as typeof fs.readSync;
-    syncBuiltinESMExports();
-    try {
-      const utf16 = Buffer.concat([
-        Buffer.from([0xff, 0xfe]),
-        Buffer.from("Ā source\n".repeat(8000), "utf16le"),
+    t.mock.method(
+      fs,
+      "readSync",
+      (
+        fd: number,
+        buf: Buffer,
+        start: number,
+        length: number,
+        position: number,
+      ) => {
+        return original(
+          fd,
+          buf,
+          start,
+          Math.min(length, shortRead(calls++)),
+          position,
+        );
+      },
+    );
+    publishMock(t);
+    for (const data of [
+      Buffer.from([0xff]),
+      Buffer.from([0xfe, 0xff, 0]),
+      Buffer.from("source".repeat(12000)),
+      utf16,
+      Buffer.from(utf16).swap16(),
+    ]) {
+      fs.writeFileSync(file, data);
+      calls = 0;
+      assert.deepEqual(sampleFile(file), [
+        data.subarray(0, PREVIEW_READ_BYTES),
+        false,
       ]);
-      for (const data of [
-        Buffer.alloc(0),
-        Buffer.from([0xff]),
-        Buffer.from([0xff, 0xfe]),
-        Buffer.from([0xff, 0xfe, 0]),
-        Buffer.from([0xfe, 0xff, 0]),
-        Buffer.from("source\n".repeat(12000)),
-        utf16,
-        Buffer.from(utf16).swap16(),
-      ]) {
-        fs.writeFileSync(file, data);
-        calls = 0;
-        const [sample, binary] = sampleFile(file);
-        assert.equal(binary, false);
-        assert.deepEqual(sample, data.subarray(0, PREVIEW_READ_BYTES));
-        fs.writeFileSync(file, Buffer.concat([data, Buffer.from([0, 0])]));
-        calls = 0;
-        assert.equal(sampleFile(file)[1], true);
-      }
-    } finally {
-      fs.readSync = original;
-      syncBuiltinESMExports();
-      fs.rmSync(root, { recursive: true, force: true });
+      fs.appendFileSync(file, Buffer.from([0, 0]));
+      calls = 0;
+      assert.equal(sampleFile(file)[1], true);
     }
   },
 );

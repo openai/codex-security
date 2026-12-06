@@ -33,6 +33,10 @@ from workbench_scan_history import read_history_seal
 from workbench_source_scopes import requested_exclude_paths
 from workbench_validation import bounded_output_text
 
+_INSERT_UPDATE = """INSERT INTO scan_finding_updates
+    (scan_id,cursor,finding_id,candidate_id,kind,preview_json,fields_json,changed_json)
+    VALUES (:scan_id,:cursor,:finding_id,:candidate_id,:kind,:preview_json,:fields_json,:changed_json)"""
+
 _FINAL_FEED_WARNING = (
     "Could not save final finding updates. The feed will replay the indexed result."
 )
@@ -104,7 +108,7 @@ def record_checkpoint_updates(connection, scan, manifest, findings, scope, *, wo
             and surface.get("candidateId")
         }
         superseded = _previous_finding_ids(manifest, findings)
-    _append_changes(
+    changes = _finding_changes(
         connection,
         scan["id"],
         findings_by_id,
@@ -112,6 +116,7 @@ def record_checkpoint_updates(connection, scan, manifest, findings, scope, *, wo
         rejected=rejected,
         superseded=superseded,
     )
+    connection.executemany(_INSERT_UPDATE, changes)
 
 
 def _previous_finding_ids(manifest, findings):
@@ -136,22 +141,6 @@ def _previous_finding_ids(manifest, findings):
                 continue
             previous_ids.add(identity[2])
     return previous_ids
-
-
-def _append_changes(connection, scan_id, findings_by_id, *, final, rejected=None, superseded=None):
-    connection.executemany(
-        """INSERT INTO scan_finding_updates
-           (scan_id,cursor,finding_id,candidate_id,kind,preview_json,fields_json,changed_json)
-           VALUES (:scan_id,:cursor,:finding_id,:candidate_id,:kind,:preview_json,:fields_json,:changed_json)""",
-        _finding_changes(
-            connection,
-            scan_id,
-            findings_by_id,
-            final=final,
-            rejected=rejected,
-            superseded=superseded,
-        ),
-    )
 
 
 def _finding_changes(
@@ -259,7 +248,8 @@ def record_final_finding_updates(connection, scan, manifest, findings, warnings)
         if _supports_publication(scan, manifest):
             # Completion already verified and indexed these identities.
             identified = ((finding["findingId"], finding) for finding in findings["findings"])
-            _append_changes(connection, scan["id"], identified, final=True)
+            changes = _finding_changes(connection, scan["id"], identified, final=True)
+            connection.executemany(_INSERT_UPDATE, changes)
 
 
 def record_deep_iteration_updates(connection, scan, run, result_path, requested_finding_scope):
