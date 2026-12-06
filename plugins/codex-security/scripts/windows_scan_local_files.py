@@ -1029,10 +1029,10 @@ def _existing_output_matches(path: Path, payload: bytes) -> bool:
 
 @contextlib.contextmanager
 def _written_temp(destination: Path, payload: bytes) -> Iterator[tuple[Path, _OwnedHandle]]:
-    # A different first character keeps the temporary name distinct even on NTFS.
-    prefix = "_" if destination.name.startswith(".") else "."
+    # A different extension also distinguishes the staging file's DOS short name.
+    suffix = ".stg" if destination.suffix.lower() == ".tmp" else ".tmp"
     for _ in range(16):
-        path = destination.with_name(f"{prefix}{secrets.token_hex(8)}.tmp")
+        path = destination.with_name(f".{secrets.token_hex(8)}{suffix}")
         try:
             handle = _create_file(
                 path,
