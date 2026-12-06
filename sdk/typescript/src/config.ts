@@ -58,11 +58,15 @@ export function usesHuggingFaceRouter(definition: unknown): boolean {
   );
 }
 
-function huggingFaceTable(config: Readonly<JsonObject>) {
-  const providers = resolveCodexProfile(config, "huggingface")[
-    "model_providers"
-  ];
-  return isObject(providers) ? providers["huggingface"] : undefined;
+export function selectedProviderTable(
+  config: Readonly<JsonObject>,
+  selected = scanModelProvider(config),
+): JsonObject | undefined {
+  if (typeof selected !== "string") return undefined;
+  const preset = selected === "huggingface" ? selected : undefined;
+  const providers = resolveCodexProfile(config, preset)["model_providers"];
+  const table = isObject(providers) ? providers[selected] : undefined;
+  return isObject(table) ? table : undefined;
 }
 
 /** Credential field read by the native provider. Other headers, such as billing, can accompany HF_TOKEN. */
@@ -94,7 +98,9 @@ export function huggingFaceCredentialSource(
   config: Readonly<JsonObject>,
 ): string | undefined {
   if (scanModelProvider(config) !== "huggingface") return undefined;
-  return huggingFaceCredentialField(huggingFaceTable(config));
+  return huggingFaceCredentialField(
+    selectedProviderTable(config, "huggingface"),
+  );
 }
 
 export function huggingFaceProviderDefaults(
@@ -126,7 +132,7 @@ export function isExternalModelProvider(
   if (
     provider === "huggingface" &&
     config &&
-    !usesHuggingFaceRouter(huggingFaceTable(config))
+    !usesHuggingFaceRouter(selectedProviderTable(config, "huggingface"))
   )
     return false;
   return (
@@ -307,15 +313,14 @@ export function scanPricingContext(
 /** @internal Use the selected native provider's configured credential key. */
 export function scanProviderEnvKey(
   config: Readonly<JsonObject>,
+  selected = scanModelProvider(config),
 ): string | undefined {
-  const selected = scanModelProvider(config);
   if (
     typeof selected !== "string" ||
     ["openai", "ollama", "lmstudio", "amazon-bedrock"].includes(selected)
   )
     return undefined;
-  const providers = resolveCodexProfile(config)["model_providers"];
-  const provider = isObject(providers) ? providers[selected] : undefined;
+  const provider = selectedProviderTable(config, selected);
   if (isObject(provider) && typeof provider["env_key"] === "string")
     return provider["env_key"];
   if (selected === "huggingface")
@@ -327,13 +332,7 @@ export function scanProviderEnvKey(
 
 /** @internal Native Codex validates the auth table, including invalid selections. */
 export function hasCommandAuth(config: Readonly<JsonObject>): boolean {
-  const selected = scanModelProvider(config);
-  const providers = resolveCodexProfile(config)["model_providers"];
-  const provider =
-    typeof selected === "string" && isObject(providers)
-      ? providers[selected]
-      : undefined;
-  return isObject(provider) && provider["auth"] != null;
+  return selectedProviderTable(config)?.["auth"] != null;
 }
 
 /** @internal Keep host-side helpers independent of the source checkout. */
@@ -616,7 +615,7 @@ export async function mergedCodexConfig(
       isObject(layer["model_providers"]["huggingface"]),
   );
   if (modelProvider === "huggingface" || declaresHuggingFace) {
-    const hf = huggingFaceTable(effectiveOverrides);
+    const hf = selectedProviderTable(effectiveOverrides, "huggingface");
     if (usesHuggingFaceRouter(hf)) {
       defaults["model_providers"] = {
         huggingface: huggingFaceProviderDefaults(hf),

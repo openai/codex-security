@@ -1039,8 +1039,7 @@ describe("semantic scan comparison", () => {
       model_provider: "gateway",
       model_providers: {
         gateway: {
-          auth: { command: "synthetic-command" },
-          env_http_headers: { "X-Provider-Key": "HF_TOKEN" },
+          auth: { command: "printenv", args: ["HF_TOKEN"] },
         },
       },
     };

@@ -1078,7 +1078,11 @@ export async function workerRuntimeSettings(
           ? Object.values(provider.env_http_headers)
           : [];
         settings.providerCredentialNames = new Set(
-          [provider.env_key, ...headers]
+          [
+            provider.env_key,
+            provider.auth != null ? "HF_TOKEN" : undefined,
+            ...headers,
+          ]
             .filter((name): name is string => typeof name === "string")
             .map((name) =>
               process.platform === "win32" ? name.toUpperCase() : name,

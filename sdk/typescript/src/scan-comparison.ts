@@ -17,8 +17,7 @@ import {
   scanCodexHome,
   scanAuthentication,
   selectedScanEnvironment,
-  huggingFaceEnvironment,
-  huggingFaceHeaderEnvironment,
+  supplementalProviderEnvironment,
   definedEnvironment,
   type CodexSecuritySurface,
   type ScanAuthMode,
@@ -29,6 +28,7 @@ import {
   environmentEntry,
   readCodexHomeConfig,
   withoutOpenAiApiKeys,
+  scopedProviderEnvironment,
 } from "./auth.js";
 import {
   DEFAULT_CODEX_CONFIG,
@@ -724,19 +724,19 @@ async function startReadOnlyCodexThread(
     }
     const nativeEnvironment = runtimeOptions.nativeProviderEnvironment;
     if (nativeEnvironment !== undefined) {
-      if (modelProvider === "huggingface") {
+      if (commandAuth || modelProvider === "huggingface") {
         codexOptions.env = {
           ...environment,
-          ...huggingFaceHeaderEnvironment(providerConfig, nativeEnvironment),
+          ...supplementalProviderEnvironment(providerConfig, nativeEnvironment),
         };
       } else if (nativeKey !== undefined) {
         codexOptions.env = {
           ...definedEnvironment(
-            huggingFaceEnvironment(
+            scopedProviderEnvironment(
               nativeEnvironment,
+              providerConfig,
               modelProvider,
               nativeKey,
-              providerConfig,
             ),
           ),
           ...environment,
@@ -1261,7 +1261,7 @@ export async function comparisonEnvironment(
   const configuration = config ?? (await readCodexHomeConfig(source, signal));
   const provider = scanModelProvider(configuration);
   const environment = definedEnvironment(
-    huggingFaceEnvironment(source, provider, nativeKey, configuration),
+    scopedProviderEnvironment(source, configuration, provider, nativeKey),
   );
   const home = configuredCodexHome(environment);
   for (const key of Object.keys(environment)) {
@@ -1276,7 +1276,7 @@ export async function comparisonEnvironment(
   )
     return {
       ...withoutOpenAiApiKeys(environment),
-      ...huggingFaceHeaderEnvironment(configuration, source),
+      ...supplementalProviderEnvironment(configuration, source),
     };
   const selectedKey =
     nativeKey ??

@@ -70,6 +70,9 @@ import {
   accountStatus,
   configuredCodexHome,
   environmentEntry,
+  declaredProviderEnvironment,
+  withoutProviderKey,
+  scopedProviderEnvironment,
   CodexLoginHandle,
   loginApiKey as persistApiKey,
   prepareLoginConfig,
@@ -86,7 +89,7 @@ import {
   CODEX_AUTH_CONFIG_KEYS,
   EXTERNAL_CODEX_PROVIDERS,
   HUGGINGFACE_CODEX_PROVIDER,
-  huggingFaceProviderDefaults,
+  selectedProviderTable,
   huggingFaceCredentialSource,
   inlineToml,
   isExternalModelProvider,
@@ -5053,11 +5056,11 @@ export class CodexSecurity {
         ? undefined
         : this.#codexCommand().command;
     let sdkEnvironment = definedEnvironment({
-      ...huggingFaceEnvironment(
+      ...scopedProviderEnvironment(
         session.nativeProviderEnvironment ?? {},
+        session.effectiveConfig,
         modelProvider,
         providerEnvKey,
-        session.effectiveConfig,
       ),
       ...withoutOpenAiApiKeys(environment),
       ...(providerEnvKey === undefined ? {} : { [providerEnvKey]: apiKey! }),
@@ -5376,8 +5379,8 @@ export class CodexSecurity {
       }
       notifyObserver(options, "onAuthentication")(authentication);
       let nativeProviderEnvironment: Record<string, string> | undefined;
-      if (modelProvider === "huggingface") {
-        nativeProviderEnvironment = huggingFaceHeaderEnvironment(
+      if (commandAuth || modelProvider === "huggingface") {
+        nativeProviderEnvironment = supplementalProviderEnvironment(
           effectiveConfig,
           this.#dependencies.environment,
         );
@@ -7073,66 +7076,22 @@ export async function runtimeScanAuthentication(
   return authentication;
 }
 
-/** Local helpers do not authenticate model requests. */
-function withoutProviderKey(
-  environment: ProcessEnvironment,
-  key: string | undefined,
-): ProcessEnvironment {
-  if (key === undefined) return environment;
-  const child = { ...environment };
-  for (const name of Object.keys(child)) {
-    if (name.toUpperCase() === key.toUpperCase()) delete child[name];
-  }
-  return child;
-}
-
-/** Resolve only the selected HF header variables using native child environment semantics. */
-export function huggingFaceHeaderEnvironment(
+/** Recover selected native headers and command credentials for model processes. */
+export function supplementalProviderEnvironment(
   config: JsonObject,
   environment: ProcessEnvironment,
-): Record<string, string> {
-  if (scanModelProvider(config) !== "huggingface") return {};
-  const providers = resolveCodexProfile(config)["model_providers"];
-  const hf = isRecord(providers) ? providers["huggingface"] : undefined;
-  return isRecord(hf)
-    ? declaredProviderEnvironment(
-        { huggingface: { env_http_headers: hf["env_http_headers"] } },
-        environment,
-      )
-    : {};
-}
-
-/** @internal Keep the Hub token only when the selected model provider consumes it. */
-export function huggingFaceEnvironment(
-  environment: ProcessEnvironment,
-  provider: unknown,
-  providerEnvKey?: string,
-  config?: JsonObject,
-): ProcessEnvironment {
-  const key = HUGGINGFACE_CODEX_PROVIDER.env_key;
-  if (!Object.keys(environment).some((name) => name.toUpperCase() === key))
-    return environment;
-  const providers = config && resolveCodexProfile(config)["model_providers"];
-  const selected =
-    typeof provider === "string" && isRecord(providers)
-      ? providers[provider]
+) {
+  const provider = selectedProviderTable(config);
+  if (!provider) return {};
+  const headers =
+    scanModelProvider(config) === "huggingface"
+      ? provider["env_http_headers"]
       : undefined;
-  const settings = isRecord(selected) ? selected : {};
-  const consumesToken = (name: unknown) =>
-    typeof name === "string" && name.toUpperCase() === key;
-  const primary =
-    providerEnvKey ??
-    settings["env_key"] ??
-    (provider === "huggingface" && config
-      ? huggingFaceProviderDefaults(settings).env_key
-      : undefined);
-  if (
-    consumesToken(primary) ||
-    (isRecord(settings["env_http_headers"]) &&
-      Object.values(settings["env_http_headers"]).some(consumesToken))
-  )
-    return environment;
-  return withoutProviderKey(environment, key);
+  return declaredProviderEnvironment(
+    { selected: { auth: provider["auth"], env_http_headers: headers } },
+    scopedProviderEnvironment(environment, config),
+    HUGGINGFACE_CODEX_PROVIDER.env_key,
+  );
 }
 
 /** @internal */
@@ -7149,15 +7108,15 @@ export function selectedScanEnvironment(
     : null;
   const selectedProviderKey = providerEnvKey ?? standardProviderKey;
   const bedrockProvider = modelProvider === "amazon-bedrock";
-  environment = huggingFaceEnvironment(
+  environment = scopedProviderEnvironment(
     environment,
-    modelProvider,
-    providerEnvKey,
     auth === "chatgpt" &&
       !isExternalModelProvider(modelProvider) &&
       !hasCommandAuth(config ?? {})
       ? undefined
       : config,
+    modelProvider,
+    providerEnvKey,
   );
   if (auth !== "chatgpt" && selectedProviderKey === null && !bedrockProvider) {
     return environment;
@@ -7202,7 +7161,7 @@ export function selectedScanEnvironment(
     );
   }
   if (config && modelProvider === "huggingface") {
-    const headers = huggingFaceHeaderEnvironment(config, environment);
+    const headers = supplementalProviderEnvironment(config, environment);
     if (providerKeys === "declared") Object.assign(selected, headers);
     else {
       const names = new Set(
@@ -7829,38 +7788,6 @@ async function requireCurrentDeepScanPlugin(
   }
 }
 
-function declaredProviderEnvironment(
-  providers: unknown,
-  environment: ProcessEnvironment,
-): Record<string, string> {
-  const names = isRecord(providers)
-    ? Object.values(providers)
-        .flatMap((providerConfig) =>
-          isRecord(providerConfig)
-            ? [
-                providerConfig["env_key"],
-                ...(isRecord(providerConfig["env_http_headers"])
-                  ? Object.values(providerConfig["env_http_headers"])
-                  : []),
-              ]
-            : [],
-        )
-        .filter((name): name is string => typeof name === "string")
-    : [];
-  return Object.fromEntries(
-    names.flatMap((name) => {
-      const key =
-        process.platform === "win32"
-          ? Object.keys(environment)
-              .sort()
-              .find((key) => key.toUpperCase() === name.toUpperCase())
-          : name;
-      const value = key === undefined ? undefined : environment[key];
-      return value === undefined ? [] : [[name, value]];
-    }),
-  );
-}
-
 function selectedWorkerRuntimeConfig(
   config: JsonObject,
   selectedProvider: unknown,
@@ -7887,9 +7814,14 @@ function selectedWorkerRuntimeConfig(
     ...declaredProviderEnvironment(
       alternateProviders,
       alternateProviderEnvironment ?? {},
+      HUGGINGFACE_CODEX_PROVIDER.env_key,
     ),
     ...declaredProviderEnvironment(providers, environment),
-    ...declaredProviderEnvironment(providers, selectedCredentials),
+    ...declaredProviderEnvironment(
+      providers,
+      selectedCredentials,
+      HUGGINGFACE_CODEX_PROVIDER.env_key,
+    ),
     ...profileProxyExclusions(profile, environment),
   };
   // Workers use separate directories; preserve the parent scan's native paths.

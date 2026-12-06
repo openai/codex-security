@@ -1253,6 +1253,7 @@ test.each([
   ["root", "openrouter"],
   ["profile", "openrouter"],
   ["gateway", "huggingface"],
+  ["profile", "command-gateway"],
   ["root", "huggingface"],
   ["profile", "huggingface"],
 ] as const)(
@@ -1277,11 +1278,16 @@ test.each([
             model_provider: provider,
             model_providers: {
               [provider]: {
-                ...(selection === "gateway"
-                  ? { name: "Native Gateway", wire_api: "responses" }
-                  : provider === "huggingface"
-                    ? HUGGINGFACE_CODEX_PROVIDER
-                    : OPENROUTER_CODEX_PROVIDER),
+                ...(provider === "command-gateway"
+                  ? {
+                      name: "Gateway",
+                      auth: { command: "printenv", args: ["HF_TOKEN"] },
+                    }
+                  : selection === "gateway"
+                    ? { name: "Native Gateway", wire_api: "responses" }
+                    : provider === "huggingface"
+                      ? HUGGINGFACE_CODEX_PROVIDER
+                      : OPENROUTER_CODEX_PROVIDER),
                 base_url: endpoint,
                 query_params: { version: "preview" },
               },
@@ -1341,6 +1347,13 @@ test.each([
               expect(options.env!["HF_TOKEN"]).toBeUndefined();
               const settings = await workerRuntimeSettings(options.env!);
               expect(settings.environment?.["HF_TOKEN"]).toBeUndefined();
+            }
+            if (provider === "command-gateway") {
+              expect(options.env!["HF_TOKEN"]).toBe(environment.HF_TOKEN);
+              const settings = await workerRuntimeSettings(options.env!);
+              expect(settings.environment?.["HF_TOKEN"]).toBe(
+                environment.HF_TOKEN,
+              );
             }
             if (hosted) {
               const definitions = providerConfig[

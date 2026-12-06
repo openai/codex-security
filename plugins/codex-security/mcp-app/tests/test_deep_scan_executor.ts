@@ -2045,6 +2045,7 @@ async function testExternalProviderCredentialsReachWorker() {
     ["openrouter", "OPENROUTER_API_KEY", "CODEX_API_KEY"],
     ["fireworks", "FIREWORKS_API_KEY", "OPENAI_API_KEY"],
     ["huggingface", "HF_TOKEN", "CODEX_API_KEY"],
+    ["command-gateway", "HF_TOKEN", "CODEX_API_KEY"],
     ["account-gateway", "CODEX_API_KEY", "OPENAI_API_KEY"],
   ] as const) {
     const verifyCredentials: Parameters<typeof withWorkerFixture>[0] = async (
@@ -2100,7 +2101,9 @@ async function testExternalProviderCredentialsReachWorker() {
               name: provider,
               base_url: `https://${provider}.example.test/v1`,
               wire_api: "responses",
-              env_key: key,
+              ...(provider === "command-gateway"
+                ? { auth: { command: "printenv", args: [key] } }
+                : { env_key: key }),
               ...(headerKey === "OPENAI_API_KEY"
                 ? { requires_openai_auth: true }
                 : {}),
