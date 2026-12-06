@@ -13277,7 +13277,7 @@ async function executeScan(
         ...(defaultOutput &&
           effectivePreflight.mode === "standard" && {
             checkpointNote:
-              "A Standard scan can save its first incomplete draft once a usable threat model is available.",
+              "A Standard scan can save its first incomplete draft once it has a usable threat model, even before it validates a finding.",
           }),
         ...(effectivePreflight.maxCostUsd === undefined
           ? {}

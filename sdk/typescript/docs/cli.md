@@ -659,8 +659,9 @@ Human-readable output quotes ambiguous paths, while JSON retains their original 
 
 A dry run reports `stateDirectory`, the root for saved scan state. It checks the
 storage location without creating a scan directory. The default Standard
-preview also shows when the scan can save its first incomplete draft, once a
-usable threat model is available.
+preview explains when the scan can save its first incomplete draft. Once a
+usable threat model is available, the draft can retain it with an empty findings
+list.
 
 Pass boolean scan options as bare flags or use lowercase `=true` or `=false`.
 
