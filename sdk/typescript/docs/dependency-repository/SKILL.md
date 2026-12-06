@@ -15,6 +15,8 @@ Honor explicit `callerScope` boundaries and label supplied assumptions. A scope 
 
 When a conclusion depends on a Git copy, cite evidence linking it to `gitRepository`. A matching package or directory name alone cannot establish that link.
 
+In pip requirements files, read a pin and its backslash-continued `--hash` options as one requirement. Cite the physical lines containing the pin and any deciding options. Multiple permitted hashes can describe different distributions of the same version.
+
 Keep the selected version when the input to a known sink is uncertain. If the path ends at another service whose copy is unknown, cite the handoff, end the trace with a gap, omit the sink and report version null.
 
 ## Investigation evidence
