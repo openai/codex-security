@@ -264,7 +264,8 @@ test("missing artifacts prevent success metrics and produce explicit unknowns on
   expect(measure(dir, "0").status).not.toBe(0);
   expect(existsSync(join(dir, "invoice-desk-metrics.json"))).toBe(false);
   expect(existsSync(join(dir, "summary.md"))).toBe(false);
-  writeFileSync(join(dir, "invoice-desk-result.json"), "{");
+  const partial = Buffer.from('{"coverage":{"includePaths":["résumé');
+  writeFileSync(join(dir, "invoice-desk-result.json"), partial.subarray(0, -1));
   expect(measure(dir, "2").status).toBe(0);
   expect(saved(dir)).toMatchObject({
     completed: false,

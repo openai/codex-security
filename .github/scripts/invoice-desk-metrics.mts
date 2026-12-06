@@ -28,9 +28,14 @@ function optionalSection(value: unknown) {
 const root = env("RUNNER_TEMP");
 const completed = env("SCAN_EXIT_CODE") === "0";
 
-const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function readJson(file: string) {
-  return record(JSON.parse(decoder.decode(readFileSync(file))));
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  // A killed scanner can stop halfway through a character inside a JSON string.
+  // Parse the prefix first so readResult handles that incomplete document.
+  const text = decoder.decode(readFileSync(file), { stream: true });
+  const value = JSON.parse(text);
+  decoder.decode();
+  return record(value);
 }
 
 function readResult() {
@@ -53,11 +58,9 @@ function json(value: unknown) {
   );
 }
 
-const result = readResult();
-const rawUsage = optionalSection(result["turn"])["usage"];
-let tokenUsage = null;
-if (rawUsage != null) {
-  const usage = record(rawUsage);
+function tokenUsage(value: unknown) {
+  if (value == null) return null;
+  const usage = record(value);
   const fields = [
     "input_tokens",
     "cached_input_tokens",
@@ -65,11 +68,10 @@ if (rawUsage != null) {
     "cache_write_input_tokens_reported",
     "output_tokens",
   ];
-  tokenUsage = Object.fromEntries(
-    fields.map((key) => [key, usage[key] ?? null]),
-  );
+  return Object.fromEntries(fields.map((key) => [key, usage[key] ?? null]));
 }
 
+const result = readResult();
 const scan = join(root, "invoice-desk-scan");
 const findings = completed
   ? readJson(join(scan, "findings.json"))["findings"]
@@ -103,7 +105,7 @@ const metrics = {
   findings: completed ? findings.length : null,
   findingsBySeverity: counts,
   scope: { includePaths, excludePaths },
-  tokenUsage,
+  tokenUsage: tokenUsage(optionalSection(result["turn"])["usage"]),
   estimatedUsdRange:
     optionalSection(result["cost"])["estimatedUsdRange"] ?? null,
   seedRecall: null,
