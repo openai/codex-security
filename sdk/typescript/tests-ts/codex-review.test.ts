@@ -371,6 +371,11 @@ test.each([
     blocked,
   ],
   ["request wording", failedRequest(policyText), policyText],
+  [
+    "content policy request",
+    failedRequest(contentPolicy, "other"),
+    contentPolicy,
+  ],
   ["turn code", failedTurn(blocked, "cyberPolicy"), blocked],
   [
     "content policy wording",
