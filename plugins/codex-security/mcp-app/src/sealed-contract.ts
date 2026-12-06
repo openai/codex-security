@@ -7,6 +7,7 @@ import { setImmediate } from "node:timers/promises";
 import Ajv2020, { type ErrorObject } from "ajv/dist/2020.js";
 import { regexes } from "zod";
 import { normalizePersistedFindingDetails } from "./finding-normalization.js";
+import { renderThreatModel } from "./threat-model-render.js";
 import { isRecord } from "./record.js";
 import {
   adaptTrackingSchema,
@@ -55,6 +56,28 @@ export interface LoadedSealedContract {
   review: NonNullable<ScanManifest["scan"]["review"]>;
 }
 
+async function currentThreatModelPath(
+  root: ScanRoot,
+  scan: ScanManifest["scan"],
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const name = "threatmodel.md";
+  const digest = await sha256ScanFile(root, name, name, signal);
+  const markdown = renderThreatModel({
+    threatModel: scan.threatModel,
+    provenance: {
+      source: "scan",
+      scanId: scan.id,
+      target: scan.target.displayName,
+      revision: scan.target.revision || scan.target.headRevision,
+      snapshotDigest: scan.target.snapshotDigest,
+      scanScope: scan.scope,
+      status: scan.status,
+    },
+  });
+  return hash("sha256", markdown) === digest ? join(root.path, name) : null;
+}
+
 export async function loadSealedContract(
   scanDirectory: string,
   options: {
@@ -63,14 +86,16 @@ export async function loadSealedContract(
     expectedManifestDigest?: string;
     signal?: AbortSignal;
     // Preserve the existing readers' admission rules without changing public SDK options.
-    profile?: ContractProfile;
+    profile?: ContractProfile | "threat-model";
   } = {},
 ): Promise<{
   contract: LoadedSealedContract;
+  threatModelPath: string | null;
   scanDirectory: string;
   fileDigests: ReadonlyMap<string, string>;
 }> {
-  const profile = options.profile ?? "sdk";
+  const purpose = options.profile ?? "sdk";
+  const profile = purpose === "sdk" ? "sdk" : "tracking";
   const validators = await loadContractValidators(
     options.pluginRoot ??
       dirname(
@@ -215,11 +240,16 @@ export async function loadSealedContract(
       fileDigests,
       options.signal,
     );
-    if (profile === "tracking")
+    const threatModelPath =
+      purpose === "threat-model"
+        ? await currentThreatModelPath(scanRoot, manifest.scan, options.signal)
+        : null;
+    if (purpose === "tracking")
       await checkScanFile(scanRoot, "report.md", "report.md", options.signal);
     await verifyScanRoot(scanRoot, options.signal);
     return {
       contract: { mode, manifest, findings, review },
+      threatModelPath,
       scanDirectory: scanRoot.path,
       fileDigests,
     };
