@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
 import { unzipSync } from "fflate";
-import { SaxesParser, type SaxesTagNS } from "saxes";
+import { SaxesParser } from "saxes";
 import { ConfigurationError, errorMessage } from "./errors.js";
 import { checkDocumentPath, type DocumentRootSource } from "./prompt-files.js";
 import { expandHome } from "./runtime.js";
@@ -343,12 +343,7 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       result: string[];
     }[] = [];
     const stories: { text: string[]; fields: typeof fields }[] = [];
-    // Keep accepting fragment-style input with undeclared prefixes. Only a
-    // declared Word namespace can make a run hidden.
-    const parser = new SaxesParser({
-      xmlns: true,
-      resolvePrefix: (prefix: string) => prefix,
-    });
+    const parser = new SaxesParser();
     const positions = new Set(["align", "posOffset"]);
     const drawingLayout = new Map([
       [
@@ -365,6 +360,14 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
       "http://purl.oclc.org/ooxml/wordprocessingml/main",
     ]);
+    // Saxes namespace mode walks all ancestor tags per name. Index declarations
+    // by prefix and decode once so deeply nested document XML stays linear.
+    const declarations = new Map<string, string[]>();
+    const namespace = (name: string) => {
+      const colon = name.indexOf(":");
+      const key = colon < 0 ? "xmlns" : "xmlns:" + name.slice(0, colon);
+      return declarations.get(key)?.at(-1) ?? "";
+    };
     const elements: { wordName?: string; layout: boolean; hidden?: boolean }[] =
       [];
     let documentElement = false;
@@ -374,20 +377,21 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     let tabStops = false;
     // Content controls mark unfilled prompt text with w:showingPlcHdr.
     const placeholders: boolean[] = [];
-    type Attributes = SaxesTagNS["attributes"];
+    const local = (name: string) => name.slice(name.lastIndexOf(":") + 1);
     const wordAttribute = (
-      attributes: Attributes,
+      attributes: Record<string, string>,
       localName: string,
       wordOnly = false,
     ) => {
-      const attribute = Object.values(attributes).find(
-        ({ local, uri }) =>
-          local === localName &&
-          (!wordOnly || wordNamespaces.has(decodeXml(uri))),
+      const key = Object.keys(attributes).find(
+        (name) =>
+          local(name) === localName &&
+          (!wordOnly ||
+            (name.includes(":") && wordNamespaces.has(namespace(name)))),
       );
-      return decodeXml(attribute?.value ?? "");
+      return decodeXml(key === undefined ? "" : attributes[key]!);
     };
-    const enabled = (attributes: Attributes, wordOnly = false) =>
+    const enabled = (attributes: Record<string, string>, wordOnly = false) =>
       !["0", "false", "off"].includes(
         wordAttribute(attributes, "val", wordOnly).trim(),
       );
@@ -405,8 +409,15 @@ function extractDocx(path: string, bytes: Uint8Array): string {
         append((closed ? "" : field.literal.join("")) + field.result.join(""));
       }
     };
-    parser.on("opentag", ({ local: localName, uri: ns, attributes }) => {
-      const uri = decodeXml(ns);
+    parser.on("attribute", ({ name, value }) => {
+      if (name !== "xmlns" && !name.startsWith("xmlns:")) return;
+      const bindings = declarations.get(name) ?? [];
+      bindings.push(decodeXml(value));
+      declarations.set(name, bindings);
+    });
+    parser.on("opentag", ({ name, attributes }) => {
+      const localName = local(name);
+      const uri = namespace(name);
       const wordName = wordNamespaces.has(uri) ? localName : undefined;
       const parent = elements.at(-1);
       elements.push({
@@ -456,8 +467,15 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       else if (localName === "tab" && !tabStops) append("\t");
       else if (localName === "noBreakHyphen") append("-");
     });
-    parser.on("closetag", ({ local: localName, isSelfClosing }) => {
+    parser.on("closetag", ({ name, attributes, isSelfClosing }) => {
       elements.pop();
+      for (const key of Object.keys(attributes)) {
+        const bindings = declarations.get(key);
+        if (!bindings) continue;
+        bindings.pop();
+        if (!bindings.length) declarations.delete(key);
+      }
+      const localName = local(name);
       if (ignoredDepth > 0) {
         ignoredDepth--;
         return;
