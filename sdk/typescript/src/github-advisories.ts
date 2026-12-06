@@ -2,7 +2,7 @@ import type { Octokit } from "@octokit/core";
 import { CANONICAL_GHSA_ID } from "./github-identifiers.js";
 import { CodexSecurityError } from "./errors.js";
 import {
-  githubImportConnection,
+  connectGitHubImport,
   githubImportRepository,
   type GitHubRepositoryParams,
   githubImportError,
@@ -47,7 +47,6 @@ export async function importGitHubAdvisories(
   dependencies: GitHubImportDependencies = {},
 ): Promise<ImportedGitHubAdvisory[]> {
   options.signal?.throwIfAborted();
-  const environment = dependencies.environment ?? process.env;
   const { repository, requestParams } = githubImportRepository(options);
   const ids = [
     ...new Set(
@@ -79,10 +78,8 @@ export async function importGitHubAdvisories(
     throw new CodexSecurityError(
       "--github-state only filters repository lists; omit it when selecting exact GHSA IDs.",
     );
-  const connection = githubImportConnection(options, dependencies, environment);
-
   try {
-    const github = await connection.connect();
+    const { host, github } = await connectGitHubImport(options, dependencies);
     const advisories: Advisory[] = [];
     if (ids.length > 0) {
       for (const id of ids) {
@@ -125,7 +122,7 @@ export async function importGitHubAdvisories(
       source: "github-security-advisory",
       selection: source,
       repository,
-      githubHost: connection.host,
+      githubHost: host,
       ghsaId: advisory.ghsa_id,
       url: advisory.html_url,
       advisory,

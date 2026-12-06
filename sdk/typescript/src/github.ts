@@ -120,27 +120,24 @@ export function githubImportRepository(options: {
 
 export type GitHubRepositoryParams = ReturnType<typeof repositoryParams>;
 
-export function githubImportConnection(
+export async function connectGitHubImport(
   options: GitHubImportConnectionOptions,
   dependencies: GitHubImportDependencies,
-  environment: NodeJS.ProcessEnv,
 ) {
-  const { githubHost } = options;
+  const environment = dependencies.environment ?? process.env;
   const host =
-    githubHost?.trim() ?? (environment["GH_HOST"]?.trim() || "github.com");
+    options.githubHost?.trim() ??
+    (environment["GH_HOST"]?.trim() || "github.com");
   if (!host) throw new CodexSecurityError("GitHub host must not be empty.");
-  return {
-    host,
-    connect: () =>
-      dependencies.createGitHub
-        ? dependencies.createGitHub(host, options.signal)
-        : createAuthenticatedGitHub(host, {
-            token: options.githubToken,
-            environment,
-            currentDirectory: dependencies.currentDirectory,
-            signal: options.signal,
-          }),
-  };
+  const github = dependencies.createGitHub
+    ? await dependencies.createGitHub(host, options.signal)
+    : await createAuthenticatedGitHub(host, {
+        token: options.githubToken,
+        environment,
+        currentDirectory: dependencies.currentDirectory,
+        signal: options.signal,
+      });
+  return { host, github };
 }
 
 export function githubImportError(
@@ -198,11 +195,8 @@ export async function importGitHubCodeScanningAlerts(
   if (ref === "") {
     throw new CodexSecurityError("GitHub reference must not be empty.");
   }
-  const environment = dependencies.environment ?? process.env;
-  const connection = githubImportConnection(options, dependencies, environment);
-
   try {
-    const github = await connection.connect();
+    const { github } = await connectGitHubImport(options, dependencies);
     const selected = new Map<number, GitHubAlert["most_recent_instance"]>();
     if (numbers.size === 0 || ref !== undefined) {
       let page = 1;

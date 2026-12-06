@@ -148,11 +148,10 @@ async function awsCommand({
 }
 
 async function continuumClient(
-  environmentId: string,
   options: ContinuumCollectionOptions,
   runAws?: AwsCommand,
 ) {
-  const { profile, region, signal } = options;
+  const { environmentId, profile, region, signal } = options;
   signal?.throwIfAborted();
   const run = runAws ?? (await awsCommand(options));
   const awsArgs = [
@@ -240,7 +239,7 @@ export async function collectContinuumFinding(
   runAws?: AwsCommand,
 ): Promise<Record<string, unknown>> {
   const { environmentId, findingId, repositoryName, warn, signal } = options;
-  const client = await continuumClient(environmentId, options, runAws);
+  const client = await continuumClient(options, runAws);
   if (repositoryName === undefined) {
     const { repositories, s3Sources } = configuredSources(
       await client.getEnvironment(),
@@ -329,7 +328,7 @@ export async function collectContinuumIssues(
   runAws?: AwsCommand,
 ): Promise<z.infer<typeof continuumIssueExport>> {
   const { environmentId, signal } = options;
-  const client = await continuumClient(environmentId, options, runAws);
+  const client = await continuumClient(options, runAws);
   const { url: sourceRepositoryUrl, gitOnly: includePatches } =
     await singleRepositorySource(
       await client.getEnvironment(),

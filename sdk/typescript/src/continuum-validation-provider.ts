@@ -121,42 +121,37 @@ function occurrence(finding: AnyFinding): string {
   );
 }
 
-const locationPriorities: Record<string, number> = {
-  sink: 0,
-  outcome: 0,
-  root_control: 0,
-  vulnerable: 0,
-  source: 3,
-  user_input: 3,
-  entrypoint: 4,
-};
+const locationPriorities = new Map([
+  ["sink", 0],
+  ["outcome", 0],
+  ["root_control", 0],
+  ["vulnerable", 0],
+  ["source", 3],
+  ["user_input", 3],
+  ["entrypoint", 4],
+]);
 
-const severityIds: Record<string, number> = {
-  unknown: 0,
-  informational: 1,
-  low: 2,
-  medium: 3,
-  high: 4,
-  critical: 5,
-};
+// OCSF assigns IDs 1–5 in order of severity, with 0 for unknown.
+const severities = ["informational", "low", "medium", "high", "critical"];
 
 function affectedCode(finding: AnyFinding) {
   const detailed = Array.isArray(finding["codeEvidence"])
     ? finding["codeEvidence"]
     : [];
   const broad = Array.isArray(finding["locations"]) ? finding["locations"] : [];
-  const suppliedLocation = text(finding["location"]);
-  const fallback = [];
-  if (broad.length === 0 && detailed.length === 0) {
-    if (text(finding["path"] ?? finding["filePath"])) {
-      fallback.push({
-        path: text(finding["path"] ?? finding["filePath"]),
+  const rows = [...detailed, ...broad];
+  if (!rows.length) {
+    const suppliedLocation = text(finding["location"]);
+    const path = text(finding["path"] ?? finding["filePath"]);
+    if (path) {
+      rows.push({
+        path,
         startLine: finding["lineNumber"],
         endLine: finding["endLine"],
       });
     } else if (suppliedLocation) {
       const range = /^(.*?):(\d+)(?:-(\d+))?$/u.exec(suppliedLocation);
-      fallback.push({
+      rows.push({
         path: range?.[1] ?? suppliedLocation,
         startLine: range ? Number(range[2]) : undefined,
         endLine: range ? Number(range[3] ?? range[2]) : undefined,
@@ -164,7 +159,6 @@ function affectedCode(finding: AnyFinding) {
     }
   }
 
-  const rows = [...detailed, ...broad, ...fallback];
   const locations = [];
   for (const [index, raw] of rows.entries()) {
     const row = object(raw);
@@ -175,11 +169,11 @@ function affectedCode(finding: AnyFinding) {
       typeof row["startLine"] === "number" ? row["startLine"] : undefined;
     const end = typeof row["endLine"] === "number" ? row["endLine"] : undefined;
     const priority =
-      locationPriorities[role] ?? (index < detailed.length ? 2 : 5);
-    if (path) locations.push({ index, priority, path, start, end });
+      locationPriorities.get(role) ?? (index < detailed.length ? 2 : 5);
+    if (path) locations.push({ priority, path, start, end });
   }
   return locations
-    .sort((a, b) => a.priority - b.priority || a.index - b.index)
+    .sort((a, b) => a.priority - b.priority)
     .map(({ path, start, end }) => ({
       file: { name: path.split("/").at(-1), path, type_id: 1 },
       ...(start !== undefined && { start_line: start }),
@@ -235,7 +229,7 @@ export function findingToOcsf(
     },
     message: summary,
     osint: [{ type_id: 0, value: "Codex Security finding" }],
-    severity_id: severityIds[severityLevel(finding)] ?? 0,
+    severity_id: severities.indexOf(severityLevel(finding)) + 1,
     time: now.getTime(),
     type_uid: 200201,
     vulnerabilities: [vulnerability],
