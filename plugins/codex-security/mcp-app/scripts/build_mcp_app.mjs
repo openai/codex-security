@@ -98,7 +98,6 @@ export async function buildMcpApp({ output }) {
       entryPoints: [join(root, entryPoint)],
       external: ["fsevents"],
       format: "cjs",
-      loader: { ".md": "text" },
       logLevel: "info",
       logOverride: { "empty-import-meta": "silent" },
       outfile: bundle,

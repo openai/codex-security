@@ -18,7 +18,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install ShellCheck and zizmor
-        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: shellcheck@0.11.0,zizmor@1.30.1
       - name: Install actionlint

@@ -1,5 +1,5 @@
 import type { DeepScanRunState } from "./types.js";
-import discoveryTemplate from "../../templates/deep-scan/discovery.md";
+import discoveryTemplate from "../../templates/deep-scan/discovery.md" with { type: "text" };
 
 export interface DiscoveryPromptInput {
   scanId: string;

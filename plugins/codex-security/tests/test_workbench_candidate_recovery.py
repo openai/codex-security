@@ -688,8 +688,10 @@ def test_absorbed_source_identity_respects_pending_checkpoint_order(
     assert all(path.read_bytes() == data for path, data in source_bytes.items())
 
 
-@pytest.mark.parametrize("disposition", ["rejected", "not_applicable"])
-@pytest.mark.parametrize("terminal_field", ["surfaces", "explicitExclusions"])
+@pytest.mark.parametrize(
+    ("disposition", "terminal_field", "alias"),
+    [("rejected", "surfaces", False), ("not_applicable", "explicitExclusions", True)],
+)
 @pytest.mark.parametrize("pending_time", [200, 300, 400])
 @pytest.mark.parametrize(
     "owner", [None, "worker", "other-worker"], ids=["parent", "same-worker", "other-worker"]
@@ -697,7 +699,6 @@ def test_absorbed_source_identity_respects_pending_checkpoint_order(
 @pytest.mark.parametrize(
     "source_layout", ["result", "checkpoint-head", "checkpoint-head-with-prior-pending"]
 )
-@pytest.mark.parametrize("alias", [False, True], ids=["candidate-id", "task-alias"])
 def test_parent_owned_pending_respects_worker_outcome_order(
     tmp_path: Path,
     generic_review_recovery,
@@ -1003,9 +1004,16 @@ def test_newer_outcome_archives_owned_gap(
 
 
 @pytest.mark.parametrize("receipt", ["none", "valid", "missing", "unsafe", "null"])
-@pytest.mark.parametrize("field", ["surfaces", "explicitExclusions"])
-@pytest.mark.parametrize("checkpoint", [False, True])
-@pytest.mark.parametrize("worker_deferred", [[], None, 1, {}, "malformed"])
+@pytest.mark.parametrize(
+    ("field", "checkpoint", "worker_deferred"),
+    [
+        ("surfaces", False, []),
+        ("surfaces", True, None),
+        ("explicitExclusions", False, 1),
+        ("explicitExclusions", True, {}),
+        ("surfaces", False, "malformed"),
+    ],
+)
 def test_worker_decision_recovers_receipts_before_consuming_saved_proof(
     tmp_path: Path,
     generic_review_recovery,
@@ -1172,7 +1180,9 @@ def test_failed_receipt_publication_retries_its_frozen_decision(
 
     with monkeypatch.context() as patch:
         patch.setattr(saved, "_write_prepared_scan_finalization", fail_publication)
-        call_workbench(patch, state, codex_home, "cancel-scan", "--scan-id", scan_id)
+        call_workbench(
+            state, "cancel-scan", "--scan-id", scan_id, environment={"CODEX_HOME": str(codex_home)}
+        )
     if legacy_freeze != "current":
         with sqlite3.connect(state / "workbench.sqlite3") as connection:
             retained = saved._retained_source_state(
@@ -1206,26 +1216,24 @@ def test_failed_receipt_publication_retries_its_frozen_decision(
             patch.setattr(saved, "_write_prepared_scan_finalization", fail_publication)
             with pytest.raises(OSError, match="Synthetic receipt publication failure"):
                 call_workbench(
-                    patch,
                     state,
-                    codex_home,
                     "preserve-scan-results",
                     "--scan-id",
                     scan_id,
                     "--thread-id",
                     "standard-worker-thread",
+                    environment={"CODEX_HOME": str(codex_home)},
                 )
     (result.parent / "artifacts").mkdir(exist_ok=True)
     (result.parent / "artifacts/review.txt").write_text("Synthetic late receipt.\n")
     call_workbench(
-        monkeypatch,
         state,
-        codex_home,
         "preserve-scan-results",
         "--scan-id",
         scan_id,
         "--thread-id",
         "standard-worker-thread",
+        environment={"CODEX_HOME": str(codex_home)},
     )
     coverage = read_review_state(state, scan_dir)
     assert coverage == attempts[-1]

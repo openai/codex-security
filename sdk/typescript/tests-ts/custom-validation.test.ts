@@ -1549,6 +1549,10 @@ describe("custom validation", () => {
                           events:
                             (async function* (): AsyncGenerator<ThreadEvent> {
                               yield completedMessage(
+                                "primary-inventory",
+                                progressMarker("discovery", 0, 1),
+                              );
+                              yield completedMessage(
                                 "primary-reporting",
                                 progressMarker("reporting", 1, 1),
                               );
