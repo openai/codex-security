@@ -8257,7 +8257,9 @@ export async function main(
         const codex = await mergedCodexConfig(resolved.config, home);
         scanApprovalPolicy(codex, (warning) => {
           notify(() =>
-            errorOutput.write(`codex-security: warning: ${warning}\n`),
+            errorOutput.write(
+              `codex-security: warning: ${diagnosticValue(warning)}\n`,
+            ),
           );
         });
         const deep =
