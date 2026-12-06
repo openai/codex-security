@@ -27,7 +27,10 @@ import {
 } from "../src/exploitability/investigation-session";
 import { renderDependencyReport } from "../src/exploitability/report/renderer";
 import { prepareDependencyReport } from "../src/exploitability/report/model";
-import { renderDependencyReportMarkdown } from "../src/exploitability/report/text";
+import {
+  renderDependencyReportMarkdown,
+  summarizeDependencyReport,
+} from "../src/exploitability/report/text";
 import {
   runPreparedAnalyzers,
   type AnalyzerBatch,
@@ -2733,7 +2736,7 @@ test("independently verifies candidate dispositions and publishes their selected
   expect(result.findings).toEqual([]);
 });
 
-test("summarizes external lookups without publishing argument values in the search scope", async () => {
+test.each([true, false])("summarizes MCP lookups (success %p)", async (ok) => {
   await using f = await fixture();
   const args = {
     selector: { environment: "prod", name: "release\nitem" },
@@ -2759,23 +2762,26 @@ test("summarizes external lookups without publishing argument values in the sear
       completeness: "error",
     },
   ];
+  if (!ok) inputs.shift();
   const result = await f.check(
     {
       vulnDescription: "Parser input.",
       evidenceSources: [
         { server: "inventory", instructions: "Look up deployed copies." },
         { server: "offline", instructions: "Look up release records." },
+        { server: "catalog", instructions: "Look up versions." },
       ],
     },
     {
       async runAgent(req) {
         if (req.coordinator) {
-          req.onEvidenceStartup!(
-            "offline",
-            "failed",
-            false,
-            "Connection refused",
-          );
+          for (let i = 0; i < 2; i++)
+            req.onEvidenceStartup!(
+              "offline",
+              "failed",
+              false,
+              "Connection refused",
+            );
           const capture = createDependencyEvidenceCapture(
             { inventory: {} },
             req.onEvidenceFailure,
@@ -2804,6 +2810,20 @@ test("summarizes external lookups without publishing argument values in the sear
     },
   );
   const check = firstIssue(result);
+  const summary = summarizeDependencyReport(
+    prepareDependencyReport(published(result)),
+  );
+  expect(
+    summary.split("\n").filter((line) => line.startsWith("  Evidence source")),
+  ).toEqual([
+    "  Evidence source · offline · unavailable at startup · The configured server could not start.",
+    "  Evidence source · catalog · skipped · No lookup from this source was recorded.",
+  ]);
+  expect(
+    summary.includes(
+      "Gap: The investigation obtained no evidence from the configured MCP sources.",
+    ),
+  ).toBe(!ok);
   const offline = check.searches.find((row) => row.source === "offline")!;
   expect([offline.result, offline.completeness]).toEqual([
     "not_run",
