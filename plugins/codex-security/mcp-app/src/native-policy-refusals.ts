@@ -14,6 +14,6 @@ const policyRefusalMessages = new Set([
   "This request was blocked due to a misalignment policy violation.",
 ]);
 
-export function isNativePolicyRefusal(message: unknown): message is string {
+export function isNativePolicyRefusal(message: unknown): boolean {
   return typeof message === "string" && policyRefusalMessages.has(message);
 }

@@ -180,10 +180,12 @@ export class DeepScanCoordinator {
     const onAbort = () => {
       if (this.terminal) return;
       // The MCP SDK stringifies the reason, prefixing an Error with "Error: ".
-      let message: unknown = initialRequest?.reason;
-      if (message instanceof Error) message = message.message;
-      else if (typeof message === "string")
-        message = message.replace(/^Error: /, "");
+      const reason: unknown = initialRequest?.reason;
+      if (typeof reason !== "string" && !(reason instanceof Error)) return;
+      const message =
+        typeof reason === "string"
+          ? reason.replace(/^Error: /, "")
+          : reason.message;
       if (!isNativePolicyRefusal(message)) return;
       this.abortController.abort(new DeepScanNonRetryableError(message));
       this.publicationAbortController.abort(message);
