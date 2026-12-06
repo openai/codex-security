@@ -7657,6 +7657,7 @@ export async function main(
       async run({ format, options, error: commandError }) {
         const jsonOutput = format === "json" || format === "jsonl";
         const structuredOutput = jsonOutput || fullOutput;
+        let directReport = "";
         let patchResult: Record<string, unknown> = {
           applied: false,
           filesChanged: 0,
@@ -7868,7 +7869,8 @@ export async function main(
               verificationMode: options.verificationMode,
             },
           );
-          if (!jsonOutput) await writeCliOutput(output, report.text());
+          directReport = report.text();
+          if (!jsonOutput) await writeCliOutput(output, directReport);
           const { files } = await inspectPatchChanges(
             repository,
             patchBase,
@@ -7925,7 +7927,7 @@ export async function main(
           if (structuredOutput)
             return {
               ...patchResult,
-              ...(jsonOutput ? { report: report.text() } : {}),
+              ...(jsonOutput ? { report: directReport } : {}),
               ...(pullRequest === undefined ? {} : { pullRequest }),
             };
         } catch (error) {
@@ -7939,6 +7941,13 @@ export async function main(
               error instanceof PatchCommandError ? error.code : "PATCH_FAILED",
             message,
           };
+          if (jsonOutput && directReport) {
+            patchResult["report"] = directReport;
+            if (fullOutput) {
+              failedResultOutput = { format, ...failure };
+              return patchResult;
+            }
+          }
           if (!fullOutput) {
             renderedOutput =
               JSON.stringify({

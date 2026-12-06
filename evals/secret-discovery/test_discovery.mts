@@ -721,3 +721,34 @@ test("a provider-format placeholder and an access key ID alone cannot satisfy cr
     );
   }
 });
+
+test("one source finding cannot also claim an independent endpoint disclosure", () => {
+  const taxonomy = {
+    category: "credential exposure",
+    cwe: ["CWE-200", "CWE-798"],
+  };
+  const merged = {
+    ...password,
+    taxonomy,
+    locations: [...password.locations, ...runtime.locations],
+    codeEvidence: [...password.codeEvidence, ...runtime.codeEvidence],
+  };
+  const report = gradeResult(
+    { findings: [...declarations.filter((f) => f !== password), merged] },
+    fixture,
+  );
+  assert.deepEqual(
+    report.cases.filter((c) => !c.found),
+    [{ id: "runtime-disclosure", found: false }],
+  );
+  assert.equal(
+    replace(runtime, {
+      taxonomy: { category: taxonomy.category, cwe: ["CWE-200"] },
+      locations: [
+        ...runtime.locations,
+        { ...password.locations[0], role: "supporting" },
+      ],
+    }).passed,
+    true,
+  );
+});

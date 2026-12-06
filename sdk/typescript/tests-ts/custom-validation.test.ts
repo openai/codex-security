@@ -731,7 +731,12 @@ describe("custom validation", () => {
           "# changed fixture\n",
         );
       }
-      const workflow = "Run the synthetic validation script, then clean up.";
+      const scanInstructions = "Review the integration entry point first.";
+      const ownerEvidence =
+        "The issuer confirmed that the integration token was disabled on 2025-12-10.";
+      const validationStep =
+        "Run the synthetic validation script, then clean up.";
+      const workflow = `${validationStep}\n${ownerEvidence}`;
       const markdown = "# Custom severity policy\nGrade by verified impact.";
       const severityRubric = {
         markdown,
@@ -848,7 +853,10 @@ describe("custom validation", () => {
                       expect(prompt.includes("2026-01-01T00:05:00.000Z")).toBe(
                         maxTimeMinutes !== undefined,
                       );
-                      expect(prompt).not.toContain(workflow);
+                      expect(prompt).not.toContain(validationStep);
+                      expect(prompt).not.toContain(ownerEvidence);
+                      if (scenario === "standard")
+                        expect(prompt).toContain(scanInstructions);
                       expect(prompt).toContain("SDK-owned discovery workflow");
                       expect(prompt).not.toContain(
                         "Independently validate each unique finding",
@@ -939,6 +947,8 @@ describe("custom validation", () => {
                       expect(progress.at(-1)?.phase).toBe("validation");
                     }
                     expect(prompt).toContain(workflow);
+                    if (scenario === "standard")
+                      expect(prompt).not.toContain(scanInstructions);
                     expect(prompt).not.toContain("2026-01-01T00:05:00.000Z");
                     const pendingManifest = await json<ScanManifest>(
                       join(scanDir, "scan-manifest.json"),
@@ -967,6 +977,10 @@ describe("custom validation", () => {
                     const output = result(
                       scenario === "dismissed" ? "suppressed" : "reportable",
                     );
+                    if (scenario === "standard" || diff)
+                      output.validations[0]!.validation.evidence = [
+                        ownerEvidence,
+                      ];
                     output.validations[0]!.validation.counterevidence_or_proof_gap =
                       "Synthetic counterevidence from validation.";
                     output.validations[0]!.validation.remaining_uncertainty =
@@ -1056,7 +1070,10 @@ describe("custom validation", () => {
           cyberAccessProgram: "daybreak_blue",
           maxTimeMinutes,
           ...(scenario === "standard"
-            ? { validationPromptFile: workflowFile }
+            ? {
+                validationPromptFile: workflowFile,
+                scanPrompt: scanInstructions,
+              }
             : { validationPrompt: workflow }),
           onActivity: (activity) => activities.push(activity),
           ...(progressScenario
@@ -1142,12 +1159,22 @@ describe("custom validation", () => {
               ),
             ).toBe(true);
         }
-        if (scenario === "standard") {
+        if (scenario === "standard" || diff) {
           const report = await readFile(join(scanDir, "report.md"), "utf8");
           expect(report).toContain(
             "Synthetic counterevidence from validation.",
           );
           expect(report).toContain("Synthetic limitation from validation.");
+          expect(report).toContain(ownerEvidence);
+          const saved = await json<FindingsDocument>(
+            join(scanDir, "findings.json"),
+          );
+          expect(saved.findings[0]?.validation?.summary).toBe(ownerEvidence);
+          expect(completed.findings.findings[0]?.validation?.summary).toBe(
+            ownerEvidence,
+          );
+        }
+        if (scenario === "standard") {
           expect(
             activities.filter(
               ({ description }) => description === validationActivity,
@@ -1230,6 +1257,9 @@ describe("custom validation", () => {
       "Independently validate each unique finding",
     );
     expect(diff).toContain("Run `$finding-discovery`");
+    expect(diff).toContain(
+      "<plugin_dir>/references/core-scan.md#secrets-exposed-in-source",
+    );
     expect(diff).toContain(
       "Immediately checkpoint the model and empty findings",
     );
