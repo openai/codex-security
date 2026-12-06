@@ -155,6 +155,8 @@ export async function testWorkerCancellation() {
         } else {
           const result = await execution;
           assert.equal(result.threadId, "fixture-thread-id");
+          assert.equal(result.usage?.total_tokens, 2);
+          assert.equal(result.usage?.cache_write_input_tokens_reported, false);
         }
         assert.equal(controller.signal.aborted, true);
         assert(workerSignal);
