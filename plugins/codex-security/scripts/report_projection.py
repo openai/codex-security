@@ -43,9 +43,7 @@ WEB_LINK_RE = (
     r'(?ai:(?<![a-z])https?://|(?<![^\s("\x27])www\.)[A-Za-z0-9.:-]+[/?#][^\s<>\\`*[\]|"]+'
 )
 EMPHASIS_UNDERSCORE_RE = re.compile(r"(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])")
-MARKDOWN_ESCAPE_RE = re.compile(
-    rf"(?P<emphasis>{EMPHASIS_UNDERSCORE_RE.pattern})|{PUNCTUATION}|{ENTITY_AMP_RE}"
-)
+MARKDOWN_ESCAPE_RE = re.compile(f"{PUNCTUATION}|{ENTITY_AMP_RE}")
 MARKDOWN_SPAN_RE = re.compile(
     rf"(?P<code>{INLINE_CODE_RE})|(?P<link>{WEB_LINK_RE})|{MARKDOWN_ESCAPE_RE.pattern}"
 )
@@ -73,8 +71,10 @@ def _escape_markdown(value: str, *, link_label: bool = False) -> str:
         nonlocal current
         # GFM autolinks retain backslashes literally, including in query strings.
         # An underscore between ASCII letters or digits cannot delimit emphasis.
-        if match[0] in "&_" and match.lastgroup != "emphasis":
-            position = offset + match.start()
+        position = offset + match.start()
+        if match[0] == "&" or (
+            match[0] == "_" and not EMPHASIS_UNDERSCORE_RE.match(value, position)
+        ):
             while current is None or current.end() <= position:
                 current = next(urls, None)
                 if current is None:
