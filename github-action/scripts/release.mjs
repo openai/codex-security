@@ -98,6 +98,7 @@ async function windowsNpm() {
 
   // Match npm.cmd's global prefix lookup without loading the checkout's configuration.
   const prefix = execFileSync(command, [cli, 'prefix', '--global'], { cwd: dirname(command), encoding: 'utf8' }).trimEnd();
+  assert.ok(isAbsolute(prefix), 'npm prefix --global must return an absolute path');
   const globalCli = cliAt(prefix);
   return { command, args: [isFile(globalCli) ? globalCli : cli] };
 }

@@ -1,45 +1,43 @@
-import { execFileSync } from "node:child_process";
+import { copyCompletedScan } from "./plugin-root.js";
+import { hash } from "node:crypto";
+import type { JsonObject } from "../src/index.js";
+import { git } from "./git-fixture.js";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { ContinuumValidationProvider } from "../src/continuum-validation-provider.js";
-import { exportEnvironment, main } from "../src/cli.js";
+import { exportEnvironment, main, runRepositoryCommand } from "../src/cli.js";
 import type { Finding, FindingsDocument, ScanManifest } from "../src/models.js";
 import { resolvePluginPython } from "../src/runtime.js";
-import { dependencies } from "./cli-fixtures.js";
-import { copyCompletedScanFixture } from "./plugin-root.js";
+import { dependencies, completePatch } from "./cli-fixtures.js";
+import { copyRegisteredDraft } from "./support/workbench-fixtures.js";
+import { readJson, writeJson } from "./support/json.js";
 import { createCliTest } from "./support/cli-run.js";
 import {
   creation,
+  declinedValidation,
   registeredSource,
 } from "./support/continuum-validation-fixtures.js";
 import { setFindingIdentity } from "./support/finding-identity.js";
-import { temporaryDirectory } from "./support/temporary-directories.js";
+import { createApiTestFixtures } from "./support/temporary-directories.js";
 import {
   scanRegistrationArguments,
   workbenchCommand,
 } from "./support/workbench-command.js";
 
 function createRepository(repository: string, slug: string) {
-  execFileSync("git", ["init", "-q", repository]);
-  const git = (...args: string[]) =>
-    execFileSync("git", args, { cwd: repository, encoding: "utf8" }).trim();
-  git(
-    "-c",
-    "user.name=Fixture",
-    "-c",
-    "user.email=fixture@example.test",
-    "commit",
-    "--allow-empty",
-    "-m",
-    slug,
-  );
-  git("remote", "add", "origin", `https://github.com/${slug}`);
-  return git("rev-parse", "HEAD");
+  git(dirname(repository), "init", "-q", repository);
+  git(repository, "commit", "--allow-empty", "--no-gpg-sign", "-qm", slug);
+  git(repository, "remote", "add", "origin", `https://github.com/${slug}`);
+  return git(repository, "rev-parse", "HEAD");
 }
 
+const { temporaryDirectory, cleanup } = createApiTestFixtures(
+  "saved-finding-evidence-",
+);
+afterEach(cleanup);
 async function savedEvidence(git = false) {
-  const root = await temporaryDirectory("saved-finding-evidence-", true);
+  const root = await temporaryDirectory();
   const repository = join(root, "repository");
   const scanDir = join(root, "scan");
   const environment = {
@@ -50,111 +48,99 @@ async function savedEvidence(git = false) {
     await resolvePluginPython(),
     () => environment,
   );
-  try {
-    await mkdir(repository);
-    const revision = git
-      ? createRepository(repository, "example/repo")
-      : undefined;
-    await mkdir(scanDir, { mode: 0o700 });
-    const registered = await workbench(
-      scanRegistrationArguments(repository, scanDir),
-    );
-    const scanId = registered["scanId"] as string;
-    await copyCompletedScanFixture(scanDir);
-    const manifest = JSON.parse(
-      await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
-    ) as ScanManifest;
-    manifest.scan.id = scanId;
-    manifest.scan.target.kind = revision
-      ? "git_worktree"
-      : "directory_snapshot";
-    if (revision) manifest.scan.target.revision = revision;
-    manifest.scan.target.targetId = registered["targetId"] as string;
-    Reflect.deleteProperty(manifest.scan, "artifacts");
-    const document = JSON.parse(
-      await readFile(join(scanDir, "findings.json"), "utf8"),
-    ) as FindingsDocument;
-    document.scanId = scanId;
-    const finding = document.findings[0]!;
-    const slug = "synthetic".repeat(28);
-    const reportPath = `findings/${slug}/${slug}.md`;
-    finding.codeEvidence = Array.from({ length: 9 }, (_, index) => ({
-      id: `evidence-${index}`,
-      label: `Synthetic evidence ${index}`,
-      path: "src/extract.py",
-      startLine: index + 1,
-      code: `synthetic_source_${index}();\n`.repeat(200),
-      explanation: "Synthetic source-to-sink evidence.",
-    }));
-    finding.validation = {
-      summary: "Synthetic validation evidence.",
-      counterEvidence: ["A mitigation remains unverified. ".repeat(300)],
-    };
-    finding.writeup = { reportPath };
-    Object.assign(finding, {
-      createdAt: "2000-01-01T00:00:00Z",
-      remediationState: { status: "fixed" },
-      continuumAssessment: { verdict: "EXPLOITABLE", provider: "continuum" },
-      matches: [{ occurrenceId: "stale-occurrence" }],
-      knownSince: "2000-01-01T00:00:00Z",
-      knownScanIds: ["stale-scan"],
-      related: [{ occurrenceId: "stale-related-occurrence" }],
-      sourceExcerpt: "Stale source excerpt.",
-      artifactPaths: ["stale-report.md"],
-    });
-    const closed = structuredClone(finding);
-    closed.identity.anchor = "closed-synthetic-finding";
-    delete closed.writeup;
-    document.findings.push(closed);
-    document.findings.forEach((item) =>
-      setFindingIdentity(manifest.scan, item),
-    );
-    await mkdir(dirname(join(scanDir, reportPath)), { recursive: true });
-    await writeFile(join(scanDir, reportPath), "# Synthetic finding report\n");
-    const coverage = JSON.parse(
-      await readFile(join(scanDir, "coverage.json"), "utf8"),
-    );
-    coverage.scanId = scanId;
-    await Promise.all([
-      writeFile(join(scanDir, "scan-manifest.json"), JSON.stringify(manifest)),
-      writeFile(join(scanDir, "findings.json"), JSON.stringify(document)),
-      writeFile(join(scanDir, "coverage.json"), JSON.stringify(coverage)),
-    ]);
-    await workbench(["complete-scan", "--scan-id", scanId]);
-    const canonical = JSON.parse(
-      await readFile(join(scanDir, "findings.json"), "utf8"),
-    ) as FindingsDocument;
-    expect(canonical.findings).toHaveLength(2);
-    await workbench([
-      "set-finding-triage",
-      "--occurrence-id",
-      canonical.findings[1]!.occurrenceId,
-      "--status",
-      "closed",
-      "--close-reason",
-      "false_positive",
-      "--note",
-      "Synthetic closed finding retained for selection coverage.",
-    ]);
-    return {
-      root,
-      repository,
-      scanDir,
-      scanId,
-      workbench,
-      canonical,
-      async [Symbol.asyncDispose]() {
-        await rm(root, { recursive: true, force: true });
-      },
-    };
-  } catch (error) {
-    await rm(root, { recursive: true, force: true });
-    throw error;
-  }
+  await mkdir(join(repository, "src"), { recursive: true });
+  const revision = git
+    ? createRepository(repository, "example/repo")
+    : undefined;
+  await mkdir(scanDir, { mode: 0o700 });
+  const registered = await workbench(
+    scanRegistrationArguments(repository, scanDir),
+  );
+  const scanId = registered["scanId"] as string;
+  await copyRegisteredDraft(scanDir, scanId, {
+    kind: revision ? "git_worktree" : "directory_snapshot",
+    displayName: "repository",
+    targetId: registered["targetId"]!,
+    ...(revision ? { revision } : {}),
+  });
+  const findingsPath = join(scanDir, "findings.json");
+  const manifest = await readJson<ScanManifest>(
+    join(scanDir, "scan-manifest.json"),
+  );
+  const document = await readJson<FindingsDocument>(findingsPath);
+  const finding = document.findings[0]!;
+  const slug = "synthetic".repeat(28);
+  const reportPath = `findings/${slug}/${slug}.md`;
+  finding.codeEvidence = Array.from({ length: 9 }, (_, index) => ({
+    id: `evidence-${index}`,
+    label: `Synthetic evidence ${index}`,
+    path: "src/extract.py",
+    startLine: index + 1,
+    code: `synthetic_source_${index}();\n`.repeat(200),
+    explanation: "Synthetic source-to-sink evidence.",
+  }));
+  finding.validation = {
+    summary: "Synthetic validation evidence.",
+    counterEvidence: ["A mitigation remains unverified. ".repeat(300)],
+  };
+  finding.writeup = { reportPath };
+  Object.assign(finding, {
+    createdAt: "2000-01-01T00:00:00Z",
+    remediationState: { status: "fixed" },
+    continuumAssessment: { verdict: "EXPLOITABLE", provider: "continuum" },
+    matches: [{ occurrenceId: "stale-occurrence" }],
+    knownSince: "2000-01-01T00:00:00Z",
+    knownScanIds: ["stale-scan"],
+    related: [{ occurrenceId: "stale-related-occurrence" }],
+    sourceExcerpt: "Stale source excerpt.",
+    artifactPaths: ["stale-report.md"],
+  });
+  const closed = structuredClone(finding);
+  closed.identity.anchor = "closed-synthetic-finding";
+  delete closed.writeup;
+  document.findings.push(closed);
+  document.findings.forEach((item) => setFindingIdentity(manifest.scan, item));
+  await mkdir(dirname(join(scanDir, reportPath)), { recursive: true });
+  await writeFile(join(scanDir, reportPath), "# Synthetic finding report\n");
+  await writeJson(findingsPath, document);
+  await workbench(["complete-scan", "--scan-id", scanId]);
+  const canonical = await readJson<FindingsDocument>(findingsPath);
+  expect(canonical.findings).toHaveLength(2);
+  const occurrenceId = canonical.findings[1]!.occurrenceId;
+  const cli = createCliTest(main);
+  const deps = dependencies({ onWorkbench: workbench });
+  deps.createSecurity = () => {
+    throw new Error("Triage started Codex");
+  };
+  expect(
+    await cli.runCli(
+      [
+        "findings",
+        "false-positive",
+        occurrenceId,
+        "--reason",
+        "  --dry-run is an option in the sample.  ",
+        "--json",
+      ],
+      deps,
+    ),
+    cli.stderr.text(),
+  ).toBe(0);
+  expect(JSON.parse(cli.stdout.text()).scan.findings).toContainEqual(
+    expect.objectContaining({
+      occurrenceId,
+      triage: expect.objectContaining({
+        status: "closed",
+        closeReason: "false_positive",
+        note: "--dry-run is an option in the sample.",
+      }),
+    }),
+  );
+  return { root, repository, scanDir, scanId, workbench, canonical };
 }
 
 test("saved validation polls receipts after edits but cannot upload for a replacement checkout", async () => {
-  await using fixture = await savedEvidence(true);
+  const fixture = await savedEvidence(true);
   const config = join(fixture.root, "project.json");
   const validation = {
     provider: "continuum",
@@ -218,7 +204,7 @@ test("saved validation polls receipts after edits but cannot upload for a replac
 });
 
 test("saved patch and verification tasks receive complete sealed evidence and live workbench state", async () => {
-  await using fixture = await savedEvidence();
+  const fixture = await savedEvidence();
   const full = fixture.canonical.findings[0]!;
   expect(full.codeEvidence).toHaveLength(9);
   const preview = await fixture.workbench([
@@ -238,30 +224,12 @@ test("saved patch and verification tasks receive complete sealed evidence and li
     continuum: { environment_id: "synthetic" },
   };
   await writeFile(config, JSON.stringify({ scan: { validation } }));
-  const assessment = {
-    provider: "continuum",
-    itemId: full.occurrenceId,
-    ...creation("f", "synthetic"),
-    submittedAt: "2026-01-01T00:00:00Z",
-    verdict: "DISCARDED",
-    statusMessage: "Synthetic provider declined validation",
-    severityBefore: "high",
-    severityAfter: "high",
-    reasons: [],
-    claimMatch: "unknown" as const,
-    freshness: { stale: false, reasons: [] },
-  };
+  const result = declinedValidation(full.occurrenceId);
+  const assessment = result.record;
   using batch = spyOn(
     ContinuumValidationProvider.prototype,
     "validateBatch",
-  ).mockResolvedValue([
-    {
-      disposition: "not_applicable",
-      report: "Synthetic decline",
-      provenance: { provider: "continuum", providerVersion: "1" },
-      record: assessment,
-    },
-  ]);
+  ).mockResolvedValue([result]);
   // A failed save reports the error and still returns the provider result.
   const args = ["validate", "--scan", fixture.scanId, "-c", config, "--json"];
   for (const directory of [fixture.repository, state]) {
@@ -294,39 +262,52 @@ test("saved patch and verification tasks receive complete sealed evidence and li
     const current = dependencies({
       environment: { CODEX_SECURITY_STATE_DIR: state },
       onWorkbench: fixture.workbench,
-      onRepositoryCommand: (_command, args) =>
-        args.includes("--name-only") ? "src/extract.py\0" : "",
-      onCodex: (_args, output) => {
-        const findings = JSON.parse(
-          output!.appServer!.prompt.split("\n").at(-1)!,
-        ) as Finding[];
-        received.push(...findings);
-        output!.stdout.write(
-          JSON.stringify(
-            command === "patch"
-              ? {
-                  patches: findings.map(({ occurrenceId }) => ({
-                    occurrenceId,
-                    status: "verified",
-                    files: ["src/extract.py"],
-                    verification: "Synthetic regression passed.",
-                  })),
-                }
-              : {
-                  results: findings.map(({ occurrenceId }) => ({
-                    id: occurrenceId,
-                    status: "fixed",
-                    evidence: "Synthetic regression passed.",
-                  })),
+      onRepositoryCommand: runRepositoryCommand,
+      onCodex: async (_args, output) => {
+        expect(output!.appServer!.directory).toBe(fixture.repository);
+        if (command === "patch") {
+          await writeFile(
+            join(fixture.repository, "src", "extract.py"),
+            "fixed",
+          );
+          received.push(completePatch(output));
+        } else {
+          received.push(
+            ...JSON.parse(output!.appServer!.prompt.split("\n").at(-1)!),
+          );
+          output!.stdout.write(
+            JSON.stringify({
+              results: [
+                {
+                  id: full.occurrenceId,
+                  status: "fixed",
+                  evidence: "Verified fix.",
                 },
-          ),
-        );
+              ],
+            }),
+          );
+        }
         return 0;
       },
     });
     delete current.readSavedFindings;
+    if (command === "patch") {
+      const closed = createCliTest(main);
+      expect(
+        await closed.runCli(
+          ["patch", fixture.canonical.findings[1]!.occurrenceId],
+          current,
+        ),
+      ).toBe(2);
+      expect(closed.stderr.text()).toContain(
+        "requested open finding was not found",
+      );
+      expect(received).toHaveLength(0);
+    }
+    const selection =
+      command === "patch" ? [full.occurrenceId] : ["--scan", fixture.scanId];
     expect(
-      await runCli([command, "--scan", fixture.scanId, "--json"], current),
+      await runCli([command, ...selection, "--json"], current),
       stderr.text(),
     ).toBe(0);
     expect(received).toHaveLength(1);
@@ -362,45 +343,49 @@ test("saved patch and verification tasks receive complete sealed evidence and li
   }
 });
 
-test.each(["missing findings", "changed manifest", "wrong scan"])(
-  "saved patch tasks stop before Codex when canonical evidence has %s",
-  async (failure) => {
-    await using fixture = await savedEvidence();
-    const { runCli, stderr } = createCliTest(main);
-    let calls = 0;
-    const current = dependencies({
-      onWorkbench: async (args) => {
-        if (failure === "wrong scan" && args[0] === "get-scan") {
-          const result = await fixture.workbench(args);
-          (result["scan"] as { scanId: string }).scanId = "another-scan";
-          return result;
-        }
-        if (failure === "wrong scan" && args[0] === "export-findings") {
-          return { scan: { scanDir: fixture.scanDir } };
-        }
-        return fixture.workbench(args);
-      },
-      onCodex: () => {
-        calls++;
-        return 0;
-      },
-    });
-    delete current.readSavedFindings;
-    if (failure === "missing findings")
-      await rm(join(fixture.scanDir, "findings.json"));
-    if (failure === "changed manifest")
-      await writeFile(join(fixture.scanDir, "scan-manifest.json"), "{}\n");
-    expect(
-      await runCli(["patch", "--scan", fixture.scanId], current),
-      stderr.text(),
-    ).toBe(2);
-    expect(calls).toBe(0);
-    expect(stderr.text()).toContain(
-      failure === "missing findings"
-        ? "findings.json"
-        : failure === "changed manifest"
-          ? "manifest changed"
-          : "do not match selected scan",
-    );
-  },
-);
+test("patch rechecks files against the workbench's identity and digest before starting Codex", async () => {
+  const root = await temporaryDirectory();
+  const scanDir = await copyCompletedScan(root);
+  const manifest = join(scanDir, "scan-manifest.json");
+  const original = await readFile(manifest);
+  const findingsPath = join(scanDir, "findings.json");
+  const { scanId, findings } = await readJson<{
+    scanId: string;
+    findings: JsonObject[];
+  }>(findingsPath);
+  // The workbench validated these bytes before the SDK opened its descriptors.
+  const scan = {
+    scanId,
+    findings,
+    scanDir,
+    targetPath: root,
+    sealManifestDigest: "sha256:" + hash("sha256", original),
+  };
+  const current = dependencies({
+    onWorkbench: () => ({ scan }),
+    onCodex: (_args, output) => {
+      completePatch(output, { status: "no_change", files: [] });
+      return 0;
+    },
+  });
+  delete current.readSavedFindings;
+  const args = () => ["patch", "--scan", scan.scanId];
+  const valid = createCliTest(main);
+  expect(await valid.runCli(args(), current), valid.stderr.text()).toBe(0);
+  const onCodex = mock(async () => 0);
+  current.runCodex = onCodex;
+  async function reject(message: string) {
+    const cli = createCliTest(main);
+    expect(await cli.runCli(args(), current)).toBe(2);
+    expect(onCodex).not.toHaveBeenCalled();
+    expect(cli.stderr.text()).toContain(message);
+  }
+  scan.scanId = "another-scan";
+  await reject("do not match selected scan");
+  scan.scanId = scanId;
+  await writeFile(manifest, original.toString() + "\n");
+  await reject("manifest changed");
+  await writeFile(manifest, original);
+  await rm(findingsPath);
+  await reject("findings.json");
+});
