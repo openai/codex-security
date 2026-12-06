@@ -1871,6 +1871,27 @@ def test_patch_digest_accepts_file_becoming_read_only(tmp_path: Path, monkeypatc
 
 
 @pytest.mark.cross_platform
+@pytest.mark.parametrize(
+    ("patch", "expected", "truncated"),
+    [
+        ("a€".encode(), "a", True),
+        ("€".encode(), "€", False),
+        ("€!".encode(), "€", True),
+        (b"a\xe2", "a�", False),
+        (b"\xffabc", "�ab", True),
+    ],
+)
+def test_patch_preview_utf8_boundary(tmp_path, workbench_api, patch, expected, truncated):
+    prefix = "x" * (workbench_api["remediation_state"].PATCH_PREVIEW_BYTES - 3)
+    patch = prefix.encode() + patch
+    (tmp_path / "remediation.patch").write_bytes(patch)
+    digest = f"sha256:{hashlib.sha256(patch).hexdigest()}"
+    preview, stats = workbench_api["patch_artifact_preview"](tmp_path, "remediation.patch", digest)
+    assert stats["previewTruncated"] is truncated
+    assert preview == prefix + expected + ("\n... patch preview truncated ..." if truncated else "")
+
+
+@pytest.mark.cross_platform
 def test_large_patch_preview_preserves_digest_checks(
     tmp_path: Path, capfd: pytest.CaptureFixture[str], workbench_api
 ) -> None:
