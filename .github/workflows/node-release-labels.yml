@@ -30,20 +30,24 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Fork runs can have an empty pull_requests array. Use GitHub's live
-          # PR metadata, including a PR that merged while this job queued.
+          # For fork runs without a PR number, check all bases for the same
+          # head before deciding whether the validation belongs to a main PR.
           head="$(jq -r '.workflow_run | .head_repository.owner.login + ":" + .head_branch' "$GITHUB_EVENT_PATH")"
           pr="$(
             gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
-              -f "head=$head" -f base=main -f state=all --paginate |
+              -f "head=$head" -f state=all --paginate |
             jq -cs --slurpfile event "$GITHUB_EVENT_PATH" '
               $event[0].workflow_run as $run |
+              [$run.pull_requests[]?.number] as $numbers |
               [.[][] | select(
-                .base.ref == "main" and .created_at <= $run.created_at and
-                (.state == "open" or .merged_at >= $run.created_at) and
+                ($numbers == [] or $numbers == [.number]) and
+                .created_at <= $run.created_at and
+                (.state == "open" or .closed_at >= $run.created_at) and
                 .head.repo.id != null and .head.repo.id == $run.head_repository.id and
                 .head.ref == $run.head_branch and .head.sha == $run.head_sha
-              ) | {number, title}] | if length == 1 then .[0] else empty end'
+              )] | select(length == 1) | .[0] |
+              select(.base.ref == "main" and (.state == "open" or .merged_at != null)) |
+              {number, title, labels}'
           )"
           if [[ -z "$pr" ]]; then
             echo "No unique PR targeting main matches this run."
@@ -76,68 +80,49 @@ jobs:
                 ;;
             esac
           fi
-          current_labels="$(
-            gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" \
-              --jq '.[].name' --paginate
-          )"
-
-          label_events=""
-          if [[ -n "$current_labels" ]]; then
-            label_events="$(
-              gh api \
-                "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/timeline?per_page=100" \
-                --paginate \
-                --jq '.[] | select(.event == "labeled") | [.label.name, (.actor.login // "__unattributed__")] | @tsv'
-            )"
+          categories="$(jq -r '.labels[].name | select(IN(
+            "breaking-change", "enhancement", "bug", "documentation", "skip-release-notes"
+          ))' <<< "$pr")"
+          if [[ "$categories" == "$label" ]]; then
+            echo "Release-note labels already match the title."
+            exit 0
           fi
 
-          label_already_present=false
-          manual_category_present=false
           bot_labels=()
-          while IFS= read -r current_label; do
-            case "$current_label" in
-              breaking-change | enhancement | bug | documentation | skip-release-notes)
-                label_actor=""
-                while IFS=$'\t' read -r event_label event_actor; do
-                  if [[ "$event_label" == "$current_label" ]]; then
-                    label_actor="$event_actor"
-                  fi
-                done <<< "$label_events"
-                if [[ "$label_actor" != "github-actions[bot]" ]]; then
-                  echo "Preserving existing $current_label label."
-                  if [[ "$current_label" != "skip-release-notes" || "$current_label" == "$label" ]]; then
-                    label_already_present=true
-                  fi
-                  if [[ "$current_label" != "skip-release-notes" ]]; then
-                    manual_category_present=true
-                  fi
-                else
-                  bot_labels+=("$current_label")
-                fi
-                ;;
-            esac
-          done <<< "$current_labels"
+          if [[ -n "$categories" ]]; then
+            events="$(
+              gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/timeline?per_page=100" \
+                --paginate --jq '.[] | select(.event == "labeled") | [.label.name, .actor.login] | @tsv'
+            )"
+            while IFS= read -r category; do
+              actor=""
+              while IFS=$'\t' read -r event_label event_actor; do
+                if [[ "$event_label" == "$category" ]]; then actor="$event_actor"; fi
+              done <<< "$events"
+              if [[ "$actor" == "github-actions[bot]" ]]; then
+                bot_labels+=("$category")
+              elif [[ "$category" != "skip-release-notes" || "$category" == "$label" ]]; then
+                echo "Preserving existing $category label."
+                label=""
+              fi
+            done <<< "$categories"
+          fi
 
           # Bash 3.2 treats an empty array as unset under nounset.
           if (( ${#bot_labels[@]} )); then
             for current_label in "${bot_labels[@]}"; do
-              if [[ "$manual_category_present" == true || "$current_label" != "$label" ]]; then
+              if [[ "$current_label" != "$label" ]]; then
                 gh api --method DELETE \
                   "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels/$current_label" \
                   --silent
               else
-                label_already_present=true
+                label=""
               fi
             done
           fi
 
           if [[ -z "$label" ]]; then
-            echo "No automatic release-note category applies."
-            exit 0
-          fi
-
-          if [[ "$label_already_present" == true ]]; then
-            echo "The current release-note category is already applied."
+            echo "No release-note label to add."
             exit 0
           fi
 

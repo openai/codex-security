@@ -440,6 +440,7 @@ const labelPr = {
   state: "open",
   base: { ref: "main" },
   created_at: "2026-01-01T00:00:00Z",
+  closed_at: null as string | null,
   merged_at: null as string | null,
 };
 async function runReleaseLabels(
@@ -447,6 +448,7 @@ async function runReleaseLabels(
   history: LabelHistory = [],
   race = false,
   pulls = [labelPr],
+  associated: number[] = [],
 ) {
   const events = history.map(([name, login]) => ({
     event: "labeled",
@@ -474,7 +476,6 @@ gh() {
     "GET repos/test/codex-security/pulls")
       [[ " $* " == *" head=$HEAD_FILTER "* ]] || return 65
       echo "$PULLS" ;;
-    "GET $issue/labels") jq -r "$3" <<< "$LABELS" ;;
     "GET $issue/timeline?per_page=100")
       [[ "$2" == --paginate ]] || return 65
       jq -r "$4" <<< "$EVENTS" ;;
@@ -496,7 +497,7 @@ gh() {
         head_branch: labelHead.ref,
         head_sha: labelHead.sha,
         created_at: "2026-01-01T00:00:01Z",
-        pull_requests: [],
+        pull_requests: associated.map((number) => ({ number })),
         display_title: "feat: obsolete title",
       },
     }),
@@ -507,8 +508,7 @@ gh() {
       GITHUB_REPOSITORY: "test/codex-security",
       GITHUB_EVENT_PATH: "event.json",
       HEAD_FILTER: `fork:${labelHead.ref}`,
-      PULLS: JSON.stringify(pulls.map((pr) => ({ ...pr, title }))),
-      LABELS: JSON.stringify(labels),
+      PULLS: JSON.stringify(pulls.map((pr) => ({ ...pr, title, labels }))),
       EVENTS: JSON.stringify(events),
       LABEL_EXISTS: String(!race),
     },
@@ -2110,32 +2110,46 @@ PATH="$RUNNER_TEMP:$PATH" verify`,
     });
   });
 
-  test("resolves a unique current fork PR targeting main before writing labels", async () => {
+  test("binds label updates to the validated PR when several PRs share a head", async () => {
     const afterRun = "2026-01-01T00:00:02Z";
-    const merged = { ...labelPr, state: "closed", merged_at: afterRun };
+    const closed = { ...labelPr, state: "closed", closed_at: afterRun };
+    const merged = { ...closed, merged_at: afterRun };
     const others = [
       { ...labelPr, head: { ...labelHead, repo: { id: 43 } } },
       { ...labelPr, head: { ...labelHead, ref: "other" } },
       { ...labelPr, head: { ...labelHead, sha: tagObject } },
-      { ...labelPr, base: { ref: "release" } },
-      { ...labelPr, state: "closed" },
-      { ...merged, merged_at: labelPr.created_at },
+      { ...closed, closed_at: labelPr.created_at },
+      {
+        ...merged,
+        closed_at: labelPr.created_at,
+        merged_at: labelPr.created_at,
+      },
       { ...labelPr, created_at: afterRun },
     ];
-    const reconcile = async (...pulls: (typeof labelPr)[]) => {
+    const reconcile = async (
+      pulls: (typeof labelPr)[],
+      associated?: number[],
+    ) => {
       const result = await runReleaseLabels(
         "fix: current title",
         [],
         false,
         pulls,
+        associated,
       );
       expect(result.status, result.stderr).toBe(0);
       return result.mutations;
     };
-    expect(await reconcile(...others)).toEqual([]);
-    expect(await reconcile(...others, labelPr)).toEqual(["+bug"]);
-    expect(await reconcile(...others, merged)).toEqual(["+bug"]);
-    expect(await reconcile(labelPr, labelPr)).toEqual([]);
+    expect(await reconcile(others)).toEqual([]);
+    expect(await reconcile([...others, labelPr])).toEqual(["+bug"]);
+    expect(await reconcile([...others, merged])).toEqual(["+bug"]);
+    expect(await reconcile([closed])).toEqual([]);
+    const release = { ...labelPr, number: 18, base: { ref: "release" } };
+    const sharedHead = [release, labelPr];
+    expect(await reconcile(sharedHead, [release.number])).toEqual([]);
+    expect(await reconcile(sharedHead, [labelPr.number])).toEqual(["+bug"]);
+    expect(await reconcile(sharedHead)).toEqual([]);
+    expect(await reconcile([{ ...closed, number: 18 }, labelPr])).toEqual([]);
   });
 
   const titleCheck = workflowStepShell(
