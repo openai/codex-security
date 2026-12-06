@@ -7,6 +7,7 @@ import { setImmediate } from "node:timers/promises";
 import Ajv2020, { type ErrorObject } from "ajv/dist/2020.js";
 import { regexes } from "zod";
 import { normalizePersistedFindingDetails } from "./finding-normalization.js";
+import { renderThreatModel } from "./threat-model-render.js";
 import { isRecord } from "./record.js";
 import {
   adaptTrackingSchema,
@@ -55,6 +56,34 @@ export interface LoadedSealedContract {
   review: NonNullable<ScanManifest["scan"]["review"]>;
 }
 
+async function currentThreatModelPath(
+  root: ScanRoot,
+  scan: ScanManifest["scan"],
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const name = "threatmodel.md";
+  const markdown = renderThreatModel({
+    threatModel: scan.threatModel,
+    provenance: {
+      source: "scan",
+      scanId: scan.id,
+      target: scan.target.displayName,
+      revision: scan.target.revision || scan.target.headRevision,
+      snapshotDigest: scan.target.snapshotDigest,
+      scanScope: scan.scope,
+      status: scan.status,
+    },
+  });
+  const digest = await sha256ScanFile(
+    root,
+    name,
+    name,
+    signal,
+    Buffer.byteLength(markdown),
+  );
+  return hash("sha256", markdown) === digest ? join(root.path, name) : null;
+}
+
 export async function loadSealedContract(
   scanDirectory: string,
   options: {
@@ -63,14 +92,17 @@ export async function loadSealedContract(
     expectedManifestDigest?: string;
     signal?: AbortSignal;
     // Preserve the existing readers' admission rules without changing public SDK options.
-    profile?: ContractProfile;
+    profile?: ContractProfile | "threat-model";
   } = {},
 ): Promise<{
   contract: LoadedSealedContract;
+  threatModelPath: string | null;
   scanDirectory: string;
   fileDigests: ReadonlyMap<string, string>;
 }> {
-  const profile = options.profile ?? "sdk";
+  const operation = options.profile ?? "sdk";
+  // Tracking and threat model lookup share the historical Python validation rules.
+  const profile = operation === "sdk" ? "sdk" : "tracking";
   const validators = await loadContractValidators(
     options.pluginRoot ??
       dirname(
@@ -215,11 +247,16 @@ export async function loadSealedContract(
       fileDigests,
       options.signal,
     );
-    if (profile === "tracking")
+    if (operation === "tracking")
       await checkScanFile(scanRoot, "report.md", "report.md", options.signal);
     await verifyScanRoot(scanRoot, options.signal);
+    const threatModelPath =
+      operation === "threat-model"
+        ? await currentThreatModelPath(scanRoot, manifest.scan, options.signal)
+        : null;
     return {
       contract: { mode, manifest, findings, review },
+      threatModelPath,
       scanDirectory: scanRoot.path,
       fileDigests,
     };
@@ -822,20 +859,25 @@ async function readHeldFile(
   relativePath: string,
   context: string,
   signal?: AbortSignal,
-  digest?: ReturnType<typeof createHash>,
+  probe?: { digest: ReturnType<typeof createHash>; expectedSize?: number },
 ): Promise<Buffer> {
   const file = openHeldFile(root, relativePath, context, signal);
   const chunks: Buffer[] = [];
   try {
-    while (true) {
+    // Include one extra byte so a longer file cannot match by prefix.
+    let remaining = (probe?.expectedSize ?? Infinity) + 1;
+    while (remaining > 0) {
       throwIfAborted(signal);
-      const chunk = file.read(64 * 1024);
+      const chunk = file.read(Math.min(remaining, 64 * 1024));
       if (chunk.length === 0) break;
-      if (digest) digest.update(chunk);
+      remaining -= chunk.length;
+      if (probe) probe.digest.update(chunk);
       else chunks.push(chunk);
       await setImmediate();
     }
     throwIfAborted(signal);
+    // A returned path must still name the unchanged file whose bytes we hashed.
+    if (probe?.expectedSize !== undefined) file.verifyUnchanged();
     root.reader.verify();
     return Buffer.concat(chunks);
   } finally {
@@ -863,9 +905,13 @@ async function sha256ScanFile(
   relativePath: string,
   context: string,
   signal?: AbortSignal,
+  expectedSize?: number,
 ): Promise<string> {
   const digest = createHash("sha256");
-  await readHeldFile(root, relativePath, context, signal, digest);
+  await readHeldFile(root, relativePath, context, signal, {
+    digest,
+    expectedSize,
+  });
   return digest.digest("hex");
 }
 

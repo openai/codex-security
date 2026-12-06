@@ -51,6 +51,9 @@ test.each(["model interruption", "lost receipt"] as const)(
       TMP: process.env["TMP"],
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
     };
+    const config = lostReceipt
+      ? { pythonPath: await runtime.resolvePluginPython({ environment }) }
+      : {};
     const workflowId = "durable-scan";
     const scanPrompt = "Review synthetic authentication boundaries.";
     const document = join(root, "guidance.md");
@@ -84,7 +87,7 @@ test.each(["model interruption", "lost receipt"] as const)(
     ) {
       const promptFile = join(root, phase + ".md");
       await writeFile(promptFile, scanPrompt);
-      await using client = TestClient.withDependencies({
+      await using client = new TestClient(config, {
         environment,
         prepareRuntime: async () => prepared,
         prepareOutputDir: async () =>
@@ -146,9 +149,9 @@ test.each(["model interruption", "lost receipt"] as const)(
     }
     using python = spyOn(runtime, "resolvePluginPython");
     const result = await run("reload");
-    expect(python).toHaveBeenCalledWith(
-      expect.objectContaining({ protectedRoot: repository }),
-    );
+    const lookup = expect.objectContaining({ protectedRoot: repository });
+    if (config.pythonPath) expect(python).toHaveBeenCalledWith(lookup);
+    else expect(python).not.toHaveBeenCalledWith(lookup);
     const scanId = registrations.at(-1)!;
     expect(result.manifest.scan.id).toBe(scanId);
     if (original) expect(result.toJSON()).toEqual(original);

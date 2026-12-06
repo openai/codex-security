@@ -120,11 +120,20 @@ export function openScanReadRoot(path: string) {
         // Compare full path identities again below on every platform.
         if (leaf.ino !== opened.ino || (!windows && leaf.dev !== opened.dev))
           throw new Error("Scan file changed while opening");
-        withLeaf(parts, parents, (current) =>
-          verifyIdentity(leaf, metadata(current)),
-        );
+        const checkIdentity = () => {
+          const current = withLeaf(parts, parents, metadata);
+          verifyIdentity(leaf, current);
+          return current;
+        };
+        checkIdentity();
         verify();
-        return heldFile(fd!);
+        return {
+          ...heldFile(fd!),
+          verifyUnchanged() {
+            if (checkIdentity().ctimeNs !== leaf.ctimeNs)
+              throw new Error("Scan file changed while reading");
+          },
+        };
       } catch (error) {
         if (fd !== undefined) closeSync(fd);
         else if ((error as NodeJS.ErrnoException).code === "ENOENT")
