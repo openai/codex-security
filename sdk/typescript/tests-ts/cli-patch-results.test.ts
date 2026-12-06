@@ -580,7 +580,12 @@ lines.on("line", (line) => {
     expect(started).toBe(false);
   });
 
-  function savedFinding(directory: string): FixtureOptions {
+  test.each([
+    [[], "0 files changed."],
+    [["app.ts"], "1 file changed."],
+    [["app.ts", "other.ts"], "2 files changed."],
+  ] as const)("reports saved patch failures for %j", async (paths, message) => {
+    await using fixture = await repositoryFixture();
     const finding = {
       occurrenceId: "occ_1",
       findingId: "csf_1",
@@ -588,23 +593,21 @@ lines.on("line", (line) => {
       severity: { level: "high" },
       locations: [{ path: "app.ts", startLine: 1 }],
     };
-    return {
+    const outcome = await fixture.patch(["--scan", "scan-1"], {
       readSavedFindings: async () => [finding as Finding],
       onWorkbench: () => ({
         scan: {
           scanId: "scan-1",
-          targetPath: directory,
+          targetPath: fixture.directory,
           findings: [finding],
         },
       }),
-    };
-  }
-
-  test("rejects a verified saved-finding result when no files change", async () => {
-    await using fixture = await repositoryFixture();
-    const outcome = await fixture.patch(["--scan", "scan-1"], {
-      ...savedFinding(fixture.directory),
-      onCodex: (_args, output) => {
+      onCodex: async (_args, output) => {
+        if (paths.length) {
+          for (const path of paths)
+            await writeFile(join(fixture.directory, path), "fixed\n");
+          return 1;
+        }
         output?.stdout.write(
           JSON.stringify({
             patches: [
@@ -623,38 +626,15 @@ lines.on("line", (line) => {
     expect(outcome.status).toBe(2);
     expect(outcome.result).toMatchObject({
       ok: false,
-      error: { code: "PATCH_FAILED" },
+      error: {
+        code: "PATCH_FAILED",
+        message: expect.stringContaining(message),
+      },
     });
-    expect(outcome.stderr).toContain("No patch was applied; 0 files changed.");
+    expect(outcome.stderr).toContain(
+      paths.length ? message : "No patch was applied; 0 files changed.",
+    );
   });
-
-  test.each([
-    [["app.ts"], "1 file"],
-    [["app.ts", "other.ts"], "2 files"],
-  ] as const)(
-    "reports %j as %s changed in terminal and JSON patch errors",
-    async (paths, count) => {
-      await using fixture = await repositoryFixture();
-      const outcome = await fixture.patch(["--scan", "scan-1"], {
-        ...savedFinding(fixture.directory),
-        onCodex: async () => {
-          for (const path of paths)
-            await writeFile(join(fixture.directory, path), "fixed\n");
-          return 1;
-        },
-      });
-      const message = `${count} changed.`;
-      expect(outcome.status).toBe(2);
-      expect(outcome.result).toMatchObject({
-        ok: false,
-        error: {
-          code: "PATCH_FAILED",
-          message: expect.stringContaining(message),
-        },
-      });
-      expect(outcome.stderr).toContain(message);
-    },
-  );
 
   test.each(["exit", "rpc", "stdout", "empty"])(
     "fails before starting a model turn when sandbox preflight returns %s failure",
