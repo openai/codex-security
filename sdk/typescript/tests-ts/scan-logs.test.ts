@@ -509,6 +509,13 @@ describe("saved scan logs", () => {
               (receiptIds === "retry only" && turnId === "retry")) && {
               turnId,
             }),
+            ...(receiptIds === "both" &&
+              turnId === "failed-attempt" && {
+                observedAt: at("003"),
+                inputSha256: createHash("sha256")
+                  .update("submitted " + turnId)
+                  .digest("hex"),
+              }),
             outcome: turnId === "failed-attempt" ? "failed" : "succeeded",
             startedAt,
           }),
@@ -528,6 +535,7 @@ describe("saved scan logs", () => {
         const started = task(start, "task_started");
         events.push(
           { ...started, payload: { ...started.payload, turn_id: turnId } },
+          user("submitted " + turnId, start),
           commandEvent("result", turnId, at(start)),
           task(
             end,
@@ -560,6 +568,7 @@ describe("saved scan logs", () => {
       const ids = [];
       for (const session of sessions) {
         for await (const event of session.events()) {
+          expect(JSON.stringify(event)).not.toContain("submitted ");
           if (event["type"] === "response_item")
             ids.push((event["payload"] as Record<string, unknown>)["call_id"]);
         }
@@ -570,6 +579,7 @@ describe("saved scan logs", () => {
 
   test.each([
     "distinct",
+    "mixed native and digest",
     "replayed",
     "late",
     "wrong thread",
@@ -601,6 +611,8 @@ describe("saved scan logs", () => {
               scanId: "scan",
               attemptId: id,
               threadId: "worker",
+              ...(scenario === "mixed native and digest" &&
+                id === "first" && { turnId: id }),
               resumed: id === "retry",
               outcome: "failed",
               startedAt: at(start),
@@ -653,7 +665,7 @@ describe("saved scan logs", () => {
           : [],
       );
       expect(ids).toEqual(
-        scenario === "distinct"
+        scenario === "distinct" || scenario === "mixed native and digest"
           ? ["first", "retry"]
           : scenario === "replayed"
             ? []

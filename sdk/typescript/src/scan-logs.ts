@@ -370,7 +370,6 @@ function newTurnMatch(): TurnMatch {
 
 interface WorkerInputReceipt extends RolloutWindow {
   attemptId: string;
-  turnId?: string;
 }
 
 interface WorkerTurns {
@@ -437,10 +436,11 @@ async function* retainedTurnEvents(
         worker && typeof payload["turn_id"] === "string" && payload["turn_id"]
           ? payload["turn_id"]
           : undefined;
-      awaitingWorkerInput = !!turnId && !!worker?.inputs.size;
+      const recordedTurn =
+        turnId !== undefined && worker?.ids.has(turnId) === true;
+      awaitingWorkerInput = !!turnId && !recordedTurn && !!worker?.inputs.size;
       eligible =
-        inRolloutWindow(turnStart, window) &&
-        (!worker || (turnId !== undefined && worker.ids.has(turnId)));
+        inRolloutWindow(turnStart, window) && (!worker || recordedTurn);
       if (eligible && prompt === undefined) begin(turnStart!);
     }
     if (
@@ -485,7 +485,6 @@ async function* retainedTurnEvents(
           awaitingWorkerInput &&
           !active &&
           turnId &&
-          (!proof.turnId || proof.turnId === turnId) &&
           payload["thread_id"] === session.threadId &&
           payload["turn_id"] === turnId &&
           inRolloutWindow(turnStart, proof) &&
@@ -593,12 +592,7 @@ export async function scanRolloutSessions(
           receipt["resumed"] === true ||
           "inputSha256" in receipt;
         const nativeId = receipt["turnId"];
-        if (
-          !("inputSha256" in receipt) &&
-          typeof nativeId === "string" &&
-          nativeId
-        )
-          worker.ids.add(nativeId);
+        if (typeof nativeId === "string" && nativeId) worker.ids.add(nativeId);
         else if (
           typeof receipt["inputSha256"] === "string" &&
           /^[a-f0-9]{64}$/u.test(receipt["inputSha256"]) &&
@@ -609,8 +603,6 @@ export async function scanRolloutSessions(
         ) {
           worker.inputs.set(receipt["inputSha256"], {
             attemptId,
-            ...(typeof nativeId === "string" &&
-              nativeId && { turnId: nativeId }),
             startedAt: receipt["startedAt"],
             completedAt: receipt["observedAt"],
           });
@@ -618,7 +610,7 @@ export async function scanRolloutSessions(
         workerTurns.set(threadId, worker);
       }
     } catch {
-      // A later unreadable receipt must not discard threads already identified.
+      // Receipt storage is optional. Native session lineage still identifies workers.
     }
   }
   const sessions = await selectSessionCopies(

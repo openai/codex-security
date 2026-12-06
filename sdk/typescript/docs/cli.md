@@ -2517,13 +2517,12 @@ Pass `--retain-rollout-sessions` to `scan` or `bulk-scan` to save private JSONL
 files of attributable scan events alongside the index. These files may include
 prompts, source code, and tool output. Compaction checkpoints are omitted because
 they can embed earlier conversations. Sessions with ambiguous turn ownership
-can appear in the index without an event file. For retried Deep workers, the
-exporter accepts native turn IDs from the scan’s receipts. When the native
-launcher omits an ID, opted-in discovery workers add their attempt ID to the
-submitted prompt and record its SHA-256 digest in the receipt. A unique native
-user item matching the digest, thread, turn and attempt window allows the
-exporter to retain subsequent events. Ambiguous or missing evidence, including
-older retries with no native ID or digest, leaves those attempts metadata-only.
+can appear in the index without an event file. An opted-in discovery worker
+tags its prompt with an attempt ID and records the input digest in its receipt.
+The exporter uses the native turn ID when the receipt includes it. If that ID
+is missing, a unique native user item matching the digest, thread, turn and
+attempt window identifies the worker’s subsequent events. Retries with
+ambiguous ownership retain only metadata.
 The exporter omits submitted worker input from these event files. To retain events on a later invocation,
 pass the flag again to `scans rerun`, `scans resume`, or `bulk-scan --recover`.
 A retention failure leaves the original scan outcome intact.
