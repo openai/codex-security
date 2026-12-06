@@ -6,9 +6,19 @@ import type {
 import { readScannerJson, sarifRunRepositories } from "./scanner-import.js";
 import type { Provider } from "./external-import-models.js";
 import { CodexSecurityError } from "./errors.js";
-import { readTenableFindings } from "./tenable-findings.js";
-import { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
-import { readTenzaiFindings } from "./tenzai-findings.js";
+import {
+  readTenableFindings,
+  tenableReportFormat,
+} from "./tenable-findings.js";
+import {
+  readCrowdStrikeFindings,
+  crowdstrikeReportFormat,
+} from "./crowdstrike-findings.js";
+import { readTenzaiFindings, tenzaiReportFormat } from "./tenzai-findings.js";
+import {
+  readPromptfooFindings,
+  promptfooReportFormat,
+} from "./promptfoo-findings.js";
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
 import {
@@ -44,8 +54,19 @@ export const LOCAL_ONLY_PROVIDERS = {
   tenable: "Tenable",
   crowdstrike: "CrowdStrike",
   tenzai: "Tenzai",
+  promptfoo: "Promptfoo",
 } as const;
 type LocalOnlyProvider = keyof typeof LOCAL_ONLY_PROVIDERS;
+
+export const LOCAL_ONLY_REPORT_PROVIDERS: ReadonlyMap<
+  unknown,
+  LocalOnlyProvider
+> = new Map([
+  [tenableReportFormat, "tenable"],
+  [crowdstrikeReportFormat, "crowdstrike"],
+  [tenzaiReportFormat, "tenzai"],
+  [promptfooReportFormat, "promptfoo"],
+]);
 
 export type LocalFindingProvider = Provider | LocalOnlyProvider;
 
@@ -69,6 +90,7 @@ export const EXTERNAL_FINDINGS_PROVIDERS = {
   tenable: "tenable",
   crowdstrike: "crowdstrike",
   tenzai: "tenzai",
+  promptfoo: "promptfoo",
 } as const satisfies Record<string, LocalFindingProvider>;
 
 export type ExternalFindingsReader = keyof typeof EXTERNAL_FINDINGS_PROVIDERS;
@@ -198,16 +220,14 @@ export async function readExternalFindings(
 ): Promise<ReadExternalFindings> {
   const { provider } = options;
   const url = options.sourceRepositoryUrl ?? "";
-  if (provider === "tenable") {
-    if (target === "cloud") requireCloudReader(options);
+  if (target === "cloud") requireCloudReader(options);
+  if (provider === "promptfoo")
+    return { findings: await readPromptfooFindings(path) };
+  if (provider === "tenable")
     return { findings: await readTenableFindings(path, url) };
-  }
-  if (provider === "tenzai") {
-    if (target === "cloud") requireCloudReader(options);
+  if (provider === "tenzai")
     return { findings: await readTenzaiFindings(path, url) };
-  }
   if (provider === "crowdstrike") {
-    if (target === "cloud") requireCloudReader(options);
     return {
       findings: await readCrowdStrikeFindings(
         path,
