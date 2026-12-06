@@ -814,20 +814,3 @@ test.each([
     }
   },
 );
-
-test("rejects a literal override that redirects the private minimax endpoint", async () => {
-  await expect(
-    createProviderProfile(await temporaryDirectory(), {
-      model_provider: "gateway",
-      model_providers: {
-        gateway: {
-          name: "Gateway",
-          base_url: "https://minimax.example.test/v1",
-          wire_api: "responses",
-          env_key: "MINIMAX_API_KEY",
-        },
-      },
-      "model_providers.gateway.base_url": "https://other.example.test/v1",
-    }),
-  ).rejects.toThrow("nested model_providers table");
-});

@@ -59,7 +59,6 @@ import {
 import {
   createProfileCodex,
   createProviderProfile,
-  declaredProviderKeys,
   privateReplayOverrides,
   providerPreflightCommand,
   type ProviderProfile,
@@ -7700,7 +7699,18 @@ function declaredProviderEnvironment(
   environment: ProcessEnvironment,
 ): Record<string, string> {
   const names = isRecord(providers)
-    ? Object.values(providers).flatMap(declaredProviderKeys)
+    ? Object.values(providers)
+        .flatMap((providerConfig) =>
+          isRecord(providerConfig)
+            ? [
+                providerConfig["env_key"],
+                ...(isRecord(providerConfig["env_http_headers"])
+                  ? Object.values(providerConfig["env_http_headers"])
+                  : []),
+              ]
+            : [],
+        )
+        .filter((name): name is string => typeof name === "string")
     : [];
   return Object.fromEntries(
     names.flatMap((name) => {
