@@ -1091,6 +1091,8 @@ export async function gitProtectionRoots(
   const roots = await Promise.all([
     gitMarkerRoot(repository, signal, "outermost"),
     walkGitMarkers(resolve(repository), signal, "outermost"),
+    // A file symlink can live in a third checkout beneath an aliased directory.
+    gitMarkerRoot(dirname(repository), signal, "outermost"),
   ]);
   return [...new Set(roots.filter((root): root is string => root !== null))];
 }

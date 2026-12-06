@@ -627,32 +627,39 @@ test("Deep preflight excludes executables from each checkout supplying its confi
   const commands = sources.map((path) => join(path, "bin", "codex.exe"));
   for (const command of commands)
     await writeFile(command, "inert fixture", { mode: 0o700 });
+  async function expectProtected(source: typeof config, command: string) {
+    await using client = new TestClient(source, {
+      environment: {
+        CODEX_HOME: join(root, "codex-home"),
+        CODEX_SECURITY_STATE_DIR: join(root, "state"),
+      },
+      resolveCodexCommand: () => ({ command }),
+    });
+    const operation =
+      source === config
+        ? client.preflight(repo, options)
+        : client.run(repo, options);
+    await expect(operation).rejects.toThrow("protected configuration checkout");
+  }
   if (process.platform !== "win32") {
     const alias = join(root, "config-link");
     await symlink(join(canonical, "settings"), alias);
     commands.push(`${alias}/../bin/codex.exe`);
+
+    const instructions = join(root, "standalone-instructions");
+    await writeFile(instructions, "inert fixture", { mode: 0o700 });
+    await symlink(instructions, join(canonical, "model.txt"));
+    const model = {
+      codexOverrides: { model_instructions_file: `${alias}/../model.txt` },
+    };
+    await expectProtected(model, instructions);
+    await expectProtected(model, join(canonical, "bin", "codex.exe"));
   }
+  const skill = {
+    codexOverrides: { skills: { config: [{ path: file, enabled: true }] } },
+  };
   for (const command of commands) {
-    for (const source of [
-      config,
-      {
-        codexOverrides: { skills: { config: [{ path: file, enabled: true }] } },
-      },
-    ]) {
-      await using client = new TestClient(source, {
-        environment: {
-          CODEX_HOME: join(root, "codex-home"),
-          CODEX_SECURITY_STATE_DIR: join(root, "state"),
-        },
-        resolveCodexCommand: () => ({ command }),
-      });
-      const operation =
-        source === config
-          ? client.preflight(repo, options)
-          : client.run(repo, options);
-      await expect(operation).rejects.toThrow(
-        "protected configuration checkout",
-      );
-    }
+    await expectProtected(config, command);
+    await expectProtected(skill, command);
   }
 });
