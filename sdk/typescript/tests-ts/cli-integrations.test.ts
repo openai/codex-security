@@ -287,6 +287,8 @@ describe("integration command dispatch", () => {
     const httpsUrl = "hTtPs://mcp.example.invalid/MCP?mode=ReadOnly";
     const nonAsciiScheme = "httpſ://mcp.example.invalid";
     for (const [launcher, expected] of [
+      // Re-register the command entry produced by older versions for this URL.
+      [[`--exec=${httpUrl}`], { command: httpUrl, args: [] }],
       [[`--command=${httpUrl}`], { url: httpUrl }],
       [[`--command=${httpsUrl}`], { url: httpsUrl }],
       [[`--command=${nonAsciiScheme}`], { command: nonAsciiScheme, args: [] }],
