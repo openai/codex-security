@@ -782,3 +782,13 @@ def test_projection_normalizes_invalid_legacy_code_evidence_bounds(
         ],
     )
     assert rendered_location in markdown
+
+
+def test_projection_keeps_trailing_heading_hashes_visible() -> None:
+    manifest, findings, coverage = canonical_documents()
+    manifest["scan"]["target"]["displayName"] = "C# ##"
+    findings["findings"][0]["title"] = "#"
+    markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
+    assert "# Security Review: C# \\##\n" in markdown
+    assert "### [1] \\#\n" in markdown
+    assert "[#](#finding-1)" in markdown
