@@ -28,10 +28,10 @@ def test_inline_manifest_requires_mode_and_review(tmp_path: Path, missing: str) 
     del manifest["scan"][missing]
     path.write_text(json.dumps(manifest), encoding="utf-8")
 
-    with pytest.raises(
-        VALIDATOR.FINALIZER.ContractError, match=rf"\.{missing}: missing required schema property"
-    ):
+    with pytest.raises(VALIDATOR.FINALIZER.ContractError) as error:
         VALIDATOR.validate_contract(scan_dir)
+    assert error.value.reason == "missing_required_field"
+    assert error.value.location == f"scan-manifest.schema.scan.{missing}"
 
 
 class ValidateScanContractTest(ScanFixtureTestCase):
