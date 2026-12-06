@@ -1,3 +1,5 @@
+import type { Hash } from "node:crypto";
+import { setImmediate } from "node:timers/promises";
 import {
   closeSync,
   constants,
@@ -18,7 +20,7 @@ const noFollow =
   process.platform === "darwin" ? 0x20000000 : (constants.O_NOFOLLOW ?? 0);
 const fileFlags = constants.O_RDONLY | noFollow | (constants.O_NONBLOCK ?? 0);
 // Linux O_PATH permits traversal through search-only directories.
-const directoryFlags =
+const searchDirectoryFlags =
   (linux ? 0x200000 | noFollow : fileFlags) | constants.O_DIRECTORY;
 const metadata = (path: string) => lstatSync(fsPath(path), { bigint: true });
 const identity = (fd: number) => fstatSync(fd, { bigint: true });
@@ -36,6 +38,18 @@ function heldFile(descriptor: number) {
       const buffer = Buffer.allocUnsafe(size);
       return buffer.subarray(0, readSync(fd, buffer, 0, size, null));
     },
+    async readAll(check?: () => void, digest?: Hash) {
+      const chunks: Buffer[] = [];
+      while (true) {
+        check?.();
+        const chunk = this.read(64 * 1024);
+        if (chunk.length === 0) break;
+        if (digest) digest.update(chunk);
+        else chunks.push(chunk);
+        await setImmediate();
+      }
+      return Buffer.concat(chunks);
+    },
     close() {
       if (fd !== undefined) closeSync(fd);
       fd = undefined;
@@ -43,7 +57,10 @@ function heldFile(descriptor: number) {
   };
 }
 
-export function openScanReadRoot(path: string) {
+export function openScanReadRoot(path: string, readable = false) {
+  const directoryFlags = readable
+    ? fileFlags | constants.O_DIRECTORY
+    : searchDirectoryFlags;
   const bytes = fsPath(path);
   const root = metadata(path);
   if (!root.isDirectory()) throw new Error("Expected a scan directory");
@@ -101,7 +118,8 @@ export function openScanReadRoot(path: string) {
 
   return {
     // The caller validates the portable relative path before opening it.
-    openFile(relativePath: string) {
+    openFile(relativePath: string, binding: "path" | "parent" = "path") {
+      if (binding === "parent" && !linux) return null;
       const parents = [verify()];
       const parts = relativePath.split("/");
       let fd: number | undefined;
@@ -116,6 +134,8 @@ export function openScanReadRoot(path: string) {
         const opened = identity(fd!);
         if (!opened.isFile())
           throw new Error("Expected a regular non-symlink scan file");
+        // A supplemental read follows its held parent across a rename.
+        if (binding === "parent") return heldFile(fd!);
         // Windows reports different volume serial widths through lstat and fstat.
         // Compare full path identities again below on every platform.
         if (leaf.ino !== opened.ino || (!windows && leaf.dev !== opened.dev))
@@ -127,7 +147,10 @@ export function openScanReadRoot(path: string) {
         return heldFile(fd!);
       } catch (error) {
         if (fd !== undefined) closeSync(fd);
-        else if ((error as NodeJS.ErrnoException).code === "ENOENT")
+        else if (
+          binding === "parent" ||
+          (error as NodeJS.ErrnoException).code === "ENOENT"
+        )
           return null;
         throw error;
       }

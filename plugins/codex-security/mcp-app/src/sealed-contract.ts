@@ -3,7 +3,6 @@ import { createHash, hash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { setImmediate } from "node:timers/promises";
 import Ajv2020, { type ErrorObject } from "ajv/dist/2020.js";
 import { regexes } from "zod";
 import { normalizePersistedFindingDetails } from "./finding-normalization.js";
@@ -825,19 +824,11 @@ async function readHeldFile(
   digest?: ReturnType<typeof createHash>,
 ): Promise<Buffer> {
   const file = openHeldFile(root, relativePath, context, signal);
-  const chunks: Buffer[] = [];
   try {
-    while (true) {
-      throwIfAborted(signal);
-      const chunk = file.read(64 * 1024);
-      if (chunk.length === 0) break;
-      if (digest) digest.update(chunk);
-      else chunks.push(chunk);
-      await setImmediate();
-    }
+    const bytes = await file.readAll(() => throwIfAborted(signal), digest);
     throwIfAborted(signal);
     root.reader.verify();
-    return Buffer.concat(chunks);
+    return bytes;
   } finally {
     file.close();
   }

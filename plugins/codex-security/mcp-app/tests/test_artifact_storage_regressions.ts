@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { promises as fs } from "node:fs";
+import syncFs, { promises as fs } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { test } from "node:test";
 
@@ -16,6 +17,41 @@ const {
 } = await importSource("src/artifact-storage.ts");
 
 const noWorkbench = () => assert.fail("unexpected workbench invocation");
+
+test(
+  "a bundled read propagates an I/O failure after opening a document whose name is reused",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const dirs = createTemporaryDirectories(true);
+    t.after(() => dirs.cleanup());
+    const root = await dirs.create("saved-document-");
+    const input = {
+      storage: "persistent",
+      path: "threatmodel.md",
+      encoding: "utf8",
+    };
+    const name = path.join(root, input.path);
+    await fs.writeFile(name, "original");
+    await fs.writeFile(name + ".next", "replacement");
+    const failure = new Error("read failed");
+    const mock = t.mock.method(syncFs, "readSync", () => {
+      syncFs.renameSync(name + ".next", name);
+      throw failure;
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(
+        read({ root }, input, noWorkbench, () => true),
+        failure,
+      );
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    const result = await read({ root }, input, noWorkbench, () => true);
+    assert.equal(result.content, "replacement");
+  },
+);
 
 test("scan writes reject unsafe names and host-owned documents before dispatch", async () => {
   const context = { scanId: "scan" };
