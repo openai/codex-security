@@ -13283,7 +13283,7 @@ async function executeScan(
           timeLimitNote:
             effectivePreflight.mode === "deep"
               ? "Deep Scan stops discovery at the deadline. It can continue merging completed results and preparing the report."
-              : "The time allowance for source investigation is advisory. The scan may finish early, and reporting can continue past the deadline.",
+              : "Standard Scan's source investigation budget is advisory. It may finish early. At the deadline it should stop opening investigations and finish its report.",
         }),
         ...(arguments_.projectConfig === undefined
           ? {}
