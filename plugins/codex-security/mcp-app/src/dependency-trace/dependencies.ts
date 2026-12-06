@@ -87,6 +87,10 @@ function npmDeclaration(
   return [];
 }
 
+// Both managers accept literal names such as g++. Alpine also publishes R.
+const aptName = /^[a-z0-9](?:[a-z0-9.+_-]*[a-z0-9+])?$/;
+const apkName = new RegExp(aptName, "i");
+
 // Only recognize a shell-form RUN with a literal package list. Options with
 // operands, substitutions and shell control flow need a different analysis.
 function installsPackage(command: string[], packageName: string) {
@@ -95,12 +99,10 @@ function installsPackage(command: string[], packageName: string) {
   const apk = manager === "apk" && action === "add";
   if (!apt && !apk) return false;
   if (operands[0] === (apt ? "-y" : "--no-cache")) operands.shift();
+  const literal = apt ? aptName : apkName;
   return (
     operands.includes(packageName) &&
-    // Debian and Alpine names can repeat or end with "+", as in g++.
-    operands.every((name) =>
-      /^[a-z0-9](?:[a-z0-9.+_-]*[a-z0-9+])?$/u.test(name),
-    )
+    operands.every((name) => literal.test(name))
   );
 }
 

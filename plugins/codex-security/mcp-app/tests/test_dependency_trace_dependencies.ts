@@ -95,7 +95,7 @@ test("a build declares one package per explicit installing stage and consuming f
     "RUN apt-get install -y xz-utils g++ libstdc++6 ffmpeg",
     "RUN apt-get install ffmpeg",
     "FROM alpine",
-    "RUN apk add --no-cache libstdc++ ffmpeg",
+    "RUN apk add --no-cache R libstdc++ ffmpeg",
     "FROM scratch AS final",
     "COPY --from=build /work/output /app",
     "COPY <<EOF /example",
@@ -128,6 +128,8 @@ test("a build declares one package per explicit installing stage and consuming f
   assert.deepEqual(installLines("g++"), [3]);
   assert.deepEqual(installLines("libstdc++6"), [3]);
   assert.deepEqual(installLines("libstdc++"), [6]);
+  assert.deepEqual(installLines("R"), [6]);
+  assert.deepEqual(installLines("r"), []);
   assert.deepEqual(installLines("g+"), []);
 });
 
