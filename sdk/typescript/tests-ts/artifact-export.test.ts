@@ -15,7 +15,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
-import { PassThrough, Writable } from "node:stream";
+import { PassThrough, Readable, Writable } from "node:stream";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { createCliTest } from "./support/cli-run.js";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
@@ -25,6 +25,7 @@ import {
   readThreatModelPath,
   runArtifactExport,
   runArtifactHelper,
+  writeArtifactOutput,
   writeThreatModel,
 } from "../src/artifact-export.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
@@ -48,6 +49,33 @@ await rm(caseProbe, { recursive: true, force: true });
 describe("offline artifact export", () => {
   const scanDir = join(PLUGIN_ROOT, "examples", "completed-scan");
   const json = { format: "json", output: "-" } as const;
+
+  test("reports a stdout failure while the exporter is waiting for the next chunk", async () => {
+    const gate = Promise.withResolvers<void>();
+    async function* produce() {
+      yield Buffer.from("A");
+      await gate.promise;
+    }
+    const error = new Error("destination closed");
+    const output = new Writable({
+      write(_chunk, _encoding, callback) {
+        setImmediate(() => callback(error));
+      },
+    });
+    // Release the stalled read on the next turn even if the writer never rejects.
+    output.once("error", () => setImmediate(gate.resolve));
+    try {
+      const writing = writeArtifactOutput(output, Readable.from(produce()));
+      const outcome = await Promise.race([
+        writing.catch((err) => err),
+        gate.promise,
+      ]);
+      expect(outcome).toBe(error);
+    } finally {
+      gate.resolve();
+      output.destroy();
+    }
+  });
 
   test.each([undefined, new Error("late write failure")])(
     "cancels directory JSON stdout before a pending write reports %s",
