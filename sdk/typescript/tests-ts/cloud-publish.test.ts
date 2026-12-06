@@ -365,8 +365,8 @@ describe("Cloud publication", () => {
       [undefined, fallback],
       ["   ", fallback],
       [
-        " https://OTHER.example.test:443/%23a%3Fb ",
-        "https://other.example.test/%23a%3Fb",
+        " https://OTHER.example.test:443/%23a%3Fb?api-version=1&route=a%2Fb ",
+        "https://other.example.test/%23a%3Fb?api-version=1&route=a%2Fb",
       ],
     ];
     for (const host of ["localhost", "127.1.2.3", "[::1]"]) {
@@ -397,16 +397,20 @@ describe("Cloud publication", () => {
       const { scan, home, environment } = await fixture();
       await rm(join(home, "auth.json"));
       const fetch = mock(receiptResponse);
-      for (const url of [
+      const invalid = [
         "http://cloud.example.test/publish",
         "https://user:secret@cloud.example.test/publish",
-        "https://cloud.example.test/publish?token=1",
         "https://cloud.example.test/publish#fragment",
-        "https://cloud.example.test/publish?",
         "https://cloud.example.test/publish#",
         "ftp://cloud.example.test/publish",
         "not a url",
-      ]) {
+      ];
+      if (variable === "CODEX_SECURITY_CLOUD_BASE_URL")
+        invalid.push(
+          "https://cloud.example.test/?api-version=1",
+          "https://cloud.example.test/?",
+        );
+      for (const url of invalid) {
         await expect(
           publishScanToCloud(scan, {
             environment: { ...environment, [variable]: url },

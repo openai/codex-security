@@ -47,10 +47,10 @@ function parseCloudApiUrl(value: string, variable: string): string {
     !["https:", "http:"].includes(url.protocol) ||
     url.username ||
     url.password ||
-    /[?#]/u.test(url.href)
+    url.href.includes("#")
   )
     throw new CodexSecurityError(
-      `${variable} must be an HTTP(S) Cloud API URL without credentials, a query, or a fragment.`,
+      `${variable} must be an HTTP(S) Cloud API URL without credentials or a fragment.`,
     );
   if (
     url.protocol === "http:" &&
@@ -68,10 +68,12 @@ function parseCloudApiUrl(value: string, variable: string): string {
 export function cloudBaseUrl(environment: NodeJS.ProcessEnv): string {
   const configured = environment["CODEX_SECURITY_CLOUD_BASE_URL"];
   if (configured === undefined) return DEFAULT_CLOUD_BASE_URL;
-  return parseCloudApiUrl(configured, "CODEX_SECURITY_CLOUD_BASE_URL").replace(
-    /\/+$/u,
-    "",
-  );
+  const base = parseCloudApiUrl(configured, "CODEX_SECURITY_CLOUD_BASE_URL");
+  if (base.includes("?"))
+    throw new CodexSecurityError(
+      "CODEX_SECURITY_CLOUD_BASE_URL must be a Cloud API base URL without a query.",
+    );
+  return base.replace(/\/+$/u, "");
 }
 
 /** Native scan publishing; the legacy publish URL must satisfy the same transport rules. */
