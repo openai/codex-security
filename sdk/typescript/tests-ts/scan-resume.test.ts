@@ -399,33 +399,31 @@ const resumeTurn = (f: Scan, run: TestThread["runStreamed"]) =>
 const noLaunch = (f: Scan) =>
   resumeDependencies(f, () => fail("Unexpected Codex launch"));
 
-test("usage-limit pauses retain the original CLI resume context", async () => {
-  const f = await interruptedScan({ mode: "deep" });
-  await f.command([
+const quota = "You’ve hit your usage limit. Try again later.";
+function pause(f: Scan, ...args: string[]) {
+  return f.scanCommand(
     "fail-deep-scan",
-    "--scan-id",
-    f.scanId,
     "--deep-status",
     "usage_limit",
     "--message",
-    "Quota exceeded. Check your plan and billing details.",
-  ]);
-  const paused = await f.command([
+    quota,
+    ...args,
+  );
+}
+
+test("usage-limit pauses retain the original CLI resume context", async () => {
+  const f = await interruptedScan({ mode: "deep" });
+  await pause(f);
+  const paused = await f.scanCommand(
     "get-deep-scan",
-    "--scan-id",
-    f.scanId,
     "--thread-id",
     f.threadId,
-  ]);
+  );
   expect(paused["deepScan"]).toMatchObject({
     status: "interrupted",
     resumeAvailable: true,
   });
-  const resumed = await f.command([
-    "get-cli-scan-resume",
-    "--scan-id",
-    f.scanId,
-  ]);
+  const resumed = await f.scanCommand("get-cli-scan-resume");
   expect(resumed).toMatchObject({
     ...f.registration,
     recipe: f.recipe,
@@ -433,51 +431,30 @@ test("usage-limit pauses retain the original CLI resume context", async () => {
   });
 });
 
-test.each([false, true])(
-  "Deep resume reports the current owner failure while discovery is paused (quota repeated: %p)",
-  async (repeatQuota) => {
+test.each([quota, "Could not connect to the provider."])(
+  "Deep resume reports the current owner failure while discovery is paused (%s)",
+  async (ownerError) => {
     const f = await interruptedScan({ mode: "deep" });
-    const quota = "You’ve hit your usage limit. Try again later.";
-    const pause = (generation?: number) =>
-      f.command([
-        "fail-deep-scan",
-        "--scan-id",
-        f.scanId,
-        "--deep-status",
-        "usage_limit",
-        "--message",
-        quota,
-        ...(generation === undefined
-          ? []
-          : ["--coordinator-generation", String(generation)]),
-      ]);
-    await pause();
-    const ownerError = repeatQuota
-      ? quota
-      : "Could not connect to the provider.";
+    await pause(f);
     const { stdout, runCli } = createCliTest(main);
     const code = await runCli(
       ["scans", "resume", f.scanId, "--json"],
-      resumeDependencies(f, () => ({
-        startThread: () => fail("Expected the saved owner session."),
-        resumeThread: (threadId) => ({
-          id: threadId,
-          async runStreamed() {
-            if (repeatQuota) {
-              const joined = await f.command([
-                "begin-deep-scan",
-                "--scan-id",
-                f.scanId,
-                "--thread-id",
-                threadId,
-              ]);
-              const run = joined["deepScan"] as JsonObject;
-              await pause(run["coordinatorGeneration"] as number);
-            }
-            return { events: failedEvents(ownerError) };
-          },
-        }),
-      })),
+      resumeTurn(f, async () => {
+        if (ownerError === quota) {
+          const joined = await f.scanCommand(
+            "begin-deep-scan",
+            "--thread-id",
+            f.threadId,
+          );
+          const run = joined["deepScan"] as JsonObject;
+          await pause(
+            f,
+            "--coordinator-generation",
+            String(run["coordinatorGeneration"]),
+          );
+        }
+        return { events: failedEvents(ownerError) };
+      }),
     );
     expect(code).toBe(2);
     const error = JSON.parse(stdout.text());
