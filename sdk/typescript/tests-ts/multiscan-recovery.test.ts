@@ -19,7 +19,6 @@ import {
 } from "node:fs/promises";
 import type { CoverageDocument } from "../src/models.js";
 import { Database } from "bun:sqlite";
-const testPosix = test.skipIf(process.platform === "win32");
 import { createCliTest, captureCli } from "./support/cli-run.js";
 import { resolving } from "./support/promises.js";
 import commonJsFilesystem, * as filesystem from "node:fs/promises";
@@ -59,6 +58,7 @@ const {
   fixtureRequests,
 } = createMultiscanFixtures();
 
+const testPosix = test.skipIf(process.platform === "win32");
 afterEach(cleanup);
 
 type Paths = Awaited<ReturnType<typeof fixture>>;
