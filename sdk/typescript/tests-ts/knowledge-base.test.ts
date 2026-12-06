@@ -56,7 +56,7 @@ async function document(name: string, contents: string | Uint8Array) {
 function docxBody(body: string): Uint8Array {
   return zipSync({
     "word/document.xml": strToU8(
-      `<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>`,
+      `<?xml version="1.0"?>\r\n<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>\n`,
     ),
   });
 }
@@ -353,10 +353,10 @@ test.each([
   [
     "direct hidden run properties and a disabled toggle",
     "<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr>" +
-      "<w:r><w:t>Rotate keys.</w:t></w:r>" +
+      '<w:r><w:t xml:space="preserve"> Rotate keys.</w:t></w:r>' +
       '<w:r><w:rPr><w:vanish/></w:rPr>\n<w:t xml:space="preserve"> Replace this guidance.</w:t></w:r>' +
-      '<w:r><w:rPr><w:vanish w:val="&#x20;false&#x20;"/></w:rPr><w:t xml:space="preserve"> Audit weekly.</w:t></w:r></w:p>',
-    "Rotate keys. Audit weekly.\n",
+      '<w:r><w:rPr><w:vanish w:val="&#x20;false&#x20;"/></w:rPr><w:t xml:space="preserve"> Audit weekly. </w:t></w:r></w:p>',
+    " Rotate keys. Audit weekly. \n",
   ],
   [
     "hidden formatting on a content control delimiter",
