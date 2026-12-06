@@ -114,11 +114,12 @@ test("long namespace aliases remain distinct and cannot shadow plain tools", () 
   const names = (body["tools"] as { name: string }[]).map((tool) => tool.name);
   for (const name of names) expect(name).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
   expect(new Set(names).size).toBe(4);
-  expect(() =>
-    prepareProviderTools({
-      tools: [...namespaced, { ...plain, name: names[0] }],
-    }),
-  ).toThrow(/collides/);
+  const retired = names[0]!;
+  const next = prepareProviderTools({ tools: [{ ...plain, name: retired }] });
+  const alias = (next.body["tools"] as { name: string }[])[0]!.name;
+  const call = { type: "function_call", name: retired, arguments: "{}" };
+  expect(() => next.output(call)).toThrow(/unknown tool/);
+  expect(next.output({ ...call, name: alias })).toEqual(call);
 });
 
 test("replays agent messages with both identities and never as user instructions", () => {
