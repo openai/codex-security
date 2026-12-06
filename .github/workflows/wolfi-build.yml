@@ -191,6 +191,16 @@ jobs:
           jq -e --arg purl "pkg:npm/pdfjs-dist@$pdfjs" 'any(.packages[].externalRefs[]?; .referenceLocator == $purl)' "$candidate/sbom.spdx.json" >/dev/null
           printf 'digest=%s\nsbom-sha=%s\n' "$digest" "$(sha256sum "$candidate/sbom.spdx.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           printf 'Scanner source: %s\n\nRecipe commit: %s\n\nWolfi digest: %s\n' "$SCANNER_SHA" "$(git rev-parse HEAD)" "$digest" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Reject a component inventory missing a native checksum
+        if: github.event_name == 'pull_request'
+        run: |
+          out=$RUNNER_TEMP/wolfi
+          jq 'del(.bundled_native[0].sha256)' "$out/public-components.json" >"$RUNNER_TEMP/incomplete.json"
+          if node docker/wolfi/release-sbom.mts "$out/sbom/sbom-x86_64.spdx.json" "$RUNNER_TEMP/incomplete.json" "$RUNNER_TEMP/incomplete.spdx.json" 2>"$RUNNER_TEMP/error.log"; then
+            exit 1
+          fi
+          grep -F 'Missing or invalid sha256' "$RUNNER_TEMP/error.log"
+          test ! -e "$RUNNER_TEMP/incomplete.spdx.json"
       - name: Retain the tested image and SBOM for the protected job
         if: inputs.release-version != '' && steps.release.outputs.existing != 'true'
         id: upload

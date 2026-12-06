@@ -3,7 +3,7 @@ import { hash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path/posix";
 import { parseArgs } from "node:util";
-import { canonicalJson } from "../../sdk/typescript/src/record.ts";
+import { canonicalJson, isRecord } from "../../sdk/typescript/src/record.ts";
 
 type Package = { SPDXID: string; name: string; [key: string]: unknown };
 interface Sbom {
@@ -20,21 +20,19 @@ interface Sbom {
 
 interface Components {
   image_manifest: string;
-  installed_npm: {
-    path: string;
-    name: string;
-    version: string;
-    source: string;
-    license: string;
-    integrity: string;
-  }[];
-  bundled_tokenizer?: {
-    name: string;
-    version: string;
-    licenses: [{ license: { id: string } }];
-    purl: string;
-  }[];
-  bundled_native: { path: string; source: string; sha256: string }[];
+  installed_npm: unknown[];
+  bundled_tokenizer?: { licenses: [{ license: unknown }] }[];
+  bundled_native: unknown[];
+}
+
+function requireFields<K extends string>(
+  item: unknown,
+  ...keys: K[]
+): asserts item is Record<K, string> {
+  for (const key of keys) {
+    if (!isRecord(item) || typeof item[key] !== "string")
+      throw new Error(`Missing or invalid ${key}`);
+  }
 }
 
 function quote(value: string): string {
@@ -44,11 +42,22 @@ function quote(value: string): string {
   );
 }
 
-function purlRef(referenceLocator: string) {
+function library(item: unknown, licenseDeclared: string, purl?: string) {
+  requireFields(item, "name", "version");
+  const { name, version } = item;
+  const referenceLocator =
+    purl ?? `pkg:npm/${quote(name).replaceAll("%2F", "/")}@${quote(version)}`;
   return {
-    referenceCategory: "PACKAGE-MANAGER",
-    referenceType: "purl",
-    referenceLocator,
+    name,
+    versionInfo: version,
+    licenseDeclared,
+    externalRefs: [
+      {
+        referenceCategory: "PACKAGE-MANAGER",
+        referenceType: "purl",
+        referenceLocator,
+      },
+    ],
   };
 }
 
@@ -61,6 +70,7 @@ function archiveChecksum(integrity: string) {
 }
 
 function enrich(sbom: Sbom, components: Components) {
+  for (const pkg of sbom.packages) requireFields(pkg, "SPDXID", "name");
   const [image, extraImage] = sbom.packages.filter((p) =>
     sbom.documentDescribes.includes(p.SPDXID),
   );
@@ -87,36 +97,34 @@ function enrich(sbom: Sbom, components: Components) {
   // Use the manifest name for npm aliases and keep each installed path distinct.
   const npmIds = new Map<string, string>();
   for (const [i, item] of components.installed_npm.entries()) {
-    const { name, version, path } = item;
+    requireFields(item, "path", "license", "source", "integrity");
     const id = `SPDXRef-npm-${i}`;
-    npmIds.set(path, id);
-    const purl = `pkg:npm/${quote(name).replaceAll("%2F", "/")}@${quote(version)}`;
+    npmIds.set(item.path, id);
     add(apk.SPDXID, {
       SPDXID: id,
-      name,
-      versionInfo: version,
+      ...library(item, item.license),
       downloadLocation: item.source,
-      licenseDeclared: item.license,
-      sourceInfo: `Installed at ${join(install, path)}; SHA512 identifies the source archive.`,
+      sourceInfo: `Installed at ${join(install, item.path)}; SHA512 identifies the source archive.`,
       checksums: [archiveChecksum(item.integrity)],
-      externalRefs: [purlRef(purl)],
     });
   }
 
   const scanner = npmIds.get("node_modules/@openai/codex-security");
-  for (const [i, item] of (components.bundled_tokenizer ?? []).entries()) {
+  const { bundled_tokenizer: tokenizer = [] } = components;
+  for (const [i, item] of tokenizer.entries()) {
+    requireFields(item, "purl");
+    const license = item.licenses[0].license;
+    requireFields(license, "id");
     add(scanner, {
       SPDXID: `SPDXRef-tokenizer-${i}`,
-      name: item.name,
-      versionInfo: item.version,
+      ...library(item, license.id, item.purl),
       downloadLocation: "NOASSERTION",
-      licenseDeclared: item.licenses[0].license.id,
       sourceInfo: "Bundled in the SDK embedding tokenizer.",
-      externalRefs: [purlRef(item.purl)],
     });
   }
 
   for (const [i, item] of components.bundled_native.entries()) {
+    requireFields(item, "path", "source", "sha256");
     // The closest installed package owns the file, including nested packages.
     let parent = dirname(item.path);
     while (!npmIds.has(parent) && parent !== dirname(parent))
