@@ -52,7 +52,7 @@ test("a grouped handoff counts once and keeps both candidate locations in JSON",
 
 test("Markdown keeps underscores in saved report text literal", () => {
   const links =
-    '参照https://example.org/__init__.py URL=https://example.org/_next/ "ftp://example.org/_a_" www.example.org/a_b_';
+    '参照https://example.org/__init__.py URL=https://example.org/_next/ "ftp://example.org/_a_" www.example.org/a_b';
   const reason =
     "__proto__ _only_ merge_deep `__len__` src/www.app.__init__.py www.module.__proto__() " +
     links;
@@ -62,5 +62,15 @@ test("Markdown keeps underscores in saved report text literal", () => {
   expect(markdown).toContain(
     "\\_\\_proto\\_\\_ \\_only\\_ merge_deep `__len__` src/www.app.\\_\\_init\\_\\_.py www.module.\\_\\_proto\\_\\_() " +
       links,
+  );
+});
+
+test("a trailing URL underscore belongs to the link inside prose wrappers", () => {
+  const reason = `(https://example.org/_next_), "www.example.org/a_b_". https://example.org/wiki/(_a_)`;
+  const markdown = renderDependencyReportMarkdown(
+    repositoryReport(report([], [unresolved(1, { reason })])),
+  );
+  expect(markdown).toContain(
+    String.raw`(<https://example.org/_next_>), "[www.example.org/a\_b\_](<http://www.example.org/a_b_>)". https://example.org/wiki/(_a_)`,
   );
 });
