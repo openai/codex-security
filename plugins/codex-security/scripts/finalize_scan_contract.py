@@ -3057,7 +3057,7 @@ def _write_sarif_projection_if_possible(
 
 
 class PreparedScanFinalization(NamedTuple):
-    """Validated in-memory scan documents, optional report bytes, and warnings awaiting publication."""
+    """Validated in-memory scan documents, rendered report bytes, and warnings awaiting publication."""
 
     scan_dir: Path
     schema_dir: Path
@@ -3065,7 +3065,7 @@ class PreparedScanFinalization(NamedTuple):
     findings: dict[str, Any]
     coverage: dict[str, Any]
     was_sealed: bool
-    report_markdown_bytes: bytes | None
+    report_markdown_bytes: bytes
     warnings: list[str]
 
 
@@ -3226,8 +3226,10 @@ def _prepare_scan_finalization(
     )
     if was_sealed:
         _validate_sealed_coverage_receipts(scan, coverage)
-        # Readers only need the validated seal. Render its derived report at publication.
-        report_markdown_bytes = None
+        _validate_manifest(manifest)
+        validate_against_schema(manifest, schema_dir / "scan-manifest.schema.json")
+        report_markdown_bytes = _generate_report_projection(manifest, findings, coverage)
+        _validate_scan_local_output_path(scan_dir, scan_dir / "report.md", "report.md")
     else:
         findings_bytes = _contract_json_bytes("findings.json", findings)
         coverage_bytes = _contract_json_bytes("coverage.json", coverage)
@@ -3235,6 +3237,7 @@ def _prepare_scan_finalization(
             scan.update(inline_review)
             scan.pop("reviewState", None)
         report_markdown_bytes = _generate_report_projection(manifest, findings, coverage)
+        _validate_scan_local_output_path(scan_dir, scan_dir / "report.md", "report.md")
         scan["artifacts"] = [
             _artifact_record(scan_dir, "findings.json", "application/json", findings_bytes),
             *(
@@ -3247,10 +3250,8 @@ def _prepare_scan_finalization(
                 for ref in _supplementary_artifact_refs(scan, coverage)
             ],
         ]
-    _validate_manifest(manifest)
-    validate_against_schema(manifest, schema_dir / "scan-manifest.schema.json")
-    _validate_scan_local_output_path(scan_dir, scan_dir / "report.md", "report.md")
-    if not was_sealed:
+        _validate_manifest(manifest)
+        validate_against_schema(manifest, schema_dir / "scan-manifest.schema.json")
         _contract_json_bytes("scan-manifest.json", manifest)
     return PreparedScanFinalization(
         scan_dir=scan_dir,
@@ -3315,12 +3316,7 @@ def _write_prepared_scan_finalization(
         [artifact["path"] for artifact in scan["artifacts"]] if prepared.was_sealed else []
     )
     if not _is_sealed_artifact(scan_dir, "report.md", sealed_paths):
-        report_markdown_bytes = prepared.report_markdown_bytes
-        if report_markdown_bytes is None:
-            report_markdown_bytes = _generate_report_projection(
-                prepared.manifest, prepared.findings, prepared.coverage
-            )
-        write_scan_local_bytes(scan_dir, "report.md", report_markdown_bytes)
+        write_scan_local_bytes(scan_dir, "report.md", prepared.report_markdown_bytes)
     if not _is_sealed_artifact(scan_dir, "report.html", sealed_paths):
         _remove_scan_local_file_if_exists(scan_dir, "report.html")
     if not prepared.was_sealed:

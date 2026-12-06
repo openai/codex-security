@@ -26,6 +26,7 @@ from finalize_scan_contract import (
     _read_saved_threat_model,
     _read_scan_local_json,
     _read_scan_local_json_bytes,
+    _read_sealed_scan,
     _recover_unsealed_coverage,
     _recover_unsealed_findings,
     _remove_scan_local_file_if_exists,
@@ -376,18 +377,18 @@ def scan_results_recovery_needed(db: Any, connection: Any, scan: Any) -> bool:
         return False
     try:
         scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
-        if db.artifact_path(scan_dir, db.ARTIFACTS["markdownReport"], required=False) is not None:
+        try:
+            (scan_dir / db.ARTIFACTS["markdownReport"]).lstat()
+        except FileNotFoundError:
+            pass
+        else:
             return False
-        # A derived report can disappear even when all sealed inputs are unchanged.
         db.require_recorded_manifest_digest(scan, scan_dir)
-        prepared = _prepare_scan_finalization(
-            scan_dir,
-            expected_coverage_mode=db.expected_coverage_mode(scan),
-        )
-        db.verify_manifest_binding(scan, prepared.manifest)
-        if not prepared.was_sealed:
+        manifest, _, coverage, _ = _read_sealed_scan(scan_dir, None, "report recovery")
+        if coverage["mode"] != db.expected_coverage_mode(scan):
             return False
-        _recovery_source_digests(db, connection, scan, verified_manifest=prepared.manifest)
+        db.verify_manifest_binding(scan, manifest)
+        _recovery_source_digests(db, connection, scan, verified_manifest=manifest)
         return True
     except (ContractError, OSError, SystemExit, ValueError):
         return False
