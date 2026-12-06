@@ -1460,18 +1460,19 @@ containing directory.
 
 #### Helper Node runtime
 
-On macOS, the plugin launcher looks for a Node runtime that can load
-`node:sqlite` and the bundled `unix.node` addon. If a helper reports
-`different Team IDs`, set `CODEX_MCP_NODE_PATH` to the absolute path of a
-compatible Node executable. For example, with Homebrew's `node@24` installed, run
+On macOS, a `different Team IDs` error while loading `unix.node` comes
+from an older package. Update the affected CLI or plugin to a build that
+uses Node's built-in modules. If you need to stay on that version, select
+a compatible Node executable. With Homebrew's `node@24` installed, run
 
 ```sh
 export CODEX_MCP_NODE_PATH="$(brew --prefix node@24)/bin/node"
 ```
 
-Restart the CLI or plugin host from that terminal. Its MCP launcher uses the
-selected executable for the server and helpers without checking compatibility.
-To restore automatic selection, run `unset CODEX_MCP_NODE_PATH` and restart again.
+Restart the CLI or plugin host from that terminal. The override takes
+precedence over automatic selection, which checks for `node:sqlite` on
+macOS. To restore automatic selection, run `unset CODEX_MCP_NODE_PATH`
+and restart again.
 
 ### Progress and cost
 
