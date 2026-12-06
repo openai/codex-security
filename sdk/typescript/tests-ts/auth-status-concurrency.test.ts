@@ -75,6 +75,7 @@ for (const surface of ["CLI", "SDK"] as const) {
         await fs.rm(credentials, { force: true });
         if (first === "logout") await pause();
       };
+      const authenticated = mock(() => existsSync(credentials));
       async function exercise(
         operations: Record<"status" | "logout", () => Promise<unknown>>,
       ) {
@@ -92,6 +93,7 @@ for (const surface of ["CLI", "SDK"] as const) {
           await Promise.allSettled([firstOperation, secondOperation]);
         }
         await Promise.all([firstOperation, secondOperation]);
+        expect(authenticated).toHaveBeenCalledTimes(1);
         expect(existsSync(credentials)).toBe(false);
         expect(await fs.readFile(source, "utf8")).toBe(
           '{"auth_mode":"chatgpt"}\n',
@@ -109,7 +111,7 @@ for (const surface of ["CLI", "SDK"] as const) {
                 await removeCredentials();
                 return 0;
               }
-              return existsSync(credentials) ? 0 : 1;
+              return authenticated() ? 0 : 1;
             },
           });
         await exercise({
@@ -123,7 +125,7 @@ for (const surface of ["CLI", "SDK"] as const) {
       } else {
         using _account = spyOn(auth, "accountStatus").mockImplementation(
           async () => ({
-            authenticated: existsSync(credentials),
+            authenticated: authenticated(),
             details: "Synthetic credential status",
           }),
         );
@@ -155,12 +157,10 @@ for (const operation of ["account", "logout", "loginChatGPT"] as const) {
     );
     const environment = credentialEnvironment(directory.path);
     const home = await runtime.prepareCodexSecurityCredentialHome(environment);
+    const resolve = mock(nodeCommand);
     await using client = TestClient.withDependencies({
       environment,
-      resolveCodexCommand: () => {
-        expect(operation).toBe("loginChatGPT");
-        return nodeCommand();
-      },
+      resolveCodexCommand: resolve,
     });
     const release = await runtime.acquireCodexSecurityCredentialHomeLock(home);
     const pending = client[operation]();
@@ -170,6 +170,7 @@ for (const operation of ["account", "logout", "loginChatGPT"] as const) {
       expect(signal?.aborted).toBe(true);
       await closing;
       await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+      if (operation !== "loginChatGPT") expect(resolve).not.toHaveBeenCalled();
     } finally {
       await release();
       await Promise.allSettled([pending]);

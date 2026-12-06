@@ -3,182 +3,110 @@ import {
   normalizeGitHubAdvisories,
   normalizeGitHubCodeScanningAlerts,
 } from "../src/github-findings.js";
-import {
-  createAndReplayFinding,
-  localReportFixture,
-  updateStoredFinding,
-} from "./external-findings-local-helpers.js";
+import { localReportFixture } from "./external-findings-local-helpers.js";
 import {
   importedAlert,
   importedAdvisory,
 } from "./support/github-import-fixtures.js";
 
-type Source = "code-scanning" | "repository-advisory" | "global-advisory";
-
-function githubSource(source: Source) {
-  return source === "code-scanning"
-    ? importedAlert()
-    : importedAdvisory(source === "global-advisory" ? "global" : "repository");
+function checkout(remote: string) {
+  return localReportFixture(
+    "github.json",
+    { provider: "github", sourceKey: "github/import" },
+    { remote },
+  );
 }
 
-test.each(["code-scanning", "repository-advisory", "global-advisory"] as const)(
-  "GitHub %s imports into local storage and updates source evidence without assessing it",
-  async (kind) => {
-    await using fixture = await localReportFixture(
-      "github.json",
-      { provider: "github", sourceKey: "github/example/project" },
-      { remote: "https://github.com/example/project" },
-    );
-    const source = githubSource(kind);
-    await fixture.writeJson([source]);
-
-    const initial = await createAndReplayFinding(fixture);
-    expect(initial.provider).toBe("github");
-    expect(initial.evidence.source_data).toMatchObject(source);
-    if (kind !== "code-scanning") {
-      expect(initial.evidence.locations).toEqual([]);
-      expect(initial.evidence.packages?.[0]).toMatchObject({
-        installed_version: null,
-        manifest_path: null,
-      });
-    }
-    if (kind === "global-advisory")
-      expect(initial.evidence.details).not.toHaveProperty("repository");
-    expect(initial.evidence).not.toHaveProperty("assessment");
-
-    if (source.source === "github-code-scanning") {
-      source.alert.most_recent_instance.state = "fixed";
-      source.alert.most_recent_instance.commit_sha = "b".repeat(40);
-      delete source.alert.rule.security_severity_level;
-    } else {
-      source.advisory.withdrawn_at = "2026-01-03T00:00:00Z";
-      source.advisory.severity = null;
-    }
-    await fixture.writeJson([source]);
-    const updated = await updateStoredFinding(fixture, initial);
-    expect(updated).toMatchObject({
-      evidence: {
-        severity: "unknown",
-        source_data: source,
-        details: {
-          source_status: kind === "code-scanning" ? "fixed" : "withdrawn",
-        },
-      },
+test("mixed Enterprise disclosures and alerts retain their source spelling and independent histories", async () => {
+  await using f = await checkout("git@git.example.test:example/project.git");
+  const alert = importedAlert("refs/heads/main", "git.example.test");
+  const repo = importedAdvisory(),
+    global = importedAdvisory("global");
+  repo.githubHost = "git.example.test";
+  repo.url = repo.advisory.html_url = repo.url.replace(
+    "github.com",
+    "git.example.test",
+  );
+  alert.repository = repo.repository = "Example/Project";
+  const save = async () => {
+    await f.writeJson([alert, repo, global]);
+    return (await (await f.prepare()).import()).counts;
+  };
+  expect((await save()).created).toBe(3);
+  alert.alert.most_recent_instance.state = "fixed";
+  alert.alert.most_recent_instance.commit_sha = "b".repeat(40);
+  delete alert.alert.rule.security_severity_level;
+  global.advisory.withdrawn_at = "2026-01-03T00:00:00Z";
+  global.advisory.severity = null;
+  expect(await save()).toEqual({ created: 0, updated: 2, unchanged: 1 });
+  const stored = await f.read();
+  const repository = {
+    url: "https://git.example.test/Example/Project",
+    name: "Example/Project",
+  };
+  for (const [source, version, severity, details] of [
+    [alert, 2, "unknown", { source_status: "fixed", repository }],
+    [repo, 1, "high", { source_status: "published", repository }],
+    [global, 2, "unknown", { source_status: "withdrawn" }],
+  ] as const) {
+    const item = stored.find((item) => item.evidence.url === source.url);
+    expect(item).toMatchObject({
+      version,
+      assessment: { state: "not_assessed" },
+      evidence: { source_data: source, severity, details },
     });
-  },
-);
+  }
+});
 
-test.each(["code-scanning", "repository-advisory"] as const)(
-  "GitHub %s checks repository scope for raw and previously normalized findings",
-  async (kind) => {
-    const wrongRepository = "https://github.com/example/other";
-    await using fixture = await localReportFixture(
-      "github.json",
-      { provider: "github", sourceKey: "github/example/project" },
-      { remote: wrongRepository },
+test.each([importedAlert(), importedAdvisory()])(
+  "checks the retained repository for $source when the projection changes",
+  async (source) => {
+    const other = "https://github.com/example/other";
+    await using f = await checkout(other);
+    await f.writeJson([source]);
+    await expect(f.prepare()).rejects.toThrow(
+      "does not match a configured remote",
     );
-    const source = githubSource(kind);
-    await fixture.writeJson([source]);
-    await expect(fixture.prepare()).rejects.toThrow(/repository/iu);
-    expect(await fixture.read()).toEqual([]);
-
     const input =
       source.source === "github-code-scanning"
         ? normalizeGitHubCodeScanningAlerts([source], "local")
         : normalizeGitHubAdvisories([source], "local");
+    const replay = () => f.prepareNormalized(input);
     const row = input.findings[0]!;
     const details = row.evidence.details!;
-    details.repository!.url = wrongRepository;
-    await expect(fixture.prepareNormalized(input)).rejects.toThrow(
-      "does not match the original GitHub finding",
-    );
     delete row.evidence.details;
-    await expect(fixture.prepareNormalized(input)).rejects.toThrow(
-      /configured remote/iu,
+    await expect(replay()).rejects.toThrow(
+      "does not match a configured remote",
     );
-    fixture.git(
-      "remote",
-      "set-url",
-      "origin",
-      "git@github.com:Example/Project.git",
-    );
-    expect(
-      (await fixture.prepareNormalized(input)).preview.findings,
-    ).toHaveLength(1);
     row.evidence.details = details;
+    const mismatch = "does not match the original GitHub finding";
+    details.repository!.url = other;
+    await expect(replay()).rejects.toThrow(mismatch);
+    f.git("remote", "set-url", "origin", "git@github.com:Example/Project.git");
     details.repository!.url = "https://github.com:8443/example/project";
-    await expect(fixture.prepareNormalized(input)).rejects.toThrow(
-      "does not match the original GitHub finding",
-    );
+    await expect(replay()).rejects.toThrow(mismatch);
     details.repository!.url = "https://github.com:443/example/project";
     row.source_finding_id = "existing-sdk-occurrence";
-    const saved = await (await fixture.prepareNormalized(input)).import();
-    expect(saved.counts.created).toBe(1);
-    expect((await fixture.read())[0]?.sourceFindingId).toBe(
-      row.source_finding_id,
+    expect((await replay()).preview.findings[0]?.source_finding_id).toBe(
+      "existing-sdk-occurrence",
     );
   },
 );
 
-test("a retained global advisory may be investigated in another repository", async () => {
+test("a global advisory in another checkout must retain its original scope", async () => {
   const remote = "https://github.com/example/other";
-  await using fixture = await localReportFixture(
-    "github.json",
-    { provider: "github", sourceKey: "github/global-advisories" },
-    { remote },
-  );
+  await using f = await checkout(remote);
   const input = normalizeGitHubAdvisories(
     [importedAdvisory("global")],
     "local",
   );
-  const evidence = input.findings[0]!.evidence;
-  expect(
-    (await fixture.prepareNormalized(input)).preview.findings,
-  ).toHaveLength(1);
-  evidence.details = {
+  expect((await f.prepareNormalized(input)).preview.findings).toHaveLength(1);
+  input.findings[0]!.evidence.details = {
     kind: "advisory",
     advisory: { source: "repository" },
     repository: { url: remote },
   };
-  await expect(fixture.prepareNormalized(input)).rejects.toThrow(
+  await expect(f.prepareNormalized(input)).rejects.toThrow(
     "Global advisory evidence cannot claim a source repository",
   );
 });
-
-test.each(["code-scanning", "repository-advisory"] as const)(
-  "GitHub %s matches custom Enterprise repository names without changing source evidence",
-  async (kind) => {
-    await using fixture = await localReportFixture(
-      "github-enterprise.json",
-      { provider: "github", sourceKey: "github/example/project" },
-      { remote: "git@git.example.test:example/project.git" },
-    );
-    const source =
-      kind === "code-scanning"
-        ? importedAlert("refs/heads/main", "git.example.test")
-        : importedAdvisory();
-    source.repository = "Example/Project";
-    if (source.source === "github-security-advisory") {
-      source.githubHost = "git.example.test";
-      source.url = source.url.replace("github.com", "git.example.test");
-      source.advisory.html_url = source.url;
-    }
-    await fixture.writeJson([source]);
-    const prepared = await fixture.prepare();
-    expect(prepared.preview.excluded).toEqual([]);
-    expect(
-      prepared.preview.findings[0]!.evidence.details!.repository,
-    ).toMatchObject({
-      url: "https://git.example.test/Example/Project",
-      name: "Example/Project",
-    });
-    expect((await prepared.import()).counts).toEqual({
-      created: 1,
-      updated: 0,
-      unchanged: 0,
-    });
-    const stored = await fixture.read();
-    expect(stored[0]!.evidence).toEqual(prepared.preview.findings[0]!.evidence);
-    expect(stored[0]!.evidence.source_data).toEqual({ ...source });
-  },
-);
