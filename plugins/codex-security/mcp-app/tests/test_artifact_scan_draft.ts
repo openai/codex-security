@@ -20,7 +20,7 @@ import {
   draftApi,
   snapshotFiles,
 } from "./scan-draft-recovery-fixture.ts";
-import { reviewSurface } from "./scan-draft-fixture.ts";
+import { evidence, reviewSurface } from "./scan-draft-fixture.ts";
 import { readJson, writeJson, snapshotScanDraft } from "./support/json.ts";
 
 const { archiveDirectory } = await importSource("src/deep-scan/artifacts.ts");
@@ -100,14 +100,6 @@ const rejection = {
   candidateId,
   label: "Archive extraction",
   disposition: "rejected",
-};
-const evidence = {
-  id: "archive-sink",
-  label: "Extraction sink",
-  path: "src/extract.py",
-  startLine: 41,
-  code: "extract_archive_entry(untrusted_entry, output_path)",
-  explanation: "The reviewed entry reaches a filesystem write.",
 };
 const independent = {
   ...finding,

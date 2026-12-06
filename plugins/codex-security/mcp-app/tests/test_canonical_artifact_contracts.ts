@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { readFile, readdir } from "node:fs/promises";
+import { hash } from "node:crypto";
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import addFormats from "ajv-formats";
@@ -8,11 +8,11 @@ import type { ValidateFunction } from "ajv";
 import Ajv2020 from "ajv/dist/2020.js";
 import * as z from "zod/v4";
 import { importSource } from "./import-module.ts";
-import { reviewSurface, workerDraft } from "./scan-draft-fixture.ts";
-import { readJson } from "./support/json.ts";
+import { evidence, reviewSurface, workerDraft } from "./scan-draft-fixture.ts";
+import { readJson, readText } from "./support/json.ts";
 
 const { validRfc3339DateTime } = await importSource("src/sealed-contract.ts");
-const ajv = addFormats(new Ajv2020({ strict: false }));
+const ajv = addFormats(new Ajv2020({ strict: false, validateSchema: false }));
 ajv.addFormat("date-time", validRfc3339DateTime);
 ajv.addFormat("uuid", z.regexes.guid);
 const examples = join(import.meta.dirname, "../../examples");
@@ -20,17 +20,10 @@ const current = join(examples, "completed-scan");
 const legacy = join(examples, "legacy-completed-scan");
 const schemas = join(import.meta.dirname, "../../schemas");
 
-// Ajv skips format checks in its default meta-validator. Load the same
-// Draft 2020-12 definitions as ordinary schemas to check URI references too.
-const meta = addFormats(
-  new Ajv2020({ meta: false, validateSchema: false, strict: false }),
-);
-for (const definition of Object.values(ajv.schemas)) {
-  if (definition?.meta) meta.addSchema(definition.schema);
-}
-const validateSchema = meta.getSchema(
-  "https://json-schema.org/draft/2020-12/schema",
-)!;
+// Ajv's automatic schema check skips formats. Compile the bundled draft as
+// an ordinary validator so URI references are checked even in unused $defs.
+const draft2020 = "https://json-schema.org/draft/2020-12/schema";
+const validateSchema = ajv.compile({ $ref: draft2020 });
 rejects(validateSchema, { $ref: "invalid reference" }, "uri-reference");
 for (const path of await readdir(schemas, { recursive: true })) {
   if (!path.endsWith(".schema.json")) continue;
@@ -39,9 +32,11 @@ for (const path of await readdir(schemas, { recursive: true })) {
   assert.equal(
     validateSchema(schema),
     true,
-    `${path}: ${meta.errorsText(validateSchema.errors)}`,
+    `${path}: ${ajv.errorsText(validateSchema.errors)}`,
   );
   ajv.addSchema(schema, path);
+  if (schema.$schema && schema.$schema !== draft2020)
+    ajv.validateSchema(schema, true);
 }
 
 function rejects(validate: ValidateFunction, data: unknown, reason: string) {
@@ -51,18 +46,20 @@ function rejects(validate: ValidateFunction, data: unknown, reason: string) {
 }
 
 async function contract(name: string, directory = current) {
-  const example = await readJson(directory, `${name}.json`);
+  const path = `${name}.json`;
+  const contents = await readText(directory, path);
+  const example = JSON.parse(contents);
   const validate = ajv.getSchema(`${name}.schema.json`)!;
   const { schema } = validate;
   assert.ok(typeof schema === "object");
   assert.equal(validate(example), true, JSON.stringify(validate.errors));
-  return { schema, example, validate };
+  return { schema, example, validate, path, sha256: hash("sha256", contents) };
 }
 
 const findings = await contract("findings");
 const manifest = await contract("scan-manifest");
 const coverage = await contract("coverage", legacy);
-const { example: legacyFindings } = await contract("findings", legacy);
+const legacyFindings = await contract("findings", legacy);
 const { example: legacyManifest } = await contract("scan-manifest", legacy);
 
 // Persisted findings retain legacy values that semantic scan drafts reject.
@@ -131,9 +128,9 @@ for (const [field, valid, invalid] of [
   assert.equal(validate(invalid), false);
 }
 
-for (const [root, example] of [
-  [current, manifest.example],
-  [legacy, legacyManifest],
+for (const [example, reports] of [
+  [manifest.example, [findings]],
+  [legacyManifest, [legacyFindings, coverage]],
 ] as const) {
   for (const kind of [
     "git_revision",
@@ -154,10 +151,9 @@ for (const [root, example] of [
     assert.equal(manifest.validate(document), true);
   }
 
-  const paths = ["findings.json"];
-  assert.equal(example.scan.findingsRef, "findings.json");
-  if (example.scan.coverageRef) paths.push("coverage.json");
-  for (const path of paths) {
+  assert.equal(example.scan.findingsRef, reports[0].path);
+  assert.equal(example.scan.coverageRef, reports[1]?.path);
+  for (const { path, sha256, example: report } of reports) {
     const document = structuredClone(example);
     const { artifacts } = document.scan;
     const index = artifacts.findIndex(
@@ -165,12 +161,8 @@ for (const [root, example] of [
     );
     assert.notEqual(index, -1, path);
     const [artifact] = artifacts.splice(index, 1);
-    const bytes = await readFile(join(root, path));
-    assert.equal(JSON.parse(bytes.toString("utf8")).scanId, document.scan.id);
-    assert.equal(
-      createHash("sha256").update(bytes).digest("hex"),
-      artifact.sha256,
-    );
+    assert.equal(report.scanId, document.scan.id);
+    assert.equal(artifact.sha256, sha256);
     rejects(manifest.validate, document, "contains");
     artifacts.push(artifact, artifact);
     rejects(manifest.validate, document, "contains");
@@ -258,7 +250,7 @@ test("portfolio and writeup paths stay in the corresponding artifact folders", (
   rejects(manifest.validate, document, "const");
 
   const writeup = { reportPath: "findings/example/example.md" };
-  const report = structuredClone(legacyFindings);
+  const report = structuredClone(legacyFindings.example);
   report.findings[0].writeup = writeup;
   assert.equal(findings.validate(report), true);
   writeup.reportPath = "../outside.md";
@@ -279,7 +271,7 @@ test("coverage rejects receipt references outside artifacts", () => {
 
 const validateDraft = ajv.getSchema(join("tools", "scan-draft.schema.json"))!;
 const { findingId, occurrenceId, fingerprints, ...draftFinding } =
-  legacyFindings.findings[0];
+  legacyFindings.example.findings[0];
 
 test("drafts require the review state and all core finding fields", () => {
   const draft = workerDraft([draftFinding], {
@@ -314,29 +306,21 @@ test("drafts require the review state and all core finding fields", () => {
 });
 
 test("draft and persisted code evidence require code, explanation and a nonempty role", () => {
-  const evidence = {
-    id: "request-input",
-    label: "Read the request label",
-    path: "src/handler.ts",
-    startLine: 12,
-    role: "user_input",
-    code: "const label = input.label;",
-    explanation: "The handler reads the requested label.",
-  };
-  const { code, ...withoutCode } = evidence;
-  const { explanation, ...withoutExplanation } = evidence;
+  const entry = { ...evidence, role: "user_input" };
+  const { code, ...withoutCode } = entry;
+  const { explanation, ...withoutExplanation } = entry;
   for (const [validate, original] of [
-    [findings.validate, legacyFindings],
+    [findings.validate, legacyFindings.example],
     [validateDraft, workerDraft([draftFinding])],
   ] as const) {
     const document = structuredClone(original);
-    document.findings[0].codeEvidence = [evidence];
+    document.findings[0].codeEvidence = [entry];
     assert.equal(validate(document), true, ajv.errorsText(validate.errors));
     document.findings[0].codeEvidence = [{ ...withoutCode, snippet: code }];
     rejects(validate, document, "code");
     document.findings[0].codeEvidence = [withoutExplanation];
     rejects(validate, document, "explanation");
-    document.findings[0].codeEvidence = [{ ...evidence, role: "" }];
+    document.findings[0].codeEvidence = [{ ...entry, role: "" }];
     rejects(validate, document, "minLength");
   }
 });
