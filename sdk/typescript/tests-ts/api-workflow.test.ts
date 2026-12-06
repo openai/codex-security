@@ -1,5 +1,5 @@
 import { mkdir, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { Database } from "bun:sqlite";
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import type { ScanOptions } from "../src/index.js";
@@ -26,7 +26,7 @@ import {
   scanRegistrationArguments,
   workbenchCommand,
 } from "./support/workbench-command.js";
-import { FindingWorkflow } from "../src/finding-workflow.js";
+import { FindingWorkflow, workflowDigest } from "../src/finding-workflow.js";
 import { readKnowledgeBaseSnapshot } from "../src/knowledge-base.js";
 import { DEFAULT_DEEP_SCAN_SETTINGS } from "../src/deep-scan-defaults.js";
 
@@ -233,6 +233,33 @@ async function registeredWorkflow(differentDirectory = false) {
     workbench,
   };
 }
+
+test("reuses the stored workflow digest for prepared documents and relative output", async () => {
+  const { root, repository, scanDir, workflow } = await registeredWorkflow();
+  const source = join(root, "guidance.md");
+  await writeFile(source, "Review authentication.");
+  const snapshot = await readKnowledgeBaseSnapshot([source]);
+  const digest = workflowDigest({
+    config: {},
+    options: {
+      mode: "standard",
+      target: "repository",
+      outputDir: scanDir,
+      knowledgeBaseSnapshot: { documents: snapshot.documents },
+    },
+  });
+  await workflow.bind({ scanRequestDigest: digest });
+  const state = await workflow.bindScan(
+    repository,
+    {},
+    {
+      outputDir: relative(process.cwd(), scanDir),
+      knowledgeBasePaths: [source],
+      knowledgeBaseSnapshot: snapshot,
+    },
+  );
+  expect(state.scanRequestDigest).toBe(digest);
+});
 
 const historicalRange = { min: 0.001, max: 0.002, context: "unknown" } as const;
 const historicalCost = {

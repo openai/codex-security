@@ -1,3 +1,4 @@
+import { delimiter, join } from "node:path";
 import { collidingInodes } from "./support/colliding-inodes.js";
 import { nodeCommand } from "./support/shell.js";
 import { parseJsonLines, readJsonLines } from "./support/json.js";
@@ -18,7 +19,6 @@ import {
 } from "node:fs/promises";
 import * as filesystem from "node:fs/promises";
 import { hostname } from "node:os";
-import { delimiter, join } from "node:path";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { buildGitHubCredentialArgs, runMultiscan } from "../src/multiscan.js";
 import { gitOutput, normalizeTarget } from "../src/targets.js";
@@ -33,15 +33,19 @@ import {
   commit,
   git,
   repository,
-  completedScan,
-  completeRun,
   client,
-  options,
   results,
 } from "./support/multiscan.js";
 
-const { temporaryDirectory, fixture, repositoryFixture, cleanup } =
-  createMultiscanFixtures();
+const {
+  cleanup,
+  fixture,
+  repositoryFixture,
+  temporaryDirectory,
+  completedScan,
+  completeRun,
+  options,
+} = createMultiscanFixtures();
 const testPosix = process.platform === "win32" ? test.skip : test;
 
 afterEach(cleanup);
@@ -113,11 +117,15 @@ describe("multiscan", () => {
       scanned.push({ mode: scan.mode, target: scan.target, targets });
       return completeRun(checkout, scan);
     };
-    const summary = await runMultiscan(
-      options(paths, client(run), {
-        scanOptionsByMode: { standard: { target: ["src"] } },
-      }),
-    );
+    const campaign = options(paths, client(run), {
+      scanOptionsByMode: { standard: { target: ["src"] } },
+    });
+    const summary = await runMultiscan(campaign);
+    expect(await runMultiscan(campaign)).toMatchObject({
+      completed: 2,
+      skipped: 2,
+      failed: 0,
+    });
     expect(scanned).toEqual([
       {
         mode: "deep",
@@ -178,6 +186,7 @@ describe("multiscan", () => {
       "recovery-checkouts",
       "stubborn",
       "attempt-2",
+      "stubborn",
     );
     const progress = mock<NonNullable<MultiscanOptions["onProgress"]>>(
       () => {},
@@ -233,7 +242,7 @@ describe("multiscan", () => {
     const configured = options(paths, client(run));
     const root = join(paths.output, "recovery-checkouts");
     const task = join(root, "done");
-    const checkout = join(task, "attempt-2");
+    const checkout = join(task, "attempt-2", "done");
     await runMultiscan(
       options(paths, client(rejecting("Interrupted scan")), { maxAttempts: 1 }),
     );
@@ -910,3 +919,110 @@ test("uses the pinned object format over conflicting Git defaults, including old
     expect(process.env["GIT_DEFAULT_HASH"]).toBe(fallback);
   }
 });
+
+test("recovery advances past an ordinary retry interrupted during checkout allocation", async () => {
+  const { paths } = await repositoryFixture("retry-interruption");
+  await runMultiscan(
+    options(paths, client(rejecting("Initial interrupted scan")), {
+      maxAttempts: 1,
+    }),
+  );
+  const ledger = join(paths.output, "results.jsonl");
+  const before = await readFile(ledger);
+  const attemptRoot = join(
+    paths.output,
+    "recovery-checkouts",
+    "retry-interruption",
+    "attempt-2",
+  );
+  const checkout = join(attemptRoot, "retry-interruption");
+  const marker = join(checkout, "retained.txt");
+  const originalMkdir = filesystem.mkdir;
+  const runs = mock(completeRun);
+  const configured = options(paths, client(runs), { maxAttempts: 1 });
+  const create = spyOn(filesystem, "mkdir").mockImplementation((async (
+    ...args: Parameters<typeof filesystem.mkdir>
+  ) => {
+    const result = await originalMkdir(...args);
+    if (String(args[0]) === checkout) {
+      await writeFile(marker, "Retained interrupted checkout.\n");
+      throw new Error("Synthetic interruption before Git checkout");
+    }
+    return result;
+  }) as typeof filesystem.mkdir);
+  try {
+    expect(await runMultiscan(configured)).toMatchObject({
+      completed: 0,
+      failed: 1,
+    });
+  } finally {
+    create.mockRestore();
+  }
+  expect((await results(ledger)).at(-1)).toMatchObject({
+    attempt: 2,
+    error: "Synthetic interruption before Git checkout",
+  });
+  expect(runs).toHaveBeenCalledTimes(0);
+  // A killed process retains its checkout but cannot append its receipt.
+  await writeFile(ledger, before);
+  const identity = await lstat(attemptRoot);
+  expect(
+    await runMultiscan({
+      ...configured,
+      recoverScan: async () => undefined,
+    }),
+  ).toMatchObject({ completed: 1, failed: 0 });
+  expect(runs).toHaveBeenCalledTimes(1);
+  expect((await results(ledger)).at(-1)).toMatchObject({
+    attempt: 3,
+    status: "completed",
+  });
+  const retained = await lstat(attemptRoot);
+  expect([retained.dev, retained.ino]).toEqual([identity.dev, identity.ino]);
+  expect(await readFile(marker, "utf8")).toBe(
+    "Retained interrupted checkout.\n",
+  );
+});
+
+test.each([false, true])(
+  "a forged cleanup kind preserves retained work (recovered=%p)",
+  async (recover) => {
+    const { paths } = await repositoryFixture("cleanup-kind", "done");
+    const scans = mock<SecurityClient["run"]>(completeRun);
+    const configured = options(paths, client(scans), { maxAttempts: 1 });
+    if (recover) {
+      scans.mockRejectedValueOnce(new Error("Interrupted"));
+      expect((await runMultiscan(configured)).failed).toBe(1);
+    }
+    const { resultsPath } = await runMultiscan(
+      recover
+        ? { ...configured, recoverScan: async () => undefined }
+        : configured,
+    );
+    const receipts = await results(resultsPath);
+    const receipt = receipts.at(-1)!;
+    expect(receipt["status"]).toBe("completed");
+    receipt["cleanupPending"] = recover ? "checkout" : "recovery-checkout";
+    await writeFile(
+      resultsPath,
+      receipts.map((row) => JSON.stringify(row) + "\n").join(""),
+    );
+    const other = recover
+      ? join(paths.output, "checkouts", "done")
+      : join(
+          paths.output,
+          "recovery-checkouts",
+          "done",
+          `attempt-${receipt["attempt"]}`,
+        );
+    await mkdir(other, { recursive: true, mode: 0o700 });
+    const retained = join(other, "retained.txt");
+    await writeFile(retained, "Keep this work.");
+    expect(await runMultiscan(configured)).toMatchObject({
+      completed: 1,
+      skipped: 1,
+      failed: 0,
+    });
+    expect(await readFile(retained, "utf8")).toBe("Keep this work.");
+  },
+);

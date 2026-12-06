@@ -6817,6 +6817,7 @@ export async function main(
           const result = await runMultiscan({
             inputPath,
             outputDir,
+            environment: dependencies.environment,
             ...(githubHost === undefined ? {} : { githubHost }),
             workers: options.workers,
             mode: settings.mode,
@@ -6852,7 +6853,9 @@ export async function main(
                       controller.signal,
                     );
                     const scan = (history["scans"] as SavedScan[]).find(
-                      (scan) => resolve(scan.scanDir) === scanDir,
+                      (scan) =>
+                        scan.scanId === prompts.scanId &&
+                        resolve(scan.scanDir) === scanDir,
                     );
                     if (scan === undefined) return undefined;
                     const status = (scan["progress"] as JsonObject)["status"];
