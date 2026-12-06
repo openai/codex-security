@@ -1,6 +1,7 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import { Octokit } from "@octokit/core";
+import { withoutModelCredentials } from "./codex-sdk-environment.js";
 import { githubRepositoryParts } from "./github-identifiers.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { resolveTrustedExecutable } from "./trusted-executable.js";
@@ -66,7 +67,7 @@ export async function createAuthenticatedGitHub(
   if (token === undefined) {
     const trusted = await resolveTrustedExecutable(
       "gh",
-      options.environment ?? process.env,
+      withoutModelCredentials(options.environment ?? process.env),
       options.currentDirectory ?? process.cwd(),
     );
     if (trusted === null) {
