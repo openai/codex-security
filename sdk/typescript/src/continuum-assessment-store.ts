@@ -6,14 +6,11 @@ import { readRegularInputFile } from "./prompt-files.js";
 import { withPublicationLock, writeAtomicJson } from "./publication-state.js";
 import {
   type ProcessEnvironment,
-  canonicalizeModelSafePath,
   codexSecurityStateDirectory,
-  createWindowsOutputDirectory,
   prepareScanRegistrationOutput,
   requireOutputDirectoryOwnership,
   requireOutputOutsideRepositories,
   requirePrivateOutputDirectory,
-  requireWindowsOutputPath,
   validateDirectoryLinks,
   validatePreparedOutputDir,
 } from "./runtime.js";
@@ -67,24 +64,16 @@ export async function assessmentStore(
       requireOutputOutsideRepositories(roots, location, "state");
     check(path);
     await validateDirectoryLinks(path, check);
-    if (create && windows) {
-      // Concurrent writers may populate the directory during setup.
-      const location = join(await canonicalizeModelSafePath(state), key);
-      check(location);
-      await createWindowsOutputDirectory(location, true);
-    }
-    const prepared =
-      create && !windows
-        ? await prepareScanRegistrationOutput(
-            path,
-            scanId,
-            undefined,
-            check,
-            true,
-          )
-        : await validatePreparedOutputDir(path, check, true);
-    if (windows) await requireWindowsOutputPath(prepared, true);
-    else {
+    const prepared = create
+      ? await prepareScanRegistrationOutput(
+          path,
+          scanId,
+          undefined,
+          check,
+          true,
+        )
+      : await validatePreparedOutputDir(path, check, true);
+    if (!windows) {
       const metadata = await lstat(prepared);
       if (path === cli) requirePrivateOutputDirectory(metadata, prepared);
       else if (metadata.mode & 0o022) throw new Error("Writable plugin cache.");
