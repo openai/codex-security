@@ -337,11 +337,8 @@ jobs:
   publish:
     needs: [verify, test, macos-review-items]
     if: >-
-      !cancelled() && needs.verify.result == 'success' && needs.verify.outputs.artifact-id != '' &&
-      needs.test.result == 'success' &&
-      ((needs.verify.outputs.mode == 'publish' && needs.macos-review-items.result == 'success') ||
-       (needs.verify.outputs.mode == 'recover' && needs.macos-review-items.result == 'skipped'))
-    name: ${{ needs.verify.outputs.mode == 'recover' && 'Verify existing npm release' || 'Publish npm and container images' }}
+      needs.verify.outputs.mode == 'publish' && needs.verify.outputs.artifact-id != ''
+    name: Publish npm and container images
     runs-on: ubuntu-latest
     environment: npm
     permissions:
@@ -349,19 +346,41 @@ jobs:
       id-token: write
 
     steps:
-      - name: Checkout release verification source
+      - &checkout-npm-source
+        name: Checkout release verification source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Set up release npm
+      - &setup-release-npm
+        name: Set up release npm
         uses: ./.github/actions/setup-release-npm
 
       - *download-verified-package
 
+      - name: Revalidate protected release tag
+        uses: $/.github/actions/revalidate-release-tag
+
+      - name: Publish to npm using trusted publishing
+        run: npm publish ./dist/*.tgz --provenance --access public --tag latest
+
+  recover:
+    needs: [verify, test]
+    if: >-
+      needs.verify.outputs.mode == 'recover' && needs.verify.outputs.artifact-id != ''
+    name: Verify existing npm release
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+
+    steps:
+      - *checkout-npm-source
+      - *setup-release-npm
+      - *download-verified-package
+
       - name: Verify recovered npm release provenance
-        if: needs.verify.outputs.mode == 'recover'
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.verify.outputs.version }}
@@ -409,18 +428,13 @@ jobs:
               "$GITHUB_SHA" \
               "$GITHUB_REPOSITORY"
 
-      - name: Revalidate protected release tag
-        if: needs.verify.outputs.mode == 'publish'
-        uses: $/.github/actions/revalidate-release-tag
-
-      - name: Publish to npm using trusted publishing
-        if: needs.verify.outputs.mode == 'publish'
-        run: npm publish ./dist/*.tgz --provenance --access public --tag latest
-
   dispatch-github-release:
-    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    if: >-
+      !cancelled() &&
+      ((needs.publish.result == 'success' && needs.recover.result == 'skipped') ||
+       (needs.publish.result == 'skipped' && needs.recover.result == 'success'))
     name: dispatch GitHub release
-    needs: publish
+    needs: [publish, recover]
     runs-on: ubuntu-latest
     permissions:
       actions: write

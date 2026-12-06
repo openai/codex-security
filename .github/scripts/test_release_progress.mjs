@@ -319,7 +319,11 @@ test("keeps one comment across CI, verification, and protected approval", async 
   assert.match(f.body(), /Release verification \| Passed/u);
   assert.match(f.body(), /npm deployment \| Waiting for npm approval/u);
   assert.match(f.body(), /see what the waiting job will do/u);
-  f.jobs(2, [job("verify"), job("Publish npm and container images", null)]);
+  f.jobs(2, [
+    job("verify"),
+    job("Verify existing npm release", "skipped"),
+    job("Publish npm and container images", null),
+  ]);
   assert.equal((await f.update(2)).action, "updated");
   assert.match(
     f.body(),
@@ -341,7 +345,11 @@ test("keeps one comment across CI, verification, and protected approval", async 
 test("tracks approval and completion of existing npm release verification", async () => {
   const f = fixture();
   f.setRun(2, "node-release", { status: "waiting" });
-  f.jobs(2, [job("verify"), job("Verify existing npm release", null)]);
+  f.jobs(2, [
+    job("verify"),
+    job("Publish npm and container images", "skipped"),
+    job("Verify existing npm release", null),
+  ]);
   f.approval(2, "npm");
   await f.update(2);
   assert.match(
@@ -481,10 +489,12 @@ test("reports cancelled verification shards even when the overall run fails", as
   f.jobs(2, [
     job("verify"),
     job("release tests / 2", "cancelled"),
-    job("publish", "skipped"),
+    job("Publish npm and container images", "skipped"),
+    job("Verify existing npm release", "skipped"),
   ]);
   await f.update(2);
   assert.match(f.body(), /Release verification \| Cancelled/u);
+  assert.match(f.body(), /npm deployment \| Skipped/u);
   assert.match(f.body(), /npm release status \| Failed/u);
 });
 
