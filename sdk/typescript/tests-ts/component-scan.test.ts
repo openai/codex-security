@@ -1,3 +1,5 @@
+import { Thread } from "@openai/codex-sdk";
+import * as cyberAccess from "../src/scan-cyber-access.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { codexWithRun } from "./support/codex.js";
 import { createCliTest } from "./support/cli-run.js";
@@ -1350,6 +1352,46 @@ test("batches root files, package scopes and manifests without losing prompt ent
   expect(inventories.flatMap((row) => row.manifests)).toEqual(manifests);
 });
 
+async function bundledScanOptions() {
+  const catalog = fileURLToPath(
+    new URL("./fixtures/native-skill-model-catalog.json", import.meta.url),
+  );
+  return {
+    environment: {
+      PATH: process.env["PATH"],
+      SystemRoot: process.env["SystemRoot"],
+      CODEX_HOME: await temporaryDirectory(),
+      OPENAI_API_KEY: "synthetic-key",
+    },
+    config: {
+      codexOverrides: {
+        model: "gpt-test",
+        model_catalog_json: catalog,
+        chatgpt_base_url: "http://127.0.0.1:1",
+        openai_base_url: "http://127.0.0.1:1/v1",
+      },
+    },
+  };
+}
+
+test("component matching requests Blue with the bundled model catalog", async () => {
+  const paths = await fixture();
+  using turn = spyOn(Thread.prototype, "run").mockResolvedValue({
+    finalResponse: JSON.stringify(noMatches),
+    items: [],
+    usage: null,
+  });
+  const result = await scan(paths, {
+    components: components.slice(0, 2),
+    matchFindings: undefined,
+    ...(await bundledScanOptions()),
+  });
+  expect(result.deduplication?.error).toBeUndefined();
+  expect(
+    turn.mock.calls.map(([, options]) => options?.cyberAccessProgram),
+  ).toEqual(["daybreak_blue"]);
+});
+
 test("plans and fills gaps within each batch, enforcing its scope and cancellation boundary", async () => {
   const repository = await temporaryDirectory();
   const branches = ["apps/api", "apps/sdk", "apps/web", "apps/worker"];
@@ -1362,24 +1404,29 @@ test("plans and fills gaps within each batch, enforcing its scope and cancellati
       await writeFile(join(path, `${i}-${"m".repeat(45)}.csproj`), "");
   }
   const batches: string[][] = [];
-  const startThread = mock(() => ({
-    run: async (prompt: string, options?: { cyberAccessProgram?: string }) => {
-      expect(options?.cyberAccessProgram).toBe("daybreak_red");
+  const threads = new Set<Thread>();
+  using discovery = spyOn(cyberAccess, "resolveScanCyberAccessProgram");
+  using _turn = spyOn(Thread.prototype, "run").mockImplementation(
+    async function (this: Thread, input, options) {
+      threads.add(this);
+      expect(options?.cyberAccessProgram).toBe("daybreak_blue");
+      const prompt = String(input);
+      expect(prompt.length).toBeLessThanOrEqual(1_048_576);
       const { scopes } = JSON.parse(prompt.split("\n").at(-1)!);
       batches.push(scopes);
       return {
         finalResponse: JSON.stringify({
           components: [{ name: "Selected", paths: [scopes[0]] }],
         }),
+        items: [],
+        usage: null,
       };
     },
-  }));
-  const plan = await planComponents(repository, {
-    codex: { startThread },
-    cyberAccessProgram: "daybreak_red",
-  });
-  expect(batches.length).toBeGreaterThan(1);
-  expect(startThread).toHaveBeenCalledTimes(batches.length);
+  );
+  const plan = await planComponents(repository, await bundledScanOptions());
+  expect(discovery).toHaveBeenCalledTimes(1);
+  expect(threads.size).toBeGreaterThan(1);
+  expect(threads.size).toBe(batches.length);
   expect(plan.components.some(({ name }) => name === "Other files")).toBe(true);
   expect(plan.components.flatMap(({ paths }) => paths).sort()).toEqual(
     branches,

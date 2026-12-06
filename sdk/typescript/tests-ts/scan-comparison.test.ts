@@ -1,3 +1,5 @@
+import { delimiter } from "node:path";
+import * as cyberAccess from "../src/scan-cyber-access.js";
 import { modelResponseText, recordingCodex } from "./support/codex.js";
 import { confirmedGroup, findingPair } from "./support/finding-matches.js";
 import { once } from "node:events";
@@ -1957,4 +1959,40 @@ describe("semantic scan comparison", () => {
       ),
     ).rejects.toThrow(error);
   });
+});
+
+test("the planning catalog uses the selected model identity and excludes the checkout from PATH", async () => {
+  const home = await temporaryDirectory();
+  const repository = await temporaryDirectory();
+  const bin = join(repository, "node_modules", ".bin");
+  await mkdir(bin, { recursive: true });
+  await writeFile(join(repository, "source.ts"), "export {};\n");
+  const options = comparisonOptions(
+    home,
+    { model: "gpt-test", model_provider: "openai" },
+    {
+      PATH: [bin, process.env["PATH"]].join(delimiter),
+      OPENAI_API_KEY: "primary",
+      CODEX_API_KEY: "secondary",
+    },
+  );
+  using discovery = spyOn(
+    cyberAccess,
+    "resolveScanCyberAccessProgram",
+  ).mockResolvedValue("daybreak_blue");
+  const child = captureModel(home, {
+    components: [{ name: "Source", paths: ["source.ts"] }],
+  });
+  await planComponents(repository, options);
+  expect(discovery).toHaveBeenCalledTimes(1);
+  const [probe] = discovery.mock.calls[0]!;
+  const turn = await child.turn();
+  expect(probe.environment["CODEX_API_KEY"]).toBe("primary");
+  expect(turn.env["CODEX_API_KEY"]).toBe("primary");
+  expect(probe.environment["CODEX_HOME"]).toBe(turn.env["CODEX_HOME"]);
+  expect(probe.environment["PATH"]?.split(delimiter)).not.toContain(bin);
+  expect(probe.config).toHaveProperty(
+    "responses_api_metadata",
+    turn.config["responses_api_metadata"],
+  );
 });
