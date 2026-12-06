@@ -83,12 +83,12 @@ export function renderProgress(
       job.name.startsWith("native /") ||
       job.name.startsWith("release tests /"),
   );
-  const npmDeploymentJob = npmJobs.find(
-    (job) =>
-      job.conclusion !== "skipped" &&
-      Object.hasOwn(npmDeploymentJobs, job.name),
+  const deployments = npmJobs.filter((job) =>
+    Object.hasOwn(npmDeploymentJobs, job.name),
   );
-  const npmDeployment = npmDeploymentJobs[npmDeploymentJob?.name] ?? {
+  const selected = deployments.find((job) => job.conclusion !== "skipped");
+  const npmDeploymentJob = selected ?? deployments[0];
+  const npmDeployment = npmDeploymentJobs[selected?.name] ?? {
     stage: "npm deployment",
     prompt:
       "Open the linked release run to see what the waiting job will do before approving the **npm** deployment.",

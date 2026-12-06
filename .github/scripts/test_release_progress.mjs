@@ -489,10 +489,12 @@ test("reports cancelled verification shards even when the overall run fails", as
   f.jobs(2, [
     job("verify"),
     job("release tests / 2", "cancelled"),
-    job("publish", "skipped"),
+    job("Publish npm and container images", "skipped"),
+    job("Verify existing npm release", "skipped"),
   ]);
   await f.update(2);
   assert.match(f.body(), /Release verification \| Cancelled/u);
+  assert.match(f.body(), /npm deployment \| Skipped/u);
   assert.match(f.body(), /npm release status \| Failed/u);
 });
 
