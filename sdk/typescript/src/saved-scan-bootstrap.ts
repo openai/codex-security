@@ -524,9 +524,9 @@ async function latestTargets(
       const origin = repositoryOrigin(identity.origin);
       for (const path of paths) {
         signal?.throwIfAborted();
+        if (identity.commonDirectory === null) break;
         if (related.has(path)) continue;
         const candidate = await gitHistoryIdentity(path, git, signal);
-        if (identity.commonDirectory === null) continue;
         if (candidate.commonDirectory === null) {
           const enclosing = await gitMarkerRoot(path, signal, "outermost");
           if (enclosing === null) continue;

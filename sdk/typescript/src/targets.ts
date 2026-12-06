@@ -1059,7 +1059,7 @@ export async function gitMarkerRoot(
   while (true) {
     try {
       const canonical = await abortable(() => realpath(candidate), signal);
-      current = (await lstat(canonical)).isDirectory()
+      current = (await abortable(() => lstat(canonical), signal)).isDirectory()
         ? canonical
         : dirname(canonical);
       break;
@@ -1089,25 +1089,22 @@ export async function gitProtectionRoots(
 }
 
 async function walkGitMarkers(
-  current: string,
+  path: string,
   signal: AbortSignal | undefined,
   search: "nearest" | "outermost",
 ): Promise<string | null> {
   let root: string | null = null;
-  while (true) {
-    throwIfAborted(signal);
+  for (const current of pathAncestors(path)) {
     try {
-      await lstat(join(current, ".git"));
+      await abortable(() => lstat(join(current, ".git")), signal);
       if (search === "nearest") return current;
       root = current;
     } catch (error) {
       throwIfAborted(signal);
       if (!unavailableGitMarkerPath(error, search)) throw error;
     }
-    const parent = dirname(current);
-    if (parent === current) return root;
-    current = parent;
   }
+  return root;
 }
 
 function isolatedGitEnvironment(
