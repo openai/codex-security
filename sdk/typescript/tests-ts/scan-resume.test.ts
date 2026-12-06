@@ -2100,7 +2100,7 @@ async function trustedRecoveryPython(python: string): Promise<string> {
 }
 
 test.skipIf(process.platform === "win32")(
-  "sealed SDK recovery skips the original campaign checkout and finds Python beside a standalone prompt and certificate",
+  "sealed SDK recovery skips the original campaign checkout and finds Python beside standalone model instructions, a prompt and a certificate",
   async () => {
     const { checkout, bin, python } = await modelInputCheckout();
     const trusted = await trustedRecoveryPython(pythonOnPath()!);
@@ -2113,7 +2113,10 @@ test.skipIf(process.platform === "win32")(
         settings: {
           registrationFiles: {
             scanPromptFile,
-            codexOverrides: telemetryOverrides(certificate),
+            codexOverrides: {
+              ...telemetryOverrides(certificate),
+              model_instructions_file: scanPromptFile,
+            },
           },
         },
       }),

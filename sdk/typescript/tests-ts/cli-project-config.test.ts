@@ -120,9 +120,11 @@ async function fixture(input: ProjectConfigInput | string) {
   };
 }
 
-test("interactive Deep sign-in checks the project source before running Codex", async () => {
+test("interactive Deep sign-in distinguishes a standalone project config from a checkout", async () => {
   const input = await fixture({ scan: { mode: "deep" } });
-  const command = join(input.configDirectory, "codex.exe");
+  const bin = join(input.configDirectory, ".local", "bin");
+  await mkdir(bin, { recursive: true });
+  const command = join(bin, "codex.exe");
   await writeFile(command, "inert fixture", { mode: 0o700 });
   const deps = dependencies({
     currentDirectory: input.repository,
@@ -134,12 +136,17 @@ test("interactive Deep sign-in checks the project source before running Codex", 
   const accountLookup = mock(async () => true);
   deps.hasStoredChatGPTSignIn = accountLookup;
   deps.scanAuthenticationPrompt = selectionPrompt(
-    throwing("No prompt expected"),
+    throwing("Reached the authentication prompt"),
   );
-  const stderr = captureCli(main, "stderr", true);
-  expect(await stderr.run(["scan", "--config", input.config], deps)).toBe(2);
-  expect(stderr.text()).toContain("protected configuration checkout");
-  expect(accountLookup).not.toHaveBeenCalled();
+  const signIn = async () => {
+    const stderr = captureCli(main, "stderr", true);
+    expect(await stderr.run(["scan", "--config", input.config], deps)).toBe(2);
+    return stderr.text();
+  };
+  expect(await signIn()).toContain("Reached the authentication prompt");
+  await mkdir(join(input.configDirectory, ".git"));
+  expect(await signIn()).toContain("protected configuration checkout");
+  expect(accountLookup).toHaveBeenCalledTimes(1);
 });
 
 async function bulkInventory(
