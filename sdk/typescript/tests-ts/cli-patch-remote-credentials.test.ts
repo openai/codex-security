@@ -847,6 +847,10 @@ test.each([
       NODE_PATH: directory,
       BUNDLE_GEMFILE: join(directory, "Gemfile"),
       BUNDLE_PATH: directory,
+      BUNDLE_USER_HOME: directory,
+      GEMRC: join(directory, ".gemrc"),
+      GEM_PATH: directory,
+      GEM_VENDOR: directory,
       RHOME: directory,
       R_ENVIRON: directory,
       R_ENVIRON_USER: directory,
@@ -872,7 +876,10 @@ test.each([
     await writeFile(startup.OPENSSL_CONF, "");
     const script =
       `const inherited = Object.entries(${JSON.stringify(startup)}).some(([key, value]) => process.env[key] === value);\n` +
-      'const isolated = !inherited && process.env.PYTHONNOUSERSITE === "1" && ["ZDOTDIR", "R_ENVIRON_USER", "R_PROFILE_USER", "AWKPATH"].every(key => process.env[key] === require("node:os").devNull);\n' +
+      'const empty = require("node:os").devNull;\n' +
+      'const gemrc = require("node:path").join(empty, "gemrc");\n' +
+      'const blocked = ["ZDOTDIR", "R_ENVIRON_USER", "R_PROFILE_USER", "AWKPATH", "GEM_PATH", "BUNDLE_USER_HOME"];\n' +
+      'const isolated = !inherited && process.env.PYTHONNOUSERSITE === "1" && process.env.GEMRC === gemrc && blocked.every(key => process.env[key] === empty);\n' +
       'const phase = isolated ? process.env.PATCH_SSH_PHASE : "inherited";\n' +
       'require("node:fs").appendFileSync(process.env.PATCH_SSH_MARKER, phase + ":" + process.argv[2] + "\\n");\n';
     const checkoutScript = join(directory, name).replaceAll("\\", "/");
