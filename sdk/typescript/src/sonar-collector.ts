@@ -5,7 +5,7 @@ import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
   boundSonarWorktree,
   sonarRepositoryForRemote,
-  sonarCheckoutMatchesSource,
+  requireMatchingRepository,
 } from "./external-findings-local.js";
 import { localGitProtectionRoots } from "./local-git-metadata.js";
 import { repositoryUrlKey } from "./external-import-contract.js";
@@ -121,21 +121,25 @@ async function checkoutOrigin(
   }
 }
 
+type SonarGet = (
+  path: string,
+  params: Record<string, string> | URLSearchParams,
+) => ReturnType<SonarCommand>;
+const issueSearchPath = "/api/issues/search";
+
 const selectProjectHint =
   "Select the Sonar project with --sonar-project KEY. The checkout's Git origin must identify one project in the signed-in Sonar organization for automatic discovery.";
 
 async function projectFromOrigin(
-  sonar: SonarCommand,
+  get: SonarGet,
   origin: string,
   organization: string,
   selected?: string,
   selectedId?: string,
 ): Promise<string | undefined> {
-  const response = await sonar([
-    "api",
-    "get",
-    `/dop-translation/project-bindings?${new URLSearchParams({ url: origin })}`,
-  ]);
+  const response = await get("/dop-translation/project-bindings", {
+    url: origin,
+  });
   const bindings = array(response["bindings"], "Sonar repository bindings");
   if (selectedId !== undefined) {
     return bindings.some(
@@ -151,11 +155,10 @@ async function projectFromOrigin(
       "Sonar bound project ID",
     );
     if (id.includes(",")) continue;
-    const result = await sonar([
-      "api",
-      "get",
-      `/api/components/search_projects?${new URLSearchParams({ projectIds: id, organization })}`,
-    ]);
+    const result = await get("/api/components/search_projects", {
+      projectIds: id,
+      organization,
+    });
     const components = array(result["components"], "Sonar bound projects");
     const component = components.length === 1 ? components[0] : undefined;
     if (
@@ -172,15 +175,11 @@ async function projectFromOrigin(
 }
 
 async function verifySelectedProject(
-  sonar: SonarCommand,
+  get: SonarGet,
   selected: string,
   organization: string,
 ) {
-  const result = await sonar([
-    "api",
-    "get",
-    `/api/components/show?${new URLSearchParams({ component: selected })}`,
-  ]);
+  const result = await get("/api/components/show", { component: selected });
   const component = result["component"];
   if (
     !isRecord(component) ||
@@ -194,7 +193,7 @@ async function verifySelectedProject(
 }
 
 async function resolveProject(
-  sonar: SonarCommand,
+  get: SonarGet,
   organization: string,
   origin: string | undefined,
   selected: string | undefined,
@@ -203,11 +202,10 @@ async function resolveProject(
   let selectedId: string | undefined;
   if (selected !== undefined) {
     // The handoff or user has already selected this project.
-    const component = await sonar([
-      "api",
-      "get",
-      `/api/navigation/component?${new URLSearchParams({ component: selected, organization })}`,
-    ]).catch(() => {
+    const component = await get("/api/navigation/component", {
+      component: selected,
+      organization,
+    }).catch(() => {
       // Some token sessions cannot read browser navigation metadata.
       signal?.throwIfAborted();
       return undefined;
@@ -225,7 +223,7 @@ async function resolveProject(
     if (component?.["key"] === selected) {
       const alm = component["alm"];
       if (isRecord(alm) && alm["url"]) {
-        await verifySelectedProject(sonar, selected, organization);
+        await verifySelectedProject(get, selected, organization);
         return {
           project: selected,
           repositoryUrl: declaredScannerRepositoryUrl(
@@ -245,7 +243,7 @@ async function resolveProject(
   if (origin !== undefined) {
     try {
       const project = await projectFromOrigin(
-        sonar,
+        get,
         origin,
         organization,
         selected,
@@ -262,7 +260,7 @@ async function resolveProject(
     }
   }
   if (selected !== undefined) {
-    await verifySelectedProject(sonar, selected, organization);
+    await verifySelectedProject(get, selected, organization);
     return { project: selected };
   }
   throw new CodexSecurityError(selectProjectHint);
@@ -290,17 +288,17 @@ async function activeSonarConnection(sonar: SonarCommand) {
 }
 
 async function latestAnalysisBase(
-  sonar: SonarCommand,
+  get: SonarGet,
   project: string,
   branch: string,
   signal?: AbortSignal,
 ) {
   try {
-    const metadata = await sonar([
-      "api",
-      "get",
-      `/api/project_analyses/search?${new URLSearchParams({ project, branch, ps: "1" })}`,
-    ]);
+    const metadata = await get("/api/project_analyses/search", {
+      project,
+      branch,
+      ps: "1",
+    });
     const analysis = array(metadata["analyses"], "Sonar analyses")[0];
     if (
       !isRecord(analysis) ||
@@ -320,27 +318,25 @@ async function latestAnalysisBase(
 function exactIssueBatches(
   server: string,
   query: URLSearchParams,
-  keys: Set<string>,
+  keys: ReadonlySet<string>,
 ): Set<string>[] {
-  if (!keys.size) return [keys];
   // RFC 9110 §4.1 recommends support for URIs up to 8,000 octets. URLSearchParams
   // emits ASCII, including three bytes for each encoded comma between issue keys.
-  const prefix = `${server}/api/issues/search?${query}&p=10000&issues=`.length;
-  const batches: Set<string>[] = [];
+  const prefix = `${server}${issueSearchPath}?${query}&p=10000&issues=`.length;
   let batch = new Set<string>();
+  const batches = [batch];
   let size = prefix;
   for (const key of keys) {
     const encoded =
       new URLSearchParams({ issues: key }).toString().length - "issues=".length;
     if (batch.size && size + 3 + encoded > 8_000) {
-      batches.push(batch);
       batch = new Set();
+      batches.push(batch);
       size = prefix;
     }
     size += encoded + (batch.size ? 3 : 0);
     batch.add(key);
   }
-  batches.push(batch);
   return batches;
 }
 
@@ -368,10 +364,10 @@ export async function collectSonarIssues(
   ] as const) {
     if (value !== undefined) requiredText(value, `Sonar ${label}`);
   }
-  const keys = new Set(options.issueKeys);
-  if (options.issueKeys !== undefined && keys.size === 0)
+  const missing = new Set(options.issueKeys);
+  if (options.issueKeys !== undefined && missing.size === 0)
     throw new CodexSecurityError("The Sonar issue selection is empty.");
-  for (const key of keys) {
+  for (const key of missing) {
     if (!key.trim() || key.includes(","))
       throw new CodexSecurityError(
         "Provide individual, nonempty Sonar issue keys.",
@@ -409,8 +405,13 @@ export async function collectSonarIssues(
     throw new CodexSecurityError(selectProjectHint);
   const sonar = runSonar ?? (await sonarCommand(options, protectedRoots));
   const { server, organization } = await activeSonarConnection(sonar);
+  const get: SonarGet = (path, params) => {
+    const query =
+      params instanceof URLSearchParams ? params : new URLSearchParams(params);
+    return sonar(["api", "get", `${path}?${query}`]);
+  };
   const { project, repositoryUrl } = await resolveProject(
-    sonar,
+    get,
     organization,
     origin,
     options.project,
@@ -420,11 +421,7 @@ export async function collectSonarIssues(
   if (project.includes(","))
     throw new CodexSecurityError("Select one Sonar project key.");
   if (branch === undefined && pullRequest === undefined) {
-    const response = await sonar([
-      "api",
-      "get",
-      `/api/project_branches/list?${new URLSearchParams({ project })}`,
-    ]);
+    const response = await get("/api/project_branches/list", { project });
     const main = array(response["branches"], "Sonar branches").find(
       (item) => isRecord(item) && item["isMain"] === true,
     );
@@ -443,23 +440,17 @@ export async function collectSonarIssues(
     const matched =
       (origin &&
         repositoryUrlKey(origin) === repositoryUrlKey(repositoryUrl)) ||
-      (await sonarCheckoutMatchesSource(
-        options.cwd,
-        repositoryUrl,
-        protectedRoots,
+      (await requireMatchingRepository(options.cwd, "sonar", {
+        sources: [{ url: repositoryUrl }],
+        protectedRoot: protectedRoots,
         environment,
-        options.signal,
-      ).catch(() => {
+        signal: options.signal,
+      }).catch(() => {
         options.signal?.throwIfAborted();
         return false;
       }));
     if (matched)
-      analysis = await latestAnalysisBase(
-        sonar,
-        project,
-        branch,
-        options.signal,
-      );
+      analysis = await latestAnalysisBase(get, project, branch, options.signal);
   }
   const query = new URLSearchParams({
     organization,
@@ -470,23 +461,16 @@ export async function collectSonarIssues(
   });
   if (branch !== undefined) query.set("branch", branch);
   if (pullRequest !== undefined) query.set("pullRequest", pullRequest);
-  const pages: Record<string, unknown>[] = [];
-  const queryPageCounts: number[] = [];
-  const missing = new Set(keys);
-  const scope = {
-    organization,
-    project,
-    ...(branch === undefined ? {} : { branch }),
-    ...(pullRequest === undefined ? {} : { pullRequest }),
-  };
-  for (const batch of exactIssueBatches(server, query, keys)) {
+  const queries: Record<string, unknown>[][] = [];
+  const scope = { organization, project, branch, pullRequest };
+  for (const batch of exactIssueBatches(server, query, missing)) {
     if (batch.size) query.set("issues", [...batch].join(","));
     else query.set("issueStatuses", "OPEN,CONFIRMED");
     const queryPages: Record<string, unknown>[] = [];
     for (let index = 1; ; index++) {
       options.signal?.throwIfAborted();
       query.set("p", String(index));
-      const page = await sonar(["api", "get", `/api/issues/search?${query}`]);
+      const page = await get(issueSearchPath, query);
       const issues = array(page["issues"], "Sonar issues");
       const paging = record(page["paging"], "Sonar paging");
       const size = paging["pageSize"],
@@ -521,8 +505,7 @@ export async function collectSonarIssues(
         missing.delete(key);
       }
     }
-    pages.push(...queryPages);
-    queryPageCounts.push(queryPages.length);
+    queries.push(queryPages);
   }
   if (missing.size)
     throw new CodexSecurityError(
@@ -531,7 +514,7 @@ export async function collectSonarIssues(
   // Keep native paths when a newer analysis may have changed their repository base during collection.
   const latest =
     analysis && branch !== undefined
-      ? await latestAnalysisBase(sonar, project, branch, options.signal)
+      ? await latestAnalysisBase(get, project, branch, options.signal)
       : undefined;
   const projectBase =
     analysis && latest?.key === analysis.key && latest.path === analysis.path
@@ -551,7 +534,9 @@ export async function collectSonarIssues(
     pullRequest,
     repositoryUrl,
     projectBase,
-    pages,
-    ...(queryPageCounts.length > 1 ? { queryPageCounts } : {}),
+    pages: queries.flat(),
+    ...(queries.length > 1
+      ? { queryPageCounts: queries.map((pages) => pages.length) }
+      : {}),
   };
 }

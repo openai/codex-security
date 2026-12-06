@@ -28,6 +28,9 @@ try {
   server.close();
 }
 
+execFileSync("mkfifo", ["queue"]);
+await expectSpecialFile("queue");
+
 if (process.platform === "linux") {
   // A descriptor label or a decoded byte name can also name an ordinary file.
   const label = await readlink("/proc/self/fd/0");
@@ -36,7 +39,6 @@ if (process.platform === "linux") {
   await expectSpecialFile("input-link");
 
   const fifo = Buffer.concat([Buffer.from("doc-"), Buffer.from([0xff])]);
-  execFileSync("mkfifo", ["queue"]);
   await rename("queue", fifo);
   await symlink(fifo, "queue-link");
   const ordinary = "doc-\uFFFD";
