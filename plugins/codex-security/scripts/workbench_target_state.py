@@ -10,6 +10,7 @@ import platform
 import re
 import sqlite3
 import stat
+import struct
 import sys
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
@@ -197,48 +198,32 @@ def _linux_repository_birth_time_ns(path: str) -> int | None:
     return birth_time_ns if birth_time_ns > 0 else None
 
 
-class _DarwinAttrList(ctypes.Structure):
-    # struct attrlist in Darwin's <sys/attr.h>.
-    _fields_ = (
-        ("bitmapcount", ctypes.c_uint16),
-        ("reserved", ctypes.c_uint16),
-        ("commonattr", ctypes.c_uint32),
-        ("volattr", ctypes.c_uint32),
-        ("dirattr", ctypes.c_uint32),
-        ("fileattr", ctypes.c_uint32),
-        ("forkattr", ctypes.c_uint32),
-    )
-
-
-class _DarwinVolumeUUID(ctypes.Structure):
-    _fields_ = (("length", ctypes.c_uint32), ("uuid", ctypes.c_ubyte * 16))
+def repository_volume_uuid(path: Path | str) -> str | None:
+    return _darwin_volume_uuid(Path(path)) if sys.platform == "darwin" else None
 
 
 def _darwin_volume_uuid(path: Path) -> str | None:
-    """Read the UUID of the volume containing path using getattrlist(2)."""
-    attr_vol_info = 0x80000000
-    attr_vol_uuid = 0x00040000
-    attributes = _DarwinAttrList(bitmapcount=5, volattr=attr_vol_info | attr_vol_uuid)
-    result = _DarwinVolumeUUID()
-    size = ctypes.sizeof(result)
+    """Read the containing volume's UUID using Darwin's getattrlist(2)."""
+    # struct attrlist has a count, reserved field, and five 32-bit attribute masks.
+    volume_attributes = 0x80000000 | 0x00040000  # ATTR_VOL_INFO | ATTR_VOL_UUID
+    attributes = struct.pack("=HH5I", 5, 0, 0, volume_attributes, 0, 0, 0)
+    response = struct.Struct("=I16s")  # total length, followed by the UUID
+    result = ctypes.create_string_buffer(response.size)
     try:
         getattrlist = ctypes.CDLL(None).getattrlist
         getattrlist.argtypes = (
             ctypes.c_char_p,
-            ctypes.POINTER(_DarwinAttrList),
+            ctypes.c_char_p,
             ctypes.c_void_p,
             ctypes.c_size_t,
             ctypes.c_ulong,
         )
-        getattrlist.restype = ctypes.c_int
-        status = getattrlist(
-            os.fsencode(path), ctypes.byref(attributes), ctypes.byref(result), size, 0
-        )
+        if getattrlist(os.fsencode(path), attributes, result, response.size, 0) != 0:
+            return None
     except (AttributeError, OSError):
         return None
-    if status != 0 or result.length != size or not any(result.uuid):
-        return None
-    return bytes(result.uuid).hex()
+    length, uuid = response.unpack(result)
+    return uuid.hex() if length == response.size and any(uuid) else None
 
 
 def _repository_birth_time_ns(path: str, metadata: os.stat_result) -> int | None:
@@ -520,7 +505,7 @@ def _inspect_repository_target(
         if saved_devices
         else _repository_identity_details(target)
     )
-    volume_uuid = _darwin_volume_uuid(target) if sys.platform == "darwin" else None
+    volume_uuid = repository_volume_uuid(target)
     historical_scan = False
     recorded_owner = False
     malformed_owner = False

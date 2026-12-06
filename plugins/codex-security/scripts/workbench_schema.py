@@ -132,7 +132,7 @@ def apply_migrations(
                     connection.execute(statement)
                 if version == 38:
                     migrate_finding_workflow_results(connection)
-                elif (version, sys.platform) in ((68, "linux"), (83, "darwin")):
+                elif (version, sys.platform) in ((68, "linux"), (91, "darwin")):
                     from workbench_target_state import upgrade_repository_generations
 
                     upgrade_repository_generations(connection)

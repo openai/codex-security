@@ -37,6 +37,7 @@ from workbench_target_state import (
     RepositoryIdentityCache,
     _timestamp_ns,
     repository_relative_path,
+    repository_volume_uuid,
     same_repository_worktree,
     scan_repository_generation,
 )
@@ -176,12 +177,16 @@ def cli_scan_resume(
             raise SystemExit(
                 "Cannot resume: the original checkout is missing or was replaced."
             ) from exc
-        if scan_target_identity(
+        revision, digest, device, inode = scan_target_identity(
             repository, None, expected_digest=scan["target_snapshot_digest"]
-        ) != (
+        )
+        expected_device = scan["target_device"]
+        if "target_volume_uuid" in scan.keys() and scan["target_volume_uuid"] is not None:
+            device, expected_device = repository_volume_uuid(repository), scan["target_volume_uuid"]
+        if (revision, digest, device, inode) != (
             scan["target_revision"],
             scan["target_snapshot_digest"],
-            scan["target_device"],
+            expected_device,
             scan["target_inode"],
         ):
             raise SystemExit("Cannot resume: the original checkout revision or contents changed.")

@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import os
+import plistlib
 import shutil
 import sqlite3
 import subprocess
@@ -2183,6 +2184,39 @@ def change_repository_metadata(
     monkeypatch.setattr(target_state.os, "statvfs", filesystem, raising=False)
     monkeypatch.setattr(target_state, "_darwin_volume_uuid", volume_uuid)
     monkeypatch.setattr(target_state, "_repository_birth_time_ns", birth)
+
+
+@pytest.mark.native_macos
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin getattrlist")
+def test_darwin_volume_uuid_matches_diskutil_for_nested_path(workbench_api, tmp_path):
+    import workbench_target_state as state
+
+    volume = Path("/System/Volumes/Data")
+    if not volume.is_dir():
+        pytest.skip("requires the macOS Data volume")
+    info = plistlib.loads(subprocess.check_output(["/usr/sbin/diskutil", "info", "-plist", volume]))
+    assert state._darwin_volume_uuid(volume / "Users") == uuid.UUID(info["VolumeUUID"]).hex
+    assert state._darwin_volume_uuid(tmp_path / "missing") is None
+
+
+@pytest.mark.native_macos
+def test_cli_resume_checks_the_recorded_volume_after_a_remount(tmp_path, monkeypatch):
+    import workbench_scan_history as history
+
+    _, linked, _ = linked_checkouts(tmp_path)
+    state = tmp_path / "state"
+    scan_id = create_cli_scan(state, tmp_path / "results", linked, complete=False)["scanId"]
+    scan_command(state, "set-scan-thread", scan_id, "--thread-id", "original-thread")
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        db.execute(
+            "UPDATE scans SET target_device=target_device+1, target_volume_uuid=?", ("ab" * 16,)
+        )
+    monkeypatch.setattr(history, "repository_volume_uuid", lambda path: "ab" * 16)
+    resume = partial(call_workbench, state, "get-cli-scan-resume", "--scan-id", scan_id)
+    assert resume()["threadId"] == "original-thread"
+    monkeypatch.setattr(history, "repository_volume_uuid", lambda path: "cd" * 16)
+    with pytest.raises(SystemExit, match="checkout"):
+        resume()
 
 
 @pytest.mark.native_macos

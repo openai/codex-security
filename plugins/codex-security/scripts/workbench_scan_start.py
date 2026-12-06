@@ -20,7 +20,6 @@ from typing import Any
 
 # Some plugin hosts launch Python with safe-path isolation enabled.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import workbench_target_state
 from filesystem_identity import serialize_filesystem_identity
 from finalize_scan_contract import write_scan_local_bytes
 from workbench.storage import (
@@ -36,6 +35,7 @@ from workbench_target import (
     git_revision,
     worktree_content_digest,
 )
+from workbench_target_state import repository_volume_uuid
 from workbench_validation import optional_text, read_json_object, reject_non_finite_json
 
 
@@ -441,9 +441,6 @@ def insert_running_scan(
     hosted: bool = False,
 ) -> str:
     revision = target_identity[0]
-    target_volume_uuid = None
-    if sys.platform == "darwin" and repository_generation is not None:
-        target_volume_uuid = workbench_target_state._darwin_volume_uuid(target)
     native_scan = scan_dir is None
     user_context = optional_text(workspace["user_context"])
     try:
@@ -476,7 +473,7 @@ def insert_running_scan(
             repository_generation,
             str(target),
             *target_identity,
-            target_volume_uuid,
+            repository_volume_uuid(target) if repository_generation else None,
             json.dumps(source_scopes, allow_nan=False, separators=(",", ":"), sort_keys=True),
             scope,
             workspace["default_mode"],

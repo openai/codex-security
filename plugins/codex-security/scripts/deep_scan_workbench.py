@@ -26,7 +26,7 @@ from workbench.storage import (
 )
 from workbench_constants import PHASES
 from workbench_source_scopes import capture_source_scopes
-from workbench_target_state import require_scan_checkout_owner
+from workbench_target_state import repository_volume_uuid, require_scan_checkout_owner
 from workbench_validation import (
     optional_text,
     reject_non_finite_json,
@@ -662,7 +662,8 @@ def terminal_deep_scan_for_target_snapshot(
             AND scans.recipe_json IS NULL
             AND scans.target_revision = ?
             AND scans.target_snapshot_digest = ?
-            AND scans.target_device = ?
+            AND (scans.target_volume_uuid = ?
+                 OR (scans.target_volume_uuid IS NULL AND scans.target_device = ?))
             AND scans.target_inode = ?
             AND scans.handoff_status = 'delivered'
             AND scans.handoff_claim_token IS NULL
@@ -686,6 +687,7 @@ def terminal_deep_scan_for_target_snapshot(
             project_path,
             revision,
             snapshot_digest,
+            repository_volume_uuid(target_path),
             target_device,
             target_inode,
             thread_id,

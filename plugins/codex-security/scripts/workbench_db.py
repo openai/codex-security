@@ -154,6 +154,7 @@ from workbench_target_state import (
     backfill_security_targets,
     ensure_security_target,
     register_security_target,
+    repository_volume_uuid,
     require_scan_checkout_owner,
 )
 from workbench_validation import (
@@ -943,7 +944,9 @@ def _start_prompt_driven_scan(
                     AND workspaces.diff_target_kind IS ? AND workspaces.diff_base_revision IS ?
                     AND workspaces.diff_head_revision IS ? AND workspaces.diff_content_digest IS ?
                     AND workspaces.submitted = 1 AND scans.target_revision = ?
-                    AND scans.target_snapshot_digest IS ? AND scans.target_device = ?
+                    AND scans.target_snapshot_digest IS ?
+                    AND (scans.target_volume_uuid = ?
+                         OR (scans.target_volume_uuid IS NULL AND scans.target_device = ?))
                     AND scans.target_inode = ? AND scans.status = 'running'
                     AND scans.handoff_status = 'delivered'
                     AND (
@@ -963,7 +966,9 @@ def _start_prompt_driven_scan(
                     user_context,
                     target_summary,
                     *diff_identity,
-                    *target_identity,
+                    *target_identity[:2],
+                    repository_volume_uuid(target_path),
+                    *target_identity[2:],
                     int(headless_standard),
                     int(headless_standard),
                 ),

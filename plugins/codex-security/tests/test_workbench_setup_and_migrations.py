@@ -2255,3 +2255,15 @@ def test_current_database_does_not_inspect_historical_git_paths(monkeypatch):
         db.execute("PRAGMA query_only=ON")
         apply_migrations(db)
         assert db.execute("SELECT target_id FROM workspaces").fetchone()[0] == "bound"
+
+
+def test_macos_generation_preview_keeps_its_original_timestamp():
+    with historical_database(83) as db:
+        name = "stabilize macOS repository generations"
+        apply_historical_migrations(
+            db, [(83, name, "ALTER TABLE scans ADD COLUMN target_volume_uuid TEXT;")], "preview"
+        )
+        apply_migrations(db)
+        apply_migrations(db)
+        row = db.execute("SELECT version, applied_at FROM schema_migrations WHERE name=?", (name,))
+        assert [tuple(item) for item in row] == [(91, "preview")]
