@@ -25,6 +25,7 @@ import {
   rm,
   stat,
   writeFile,
+  type FileHandle,
 } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -128,7 +129,7 @@ import {
 } from "./scan-logs.js";
 import { compareTimestamps } from "./timestamps.js";
 import {
-  rolloutDirectoryIdentity,
+  pinRolloutDirectory,
   writeRolloutSessionIndex,
 } from "./rollout-session-index.js";
 import {
@@ -2300,6 +2301,7 @@ export class CodexSecurity {
     };
     let turnEndedAt: string | undefined;
     let saveRollouts: ((savedScan: unknown) => Promise<void>) | undefined;
+    let pinnedDirectory: FileHandle | undefined;
     let rolloutSessionIndexPath: string | undefined;
     let completionCost: ScanCost | ReturnType<typeof measuredScanCost> = null;
     let validationThreadId: string | undefined;
@@ -2993,6 +2995,10 @@ export class CodexSecurity {
             });
       // The registered recipe now owns the private snapshot, including after completion.
       savedProviderProfile = undefined;
+      if (this.#dependencies.hostedScan === undefined)
+        pinnedDirectory = await pinRolloutDirectory(scanDir).catch(
+          () => undefined,
+        );
       const registeredScanId = registration["scanId"];
       let timeBudgetStartedAt: string | undefined;
       const resumeThreadId =
@@ -3095,10 +3101,7 @@ export class CodexSecurity {
         );
       }
       const scanId = registeredScanId;
-      const rolloutIdentity =
-        this.#dependencies.hostedScan === undefined
-          ? await rolloutDirectoryIdentity(scanDir).catch(() => undefined)
-          : undefined;
+
       const workerReceipts =
         mode === "deep"
           ? {
@@ -3714,7 +3717,8 @@ export class CodexSecurity {
           : isRecord(registration["lifecycle"])
             ? registration["lifecycle"]["startedAt"]
             : registration["startedAt"];
-      if (rolloutIdentity !== undefined && typeof startedAt === "string") {
+      if (pinnedDirectory && typeof startedAt === "string") {
+        const expectedDirectory = pinnedDirectory;
         saveRollouts = async (savedScan) => {
           saveRollouts = undefined;
           const saved =
@@ -3771,7 +3775,7 @@ export class CodexSecurity {
             });
             if (sessions.length > 0) {
               rolloutSessionIndexPath = await writeRolloutSessionIndex({
-                expectedDirectory: rolloutIdentity,
+                expectedDirectory,
                 stateDirectory,
                 startedAt,
                 scanDir,
@@ -4561,6 +4565,7 @@ export class CodexSecurity {
             ? undefined
             : cleanupSdkDirectory(stagedPluginDirectory),
           savedProviderProfile?.cleanup(),
+          pinnedDirectory?.close(),
         ])) {
           if (cleanup.status === "rejected") {
             warnCleanupFailed(options, cleanup.reason);

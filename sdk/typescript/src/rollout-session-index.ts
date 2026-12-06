@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -145,13 +146,15 @@ async function writeSegment(
   }
 }
 
-export async function rolloutDirectoryIdentity(
-  scanDir: string,
-): Promise<string> {
-  const directory = await lstat(scanDir, { bigint: true });
-  if (!directory.isDirectory() || directory.ino === 0n)
-    throw new CodexSecurityError("Cannot identify the scan output directory.");
-  return `${directory.dev}:${directory.ino}`;
+// Hold an open handle from registration to publication. Otherwise deletion
+// and recreation can recycle the very inode the publisher must check.
+export function pinRolloutDirectory(scanDir: string) {
+  return open(
+    scanDir,
+    constants.O_RDONLY |
+      (constants.O_DIRECTORY ?? 0) |
+      (constants.O_NOFOLLOW ?? 0),
+  );
 }
 
 export async function writeRolloutSessionIndex(options: {
@@ -160,15 +163,22 @@ export async function writeRolloutSessionIndex(options: {
   startedAt: string;
   rootThreadIds: readonly string[];
   sessions: readonly ScanRolloutSession[];
-  expectedDirectory?: string;
+  expectedDirectory?: FileHandle;
   stateDirectory?: string;
   retainEvents?: boolean;
   signal?: AbortSignal;
   onWarning?: (message: string) => void;
 }): Promise<string> {
   const { scanDir, scanId, rootThreadIds, sessions } = options;
-  const identity =
-    options.expectedDirectory ?? (await rolloutDirectoryIdentity(scanDir));
+  await using local = options.expectedDirectory
+    ? undefined
+    : await pinRolloutDirectory(scanDir);
+  const directory = await (options.expectedDirectory ?? local!).stat({
+    bigint: true,
+  });
+  if (!directory.isDirectory() || directory.ino === 0n)
+    throw new CodexSecurityError("Cannot identify the scan output directory.");
+  const identity = `${directory.dev}:${directory.ino}`;
   const root = await validatePreparedOutputDir(
     resolve(scanDir),
     undefined,

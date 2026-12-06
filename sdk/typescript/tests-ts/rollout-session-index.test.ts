@@ -4,6 +4,7 @@ import {
   readFile,
   readdir,
   rename,
+  rmdir,
   stat,
   symlink,
   writeFile,
@@ -11,7 +12,7 @@ import {
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
   readRolloutSessionIndex,
-  rolloutDirectoryIdentity,
+  pinRolloutDirectory,
   writeRolloutSessionIndex,
 } from "../src/rollout-session-index.js";
 import { prepareScanRegistrationOutput } from "../src/runtime.js";
@@ -183,8 +184,11 @@ test("a stale exporter leaves an empty replacement available for scan registrati
   const root = await temporaryDirectory();
   const scanDir = join(root, "scan");
   await mkdir(scanDir, { mode: 0o700 });
-  const expectedDirectory = await rolloutDirectoryIdentity(scanDir);
-  await rename(scanDir, join(root, "archived-scan"));
+  await using expectedDirectory = await pinRolloutDirectory(scanDir);
+  // Some filesystems immediately reuse a deleted directory's inode.
+  if (process.platform === "win32")
+    await rename(scanDir, join(root, "archived-scan"));
+  else await rmdir(scanDir);
   await prepareScanRegistrationOutput(scanDir, "new-scan");
 
   await expect(
