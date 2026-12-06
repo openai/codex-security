@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { copyFile, lstat, mkdir, rename, rm } from "node:fs/promises";
+import { copyFile, lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import {
   requirePrivateOutputDirectory,
@@ -10,7 +10,10 @@ import {
 // The OS pins the child's working directory at launch. Relative writes continue
 // to address that directory after an archive, even when its old name is reused.
 const [, , expected, stage] = process.argv;
-const root = await lstat(".", { bigint: true });
+// Match the parent’s handle lookup. Windows path and handle lookups can
+// report different volume serial widths for the same directory.
+const cwd = await open(".", constants.O_RDONLY);
+const root = await cwd.stat({ bigint: true }).finally(() => cwd.close());
 if (`${root.dev}-${root.ino}` !== expected)
   throw new Error(
     "The scan output directory changed before rollout publication.",
