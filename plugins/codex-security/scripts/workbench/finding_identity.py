@@ -208,6 +208,14 @@ def bind_saved_candidate_identities(
                 if not candidate or len(rows) < 2:
                     continue
                 explicit = []
+            annotations = {
+                _encoded(value)
+                for _, row in rows
+                if (value := row["provenance"].get("workerId")) is not None
+                and not isinstance(value, str)
+            }
+            if len(annotations) > 1:
+                continue
             if (conflicting or not candidate) and not contents_agree(rows):
                 continue
             known = [(index, raw) for index, raw in rows if _identity_candidate(raw) == candidate]

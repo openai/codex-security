@@ -3448,6 +3448,15 @@ function coalesceCandidateObservations(
         selected = anonymous;
         explicit = [];
       }
+      // A single opaque worker annotation may accompany an upgraded report.
+      // Different annotations leave the correspondence between siblings ambiguous.
+      const annotations = selected
+        .map((i) => raw[i]!.provenance.workerId)
+        .filter((value) => value != null && typeof value !== "string");
+      if (
+        annotations.some((value) => !isDeepStrictEqual(value, annotations[0]))
+      )
+        continue;
       const first = selected[0]!;
       if (
         (!candidate || selected !== indexes) &&
