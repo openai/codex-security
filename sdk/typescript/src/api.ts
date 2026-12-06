@@ -3748,23 +3748,24 @@ export class CodexSecurity {
         model,
         pricingContext,
         onTurnStatus: (status, message) => {
-          if (status === "completed") {
-            scanTurnStatus = status;
-            return;
-          }
-          // A refusal can close the stream on error before turn.failed.
+          // The stream can close on a refusal before emitting turn.failed.
           if (
             !hosted &&
             mode === "standard" &&
             isNativePolicyRefusal(message)
           ) {
             runPostScan = null;
-          } else if (status === "error") {
-            return;
+            status = "failed";
           }
-          scanTurnStatus = "failed";
+          if (status === "error") return;
+          scanTurnStatus = status;
           // A later caller abort during iterator cleanup cannot undo a reported failure.
-          if (!hosted && !directDeepScan && !signal.aborted) {
+          if (
+            status === "failed" &&
+            !hosted &&
+            !directDeepScan &&
+            !signal.aborted
+          ) {
             nativeTurnFailure = message;
             if (this.#operationTelemetry !== null)
               this.#operationTelemetry.nativeTurnFailed = true;

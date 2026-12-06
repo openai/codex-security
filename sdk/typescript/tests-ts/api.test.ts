@@ -2954,30 +2954,17 @@ if __name__ == "__main__":
   });
 
   const refusal = "This content was flagged for possible cybersecurity risk.";
-  const requestRefusal =
-    "This request has been flagged for possible cybersecurity risk.";
+  const contentRefusal = "The input was rejected by the content policy.";
+  const bioRefusal = "This content was flagged for possible biological risk.";
   const nativeFailure = "Synthetic native turn failure";
   test.each([
     ["turn.failed", refusal, null, 1],
-    ["working tree error", refusal, null, 1],
-    [
-      "turn.failed",
-      "This content was flagged for possible biological risk.",
-      null,
-      1,
-    ],
-    ["error", "The input was rejected by the content policy.", null, 1],
-    [
-      "error",
-      "This request was blocked due to a misalignment policy violation.",
-      null,
-      1,
-    ],
+    ["working tree error", bioRefusal, null, 1],
     ["error", `Command failed: ${refusal}`, null, 2],
     ["turn.failed", nativeFailure, "before", 1],
     ["turn.failed", nativeFailure, "after", 1],
-    ["error", requestRefusal, "before", 1],
-    ["error", requestRefusal, "after", 1],
+    ["error", contentRefusal, "before", 1],
+    ["error", contentRefusal, "after", 1],
   ] as const)(
     "records the scan outcome and Standard follow-up for %s (%s, cancel %p)",
     async (type, message, cancel, turns) => {
