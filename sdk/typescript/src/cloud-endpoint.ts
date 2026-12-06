@@ -36,11 +36,9 @@ export function cloudFindingsUrl(
   return url.href;
 }
 
-function parseCloudApiUrl(value: string, variable: string): URL {
-  let url: URL;
-  try {
-    url = new URL(value.trim());
-  } catch {
+function parseCloudApiUrl(value: string, variable: string): string {
+  const url = URL.parse(value.trim());
+  if (!url) {
     throw new CodexSecurityError(
       `${variable} must be an absolute HTTP(S) Cloud API URL.`,
     );
@@ -49,8 +47,7 @@ function parseCloudApiUrl(value: string, variable: string): URL {
     !["https:", "http:"].includes(url.protocol) ||
     url.username ||
     url.password ||
-    url.search ||
-    url.hash
+    /[?#]/u.test(url.href)
   )
     throw new CodexSecurityError(
       `${variable} must be an HTTP(S) Cloud API URL without credentials, a query, or a fragment.`,
@@ -64,25 +61,23 @@ function parseCloudApiUrl(value: string, variable: string): URL {
     throw new CodexSecurityError(
       `${variable} requires HTTPS for remote Cloud APIs; HTTP is supported only for loopback development.`,
     );
-  return url;
+  return url.href;
 }
 
 /** Resolve the deployment once so discovery, writes, and retries share a host. */
 export function cloudBaseUrl(environment: NodeJS.ProcessEnv): string {
   const configured = environment["CODEX_SECURITY_CLOUD_BASE_URL"];
   if (configured === undefined) return DEFAULT_CLOUD_BASE_URL;
-  return parseCloudApiUrl(
-    configured,
-    "CODEX_SECURITY_CLOUD_BASE_URL",
-  ).href.replace(/\/+$/u, "");
+  return parseCloudApiUrl(configured, "CODEX_SECURITY_CLOUD_BASE_URL").replace(
+    /\/+$/u,
+    "",
+  );
 }
 
 /** Native scan publishing; the legacy publish URL must satisfy the same transport rules. */
 export function cloudPublishUrl(environment: NodeJS.ProcessEnv): string {
   const configured = environment["CODEX_SECURITY_CLOUD_PUBLISH_URL"]?.trim();
-  if (configured !== undefined && configured !== "") {
-    parseCloudApiUrl(configured, "CODEX_SECURITY_CLOUD_PUBLISH_URL");
-    return configured;
-  }
+  if (configured)
+    return parseCloudApiUrl(configured, "CODEX_SECURITY_CLOUD_PUBLISH_URL");
   return `${cloudBaseUrl(environment)}/cli/findings`;
 }

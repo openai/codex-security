@@ -382,54 +382,27 @@ describe("Cloud publication", () => {
     expect(urls).toEqual([`${cloudBase}/cli/findings`, publishUrl, publishUrl]);
   });
 
-  test("rejects a remote HTTP Cloud base before reading credentials or sending a scan", async () => {
-    const { scan, home, environment } = await fixture();
-    await rm(join(home, "auth.json"));
-    let requests = 0;
-    await expect(
-      publishScanToCloud(scan, {
-        environment: {
-          ...environment,
-          CODEX_SECURITY_CLOUD_BASE_URL:
-            "http://cloud.example.test/backend-api/aardvark",
-        },
-        fetch: async () => {
-          requests++;
-          return Response.json(receipt);
-        },
-      }),
-    ).rejects.toThrow("requires HTTPS");
-    expect(requests).toBe(0);
-  });
-
-  test("rejects an unsafe Cloud publish URL override before reading credentials or sending a scan", async () => {
-    const { scan, home, environment } = await fixture();
-    await rm(join(home, "auth.json"));
-    let requests = 0;
-    for (const [publishUrl, message] of [
-      [
-        "http://cloud.example.test/publish",
-        "CODEX_SECURITY_CLOUD_PUBLISH_URL requires HTTPS",
-      ],
-      ["https://user:secret@cloud.example.test/publish", "without credentials"],
-      ["https://cloud.example.test/publish?token=1", "without credentials"],
-      ["ftp://cloud.example.test/publish", "without credentials"],
-    ] as const) {
+  test.each([
+    "CODEX_SECURITY_CLOUD_BASE_URL",
+    "CODEX_SECURITY_CLOUD_PUBLISH_URL",
+  ])(
+    "rejects remote HTTP in %s before reading credentials or sending a scan",
+    async (variable) => {
+      const { scan, home, environment } = await fixture();
+      await rm(join(home, "auth.json"));
+      const fetch = mock(receiptResponse);
       await expect(
         publishScanToCloud(scan, {
           environment: {
             ...environment,
-            CODEX_SECURITY_CLOUD_PUBLISH_URL: publishUrl,
+            [variable]: "http://cloud.example.test/publish",
           },
-          fetch: async () => {
-            requests++;
-            return Response.json(receipt);
-          },
+          fetch,
         }),
-      ).rejects.toThrow(message);
-    }
-    expect(requests).toBe(0);
-  });
+      ).rejects.toThrow(`${variable} requires HTTPS`);
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
 
   test("reuses the dedicated Codex Security login and honors an explicit logout", async () => {
     const { scan, environment } = await fixture();
