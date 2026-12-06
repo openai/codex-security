@@ -431,6 +431,7 @@ export function completePatch(
         {
           occurrenceId: finding.occurrenceId,
           status: "verified",
+          credentialRevocationPending: false,
           files: [finding.locations[0]!.path],
           verification: "Focused checks pass.",
           ...patch,

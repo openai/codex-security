@@ -606,6 +606,7 @@ lines.on("line", (line) => {
                 occurrenceId: "occ_1",
                 status: "verified",
                 files: ["app.ts"],
+                credentialRevocationPending: false,
                 verification: "The checks pass.",
               },
             ],
