@@ -17,7 +17,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import ExitStack, closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path, PurePosixPath
@@ -66,7 +66,6 @@ from workbench_cli import parse_args
 from workbench_constants import (
     ARTIFACTS,
     CLAIM_LEASE_SECONDS,
-    DELIVERED_ACTION_LEASE_SECONDS,
     FINDING_ABSOLUTE_PATH_BYTES,
     FINDING_LEVEL_BYTES,
     FINDING_LOCATION_ORDER_SQL,
@@ -131,10 +130,8 @@ from workbench_target import (
     clean_worktree_content_digest,
     copy_directory_excluding,
     copy_git_worktree_files,
-    diff_scope_file_count,
     diff_snapshot_digest,
     directory_content_digest,
-    directory_snapshot_regular_file_count,
     git_command,
     git_output,
     git_revision,
@@ -149,7 +146,6 @@ from workbench_target import (
     restore_directory_junctions,
     scan_target_warning,
     scoped_git_discovery,
-    scoped_regular_file_count,
     worktree_content_digest,
     worktree_content_digest_for_context,
 )
@@ -699,17 +695,6 @@ def scan_target_root(scan_root: str | None, target: Path) -> Path:
     return target_root
 
 
-def scan_scope_file_count(
-    target: Path, paths: list[str], diff_target: dict[str, str] | None
-) -> int | None:
-    if diff_target is not None:
-        return diff_scope_file_count(target, diff_target)
-    return sum(
-        1 if (target / path).is_file() else directory_snapshot_regular_file_count(target / path)
-        for path in paths
-    )
-
-
 def require_working_tree_unchanged(target: Path, diff_target: dict[str, str] | None) -> None:
     if (
         diff_target is not None
@@ -792,7 +777,6 @@ def start_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict
         )
         if diff_target is not None and not target_summary:
             target_summary = diff_target_summary(diff_target)
-        scope_file_count = scan_scope_file_count(target, [scope], diff_target)
         target_identity = scan_target_identity(
             target,
             diff_target,
@@ -862,7 +846,6 @@ def start_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict
             source_scopes=source_scopes,
             target_root=target_root,
             target_summary=target_summary,
-            scope_file_count=scope_file_count,
             timestamp=timestamp,
             model=args.model,
             reasoning_effort=args.reasoning_effort,
@@ -908,7 +891,6 @@ def _start_prompt_driven_scan(
     target_summary = optional_text(args.target_summary, maximum=2400)
     if diff_target is not None and not target_summary:
         target_summary = diff_target_summary(diff_target)
-    scope_file_count = scan_scope_file_count(target, [scope], diff_target)
     diff_identity = scan_diff_identity(diff_target)
     target_identity = scan_target_identity(target, diff_target)
     source_scopes = capture_source_scopes(
@@ -1045,7 +1027,6 @@ def _start_prompt_driven_scan(
                 source_scopes=source_scopes,
                 target_root=target_root,
                 target_summary=target_summary,
-                scope_file_count=scope_file_count,
                 timestamp=timestamp,
                 handoff_status="delivered",
                 model=args.model,
@@ -1335,18 +1316,15 @@ def complete_scan_locked(
                 f"{', '.join(missing_drafts)}. Check that the scan agent can run shell "
                 "commands and write to the scan directory before retrying."
             )
-    merge_parent_draft = (
-        scan["mode"] != "deep" and current_manifest_path is not None and not already_sealed
-    )
     wrote = False
     try:
-        with (
-            saved_results.preserve_parent_head_on_error(scan_dir)
-            if merge_parent_draft
-            else nullcontext()
-        ):
-            draft_documents = (
-                saved_results.merge_saved_results(
+        with ExitStack() as preparation:
+            draft_documents = None
+            if scan["mode"] != "deep" and current_manifest_path is not None and not already_sealed:
+                created_paths = preparation.enter_context(
+                    saved_results.discard_rejected_checkpoints(scan_dir)
+                )
+                draft_documents = saved_results.merge_saved_results(
                     scan_dir,
                     scan["id"],
                     completion_binding,
@@ -1355,10 +1333,8 @@ def complete_scan_locked(
                     stopped=False,
                     scan_mode=scan["mode"],
                     reason="",
+                    created_paths=created_paths,
                 )
-                if merge_parent_draft
-                else None
-            )
             completion_manifest = draft_documents[0] if draft_documents else current_manifest
             if (
                 completion_manifest is not None
@@ -1649,20 +1625,6 @@ def register_cli_scan(
         paths or ["."],
         diff_target_kind=diff_target["kind"] if diff_target is not None else None,
     )
-    exclusions = recipe.get("excludePaths", [])
-    scope_file_count = (
-        (
-            diff_scope_file_count(repository, diff_target, exclusions)
-            if diff_target is not None
-            else scoped_regular_file_count(repository, paths or ["."], exclusions)
-        )
-        if exclusions
-        else (
-            scoped_regular_file_count(repository, paths)
-            if mode == "standard" and len(paths) > 1
-            else scan_scope_file_count(repository, paths or ["."], diff_target)
-        )
-    )
     require_working_tree_unchanged(repository, diff_target)
     parent_scan_id = (
         require_uuid(args.parent_scan_id, "parent-scan-id")
@@ -1754,7 +1716,6 @@ def register_cli_scan(
                 source_scopes=source_scopes,
                 target_root=scan_dir.parent,
                 target_summary=None,
-                scope_file_count=scope_file_count,
                 timestamp=timestamp,
                 handoff_status="delivered",
                 scan_dir=scan_dir,
@@ -1803,7 +1764,7 @@ def register_cli_scan(
         ),
         "scanDir": str(scan_dir),
         "scanId": scan_id,
-        "scopeFileCount": scope_file_count,
+        "scopeFileCount": None,
         "targetId": target_id,
         "targetRevision": scan["target_revision"],
     }
@@ -1952,26 +1913,14 @@ def request_finding_remediation(
         occurrence = require_occurrence(connection, args.occurrence_id)
         require_finding_open(connection, occurrence["id"])
         scan = require_scan(connection, occurrence["scan_id"])
-        existing = connection.execute(
-            "SELECT * FROM finding_remediation_attempts WHERE request_id = ?",
-            (request_id,),
-        ).fetchone()
-        if existing is not None:
-            if existing["occurrence_id"] != occurrence["id"]:
-                raise SystemExit("This remediation request belongs to a different finding.")
+        if remediation_state.existing_request(connection, request_id, occurrence) is not None:
             return scan_context(connection, occurrence["scan_id"])
         base_revision, base_content_digest = remediation_checkout_snapshot(scan)
         connection.execute("BEGIN IMMEDIATE")
         timestamp = now()
         occurrence = require_occurrence(connection, args.occurrence_id)
         require_finding_open(connection, occurrence["id"])
-        existing = connection.execute(
-            "SELECT * FROM finding_remediation_attempts WHERE request_id = ?",
-            (request_id,),
-        ).fetchone()
-        if existing is not None:
-            if existing["occurrence_id"] != occurrence["id"]:
-                raise SystemExit("This remediation request belongs to a different finding.")
+        if remediation_state.existing_request(connection, request_id, occurrence) is not None:
             connection.commit()
             return scan_context(connection, occurrence["scan_id"])
         latest = remediation_state.latest_attempt(connection, occurrence["id"])
@@ -1986,22 +1935,12 @@ def request_finding_remediation(
                 raise SystemExit(
                     "Finish or retry the active remediation operation before regenerating."
                 )
-            if latest["state"] == "failed" and latest["pending_action"] is not None:
+            if latest["pending_action"] is not None or latest["state"] in {"generated", "applied"}:
                 connection.execute(
                     """
                     UPDATE finding_remediation_attempts
-                    SET pending_action = NULL, pending_action_claimed_at = NULL,
-                        pending_action_claim_token = NULL,
-                        pending_action_delivered_at = NULL, updated_at = ?
-                    WHERE request_id = ?
-                    """,
-                    (timestamp, latest["request_id"]),
-                )
-            if latest["state"] in {"generated", "applied"}:
-                connection.execute(
-                    """
-                    UPDATE finding_remediation_attempts
-                    SET state = 'superseded', version = version + 1,
+                    SET state = CASE WHEN state = 'failed' THEN state ELSE 'superseded' END,
+                        version = CASE WHEN state = 'failed' THEN version ELSE version + 1 END,
                         pending_action = NULL, pending_action_claimed_at = NULL,
                         pending_action_claim_token = NULL,
                         pending_action_delivered_at = NULL, updated_at = ?
@@ -2058,16 +1997,9 @@ def request_finding_remediation_action(
             raise SystemExit(
                 f"Finding remediation cannot request {args.action} from {current['state']}."
             )
-        if current["patch_path"] is None or current["patch_digest"] is None:
-            raise SystemExit(
-                "Generated remediation states require a scan-local patch path and digest."
-            )
         require_matching_patch_digest(scan, current["patch_path"], current["patch_digest"])
         require_remediation_checkout_unchanged(
-            scan,
-            current,
-            require_base_content=args.action == "apply",
-            require_applied_content=args.action == "verify",
+            scan, current, require_applied_content=args.action == "verify"
         )
         connection.execute("BEGIN IMMEDIATE")
         timestamp = now()
@@ -2111,59 +2043,28 @@ def claim_finding_remediation_resend(
         current = remediation_state.require_request(connection, request_id, occurrence)
         if current["pending_action"] is None:
             raise SystemExit("This remediation attempt does not have a pending host request.")
-        if current["pending_action_claim_token"] == action_token:
-            connection.commit()
-            result = scan_context(connection, occurrence["scan_id"])
-            result["actionToken"] = action_token
-            return result
-        delivered_at = current["pending_action_delivered_at"]
-        if delivered_at is not None:
-            updated = connection.execute(
-                """
-                UPDATE finding_remediation_attempts
-                SET pending_action_claimed_at = ?, pending_action_claim_token = ?,
-                    pending_action_delivered_at = NULL, updated_at = ?
-                WHERE request_id = ? AND occurrence_id = ? AND pending_action IS NOT NULL
-                    AND pending_action_claim_token = ? AND pending_action_delivered_at <= ?
-                """,
-                (
-                    timestamp,
-                    action_token,
-                    timestamp,
-                    request_id,
-                    occurrence["id"],
-                    current["pending_action_claim_token"],
-                    stale_claim_before(DELIVERED_ACTION_LEASE_SECONDS),
-                ),
-            )
-            unavailable = (
-                "This remediation worker is still within its execution lease. Retry later."
-            )
-        else:
-            updated = connection.execute(
-                """
-                UPDATE finding_remediation_attempts
-                SET pending_action_claimed_at = ?, pending_action_claim_token = ?,
-                    pending_action_delivered_at = NULL, updated_at = ?
-                WHERE request_id = ? AND occurrence_id = ? AND pending_action IS NOT NULL
-                    AND (
-                        pending_action_claim_token IS NULL
-                        OR pending_action_claimed_at IS NULL
-                        OR pending_action_claimed_at <= ?
+        previous_token = current["pending_action_claim_token"]
+        if previous_token != action_token:
+            # BEGIN IMMEDIATE holds the request stable through the ownership change.
+            active = remediation_state.remediation_claim_is_active(current)
+            if current["pending_action_delivered_at"] is not None:
+                if previous_token is None or active:
+                    raise SystemExit(
+                        "This remediation worker is still within its execution lease. Retry later."
                     )
+            elif current["pending_action_claimed_at"] is not None and active:
+                raise SystemExit(
+                    "This remediation host request is still owned by another panel. Retry after its lease expires."
+                )
+            connection.execute(
+                """
+                UPDATE finding_remediation_attempts
+                SET pending_action_claimed_at = ?, pending_action_claim_token = ?,
+                    pending_action_delivered_at = NULL, updated_at = ?
+                WHERE request_id = ?
                 """,
-                (
-                    timestamp,
-                    action_token,
-                    timestamp,
-                    request_id,
-                    occurrence["id"],
-                    stale_claim_before(),
-                ),
+                (timestamp, action_token, timestamp, request_id),
             )
-            unavailable = "This remediation host request is still owned by another panel. Retry after its lease expires."
-        if updated.rowcount != 1:
-            raise SystemExit(unavailable)
     result = scan_context(connection, occurrence["scan_id"])
     result["actionToken"] = action_token
     return result
@@ -2201,16 +2102,7 @@ def release_finding_remediation_claim(
     timestamp = now()
     with connection:
         occurrence = require_occurrence(connection, args.occurrence_id)
-        connection.execute(
-            """
-            UPDATE finding_remediation_attempts
-            SET pending_action_claimed_at = NULL, pending_action_claim_token = NULL,
-                pending_action_delivered_at = NULL, updated_at = ?
-            WHERE request_id = ? AND occurrence_id = ? AND pending_action IS NOT NULL
-                AND pending_action_claim_token = ?
-            """,
-            (timestamp, request_id, occurrence["id"], action_token),
-        )
+        remediation_state.release_claim(connection, request_id, occurrence, action_token, timestamp)
     return scan_context(connection, occurrence["scan_id"])
 
 
@@ -2236,39 +2128,28 @@ def set_finding_remediation(
             )
         if current["pending_action_claim_token"] != action_token:
             raise SystemExit("This remediation host request is owned by a different action token.")
-        remediation_state.require_transition(current["state"], args.state)
-        remediation_state.require_pending_action(current, args.state)
+        action = remediation_state.require_transition(current, args.state)
         patch = sys.stdin.buffer.read() if args.patch_stdin else None
         patch_path, patch_digest = remediation_state.patch_metadata(
             current, args, patch, partial(require_scan_relative_file, scan)
         )
         base_revision = optional_text(args.base_revision, maximum=512)
-        if args.state in {"generated", "applied", "verifying", "verified"}:
-            if patch_path is None or patch_digest is None:
-                raise SystemExit(
-                    "Generated remediation states require a scan-local patch path and digest."
-                )
-            if patch is None:
-                require_matching_patch_digest(scan, patch_path, patch_digest)
-        if args.state == "generated":
-            require_remediation_checkout_unchanged(scan, current, require_base_content=True)
-            if patch is not None:
-                remediation_state.require_valid_patch(Path(scan["target_path"]), patch)
-        if args.state in {"applied", "verifying", "verified"}:
-            if base_revision != current["base_revision"]:
-                raise SystemExit(
-                    "The remediation base revision changed. Regenerate the patch before applying it."
-                )
-            if args.state in {"verifying", "verified"}:
-                require_remediation_checkout_unchanged(
-                    scan,
-                    current,
-                    require_applied_content=True,
-                )
+        if action is not None and patch is None:
+            require_matching_patch_digest(scan, patch_path, patch_digest)
+        if action in {"apply", "verify"} and base_revision != current["base_revision"]:
+            raise SystemExit(
+                "The remediation base revision changed. Regenerate the patch before applying it."
+            )
+        if action in {"generate", "verify"}:
+            require_remediation_checkout_unchanged(
+                scan, current, require_applied_content=action == "verify"
+            )
+        if patch is not None:
+            remediation_state.require_valid_patch(Path(scan["target_path"]), patch)
         if args.state == "verified" and verification_summary is None:
             raise SystemExit("Verified remediation requires a verification summary.")
         applied_content_digest = current["applied_content_digest"]
-        if args.state == "applied":
+        if action == "apply":
             applied_content_digest = require_reviewed_patch_applied(
                 scan,
                 current,
@@ -2281,48 +2162,38 @@ def set_finding_remediation(
             occurrence = require_occurrence(connection, args.occurrence_id)
             require_finding_open(connection, occurrence["id"])
             replace_failure_summary = current["state"] == "failed" and args.state != "failed"
+            # Verification retains the owned claim. Failure retains the action for a retry.
             updated = connection.execute(
                 """
                 UPDATE finding_remediation_attempts
-                SET state = ?, version = version + 1, patch_path = ?, patch_digest = ?,
-                    applied_content_digest = ?,
-                    pending_action = CASE
-                        WHEN ? IN ('verifying', 'failed') THEN pending_action ELSE NULL
-                    END,
-                    pending_action_claimed_at = CASE
-                        WHEN ? = 'verifying' THEN pending_action_claimed_at ELSE NULL
-                    END,
-                    pending_action_claim_token = CASE
-                        WHEN ? = 'verifying' THEN pending_action_claim_token ELSE NULL
-                    END,
-                    pending_action_delivered_at = CASE
-                        WHEN ? = 'verifying' THEN pending_action_delivered_at ELSE NULL
-                    END,
-                    summary = CASE WHEN ? THEN ? ELSE COALESCE(?, summary) END,
-                    verification_summary = COALESCE(?, verification_summary),
-                    updated_at = ?
-                WHERE request_id = ? AND occurrence_id = ? AND version = ?
-                    AND pending_action_claim_token = ?
+                SET state = :state, version = version + 1,
+                    patch_path = :patch_path, patch_digest = :patch_digest,
+                    applied_content_digest = :applied_content_digest,
+                    pending_action = CASE WHEN :state IN ('verifying', 'failed') THEN pending_action END,
+                    (pending_action_claimed_at, pending_action_claim_token, pending_action_delivered_at) = (
+                        SELECT pending_action_claimed_at, pending_action_claim_token, pending_action_delivered_at
+                        WHERE :state = 'verifying'
+                    ),
+                    summary = CASE WHEN :replace_failure_summary THEN :summary ELSE COALESCE(:summary, summary) END,
+                    verification_summary = COALESCE(:verification_summary, verification_summary),
+                    updated_at = :timestamp
+                WHERE request_id = :request_id AND occurrence_id = :occurrence_id
+                    AND version = :expected_version AND pending_action_claim_token = :action_token
                 """,
-                (
-                    args.state,
-                    patch_path,
-                    patch_digest,
-                    applied_content_digest,
-                    args.state,
-                    args.state,
-                    args.state,
-                    args.state,
-                    replace_failure_summary,
-                    summary,
-                    summary,
-                    verification_summary,
-                    timestamp,
-                    request_id,
-                    occurrence["id"],
-                    args.expected_version,
-                    action_token,
-                ),
+                {
+                    "state": args.state,
+                    "patch_path": patch_path,
+                    "patch_digest": patch_digest,
+                    "applied_content_digest": applied_content_digest,
+                    "replace_failure_summary": replace_failure_summary,
+                    "summary": summary,
+                    "verification_summary": verification_summary,
+                    "timestamp": timestamp,
+                    "request_id": request_id,
+                    "occurrence_id": occurrence["id"],
+                    "expected_version": args.expected_version,
+                    "action_token": action_token,
+                },
             )
             if updated.rowcount != 1:
                 raise SystemExit(
@@ -2505,16 +2376,11 @@ def require_remediation_checkout_unchanged(
     scan: sqlite3.Row,
     remediation: sqlite3.Row,
     *,
-    require_applied_content: bool = False,
-    require_base_content: bool = False,
+    require_applied_content: bool,
 ) -> None:
-    expected_digest = (
-        remediation["applied_content_digest"]
-        if require_applied_content
-        else remediation["base_content_digest"]
-        if require_base_content
-        else None
-    )
+    expected_digest = remediation[
+        "applied_content_digest" if require_applied_content else "base_content_digest"
+    ]
     _, content_digest = remediation_checkout_snapshot(
         scan, expected_revision=remediation["base_revision"], expected_digest=expected_digest
     )
@@ -2536,7 +2402,11 @@ def require_scan_relative_file(scan: sqlite3.Row, value: str) -> str:
     return parsed.as_posix()
 
 
-def require_matching_patch_digest(scan: sqlite3.Row, patch_path: str, patch_digest: str) -> None:
+def require_matching_patch_digest(
+    scan: sqlite3.Row, patch_path: str | None, patch_digest: str | None
+) -> None:
+    if patch_path is None or patch_digest is None:
+        raise SystemExit("Generated remediation states require a scan-local patch path and digest.")
     if scan_local_file_digest(Path(scan["scan_dir"]), patch_path) != patch_digest:
         raise SystemExit("Patch digest does not match the scan-local patch file.")
 
