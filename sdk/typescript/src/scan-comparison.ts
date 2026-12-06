@@ -185,9 +185,7 @@ interface ReadOnlyCodex {
   };
 }
 
-export interface ReadOnlyCodexOptions {
-  /** @internal Authentication already selected by the calling scan. */
-  auth?: ScanAuthMode;
+interface ScanInferenceOptions {
   /** @internal Cyber access program already selected by the calling scan. */
   cyberAccessProgram?: CyberAccessProgram;
   config?: CodexSecurityConfig;
@@ -195,13 +193,18 @@ export interface ReadOnlyCodexOptions {
   nativeProfile?: Omit<ProviderProfile, "cleanup">;
   /** @internal Declared provider credentials restored only at model launch. */
   nativeProviderEnvironment?: Record<string, string>;
-  /** @internal */
-  codex?: ReadOnlyCodex;
   environment?: NodeJS.ProcessEnv;
   model?: string;
+  signal?: AbortSignal;
+}
+
+export interface ReadOnlyCodexOptions extends ScanInferenceOptions {
+  /** @internal Authentication already selected by the calling scan. */
+  auth?: ScanAuthMode;
+  /** @internal */
+  codex?: ReadOnlyCodex;
   /** Passed through to Codex; support depends on the runtime, model, and provider. */
   reasoningEffort?: string;
-  signal?: AbortSignal;
   workingDirectory?: string;
 }
 
@@ -211,16 +214,7 @@ export interface ScanComparisonOptions extends ReadOnlyCodexOptions {
   onProgress?: (progress: ScanComparisonProgress) => void;
 }
 
-interface CompletedScanMatchingOptions extends Pick<
-  ScanComparisonOptions,
-  | "config"
-  | "environment"
-  | "model"
-  | "signal"
-  | "nativeProfile"
-  | "nativeProviderEnvironment"
-  | "cyberAccessProgram"
-> {
+interface CompletedScanMatchingOptions extends ScanInferenceOptions {
   scanId: string;
   repository: string;
   previousFindings: readonly Record<string, unknown>[];
