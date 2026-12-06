@@ -7,9 +7,9 @@ const control = (id, outcome, step, kind='existing', basis='declared', extra={})
 test('existing controls apply by default; proposals require selection and do not mutate source', () => {
  const s={steps:[{},{}],controls:[control('proposal','blocks',1,'proposed','hypothetical'), control('bound','limits',2)]};
  const before=JSON.stringify(s);
- assert.equal(engine.resolve(s,null).stop,-1);
- assert.equal(engine.resolve(s,'proposal').stop,0);
- assert.equal(engine.resolve(s,null).stop,-1);
+ assert.equal(engine.resolve(s).stop,-1);
+ assert.equal(engine.resolve(s,{proposal:'proposal'}).stop,0);
+ assert.equal(engine.resolve(s).stop,-1);
  assert.equal(JSON.stringify(s),before);
 });
 test('barriers sort by step, receipt, then existing before proposed', () => {
@@ -17,7 +17,7 @@ test('barriers sort by step, receipt, then existing before proposed', () => {
  const arrival = control('arrival','blocks',2,'existing','declared',{arrival:true});
  const transport = control('transport','blocks',2);
  const earlier = control('earlier','blocks',1,'existing','declared',{arrival:true});
- const winner = (...controls) => engine.resolve({controls},'proposal').blocker.id;
+ const winner = (...controls) => engine.resolve({controls},{proposal:'proposal'}).blocker.id;
  assert.equal(winner(arrival, proposal), 'proposal');
  assert.equal(winner(proposal, transport), 'transport');
  assert.equal(winner(arrival, transport), 'transport');
@@ -27,15 +27,15 @@ test('a prevented consequence with continuing traffic never wins a stop, even be
  const data=control('redact','blocks',1); data.effect.traffic='continues';
  const later=control('deny','blocks',2); later.effect.arrival=true;
  const s={controls:[data,later]};
- assert.equal(engine.resolve(s,null).blocker.id,'deny');
- assert.equal(engine.resolve(s,null).stop,1);
- assert.equal(engine.resolve({controls:[data]},null).stop,-1);
+ assert.equal(engine.resolve(s).blocker.id,'deny');
+ assert.equal(engine.resolve(s).stop,1);
+ assert.equal(engine.resolve({controls:[data]}).stop,-1);
 });
 test('limiting, detective, ineffective, unknown and unmapped controls never stop a trace',()=>{
  const s={controls:['limits','detects','does-not-block','unknown'].map((outcome,i)=>control('c'+i,outcome,1))};
  s.controls.push({id:'legacy',kind:'existing',nodes:['x']});
  s.controls.push(control('unsupported','blocks',1,'existing','unverified'));
- assert.equal(engine.resolve(s,null).stop,-1);
+ assert.equal(engine.resolve(s).stop,-1);
 });
 test('barrier split follows polyline distance and orientation, including a repeated point',()=>{
  const split=engine.split([[0,0],[0,0],[100,0],[100,100]],.75);
@@ -50,25 +50,26 @@ test('source and route control scope intersect and switching clears stale select
  const proposal={...control('preview','blocks',1,'proposed','hypothetical'),sourceIds:['a']};
  const s={controls:[scoped,proposal,control('shared','limits',1)]};
  const before=JSON.stringify(s), current={control:'scoped',proposal:'preview'};
- const a={sourceId:'a',routeId:'internal'}, b={sourceId:'b',routeId:'internal'}, otherRoute={sourceId:'a',routeId:'public'};
- assert.equal(engine.resolve(s,null,a).blocker.id,'scoped');
- assert.equal(engine.resolve(s,null,b).blocker,null);
- assert.equal(engine.resolve(s,null,otherRoute).blocker,null);
- assert.equal(engine.resolve(s,null).blocker,null);
- assert.deepEqual(Array.from(engine.applicable(s,b),c=>c.id),['shared']);
- const cleared=engine.selection(s,current,b);
- assert.equal(cleared.control,null); assert.equal(cleared.proposal,null);
- assert.equal(engine.selection(s,current,otherRoute).control,null);
- assert.equal(engine.selection(s,current,otherRoute).proposal,'preview');
- assert.equal(engine.selection(s,current,a).control,'scoped');
+ const a={source:'a',route:'internal'}, b={source:'b',route:'internal'}, otherRoute={source:'a',route:'public'};
+ assert.equal(engine.resolve(s,a).blocker.id,'scoped');
+ assert.equal(engine.resolve(s,b).blocker,null);
+ assert.equal(engine.resolve(s,otherRoute).blocker,null);
+ assert.equal(engine.resolve(s).blocker,null);
+ assert.deepEqual(Array.from(engine.resolve(s,b).applicable,c=>c.id),['shared']);
+ const cleared=engine.resolve(s,{...current,...b});
+ assert.equal(cleared.inspected,null); assert.equal(cleared.proposal,null);
+ assert.equal(engine.resolve(s,{...b, proposal:cleared.proposal}).stop,-1);
+ assert.equal(engine.resolve(s,{...current,...otherRoute}).inspected,null);
+ assert.equal(engine.resolve(s,{...current,...otherRoute}).proposal,'preview');
+ assert.equal(engine.resolve(s,{...current,...a}).inspected.id,'scoped');
  assert.equal(JSON.stringify(s),before);
 });
 test('legacy controls remain scenario-wide and route-only scope does not require a source',()=>{
  const s={controls:[{...control('r','blocks',1),routeIds:['r']},control('legacy','limits',1)]};
- assert.equal(engine.resolve(s,null,{routeId:'r'}).blocker.id,'r');
- assert.deepEqual(Array.from(engine.applicable(s,{routeId:'other'}),c=>c.id),['legacy']);
- assert.equal(engine.selection(s,{control:'legacy',proposal:'legacy'},{}).control,'legacy');
- assert.equal(engine.selection(s,{control:'legacy',proposal:'legacy'},{}).proposal,null);
+ assert.equal(engine.resolve(s,{route:'r'}).blocker.id,'r');
+ assert.deepEqual(Array.from(engine.resolve(s,{route:'other'}).applicable,c=>c.id),['legacy']);
+ assert.equal(engine.resolve(s,{control:'legacy',proposal:'legacy'}).inspected.id,'legacy');
+ assert.equal(engine.resolve(s,{control:'legacy',proposal:'legacy'}).proposal,null);
 });
 test('captions distinguish evidence basis, prevention, and continuing traffic', () => {
  const existing = (outcome, basis, extra) => control('policy',outcome,1,'existing',basis,extra);
