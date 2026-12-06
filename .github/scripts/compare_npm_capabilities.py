@@ -1,30 +1,24 @@
 #!/usr/bin/env python3
-"""Read-only, bounded capability-signal comparison for two npm package tarballs.
-
-Expected SRIs must come from reviewed lockfiles. Archives are fetched only from
-registry.npmjs.org; no package files are extracted, installed, or executed.
-"""
+"""Compare two npm archives using integrity values from reviewed lockfiles."""
 
 from __future__ import annotations
 
 import argparse
 import base64
-import gzip
 import hashlib
-import hmac
-import io
 import json
 import re
 import tarfile
 import unicodedata
-import urllib.error
 import urllib.request
 import zlib
-from pathlib import Path, PurePosixPath
+from http.client import HTTPException
+from pathlib import PurePosixPath
 from urllib.parse import quote
 
 MAX_COMPRESSED = 16 * 1024 * 1024
 MAX_UNCOMPRESSED = 48 * 1024 * 1024
+MAX_MANIFEST = 4 * 1024 * 1024
 MAX_MEMBERS = 4000
 MAX_SIGNALS = 2000
 MAX_MATCHES = 10000
@@ -32,7 +26,15 @@ MAX_CAPABILITY_ENTRIES = 1000
 MAX_CAPABILITY_TEXT = 4096
 SOURCE_SUFFIXES = {".js", ".cjs", ".mjs", ".ts", ".cts", ".mts", ".jsx", ".tsx"}
 EXEC_SUFFIXES = {".node", ".so", ".dll", ".dylib", ".exe", ".wasm"}
-LIFECYCLE = {"preinstall", "install", "postinstall", "prepare", "prepack", "postpack"}
+LIFECYCLE = {"prepack", "postpack", "prepublishOnly"} | {
+    prefix + event
+    for event in ("install", "prepare", "publish", "dependencies")
+    for prefix in ("pre", "", "post")
+}
+DEVICE_NAME = re.compile(
+    r"(?:con|prn|aux|nul|conin\$|conout\$|(?:lpt|com)[1-9¹²³]) *(?:\.|$)",
+    re.IGNORECASE,
+)
 PATTERNS = {
     "process-execution": re.compile(
         r"(?:node:)?child_process|\b(?:Bun\.spawn|Deno\.Command)\b"
@@ -66,7 +68,7 @@ def registry_url(name: str, version: str) -> str:
     ):
         raise ValueError("Invalid npm package version")
     leaf = name.rsplit("/", 1)[-1]
-    return f"https://registry.npmjs.org/{quote(name, safe='@/')}/-/{quote(leaf + '-' + version, safe='')}.tgz"
+    return f"https://registry.npmjs.org/{name}/-/{leaf}-{quote(version)}.tgz"
 
 
 def download(name: str, version: str) -> bytes:
@@ -75,42 +77,29 @@ def download(name: str, version: str) -> bytes:
         length = response.headers.get("Content-Length")
         if length is not None and int(length) > MAX_COMPRESSED:
             raise ValueError("Archive exceeds compressed-byte limit")
-        data = response.read(MAX_COMPRESSED + 1)
+        return response.read(MAX_COMPRESSED + 1)
+
+
+def verify_sri(data: bytes, expected: str) -> None:
     if len(data) > MAX_COMPRESSED:
         raise ValueError("Archive exceeds compressed-byte limit")
-    return data
-
-
-def verify_sri(data: bytes, expected: str) -> bytes:
-    if len(expected) > 100 or "-" not in expected:
-        raise ValueError("Invalid SRI")
-    algorithm, encoded = expected.split("-", 1)
+    algorithm, _, encoded = expected.partition("-")
     if algorithm not in {"sha256", "sha512"}:
         raise ValueError("Only SHA-256 and SHA-512 SRI are supported")
     digest = hashlib.new(algorithm, data).digest()
-    if not hmac.compare_digest(digest, base64.b64decode(encoded, validate=True)):
+    if encoded != base64.b64encode(digest).decode("ascii"):
         raise ValueError("SRI mismatch")
-    return data
 
 
 def valid_path(name: str) -> tuple[str, str]:
+    parts = name.split("/")
     if (
         len(name.encode("utf-8")) > 256
-        or "\\" in name
-        or ":" in name
-        or any(ord(char) < 32 or ord(char) == 127 for char in name)
+        or re.search(r'[\\:<>"|?*\x00-\x1f\x7f]', name)
+        or any(not p or p.endswith((".", " ")) or DEVICE_NAME.match(p) for p in parts)
     ):
-        raise ValueError(
-            "Archive member has an oversized, ambiguous, or control-character path"
-        )
-    pieces = name.rstrip("/").split("/")
-    if (
-        not pieces
-        or any(part in {"", ".", ".."} for part in pieces)
-        or PurePosixPath(name).is_absolute()
-    ):
-        raise ValueError("Archive member has an invalid path")
-    return pieces[0], "/".join(pieces[1:])
+        raise ValueError("Archive member has an invalid or ambiguous path")
+    return parts[0], "/".join(parts[1:])
 
 
 def header_number(field: bytes, *, required: bool = False) -> int:
@@ -155,102 +144,135 @@ def validate_header(header: bytes) -> None:
         raise ValueError("Invalid unsigned tar checksum")
 
 
+def gunzip(data: bytes) -> memoryview:
+    # Node stops decoding gzip at a zero byte after a complete member.
+    # Feed small chunks to bound copies of unused_data for adjacent members.
+    stream = zlib.decompressobj(wbits=31)
+    raw = bytearray()
+    for offset in range(0, len(data), 8192):
+        chunk = data[offset : offset + 8192]
+        while chunk:
+            if stream.eof:
+                if chunk[0] == 0:
+                    if any(chunk) or any(memoryview(data)[offset + 8192 :]):
+                        raise ValueError("Nonzero data after gzip padding")
+                    return memoryview(raw)
+                stream = zlib.decompressobj(wbits=31)
+            raw.extend(stream.decompress(chunk, MAX_UNCOMPRESSED + 1 - len(raw)))
+            if len(raw) > MAX_UNCOMPRESSED:
+                raise ValueError("Archive exceeds decompressed-byte limit")
+            chunk = stream.unused_data
+    if not stream.eof:
+        raise ValueError("Truncated gzip stream")
+    return memoryview(raw)
+
+
 def archive_members(data: bytes):
-    # Read through gzip EOF so CRC, truncated streams, and concatenated members are checked.
-    with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as zipped:
-        raw = zipped.read(MAX_UNCOMPRESSED + 1)
-    if len(raw) > MAX_UNCOMPRESSED:
-        raise ValueError("Archive exceeds decompressed-byte limit")
+    raw = gunzip(data)
     if len(raw) % tarfile.BLOCKSIZE:
         raise ValueError("Truncated tar block")
-    view = memoryview(raw)
     offset = count = 0
     zero = bytes(tarfile.BLOCKSIZE)
     while offset < len(raw):
-        header = raw[offset : offset + tarfile.BLOCKSIZE]
+        header = bytes(raw[offset : offset + tarfile.BLOCKSIZE])
         offset += tarfile.BLOCKSIZE
         if header == zero:
             if raw[offset : offset + tarfile.BLOCKSIZE] != zero or any(
-                view[offset + tarfile.BLOCKSIZE :]
+                raw[offset + tarfile.BLOCKSIZE :]
             ):
                 raise ValueError("Invalid tar terminator or nonzero trailing data")
             return
         validate_header(header)
-        try:
-            member = tarfile.TarInfo.frombuf(header, "utf-8", "strict")
-        except tarfile.HeaderError as error:
-            raise ValueError("Invalid tar header checksum or format") from error
+        member = tarfile.TarInfo.frombuf(header, "utf-8", "strict")
         count += 1
         if count > MAX_MEMBERS:
             raise ValueError("Archive exceeds member-count limit")
         if (
             member.type not in {tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE}
-            or member.size < 0
             or (member.isdir() and member.size)
             or (not member.isdir() and member.name.endswith("/"))
         ):
             raise ValueError(
                 "Archive contains an extension, sparse, link, or special member"
             )
-        padded = (
-            (member.size + tarfile.BLOCKSIZE - 1)
-            // tarfile.BLOCKSIZE
-            * tarfile.BLOCKSIZE
-        )
+        padded = member.size + (-member.size % tarfile.BLOCKSIZE)
         if offset + padded > len(raw) or any(
-            view[offset + member.size : offset + padded]
+            raw[offset + member.size : offset + padded]
         ):
             raise ValueError("Truncated member or nonzero member padding")
-        yield member, view[offset : offset + member.size]
+        yield member, raw[offset : offset + member.size]
         offset += padded
     raise ValueError("Missing tar terminator")
 
 
+def reject_constant(value: str):
+    raise ValueError(f"Invalid JSON constant {value}")
+
+
 def package(data: bytes, expected: str, expected_name: str, version: str) -> dict:
-    verified = verify_sri(data, expected)
-    files: dict[str, bytes] = {}
+    verify_sri(data, expected)
+    sources: dict[str, memoryview] = {}
+    manifest = None
     executable: set[str] = set()
     native: set[str] = set()
-    seen: set[str] = set()
-    aliases: set[str] = set()
+    paths: dict[str, bool] = {}
     digests: dict[str, str] = {}
     root = None
-    for member, contents in archive_members(verified):
+    for member, contents in archive_members(data):
         member_root, relative = valid_path(member.name)
         if root is None:
             root = member_root
         if member_root != root or (not relative and not member.isdir()):
             raise ValueError("Archive does not use one top-level directory")
         alias = unicodedata.normalize("NFD", relative).casefold()
-        if relative in seen or alias in aliases:
+        if alias in paths:
             raise ValueError("Archive contains duplicate or aliased member paths")
-        seen.add(relative)
-        aliases.add(alias)
+        paths[alias] = member.isdir()
         if member.isdir():
             continue
         if member.mode & 0o111:
             executable.add(relative)
-        if Path(relative).suffix.lower() in EXEC_SUFFIXES:
+        suffix = PurePosixPath(relative).suffix.lower()
+        if suffix in EXEC_SUFFIXES:
             native.add(relative)
         digests[relative] = hashlib.sha256(contents).hexdigest()
-        if (
-            relative == "package.json"
-            or Path(relative).suffix.lower() in SOURCE_SUFFIXES
-        ):
-            files[relative] = contents.tobytes()
-    manifest = json.loads(files.get("package.json", b"{}"))
+        if relative == "package.json":
+            if len(contents) > MAX_MANIFEST:
+                raise ValueError("Archive exceeds manifest-byte limit")
+            manifest = json.loads(
+                str(contents, "utf-8-sig"), parse_constant=reject_constant
+            )
+        elif suffix in SOURCE_SUFFIXES:
+            sources[relative] = contents
+    for path in paths:
+        while "/" in path:
+            path = path.rsplit("/", 1)[0]
+            if paths.get(path) is False:
+                raise ValueError("Archive uses a file as a directory")
     if (
         not isinstance(manifest, dict)
         or manifest.get("name") != expected_name
         or manifest.get("version") != version
     ):
         raise ValueError("Archive manifest does not match requested package identity")
+    signals, categories = source_indicators(sources)
+    return {
+        "manifest": manifest,
+        "signals": signals,
+        "digests": digests,
+        "native": native,
+        "executable": executable,
+        "members": len(paths),
+        "categories": categories,
+    }
+
+
+def source_indicators(sources: dict[str, memoryview]):
     signals: dict[tuple[str, str, str], dict] = {}
+    categories: dict[str, set[str]] = {}
     match_count = 0
-    for filename, contents in files.items():
-        if filename == "package.json":
-            continue
-        text = contents.decode("utf-8", errors="replace")
+    for filename, contents in sources.items():
+        text = str(contents, "utf-8", "replace")
         for category, pattern in PATTERNS.items():
             previous = 0
             line = 1
@@ -263,6 +285,7 @@ def package(data: bytes, expected: str, expected_name: str, version: str) -> dic
                 token = match.group(0).strip()[:256]
                 key = category, filename, token
                 if key not in signals:
+                    categories.setdefault(filename, set()).add(category)
                     signals[key] = {
                         "category": category,
                         "file": filename,
@@ -271,14 +294,7 @@ def package(data: bytes, expected: str, expected_name: str, version: str) -> dic
                     }
                 if len(signals) > MAX_SIGNALS:
                     raise ValueError("Archive exceeds static-signal limit")
-    return {
-        "manifest": manifest,
-        "signals": signals,
-        "digests": digests,
-        "native": native,
-        "executable": executable,
-        "members": len(seen),
-    }
+    return signals, categories
 
 
 def changed_map(old: dict, new: dict) -> dict:
@@ -340,14 +356,10 @@ def compare(old: dict, new: dict) -> dict:
     if a["name"] != b["name"]:
         raise ValueError("Package identity changed")
     old_caps, new_caps = manifest_capabilities(a), manifest_capabilities(b)
-    new_signals = [
-        new["signals"][key]
-        for key in sorted(new["signals"].keys() - old["signals"].keys())
-    ]
-    removed = [
-        old["signals"][key]
-        for key in sorted(old["signals"].keys() - new["signals"].keys())
-    ]
+
+    def added_signals(before, after):
+        return [after[k] for k in sorted(after.keys() - before.keys())]
+
     names = old["digests"].keys() | new["digests"].keys()
     changed_files = [
         {
@@ -357,8 +369,8 @@ def compare(old: dict, new: dict) -> dict:
             else "removed"
             if name not in new["digests"]
             else "modified",
-            "old_categories": sorted({k[0] for k in old["signals"] if k[1] == name}),
-            "new_categories": sorted({k[0] for k in new["signals"] if k[1] == name}),
+            "old_categories": sorted(old["categories"].get(name, ())),
+            "new_categories": sorted(new["categories"].get(name, ())),
         }
         for name in sorted(names)
         if old["digests"].get(name) != new["digests"].get(name)
@@ -374,11 +386,11 @@ def compare(old: dict, new: dict) -> dict:
         },
         "new_native_or_wasm": sorted(new["native"] - old["native"]),
         "new_executable_members": sorted(new["executable"] - old["executable"]),
-        "new_static_signals": new_signals,
-        "removed_static_signals": removed,
+        "new_static_signals": added_signals(old["signals"], new["signals"]),
+        "removed_static_signals": added_signals(new["signals"], old["signals"]),
         "changed_files": changed_files,
         "archive_members": {"old": old["members"], "new": new["members"]},
-        "interpretation": "Signals are review hints, not proof of behavior, safety, or provenance.",
+        "interpretation": "Use these literal signals to prioritize source review.",
     }
 
 
@@ -394,32 +406,25 @@ def main() -> None:
         "--new-integrity", required=True, help="SRI from the new reviewed lockfile"
     )
     args = parser.parse_args()
+
+    def inspect(version, integrity):
+        return package(download(args.name, version), integrity, args.name, version)
+
     try:
         result = compare(
-            package(
-                download(args.name, args.old_version),
-                args.old_integrity,
-                args.name,
-                args.old_version,
-            ),
-            package(
-                download(args.name, args.new_version),
-                args.new_integrity,
-                args.name,
-                args.new_version,
-            ),
+            inspect(args.old_version, args.old_integrity),
+            inspect(args.new_version, args.new_integrity),
         )
         output = json.dumps(
             {"status": "inspected", **result}, indent=2, ensure_ascii=True
         )
     except (
-        EOFError,
+        HTTPException,
         RecursionError,
         TypeError,
         ValueError,
         OSError,
         tarfile.TarError,
-        urllib.error.URLError,
         zlib.error,
     ) as error:
         print(
