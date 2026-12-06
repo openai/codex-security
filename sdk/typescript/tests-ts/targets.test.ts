@@ -635,6 +635,8 @@ describe("scan target normalization", () => {
     await utimes(join(repo, "src", "app.ts"), new Date(0), new Date(0));
 
     const modelKeys = {
+      AWS_BEARER_TOKEN_BEDROCK: "synthetic-model-key",
+      STANDARD_COMPUTE_API_KEY: "synthetic-model-key",
       MiniMax_API_Key: "synthetic-model-key",
       OPENAI_API_KEY: "synthetic-model-key",
       OPPER_API_KEY: "synthetic-model-key",
