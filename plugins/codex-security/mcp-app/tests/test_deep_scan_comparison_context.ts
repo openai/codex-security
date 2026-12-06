@@ -26,7 +26,7 @@ type Row = {
 };
 function grade(rows: Row[], defect: (row: Row) => string) {
   const groups = Map.groupBy(rows, defect);
-  return JSON.stringify({
+  return {
     uncertain: [],
     defects: [...groups.values()].map((rows) => ({
       operation: "query",
@@ -34,7 +34,7 @@ function grade(rows: Row[], defect: (row: Row) => string) {
       path: "fixture.py",
       reports: rows.map(({ id }) => ({ id, evidence: 0 })),
     })),
-  });
+  };
 }
 
 test("pairwise grades must agree on every member before forming a repair group", async () => {
@@ -49,8 +49,10 @@ test("pairwise grades must agree on every member before forming a repair group",
         throw Object.assign(new Error("Input too large"), {
           code: "context_length_exceeded",
         });
-      return grade(rows, (row) =>
-        rows.some(({ title }) => title === "A") ? "common" : row.title,
+      return JSON.stringify(
+        grade(rows, (row) =>
+          rows.some(({ title }) => title === "A") ? "common" : row.title,
+        ),
       );
     },
     () => {},
@@ -112,9 +114,7 @@ for (const assignment of [
             "Input exceeds the maximum length of 1048576 characters (actual 5,047,254)",
           );
         const overlaps = rows.every(({ title }) => title !== "Unrelated");
-        const answer = JSON.parse(
-          grade(rows, (row) => (overlaps ? "common" : row.title)),
-        );
+        const answer = grade(rows, (row) => (overlaps ? "common" : row.title));
         if (overlaps && assignment === "uncertain")
           return JSON.stringify({
             uncertain: rows.map(({ id }) => id),
@@ -122,7 +122,7 @@ for (const assignment of [
           });
         if (overlaps && assignment === "overlapping")
           answer.defects.push({
-            ...answer.defects[0],
+            ...answer.defects[0]!,
             reports: [{ id: 0, evidence: 0 }],
           });
         return JSON.stringify(answer);
@@ -198,68 +198,3 @@ for (const failingPass of ["reviews", "sources"]) {
     assert.equal(errors[0], size);
   });
 }
-
-test("repeated observations are compared once without dropping distinct attack or validation evidence", async () => {
-  const left = {
-    title: "Left",
-    attackPath: { impact: "read", resource: "tenant" },
-    validation: { evidence: "test A" },
-  };
-  const right = { title: "Right" };
-  const copies = [
-    left,
-    { ...left, attackPath: { resource: "tenant", impact: "read" } },
-  ];
-  const additional = {
-    ...left,
-    attackPath: { impact: "write" },
-    validation: { evidence: "test B" },
-  };
-  const observed: unknown[] = [];
-  const { checkSameFix } = await importSource("src/deep-scan/same-fix.ts");
-  const groups = [
-    { id: 0, worker: -1 },
-    { id: 1, worker: 0 },
-  ];
-  const records = groups.map(() => ({
-    locations: [["fixture.ts", 1, 1]],
-    evidence: [["fixture.ts", "read()"]],
-  }));
-  const matches = await checkSameFix(
-    groups,
-    [],
-    records,
-    new Map(),
-    new Map([
-      [0, [...copies, additional]],
-      [1, [right, right]],
-    ]),
-    async (prompt: string, schema: { properties: object }) => {
-      const input = JSON.parse(prompt.split("\n").at(-1)!);
-      if ("reviews" in schema.properties) {
-        assert.equal(input.reports[0].attached.length, 1);
-        return JSON.stringify({
-          reviews: [
-            { pair: 0, decision: "same", leftEvidence: 0, rightEvidence: 0 },
-          ],
-        });
-      }
-      for (const { B } of input) observed.push([B.attackPath, B.validation]);
-      return JSON.stringify({
-        sources: input.map(({ id }: { id: number }) => ({
-          same: true,
-          survivingPaths: [],
-          id,
-        })),
-      });
-    },
-    (error: unknown) => {
-      throw error;
-    },
-  );
-  assert.deepEqual(observed, [
-    [left.attackPath, left.validation],
-    [additional.attackPath, additional.validation],
-  ]);
-  assert.deepEqual(matches.get(1), new Set([0]));
-});

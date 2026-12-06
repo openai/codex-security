@@ -319,11 +319,9 @@ export function resolveScanSettings(
     map: (value: NonNullable<ScanSettings[Key]>, directory: string) => Value,
   ) => {
     const explicit = overrides[key];
-    return choose(
-      PROJECT_SETTING_KEYS[key],
-      configured === undefined ? undefined : map(configured, projectDirectory),
-      explicit === undefined ? undefined : map(explicit, directory),
-    );
+    const value = choose(PROJECT_SETTING_KEYS[key], configured, explicit);
+    if (value !== undefined)
+      return map(value, explicit === undefined ? projectDirectory : directory);
   };
   const setting = <Key extends keyof typeof PROJECT_SETTING_KEYS>(
     key: Key,
@@ -403,7 +401,7 @@ export function resolveScanSettings(
   }
   const knowledgeBasePaths =
     pathSetting("knowledgeBasePaths", scan?.knowledge_base, (paths, base) =>
-      paths?.map((path) => resolveInputPath(path, base)),
+      paths.map((path) => resolveInputPath(path, base)),
     ) ?? [];
   const settings: ResolvedScanSettings = {
     ...pickScanSettings(overrides),

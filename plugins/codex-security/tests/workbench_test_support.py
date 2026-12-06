@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import shlex
@@ -14,12 +16,13 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
 from typing import Any
-from unittest import TestCase, mock
+from unittest import TestCase
+from unittest.mock import patch
 
 
 def scan_cost(
@@ -152,6 +155,17 @@ def write_checkpoint(checkpoint_dir: Path, payload: Any, *, mtime_ns: int | None
     return checkpoint_path
 
 
+def write_frozen_source(directory: Path, draft, *, mtime_ns=None):
+    """Write a frozen source using the legacy writer's canonical JSON bytes."""
+    payload = json.dumps(draft, sort_keys=True, separators=(",", ":")).encode()
+    path = directory / (hashlib.sha256(payload).hexdigest() + ".json")
+    directory.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload)
+    if mtime_ns is not None:
+        os.utime(path, ns=(mtime_ns, mtime_ns))
+    return path
+
+
 def select_checkpoint(output: Path, checkpoint: Path, *, mtime_ns: int | None = None) -> Path:
     """Write a head pointing to the checkpoint filename and return the head path for further fixture changes."""
     head = output / "checkpoint-head.json"
@@ -224,6 +238,18 @@ def saved_draft(
             **({"resolvedDeferred": list(closures)} if closures else {}),
         },
     }
+
+
+def review_drafts(scan_id: str) -> tuple[dict, dict]:
+    pending = saved_draft(
+        scan_id, deferred=[{"id": "review", "reason": "Review remains."}], complete=True
+    )
+    closed = saved_draft(
+        scan_id,
+        closures=[{"id": "review", "reason": "Review completed."}],
+        complete=True,
+    )
+    return pending, closed
 
 
 def write_draft_checkpoint(output: Path, scan_id: str, *, mtime_ns=None, **draft) -> Path:
@@ -333,6 +359,23 @@ def directory_snapshot_digest(target: Path, *, excluded: tuple[Path, ...] = ()) 
     return f"codex-security-snapshot/v1:sha256:{digest.hexdigest()}"
 
 
+def call_workbench(state_dir, *args, environment=None, input_text=""):
+    """Invoke the CLI parser and handler against a fresh connection in this process."""
+    env = {"CODEX_SECURITY_STATE_DIR": str(state_dir), **(environment or {})}
+    with (
+        io.TextIOWrapper(io.BytesIO(input_text.encode("utf-8")), encoding="utf-8") as stdin,
+        patch.dict(os.environ, env),
+        patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]),
+        patch.object(sys, "stdin", stdin),
+        patch.object(sys, "argv", [str(SCRIPT), *args]),
+        redirect_stdout(io.StringIO()) as stdout,
+    ):
+        import workbench_db
+
+        workbench_db.main()
+    return json.loads(stdout.getvalue())
+
+
 def run_workbench(
     state_dir: Path,
     *args: str,
@@ -365,6 +408,12 @@ def run_workbench(
     return json.loads(completed.stdout)
 
 
+def reject(error: str, command, *args, **options) -> None:
+    result = command(*args, check=False, **options)
+    assert result["returncode"] != 0
+    assert error in result["stderr"]
+
+
 def repository_recipe(
     repository: Path, mode: str = "standard", paths: list[str] | None = None
 ) -> dict[str, object]:
@@ -374,6 +423,19 @@ def repository_recipe(
         "repository": str(repository),
         "target": {"kind": "repository" if paths is None else "paths", "paths": paths or []},
     }
+
+
+def archive_registration_args(target: Path, output: Path) -> argparse.Namespace:
+    return argparse.Namespace(
+        repository=str(target),
+        scan_dir=str(output),
+        archive_existing=True,
+        archived_scan_dir=None,
+        recipe_json=json.dumps(repository_recipe(target)),
+        recipe_json_stdin=False,
+        registration_json_stdin=False,
+        parent_scan_id=None,
+    )
 
 
 def register_scan(
@@ -619,6 +681,44 @@ def write_remediation_patch(patch_path: Path, **text_options: Any) -> None:
     )
 
 
+@dataclass
+class PendingGeneration:
+    connection: sqlite3.Connection
+    state: Path
+    target: Path
+    output: Path
+    scan_id: str
+    args: argparse.Namespace
+    patch: bytes
+    api: dict[str, Any]
+
+    @property
+    def database(self):
+        return self.state / "workbench.sqlite3"
+
+    @property
+    def destination(self):
+        args = self.args
+        return (
+            self.output
+            / "artifacts"
+            / "remediation"
+            / args.occurrence_id
+            / args.request_id
+            / f"{args.action_token}.patch"
+        )
+
+    def generate(self):
+        return self.api["set_finding_remediation"](self.connection, self.args)["scan"]
+
+    def assert_pending(self):
+        with sqlite3.connect(self.database) as reader:
+            assert reader.execute(
+                "SELECT state, version, patch_path FROM finding_remediation_attempts WHERE request_id = ?",
+                (self.args.request_id,),
+            ).fetchone() == ("requested", 1, None)
+
+
 @dataclass(frozen=True)
 class RemediationRequest:
     """Run remediation commands for one occurrence using the same request ID across retries and state changes."""
@@ -700,8 +800,8 @@ class RemediationRequest:
     def claim_resend(self, token: str, *, check: bool = True) -> dict[str, object]:
         return self._run("claim-finding-remediation-resend", "--action-token", token, check=check)
 
-    def cancel(self, token: str) -> dict[str, object]:
-        return self._run("cancel-finding-remediation-request", "--action-token", token)
+    def cancel(self, token: str, *, check: bool = True) -> dict[str, object]:
+        return self._run("cancel-finding-remediation-request", "--action-token", token, check=check)
 
     def mark_delivered(self, token: str) -> dict[str, object]:
         return self._run("mark-finding-remediation-delivered", "--action-token", token)
@@ -811,6 +911,12 @@ def start_delivered_scan(
     return scan
 
 
+def start_pending_scan(state_dir, target, **options):
+    workspace = create_saved_workspace(state_dir, target, **options)
+    scan = start_scan_command(state_dir, workspace["id"])["results"]
+    return workspace["id"], scan["scanId"]
+
+
 def start_workspace_scan(state_dir: Path, workspace_id: str, scan_root: Path) -> tuple[str, Path]:
     started = start_delivered_scan(
         state_dir,
@@ -848,8 +954,12 @@ def add_detached_worktree(repository: Path, linked: Path) -> None:
     )
 
 
+def git_head(target: Path) -> str:
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=target, text=True).strip()
+
+
 def initialize_git_repository(target: Path) -> str:
-    target.mkdir()
+    target.mkdir(exist_ok=True)
     git_in(target, "init", "-q")
     git_in(target, "config", "user.email", "fixture@example.com")
     git_in(target, "config", "user.name", "Fixture")
@@ -857,13 +967,7 @@ def initialize_git_repository(target: Path) -> str:
     git_in(target, "add", "README.md")
     git_in(target, "commit", "-qm", "Initial commit")
     git_in(target, "branch", "-M", "main")
-    return subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=target,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
+    return git_head(target)
 
 
 def configure_git_command(target: Path, key: str, script: Path) -> None:
@@ -871,44 +975,27 @@ def configure_git_command(target: Path, key: str, script: Path) -> None:
 
 
 def create_saved_workspace(
-    state_dir: Path, target: Path, *, thread_id: str | None = None, mode: str = "standard"
+    state_dir: Path,
+    target: Path,
+    *,
+    thread_id: str | None = None,
+    mode: str = "standard",
+    user_context: str = "",
 ) -> dict[str, object]:
-    workspace_id = str(uuid.uuid4())
-    created = create_workspace(
+    workspace = ("--workspace-id", str(uuid.uuid4()), "--target-path", str(target))
+    owner = ["--thread-id", thread_id] if thread_id else []
+    call_workbench(state_dir, "create-workspace", *workspace, *owner)
+    return call_workbench(
         state_dir,
-        workspace_id,
-        *(["--thread-id", thread_id] if thread_id else []),
-        "--target-path",
-        str(target),
-        "--target-title",
-        "Fixture Repository",
-        "--target-summary",
-        "Resolved fixture repository.",
-    )
-    assert created["setup"] == {"submitted": False}
-    assert created["targetMetadata"] == {
-        "hasHead": False,
-        "isGit": False,
-        "isWorktree": False,
-        "reviewChangesSupported": False,
-    }
-    return save_workspace(
-        state_dir,
-        workspace_id,
-        str(target),
+        "save-workspace",
+        *workspace,
+        "--scope",
         ".",
+        "--mode",
         mode,
         "--user-context",
-        "Pay attention to uploaded archives.",
+        user_context,
     )
-
-
-def create_saved_git_workspace(
-    state_dir: Path, target: Path, *, mode: str = "standard"
-) -> dict[str, object]:
-    workspace_id = str(uuid.uuid4())
-    create_workspace(state_dir, workspace_id, "--target-path", str(target))
-    return save_workspace(state_dir, workspace_id, str(target), ".", mode)
 
 
 def worker_paths(scan_dir: Path, name: str) -> tuple[Path, Path, Path]:
@@ -1083,34 +1170,6 @@ def write_completed_contract(
     if write_report:
         (scan_dir / "report.md").write_text("# Fixture report\n")
     return {"manifest": manifest, "findings": findings, "coverage": coverage}
-
-
-def windows_file_backend() -> mock.Mock:
-    backend = mock.Mock()
-
-    def open_read_fd(scan_dir: Path, relative_path: str, _context: str) -> int:
-        return os.open(scan_dir / relative_path, os.O_RDONLY)
-
-    def atomic_write(
-        scan_dir: Path,
-        relative_path: str,
-        payload: bytes,
-        *,
-        expected_root_identity: tuple[int, int] | None = None,
-        replace_existing: bool = True,
-    ) -> None:
-        path = scan_dir / relative_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("wb" if replace_existing else "xb") as handle:
-            handle.write(payload)
-
-    def unlink_if_exists(scan_dir: Path, relative_path: str) -> None:
-        (scan_dir / relative_path).unlink(missing_ok=True)
-
-    backend.open_read_fd.side_effect = open_read_fd
-    backend.atomic_write.side_effect = atomic_write
-    backend.unlink_if_exists.side_effect = unlink_if_exists
-    return backend
 
 
 class ScanFixtureTestCase(TestCase):

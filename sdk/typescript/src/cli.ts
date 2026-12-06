@@ -8382,11 +8382,13 @@ export async function main(
   ) {
     commandIndex = argv.length;
     const name = literalArgs.shift()!;
-    const group = commands.get(name);
-    const verb = literalArgs[0];
-    argv = [...argv, name];
-    if (group && "_group" in group && verb && group.commands.has(verb))
-      argv = [...argv, literalArgs.shift()!];
+    let group = commands.get(name);
+    const path = [name];
+    while (group && "_group" in group && literalArgs[0]) {
+      group = group.commands.get(literalArgs[0]);
+      if (group) path.push(literalArgs.shift()!);
+    }
+    argv = [...argv, ...path];
   }
   if (argv[commandIndex] === "codex-security") {
     argv = argv.toSpliced(commandIndex, 1);
@@ -8438,10 +8440,7 @@ export async function main(
     const next = token === undefined ? undefined : selected.commands.get(token);
     if (!next) {
       if (inspection && selected !== entry && token && !token.startsWith("-"))
-        nestedCommandError =
-          "Unknown command " +
-          diagnosticValue(argv.slice(commandIndex, nextIndex + 1).join(" ")) +
-          ".";
+        nestedCommandError = `Unknown command ${diagnosticValue(commandPath + " " + token)}.`;
       selected = selected.root;
       break;
     }

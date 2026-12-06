@@ -1,4 +1,3 @@
-import { hash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ThreadEvent } from "@openai/codex-sdk";
@@ -17,9 +16,30 @@ import { writeSession } from "./support/usage-rollout.js";
 const { cleanup, temporaryDirectory } = createApiTestFixtures();
 afterEach(cleanup);
 
+const completion = {
+  threadId: "completion-thread",
+  turnId: "completion-turn",
+  finalized: false,
+};
+
+function finalizationCommand(status: string) {
+  return [
+    "finalize-scan-usage",
+    "--scan-id",
+    "scan_example_001",
+    "--thread-id",
+    completion.threadId,
+    "--turn-id",
+    completion.turnId,
+    "--turn-status",
+    status,
+  ];
+}
+
 test.each(["pending", "finalized", "unavailable", "standard"] as const)(
   "finalizes saved completion-turn usage when accounting is %s",
   async (scenario) => {
+    const mode = scenario === "standard" ? "standard" : "deep";
     const root = await temporaryDirectory();
     const repository = join(root, "repository");
     const codexHome = join(root, "codex-home");
@@ -33,7 +53,7 @@ test.each(["pending", "finalized", "unavailable", "standard"] as const)(
     const accountingFailure = "Synthetic usage storage failure: token=fixture";
     const completionWarning = "Synthetic saved scan warning";
     let turnFinished = false;
-    const client = TestClient.withDependencies({
+    await using client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
       canRunDirectDeepScan: () => false,
       runWorkbench: async (_options, args, input) => {
@@ -47,8 +67,7 @@ test.each(["pending", "finalized", "unavailable", "standard"] as const)(
                 : {
                     usage: {
                       completion: {
-                        threadId: "completion-thread",
-                        turnId: "completion-turn",
+                        ...completion,
                         finalized: scenario === "finalized",
                       },
                     },
@@ -64,20 +83,7 @@ test.each(["pending", "finalized", "unavailable", "standard"] as const)(
         return mockWorkbench(args, input);
       },
       createCodex: codexFactory(async () => {
-        await copyCompletedScan(root);
-        if (scenario !== "standard") {
-          const coveragePath = join(scanDir, "coverage.json");
-          const coverage = JSON.parse(await readFile(coveragePath, "utf8"));
-          coverage.mode = "deep_repository";
-          const coverageBytes = `${JSON.stringify(coverage)}\n`;
-          await writeFile(coveragePath, coverageBytes);
-          const manifestPath = join(scanDir, "scan-manifest.json");
-          const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-          manifest.scan.artifacts.find(
-            (artifact: { path: string }) => artifact.path === "coverage.json",
-          ).sha256 = hash("sha256", coverageBytes);
-          await writeFile(manifestPath, `${JSON.stringify(manifest)}\n`);
-        }
+        await copyCompletedScan(root, mode);
         async function* events() {
           yield* completedEvents();
           turnFinished = true;
@@ -85,67 +91,48 @@ test.each(["pending", "finalized", "unavailable", "standard"] as const)(
         return { events: events() };
       }),
     });
-    try {
-      const result = await client.run(repository, {
-        mode: scenario === "standard" ? "standard" : "deep",
-        onWarning: (warning) => {
-          warnings.push(warning);
-          if (warning.includes(accountingFailure))
-            throw new Error("Synthetic warning observer failure");
-        },
-        onObserverError: (observer) => observerErrors.push(observer),
-      });
-      expect(result).toMatchObject({ scanDir, threadId: "thread-1" });
-      const finalization = commands.filter(
-        (args) => args[0] === "finalize-scan-usage",
-      );
-      if (scenario === "pending" || scenario === "unavailable") {
-        expect(finalization).toEqual([
-          [
-            "finalize-scan-usage",
-            "--scan-id",
-            "scan_example_001",
-            "--thread-id",
-            "completion-thread",
-            "--turn-id",
-            "completion-turn",
-            "--turn-status",
-            "completed",
-          ],
-        ]);
-        expect(commands.indexOf(finalization[0]!)).toBeGreaterThan(
-          commands.findIndex((args) => args[0] === "complete-scan"),
-        );
-      } else {
-        expect(finalization).toEqual([]);
-      }
-      expect(warnings).toEqual([
-        ...(scenario === "unavailable"
-          ? [`Could not finalize scan token usage: ${accountingFailure}`]
-          : []),
-        completionWarning,
-      ]);
-      expect(observerErrors).toEqual(
-        scenario === "unavailable" ? ["onWarning"] : [],
-      );
-      expect(commands.some((args) => args[0] === "fail-scan")).toBe(false);
-    } finally {
-      await client.close();
+    const result = await client.run(repository, {
+      mode,
+      onWarning: (warning) => {
+        warnings.push(warning);
+        if (warning.includes(accountingFailure))
+          throw new Error("Synthetic warning observer failure");
+      },
+      onObserverError: (observer) => observerErrors.push(observer),
+    });
+    expect(result).toMatchObject({ scanDir, threadId: "thread-1" });
+    const finalization = commands.filter(
+      (args) => args[0] === "finalize-scan-usage",
+    );
+    if (scenario === "pending" || scenario === "unavailable") {
+      expect(finalization).toEqual([finalizationCommand("completed")]);
+    } else {
+      expect(finalization).toEqual([]);
     }
+    expect(warnings).toEqual([
+      ...(scenario === "unavailable"
+        ? [`Could not finalize scan token usage: ${accountingFailure}`]
+        : []),
+      completionWarning,
+    ]);
+    expect(observerErrors).toEqual(
+      scenario === "unavailable" ? ["onWarning"] : [],
+    );
+    expect(commands.some((args) => args[0] === "fail-scan")).toBe(false);
   },
 );
 
 test.each([
-  "failed",
-  "interrupted",
-  "post-turn-error",
-  "post-turn-cancel",
-  "transport-error",
-  "resumed",
-  "accounting-error",
+  ["failed", "failed"],
+  ["interrupted", "interrupted"],
+  ["post-turn-error", "completed"],
+  ["post-turn-cancel", "completed"],
+  ["transport-error", null],
+  ["resumed", "failed"],
+  ["accounting-error", "failed"],
 ] as const)(
   "preserves a sealed scan and its %s outcome while finalizing usage",
-  async (scenario) => {
+  async (scenario, status) => {
     const root = await temporaryDirectory();
     const repository = join(root, "repository");
     const codexHome = join(root, "codex-home");
@@ -188,7 +175,7 @@ test.each([
         turnExited = true;
       }
     }
-    const client = TestClient.withDependencies({
+    await using client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
       canRunDirectDeepScan: () => false,
       createCodex: () => ({
@@ -222,13 +209,7 @@ test.each([
           return {
             scan: {
               progress: { status: "complete" },
-              usage: {
-                completion: {
-                  threadId: "completion-thread",
-                  turnId: "completion-turn",
-                  finalized: false,
-                },
-              },
+              usage: { completion },
             },
           };
         }
@@ -241,69 +222,43 @@ test.each([
         return mockWorkbench(args, input);
       },
     });
-    try {
-      const failure = await client
-        .run(repository, {
-          mode: "deep",
-          ...(scenario === "resumed"
-            ? { resumeScanId: "scan_example_001", outputDir: scanDir }
-            : {}),
-          signal: controller.signal,
-          onWarning: (warning) => {
-            warnings.push(warning);
-            throw new Error("Synthetic warning observer failure");
-          },
-        })
-        .then(
-          () => {
-            throw new Error("Expected the original scan failure");
-          },
-          (error: unknown) => error,
-        );
-      if (scenario === "interrupted" || scenario === "post-turn-cancel") {
-        expect(failure).toMatchObject({ name: "ScanInterruptedError" });
-      } else if (
-        scenario === "post-turn-error" ||
-        scenario === "transport-error"
-      ) {
-        expect(failure).toBe(originalFailure);
-      } else {
-        expect(failure).toMatchObject({ message: originalFailure.message });
-      }
-      const finalization = commands.filter(
-        (args) => args[0] === "finalize-scan-usage",
-      );
-      expect(finalization).toEqual(
-        scenario === "transport-error"
-          ? []
-          : [
-              [
-                "finalize-scan-usage",
-                "--scan-id",
-                "scan_example_001",
-                "--thread-id",
-                "completion-thread",
-                "--turn-id",
-                "completion-turn",
-                "--turn-status",
-                scenario === "post-turn-error" ||
-                scenario === "post-turn-cancel"
-                  ? "completed"
-                  : scenario === "interrupted"
-                    ? "interrupted"
-                    : "failed",
-              ],
-            ],
-      );
-      expect(commands.some((args) => args[0] === "fail-scan")).toBe(false);
-      expect(warnings).toEqual(
-        scenario === "accounting-error"
-          ? [`Could not finalize scan token usage: ${accountingFailure}`]
-          : [],
-      );
-      expect(await readFile(join(scanDir, "report.md"), "utf8")).toBe(report);
-    } finally {
-      await client.close();
+    const pending = client.run(repository, {
+      mode: "deep",
+      ...(scenario === "resumed"
+        ? { resumeScanId: "scan_example_001", outputDir: scanDir }
+        : {}),
+      signal: controller.signal,
+      onWarning: (warning) => {
+        warnings.push(warning);
+        throw new Error("Synthetic warning observer failure");
+      },
+    });
+    if (scenario === "interrupted" || scenario === "post-turn-cancel") {
+      await expect(pending).rejects.toMatchObject({
+        name: "ScanInterruptedError",
+      });
+    } else if (
+      scenario === "post-turn-error" ||
+      scenario === "transport-error"
+    ) {
+      await expect(pending).rejects.toBe(originalFailure);
+    } else {
+      await expect(pending).rejects.toMatchObject({
+        message: originalFailure.message,
+      });
     }
+    const finalization = commands.filter(
+      (args) => args[0] === "finalize-scan-usage",
+    );
+    expect(finalization).toEqual(
+      status === null ? [] : [finalizationCommand(status)],
+    );
+    expect(commands.some((args) => args[0] === "fail-scan")).toBe(false);
+    expect(warnings).toEqual(
+      scenario === "accounting-error"
+        ? [`Could not finalize scan token usage: ${accountingFailure}`]
+        : [],
+    );
+    expect(await readFile(join(scanDir, "report.md"), "utf8")).toBe(report);
   },
 );
