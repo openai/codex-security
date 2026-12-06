@@ -126,33 +126,23 @@ jobs:
             exit 0
           fi
 
-          ensure_repository_label() {
-            local name="$1" color="$2" description="$3"
-            if ! gh api \
-              "repos/$GITHUB_REPOSITORY/labels/$name" \
-              --silent >/dev/null 2>&1; then
-              if ! gh api --method POST "repos/$GITHUB_REPOSITORY/labels" \
-                -f "name=$name" \
-                -f "color=$color" \
-                -f "description=$description" \
-                --silent >/dev/null 2>&1; then
-                gh api \
-                  "repos/$GITHUB_REPOSITORY/labels/$name" \
-                  --silent >/dev/null
-              fi
-            fi
+          labels="repos/$GITHUB_REPOSITORY/labels"
+          label_exists() {
+            gh api "$labels/$label" --silent
           }
-
+          ensure_repository_label() {
+            # Another PR can create the same category between the lookup and POST.
+            label_exists 2>/dev/null ||
+              gh api --method POST "$labels" --silent \
+                -f "name=$label" -f "color=$1" -f "description=$2" 2>/dev/null ||
+              label_exists
+          }
           case "$label" in
             breaking-change)
-              ensure_repository_label \
-                breaking-change b60205 \
-                "Breaking change called out in generated release notes"
+              ensure_repository_label b60205 "Breaking change called out in generated release notes"
               ;;
             skip-release-notes)
-              ensure_repository_label \
-                skip-release-notes ededed \
-                "Omit internal changes from generated release notes"
+              ensure_repository_label ededed "Omit internal changes from generated release notes"
               ;;
           esac
 
