@@ -75,7 +75,7 @@ const sourceGlob = `{${Object.keys(languages)
   .map((ext) => "*" + ext)
   .join(",")}}`;
 
-export function isTraceSourceFile(path: string): boolean {
+function isTraceSourceFile(path: string): boolean {
   return Object.hasOwn(languages, extname(path));
 }
 
@@ -899,7 +899,7 @@ export function localProvider(
       const needle = leaf(scope);
       const ruleExecutionId = ruleExecution.id;
       const batch = scope.kind === "source_batch";
-      const followCallers =
+      const needsCallerRules =
         !scope.source_symbol && !(batch && scope.source_terms);
       return inputs.map(({ file, contents }, index) => {
         const path = join(directory, filenames[index]);
@@ -912,7 +912,7 @@ export function localProvider(
             callers.set(finding.start.offset, name);
         }
         const evidence: TraceEvidence[] = [];
-        const callerNames = new Set<string>();
+        let hasCaller = false;
         const ruleLeads: TextMatch[] = [];
         for (const { start, end, extra, check_id } of findings) {
           const provenance = {
@@ -932,8 +932,7 @@ export function localProvider(
           const from = caller
             ? { kind: "symbol", name: caller, scope: file }
             : fileEntity;
-          if (followCallers && caller && caller !== needle)
-            callerNames.add(caller);
+          if (needsCallerRules && caller && caller !== needle) hasCaller = true;
           let calleeText = extra.metavars?.["$ALIAS"]?.abstract_content;
           if (calleeText === undefined && !extra.metavars?.["$RECEIVER"]) {
             // OpenGrep can match a bare Python import alias by its original
@@ -961,14 +960,13 @@ export function localProvider(
             },
           });
         }
-        const next = [...callerNames].map((symbol): TraceScope => ({
-          ...scope,
-          symbol,
-          rules: undefined,
-          ...(batch && { kind: "file", files: undefined, path: file }),
-        }));
         const reason =
           [
+            ...(hasCaller
+              ? [
+                  "Following the caller symbols in this trace requires new model-authored rules.",
+                ]
+              : []),
             ...(!scanned.has(path) ? ["OpenGrep skipped a file."] : []),
             ...(output.errors.length
               ? [
@@ -998,7 +996,7 @@ export function localProvider(
         return {
           ruleExecution,
           evidence,
-          next,
+          next: [],
           complete: !reason,
           ...(textMatches.length > 0 && { textMatches }),
           ...(reason && { reason }),
@@ -1115,7 +1113,7 @@ export function localProvider(
             ...(ruleExecution && { ruleExecution }),
             evidence: results.flatMap((result) => result.evidence),
             ...(textMatches.length > 0 && { textMatches }),
-            next: results.flatMap((result) => result.next),
+            next: [],
             complete,
             ...(!complete && { reason: [...reasons].join(" ") }),
           };
