@@ -157,18 +157,16 @@ def restore_v53_schema(state_dir: Path) -> None:
         snapshot.execute("ATTACH DATABASE ? AS current", (str(database),))
         snapshot.execute("BEGIN")
         snapshot.execute("PRAGMA defer_foreign_keys = ON")
-        # Restore the sequence counters after inserts have finished advancing them.
         tables = snapshot.execute(
-            "SELECT name FROM main.sqlite_master WHERE type='table' ORDER BY name='sqlite_sequence'"
+            "SELECT name FROM main.sqlite_master WHERE type='table'"
+            " AND name NOT IN ('schema_migrations', 'sqlite_sequence')"
         )
         for (table,) in tables:
-            columns = "rowid, " + ", ".join(
+            columns = ", ".join(
                 row["name"] for row in snapshot.execute(f"PRAGMA main.table_info({table})")
             )
-            condition = " WHERE version <= 53" if table == "schema_migrations" else ""
-            snapshot.execute(f"DELETE FROM main.{table}")
             snapshot.execute(
-                f"INSERT INTO main.{table} ({columns}) SELECT {columns} FROM current.{table}{condition}"
+                f"INSERT INTO main.{table} ({columns}) SELECT {columns} FROM current.{table}"
             )
         snapshot.commit()
         snapshot.execute("DETACH DATABASE current")
