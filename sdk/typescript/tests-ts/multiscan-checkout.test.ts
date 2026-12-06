@@ -641,18 +641,20 @@ describe("multiscan", () => {
     }
   });
 
-  test("fetch excludes mixed-case repository variables and scopes credentials to the selected host", async () => {
+  test("fetch excludes repository and model variables and scopes credentials to the selected host", async () => {
     if (
       runTestInSubprocess(
         import.meta.path,
-        "fetch excludes mixed-case repository variables and scopes credentials to the selected host",
+        "fetch excludes repository and model variables and scopes credentials to the selected host",
       )
     )
       return;
     const { paths } = await repositoryFixture("isolated");
     const trace = join(paths.root, "git-events.jsonl");
 
-    const repositoryVariables = [
+    const privateVariables = [
+      "MiniMax_API_KEY",
+      "OPENAI_API_KEY",
       "GIT_DIR",
       "GIT_COMMON_DIR",
       "gIt_Replace_Ref_Base",
@@ -662,13 +664,13 @@ describe("multiscan", () => {
       "gIt_Object_Directory",
       "Git_Alternate_Object_Directories",
     ];
-    for (const name of repositoryVariables) {
+    for (const name of privateVariables) {
       process.env[name] = join(paths.root, "missing-" + name);
     }
     process.env["GIT_TRACE2_EVENT"] = trace;
-    process.env["GIT_TRACE2_ENV_VARS"] = repositoryVariables.join(",");
+    process.env["GIT_TRACE2_ENV_VARS"] = privateVariables.join(",");
     process.env["GIT_TRACE2_CONFIG_PARAMS"] = "credential.*";
-    const inherited = repositoryVariables.map((name) => process.env[name]);
+    const inherited = privateVariables.map((name) => process.env[name]);
     const configured = options(paths, client(completeRun), {
       githubHost: "github.acme.example",
     });
@@ -678,7 +680,7 @@ describe("multiscan", () => {
       failed: 0,
     });
     expect(await runMultiscan(configured)).toMatchObject({ skipped: 1 });
-    expect(repositoryVariables.map((name) => process.env[name])).toEqual(
+    expect(privateVariables.map((name) => process.env[name])).toEqual(
       inherited,
     );
 
