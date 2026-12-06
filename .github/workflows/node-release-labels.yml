@@ -31,21 +31,22 @@ jobs:
           set -euo pipefail
 
           # Fork runs can have an empty pull_requests array. Use GitHub's live
-          # PR metadata for both the target and its title, even on a rerun.
+          # PR metadata, including a PR that merged while this job queued.
           head="$(jq -r '.workflow_run | .head_repository.owner.login + ":" + .head_branch' "$GITHUB_EVENT_PATH")"
           pr="$(
             gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
-              -f "head=$head" -f base=main -f state=open --paginate |
+              -f "head=$head" -f base=main -f state=all --paginate |
             jq -cs --slurpfile event "$GITHUB_EVENT_PATH" '
               $event[0].workflow_run as $run |
               [.[][] | select(
-                .base.ref == "main" and .state == "open" and
+                .base.ref == "main" and .created_at <= $run.created_at and
+                (.state == "open" or .merged_at >= $run.created_at) and
                 .head.repo.id != null and .head.repo.id == $run.head_repository.id and
                 .head.ref == $run.head_branch and .head.sha == $run.head_sha
               ) | {number, title}] | if length == 1 then .[0] else empty end'
           )"
           if [[ -z "$pr" ]]; then
-            echo "No unique open PR targeting main matches this run."
+            echo "No unique PR targeting main matches this run."
             exit 0
           fi
           PR_NUMBER="$(jq -r .number <<< "$pr")"
@@ -77,7 +78,7 @@ jobs:
           fi
           current_labels="$(
             gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" \
-              --jq '.[].name'
+              --jq '.[].name' --paginate
           )"
 
           label_events=""

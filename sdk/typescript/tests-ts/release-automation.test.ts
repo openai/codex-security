@@ -439,6 +439,8 @@ const labelPr = {
   head: labelHead,
   state: "open",
   base: { ref: "main" },
+  created_at: "2026-01-01T00:00:00Z",
+  merged_at: null as string | null,
 };
 async function runReleaseLabels(
   title: string,
@@ -493,6 +495,7 @@ gh() {
         head_repository: { id: labelHead.repo.id, owner: { login: "fork" } },
         head_branch: labelHead.ref,
         head_sha: labelHead.sha,
+        created_at: "2026-01-01T00:00:01Z",
         pull_requests: [],
         display_title: "feat: obsolete title",
       },
@@ -2108,12 +2111,16 @@ PATH="$RUNNER_TEMP:$PATH" verify`,
   });
 
   test("resolves a unique current fork PR targeting main before writing labels", async () => {
+    const afterRun = "2026-01-01T00:00:02Z";
+    const merged = { ...labelPr, state: "closed", merged_at: afterRun };
     const others = [
       { ...labelPr, head: { ...labelHead, repo: { id: 43 } } },
       { ...labelPr, head: { ...labelHead, ref: "other" } },
       { ...labelPr, head: { ...labelHead, sha: tagObject } },
       { ...labelPr, base: { ref: "release" } },
       { ...labelPr, state: "closed" },
+      { ...merged, merged_at: labelPr.created_at },
+      { ...labelPr, created_at: afterRun },
     ];
     const reconcile = async (...pulls: (typeof labelPr)[]) => {
       const result = await runReleaseLabels(
@@ -2127,6 +2134,7 @@ PATH="$RUNNER_TEMP:$PATH" verify`,
     };
     expect(await reconcile(...others)).toEqual([]);
     expect(await reconcile(...others, labelPr)).toEqual(["+bug"]);
+    expect(await reconcile(...others, merged)).toEqual(["+bug"]);
     expect(await reconcile(labelPr, labelPr)).toEqual([]);
   });
 
