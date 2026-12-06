@@ -356,6 +356,7 @@ test("a required check can block a pending verdict without saving a checkpoint",
 });
 
 const flagged = "Request flagged for possible cybersecurity risk.";
+const bioPolicy = "This content was flagged for possible biological risk.";
 const refusal = "I’m sorry, but I can’t assist with your request.";
 const blocked = "Request blocked.";
 const contentPolicy = "The input was rejected by the content policy.";
@@ -372,6 +373,8 @@ test.each([
   ]),
   ["request wording", failedRequest(policyText), policyText],
   ["turn wording", failedTurn(flagged, "other"), flagged],
+  ["biological request wording", failedRequest(bioPolicy), bioPolicy],
+  ["biological turn wording", failedTurn(bioPolicy, "other"), bioPolicy],
   ["assistant response", { turns: [[response(refusal), completed]] }, refusal],
   ["content request", failedRequest(contentPolicy, "other"), contentPolicy],
   ["content turn", failedTurn(contentPolicy, "other"), contentPolicy],
@@ -392,11 +395,11 @@ test.each([
 
 test.each([
   [
-    "unauthorized request",
-    failedRequest(flagged, denied),
+    "unauthorized biological policy request",
+    failedRequest(bioPolicy, denied),
     "transport",
     rejected,
-    flagged,
+    bioPolicy,
   ],
   [
     "unauthorized content policy turn",
@@ -1005,6 +1008,7 @@ test.each([
   "Safety policy: request refused as the upstream service is unavailable.",
   "Failed to contact safety policy: request refused by upstream with 503",
   "Connection refused while fetching content-policy.ts",
+  "Command failed: " + bioPolicy,
   "Artifact upload failed due to content policy violation",
   "Artifact upload failed due to safety policy violation",
   "Command failed: " + contentPolicy,

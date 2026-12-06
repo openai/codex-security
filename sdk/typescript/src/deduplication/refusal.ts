@@ -34,6 +34,7 @@ export function isReviewRefusal(
     );
   }
   return [
+    /^This content was flagged for possible biological risk\.$/u,
     /\bflagged for possible cybersecurity risk\b/iu,
     /\bflagged for potentially high-risk cyber activity\b/iu,
     /\bcyber[_\s-]?policy\b/iu,
