@@ -21,7 +21,6 @@ the local workbench in a later session using their stored IDs and versions.
 The `--provider` value selects the reader for a saved report. To see which
 readers your installed CLI supports, run `codex-security publish findings --help`.
 The guides cover local and Cloud imports unless a row limits its scope.
-Cloud publication requires a destination that supports the provider and its report format.
 
 | Guide                                                       | `--provider`  | Supported input                                                                 |
 | ----------------------------------------------------------- | ------------- | ------------------------------------------------------------------------------- |
@@ -39,7 +38,8 @@ Cloud publication requires a destination that supports the provider and its repo
 | [Semgrep](semgrep.md)                                       | `semgrep`     | CLI/CI JSON, SARIF, selected Guardian findings, or Platform Web API reports     |
 | [Snyk](snyk.md)                                             | `snyk`        | CLI JSON, plugin exports, SARIF, or monitored Code and Open Source issues       |
 | [SonarQube Cloud](sonar.md)                                 | `sonar`       | Issues selected with the signed-in Sonar CLI, or saved issue-search pages       |
-| [Tenable One](tenable.md)                                   | `tenable`     | Selected Code Repository inventory findings                                     |
+| [Tenable One](tenable.md)                                   | `tenable`     | Selected Code Repository inventory findings (local only)                        |
+| [Tenzai](tenzai.md)                                         | `tenzai`      | Per-Test CLI JSON with native finding identities and evidence (local only)      |
 | [Trivy](trivy.md)                                           | `trivy`       | Native schema-v2 repository or filesystem JSON, optionally gzip-compressed      |
 | [Veracode Static Analysis](veracode.md)                     | `veracode`    | Findings API pages for one application's policy flaws                           |
 | [Wiz](wiz.md)                                               | `wiz`         | Native JSON, normalized JSONL, or detailed repository package vulnerability CSV |
@@ -78,7 +78,7 @@ from the preview for your destination](sonar.md#import-and-verify).
 **Save locally.** Remove `--dry-run` and confirm. In automation, use `--yes`
 after reviewing the preview.
 
-**Send to Cloud.** Keep the file, provider,
+**Send to Cloud.** Tenable One and Tenzai reports support local import only. For a Cloud-supported report, keep the file, provider,
 source key, and scanner options from your local preview. Change the destination
 to `--to cloud`, and pass the connected repository URL or Cloud ID to
 `--repository`. Preview again with `--dry-run --format json`. [Cloud setup](../../sdk/typescript/docs/cli.md#preview-and-publish)
@@ -105,15 +105,14 @@ For a Cloud import, check the receipt for the destination shown in the preview.
 | Private inbox (`privateImport`)                   | Check that `privateJob.status` is `completed` and its counts account for the selected findings, with zero errors or unprocessed rows. Review exclusions. |
 | Repository publisher (environments in `requests`) | Check each receipt, the verified and unacknowledged counts, failures, and exclusions.                                                                    |
 
-Use the [Cloud app](../../sdk/typescript/docs/sdk.md#read-existing-cloud-findings)
-to inspect imported findings in a personal repository. For a workspace import,
-open your private imported-findings inbox to inspect the saved evidence.
+To inspect published findings in Codex, [connect the Cloud app](../../sdk/typescript/docs/sdk.md#read-existing-cloud-findings)
+and ask for imported findings in the destination repository. If the scanner has no
+filter in the findings view, use the source and finding IDs from your receipt to
+identify the record. For a private import, ask for your private import history.
 
-To share a private finding, assess it against the intended repository and commit.
-If the assessment is reportable and your workspace has enabled sharing for that
-scanner, select the destination environment and choose a severity if the scanner
-supplied none. Choose **Publish to shared findings**, then **View shared finding**
-on the receipt to open the workspace finding and its source evidence.
+If the repository publisher requires a reported severity, the preview excludes
+findings whose severity the scanner left unknown. You can keep those findings
+in a local import or a private inbox when available.
 
 If `publish findings` stops and returns `savedSubmission`, [resume from that checkpoint](schema-guide.md#retry-a-cloud-submission).
 

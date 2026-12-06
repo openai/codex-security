@@ -168,7 +168,13 @@ export async function crowdstrikeCheckout(
   let boundGitScan = false;
   function checkScan(scan: string | undefined) {
     const source = scan && gitScanSource(scan);
-    if (!source) return;
+    if (!source) {
+      if (scan && cloudPrefix !== undefined)
+        throw new CodexSecurityError(
+          "CrowdStrike Cloud imports require a verified HTTPS Git scan URL.",
+        );
+      return;
+    }
     claims.push(source.url);
     if (cloudPrefix === undefined) return;
     const directory = decodeURIComponent(source.directory).replace(/\/+$/u, "");
