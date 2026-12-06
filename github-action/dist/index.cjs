@@ -54933,14 +54933,14 @@ async function setupRuntime(options) {
     const globalConfig = (0, import_node_path4.join)(root, "npm-global.conf");
     if (!runnerUserConfig) await (0, import_promises3.writeFile)(userConfig, "", { mode: 384, flag: "wx" });
     await (0, import_promises3.writeFile)(globalConfig, "", { mode: 384, flag: "wx" });
-    const installEnv = runnerCaCerts ? { ...env, NODE_EXTRA_CA_CERTS: runnerCaCerts } : env;
+    const installEnv = { ...env, NODE_EXTRA_CA_CERTS: runnerCaCerts };
     const install = await runProcess(
       npmPath,
       [
         "ci",
         "--ignore-scripts",
         "--include=optional",
-        ...!runnerUserConfig ? [`--registry=${REGISTRY}`] : [],
+        ...runnerUserConfig ? [] : [`--registry=${REGISTRY}`],
         `--userconfig=${userConfig}`,
         `--globalconfig=${globalConfig}`,
         `--cache=${(0, import_node_path4.join)(root, "npm-cache")}`,

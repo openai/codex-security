@@ -262,9 +262,9 @@ export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
     const globalConfig = join(root, 'npm-global.conf');
     if (!runnerUserConfig) await writeFile(userConfig, '', { mode: 0o600, flag: 'wx' });
     await writeFile(globalConfig, '', { mode: 0o600, flag: 'wx' });
-    const installEnv = runnerCaCerts ? {...env, NODE_EXTRA_CA_CERTS: runnerCaCerts} : env;
+    const installEnv = {...env, NODE_EXTRA_CA_CERTS: runnerCaCerts};
     const install = await runProcess(npmPath, ['ci', '--ignore-scripts', '--include=optional',
-      ...(!runnerUserConfig ? [`--registry=${REGISTRY}`] : []),
+      ...(runnerUserConfig ? [] : [`--registry=${REGISTRY}`]),
       `--userconfig=${userConfig}`, `--globalconfig=${globalConfig}`, `--cache=${join(root, 'npm-cache')}`,
       '--no-audit', '--no-fund', '--loglevel=error'],
     { cwd: destination, env: installEnv, timeoutMs: 10 * 60 * 1000, log: options.log });

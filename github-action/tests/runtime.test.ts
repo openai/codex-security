@@ -39,6 +39,8 @@ test('tool discovery preserves the selected PATH launcher spelling', async (t) =
   await assert.rejects(resolveTool('python3'), /python3/);
 });
 
+const actionRoot = fileURLToPath(new URL('../', import.meta.url));
+
 async function installationFixture(t: TestContext) {
   preserveEnvironment(t);
   const root = await testDirectory(t);
@@ -74,17 +76,22 @@ NODE
 `, {mode:0o755});
   process.env.RUNNER_ENVIRONMENT = 'self-hosted';
   process.env.PATH = `${relative(process.cwd(), bin)}:`;
-  return {root, repository};
+  async function install(useRunnerNpmConfig?: boolean) {
+    const runtime = await setupRuntime({actionRoot, tempRoot:root, repository, provider:'openrouter', model:'example/model', useRunnerNpmConfig});
+    const invocation = JSON.parse(await readFile(join(runtime.root, 'install', 'npm-invocation.json'), 'utf8'));
+    const sandboxInvocation = JSON.parse(await readFile(join(repository, 'sandbox-invocation.json'), 'utf8'));
+    return {runtime, invocation, sandboxInvocation};
+  }
+  return {root, install};
 }
 
 test('runtime installation accepts npm shell shims and uses the Action Node executable', async (t) => {
-  const {root, repository} = await installationFixture(t);
+  const {root, install} = await installationFixture(t);
   process.env.RUNNER_TRACKING_ID = 'synthetic-first-job';
   const libraryPath = (process.env.LD_LIBRARY_PATH === undefined ? '' : process.env.LD_LIBRARY_PATH + ':') + '/synthetic-first-library';
   process.env.LD_LIBRARY_PATH = libraryPath;
   const captured = captureRunnerPath();
-  const runtime = await setupRuntime({actionRoot:fileURLToPath(new URL('../', import.meta.url)), tempRoot:root, repository, provider:'openrouter', model:'example/model'});
-  const invocation = JSON.parse(await readFile(join(runtime.root, 'install', 'npm-invocation.json'), 'utf8'));
+  const {runtime, invocation, sandboxInvocation} = await install();
   assert.equal(invocation.nodePath, process.execPath);
   assert.equal(invocation.cwd, join(runtime.root, 'install'));
   assert.equal(invocation.args[0], 'ci');
@@ -99,7 +106,6 @@ test('runtime installation accepts npm shell shims and uses the Action Node exec
   const credentials = scanCredentials('openai', {OPENAI_API_KEY:'synthetic-scan-key'});
   assert.equal(runtime.env(credentials).PYTHON, 'python3');
   assert.equal(runtime.env(credentials).CODEX_MCP_NODE_PATH, join(runtime.root, 'bin', 'node'));
-  const sandboxInvocation = JSON.parse(await readFile(join(repository, 'sandbox-invocation.json'), 'utf8'));
   assert.equal(sandboxInvocation.command.command, join(runtime.root, 'probe-home', 'synthetic-codex'));
   assert.equal(sandboxInvocation.env.CODEX_HOME, join(runtime.root, 'probe-home'));
   assert.deepEqual(JSON.parse(sandboxInvocation.env.PROBE_CONFIG), {overrides:['analytics.enabled=false'], model:'example/model', provider:'openrouter'});
@@ -118,13 +124,12 @@ test('runtime installation accepts npm shell shims and uses the Action Node exec
 });
 
 test('uses selected runner files only for npm installation', async t => {
-  const {root, repository} = await installationFixture(t);
+  const {root, install} = await installationFixture(t);
   const userConfig = join(root, 'runner auth.npmrc');
   const ca = join(root, 'runner ca.pem');
   await writeFile(userConfig, 'registry=https://registry.example.invalid/\n', {mode:0o600});
   await writeFile(ca, '', {mode:0o600});
   process.env.NPM_TOKEN = 'synthetic-ambient-npm-token';
-  const actionRoot = fileURLToPath(new URL('../', import.meta.url));
   for (const [useRunnerNpmConfig, configPath, caPath] of [
     [false, userConfig, ca], [true, userConfig, undefined], [true, undefined, ca], [true, userConfig, ca],
   ] as const) {
@@ -132,17 +137,15 @@ test('uses selected runner files only for npm installation', async t => {
     else delete process.env.NPM_CONFIG_USERCONFIG;
     if (caPath) process.env.NODE_EXTRA_CA_CERTS = caPath;
     else delete process.env.NODE_EXTRA_CA_CERTS;
-    const runtime = await setupRuntime({actionRoot, tempRoot:root, repository, provider:'openai', model:'synthetic-model', useRunnerNpmConfig});
-    const install = JSON.parse(await readFile(join(runtime.root, 'install', 'npm-invocation.json'), 'utf8'));
+    const {runtime, invocation, sandboxInvocation} = await install(useRunnerNpmConfig);
     const selectedConfig = useRunnerNpmConfig && configPath;
-    assert.ok(install.args.includes(`--userconfig=${selectedConfig || join(runtime.root, 'npm-user.conf')}`));
-    assert.equal(install.args.includes('--registry=https://registry.npmjs.org/'), !selectedConfig);
-    assert.ok(install.args.includes('--ignore-scripts'));
-    assert.equal(install.env.NODE_EXTRA_CA_CERTS, useRunnerNpmConfig ? caPath : undefined);
-    assert.equal(install.env.NPM_TOKEN, undefined);
-    const sandbox = JSON.parse(await readFile(join(repository, 'sandbox-invocation.json'), 'utf8'));
+    assert.ok(invocation.args.includes(`--userconfig=${selectedConfig || join(runtime.root, 'npm-user.conf')}`));
+    assert.equal(invocation.args.includes('--registry=https://registry.npmjs.org/'), !selectedConfig);
+    assert.ok(invocation.args.includes('--ignore-scripts'));
+    assert.equal(invocation.env.NODE_EXTRA_CA_CERTS, useRunnerNpmConfig ? caPath : undefined);
+    assert.equal(invocation.env.NPM_TOKEN, undefined);
     const scan = runtime.env(scanCredentials('openai', {OPENAI_API_KEY:'synthetic-scan-key'}));
-    for (const env of [sandbox.env, scan]) {
+    for (const env of [sandboxInvocation.env, scan]) {
       assert.equal(env.NPM_CONFIG_USERCONFIG, undefined);
       assert.equal(env.NODE_EXTRA_CA_CERTS, undefined);
       assert.equal(env.NPM_TOKEN, undefined);
@@ -163,7 +166,7 @@ test('runner npm configuration rejects invalid paths', async t => {
   ]) {
     process.env[name] = value;
     await assert.rejects(setupRuntime({
-      actionRoot:fileURLToPath(new URL('../', import.meta.url)), tempRoot:root, repository:root,
+      actionRoot, tempRoot:root, repository:root,
       provider:'openai', model:'', useRunnerNpmConfig:true,
     }), new RegExp(`${name} must be an absolute path to a regular file`));
     delete process.env[name];
