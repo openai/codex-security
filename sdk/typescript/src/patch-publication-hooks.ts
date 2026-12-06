@@ -15,7 +15,8 @@ export const httpCredentialFile =
 // This classifier also runs in the standalone Git and hook processes.
 export function patchCredentialKind(
   name: string,
-): "file" | "value" | undefined {
+): "file" | "value" | "kerberos" | undefined {
+  if (/^KRB5(?:CCNAME|_(?:CLIENT_)?KTNAME)$/iu.test(name)) return "kerberos";
   if (
     /^(?:GIT_(?:PROXY_)?SSL_(?:KEY|CERT)|NETRC|MYSQL_TEST_LOGIN_FILE|PG(?:PASSFILE|SERVICEFILE|SSLCERT|SSLKEY))$/iu.test(
       name,
