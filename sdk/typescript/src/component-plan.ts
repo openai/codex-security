@@ -76,7 +76,6 @@ export async function planComponents(
   const files = await inventoryFiles(repository, options.signal);
   if (files.length === 0)
     throw new Error("No files found to divide into components.");
-  const counts = directoryCounts(files);
   const plan: ComponentPlan = { components: [] };
   for (const batch of componentPlanningBatches(files, options.signal)) {
     options.signal?.throwIfAborted();
@@ -105,7 +104,10 @@ export async function planComponents(
             `Automatic component plan selected a path outside its file inventory: ${path}.`,
           );
         }
-        if (batchCount !== undefined && batchCount !== counts.get(path)) {
+        if (
+          batchCount !== undefined &&
+          batchCount !== batch.inventory.get(path)
+        ) {
           throw new Error(
             `Automatic component plan selected a path outside its planning batch: ${path}.`,
           );
@@ -126,7 +128,7 @@ export async function planComponents(
     if (uncovered.length > 0) {
       plan.components.push({
         name: "Other files",
-        paths: indexBatch(uncovered, counts).scopes,
+        paths: indexBatch(uncovered, batch.inventory).scopes,
       });
     }
   }
@@ -150,7 +152,12 @@ export function* componentPlanningBatches(
     const batch = indexBatch(subset, counts);
     const prompt = planningPrompt(batch);
     if (prompt.length <= MAX_PLANNING_PROMPT_CHARS) {
-      yield { files: subset, directories: batch.directories, prompt };
+      yield {
+        files: subset,
+        directories: batch.directories,
+        inventory: counts,
+        prompt,
+      };
       continue;
     }
     if (subset.length === 1) {

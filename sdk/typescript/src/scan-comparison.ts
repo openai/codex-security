@@ -1008,6 +1008,7 @@ export function recordFindingLinks(
   comparison: ScanComparisonResult,
   links: string[][],
 ) {
+  if (!comparison.matches.length) return;
   const findingIds = new Map<string, string>();
   for (const finding of [...input.before, ...input.after]) {
     const id = findingIdentity(finding);
@@ -1279,6 +1280,8 @@ export async function comparisonEnvironment(
 }
 
 function indexComparisonInput(input: ScanComparisonInput) {
+  if (!Array.isArray(input.before) || !Array.isArray(input.after))
+    throw new CodexSecurityError("Scan comparison findings must be arrays.");
   const before = new Map<string, Finding>();
   const after = new Map<string, Finding>();
   for (const [side, findings] of [

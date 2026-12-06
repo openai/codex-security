@@ -8,19 +8,14 @@ export function findingIdentity(finding: ComparisonFinding) {
   return typeof id === "string" && id.trim().length > 0 ? id : undefined;
 }
 
-export function* nonemptyFindingGroups(groups: readonly (readonly string[])[]) {
-  for (const group of groups) {
-    const identities = group.filter((identity) => identity.trim().length > 0);
-    if (identities.length > 0) yield identities;
-  }
-}
-
 export function findingHistory(
   before: readonly ComparisonFinding[],
   after: readonly ComparisonFinding[] = [],
   groups: readonly (readonly string[])[] = [],
 ) {
-  const roots = findingGroupRoots(nonemptyFindingGroups(groups));
+  const roots = findingGroupRoots(
+    groups.values().map((group) => group.filter((id) => id.trim().length > 0)),
+  );
   // Globally unique occurrence IDs let the first member identify each issue.
   const firstByIssue = new Map<string, string>();
   const aliases = new Map<string, string>();

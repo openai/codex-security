@@ -365,7 +365,6 @@ import {
   type CodexCommand,
   type PluginPythonOptions,
 } from "./runtime.js";
-import { nonemptyFindingGroups } from "./finding-catalogue.js";
 import {
   recordFindingLinks,
   disabledMcpServers,
@@ -9675,13 +9674,11 @@ async function matchAllScans(
     options.signal?.throwIfAborted();
     const resolved = resolveMatchingBatch(batch, result.findingsByScanId);
     const { input } = resolved;
-    const { knownFindingGroups = [] } = input;
-    const known = [
-      ...nonemptyFindingGroups([...knownFindingGroups]),
-      ...newlyMatchedGroups,
-    ];
-    if (known.length > 0) input.knownFindingGroups = known;
-    else delete input.knownFindingGroups;
+    if (newlyMatchedGroups.length)
+      input.knownFindingGroups = [
+        ...(input.knownFindingGroups ?? []),
+        ...newlyMatchedGroups,
+      ];
     const matching =
       input.before.length === 0 || input.after.length === 0
         ? { matches: [], uncertain: [] }
