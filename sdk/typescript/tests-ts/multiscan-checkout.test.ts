@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { renameSync } from "node:fs";
 import { collidingInodes } from "./support/colliding-inodes.js";
 import { nodeCommand } from "./support/shell.js";
@@ -421,6 +422,38 @@ describe("multiscan", () => {
       expect(await readFile(file, "utf8")).toBe("keep");
       await rm(file);
     }
+  });
+
+  test("cancellation unwinds a contended guard and leaves the lease recoverable", async () => {
+    const { paths } = await repositoryFixture("canceled");
+    await mkdir(paths.output, { mode: 0o700 });
+    using contender = new Database(join(paths.output, ".lock.sqlite3"));
+    const controller = new AbortController();
+    const reason = new Error(
+      "Canceled while another supervisor holds the guard",
+    );
+    const run: SecurityClient["run"] = async (...args) => {
+      const result = await completeRun(...args);
+      contender.exec("BEGIN EXCLUSIVE");
+      controller.abort(reason);
+      return result;
+    };
+    await expect(
+      runMultiscan(options(paths, client(run), { signal: controller.signal })),
+    ).rejects.toBe(reason);
+    await expect(
+      lstat(join(paths.output, "results.jsonl")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+
+    contender.exec("ROLLBACK");
+    await expire(join(paths.output, ".lock", "owner.json"));
+    await expect(
+      runMultiscan(
+        options(paths, client(completeRun), {
+          recoverScan: async () => undefined,
+        }),
+      ),
+    ).resolves.toMatchObject({ completed: 1 });
   });
 
   test("defers expired lease takeover during checkout removal and receipt writes", async () => {

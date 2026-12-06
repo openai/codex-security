@@ -245,7 +245,7 @@ export async function runMultiscan(
   }
   const output = await ensureOutputDirectory(requestedOutput);
   if (process.platform !== "win32") await requireSecureOutputAncestry(output);
-  const lock = await acquireLock(output);
+  const lock = await acquireLock(output, options.signal);
   let pluginWorkspace: string | undefined;
   let pluginRoot: Promise<string> | undefined;
   const resumePluginRoot = (): Promise<string> =>
@@ -1024,7 +1024,13 @@ async function claimSupervisor(output: string, path: string, owner: string) {
   }
 }
 
-async function acquireLock(output: string): Promise<SupervisorLock> {
+// Only a live invocation in this process can renew an otherwise expired lease.
+const activeSupervisors = new Set<string>();
+
+async function acquireLock(
+  output: string,
+  signal?: AbortSignal,
+): Promise<SupervisorLock> {
   const path = join(output, ".lock");
   const ownerPath = join(path, "owner.json");
   const owner = `${JSON.stringify({
@@ -1051,6 +1057,7 @@ async function acquireLock(output: string): Promise<SupervisorLock> {
       throw new Error("A multiscan supervisor is already running.");
     throw error;
   }
+  activeSupervisors.add(owner);
   const ownsLock = async () =>
     (await readFile(ownerPath, "utf8").catch(undefinedIfMissingFile)) === owner;
   const requireOwner = async () => {
@@ -1069,6 +1076,9 @@ async function acquireLock(output: string): Promise<SupervisorLock> {
         break;
       } catch (error) {
         if (!sqliteBusy(error)) throw error;
+        // Keep uncontended cleanup available after cancellation. A stalled
+        // contender must not hold canceled work or its release path alive.
+        signal?.throwIfAborted();
         await requireOwner();
         await delay(25);
       }
@@ -1103,6 +1113,7 @@ async function acquireLock(output: string): Promise<SupervisorLock> {
       try {
         if (await ownsLock()) await mutate(() => rm(path, { recursive: true }));
       } finally {
+        activeSupervisors.delete(owner);
         guard.close();
       }
     },
@@ -1143,13 +1154,11 @@ async function inspectLock(
     typeof identity.hostname === "string" &&
     typeof identity.processStartedAt === "number"
   ) {
-    const sameProcess =
-      identity.pid === process.pid &&
-      identity.hostname === hostname() &&
-      identity.processStartedAt === performance.timeOrigin;
     return {
       owner,
-      stale: !sameProcess && Date.now() - modifiedAt > LOCK_LEASE_MS,
+      stale:
+        !activeSupervisors.has(owner) &&
+        Date.now() - modifiedAt > LOCK_LEASE_MS,
     };
   }
 
