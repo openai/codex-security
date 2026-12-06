@@ -627,6 +627,9 @@ test.each(["scan-manifest.json", "findings.json", "artifacts/evidence.txt"])(
       async function (this: CodexSecurity, ...args) {
         const validated = await original.apply(this, args);
         await appendFile(join(validated.scanDir, path), "\n");
+        // The first seal mismatch should surface before a later file is read.
+        if (path === "artifacts/evidence.txt")
+          await unlink(join(validated.scanDir, "report.md"));
         return validated;
       },
     );
@@ -637,7 +640,7 @@ test.each(["scan-manifest.json", "findings.json", "artifacts/evidence.txt"])(
           writeSource(
             request.runtime.outputDirectory,
             evidence,
-            "scan evidence",
+            "scan evidence".repeat(8192),
           );
           await writeDraft(request, [evidence]);
           return receipt(request);

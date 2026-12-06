@@ -31,10 +31,9 @@ function verifyIdentity(before: BigIntStats, after: BigIntStats) {
 function heldFile(descriptor: number) {
   let fd: number | undefined = descriptor;
   return {
-    read(size: number) {
+    read(buffer: Buffer) {
       if (fd === undefined) throw new Error("Scan file is closed");
-      const buffer = Buffer.allocUnsafe(size);
-      return buffer.subarray(0, readSync(fd, buffer, 0, size, null));
+      return buffer.subarray(0, readSync(fd, buffer, 0, buffer.length, null));
     },
     close() {
       if (fd !== undefined) closeSync(fd);
