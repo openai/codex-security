@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import uuid
@@ -39,55 +38,36 @@ def stage_model_draft(tmp_path, scan_dir, scan_id, target, model, *, complete=Tr
     return documents, staged
 
 
-@pytest.mark.native_windows
-@pytest.mark.parametrize("filename", ["findings.json", "coverage.json"])
-@pytest.mark.parametrize("previous", ["unfinished", "symlink"])
-def test_terminal_deep_draft_compares_previous_bytes_without_parsing_review_documents(
-    tmp_path: Path, filename: str, previous: str
-) -> None:
+def check_selected_model(scan_dir, model):
+    head = json.loads((scan_dir / "checkpoint-head.json").read_text())
+    selected = json.loads((scan_dir / "checkpoints" / head["checkpoint"]).read_text())
+    assert selected["threatModel"] == model
+    manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
+    assert manifest["scan"]["threatModel"] == model
+    assert (scan_dir / "threatmodel.md").read_text().startswith(model["content"])
+    return selected
+
+
+@pytest.fixture
+def saved_model(tmp_path):
     state_dir, codex_home, target, scan_dir, scan_id = deep_scan_fixture(tmp_path)
     model = {"format": "markdown", "content": "# Saved model\n"}
     _, staged = stage_model_draft(tmp_path, scan_dir, scan_id, target, model)
     args = ("write-scan-draft", "--scan-id", scan_id, "--draft-path", str(staged))
     environment = {"CODEX_HOME": str(codex_home)}
     run_workbench(state_dir, *args, environment=environment)
-    old_document = scan_dir / filename
-    if previous == "symlink":
-        outside = tmp_path / "outside.json"
-        outside.write_text("unfinished review document")
-        old_document.unlink(missing_ok=True)
-        old_document.symlink_to(outside)
-        rejected = run_workbench(
-            state_dir,
-            *args,
-            "--expected-draft-digest",
-            "0" * 64,
-            environment=environment,
-            check=False,
-        )
-        assert rejected["returncode"] != 0
-        expected = (
-            "scan-local files must not be reparse points"
-            if os.name == "nt"
-            else "expected a file inside the scan directory"
-        )
-        assert expected in str(rejected["stderr"])
-        assert old_document.is_symlink()
-        assert outside.read_text() == "unfinished review document"
-        return
-    old_document.write_text("unfinished review document")
-    names = ("scan-manifest.json", "findings.json", "coverage.json")
-    before = {
-        name: (scan_dir / name).read_bytes()
-        for name in (*names, "checkpoint-head.json")
-        if (scan_dir / name).exists()
-    }
-    digest = hashlib.sha256()
-    for name in names:
-        if name in before:
-            digest.update(name.encode() + b"\0present\0" + before[name] + b"\0")
-        else:
-            digest.update(name.encode() + b"\0missing\0")
+    return state_dir, scan_dir, args, environment, model
+
+
+@pytest.mark.native_windows
+@pytest.mark.parametrize("symlink", ["coverage.json", "findings.json"])
+def test_draft_digest_refuses_linked_review_document(saved_model, tmp_path, symlink):
+    state_dir, scan_dir, args, environment, _ = saved_model
+    old_document = scan_dir / symlink
+    outside = tmp_path / "outside.json"
+    outside.write_text("unfinished review document")
+    old_document.unlink(missing_ok=True)
+    old_document.symlink_to(outside)
     rejected = run_workbench(
         state_dir,
         *args,
@@ -96,19 +76,47 @@ def test_terminal_deep_draft_compares_previous_bytes_without_parsing_review_docu
         environment=environment,
         check=False,
     )
+    assert rejected["returncode"] != 0
+    expected = (
+        "scan-local files must not be reparse points"
+        if os.name == "nt"
+        else "expected a file inside the scan directory"
+    )
+    assert expected in str(rejected["stderr"])
+    assert old_document.is_symlink()
+    assert outside.read_text() == "unfinished review document"
+
+
+@pytest.mark.native_windows
+def test_terminal_deep_draft_compares_previous_bytes_without_parsing_review_documents(saved_model):
+    state_dir, scan_dir, args, environment, model = saved_model
+    manifest = scan_dir / "scan-manifest.json"
+    manifest.unlink()
+    before = {"findings.json": b"unfinished findings", "coverage.json": b"unfinished coverage"}
+    for name, contents in before.items():
+        (scan_dir / name).write_bytes(contents)
+    # The MCP draftDigest for these two files and the missing manifest.
+    digest = "7f7dd4cf8a433e1c7a526a3cdd148218ec47b49f4a4e6d5fe57e903deede9db7"
+    before["checkpoint-head.json"] = (scan_dir / "checkpoint-head.json").read_bytes()
+    rejected = run_workbench(
+        state_dir,
+        *args,
+        "--expected-draft-digest",
+        "0" * 64,
+        environment=environment,
+        check=False,
+    )
+    assert rejected["returncode"] != 0
+    assert not manifest.exists()
     assert "scan_draft_conflict" in str(rejected["stderr"])
     assert all((scan_dir / name).read_bytes() == contents for name, contents in before.items())
     result = run_workbench(
-        state_dir, *args, "--expected-draft-digest", digest.hexdigest(), environment=environment
+        state_dir, *args, "--expected-draft-digest", digest, environment=environment, check=False
     )
-    assert result["status"] == "draft_written"
-    assert json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]["threatModel"] == model
+    assert result["returncode"] == 0, result["stderr"]
     assert json.loads((scan_dir / "findings.json").read_text())["findings"] == []
     assert read_review_state(state_dir, scan_dir)["deferred"] == []
-    head = json.loads((scan_dir / "checkpoint-head.json").read_text())
-    checkpoint = json.loads((scan_dir / "checkpoints" / head["checkpoint"]).read_text())
-    assert checkpoint["threatModel"] == model
-    assert (scan_dir / "threatmodel.md").read_text().startswith(model["content"])
+    check_selected_model(scan_dir, model)
 
 
 @pytest.mark.parametrize("initialized", [False, True])
@@ -142,12 +150,8 @@ def test_deep_setup_draft_before_orchestration(
         return
     result = run_workbench(state_dir, *args, environment=environment)
     assert result["status"] == "draft_written"
-    head = json.loads((scan_dir / "checkpoint-head.json").read_text())
-    checkpoint = json.loads((scan_dir / "checkpoints" / head["checkpoint"]).read_text())
-    assert checkpoint["threatModel"] == model
+    checkpoint = check_selected_model(scan_dir, model)
     assert (checkpoint.get("complete") is not False) is complete
-    assert json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]["threatModel"] == model
-    assert (scan_dir / "threatmodel.md").read_text().startswith(model["content"])
     if initialized and complete:
         selected = {
             name: (scan_dir / name).read_bytes()

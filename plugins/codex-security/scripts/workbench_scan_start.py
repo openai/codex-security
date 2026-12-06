@@ -429,7 +429,6 @@ def insert_running_scan(
     source_scopes: dict[str, Any],
     target_root: Path,
     target_summary: str | None,
-    scope_file_count: int | None,
     timestamp: str,
     handoff_status: str = "pending",
     model: str | None = None,
@@ -502,11 +501,11 @@ def insert_running_scan(
     connection.execute(
         """
         INSERT INTO scan_progress (
-            scan_id, scope_file_count, review_items_total, review_items_completed,
+            scan_id, review_items_total, review_items_completed,
             reportable_findings_count, updated_at
-        ) VALUES (?, ?, 0, 0, 0, ?)
+        ) VALUES (?, 0, 0, 0, ?)
         """,
-        (scan_id, scope_file_count, timestamp),
+        (scan_id, timestamp),
     )
     connection.execute(
         "UPDATE workspaces SET active_scan_id = ?, updated_at = ? WHERE id = ?",

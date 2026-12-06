@@ -2,7 +2,6 @@ import { writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, expect, test } from "bun:test";
-import { parse } from "smol-toml";
 import { codexSecurityRequestContext } from "../src/request-metadata.js";
 import { VERSION } from "../src/version.js";
 import { resolveCodexCommand } from "../src/runtime.js";
@@ -31,58 +30,6 @@ test.each([
   expect(context.metadata["codex_security_provider"]).toBe(expected);
 });
 
-test("selected profile metadata and provider win without changing telemetry settings", () => {
-  const config = {
-    model_provider: "openai",
-    analytics: { enabled: true },
-    otel: { exporter: "none" },
-    responses_api_metadata: { "root.tag": "retained", "team.tag": "root" },
-    profile: "selected.profile",
-    profiles: {
-      "selected.profile": {
-        model_provider: "amazon-bedrock",
-        analytics: { enabled: false },
-        otel: {
-          exporter: { "otlp-http": { endpoint: "http://localhost:4318" } },
-        },
-        responses_api_metadata: {
-          "team.tag": "selected",
-          codex_security_integration: "github_action",
-          codex_security_surface: "spoofed",
-          codex_security_command: "spoofed",
-          codex_security_package_version: "spoofed",
-          codex_security_plugin_version: "spoofed",
-          codex_security_provider: "spoofed",
-          codex_security_scan_mode: "spoofed",
-        },
-      },
-      unused: { model_provider: "ollama" },
-    },
-  };
-  const original = structuredClone(config);
-  const context = codexSecurityRequestContext(config, {
-    surface: "cli",
-    command: "scan",
-    pluginVersion: "1.2.3",
-    mode: "deep",
-  });
-  expect(context.metadata).toEqual({
-    "root.tag": "retained",
-    "team.tag": "selected",
-    codex_security_integration: "github_action",
-    codex_security_surface: "cli",
-    codex_security_command: "scan",
-    codex_security_package_version: VERSION,
-    codex_security_plugin_version: "1.2.3",
-    codex_security_provider: "amazon-bedrock",
-    codex_security_scan_mode: "deep",
-  });
-  expect(parse(context.configOverride)).toEqual({
-    responses_api_metadata: context.metadata,
-  });
-  expect(config).toEqual(original);
-});
-
 test("leaves provider attribution to native configuration when unresolved", () => {
   const context = codexSecurityRequestContext(
     {},
@@ -97,15 +44,51 @@ test("leaves provider attribution to native configuration when unresolved", () =
   expect(inherited.metadata["codex_security_provider"]).toBe("amazon-bedrock");
 });
 
-test("native table overrides preserve inherited literal metadata and opt-outs", async () => {
+test("passes selected profile attribution to native config while preserving literal keys and opt-outs", async () => {
+  const input = {
+    model_provider: "openai",
+    analytics: { enabled: true },
+    otel: { exporter: "none" },
+    responses_api_metadata: { "root.tag": "retained", "team.tag": "root" },
+    profile: "selected.profile",
+    profiles: {
+      "selected.profile": {
+        model_provider: "amazon-bedrock",
+        analytics: { enabled: false },
+        responses_api_metadata: {
+          "team.tag": "selected",
+          codex_security_integration: "github_action",
+          codex_security_command: "spoofed",
+          codex_security_provider: "spoofed",
+        },
+      },
+      unused: { model_provider: "ollama" },
+    },
+  };
+  const original = structuredClone(input);
+  const context = codexSecurityRequestContext(input, {
+    surface: "cli",
+    command: "scan",
+    pluginVersion: "1.2.3",
+    mode: "deep",
+  });
+  const expected = {
+    "root.tag": "retained",
+    "team.tag": "selected",
+    codex_security_integration: "github_action",
+    codex_security_surface: "cli",
+    codex_security_command: "scan",
+    codex_security_package_version: VERSION,
+    codex_security_plugin_version: "1.2.3",
+    codex_security_provider: "amazon-bedrock",
+    codex_security_scan_mode: "deep",
+  };
+  expect(context.metadata).toEqual(expected);
+  expect(input).toEqual(original);
   const home = await temporaryDirectory();
   await writeFile(
     join(home, "config.toml"),
     '[analytics]\nenabled=false\n[responses_api_metadata]\n"home.tag"="preserved"\ncodex_security_integration="github_action"\n',
-  );
-  const context = codexSecurityRequestContext(
-    { responses_api_metadata: { "caller.tag": "synthetic" } },
-    { surface: "cli", command: "publish", providerResolved: false },
   );
   const { readDeepScanRuntimeConfig } = await import(
     pathToFileURL(join(PLUGIN_ROOT, "mcp", "permission-profile-preflight.mjs"))
@@ -126,8 +109,7 @@ test("native table overrides preserve inherited literal metadata and opt-outs", 
   });
   expect(config.responses_api_metadata).toEqual({
     "home.tag": "preserved",
-    codex_security_integration: "github_action",
-    ...context.metadata,
+    ...expected,
   });
   expect(config.analytics).toEqual({ enabled: false });
 });

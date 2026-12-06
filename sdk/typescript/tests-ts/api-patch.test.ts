@@ -640,6 +640,7 @@ describe("CodexSecurity headless patching", () => {
       [
         {
           status: "no_change",
+          credentialRevocationPending: false,
           changedFiles: ["src/query.ts"],
           verificationReport: "The finding is already safe.",
           reason: null,

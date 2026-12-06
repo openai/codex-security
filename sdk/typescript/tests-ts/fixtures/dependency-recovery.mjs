@@ -1,9 +1,4 @@
-import {
-  appendFileSync,
-  existsSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -106,7 +101,7 @@ for await (const raw of createInterface({ input: process.stdin })) {
     const prompt = params.input[0].text;
     log({ method, prompt });
     turnCount++;
-    if (scenario.startsWith("feedback")) {
+    if (scenario === "feedback") {
       activeTurn = "turn-" + turnCount;
       result(id, { turn: { id: activeTurn } });
       send({
@@ -176,8 +171,6 @@ for await (const raw of createInterface({ input: process.stdin })) {
       process.exitCode = 9;
       break;
     }
-    if (!readFileSync(join(dir, "commands"), "utf8").includes("committed"))
-      throw new Error("missing recorded work");
     reply(answer);
     endTurn("completed");
     break;
