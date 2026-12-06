@@ -66,7 +66,6 @@ import {
 
 const execFile = promisify(execFileCallback);
 const CHECKOUT_MARKER = ".git/codex-security-campaign-attempt";
-const REQUIRED_ARTIFACTS = ["scan-manifest.json", "findings.json", "report.md"];
 const LOCK_LEASE_MS = 30_000;
 const LOCK_HEARTBEAT_MS = 5_000;
 const WINDOWS_DEVICE_PATH_NAME =
@@ -370,6 +369,8 @@ async function runCampaign(
     const receipt = history?.scan;
     if (
       receipt === undefined ||
+      (receipt.status === "failed" &&
+        receipt.error !== "Multiscan repository coverage is incomplete.") ||
       knowledgeByMode[task.mode]?.failure !== undefined
     ) {
       if (history === undefined && options.recoverScan !== undefined) {
@@ -391,14 +392,6 @@ async function runCampaign(
       join(output, "artifacts", task.id),
     );
     const artifactOutput = join(artifactRoot, `attempt-${receipt.attempt}`);
-    const completedReceipt =
-      receipt.status === "completed" ||
-      (receipt.status === "failed" &&
-        receipt.error === "Multiscan repository coverage is incomplete.");
-    if (!completedReceipt) {
-      pending.push(task);
-      continue;
-    }
     const findings = await loadCompletedFindings(
       artifactOutput,
       await resumePluginRoot(),
@@ -1242,8 +1235,9 @@ function recordReceipt(
     if (saved[flag] !== undefined && typeof saved[flag] !== "boolean")
       throw new Error(`Expected a boolean ${flag}`);
   }
+  const preScanFailure = saved.knowledgeBaseFailure || saved.checkoutOccupied;
   if (
-    (saved.knowledgeBaseFailure || saved.checkoutOccupied) &&
+    preScanFailure &&
     (saved.status !== "failed" || saved.policyFailed !== undefined)
   )
     throw new Error(
@@ -1256,10 +1250,7 @@ function recordReceipt(
   receipts.set(id, {
     maxAttempt: Math.max(previous?.maxAttempt ?? 0, saved.attempt),
     // Pre-scan failures reserve an attempt but leave the last scan recoverable.
-    scan:
-      saved.knowledgeBaseFailure || saved.checkoutOccupied
-        ? previous?.scan
-        : saved,
+    scan: preScanFailure ? previous?.scan : saved,
   });
 }
 
@@ -1340,10 +1331,8 @@ async function loadCompletedFindings(
       signal,
     });
     if (manifest.scan.status !== "completed") return;
-    if (!(await lstat(path)).isDirectory()) return;
-    for (const artifact of REQUIRED_ARTIFACTS) {
-      if (!(await lstat(join(path, artifact))).isFile()) return;
-    }
+    // loadContract validates the directory, manifest, and findings. The derived report is separate.
+    if (!(await lstat(join(path, "report.md"))).isFile()) return;
     return findings;
   } catch (error) {
     signal?.throwIfAborted();

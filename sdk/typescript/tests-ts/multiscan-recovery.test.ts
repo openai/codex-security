@@ -480,13 +480,12 @@ describe("multiscan", () => {
       "null",
       '{"id":42,"attempt":1}',
       '{"id":"unknown","attempt":1}',
-      JSON.stringify({
-        ...JSON.parse(valid),
-        attempt: "1/../../../../other-scan",
-        outputDir: join(paths.root, "other-scan"),
-        cleanupPending: "recovery-checkout",
-      }),
       ...[
+        {
+          attempt: "1/../../../../other-scan",
+          outputDir: join(paths.root, "other-scan"),
+          cleanupPending: "recovery-checkout",
+        },
         ...[undefined, "1", 0, 1.5, 2 ** 53].map((attempt) => ({ attempt })),
         {
           status: "failed",
