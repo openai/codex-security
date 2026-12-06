@@ -9,7 +9,10 @@ import { expect, test } from "bun:test";
 import { git as runGit, initGitFixture } from "./git-fixture.js";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { reviewedBatch } from "./support/dependency-report-fixtures";
+import {
+  reviewedBatch,
+  terminalSummary,
+} from "./support/dependency-report-fixtures";
 import { scopedTemporaryDirectory } from "./support/temporary-directories";
 import {
   DependencyAttemptStore,
@@ -26,6 +29,7 @@ import {
   evidencePreviews,
 } from "../src/exploitability/investigation-session";
 import { renderDependencyReport } from "../src/exploitability/report/renderer";
+import { prepareDependencyReport } from "../src/exploitability/report/model";
 import { renderDependencyReportMarkdown } from "../src/exploitability/report/text";
 import {
   runPreparedAnalyzers,
@@ -1353,6 +1357,7 @@ test("an operational failure records earlier checks and leaves the remaining adv
     () => {},
     signal,
     {
+      skipped: ["stacks"],
       async synthesize() {
         extraCalls++;
         throw Error("Model unavailable.");
@@ -1374,6 +1379,11 @@ test("an operational failure records earlier checks and leaves the remaining adv
     },
     { id: ids[1], status: "blocked", result: null, findings: [] },
     { id: ids[2], status: "pending", result: null, findings: [] },
+  ]);
+  expect(prepareDependencyReport(result).sections).toMatchObject([
+    { pending: false, blocked: { reason: result.reason } },
+    { pending: false },
+    { pending: true },
   ]);
 });
 
@@ -2726,7 +2736,7 @@ test("independently verifies candidate dispositions and publishes their selected
   expect(result.findings).toEqual([]);
 });
 
-test("summarizes external lookups without publishing argument values in the search scope", async () => {
+test.each([true, false])("summarizes MCP lookups (success %p)", async (ok) => {
   await using f = await fixture();
   const args = {
     selector: { environment: "prod", name: "release\nitem" },
@@ -2752,23 +2762,26 @@ test("summarizes external lookups without publishing argument values in the sear
       completeness: "error",
     },
   ];
+  if (!ok) inputs.shift();
   const result = await f.check(
     {
       vulnDescription: "Parser input.",
       evidenceSources: [
         { server: "inventory", instructions: "Look up deployed copies." },
         { server: "offline", instructions: "Look up release records." },
+        { server: "catalog", instructions: "Look up versions." },
       ],
     },
     {
       async runAgent(req) {
         if (req.coordinator) {
-          req.onEvidenceStartup!(
-            "offline",
-            "failed",
-            false,
-            "Connection refused",
-          );
+          for (let i = 0; i < 2; i++)
+            req.onEvidenceStartup!(
+              "offline",
+              "failed",
+              false,
+              "Connection refused",
+            );
           const capture = createDependencyEvidenceCapture(
             { inventory: {} },
             req.onEvidenceFailure,
@@ -2797,6 +2810,18 @@ test("summarizes external lookups without publishing argument values in the sear
     },
   );
   const check = firstIssue(result);
+  const summary = terminalSummary(published(result));
+  expect(
+    summary.split("\n").filter((line) => line.startsWith("  Evidence source")),
+  ).toEqual([
+    "  Evidence source · offline · unavailable at startup · The configured server could not start.",
+    "  Evidence source · catalog · skipped · No lookup from this source was recorded.",
+  ]);
+  expect(
+    summary.includes(
+      "Gap: The investigation obtained no evidence from the configured MCP sources.",
+    ),
+  ).toBe(!ok);
   const offline = check.searches.find((row) => row.source === "offline")!;
   expect([offline.result, offline.completeness]).toEqual([
     "not_run",
