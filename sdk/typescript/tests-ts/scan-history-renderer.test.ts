@@ -144,6 +144,7 @@ describe("scan history renderer", () => {
         repository: "/demo/service",
         beforeScanId: "aaaaaaaa-before",
         afterScanId: "bbbbbbbb-after",
+        afterRevision: "8".repeat(40),
         findings: [
           change("persisting", "Merge", {
             ...before,
@@ -157,7 +158,17 @@ describe("scan history renderer", () => {
           }),
           change("new", "Added", after),
           change("resolved", "Minor", { severity: "informational" }),
-          change("resolved", "Fixed", { ...before, severity: "critical" }),
+          change("resolved", "Fixed", {
+            ...before,
+            severity: "critical",
+            beforeTriage: [
+              {
+                closeReason: "already_fixed",
+                fixedRevision: "9".repeat(40),
+                note: "Verified the remediation.",
+              },
+            ],
+          }),
           change("unknown", "Excluded", { reason: outOfScope }),
           change("unknown", "Uncertain", { reason: "Different flows" }),
           change("not_observed", "Absent"),
@@ -168,6 +179,10 @@ describe("scan history renderer", () => {
     );
     expect(text).toContain("service");
     expect(text).toContain("aaaaaaaa → bbbbbbbb");
+    expect(text).toContain("Later scan revision: " + "8".repeat(40));
+    expect(text).toMatch(
+      /Earlier finding closed as already fixed.*9{40}.*Verified the remediation/s,
+    );
     expect(text).toMatch(
       /Resolved \(2 findings\).*CRITICAL\s+Fixed.*Fixed.ts.*2 → 0.*INFO\s+Minor.*New \(1 finding\).*Added.ts.*0 → 2.*Persisting \(2 findings\)/s,
     );

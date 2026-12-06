@@ -4,7 +4,37 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 from typing import Any
+
+
+def finalized_deferred_review(
+    stored: str | None, manifest_digest: str | None
+) -> list[dict[str, Any]] | None:
+    """Read deferred work recorded by the workbench for this sealed manifest."""
+    if stored is None or manifest_digest is None:
+        return None
+    try:
+        receipt = json.loads(stored)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(receipt, dict) or receipt.get("manifestDigest") != manifest_digest:
+        return None
+    return deferred_review(receipt)
+
+
+def deferred_review(state: Any) -> list[dict[str, Any]] | None:
+    """Return deferred work from a validated review document or completion record."""
+    deferred = state.get("deferred") if isinstance(state, dict) else None
+    if isinstance(deferred, list) and all(
+        isinstance(row, dict)
+        and isinstance(row.get("reason"), str)
+        and isinstance(row.get("paths", []), list)
+        and all(isinstance(path, str) for path in row.get("paths", []))
+        for row in deferred
+    ):
+        return deferred
+    return None
 
 
 def uses_legacy_review(scan: dict[str, Any]) -> bool:

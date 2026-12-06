@@ -1,4 +1,4 @@
-"""Exercise workbench state setup and migration across historical schemas and conflicting histories."""
+"""Exercise workbench setup and historical migration compatibility."""
 
 from __future__ import annotations
 

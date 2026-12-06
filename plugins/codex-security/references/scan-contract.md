@@ -131,7 +131,7 @@ A Deep parent retains the configured paths and notes from accepted reviews. Work
 
 For file-authored drafts, put `reviewState` inside `scan` in the unsealed manifest. Finalization preserves recovery details in checkpoints and replaces the draft state with the small `scan.review` summary. For tool-authored drafts, pass `reviewState` to `record_codex_security_scan_draft`.
 
-Comparison uses the later scan's execution status, configured scope and additional exclusions before classifying an absent finding as resolved.
+Comparison uses the later scan's execution status, configured scope and additional exclusions. A covered absence is resolved only when every earlier occurrence has an already-fixed decision with verification evidence for the exact scanned commit. Decisions without a verified revision remain available as triage history.
 
 ### Scan modes and inventory
 
@@ -178,6 +178,7 @@ Record each explicit exclusion with a `pattern` and `reason`. Record each deferr
 When retained, detailed ledgers live under the numbered scan artifact directories.
 Receipt references must point to regular non-symlink files under `artifacts/`.
 `scan.review` retains additional exclusions for adapters and comparison. Legacy sealed scans continue to reference their original `coverage.json`.
+Workbench completion records the final deferred work alongside the sealed manifest digest. Standalone finalization instead binds a final review checkpoint under `artifacts/checkpoints/` in `scan.artifacts`. Both leave the recovery checkpoint order intact. Comparisons treat deferred work without path information as potentially affecting any finding.
 
 ## Canonical Report Semantics
 

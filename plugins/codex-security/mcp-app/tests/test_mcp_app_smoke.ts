@@ -64,6 +64,7 @@ const startScan = "start_codex_security_scan";
 const claimDelivery = "claim_codex_security_scan_handoff_delivery";
 const attachThread = "attach_codex_security_scan_continuation_thread";
 const getContext = "get_codex_security_scan_context";
+const compareScans = "get_codex_security_scan_comparison";
 const getScan = "get_codex_security_scan";
 const updateContext = "update_codex_security_scan_context";
 const updateProgress = "update_codex_security_scan_progress";
@@ -348,6 +349,7 @@ test("the stdio catalog grants only the intended model and app capabilities", as
       setRemediation,
     ],
     app: [
+      compareScans,
       openWorkspace,
       getScan,
       "recover_codex_security_scan_results",
@@ -475,6 +477,7 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     listScans,
     listGlobalFindings,
     listRepositories,
+    compareScans,
     daybreak,
   ])
     assert.equal(tool(name).annotations.readOnlyHint, true, name);
@@ -1780,6 +1783,21 @@ test("remediation grants one finding, exposes trusted assessment only for genera
     untrusted.findings[0].continuumAssessment.verdict,
     "EXPLOITABLE",
   );
+  const evidence = {
+    status: "closed",
+    closeReason: "already_fixed",
+    fixedRevision: "ab".repeat(20),
+    note: "Regression check passed.\nOutput: --literal [verified]",
+  };
+  await read(triage, { occurrenceId, ...evidence });
+  const { scan } = await read(getScan, { scanId, occurrenceId });
+  const { findingsPage } = await read(listFindings, {
+    scanId,
+    status: "closed",
+  });
+  for (const view of [scan, findingsPage]) {
+    assert.partialDeepStrictEqual(view.findings[0].triage, evidence);
+  }
   const closed = await read(triage, {
     occurrenceId,
     status: "closed",
@@ -1790,6 +1808,7 @@ test("remediation grants one finding, exposes trusted assessment only for genera
   assert.equal(decision.note, "--synthetic triage note");
   assert.equal(decision.status, "closed");
   assert.equal(decision.closeReason, "false_positive");
+  assert.equal(decision.fixedRevision, undefined);
   await reject(requestRemediation, generationRequest, /Reopen this finding/);
   await call(triage, { occurrenceId, status: "open" });
   const canceled = request(occurrenceId);
