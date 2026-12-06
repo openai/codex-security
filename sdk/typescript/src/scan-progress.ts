@@ -24,8 +24,19 @@ export function formatItemCount(count: number, singular: string): string {
   return count === 1 ? `1 ${singular}` : `${count} ${singular}s`;
 }
 
-export function formatComponentCounts(result: ComponentScanResult): string {
-  return `${formatItemCount(result.sourceFindingCount ?? 0, "finding")} → ${formatItemCount(result.findingCount ?? 0, "group")}`;
+export function formatComponentSummary({
+  sourceFindingCount = 0,
+  findingCount = 0,
+  deduplication,
+}: Pick<
+  ComponentScanResult,
+  "sourceFindingCount" | "findingCount" | "deduplication"
+>): string {
+  const counts = `${formatItemCount(sourceFindingCount, "finding")} → ${formatItemCount(findingCount, "group")}`;
+  if (deduplication?.status === "failed") return `${counts} (matching failed)`;
+  if (deduplication?.status === "skipped")
+    return `${counts} (matching skipped under total cost limit)`;
+  return counts;
 }
 
 export function formatDeepScanReviews(progress: DeepScanProgress): string {

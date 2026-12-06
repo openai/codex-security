@@ -798,11 +798,28 @@ test("concurrent components combine costs but isolate activity, session details 
       uncertainPairs: 0,
     },
   });
-  expect(frame()).toContain("3 findings → 1 group · matching failed");
+  expect(frame()).toContain("3 findings → 1 group (matching failed)");
   expect(frame()).toContain("Finished with errors");
 
   send(escape, "\u0003");
   expect(t.interrupt).toHaveBeenCalledTimes(1);
+});
+
+test("component dashboard explains why the cost limit kept findings separate", () => {
+  using t = terminal({ presentation: "components" }, 100, 14);
+  t.dashboard.setComponents(components(["api", "ui"]));
+  t.dashboard.finishComponents({
+    total: 2,
+    completed: 2,
+    failed: 0,
+    planPath: "/synthetic/plan.json",
+    sourceFindingCount: 2,
+    findingCount: 2,
+    deduplication: { status: "skipped", confirmedGroups: 0, uncertainPairs: 0 },
+  });
+  expect(t.frame()).toContain(
+    "2 findings → 2 groups (matching skipped under total cost limit)",
+  );
 });
 
 test("End selects a failed component beyond the viewport with a safely displayed name", () => {

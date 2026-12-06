@@ -34,7 +34,7 @@ import {
   type ScanTokenUsage,
 } from "./cost-model.js";
 import {
-  formatComponentCounts,
+  formatComponentSummary,
   formatDeepScanReviews,
   formatItemCount,
 } from "./scan-progress.js";
@@ -1045,7 +1045,7 @@ export class ScanDashboard {
     const findings =
       this.#componentResult === null
         ? `${formatItemCount(rawFindings, "finding")} before deduplication`
-        : `${formatComponentCounts(this.#componentResult)}${this.#componentResult.deduplication?.status === "failed" ? " · matching failed" : ""}`;
+        : formatComponentSummary(this.#componentResult);
     const divider = `  ${"─".repeat(Math.max(0, width - 4))}`;
     return this.#formatFrame([
       `  CODEX SECURITY  ·  COMPONENTS  ·  ${basename(this.#options.repository)}`,
