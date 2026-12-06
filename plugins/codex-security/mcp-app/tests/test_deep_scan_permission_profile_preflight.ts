@@ -534,33 +534,26 @@ test(async function testStdioFailuresRemainRetryable() {
 test("only a native config type mismatch stops retries while preserving the RPC diagnostic", async () => {
   const mismatch =
     "invalid configuration: invalid type: integer `1`, expected a string\nin `model`\n";
-  for (const [method, code, message, context, terminal] of [
-    ["config/read", -32603, mismatch, "worker", true],
-    ["config/read", -32603, mismatch, "parent", true],
-    ["config/read", -32602, mismatch, "worker", false],
-    [
-      "config/read",
-      undefined,
-      "SECRET_REPOSITORY_PATH=/repo/private",
-      "worker",
-      false,
-    ],
-    ["config/read", -32603, "transport error: " + mismatch, "worker", false],
+  for (const [method, code, message, terminal, context] of [
+    ["config/read", -32603, mismatch, true],
+    ["config/read", -32603, mismatch, true, "parent"],
+    ["config/read", -32602, mismatch, false],
+    ["config/read", undefined, "SECRET_REPOSITORY_PATH=/repo/private", false],
+    ["config/read", -32603, "transport error: " + mismatch, false],
     [
       "config/read",
       -32603,
       "invalid configuration: remote lookup failed",
-      "worker",
       false,
     ],
-    ["initialize", -32603, mismatch, "worker", false],
+    ["initialize", -32603, mismatch, false],
   ] as const) {
     const failure = code === undefined ? { message } : { code, message };
     await withFakeCodex(
       { methodErrors: { [method]: failure } },
       async ({ codexPath, cwd, terminatedPath, children }) => {
         const running =
-          context === "worker"
+          context !== "parent"
             ? preflight(codexPath, cwd)
             : readDeepScanRuntimeConfig({
                 codexPath,
