@@ -1469,7 +1469,9 @@ For a pinned older build, select a compatible Node executable by its absolute
 path. With Homebrew's `node@24` installed, run
 
 ```sh
-export CODEX_MCP_NODE_PATH="$(brew --prefix node@24)/bin/node"
+node_prefix=$(brew --prefix node@24) &&
+  test -x "$node_prefix/bin/node" &&
+  export CODEX_MCP_NODE_PATH="$node_prefix/bin/node"
 ```
 
 Restart the CLI or plugin host from that terminal to use the selected
