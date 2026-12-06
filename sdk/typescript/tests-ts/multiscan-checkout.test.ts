@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { renameSync } from "node:fs";
+import { renameSync, writeFileSync } from "node:fs";
 import { collidingInodes } from "./support/colliding-inodes.js";
 import { nodeCommand } from "./support/shell.js";
 import { parseJsonLines, readJsonLines } from "./support/json.js";
@@ -344,7 +344,11 @@ describe("multiscan", () => {
       processStartedAt: performance.timeOrigin,
     };
     const replacement = { ...identity, ownerId: "another supervisor" };
-    const progress = mock();
+    const progress = mock<NonNullable<MultiscanOptions["onProgress"]>>(
+      ({ warning }) => {
+        if (warning) writeFileSync(ownerPath, JSON.stringify(replacement));
+      },
+    );
     let aborted = false;
     const run: SecurityClient["run"] = async (checkout, scan) => {
       expect(JSON.parse(await readFile(ownerPath, "utf8"))).toEqual({
@@ -359,9 +363,9 @@ describe("multiscan", () => {
       await expect(
         runMultiscan(options(paths, client(completeRun))),
       ).rejects.toThrow(alreadyRunning);
-      await replaceSupervisor(lock, JSON.stringify(replacement));
-      scan?.onWarning?.("Late worker warning");
+      scan?.onWarning?.("First worker warning");
       aborted = scan?.signal?.aborted === true;
+      scan?.onWarning?.("Late worker warning");
       return completeRun(checkout, scan);
     };
     await expect(
@@ -370,8 +374,10 @@ describe("multiscan", () => {
       ),
     ).rejects.toThrow("no longer holds the output lock");
     expect(aborted).toBe(true);
-    expect(progress).toHaveBeenCalledTimes(1);
-    expect(progress.mock.calls[0]![0]).toMatchObject({ status: "started" });
+    expect(progress.mock.calls.map(([event]) => event.warning)).toEqual([
+      undefined,
+      "First worker warning",
+    ]);
     await expect(
       lstat(join(paths.output, "results.jsonl")),
     ).rejects.toMatchObject({ code: "ENOENT" });

@@ -344,10 +344,10 @@ async function runCampaign(
 ): Promise<MultiscanResult> {
   const { requireOwner } = lock;
   const publish: NonNullable<MultiscanOptions["onProgress"]> = (event) => {
-    notify(() => {
-      requireOwner();
-      return options.onProgress?.(event);
-    });
+    requireOwner();
+    if (!options.onProgress) return;
+    notify(() => options.onProgress?.(event));
+    requireOwner();
   };
   const ledger = join(output, "results.jsonl");
   await ensureOutputDirectory(join(output, "checkouts"));
@@ -621,7 +621,6 @@ async function runCampaign(
                 knowledgeBaseFailure = true;
                 throw knowledge.failure.error;
               }
-              requireOwner();
               result = await options.recoverScan(scanDir, {
                 ...options,
                 ...(options.maxTotalCostUsd === undefined
@@ -727,12 +726,14 @@ async function runCampaign(
               ...observers,
               onWarning: (warning) => {
                 runWarnings.push(warning);
-                publish({
-                  repository: task.id,
-                  attempt,
-                  status: "started",
-                  warning,
-                });
+                notify(() =>
+                  publish({
+                    repository: task.id,
+                    attempt,
+                    status: "started",
+                    warning,
+                  }),
+                );
               },
               ...(options.signal === undefined
                 ? {}
