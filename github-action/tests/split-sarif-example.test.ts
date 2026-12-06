@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parse } from 'yaml';
+import { testDirectory } from './fixtures.ts';
 
 const workflow = parse(readFileSync(new URL('../examples/split-sarif.yml', import.meta.url), 'utf8'));
 const {scan, publish} = workflow.jobs;
@@ -40,7 +40,7 @@ test('eligible SARIF survives a severity failure while the scan job remains fail
   assert.equal(transfer.id, 'sarif');
   assert.equal(scan.outputs['transfer-outcome'], '${{ steps.sarif.outcome }}');
   assert.equal(publish.if, "${{ !cancelled() && needs.scan.outputs.transfer-outcome == 'success' }}");
-  assert.match(transfer.with.path, /github\.run_id.*github\.run_attempt/);
+  assert.equal(transfer.with.path, '${{ runner.temp }}/${{ env.SARIF_NAME }}');
   assert.equal(transfer.with.archive, false);
   assert.equal(transfer.with['retention-days'], 1);
   assert.equal(transfer.with['if-no-files-found'], 'error');
@@ -70,31 +70,39 @@ test('a fresh publisher rejects revision mismatches and selects the exact artifa
   assert.equal(upload.with.sarif_file, '${{ steps.report.outputs.path }}');
 });
 
-test('a retried publisher accepts only the original scan attempt’s single regular file', () => {
-  const root = mkdtempSync(join(tmpdir(), 'split-sarif-'));
-  try {
-    const directory = join(root, 'codex-security-sarif');
-    mkdirSync(directory);
-    const expected = join(directory, 'codex-security-sarif-42-1.sarif');
-    const verify = step(publish, 'report');
-    assert.equal(scan.outputs['scan-attempt'], '${{ github.run_attempt }}');
-    assert.equal(verify.env.SCAN_ATTEMPT, '${{ needs.scan.outputs.scan-attempt }}');
-    const output = join(root, 'outputs');
-    const check = (scanAttempt = '1') => run(verify.run, {
-      RUNNER_TEMP: root, GITHUB_OUTPUT: output, GITHUB_RUN_ID: '42',
-      GITHUB_RUN_ATTEMPT: '2', SCAN_ATTEMPT: scanAttempt,
-    }).status;
-    assert.notEqual(check(), 0);
-    writeFileSync(expected, '{}');
-    assert.notEqual(check('2'), 0);
-    assert.notEqual(check('../1'), 0);
-    assert.equal(check(), 0);
-    assert.equal(readFileSync(output, 'utf8'), `path=${expected}\n`);
-    writeFileSync(join(directory, '.extra'), 'x');
-    assert.notEqual(check(), 0);
-    rmSync(join(directory, '.extra'));
-    rmSync(expected);
-    symlinkSync('/etc/hosts', expected);
-    assert.notEqual(check(), 0);
-  } finally { rmSync(root, {recursive:true, force:true}); }
+test('a retried publisher accepts only the original scan attempt’s staged file', async t => {
+  const root = await testDirectory(t);
+  const directory = join(root, 'codex-security-sarif');
+  mkdirSync(directory);
+  const source = join(root, 'results.sarif');
+  writeFileSync(source, '{"runs":[]}');
+  const verify = step(publish, 'report');
+  assert.equal(scan.outputs['sarif-name'], scan.env.SARIF_NAME);
+  assert.equal(verify.env.SARIF_NAME, '${{ needs.scan.outputs.sarif-name }}');
+  const filename = (runId: string, attempt: string) => scan.env.SARIF_NAME
+    .replace('${{ github.run_id }}', runId).replace('${{ github.run_attempt }}', attempt);
+  const name = filename('42', '1');
+  const expected = join(directory, name);
+  const output = join(root, 'outputs');
+  const check = (reportName = name, runId = '42') => run(verify.run, {
+    RUNNER_TEMP: root, GITHUB_OUTPUT: output, GITHUB_RUN_ID: runId,
+    GITHUB_RUN_ATTEMPT: '2', SARIF_NAME: reportName,
+  }).status;
+  assert.notEqual(check(), 0);
+  const stage = step(scan, 'stage');
+  assert.equal(stage.env.SARIF_PATH, '${{ steps.security.outputs.sarif-path }}');
+  const staged = run(stage.run, {RUNNER_TEMP: directory, SARIF_PATH: source, SARIF_NAME: name});
+  assert.equal(staged.status, 0, staged.stderr);
+  assert.deepEqual(readFileSync(expected), readFileSync(source));
+  assert.notEqual(check(filename('42', '2')), 0);
+  assert.notEqual(check(name, '43'), 0);
+  assert.notEqual(check('../results.sarif'), 0);
+  assert.equal(check(), 0);
+  assert.equal(readFileSync(output, 'utf8'), `path=${expected}\n`);
+  writeFileSync(join(directory, '.extra'), 'x');
+  assert.notEqual(check(), 0);
+  rmSync(join(directory, '.extra'));
+  rmSync(expected);
+  symlinkSync(source, expected);
+  assert.notEqual(check(), 0);
 });
