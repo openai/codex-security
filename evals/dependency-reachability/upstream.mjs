@@ -17,7 +17,7 @@ import { cases } from "./upstream/cases.mjs";
 import { gradeSnapshot, validateSnapshot } from "./upstream/grade.mjs";
 
 const usage = `Usage: node upstream.mjs --cache DIR [--suite mailparser|pillow|backstage] [--case ID]
-       (--prepare-only | --cli PATH | --skill-baseline | --grade-existing RESULTS_DIR) [--jobs N] [--model MODEL] [--out NEW_DIR]
+       (--prepare-only | --cli PATH [--hosted] | --skill-baseline | --grade-existing RESULTS_DIR [--hosted]) [--jobs N] [--model MODEL] [--out NEW_DIR]
        For --skill-baseline, append -- COMMAND [ARG...] to evaluate a local adapter.
 Fetch verified public inputs using: python3 upstream/assets.py fetch CACHE`;
 const separator = process.argv.indexOf("--", 2);
@@ -29,6 +29,7 @@ const { values } = parseArgs({
     suite: { type: "string" },
     case: { type: "string" },
     cli: { type: "string" },
+    hosted: { type: "boolean", default: false },
     jobs: { type: "string", default: "1" },
     "skill-baseline": { type: "boolean" },
     out: { type: "string" },
@@ -49,6 +50,7 @@ if (
   (separator >= 0 &&
     (!adapter.length || !values["skill-baseline"] || values.model)) ||
   !values.cache ||
+  (values.hosted && !values.cli && !values["grade-existing"]) ||
   [
     values["prepare-only"],
     values.cli,
@@ -118,7 +120,9 @@ async function runCase(scenario, runSkill) {
         "report.json",
       );
       const report = JSON.parse(await readFile(original, "utf8"));
-      result.grade = gradeSnapshot(report, scenario, repo, sha);
+      result.grade = gradeSnapshot(report, scenario, repo, sha, {
+        hosted: values.hosted,
+      });
       result.status = result.grade.pass ? "passed" : "grade_error";
     }
     if (runSkill) {
@@ -141,7 +145,28 @@ async function runCase(scenario, runSkill) {
       await jsonFile(join(dest, "answer.json"), answer);
       result.status = grade.pass ? "passed" : "grade_error";
     }
-    if (cli) {
+    if (cli && values.hosted) {
+      result.status = "execution_error";
+      const { runHosted } = await import("./upstream/hosted.mjs");
+      const start = performance.now();
+      const { report, usage } = await runHosted({
+        cli,
+        repo,
+        scratch,
+        cve: scenario.cve,
+        callerScope: scenario.callerScope,
+        signal: abort.signal,
+        model: values.model,
+      });
+      result.elapsedMs = Math.round(performance.now() - start);
+      result.usage = usage;
+      await jsonFile(join(dest, "report.json"), report);
+      result.status = "grade_error";
+      result.grade = gradeSnapshot(report, scenario, repo, sha, {
+        hosted: true,
+      });
+      result.status = result.grade.pass ? "passed" : "grade_error";
+    } else if (cli) {
       const config = join(scratch, "scope.json");
       await jsonFile(config, {
         exploitability: { scope: { instructions: scenario.callerScope } },
@@ -152,6 +177,8 @@ async function runCase(scenario, runSkill) {
         scenario.cve,
         "--config",
         config,
+        "--cyber-access-program",
+        "daybreak_blue",
         "--report-file",
         reportFile,
         "--json",
@@ -174,7 +201,9 @@ async function runCase(scenario, runSkill) {
         });
         const report = JSON.parse(reportBytes.toString("utf8"));
         assert.deepEqual(report, JSON.parse(proc.stdout.toString("utf8")));
-        result.grade = gradeSnapshot(report, scenario, repo, sha);
+        result.grade = gradeSnapshot(report, scenario, repo, sha, {
+          hosted: values.hosted,
+        });
         result.status = result.grade.pass ? "passed" : "grade_error";
       }
     }
@@ -193,6 +222,13 @@ async function runCase(scenario, runSkill) {
       JSON.stringify(
         {
           model: values.model ?? null,
+          mode: values.hosted
+            ? "hosted"
+            : values["skill-baseline"]
+              ? "skill"
+              : values["prepare-only"]
+                ? "prepare"
+                : "cli",
           results: selected.flatMap((c) =>
             results.filter((r) => r.id === c.id),
           ),
