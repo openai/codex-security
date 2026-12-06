@@ -1459,29 +1459,26 @@ containing directory.
 
 #### Configure private Windows state outside a sandbox-writable profile
 
-If a sandbox group or capability SID can modify your profile, choose a private
-parent directory outside the writable tree and the scanned repository. Only
-your account and trusted administrators should be able to access the parent
-and its children or replace the parent. The new state directory inherits its
-permissions at creation. Ask an administrator to provision a parent with
-these permissions if needed.
+If a sandbox group or capability SID can modify your profile, use a dedicated
+state directory outside the writable tree and the scanned repository. Ask an
+administrator to provision it if needed. Only your account and trusted
+administrators should be able to access its contents or replace the directory.
+New files and subdirectories should inherit those permissions.
 
-In PowerShell, set `$parent` to the provisioned directory, then run this once
-as the account that will use Codex Security.
+In PowerShell, replace the example path with the provisioned directory.
+Run this in each shell before starting the CLI or SDK.
 
 ```powershell
-$parent = 'D:\Private\MyAccount'
 & {
-    $state = New-Item -Path $parent -Name 'codex-security' -ItemType Directory -ErrorAction Stop
-    $env:CODEX_SECURITY_STATE_DIR = $state.FullName
+    $state = Resolve-Path -LiteralPath 'D:\Private\MyAccount\codex-security' -ErrorAction Stop
+    $env:CODEX_SECURITY_STATE_DIR = $state.ProviderPath
     codex-security login status
 }
 ```
 
-Creation stops if the destination already exists. If `login status` reports
-"not logged in" (exit code 1), run `codex-security login`. Set
-`CODEX_SECURITY_STATE_DIR` to the same full path in subsequent shells and
-SDK processes. Keep the previous directory to retain its history and reports.
+If `login status` reports "not logged in" (exit code 1), run
+`codex-security login` in the same shell. Protect the old directory too
+if you retain its credentials or reports.
 
 ### Progress and cost
 
