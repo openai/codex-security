@@ -314,8 +314,7 @@ async function tryReadSupplementalFile(
     return;
   }
   try {
-    const file = reader.openFile(relativePath, "parent");
-    if (file) return await file.readAll().finally(file.close);
+    return await reader.readSupplementalFile(relativePath);
   } finally {
     reader.close();
   }

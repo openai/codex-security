@@ -34,10 +34,14 @@ test(
     await fs.writeFile(name, "original");
     await fs.writeFile(name + ".next", "replacement");
     const failure = new Error("read failed");
-    const mock = t.mock.method(syncFs, "readSync", () => {
-      syncFs.renameSync(name + ".next", name);
-      throw failure;
-    });
+    const mock = t.mock.method(
+      syncFs,
+      "read",
+      (_fd: number, _options: unknown, done: (error: Error) => void) => {
+        syncFs.renameSync(name + ".next", name);
+        setImmediate(() => done(failure));
+      },
+    );
     syncBuiltinESMExports();
     try {
       await assert.rejects(
