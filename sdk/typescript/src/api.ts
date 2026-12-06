@@ -1729,10 +1729,7 @@ export class CodexSecurity {
       tracker = null;
       const snapshot = await activeTracker.stop(turn.usage).catch((error) => {
         reportTrackingError(error);
-        return {
-          usage: turn.usage,
-          cost: estimateScanCost(model, turn.usage, pricingContext),
-        };
+        return activeTracker.fallbackSnapshot(turn.usage);
       });
       return {
         ...outcome,
@@ -2171,9 +2168,9 @@ export class CodexSecurity {
             warn(
               `Could not track policy-generation cost: ${errorMessage(error)}`,
             );
-            const cost = estimateScanCost(model.model, usage, pricingContext);
-            if (cost !== null) reportCost(cost);
-            return { usage, cost };
+            const fallback = tracker.fallbackSnapshot(usage);
+            if (fallback.cost !== null) reportCost(fallback.cost);
+            return fallback;
           });
           stopped = true;
           if (snapshot.cost === null) {
@@ -3874,11 +3871,7 @@ export class CodexSecurity {
               throw error;
             }
             reportTrackingError(error);
-            return {
-              usage,
-              cost: estimateScanCost(model, usage, pricingContext),
-              measurement: latestMeasurement,
-            };
+            return tracker.fallbackSnapshot(usage);
           });
           throwIfAborted(signal, scanDir);
           if (maxCostUsd !== undefined && snapshot.cost === null) {

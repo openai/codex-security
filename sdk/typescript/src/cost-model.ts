@@ -131,7 +131,10 @@ function usdPerMillionTokens(pricing: ModelPricing, unitsPerUsd: number) {
   };
 }
 
-export function tokenUsage(value: unknown): ScanTokenUsage | null {
+export function tokenUsage(
+  value: unknown,
+  onOverflow?: () => void,
+): ScanTokenUsage | null {
   if (!isRecord(value)) return null;
   const input = value["input_tokens"];
   const cached = value["cached_input_tokens"] ?? 0;
@@ -153,12 +156,25 @@ export function tokenUsage(value: unknown): ScanTokenUsage | null {
     !isSafeNonNegativeInteger(cached) ||
     !isSafeNonNegativeInteger(cacheWrite) ||
     !isSafeNonNegativeInteger(output) ||
-    !isSafeNonNegativeInteger(reasoning) ||
-    cached + cacheWrite > input ||
-    reasoning > output
+    !isSafeNonNegativeInteger(reasoning)
   ) {
+    if (
+      [input, cached, cacheWrite, output, reasoning].some(
+        (n) => typeof n === "number" && n > Number.MAX_SAFE_INTEGER,
+      )
+    )
+      onOverflow?.();
     return null;
   }
+  const total = input + output;
+  if (
+    !Number.isSafeInteger(total) ||
+    !Number.isSafeInteger(cached + cacheWrite)
+  ) {
+    onOverflow?.();
+    return null;
+  }
+  if (cached + cacheWrite > input || reasoning > output) return null;
   return {
     input_tokens: input,
     cached_input_tokens: cached,
@@ -169,8 +185,51 @@ export function tokenUsage(value: unknown): ScanTokenUsage | null {
       : {}),
     output_tokens: output,
     reasoning_output_tokens: reasoning,
-    total_tokens: input + output,
+    total_tokens: total,
   };
+}
+
+/** A sum of disjoint receipts cannot become exact again after overflow. */
+export class TokenUsageSum {
+  #total: ScanTokenUsage | "overflow" | null = null;
+
+  get usage() {
+    return this.#total === "overflow" ? null : this.#total;
+  }
+  get overflowed() {
+    return this.#total === "overflow";
+  }
+
+  read(value: unknown) {
+    return tokenUsage(value, () => {
+      this.#total = "overflow";
+    });
+  }
+
+  add(value: unknown) {
+    const next = this.read(value);
+    const previous = this.#total;
+    if (previous === "overflow" || next === null) return null;
+    const usage =
+      previous === null
+        ? next
+        : tokenUsage({
+            input_tokens: previous.input_tokens + next.input_tokens,
+            cached_input_tokens:
+              previous.cached_input_tokens + next.cached_input_tokens,
+            cache_write_input_tokens:
+              previous.cache_write_input_tokens + next.cache_write_input_tokens,
+            ...(previous.cache_write_input_tokens_reported === false ||
+            next.cache_write_input_tokens_reported === false
+              ? { cache_write_input_tokens_reported: false }
+              : {}),
+            output_tokens: previous.output_tokens + next.output_tokens,
+            reasoning_output_tokens:
+              previous.reasoning_output_tokens + next.reasoning_output_tokens,
+          });
+    this.#total = usage ?? "overflow";
+    return usage;
+  }
 }
 
 function providerModelPricing(

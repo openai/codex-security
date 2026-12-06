@@ -1417,6 +1417,24 @@ describe("CodexSecurity policy API", () => {
     expect(warnings.some((warning) => warning.includes("track"))).toBe(true);
   });
 
+  test("rejects a cost cap after an overflowed policy receipt", async () => {
+    await using f = await setup();
+    const unsafe = basicUsage(Number.MAX_SAFE_INTEGER + 1, 0);
+    await writeSession(f.runtime.codexHome, "policy-architecture", unsafe);
+    await expect(f.generate({ maxCostUsd: 1 })).rejects.toThrow(
+      "Could not verify the requested policy-generation cost limit",
+    );
+  });
+
+  test("a collection error preserves an overflowed policy receipt", async () => {
+    await using f = await setup();
+    const unsafe = basicUsage(Number.MAX_SAFE_INTEGER + 1, 0);
+    await writeSession(f.runtime.codexHome, "policy-architecture", unsafe);
+    await writeFile(join(f.runtime.codexHome, "archived_sessions"), "invalid");
+    const result = await f.generate();
+    expect(result.cost).toBeNull();
+  });
+
   test("allows unavailable usage unless an explicit cost limit needs verification", async () => {
     for (const limited of [false, true]) {
       const observed: OperationTelemetryEvent[] = [];

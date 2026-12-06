@@ -20,6 +20,7 @@ import { errorMessage } from "./errors.js";
 import { sessionLines } from "./session-lines.js";
 import {
   estimateScanCost,
+  TokenUsageSum,
   tokenUsage,
   type ScanCost,
   type ScanPricingContext,
@@ -411,7 +412,7 @@ function createSessionUsage(observeUsage: boolean) {
     accountRateLimits: observeUsage
       ? new Map<string, ScanAccountRateLimit>()
       : null,
-    responseUsage: null as ScanTokenUsage | null,
+    responses: new TokenUsageSum(),
     responseIds: new Set<string>(),
     eventPosition: 0,
     calls: new Map<string, ScanActivity>(),
@@ -437,6 +438,7 @@ export class ScanCostTracker {
   readonly #options: ScanCostTrackerOptions;
   #lastBudgetPoll = -Infinity;
   readonly #sessions = new Map<string, SessionUsage>();
+  readonly #overflowedThreads = new Set<string>();
   readonly #receipts = new Map<string, ScanTokenUsage | null>();
   readonly #workerReceipts = new Map<string, WorkerReceipt>();
   readonly #workers = new Map<string, number>();
@@ -2292,10 +2294,15 @@ export class ScanCostTracker {
   }
 
   public recordUsage(usage: unknown, threadId = this.#threadId): void {
-    const normalized = tokenUsage(usage);
     if (threadId !== null) {
-      this.#receipts.set(threadId, normalized);
+      this.#receipts.set(threadId, this.#readReceipt(threadId, usage));
     }
+  }
+
+  #readReceipt(threadId: string | null, value: unknown) {
+    return tokenUsage(value, () => {
+      if (threadId !== null) this.#overflowedThreads.add(threadId);
+    });
   }
 
   public start(threadId: string): void {
@@ -2345,11 +2352,15 @@ export class ScanCostTracker {
         await this.#refreshUsage(polling);
       } catch (error) {
         const previous = this.#snapshot.measurement;
+        const warnings = new Set(previous.warnings);
+        if (this.#overflowedThreads.size > 0)
+          warnings.add("token_usage_overflow");
         this.#setSnapshot(
           {
             ...previous,
             complete: false,
             missingThreadCount: Math.max(1, previous.missingThreadCount),
+            ...(warnings.size > 0 && { warnings: [...warnings] }),
           },
           previous.cost,
         );
@@ -2397,16 +2408,31 @@ export class ScanCostTracker {
       this.#options.readBudgetUsage ||
       this.#receipts.size > 0 ||
       this.#snapshot.measurement.usage !== null ||
-      this.#snapshot.measurement.missingThreadCount > 0
+      this.#snapshot.measurement.missingThreadCount > 0 ||
+      this.#snapshot.measurement.warnings?.includes("token_usage_overflow")
     )
       return this.#snapshot;
-    const usage = tokenUsage(fallbackUsage);
+    const fallback = new TokenUsageSum();
+    const usage = fallback.add(fallbackUsage);
     this.#updateCost({
       usage,
       complete: usage !== null,
       missingThreadCount: 0,
+      ...(fallback.overflowed && { warnings: ["token_usage_overflow"] }),
     });
     return this.#snapshot;
+  }
+
+  public fallbackSnapshot(usage: unknown): ScanCostSnapshot {
+    const { measurement } = this.#snapshot;
+    if (measurement.warnings?.includes("token_usage_overflow"))
+      return this.#snapshot;
+    const { model, pricingContext } = this.#options;
+    return {
+      usage,
+      cost: estimateScanCost(model, usage, pricingContext),
+      measurement,
+    };
   }
 
   async #readSessions(): Promise<void> {
@@ -2471,6 +2497,7 @@ export class ScanCostTracker {
     const workerReceipts = await readWorkerReceipts(
       this.#options.workerReceipts,
       this.#workerReceipts,
+      (threadId, usage) => this.#readReceipt(threadId, usage),
     );
     collectionErrors.push(...workerReceipts.errors);
     // A known thread without a receipt has unknown usage, not zero.
@@ -2591,6 +2618,7 @@ export class ScanCostTracker {
           collectionErrors.push(error);
         }
       }
+      if (session.responses.overflowed) this.#overflowedThreads.add(threadId);
       const receipt = usages.get(threadId);
       if (
         session.usage !== null &&
@@ -2724,7 +2752,10 @@ export class ScanCostTracker {
       }
       this.#reportedSessionPositions.set(eventStream, reported);
     }
-    let usage: ScanTokenUsage | null = null;
+    // A cumulative total from an earlier receipt or archive cannot cover a
+    // later, inexact total for the same thread.
+    for (const thread of this.#overflowedThreads) usages.set(thread, null);
+    const sum = new TokenUsageSum();
     let missingThreadCount = workerReceipts.unknownAttempts;
     let threadCount = 0;
     for (const [threadId, value] of usages) {
@@ -2734,8 +2765,9 @@ export class ScanCostTracker {
       }
       threadCount += 1;
       if (incomplete.has(threadId)) missingThreadCount += 1;
-      usage = addTokenUsage(usage, value);
+      sum.add(value);
     }
+    const usage = sum.usage;
     if (collectionErrors.length > 0)
       missingThreadCount = Math.max(1, missingThreadCount);
     const complete = missingThreadCount === 0 && usage !== null;
@@ -2747,6 +2779,9 @@ export class ScanCostTracker {
           complete,
           threadCount,
           missingThreadCount,
+          ...((sum.overflowed || this.#overflowedThreads.size > 0) && {
+            warnings: ["token_usage_overflow"],
+          }),
           coverageScope:
             collectionErrors.length === 0
               ? [
@@ -3158,6 +3193,7 @@ export class ScanCostTracker {
 async function readWorkerReceipts(
   store: ScanCostTrackerOptions["workerReceipts"],
   retained: Map<string, WorkerReceipt>,
+  readUsage: (threadId: string | null, usage: unknown) => ScanTokenUsage | null,
 ): Promise<{
   usages: Map<string, ScanTokenUsage | null>;
   unknownAttempts: number;
@@ -3206,10 +3242,11 @@ async function readWorkerReceipts(
       )
         continue;
       attempts.add(receipt["attemptId"]);
+      const threadId =
+        typeof receipt["threadId"] === "string" ? receipt["threadId"] : null;
       retained.set(receipt["attemptId"], {
-        threadId:
-          typeof receipt["threadId"] === "string" ? receipt["threadId"] : null,
-        usage: tokenUsage(receipt["usage"]),
+        threadId,
+        usage: readUsage(threadId, receipt["usage"]),
       });
     }
   } catch (error) {
@@ -3365,7 +3402,9 @@ function readSessionEvent(
   if (session.replaying) {
     if (event["type"] !== "event_msg") return;
     if (payload["type"] === "token_count" && isRecord(payload["info"])) {
-      const usage = tokenUsage(payload["info"]["total_token_usage"]);
+      const usage = session.responses.read(
+        payload["info"]["total_token_usage"],
+      );
       if (usage !== null) session.inheritedUsage = usage;
     }
     if (
@@ -3388,17 +3427,16 @@ function readSessionEvent(
     ) {
       return;
     }
-    const usage = tokenUsage(payload["usage"]);
-    if (usage === null) return;
+    const total = session.responses.read(payload["thread_token_usage"]);
+    const responses = session.responses.add(payload["usage"]);
+    if (responses === null) return;
     session.responseIds.add(responseId);
-    session.responseUsage = addTokenUsage(session.responseUsage, usage);
     // Native thread totals include compaction and any earlier turns. They are
     // scoped to thread_id, unlike inherited legacy token_count snapshots.
-    const total = tokenUsage(payload["thread_token_usage"]);
     const recorded =
-      total !== null && total.total_tokens >= session.responseUsage.total_tokens
+      total !== null && total.total_tokens >= responses.total_tokens
         ? total
-        : session.responseUsage;
+        : responses;
     if (
       session.usage === null ||
       recorded.total_tokens >= session.usage.total_tokens
@@ -3569,7 +3607,7 @@ function readSessionEvent(
     return;
   }
   const usage = isRecord(payload["info"])
-    ? tokenUsage(payload["info"]["total_token_usage"])
+    ? session.responses.read(payload["info"]["total_token_usage"])
     : null;
   const ownUsage =
     session.inheritedUsage === null || usage === null
@@ -3581,7 +3619,7 @@ function readSessionEvent(
     ownUsage !== null &&
     (session.usage === null ||
       ownUsage.total_tokens > session.usage.total_tokens ||
-      (session.responseUsage === null &&
+      (session.responses.usage === null &&
         ownUsage.total_tokens === session.usage.total_tokens));
   observeUsageEvent(
     session,
@@ -3942,28 +3980,6 @@ function readResponseProgress(
     scanProgressUpdatesFromText(output),
     "receipt",
   );
-}
-
-export function addTokenUsage(
-  previous: ScanTokenUsage | null,
-  next: ScanTokenUsage,
-): ScanTokenUsage {
-  if (previous === null) return next;
-  return {
-    input_tokens: previous.input_tokens + next.input_tokens,
-    cached_input_tokens:
-      previous.cached_input_tokens + next.cached_input_tokens,
-    cache_write_input_tokens:
-      previous.cache_write_input_tokens + next.cache_write_input_tokens,
-    ...(previous.cache_write_input_tokens_reported === false ||
-    next.cache_write_input_tokens_reported === false
-      ? { cache_write_input_tokens_reported: false }
-      : {}),
-    output_tokens: previous.output_tokens + next.output_tokens,
-    reasoning_output_tokens:
-      previous.reasoning_output_tokens + next.reasoning_output_tokens,
-    total_tokens: previous.total_tokens + next.total_tokens,
-  };
 }
 
 function subtractTokenUsage(

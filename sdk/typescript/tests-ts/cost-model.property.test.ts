@@ -280,3 +280,11 @@ test("component totals carry uncertainty from any scan, including legacy charges
     "$186.125 (legacy estimate, context unknown)",
   );
 });
+
+test("token totals remain exact up to the safe integer boundary", () => {
+  const input_tokens = Number.MAX_SAFE_INTEGER - 2;
+  expect(tokenUsage({ input_tokens, output_tokens: 2 })?.total_tokens).toBe(
+    Number.MAX_SAFE_INTEGER,
+  );
+  expect(tokenUsage({ input_tokens, output_tokens: 3 })).toBeNull();
+});

@@ -660,6 +660,95 @@ function nativeUsageRecord(
   };
 }
 
+const maximum = basicUsage(Number.MAX_SAFE_INTEGER, 0);
+const inexact = basicUsage(Number.MAX_SAFE_INTEGER, 2);
+const overflowed = {
+  usage: null,
+  cost: null,
+  measurement: { coverage: "unavailable", warnings: ["token_usage_overflow"] },
+};
+
+test("an overflowed fallback is reported before a thread ID is available", async () => {
+  const tracker = costTracker(await codexHome());
+  expect(await tracker.stop(inexact)).toMatchObject(overflowed);
+  expect(await tracker.stop(maximum)).toMatchObject(overflowed);
+});
+
+test.each([
+  ["legacy snapshot", [legacyUsageRecord(inexact)]],
+  ["native response", [nativeUsageRecord(scanThreadId, "a", inexact)]],
+  [
+    "native cumulative total",
+    [nativeUsageRecord(scanThreadId, "a", {}, inexact)],
+  ],
+  [
+    "unsafe field",
+    [legacyUsageRecord(basicUsage(Number.MAX_SAFE_INTEGER + 1, 0))],
+  ],
+  [
+    "response sum",
+    [
+      nativeUsageRecord(scanThreadId, "a", maximum),
+      nativeUsageRecord(scanThreadId, "b", ownedSdkUsage),
+      nativeUsageRecord(scanThreadId, "c", ownedSdkUsage),
+    ],
+  ],
+] as const)(
+  "an overflowed %s supersedes finite receipts and archived copies",
+  async (_, events) => {
+    const home = await codexHome();
+    const path = await writeSession(home, scanThreadId, ownedSdkUsage);
+    const archive = join(home, "archived_sessions");
+    await filesystem.mkdir(archive);
+    await filesystem.copyFile(path, join(archive, "rollout-old.jsonl"));
+    await appendRecords(path, events);
+    const tracker = costTracker(home);
+    tracker.start(scanThreadId);
+    expect(await tracker.stop(ownedSdkUsage)).toMatchObject(overflowed);
+  },
+);
+
+test("failed collection preserves a newly overflowed thread before any successful refresh", async () => {
+  const tracker = costTracker(await codexHome(), {
+    readBudgetUsage: async () => {
+      throw new Error("Read failed");
+    },
+  });
+  const fallback = basicUsage(30, 10);
+  tracker.start(scanThreadId);
+  tracker.recordUsage(basicUsage(Number.MAX_SAFE_INTEGER, 1));
+  await expect(tracker.stop(fallback)).rejects.toThrow("Read failed");
+  const snapshot = tracker.fallbackSnapshot(fallback);
+  expect(snapshot.cost).toBeNull();
+  expect(snapshot.measurement.warnings).toContain("token_usage_overflow");
+});
+
+test("an overflowed inherited baseline makes the child usage unknown", async () => {
+  const home = await codexHome();
+  await writeSession(home, scanThreadId, ownedSdkUsage);
+  const rollout = ownershipRollout([lowerUuid7Turn]);
+  rollout[3] = legacyUsageRecord(inexact);
+  await writeRollout(home, childUuid7Thread, rollout);
+  const tracker = costTracker(home);
+  tracker.start(scanThreadId);
+  expect((await tracker.stop()).measurement).toMatchObject({
+    coverage: "partial",
+    missingThreadCount: 1,
+    usage: ownedSdkUsage,
+    warnings: ["token_usage_overflow"],
+  });
+});
+
+test("an overflowed thread sum stays unavailable with later workers", async () => {
+  const home = await codexHome();
+  await writeSession(home, scanThreadId, maximum);
+  await writeScanWorker(home, "first", ownedSdkUsage);
+  await writeScanWorker(home, "second", ownedSdkUsage);
+  const tracker = costTracker(home);
+  tracker.start(scanThreadId);
+  expect(await tracker.stop(ownedSdkUsage)).toMatchObject(overflowed);
+});
+
 test.each([
   [
     "prefers the spawned parent over legacy parent fields",
@@ -3086,6 +3175,20 @@ describe("live scan cost tracking", () => {
     }
     return { workerReceipts: { directory, scanId }, save };
   }
+
+  test.each(["SDK", "worker"])(
+    "an overflowed %s receipt invalidates a stale rollout",
+    async (kind) => {
+      const home = await codexHome();
+      const { workerReceipts, save } = await receiptStore(home);
+      await writeSession(home, scanThreadId, ownedSdkUsage);
+      const tracker = costTracker(home, { workerReceipts });
+      tracker.start(scanThreadId);
+      if (kind === "SDK") tracker.recordUsage(inexact);
+      else await save("attempt", scanThreadId, inexact);
+      expect(await tracker.stop()).toMatchObject(overflowed);
+    },
+  );
 
   test.each([
     ["reported zero", { cache_write_input_tokens: 0 }, {}, 0],
