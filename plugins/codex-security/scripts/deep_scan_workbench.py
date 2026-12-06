@@ -9,6 +9,7 @@ import re
 import sqlite3
 import sys
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -16,7 +17,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import workbench_saved_results as saved_results
 from deep_scan_config import resolve_deep_scan_setup
-from finalize_scan_contract import ContractError, open_scan_local_file_descriptor
+from finalize_scan_contract import open_scan_local_file_descriptor
 from workbench.handoff import require_current_continuation, require_tokenless_scan_owner
 from workbench.storage import (
     archived_deep_path,
@@ -306,30 +307,27 @@ def canonical_discovery_artifacts(scan: sqlite3.Row) -> dict[str, str]:
 
 def budget_exhausted_candidates(scan: sqlite3.Row, scan_dir: Path) -> list[dict[str, Any]]:
     artifacts = canonical_discovery_artifacts(scan)
-    ledger = Path(artifacts["candidateLedgerPath"])
-    try:
-        inventory = Path(artifacts["inScopeFilesPath"])
-        inventory_descriptor = open_scan_local_file_descriptor(
-            scan_dir,
-            inventory.relative_to(scan_dir).as_posix(),
-            "Canonical Deep Scan in-scope inventory",
-        )
-        with os.fdopen(inventory_descriptor, "rb") as source:
-            lines = re.split(r"\r?\n", source.read().decode("utf-8"))
-            in_scope = {re.sub(r"^(?:\./)+", "", line) for line in lines if line}
-        descriptor = open_scan_local_file_descriptor(
-            scan_dir,
-            ledger.relative_to(scan_dir).as_posix(),
-            "Canonical Deep Scan candidate ledger",
-        )
-        with os.fdopen(descriptor, "r", encoding="utf-8") as source:
-            candidates = [
-                json.loads(line, parse_constant=reject_non_finite_json)
-                for line in source
-                if line.strip()
-            ]
-    except (ContractError, OSError, UnicodeError, ValueError) as exc:
-        raise SystemExit(f"Canonical Deep Scan candidate ledger is invalid: {exc}") from exc
+
+    @contextmanager
+    def read_input(key: str, name: str):
+        label = f"Canonical Deep Scan {name}"
+        try:
+            relative = Path(artifacts[key]).relative_to(scan_dir).as_posix()
+            descriptor = open_scan_local_file_descriptor(scan_dir, relative, label)
+            with os.fdopen(descriptor, encoding="utf-8", newline="") as source:
+                yield source
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"{label} is invalid: {exc}") from exc
+
+    with read_input("inScopeFilesPath", "in-scope inventory") as source:
+        lines = re.split(r"\r?\n", source.read())
+        in_scope = {re.sub(r"^(?:\./)+", "", line) for line in lines if line}
+    with read_input("candidateLedgerPath", "candidate ledger") as source:
+        candidates = [
+            json.loads(line, parse_constant=reject_non_finite_json)
+            for line in source
+            if line.strip()
+        ]
 
     candidate_ids: set[str] = set()
     for candidate in candidates:

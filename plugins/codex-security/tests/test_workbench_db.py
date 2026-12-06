@@ -357,6 +357,15 @@ def test_budget_completion_requires_finished_discovery_and_safe_ledger_before_pu
     assert finish()["scan"]["progress"]["status"] == "complete"
 
 
+def test_budget_exhaustion_identifies_the_unreadable_artifact(tmp_path):
+    state, _, _, scan_id, ledger = budget_scan_fixture(tmp_path)
+    finish = partial(complete_budget_scan, state, scan_id)
+    ledger.write_bytes(b"\xff")
+    reject("candidate ledger is invalid", finish)
+    ledger.with_name("in_scope_files.txt").write_bytes(b"\xff")
+    reject("in-scope inventory is invalid", finish)
+
+
 def test_budget_exhaustion_rejects_symlink_candidate_ledger(tmp_path):
     state, _, _, scan_id, ledger = budget_scan_fixture(tmp_path)
     outside = tmp_path / "outside.jsonl"
