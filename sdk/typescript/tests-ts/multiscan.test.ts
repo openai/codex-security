@@ -135,6 +135,111 @@ second,${source.path},${source.revision}
     );
   });
 
+  test("recovers completed results after the invocation budget runs out", async () => {
+    const paths = await fixture();
+    const source = await repository(paths.root, "source");
+    const ids = [
+      "capped",
+      "overrun",
+      "remaining",
+      "sealed",
+      "active",
+      "pending",
+    ];
+    await writeFile(
+      paths.input,
+      [
+        "id,repository,revision",
+        ...ids.map((id) => `${id},${source.path},${source.revision}`),
+      ].join("\n"),
+    );
+    const savedDir = (id: string) =>
+      join(paths.output, "artifacts", id, "attempt-1");
+    const attempts = mock<SecurityClient["run"]>(async (_repo, scan = {}) => {
+      throw new ScanCostLimitExceededError(
+        scan.maxCostUsd!,
+        {
+          model: "gpt-5.6-sol",
+          inputTokens: 10,
+          cachedInputTokens: 0,
+          cacheWriteInputTokens: 0,
+          outputTokens: 10,
+          estimatedUsd: scan.outputDir === savedDir("overrun") ? 5 : 0.5,
+        },
+        scan.outputDir!,
+      );
+    });
+    const campaign = options(paths, client(attempts), {
+      maxAttempts: 1,
+      maxTotalCostUsd: 6,
+    });
+    await expect(
+      runMultiscan({
+        ...campaign,
+        createSecurity() {
+          throw new Error("Interrupted before recording results");
+        },
+      }),
+    ).rejects.toThrow("Interrupted before recording results");
+
+    for (const id of ids) await mkdir(savedDir(id), { recursive: true });
+    const sealed = await completedScan(savedDir("sealed"));
+    const started: [string, number | undefined][] = [];
+    const summary = await runMultiscan({
+      ...campaign,
+      onProgress(event) {
+        if (event.status === "started")
+          started.push([event.repository, event.maxCostUsd]);
+      },
+      recoverScan: async (scanDir, prompts) => {
+        if (scanDir === savedDir("sealed"))
+          return { ...sealed, alreadyCompleted: true };
+        if (scanDir === savedDir("pending")) return undefined;
+        return attempts(source.path, {
+          outputDir: scanDir,
+          ...prompts.reserveResumeBudget({
+            maxCostUsd: scanDir === savedDir("capped") ? 0.5 : 1,
+          }),
+        });
+      },
+    });
+
+    expect(started).toEqual([
+      ["capped", 0.5],
+      ["overrun", 1],
+      ["remaining", 0.5],
+    ]);
+    expect(summary).toMatchObject({ completed: 1, failed: 5 });
+    expect(attempts).toHaveBeenCalledTimes(3);
+    const receipts = await results(summary.resultsPath);
+    expect(receipts).toMatchObject(
+      ids.map((id) => ({
+        id,
+        attempt: 1,
+        status: id === "sealed" ? "completed" : "failed",
+      })),
+    );
+    for (const denied of receipts.slice(-2)) {
+      expect(denied["error"]).toContain("invocation cost limit is exhausted");
+    }
+
+    const nowSealed = await completedScan(savedDir("pending"));
+    const retried = await runMultiscan({
+      ...campaign,
+      createSecurity: () => client(completeRun),
+      recoverScan: async (scanDir) =>
+        scanDir === savedDir("pending")
+          ? { ...nowSealed, alreadyCompleted: true }
+          : undefined,
+    });
+    expect((await results(retried.resultsPath)).at(-1)).toMatchObject({
+      id: "pending",
+      status: "completed",
+      attempt: 1,
+      outputDir: savedDir("pending"),
+    });
+  });
+
   test("prepares shared prompt files once while missing sources remain row failures", async () => {
     const paths = await fixture();
     const source = await repository(paths.root, "prompt-source");
