@@ -1,6 +1,6 @@
 import {
+  nativeRequest,
   nativeTestTimeoutMs,
-  requestNativeResult,
 } from "./support/native-request.js";
 import { codexFactory, completedEvents } from "./support/api-events.js";
 import { afterEach, expect, mock, test } from "bun:test";
@@ -13,11 +13,9 @@ import {
 import { main } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
-import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { cp, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { executablePathForSpawn, resolveCodexCommand } from "../src/runtime.js";
 import { copyCredentialTestPlugin, PLUGIN_ROOT } from "./plugin-root.js";
 import { profileConfigOverrides } from "../../../plugins/codex-security/scripts/codex_profile.mjs";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
@@ -38,36 +36,6 @@ const { workerRuntimeSettings } = (await import(workerExecutorUrl)) as {
 
 const { temporaryDirectory, cleanup } = createApiTestFixtures();
 afterEach(cleanup);
-
-async function nativeRequest(
-  environment: Record<string, string>,
-  cwd: string,
-  args: string[],
-  method: string,
-  params: unknown,
-) {
-  const child = spawn(
-    executablePathForSpawn(resolveCodexCommand({}).command),
-    [...args, "app-server", "--stdio"],
-    {
-      cwd,
-      // Keep the background marketplace fetch from holding the temporary Codex home open.
-      env: {
-        PATH: process.env["PATH"],
-        ...environment,
-        GIT_ALLOW_PROTOCOL: "file",
-      },
-      windowsHide: true,
-    },
-  );
-  return requestNativeResult(
-    child,
-    "synthetic_provider_test",
-    method,
-    params,
-    "graceful",
-  );
-}
 
 async function readProviderProfile(home: string, name: string) {
   return parseToml(await readFile(join(home, `${name}.config.toml`), "utf8"));
