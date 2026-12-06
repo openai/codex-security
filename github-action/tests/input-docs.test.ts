@@ -4,10 +4,10 @@ import { copyFile, mkdir, readFile, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { temporaryDirectory } from './fixtures.ts';
+import { testDirectory } from './fixtures.ts';
 
 test('input docs preserve escaped table values and reject reversed reference markers', async (t) => {
-  const root = await temporaryDirectory(t, 'action-input-docs-');
+  const root = await testDirectory(t);
   const action = join(root, 'github-action');
   await mkdir(join(action, 'scripts'), { recursive: true });
   await mkdir(join(action, 'examples'));
