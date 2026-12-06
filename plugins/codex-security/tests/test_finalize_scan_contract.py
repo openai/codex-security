@@ -99,6 +99,14 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertNotIn("\x9b", result.stderr)
         self.assertIn(r"missing\x1b[31m\x9b2J", result.stderr)
 
+    def test_cli_rejects_non_string_status_in_sealed_manifest(self) -> None:
+        manifest = self.seal_and_read_json("scan-manifest.json")
+        manifest["scan"]["status"] = {"outcome": "completed"}
+        self.write_json("scan-manifest.json", manifest)
+        result = self.run_finalizer()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("manifest.scan.status", result.stderr)
+
     def test_cli_resolves_noncanonical_scan_directory_arguments(self) -> None:
         self.write_scan()
         for spelling in (
@@ -156,12 +164,6 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
     def assert_finalization_fails(self, message: str) -> None:
         with self.assertRaisesRegex(FINALIZER.ContractError, message):
             FINALIZER.finalize_scan(self.scan_dir)
-
-    def test_finalizer_rejects_non_string_scan_status(self) -> None:
-        manifest = self.seal_and_read_json("scan-manifest.json")
-        manifest["scan"]["status"] = {"outcome": "completed"}
-        self.write_json("scan-manifest.json", manifest)
-        self.assert_finalization_fails("manifest.scan.status")
 
     def write_scan(self) -> None:
         self.write_json("scan-manifest.json", self.manifest)
