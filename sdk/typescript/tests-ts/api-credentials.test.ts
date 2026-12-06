@@ -1,3 +1,4 @@
+import { parseJsonLines } from "./support/json.js";
 import {
   mergedCodexConfig,
   EXTERNAL_CODEX_PROVIDERS,
@@ -537,10 +538,7 @@ describe("CodexSecurity credentials", () => {
       else await client.loginApiKey("private-token");
       const observed = await readFile(log, "utf8");
       expect(observed).not.toContain("private-");
-      const calls = observed
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line) as string[]);
+      const calls = parseJsonLines<string[]>(observed);
       const args = calls.find(
         (args) => args.slice(-suffix.length).join(" ") === suffix.join(" "),
       );
