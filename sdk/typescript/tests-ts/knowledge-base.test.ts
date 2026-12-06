@@ -56,7 +56,7 @@ async function document(name: string, contents: string | Uint8Array) {
 function docxBody(body: string): Uint8Array {
   return zipSync({
     "word/document.xml": strToU8(
-      `<?xml version="1.0"?>\n<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>\n`,
+      `<?xml version="1.0"?>\r\n<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>\n`,
     ),
   });
 }
@@ -296,6 +296,11 @@ test("preserves PDF line breaks and separates words in a form", async () => {
 });
 
 test.each([
+  [
+    "preserved spaces at document boundaries",
+    '<w:p><w:r><w:t xml:space="preserve"> policy </w:t></w:r></w:p>',
+    " policy \n",
+  ],
   [
     "paired and self-closing breaks, tabs, hyphens and paragraph tab stops",
     '<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="1701"/></w:tabs></w:pPr><w:r><w:t>A</w:t><w:br note="x > y"/><w:t>B</w:t><w:br></w:br><w:t>C</w:t><w:cr/><w:t>D</w:t><w:tab/><w:t>E</w:t><w:tab></w:tab><w:t>X</w:t><w:noBreakHyphen/><w:t>Frame</w:t></w:r></w:p>',
