@@ -143,8 +143,6 @@ async function runPromptfoo(
           path.join(PLUGIN_ROOT, "mcp-app", "scripts", "build_mcp_app.mjs"),
           "--output",
           mcp,
-          "--native",
-          "host",
         ],
         path.join(PLUGIN_ROOT, "mcp-app"),
       );
