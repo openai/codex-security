@@ -17,7 +17,7 @@ When a conclusion depends on a Git copy, cite evidence linking it to `gitReposit
 
 Keep the selected version when the input to a known sink is uncertain. If the path ends at another service whose copy is unknown, cite the handoff, end the trace with a gap, omit the sink and report version null.
 
-In Python requirements, `image[jpeg]==2.6.0` pins the `image` distribution to `2.6.0` and requests its `jpeg` extra. Cite the base package and pin, and evaluate any environment marker against the consuming build.
+For `image[jpeg]==2.6.0`, match advisories against the `image` distribution. The `jpeg` extra requests optional dependencies. Check any environment marker against the consuming build and cite its resolved version, including any local suffix accepted by the pin.
 
 ## Investigation evidence
 
