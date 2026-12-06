@@ -48,7 +48,7 @@ import {
   DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID,
   deepScanPermissionProfileFallbackError,
   preflightDeepScanWorkerPermissionProfile,
-  readDeepScanParentCyberAccessProgram,
+  readDeepScanParentTurn,
   type DeepScanParentTurn,
 } from "./permission-profile-preflight.js";
 import type { DeepWorkerParentSandbox } from "./parent-sandbox.js";
@@ -69,6 +69,7 @@ export interface CodexSdkWorkerModelSettings {
   artifactContext?: CodexSdkWorkerArtifactContext;
   parentSandbox?: DeepWorkerParentSandbox;
   parentTurn?: DeepScanParentTurn;
+  watchParentTurn?: boolean;
 }
 
 /** The coordinator supplies scan identity; worker tools never choose paths. */
@@ -106,7 +107,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     signal: AbortSignal;
     promise: Promise<BoundCodexExecutable>;
   };
-  private parentCyberAccessProgram?: Promise<CyberAccessProgram | undefined>;
+  private parentTurn?: ReturnType<typeof readDeepScanParentTurn>;
+  readParentRefusal?: () => Promise<string | undefined>;
   private pluginVersion?: Promise<string | undefined>;
 
   constructor(
@@ -400,16 +402,18 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         env: childEnv,
         signal: request.signal,
       };
-      const parentProgram = this.modelSettings.parentTurn
-        ? await (this.parentCyberAccessProgram ??=
-            readDeepScanParentCyberAccessProgram({
-              ...preflightOptions,
-              parentTurn: this.modelSettings.parentTurn,
-            }).catch((error: unknown) => {
-              this.parentCyberAccessProgram = undefined;
-              throw error;
-            }))
+      const parent = this.modelSettings.parentTurn
+        ? await (this.parentTurn ??= readDeepScanParentTurn({
+            ...preflightOptions,
+            parentTurn: this.modelSettings.parentTurn,
+            watchRefusal: this.modelSettings.watchParentTurn,
+          }).catch((error: unknown) => {
+            this.parentTurn = undefined;
+            throw error;
+          }))
         : undefined;
+      const parentProgram = parent?.cyberAccessProgram;
+      this.readParentRefusal = parent?.readRefusal;
       const workerFeatures = runtimeSettings.config.features;
       if (
         parentProgram !== undefined &&
@@ -449,6 +453,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         request.kind === "compare"
           ? request.prompt
           : await fs.readFile(request.promptPath, "utf8");
+      const refusal = await this.readParentRefusal?.();
+      if (refusal) throw new DeepScanNonRetryableError(refusal);
       const codexOptions = {
         codexPathOverride: executablePathForSpawn(executable.path),
         env: childEnv,

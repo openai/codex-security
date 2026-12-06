@@ -1,4 +1,7 @@
-import { isNativePolicyRefusal } from "../native-policy-refusals.js";
+import {
+  isNativePolicyRefusal,
+  nativeTurnFailureReason,
+} from "../native-policy-refusals.js";
 import { asRecord } from "../record.js";
 import type { DeepScanRunState } from "./types.js";
 
@@ -24,7 +27,7 @@ const USAGE_LIMIT_MESSAGES = new Set([
 
 // Classify only terminal turn failures; diagnostics can contain arbitrary output.
 export function codexWorkerTurnError(message: string): Error {
-  const reason = message.replace(/^Error running remote compact task: /, "");
+  const reason = nativeTurnFailureReason(message);
   if (
     isNativePolicyRefusal(message) ||
     USAGE_LIMIT_MESSAGES.has(reason) ||

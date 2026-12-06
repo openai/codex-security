@@ -14,6 +14,13 @@ const policyRefusalMessages = new Set([
   "This request was blocked due to a misalignment policy violation.",
 ]);
 
+export function nativeTurnFailureReason(message: string): string {
+  return message.replace(/^Error running remote compact task: /, "");
+}
+
 export function isNativePolicyRefusal(message: unknown): boolean {
-  return typeof message === "string" && policyRefusalMessages.has(message);
+  return (
+    typeof message === "string" &&
+    policyRefusalMessages.has(nativeTurnFailureReason(message))
+  );
 }

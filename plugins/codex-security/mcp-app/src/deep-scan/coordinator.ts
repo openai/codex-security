@@ -2,7 +2,6 @@
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { basename, dirname, join, relative, sep } from "node:path";
-import { isNativePolicyRefusal } from "../native-policy-refusals.js";
 import {
   writeWorkerUsageReceipt,
   type WorkerUsageReceipt,
@@ -172,33 +171,16 @@ export class DeepScanCoordinator {
     this.terminalResult = Promise.withResolvers<DeepScanRunState>();
   }
 
-  start(initialRequest?: AbortSignal): void {
+  start(): void {
     if (this.started) return;
     this.started = true;
-    const onAbort = () => {
-      if (this.terminal) return;
-      // The MCP SDK stringifies the reason, prefixing an Error with "Error: ".
-      const reason: unknown = initialRequest?.reason;
-      if (typeof reason !== "string" && !(reason instanceof Error)) return;
-      const message =
-        typeof reason === "string"
-          ? reason.replace(/^Error: /, "")
-          : reason.message;
-      if (!isNativePolicyRefusal(message)) return;
-      this.abortController.abort(new DeepScanNonRetryableError(message));
-      this.publicationAbortController.abort(message);
-    };
-    if (initialRequest?.aborted) onAbort();
-    else initialRequest?.addEventListener("abort", onAbort, { once: true });
     this.log({ event: "coordinator_started", scanId: this.state.scanId });
     this.scheduleDiscoveryDeadline();
     this.scheduleHeartbeat();
-    void this.run()
-      .catch((error: unknown) => {
-        this.logFailure("coordinator_unhandled_error", error);
-        if (this.stopLocally()) this.terminalResult.reject(error);
-      })
-      .finally(() => initialRequest?.removeEventListener("abort", onAbort));
+    void this.run().catch((error: unknown) => {
+      this.logFailure("coordinator_unhandled_error", error);
+      if (this.stopLocally()) this.terminalResult.reject(error);
+    });
   }
 
   snapshot(): DeepScanRunState {
@@ -357,7 +339,6 @@ export class DeepScanCoordinator {
     try {
       // A replacement coordinator must honor a worker failure committed before handoff.
       if (this.state.error) throw new Error(this.state.error);
-      this.abortController.signal.throwIfAborted();
       await ensureDeepScanDirectories(this.artifacts);
       if (this.canceled || this.externallyFailed) return;
 
@@ -371,6 +352,7 @@ export class DeepScanCoordinator {
 
       this.setupComplete = true;
       const loopResult = await this.runIterations();
+      await this.checkParentRefusal();
       if (this.canceled || this.externallyFailed) return;
       this.abortController.signal.throwIfAborted();
       const draft = loopResult.result
@@ -406,6 +388,7 @@ export class DeepScanCoordinator {
         },
       );
       if (this.canceled || this.externallyFailed) return;
+      await this.checkParentRefusal();
       this.abortController.signal.throwIfAborted();
       const completed = await this.options.store.finish({
         scanId: this.state.scanId,
@@ -605,6 +588,14 @@ export class DeepScanCoordinator {
     this.heartbeatTimeout.unref?.();
   }
 
+  private async checkParentRefusal(): Promise<void> {
+    if (this.abortController.signal.aborted || this.terminal) return;
+    const refusal = await this.options.executor.readParentRefusal?.();
+    if (!refusal || this.terminal) return;
+    this.abortController.abort(new DeepScanNonRetryableError(refusal));
+    this.publicationAbortController.abort(refusal);
+  }
+
   private async renewHeartbeat(): Promise<void> {
     const threadId = this.options.threadId;
     if (this.terminal || !threadId) return;
@@ -626,7 +617,7 @@ export class DeepScanCoordinator {
     const ownershipCheck = this.stopAfterOwnershipChange(threadId);
     this.ownershipCheck = ownershipCheck;
     try {
-      await ownershipCheck;
+      if (!(await ownershipCheck)) await this.checkParentRefusal();
     } finally {
       if (this.ownershipCheck === ownershipCheck)
         this.ownershipCheck = undefined;

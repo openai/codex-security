@@ -18,6 +18,7 @@ import { temporaryDirectory } from "./support/temporary-directories.ts";
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import {
+  appendFile,
   chmod,
   copyFile,
   mkdir,
@@ -37,7 +38,7 @@ const {
   deepScanPermissionProfileFallbackError,
   preflightDeepScanWorkerPermissionProfile,
   readDeepScanRuntimeConfig,
-  readDeepScanParentCyberAccessProgram,
+  readDeepScanParentTurn,
   prepareCliDeepScanSession,
 } = await importSource("src/deep-scan/permission-profile-preflight.ts");
 
@@ -780,6 +781,55 @@ test(async function testDirectScanSession() {
   });
 });
 
+test("only a terminal policy failure in the watched turn stops discovery", async () => {
+  const parentTurn = { threadId: "parent", turnId: "current" };
+  const fallback = "The input was rejected by the content policy.";
+  for (const [code, message, expected] of [
+    ["cyber_policy", "Synthetic refusal", "Synthetic refusal"],
+    ["invalid_prompt", fallback, fallback],
+    ["invalid_prompt", "Command failed: " + fallback, undefined],
+    ["policy_capacity_unavailable", fallback, undefined],
+  ] as const) {
+    await withFakeCodex({ parentRollout: [] }, async (fixture) => {
+      const options = {
+        codexPath: fixture.codexPath,
+        cwd: fixture.cwd,
+        configOverrides: rawOverrides,
+        parentTurn,
+        signal: new AbortController().signal,
+      };
+      assert.equal(
+        (await readDeepScanParentTurn(options))?.readRefusal,
+        undefined,
+      );
+      const { readRefusal } = await readDeepScanParentTurn({
+        ...options,
+        watchRefusal: true,
+      });
+      const rollout = fixture.callsPath + ".parent.jsonl";
+      const event = (type: string, turnId: string) =>
+        JSON.stringify({
+          type,
+          payload: {
+            type: "task_complete",
+            turn_id: turnId,
+            error: { message, codex_error_info: code },
+          },
+        }) + "\n";
+      const failure = event("event_msg", "current");
+      await appendFile(
+        rollout,
+        event("response_item", "current") +
+          event("event_msg", "other") +
+          failure.slice(0, 32),
+      );
+      assert.equal(await readRefusal(), undefined);
+      await appendFile(rollout, failure.slice(32));
+      assert.equal(await readRefusal(), expected);
+    });
+  }
+});
+
 test(async function testParentTurnCyberAccessProgram() {
   const parentTurn = {
     threadId: "fixture-parent-thread",
@@ -792,14 +842,16 @@ test(async function testParentTurnCyberAccessProgram() {
       ...(program === undefined ? {} : { cyber_access_program: program }),
     },
   });
-  const read = (fixture: PreflightFixture) =>
-    readDeepScanParentCyberAccessProgram({
-      codexPath: fixture.codexPath,
-      cwd: fixture.cwd,
-      configOverrides: rawOverrides,
-      parentTurn,
-      signal: new AbortController().signal,
-    });
+  const read = async (fixture: PreflightFixture) =>
+    (
+      await readDeepScanParentTurn({
+        codexPath: fixture.codexPath,
+        cwd: fixture.cwd,
+        configOverrides: rawOverrides,
+        parentTurn,
+        signal: new AbortController().signal,
+      })
+    )?.cyberAccessProgram;
   for (const program of ["future_program", null]) {
     await withFakeCodex(
       {

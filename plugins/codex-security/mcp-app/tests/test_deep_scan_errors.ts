@@ -39,6 +39,8 @@ test(function testNativeTurnFailureClassification() {
     "You’ve hit your usage limit. Try again later.",
     "You’ve hit your usage limit for the selected model. Switch to another model to continue.",
     "Error running remote compact task: You’ve hit your usage limit. Try again later.",
+    "Error running remote compact task: Request blocked by cyberPolicy.",
+    "Error running remote compact task: The input was rejected by the content policy.",
   ]) {
     const error = codexWorkerTurnError(message);
     assert.ok(error instanceof DeepScanNonRetryableError, message);
@@ -46,7 +48,7 @@ test(function testNativeTurnFailureClassification() {
   }
   for (const message of [
     "Command failed: Request blocked by cyberPolicy.",
-    "Error running remote compact task: Request blocked by cyberPolicy.",
+    "Error running remote compact task: Command failed: Request blocked by cyberPolicy.",
     "Request blocked by cyberPolicy. See the fixture.",
     " Request blocked by cyberPolicy.",
     "429 Too Many Requests",

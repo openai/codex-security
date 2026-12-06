@@ -4,6 +4,7 @@ import { asRecord as record } from "../record.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface, type Interface } from "node:readline";
 import { createReadStream } from "node:fs";
+import { isNativePolicyRefusal } from "../native-policy-refusals.js";
 import { isDeepStrictEqual } from "node:util";
 import { version as MCP_APP_VERSION } from "../../package.json";
 import { DeepScanNonRetryableError } from "./errors.js";
@@ -138,12 +139,13 @@ export interface DeepScanParentTurn {
   readonly turnId: string;
 }
 
-/** Read the program of the exact parent turn that invoked the plugin. */
-export async function readDeepScanParentCyberAccessProgram(
+/** Read the program and monitor the outcome of the exact turn that invoked the plugin. */
+export async function readDeepScanParentTurn(
   options: RuntimeConfigReadOptions & {
     readonly parentTurn: DeepScanParentTurn;
+    readonly watchRefusal?: boolean;
   },
-): Promise<CyberAccessProgram | undefined> {
+) {
   return withPreflightClient(options, async (client) => {
     let response: JsonRecord;
     try {
@@ -170,26 +172,92 @@ export async function readDeepScanParentCyberAccessProgram(
       typeof thread.path !== "string"
     )
       return undefined;
-    const input = createReadStream(thread.path, { encoding: "utf8" });
+    return readParentRollout(
+      thread.path,
+      options.parentTurn.turnId,
+      options.watchRefusal,
+    );
+  });
+}
+
+async function readParentRollout(
+  path: string,
+  turnId: string,
+  watchRefusal = false,
+) {
+  let position = 0;
+  let foundContext = false;
+  let cyberAccessProgram: CyberAccessProgram | undefined;
+  let finished = false;
+  let refusal: string | undefined;
+  let pending: Promise<void> | undefined;
+
+  async function refresh() {
+    const input = createReadStream(path, { start: position, encoding: "utf8" });
     const lines = createInterface({ input, crlfDelay: Infinity });
     try {
       for await (const line of lines) {
         if (!line.trim()) continue;
         const entry = record(JSON.parse(line));
-        if (entry?.type !== "turn_context") continue;
-        const context = record(entry.payload);
-        if (context?.turn_id !== options.parentTurn.turnId) continue;
-        const program = context.cyber_access_program;
-        return typeof program === "string"
-          ? (program as CyberAccessProgram)
-          : undefined;
+        const payload = record(entry?.payload);
+        if (payload?.turn_id !== turnId) continue;
+        if (entry?.type === "turn_context" && !foundContext) {
+          foundContext = true;
+          if (typeof payload.cyber_access_program === "string")
+            cyberAccessProgram =
+              payload.cyber_access_program as CyberAccessProgram;
+          if (!watchRefusal) return;
+        }
+        if (entry?.type !== "event_msg") continue;
+        if (payload.type === "task_complete") {
+          const error = record(payload.error);
+          const code = error?.codex_error_info;
+          const message = error?.message;
+          if (
+            typeof message === "string" &&
+            (code === "cyber_policy" ||
+              code === "bio_policy" ||
+              code === "misalignment_policy_violation" ||
+              ((code == null ||
+                code === "invalid_prompt" ||
+                code === "other") &&
+                isNativePolicyRefusal(message)))
+          )
+            refusal = message;
+          finished = true;
+          return;
+        }
+        if (payload.type === "turn_aborted") {
+          finished = true;
+          return;
+        }
       }
-      return undefined;
+      // Advance only after parsing to EOF. A partial append is retried on the next read.
+      position += input.bytesRead;
     } finally {
       lines.close();
       input.destroy();
     }
+  }
+  await refresh().catch((error: unknown) => {
+    if (!foundContext) throw error;
   });
+  async function readRefusal() {
+    if (!finished) {
+      // Unavailable or partially written history cannot establish a terminal failure.
+      pending ??= refresh()
+        .catch(() => {})
+        .finally(() => {
+          pending = undefined;
+        });
+      await pending;
+    }
+    return refusal;
+  }
+  return {
+    cyberAccessProgram,
+    readRefusal: watchRefusal ? readRefusal : undefined,
+  };
 }
 
 /** Persist the owning session and obtain native permissions without a model turn. */

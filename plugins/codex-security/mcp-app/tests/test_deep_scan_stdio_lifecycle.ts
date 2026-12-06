@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import {
+  appendFile,
   chmod,
   cp,
   mkdir,
@@ -37,7 +38,6 @@ import { readOnlyParentSandboxState } from "./sandbox-state.ts";
 import { finding } from "./scan-draft-fixture.ts";
 import { jsonLineInputSource } from "./support/json-line-input-source.ts";
 import { jsonLines, readJson } from "./support/json.ts";
-import { startMcpClient } from "./support/mcp-client.ts";
 import { fixturePython } from "./support/python.ts";
 import { startRpcServer } from "./support/rpc-server.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
@@ -106,55 +106,45 @@ function lifecycle(name: string, body: (fixture: Fixture) => Promise<void>) {
   );
 }
 
-const policyRefusal =
-  "This request has been flagged for possible cybersecurity risk.";
-
 lifecycle(
-  "an explicit initiating refusal stops the worker",
+  "a terminal refusal in the initiating native turn stops the pending worker",
   async (fixture) => {
-    await fixture.workerMode("wait");
-    const client = await startMcpClient(
-      {
-        command: process.execPath,
-        args: [fixture.serverPath, "--stdio"],
-        cwd: pluginRoot,
-        env: fixture.env,
+    const rollout = path.join(fixture.codexHome, threadId + ".jsonl");
+    const refusal = "The input was rejected by the content policy.";
+    const completed = (turnId: string) => ({
+      type: "event_msg",
+      payload: {
+        type: "task_complete",
+        turn_id: turnId,
+        error: { message: refusal, codex_error_info: "invalid_prompt" },
       },
-      "parent-turn-refusal",
+    });
+    await writeFile(
+      rollout,
+      jsonLines([
+        { type: "session_meta", payload: { id: threadId } },
+        completed("older"),
+        { type: "turn_context", payload: { turn_id: "active" } },
+      ]),
     );
-    try {
-      const parent = new AbortController();
-      const params = {
-        name: startTool,
-        _meta: {
-          "openai/threadId": threadId,
-          [sandboxMetadata]: fixture.sandbox,
-        },
-      };
-      const pending = client.callTool(
-        { ...params, arguments: { targetPath: fixture.targetPath } },
-        undefined,
-        { signal: parent.signal },
-      );
-      const [worker] = await fixture.workers(1);
-      const { scanId } = worker.context;
-      parent.abort(new Error(policyRefusal));
-      await assert.rejects(pending);
-      const joined = await client.callTool({
-        ...params,
-        arguments: { scanId },
-      });
-      assert.equal(joined.isError, true);
-      assert.ok(JSON.stringify(joined.content).includes(policyRefusal));
-      const state = await fixture.deep(scanId);
-      assert.equal(state.status, "failed");
-      assert.equal(state.error, policyRefusal);
-      assert.equal(state.workers.length, 1);
-      assert.ok(!["queued", "running"].includes(state.workers[0].status));
-      assert.throws(() => process.kill(worker.pid, 0), { code: "ESRCH" });
-    } finally {
-      await client.close();
-    }
+    await fixture.workerMode("wait");
+    const server = await fixture.connect();
+    const { id, scanId } = await server.start(
+      { targetPath: fixture.targetPath },
+      { [turnMetadata]: { thread_id: threadId, turn_id: "active" } },
+    );
+    const [worker] = await fixture.workers(1);
+    await appendFile(rollout, jsonLines([completed("active")]));
+    const answer = await server.rpc.waitForResponse(id);
+    assert.ok(toolError(answer).includes(refusal));
+    const joined = await server.call(startTool, { scanId });
+    assert.ok(toolError(joined).includes(refusal));
+    const state = await fixture.deep(scanId);
+    assert.equal(state.status, "failed");
+    assert.equal(state.error, refusal);
+    assert.equal(state.workers.length, 1);
+    assert.ok(!["queued", "running"].includes(state.workers[0].status));
+    assert.throws(() => process.kill(worker.pid, 0), { code: "ESRCH" });
   },
 );
 
@@ -355,7 +345,7 @@ lifecycle(
     assert.equal(progress.phase, "discovery");
     assert.equal(progress.coverage.worklistRows, 6);
 
-    server.detach(id, "MCP request cancelled by caller");
+    server.detach(id);
     const waiters = [
       server.send(startTool, request),
       server.send(startTool, { scanId }),
@@ -578,7 +568,7 @@ lifecycle(
       [turnMetadata]: after,
       "codex/turn-service-tier": "fast",
     });
-    next.detach(request.id, policyRefusal);
+    next.detach(request.id);
     const sealed = await waitFor("completion after detaching", async () => {
       const scan = await fixture.scan(scanId);
       if (scan.progress.status === "complete") return scan;
@@ -1045,8 +1035,8 @@ async function initializeServer(
     assertNoError(answer);
     return answer.result.structuredContent;
   }
-  const detach = (requestId: number, reason?: string) =>
-    rpc.notify("notifications/cancelled", { requestId, reason });
+  const detach = (requestId: number) =>
+    rpc.notify("notifications/cancelled", { requestId });
   const events = (name: string) =>
     rpc.stderrEvents().filter((e) => e.event === name);
   async function start(

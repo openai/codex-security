@@ -115,6 +115,7 @@ export interface CodexWorkerDiagnostic {
 
 export interface CodexWorkerExecutor {
   run(request: CodexWorkerRequest): Promise<CodexWorkerResult>;
+  readParentRefusal?(): Promise<string | undefined>;
   compareFindings?(
     prompt: string,
     workingDirectory: string,

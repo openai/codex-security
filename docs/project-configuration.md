@@ -160,23 +160,19 @@ scan ID uses that snapshot even if the selected file or global defaults change.
 The time limit bounds discovery; scans may stop sooner after novelty or review
 limits, and aggregation and reporting can continue afterward.
 
-### Cancellation from an MCP client
+### Refusals in the initiating Codex turn
 
-The standard Codex MCP client sends a generic cancellation. The caller
-detaches, the scan continues, and its owning thread can rejoin by scan ID.
+If a Codex turn starts a local Deep Scan and yields while workers run, the
+coordinator checks that turn's saved session for a terminal policy refusal.
+It checks before sending worker requests, during the five-second coordinator
+heartbeat and before committing the result. When it sees a refusal, it stops
+the workers, records the original diagnostic and retains accepted results.
+The owning thread can inspect the failure by scan ID.
 
-A custom host controlling the owning turn and its pending
-`start_codex_security_deep_scan` call can explicitly forward a terminal
-policy refusal. With the TypeScript MCP SDK, pass `{ signal: controller.signal }`
-to `client.callTool` as its third argument. If the owning turn fails during
-that call, use `controller.abort(event.error.message)` to send the exact
-[recognized message](../plugins/codex-security/mcp-app/src/native-policy-refusals.ts)
-as the cancellation reason. You can also pass an `Error` with that message
-to `controller.abort(error)`. This stops a scan created locally by that request,
-including during setup. Rejoining callers detach on cancellation. Once a host
-has the scan ID, the owner can record a confirmed terminal refusal with
-`fail_codex_security_scan`, supplying the message, scan ID and original
-handoff token if one exists.
+This requires a readable local session with the initiating thread and turn
+IDs. In an ephemeral session, a host with a confirmed refusal and the scan ID
+can call `fail_codex_security_scan` with the diagnostic and the original
+handoff token if present. Detaching an MCP caller lets the scan continue.
 
 ### Worker speed
 

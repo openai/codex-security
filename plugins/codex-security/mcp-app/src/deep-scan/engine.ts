@@ -16,7 +16,7 @@ import type { CoordinatorOptions } from "./coordinator.js";
 
 /** Shared execution behind the SDK engine and the plugin's MCP adapter. */
 export function startDeepScanEngine(options: {
-  run: DeepScanRunState;
+  run: DeepScanRunState & { created?: boolean };
   store: WorkbenchDeepScanStore;
   registry: DeepScanCoordinatorRegistry;
   runWorkbench: Parameters<typeof createScanArtifactContext>[1];
@@ -30,12 +30,10 @@ export function startDeepScanEngine(options: {
   reasoningEffort?: string;
   log?: DeepScanLogger;
   onStart?: CoordinatorOptions["onStart"];
-  initialRequest?: AbortSignal;
 }) {
   const { run, runWorkbench, pluginRoot, threadId, handoffClaimToken } =
     options;
   return startOrJoinDeepScanCoordinator({
-    initialRequest: options.initialRequest,
     run,
     registry: options.registry,
     options: {
@@ -47,6 +45,8 @@ export function startDeepScanEngine(options: {
         deepScanConfig: run.config,
         parentSandbox: options.parentSandbox,
         parentTurn: options.parentTurn,
+        watchParentTurn:
+          run.created && options.parentTurn?.threadId === threadId,
         artifactContext: {
           pluginRoot,
           repoRoot: run.targetPath,
