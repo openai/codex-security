@@ -1661,24 +1661,31 @@ async function campaignCheckoutRoots(
   recoveryCheckout: string,
   validateRecoveryParents: boolean,
 ): Promise<string[]> {
-  if (process.platform === "win32" && validateRecoveryParents) {
+  let useWindowsAliases = process.platform === "win32";
+  if (useWindowsAliases) {
     // Validate lexical parents before canonicalization follows Windows aliases.
     for (const parent of [
       dirname(dirname(recoveryCheckout)),
       dirname(recoveryCheckout),
       recoveryCheckout,
     ]) {
-      if (await lstat(parent).catch(undefinedIfMissingFile))
-        await ensureOutputDirectory(parent);
+      const metadata = await lstat(parent).catch(undefinedIfMissingFile);
+      if (metadata === undefined) break;
+      if (validateRecoveryParents) await ensureOutputDirectory(parent);
+      else if (metadata.isSymbolicLink()) {
+        // A sealed receipt belongs to its recorded checkout even if a parent
+        // has since been redirected. Cleanup checks the parent separately.
+        useWindowsAliases = false;
+        break;
+      }
     }
   }
-  const retainedCheckout =
-    process.platform === "win32"
-      ? join(
-          await canonicalConfigPath(dirname(recoveryCheckout)),
-          basename(recoveryCheckout),
-        )
-      : recoveryCheckout;
+  const retainedCheckout = useWindowsAliases
+    ? join(
+        await canonicalConfigPath(dirname(recoveryCheckout)),
+        basename(recoveryCheckout),
+      )
+    : recoveryCheckout;
   // Existing registrations use the attempt root; new checkouts retain the task basename.
   return [
     checkout,
