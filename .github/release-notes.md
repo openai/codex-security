@@ -46,6 +46,8 @@
 - refresh the Node 26.13 Docker image digest ([#2911](https://github.com/openai/codex-security/pull/2911))
 - bump pyyaml from 6.0.3 to 6.0.4 in /plugins/codex-security ([#2870](https://github.com/openai/codex-security/pull/2870))
 - bump packaging from 26.3 to 26.4 in /plugins/codex-security ([#2897](https://github.com/openai/codex-security/pull/2897))
+- update taiki-e/install-action to v2.90.11 ([#2859](https://github.com/openai/codex-security/pull/2859))
+- update Incur and eight other SDK dependencies ([#2913](https://github.com/openai/codex-security/pull/2913))
 
 </details>
 
