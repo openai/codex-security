@@ -6,7 +6,6 @@ import argparse
 import json
 import re
 import sys
-from bisect import bisect_right
 from itertools import islice
 from pathlib import Path
 from typing import Any
@@ -346,24 +345,23 @@ def bounded_json_value(
 
 def bounded_json_text(value: str, maximum_bytes: int) -> str:
     """Find the longest prefix that fits, counting quotes and JSON escapes. Default to empty."""
-    # Excluding the quotes, each code point costs 1 to 12 ASCII-escaped bytes.
-    capacity = maximum_bytes - 2
-    if 12 * len(value) <= capacity:
-        return value
-    if capacity <= 0:
-        return ""
-    prefix = value[:capacity]
-    excess = json_size(prefix) - maximum_bytes
-    if excess <= 0:
-        return prefix
-    # Removing k characters saves between k and 12*k bytes. When the
-    # excess is small this bounds the search to the tail of the prefix.
-    lower = max(capacity // 12, len(prefix) - excess)
-    upper = len(prefix) - (excess + 11) // 12
-    length = bisect_right(
-        range(1, upper + 1), maximum_bytes, lo=lower, key=lambda n: json_size(prefix[:n])
-    )
-    return prefix[:length]
+    remaining = maximum_bytes - 2  # Exclude the surrounding quotes.
+    accepted = 0
+    limit = min(len(value), remaining)
+    end = limit
+    while accepted < limit:
+        # An ASCII-escaped code point takes at most 12 bytes (a surrogate pair).
+        if 12 * (limit - accepted) <= remaining:
+            return value[:limit]
+        size = json_size(value[accepted:end]) - 2
+        if size <= remaining:
+            accepted = end
+            remaining -= size
+        else:
+            # Discard at least ceil(excess / 12) code points before bisecting.
+            limit = end - (size - remaining + 11) // 12
+        end = (accepted + limit + 1) // 2
+    return value[:accepted]
 
 
 if __name__ == "__main__":
