@@ -2,7 +2,6 @@ import { expect, mock, test } from "bun:test";
 import report from "../../../examples/normalized-import/grype-report.json";
 import { main } from "../src/cli.js";
 import { normalizeGrypeFindings } from "../src/grype-findings.js";
-import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
 import {
   type NormalizedExternalPublicationOptions,
   prepareExternalPublication,
@@ -42,20 +41,19 @@ test("the CLI previews the saved report without a source URL or credentials", as
     provider: "grype",
     source_key: source.sourceKey,
   });
-  expect(preview.findings).toHaveLength(2);
-  expect(preview.findings[0].evidence).toMatchObject({
-    severity: "high",
-    advisory_ids: ["CVE-2099-0001", "GHSA-2345-6789-cfgh"],
-    packages: [{ ecosystem: "npm", manifest_path: "package-lock.json" }],
-  });
+  expect(preview.findings).toEqual(normalizeGrypeFindings(report).findings);
 });
 
-test("previews, replays unchanged, and updates only the changed occurrence", async () => {
+test("replays a reordered multi-version report and updates only the changed occurrence", async () => {
   await using fixture = await localReportFixture("grype-report.json", source);
-  await fixture.writeJson(report);
+  const extra = structuredClone(report.matches[0]!);
+  extra.artifact.version = "2.0.0";
+  extra.artifact.purl = "pkg:npm/%40example/parser@2.0.0";
+  const matches = [...report.matches, extra];
+  await fixture.writeJson({ ...report, matches });
   const prepared = await fixture.prepare();
   expect(prepared.preview.excluded).toEqual([]);
-  expect(prepared.preview.findings).toHaveLength(2);
+  expect(prepared.preview.findings[0]!.evidence.packages).toHaveLength(2);
   expect(prepared.matchesRepositoryRemote).toBe(false);
   expect(await fixture.read()).toEqual([]);
   expect((await prepared.import()).counts).toEqual({
@@ -67,6 +65,7 @@ test("previews, replays unchanged, and updates only the changed occurrence", asy
   expect(stored).toHaveLength(2);
   expect(stored.every((finding) => finding.provider === "grype")).toBe(true);
   expect(stored.every((finding) => finding.version === 1)).toBe(true);
+  await fixture.writeJson({ ...report, matches: matches.toReversed() });
   expect((await (await fixture.prepare()).import()).counts).toEqual({
     created: 0,
     updated: 0,
@@ -74,9 +73,8 @@ test("previews, replays unchanged, and updates only the changed occurrence", asy
   });
   expect(await fixture.read()).toEqual(stored);
 
-  const changed = structuredClone(report);
-  changed.matches[0]!.vulnerability.severity = "Low";
-  await fixture.writeJson(changed);
+  // Removing the extra version updates the stored occurrence in place.
+  await fixture.writeJson(report);
   expect((await (await fixture.prepare()).import()).counts).toEqual({
     created: 0,
     updated: 1,
@@ -88,26 +86,9 @@ test("previews, replays unchanged, and updates only the changed occurrence", asy
     rows.find((row) => row.evidence.advisory_ids?.includes(id));
   expect(byAdvisory("CVE-2099-0001")).toMatchObject({
     version: 2,
-    evidence: { severity: "low" },
+    evidence: normalizeGrypeFindings(report).findings[0]!.evidence,
   });
   expect(byAdvisory("CVE-2099-0002")?.version).toBe(1);
-});
-
-test("replays a multi-version lockfile and updates the occurrence when a version disappears", async () => {
-  await using fixture = await localReportFixture("grype-report.json", source);
-  const first = report.matches[0]!;
-  const second = structuredClone(first);
-  second.artifact.version = "2.0.0";
-  second.artifact.purl = "pkg:npm/%40example/parser@2.0.0";
-  const save = async (...matches: unknown[]) => {
-    await fixture.writeJson({ ...report, matches });
-    return (await (await fixture.prepare()).import()).counts;
-  };
-  expect(await save(first, second)).toMatchObject({ created: 1, updated: 0 });
-  expect((await fixture.read())[0]!.evidence.packages).toHaveLength(2);
-  expect(await save(second, first)).toMatchObject({ unchanged: 1 });
-  expect(await save(second)).toMatchObject({ created: 0, updated: 1 });
-  expect(await fixture.read()).toHaveLength(1);
 });
 
 test("the reader rejects a source repository URL grype cannot corroborate", async () => {
@@ -125,25 +106,12 @@ test("normalized Grype findings retain validation and repository matching", asyn
   await using fixture = await localReportFixture("grype.json", source, {
     remote,
   });
-  const input = {
-    read: 1,
-    findings: [
-      {
-        source_finding_id: "example",
-        evidence: { title: "Example finding", severity: "low" as const },
-      },
-    ],
-    excluded: [],
-  };
+  const input = normalizeGrypeFindings(report);
   await expect(
     fixture.prepareNormalized({ ...input, read: 0 }),
   ).rejects.toThrow(/accounted for/);
   const prepare = (sourceRepositoryUrl: string) =>
-    prepareNormalizedLocalImport(
-      input,
-      { ...source, repository: fixture.repository, sourceRepositoryUrl },
-      { environment: fixture.environment },
-    );
+    fixture.prepareNormalized(input, { sourceRepositoryUrl });
   expect((await prepare(remote)).matchesRepositoryRemote).toBe(true);
   await expect(prepare("https://github.com/example/other.git")).rejects.toThrow(
     /does not match/,

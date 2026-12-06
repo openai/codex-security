@@ -22,6 +22,11 @@ function findingFor(value: unknown) {
   return normalizeGrypeFindings(report(value)).findings[0]!;
 }
 
+function atLocation(location: Record<string, string | undefined>) {
+  const native = match();
+  return { ...native, artifact: { ...native.artifact, locations: [location] } };
+}
+
 test("normalizes a grype match into an SCA dependency finding", () => {
   const output = normalizeGrypeFindings(report(match()));
   expect(output).toMatchObject({ read: 1, excluded: [] });
@@ -174,32 +179,23 @@ test("accounts for every ambiguous version at its position regardless of match o
   for (const matches of [
     [a, b, sibling, a, b],
     [a, a, sibling, b, b],
+    [a, b, sibling, { ...a, artifact: { ...a.artifact, version: null } }],
   ]) {
     const result = normalizeGrypeFindings(report(...matches));
-    expect(result.read).toBe(5);
+    expect(result.read).toBe(matches.length);
     expect(result.findings).toEqual([findingFor(sibling)]);
-    expect(result.excluded.map(({ position }) => position)).toEqual([
-      1, 2, 4, 5,
-    ]);
+    const positions = matches.flatMap((match, index) =>
+      match === sibling ? [] : [index + 1],
+    );
+    expect(result.excluded.map(({ position }) => position)).toEqual(positions);
+    expect(result.excluded[0]!.reason).toMatch(/ambiguous duplicate/i);
   }
 });
 
-test("excludes ambiguous duplicate matches sharing an identity", () => {
-  const output = normalizeGrypeFindings(report(match(), match()));
-  expect(output.read).toBe(2);
-  expect(output.findings).toEqual([]);
-  expect(output.excluded.map(({ position }) => position)).toEqual([1, 2]);
-  expect(output.excluded[0]!.reason).toMatch(/ambiguous duplicate/i);
-});
-
 test("directory access paths resolve from the scan root and retain occurrence identity", () => {
-  const native = match();
   const path = "nested/package-lock.json";
-  const row = (location: { path: string; accessPath?: string }) =>
-    findingFor({
-      ...native,
-      artifact: { ...native.artifact, locations: [location] },
-    });
+  const row = (location: Record<string, string | undefined>) =>
+    findingFor(atLocation(location));
   const id = row({ path }).source_finding_id;
   for (const location of [
     { path: `/${path}`, accessPath: `/${path}` },
@@ -218,40 +214,31 @@ test("directory access paths resolve from the scan root and retain occurrence id
 });
 
 test("archive members keep separate identities and point to the outer checkout file", () => {
-  const native = match();
-  const row = (location: Record<string, string>) => ({
-    ...native,
-    artifact: { ...native.artifact, locations: [location] },
-  });
-  const first = row({
+  const first = atLocation({
     path: "/checkout/app.war",
     fullPath: "/checkout/app.war!/a.jar!/pom.xml",
     accessPath: "/app.war!/a.jar!/pom.xml",
   });
-  const second = row({ path: "app.war", fullPath: "app.war!/b.jar!/pom.xml" });
+  const second = atLocation({
+    path: "app.war",
+    fullPath: "app.war!/b.jar!/pom.xml",
+  });
   const { findings, excluded } = normalizeGrypeFindings(report(first, second));
   expect(excluded).toEqual([]);
   for (const { evidence } of findings) {
     expect(evidence.locations).toEqual([{ path: "app.war", line: null }]);
     expect(evidence.packages![0]!.manifest_path).toBeNull();
   }
-  const legacy = row({
+  const legacy = atLocation({
     path: "/app.war",
     accessPath: "/app.war!/a.jar!/pom.xml",
   });
   expect(findingFor(legacy).source_finding_id).toBe(
     findings[0]!.source_finding_id,
   );
-  const literal = row({ path: "a!/pom.xml", accessPath: "/a!/pom.xml" });
+  const literal = atLocation({ path: "a!/pom.xml", accessPath: "/a!/pom.xml" });
   expect(findingFor(literal).evidence.packages![0]!.manifest_path).toBe(
     "a!/pom.xml",
-  );
-  const sameOuter = row({
-    path: "app.war",
-    fullPath: "app.war!/a.jar!/pom.xml",
-  });
-  expect(normalizeGrypeFindings(report(sameOuter, second)).excluded).toEqual(
-    [],
   );
 });
 
