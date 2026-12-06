@@ -102,15 +102,15 @@ childProcess.spawnSync = (command, args, options) => {
         return http(latestStatus, { tag_name: latestTag });
       case "git/ref/tags/" + tag:
         return tagType === "missing"
-          ? failed
-          : query({
+          ? http(404)
+          : http(200, {
               object: {
                 type: tagType,
                 sha: tagType === "tag" ? tagged : commit,
               },
             });
       case "git/tags/" + tagged:
-        return query({ object: { type: "commit", sha: commit } });
+        return http(200, { object: { type: "commit", sha: commit } });
       case "releases/generate-notes":
         if (moveTag === "generate") commit = "b".repeat(40);
         request = args.filter((_, i) => args[i - 1] === "-f");
