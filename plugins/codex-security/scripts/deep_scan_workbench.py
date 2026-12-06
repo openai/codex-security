@@ -15,7 +15,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import workbench_saved_results as saved_results
-from deep_scan_config import resolve_deep_scan_setup
+from deep_scan_config import CONFIG_FIELDS, require_count, resolve_deep_scan_setup
 from finalize_scan_contract import ContractError, open_scan_local_file_descriptor
 from workbench.handoff import require_current_continuation, require_tokenless_scan_owner
 from workbench.storage import (
@@ -554,7 +554,11 @@ def effective_deep_scan_config(
 ) -> dict[str, Any]:
     """Use persisted workspace settings when available, otherwise resolve the current launch configuration."""
     if workspace is not None and workspace["deep_scan_config_json"] is not None:
-        return json.loads(workspace["deep_scan_config_json"])
+        saved = json.loads(workspace["deep_scan_config_json"])
+        for name, value in saved["settings"].items():
+            if name in CONFIG_FIELDS and name != "maxTimeHours":
+                saved["settings"][name] = require_count(name, value)
+        return saved
     return resolve_deep_scan_setup(project_json=args.deep_scan_project_json)
 
 

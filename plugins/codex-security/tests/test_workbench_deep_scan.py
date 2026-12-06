@@ -908,6 +908,29 @@ def test_unsafe_discovery_count_fails_before_scan_creation(tmp_path: Path, count
         assert not db.execute("SELECT 1 FROM scans").fetchone()
 
 
+@pytest.mark.cross_platform
+def test_unsafe_saved_count_fails_before_orchestration(tmp_path: Path) -> None:
+    scan = start_app_scan(tmp_path)
+    with scan.db() as db:
+        saved = json.loads(db.execute("SELECT deep_scan_config_json FROM workspaces").fetchone()[0])
+        saved["settings"]["maxDiscoveryRuns"] = 10**30
+        db.execute("UPDATE workspaces SET deep_scan_config_json = ?", (json.dumps(saved),))
+    thread = "continuation"
+    token = ("--claim-token", str(uuid.uuid4()))
+    scan.command("claim-handoff-delivery", *token)
+    scan.command("attach-scan-continuation-thread", *token, "--thread-id", thread)
+    reject(
+        f"deep_scan.max_discovery_runs must be no greater than {2**53 - 1}",
+        resume_deep_scan,
+        scan.state_dir,
+        scan.id,
+        thread,
+        *token,
+    )
+    with scan.db() as db:
+        assert not db.execute("SELECT 1 FROM deep_scan_runs").fetchone()
+
+
 def test_explicit_config_allows_retry_after_invalid_home_config(tmp_path, monkeypatch):
     begin = target_request(tmp_path)
     write_deep_config(tmp_path / "codex-home", "[deep_scan]\nsubagents = -1\n")
