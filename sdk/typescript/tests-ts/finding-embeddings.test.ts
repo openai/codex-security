@@ -214,10 +214,9 @@ test("a long finding crossing the request budget keeps its bytes and pools vecto
 test("splits bulk requests at the provider input count limit", async () => {
   const sizes: number[] = [];
   const embedding = vector();
-  const embedder = new OpenAiFindingEmbedder(
-    "synthetic-key",
-    async (_url, init) => {
-      const { input } = JSON.parse(String(init.body)) as { input: number[][] };
+  const { embed } = provider({
+    request: async (_, init) => {
+      const input: number[][] = JSON.parse(String(init.body)).input;
       sizes.push(input.length);
       const response = new Response();
       response.json = async () => ({
@@ -226,12 +225,13 @@ test("splits bulk requests at the provider input count limit", async () => {
       });
       return response;
     },
-  );
+  });
   // Small inputs reach the count limit before the token budget.
   const findings = Array<Finding>(2049).fill({ findingId: "a" } as Finding);
-  expect(await embedder.embed(findings)).toHaveLength(2049);
+  expect(await embed(findings)).toHaveLength(2049);
   expect(sizes).toEqual([2048, 1]);
 });
+
 test("omitted and invalid provider usage stay unknown", async () => {
   const responses = [undefined, { prompt_tokens: -1 }];
   const { embed, observations } = provider({
