@@ -30,12 +30,8 @@ def test_reader_relocates_writer_context_before_repairing_its_own_history(versio
         )
         for _ in range(2):
             apply_migrations(db)
-            assert [
-                tuple(row)
-                for row in db.execute(
-                    "SELECT version, name FROM schema_migrations ORDER BY version"
-                )
-            ] == [*EXPECTED_MIGRATIONS, (88, name)]
+            history = dict(db.execute("SELECT version, name FROM schema_migrations"))
+            assert history == dict(EXPECTED_MIGRATIONS) | {88: name}
             assert (
                 db.execute(
                     "SELECT applied_at FROM schema_migrations WHERE version = 88"

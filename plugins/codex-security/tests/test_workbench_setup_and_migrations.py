@@ -330,6 +330,27 @@ def assert_new_scan_model_is_independent(state_dir: Path, target: Path, scan_roo
 
 
 @pytest.mark.parametrize(
+    ("source", "destination", "name"),
+    [
+        (83, 89, "retain fixed revisions for finding triage decisions"),
+        (84, 90, "keep triage revisions consistent with recorded decisions"),
+        (83, 91, "stabilize macOS repository generations"),
+    ],
+)
+def test_overlapping_preview_receipts_survive_deep_scan_upgrade(source, destination, name):
+    with historical_database(1, SCHEMA.MIGRATIONS) as db:
+        db.execute("DELETE FROM schema_migrations WHERE version = ? OR name = ?", (source, name))
+        record_migration(db, source, name, "preview")
+        for _ in range(2):
+            apply_migrations(db)
+            saved = db.execute(
+                "SELECT version, name FROM schema_migrations WHERE applied_at = 'preview'"
+            )
+            assert dict(saved) == {destination: name}
+            assert migration_name_row(db, source)[0] == dict(EXPECTED_MIGRATIONS)[source]
+
+
+@pytest.mark.parametrize(
     "source_name",
     [
         b"source.sqlite3",
