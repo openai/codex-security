@@ -114,17 +114,3 @@ export function isTrackingRemoteAuthority(authority: string): boolean {
     (port === "" || (/^[0-9]+$/u.test(port) && Number(port) <= 65535))
   );
 }
-
-/** Python's timestamp parser carries excess offset minutes into the hour. */
-export function isTrackingDateTime(
-  value: string,
-  validRfc3339DateTime: (value: string) => boolean,
-): boolean {
-  if (validRfc3339DateTime(value)) return true;
-  const offset = /([+-])(\d{2}):(\d{2})$/u.exec(value);
-  if (offset === null || Number(offset[3]) < 60) return false;
-  const minutes = Number(offset[2]) * 60 + Number(offset[3]);
-  if (minutes >= 24 * 60) return false;
-  const normalized = `${offset[1]}${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
-  return validRfc3339DateTime(value.slice(0, -6) + normalized);
-}

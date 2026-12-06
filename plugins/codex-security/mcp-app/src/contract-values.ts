@@ -1,7 +1,7 @@
 import { hash } from "node:crypto";
 import { isAbsolute, posix } from "node:path";
 import type { Finding } from "./models.js";
-import { isWindowsUnsafePathComponent } from "./windows-path.js";
+import { isWindowsUnsafePathComponent } from "./windows-path.ts";
 
 export class SealedContractError extends Error {
   constructor(message: string, options?: ErrorOptions) {
