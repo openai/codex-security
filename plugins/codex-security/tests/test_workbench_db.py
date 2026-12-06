@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import os
 import shutil
@@ -1895,9 +1894,14 @@ def test_large_patch_preview_preserves_digest_checks(
     assert captured.err.removeprefix("\ufeff") == ""
 
 
+def saved_patch_preview(api, directory, patch):
+    (directory / "remediation.patch").write_bytes(patch)
+    digest = f"sha256:{hashlib.sha256(patch).hexdigest()}"
+    return api["patch_artifact_preview"](directory, "remediation.patch", digest)
+
+
 @pytest.mark.cross_platform
-def test_patch_preview_counts_hunk_lines_that_look_like_file_headers(tmp_path: Path) -> None:
-    remediation = load_script("workbench_remediation")
+def test_patch_preview_counts_hunk_lines_that_look_like_file_headers(tmp_path, workbench_api):
     patch = (
         b"From " + b"0" * 40 + b" Mon Sep 17 00:00:00 2001\n"
         b"Subject: [PATCH] Update query\n\n+++ code example\n@@ -1,900 +1,1 @@\n"
@@ -1916,53 +1920,40 @@ def test_patch_preview_counts_hunk_lines_that_look_like_file_headers(tmp_path: P
         b"+SELECT * FROM accounts WHERE owner_id = ?;\n"
         b"-- \ndiff --git a/other b/other\n--- a/other\n+++ b/other\n"
     )
-    digest = f"sha256:{hashlib.sha256(patch).hexdigest()}"
-    _, stats = remediation.patch_artifact_preview(
-        tmp_path, "remediation.patch", digest, lambda *_: io.BytesIO(patch)
-    )
+    _, stats = saved_patch_preview(workbench_api, tmp_path, patch)
     assert stats == {"additions": 2, "deletions": 2, "fileCount": 1, "previewTruncated": False}
 
 
 @pytest.mark.cross_platform
-def test_patch_preview_resumes_counting_at_next_file_after_short_hunk(tmp_path):
-    remediation = load_script("workbench_remediation")
+def test_patch_preview_resumes_counting_at_next_file_after_short_hunk(tmp_path, workbench_api):
     patch = (
         b"diff --git a/first b/first\n--- a/first\n+++ b/first\n"
         b"@@ -1,9 +1,9 @@\n-old\n+new\n"
         b"diff --git a/next b/next\n--- a/next\n+++ b/next\n"
         b"@@ -1 +1 @@\n-old\n+new\n"
     )
-    digest = f"sha256:{hashlib.sha256(patch).hexdigest()}"
-    _, stats = remediation.patch_artifact_preview(
-        tmp_path, "remediation.patch", digest, lambda *_: io.BytesIO(patch)
-    )
+    _, stats = saved_patch_preview(workbench_api, tmp_path, patch)
     assert stats == {"fileCount": 2, "deletions": 2, "additions": 2, "previewTruncated": False}
 
 
 @pytest.mark.cross_platform
-def test_patch_preview_keeps_displaying_malformed_hunk_counts(tmp_path: Path) -> None:
-    remediation = load_script("workbench_remediation")
+def test_patch_preview_keeps_displaying_malformed_hunk_counts(tmp_path, workbench_api):
     patch = b"--- a/file\n+++ b/file\n@@ -1," + b"9" * 5000 + b" +1 @@\n-old\n+new\n"
-    digest = f"sha256:{hashlib.sha256(patch).hexdigest()}"
-    preview, _ = remediation.patch_artifact_preview(
-        tmp_path, "remediation.patch", digest, lambda *_: io.BytesIO(patch)
-    )
+    preview, _ = saved_patch_preview(workbench_api, tmp_path, patch)
     assert preview == patch.decode()
 
 
 @pytest.mark.cross_platform
-def test_patch_preview_counts_a_unified_file_after_a_git_hunk_without_path_headers(tmp_path):
-    remediation = load_script("workbench_remediation")
+def test_patch_preview_counts_a_unified_file_after_a_git_hunk_without_path_headers(
+    tmp_path, workbench_api
+):
     patch = (
         b"diff --git a/f b/f\nindex 2df..4ad 100644\n"
         b"@@ -1,2 +1,2 @@\n--- foo\n-old\n+++ bar\n+new\n"
         b"--- a/y\n+++ b/y\n@@ -1 +1 @@\n-old\n+new\n"
     )
-    remediation.require_valid_patch(tmp_path, patch)
-    digest = f"sha256:{hashlib.sha256(patch).hexdigest()}"
-    _, stats = remediation.patch_artifact_preview(
-        tmp_path, "remediation.patch", digest, lambda *_: io.BytesIO(patch)
-    )
+    workbench_api["remediation_state"].require_valid_patch(tmp_path, patch)
+    _, stats = saved_patch_preview(workbench_api, tmp_path, patch)
     assert stats == {"fileCount": 2, "deletions": 3, "additions": 3, "previewTruncated": False}
 
 
@@ -1978,7 +1969,5 @@ def test_patch_preview_counts_each_commit_in_a_format_patch_series(tmp_path, wor
         ["git", "format-patch", "--stdout", "--no-signature", "-2"], cwd=repo
     )
     workbench_api["remediation_state"].require_valid_patch(repo, patch)
-    (tmp_path / "series.patch").write_bytes(patch)
-    digest = f"sha256:{hashlib.sha256(patch).hexdigest()}"
-    _, stats = workbench_api["patch_artifact_preview"](tmp_path, "series.patch", digest)
+    _, stats = saved_patch_preview(workbench_api, tmp_path, patch)
     assert stats == {"fileCount": 2, "additions": 2, "deletions": 0, "previewTruncated": False}

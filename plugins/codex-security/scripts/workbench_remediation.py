@@ -91,15 +91,16 @@ def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
     additions = deletions = files = remaining = 0
     mail_start = None
     separator = None
-    signature = git_header = old_header = bare_git_diff = False
+    signature = False
+    file_header = None
     for index, raw in enumerate(lines):
         if (index == 0 or mail_start is not None) and _FORMAT_PATCH_FROM.fullmatch(raw):
             mail_start = (additions, deletions, files)
             separator = None
-            signature = git_header = False
+            signature = False
+            file_header = None
             remaining = 0
             continue
-        mail = mail_start is not None
         line = raw.rstrip(b"\r\n")
         starts_file = line.startswith(b"diff --git ")
         if mail_start is not None:
@@ -122,18 +123,17 @@ def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
             continue
         if starts_file:
             remaining = 0
-            files += not mail
-            git_header = True
-            bare_git_diff = True
-            old_header = False
+            files += mail_start is None
+            file_header = "git" if mail_start is None else "await_metadata"
             continue
-        if mail and git_header and re.match(_GIT_FILE_METADATA, line):
-            files += 1
-        git_header = False
+        if file_header == "await_metadata":
+            if re.match(_GIT_FILE_METADATA, line):
+                files += 1
+            file_header = "git"
         if mail_start is not None and files == mail_start[2]:
             continue
         if hunk := _HUNK_HEADER.match(line):
-            bare_git_diff = old_header = False
+            file_header = None
             remaining = 0
             with suppress(ValueError):
                 remaining = _hunk_count(hunk[1]) + _hunk_count(hunk[2])
@@ -143,15 +143,14 @@ def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
                 additions += line.startswith(b"+")
                 deletions += line.startswith(b"-")
                 remaining -= 1 if line.startswith((b"+", b"-")) else 2
-        elif mail and line == b"-- ":
+        elif mail_start is not None and line == b"-- ":
             signature = True
         elif line.startswith(b"--- "):
-            old_header = not bare_git_diff
-            bare_git_diff = False
+            file_header = "unified" if file_header != "git" else None
         elif line.startswith(b"+++ "):
-            files += old_header
-            old_header = False
-        elif bare_git_diff and not mail:
+            files += file_header == "unified"
+            file_header = None
+        elif file_header == "git" and mail_start is None:
             # Legacy previews can contain changes immediately after a bare Git header.
             additions += line.startswith(b"+")
             deletions += line.startswith(b"-")
