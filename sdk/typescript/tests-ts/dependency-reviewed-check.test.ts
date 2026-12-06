@@ -2763,13 +2763,17 @@ test.each([true, false])("summarizes MCP lookups (success %p)", async (ok) => {
     },
   ];
   if (!ok) inputs.shift();
+  // The built-in source reader can share a display name with a configured MCP server.
+  const sharedLabel = "Dependency source evidence";
+  const failedServer = ok ? sharedLabel : "offline";
+  const unusedServer = ok ? "catalog" : sharedLabel;
   const result = await f.check(
     {
       vulnDescription: "Parser input.",
       evidenceSources: [
         { server: "inventory", instructions: "Look up deployed copies." },
-        { server: "offline", instructions: "Look up release records." },
-        { server: "catalog", instructions: "Look up versions." },
+        { server: failedServer, instructions: "Look up release records." },
+        { server: unusedServer, instructions: "Look up versions." },
       ],
     },
     {
@@ -2777,11 +2781,17 @@ test.each([true, false])("summarizes MCP lookups (success %p)", async (ok) => {
         if (req.coordinator) {
           for (let i = 0; i < 2; i++)
             req.onEvidenceStartup!(
-              "offline",
+              failedServer,
               "failed",
               false,
               "Connection refused",
             );
+          const { call } = await req.investigationTools!();
+          await call("fetch-source", {
+            kind: "git",
+            path: "app.js",
+            commit: f.revision,
+          });
           const capture = createDependencyEvidenceCapture(
             { inventory: {} },
             req.onEvidenceFailure,
@@ -2814,22 +2824,22 @@ test.each([true, false])("summarizes MCP lookups (success %p)", async (ok) => {
   expect(
     summary.split("\n").filter((line) => line.startsWith("  Evidence source")),
   ).toEqual([
-    "  Evidence source · offline · unavailable at startup · The configured server could not start.",
-    "  Evidence source · catalog · skipped · No lookup from this source was recorded.",
+    `  Evidence source · ${failedServer} · unavailable at startup · The configured server could not start.`,
+    `  Evidence source · ${unusedServer} · skipped · No lookup from this source was recorded.`,
   ]);
   expect(
     summary.includes(
       "Gap: The investigation obtained no evidence from the configured MCP sources.",
     ),
   ).toBe(!ok);
-  const offline = check.searches.find((row) => row.source === "offline")!;
+  const offline = check.searches.find((row) => row.source === failedServer)!;
   expect([offline.result, offline.completeness]).toEqual([
     "not_run",
     "unavailable",
   ]);
   expect(check.evidence.receipts[offline.evidenceReferences[0]!]).toMatchObject(
     {
-      server: "offline",
+      server: failedServer,
       tool: "mcp_server_startup",
       result: {
         structuredContent: { status: "failed", error: "Connection refused" },

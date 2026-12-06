@@ -310,7 +310,18 @@ test.each(["returned", "matches", "no_match"] as const)(
 
     const later = repositoryBatch({
       ...input,
-      searches: [{ ...lookup, result, completeness: "unknown" }],
+      claimEvidence: {
+        sources: {},
+        receipts: { reply: { server: lookup.source, tool: lookup.tool } },
+      },
+      searches: [
+        {
+          ...lookup,
+          result,
+          completeness: "unknown",
+          evidenceReferences: ["reply"],
+        },
+      ],
     });
     const raw = await runPreparedAnalyzers(
       [
