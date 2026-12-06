@@ -101,6 +101,10 @@ test("blocked OSV falls back to published GitHub records for this CVE and keeps 
         vulnerable_functions: [],
       },
       {
+        package: { ecosystem: "pip", name: "exact" },
+        vulnerable_version_range: "= 1.2.0",
+      },
+      {
         package: { ecosystem: "pip", name: "other" },
         vulnerable_version_range: "before the patch",
       },
@@ -142,6 +146,13 @@ test("blocked OSV falls back to published GitHub records for this CVE and keeps 
   });
   expect(check("1.3.0")).toMatchObject({ affected: false });
   expect(check("1.2.0", "PyPI:other")).toMatchObject({ affected: null });
+  expect(check("1.2.0", "PyPI:exact")).toMatchObject({
+    affected: true,
+    advisories: [{ id: ghsa, vulnerableVersionRange: "= 1.2.0" }],
+  });
+  expect(check("1.2", "PyPI:exact")).toMatchObject({ affected: true });
+  expect(check("1.2+local", "PyPI:exact")).toMatchObject({ affected: true });
+  expect(check("1.2.1", "PyPI:exact")).toMatchObject({ affected: false });
 });
 
 test.each(["not found", "unreachable"])(
