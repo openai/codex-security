@@ -365,6 +365,8 @@ def test_cached_group_status_follows_coverage_uncertainty_and_confirmed_links(
         "SELECT 'decision', 'a1', 'closed', 'already_fixed', ?, sequence FROM scan_admissions WHERE scan_id='scan-before'",
         (NOW,),
     )
+    unlinked_after_decision = compare()
+    assert counts(unlinked_after_decision) == {"new": 1, "resolved": 1}
     link(db, "c1", "d1")
     link(db, "c2", "d1")
     linked = compare()
@@ -381,7 +383,7 @@ def test_cached_group_status_follows_coverage_uncertainty_and_confirmed_links(
     assert json.loads(stored) == payload
 
     db.execute("DELETE FROM scan_comparison_matches WHERE after_scan_id='scan-latest'")
-    assert compare() == unlinked
+    assert compare() == unlinked_after_decision
 
 
 def test_matching_reuses_repository_membership_for_repeated_scans(
