@@ -8,7 +8,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { basename, join, sep } from "node:path";
+import { basename, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { runCommand } from "./support/shell.js";
@@ -285,12 +285,10 @@ describe("integration command dispatch", () => {
     if (isolated.inSubprocess(launchers)) return;
     const home = homedir();
     const { expectCliExit } = await import("./support/cli-expect.js");
-    const project = process.cwd();
     const executable = String.raw`C:\Program Files\tool's "server".exe`;
     const relativeExecutable = join("tools", "répertoire server.exe");
-    const existingExecutable = join(project, relativeExecutable);
-    await mkdir(join(project, "tools"));
-    await writeFile(existingExecutable, "", { mode: 0o700 });
+    await mkdir("tools");
+    await writeFile(relativeExecutable, "", { mode: 0o700 });
     const args = ["--mcp", "", "two words", "--json", "one=two"];
     for (const [launcher, expected] of [
       [
@@ -311,8 +309,8 @@ describe("integration command dispatch", () => {
         },
       ],
       ...[
-        existingExecutable,
-        join("..", basename(project), relativeExecutable),
+        resolve(relativeExecutable),
+        join("..", basename(process.cwd()), relativeExecutable),
         "." + sep + relativeExecutable,
         relativeExecutable,
       ].map(
