@@ -1,3 +1,4 @@
+import { readJsonLines } from "./support/json.js";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { watch } from "node:fs";
@@ -252,12 +253,9 @@ test("stored patch and verification inherit the selected profile without moving 
       daybreakEnabled: true,
       otel: privateOtel,
     });
-    const launches = (
-      await readFile(environment["SYNTHETIC_CONFIG_OBSERVATIONS"], "utf8")
-    )
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line));
+    const launches = await readJsonLines(
+      environment["SYNTHETIC_CONFIG_OBSERVATIONS"],
+    );
     expect(launches.length).toBeGreaterThanOrEqual(2);
     for (const launch of launches) {
       expect(launch.analytics).toEqual(selected.analytics);
