@@ -702,6 +702,9 @@ Select external documents directly. Links in a checkout
 must stay inside it. For bulk scans with bare or separate Git storage, use
 canonical paths for shared documents and prompt files.
 
+For DOCX files, put guidance in the main document body (`word/document.xml`).
+Extraction reads that part and preserves ordinary and positional tabs between words.
+
 Use `--output-dir DIR` to choose where a scan saves its results. The directory
 must be empty and outside the scanned directory and enclosing Git worktree.
 Existing directories keep their permissions. New output directories on Windows

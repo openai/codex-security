@@ -433,7 +433,7 @@ function extractDocx(path: string, bytes: Uint8Array): string {
         else if (type === "end") finishField(true);
       } else if (localName === "br" || localName === "cr") append("\n");
       else if (localName === "tabs") tabStops = true;
-      else if ((localName === "tab" && !tabStops) || localName === "ptab")
+      else if (!tabStops && (localName === "tab" || localName === "ptab"))
         append("\t");
       else if (localName === "noBreakHyphen") append("-");
     });
