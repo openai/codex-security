@@ -10,14 +10,12 @@ export const nativeTestTimeoutMs = Number(
   process.env["CODEX_SECURITY_TEST_TIMEOUT_MS"] ?? 30_000,
 );
 
-export async function nativeRequest(
+export function spawnNativeAppServer(
   environment: NodeJS.ProcessEnv,
   cwd: string,
-  args: string[],
-  method: string,
-  params: unknown,
+  args: string[] = [],
 ) {
-  const child = spawn(
+  return spawn(
     executablePathForSpawn(resolveCodexCommand({}).command),
     [...args, "app-server", "--stdio"],
     {
@@ -31,6 +29,16 @@ export async function nativeRequest(
       windowsHide: true,
     },
   );
+}
+
+export async function nativeRequest(
+  environment: NodeJS.ProcessEnv,
+  cwd: string,
+  args: string[],
+  method: string,
+  params: unknown,
+) {
+  const child = spawnNativeAppServer(environment, cwd, args);
   const closed = once(child, "close");
   const lines = createInterface({ input: child.stdout });
   let stderr = "";

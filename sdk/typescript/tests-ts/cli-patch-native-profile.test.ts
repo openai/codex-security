@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import {
   mkdir,
   lstat,
@@ -20,7 +20,7 @@ import {
 } from "node:path";
 import { createInterface } from "node:readline";
 import { PassThrough, Writable } from "node:stream";
-import { fileURLToPath } from "node:url";
+import { spawnNativeAppServer } from "./support/native-request.js";
 import { readSkillCommandOutput, runRepositoryCommand } from "../src/cli.js";
 import {
   capturePatchGitControls,
@@ -250,13 +250,8 @@ glob_scan_max_depth = 8
 ".git/hooks" = "write"
 `,
   );
-  const nativeCli = fileURLToPath(
-    new URL("../node_modules/@openai/codex/bin/codex.js", import.meta.url),
-  );
-  const child = spawn("node", [nativeCli, "app-server"], {
-    cwd: repository,
-    env: patchSnapshotEnvironment(temporaryDirectory, {
-      PATH: process.env["PATH"],
+  const child = spawnNativeAppServer(
+    patchSnapshotEnvironment(temporaryDirectory, {
       ...(process.env["SystemRoot"] === undefined
         ? {}
         : { SystemRoot: process.env["SystemRoot"] }),
@@ -265,8 +260,8 @@ glob_scan_max_depth = 8
       CODEX_HOME: home,
       RUST_LOG: "off",
     }),
-    stdio: ["pipe", "pipe", "pipe"],
-  });
+    repository,
+  );
   const closed = new Promise<void>((resolve) =>
     child.once("close", () => resolve()),
   );
