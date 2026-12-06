@@ -128,8 +128,10 @@ def read_scan_progress(
     if after is not None:
         # The journal can also need the recorded seal and scan binding for historical replay.
         columns = "scans.*"
+    start_snapshot = after is not None and not connection.in_transaction
+    if start_snapshot:
         connection.execute("BEGIN")
-    with connection if after is not None else nullcontext():
+    with connection if start_snapshot else nullcontext():
         scan = connection.execute(
             f"""
             SELECT {columns}, progress.*, progress.updated_at AS progress_updated_at

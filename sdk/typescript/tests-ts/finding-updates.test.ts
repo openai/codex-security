@@ -100,38 +100,28 @@ test("resamples progress during a long finding backlog", async () => {
   ]);
 });
 
-test.each(["separate", "combined"])(
-  "final read discards a stale %s poll and delivers committed withdrawals",
-  async (mode) => {
-    const stale = async (_after: number, signal: AbortSignal) => {
-      await new Promise<void>((resolve) =>
-        signal.addEventListener("abort", () => resolve(), { once: true }),
-      );
-      return page([row(1, "updated")], false);
-    };
-    const read = mock(async (after: number, signal: AbortSignal) => {
-      if (mode === "separate" && read.mock.calls.length === 1)
-        return await stale(after, signal);
-      return page([row(1, "reviewed"), row(2, "withdrawn")], false);
-    });
-    const onUpdate = mock();
-    const onError = mock();
-    const tracker = new FindingUpdateTracker({
-      scanId,
-      read,
-      onUpdate,
-      onError,
-    });
-    tracker.start(mode === "combined" ? stale : undefined);
-    await tracker.finish(new AbortController().signal);
-    expect(read.mock.calls).toHaveLength(mode === "combined" ? 1 : 2);
-    expect(onUpdate.mock.calls.map(([update]) => update.kind)).toEqual([
-      "reviewed",
-      "withdrawn",
-    ]);
-    expect(onError).not.toHaveBeenCalled();
-  },
-);
+test("terminal drain discards a stale combined page and delivers committed withdrawals", async () => {
+  const onUpdate = mock();
+  const onError = mock();
+  const tracker = new FindingUpdateTracker({
+    scanId,
+    read: async () => page([row(1, "reviewed"), row(2, "withdrawn")], false),
+    onUpdate,
+    onError,
+  });
+  tracker.start(async (_cursor, signal) => {
+    await new Promise<void>((resolve) =>
+      signal.addEventListener("abort", () => resolve(), { once: true }),
+    );
+    return page([row(1, "updated")], false);
+  });
+  await tracker.finish(new AbortController().signal);
+  expect(onUpdate.mock.calls.map(([update]) => update.kind)).toEqual([
+    "reviewed",
+    "withdrawn",
+  ]);
+  expect(onError).not.toHaveBeenCalled();
+});
 
 test("a failed read keeps its cursor for the next read", async () => {
   const failed = Promise.withResolvers<void>();

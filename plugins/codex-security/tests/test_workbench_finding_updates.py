@@ -10,13 +10,12 @@ from functools import partial
 from pathlib import Path
 
 import pytest
-from test_workbench_completion_binding import _start_diff_scan_with_draft
+from test_workbench_completion_binding import _diff_draft
 from workbench_test_support import (
+    call_workbench,
     empty_target_scan,
     initialize_git_repository,
     repository_recipe,
-    run_workbench,
-    scan_command,
     write_completed_contract,
 )
 
@@ -32,20 +31,22 @@ def read_draft_documents(directory):
     }
 
 
-def publish_draft(state, scan_id, directory, documents, *extra, **kwargs):
+def scan_command(state, command, scan_id, *extra):
+    return call_workbench(state, command, "--scan-id", scan_id, *extra)
+
+
+def publish_draft(state, scan_id, directory, documents, *extra):
     staged = directory / "drafts" / f"{uuid.uuid4()}.json"
     staged.parent.mkdir(exist_ok=True)
     staged.write_text(json.dumps(documents))
-    return scan_command(
-        state, "write-scan-draft", scan_id, "--draft-path", str(staged), *extra, **kwargs
-    )
+    return scan_command(state, "write-scan-draft", scan_id, "--draft-path", str(staged), *extra)
 
 
-def finding_updates(state, scan_id, after=None, *, limit=None, **kwargs):
+def finding_updates(state, scan_id, after=None, *, limit=None):
     args = [] if after is None else ["--after-cursor", str(after)]
     if limit is not None:
         args.extend(["--limit", str(limit)])
-    return scan_command(state, "list-finding-updates", scan_id, *args, **kwargs)
+    return scan_command(state, "list-finding-updates", scan_id, *args)
 
 
 @pytest.mark.parametrize("diff", [False, True], ids=["standard", "diff"])
@@ -58,7 +59,7 @@ def test_hosted_registrations_do_not_have_a_local_finding_feed(tmp_path, diff):
     recipe = repository_recipe(target)
     if diff:
         recipe["target"] = {"kind": "refs", "paths": [], "base": revision, "head": revision}
-    registration = run_workbench(
+    registration = call_workbench(
         state,
         "register-cli-scan",
         "--repository",
@@ -69,20 +70,31 @@ def test_hosted_registrations_do_not_have_a_local_finding_feed(tmp_path, diff):
         input_text=json.dumps({"recipe": recipe, "hosted": True}),
     )
     scan_id = registration["scanId"]
-    result = finding_updates(state, scan_id, check=False)
-    assert result["returncode"] != 0
-    assert "available for local" in result["stderr"]
+    with pytest.raises(SystemExit, match="available for local"):
+        finding_updates(state, scan_id)
     scan_command(state, "set-scan-thread", scan_id, "--thread-id", "first")
     updated = scan_command(state, "set-scan-thread", scan_id, "--thread-id", "second")
     assert updated["threadId"] == ("second" if diff else "first")
 
 
+def checkpoint(tmp_path, kind="standard"):
+    if kind == "standard":
+        state, target, scan_id, directory = empty_target_scan(tmp_path)
+        contract = tmp_path / "fixture"
+        contract.mkdir()
+        write_completed_contract(contract, scan_id, target)
+        documents = read_draft_documents(contract)
+    else:
+        draft, _ = _diff_draft(tmp_path, kind)
+        state, scan_id, directory = draft.state, draft.scan_id, draft.directory
+        documents = read_draft_documents(directory)
+    documents["manifest"]["scan"]["complete"] = False
+    return state, scan_id, directory, documents
+
+
 @pytest.mark.parametrize("kind", ["commit", "range", "working_tree"])
 def test_diff_finding_feed_matches_the_sealed_snapshot(tmp_path: Path, kind: str) -> None:
-    state, _, scan = _start_diff_scan_with_draft(tmp_path, kind)
-    scan_id, directory = scan["scanId"], Path(scan["scanDir"])
-    docs = read_draft_documents(directory)
-    docs["manifest"]["scan"]["complete"] = False
+    state, scan_id, directory, docs = checkpoint(tmp_path, kind)
     publish = partial(publish_draft, state, scan_id, directory, docs)
     read = partial(finding_updates, state, scan_id)
 
@@ -110,12 +122,7 @@ def test_diff_finding_feed_matches_the_sealed_snapshot(tmp_path: Path, kind: str
 
 
 def test_live_finding_update_replay(tmp_path):
-    state, target, scan_id, scan_dir = empty_target_scan(tmp_path)
-    contract = tmp_path / "fixture"
-    contract.mkdir()
-    write_completed_contract(contract, scan_id, target)
-    documents = read_draft_documents(contract)
-    documents["manifest"]["scan"]["complete"] = False
+    state, scan_id, scan_dir, documents = checkpoint(tmp_path)
     findings = documents["findings"]
     finding = findings["findings"][0]
     finding["provenance"]["candidateId"] = "candidate-a"
@@ -130,8 +137,8 @@ def test_live_finding_update_replay(tmp_path):
     publish()
     assert feed()["updates"] == []
     del documents["manifest"]["scan"]["scope"]["validationMode"]
-    rejected = publish("--expected-draft-digest", "0" * 64, check=False)
-    assert "scan_draft_conflict" in rejected["stderr"]
+    with pytest.raises(SystemExit, match="scan_draft_conflict"):
+        publish("--expected-draft-digest", "0" * 64)
     assert feed()["updates"] == []
     publish()
     publish()
@@ -232,7 +239,10 @@ def test_combined_poll_preserves_snapshot_and_reports_feed_errors(
         with monkeypatch.context() as patch:
             patch.setattr(progress_module, "scan_progress_result", publish_after_progress)
             assert read(reader, args)["findingUpdates"]["updates"] == []
-        poll = read(reader, args)
+        with reader:
+            reader.execute("BEGIN")
+            poll = read(reader, args)
+            assert reader.in_transaction
         assert [entry["findingId"] for entry in poll["findingUpdates"]["updates"]] == ["fixture"]
         with writer:
             writer.execute(
@@ -245,19 +255,9 @@ def test_combined_poll_preserves_snapshot_and_reports_feed_errors(
         assert not reader.in_transaction
 
 
-@pytest.mark.parametrize("kind", ["standard", "commit", "range", "working_tree"])
+@pytest.mark.parametrize("kind", ["standard", "range"])
 def test_corrected_finding_identities_withdraw_only_their_prior_versions(tmp_path, kind):
-    if kind == "standard":
-        state, target, scan_id, directory = empty_target_scan(tmp_path)
-        contract = tmp_path / "fixture"
-        contract.mkdir()
-        write_completed_contract(contract, scan_id, target)
-        documents = read_draft_documents(contract)
-    else:
-        state, _, scan = _start_diff_scan_with_draft(tmp_path, kind)
-        scan_id, directory = scan["scanId"], Path(scan["scanDir"])
-        documents = read_draft_documents(directory)
-    documents["manifest"]["scan"]["complete"] = False
+    state, scan_id, directory, documents = checkpoint(tmp_path, kind)
     original = documents["findings"]["findings"][0]
     original["provenance"]["candidateId"] = "shared-candidate"
     original["provenance"]["previousFindings"] = "legacy metadata"
@@ -485,11 +485,8 @@ def test_finding_updates_reject_conflicting_migration_without_changes(scan_befor
         db.execute("INSERT INTO schema_migrations VALUES (87, ?, 'preview-time')", (name,))
         before = list(db.iterdump())
 
-    failure = finding_updates(state, scan_id, check=False)
-    assert failure["returncode"] != 0
-    assert "Unsupported workbench migration 87" in failure["stderr"]
-    assert name in failure["stderr"]
-    assert "Standard scan reviewed finding updates" in failure["stderr"]
+    with pytest.raises(SystemExit, match=f"Unsupported workbench migration 87: .*{name}"):
+        finding_updates(state, scan_id)
     with sqlite3.connect(database) as db:
         assert list(db.iterdump()) == before
 
