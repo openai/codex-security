@@ -3174,6 +3174,9 @@ Terraform protection covers `TF_CLI_CONFIG_FILE`, `TERRAFORM_CONFIG`, the
 standard CLI configuration and login files, and existing `*.tfrc` and
 `*.tfrc.json` fragments in the user's Terraform configuration directory.
 Git delegates also run with Terraform's `TF_TOKEN_*` variables removed.
+For Erlang, the rules cover `~/.erlang.cookie` and `erlang/.erlang.cookie`
+in the platform’s user configuration directory, including `XDG_CONFIG_HOME`.
+Git delegates drop `RABBITMQ_ERLANG_COOKIE` and `RELEASE_COOKIE`.
 For Pulumi, the rules cover `credentials.json` in `~/.pulumi` and in the
 directories selected by `PULUMI_HOME` and `PULUMI_CREDENTIALS_PATH`. They
 also cover the shared agent's `credentials.json` and `agent-claim.json` files
