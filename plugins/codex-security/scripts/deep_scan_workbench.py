@@ -377,6 +377,14 @@ def budget_exhausted_candidates(scan: sqlite3.Row, scan_dir: Path) -> list[dict[
     return candidates
 
 
+def resumable_interruption(run: sqlite3.Row, scan: sqlite3.Row) -> bool:
+    return (
+        run["status"] == "interrupted"
+        and scan["status"] == "running"
+        and scan["seal_manifest_digest"] is None
+    )
+
+
 def deep_scan_state(connection: sqlite3.Connection, scan_id: str) -> dict[str, Any]:
     """Return persisted orchestration state including settings, workers, artifacts, and deduplication inputs.
 
@@ -439,13 +447,7 @@ def deep_scan_state(connection: sqlite3.Connection, scan_id: str) -> dict[str, A
         "workflowVersion": run["workflow_version"],
         "coordinatorGeneration": run["coordinator_generation"],
         "status": run["status"],
-        **(
-            {"resumeAvailable": True}
-            if run["status"] == "interrupted"
-            and scan["status"] == "running"
-            and scan["seal_manifest_digest"] is None
-            else {}
-        ),
+        **({"resumeAvailable": True} if resumable_interruption(run, scan) else {}),
         "phase": run["phase"],
         # Older coordinators could persist discovery on the parent before dispatching.
         "discoveryStarted": (
@@ -780,8 +782,8 @@ def begin_deep_scan_for_scan(
             )
             if claimed_scan.rowcount != 1:
                 raise SystemExit("A scan can only be orchestrated from its owning Codex thread.")
-    connection.execute("BEGIN IMMEDIATE")
-    with connection:
+
+    def owned_state():
         scan, workspace = require_owned_scan(connection, scan_id, thread_id)
         require_scan_checkout_owner(connection, scan)
         require_current_continuation(
@@ -794,17 +796,32 @@ def begin_deep_scan_for_scan(
         run = connection.execute(
             "SELECT * FROM deep_scan_runs WHERE scan_id = ?", (scan_id,)
         ).fetchone()
+        return scan, workspace, run
+
+    def resume_identity(scan, run):
+        return (
+            run["coordinator_generation"],
+            scan["target_path"],
+            scan["target_revision"],
+            scan["target_snapshot_digest"],
+            scan["target_device"],
+            scan["target_inode"],
+        )
+
+    verified = None
+    if resume_interrupted:
+        scan, _, run = owned_state()
+        if run is not None and resumable_interruption(run, scan):
+            # Hash the checkout before taking the database-wide writer lock.
+            require_resume_target(scan)
+            verified = resume_identity(scan, run)
+
+    connection.execute("BEGIN IMMEDIATE")
+    with connection:
+        scan, workspace, run = owned_state()
         if run is not None:
-            resume = (
-                resume_interrupted
-                and run["status"] == "interrupted"
-                and scan["status"] == "running"
-                and scan["seal_manifest_digest"] is None
-            )
+            resume = resumable_interruption(run, scan) and verified == resume_identity(scan, run)
             if resume:
-                # Explicit same-ID continuation fences the stopped coordinator.
-                # Recover unfinished attempts before granting the new lease.
-                require_resume_target(scan)
                 recover_expired_coordinator(connection, run, dependencies().now())
                 connection.execute(
                     "UPDATE deep_scan_runs SET status = 'running', cancel_requested = 0, "

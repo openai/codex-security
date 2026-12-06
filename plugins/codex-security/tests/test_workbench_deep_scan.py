@@ -1987,3 +1987,35 @@ def test_saturated_run_without_manifest_can_be_marked_failed_or_interrupted(
     assert scan["progress"]["independentReviews"]["consolidating"] is False
     assert scan["failureMessage"] == terminal["error"]
     assert scan["logCompletedAt"] == terminal["completedAt"]
+
+
+def test_quota_resume_hashes_without_blocking_a_newer_interruption(
+    tmp_path, monkeypatch, workbench_api
+):
+    deep = start_target_scan(tmp_path)
+    pause = partial(deep.command, "fail-deep-scan", "--deep-status", "usage_limit", "--message")
+    pause("First interruption")
+    thread = "thread-deep-scan"
+    module = load_script("deep_scan_workbench")
+    module.configure(workbench_api["_WORKBENCH_DB_CONTEXT"])
+    verify = module.require_resume_target
+
+    def concurrent_resume(scan):
+        target = verify(scan)
+        with closing(deep.db()) as writer:
+            writer.execute("PRAGMA busy_timeout=0")
+            writer.execute("BEGIN IMMEDIATE")
+            writer.rollback()
+        run = deep.command("begin-deep-scan", "--thread-id", thread)["deepScan"]
+        pause("Second interruption", "--coordinator-generation", str(run["coordinatorGeneration"]))
+        return target
+
+    monkeypatch.setattr(module, "require_resume_target", concurrent_resume)
+    with closing(deep.db()) as db:
+        db.row_factory = sqlite3.Row
+        result = module.begin_deep_scan_for_scan(
+            db, deep.id, thread, argparse.Namespace(claim_token=None)
+        )
+    assert result["deepScan"]["status"] == "interrupted"
+    assert result["deepScan"]["error"] == "Second interruption"
+    assert "coordinatorDisposition" not in result
