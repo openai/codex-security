@@ -21,6 +21,7 @@ from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import cache
 from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple, TextIO
@@ -2097,6 +2098,14 @@ def _resolve_schema_reference(
     return target
 
 
+@cache
+def _schema_pattern(pattern: str) -> re.Pattern[str]:
+    # Match ECMAScript line terminators and end anchors outside escapes and character classes.
+    tokens = r"\\.|\[(?:\\.|[^\]\\])*\]|[.$]"
+    replacements = {".": r"[^\r\n\u2028\u2029]", "$": r"\Z"}
+    return re.compile(re.sub(tokens, lambda match: replacements.get(match[0], match[0]), pattern))
+
+
 def _matches_sealed_path_exclusion(value: str, one_of: Any) -> bool:
     # The empty alternative always matches, so a path must not match the second one.
     if not isinstance(one_of, list) or len(one_of) != 2 or one_of[0] != {}:
@@ -2108,7 +2117,7 @@ def _matches_sealed_path_exclusion(value: str, one_of: Any) -> bool:
         and excluded["$comment"] == "invalidSealedDeferredPath"
         and excluded["type"] == "string"
         and isinstance(excluded["pattern"], str)
-        and re.search(excluded["pattern"], value) is not None
+        and _schema_pattern(excluded["pattern"]).search(value) is not None
     )
 
 
@@ -2159,7 +2168,7 @@ def _validate_schema_node(
             raise ContractError(f"{context}: string is too short")
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             raise ContractError(f"{context}: string is too long")
-        if "pattern" in schema and not re.search(schema["pattern"], value):
+        if "pattern" in schema and not _schema_pattern(schema["pattern"]).search(value):
             raise ContractError(f"{context}: string does not match schema pattern")
         if _matches_sealed_path_exclusion(value, schema.get("oneOf")):
             raise ContractError(f"{context}: string matches excluded schema pattern")

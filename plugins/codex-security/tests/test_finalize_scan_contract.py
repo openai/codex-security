@@ -1542,7 +1542,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
             FINALIZER._json_bytes({"score": float("nan")})
 
     def test_failed_finalization_does_not_rewrite_semantic_artifacts(self) -> None:
-        self.manifest["scan"]["target"]["snapshotDigest"] = "invalid"
+        self.manifest["scan"]["target"]["snapshotDigest"] += "\n"
         self.write_scan()
         before = self.scan_file_bytes(*CANONICAL_FILES, "report.md")
         self.assert_finalization_fails("schema pattern")

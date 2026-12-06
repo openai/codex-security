@@ -57,8 +57,10 @@ for (const [schema, input, field] of [
   assert.deepEqual(result.error?.issues[0]?.path, [field]);
 }
 
-// Required text follows Python str.strip, including where it differs from JS \S.
 const common = artifactSchemaDocuments["definitions/artifact-common"].$defs;
+assert.ok(!common.candidateId.safeParse("a\u2028\u0001").success);
+
+// Required text follows Python str.strip, including where it differs from JS \S.
 const blank = "\u0085";
 const text = " \ufeff ";
 for (const [value, valid] of [
