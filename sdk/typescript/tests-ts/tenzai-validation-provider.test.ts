@@ -1,7 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { assessPluginFindings } from "../src/plugin-validation.js";
 import { ValidationProviderSettingsSchema } from "../src/scan-settings.js";
 import {
@@ -9,6 +7,7 @@ import {
   TenzaiValidationProvider,
 } from "../src/tenzai-validation-provider.js";
 import {
+  type ValidationProviderContext,
   retryableAssessment,
   supplementalValidationStatus,
 } from "../src/validation-provider.js";
@@ -16,21 +15,8 @@ import { validationProviderFromConfiguration } from "../src/validation-providers
 
 const target = "https://staging.example.test/";
 const appId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
-const directories: string[] = [];
-
-afterEach(async () => {
-  await Promise.all(
-    directories
-      .splice(0)
-      .map((directory) => rm(directory, { recursive: true, force: true })),
-  );
-});
-
-async function directory(prefix: string) {
-  const path = await mkdtemp(join(tmpdir(), prefix));
-  directories.push(path);
-  return path;
-}
+const { temporaryDirectory, cleanup } = createApiTestFixtures("tenzai-");
+afterEach(cleanup);
 
 function finding(index = 1) {
   return {
@@ -141,31 +127,31 @@ function tenzai(
   return { fetch, calls, tests };
 }
 
-async function provider(
+async function fixture(
   service: ReturnType<typeof tenzai>,
   options: Partial<
     ConstructorParameters<typeof TenzaiValidationProvider>[0]
   > = {},
 ) {
-  const stateDirectory = options.stateDirectory ?? (await directory("state-"));
+  const stateDirectory = options.stateDirectory ?? (await temporaryDirectory());
   let clock = Date.parse("2026-01-01T00:00:00Z");
-  return {
+  const context = { repositoryPath: await temporaryDirectory() };
+  const provider = new TenzaiValidationProvider({
+    targetUrl: target,
+    applicationId: appId,
+    environment: { TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic" },
+    fetch: service.fetch,
     stateDirectory,
-    context: { repositoryPath: await directory("repository-") },
-    provider: new TenzaiValidationProvider({
-      targetUrl: target,
-      applicationId: appId,
-      environment: { TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic" },
-      fetch: service.fetch,
-      stateDirectory,
-      // Each wait advances the clock, so a running test reaches the deadline.
-      now: () => new Date(clock),
-      delay: async (milliseconds) => {
-        clock += milliseconds;
-      },
-      ...options,
-    }),
-  };
+    // Each wait advances the clock, so a running test reaches the deadline.
+    now: () => new Date(clock),
+    delay: async (milliseconds) => {
+      clock += milliseconds;
+    },
+    ...options,
+  });
+  const validate = (overrides?: Partial<ValidationProviderContext>) =>
+    provider.validate(finding(), { ...context, ...overrides });
+  return { provider, stateDirectory, context, validate };
 }
 
 const started = (service: ReturnType<typeof tenzai>) =>
@@ -175,13 +161,11 @@ const started = (service: ReturnType<typeof tenzai>) =>
 
 test("a confirmed test is reportable and keeps the Codex severity", async () => {
   const service = tenzai();
-  const {
-    provider: tenzaiProvider,
-    context,
-    stateDirectory,
-  } = await provider(service, { applicationId: appId.toUpperCase() });
+  const { stateDirectory, context, validate } = await fixture(service, {
+    applicationId: appId.toUpperCase(),
+  });
 
-  const [assessment] = await tenzaiProvider.validateBatch([finding()], context);
+  const assessment = await validate();
 
   expect(assessment).toMatchObject({
     disposition: "reportable",
@@ -200,15 +184,15 @@ test("a confirmed test is reportable and keeps the Codex severity", async () => 
       claimMatch: "unknown",
     },
   });
-  expect(assessment!.record!.reachableFromAttacker).toBeUndefined();
+  expect(assessment.record!.reachableFromAttacker).toBeUndefined();
   // The link opens the confirmed finding in the Tenzai console, beside the API.
-  expect(assessment!.record!.issueUrl).toMatch(
+  expect(assessment.record!.issueUrl).toMatch(
     /^https:\/\/app\.tenzai\.io\/apps\/[0-9A-Za-z]{22}\/findings\/[0-9A-Za-z]{22}$/u,
   );
-  expect(assessment!.unavailable).toBeUndefined();
+  expect(assessment.unavailable).toBeUndefined();
   expect(started(service)[0]!.path).toBe(`/v1/applications/${appId}/tests`);
-  const other = await provider(service, { stateDirectory });
-  await other.provider.validate(finding(), context);
+  const other = await fixture(service, { stateDirectory });
+  await other.validate(context);
   expect(started(service)).toHaveLength(1);
 });
 
@@ -259,12 +243,9 @@ test.each([
         lead: { status, closedReason: "Forged tokens were rejected with 401." },
       }),
     });
-    const { provider: tenzaiProvider, context } = await provider(service);
+    const { validate } = await fixture(service);
 
-    const [assessment] = await tenzaiProvider.validateBatch(
-      [finding()],
-      context,
-    );
+    const assessment = await validate();
 
     expect(assessment).toMatchObject({
       disposition,
@@ -275,12 +256,12 @@ test.each([
         ],
       },
     });
-    expect(assessment!.record!.reachableFromAttacker).toBeUndefined();
+    expect(assessment.record!.reachableFromAttacker).toBeUndefined();
     // Without a recorded finding, the link opens the test.
-    expect(assessment!.record!.issueUrl).toMatch(
+    expect(assessment.record!.issueUrl).toMatch(
       /^https:\/\/app\.tenzai\.io\/apps\/[0-9A-Za-z]{22}\/tests\/[0-9A-Za-z]{22}$/u,
     );
-    expect(retryableAssessment(assessment!)).toBe(false);
+    expect(retryableAssessment(assessment)).toBe(false);
   },
 );
 
@@ -300,7 +281,7 @@ test.each([
   "derives or overrides the console for %s",
   async (api, consoleBaseUrl, expected) => {
     const service = tenzai();
-    const { provider: adapter, context } = await provider(service, {
+    const { validate } = await fixture(service, {
       consoleBaseUrl,
       environment: {
         TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic",
@@ -311,7 +292,7 @@ test.each([
         return service.fetch(url, init);
       },
     });
-    const { record } = await adapter.validate(finding(), context);
+    const { record } = await validate();
     expect(record?.verdict).toBe("CONFIRMED");
     expect(record?.issueUrl && new URL(record.issueUrl).origin).toBe(expected);
   },
@@ -321,20 +302,17 @@ test("a test still running at the deadline is deferred and polled again later", 
   const service = tenzai({
     outcome: () => ({ status: "INPROGRESS", lead: { status: "IN_PROGRESS" } }),
   });
-  const first = await provider(service, { waitMinutes: 5 });
+  const first = await fixture(service, { waitMinutes: 5 });
 
-  const [pending] = await first.provider.validateBatch(
-    [finding()],
-    first.context,
-  );
+  const pending = await first.validate();
 
   expect(pending).toMatchObject({
     disposition: "deferred",
     record: { verdict: "UNAVAILABLE", findingId: expect.any(String) },
   });
-  expect(pending!.unavailable).toContain("still running");
-  expect(retryableAssessment(pending!)).toBe(true);
-  expect(supplementalValidationStatus(first.provider, [pending!])).toBe(
+  expect(pending.unavailable).toContain("still running");
+  expect(retryableAssessment(pending)).toBe(true);
+  expect(supplementalValidationStatus(first.provider, [pending])).toBe(
     "incomplete",
   );
 
@@ -344,16 +322,14 @@ test("a test still running at the deadline is deferred and polled again later", 
     state.lead = { status: "MATERIALIZED" };
     state.finding = { displayId: "FIND-7", severity: "HIGH" };
   }
-  const second = await provider(service, {
+  const second = await fixture(service, {
     stateDirectory: first.stateDirectory,
   });
-  const [resumed] = await second.provider.validateBatch([finding()], {
-    repositoryPath: first.context.repositoryPath,
-  });
+  const resumed = await second.validate(first.context);
 
   expect(resumed).toMatchObject({
     disposition: "reportable",
-    record: { issueId: "FIND-7", findingId: pending!.record!.findingId },
+    record: { issueId: "FIND-7", findingId: pending.record!.findingId },
   });
   expect(started(service)).toHaveLength(1);
 });
@@ -366,10 +342,10 @@ test.each([
   "retries transient reads %j until the deadline",
   async (failures, disposition, reads) => {
     const service = tenzai({ readFailures: [...failures] });
-    const { provider: adapter, context } = await provider(service, {
+    const { validate } = await fixture(service, {
       waitMinutes: 3,
     });
-    const assessment = await adapter.validate(finding(), context);
+    const assessment = await validate();
     expect(assessment.disposition).toBe(disposition);
     expect(assessment.record?.findingId).toBeDefined();
     if (disposition === "deferred")
@@ -382,11 +358,11 @@ test.each([
 
 test("a rejected test start is reported per finding with Tenzai's answer", async () => {
   const service = tenzai();
-  const { provider: tenzaiProvider, context } = await provider(service, {
+  const { provider, context } = await fixture(service, {
     environment: { TENZAI_SERVICE_ACCOUNT_TOKEN: "revoked" },
   });
 
-  const assessments = await tenzaiProvider.validateBatch(
+  const assessments = await provider.validateBatch(
     [finding(1), finding(2)],
     context,
   );
@@ -405,7 +381,7 @@ test("a rejected test start is reported per finding with Tenzai's answer", async
 test("a rejected POST with a broken diagnostic stream can be retried", async () => {
   const service = tenzai();
   let reject = true;
-  const { provider: adapter, context } = await provider(service, {
+  const { validate } = await fixture(service, {
     fetch: async (url, init) => {
       if (reject && init.method === "POST") {
         reject = false;
@@ -419,8 +395,8 @@ test("a rejected POST with a broken diagnostic stream can be retried", async () 
       return service.fetch(url, init);
     },
   });
-  const first = await adapter.validate(finding(), context);
-  const second = await adapter.validate(finding(), context);
+  const first = await validate();
+  const second = await validate();
   expect(second.disposition).toBe("reportable");
   expect(first.unavailable).toContain("HTTP 403");
   expect(first.unavailable).toContain("stream interrupted");
@@ -429,9 +405,9 @@ test("a rejected POST with a broken diagnostic stream can be retried", async () 
 
 test("a finding without an identity starts no test", async () => {
   const service = tenzai();
-  const { provider: tenzaiProvider, context } = await provider(service);
+  const { provider, context } = await fixture(service);
 
-  const [text, valid] = await tenzaiProvider.validateBatch(
+  const [text, valid] = await provider.validateBatch(
     ["Possible SQL injection", finding()],
     context,
   );
@@ -447,7 +423,7 @@ test("a finding without an identity starts no test", async () => {
 
 test("withdrawal after the first submission blocks the rest, but permits receipt polls", async () => {
   const service = tenzai();
-  const { provider: adapter, context } = await provider(service);
+  const { provider, context } = await fixture(service);
   const items = [finding(1), finding(2)];
   const checked = {
     ...context,
@@ -456,26 +432,26 @@ test("withdrawal after the first submission blocks the rest, but permits receipt
     },
   };
   for (let i = 0; i < 2; i++) {
-    const [first, second] = await adapter.validateBatch(items, checked);
+    const [first, second] = await provider.validateBatch(items, checked);
     expect(first?.disposition).toBe("reportable");
     expect(second?.unavailable).toContain("grant withdrawn");
     expect(started(service)).toHaveLength(1);
   }
-  await adapter.validateBatch(items, context);
+  await provider.validateBatch(items, context);
   expect(started(service)).toHaveLength(2);
 });
 
 test("a missing token or target is reported before any request", async () => {
   const service = tenzai();
-  const { provider: tenzaiProvider, context } = await provider(service, {
+  const { validate } = await fixture(service, {
     environment: {},
   });
 
-  const [assessment] = await tenzaiProvider.validateBatch([finding()], context);
+  const assessment = await validate();
 
-  expect(assessment!.unavailable).toContain("TENZAI_SERVICE_ACCOUNT_TOKEN");
+  expect(assessment.unavailable).toContain("TENZAI_SERVICE_ACCOUNT_TOKEN");
   // The reason travels in the record, which is what validate --scan prints.
-  expect(assessment!.record).toMatchObject({
+  expect(assessment.record).toMatchObject({
     itemId: "occ_000000000000000000000001",
     verdict: "UNAVAILABLE",
     disposition: "deferred",
@@ -489,11 +465,11 @@ test("a missing token or target is reported before any request", async () => {
 
 test("an application ID copied from a console link names the same application", async () => {
   const service = tenzai();
-  const { provider: tenzaiProvider, context } = await provider(service, {
+  const { validate } = await fixture(service, {
     applicationId: "5C2goB0vVRsXMguFbVunOA",
   });
 
-  await tenzaiProvider.validateBatch([finding()], context);
+  await validate();
 
   expect(
     service.calls.some(
@@ -557,9 +533,9 @@ test.each([
       ...change,
     }),
   });
-  const { provider: adapter, context } = await provider(service);
+  const { validate } = await fixture(service);
   for (let i = 0; i < 2; i++) {
-    const result = await adapter.validate(finding(), context);
+    const result = await validate();
     expect(result.disposition).toBe("deferred");
     if ("metadata" in change && change.metadata?.completedAt)
       expect(result.record!.freshness.stale).toBe(true);
@@ -569,10 +545,10 @@ test.each([
 
 test("a new occurrence needs a checked submission", async () => {
   const service = tenzai();
-  const { provider: adapter, context } = await provider(service);
-  await adapter.validate(finding(), context);
+  const { provider, context, validate } = await fixture(service);
+  await validate();
   const item = { ...finding(), occurrenceId: "new" };
-  const result = await adapter.validate(item, {
+  const result = await provider.validate(item, {
     ...context,
     checkSubmissionTarget: async () => {
       throw Error("changed");
@@ -580,20 +556,20 @@ test("a new occurrence needs a checked submission", async () => {
   });
   expect(result.unavailable).toContain("changed");
   expect(started(service)).toHaveLength(1);
-  await adapter.validate(item, context);
+  await provider.validate(item, context);
   expect(started(service)).toHaveLength(2);
 });
 
 test("a lost POST response blocks another paid submission", async () => {
   const service = tenzai();
-  const { provider: adapter, context } = await provider(service, {
+  const { validate } = await fixture(service, {
     fetch: async (url, init) => {
       await service.fetch(url, init);
       throw new TypeError("connection lost");
     },
   });
-  await adapter.validate(finding(), context);
-  const result = await adapter.validate(finding(), context);
+  await validate();
+  const result = await validate();
   expect(result.unavailable).toContain("may have accepted");
   expect(started(service)).toHaveLength(1);
 });
@@ -608,7 +584,7 @@ test("only an explicit retry can replace a paid blocked test, even with concurre
   });
   const entered = Promise.withResolvers<void>(),
     release = Promise.withResolvers<void>();
-  const { provider: adapter, context } = await provider(service, {
+  const { provider, context, validate } = await fixture(service, {
     fetch: async (url, init) => {
       if (blocked && url.pathname.endsWith("/findings")) {
         blocked = false;
@@ -618,8 +594,7 @@ test("only an explicit retry can replace a paid blocked test, even with concurre
       return service.fetch(url, init);
     },
   });
-  const run = () => adapter.validate(finding(), context);
-  const reader = run();
+  const reader = validate();
   await Promise.race([
     entered.promise,
     reader.then((r) => {
@@ -631,7 +606,7 @@ test("only an explicit retry can replace a paid blocked test, even with concurre
       { provider: "tenzai" },
       [finding()],
       context,
-      () => adapter,
+      () => provider,
     );
     expect(plugin.retry).toHaveLength(1);
     expect(plugin.records.items[0]).toMatchObject({
@@ -643,17 +618,15 @@ test("only an explicit retry can replace a paid blocked test, even with concurre
       { provider: "tenzai" },
       [finding()],
       context,
-      () => adapter,
+      () => provider,
       plugin.retry!,
     );
     expect(rejoin.records.items[0]).toMatchObject({ restartRequired: true });
-    await adapter.validate(finding(), {
-      ...context,
+    await validate({
       restartFailedOccurrences: new Set([finding(2).occurrenceId]),
     });
     expect(started(service)).toHaveLength(1);
-    const explicit = await adapter.validate(finding(), {
-      ...context,
+    const explicit = await validate({
       restartFailedOccurrences: new Set([finding().occurrenceId]),
     });
     expect(explicit.disposition).toBe("reportable");
@@ -661,8 +634,7 @@ test("only an explicit retry can replace a paid blocked test, even with concurre
     release.resolve();
     await reader;
   }
-  const after = await adapter.validate(finding(), {
-    ...context,
+  const after = await validate({
     restartFailedOccurrences: new Set([finding().occurrenceId]),
   });
   expect(after.disposition).toBe("reportable");
@@ -676,17 +648,16 @@ test.each(["permission", "rejection"])(
       outcome: () => ({ status: "ERROR", lead: { status: "BLOCKED" } }),
     });
     let reject = false;
-    const { provider: adapter, context } = await provider(service, {
+    const { validate } = await fixture(service, {
       fetch: (url, init) => {
         if (reject && init.method === "POST")
           return Promise.resolve(new Response("rejected", { status: 403 }));
         return service.fetch(url, init);
       },
     });
-    const initial = await adapter.validate(finding(), context);
+    const initial = await validate();
     reject = cause === "rejection";
-    const replacement = await adapter.validate(finding(), {
-      ...context,
+    const replacement = await validate({
       restartFailedOccurrences: new Set([finding().occurrenceId]),
       checkSubmissionTarget: async () => {
         if (cause === "permission") throw new Error("withdrawn");
@@ -696,7 +667,7 @@ test.each(["permission", "rejection"])(
       cause === "permission" ? "withdrawn" : "rejected",
     );
     reject = false;
-    const resumed = await adapter.validate(finding(), context);
+    const resumed = await validate();
     expect(resumed.record).toMatchObject({
       findingId: initial.record!.findingId,
       restartRequired: true,

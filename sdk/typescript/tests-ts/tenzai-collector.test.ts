@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { join } from "node:path";
 import { collectTenzaiFindings } from "../src/tenzai-collector.js";
 import { readTenzaiFindings } from "../src/tenzai-findings.js";
@@ -190,24 +190,20 @@ test("the saved collection is a report the Tenzai reader imports", async () => {
     { testId },
     tenzai([finding(1), finding(2)]),
   );
-  const directory = await mkdtemp(join(tmpdir(), "tenzai-collection-"));
-  try {
-    const path = join(directory, "tenzai.json");
-    await writeFile(path, JSON.stringify(report));
+  await using directory = await scopedTemporaryDirectory("tenzai-collection-");
+  const path = join(directory.path, "tenzai.json");
+  await writeFile(path, JSON.stringify(report));
 
-    const imported = await readTenzaiFindings(
-      path,
-      "https://github.com/example/service",
-    );
+  const imported = await readTenzaiFindings(
+    path,
+    "https://github.com/example/service",
+  );
 
-    expect(imported.findings.map((item) => item.source_finding_id)).toEqual(
-      report.items.map((item) => item["id"] as string),
-    );
-    expect(imported.report).toMatchObject({ testId, appId });
-    expect(
-      imported.findings[0]!.evidence.source_data?.["finding"],
-    ).toMatchObject({ displayId: "FIND-1", cvssV4Score: 6.9 });
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+  expect(imported.findings.map((item) => item.source_finding_id)).toEqual(
+    report.items.map((item) => item["id"] as string),
+  );
+  expect(imported.report).toMatchObject({ testId, appId });
+  expect(imported.findings[0]!.evidence.source_data?.["finding"]).toMatchObject(
+    { displayId: "FIND-1", cvssV4Score: 6.9 },
+  );
 });

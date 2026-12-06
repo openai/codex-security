@@ -437,62 +437,59 @@ export class TenzaiValidationProvider implements ValidationProvider {
       );
       const path = join(state, `${key}.receipt.json`);
       const read = () => readFile(path, "utf8").catch(nullIfMissingFile);
-      const accepted = await withPublicationLock(
-        state,
-        key,
-        signal,
-        async () => {
-          const saved = await read();
-          let previous;
-          if (saved != null) {
-            const data: unknown = JSON.parse(saved);
-            if (isRecord(data) && data["pending"] === true)
-              throw new Error(
-                `Tenzai may have accepted this test. Check the application before removing ${path} to authorize another paid test.`,
-              );
-            previous = receipt.parse(data);
-            if (
-              !previous.restartRequired ||
-              !context.restartFailedOccurrences?.has(occurrenceId)
-            )
-              return previous;
-          }
-          const submittedAt = now().toISOString();
-          // The POST has no idempotency key. Preserve uncertainty across lost responses and crashes.
-          await writeAtomicJson(path, { pending: true, submittedAt });
-          let sending = false;
-          try {
-            await context.checkSubmissionTarget?.(signal);
-            signal.throwIfAborted();
-            sending = true;
-            const created = await api.call(
-              `/v1/applications/${applicationId}/tests`,
-              lead,
+      const locked = <T>(action: () => Promise<T>) =>
+        withPublicationLock(state, key, signal, action);
+      const accepted = await locked(async () => {
+        const saved = await read();
+        let previous;
+        if (saved != null) {
+          const data: unknown = JSON.parse(saved);
+          if (isRecord(data) && data["pending"] === true)
+            throw new Error(
+              `Tenzai may have accepted this test. Check the application before removing ${path} to authorize another paid test.`,
             );
-            const accepted = {
-              testId: z.object({ id }).parse(created).id,
-              submittedAt,
-            };
-            await writeAtomicJson(path, accepted);
-            return accepted;
-          } catch (error) {
-            const rejected =
-              error instanceof HttpError &&
-              error.status >= 400 &&
-              error.status < 500 &&
-              error.status !== 408;
-            if (!sending || rejected) {
-              if (previous) await writeAtomicJson(path, previous);
-              else await rm(path);
-            }
-            throw error;
+          previous = receipt.parse(data);
+          if (
+            !previous.restartRequired ||
+            !context.restartFailedOccurrences?.has(occurrenceId)
+          )
+            return previous;
+        }
+        const submittedAt = now().toISOString();
+        // The POST has no idempotency key. Preserve uncertainty across lost responses and crashes.
+        await writeAtomicJson(path, { pending: true, submittedAt });
+        let sending = false;
+        try {
+          await context.checkSubmissionTarget?.(signal);
+          signal.throwIfAborted();
+          sending = true;
+          const created = await api.call(
+            `/v1/applications/${applicationId}/tests`,
+            lead,
+          );
+          const accepted = {
+            testId: z.object({ id }).parse(created).id,
+            submittedAt,
+          };
+          await writeAtomicJson(path, accepted);
+          return accepted;
+        } catch (error) {
+          const rejected =
+            error instanceof HttpError &&
+            error.status >= 400 &&
+            error.status < 500 &&
+            error.status !== 408;
+          if (!sending || rejected) {
+            if (previous) await writeAtomicJson(path, previous);
+            else await rm(path);
           }
-        },
-      );
+          throw error;
+        }
+      });
       return {
         ...accepted,
         markRestartRequired: () =>
-          withPublicationLock(state, key, signal, async () => {
+          locked(async () => {
             const saved = await read();
             if (saved && JSON.parse(saved).testId === accepted.testId)
               await writeAtomicJson(path, {
@@ -504,31 +501,36 @@ export class TenzaiValidationProvider implements ValidationProvider {
     };
   }
 
+  #record(item: AnyFinding | string, submission?: Submission) {
+    const fields = typeof item === "string" ? {} : item;
+    const severity = severityLevel(fields) ?? "unknown";
+    return {
+      itemId: occurrence(fields) ?? "unknown",
+      provider: this.name,
+      severityBefore: severity,
+      severityAfter: severity,
+      claimMatch: "unknown" as const,
+      ...(submission && {
+        findingId: submission.testId,
+        submittedAt: submission.submittedAt,
+      }),
+    };
+  }
+
   #pending(
     item: AnyFinding | string,
     error: unknown,
     submission?: Submission,
   ): ValidationProviderAssessment {
     const assessment = unavailableAssessment(this, error);
-    const severity =
-      typeof item === "string" ? "unknown" : (severityLevel(item) ?? "unknown");
     if (submission) assessment.provenance.referenceId = submission.testId;
     assessment.record = {
-      itemId:
-        (typeof item === "string" ? undefined : occurrence(item)) ?? "unknown",
-      provider: this.name,
+      ...this.#record(item, submission),
       verdict: "UNAVAILABLE",
       disposition: "deferred",
       unavailable: assessment.unavailable,
-      severityBefore: severity,
-      severityAfter: severity,
-      claimMatch: "unknown",
       reasons: [],
       freshness: { stale: false, reasons: [] },
-      ...(submission && {
-        findingId: submission.testId,
-        submittedAt: submission.submittedAt,
-      }),
     };
     return assessment;
   }
@@ -633,7 +635,6 @@ export class TenzaiValidationProvider implements ValidationProvider {
     const issueUrl =
       base &&
       `${base}/apps/${tenzaiConsoleId(applicationId)}/${key ? `findings/${key}` : `tests/${tenzaiConsoleId(testId)}`}`;
-    const severity = severityLevel(item) ?? "unknown";
     return {
       disposition,
       report: `${explanation} ${deployment}`,
@@ -645,21 +646,15 @@ export class TenzaiValidationProvider implements ValidationProvider {
         validatedAt: completedAt,
       },
       record: {
-        itemId: occurrence(item)!,
-        provider: this.name,
+        ...this.#record(item, submission),
         verdict,
         disposition,
         terminalStatus,
         statusMessage: [statusMessage, deployment].filter(Boolean).join(" "),
-        findingId: testId,
-        submittedAt,
         issueUrl,
         issueId: text(found?.["displayId"]) ?? text(found?.["id"]),
-        severityBefore: severity,
-        severityAfter: severity,
         providerSeverity: text(found?.["severity"])?.toLowerCase(),
         resultScope: "finding",
-        claimMatch: "unknown",
         reasons: [{ basis: "RUNTIME", reason: explanation }],
         freshness: {
           stale: false,
