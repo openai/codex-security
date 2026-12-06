@@ -152,6 +152,13 @@ export async function testExecutorExecutablePinning() {
           );
           await writeFile(standalone, "scan: {mode: deep}");
           sources.push(standalone);
+          // The external launcher uses /usr/bin/env node for preflight and the worker.
+          if (process.platform !== "win32")
+            await writeFile(
+              path.join(selected, "bin", "node"),
+              "#!/bin/sh\nexit 23\n",
+              { mode: 0o755 },
+            );
         }
         const configSourcePaths = kind === "project" ? sources : undefined;
         for (const checkout of [selected, destination]) {

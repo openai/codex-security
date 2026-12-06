@@ -13,6 +13,7 @@ export {
 import { withInventoryToolPaths } from "./src/helpers/inventory-git.js";
 export {
   inventoryToolPath,
+  needsScriptPath,
   protectedHostPathResolver,
 } from "./src/helpers/inventory-git.js";
 export { validateTrackingSource } from "./src/helpers/validate-tracking-source.js";

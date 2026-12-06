@@ -2,6 +2,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { watch } from "node:fs";
 import {
+  copyFile,
   mkdir,
   mkdtemp,
   readFile,
@@ -746,8 +747,10 @@ test.each(["omitted", "omitted with changed gates", "explicit"] as const)(
         };
         try {
           const { baseUrl } = await response();
+          const workerCatalog = join(root, "catalog.json");
+          await copyFile(modelCatalog, workerCatalog);
           const workerConfig = {
-            model_catalog_json: modelCatalog,
+            model_catalog_json: workerCatalog,
             openai_base_url: baseUrl,
             mcp_servers: {
               "codex-security": { url: `${baseUrl}/mcp`, enabled: false },
