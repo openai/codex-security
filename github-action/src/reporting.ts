@@ -10,13 +10,11 @@ export function plain(value: string, limit?: number): string {
   const codePoint = text.codePointAt(prefix.length - 1);
   return codePoint !== undefined && codePoint > 0xffff ? prefix.slice(0, -1) : prefix;
 }
-function escapeHtml(value: string): string {
-  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/@/g, '&#64;');
-}
-function html(value: string): string {
+const namedEntities: Record<string, string> = {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'};
+function html(value: string, context: 'inline' | 'block' = 'inline'): string {
   // Inline HTML still parses Markdown; entities keep report fields literal.
-  return escapeHtml(value).replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/\r/g, '&#13;').replace(/\n/g, '&#10;')
-    .replace(/[\\`*_\[\]~]/g, character => `&#${character.charCodeAt(0)};`);
+  const pattern = context === 'inline' ? /[&<>@"'\r\n\\`*_\[\]~]/g : /[&<>@]/g;
+  return value.replace(pattern, character => namedEntities[character] ?? `&#${character.charCodeAt(0)};`);
 }
 export function resultTitle(result: ScanResults, inputs: Inputs): string {
   if (result.scanStatus !== 'completed') return 'Scan could not complete.';
@@ -28,9 +26,12 @@ export function resultTitle(result: ScanResults, inputs: Inputs): string {
 export const STEP_SUMMARY_BYTES = 1024 * 1024;
 
 export function failureSummary(message: string, maxBytes: number): string {
-  const complete = `<pre>${escapeHtml(message)}</pre>`;
-  if (Buffer.byteLength(complete) <= maxBytes) return complete;
-  return `<pre>${escapeHtml(plain(message, 4000))}</pre>\n\nSee the action logs for the full diagnostic.`;
+  const pre = (text: string) => `<pre>${html(text, 'block')}</pre>`;
+  if (message.length <= maxBytes) {
+    const complete = pre(message);
+    if (Buffer.byteLength(complete) <= maxBytes) return complete;
+  }
+  return `${pre(plain(message, 4000))}\n\nSee the action logs for the full diagnostic.`;
 }
 
 export function resultSummary(result: ScanResults, inputs: Inputs, target: Target, artifactUrl?: string, maxBytes = STEP_SUMMARY_BYTES): string {

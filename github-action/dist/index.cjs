@@ -65580,14 +65580,14 @@ var OrderedObjParser = class {
     this.entityExpansionCount = 0;
     this.currentExpandedLength = 0;
     this.doctypefound = false;
-    let namedEntities = { ...XML };
+    let namedEntities2 = { ...XML };
     if (this.options.entityDecoder) {
       this.entityDecoder = this.options.entityDecoder;
     } else {
-      if (typeof this.options.htmlEntities === "object") namedEntities = this.options.htmlEntities;
-      else if (this.options.htmlEntities === true) namedEntities = { ...COMMON_HTML, ...CURRENCY };
+      if (typeof this.options.htmlEntities === "object") namedEntities2 = this.options.htmlEntities;
+      else if (this.options.htmlEntities === true) namedEntities2 = { ...COMMON_HTML, ...CURRENCY };
       this.entityDecoder = new EntityDecoder({
-        namedEntities: { ...namedEntities, ...externalEntities },
+        namedEntities: { ...namedEntities2, ...externalEntities },
         numericAllowed: this.options.htmlEntities,
         limit: {
           maxTotalExpansions: this.options.processEntities.maxTotalExpansions,
@@ -98145,11 +98145,10 @@ function plain(value, limit) {
   const codePoint = text.codePointAt(prefix2.length - 1);
   return codePoint !== void 0 && codePoint > 65535 ? prefix2.slice(0, -1) : prefix2;
 }
-function escapeHtml(value) {
-  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/@/g, "&#64;");
-}
-function html(value) {
-  return escapeHtml(value).replace(/"/g, "&quot;").replace(/'/g, "&#39;").replace(/\r/g, "&#13;").replace(/\n/g, "&#10;").replace(/[\\`*_\[\]~]/g, (character) => `&#${character.charCodeAt(0)};`);
+var namedEntities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
+function html(value, context6 = "inline") {
+  const pattern = context6 === "inline" ? /[&<>@"'\r\n\\`*_\[\]~]/g : /[&<>@]/g;
+  return value.replace(pattern, (character) => namedEntities[character] ?? `&#${character.charCodeAt(0)};`);
 }
 function resultTitle(result, inputs) {
   if (result.scanStatus !== "completed") return "Scan could not complete.";
@@ -98160,9 +98159,12 @@ function resultTitle(result, inputs) {
 }
 var STEP_SUMMARY_BYTES = 1024 * 1024;
 function failureSummary(message, maxBytes) {
-  const complete = `<pre>${escapeHtml(message)}</pre>`;
-  if (Buffer.byteLength(complete) <= maxBytes) return complete;
-  return `<pre>${escapeHtml(plain(message, 4e3))}</pre>
+  const pre = (text) => `<pre>${html(text, "block")}</pre>`;
+  if (message.length <= maxBytes) {
+    const complete = pre(message);
+    if (Buffer.byteLength(complete) <= maxBytes) return complete;
+  }
+  return `${pre(plain(message, 4e3))}
 
 See the action logs for the full diagnostic.`;
 }
