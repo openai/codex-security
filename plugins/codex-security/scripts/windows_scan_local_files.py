@@ -536,7 +536,7 @@ def _checked_output_directory(path: Path) -> Iterator[tuple[int | None, int]]:
                 )
                 assert handle is not None
             else:
-                handle = _relative_output_directory(parent, directory.name, _FILE_OPEN)
+                handle = _relative_output_directory(parent, directory, _FILE_OPEN)
             pins.enter_context(handle)
             assert handle.value is not None
             _verify_directory(handle.value, directory)
@@ -623,13 +623,18 @@ class _ObjectAttributes(ctypes.Structure):
     ]
 
 
+def _output_directory_error(path: Path, code: int) -> OSError:
+    return OSError(None, ctypes.FormatError(code).strip(), str(path), code)
+
+
 def _relative_output_directory(
-    parent: int, basename: str, disposition: int, *, rollback_handle: bool = False
+    parent: int, path: Path, disposition: int, *, rollback_handle: bool = False
 ) -> _OwnedHandle:
     """Open or create one component relative to its checked parent without reparsing it."""
+    basename = path.name
     size = len(basename.encode("utf-16-le", errors="surrogatepass"))
     if size >= 1 << 16:  # UNICODE_STRING.Length is a byte count in a USHORT.
-        raise ctypes.WinError(206)
+        raise _output_directory_error(path, 206)
     name = _UnicodeString(size, size, basename)
     attributes = _ObjectAttributes(
         ctypes.sizeof(_ObjectAttributes),
@@ -655,7 +660,7 @@ def _relative_output_directory(
         0,
     )
     if status < 0:
-        raise ctypes.WinError(_ntdll.RtlNtStatusToDosError(status))
+        raise _output_directory_error(path, _ntdll.RtlNtStatusToDosError(status))
     return _OwnedHandle(handle.value)
 
 
@@ -664,7 +669,7 @@ def create_windows_output_directory(path: Path, *, exist_ok: bool = False) -> Pa
     with (
         _checked_output_directory(path.parent) as (_, parent),
         _relative_output_directory(
-            parent, path.name, _FILE_OPEN_IF if exist_ok else _FILE_CREATE
+            parent, path, _FILE_OPEN_IF if exist_ok else _FILE_CREATE
         ) as child,
     ):
         assert child.value is not None
@@ -678,9 +683,7 @@ def create_deep_resume_output(scan_dir: Path, committed: Callable[[], bool]) -> 
     retained = scan_dir / DEEP_RESUME_DIRECTORY
     with (
         _checked_output_directory(scan_dir) as (_, parent),
-        _relative_output_directory(
-            parent, retained.name, _FILE_CREATE, rollback_handle=True
-        ) as child,
+        _relative_output_directory(parent, retained, _FILE_CREATE, rollback_handle=True) as child,
     ):
         assert child.value is not None
         try:
