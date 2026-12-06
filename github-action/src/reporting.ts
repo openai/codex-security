@@ -10,10 +10,11 @@ export function plain(value: string, limit?: number): string {
   const codePoint = text.codePointAt(prefix.length - 1);
   return codePoint !== undefined && codePoint > 0xffff ? prefix.slice(0, -1) : prefix;
 }
-function html(value: string): string {
+const namedEntities: Record<string, string> = {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'};
+function html(value: string, context: 'inline' | 'block' = 'inline'): string {
   // Inline HTML still parses Markdown; entities keep report fields literal.
-  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/@/g, '&#64;').replace(/\r/g, '&#13;').replace(/\n/g, '&#10;')
-    .replace(/[\\`*_\[\]~]/g, character => `&#${character.charCodeAt(0)};`);
+  const pattern = context === 'inline' ? /[&<>@"'\r\n\\`*_\[\]~]/g : /[&<>@]/g;
+  return value.replace(pattern, character => namedEntities[character] ?? `&#${character.charCodeAt(0)};`);
 }
 export function resultTitle(result: ScanResults, inputs: Inputs): string {
   if (result.scanStatus !== 'completed') return 'Scan could not complete.';
@@ -22,7 +23,18 @@ export function resultTitle(result: ScanResults, inputs: Inputs): string {
   if (inputs.failOnSeverity === 'none') return 'Scan completed. Findings are reported without failing the job.';
   return 'Scan completed. No findings meet the failure threshold.';
 }
-export function resultSummary(result: ScanResults, inputs: Inputs, target: Target, artifactUrl?: string): string {
+export const STEP_SUMMARY_BYTES = 1024 * 1024;
+
+export function failureSummary(message: string, maxBytes: number): string {
+  const pre = (text: string) => `<pre>${html(text, 'block')}</pre>`;
+  if (message.length <= maxBytes) {
+    const complete = pre(message);
+    if (Buffer.byteLength(complete) <= maxBytes) return complete;
+  }
+  return `${pre(plain(message, 4000))}\n\nSee the action logs for the full diagnostic.`;
+}
+
+export function resultSummary(result: ScanResults, inputs: Inputs, target: Target, artifactUrl?: string, maxBytes = STEP_SUMMARY_BYTES): string {
   const esc = (value: string, limit = 4000) => html(plain(value, limit));
   const counts = result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(' · ') : 'unavailable';
   const usage = result.usage;
@@ -37,26 +49,59 @@ export function resultSummary(result: ScanResults, inputs: Inputs, target: Targe
     `**Findings:** ${counts}`,
     `**Scope:** ${inputs.scope}${inputs.paths.length ? ` <code>${esc(inputs.paths.join(', '))}</code>` : ''} · **Mode:** ${inputs.mode}`,
     `**Commit:** <code>${target.scannedSha}</code>`,
-    `**Configured provider:** <code>${esc(inputs.provider)}</code> · **Model:** <code>${esc(inputs.model)}</code> · **Reasoning effort:** ${inputs.effort}`,
+    `**Configured provider:** <code>${esc(inputs.provider)}</code> · **Model:** <code>${esc(inputs.model)}</code> · **Reasoning effort:** ${esc(inputs.effort)}`,
     `**Tokens:** ${tokens} · **Estimated cost:** ${cost}`,
     `**Failure threshold:** ${inputs.failOnSeverity === 'none' ? 'report-only findings' : inputs.failOnSeverity + ' and above'}. Findings at or above the configured threshold fail the action. Scanner and required reporting errors also fail the action.`,
     ...(inputs.maxCost !== undefined ? [`**Stop threshold:** $${inputs.maxCost} (estimated; in-flight requests can exceed it)`] : []),
     'Applicable root and nested SECURITY.md policy is discovered by the scanner.',
   ];
-  if (result.scopeLimitations?.length) {
-    parts.push('**Scope limitations**\n\n' + result.scopeLimitations.map(note => `- ${esc(note)}`).join('\n'));
+  const statusNotes: string[] = [];
+  if (result.reportStatus === 'partial') statusNotes.push('SARIF report is unavailable; scan results and other reports are still available.');
+  if (result.scanStatus !== 'completed') statusNotes.push('**Scan execution failed. Retained findings are shown below; absence of findings is inconclusive.**');
+  const ready = result.reportStatus === 'ready';
+  const footer = (ready ? 'Use the action outputs for full JSON and SARIF.' : 'Check the action outputs for available reports.') +
+    ' Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.';
+  const omittedFindings = (count: number) =>
+    `${count} additional ${count === 1 ? 'finding is' : 'findings are'} ${ready ? 'available in the JSON/SARIF reports' : 'omitted from this summary'}.`;
+  const notes = result.scopeLimitations ?? [];
+  const omitted = {metadata: parts.length, diagnostics: result.errors.length, findings: result.findings.length, notes: notes.length};
+  type Kind = keyof typeof omitted;
+  const blocks: {kind: Kind, text: string}[] = [];
+  let bytes = Buffer.byteLength([...statusNotes, footer].join('\n\n'));
+  function append(kind: Kind, text: string): boolean {
+    const size = Buffer.byteLength(text) + 2;
+    if (bytes + size > maxBytes) return false;
+    blocks.push({kind, text});
+    omitted[kind]--;
+    bytes += size;
+    return true;
   }
-  if (result.reportStatus === 'partial') parts.push('SARIF report is unavailable; scan results and other reports are still available.');
-  if (result.scanStatus !== 'completed') parts.push('**Scan execution failed. Retained findings are shown below; absence of findings is inconclusive.**');
-  for (const error of result.errors.slice(0, 10)) parts.push(`<pre>${esc(error)}</pre>`);
+  for (const part of parts) append('metadata', part);
+  for (const error of result.errors.slice(0, 10)) {
+    if (!append('diagnostics', `<pre>${esc(error)}</pre>`)) break;
+  }
   for (const finding of result.findings.slice(0, 30)) {
-    parts.push(`<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>\n\n<code>${esc(finding.path ?? 'No source location')}:${finding.startLine ?? '?'}</code>\n\n<pre>${esc(finding.summary, 1200)}</pre>`);
+    if (!append('findings', `<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>\n\n<code>${esc(finding.path ?? 'No source location')}:${finding.startLine ?? '?'}</code>\n\n<pre>${esc(finding.summary, 1200)}</pre>`)) break;
   }
-  const additional = result.findings.length - 30;
-  if (additional > 0) parts.push(`${additional} additional ${additional === 1 ? 'finding is' : 'findings are'} available in the JSON/SARIF reports.`);
-  parts.push('Use the action outputs for full JSON and SARIF. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.');
-  // GitHub check output is byte bounded. Truncate at UTF-8 boundaries.
-  return Buffer.from(parts.join('\n\n')).subarray(0, 58_000).toString('utf8').replace(/\uFFFD$/, '');
+  for (const [index, note] of notes.entries()) {
+    if (!append('notes', (index ? '' : '**Scope limitations**\n\n') + `- ${esc(note)}`)) break;
+  }
+
+  // Keep the complete report on exact fits. Make room for notices only when needed.
+  function notices() {
+    const messages: string[] = [];
+    if (omitted.findings) messages.push(omittedFindings(omitted.findings));
+    if (omitted.diagnostics) messages.push(`Diagnostics omitted from this summary: ${omitted.diagnostics}. See the action logs.`);
+    if (omitted.notes) messages.push(`Scope limitations omitted from this summary: ${omitted.notes}.`);
+    if (omitted.metadata) messages.push('Some scan metadata is omitted from this summary.');
+    return messages;
+  }
+  while (blocks.length && bytes + Buffer.byteLength([...notices(), ''].join('\n\n')) > maxBytes) {
+    const block = blocks.pop()!;
+    bytes -= Buffer.byteLength(block.text) + 2;
+    omitted[block.kind]++;
+  }
+  return [...statusNotes, ...blocks.map(block => block.text), ...notices(), footer].join('\n\n');
 }
 
 export function emitAnnotations(result: ScanResults): void {
@@ -66,5 +111,5 @@ export function emitAnnotations(result: ScanResults): void {
       startLine: finding.startLine, endLine: finding.endLine};
     core.warning(message, props);
   }
-  if (result.findings.length > 50) core.notice('Additional findings are available in the job summary and reports.');
+  if (result.findings.length > 50) core.notice('Showing the first 50 annotations. Check the action outputs for available reports.');
 }

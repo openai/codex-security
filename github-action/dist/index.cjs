@@ -65580,14 +65580,14 @@ var OrderedObjParser = class {
     this.entityExpansionCount = 0;
     this.currentExpandedLength = 0;
     this.doctypefound = false;
-    let namedEntities = { ...XML };
+    let namedEntities2 = { ...XML };
     if (this.options.entityDecoder) {
       this.entityDecoder = this.options.entityDecoder;
     } else {
-      if (typeof this.options.htmlEntities === "object") namedEntities = this.options.htmlEntities;
-      else if (this.options.htmlEntities === true) namedEntities = { ...COMMON_HTML, ...CURRENCY };
+      if (typeof this.options.htmlEntities === "object") namedEntities2 = this.options.htmlEntities;
+      else if (this.options.htmlEntities === true) namedEntities2 = { ...COMMON_HTML, ...CURRENCY };
       this.entityDecoder = new EntityDecoder({
-        namedEntities: { ...namedEntities, ...externalEntities },
+        namedEntities: { ...namedEntities2, ...externalEntities },
         numericAllowed: this.options.htmlEntities,
         limit: {
           maxTotalExpansions: this.options.processEntities.maxTotalExpansions,
@@ -98145,8 +98145,10 @@ function plain(value, limit) {
   const codePoint = text.codePointAt(prefix2.length - 1);
   return codePoint !== void 0 && codePoint > 65535 ? prefix2.slice(0, -1) : prefix2;
 }
-function html(value) {
-  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;").replace(/@/g, "&#64;").replace(/\r/g, "&#13;").replace(/\n/g, "&#10;").replace(/[\\`*_\[\]~]/g, (character) => `&#${character.charCodeAt(0)};`);
+var namedEntities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
+function html(value, context6 = "inline") {
+  const pattern = context6 === "inline" ? /[&<>@"'\r\n\\`*_\[\]~]/g : /[&<>@]/g;
+  return value.replace(pattern, (character) => namedEntities[character] ?? `&#${character.charCodeAt(0)};`);
 }
 function resultTitle(result, inputs) {
   if (result.scanStatus !== "completed") return "Scan could not complete.";
@@ -98155,7 +98157,18 @@ function resultTitle(result, inputs) {
   if (inputs.failOnSeverity === "none") return "Scan completed. Findings are reported without failing the job.";
   return "Scan completed. No findings meet the failure threshold.";
 }
-function resultSummary(result, inputs, target, artifactUrl) {
+var STEP_SUMMARY_BYTES = 1024 * 1024;
+function failureSummary(message, maxBytes) {
+  const pre = (text) => `<pre>${html(text, "block")}</pre>`;
+  if (message.length <= maxBytes) {
+    const complete = pre(message);
+    if (Buffer.byteLength(complete) <= maxBytes) return complete;
+  }
+  return `${pre(plain(message, 4e3))}
+
+See the action logs for the full diagnostic.`;
+}
+function resultSummary(result, inputs, target, artifactUrl, maxBytes = STEP_SUMMARY_BYTES) {
   const esc = (value, limit = 4e3) => html(plain(value, limit));
   const counts = result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(" \xB7 ") : "unavailable";
   const usage = result.usage;
@@ -98168,29 +98181,58 @@ function resultSummary(result, inputs, target, artifactUrl) {
     `**Findings:** ${counts}`,
     `**Scope:** ${inputs.scope}${inputs.paths.length ? ` <code>${esc(inputs.paths.join(", "))}</code>` : ""} \xB7 **Mode:** ${inputs.mode}`,
     `**Commit:** <code>${target.scannedSha}</code>`,
-    `**Configured provider:** <code>${esc(inputs.provider)}</code> \xB7 **Model:** <code>${esc(inputs.model)}</code> \xB7 **Reasoning effort:** ${inputs.effort}`,
+    `**Configured provider:** <code>${esc(inputs.provider)}</code> \xB7 **Model:** <code>${esc(inputs.model)}</code> \xB7 **Reasoning effort:** ${esc(inputs.effort)}`,
     `**Tokens:** ${tokens} \xB7 **Estimated cost:** ${cost}`,
     `**Failure threshold:** ${inputs.failOnSeverity === "none" ? "report-only findings" : inputs.failOnSeverity + " and above"}. Findings at or above the configured threshold fail the action. Scanner and required reporting errors also fail the action.`,
     ...inputs.maxCost !== void 0 ? [`**Stop threshold:** $${inputs.maxCost} (estimated; in-flight requests can exceed it)`] : [],
     "Applicable root and nested SECURITY.md policy is discovered by the scanner."
   ];
-  if (result.scopeLimitations?.length) {
-    parts.push("**Scope limitations**\n\n" + result.scopeLimitations.map((note) => `- ${esc(note)}`).join("\n"));
+  const statusNotes = [];
+  if (result.reportStatus === "partial") statusNotes.push("SARIF report is unavailable; scan results and other reports are still available.");
+  if (result.scanStatus !== "completed") statusNotes.push("**Scan execution failed. Retained findings are shown below; absence of findings is inconclusive.**");
+  const ready = result.reportStatus === "ready";
+  const footer = (ready ? "Use the action outputs for full JSON and SARIF." : "Check the action outputs for available reports.") + " Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.";
+  const omittedFindings = (count) => `${count} additional ${count === 1 ? "finding is" : "findings are"} ${ready ? "available in the JSON/SARIF reports" : "omitted from this summary"}.`;
+  const notes = result.scopeLimitations ?? [];
+  const omitted = { metadata: parts.length, diagnostics: result.errors.length, findings: result.findings.length, notes: notes.length };
+  const blocks2 = [];
+  let bytes = Buffer.byteLength([...statusNotes, footer].join("\n\n"));
+  function append(kind, text) {
+    const size = Buffer.byteLength(text) + 2;
+    if (bytes + size > maxBytes) return false;
+    blocks2.push({ kind, text });
+    omitted[kind]--;
+    bytes += size;
+    return true;
   }
-  if (result.reportStatus === "partial") parts.push("SARIF report is unavailable; scan results and other reports are still available.");
-  if (result.scanStatus !== "completed") parts.push("**Scan execution failed. Retained findings are shown below; absence of findings is inconclusive.**");
-  for (const error2 of result.errors.slice(0, 10)) parts.push(`<pre>${esc(error2)}</pre>`);
+  for (const part of parts) append("metadata", part);
+  for (const error2 of result.errors.slice(0, 10)) {
+    if (!append("diagnostics", `<pre>${esc(error2)}</pre>`)) break;
+  }
   for (const finding of result.findings.slice(0, 30)) {
-    parts.push(`<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>
+    if (!append("findings", `<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>
 
 <code>${esc(finding.path ?? "No source location")}:${finding.startLine ?? "?"}</code>
 
-<pre>${esc(finding.summary, 1200)}</pre>`);
+<pre>${esc(finding.summary, 1200)}</pre>`)) break;
   }
-  const additional = result.findings.length - 30;
-  if (additional > 0) parts.push(`${additional} additional ${additional === 1 ? "finding is" : "findings are"} available in the JSON/SARIF reports.`);
-  parts.push("Use the action outputs for full JSON and SARIF. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.");
-  return Buffer.from(parts.join("\n\n")).subarray(0, 58e3).toString("utf8").replace(/\uFFFD$/, "");
+  for (const [index, note] of notes.entries()) {
+    if (!append("notes", (index ? "" : "**Scope limitations**\n\n") + `- ${esc(note)}`)) break;
+  }
+  function notices() {
+    const messages = [];
+    if (omitted.findings) messages.push(omittedFindings(omitted.findings));
+    if (omitted.diagnostics) messages.push(`Diagnostics omitted from this summary: ${omitted.diagnostics}. See the action logs.`);
+    if (omitted.notes) messages.push(`Scope limitations omitted from this summary: ${omitted.notes}.`);
+    if (omitted.metadata) messages.push("Some scan metadata is omitted from this summary.");
+    return messages;
+  }
+  while (blocks2.length && bytes + Buffer.byteLength([...notices(), ""].join("\n\n")) > maxBytes) {
+    const block = blocks2.pop();
+    bytes -= Buffer.byteLength(block.text) + 2;
+    omitted[block.kind]++;
+  }
+  return [...statusNotes, ...blocks2.map((block) => block.text), ...notices(), footer].join("\n\n");
 }
 function emitAnnotations(result) {
   for (const finding of result.findings.slice(0, 50)) {
@@ -98203,10 +98245,18 @@ function emitAnnotations(result) {
     };
     warning(message, props);
   }
-  if (result.findings.length > 50) notice("Additional findings are available in the job summary and reports.");
+  if (result.findings.length > 50) notice("Showing the first 50 annotations. Check the action outputs for available reports.");
 }
 
 // src/main.ts
+var cleanupTitle = " Runtime cleanup failed.";
+var cleanupNote = "\n\nTemporary runtime cleanup failed; inspect this dedicated runner before reuse.";
+var summaryHeader = (title) => `## Codex Security
+
+**${title}**
+
+`;
+var summaryBudget = (title) => STEP_SUMMARY_BYTES - Buffer.byteLength(summaryHeader(title + cleanupTitle) + cleanupNote);
 var SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 };
 var OUTPUT_NAMES = [
   "sarif-path",
@@ -98400,15 +98450,16 @@ async function runAction(actionRoot, overrides = {}) {
           ...result,
           findings: [...result.findings].sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity])
         };
-        finalSummary = resultSummary(displayResult, inputs, target, artifactUrl);
+        const title = resultTitle(result, inputs);
+        finalSummary = resultSummary(displayResult, inputs, target, artifactUrl, summaryBudget(title));
         if (inputs.annotations) emitAnnotations(displayResult);
         success = result.reportStatus !== "failed" && result.scanStatus === "completed" && result.policyStatus === "passed";
-        finalTitle = resultTitle(result, inputs);
+        finalTitle = title;
       }
     }
   } catch (error2) {
     const message = plain(error2 instanceof Error ? error2.message : "Unexpected action failure.");
-    finalSummary = `<pre>${message.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/@/g, "&#64;")}</pre>`;
+    finalSummary = failureSummary(message, summaryBudget(finalTitle));
     setOutput("sarif-upload-ready", "false");
     error(message);
   } finally {
@@ -98417,19 +98468,15 @@ async function runAction(actionRoot, overrides = {}) {
         await deps.cleanupRuntime(runtime.root, tempRoot);
       } catch {
         success = false;
-        finalTitle += " Runtime cleanup failed.";
-        finalSummary += "\n\nTemporary runtime cleanup failed; inspect this dedicated runner before reuse.";
+        finalTitle += cleanupTitle;
+        finalSummary += cleanupNote;
         setOutput("report-status", "failed");
         setOutput("sarif-upload-ready", "false");
       }
     }
     if (inputs?.summary ?? getInput("summary") !== "false") {
       try {
-        await summary.addRaw(`## Codex Security
-
-**${finalTitle}**
-
-${finalSummary}`).write();
+        await summary.addRaw(summaryHeader(finalTitle) + finalSummary).write();
       } catch {
         warning("Could not write the job summary.");
       }
