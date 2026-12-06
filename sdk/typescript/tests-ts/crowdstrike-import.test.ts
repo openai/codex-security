@@ -431,7 +431,7 @@ test("Cloud binds a git:: report to its scanned subdirectory even when file hash
   await writeFile(join(fixture.repository, "main.tf"), "");
   await fixture.writeJson({
     ...single,
-    path: `${scanned}/net?ref=${revision}`,
+    path: `${scanned}/net///?ref=${revision}`,
     rule_detections: [
       { ...misconfiguration, detections: [{ ...detection, file: "/main.tf" }] },
     ],
