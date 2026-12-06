@@ -1303,7 +1303,15 @@ export async function validateOutputDir(
       outputDirectory,
       validateTraversalLink,
     );
-    const metadata = await lstat(path).catch(nullIfMissingFileError);
+    let blocked: unknown;
+    const missingOrBlocked = (error: unknown) => {
+      // Inspect ancestors to identify the file that caused ENOTDIR.
+      if (nodeErrorCode(error) !== "ENOTDIR")
+        return nullIfMissingFileError(error);
+      blocked ??= error;
+      return null;
+    };
+    const metadata = await lstat(path).catch(missingOrBlocked);
     if (metadata !== null) {
       if (!metadata.isDirectory()) {
         throw new OutputDirectoryError(
@@ -1320,20 +1328,22 @@ export async function validateOutputDir(
     }
 
     for (const parent of pathAncestors(dirname(path))) {
-      try {
-        if ((await stat(parent)).isDirectory()) {
-          const canonical = resolve(
-            await realpath(parent),
-            relative(parent, path),
-          );
-          requireModelSafeOutputDir(canonical);
-          await requireSecureOutputAncestry(canonical);
-          return canonical;
-        }
-        break;
-      } catch (error) {
-        if (nodeErrorCode(error) !== "ENOENT") throw error;
+      const entry = await lstat(parent).catch(missingOrBlocked);
+      if (entry === null) continue;
+      const ancestor = entry.isSymbolicLink()
+        ? await stat(parent).catch(missingOrBlocked)
+        : entry;
+      if (!ancestor?.isDirectory()) {
+        throw new OutputDirectoryError(
+          `Scan output parent is not a directory: ${parent}`,
+          { cause: blocked },
+        );
       }
+      if (blocked) throw blocked;
+      const canonical = resolve(await realpath(parent), relative(parent, path));
+      requireModelSafeOutputDir(canonical);
+      await requireSecureOutputAncestry(canonical);
+      return canonical;
     }
     throw new OutputDirectoryError(
       `Unable to create scan output directory: ${path}`,
