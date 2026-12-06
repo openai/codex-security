@@ -2,7 +2,7 @@
 
 The model author maps the supplied assessment to JSON, exact evidence and explicit geometry. The shell owns visual roles, selection, inspection, control previews and offline HTML/SVG export. The builder validates references, geometry, exact quotes and some control semantics; it cannot verify security claims or layout.
 
-The builder requires Python 3.12+. Use the selected build command in phase 4 of the skill. Keep the full assessment intact. Optional fields need not be filled solely for completeness.
+The bundled plugin launcher runs the builder with Node.js 22.13.0 or later. Use the selected build command in phase 4 of the skill. Keep the full assessment intact. Optional fields need not be filled solely for completeness.
 
 ## Map
 
