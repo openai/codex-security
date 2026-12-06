@@ -5,7 +5,7 @@ import { isAbsolute, join, resolve, win32 } from "node:path";
 import type { Finding, JsonObject, SeverityLevel } from "../src/index.js";
 import { main } from "../src/cli.js";
 import { dependencies, fakeResult, type OnCodex } from "./cli-fixtures.js";
-import { createTemporaryDirectories } from "./support/temporary-directories.js";
+import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { createCliTest } from "./support/cli-run.js";
 
 export let CURRENT_REPOSITORY: string;
@@ -344,9 +344,9 @@ export function patchDirectories() {
       else process.env[name] = original;
     });
   }
-  const fixtures = createTemporaryDirectories(true);
-  afterEach(fixtures.cleanup);
-  return fixtures;
+  const { temporaryDirectories, cleanup } = createApiTestFixtures();
+  afterEach(cleanup);
+  return temporaryDirectories;
 }
 
 export function initializePatchGit(directory: string) {
@@ -561,7 +561,7 @@ export function runHostedGit(
 }
 
 export async function addPublicationOrigin(
-  fixtures: ReturnType<typeof createTemporaryDirectories>,
+  fixtures: ReturnType<typeof patchDirectories>,
   git: ReturnType<typeof repositoryGit>,
   format: readonly string[] = [],
 ) {
@@ -572,7 +572,7 @@ export async function addPublicationOrigin(
 }
 
 export async function publicationRepository(
-  fixtures: ReturnType<typeof createTemporaryDirectories>,
+  fixtures: ReturnType<typeof patchDirectories>,
   objectFormat?: "sha1" | "sha256",
 ) {
   const directory = await fixtures.create("patch-destination-");
