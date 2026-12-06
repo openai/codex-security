@@ -2099,7 +2099,7 @@ def _resolve_schema_reference(
 
 def _matches_schema_pattern(pattern: str, value: str) -> bool:
     # Only Python permits $ before a final newline. Keep escapes and character classes literal.
-    if value.endswith("\n"):
+    if "$" in pattern and value.endswith("\n"):
         pattern = re.sub(
             r"\\.|\[(?:\\.|[^\\\]])*\]|\$",
             lambda token: r"\Z" if token[0] == "$" else token[0],
