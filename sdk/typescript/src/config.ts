@@ -37,13 +37,6 @@ export const FIREWORKS_CODEX_PROVIDER = {
   wire_api: "responses",
 } as const satisfies JsonObject;
 
-export const CHEAPERINFERENCE_CODEX_PROVIDER = {
-  name: "Cheaper Inference",
-  base_url: "https://api.cheaperinference.com/v1",
-  env_key: "CHEAPER_INFERENCE_API_KEY",
-  wire_api: "responses",
-} as const satisfies JsonObject;
-
 // A CLI-only preset. Registering it as an implicit SDK default could attach
 // a credential to an existing provider with the same ID but a different URL.
 export const STANDARD_COMPUTE_CODEX_PROVIDER = {
@@ -56,7 +49,6 @@ export const STANDARD_COMPUTE_CODEX_PROVIDER = {
 export const EXTERNAL_CODEX_PROVIDERS = {
   openrouter: OPENROUTER_CODEX_PROVIDER,
   fireworks: FIREWORKS_CODEX_PROVIDER,
-  cheaperinference: CHEAPERINFERENCE_CODEX_PROVIDER,
 } as const;
 
 export function selectedProviderTable(
@@ -94,8 +86,8 @@ export const DEFAULT_CODEX_CONFIG: Readonly<JsonObject> = Object.freeze({
   approval_policy: "on-request",
   approvals_reviewer: "auto_review",
   cli_auth_credentials_store: "auto",
-  model: "gpt-6.1-sol",
-  model_reasoning_effort: "high",
+  model: "gpt-5.6-sol",
+  model_reasoning_effort: "xhigh",
   model_reasoning_summary: "detailed",
   show_raw_agent_reasoning: true,
   features: Object.freeze({
