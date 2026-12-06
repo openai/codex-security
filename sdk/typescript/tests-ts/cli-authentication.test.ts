@@ -1676,10 +1676,10 @@ describe("skill authentication", () => {
     [routingFailure, true, false],
     [routingFailure, true, true],
   ] as const)(
-    "patch reads the stored account before remediation (%s, starts=%s, rate-limited=%s)",
+    "patch reads the stored account before remediation (%p, starts=%p, rate-limited=%p)",
     async (detail, starts, limited) => {
       const result = await runProviderSkill(stateDirectory, {
-        auth: "chatgpt",
+        auth: "auto",
         overrides: [],
         storedCredentials: true,
         environment: {
@@ -1690,16 +1690,19 @@ describe("skill authentication", () => {
         },
       });
       const methods = result.requests.map(({ method }) => method);
-      expect(result.requests[methods.indexOf("account/read")]?.params).toEqual({
-        refreshToken: false,
-      });
+      expect(methods.slice(0, 3)).toEqual([
+        "initialize",
+        "initialized",
+        "account/read",
+      ]);
+      expect(result.requests[2]?.params).toEqual({ refreshToken: false });
       expect(methods.includes("thread/start")).toBe(starts);
       expect(result.status, result.stderr).toBe(starts && !limited ? 0 : 1);
       if (!starts) expect(result.stderr).toContain("codex-security login");
       if (limited)
         expect(result.stderr).toContain("The request was rate limited.");
-      if (result.status && detail)
-        expect(result.stderr.split(detail)).toHaveLength(2);
+      if (detail)
+        expect(result.stderr.split(detail)).toHaveLength(result.status ? 2 : 1);
     },
   );
 
