@@ -54,7 +54,7 @@ type LoadContractOptions = {
   signal?: AbortSignal;
 };
 
-async function contractHelper() {
+export async function contractHelper() {
   return (
     await import(
       pathToFileURL(join(await bundledPluginRoot(), "mcp/helpers.mjs")).href

@@ -1,7 +1,7 @@
 import { workbenchArgs } from "./workbench-arguments.js";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { sha256Text as digest } from "./contract.js";
+import { contractHelper, sha256Text as digest } from "./contract.js";
 import { constants } from "node:fs";
 import {
   lstat,
@@ -186,14 +186,28 @@ async function writePolicyArtifact(
   path: string,
   content: string,
   signal: AbortSignal,
+  options: { replace?: boolean; sync?: boolean } = {},
 ): Promise<void> {
   signal.throwIfAborted();
-  const file = await open(path, "wx", 0o600);
+  const temporary = options.replace
+    ? join(dirname(path), `.${randomUUID()}.tmp`)
+    : undefined;
+  const file = await open(temporary ?? path, "wx", 0o600);
   try {
-    await file.chmod(0o600);
-    await file.writeFile(content, { encoding: "utf8", signal });
-  } finally {
-    await file.close();
+    try {
+      await file.chmod(0o600);
+      await file.writeFile(content, { encoding: "utf8", signal });
+      if (options.sync) await file.sync();
+    } finally {
+      await file.close();
+    }
+    if (temporary) {
+      signal.throwIfAborted();
+      await rename(temporary, path);
+    }
+  } catch (error) {
+    if (temporary) await rm(temporary, { force: true }).catch(() => undefined);
+    throw error;
   }
 }
 
@@ -735,7 +749,7 @@ export async function resolveSecurityPolicyGuidance(
   return sections.join("\n\n");
 }
 
-export async function runSecurityPolicyStages(options: {
+interface PolicyStageOptions {
   target: SecurityPolicyTarget;
   snapshot: SecurityPolicySnapshot;
   policyPaths: readonly string[];
@@ -760,14 +774,54 @@ export async function runSecurityPolicyStages(options: {
     prompt: string,
   ): Promise<SecurityPolicyStageResult>;
   cost(): Readonly<ScanCost> | null;
-}): Promise<SecurityPolicyDraft> {
+}
+
+export async function runSecurityPolicyStages(
+  options: PolicyStageOptions,
+): Promise<SecurityPolicyDraft> {
+  if (process.platform !== "linux" || options.pluginPath !== undefined)
+    return runStages(options);
+  const path = resolve(options.outputDir);
+  const root = await open(path, constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const original = await root.stat({ bigint: true });
+    const descriptor = `/proc/self/fd/${root.fd}`;
+    // Without procfs, use the Python writer and still check the directory binding.
+    const pinned = (await realpath(descriptor).catch(() => undefined))
+      ? descriptor
+      : undefined;
+    const verify = async () => {
+      const current = await lstat(path, { bigint: true });
+      if (
+        current.dev !== original.dev ||
+        current.ino !== original.ino ||
+        (await realpath(pinned ?? path)) !== path
+      )
+        throw new CodexSecurityError(
+          "Policy output directory changed during generation.",
+        );
+    };
+    await verify();
+    const draft = await runStages(options, pinned, verify);
+    await verify();
+    return draft;
+  } finally {
+    await root.close();
+    options.signal.throwIfAborted();
+  }
+}
+
+async function runStages(
+  options: PolicyStageOptions,
+  pinned?: string,
+  verify?: () => Promise<void>,
+): Promise<SecurityPolicyDraft> {
   const { target, outputDir, signal } = options;
+  const directory = pinned ?? outputDir;
   const { previousContent, inheritedPolicySha256 } = options.snapshot;
-  await writePolicyArtifact(
-    join(outputDir, ORIGINAL_NAME),
-    previousContent ?? "",
-    signal,
-  );
+  const write = (path: string, content: string) =>
+    writePolicyArtifact(join(directory, basename(path)), content, signal);
+  await write(ORIGINAL_NAME, previousContent ?? "");
   const specificationPath = join(outputDir, "project-spec.md");
   const threatModelPath = join(outputDir, "threatmodel.md");
   const draftPath = join(outputDir, "SECURITY.md");
@@ -796,19 +850,19 @@ export async function runSecurityPolicyStages(options: {
   const run = async (
     stage: SecurityPolicyStage,
     instructions: string,
-    path: string,
-    save?: (result: SecurityPolicyStageResult) => Promise<void>,
+    save: (result: SecurityPolicyStageResult) => Promise<void>,
   ) => {
     signal.throwIfAborted();
     options.onStage?.(stage);
+    if (verify) await verify();
+    signal.throwIfAborted();
     const result = await options.run(stage, `${common}\n\n${instructions}`);
+    if (verify) await verify();
     signal.throwIfAborted();
     const hasDocument = result.markdown.trim().length > 0;
     if (hasDocument) {
       validatePolicyContent(result.markdown, stage);
-      if (save === undefined)
-        await writePolicyArtifact(path, result.markdown, signal);
-      else await save(result);
+      await save(result);
     }
     if (result.blockedReason !== null) {
       throw new CodexSecurityError(
@@ -829,7 +883,7 @@ export async function runSecurityPolicyStages(options: {
       "Use the provided policy guidance, listed policies, and relevant ownership or deployment documents. Follow supporting code only to explain an in-scope boundary. Distinguish production and privileged workflows from tests and examples. Do not enumerate final threats or assign severity yet.",
       `Return every owner question whose answer materially changes exposure, scope, or security policy. The host asks them in groups of at most ${OWNER_QUESTION_BATCH_SIZE}. Do not ask the user to restate facts available in source.`,
     ].join("\n"),
-    specificationPath,
+    ({ markdown }) => write(specificationPath, markdown),
   );
   const answers: { questions: string[]; answer: string }[] = [];
   const answerQuestions = options.answerQuestions;
@@ -881,31 +935,55 @@ export async function runSecurityPolicyStages(options: {
     threatModel: retainedThreatModel,
     reviewNotes: [] as string[],
   };
-  const saveManifest = async (): Promise<void> => {
-    const temporary = join(outputDir, `.policy-draft-${randomUUID()}.json`);
-    try {
-      await writePolicyArtifact(
-        temporary,
-        `${JSON.stringify(manifest, null, 2)}\n`,
-        signal,
-      );
-      await rename(temporary, join(outputDir, MANIFEST_NAME));
-    } finally {
-      await rm(temporary, { force: true }).catch(() => undefined);
-    }
+  const saveBundledModel = async () => {
+    const { renderThreatModel } = await contractHelper();
+    const content: string = renderThreatModel({
+      threatModel: manifest.threatModel,
+      provenance: {
+        source: "policy",
+        target: manifest.repository,
+        revision: manifest.revision,
+        scanScope: { includePaths: [manifest.scope] },
+        status: manifest.status,
+        provisional: manifest.status !== "completed",
+      },
+    });
+    const path = join(directory, "threatmodel.md");
+    const entry = await lstat(path).catch(nullIfMissingFile);
+    if (entry && !entry.isFile())
+      throw new Error("threatmodel.md: expected a regular non-symlink file");
+    await writePolicyArtifact(path, content, signal, {
+      replace: true,
+      sync: true,
+    });
   };
-  const saveModelDocument = async (): Promise<string | null> => {
-    let warning: string;
+  const saveCheckpoint = async (): Promise<string | null> => {
+    if (verify) await verify();
+    await writePolicyArtifact(
+      join(directory, MANIFEST_NAME),
+      `${JSON.stringify(manifest, null, 2)}\n`,
+      signal,
+      { replace: true },
+    );
+    if (verify) await verify();
+    let warning: string | undefined;
     try {
-      warning = await writeThreatModel(outputDir, {
-        pluginRoot: options.pluginRoot,
-        pythonPath: options.pythonPath,
-        protectedRoot: options.protectedRoot,
-        signal,
-      });
+      if (pinned) {
+        await saveBundledModel();
+      } else {
+        warning = await writeThreatModel(outputDir, {
+          pluginRoot: options.pluginRoot,
+          pythonPath: options.pythonPath,
+          protectedRoot: options.protectedRoot,
+          signal,
+        });
+      }
     } catch (error) {
       signal.throwIfAborted();
-      warning = `Could not save threatmodel.md; the retained threat model remains exportable: ${error instanceof Error ? error.message : String(error)}`;
+      const reason = error instanceof Error ? error.message : String(error);
+      warning = pinned
+        ? `Automatic threat model save failed: ${reason}. Saved canonical content can be exported with \`codex-security export <result-dir> --artifact threat-model\`.`
+        : `Could not save threatmodel.md; the retained threat model remains exportable: ${reason}`;
     }
     if (warning) {
       try {
@@ -924,7 +1002,6 @@ export async function runSecurityPolicyStages(options: {
       "Produce the full standalone Markdown model described by the shared threat-model guide. Derive realistic attacker stories from the established boundaries, including starting capabilities, meaningful capability gained, prerequisites, existing controls, mitigations, evidence, and uncertainty. Label unvalidated scenarios as hypotheses, not findings.",
       "Do not read or replace a shared repository-model cache. This model is specific to the selected component and supplied context.",
     ].join("\n"),
-    threatModelPath,
     async (result) => {
       retainedThreatModel.content = result.markdown;
       manifest.status =
@@ -935,8 +1012,7 @@ export async function runSecurityPolicyStages(options: {
         ...result.reviewNotes,
         ...result.questions,
       ];
-      await saveManifest();
-      await saveModelDocument();
+      await saveCheckpoint();
     },
   );
   const policy = await run(
@@ -950,7 +1026,7 @@ export async function runSecurityPolicyStages(options: {
       "Preserve useful existing guidance, private-reporting instructions, and confirmed owner decisions. Write concise, source-backed scope, trust boundaries, named security invariants, reportability and severity context, owner-confirmed exclusions, limitations, and open decisions. Do not copy the full threat model, exploit narratives, or private artifact paths into SECURITY.md.",
       "Mark new or changed policy decisions as requiring owner review. Never turn an assumption or missing evidence into permission to suppress findings. List new exclusions, accepted risks, severity changes, and material unanswered questions in reviewNotes.",
     ].join("\n"),
-    draftPath,
+    ({ markdown }) => write(draftPath, markdown),
   );
   const reviewNotes = [
     ...new Set([
@@ -971,8 +1047,7 @@ export async function runSecurityPolicyStages(options: {
   await requireSecurityPolicyRepositoryBinding(target, signal);
   manifest.status = "completed";
   manifest.reviewNotes = reviewNotes;
-  await saveManifest();
-  const savedThreatModelPath = await saveModelDocument();
+  const savedThreatModelPath = await saveCheckpoint();
 
   return {
     ...target,

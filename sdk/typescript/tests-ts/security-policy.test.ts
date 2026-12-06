@@ -10,7 +10,6 @@ import {
   rm,
   stat,
   symlink,
-  unlink,
   writeFile,
 } from "node:fs/promises";
 import { join, relative } from "node:path";
@@ -23,7 +22,6 @@ import {
   securityPolicyDiff,
   securityPolicyProtectedRoots,
 } from "../src/security-policy.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
 import { preparePersistentOutputRoot } from "../src/runtime.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import {
@@ -175,15 +173,9 @@ const maskTest =
 test(maskTest, async () => {
   if (runTestInSubprocess(import.meta.path, maskTest)) return;
   const f = await fixture();
-  const pluginRoot = join(f.root, "plugin");
-  await cp(PLUGIN_ROOT, pluginRoot, { recursive: true });
-  await mkdir(join(pluginRoot, "scripts", "__pycache__"), {
-    recursive: true,
-    mode: 0o700,
-  });
   const previous = process.umask(0o600);
   try {
-    await f.generate({ pluginRoot });
+    await f.generate();
   } finally {
     process.umask(previous);
   }
@@ -634,6 +626,28 @@ test.each(["blocked", "threat_model_ready"])(
   },
 );
 
+test.skipIf(process.platform !== "linux")(
+  "a substituted output directory cannot receive the final policy checkpoint",
+  async () => {
+    const f = await fixture();
+    const archived = join(f.root, "archived");
+    const generation = f.generate({
+      run: async (stage) => {
+        if (stage === "policy") {
+          await rename(f.outputDir, archived);
+          await mkdir(f.outputDir);
+        }
+        return stageResult(stage);
+      },
+    });
+    await expect(generation).rejects.toThrow("Policy output directory changed");
+    expect(await readdir(f.outputDir)).toEqual([]);
+    expect(await policyCheckpoint({ outputDir: archived })).toMatchObject({
+      status: "threat_model_ready",
+    });
+  },
+);
+
 test("a failed model projection leaves a complete draft and a remedy for exporting it", async () => {
   const f = await fixture();
   await mkdir(projection(f));
@@ -663,14 +677,15 @@ test.each([false, true])(
   "a failed final save leaves a provisional model and honors cancellation (cancel=%s)",
   async (cancel) => {
     const f = await fixture();
-    const pluginRoot = join(f.root, "plugin");
-    await symlink(PLUGIN_ROOT, pluginRoot, dirLink);
+    const checkpoint = join(f.outputDir, "checkpoint.md");
     const controller = new AbortController();
     const reason = new Error("cancel final save");
     const generation = f.generate({
-      pluginRoot,
       run: async (stage) => {
-        if (stage === "policy") await unlink(pluginRoot);
+        if (stage === "policy") {
+          await rename(projection(f), checkpoint);
+          await symlink(checkpoint, projection(f), "file");
+        }
         return stageResult(stage);
       },
       signal: controller.signal,
