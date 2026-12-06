@@ -54,12 +54,12 @@ test("Markdown keeps underscores in saved report text literal", () => {
   const links =
     '参照https://example.org/__init__.py URL=https://example.org/_next/ "ftp://example.org/_a_" www.example.org/a_b_';
   const reason =
-    "__proto__ _only_ merge_deep `__len__` src/www._lookup_.ts " + links;
+    "__proto__ _only_ merge_deep `__len__` src/www.app.__init__.py " + links;
   const markdown = renderDependencyReportMarkdown(
     repositoryReport(report([], [unresolved(1, { reason })])),
   );
   expect(markdown).toContain(
-    "\\_\\_proto\\_\\_ \\_only\\_ merge_deep `__len__` src/www.\\_lookup\\_.ts " +
+    "\\_\\_proto\\_\\_ \\_only\\_ merge_deep `__len__` src/www.app.\\_\\_init\\_\\_.py " +
       links,
   );
 });
