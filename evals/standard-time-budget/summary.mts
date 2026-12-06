@@ -5,37 +5,84 @@ import type {
   Variant,
 } from "./experiment.mts";
 
-const variants = ["baseline", "time-aware"] as const;
-const usageFields = [
+export const variants = ["baseline", "time-aware"] as const;
+export const usageFields = [
   "input_tokens",
   "cached_input_tokens",
   "output_tokens",
 ] as const;
 type UsageField = (typeof usageFields)[number];
 
-function mean(values: number[]) {
-  return values.length
-    ? values.reduce((total, value) => total + value, 0) / values.length
-    : null;
+export function mapFields<K extends string, V>(
+  fields: readonly K[],
+  value: (field: K) => V,
+) {
+  return Object.fromEntries(fields.map((key) => [key, value(key)])) as Record<
+    K,
+    V
+  >;
 }
 
-function usageValue(record: RunRecord, field: UsageField) {
+export function rate(numerator: number | null, denominator: number) {
+  return numerator === null || denominator === 0
+    ? null
+    : numerator / denominator;
+}
+
+export function delta(base: number | null, cand: number | null) {
+  return base === null || cand === null ? null : cand - base;
+}
+
+export function mean(values: (number | null)[]) {
+  return rate(sumKnown(values), values.length);
+}
+
+function usageValue(record: Pick<RunRecord, "usage">, field: UsageField) {
   const usage = record.usage as Partial<Record<UsageField, number>> | undefined;
   const value = usage?.[field];
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-function totalTokens(record: RunRecord) {
+function totalTokens(record: Pick<RunRecord, "usage">) {
   const input = usageValue(record, "input_tokens");
   const output = usageValue(record, "output_tokens");
   return input === null || output === null ? null : input + output;
 }
 
-function sumKnown(values: (number | null)[]) {
-  return values.length &&
-    values.every((value): value is number => value !== null)
-    ? values.reduce((total, value) => total + value, 0)
-    : null;
+export function sumKnown(values: (number | null)[]) {
+  if (!values.length) return null;
+  let total = 0;
+  for (const value of values) {
+    if (value === null) return null;
+    total += value;
+  }
+  return total;
+}
+
+function summarizeUsage(records: Pick<RunRecord, "usage">[]) {
+  return {
+    ...mapFields(usageFields, (field) =>
+      sumKnown(records.map((record) => usageValue(record, field))),
+    ),
+    total_tokens: sumKnown(records.map(totalTokens)),
+    missingUsageRuns: records.filter((record) =>
+      usageFields.some((field) => usageValue(record, field) === null),
+    ).length,
+  };
+}
+
+export function summarizeAttempts(
+  records: Pick<RunRecord, "elapsedMs" | "usage">[],
+  completed: number,
+) {
+  return {
+    attempted: records.length,
+    completed,
+    failed: records.length - completed,
+    successRate: rate(completed, records.length),
+    meanElapsedMs: mean(records.map((record) => record.elapsedMs)),
+    usage: summarizeUsage(records),
+  };
 }
 
 function summarizeArm(records: RunRecord[]) {
@@ -43,15 +90,9 @@ function summarizeArm(records: RunRecord[]) {
     (record): record is CompletedRunRecord => record.status === "completed",
   );
   const qualityCount = (getValue: (report: RunReport) => number) =>
-    completed.length
-      ? completed.reduce((total, record) => total + getValue(record.report), 0)
-      : null;
+    sumKnown(completed.map((record) => getValue(record.report)));
   return {
-    attempted: records.length,
-    completed: completed.length,
-    failed: records.length - completed.length,
-    successRate: records.length ? completed.length / records.length : null,
-    meanElapsedMs: mean(records.map((record) => record.elapsedMs)),
+    ...summarizeAttempts(records, completed.length),
     meanRecall: mean(completed.map((record) => record.report.recall)),
     foundCount: qualityCount((report) => report.foundCount),
     expectedCount: qualityCount((report) => report.expectedCount),
@@ -60,18 +101,6 @@ function summarizeArm(records: RunRecord[]) {
       (report) => report.unmatchedFindings.length,
     ),
     evidenceErrors: qualityCount((report) => report.evidenceErrors.length),
-    usage: {
-      ...(Object.fromEntries(
-        usageFields.map((field) => [
-          field,
-          sumKnown(records.map((record) => usageValue(record, field))),
-        ]),
-      ) as Record<UsageField, number | null>),
-      total_tokens: sumKnown(records.map(totalTokens)),
-      missingUsageRuns: records.filter((record) =>
-        usageFields.some((field) => usageValue(record, field) === null),
-      ).length,
-    },
   };
 }
 
@@ -92,26 +121,15 @@ export function summarizeRuns(records: RunRecord[]) {
     (pair): pair is Record<Variant, CompletedRunRecord> =>
       variants.every((variant) => pair[variant]?.status === "completed"),
   );
-  const meanDelta = (
-    getValue: (record: CompletedRunRecord) => number | null,
-  ) => {
-    const deltas = completedPairs.map((pair) => {
-      const baseline = getValue(pair.baseline);
-      const timeAware = getValue(pair["time-aware"]);
-      return baseline === null || timeAware === null
-        ? null
-        : timeAware - baseline;
-    });
-    return deltas.every((delta): delta is number => delta !== null)
-      ? mean(deltas)
-      : null;
-  };
+  const meanDelta = (getValue: (record: CompletedRunRecord) => number | null) =>
+    mean(
+      completedPairs.map((pair) =>
+        delta(getValue(pair.baseline), getValue(pair["time-aware"])),
+      ),
+    );
   return {
-    arms: Object.fromEntries(
-      variants.map((variant) => [
-        variant,
-        summarizeArm(records.filter((record) => record.variant === variant)),
-      ]),
+    arms: mapFields(variants, (variant) =>
+      summarizeArm(records.filter((record) => record.variant === variant)),
     ),
     paired: {
       totalPairs: pairs.size,
@@ -130,12 +148,9 @@ export function summarizeRuns(records: RunRecord[]) {
         evidenceErrors: meanDelta(
           (record) => record.report.evidenceErrors.length,
         ),
-        ...(Object.fromEntries(
-          usageFields.map((field) => [
-            field,
-            meanDelta((record) => usageValue(record, field)),
-          ]),
-        ) as Record<UsageField, number | null>),
+        ...mapFields(usageFields, (field) =>
+          meanDelta((record) => usageValue(record, field)),
+        ),
         total_tokens: meanDelta(totalTokens),
       },
     },
