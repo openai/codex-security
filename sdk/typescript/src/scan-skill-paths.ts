@@ -1,5 +1,5 @@
-import { readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { readdir, realpath } from "node:fs/promises";
+import { isAbsolute, join, parse, resolve } from "node:path";
 import {
   resolveCodexProfile,
   selectedScanProfile,
@@ -38,19 +38,45 @@ export async function scanSkillConfig(
   if (configured !== undefined && !isRecord(configured)) return config;
   const entries = configured?.["config"];
   if (entries !== undefined && !Array.isArray(entries)) return config;
-  const selection = {
-    ...configured,
-    config: [
-      ...(entries ?? []).filter(
-        (entry) => !isRecord(entry) || !paths.has(String(entry["path"])),
-      ),
-      // Codex resolves path aliases and applies the last matching rule.
-      ...Array.from(paths, (path) => ({ path, enabled: false })),
-    ],
-  } as JsonObject;
+  const rules = [];
+  let cached: Set<string> | undefined;
+  for (const entry of entries ?? []) {
+    const selector = absoluteSkillSelector(entry);
+    if (selector) {
+      if (paths.has(selector)) continue;
+      cached ??= new Set(
+        await Promise.all(Array.from(paths, canonicalSkillPath)),
+      );
+      if (cached.has(await canonicalSkillPath(selector))) continue;
+    }
+    rules.push(entry);
+  }
+  // Codex applies the last matching rule.
+  for (const path of paths) rules.push({ path, enabled: false });
+  const selection: JsonObject = { ...configured, config: rules };
   const updated = structuredClone(config);
   updated["skills"] = selection;
   const profile = selectedScanProfile(updated);
   if (profile) profile["skills"] = selection;
   return updated;
+}
+
+function absoluteSkillSelector(entry: unknown) {
+  if (
+    !isRecord(entry) ||
+    entry["name"] !== undefined ||
+    typeof entry["enabled"] !== "boolean"
+  )
+    return;
+  const path = entry["path"];
+  if (typeof path !== "string" || !isAbsolute(path)) return;
+  // A Windows path rooted without a drive still depends on the base path.
+  if (process.platform === "win32" && parse(path).root.length === 1) return;
+  return path;
+}
+
+function canonicalSkillPath(path: string) {
+  // Codex keeps the normalized spelling when the full path cannot be resolved.
+  const absolute = resolve(path);
+  return realpath(absolute).catch(() => absolute);
 }

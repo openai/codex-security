@@ -1,5 +1,5 @@
 import { mkdir, symlink, writeFile } from "node:fs/promises";
-import { join, relative, toNamespacedPath } from "node:path";
+import { dirname, join, relative, toNamespacedPath } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { resolveCodexProfile, type JsonObject } from "../src/config.js";
 import { scanSkillConfig } from "../src/scan-skill-paths.js";
@@ -171,22 +171,72 @@ test.each([false, true])(
   },
 );
 
-test("inherits root skill rules when the selected profile's rules are null", async () => {
-  const { home, plugin, blocked } = await fixture();
-  const rule = { name: "user-skill", enabled: false };
-  const actual = await scanSkillConfig(
+test("replaces absolute aliases of cached skills and preserves relative and invalid rules", async () => {
+  const { root, home, plugin, blocked } = await fixture();
+  const path = blocked[0]!.path;
+  const windows = process.platform === "win32";
+  const linkType = windows ? "junction" : "dir";
+  const document = join(home, "shared workflow", "SKILL.md");
+  await mkdir(dirname(document), { recursive: true });
+  await writeFile(document, "Synthetic workflow.");
+  await mkdir(join(plugin.installedRoot, "skills"), { recursive: true });
+  await symlink(dirname(document), dirname(path), linkType);
+  const link = join(root, "linked install");
+  await symlink(plugin.installedRoot, link, linkType);
+  const aliases = [
+    join(link, relative(plugin.installedRoot, path)),
+    document,
+    `${dirname(path)}//./SKILL.md`,
+    ...(windows
+      ? [path.replaceAll("\\", "/"), toNamespacedPath(path), path.toLowerCase()]
+      : []),
+  ];
+  const retained: JsonObject[] = [
+    { path: "skills/deep-security-scan/SKILL.md", enabled: true },
     {
-      profile: "active",
-      profiles: { active: { skills: { config: null } } },
-      skills: { config: [rule] },
+      path: join(link, relative(plugin.installedRoot, blocked[1]!.path)),
+      enabled: false,
     },
-    plugin,
-    home,
-  );
-  expect(selection(resolveCodexProfile(actual))).toEqual(
-    selection({ skills: { config: [rule, ...blocked] } }),
+    { path, enabled: "invalid" },
+    { path: aliases[0]! },
+    { path: aliases[0]!, name: "ambiguous", enabled: true },
+  ];
+  if (windows && /^[a-z]:/iu.test(path))
+    retained.push({ path: path.slice(2), enabled: true });
+  const config = [
+    ...retained,
+    ...aliases.map((path) => ({ path, enabled: true })),
+  ];
+  const actual = await scanSkillConfig({ skills: { config } }, plugin, home);
+  expect(selection(actual)).toEqual(
+    selection({ skills: { config: [...retained, ...blocked] } }),
   );
 });
+
+test.each([null, { config: null }])(
+  "resolves null skill settings at the root or in a profile (%j)",
+  async (skills) => {
+    const { home, plugin, blocked } = await fixture();
+    const root = await scanSkillConfig({ skills }, plugin, home);
+    expect(selection(resolveCodexProfile(root))).toEqual(
+      selection({ skills: { config: blocked } }),
+    );
+
+    const rule = { name: "user-skill", enabled: false };
+    const profile = await scanSkillConfig(
+      {
+        profile: "active",
+        profiles: { active: { skills } },
+        skills: { config: [rule, { ...blocked[0]!, enabled: true }] },
+      },
+      plugin,
+      home,
+    );
+    expect(selection(resolveCodexProfile(profile))).toEqual(
+      selection({ skills: { config: [rule, ...blocked] } }),
+    );
+  },
+);
 
 test("ignores inherited profile names when writing skill rules", async () => {
   const { home, plugin } = await fixture();
