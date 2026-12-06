@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { gitEnvironment } from '../src/targets.ts';
 
 export async function testDirectory(t: TestContext) {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'action-test-')));
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'action-test-'));
   t.after(() => rm(root, {recursive: true, force: true}));
   return root;
 }
@@ -14,7 +14,7 @@ export async function testDirectory(t: TestContext) {
 export function preserveEnvironment(t: TestContext) {
   const previous = {...process.env};
   t.after(() => {
-    for (const name of Object.keys(process.env)) if (!(name in previous)) delete process.env[name];
+    for (const name of Object.keys(process.env)) if (!Object.hasOwn(previous, name)) delete process.env[name];
     Object.assign(process.env, previous);
   });
 }

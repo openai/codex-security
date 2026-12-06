@@ -242,8 +242,8 @@ async function scopedInventory(paths: Fixture, scope: string) {
 import sys
 from pathlib import Path
 sys.path.insert(0,sys.argv[1])
-from workbench_target import directory_snapshot_regular_file_count
-print(directory_snapshot_regular_file_count(Path(sys.argv[2]).resolve()))
+from workbench_target import git_directory_snapshot_paths
+print(len(git_directory_snapshot_paths(Path(sys.argv[2]).resolve())))
 `,
       join(PLUGIN_ROOT, "scripts"),
       join(paths.repository, scope),

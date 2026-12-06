@@ -10,7 +10,37 @@ import { failedChecks } from "./check-ci-results.mjs";
 const select = (paths, options = {}) =>
   selectChecks(paths, { event: "pull_request", ...options });
 
-const matrix = (...include) => JSON.stringify({ include });
+const build = ["package", "compatibility"];
+const sdkJobs = [...build, "test", "windows-test"];
+const pluginJobs = ["mcp", "plugin-host", "plugin-source"];
+const sourceJobs = [...sdkJobs, "container-validate", ...pluginJobs];
+const optionalJobs = [
+  ...sourceJobs,
+  "workflow-quality",
+  "action-ci",
+  "eval-contracts",
+];
+
+function required(...selected) {
+  const jobs = { "static-checks": true };
+  for (const name of optionalJobs) jobs[name] = selected.includes(name);
+  return jobs;
+}
+
+function resultsFor({ required }) {
+  const needs = {
+    "classify-changes": {
+      result: "success",
+      outputs: { required: JSON.stringify(required) },
+    },
+  };
+  for (const [name, selected] of Object.entries(required))
+    needs[name] = { result: selected ? "success" : "skipped" };
+  needs["action-ci"].outputs = { passed: "true" };
+  return needs;
+}
+
+const matrix = (...include) => ({ include });
 const ubuntuNode = (node) => ({ os: "ubuntu-latest", node });
 const ubuntuPython = (python) => ({ os: "ubuntu-latest", python, markers: "" });
 const ubuntuNode24Install = matrix(ubuntuNode("24"));
@@ -31,20 +61,12 @@ const nativePython = [
 ];
 
 const regularSource = {
-  "source-required": "true",
-  "container-required": "true",
-  "plugin-tests-required": "true",
-  "package-required": "true",
-  "action-ci": "false",
-  "eval-contracts": "true",
-  "workflow-quality": "false",
+  required: required(...sourceJobs, "eval-contracts"),
   "compatibility-matrix": matrix(...baselineNode, macNode, windowsNode),
   "python-matrix": matrix(ubuntuPython("3.12"), ...nativePython),
 };
 const fullQualification = {
-  ...regularSource,
-  "action-ci": "true",
-  "workflow-quality": "true",
+  required: required(...optionalJobs),
   "compatibility-matrix": matrix(
     ...baselineNode,
     ubuntuNode("26"),
@@ -58,14 +80,7 @@ const fullQualification = {
   ),
 };
 
-const docs = {
-  ...regularSource,
-  "source-required": "false",
-  "container-required": "false",
-  "plugin-tests-required": "false",
-  "package-required": "false",
-  "eval-contracts": "false",
-};
+const docs = { ...regularSource, required: required() };
 
 test("the Docker context excludes the test modules skipped by container CI", () => {
   const ignore = ["Dockerfile.dockerignore", ".dockerignore"]
@@ -110,10 +125,7 @@ test("only edits to existing direct pytest modules skip independent jobs", (t) =
   const reduced = {
     ...fullQualification,
     "compatibility-matrix": matrix(...baselineNode, ubuntuNode("26"), macNode),
-    "source-required": "false",
-    "container-required": "false",
-    "action-ci": "false",
-    "eval-contracts": "false",
+    required: required(...build, ...pluginJobs, "workflow-quality"),
   };
   for (const [names, expected] of [
     [["test_2fa.py"], reduced],
@@ -125,7 +137,12 @@ test("only edits to existing direct pytest modules skip independent jobs", (t) =
     execFileSync(process.execPath, [script], { cwd, env });
     const lines = fs.readFileSync(output, "utf8").trim().split("\n");
     assert.deepEqual(Object.fromEntries(lines.map((line) => line.split("="))), {
-      ...expected,
+      ...Object.fromEntries(
+        Object.entries(expected).map(([key, value]) => [
+          key,
+          JSON.stringify(value),
+        ]),
+      ),
       "audit-lockfiles": "",
     });
   }
@@ -133,7 +150,7 @@ test("only edits to existing direct pytest modules skip independent jobs", (t) =
 
 const packaged = {
   ...docs,
-  "package-required": "true",
+  required: required(...build),
   "compatibility-matrix": ubuntuNode24Install,
 };
 
@@ -144,7 +161,7 @@ test("documentation selects extra jobs for the guides distributed with each pack
   );
   assert.deepEqual(select(["docs/ci.md", "github-action/README.md"]), {
     ...docs,
-    "action-ci": "true",
+    required: required("action-ci"),
   });
   assert.deepEqual(select(["sdk/typescript/README.md"]), packaged);
   assert.deepEqual(
@@ -172,7 +189,7 @@ test("Action inputs require integration against the built package", () => {
     "github-action/tests/release.test.mjs",
     "github-action/scripts/release.mjs",
   ];
-  const expected = { ...packaged, "action-ci": "true" };
+  const expected = { ...packaged, required: required(...build, "action-ci") };
   for (const path of paths.filter((path) => !path.endsWith(".md")))
     assert.deepEqual(select([path]), expected, path);
   assert.deepEqual(select(paths), expected);
@@ -180,7 +197,10 @@ test("Action inputs require integration against the built package", () => {
     ["sdk/typescript/src/git-remote.ts"],
     ["sdk/typescript/src/cost.ts", "github-action/README.md"],
   ])
-    assert.deepEqual(select(shared), { ...regularSource, "action-ci": "true" });
+    assert.deepEqual(select(shared), {
+      ...regularSource,
+      required: required(...sourceJobs, "eval-contracts", "action-ci"),
+    });
 });
 
 test("each supported eval family selects deterministic contracts", () => {
@@ -196,7 +216,7 @@ test("each supported eval family selects deterministic contracts", () => {
     "evals/triage-finding/assertions/output.mts",
     "evals/triage-finding/scripts/test-triage-io.mts",
   ];
-  const expected = { ...docs, "eval-contracts": "true" };
+  const expected = { ...docs, required: required("eval-contracts") };
   for (const path of paths) assert.deepEqual(select([path]), expected, path);
   assert.deepEqual(select(paths), expected);
 });
@@ -227,11 +247,10 @@ test("SDK test-only PRs skip independent suites and retain any changed eval inpu
   ];
   const sdk = {
     ...regularSource,
-    "container-required": "false",
-    "plugin-tests-required": "false",
+    required: required(...sdkJobs, "eval-contracts"),
     "compatibility-matrix": ubuntuNode24Install,
   };
-  assert.deepEqual(select(paths), { ...sdk, "eval-contracts": "false" });
+  assert.deepEqual(select(paths), { ...sdk, required: required(...sdkJobs) });
   assert.deepEqual(
     select([...paths, "sdk/typescript/tests-ts/codex-dependency-pins.test.ts"]),
     sdk,
@@ -323,66 +342,20 @@ test("main, scheduled, manual, empty and retargeted changes receive full qualifi
   assert.deepEqual(select([]), fullQualification);
 });
 
-function successfulFullRun() {
-  const outputs = select([".github/workflows/node-ci.yml"]);
-  const needs = Object.fromEntries(
-    [
-      "static-checks",
-      "action-ci",
-      "eval-contracts",
-      "package",
-      "test",
-      "compatibility",
-      "mcp",
-      "plugin-host",
-      "plugin-source",
-      "windows-test",
-      "workflow-quality",
-      "container-validate",
-    ].map((name) => [name, { result: "success" }]),
-  );
-  needs["action-ci"].outputs = { passed: "true" };
-  needs["classify-changes"] = { result: "success", outputs };
-  return needs;
-}
-
-test("every selected job must report success", () => {
-  const needs = successfulFullRun();
+test("the final gate rejects every missing or unsuccessful selected check", () => {
+  const needs = resultsFor(select([]));
   assert.deepEqual(failedChecks(needs), []);
-  for (const name of Object.keys(needs))
-    assert.deepEqual(failedChecks({ ...needs, [name]: undefined }), [name]);
-  for (const result of ["failure", "cancelled", "skipped"]) {
-    assert.deepEqual(
-      failedChecks({
-        ...needs,
-        "action-ci": { result, outputs: { passed: "true" } },
-      }),
-      ["action-ci"],
-    );
+  for (const name of Object.keys(needs)) {
+    for (const result of ["failure", "cancelled", "skipped", undefined]) {
+      assert.deepEqual(
+        failedChecks({ ...needs, [name]: { ...needs[name], result } }),
+        [name],
+      );
+    }
   }
   for (const passed of ["false", undefined]) {
-    assert.deepEqual(
-      failedChecks({
-        ...needs,
-        "action-ci": { result: "success", outputs: { passed } },
-      }),
-      ["action-ci"],
-    );
-  }
-});
-
-test("reduced classifications require precisely their dependent jobs", () => {
-  for (const [path, required] of [
-    ["github-action/README.md", ["action-ci"]],
-    ["sdk/typescript/README.md", ["package", "compatibility"]],
-    ["action.yml", ["package", "compatibility", "action-ci"]],
-    ["evals/triage-finding/package.json", ["eval-contracts"]],
-  ]) {
-    const missing = failedChecks({
-      "classify-changes": { result: "success", outputs: select([path]) },
-      "static-checks": { result: "success" },
-    });
-    assert.deepEqual(missing.sort(), required.sort(), path);
+    needs["action-ci"].outputs.passed = passed;
+    assert.deepEqual(failedChecks(needs), ["action-ci"]);
   }
 });
 
@@ -393,7 +366,7 @@ test("the final gate distinguishes a failed check from a skipped dependent job",
       env: { ...process.env, CI_RESULTS: JSON.stringify(needs) },
       encoding: "utf8",
     });
-  const needs = successfulFullRun();
+  const needs = resultsFor(select([]));
   const pythonTests = select(
     ["plugins/codex-security/tests/test_workbench.py"],
     {
@@ -401,8 +374,7 @@ test("the final gate distinguishes a failed check from a skipped dependent job",
     },
   );
   const passed = run({
-    ...needs,
-    "classify-changes": { result: "success", outputs: pythonTests },
+    ...resultsFor(pythonTests),
     test: { result: "failure" },
     "windows-test": { result: "cancelled" },
     "container-validate": { result: "skipped" },
@@ -421,35 +393,31 @@ test("the final gate distinguishes a failed check from a skipped dependent job",
 });
 
 test("documentation requires static checks and explicit selection, without skipped source failures", () => {
-  const outputs = select(["README.md"]);
-  const needs = {
-    "classify-changes": { result: "success", outputs },
-    "static-checks": { result: "success" },
-  };
+  const selection = select(["README.md"]);
+  const needs = resultsFor(selection);
   assert.deepEqual(failedChecks(needs), []);
   assert.deepEqual(
     failedChecks({ ...needs, "static-checks": { result: "failure" } }),
     ["static-checks"],
   );
-  for (const key of [
-    "source-required",
-    "container-required",
-    "plugin-tests-required",
-    "package-required",
-    "action-ci",
-    "eval-contracts",
-    "workflow-quality",
+  for (const payload of [
+    undefined,
+    "",
+    "invalid",
+    "null",
+    "{}",
+    '{"static-checks":false}',
   ]) {
-    assert.deepEqual(
-      failedChecks({
-        ...needs,
-        "classify-changes": {
-          result: "success",
-          outputs: { ...outputs, [key]: undefined },
-        },
-      }),
-      [`${key} classification`],
-    );
+    needs["classify-changes"].outputs.required = payload;
+    assert.deepEqual(failedChecks(needs), ["required classification"]);
+  }
+  for (const name of optionalJobs) {
+    for (const invalid of [undefined, "false"]) {
+      const required = { ...selection.required, [name]: invalid };
+      assert.deepEqual(failedChecks(resultsFor({ required })), [
+        `${name} classification`,
+      ]);
+    }
   }
 });
 

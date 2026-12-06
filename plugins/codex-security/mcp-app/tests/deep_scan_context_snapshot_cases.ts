@@ -51,7 +51,6 @@ export async function testDeepScanContextSnapshots() {
         export { startDeepScanEngine } from "./engine.ts";`,
       resolveDir: path.resolve(import.meta.dirname, "../src/deep-scan"),
     },
-    loader: { ".md": "text" },
   });
   const previousPath = process.env.CODEX_CLI_PATH;
   const previousConfig = process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH;

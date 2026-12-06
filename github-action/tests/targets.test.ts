@@ -34,8 +34,8 @@ async function fixture(t: TestContext) {
   return {path,run,base,change,event,inputs};
 }
 test('Git children retain the runner process-tracking marker', async t => {
-  const f = await fixture(t);
   preserveEnvironment(t);
+  const f = await fixture(t);
   process.env.RUNNER_TRACKING_ID = 'synthetic-git-runner-tracking';
   f.run('config', 'alias.capture-tracking', '!printf "%s" "$RUNNER_TRACKING_ID"');
   assert.equal(await git(f.path, ['capture-tracking']), 'synthetic-git-runner-tracking');

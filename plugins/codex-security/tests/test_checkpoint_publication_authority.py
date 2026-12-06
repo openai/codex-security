@@ -25,11 +25,13 @@ from workbench_test_support import (
     saved_draft,
     select_checkpoint,
     sort_checkpoint_entries,
+    sqlite_transaction,
     upsert_deep_worker,
     worker_paths,
     write_checkpoint,
     write_frozen_source,
     write_result_draft,
+    write_selected_checkpoint,
 )
 
 
@@ -117,8 +119,7 @@ def add_independent_worker(scan):
 
 
 def test_flat_source_named_like_order_metadata_replays(publication_scan):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     result = scan.add_worker(status="canceled")
     source = scan.scan_dir / "sourceTimes"
     source.write_text(json.dumps(scan.worker_draft(scan.findings)))
@@ -323,8 +324,7 @@ def test_recovery_needed_compares_checkpoint_observation(
     monkeypatch,
     legacy_publication,
 ):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     result = scan.add_worker(status="canceled")
     result.write_text(json.dumps(save_disposition(scan, result.parent, "reported")))
     os.utime(result, ns=(200, 200))
@@ -379,15 +379,10 @@ def test_recovery_needed_compares_checkpoint_observation(
 @pytest.mark.parametrize("archived", [False, True], ids=["current-head", "newer-archive"])
 @pytest.mark.parametrize("disposition", ["reported", "rejected"])
 def test_newer_checkpoint_disposition_precedes_older_archived_head(
-    workbench_db, publication_scan, archived, disposition
+    publication_scan, archived, disposition
 ):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
-    result = scan.add_worker(status="canceled")
-    with workbench_db:
-        workbench_db.execute(
-            "UPDATE deep_scan_workers SET attempt = 3 WHERE scan_id = ?", (scan.scan_id,)
-        )
+    scan = publication_scan(parent_has_findings=False)
+    result = scan.add_worker(status="canceled", attempt=3)
     old = result.parent / "attempts" / "attempt-2"
     save_disposition(scan, old, "rejected" if disposition == "reported" else "reported")
     current = result.parent / "attempts" / "attempt-10" if archived else result.parent
@@ -413,8 +408,7 @@ def test_frozen_stopped_replay_ignores_later_worker_head_changes(
 ):
     import finalize_scan_contract
 
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     result = scan.scan_dir / "result.json" if root_head else scan.add_worker(status="canceled")
     previous = save_disposition(scan, result.parent, "reported")
     result.write_text(json.dumps(previous))
@@ -478,8 +472,7 @@ def test_frozen_stopped_replay_ignores_later_worker_head_changes(
 def test_legacy_frozen_publication_keeps_result_fallback_without_saved_heads(
     workbench_api, publication_scan, monkeypatch
 ):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     result = scan.add_worker(status="canceled")
     previous = save_disposition(scan, result.parent, "reported")
     result.write_text(json.dumps(previous))
@@ -505,8 +498,7 @@ def test_legacy_frozen_publication_keeps_result_fallback_without_saved_heads(
 def test_recovery_uses_live_selection_regardless_of_head_timestamp(
     publication_scan, head_time, root_head
 ):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     result = scan.scan_dir / "result.json" if root_head else scan.add_worker(status="canceled")
     result.write_text(json.dumps(save_disposition(scan, result.parent, "reported")))
     save_disposition(scan, result.parent, "rejected")
@@ -536,8 +528,7 @@ def test_head_reselection_preserves_equal_or_newer_pending_evidence(
     reverse_order,
     root_head,
 ):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     result = scan.scan_dir / "result.json" if root_head else scan.add_worker(status="canceled")
     if root_head:
         date_parent(scan, 0)
@@ -550,8 +541,7 @@ def test_head_reselection_preserves_equal_or_newer_pending_evidence(
     selected["coverage"]["resolvedDeferred"] = [
         {"id": "review-task", "reason": "Review completed."}
     ]
-    checkpoint = write_checkpoint(result.parent / "checkpoints", selected)
-    select_checkpoint(result.parent, checkpoint, mtime_ns=head_time)
+    write_selected_checkpoint(result.parent, selected, head_mtime_ns=head_time)
     pending = write_checkpoint(
         result.parent / "checkpoints",
         {
@@ -606,8 +596,7 @@ def test_reselection_keeps_the_selected_model_and_newer_result_precedence(
     write_result_draft(result, draft, mtime_ns=result_time)
     for summary, observed in (("The earlier model.", 300), ("The selected model.", head_time)):
         draft["threatModel"] = {"summary": summary}
-        checkpoint = write_checkpoint(result.parent / "checkpoints", draft)
-        select_checkpoint(result.parent, checkpoint, mtime_ns=observed)
+        write_selected_checkpoint(result.parent, draft, head_mtime_ns=observed)
         if summary == "The earlier model.":
             observe_head(scan, head)
     sort_checkpoint_entries(monkeypatch, reverse=reverse_order)
@@ -623,8 +612,7 @@ def test_reselection_keeps_the_selected_model_and_newer_result_precedence(
 def test_partial_reselection_keeps_independent_accepted_dispositions(
     publication_scan, monkeypatch, head_time, reverse_order
 ):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     result = scan.add_worker(status="canceled")
     result.write_text(json.dumps(save_disposition(scan, result.parent, "reported")))
     os.utime(result, ns=(50, 50))
@@ -634,8 +622,7 @@ def test_partial_reselection_keeps_independent_accepted_dispositions(
     observe_head(scan, head)
     selected["complete"] = False
     selected["coverage"]["surfaces"][0]["candidateId"] = "independent-candidate"
-    checkpoint = write_checkpoint(result.parent / "checkpoints", selected)
-    select_checkpoint(result.parent, checkpoint, mtime_ns=head_time)
+    write_selected_checkpoint(result.parent, selected, head_mtime_ns=head_time)
     sort_checkpoint_entries(monkeypatch, reverse=reverse_order)
 
     stopped = scan.fail("Audit stopped.")
@@ -647,8 +634,7 @@ def test_partial_reselection_keeps_independent_accepted_dispositions(
 def test_publication_metadata_uses_the_captured_head(
     workbench_api, publication_scan, monkeypatch, root_head
 ):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     result = scan.scan_dir / "result.json" if root_head else scan.add_worker(status="canceled")
     result.write_text(json.dumps(save_disposition(scan, result.parent, "reported")))
     saved = workbench_api["saved_results"]
@@ -699,8 +685,7 @@ def test_captured_result_keeps_the_shared_receipt_recorded_after_enumeration(
     def publish(note, time):
         draft = saved_draft(scan.scan_id, complete=True, surfaces=[{**surface, "notes": note}])
         draft["reviewState"] = draft.pop("coverage")
-        checkpoint = write_checkpoint(output / "checkpoints", draft, mtime_ns=time)
-        select_checkpoint(output, checkpoint, mtime_ns=time)
+        checkpoint = write_selected_checkpoint(output, draft, mtime_ns=time, head_mtime_ns=time)
         write_result_draft(result, draft, mtime_ns=time)
         return checkpoint
 
@@ -746,8 +731,7 @@ def test_captured_result_keeps_the_shared_receipt_recorded_after_enumeration(
 def test_legacy_checkpoint_selection_is_reconstructed_from_frozen_sources(
     workbench_api, workbench_db, publication_scan, monkeypatch, legacy_state
 ):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     result = scan.add_worker(status="canceled")
     result.write_text(json.dumps(save_disposition(scan, result.parent, "reported")))
     save_disposition(scan, result.parent, "rejected")
@@ -808,8 +792,7 @@ def test_legacy_omitted_root_head_does_not_require_recovery(
 def test_explicit_recovery_preserves_database_only_source_times(
     workbench_api, publication_scan, monkeypatch, change
 ):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     result = scan.add_worker(status="canceled")
     result.write_text(json.dumps(save_disposition(scan, result.parent, "reported")))
     os.utime(result, ns=(100, 100))
@@ -857,8 +840,7 @@ def test_explicit_recovery_preserves_database_only_source_times(
 def test_failed_explicit_recovery_replays_its_frozen_selection(
     workbench_api, publication_scan, monkeypatch, retry, failure, root_head
 ):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     result = scan.scan_dir / "result.json" if root_head else scan.add_worker(status="canceled")
     result.write_text(json.dumps(save_disposition(scan, result.parent, "reported")))
     save_disposition(scan, result.parent, "rejected")
@@ -908,15 +890,14 @@ def test_failed_recovery_keeps_model_when_worker_registers_an_unselected_checkpo
         {**original, "threatModel": {"summary": "Unselected worker model."}},
         mtime_ns=400,
     )
-    accepted = write_checkpoint(
-        result.parent / "checkpoints",
+    accepted = write_selected_checkpoint(
+        result.parent,
         {**original, "threatModel": {"summary": "Latest accepted model."}},
         mtime_ns=200,
+        head_mtime_ns=200,
     )
-    select_checkpoint(result.parent, accepted, mtime_ns=200)
     observe_head(scan, head)
-    selected = write_checkpoint(result.parent / "checkpoints", original)
-    select_checkpoint(result.parent, selected, mtime_ns=300)
+    write_selected_checkpoint(result.parent, original, head_mtime_ns=300)
     fail_recovery(scan, monkeypatch, failure)
     retained = scan.scan_row()["retained_source_digests_json"]
     assert (
@@ -938,8 +919,7 @@ def test_failed_recovery_keeps_model_when_worker_registers_an_unselected_checkpo
 def test_unreadable_worker_head_does_not_hide_other_recoverable_evidence(
     publication_scan, bad_head, prior_disposition
 ):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     bad = scan.add_worker(status="canceled")
     bad.write_text(json.dumps(save_disposition(scan, bad.parent, "reported")))
     save_disposition(scan, bad.parent, prior_disposition)
@@ -971,8 +951,7 @@ def test_unreadable_worker_head_does_not_hide_other_recoverable_evidence(
 def test_legacy_recovery_can_reselect_an_already_frozen_head(
     publication_scan, monkeypatch, root_head
 ):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     result = scan.scan_dir / "result.json" if root_head else scan.add_worker(status="canceled")
     result.write_text(json.dumps(save_disposition(scan, result.parent, "reported")))
     head = result.parent / "checkpoint-head.json"
@@ -1027,8 +1006,7 @@ def test_recovery_keeps_newer_result_with_legacy_frozen_live_head(
 def test_worker_directory_does_not_collide_with_recovery_metadata(
     workbench_db, publication_scan, directory_name
 ):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     original = scan.add_worker(status="canceled")
     directory = scan.scan_dir / directory_name
     result = directory / "result.json"
@@ -1124,8 +1102,7 @@ def test_invalid_explicit_recovery_does_not_freeze_unpublishable_selection(
         **original,
         "threatModel": {"summary": "Valid first model."},
     }
-    checkpoint = write_checkpoint(result.parent / "checkpoints", candidate)
-    select_checkpoint(result.parent, checkpoint)
+    write_selected_checkpoint(result.parent, candidate)
     saved = scan.api["saved_results"]
     prepare = saved._prepare_scan_finalization
 
@@ -1142,11 +1119,9 @@ def test_invalid_explicit_recovery_does_not_freeze_unpublishable_selection(
     row = scan.scan_row()
     for key in ("retained_source_digests_json", "retained_checkpoint_heads_json"):
         assert row[key] == prior[key]
-    corrected = write_checkpoint(
-        result.parent / "checkpoints",
-        {**original, "threatModel": {"summary": "Corrected selected model."}},
+    write_selected_checkpoint(
+        result.parent, {**original, "threatModel": {"summary": "Corrected selected model."}}
     )
-    select_checkpoint(result.parent, corrected)
     recovered = scan.recover()
     assert recovered["resultsRecoveryNeeded"] is False
     manifest = json.loads((scan.scan_dir / "scan-manifest.json").read_text())
@@ -1177,8 +1152,7 @@ def test_model_less_selected_head_keeps_latest_accepted_model(
         **original,
         **({"threatModel": {"summary": "Selected replacement model."}} if selected_model else {}),
     }
-    checkpoint = write_checkpoint(result.parent / "checkpoints", selected, mtime_ns=300)
-    select_checkpoint(result.parent, checkpoint, mtime_ns=300)
+    checkpoint = write_selected_checkpoint(result.parent, selected, mtime_ns=300, head_mtime_ns=300)
     result.write_text(
         json.dumps(
             {
@@ -1204,16 +1178,14 @@ def test_model_less_selected_head_keeps_latest_accepted_model(
 def test_registered_checkpoint_result_keeps_newer_accepted_outcome(
     workbench_api, publication_scan, checkpoint_result
 ):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     result = scan.add_worker()
     reported = {
         **save_disposition(scan, result.parent, "reported"),
         "threatModel": {"summary": "Newer accepted model."},
     }
     head = result.parent / "checkpoint-head.json"
-    accepted = write_checkpoint(result.parent / "checkpoints", reported)
-    select_checkpoint(result.parent, accepted)
+    accepted = write_selected_checkpoint(result.parent, reported)
     os.utime(accepted, ns=(300, 300))
     os.utime(head, ns=(300, 300))
     workbench_api["saved_results"]._capture_saved_source(
@@ -1227,8 +1199,7 @@ def test_registered_checkpoint_result_keeps_newer_accepted_outcome(
         **save_disposition(scan, result.parent, "rejected"),
         "threatModel": {"summary": "Older selected model."},
     }
-    older = write_checkpoint(result.parent / "checkpoints", rejected, mtime_ns=200)
-    select_checkpoint(result.parent, older, mtime_ns=200)
+    write_selected_checkpoint(result.parent, rejected, mtime_ns=200, head_mtime_ns=200)
     stopped = scan.fail("Audit stopped.")
     assert stopped["findingCount"] == 1
     assert stopped["resultsRecoveryNeeded"] is False
@@ -1243,8 +1214,7 @@ def test_registered_checkpoint_result_keeps_newer_accepted_outcome(
 def test_restored_observation_keeps_independent_registered_result(
     workbench_db, publication_scan, monkeypatch, registered
 ):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     result = scan.add_worker(status="succeeded")
     reported = {
         **save_disposition(scan, result.parent, "reported"),
@@ -1323,13 +1293,11 @@ def competing_root_models(scan, monkeypatch, model_choice):
     )
     sort_checkpoint_entries(monkeypatch, key=lambda name: name != unaccepted.name)
     if model_choice != "canonical-fallback":
-        modeled = write_checkpoint(
-            scan.scan_dir / "checkpoints",
+        write_selected_checkpoint(
+            scan.scan_dir,
             {**draft, "threatModel": {"summary": "Latest accepted model."}},
             mtime_ns=50,
-        )
-        select_checkpoint(
-            scan.scan_dir, modeled, mtime_ns=100 if model_choice == "older-accepted" else 300
+            head_mtime_ns=100 if model_choice == "older-accepted" else 300,
         )
         observe_head(scan, scan.scan_dir / "checkpoint-head.json")
         select_checkpoint(scan.scan_dir, selected, mtime_ns=200)
@@ -1445,8 +1413,7 @@ def test_recovery_keeps_known_model_source_with_equal_model_duplicates(
     select_checkpoint(scan.scan_dir, older, mtime_ns=100)
     observe_head(scan, scan.scan_dir / "checkpoint-head.json")
     empty = {key: value for key, value in canonical.items() if key != "threatModel"}
-    selected = write_checkpoint(scan.scan_dir / "checkpoints", empty, mtime_ns=50)
-    select_checkpoint(scan.scan_dir, selected, mtime_ns=200)
+    selected = write_selected_checkpoint(scan.scan_dir, empty, mtime_ns=50, head_mtime_ns=200)
     scan.fail()
     retained = json.loads(scan.scan_row()["retained_source_digests_json"])
     assert json.loads((scan.scan_dir / retained["threatModelSource"]).read_text()) == canonical
@@ -1461,12 +1428,12 @@ def test_recovery_keeps_known_model_source_with_equal_model_duplicates(
                 (json.dumps(retained["sources"]), scan.scan_id),
             )
     if new_model:
-        newer = write_checkpoint(
-            scan.scan_dir / "checkpoints",
+        write_selected_checkpoint(
+            scan.scan_dir,
             {**canonical, "threatModel": {"summary": "New model."}},
             mtime_ns=50,
+            head_mtime_ns=250,
         )
-        select_checkpoint(scan.scan_dir, newer, mtime_ns=250)
         observe_head(scan, scan.scan_dir / "checkpoint-head.json")
     select_checkpoint(scan.scan_dir, selected, mtime_ns=300)
     interrupt_retry(monkeypatch, scan, scan.recover)
@@ -1647,14 +1614,9 @@ def test_terminal_coverage_replacement_does_not_cross_into_a_partial_attempt(
     current_terminal,
     registered,
 ):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
-    result = scan.add_worker(status="canceled")
+    scan = publication_scan(parent_has_findings=False)
+    result = scan.add_worker(status="canceled", attempt=2)
     directory = result.parent
-    with workbench_db:
-        workbench_db.execute(
-            "UPDATE deep_scan_workers SET attempt = 2 WHERE scan_id = ?", (scan.scan_id,)
-        )
     archive = directory / "attempts" / "attempt-1"
     old = scan.checkpoint(archive, complete=archived_terminal, mtime_ns=50)
     select_checkpoint(archive, old, mtime_ns=100)
@@ -1664,8 +1626,7 @@ def test_terminal_coverage_replacement_does_not_cross_into_a_partial_attempt(
         explicitExclusions=[{"pattern": "accepted/**", "reason": "Accepted exclusion"}],
         openQuestions=[{"question": "Accepted question"}],
     )
-    accepted_path = write_checkpoint(directory / "checkpoints", accepted, mtime_ns=200)
-    select_checkpoint(directory, accepted_path, mtime_ns=200)
+    accepted_path = write_selected_checkpoint(directory, accepted, mtime_ns=200, head_mtime_ns=200)
     if registered:
         register_result(scan, result, accepted_path)
     scan.fail()
@@ -1692,16 +1653,14 @@ def test_terminal_coverage_replacement_does_not_cross_into_a_partial_attempt(
 def test_tied_rejection_requires_valid_surface_before_removing_finding(
     publication_scan, valid_rejection
 ):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     result = scan.add_worker(status="canceled")
     result.write_text(json.dumps(save_disposition(scan, result.parent, "reported")))
     os.utime(result, ns=(300, 300))
     rejected = save_disposition(scan, result.parent, "rejected")
     if not valid_rejection:
         rejected["coverage"]["surfaces"][0].pop("label")
-        checkpoint = write_checkpoint(result.parent / "checkpoints", rejected)
-        select_checkpoint(result.parent, checkpoint)
+        write_selected_checkpoint(result.parent, rejected)
     os.utime(result.parent / "checkpoint-head.json", ns=(300, 300))
     original = result.read_bytes()
     stopped = scan.fail("Audit stopped.")
@@ -1723,8 +1682,7 @@ def test_tied_rejection_requires_valid_surface_before_removing_finding(
 def test_rejection_receipt_is_verified_before_suppressing_accepted_finding(
     workbench_db, publication_scan, receipt_state, head_time
 ):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     result = scan.add_worker(status="canceled", canonical=True)
     result.write_text(json.dumps(save_disposition(scan, result.parent, "reported")))
     os.utime(result, ns=(300, 300))
@@ -1750,8 +1708,7 @@ def test_rejection_receipt_is_verified_before_suppressing_accepted_finding(
         receipt = receipt_dir / "artifacts" / "review.txt"
         receipt.parent.mkdir(exist_ok=True)
         receipt.write_text("Synthetic rejected candidate review.")
-    checkpoint = write_checkpoint(result.parent / "checkpoints", rejected)
-    select_checkpoint(result.parent, checkpoint)
+    write_selected_checkpoint(result.parent, rejected)
     os.utime(result.parent / "checkpoint-head.json", ns=(head_time, head_time))
     originals = {
         path: path.read_bytes() for path in (result, result.parent / "checkpoint-head.json")
@@ -1769,13 +1726,11 @@ def test_rejection_receipt_is_verified_before_suppressing_accepted_finding(
 
 
 def test_checkpoint_registered_as_result_keeps_its_own_finding(publication_scan):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     result = scan.add_worker()
     draft = save_disposition(scan, result.parent, "reported")
     draft["coverage"]["surfaces"][0]["disposition"] = "rejected"
-    checkpoint = write_checkpoint(result.parent / "checkpoints", draft)
-    select_checkpoint(result.parent, checkpoint)
+    checkpoint = write_selected_checkpoint(result.parent, draft)
     register_result(scan, result, checkpoint)
     original = checkpoint.read_bytes()
     stopped = scan.fail("Audit stopped.")
@@ -1786,8 +1741,7 @@ def test_checkpoint_registered_as_result_keeps_its_own_finding(publication_scan)
 def test_cancellation_snapshot_failure_keeps_the_original_source_boundary(
     workbench_api, publication_scan
 ):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     result = scan.add_worker(status="running")
     draft = save_disposition(scan, result.parent, "reported")
     result.write_text(json.dumps(draft))
@@ -1800,8 +1754,7 @@ def test_cancellation_snapshot_failure_keeps_the_original_source_boundary(
     late["findings"][0]["identity"]["anchor"] = "written-after-cancellation"
     late["findings"][0]["extensions"]["candidateId"] = "post-cancellation-candidate"
     late["coverage"]["surfaces"][0]["candidateId"] = "post-cancellation-candidate"
-    checkpoint = write_checkpoint(result.parent / "checkpoints", late)
-    select_checkpoint(result.parent, checkpoint)
+    checkpoint = write_selected_checkpoint(result.parent, late)
     saved = workbench_api["saved_results"]
     with pytest.raises(
         saved.ContractError, match="Frozen stopped-scan checkpoint set is incomplete"
@@ -1870,8 +1823,7 @@ def test_cancellation_captures_each_remaining_workers_current_head(
     monkeypatch,
     snapshot_failure,
 ):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     first = scan.add_worker(status="running")
     first.write_text(json.dumps(save_disposition(scan, first.parent, "reported")))
     second = scan.add_worker(status="running")
@@ -1921,8 +1873,7 @@ def test_cancellation_captures_each_remaining_workers_current_head(
 
 @pytest.mark.parametrize("head_state", ["malformed", "missing-checkpoint", "missing-head", "valid"])
 def test_first_stop_keeps_registered_result_when_head_is_unreadable(publication_scan, head_state):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     result = scan.add_worker()
     result.write_text(json.dumps(save_disposition(scan, result.parent, "reported")))
     head = result.parent / "checkpoint-head.json"
@@ -1945,8 +1896,7 @@ def test_first_stop_keeps_registered_result_when_head_is_unreadable(publication_
 def test_corrupt_legacy_source_does_not_hide_new_worker_evidence(
     workbench_api, publication_scan, monkeypatch, missing
 ):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     result = scan.add_worker(status="canceled")
     result.write_text(json.dumps(save_disposition(scan, result.parent, "reported")))
     saved = workbench_api["saved_results"]
@@ -1978,8 +1928,7 @@ def test_corrupt_legacy_source_does_not_hide_new_worker_evidence(
 def test_legacy_retained_heads_survive_loss_after_terminal_output(
     workbench_api, workbench_db, publication_scan, tmp_path, canceled
 ):
-    scan = publication_scan()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     result = scan.add_worker(status="canceled")
     result.write_text(json.dumps(save_disposition(scan, result.parent, "reported")))
     scan.fail()
@@ -1992,7 +1941,7 @@ def test_legacy_retained_heads_survive_loss_after_terminal_output(
     for name in ("scan-manifest.json", "findings.json", "report.md"):
         (scan.scan_dir / name).unlink()
     database = tmp_path / "legacy-stop.sqlite3"
-    with sqlite3.connect(database) as connection:
+    with sqlite_transaction(database) as connection:
         workbench_db.backup(connection)
     child_program = """
 import json, os, runpy, sqlite3, sys
@@ -2026,7 +1975,7 @@ raise AssertionError("terminal write was not reached")
     )
     assert child.returncode == 73, child.stderr
     assert len(json.loads((scan.scan_dir / "findings.json").read_text())["findings"]) == 1
-    with sqlite3.connect(database) as connection:
+    with sqlite_transaction(database) as connection:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         replayed = scan.preserve(connection)

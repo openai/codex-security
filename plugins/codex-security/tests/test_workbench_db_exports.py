@@ -40,6 +40,7 @@ from workbench_test_support import (
     start_scan_command,
     start_workspace_scan,
     update_progress,
+    workbench_transaction,
     workspace_command,
     write_checkpoint,
     write_completed_contract,
@@ -162,7 +163,7 @@ def test_stopped_clean_git_checkpoint_uses_revision_target(tmp_path: Path) -> No
     revision = initialize_git_repository(target)
     saved = create_saved_workspace(state_dir, target)
     scan_id, scan_dir = start_workspace_scan(state_dir, str(saved["id"]), tmp_path / "scans")
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         connection.execute(
             "UPDATE scans SET target_snapshot_digest = NULL WHERE id = ?", (scan_id,)
         )
@@ -195,7 +196,7 @@ def test_stopped_diff_checkpoint_uses_canonical_snapshot_digest(
 ):
     state_dir, target, scan_id, scan_dir = empty_target_scan(tmp_path)
     base_revision, head_revision = "base-revision", "head-revision"
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         connection.execute(
             """
             UPDATE scans
@@ -272,7 +273,7 @@ def test_failed_findings_and_triage_stay_frozen_when_late_checkpoints_arrive(tmp
             {"scanId": owner, "complete": False, "findings": findings, "coverage": coverage},
         )
     before = file_contents(directory)
-    with sqlite3.connect(state / "workbench.sqlite3") as db:
+    with workbench_transaction(state) as db:
         digest = db.execute("SELECT seal_manifest_digest FROM scans").fetchone()
         db.execute(
             "CREATE TRIGGER frozen BEFORE INSERT ON finding_occurrences "
@@ -285,7 +286,7 @@ def test_failed_findings_and_triage_stay_frozen_when_late_checkpoints_arrive(tmp
         assert refreshed["updatedAt"] == stopped["updatedAt"]
         assert refreshed["warnings"] == stopped["warnings"]
         assert file_contents(directory) == before
-    with sqlite3.connect(state / "workbench.sqlite3") as db:
+    with workbench_transaction(state) as db:
         assert db.execute("SELECT seal_manifest_digest FROM scans").fetchone() == digest
     (row,) = export_csv(state, scan_id)
     for field in ("title", "summary", "remediation"):
@@ -469,7 +470,7 @@ def test_export_validation_checks_binding_without_writing_or_pinning_legacy_arti
     write_completed_contract(scan_dir, scan_id, target)
     scan_command(state_dir, "complete-scan", scan_id)
     artifacts = file_contents(scan_dir)
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         connection.execute("UPDATE scans SET seal_manifest_digest = NULL WHERE id = ?", (scan_id,))
     args = [
         "export-findings",
@@ -485,7 +486,7 @@ def test_export_validation_checks_binding_without_writing_or_pinning_legacy_arti
         "scan": {"scanId": scan_id, "scanDir": str(scan_dir)}
     }
     assert file_contents(scan_dir) == artifacts
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         assert connection.execute(
             "SELECT seal_manifest_digest FROM scans WHERE id = ?", (scan_id,)
         ).fetchone() == (None,)
@@ -738,7 +739,7 @@ def test_completed_findings_are_returned_in_bounded_pages(tmp_path: Path) -> Non
     pages = [*completed["findings"], *second_page["findings"], *last["findings"]]
     assert len({f["occurrenceId"] for f in pages}) == 75
     assert all(f["attackPath"] == normalized for f in pages)
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as db:
+    with workbench_transaction(state_dir) as db:
         rows = db.execute("SELECT details_json FROM finding_occurrences")
         assert [json.loads(row[0])["attackPath"] for row in rows] == [scalars] * 75
     assert [f["attackPath"] for f in json.loads(findings_path.read_bytes())["findings"]] == [
@@ -777,7 +778,7 @@ def test_embedded_and_paged_findings_bound_large_stored_fields(tmp_path: Path) -
     write_completed_contract(scan_dir, scan_id, target)
     completed = scan_command(state_dir, "complete-scan", scan_id)["scan"]
     occurrence_id = completed["findings"][0]["occurrenceId"]
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         details = json.loads(
             connection.execute(
                 "SELECT details_json FROM finding_occurrences WHERE id = ?", (occurrence_id,)
@@ -822,7 +823,7 @@ def test_embedded_and_paged_findings_bound_large_stored_fields(tmp_path: Path) -
     assert len(finding["locations"][0]["path"].encode()) <= 2_048
     assert len(finding["locations"][0]["role"].encode()) <= 128
     assert len(finding["locations"][0]["absolutePath"].encode()) <= 4_096
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         connection.execute(
             "UPDATE finding_locations SET role = NULL WHERE occurrence_id = ?", (occurrence_id,)
         )
@@ -861,7 +862,7 @@ def test_primary_location_prefers_root_control_in_bounded_and_csv_results(
 def test_csv_export_preserves_a_sealed_export(tmp_path: Path, workbench_api) -> None:
     state_dir, target, scan_id, scan_dir = empty_target_scan(tmp_path)
     write_completed_contract(scan_dir, scan_id, target)
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         connection.row_factory = sqlite3.Row
         scan = workbench_api["require_scan"](connection, scan_id)
         binding = workbench_api["workbench_completion_binding"](scan, workbench_api["now"]())
@@ -1050,7 +1051,7 @@ def test_deep_draft_recovery_follows_interrupted_admissions_and_reselected_input
     raw = {"scanId": scan_id, "findings": findings, "coverage": saved_coverage()}
     write(documents, raw)
     head_path = directory / "checkpoint-head.json"
-    with sqlite3.connect(state / "workbench.sqlite3") as db:
+    with workbench_transaction(state) as db:
         db.row_factory = sqlite3.Row
         scan = workbench_api["require_scan"](db, scan_id)
         binding = workbench_api["workbench_completion_binding"](scan, workbench_api["now"]())

@@ -19,6 +19,7 @@ from workbench_test_support import (
     write_checkpoint,
     write_frozen_source,
     write_result_draft,
+    write_selected_checkpoint,
 )
 
 
@@ -128,8 +129,7 @@ def test_canonical_candidate_resolution_keeps_legacy_checkpoint_authority(
 @pytest.mark.parametrize("disposition", ["rejected", "provenance-reported"])
 def test_accepted_pending_root_tie_survives_canonical_disposition(publication_scan, disposition):
     scan = publication_scan(mode="standard")
-    checkpoint = write_checkpoint(scan.scan_dir / "checkpoints", pending_review(scan), mtime_ns=100)
-    select_checkpoint(scan.scan_dir, checkpoint, mtime_ns=200)
+    write_selected_checkpoint(scan.scan_dir, pending_review(scan), mtime_ns=100, head_mtime_ns=200)
     scan.api["saved_results"]._capture_saved_source(
         scan.scan_dir, "checkpoint-head.json", scan.scan_id
     )
@@ -197,8 +197,7 @@ def test_root_outcome_uses_its_own_completion_marker(
     write_result_draft(last, saved_draft(scan.scan_id, complete=complete_worker_last), mtime_ns=100)
     if flow == "recover":
         scan.fail()
-    selected = write_checkpoint(scan.scan_dir / "checkpoints", root, mtime_ns=100)
-    select_checkpoint(scan.scan_dir, selected, mtime_ns=200)
+    selected = write_selected_checkpoint(scan.scan_dir, root, mtime_ns=100, head_mtime_ns=200)
     pending = write_checkpoint(scan.scan_dir / "checkpoints", pending_review(scan), mtime_ns=200)
     original = {p: p.read_bytes() for p in (first, last, selected, pending)}
     if flow == "recover":

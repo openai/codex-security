@@ -17,9 +17,7 @@ import {
 import { importSource } from "./import-module.ts";
 
 const pluginRoot = resolve(import.meta.dirname, "../..");
-const { checkFreshTarget } = await importSource("src/deep-scan/engine.ts", {
-  loader: { ".md": "text" },
-});
+const { checkFreshTarget } = await importSource("src/deep-scan/engine.ts");
 
 function inspect(run: DeepScanRunState) {
   return checkFreshTarget(

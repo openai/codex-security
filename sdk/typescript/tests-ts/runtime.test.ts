@@ -436,10 +436,12 @@ for await (const line of createInterface({ input: process.stdin })) {
     cwd: process.cwd(),
     nodeSearchPath: process.env._CODEX_SECURITY_SDK_NODE_SEARCH_PATH,
   };
-  const result = request.method === "initialize"
-    ? { protocolVersion: request.params.protocolVersion, capabilities: {tools:{}}, serverInfo: { name:"probe", version:JSON.stringify(details) } }
-    : { tools:[] };
-  console.log(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }));
+  const response = request.method === "initialize"
+    ? { result: { protocolVersion: request.params.protocolVersion, capabilities: {tools:{}}, serverInfo: { name:"probe", version:JSON.stringify(details) } } }
+    : request.method === "tools/list"
+      ? { result: { tools:[] } }
+      : { error: { code:-32601, message:"Method not found" } };
+  console.log(JSON.stringify({ jsonrpc: "2.0", id: request.id, ...response }));
 }
 `;
       async function writeProbe(root: string, version: number) {
@@ -499,7 +501,7 @@ for await (const line of createInterface({ input: process.stdin })) {
           work,
           [],
           "mcpServerStatus/list",
-          { detail: "full" },
+          { serverName: "codex-security", detail: "full" },
         );
         const server = result.data[0];
         expect(server.pluginId).toBe("codex-security@codex-security-sdk");
@@ -1164,6 +1166,14 @@ for await (const line of createInterface({ input: process.stdin })) {
       cwd: root,
       args: server.args,
     });
+
+    // Only the SDK launchers remain in scripts after the source drops that directory.
+    await rm(join(selected, "scripts"), { recursive: true });
+    await install();
+    const marker = join(installedRoot, "runtime-marker");
+    await writeFile(marker, "retained");
+    await install();
+    expect(await readFile(marker, "utf8")).toBe("retained");
   });
 
   test("does not preserve a different marketplace when numeric identities collide", async () => {
@@ -1208,6 +1218,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     await expect(install("not JSON")).rejects.toThrow("valid JSON");
     for (const result of [
       { version: "1.2.3" },
+      { installedPath: "", version: "1.2.3" },
+      { installedPath: installedPath + "\0", version: "1.2.3" },
       { installedPath, version: "1.2.4" },
     ]) {
       await expect(install(JSON.stringify(result))).rejects.toThrow(

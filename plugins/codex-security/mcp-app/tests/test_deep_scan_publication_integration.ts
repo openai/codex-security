@@ -57,7 +57,6 @@ const host = (await importModule({
     ].join("\n"),
     resolveDir: mcpAppRoot,
   },
-  loader: { ".md": "text" },
 })) as HostModule;
 const {
   WorkbenchDeepScanStore,

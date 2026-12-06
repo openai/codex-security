@@ -1,4 +1,4 @@
-import { findingPair } from "./support/finding-matches.js";
+import { confirmedGroup, findingPair } from "./support/finding-matches.js";
 import { codexWithRun } from "./support/codex.js";
 import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -432,7 +432,7 @@ describe("CLI workbench", () => {
     ).toContain("missing findings for scan missing");
     expect(onWorkbench).toHaveBeenCalledTimes(1);
   });
-  test("uses known identities and cross-mode sites while projecting uncertainty into the correct saved pair", async () => {
+  test("projects uncertainty by scan and reuses a confirmed link in the next batch", async () => {
     const after = { occurrenceId: "after", findingId: "new" };
     const confirmed = { occurrenceId: "confirmed", findingId: "old" };
     const candidates = ["one", "two"].map((id) => ({
@@ -442,18 +442,24 @@ describe("CLI workbench", () => {
     const uncertain = candidates.map(({ occurrenceId }) =>
       findingPair(occurrenceId, "after", "Possibly the same root cause."),
     );
+    const beforeScan = { scanId: "before", findings: [confirmed] };
     const batch: JsonObject = {
       afterScanId: "latest",
       afterFindings: [after],
-      knownFindingGroups: [["old", "new"]],
       beforeScans: [
-        { scanId: "before", findings: [confirmed] },
+        beforeScan,
         {
           scanId: "earlier",
           findings: candidates,
           crossModeOccurrenceIds: ["one", "after"],
         },
       ],
+    };
+    const next = {
+      afterScanId: "next",
+      afterFindings: [{ occurrenceId: "next", findingId: "renamed" }],
+      knownFindingGroups: [["new", "renamed"]],
+      beforeScans: [beforeScan],
     };
     const run = mock(async (prompt: string) => {
       const cards = JSON.parse(prompt.split("\n").at(-1)!).findings;
@@ -463,7 +469,10 @@ describe("CLI workbench", () => {
         ),
       ).toMatchObject({ crossModeSite: true });
       expect(cards.after[0]).toMatchObject({ crossModeSite: true });
-      return { finalResponse: JSON.stringify({ matches: [], uncertain }) };
+      const matches = [
+        confirmedGroup(["confirmed"], ["after"], "Same control."),
+      ];
+      return { finalResponse: JSON.stringify({ matches, uncertain }) };
     });
     const saved: unknown[] = [];
     const totals = {
@@ -476,7 +485,7 @@ describe("CLI workbench", () => {
       await readHistory(["scans", "match", "--all"], {
         onWorkbench: (args, input): JsonObject => {
           if (args[0] === "list-unmatched-scan-pairs")
-            return { ...totals, batches: [batch] };
+            return { ...totals, batches: [batch, next] };
           saved.push([args[2], JSON.parse(input!)]);
           return {};
         },
@@ -485,8 +494,8 @@ describe("CLI workbench", () => {
       }),
     ).toEqual({
       ...totals,
-      matchedPairs: 2,
-      findingMatches: 1,
+      matchedPairs: 3,
+      findingMatches: 2,
       uncertainPairs: 2,
       relatedPairs: 0,
     });
@@ -505,6 +514,17 @@ describe("CLI workbench", () => {
         },
       ],
       ["earlier", { matches: [], uncertain }],
+      [
+        "before",
+        {
+          matches: [
+            {
+              beforeOccurrenceIds: ["confirmed"],
+              afterOccurrenceIds: ["next"],
+            },
+          ],
+        },
+      ],
     ]);
   });
 

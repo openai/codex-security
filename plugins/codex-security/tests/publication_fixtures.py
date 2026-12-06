@@ -15,10 +15,12 @@ from types import SimpleNamespace
 import pytest
 from deep_deadline_crash import interrupt_finish_before_commit
 from workbench_test_support import (
+    FIXTURE_REPORT,
     interrupt_publication,
+    make_draft_contract,
     read_review_state,
     repository_recipe,
-    write_completed_contract,
+    sqlite_transaction,
     write_draft_checkpoint,
 )
 
@@ -185,7 +187,15 @@ class PublicationScan(SimpleNamespace):
             "coverage": {**self.coverage, **coverage_updates},
         }
 
-    def add_worker(self, connection=None, *, status="succeeded", canonical=False) -> Path:
+    def add_worker(
+        self,
+        connection=None,
+        *,
+        status="succeeded",
+        canonical=False,
+        attempt=1,
+        register_result=True,
+    ) -> Path:
         """Register a discovery worker and return the path where the test can write its result manifest."""
         worker_id = str(uuid.uuid4())
         output = (
@@ -195,20 +205,22 @@ class PublicationScan(SimpleNamespace):
         )
         output.mkdir(parents=True)
         result = output / "result.json"
+        prompt_dir = output if register_result else output.parent
         connection = self.connection if connection is None else connection
         with connection:
             connection.execute(
                 "INSERT INTO deep_scan_workers (id, scan_id, kind, status, merge_state, "
                 "prompt_path, artifact_dir, result_manifest_path, attempt, created_at, "
-                "updated_at, completed_at) VALUES (?, ?, 'discovery', ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+                "updated_at, completed_at) VALUES (?, ?, 'discovery', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     worker_id,
                     self.scan_id,
                     status,
                     "merged" if status == "succeeded" else "none",
-                    str(output / "prompt.md"),
+                    str(prompt_dir / "prompt.md"),
                     str(output),
-                    str(result),
+                    str(result) if register_result else None,
+                    attempt,
                     self.timestamp,
                     self.timestamp,
                     self.timestamp,
@@ -217,17 +229,10 @@ class PublicationScan(SimpleNamespace):
         return result
 
     def canceled_discovery_output(self, connection=None, *, attempt=1):
-        connection = self.connection if connection is None else connection
-        result = self.add_worker(connection, status="canceled", canonical=True)
-        output = result.parent
-        worker_id = output.parent.name
-        with connection:
-            connection.execute(
-                "UPDATE deep_scan_workers SET artifact_dir = ?, prompt_path = ?, "
-                "result_manifest_path = NULL, attempt = ? WHERE id = ?",
-                (str(output), str(output.parent / "prompt.md"), attempt, worker_id),
-            )
-        return worker_id, output
+        result = self.add_worker(
+            connection, status="canceled", canonical=True, attempt=attempt, register_result=False
+        )
+        return result.parent.parent.name, result.parent
 
     def finish(self, connection=None, *, terminal_reason="saturated"):
         return self.api["deep_scan"].finish_deep_scan(
@@ -284,7 +289,7 @@ def publication_scan(workbench_api, workbench_db, tmp_path, monkeypatch):
         ),
     )
 
-    def create(*, mode="deep", scope=".", paths=None):
+    def create(*, mode="deep", scope=".", paths=None, parent_has_findings=True):
         target = tmp_path / "target"
         target.mkdir()
         (target / "subdir").mkdir()
@@ -342,33 +347,28 @@ def publication_scan(workbench_api, workbench_db, tmp_path, monkeypatch):
             if mode == "deep"
             else "repository"
         )
-        write_completed_contract(
+        documents = make_draft_contract(
             scan_dir,
-            scan_id,
             target,
             include_paths=include_paths,
             relative_path="subdir/extract.py",
             coverage_mode=coverage_mode,
             inventory_strategy="scoped_path" if scope != "." else "repository",
         )
-        manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-        findings = json.loads((scan_dir / "findings.json").read_text())["findings"]
-        coverage = json.loads((scan_dir / "coverage.json").read_text())
+        findings = documents["findings"]["findings"]
+        coverage = documents["coverage"]
         if mode == "deep":
-            coverage.update(surfaces=[], explicitExclusions=[], deferred=[])
+            coverage["surfaces"] = []
         else:
             coverage["openQuestions"] = [{"question": "Which deployment controls apply?"}]
-        for field in ("documentType", "schemaVersion", "scanId"):
-            coverage.pop(field)
-        # Use the same draft format as the writer, before finalization adds metadata.
-        manifest = {"scan": {key: manifest["scan"][key] for key in ("target", "scope")}}
         findings[0]["severity"]["changeConditions"] = "Reassess if the upload route is removed."
         findings[0]["provenance"]["sourceFindings"] = [
             {"id": "review-1:candidate-1", "finding": {"summary": "Retained original wording."}}
         ]
+        (scan_dir / "report.md").write_text(FIXTURE_REPORT)
         for name, value in (
-            ("scan-manifest.json", manifest),
-            ("findings.json", {"findings": findings}),
+            ("scan-manifest.json", documents["manifest"]),
+            ("findings.json", {"findings": findings if parent_has_findings else []}),
             ("coverage.json", coverage),
         ):
             (scan_dir / name).write_text(json.dumps(value))
@@ -439,7 +439,7 @@ def finish_after_crashes(deadline_scan, tmp_path):
     def run():
         scan = deadline_scan
         database = tmp_path / "crash-recovery.db"
-        with sqlite3.connect(database) as connection:
+        with sqlite_transaction(database) as connection:
             scan.connection.backup(connection)
 
         inputs = versioned_files(scan.scan_dir / "artifacts" / "deep_discovery")
@@ -447,12 +447,12 @@ def finish_after_crashes(deadline_scan, tmp_path):
         for hash_seed in (1, 17):
             interrupt_finish_before_commit(database, scan, hash_seed)
             publications.append(publication())
-            with sqlite3.connect(database) as connection:
+            with sqlite_transaction(database) as connection:
                 status = connection.execute(
                     "SELECT status FROM deep_scan_runs WHERE scan_id = ?", (scan.scan_id,)
                 ).fetchone()[0]
                 assert status == "running"
-        with sqlite3.connect(database) as connection:
+        with sqlite_transaction(database) as connection:
             connection.row_factory = sqlite3.Row
             scan.finish(connection, terminal_reason="capped")
             completed = scan.complete(connection)

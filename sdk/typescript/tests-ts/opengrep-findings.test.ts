@@ -192,6 +192,19 @@ test("an oversized trace leaves the publishable traces at its source occurrence"
   expectTraces(local, report.results);
 });
 
+test("the projected snippet and the retained OpenGrep trace use the same snapshot", () => {
+  const input = opengrepJson();
+  let reads = 0;
+  Object.defineProperty(input.results[0]!.extra, "lines", {
+    get: () => `snippet ${++reads}`,
+  });
+  const { findings } = normalize(input, options);
+  expect(findings[0]!.evidence).toMatchObject({
+    details: { code: { snippet: "snippet 1" } },
+    source_data: { results: [{ extra: { lines: "snippet 1" } }] },
+  });
+});
+
 test("raw-only traces consume the space left by all independently publishable siblings", () => {
   const input = opengrepJson();
   const result = input.results[0]!;
@@ -201,6 +214,9 @@ test("raw-only traces consume the space left by all independently publishable si
     return trace;
   };
   const first = padded("a");
+  // Its standalone projection fits, but its description overflows once the
+  // other retained traces are attached. The second must represent the group.
+  first.extra.message = "A".repeat(30_000);
   const second = padded("b");
   const fits = structuredClone(result);
   fits.extra.message = "x".repeat(66_000);
@@ -210,6 +226,7 @@ test("raw-only traces consume the space left by all independently publishable si
   for (const position of [1, results.length]) {
     const output = normalize({ ...input, results }, options);
     expectTraces(output, [first, second, fits]);
+    expect(output.findings[0]!.evidence.description).toBe(second.extra.message);
     expect(output.excluded).toEqual([
       {
         position,

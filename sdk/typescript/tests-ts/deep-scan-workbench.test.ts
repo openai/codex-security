@@ -7,11 +7,15 @@ import { readReviewState } from "./support/review-state.js";
 import { afterEach, expect, test } from "bun:test";
 import { workbenchCommand as workbench } from "./support/workbench-command.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { fileURLToPath } from "node:url";
-import { importSource } from "../../../plugins/codex-security/mcp-app/tests/import-module.ts";
 import { runPython } from "./support/python-probe.js";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
 
+const { renderDiscoveryPrompt } = await import(
+  new URL(
+    "../../../plugins/codex-security/mcp-app/src/deep-scan/templates.ts",
+    import.meta.url,
+  ).href
+);
 const temporaryDirectories = createTemporaryDirectories(true);
 afterEach(temporaryDirectories.cleanup);
 const python = Bun.which("python3") ?? Bun.which("python") ?? "python3";
@@ -128,15 +132,6 @@ test.each([
         independentReviews: { active: 0, completed: 0, maximum: 40 },
       },
     });
-    const { renderDiscoveryPrompt } = await importSource(
-      fileURLToPath(
-        new URL(
-          "../../../plugins/codex-security/mcp-app/src/deep-scan/templates.ts",
-          import.meta.url,
-        ),
-      ),
-      { loader: { ".md": "text" } },
-    );
     const prompt = renderDiscoveryPrompt({
       ...deepScan,
       pluginRoot: PLUGIN_ROOT,

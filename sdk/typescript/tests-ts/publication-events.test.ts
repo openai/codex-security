@@ -3,20 +3,15 @@ import {
   collectPublicationEvents,
   resolvePublicationClaims,
 } from "../src/publication-events.js";
-import type { PreparedScanPublication } from "../src/publication.js";
+import type { PlannedLinearIssue } from "../src/publication.js";
 
-function publication(count = 1): PreparedScanPublication {
-  return {
-    scanId: "scan_example",
-    scanDirectory: "/synthetic/sealed-scan",
-    destination: {
-      type: "linear",
-      teamId: "team_example",
-      projectId: "project_example",
-    },
-    issues: Array.from({ length: count }, (_, index) => ({
-      findingId: `finding_${index}`,
-      occurrenceId: `occurrence_${index}`,
+function publication(count = 1): PlannedLinearIssue[] {
+  return Array.from({ length: count }, (_, index) => ({
+    findingId: `finding_${index}`,
+    occurrenceId: `occurrence_${index}`,
+    arguments: {
+      team: "team_example",
+      project: "project_example",
       title: `[Codex Security][HIGH] Finding ${index}`,
       description: [
         `**Finding ID:** finding_${index}`,
@@ -24,17 +19,15 @@ function publication(count = 1): PreparedScanPublication {
         `Description ${index}`,
       ].join("\n"),
       priority: 2,
-    })),
-  };
+    },
+  }));
 }
 
 function event(
-  prepared: PreparedScanPublication,
+  prepared: PlannedLinearIssue[],
   index = 0,
   overrides: Record<string, unknown> = {},
 ) {
-  const { title, description, priority } = prepared.issues[index]!;
-  const { teamId: team, projectId: project } = prepared.destination;
   return JSON.stringify({
     type: "item.completed",
     item: {
@@ -42,7 +35,7 @@ function event(
       server: "codex_apps",
       tool: "linear.save_issue",
       status: "completed",
-      arguments: { team, project, title, description, priority },
+      arguments: prepared[index]!.arguments,
       ...overrides,
     },
   });
@@ -187,19 +180,13 @@ test("collects only accepted Linear create events and retains duplicate calls in
 
 test("an unowned create and a create for the wrong team keep their claims", () => {
   const prepared = publication();
-  const issue = prepared.issues[0]!;
+  const issue = prepared[0]!;
   const unowned = event(prepared, 0, {
     arguments: { description: "No publication identity" },
     result: { identifier: id },
   });
   const wrongTeam = event(prepared, 0, {
-    arguments: {
-      team: "another",
-      project: prepared.destination.projectId,
-      title: issue.title,
-      description: issue.description,
-      priority: issue.priority,
-    },
+    arguments: { ...issue.arguments, team: "another" },
     result: { url },
   });
   const events = collectPublicationEvents(
@@ -255,18 +242,18 @@ test("failed events preserve possible creations and supply a fallback for missin
 
 test("matches unique exact arguments before incidental sibling identifiers", () => {
   const prepared = publication(2);
-  const first = prepared.issues[0]!;
-  const sibling = prepared.issues[1]!;
+  const first = prepared[0]!;
+  const sibling = prepared[1]!;
   const collect = () =>
     collectPublicationEvents(event(prepared), prepared, "missing");
 
-  first.description += `\nRepository text: ${sibling.findingId} ${sibling.occurrenceId}`;
+  first.arguments.description += `\nRepository text: ${sibling.findingId} ${sibling.occurrenceId}`;
   expect(collect()).toMatchObject([
     { ownerFindingId: first.findingId, argumentsValid: true },
   ]);
 
-  first.title = sibling.title;
-  first.description = sibling.description;
+  first.arguments.title = sibling.arguments.title;
+  first.arguments.description = sibling.arguments.description;
   expect(collect()).toMatchObject([
     { ownerFindingId: sibling.findingId, argumentsValid: true },
   ]);
@@ -274,13 +261,13 @@ test("matches unique exact arguments before incidental sibling identifiers", () 
 
 test("matches finding and occurrence identifiers only at token boundaries", () => {
   const prepared = publication(2);
-  const first = prepared.issues[0]!;
+  const first = prepared[0]!;
   function owner(description: string) {
     const line = event(prepared, 0, { arguments: { description } });
     const [call] = collectPublicationEvents(line, prepared, "missing");
     return call!.ownerFindingId;
   }
-  expect(owner(first.description)).toBe(first.findingId);
+  expect(owner(first.arguments.description)).toBe(first.findingId);
   for (const description of [
     first.findingId,
     first.occurrenceId,
