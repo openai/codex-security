@@ -42,5 +42,7 @@ jobs:
           shellcheck .github/scripts/*.sh docker/verify-container-{compose,entrypoint}.sh github-action/scripts/setup-ubuntu-sandbox.sh
       - name: Test release progress reporting
         run: node --test .github/scripts/test_release_progress.mjs
+      - name: Test npm archive inspection with local fixtures
+        run: python3 -B -m unittest discover -s .github/scripts -p test_compare_npm_capabilities.py
       - name: Check workflow security
         run: zizmor --offline --strict-collection --min-severity medium --format github --config .github/zizmor.yml .github
