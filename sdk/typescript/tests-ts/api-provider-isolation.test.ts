@@ -1104,6 +1104,7 @@ test("standard scans do not require Deep Scan plugin capabilities", async () => 
 });
 
 test.each([
+  ["profile", "gateway"],
   ["root", "openai"],
   ["profile", "openai"],
   ["root", "openrouter"],
@@ -1127,7 +1128,9 @@ test.each([
             model_provider: provider,
             model_providers: {
               [provider]: {
-                ...OPENROUTER_CODEX_PROVIDER,
+                ...(provider === "gateway"
+                  ? { name: "Gateway", auth: { command: "synthetic-auth" } }
+                  : OPENROUTER_CODEX_PROVIDER),
                 base_url: endpoint,
                 query_params: { version: "preview" },
               },
@@ -1135,6 +1138,7 @@ test.each([
           };
     const environment = {
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
+      STANDARD_COMPUTE_API_KEY: "synthetic-command-key",
       OPENAI_API_KEY: "synthetic-openai-key",
       OPENROUTER_API_KEY: "synthetic-openrouter-key",
     };
@@ -1170,6 +1174,13 @@ test.each([
               ),
             );
             const runtime = worker["worker_runtime"] as JsonObject;
+            const key = "STANDARD_COMPUTE_API_KEY";
+            const expected =
+              provider === "gateway" ? environment[key] : undefined;
+            expect(options.env![key]).toBe(expected);
+            expect(
+              (runtime["environment"] as JsonObject | undefined)?.[key],
+            ).toBe(expected);
             const profile = runtime["native_profile"];
             const providerConfig =
               typeof profile === "string"

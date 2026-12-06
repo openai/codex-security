@@ -7030,7 +7030,7 @@ function withoutProviderKey<Value>(
   return child;
 }
 
-/** Only a selected native table can request the opt-in credential. */
+/** Only the selected provider can request the opt-in credential. */
 export function standardComputeEnvironment<Value>(
   environment: Record<string, Value>,
   config?: JsonObject,
@@ -7731,6 +7731,8 @@ function providerCredentialNames(table: unknown): string[] {
   if (!isRecord(table)) return [];
   const headers = table["env_http_headers"];
   return [
+    // Native auth commands can read the ambient key without declaring env_key.
+    ...(table["auth"] != null ? [STANDARD_COMPUTE_CODEX_PROVIDER.env_key] : []),
     table["env_key"],
     ...(isRecord(headers) ? Object.values(headers) : []),
   ].filter((name): name is string => typeof name === "string");

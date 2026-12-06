@@ -1041,7 +1041,6 @@ describe("semantic scan comparison", () => {
         model_providers: {
           gateway: {
             auth: { command: "synthetic-command" },
-            env_http_headers: { "X-Provider-Key": key },
           },
         },
       },
