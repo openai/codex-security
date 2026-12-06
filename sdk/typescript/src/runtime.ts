@@ -1303,13 +1303,8 @@ export async function validateOutputDir(
       outputDirectory,
       validateTraversalLink,
     );
-    const metadata = await lstat(path).catch(nullIfMissingFileError);
-    if (metadata !== null) {
-      if (!metadata.isDirectory()) {
-        throw new OutputDirectoryError(
-          `Scan output is not a directory: ${path}`,
-        );
-      }
+    const { directory, metadata } = await nearestOutputDirectory(path);
+    if (directory === path) {
       if (!archiveExisting && (await readdir(path)).length !== 0) {
         throw new OutputDirectoryNotEmptyError(path);
       }
@@ -1319,28 +1314,48 @@ export async function validateOutputDir(
       return canonical;
     }
 
-    for (const parent of pathAncestors(dirname(path))) {
-      try {
-        if ((await stat(parent)).isDirectory()) {
-          const canonical = resolve(
-            await realpath(parent),
-            relative(parent, path),
-          );
-          requireModelSafeOutputDir(canonical);
-          await requireSecureOutputAncestry(canonical);
-          return canonical;
-        }
-        break;
-      } catch (error) {
-        if (nodeErrorCode(error) !== "ENOENT") throw error;
-      }
-    }
-    throw new OutputDirectoryError(
-      `Unable to create scan output directory: ${path}`,
+    const canonical = resolve(
+      await realpath(directory),
+      relative(directory, path),
     );
+    requireModelSafeOutputDir(canonical);
+    await requireSecureOutputAncestry(canonical);
+    return canonical;
   } catch (error) {
     throw outputInspectionError(outputDirectory, error);
   }
+}
+
+async function nearestOutputDirectory(path: string) {
+  let blocked: unknown;
+  for (const directory of pathAncestors(path)) {
+    let metadata: Stats;
+    try {
+      metadata = await (directory === path
+        ? lstat(directory)
+        : stat(directory));
+    } catch (error) {
+      // A file above the requested path can yield ENOENT or ENOTDIR.
+      const code = nodeErrorCode(error);
+      if (code === "ENOTDIR") blocked ??= error;
+      else if (code !== "ENOENT") throw error;
+      continue;
+    }
+    if (!metadata.isDirectory()) {
+      const label = directory === path ? "Scan output" : "Scan output parent";
+      throw new OutputDirectoryError(
+        `${label} is not a directory: ${directory}`,
+        {
+          cause: blocked,
+        },
+      );
+    }
+    if (blocked) throw blocked;
+    return { directory, metadata };
+  }
+  throw new OutputDirectoryError(
+    `Unable to create scan output directory: ${path}`,
+  );
 }
 
 function outputInspectionError(

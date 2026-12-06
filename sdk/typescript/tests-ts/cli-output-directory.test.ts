@@ -32,6 +32,22 @@ async function scanFixture() {
 }
 
 describe("CLI output directory permissions", () => {
+  test("identifies the file blocking a nested output directory", async () => {
+    const { repository, output, deps } = await scanFixture();
+    await writeFile(output, "existing file");
+    const requested = join(output, "team", "scan");
+    const cli = createCliTest(main);
+    expect(
+      await cli.runCli(
+        ["scan", repository, "--dry-run", "--output-dir", requested],
+        deps,
+      ),
+    ).not.toBe(0);
+    expect(cli.stderr.text()).toContain(
+      `Scan output parent is not a directory: ${output}\n`,
+    );
+  });
+
   test.skipIf(process.platform === "win32")(
     "preflights a caller-owned output directory without changing its permissions",
     async () => {
