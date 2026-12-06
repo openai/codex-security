@@ -87,13 +87,15 @@ test.each([
   ["YARN", "1.2.3-rc.x.1", "workspace:1.2.3"],
   ["CARGO", "1.2.3", "1.2"],
   ["JAR", "1.3", "1.+"],
+  ["POM", "1.2.3", "NotAvailable"],
+  ["JAR", "NotAvailable", "NotAvailable"],
   ["POM", "First.RELEASE", "RELEASE"],
   ["JAR", "First.RELEASE", "latest.integration"],
   ["PYTHONPKG", "1.0+linux.x.1", "1.x"],
   ["PYTHONPKG", "1!2.3rc1+lab", ">=1.2"],
   ["OS", "1:2.3~rc1-4", "~1.2.3"],
 ])(
-  "keeps exact %s version %s and drops selector %s",
+  "keeps exact %s version %s and omits unavailable fix %s",
   (packageManager, version, fixedInVersion) => {
     const finding = inspectorPackageFinding();
     Object.assign(finding.packageVulnerabilityDetails.vulnerablePackages[0]!, {
