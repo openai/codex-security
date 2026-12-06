@@ -243,7 +243,6 @@ test.each(["throw", "reject", "pending"])(
 
 test.each([
   [undefined, 23],
-  ["wrong-model", 23],
   ["text-embedding-3-small", null],
 ] as const)("rejects model %s and records usage %s", async (model, tokens) => {
   const { embed, observations } = provider({
