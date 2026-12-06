@@ -26,7 +26,6 @@ from finalize_scan_contract import (
     _read_saved_threat_model,
     _read_scan_local_json,
     _read_scan_local_json_bytes,
-    _read_sealed_scan,
     _recover_unsealed_coverage,
     _recover_unsealed_findings,
     _remove_scan_local_file_if_exists,
@@ -35,6 +34,7 @@ from finalize_scan_contract import (
     finalize_scan,
     manifest_is_sealed,
     open_scan_local_file_descriptor,
+    read_report_recovery_inputs,
     write_scan_local_bytes,
     write_threat_model_projection_if_possible,
 )
@@ -234,7 +234,7 @@ def _saved_results_need_publication(db: Any, connection: Any, scan: Any) -> bool
         else:
             return False
         db.require_recorded_manifest_digest(scan, scan_dir)
-        manifest, _, coverage, _ = _read_sealed_scan(scan_dir, None, "report recovery")
+        manifest, coverage = read_report_recovery_inputs(scan_dir)
         db.verify_manifest_binding(scan, manifest)
         if coverage["mode"] != db.expected_coverage_mode(scan):
             return False

@@ -54,6 +54,37 @@ def test_failed_scan_offers_recovery_when_only_markdown_is_missing(
     assert scan.scan_row()["status"] == "failed"
 
 
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("kind", ["writeup", "hardening"])
+def test_report_recovery_requires_linked_file(publication_scan, kind):
+    scan = publication_scan(mode="standard")
+    if kind == "writeup":
+        link = "findings/example/example.md"
+        path = scan.scan_dir / "findings.json"
+        document = json.loads(path.read_text())
+        document["findings"][0]["writeup"] = {"reportPath": link}
+    else:
+        link = "hardening/hardening.md"
+        path = scan.scan_dir / "scan-manifest.json"
+        document = json.loads(path.read_text())
+        document["scan"]["hardening"] = {"portfolioPath": link}
+    path.write_text(json.dumps(document))
+    linked_file = scan.scan_dir / link
+    linked_file.parent.mkdir(parents=True, exist_ok=True)
+    linked_file.write_text("Details")
+    scan.fail()
+    report = scan.scan_dir / "report.md"
+    assert link in report.read_text(encoding="utf-8")
+    report.unlink()
+    linked_file.unlink()
+
+    assert not scan.needs_recovery()
+    assert not report.exists()
+    linked_file.write_text("Details")
+    assert scan.needs_recovery()
+    assert scan.recover()["reportAvailable"]
+
+
 @pytest.mark.parametrize(
     ("label", "error"),
     [

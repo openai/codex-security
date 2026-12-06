@@ -2743,6 +2743,14 @@ def _read_sealed_artifacts(
     return findings, coverage, contents[scan["findingsRef"]]
 
 
+def read_report_recovery_inputs(scan_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Check the seal and linked files needed to regenerate a missing Markdown report."""
+    manifest, findings, coverage, _ = _read_sealed_scan(scan_dir, None, "report recovery")
+    _require_hardening_portfolio_file(scan_dir, manifest["scan"])
+    _prepare_derived_writeups(scan_dir, findings)
+    return manifest, coverage
+
+
 def _read_sealed_scan(
     scan_dir: Path, schema_dir: Path | None, required_for: str
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], bytes]:
