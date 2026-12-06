@@ -51,14 +51,10 @@ test("failed synthesis retains completed searches and its reason when another an
       },
     },
   );
-  expect(output.status).toBe("blocked");
-  expect(output.reason).toBe(reason);
-  expect(output.vulnerabilities[0]!.analyses[0]!.coverage!.searches).toEqual([
-    search,
-  ]);
   const model = prepareDependencyReport(output);
-  expect(model.sections[0]!.blocked?.reason).toBe(reason);
-  expect(summarizeDependencyReport(model)).toContain(reason);
+  expect(summarizeDependencyReport(model)).toContain(
+    "Investigation blocked · " + reason,
+  );
   await using dir = await scopedTemporaryDirectory("blocked-search-");
   for (const format of ["md", "json"] as const) {
     const path = join(dir.path, "report." + format);

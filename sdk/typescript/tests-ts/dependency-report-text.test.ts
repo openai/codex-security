@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 import {
-  renderDependencyReportMarkdown,
   renderPreparedDependencyReportMarkdown,
   summarizeDependencyReport,
 } from "../src/exploitability/report/text.js";
@@ -42,7 +41,7 @@ test("Markdown retains repository and stack searches separately from report limi
     source: "Checkout trace graph",
     tool: "trace_codex_security_code",
     scope: ["searched=lib/__init__.py", "C:\\sample\\trace`copy.ts"],
-    startedAt: null,
+    startedAt: "2099-02-01T00:30:00Z",
     finishedAt: "2099-02-01T01:00:00Z",
     result: "unknown" as const,
     completeness: "partial" as const,
@@ -63,16 +62,16 @@ test("Markdown retains repository and stack searches separately from report limi
           ...search,
           source: "Stack capture",
           tool: "find_stack",
-          scope: [],
           result: "no_match",
           completeness: "complete",
           details: [stackDetail],
-          evidenceReferences: [],
         },
       ],
     },
   });
-  const markdown = renderDependencyReportMarkdown(raw);
+  const markdown = renderPreparedDependencyReportMarkdown(
+    prepareDependencyReport(raw),
+  );
   const searches = markdown
     .split(/^#{1,6} /mu)
     .find((s) => s.includes(stackDetail));
@@ -81,6 +80,8 @@ test("Markdown retains repository and stack searches separately from report limi
   expect(searches).toContain("`searched=lib/__init__.py`");
   expect(searches).toContain("``C:\\sample\\trace`copy.ts``");
   expect(searches).toContain("`receipt:lookup`");
+  expect(searches).toContain(search.startedAt);
+  expect(searches).toContain(search.finishedAt);
   expect(searches).toContain(search.result);
   expect(searches).toContain(search.completeness);
   expect(searches).not.toContain(limitation);
