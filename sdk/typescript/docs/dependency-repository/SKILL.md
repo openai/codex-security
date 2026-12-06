@@ -13,6 +13,8 @@ Honor explicit `callerScope` boundaries and label supplied assumptions. A scope 
 
 ## Shared evidence
 
+For npm, follow the consuming package to its resolved lock entry. A literal `*` or empty request can select a locked prerelease such as `2.0.0-beta.3`. Cite that version and check other requests under their own range rules.
+
 When a conclusion depends on a Git copy, cite evidence linking it to `gitRepository`. A matching package or directory name alone cannot establish that link.
 
 Keep the selected version when the input to a known sink is uncertain. If the path ends at another service whose copy is unknown, cite the handoff, end the trace with a gap, omit the sink and report version null.
