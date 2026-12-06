@@ -97,18 +97,20 @@ def stopped_coverage(stop_scan):
 
 
 @pytest.mark.parametrize(
-    ("has_head", "newer_parent", "provenance_attempt"),
+    ("has_head", "newer_parent", "provenance_attempt", "review_attempt"),
     [
-        (False, True, 1),
-        (False, False, 1),
-        (True, True, 1),
-        (True, False, 1),
-        (False, True, True),
-        (True, True, 1.0),
+        (False, True, 1, 1),
+        (False, False, 1, 1),
+        (True, True, 1, 1),
+        (True, False, 1, 1),
+        pytest.param(False, True, True, 1, id="boolean-provenance"),
+        pytest.param(True, True, 1.0, 1, id="float-provenance"),
+        pytest.param(False, True, 1, True, id="boolean-review"),
+        pytest.param(True, True, 1, 1.0, id="float-review"),
     ],
 )
 def test_parent_candidate_outcome_compares_headless_worker_chronology(
-    publication_scan, stopped_coverage, has_head, newer_parent, provenance_attempt
+    publication_scan, stopped_coverage, has_head, newer_parent, provenance_attempt, review_attempt
 ):
     scan = publication_scan()
     result = scan.add_worker()
@@ -140,7 +142,7 @@ def test_parent_candidate_outcome_compares_headless_worker_chronology(
         scan,
         mtime_ns=400 if newer_parent else 200,
         surfaces=[rejection],
-        reviews=[partial_review(worker_id, provenance_attempt)],
+        reviews=[partial_review(worker_id, review_attempt)],
     )
     coverage = stopped_coverage(scan)
     pending = [row for row in coverage["deferred"] if row.get("reason") == task["reason"]]
