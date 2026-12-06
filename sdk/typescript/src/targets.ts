@@ -996,24 +996,30 @@ export async function gitOutput(
     signal,
   );
   throwIfAborted(signal);
+  const remoteUrl = args[0] === "remote" && args[1] === "get-url";
   const { stdout } = await execFile(
     command.executable,
     ["-c", "core.fsmonitor=false", "-C", workingDirectory, ...args],
     {
-      encoding,
+      encoding: remoteUrl ? "buffer" : encoding,
       signal,
       env: { ...command.environment, ...environment },
       maxBuffer: Infinity,
     },
   );
-  if (typeof stdout !== "string") return stdout;
+  if (encoding === "buffer") return stdout;
+  if (Buffer.isBuffer(stdout) && !isUtf8(stdout))
+    throw new Error(
+      "Configure a valid UTF-8 Git fetch URL before binding this checkout.",
+    );
   // Git writes remote URLs to binary stdout even on Windows. Only the final LF
   // is a delimiter; a preceding CR belongs to the configured URL.
-  const remoteUrl = args[0] === "remote" && args[1] === "get-url";
-  return stdout.replace(
-    process.platform === "win32" && !remoteUrl ? /\r?\n$/u : /\n$/u,
-    "",
-  );
+  return stdout
+    .toString()
+    .replace(
+      process.platform === "win32" && !remoteUrl ? /\r?\n$/u : /\n$/u,
+      "",
+    );
 }
 
 function unavailableGitMarkerPath(

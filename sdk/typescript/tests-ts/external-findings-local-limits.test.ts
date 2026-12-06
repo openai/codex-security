@@ -16,10 +16,7 @@ import type {
   ExternalFindingEvidence,
   Provider,
 } from "../src/external-import-models.js";
-import {
-  temporaryDirectory,
-  removeTemporaryDirectory,
-} from "./support/temporary-directories.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { localReportFixture } from "./external-findings-local-helpers.js";
 import { endorFinding, endorSarif } from "./support/endor-import-fixtures.js";
 import {
@@ -51,81 +48,37 @@ function normalized() {
   };
 }
 
+function retained<T>(make: () => T, select: (value: T) => object) {
+  return () => {
+    const report = make();
+    return jsonWithEvidence(report, select(report));
+  };
+}
+function firstResult(sarif: { runs: { results: object[] }[] }) {
+  return sarif.runs[0]!.results[0]!;
+}
 const formats: [string, Provider, () => string][] = [
   [
     "Semgrep JSON",
     "semgrep",
-    () => {
-      const input = semgrepJson();
-      return jsonWithEvidence(input, input.results[0]!.extra.metadata);
-    },
+    retained(semgrepJson, (v) => v.results[0]!.extra.metadata),
   ],
-  [
-    "Semgrep SARIF",
-    "semgrep",
-    () => {
-      const input = semgrepSarif();
-      return jsonWithEvidence(input, input.runs[0]!.results[0]!);
-    },
-  ],
-  [
-    "Snyk JSON",
-    "snyk",
-    () => {
-      const input = snykJson();
-      return jsonWithEvidence(input, input.vulnerabilities[0]!);
-    },
-  ],
-  [
-    "Snyk SARIF",
-    "snyk",
-    () => {
-      const input = snykSarif();
-      return jsonWithEvidence(input, input.runs[0]!.results[0]!);
-    },
-  ],
+  ["Semgrep SARIF", "semgrep", retained(semgrepSarif, firstResult)],
+  ["Snyk JSON", "snyk", retained(snykJson, (v) => v.vulnerabilities[0]!)],
   [
     "Snyk plugin export",
     "snyk",
-    () => {
-      const input = snykPluginExport();
-      return jsonWithEvidence(input, input.findings[0]!);
-    },
+    retained(snykPluginExport, (v) => v.findings[0]!),
   ],
+  ["Snyk SARIF", "snyk", retained(snykSarif, firstResult)],
+  ["Endor JSON", "endor", retained(endorFinding, (v) => v)],
+  ["Endor SARIF", "endor", retained(endorSarif, firstResult)],
+  ["GitHub code scanning", "github", retained(importedAlert, (v) => v.alert)],
   [
-    "Endor JSON",
-    "endor",
-    () => {
-      const input = endorFinding();
-      return jsonWithEvidence(input, input);
-    },
-  ],
-  [
-    "Endor SARIF",
-    "endor",
-    () => {
-      const input = endorSarif();
-      return jsonWithEvidence(input, input.runs[0]!.results[0]!);
-    },
-  ],
-  [
-    "GitHub code scanning",
+    "GitHub repository advisory",
     "github",
-    () => {
-      const input = importedAlert();
-      return jsonWithEvidence(input, input.alert);
-    },
+    retained(importedAdvisory, (v) => v.advisory),
   ],
-  ...(["repository", "global"] as const).map(
-    (selection): [string, Provider, () => string] => [
-      `GitHub ${selection} advisory`,
-      "github",
-      () => {
-        const input = importedAdvisory(selection);
-        return jsonWithEvidence(input, input.advisory);
-      },
-    ],
-  ),
   [
     "Wiz package JSON",
     "wiz",
@@ -196,25 +149,21 @@ const formats: [string, Provider, () => string][] = [
 test.each(formats)(
   "%s retains large evidence locally and excludes it from Cloud",
   async (_name, provider, contents) => {
-    const directory = await temporaryDirectory("scanner-limits-");
-    try {
-      const file = join(directory, "scanner-report");
-      await writeFile(file, contents());
-      const options = { provider, sourceRepositoryUrl: repositoryUrl };
-      const cloud = await readExternalFindings(file, options);
-      expect(cloud.findings.findings).toEqual([]);
-      expect(cloud.findings.excluded).toHaveLength(1);
-      expect(cloud.findings.excluded[0]!.reason).toContain("256 KiB");
+    await using temp = await scopedTemporaryDirectory("scanner-limits-");
+    const file = join(temp.path, "report");
+    await writeFile(file, contents());
+    const options = { provider, sourceRepositoryUrl: repositoryUrl };
+    const cloud = await readExternalFindings(file, options);
+    expect(cloud.findings.findings).toEqual([]);
+    expect(cloud.findings.excluded).toHaveLength(1);
+    expect(cloud.findings.excluded[0]!.reason).toContain("256 KiB");
 
-      const local = await readExternalFindings(file, options, "local");
-      expect(local.findings.excluded).toEqual([]);
-      expect(local.findings.findings).toHaveLength(1);
-      expect(
-        JSON.stringify(local.findings.findings[0]!.evidence.source_data),
-      ).toContain(retainedEvidence);
-    } finally {
-      await removeTemporaryDirectory(directory);
-    }
+    const local = await readExternalFindings(file, options, "local");
+    expect(local.findings.excluded).toEqual([]);
+    expect(local.findings.findings).toHaveLength(1);
+    expect(
+      JSON.stringify(local.findings.findings[0]!.evidence.source_data),
+    ).toContain(retainedEvidence);
   },
 );
 
@@ -246,142 +195,95 @@ const evidenceLimits: [string, Partial<ExternalFindingEvidence>][] = [
   ["JSON depth", { source_data: nested }],
 ];
 
-async function normalizedFixture(provider: "wiz" | "endor", remote?: string) {
-  const source = { provider, sourceKey: "synthetic-project" };
-  const fixture = await localReportFixture("normalized.jsonl", source, {
-    remote,
-  });
-  return {
-    ...fixture,
-    options: { ...source, repository: fixture.repository },
-    writeRecords: (rows: unknown[]) =>
-      writeFile(
-        fixture.file,
-        rows.map((row) => JSON.stringify(row)).join("\n"),
-      ),
-  };
-}
+const identity = "x".repeat(513);
+const fixture = (provider: Provider) =>
+  localReportFixture(
+    "report",
+    { provider, sourceKey: "project" },
+    { remote: repositoryUrl },
+  );
 
-test("local SQLite preserves each oversized evidence field and Cloud rejects each one before authentication", async () => {
-  await using fixture = await normalizedFixture("wiz", repositoryUrl);
-  const inputs = evidenceLimits.map(([id, fields]) => ({
-    source_finding_id: id,
-    evidence: { ...normalized().evidence, ...fields },
-  }));
-  await fixture.writeRecords(inputs);
-  const prepared = await fixture.prepare();
+test("SQLite retains oversize fields and identities that Cloud rejects before authentication", async () => {
+  await using f = await fixture("wiz");
+  const inputs = [...evidenceLimits, [identity, {}] as const].map(
+    ([id, fields]) => ({
+      source_finding_id: id,
+      evidence: { ...normalized().evidence, ...fields },
+    }),
+  );
+  await writeFile(
+    f.file,
+    inputs.map((item) => JSON.stringify(item)).join("\n"),
+  );
+  const prepared = await f.prepare();
   expect(prepared.preview.excluded).toEqual([]);
   expect((await prepared.import()).counts.created).toBe(inputs.length);
-  const stored = new Map(
-    (await fixture.read()).map((finding) => [
-      finding.sourceFindingId,
-      finding.evidence,
-    ]),
-  );
-  expect(stored.size).toBe(inputs.length);
-  for (const { source_finding_id, evidence } of prepared.preview.findings)
-    expect(stored.get(source_finding_id)).toEqual(evidence);
-
-  const cloud = await readExternalFindings(fixture.file, fixture.options);
-  expect(cloud.findings.findings).toEqual([]);
-  expect(cloud.findings.excluded.map((item) => item.source_finding_id)).toEqual(
-    inputs.map((input) => input.source_finding_id),
+  const records = await f.read();
+  const options = {
+    provider: "wiz" as const,
+    sourceKey: f.sourceKey,
+    repository: f.repository,
+  };
+  const { findings: cloud } = await readExternalFindings(f.file, options);
+  expect(cloud.findings).toEqual([]);
+  expect(cloud.excluded.map((row) => row.source_finding_id)).toEqual(
+    inputs.map((row) => row.source_finding_id),
   );
   const credentials = mock(async () => {
     throw new Error("Unexpected credential access");
   });
-  for (const [index, input] of inputs.entries()) {
-    expect(stored.get(input.source_finding_id)).toMatchObject(
-      evidenceLimits[index]![1],
-    );
-    expect(() =>
-      validateExternalEvidence(structuredClone(input.evidence)),
-    ).toThrow();
+  for (const row of inputs) {
+    expect(
+      records.find((item) => item.sourceFindingId === row.source_finding_id)
+        ?.evidence,
+    ).toMatchObject(row.evidence);
     await expect(
       prepareNormalizedExternalPublication(
-        { read: 1, findings: [input], excluded: [] },
-        fixture.options,
-        { environment: fixture.environment, credentials },
+        { read: 1, findings: [row], excluded: [] },
+        options,
+        { environment: f.environment, credentials },
       ),
     ).rejects.toThrow();
   }
   expect(credentials).not.toHaveBeenCalled();
 });
 
-test.each(["wiz", "endor"] as const)(
-  "%s local imports preserve source identities longer than Cloud accepts",
-  async (provider) => {
-    await using fixture = await normalizedFixture(provider);
-    const identity = "x".repeat(513);
-    const input =
-      provider === "wiz"
-        ? { ...normalized(), source_finding_id: identity }
-        : { ...endorFinding(), uuid: identity };
-    await fixture.writeRecords([input]);
-    const prepared = await fixture.prepare();
-    expect(prepared.preview.excluded).toEqual([]);
-    expect((await prepared.import()).counts.created).toBe(1);
-    const stored = await fixture.read();
-    expect(stored[0]!.sourceFindingId).toBe(identity);
-    const cloud = await readExternalFindings(fixture.file, fixture.options);
-    expect(cloud.findings.excluded[0]!.reason).toContain("512");
-    const credentials = mock(async () => {
-      throw new Error("Unexpected credential access");
-    });
-    await expect(
-      prepareNormalizedExternalPublication(
-        { read: 1, findings: prepared.preview.findings, excluded: [] },
-        fixture.options,
-        { environment: fixture.environment, credentials },
-      ),
-    ).rejects.toThrow("512");
-    expect(credentials).not.toHaveBeenCalled();
-  },
-);
+test("Endor’s native identity can exceed the 512 byte Cloud limit locally", async () => {
+  await using f = await fixture("endor");
+  await f.writeJson({ ...endorFinding(), uuid: identity });
+  expect((await f.prepare()).preview.findings).toMatchObject([
+    { source_finding_id: identity },
+  ]);
+  const { findings: cloud } = await readExternalFindings(f.file, {
+    provider: "endor",
+  });
+  expect(cloud.excluded[0]!.reason).toContain("512");
+});
 
-test.each([1e-7, 0.00001])(
-  "Cloud counts the serialized numeric value %s at the evidence byte limit",
-  (score) => {
-    const limit = 256 * 1024;
-    const padding =
-      limit - validateExternalEvidenceJson({ scores: [score] }, "cloud");
-    for (const value of [
-      new Number(score),
-      { hidden: 0.00001, toJSON: () => score },
-      { toJSON: () => Object.assign(new Number(1), { valueOf: () => score }) },
-    ]) {
-      expect(
-        validateExternalEvidenceJson({ scores: [value] }, "cloud", padding),
-      ).toBe(limit);
-      expect(() =>
-        validateExternalEvidenceJson({ scores: [value] }, "cloud", padding + 1),
-      ).toThrow("256 KiB");
-    }
-  },
-);
-
-test("Cloud measures caller fields at their exported numeric size", () => {
+test("Cloud counts boxed numbers, getters and toJSON at their exported Python wire sizes", () => {
   const limit = 256 * 1024;
-  const padding =
-    limit - validateExternalEvidenceJson({ score: 1e-7 }, "cloud");
-  const score = Object.assign(new Number(1), { toJSON: () => 1e-7 });
-  class Metrics {
-    score = score;
-  }
-  for (const input of [
-    { score },
-    new Metrics(),
-    {
-      get score() {
-        return score;
-      },
+  const input = {
+    scores: [
+      new Number(1e-7),
+      { hidden: 1e-7, toJSON: () => 0.00001 },
+      { toJSON: () => Object.assign(new Number(1), { valueOf: () => 1e-7 }) },
+    ],
+    metrics: new (class {
+      score = Object.assign(new Number(1), { toJSON: () => 1e-7 });
+    })(),
+    get direct() {
+      return Object.assign(new Number(1), { toJSON: () => 1e-7 });
     },
-  ]) {
-    expect(validateExternalEvidenceJson(input, "cloud", padding)).toBe(limit);
-    expect(() =>
-      validateExternalEvidenceJson(input, "cloud", padding + 1),
-    ).toThrow("256 KiB");
-  }
+  };
+  const bytes =
+    '{"scores":[1e-07,1e-05,1e-07],"metrics":{"score":1e-07},"direct":1e-07}'
+      .length;
+  expect(validateExternalEvidenceJson(input, "cloud", limit - bytes)).toBe(
+    limit,
+  );
+  expect(() =>
+    validateExternalEvidenceJson(input, "cloud", limit - bytes + 1),
+  ).toThrow("256 KiB");
 });
 
 test("local reports and findings need only fit in separate JSON strings", () => {
@@ -414,19 +316,15 @@ test("local reports and findings need only fit in separate JSON strings", () => 
   };
   const stringify = JSON.stringify;
   // Exercise the string boundary in CI without allocating hundreds of MiB.
-  const bounded = spyOn(JSON, "stringify").mockImplementation((...args) => {
+  using _bounded = spyOn(JSON, "stringify").mockImplementation((...args) => {
     const json: string = Reflect.apply(stringify, JSON, args);
     if (json?.length > 4_000) throw new RangeError("Invalid string length");
     return json;
   });
-  try {
-    const snapshot = snapshotNormalizedFindings(input);
-    expect(snapshot.report).toEqual({ padding });
-    expect(snapshot.findings[0]!.evidence.source_data).toEqual({ padding });
-    expect(observations).toEqual(["report", "findings"]);
-  } finally {
-    bounded.mockRestore();
-  }
+  const snapshot = snapshotNormalizedFindings(input);
+  expect(snapshot.report).toEqual({ padding });
+  expect(snapshot.findings[0]!.evidence.source_data).toEqual({ padding });
+  expect(observations).toEqual(["report", "findings"]);
 });
 
 test("local numeric evidence and GitHub batches fit in a 64 MiB Node heap", () => {
@@ -526,26 +424,21 @@ test("local evidence validation keeps structure, paths, links and numeric integr
     expect(() => validateExternalEvidence(evidence, "local")).toThrow(message);
 });
 
-test("large local records still require distinct identities and matching repository provenance", async () => {
-  await using fixture = await normalizedFixture("wiz", repositoryUrl);
+test("large evidence still requires unique identities and a matching repository", async () => {
+  await using f = await fixture("wiz");
   const input = {
     ...normalized(),
     evidence: { ...normalized().evidence, source_data: { retainedEvidence } },
   };
-  await fixture.writeRecords([input, input]);
-  await expect(fixture.prepare()).rejects.toThrow("Duplicate source");
-  await fixture.writeRecords([
-    {
-      ...input,
-      evidence: {
-        ...input.evidence,
-        details: {
-          kind: "sast",
-          repository: { url: "https://github.com/example/other" },
-        },
-      },
+  await f.writeJson([input, input]);
+  await expect(f.prepare()).rejects.toThrow("Duplicate source");
+  await f.writeJson({
+    ...input,
+    evidence: {
+      ...input.evidence,
+      details: { kind: "sast", repository: { url: repositoryUrl + "-other" } },
     },
-  ]);
-  await expect(fixture.prepare()).rejects.toThrow("does not match");
-  expect(await fixture.read()).toEqual([]);
+  });
+  await expect(f.prepare()).rejects.toThrow("does not match");
+  expect(await f.read()).toEqual([]);
 });

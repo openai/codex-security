@@ -208,7 +208,7 @@ function readSelection(
     throw new Error(
       "Veracode HAL links must identify the same origin and findings application.",
     );
-  const query = url.searchParams;
+  const query = new URLSearchParams(url.search);
   const check = compileRowSelection(query);
   // Collection self links may omit pagination. Navigation uses the API defaults.
   for (const [key, expected, defaultValue] of [
@@ -421,33 +421,32 @@ function compileRowSelection(query: URLSearchParams) {
 }
 
 function readReport(input: unknown) {
-  let selection: ReturnType<typeof readPage> | undefined;
-  const pages = (Array.isArray(input) ? input : [input])
-    .map((value) => {
-      const page = readPage(value);
-      // Equal canonical filters and application URLs imply the same row checks.
-      selection ??= page;
-      const matchesSelection =
-        page.total === selection.total &&
-        page.size === selection.size &&
-        page.scope.applicationUrl === selection.scope.applicationUrl &&
-        page.filter === selection.filter;
-      return { number: page.number, rows: page.rows, matchesSelection };
-    })
-    .sort((left, right) => left.number - right.number);
-  if (
-    !selection ||
-    pages.length !== Math.max(1, selection.pages) ||
-    pages.some((page, index) => page.number !== index || !page.matchesSelection)
-  )
-    throw new Error(
-      "Supply every Veracode page exactly once with stable totals, selection, origin and application context.",
-    );
-  const { scope, check } = selection;
+  const inputs = Array.isArray(input) ? input : [input];
+  const invalidPages =
+    "Supply every Veracode page exactly once with stable totals, selection, origin and application context.";
+  if (!inputs.length) throw new Error(invalidPages);
+  const selection = readPage(inputs[0]);
+  if (inputs.length !== Math.max(1, selection.pages))
+    throw new Error(invalidPages);
+  const { scope, check, total, size, filter } = selection;
+  const pages: unknown[][] = [];
+  pages[selection.number] = selection.rows;
+  for (let index = 1; index < inputs.length; index++) {
+    const page = readPage(inputs[index]);
+    if (
+      page.total !== total ||
+      page.size !== size ||
+      page.scope.applicationUrl !== scope.applicationUrl ||
+      page.filter !== filter ||
+      pages[page.number]
+    )
+      throw new Error(invalidPages);
+    pages[page.number] = page.rows;
+  }
   const seen = new Set<string>();
   const rows: Record<string, unknown>[] = [];
   for (const page of pages) {
-    for (const value of page.rows) {
+    for (const value of page) {
       const row = record(value, "Veracode finding");
       requireApplication(row, scope);
       check(row);

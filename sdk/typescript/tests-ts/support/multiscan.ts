@@ -59,6 +59,10 @@ export async function repository(
     `export const name = "${name}";\n`,
   );
   git(path, "init", "-q", `--object-format=${objectFormat}`);
+  return { path, revision: commit(path) };
+}
+
+export function commit(path: string) {
   git(path, "add", ".");
   git(
     path,
@@ -68,9 +72,9 @@ export async function repository(
     "user.email=multiscan@example.test",
     "commit",
     "-qm",
-    "initial",
+    "snapshot",
   );
-  return { path, revision: git(path, "rev-parse", "HEAD") };
+  return git(path, "rev-parse", "HEAD");
 }
 
 export async function completedScan(
@@ -88,8 +92,7 @@ export async function completedScan(
     await writeFile(coveragePath, `${JSON.stringify(coverage, null, 2)}\n`);
     await reseal(outputDir);
   }
-  const result = fakeResult([], completeness);
-  return { manifest: result.manifest, review: result.review } as ScanResult;
+  return fakeResult([], completeness);
 }
 
 export async function customPlugin(
