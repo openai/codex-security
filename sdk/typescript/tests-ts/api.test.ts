@@ -2959,6 +2959,7 @@ if __name__ == "__main__":
   const nativeFailure = "Synthetic native turn failure";
   test.each([
     ["turn.failed", refusal, null, 1],
+    ["error", `Error running remote compact task: ${contentRefusal}`, null, 1],
     ["working tree error", bioRefusal, null, 1],
     ["error", `Command failed: ${refusal}`, null, 2],
     ["turn.failed", nativeFailure, "before", 1],
