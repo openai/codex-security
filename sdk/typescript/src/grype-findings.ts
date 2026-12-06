@@ -118,33 +118,38 @@ const severityOrder = [...SCAN_SEVERITIES, "unknown"];
 // A lockfile can contain multiple installations of one dependency. Keep their
 // versions on the same occurrence so partial upgrades update its evidence.
 function groupMatches(values: unknown[], directory: boolean) {
-  const groups = new Map<string, Map<string, Match>>();
-  const rows: (Map<string, Match> | { error: unknown })[] = [];
+  const groups = new Map<string, Map<string, Match> | null>();
+  const rows: (Match | { error: unknown })[] = [];
   for (const value of values) {
     try {
       const match = parseMatch(value, directory);
-      const version = match.package.installed_version ?? "";
-      let group = groups.get(match.id);
-      if (!group || !version || group.has("") || group.has(version)) {
-        // Leave unknown and repeated versions to normal duplicate handling.
-        group = new Map();
-        groups.set(match.id, group);
-        rows.push(group);
-      }
-      group.set(version, match);
+      rows.push(match);
+      const version = match.package.installed_version;
+      const group = groups.get(match.id);
+      // One missing or repeated version prevents grouping this entire identity.
+      if (!version || group === null || group?.has(version))
+        groups.set(match.id, null);
+      else if (group) group.set(version, match);
+      else groups.set(match.id, new Map([[version, match]]));
     } catch (error) {
       rows.push({ error });
     }
   }
-  return rows.map((group) => {
-    if ("error" in group) return group;
-    return [...group.keys()]
+  return rows.flatMap<Match[] | { error: unknown }>((row) => {
+    if ("error" in row) return [row];
+    const group = groups.get(row.id);
+    if (group === null) return [[row]];
+    if (!group) return [];
+    // Emit a valid group at its first input position.
+    groups.delete(row.id);
+    const matches = [...group.keys()]
       .sort()
       .map((version) => group.get(version)!)
       .sort(
         (a, b) =>
           severityOrder.indexOf(a.severity) - severityOrder.indexOf(b.severity),
       );
+    return [matches];
   });
 }
 

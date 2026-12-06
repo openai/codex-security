@@ -165,6 +165,25 @@ test("keeps co-located versions on one stable occurrence with deterministic evid
   expect(findingFor(b).source_finding_id).toBe(findingFor(a).source_finding_id);
 });
 
+test("accounts for every ambiguous version at its position regardless of match order", () => {
+  const a = match();
+  const b = match();
+  b.artifact.version = "2.0.0";
+  const sibling = match();
+  sibling.vulnerability.id = "CVE-2099-0002";
+  for (const matches of [
+    [a, b, sibling, a, b],
+    [a, a, sibling, b, b],
+  ]) {
+    const result = normalizeGrypeFindings(report(...matches));
+    expect(result.read).toBe(5);
+    expect(result.findings).toEqual([findingFor(sibling)]);
+    expect(result.excluded.map(({ position }) => position)).toEqual([
+      1, 2, 4, 5,
+    ]);
+  }
+});
+
 test("excludes ambiguous duplicate matches sharing an identity", () => {
   const output = normalizeGrypeFindings(report(match(), match()));
   expect(output.read).toBe(2);

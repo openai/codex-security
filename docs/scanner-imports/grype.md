@@ -50,5 +50,5 @@ identity and distinct known versions, one finding lists all affected versions
 and their fixes. The most severe match supplies the summary and
 `source_data.match`. Other native matches appear in `source_data.additional_matches`.
 The preview counts these groups as records. `report.native_match_count` counts
-the input matches. Repeated or missing versions within a group are ambiguous
-and cause an exclusion. Keep the same source key for one project and branch.
+the input matches. When matches share an identity and any version is repeated or
+missing, each match is counted separately and excluded as ambiguous. Keep the same source key for one project and branch.
