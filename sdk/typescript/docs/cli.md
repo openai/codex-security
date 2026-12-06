@@ -1460,18 +1460,20 @@ containing directory.
 
 #### Helper Node runtime
 
-On macOS, a `different Team IDs` error while loading `unix.node` comes
-from an older package. Update the affected CLI or plugin to a build that
-uses Node's built-in modules. If you need to stay on that version, select
-a compatible Node executable. With Homebrew's `node@24` installed, run
+On macOS, if a helper reports `different Team IDs` while loading `unix.node`,
+update the affected installation. The npm CLI removed the addon in
+[0.12.0](https://github.com/openai/codex-security/releases/tag/npm-v0.12.0).
+If the plugin is installed separately, update it in the host.
+
+For a pinned older build, select a compatible Node executable by its absolute
+path. With Homebrew's `node@24` installed, run
 
 ```sh
 export CODEX_MCP_NODE_PATH="$(brew --prefix node@24)/bin/node"
 ```
 
-Restart the CLI or plugin host from that terminal. The override takes
-precedence over automatic selection, which checks for `node:sqlite` on
-macOS. To restore automatic selection, run `unset CODEX_MCP_NODE_PATH`
+Restart the CLI or plugin host from that terminal to use the selected
+executable. To restore automatic selection, run `unset CODEX_MCP_NODE_PATH`
 and restart again.
 
 ### Progress and cost
