@@ -53,6 +53,16 @@ class RolloutUsage:
     rate_limits: dict[str, dict[str, Any]]
 
 
+def _normalize_receipt_scope(usage: Any) -> Any:
+    # Older measurements labeled an unreadable receipt directory as both
+    # a gap and a missing thread. Preserve the gap and its accounting.
+    scope = usage.get("coverageScope") if isinstance(usage, dict) else None
+    duplicate = "thread:worker-receipts"
+    if isinstance(scope, list) and "worker-receipts" in scope and duplicate in scope:
+        return {**usage, "coverageScope": [label for label in scope if label != duplicate]}
+    return usage
+
+
 def stored_scan_cost_fields(value: str | None) -> dict[str, Any]:
     """Project measured usage without changing the existing legacy cost contract."""
 
@@ -64,7 +74,7 @@ def stored_scan_cost_fields(value: str | None) -> dict[str, Any]:
     if "usage" not in stored:
         return {"cost": stored}
     return {
-        "usage": stored["usage"],
+        "usage": _normalize_receipt_scope(stored["usage"]),
         **({"cost": stored["cost"]} if isinstance(stored.get("cost"), dict) else {}),
     }
 
@@ -114,7 +124,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     for observation in observations:
         if isinstance(observation.get("cost"), dict):
             merged["cost"] = observation["cost"]
-        usage = observation.get("usage")
+        usage = _normalize_receipt_scope(observation.get("usage"))
         if not isinstance(usage, dict):
             continue
         for snapshot in usage.get("accountRateLimits", []):
@@ -400,7 +410,6 @@ def collect_scan_usage(
                 )
     unresolved_receipts = missing_receipts - complete_native_thread_ids
     if unresolved_receipts:
-        missing_thread_ids.update(unresolved_receipts)
         warnings.add("worker_usage_unavailable")
     if not accepted_thread_ids:
         return _unavailable_usage("scan_thread_unavailable", warnings=warnings)
@@ -435,11 +444,7 @@ def collect_scan_usage(
         "threadCount": len(measured_threads),
         "coverageScope": sorted(
             receipt_scope
-            | {f"thread:{identity}" for identity in measured_threads}
-            | {
-                identity if identity.startswith("worker-attempt:") else f"thread:{identity}"
-                for identity in missing_thread_ids
-            }
+            | {f"thread:{identity}" for identity in measured_threads.keys() | missing_thread_ids}
         ),
         "byRole": by_role,
         "window": {"startedAt": started_at.isoformat(), "endedAt": stopped_at.isoformat()},
@@ -450,8 +455,9 @@ def collect_scan_usage(
         _add_token_usage(result, role)
     if tokens_updated_at is not None:
         result["tokensUpdatedAt"] = tokens_updated_at.isoformat()
-    if missing_thread_ids:
-        result["missingThreadCount"] = len(missing_thread_ids)
+    # Receipt gaps already have scope labels, and some also identify missing threads.
+    if missing_thread_ids or unresolved_receipts:
+        result["missingThreadCount"] = len(missing_thread_ids | unresolved_receipts)
     if warnings:
         result["warnings"] = sorted(warnings)
     return result
@@ -467,8 +473,9 @@ def _worker_usage_receipts(
         return {}, set(), set()
     directory = worker_usage_directory(scan["id"])
     try:
-        if directory.resolve(strict=True) != directory:
+        if directory.is_symlink() or directory.resolve(strict=True) != directory:
             raise ValueError("Worker usage directory is not a canonical protected directory.")
+        paths = sorted(path for path in directory.iterdir() if path.match("*.json"))
     except FileNotFoundError:
         return {}, set(), set()
     except (OSError, RuntimeError, ValueError):
@@ -478,7 +485,7 @@ def _worker_usage_receipts(
     missing: set[str] = set()
     attempts: set[str] = set()
     scope: set[str] = set()
-    for path in sorted(directory.glob("*.json")):
+    for path in paths:
         try:
             if _rollout_path(str(path)) is None:
                 raise ValueError("Worker usage receipt path is unavailable.")
