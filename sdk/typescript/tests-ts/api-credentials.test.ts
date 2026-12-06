@@ -79,9 +79,6 @@ describe("CodexSecurity orchestration", () => {
         name: "Synthetic",
         base_url: "https://provider.example/v1",
         wire_api: "responses",
-        ...(selection === "profile"
-          ? { env_http_headers: { "X-Synthetic": "STANDARD_COMPUTE_API_KEY" } }
-          : {}),
         auth,
       };
       const rootDefinition = {
@@ -138,7 +135,7 @@ describe("CodexSecurity orchestration", () => {
           environment: {
             CODEX_HOME: relative(process.cwd(), home),
             CODEX_SECURITY_STATE_DIR: state,
-            STANDARD_COMPUTE_API_KEY: "synthetic-header",
+            STANDARD_COMPUTE_API_KEY: "synthetic-command-key",
             ...(selection === "profile" ||
             selection === "profile-providers-ambient"
               ? {
@@ -147,7 +144,12 @@ describe("CodexSecurity orchestration", () => {
                 }
               : {}),
           },
-          resolvePluginPython: async () => "/managed/python",
+          resolvePluginPython: async (options) => {
+            expect(options?.environment).not.toHaveProperty(
+              "STANDARD_COMPUTE_API_KEY",
+            );
+            return "/managed/python";
+          },
           ...(profile
             ? {
                 prepareRuntime: async () => ({
@@ -196,7 +198,7 @@ describe("CodexSecurity orchestration", () => {
         );
         expect(captured?.apiKey).toBeUndefined();
         expect(captured?.env?.["STANDARD_COMPUTE_API_KEY"]).toBe(
-          selection === "profile" ? "synthetic-header" : undefined,
+          "synthetic-command-key",
         );
         expect(captured?.env).not.toHaveProperty("OPENAI_API_KEY");
         expect(captured?.env).not.toHaveProperty("CODEX_API_KEY");
