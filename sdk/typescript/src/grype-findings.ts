@@ -56,11 +56,15 @@ function parseMatch(value: unknown, directory: boolean) {
     ...(architecture ? [architecture] : []),
   ]);
   const manifests = paths.filter(manifestPath);
+  const related = array(
+    match["relatedVulnerabilities"] ?? [],
+    "Grype relatedVulnerabilities",
+  ).map((value) => record(value, "Grype related vulnerability")["id"]);
   const severity = text(vulnerability["severity"])?.toLowerCase();
   return {
     id,
     match,
-    advisoryIds: advisoryIds(match, advisory),
+    advisoryIds: [advisory, ...strings(related)],
     summary: {
       title: `${advisory} in ${name}`,
       severity: scannerSeverity(
@@ -120,9 +124,12 @@ function artifactLocations(
     const raw = text(location["path"]);
     let access = text(location["accessPath"]);
     const full = text(location["fullPath"]);
-    const suffix = archiveSuffix(raw, full ?? access ?? virtualPath, java);
-    if (suffix && access?.endsWith(suffix))
-      access = access.slice(0, -suffix.length);
+    const accessSuffix = archiveSuffix(raw, access, java);
+    const suffix =
+      archiveSuffix(raw, full, java) ||
+      accessSuffix ||
+      archiveSuffix(raw, virtualPath, java);
+    if (accessSuffix && access) access = access.slice(0, -accessSuffix.length);
     const member = suffix.startsWith(":")
       ? suffix.replaceAll(":", "!/")
       : suffix;
@@ -135,14 +142,6 @@ function artifactLocations(
     if (outer) coordinates.add(member ? outer + "\0" + member : outer);
   }
   return { paths: [...paths].sort(), coordinates: [...coordinates].sort() };
-}
-
-function advisoryIds(match: NativeRecord, primary: string): string[] {
-  const related = array(
-    match["relatedVulnerabilities"] ?? [],
-    "Grype relatedVulnerabilities",
-  ).map((value) => record(value, "Grype related vulnerability")["id"]);
-  return [...new Set([primary, ...strings(related)])];
 }
 
 function advisoryUrl(vulnerability: NativeRecord): string | null {

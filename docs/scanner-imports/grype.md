@@ -1,9 +1,8 @@
 # Import Grype dependency findings locally
 
-Use a saved JSON report from `grype -o json`. The reader imports each entry in
-`matches` as one dependency finding, mapping the vulnerability and its package
-onto the shared evidence contract. It works offline.
-Grype reports support local import only.
+Import a saved `grype -o json` report into the local workbench offline.
+The reader groups affected versions of the same package and advisory at the
+same artifact coordinates into one dependency finding.
 
 ## Create the report
 

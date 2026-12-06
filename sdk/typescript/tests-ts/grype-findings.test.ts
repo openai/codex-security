@@ -267,6 +267,8 @@ test("Grype Java archive coordinates survive changes in report format", () => {
   });
   for (const copy of [
     java({ path }, legacy + ":org.example:parser"),
+    java({ path, accessPath: "/" + path, fullPath: path }, legacy),
+    java({ path: "/build/" + path, fullPath, accessPath: "/" + legacy }),
     java({ path: "/build/" + path, accessPath: "/" + legacy }),
     java({ path: "/build/" + path, accessPath: "/" + fullPath }),
   ]) {
