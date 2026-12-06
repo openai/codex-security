@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import {
   cpSync,
@@ -11,6 +11,11 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import {
+  addSecondStep,
+  scopeFixture,
+  explorerInputs,
+} from "../../../plugins/codex-security/tests/threat-model-visualize/build-explorer.mjs";
 import { fixture as browserFixture } from "../../../plugins/codex-security/tests/threat-model-visualize/browser/fixture.mjs";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
@@ -36,125 +41,54 @@ function step(edge: string) {
   return { edge, from: edge[0], to: edge[1] };
 }
 
-function route(id: string, ...edges: string[]) {
-  return { id, label: id, edges, evidence: ["ev"] };
-}
-
-function source(id: string) {
-  return {
-    id,
-    label: id,
-    node: "a",
-    kind: "adversary",
-    basis: "scenario-assumption",
-    authority: "Valid session",
-    description: "Attempted request",
-    evidence: ["ev"],
-  };
-}
-
-function fixture(...extraEdges: string[]) {
-  const box = { y: 100, w: 100, h: 60 };
-  const nodes = ["a", "b", "c", "d"].map((id, i) => ({
-    id,
-    title: id,
-    x: i * 200,
-    ...box,
-  }));
-  const edges = ["ab", "bc", ...extraEdges].map((id) => {
-    const { from, to } = step(id);
-    const x = nodes.find((n) => n.id === from)!.x + 100;
-    const points = [
-      [x, 130],
-      [x + 100, 130],
-    ];
-    return { id, from, to, points, labelX: x + 50, labelY: 120 };
-  });
-  const evidence = { id: "ev", quote };
-  const marker = { at: 0.5, x: 80, y: 220, w: 240 };
-  const effect = {
-    outcome: "blocks",
-    basis: "declared",
-    edge: "ab",
-    step: 1,
-    marker,
-    label: "Caller denied",
-    reason: "Policy denies caller",
-    conditions: "If enforced",
-    residual: "Other callers permitted",
-  };
-  const control = { id: "policy", kind: "existing", evidence: ["ev"], effect };
-  const scenario = {
-    id: "H1",
-    steps: [step("ab"), step("bc")],
-    controls: [control],
-  };
-  const model = {
-    canvas: { width: 800, height: 500 },
-    nodes,
-    edges,
-    scenarios: [scenario],
-    evidence: [evidence],
-  };
-  function check(error?: string, assessment?: string) {
+function fixture(assessment = quote, ...extraEdges: string[]) {
+  const graph = scopeFixture(assessment);
+  const { model, scenario, control, edge } = graph;
+  const node = model.nodes[0]!;
+  model.scenarios = [scenario];
+  Object.assign(control, { sourceIds: undefined, routeIds: undefined });
+  addSecondStep(model, scenario);
+  model.nodes.push({ ...node, id: "d", title: "d", x: 600 });
+  for (const id of extraEdges)
+    model.edges.push({ ...edge, id, from: id[0]!, to: id[1]! });
+  function edit(record: object, fields: object, error?: string) {
+    Object.assign(record, fields);
     const validate = () => prepare(JSON.stringify(model), assessment);
     if (error) expect(validate).toThrow(error);
     else validate();
   }
-  return { model, scenario, control, effect, marker, evidence, check };
-}
-
-function routed(...extraEdges: string[]) {
-  const view = fixture(...extraEdges);
-  const path = route("r", "ab", "bc");
-  const scenario = Object.assign(view.scenario, {
-    focusNodes: ["c"],
-    routes: [path],
-  });
-  return { ...view, scenario, path };
-}
-
-test.each(["nodes", "edges", "scenarios", "evidence"] as const)(
-  "%s requires unique IDs",
-  (field) => {
-    const { model, check } = fixture();
-    const list = model[field];
-    Object.assign(model, { [field]: [...list, list[0]] });
-    check("duplicate IDs");
-    Object.assign(model, { [field]: list });
-    Object.assign(model, { edges: [], scenarios: [], evidence: [] });
-    check();
-    Reflect.deleteProperty(model, field);
-    check(field + " must be a list");
-  },
-);
-
-function records() {
-  const view = routed("da", "cd");
-  const { model, scenario } = view;
-  const sender = source("sender");
-  Object.assign(scenario, { sources: [sender] });
+  const { effect } = control;
   return {
-    ...view,
-    sender,
+    ...graph,
+    node,
     canvas: model.canvas,
-    node: model.nodes[0]!,
-    edge: model.edges[0]!,
-    step: scenario.steps[0]!,
+    effect,
+    marker: effect.marker,
+    edit,
   };
 }
 
+test.each(["nodes", "edges", "scenarios", "evidence"] as const)(
+  "%s must be present even with no scenarios and must have unique IDs",
+  (field) => {
+    const { model, edit } = fixture();
+    const list = model[field];
+    edit(model, { [field]: [...list, list[0]] }, "duplicate IDs");
+    edit(model, { [field]: list, edges: [], scenarios: [], evidence: [] });
+    edit(model, { [field]: undefined }, field + " must be a list");
+  },
+);
+
 // Apply each change to a fresh, valid model so a failure identifies one rule.
 function fieldCases(
-  record: Exclude<keyof ReturnType<typeof records>, "check">,
+  record: Exclude<keyof ReturnType<typeof fixture>, "edit" | "assessment">,
   cases: [fields: object, error?: string][],
 ) {
   for (const [fields, error] of cases) {
     const action = error ? "rejects" : "accepts";
     test(`${action} ${record} ${Bun.inspect(fields, { compact: true })}`, () => {
-      const view = records();
-      Object.assign(view[record], fields);
-      view.check(error);
+      const view = fixture(quote, "da", "cd");
+      view.edit(view[record], fields, error);
     });
   }
 }
@@ -229,11 +163,11 @@ fieldCases("effect", [
 ]);
 fieldCases("marker", [
   [{ x: 0, y: 0 }],
-  [{ x: 560, y: 428 }],
+  [{ x: 520, y: 328 }],
   [{ x: -1, y: 0 }, "marker label must fit"],
-  [{ x: 561, y: 0 }, "marker label must fit"],
+  [{ x: 521, y: 0 }, "marker label must fit"],
   [{ x: 0, y: -1 }, "marker label must fit"],
-  [{ x: 0, y: 429 }, "marker label must fit"],
+  [{ x: 0, y: 329 }, "marker label must fit"],
 ]);
 const pathsError = "paths must be an array of strings";
 const rangeError = "invalid assessment line range";
@@ -275,24 +209,27 @@ fieldCases("sender", [
   [{ authority: "" }, "requires authority"],
   [{ basis: "inferred-safe" }, "explicit basis"],
   [{ kind: "authenticated" }, "invalid source role"],
-  [{ routeIds: ["other"] }, "source routeIds"],
+  [{ routeIds: ["absent"] }, "source routeIds"],
 ]);
 
 test("legacy captions and control effects are optional", () => {
-  const { model, control, check } = fixture();
-  check();
-  Object.assign(model.nodes[0]!, { subtitle: null });
-  Object.assign(model.edges[0]!, { label: null });
-  check();
-  Reflect.deleteProperty(control, "effect");
-  check();
+  const { scenario, node, edge, control, edit } = fixture();
+  edit(scenario, {
+    routes: undefined,
+    focusNodes: undefined,
+    sources: undefined,
+    sourceMode: undefined,
+  });
+  edit(node, { subtitle: null });
+  edit(edge, { label: undefined });
+  edit(edge, { label: null });
+  edit(control, { effect: undefined });
 });
 
 test("a proposed effect must be hypothetical", () => {
-  const { control, effect, check } = fixture();
+  const { control, effect, edit } = fixture();
   control.kind = "proposed";
-  effect.basis = "verified";
-  check("hypothetical");
+  edit(effect, { basis: "verified" }, "hypothetical");
 });
 
 test.each([
@@ -300,241 +237,200 @@ test.each([
   { outcome: "detects", marker: null },
   { outcome: "blocks", traffic: "continues" },
 ])("nonstopping effect %j accepts an empty sequence", (change) => {
-  const { scenario, effect, check } = fixture();
-  Object.assign(effect, change);
-  check();
+  const { scenario, effect, edit } = fixture();
+  scenario.routes = [];
+  edit(effect, change);
   scenario.steps = [];
-  const unsequenced = { step: undefined, edge: undefined, marker: undefined };
-  Object.assign(effect, unsequenced, change);
-  check();
+  edit(effect, {
+    step: undefined,
+    edge: undefined,
+    marker: undefined,
+    ...change,
+  });
 });
 
 test("a route can bridge disconnected steps while each traversal needs a distinct edge", () => {
-  const { scenario, effect, check } = fixture("ba", "ac");
-  scenario.steps = ["ab", "ab"].map(step);
-  check("continuous ordered path");
-  scenario.steps = ["ab", "ba", "ab"].map(step);
-  check("cannot reuse an edge");
-  scenario.steps = ["ab", "ac"].map(step);
-  check("continuous ordered path");
-  Object.assign(scenario, {
-    focusNodes: [],
-    routes: [route("r", "ab", "ba", "ac")],
-  });
-  check();
-  Object.assign(effect, { step: 2, edge: "ac" });
-  check();
+  const { scenario, path, effect, edit } = fixture(quote, "ba", "ac");
+  scenario.routes = [];
+  const steps = (...edges: string[]) => ({ steps: edges.map(step) });
+  edit(scenario, steps("ab", "ab"), "continuous ordered path");
+  edit(scenario, steps("ab", "ba", "ab"), "cannot reuse an edge");
+  edit(scenario, steps("ab", "ac"), "continuous ordered path");
+  path.edges = ["ab", "ba", "ac"];
+  edit(scenario, { routes: [path] });
+  edit(effect, { step: 2, edge: "ac" });
 });
+
+function branchAtDestination() {
+  const view = fixture(quote, "bd", "cb");
+  const branch = { edges: ["bd"], evidence: ["ev"] };
+  Object.assign(view.other, { branches: [branch] });
+  return { ...view, branch };
+}
 
 test.each(["beforeStep", "afterStep"])(
   "%s identifies one branch decision",
   (field) => {
-    const { path, check } = routed("bd");
-    const branch = { edges: ["bd"], evidence: ["ev"], [field]: 2 };
-    Object.assign(path, { branches: [branch] });
-    check();
-    for (const value of [0, 3, true, "1"]) {
-      Object.assign(branch, { [field]: value });
-      check(field + " must be a one-based");
-    }
-    Object.assign(branch, { beforeStep: 1, afterStep: 2 });
-    check("cannot have both");
+    const { branch, edit } = branchAtDestination();
+    edit(branch, { [field]: 2 });
+    for (const value of [0, 3, true, "1"])
+      edit(branch, { [field]: value }, field + " must be a one-based");
+    edit(branch, { beforeStep: 1, afterStep: 2 }, "cannot have both");
   },
 );
 
+const requiresArrival = "destination requires arrival:true";
 test.each([
   ["existing", "declared"],
   ["proposed", "hypothetical"],
 ])(
-  "a destination prerequisite needs receipt at the stopping %s control, including revisits",
+  "a stopping %s control needs receipt at the destination even on a revisit",
   (kind, basis) => {
-    const { path, scenario, control, effect, check } = routed("cb", "bd");
+    const { other, branch, scenario, control, effect, edit } =
+      branchAtDestination();
     control.kind = kind;
     effect.basis = basis;
-    const branch = { edges: ["bd"], evidence: ["ev"], beforeStep: 1 };
-    Object.assign(path, { branches: [branch] });
+    Object.assign(branch, { beforeStep: 1 });
     function checkArrival() {
-      for (const arrival of [undefined, false]) {
-        Object.assign(effect, { arrival });
-        check("destination requires arrival:true");
-      }
-      Object.assign(effect, { arrival: true });
-      check();
+      edit(effect, { arrival: undefined }, requiresArrival);
+      edit(effect, { arrival: false }, requiresArrival);
+      edit(effect, { arrival: true });
     }
     checkArrival();
-    path.edges.push("cb");
-    scenario.steps = ["bc", "cb"].map(step);
-    branch.beforeStep = 2;
-    Object.assign(effect, { edge: "bc", arrival: undefined });
-    check();
+    scenario.routes = [other];
+    other.edges.push("cb");
+    Object.assign(scenario, { steps: ["bc", "cb"].map(step) });
+    Object.assign(branch, { beforeStep: 2 });
+    edit(effect, { edge: "bc", arrival: undefined });
     Object.assign(effect, { edge: "cb", step: 2 });
     checkArrival();
   },
 );
 
-function alternatives(scenario: object) {
-  const first = { ...source("first"), routeIds: ["r"] };
-  const second = { ...source("second"), routeIds: ["other"] };
-  Object.assign(scenario, {
-    sources: [first, second],
-    sourceMode: "alternatives",
-  });
-  return first;
-}
+const firstSource = ["one"],
+  secondSource = ["two"],
+  allSources = ["one", "two"];
+const mainRoute = ["r"],
+  otherRoute = ["other"],
+  allRoutes = ["r", "other"];
 
 test("arrival checks apply only to reachable decisions", () => {
-  const { scenario, control, check } = routed("bd");
-  const other = {
-    ...route("other", "ab", "bc"),
-    branches: [{ edges: ["bd"], evidence: ["ev"], beforeStep: 1 }],
-  };
-  scenario.routes.push(other);
-  alternatives(scenario);
-  Object.assign(control, { sourceIds: ["first"] });
-  check();
-  Object.assign(control, { sourceIds: ["second"] });
-  check("destination requires arrival:true");
-  Object.assign(control, { routeIds: ["r"] });
-  check();
+  const { sender, second, branch, control, edit } = branchAtDestination();
+  Object.assign(branch, { beforeStep: 1 });
+  Object.assign(sender, { routeIds: mainRoute });
+  Object.assign(second, { routeIds: otherRoute });
+  edit(control, { sourceIds: firstSource });
+  edit(control, { sourceIds: secondSource }, requiresArrival);
+  edit(control, { routeIds: mainRoute });
 });
 
 test("the effect edge must occur on every route in the control's source and route scope", () => {
-  const { scenario, control, effect, check } = routed();
-  const other = route("other", "ab", "bc");
-  scenario.routes.push(other);
-  Object.assign(effect, { traffic: "continues" });
-  check();
+  const { scenario, other, sender, second, control, effect, edit } = fixture();
+  const error = "each applicable route";
+  edit(effect, { traffic: "continues" });
   scenario.steps = [];
   other.edges = ["bc"];
-  Object.assign(effect, { step: undefined });
-  const first = alternatives(scenario);
-  for (const [sourceIds, routeIds, allowed] of [
-    [undefined, undefined, false],
-    [["first"], undefined, true],
-    [["second"], undefined, false],
-    [undefined, ["r"], true],
-    [undefined, ["other"], false],
-    [["first"], ["r", "other"], true],
-    [["first", "second"], ["r", "other"], false],
-    [["first", "second"], ["r"], true],
-    [["first", "second"], ["other"], false],
-  ]) {
-    Object.assign(control, { sourceIds, routeIds });
-    check(allowed ? undefined : "each applicable route");
-  }
-  Object.assign(first, { routeIds: undefined });
-  Object.assign(control, { sourceIds: ["first"], routeIds: undefined });
-  check("each applicable route");
-  Object.assign(effect, { outcome: "detects", traffic: undefined });
-  check("each applicable route");
-  Object.assign(control, { routeIds: ["r"] });
-  check();
+  Object.assign(sender, { routeIds: mainRoute });
+  Object.assign(second, { routeIds: otherRoute });
+  edit(effect, { step: undefined }, error);
+  for (const [sourceIds, routeIds, expected] of [
+    [secondSource, undefined, error],
+    [undefined, mainRoute],
+    [undefined, otherRoute, error],
+    [firstSource, allRoutes],
+    [allSources, allRoutes, error],
+    [allSources, mainRoute],
+    [allSources, otherRoute, error],
+    [firstSource, undefined],
+  ] as const)
+    edit(control, { sourceIds, routeIds }, expected);
+  edit(sender, { routeIds: undefined }, error);
+  edit(effect, { outcome: "detects", traffic: undefined }, error);
+  edit(control, { routeIds: mainRoute });
 });
 
 test("control scopes require unique resolved IDs and source scopes require alternatives", () => {
-  const { scenario, control, check } = routed();
-  Object.assign(scenario, {
-    sources: [source("first")],
-    sourceMode: "alternatives",
-  });
-  for (const [field, id] of [
-    ["sourceIds", "first"],
-    ["routeIds", "r"],
-  ] as const) {
-    for (const ids of [[], ["missing"], [id, id], id]) {
-      Object.assign(control, { [field]: ids });
-      check(field + " must contain nonempty unique resolved");
-    }
-    Object.assign(control, { [field]: [id] });
+  const { scenario, control, edit } = fixture();
+  for (const [field, id] of Object.entries({
+    sourceIds: "one",
+    routeIds: "r",
+  })) {
+    for (const ids of [[], ["missing"], [id, id], id])
+      edit(
+        control,
+        { [field]: ids },
+        field + " must contain nonempty unique resolved",
+      );
+    edit(control, { [field]: [id] });
   }
-  check();
-  Object.assign(scenario, { sourceMode: "combined" });
-  check("combined semantics");
-  Object.assign(control, { sourceIds: undefined });
-  check();
+  edit(scenario, { sourceMode: "combined" }, "combined semantics");
+  edit(control, { sourceIds: undefined });
 });
 
 test("authorized users need an actor node even when the source is unmapped", () => {
-  const { scenario, model, check } = fixture();
-  Object.assign(scenario, { sources: [{ ...source("outside"), node: null }] });
-  const user = { ...source("operator"), kind: "authorized-user", node: "b" };
-  Object.assign(model, { participants: [user] });
-  check("authorized user needs an actor");
-  Object.assign(model.nodes[1]!, { kind: "actor" });
-  check();
+  const { model, sender, edit } = fixture();
+  edit(sender, { node: null });
+  const user = {
+    ...sender,
+    id: "operator",
+    kind: "authorized-user",
+    node: "b",
+  };
+  edit(model, { participants: [user] }, "authorized user needs an actor");
+  edit(model.nodes[1]!, { kind: "actor" });
 });
 
-test("multiple sources need an explicit mode and relationship overrides need unordered alternatives", () => {
-  const { scenario, check } = fixture();
-  const origin = source("first");
-  Object.assign(scenario, { sources: [origin, source("second")] });
-  check("explicit sourceMode");
-  Object.assign(scenario, { sourceMode: "alternatives" });
-  check();
-  Object.assign(origin, { relatedNodes: [], relatedEdges: [] });
-  check("unordered views");
-  Object.assign(scenario, { steps: [], controls: [] });
-  check();
-  for (const [field, id] of [
-    ["relatedNodes", "a"],
-    ["relatedEdges", "ab"],
-  ] as const) {
-    for (const ids of [["missing"], [id, id]]) {
-      Object.assign(origin, { [field]: ids });
-      check("unique resolved");
-    }
-    Object.assign(origin, { [field]: [id] });
+test("relationship overrides need unordered alternative sources", () => {
+  const { scenario, path, sender, edit } = fixture();
+  scenario.routes = [];
+  edit(scenario, { sourceMode: undefined }, "explicit sourceMode");
+  edit(scenario, { sourceMode: "alternatives" });
+  edit(sender, { relatedNodes: [], relatedEdges: [] }, "unordered views");
+  edit(scenario, { steps: [], controls: [] });
+  for (const [field, id] of Object.entries({
+    relatedNodes: "a",
+    relatedEdges: "ab",
+  })) {
+    edit(sender, { [field]: ["missing"] }, "unique resolved");
+    edit(sender, { [field]: [id, id] }, "unique resolved");
+    edit(sender, { [field]: [id] });
   }
-  check();
-  Object.assign(scenario, { sourceMode: "combined" });
-  check("unordered views");
-  Object.assign(scenario, {
-    sourceMode: "alternatives",
-    focusNodes: [],
-    routes: [route("r", "ab")],
-  });
-  check("without routes");
+  edit(scenario, { sourceMode: "combined" }, "unordered views");
+  edit(
+    scenario,
+    { sourceMode: "alternatives", routes: [path] },
+    "without routes",
+  );
 });
 
 const block = { edge: "ab", outcome: "blocks", traffic: "continues" };
 const detect = { edge: "bc", outcome: "detects" };
 test.each([
-  [["ab"], ["bc"], ["second"], block, "outside source second"],
-  [[], ["bc"], ["second"], detect, null],
-  [["ab"], [], ["second"], block, "outside source second"],
-  [["ab"], undefined, ["second"], block, null],
-  [["ab"], ["bc"], undefined, block, "outside source second"],
+  [["ab"], ["bc"], secondSource, block, "outside source two"],
+  [[], ["bc"], secondSource, detect, null],
+  [["ab"], [], secondSource, block, "outside source two"],
+  [["ab"], undefined, secondSource, block, null],
+  [["ab"], ["bc"], undefined, block, "outside source two"],
   [["ab", "bc"], ["bc"], undefined, detect, null],
   [["ab"], undefined, undefined, block, null],
-  [["ab"], [], undefined, block, "outside source second"],
-  [["ab"], ["bc"], undefined, detect, "outside source first"],
-  [["ab"], ["bc"], ["second"], detect, null],
+  [["ab"], [], undefined, block, "outside source two"],
+  [["ab"], ["bc"], undefined, detect, "outside source one"],
+  [["ab"], ["bc"], secondSource, detect, null],
 ] as const)(
   "checks shared %j, overridden %j, scoped %j against effect %j",
   (affectedEdges, relatedEdges, sourceIds, change, error) => {
-    const { scenario, control, effect, check } = fixture();
-    const sources = [
-      source("first"),
-      { ...source("second"), node: "b", relatedEdges },
-    ];
-    Object.assign(scenario, {
-      steps: [],
-      sources,
-      sourceMode: "alternatives",
-      affectedEdges,
-    });
+    const { scenario, second, control, effect, edit } = fixture();
+    Object.assign(scenario, { steps: [], routes: [], affectedEdges });
+    Object.assign(second, { relatedEdges });
     Object.assign(control, { sourceIds });
-    Object.assign(effect, { step: undefined }, change);
-    check(error ?? undefined);
+    edit(effect, { step: undefined, ...change }, error ?? undefined);
   },
 );
 
 test("citations cannot match half an astral character", () => {
-  const { evidence, check } = fixture();
-  evidence.quote = "\ud83d";
-  check("quotation is not exact", "😀");
-  Object.assign(evidence, { quote: "😀", paths: ["\ud83d"] });
-  check("cited path not present", "😀");
+  const { evidence, edit } = fixture("😀");
+  edit(evidence, { quote: "\ud83d" }, "quotation is not exact");
+  edit(evidence, { quote: "😀", paths: ["\ud83d"] }, "cited path not present");
 });
 
 test("embeds the final value for duplicate keys and exact large integers", () => {
@@ -557,73 +453,20 @@ test.each([
 ] as const)(
   "compares legacy control IDs %s and %s",
   (first, second, error?: string) => {
-    const { scenario, control, check } = fixture();
-    Object.assign(scenario, {
-      controls: [
-        { ...control, id: raw(first) },
-        { ...control, id: raw(second) },
-      ],
-    });
-    check(error);
+    const { scenario, control, edit } = fixture();
+    const controls = [first, second].map((id) => ({ ...control, id: raw(id) }));
+    edit(scenario, { controls }, error);
   },
 );
 
 function inputs(model: unknown, assessment: string | Buffer = quote) {
-  const root = roots.create("explorer test ");
-  const modelPath = join(root, "model's graph.json");
-  const assessmentPath = join(root, "assessment file.md");
-  const output = join(root, "explorer.html");
-  const json = "\ufeff" + JSON.stringify(model);
-  writeFileSync(modelPath, json);
-  writeFileSync(assessmentPath, assessment);
-  function run(destination: string) {
-    const args = [
-      "build-explorer",
-      modelPath,
-      "--assessment",
-      assessmentPath,
-      "--output",
-      destination,
-    ];
-    const result = spawnSync(
-      node,
-      [join(PLUGIN_ROOT, "mcp", "helpers.mjs"), ...args],
-      { cwd: root, encoding: "utf8" },
-    );
-    expect(readFileSync(modelPath, "utf8")).toBe(json);
-    expect(readFileSync(assessmentPath)).toEqual(Buffer.from(assessment));
-    return result;
-  }
-  function build(warnings: string[] = []) {
-    const result = run(output);
-    expect(result.stderr).toBe("");
-    expect(result.status).toBe(0);
-    expect(result.stdout.trimEnd().split(/\r?\n/)).toEqual([
-      `Built ${output} (4 nodes, 1 scenarios)`,
-      ...warnings.map((warning) => "Connector warning: " + warning),
-    ]);
-    return readFileSync(output, "utf8");
-  }
-  function fail(message: string, destination = output) {
-    const contents = () =>
-      existsSync(destination) ? readFileSync(destination) : undefined;
-    const previous = contents();
-    const result = run(destination);
-    expect(result.status).toBe(2);
-    expect(result.stdout).toBe("");
-    expect(result.stderr).toStartWith("Build error: ");
-    expect(result.stderr).toContain(message);
-    expect(contents()).toEqual(previous);
-  }
-  return { root, modelPath, assessmentPath, output, build, fail, run };
+  return explorerInputs(roots.create("explorer test "), { model, assessment });
 }
 
 test.skipIf(process.platform === "win32")(
   "can write to a nonseekable destination",
   () => {
-    const result = inputs(fixture().model).run("/dev/null");
-    expect(result.stderr).toBe("");
-    expect(result.status).toBe(0);
+    inputs(fixture().model).build([], "/dev/null");
   },
 );
 
@@ -642,9 +485,12 @@ test("failed validation preserves an earlier explorer", () => {
 });
 
 test("invalid UTF-8 diagnostics include the byte offset before checking quotations", () => {
+  const prefix = Buffer.alloc(8192, "x");
+  const invalid = Buffer.concat([prefix, Buffer.from([0xff])]);
+  inputs(fixture().model, invalid).fail("byte 0xff in position 8192");
   const bytes = Buffer.concat([
     Buffer.from("\ufeff雪�"),
-    Buffer.alloc(8192, "x"),
+    prefix,
     Buffer.from([0xe2, 0x82, 0xff]),
   ]);
   inputs(fixture().model, bytes).fail(
@@ -652,35 +498,33 @@ test("invalid UTF-8 diagnostics include the byte offset before checking quotatio
   );
 });
 
-for (const field of ["modelPath", "assessmentPath"] as const) {
-  test.each(["direct", "hardlink", "symlink"])(
-    "rejects %s output alias of " + field,
-    (alias) => {
-      const files = inputs(fixture().model);
-      const target = files[field];
-      if (alias === "symlink") {
-        try {
-          symlinkSync(target, files.output);
-        } catch (error) {
-          if (
-            process.platform === "win32" &&
-            (error as NodeJS.ErrnoException).code === "EPERM"
-          )
-            return;
-          throw error;
-        }
-      }
-      if (alias === "hardlink") linkSync(target, files.output);
-      files.fail(
-        "output must not overwrite",
-        alias === "direct" ? target : files.output,
-      );
-    },
-  );
-}
+test.each(["modelPath", "assessmentPath"] as const)(
+  "rejects output aliases of %s",
+  (field) => {
+    const files = inputs(fixture().model);
+    const target = files[field];
+    const error = "output must not overwrite";
+    files.fail(error, target);
+    linkSync(target, files.output);
+    files.fail(error);
+    rmSync(files.output);
+    try {
+      symlinkSync(target, files.output);
+    } catch (error) {
+      if (
+        process.platform === "win32" &&
+        (error as NodeJS.ErrnoException).code === "EPERM"
+      )
+        return;
+      throw error;
+    }
+    files.fail(error);
+  },
+);
 
 test("connector warnings distinguish bent legs and node interiors", () => {
   const { model } = fixture();
+  for (const node of model.nodes) node.y = 100;
   const ab = model.edges[0]!,
     bc = model.edges[1]!;
   ab.points = [
@@ -710,7 +554,7 @@ test("connector warnings distinguish bent legs and node interiors", () => {
     [200, 100],
     [100, 200],
   ];
-  inputs(model).build();
+  inputs(model).build([]);
 });
 
 function contents(html: string, selector: string) {
@@ -751,7 +595,7 @@ test("standalone HTML embeds assets in order and substitutes inputs exactly once
   });
   Object.assign(effect, { traffic: "continues" });
   evidence.quote = assessment;
-  const html = inputs(model, assessment).build();
+  const html = readFileSync(inputs(model, assessment).build([]), "utf8");
   expect(html).not.toContain("</script><script>unsafe()</script>");
   expect(html).toContain("\\u003c/script\\u003e");
   expect(html).toContain("\\u0026 café");
@@ -776,7 +620,6 @@ test("standalone HTML embeds assets in order and substitutes inputs exactly once
 });
 
 test("citations and hashes preserve exact UTF-8 lines including mixed and unterminated lines", () => {
-  const { model, evidence, check } = fixture();
   const context = "Context: café\v\f\x1c\x1d\x1e\x85\u2028\u2029continued";
   for (const newline of ["\n", "\r\n", "\r"]) {
     const excerpt = quote + newline + "Details: 日本語";
@@ -785,6 +628,7 @@ test("citations and hashes preserve exact UTF-8 lines including mixed and unterm
   const excerpt = quote + "\rDetails: 日本語\nEnd";
   cite(context + "\r\n" + excerpt, excerpt, 4);
   function cite(assessment: string, excerpt: string, endLine: number) {
+    const { model, evidence, edit } = fixture(assessment);
     Object.assign(evidence, {
       quote: excerpt,
       startLine: 2,
@@ -792,14 +636,16 @@ test("citations and hashes preserve exact UTF-8 lines including mixed and unterm
       paths: ["policy", "日本語"],
     });
     Object.assign(model, { assessmentSha256: hash("sha256", assessment) });
-    const html = inputs(model, assessment).build();
+    const html = readFileSync(inputs(model, assessment).build([]), "utf8");
     expect(data(html, "assessment-data")).toBe(assessment);
-    if (assessment.startsWith(context + "\r\n"))
-      check("Assessment SHA256 mismatch", assessment.replace("\r\n", "\n"));
-    Object.assign(evidence, { endLine: endLine - 1 });
-    check("quotation outside stated range", assessment);
-    Object.assign(evidence, { startLine: 10, endLine: endLine + 8 });
-    check("invalid assessment line range", assessment);
+    if (assessment.includes("\r\n")) {
+      const normalized = assessment.replace("\r\n", "\n");
+      expect(() => prepare(JSON.stringify(model), normalized)).toThrow(
+        "Assessment SHA256 mismatch",
+      );
+    }
+    edit(evidence, { endLine: endLine - 1 }, "quotation outside stated range");
+    edit(evidence, { startLine: 10, endLine: endLine + 8 }, rangeError);
   }
 });
 

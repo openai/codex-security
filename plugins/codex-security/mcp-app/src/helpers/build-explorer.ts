@@ -35,12 +35,7 @@ function render(assets: string, model: string, assessment: string): string {
   return asset("explorer.html").replace(tokens, (token) => replacements[token]);
 }
 
-function build(
-  pluginDir: string,
-  modelPath: string,
-  assessmentPath: string,
-  output: string,
-) {
+function build(assets: string, inputs: [string, string], output: string) {
   const { O_RDONLY, O_WRONLY, O_CREAT, O_NONBLOCK } = fs.constants;
   const descriptors: number[] = [];
   function open(path: string, flags: number) {
@@ -48,35 +43,32 @@ function build(
     descriptors.push(fd);
     return fd;
   }
-  function input(path: string) {
-    const fd = open(path, O_RDONLY);
-    return { path, fd, bytes: readFile(fd) };
-  }
   const identity = (fd: number) => fs.fstatSync(fd, { bigint: true });
-  function current(path: string) {
+  function openCurrent(path: string) {
     try {
-      return identity(open(path, O_RDONLY | O_NONBLOCK));
+      open(path, O_RDONLY | O_NONBLOCK);
     } catch (error) {
       if (!isMissingPathError(error)) throw error;
     }
   }
   try {
-    const model = input(modelPath);
-    const document = input(assessmentPath);
-    const prepared = prepareExplorer(model.bytes, document.bytes);
-    const assets = join(pluginDir, "skills/threat-model-visualize/assets");
+    const [model, source] = inputs.map((path) =>
+      readFile(open(path, O_RDONLY)),
+    );
+    const prepared = prepareExplorer(model, source);
     const html = render(assets, prepared.modelJson, prepared.assessment);
     mkdir(dirname(output));
     const fd = open(output, O_WRONLY | O_CREAT);
+    // Protect the files read and any replacements. Compare handles to follow Windows links.
+    inputs.forEach(openCurrent);
     const target = identity(fd);
-    // Descriptors follow Windows links. Protect both the files read and any replacements.
-    for (const source of [model, document]) {
-      for (const file of [identity(source.fd), current(source.path)]) {
-        if (file?.dev === target.dev && file.ino === target.ino)
-          throw new Error(
-            "output must not overwrite the model or assessment input",
-          );
-      }
+    for (const other of descriptors) {
+      if (other === fd) continue;
+      const file = identity(other);
+      if (target.dev === file.dev && target.ino === file.ino)
+        throw new Error(
+          "output must not overwrite the model or assessment input",
+        );
     }
     if (target.isFile()) fs.ftruncateSync(fd, 0);
     fs.writeFileSync(fd, html);
@@ -111,10 +103,10 @@ export function buildExplorerCommand(
     if (model == null || extra.length || assessment == null || output == null)
       throw new Error(usage);
     const destination = normalizePath(output);
+    const assets = join(pluginDir, "skills/threat-model-visualize/assets");
     const { nodeCount, scenarioCount, warnings } = build(
-      pluginDir,
-      model,
-      assessment,
+      assets,
+      [model, assessment],
       destination,
     );
     console.log(
