@@ -172,7 +172,7 @@ test("validates only the requested saved occurrence and reports its receipt on f
         deps,
       ),
     ).toBe(0);
-    expect(partial.stdout.text()).toContain("incomplete");
+    expect(partial.stdout.text()).toContain("incomplete (1 finding)");
     expect(partial.stdout.text()).toContain("occ_1 — deferred");
     expect(partial.stderr.text()).not.toContain("To retry");
   } finally {
