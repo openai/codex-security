@@ -141,14 +141,13 @@ export async function requireScanFile(
 
 export async function digestScanFiles(
   scanDirectory: string,
-  relativePaths: readonly string[],
+  paths: readonly string[],
+  expected: ReadonlyMap<string, string>,
 ): Promise<{ path: string; sha256: string; bytes: number }[]> {
-  return translateContractError(async () =>
-    (await contractHelper()).digestSealedScanFiles(
-      scanDirectory,
-      relativePaths,
-    ),
-  );
+  return translateContractError(async () => {
+    const helper = await contractHelper();
+    return helper.digestSealedScanFiles(scanDirectory, paths, expected);
+  });
 }
 
 export async function readScanFile(

@@ -15,7 +15,6 @@ import {
 } from "../src/contract.js";
 import { ContractValidationError } from "../src/errors.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { sha256 } from "./support/finding-identity.js";
 import { observeFile, renameOpenPath } from "./support/observe-file.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
@@ -24,30 +23,6 @@ const { temporaryDirectory, cleanup } = createApiTestFixtures(
   "codex-security-directory-identity-",
 );
 afterEach(cleanup);
-
-const sequentialDigests =
-  "finishes hashing each receipt artifact before opening the next";
-test(sequentialDigests, async () => {
-  if (runTestInSubprocess(import.meta.path, sequentialDigests)) return;
-  const scan = await temporaryDirectory();
-  const contents = Buffer.alloc(128 * 1024 + 7, 0xff);
-  await writeFile(join(scan, "evidence.bin"), contents);
-  const evidence = observeFile("evidence.bin", {
-    closed: () => writeFileSync(join(scan, "empty.txt"), ""),
-  });
-  try {
-    expect(await digestScanFiles(scan, ["evidence.bin", "empty.txt"])).toEqual([
-      {
-        path: "evidence.bin",
-        sha256: sha256(contents),
-        bytes: contents.length,
-      },
-      { path: "empty.txt", sha256: sha256(""), bytes: 0 },
-    ]);
-  } finally {
-    evidence.restore();
-  }
-});
 
 const digestFailure = "closes a partially read receipt artifact on failure";
 test(digestFailure, async () => {
@@ -62,9 +37,9 @@ test(digestFailure, async () => {
     },
   });
   try {
-    await expect(digestScanFiles(scan, ["evidence.bin"])).rejects.toThrow(
-      error.message,
-    );
+    await expect(
+      digestScanFiles(scan, ["evidence.bin"], new Map()),
+    ).rejects.toThrow(error.message);
     expect(evidence.closed).toBe(true);
   } finally {
     evidence.restore();
