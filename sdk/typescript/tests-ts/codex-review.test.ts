@@ -372,7 +372,11 @@ test.each([
   ],
   ["request wording", failedRequest(policyText), policyText],
   ["turn code", failedTurn(blocked, "cyberPolicy"), blocked],
-  ["contentPolicy wording", failedTurn(contentPolicy, "other"), contentPolicy],
+  [
+    "content policy wording",
+    failedTurn(contentPolicy, "invalidPrompt"),
+    contentPolicy,
+  ],
   ["turn wording", failedTurn(flagged, "other"), flagged],
   ["assistant response", { turns: [[response(refusal), completed]] }, refusal],
   [
@@ -411,6 +415,13 @@ test.each([
     "model",
     modelReason,
     flagged,
+  ],
+  [
+    "invalid prompt",
+    failedTurn("Invalid input.", "invalidPrompt"),
+    "model",
+    modelReason,
+    "Invalid input.",
   ],
   [
     "unknown model error",
