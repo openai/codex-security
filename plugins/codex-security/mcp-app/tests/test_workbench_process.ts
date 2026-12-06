@@ -7,7 +7,7 @@ import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { runPythonWithInput } from "../src/python_command.ts";
-import { restoreEnv } from "./support/fake-codex-source.ts";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import { importSource } from "./import-module.ts";
 
@@ -64,9 +64,7 @@ async function fixtureWorkbench(root: string, source: string) {
 await test("local Python helpers omit the MiniMax key while the host keeps it", async (t) => {
   const root = await fixture(t);
   const key = "MiniMax_API_Key";
-  const previous = process.env[key];
-  t.after(() => restoreEnv(key, previous));
-  process.env[key] = "fixture-model-key";
+  t.after(replaceEnvironment({ [key]: "fixture-model-key" }));
   const check =
     'import os\nif any(k.upper() == "MINIMAX_API_KEY" for k in os.environ):\n    raise SystemExit("unexpected MiniMax key")';
   const execute = await fixtureWorkbench(

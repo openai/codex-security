@@ -13,6 +13,7 @@ import {
 import { traceResponse } from "../src/dependency-trace/response.ts";
 import { createDependencyTracer } from "../src/dependency-trace/trace.ts";
 import type { TraceScope } from "../src/dependency-trace/types.ts";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
 import { traceDirectories, writeSources } from "./support/dependency-trace.ts";
 
 const rg = await available("rg");
@@ -95,6 +96,26 @@ test("trace scopes stay inside the checkout and avoid large files", async (t) =>
   );
   await assert.rejects(provider.run(file, AbortSignal.abort()));
 });
+
+test(
+  "dependency trace searches omit the MiniMax key",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const dirs = traceDirectories(t);
+    const root = await dirs.create("trace-target-");
+    const bin = await dirs.create("trace-tools-");
+    await writeFile(
+      join(bin, "rg"),
+      '#!/bin/sh\n[ -z "${MINIMAX_API_KEY+x}" ] || exit 2\nexit 1\n',
+      { mode: 0o700 },
+    );
+    t.after(
+      replaceEnvironment({ PATH: bin, MINIMAX_API_KEY: "synthetic-key" }),
+    );
+    const result = await localProvider(root).run(search, signal);
+    assert.equal(result.complete, true, result.reason);
+  },
+);
 
 test("literal discovery recurses in scope and observes dirty and added files", async (t) => {
   if (!rg) return t.skip("rg required");
