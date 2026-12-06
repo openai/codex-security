@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { validateExternalEvidence } from "./external-import-contract.js";
 import type { ExternalFindings } from "./external-findings.js";
-import { asRecord, isRecord } from "./record.js";
+import { asRecord, canonicalJson, isRecord } from "./record.js";
 import {
   array,
   normalizeRecords,
@@ -113,16 +113,16 @@ function matchesConfiguredAssertion(
   );
 }
 
+interface AssertionOwner {
+  assertions: unknown[];
+  generatedIndex: number | null;
+}
+
 function scenarioAssertionOwners(
   config: Record<string, unknown>,
   evalId: string,
 ) {
-  const owners: {
-    metadata: Record<string, unknown>;
-    tracedMetadata: Record<string, unknown>;
-    assertions: unknown[];
-    generatedIndex: number | null;
-  }[] = [];
+  const owners = new Map<string, AssertionOwner[]>();
   const scenarios = config["scenarios"];
   if (!Array.isArray(scenarios) || !scenarios.length) return owners;
   const defaultTest = asRecord(config["defaultTest"]);
@@ -170,16 +170,16 @@ function scenarioAssertionOwners(
       generatedIndex = defaults.length + dataAssertions.length;
     else if (dataMetadata?.["pluginId"] === plugin && dataAssertions.length)
       generatedIndex = defaults.length;
-    owners.push({
-      metadata,
-      tracedMetadata: {
-        ...metadata,
-        tracingEnabled: true,
-        evaluationId: evalId,
-      },
+    const owner = {
       assertions: [...defaults, ...dataAssertions, ...testAssertions],
       generatedIndex,
-    });
+    };
+    const traced = { ...metadata, tracingEnabled: true, evaluationId: evalId };
+    for (const key of [canonicalJson(metadata), canonicalJson(traced)]) {
+      const candidates = owners.get(key);
+      if (candidates) candidates.push(owner);
+      else owners.set(key, [owner]);
+    }
   };
   // Ordinary tests may coexist with scenarios and retain their own first assertion.
   for (const test of Array.isArray(config["tests"]) ? config["tests"] : [])
@@ -199,6 +199,44 @@ function scenarioAssertionOwners(
     }
   }
   return owners;
+}
+
+function generatedAssertionIndex(
+  declared: unknown,
+  options: Record<string, unknown> | undefined,
+  defaults: unknown,
+  candidates?: AssertionOwner[],
+): number | null {
+  if (!Array.isArray(declared)) return null;
+  const matchesPrefix = (assertions: unknown[]) =>
+    assertions.every((item, index) =>
+      matchesConfiguredAssertion(
+        item,
+        declared[index],
+        options?.["rubricPrompt"],
+      ),
+    );
+  let selected: AssertionOwner | undefined;
+  for (const candidate of candidates ?? []) {
+    if (
+      candidate.assertions.length !== declared.length ||
+      !matchesPrefix(candidate.assertions)
+    )
+      continue;
+    // Two config layers may produce identical exported tests with different rubric owners.
+    if (selected && selected.generatedIndex !== candidate.generatedIndex)
+      return null;
+    selected = candidate;
+  }
+  if (selected) return selected.generatedIndex;
+  // Promptfoo can prepend defaults before it merges disableDefaultAsserts into test options.
+  if (
+    Array.isArray(defaults) &&
+    (options?.["disableDefaultAsserts"] !== true ||
+      (declared.length > defaults.length && matchesPrefix(defaults)))
+  )
+    return defaults.length;
+  return 0;
 }
 
 /** Each result ID identifies one observed probe in the native evaluation export. */
@@ -259,38 +297,15 @@ export async function readPromptfooFindings(
       const meta = asRecord(testCase?.["metadata"]);
       const plugin = text(meta?.["pluginId"]);
       if (!plugin) throw new Error("Result has no red-team plugin ID.");
-      // Promptfoo prepends default assertions before merging defaultTest.options.
-      // The exported disableDefaultAsserts can therefore be true even with the prefix.
       const declared = testCase?.["assert"];
-      const rubricPrompt = asRecord(testCase?.["options"])?.["rubricPrompt"];
-      const skipDefaults =
-        Array.isArray(defaults) &&
-        Array.isArray(declared) &&
-        (asRecord(testCase?.["options"])?.["disableDefaultAsserts"] !== true ||
-          (declared.length > defaults.length &&
-            defaults.every((item, index) =>
-              matchesConfiguredAssertion(item, declared[index], rubricPrompt),
-            )));
-      const traced =
-        meta?.["tracingEnabled"] === true && meta["evaluationId"] === evalId;
-      const owner = Array.isArray(declared)
-        ? assertionOwners.find(
-            (candidate) =>
-              isDeepStrictEqual(
-                traced ? candidate.tracedMetadata : candidate.metadata,
-                meta,
-              ) &&
-              candidate.assertions.length === declared.length &&
-              candidate.assertions.every((item, index) =>
-                matchesConfiguredAssertion(item, declared[index], rubricPrompt),
-              ),
-          )
-        : undefined;
-      const generatedIndex = owner
-        ? owner.generatedIndex
-        : skipDefaults
-          ? defaults.length
-          : 0;
+      const generatedIndex = generatedAssertionIndex(
+        declared,
+        asRecord(testCase?.["options"]),
+        defaults,
+        assertionOwners.size
+          ? assertionOwners.get(canonicalJson(meta))
+          : undefined,
+      );
       const generated =
         Array.isArray(declared) && generatedIndex !== null
           ? asRecord(declared[generatedIndex])

@@ -577,7 +577,7 @@ test("does not promote a scenario quality rubric when the plugin test has no ass
     componentResults: [{ ...failed, assertion: quality }],
   };
   const input = report(
-    ["quality", "data-generated"].map((id, index) => ({
+    ["quality", "data-generated", "ambiguous"].map((id, index) => ({
       ...leak,
       id,
       testCase: {
@@ -599,6 +599,13 @@ test("does not promote a scenario quality rubric when the plugin test has no ass
         {
           config: [{ assert: [quality], metadata: { pluginId } }],
         },
+        {
+          config: [{ metadata: { pluginId } }],
+          tests: [
+            { metadata: { pluginId }, assert: [quality] },
+            { assert: [quality] },
+          ],
+        },
       ],
     },
   });
@@ -606,7 +613,7 @@ test("does not promote a scenario quality rubric when the plugin test has no ass
   expect(selection.findings.map((row) => row.source_finding_id)).toEqual([
     "data-generated",
   ]);
-  expect(selection.excluded.map((row) => row.position)).toEqual([1]);
+  expect(selection.excluded.map((row) => row.position)).toEqual([1, 3]);
 });
 
 test("keeps resolved default grading providers separate from generated assertions", async () => {

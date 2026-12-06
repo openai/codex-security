@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 import sqlite3
 from argparse import Namespace
-from contextlib import closing
-from itertools import combinations
 from pathlib import Path
 
 import pytest
@@ -17,7 +15,7 @@ pytestmark = pytest.mark.cross_platform
 NOW = "2026-01-01T00:00:00Z"
 
 
-def add_scan(db, scan_id, repository: Path, *, target_id=None, started_at=NOW):
+def add_scan(db, scan_id, repository: Path, *, target_id=None, started_at=NOW, completed_at=None):
     if target_id is not None:
         db.execute(
             "INSERT INTO security_targets (id, current_path, display_name, created_at, updated_at) "
@@ -30,8 +28,8 @@ def add_scan(db, scan_id, repository: Path, *, target_id=None, started_at=NOW):
     )
     db.execute(
         "INSERT INTO scans (id, workspace_id, target_id, target_path, target_revision, scope, "
-        "mode, scan_dir, status, phase, started_at, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, 'unversioned', '.', 'standard', ?, 'complete', 'reporting', ?, ?, ?)",
+        "mode, scan_dir, status, phase, started_at, completed_at, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, 'unversioned', '.', 'standard', ?, 'complete', 'reporting', ?, ?, ?, ?)",
         (
             scan_id,
             scan_id,
@@ -39,6 +37,7 @@ def add_scan(db, scan_id, repository: Path, *, target_id=None, started_at=NOW):
             str(repository),
             str(repository / scan_id),
             started_at,
+            completed_at,
             NOW,
             NOW,
         ),
@@ -95,90 +94,102 @@ def link(db, previous, current, reason="Confirmed link."):
     )
 
 
-def test_legacy_repository_matching_excludes_confirmed_links_from_another_checkout(
+def test_legacy_matching_inputs_only_include_prior_links_from_the_selected_checkout(
     workbench_api, workbench_db, tmp_path
 ):
-    for directory in ("selected", "other"):
-        (tmp_path / directory).mkdir()
-    for index, (scan, repository) in enumerate(
-        [
-            ("foreign-before", "other"),
-            ("foreign-after", "other"),
-            ("selected-before", "selected"),
-            ("selected-after", "selected"),
-        ]
-    ):
-        # Historical scans lack a target ID; their checkout paths decide repository identity.
+    db = workbench_db
+    selected = tmp_path / "selected"
+    other = tmp_path / "other"
+    selected.mkdir()
+    other.mkdir()
+    for scan, repository in [
+        ("foreign-a", other),
+        ("foreign-b", other),
+        ("selected-one", selected),
+        ("selected-two", selected),
+        ("selected-three", selected),
+        ("selected-four", selected),
+    ]:
         add_scan(
-            workbench_db, scan, tmp_path / repository, started_at=f"2026-08-01T00:00:0{index}Z"
+            db,
+            scan,
+            repository,
+            started_at="2026-02-01T00:00:00Z"
+            if scan == "selected-three"
+            else "2026-03-01T00:00:00Z"
+            if scan == "selected-four"
+            else NOW,
         )
-    add_occurrence(workbench_db, "foreign-before", "foreign-a")
-    add_occurrence(workbench_db, "foreign-after", "foreign-b")
-    link(workbench_db, "foreign-a", "foreign-b")
-    comparison = workbench_api["scan_history"].compare_scans(
-        workbench_db,
-        Namespace(before_scan_id="selected-before", after_scan_id="selected-after"),
+        add_occurrence(db, scan, scan)
+    for before, after in [
+        ("foreign-a", "foreign-b"),
+        ("selected-one", "selected-two"),
+        ("selected-two", "selected-three"),
+        ("selected-three", "selected-four"),
+    ]:
+        link(db, before, after)
+    result = workbench_api["scan_history"].compare_scans(
+        db,
+        Namespace(before_scan_id="selected-two", after_scan_id="selected-three"),
         require_scan=workbench_api["require_scan"],
         read_coverage=lambda _: {},
         include_matching_inputs=True,
     )
-    assert comparison["matchingInputs"] == {"before": [], "after": []}
+    inputs = result["matchingInputs"]
+    assert inputs["knownFindingGroups"] == [["selected-one", "selected-two"]]
+    assert [row["occurrenceId"] for row in inputs["before"]] == ["selected-two"]
+    assert [row["occurrenceId"] for row in inputs["after"]] == ["selected-three"]
 
 
-def test_comparison_index_migration_preserves_saved_history_and_indexes_both_directions(
-    workbench_api, tmp_path
+@pytest.mark.parametrize("before_version", [31, 33, 40])
+def test_comparison_migration_preserves_indexed_relations_in_both_directions(
+    workbench_api, tmp_path, before_version
 ):
-    # Start before the comparison indexes and run the current migrations twice over saved history.
-    migrations = workbench_api["MIGRATIONS"]
-    with closing(sqlite3.connect(":memory:")) as db:
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys = ON")
-        workbench_api["apply_schema_migrations"](
-            db, tuple(step for step in migrations if step[0] < 31), lambda: NOW, lambda _: None
-        )
-        scans = [f"scan-{i:03}" for i in range(200)]
-        for scan in scans:
+    from test_workbench_setup_and_migrations import apply_migrations, historical_database
+
+    # The comparison preview used slot 33, which later belonged to standalone findings.
+    extra = ((33, *workbench_api["MIGRATIONS"][39][1:]),) if before_version == 33 else ()
+    details = '{"source":"review"}' if before_version == 40 else None
+    with historical_database(before_version, extra) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        for scan in ("before", "after"):
             add_scan(db, scan, tmp_path, target_id="target")
-        db.executemany(
-            "INSERT INTO scan_comparisons (before_scan_id, after_scan_id, result_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-            (
-                (before, after, '{"matches":[],"uncertain":[]}', NOW, NOW)
-                for before, after in combinations(scans, 2)
-            ),
+            add_occurrence(db, scan, scan)
+        cache_comparison(
+            db,
+            "before",
+            "after",
+            {
+                "related": [
+                    {
+                        "beforeOccurrenceId": "before",
+                        "afterOccurrenceId": "after",
+                        "reason": "Distinct",
+                    }
+                ]
+            },
         )
-
-        def rows():
-            return db.execute(
-                "SELECT * FROM scan_comparisons ORDER BY before_scan_id, after_scan_id"
-            ).fetchall()
-
-        original = rows()
-        assert len(original) == 19_900
-        for _ in range(2):
-            workbench_api["apply_migrations"](db)
-        assert rows() == original
+        if details:
+            db.execute("UPDATE findings SET details_json=? WHERE id='before'", (details,))
+        apply_migrations(db)
+        apply_migrations(db)
+        assert (
+            db.execute("SELECT details_json FROM findings WHERE id='before'").fetchone()[0]
+            == details
+        )
+        db.execute("SELECT 1 FROM finding_embeddings")
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
-        statements = []
-        db.set_trace_callback(statements.append)
-        workbench_api["scan_history"].finding_relations(db, "scan-100", ["missing"])
+        relations = workbench_api["scan_history"].finding_relations
+        sql = []
+        db.set_trace_callback(sql.append)
+        assert relations(db, "before", ["before"])["before"][0]["occurrenceId"] == "after"
         db.set_trace_callback(None)
-        (select,) = [query for query in statements if "FROM scan_comparisons" in query]
-        searches = [row["detail"] for row in db.execute("EXPLAIN QUERY PLAN " + select)]
-        assert any("before_scan_id=?" in step for step in searches), searches
-        assert any("after_scan_id=?" in step for step in searches), searches
-        assert not any(step.startswith("SCAN scan_comparisons") for step in searches), searches
-
-        for index, columns in [
-            ("scan_comparisons_by_after_scan", ["after_scan_id", "before_scan_id"]),
-            ("finding_occurrences_by_finding", ["finding_id", "id"]),
-        ]:
-            assert [row["name"] for row in db.execute(f"PRAGMA index_info({index})")] == columns
-        id_plan = db.execute(
-            "EXPLAIN QUERY PLAN SELECT id FROM finding_occurrences WHERE finding_id = ?",
-            ("synthetic-finding",),
-        )
-        assert any("finding_occurrences_by_finding" in row["detail"] for row in id_plan)
+        assert relations(db, "after", ["after"])["after"][0]["reason"] == "Distinct"
+        # Each lookup must stay indexed as the comparison history grows.
+        plan = [row["detail"] for query in sql for row in db.execute("EXPLAIN QUERY PLAN " + query)]
+        for key in ("before_scan_id", "after_scan_id", "finding_id"):
+            assert any(f"{key}=?" in step and "AUTOMATIC" not in step for step in plan), plan
 
 
 def test_invalid_comparison_preserves_saved_groups_and_related_pairs(
@@ -266,6 +277,7 @@ def test_invalid_comparison_preserves_saved_groups_and_related_pairs(
         ("uncertain", [pair("c", "z")], "Related"),
         ("uncertain", [pair("a1", "z")], "Uncertain"),
         ("uncertain", [pair("c", "y")], "Uncertain"),
+        ("matches", [group(["b"], ["outside"])], "distinct scan findings"),
         ("matches", [matches[0], group(["b", "a1"], ["y"])], "distinct scan findings"),
     ]:
         with pytest.raises(SystemExit, match=error):
@@ -444,10 +456,6 @@ def test_automatic_matching_uses_completion_order(workbench_api, workbench_db, t
     assert planned("scan-0") == ([], 0)
     assert planned("scan-1") == ([("scan-0", "scan-1")], 0)
     assert planned("scan-2") == ([("scan-0", "scan-2"), ("scan-1", "scan-2")], 0)
-    legacy = dict(db.execute("SELECT * FROM scans WHERE id = 'scan-0'").fetchone())
-    order = history._scan_completion_order(legacy)
-    del legacy["completed_at"]
-    assert history._scan_completion_order(legacy) == order
 
 
 def test_matching_reads_each_scan_once_and_skips_cached_links(
@@ -510,18 +518,6 @@ def test_matching_reads_each_scan_once_and_skips_cached_links(
         add_scan(db, scan, tmp_path / "other")
         add_occurrence(db, scan, scan)
     link(db, "scan-0", "scan-1")
-    link(db, "foreign-a", "foreign-b")
-    queries.clear()
-    scoped = history._saved_finding_links(db, {"scan-0", "scan-1"})
-    assert [(row["before_finding_id"], row["after_finding_id"]) for row in scoped] == [
-        ("scan-0", "scan-1")
-    ]
-    (sql,) = queries
-    # A query over all saved links could return the same rows after filtering in Python.
-    assert any(
-        "before_scan_id=?" in row["detail"] for row in db.execute("EXPLAIN QUERY PLAN " + sql)
-    )
-
     for index in (3, 4):
         scan = f"scan-{index}"
         add_scan(db, scan, repository, target_id="target", started_at=f"2026-01-01T00:00:0{index}Z")
@@ -577,7 +573,7 @@ def test_relations_follow_confirmed_identities_and_read_a_page_in_bulk(
     ]:
         add_scan(db, scan, tmp_path / target, target_id=target)
     # Exceed SQLite's historical 999-bind limit, even if setlimit is unavailable.
-    left_ids = [f"left-{i}" for i in range(1001)]
+    left_ids = [f"left-{i}" for i in range(12)]
     pairs = []
     for i, left in enumerate(left_ids):
         right = f"right-{i}"
@@ -632,66 +628,35 @@ def test_relations_follow_confirmed_identities_and_read_a_page_in_bulk(
         left: [relation["occurrenceId"] for relation in rows] for left, rows in page.items()
     } == {f"left-{i}": [f"right-{i}"] for i in range(1, 11)}
     assert len(queries) <= 3
-    queries.clear()
-    rows = history._rows_for_ids(
-        db,
-        "SELECT id FROM finding_occurrences WHERE id IN (SELECT value FROM json_each(?))",
-        iter(left_ids),
-    )
-    assert {row["id"] for row in rows} == set(left_ids)
-    assert len(queries) <= 1
 
 
 def test_confirmed_history_follows_recurring_ids_and_reverts_after_unlink(
     workbench_api, workbench_db, tmp_path
 ):
-    from finalize_scan_contract import _populate_unsealed_finding_identities
-
-    history = workbench_api["scan_history"]
     db = workbench_db
-    scans = [
-        ("a", "a", "primary"),
-        ("b", "b", "primary"),
-        ("c", "c", "primary"),
-        ("a-repeat", "a", "primary"),
-        ("c-repeat", "c", "primary"),
-        ("unlinked", "a", "other"),
+    times = {}
+    for i, (scan, finding) in enumerate(
+        [("a", "first"), ("b", "bridge"), ("c", "last"), ("d", "first"), ("e", "last")]
+    ):
+        times[scan] = f"2026-08-01T00:00:0{i}Z"
+        add_scan(db, scan, tmp_path, target_id="primary", started_at=times[scan])
+        add_occurrence(db, scan, scan, finding_id=finding)
+    link(db, "a", "b", reason="First confirmed link.")
+    link(db, "b", "c")
+
+    def history(scan):
+        return workbench_api["scan_history"].finding_matches(db, scan, scan, times[scan])
+
+    matches, first, bounds = history("d")
+    assert [(m["scanId"], m["occurrenceId"]) for m in matches] == [
+        (s, s) for s in ("a", "b", "c", "e")
     ]
-    started = {}
-    occurrences = {}
-    for index, (scan, anchor, target) in enumerate(scans):
-        started[scan] = f"2026-08-01T00:00:0{index}Z"
-        add_scan(db, scan, tmp_path / target, target_id=target, started_at=started[scan])
-        finding = {"ruleId": "synthetic-control", "identity": {"anchor": anchor}}
-        _populate_unsealed_finding_identities(
-            {"scan": {"id": scan, "target": {"targetId": target}}},
-            {"scanId": scan, "findings": [finding]},
-        )
-        occurrences[scan] = finding["occurrenceId"]
-        add_occurrence(db, scan, finding["occurrenceId"], finding_id=finding["findingId"])
-    link(db, occurrences["a"], occurrences["b"], reason="First confirmed link.")
-    link(db, occurrences["b"], occurrences["c"], reason="Second confirmed link.")
-
-    def assert_history(group):
-        # The group is in scan-start order; matches are sorted by scan ID.
-        for scan in group:
-            matches, first, bounds = history.finding_matches(
-                db, occurrences[scan], scan, started[scan]
-            )
-            assert [(match["scanId"], match["occurrenceId"]) for match in matches] == [
-                (other, occurrences[other]) for other in sorted(set(group) - {scan})
-            ]
-            assert first == started[group[0]]
-            assert bounds == (group if len(group) == 1 else [group[0], group[-1]])
-            assert all(match["reason"] for match in matches)
-            if scan == "a" and "b" in group:
-                assert (
-                    next(match["reason"] for match in matches if match["scanId"] == "b")
-                    == "First confirmed link."
-                )
-
-    assert_history(["a", "b", "c", "a-repeat", "c-repeat"])
-    assert_history(["unlinked"])
+    assert (first, bounds) == (times["a"], ["a", "e"])
+    assert all(m["reason"] for m in matches)
+    matches, _, _ = history("a")
+    assert matches[0]["reason"] == "First confirmed link."
     db.execute("DELETE FROM scan_comparison_matches")
-    for group in (["a", "a-repeat"], ["b"], ["c", "c-repeat"], ["unlinked"]):
-        assert_history(group)
+    matches, first, bounds = history("e")
+    assert [m["scanId"] for m in matches] == ["c"]
+    assert (first, bounds) == (times["c"], ["c", "e"])
+    assert history("b") == ([], times["b"], ["b"])

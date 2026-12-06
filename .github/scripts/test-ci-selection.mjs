@@ -10,87 +10,77 @@ import { failedChecks } from "./check-ci-results.mjs";
 const select = (paths, options = {}) =>
   selectChecks(paths, { event: "pull_request", ...options });
 
-const ubuntuNode24Install = JSON.stringify({
-  include: [{ os: "ubuntu-latest", node: "24" }],
-});
+const build = ["package", "compatibility"];
+const sdkJobs = [...build, "test", "windows-test"];
+const pluginJobs = ["mcp", "plugin-host", "plugin-source"];
+const sourceJobs = [...sdkJobs, "container-validate", ...pluginJobs];
+const optionalJobs = [
+  ...sourceJobs,
+  "workflow-quality",
+  "action-ci",
+  "eval-contracts",
+];
+
+function required(...selected) {
+  const jobs = { "static-checks": true };
+  for (const name of optionalJobs) jobs[name] = selected.includes(name);
+  return jobs;
+}
+
+function resultsFor({ required }) {
+  const needs = {
+    "classify-changes": {
+      result: "success",
+      outputs: { required: JSON.stringify(required) },
+    },
+  };
+  for (const [name, selected] of Object.entries(required))
+    needs[name] = { result: selected ? "success" : "skipped" };
+  needs["action-ci"].outputs = { passed: "true" };
+  return needs;
+}
+
+const matrix = (...include) => ({ include });
+const ubuntuNode = (node) => ({ os: "ubuntu-latest", node });
+const ubuntuPython = (python) => ({ os: "ubuntu-latest", python, markers: "" });
+const ubuntuNode24Install = matrix(ubuntuNode("24"));
+const baselineNode = ["22.13.0", "24.0.0", "24", "26.0.0"].map(ubuntuNode);
+const macNode = { os: "macos-latest", node: "22.13.0" };
+const windowsNode = { os: "windows-latest", node: "22.13.0" };
+const nativePython = [
+  {
+    os: "macos-latest",
+    python: "3.12",
+    markers: "cross_platform or native_macos",
+  },
+  {
+    os: "windows-latest",
+    python: "3.12",
+    markers: "cross_platform or native_windows",
+  },
+];
 
 const regularSource = {
-  "source-required": "true",
-  "container-required": "true",
-  "plugin-tests-required": "true",
-  "package-required": "true",
-  "action-ci": "false",
-  "eval-contracts": "true",
-  "workflow-quality": "false",
-  "compatibility-matrix": JSON.stringify({
-    include: [
-      { os: "ubuntu-latest", node: "22.13.0" },
-      { os: "ubuntu-latest", node: "24.0.0" },
-      { os: "ubuntu-latest", node: "24" },
-      { os: "ubuntu-latest", node: "26.0.0" },
-      { os: "macos-latest", node: "22.13.0" },
-      { os: "windows-latest", node: "22.13.0" },
-    ],
-  }),
-  "python-matrix": JSON.stringify({
-    include: [
-      { os: "ubuntu-latest", python: "3.12", markers: "" },
-      {
-        os: "macos-latest",
-        python: "3.12",
-        markers: "cross_platform or native_macos",
-      },
-      {
-        os: "windows-latest",
-        python: "3.12",
-        markers: "cross_platform or native_windows",
-      },
-    ],
-  }),
+  required: required(...sourceJobs, "eval-contracts"),
+  "compatibility-matrix": matrix(...baselineNode, macNode, windowsNode),
+  "python-matrix": matrix(ubuntuPython("3.12"), ...nativePython),
 };
 const fullQualification = {
-  ...regularSource,
-  "action-ci": "true",
-  "workflow-quality": "true",
-  "compatibility-matrix": JSON.stringify({
-    include: [
-      { os: "ubuntu-latest", node: "22.13.0" },
-      { os: "ubuntu-latest", node: "24.0.0" },
-      { os: "ubuntu-latest", node: "24" },
-      { os: "ubuntu-latest", node: "26.0.0" },
-      { os: "ubuntu-latest", node: "26" },
-      { os: "macos-latest", node: "22.13.0" },
-      { os: "windows-latest", node: "22.13.0" },
-      { os: "windows-latest", node: "24" },
-    ],
-  }),
-  "python-matrix": JSON.stringify({
-    include: [
-      { os: "ubuntu-latest", python: "3.10", markers: "" },
-      { os: "ubuntu-latest", python: "3.12", markers: "" },
-      { os: "ubuntu-latest", python: "3.14", markers: "" },
-      {
-        os: "macos-latest",
-        python: "3.12",
-        markers: "cross_platform or native_macos",
-      },
-      {
-        os: "windows-latest",
-        python: "3.12",
-        markers: "cross_platform or native_windows",
-      },
-    ],
-  }),
+  required: required(...optionalJobs),
+  "compatibility-matrix": matrix(
+    ...baselineNode,
+    ubuntuNode("26"),
+    macNode,
+    windowsNode,
+    { ...windowsNode, node: "24" },
+  ),
+  "python-matrix": matrix(
+    ...["3.10", "3.12", "3.14"].map(ubuntuPython),
+    ...nativePython,
+  ),
 };
 
-const docs = {
-  ...regularSource,
-  "source-required": "false",
-  "container-required": "false",
-  "plugin-tests-required": "false",
-  "package-required": "false",
-  "eval-contracts": "false",
-};
+const docs = { ...regularSource, required: required() };
 
 test("the Docker context excludes the test modules skipped by container CI", () => {
   const ignore = ["Dockerfile.dockerignore", ".dockerignore"]
@@ -134,15 +124,8 @@ test("only edits to existing direct pytest modules skip independent jobs", (t) =
   commit("test_2fa.py", "conftest.py");
   const reduced = {
     ...fullQualification,
-    "compatibility-matrix": JSON.stringify({
-      include: JSON.parse(
-        fullQualification["compatibility-matrix"],
-      ).include.filter(({ os }) => os !== "windows-latest"),
-    }),
-    "source-required": "false",
-    "container-required": "false",
-    "action-ci": "false",
-    "eval-contracts": "false",
+    "compatibility-matrix": matrix(...baselineNode, ubuntuNode("26"), macNode),
+    required: required(...build, ...pluginJobs, "workflow-quality"),
   };
   for (const [names, expected] of [
     [["test_2fa.py"], reduced],
@@ -154,183 +137,107 @@ test("only edits to existing direct pytest modules skip independent jobs", (t) =
     execFileSync(process.execPath, [script], { cwd, env });
     const lines = fs.readFileSync(output, "utf8").trim().split("\n");
     assert.deepEqual(Object.fromEntries(lines.map((line) => line.split("="))), {
-      ...expected,
+      ...Object.fromEntries(
+        Object.entries(expected).map(([key, value]) => [
+          key,
+          JSON.stringify(value),
+        ]),
+      ),
       "audit-lockfiles": "",
     });
   }
 });
 
-test("ordinary documentation selects static checks", () => {
-  assert.deepEqual(select(["README.md", "docs/bedrock.md"]), docs);
-  for (const path of [
-    "plugins/codex-security/skills/security-scan/SKILL.md",
-    "plugins/codex-security/references/core-scan.md",
-    "plugins/codex-security/schemas/finding.schema.json",
-    "sdk/typescript/src/api.ts",
-    "new-runtime/file",
-    "AGENTS.md",
-  ]) {
-    assert.equal(select(["README.md", path])["source-required"], "true", path);
-  }
-  assert.equal(select([])["source-required"], "true");
-  assert.equal(
-    select(["README.md"], { baseChanged: true })["source-required"],
-    "true",
-  );
-});
+const packaged = {
+  ...docs,
+  required: required(...build),
+  "compatibility-matrix": ubuntuNode24Install,
+};
 
-test("the Action README also requires Action documentation and release contracts", () => {
-  const expected = { ...docs, "action-ci": "true" };
-  assert.deepEqual(select(["github-action/README.md"]), expected);
-  assert.deepEqual(select(["docs/ci.md", "github-action/README.md"]), expected);
+test("documentation selects extra jobs for the guides distributed with each package", () => {
   assert.deepEqual(
-    select(["sdk/typescript/src/cost.ts", "github-action/README.md"]),
-    { ...regularSource, "action-ci": "true" },
+    select(["README.md", "docs/bedrock.md", "RELEASING.md"]),
+    docs,
   );
-  assert.deepEqual(
-    failedChecks({
-      "classify-changes": { result: "success", outputs: expected },
-      "static-checks": { result: "success" },
-    }),
-    ["action-ci"],
-  );
-});
-
-test("Action-only changes require Action CI and integration against the built package", () => {
-  const expected = {
+  assert.deepEqual(select(["docs/ci.md", "github-action/README.md"]), {
     ...docs,
-    "package-required": "true",
-    "action-ci": "true",
-    "compatibility-matrix": ubuntuNode24Install,
-  };
-  for (const paths of [
-    ["action.yml", "github-action/README.md"],
-    ["github-action/src/results.ts", "github-action/dist/index.cjs"],
-    ["github-action/dist/post.cjs"],
-    ["github-action/package.json", "github-action/package-lock.json"],
-    [
-      "github-action/runtime/package.json",
-      "github-action/runtime/package-lock.json",
-    ],
-    [
-      "github-action/tests/release.test.mjs",
-      "github-action/scripts/release.mjs",
-    ],
-  ]) {
-    assert.deepEqual(select(paths), expected, paths.join(", "));
-  }
-  const needs = {
-    "classify-changes": { result: "success", outputs: expected },
-    "static-checks": { result: "success" },
-    "action-ci": { result: "success", outputs: { passed: "true" } },
-  };
-  assert.deepEqual(failedChecks(needs), ["package", "compatibility"]);
-  for (const name of ["package", "compatibility"])
-    needs[name] = { result: "success" };
-  assert.deepEqual(failedChecks(needs), []);
-  for (const action of [
-    { result: "failure", outputs: { passed: "true" } },
-    { result: "success", outputs: { passed: "false" } },
-    { result: "success" },
-  ]) {
-    assert.deepEqual(failedChecks({ ...needs, "action-ci": action }), [
-      "action-ci",
-    ]);
-  }
-  assert.deepEqual(select(["sdk/typescript/src/git-remote.ts"]), {
-    ...regularSource,
-    "action-ci": "true",
+    required: required("action-ci"),
   });
-});
-
-test("Dependency, Standard and triage eval changes require deterministic eval contracts", () => {
-  const expected = { ...docs, "eval-contracts": "true" };
-  for (const paths of [
-    [
-      "evals/dependency-reachability/grade.mjs",
-      "evals/dependency-reachability/fixtures/mixed-services/notes/package-lock.json",
-    ],
-    ["evals/package-application-mapping/run.mjs"],
-    [
-      "evals/standard-time-budget/fixtures.mts",
-      "evals/standard-time-budget/test_production.mts",
-    ],
-    [
-      "evals/standard-time-budget/experiment.json",
-      "evals/standard-time-budget/README.md",
-    ],
-    [
-      "evals/triage-finding/package.json",
-      "evals/triage-finding/pnpm-lock.yaml",
-    ],
-    [
-      "evals/triage-finding/assertions/output.mts",
-      "evals/triage-finding/scripts/test-triage-io.mts",
-    ],
-  ]) {
-    assert.deepEqual(select(paths), expected, paths.join(", "));
-  }
-  const needs = {
-    "classify-changes": { result: "success", outputs: expected },
-    "static-checks": { result: "success" },
-    "eval-contracts": { result: "skipped" },
-  };
-  assert.deepEqual(failedChecks(needs), ["eval-contracts"]);
+  assert.deepEqual(select(["sdk/typescript/README.md"]), packaged);
   assert.deepEqual(
-    failedChecks({ ...needs, "eval-contracts": { result: "success" } }),
-    [],
+    select(["RELEASING.md", "sdk/typescript/docs/cli.md"]),
+    packaged,
   );
-});
-
-test("packaged guides keep the archive and installed-package gates", () => {
-  const expected = {
-    ...docs,
-    "package-required": "true",
-    "compatibility-matrix": ubuntuNode24Install,
-  };
-  for (const paths of [
-    ["sdk/typescript/README.md"],
-    ["RELEASING.md", "sdk/typescript/docs/cli.md"],
-    // --no-renames includes the old required path even when the new path is ordinary docs.
-    ["sdk/typescript/docs/hosted-scans.md", "docs/hosted-scans.md"],
-  ]) {
-    assert.deepEqual(select(paths), expected, paths.join(", "));
-  }
+  // --no-renames returns both paths.
   assert.deepEqual(
-    failedChecks({
-      "classify-changes": { result: "success", outputs: expected },
-      "static-checks": { result: "success" },
-    }),
-    ["package", "compatibility"],
+    select(["sdk/typescript/docs/hosted-scans.md", "docs/hosted-scans.md"]),
+    packaged,
   );
 });
 
-test("release guide changes select the static route", () => {
-  assert.deepEqual(select(["RELEASING.md"]), docs);
-  assert.deepEqual(select(["README.md", "RELEASING.md"]), docs);
+test("Action inputs require integration against the built package", () => {
+  const paths = [
+    "action.yml",
+    "github-action/README.md",
+    "github-action/src/results.ts",
+    "github-action/dist/index.cjs",
+    "github-action/dist/post.cjs",
+    "github-action/package.json",
+    "github-action/package-lock.json",
+    "github-action/runtime/package.json",
+    "github-action/runtime/package-lock.json",
+    "github-action/tests/release.test.mjs",
+    "github-action/scripts/release.mjs",
+  ];
+  const expected = { ...packaged, required: required(...build, "action-ci") };
+  for (const path of paths.filter((path) => !path.endsWith(".md")))
+    assert.deepEqual(select([path]), expected, path);
+  assert.deepEqual(select(paths), expected);
+  for (const shared of [
+    ["sdk/typescript/src/git-remote.ts"],
+    ["sdk/typescript/src/cost.ts", "github-action/README.md"],
+  ])
+    assert.deepEqual(select(shared), {
+      ...regularSource,
+      required: required(...sourceJobs, "eval-contracts", "action-ci"),
+    });
 });
 
-test("release helper changes select their release-progress regression checks", () => {
-  assert.equal(
-    select(["sdk/typescript/scripts/release-pr.mjs"])["workflow-quality"],
-    "true",
-  );
+test("each supported eval family selects deterministic contracts", () => {
+  const paths = [
+    "evals/dependency-reachability/fixtures/mixed-services/notes/package-lock.json",
+    "evals/dependency-reachability/grade.mjs",
+    "evals/package-application-mapping/run.mjs",
+    "evals/standard-time-budget/fixtures.mts",
+    "evals/standard-time-budget/experiment.json",
+    "evals/standard-time-budget/README.md",
+    "evals/triage-finding/package.json",
+    "evals/triage-finding/pnpm-lock.yaml",
+    "evals/triage-finding/assertions/output.mts",
+    "evals/triage-finding/scripts/test-triage-io.mts",
+  ];
+  const expected = { ...docs, required: required("eval-contracts") };
+  for (const path of paths) assert.deepEqual(select([path]), expected, path);
+  assert.deepEqual(select(paths), expected);
 });
 
-test("ordinary TypeScript source and tests retain the reduced version matrices", () => {
+test("ordinary source and helper changes retain the reduced version matrices", () => {
   for (const path of [
-    "sdk/typescript/src/cost.ts",
     "sdk/typescript/src/index.ts",
     "sdk/typescript/tests-ts/support/test-subprocess.ts",
     "plugins/codex-security/mcp-app/src/stdio-transport.ts",
     "plugins/codex-security/mcp-app/tests/test_deep_scan_executor.ts",
     "plugins/codex-security/mcp-app/tests/support/fixture.ts",
-  ]) {
+  ])
     assert.deepEqual(select([path]), regularSource, path);
-    for (const guide of ["README.md", "sdk/typescript/docs/cli.md"]) {
-      assert.deepEqual(select([guide, path]), regularSource, path);
-    }
-  }
+  assert.deepEqual(
+    select([
+      "README.md",
+      "sdk/typescript/docs/cli.md",
+      "sdk/typescript/src/cost.ts",
+    ]),
+    regularSource,
+  );
 });
 
 test("SDK test-only PRs skip independent suites and retain any changed eval input", () => {
@@ -340,11 +247,10 @@ test("SDK test-only PRs skip independent suites and retain any changed eval inpu
   ];
   const sdk = {
     ...regularSource,
-    "container-required": "false",
-    "plugin-tests-required": "false",
+    required: required(...sdkJobs, "eval-contracts"),
     "compatibility-matrix": ubuntuNode24Install,
   };
-  assert.deepEqual(select(paths), { ...sdk, "eval-contracts": "false" });
+  assert.deepEqual(select(paths), { ...sdk, required: required(...sdkJobs) });
   assert.deepEqual(
     select([...paths, "sdk/typescript/tests-ts/codex-dependency-pins.test.ts"]),
     sdk,
@@ -407,31 +313,21 @@ test("unknown paths and dependency configuration receive full qualification", ()
   }
 });
 
-test("tooling and non-TypeScript product inputs receive full qualification", () => {
+test("tooling and plugin runtime inputs require full qualification", () => {
   for (const path of [
     "Dockerfile",
-    ".github/workflows/container-ci.yml",
-    ".github/workflows/container-validate.yml",
-    ".github/workflows/container-release.yml",
-    "sdk/typescript/scripts/run-ci-tests.mts",
-    "plugins/codex-security/skills/example/SKILL.md",
-    "package.json",
-    "sdk/typescript/pnpm-lock.yaml",
-    "sdk/typescript/bunfig.toml",
-    "sdk/typescript/tsconfig.json",
-    "sdk/typescript/scripts/build-plugin.mjs",
     ".github/workflows/node-ci.yml",
-    ".github/workflows/action-ci.yml",
+    ".github/actions/setup-tools/action.yml",
+    "sdk/typescript/scripts/release-pr.mjs",
+    "sdk/typescript/pnpm-lock.yaml",
     "plugins/codex-security/scripts/workbench_db.py",
     "plugins/codex-security/tests/test_database.py",
     "plugins/codex-security/requirements-test.txt",
-    "plugins/codex-security/pyproject.toml",
     "plugins/codex-security/schemas/finding.schema.json",
     "plugins/codex-security/skills/security-scan/SKILL.md",
-    ".github/actions/setup-tools/action.yml",
-  ]) {
+    "AGENTS.md",
+  ])
     assert.deepEqual(select([path]), fullQualification, path);
-  }
 });
 
 test("main, scheduled, manual, empty and retargeted changes receive full qualification", () => {
@@ -446,31 +342,8 @@ test("main, scheduled, manual, empty and retargeted changes receive full qualifi
   assert.deepEqual(select([]), fullQualification);
 });
 
-function successfulFullRun() {
-  const outputs = select([".github/workflows/node-ci.yml"]);
-  const needs = Object.fromEntries(
-    [
-      "static-checks",
-      "action-ci",
-      "eval-contracts",
-      "package",
-      "test",
-      "compatibility",
-      "mcp",
-      "plugin-host",
-      "plugin-source",
-      "windows-test",
-      "workflow-quality",
-      "container-validate",
-    ].map((name) => [name, { result: "success" }]),
-  );
-  needs["action-ci"].outputs = { passed: "true" };
-  needs["classify-changes"] = { result: "success", outputs };
-  return needs;
-}
-
 test("the final gate rejects every missing or unsuccessful selected check", () => {
-  const needs = successfulFullRun();
+  const needs = resultsFor(select([]));
   assert.deepEqual(failedChecks(needs), []);
   for (const name of Object.keys(needs)) {
     for (const result of ["failure", "cancelled", "skipped", undefined]) {
@@ -479,6 +352,10 @@ test("the final gate rejects every missing or unsuccessful selected check", () =
         [name],
       );
     }
+  }
+  for (const passed of ["false", undefined]) {
+    needs["action-ci"].outputs.passed = passed;
+    assert.deepEqual(failedChecks(needs), ["action-ci"]);
   }
 });
 
@@ -489,13 +366,15 @@ test("the final gate distinguishes a failed check from a skipped dependent job",
       env: { ...process.env, CI_RESULTS: JSON.stringify(needs) },
       encoding: "utf8",
     });
-  const needs = successfulFullRun();
-  const pythonTests = select(["plugins/codex-security/tests/test_workbench.py"], {
-    modifiedOnly: true,
-  });
+  const needs = resultsFor(select([]));
+  const pythonTests = select(
+    ["plugins/codex-security/tests/test_workbench.py"],
+    {
+      modifiedOnly: true,
+    },
+  );
   const passed = run({
-    ...needs,
-    "classify-changes": { result: "success", outputs: pythonTests },
+    ...resultsFor(pythonTests),
     test: { result: "failure" },
     "windows-test": { result: "cancelled" },
     "container-validate": { result: "skipped" },
@@ -514,35 +393,31 @@ test("the final gate distinguishes a failed check from a skipped dependent job",
 });
 
 test("documentation requires static checks and explicit selection, without skipped source failures", () => {
-  const outputs = select(["README.md"]);
-  const needs = {
-    "classify-changes": { result: "success", outputs },
-    "static-checks": { result: "success" },
-  };
+  const selection = select(["README.md"]);
+  const needs = resultsFor(selection);
   assert.deepEqual(failedChecks(needs), []);
   assert.deepEqual(
     failedChecks({ ...needs, "static-checks": { result: "failure" } }),
     ["static-checks"],
   );
-  for (const key of [
-    "source-required",
-    "container-required",
-    "plugin-tests-required",
-    "package-required",
-    "action-ci",
-    "eval-contracts",
-    "workflow-quality",
+  for (const payload of [
+    undefined,
+    "",
+    "invalid",
+    "null",
+    "{}",
+    '{"static-checks":false}',
   ]) {
-    assert.deepEqual(
-      failedChecks({
-        ...needs,
-        "classify-changes": {
-          result: "success",
-          outputs: { ...outputs, [key]: undefined },
-        },
-      }),
-      [`${key} classification`],
-    );
+    needs["classify-changes"].outputs.required = payload;
+    assert.deepEqual(failedChecks(needs), ["required classification"]);
+  }
+  for (const name of optionalJobs) {
+    for (const invalid of [undefined, "false"]) {
+      const required = { ...selection.required, [name]: invalid };
+      assert.deepEqual(failedChecks(resultsFor({ required })), [
+        `${name} classification`,
+      ]);
+    }
   }
 });
 
