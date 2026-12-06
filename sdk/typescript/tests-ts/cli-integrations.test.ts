@@ -276,9 +276,14 @@ describe("integration command dispatch", () => {
     expect(await readdir(home)).toEqual([]);
   });
 
-  test("MCP launchers preserve literal arguments and use npm only when selected", async () => {
+  const launchers =
+    "MCP registration preserves HTTP URLs and literal launcher arguments";
+  test(launchers, async () => {
     await using temp = await scopedTemporaryDirectory("cli-mcp-launcher-");
-    const { home, run } = await isolatedCli(temp.path);
+    const { project, env } = await isolatedCli(temp.path);
+    if (runTestInSubprocess(import.meta.path, launchers, env, project)) return;
+    const home = homedir();
+    const { expectCliExit } = await import("./support/cli-expect.js");
     const executable = String.raw`C:\Program Files\tool's "server".exe`;
     const existingExecutable = join(temp.path, "server with spaces");
     await writeFile(existingExecutable, "", { mode: 0o700 });
@@ -318,15 +323,11 @@ describe("integration command dispatch", () => {
         { command: "/usr/bin/node", args: ["server entry.js", "--mcp"] },
       ],
     ] as const) {
-      const result = await run(
-        "mcp",
-        "add",
-        "--agent=cursor",
-        "--agent=amp",
-        "--json",
-        ...launcher,
+      await expectCliExit(
+        0,
+        ["mcp", "add", "--agent=cursor", "--agent=amp", "--json", ...launcher],
+        undefined,
       );
-      expect(result.status, result.stderr).toBe(0);
       const cursor = JSON.parse(
         await readFile(join(home, ".cursor", "mcp.json"), "utf8"),
       );
