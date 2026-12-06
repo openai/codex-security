@@ -1457,8 +1457,10 @@ normal filesystem permissions. Staged plugin files inherit permissions from
 their containing directory.
 
 Audit explicit and inherited access to credential files and check who can
-replace the state directory or its ancestors. In an allow entry on a
-filesystem directory, SDDL `DC` (`0x2`, `FILE_ADD_FILE`) grants file creation.
+replace the state directory or its ancestors. For each file or directory,
+set `$path` to its location in PowerShell and inspect the security descriptor
+with `(Get-Acl -LiteralPath $path).Sddl`. In an SDDL allow entry on a
+filesystem directory, `DC` (`0x2`, `FILE_ADD_FILE`) grants file creation.
 `DT` (`0x40`, `FILE_DELETE_CHILD`) permits deleting even a child with
 private permissions. Restrict that right to trusted accounts.
 
