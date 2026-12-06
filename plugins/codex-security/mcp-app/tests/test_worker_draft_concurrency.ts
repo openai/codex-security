@@ -3,8 +3,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { readJson } from "./support/json.ts";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { connectMcpClient } from "./support/mcp-client.ts";
 import { importSource } from "./import-module.ts";
 import { finding, scanId, workerDraft } from "./scan-draft-fixture.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
@@ -31,15 +30,7 @@ async function worker(t: TestContext, root: string, label = "discovery-0001") {
     CODEX_SECURITY_REPO_ROOT: root,
     CODEX_SECURITY_SCAN_ID: scanId,
   });
-  const client = new Client({ name: "worker-draft-fixture", version: "1.0.0" });
-  const [clientTransport, serverTransport] =
-    InMemoryTransport.createLinkedPair();
-  await server.connect(serverTransport);
-  await client.connect(clientTransport);
-  t.after(async () => {
-    await client.close();
-    await server.close();
-  });
+  const client = await connectMcpClient(t, server);
   return {
     output,
     draft: (id: string) =>

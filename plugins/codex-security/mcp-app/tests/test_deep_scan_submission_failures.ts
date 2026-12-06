@@ -2,8 +2,7 @@ import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, test, type TestContext } from "node:test";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { connectMcpClient } from "./support/mcp-client.ts";
 import type { CodexWorkerRequest } from "../src/deep-scan/types.js";
 import {
   fakeCodexFixture,
@@ -108,14 +107,7 @@ async function writer(t: TestContext, root: string, id = scanId) {
     CODEX_SECURITY_REPO_ROOT: root,
     CODEX_SECURITY_SCAN_ID: id,
   });
-  const client = new Client({ name: "submission-fixture", version: "1.0.0" });
-  const [left, right] = InMemoryTransport.createLinkedPair();
-  await server.connect(right);
-  await client.connect(left);
-  t.after(async () => {
-    await client.close();
-    await server.close();
-  });
+  const client = await connectMcpClient(t, server);
   const draft = workerDraft([preserved], { scanId: id, complete: false });
   return async (override: object) => {
     const result = await client.callTool({
