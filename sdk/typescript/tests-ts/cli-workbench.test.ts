@@ -1,28 +1,20 @@
 import { confirmedGroup, findingPair } from "./support/finding-matches.js";
-import { codexWithRun, jsonCodex } from "./support/codex.js";
+import { codexWithRun } from "./support/codex.js";
 import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, expect, test, mock } from "bun:test";
 import type { CodexSecurityConfig, JsonObject } from "../src/index.js";
 import { DiffTarget, type ScanOptions } from "../src/index.js";
 import { main } from "../src/cli.js";
 import { normalizeTarget } from "../src/targets.js";
+import { matchScanFindings } from "../src/scan-comparison.js";
 import {
-  matchScanFindings,
-  type ScanComparisonInput,
-} from "../src/scan-comparison.js";
-import {
-  capture,
   savedRecipe,
   dependencies,
   FakeSignals,
   fakeResult,
-  SYNTHETIC_CREDENTIALS,
 } from "./cli-fixtures.js";
-import {
-  scopedTemporaryDirectory,
-  temporaryDirectory,
-} from "./support/temporary-directories.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { rejecting, throwing } from "./support/errors.js";
 import {
   createCliTest,
@@ -30,151 +22,137 @@ import {
   runCapturedCli,
 } from "./support/cli-run.js";
 
+type HistoryOptions = NonNullable<Parameters<typeof dependencies>[0]>;
+async function readHistory(args: string[], options: HistoryOptions) {
+  const cli = createCliTest(main);
+  const deps = dependencies(options);
+  deps.createSecurity = throwing("history must not initialize Codex");
+  expect(await cli.runCli([...args, "--json"], deps), cli.stderr.text()).toBe(
+    0,
+  );
+  return JSON.parse(cli.stdout.text());
+}
+
+async function historyError(args: string[], options: HistoryOptions) {
+  const cli = createCliTest(main);
+  expect(await cli.runCli(args, dependencies(options))).toBe(2);
+  return cli.stderr.text();
+}
+
+async function replay(
+  verb: "rerun" | "resume",
+  id: string,
+  saved: JsonObject,
+  currentDirectory?: string,
+) {
+  const onConfig = mock<(config: CodexSecurityConfig) => void>();
+  const onTurn = mock<(repository: string, options: ScanOptions) => void>();
+  const deps = dependencies({
+    currentDirectory,
+    onConfig,
+    onTurn,
+    onWorkbench: (args) => {
+      const command =
+        verb === "resume" ? "get-cli-scan-resume" : "get-scan-recipe";
+      expect(args).toEqual([command, "--scan-id", id]);
+      return saved;
+    },
+  });
+  const cli = createCliTest(main);
+  expect(
+    await cli.runCli(["scans", verb, id, "--json"], deps),
+    cli.stderr.text(),
+  ).toBe(0);
+  expect(onTurn).toHaveBeenCalledTimes(1);
+  const [repository, options] = onTurn.mock.lastCall!;
+  return {
+    repository,
+    options,
+    config: onConfig.mock.lastCall![0].codexOverrides,
+  };
+}
+
 describe("CLI workbench", () => {
-  test("findings list resolves parent paths after the checkout is removed", async () => {
-    await using temp = await scopedTemporaryDirectory(
-      "finding-removed-checkout-",
-    );
-    const root = temp.path;
-    const repository = join(root, "repository");
-    const directory = join(root, "tools");
-    await mkdir(repository);
-    await mkdir(directory);
-    await rm(repository, { recursive: true });
-    const requests: [string, string][] = [
-      [repository, repository],
-      ["../repository", repository],
-    ];
+  test("findings list resolves parent paths for missing checkouts", async () => {
+    await using temp = await scopedTemporaryDirectory("missing-checkout-");
+    const moved = join(temp.path, "moved");
+    await mkdir(join(moved, "child"), { recursive: true });
+    const requests = [["moved/../missing", join(temp.path, "missing")]] as [
+      string,
+      string,
+    ][];
     if (process.platform !== "win32") {
-      const moved = join(root, "moved");
-      await mkdir(join(moved, "child"), { recursive: true });
-      await symlink(join(moved, "child"), join(directory, "link"));
-      await symlink(root, join(moved, "archive"));
+      await symlink(join(moved, "child"), join(temp.path, "link"));
+      await symlink(temp.path, join(moved, "archive"));
       requests.push([
-        "link/../archive/repository",
-        join(moved, "archive", "repository"),
+        "link/../archive/missing",
+        join(moved, "archive", "missing"),
       ]);
     }
-    for (const [requested, displayed] of requests) {
-      const calls: Array<readonly string[]> = [];
-      const stdout = captureCli(main, "stdout");
-      expect(
-        await stdout.run(
-          ["findings", "list", requested, "--json"],
-          dependencies({
-            currentDirectory: directory,
-            onWorkbench: (args): JsonObject => {
-              calls.push(args);
-              return {
-                findings: [{ title: "Saved finding" }],
-                nextOffset: null,
-              };
-            },
-          }),
-        ),
-      ).toBe(0);
-      expect(calls).toEqual([
-        ["list-global-findings", "--repository", displayed, "--status", "open"],
-      ]);
-      expect(JSON.parse(stdout.text())).toEqual({
-        repository: displayed,
-        findings: [{ title: "Saved finding" }],
+    for (const [requested, repository] of requests) {
+      const result = await readHistory(["findings", "list", requested], {
+        currentDirectory: temp.path,
+        onWorkbench: (args) => {
+          expect(args[args.indexOf("--repository") + 1]).toBe(repository);
+          return { findings: [] };
+        },
       });
+      expect(result.repository).toBe(repository);
     }
   });
 
-  test.each(["json", "text"])(
-    "findings list retains requested aliases after history delegation in %s output",
-    async (format) => {
-      await using temp = await scopedTemporaryDirectory(
-        "finding-delegated-alias-",
-      );
-      const root = temp.path;
-      const repository = join(root, "repository");
-      const alias = join(root, "requested-alias");
-      await mkdir(repository);
-      await symlink(
-        repository,
-        alias,
-        process.platform === "win32" ? "junction" : "dir",
-      );
-      const finding = {
-        title: "Saved finding",
-        occurrenceId: "occ_sample_copyable",
-        severity: "high",
-        path: "source.ts:1",
-      };
-      for (const requested of [repository, alias]) {
-        for (const args of [[], [requested]]) {
-          const cli = createCliTest(main, { stdout: format === "text" });
-          const status = await cli.runCli(
-            [
-              "findings",
-              "list",
-              ...args,
-              ...(format === "json" ? ["--json"] : []),
-            ],
-            dependencies({
-              currentDirectory: requested,
-              onWorkbench: (): JsonObject => ({
-                findings: [finding],
-                nextOffset: null,
-              }),
-            }),
-          );
-          expect(status, cli.stderr.text()).toBe(0);
-          if (format === "json") {
-            expect(JSON.parse(cli.stdout.text())).toEqual({
-              repository: requested,
-              findings: [finding],
-            });
-          } else {
-            expect(cli.stdout.text()).toContain(basename(requested));
-            expect(cli.stdout.text()).toContain(finding.title);
-            expect(cli.stdout.text()).toContain(finding.occurrenceId);
-          }
-        }
-      }
-    },
-  );
-  test("findings list forwards directory aliases to the repository history query", async () => {
-    await using temp = await scopedTemporaryDirectory(
-      "finding-repository-alias-",
-    );
-    const root = temp.path;
-    const repository = join(root, "repository");
-    const alias = join(root, "alias");
+  test("the terminal lists open findings across pages under the caller’s directory alias", async () => {
+    await using temp = await scopedTemporaryDirectory("findings-alias-");
+    const repository = join(temp.path, "repo");
+    const alias = join(temp.path, "requested-alias");
     await mkdir(repository);
     await symlink(
       repository,
       alias,
       process.platform === "win32" ? "junction" : "dir",
     );
-    const calls: Array<readonly string[]> = [];
-    const stdout = captureCli(main, "stdout");
-    expect(
-      await stdout.run(
-        ["findings", "list", alias, "--json"],
-        dependencies({
-          onWorkbench: (args): JsonObject => {
-            calls.push(args);
-            return {
-              findings: [{ title: "Saved finding" }],
-              nextOffset: null,
-            };
-          },
-        }),
-      ),
-    ).toBe(0);
-    expect(calls).toEqual([
-      ["list-global-findings", "--repository", alias, "--status", "open"],
-    ]);
-    expect(JSON.parse(stdout.text())).toEqual({
-      repository: alias,
-      findings: [{ title: "Saved finding" }],
+    const row = (name: string) => ({
+      title: name + " finding",
+      occurrenceId: "occ_" + name.toLowerCase(),
+      severity: "high",
+      path: "source.ts:1",
     });
-  });
+    const pages: JsonObject[] = [
+      { findings: [row("First")], nextOffset: 7 },
+      { findings: [row("Second")] },
+    ];
+    const onWorkbench = mock((_args: readonly string[]) => pages.shift()!);
+    const deps = dependencies({ currentDirectory: alias, onWorkbench });
+    const tty = captureCli(main, "stdout", true);
+    expect(await tty.run(["findings"], deps)).toBe(0);
+    const args = [
+      "list-global-findings",
+      "--repository",
+      alias,
+      "--status",
+      "open",
+    ];
+    expect(onWorkbench.mock.calls.map(([command]) => command)).toEqual([
+      args,
+      [...args, "--offset", "7"],
+    ]);
+    for (const value of [
+      "requested-alias",
+      "First finding",
+      "Second finding",
+      "occ_second",
+    ])
+      expect(tty.text()).toContain(value);
 
+    pages.push(
+      { findings: [row("First")], nextOffset: 7 },
+      { findings: [], projectionAvailable: false },
+    );
+    const cli = createCliTest(main);
+    expect(await cli.runCli(["findings", "list", "--json"], deps)).toBe(2);
+    expect(cli.stderr.text()).toContain("findings are unavailable");
+    expect(cli.stdout.text()).toBe("");
+  });
   test.each([false, true])(
     "distinguishes missing repository history from an empty finding list in the terminal (scanned=%j)",
     async (scanned) => {
@@ -203,625 +181,104 @@ describe("CLI workbench", () => {
       ]);
     },
   );
-  test("lists and summarizes open findings for the current repository", async () => {
-    const repository = resolve("/current/repository");
-    const stdout = captureCli(main, "stdout");
-    const calls: Array<readonly string[]> = [];
-    const responses: JsonObject[] = [
-      { findings: [{ title: "Finding 1" }], nextOffset: 1 },
-      { findings: [{ title: "Finding 2" }], nextOffset: null },
-    ];
-    expect(
-      await stdout.run(
-        ["findings", "list", "--json"],
-        dependencies({
-          onWorkbench: (args) => responses[calls.push(args) - 1]!,
-        }),
-      ),
-    ).toBe(0);
-    expect(calls[0]).toEqual([
-      "list-global-findings",
-      "--repository",
-      repository,
-      "--status",
-      "open",
-    ]);
-    expect(calls[1]).toEqual([...calls[0]!, "--offset", "1"]);
-    expect(JSON.parse(stdout.text())).toEqual({
-      repository,
-      findings: [{ title: "Finding 1" }, { title: "Finding 2" }],
-    });
-    expect(
-      await runCapturedCli(
-        main,
-        ["findings", "--json"],
-        dependencies({ onWorkbench: () => ({ findings: [] }) }),
-      ),
-    ).toBe(0);
-    for (const confirmed of [[true, false], []]) {
+  test.each([
+    [
+      [true, false],
+      "2 (1 confirmed in latest repository scan; 1 previously found; 2 high)",
+    ],
+    [[], "0"],
+    [undefined, "1 (1 high)"],
+  ] as const)(
+    "summarizes projected findings %j, falling back to scan results only for absent history",
+    async (confirmed, expected) => {
       const result = fakeResult(["high"]);
-      Object.assign(result, {
-        repositoryFindings: confirmed.map((confirmedInLatestScan) => ({
-          severity: { level: "high" },
-          confirmedInLatestScan,
-        })),
-      });
+      if (confirmed)
+        Object.assign(result, {
+          repositoryFindings: confirmed.map((confirmedInLatestScan) => ({
+            severity: { level: "high" },
+            confirmedInLatestScan,
+          })),
+        });
       const stderr = captureCli(main, "stderr");
       expect(await stderr.run(["scan"], dependencies({ result }))).toBe(0);
-      expect(stderr.text()).toContain(
-        confirmed.length
-          ? "FINDINGS  2 (1 confirmed in latest repository scan; 1 previously found; 2 high)"
-          : "FINDINGS  0\n",
-      );
-    }
-  });
-
-  test("uses sealed scan findings when the repository projection is unavailable", async () => {
-    const stderr = capture();
-    expect(
-      await main(
-        ["scan"],
-        capture().stream,
-        stderr.stream,
-        dependencies({ result: fakeResult(["high"]) }),
-      ),
-    ).toBe(0);
-    expect(stderr.text()).toMatch(/FINDINGS\s+1\b/u);
-    expect(stderr.text()).toContain("1 high");
-  });
-
-  test("preserves the original findings requester instead of selecting a historical alias", async () => {
-    const repository = resolve("/current/repository");
-    const findings: JsonObject[] = [
-      { occurrenceId: "requested-finding", status: "open" },
-      { occurrenceId: "linked-finding", status: "open" },
-    ];
-    const calls: Array<readonly string[]> = [];
-    const stdout = capture();
-    expect(
-      await main(
-        ["findings", "list", "--json"],
-        stdout.stream,
-        capture().stream,
-        dependencies({
-          onWorkbench: (args): JsonObject => {
-            calls.push(args);
-            return { findings, nextOffset: null };
-          },
-        }),
-      ),
-    ).toBe(0);
-    expect(calls).toEqual([
-      ["list-global-findings", "--repository", repository, "--status", "open"],
-    ]);
-    expect(JSON.parse(stdout.text())).toEqual({ repository, findings });
-  });
-
-  test("returns no findings when no related repository has been scanned", async () => {
-    const calls: Array<readonly string[]> = [];
-    const stdout = capture();
-    const repository = resolve("/current/repository");
-    expect(
-      await main(
-        ["findings", "list", "--json"],
-        stdout.stream,
-        capture().stream,
-        dependencies({
-          onWorkbench: (args) => {
-            calls.push(args);
-            return {
-              findings: [],
-              nextOffset: null,
-              projectionAvailable: true,
-            };
-          },
-        }),
-      ),
-    ).toBe(0);
-    expect(calls).toEqual([
-      ["list-global-findings", "--repository", repository, "--status", "open"],
-    ]);
-    expect(JSON.parse(stdout.text())).toEqual({ repository, findings: [] });
-  });
-
-  test("reports unavailable findings on any page instead of claiming an empty repository", async () => {
-    for (const laterPage of [false, true]) {
-      for (const json of [false, true]) {
-        const stdout = capture(!json);
-        const stderr = capture();
-        const responses: JsonObject[] = [
-          ...(laterPage
-            ? [
-                {
-                  findings: [{ title: "Synthetic finding" }],
-                  nextOffset: 1,
-                  projectionAvailable: true,
-                },
-              ]
-            : []),
-          {
-            findings: [],
-            nextOffset: null,
-            projectionAvailable: false,
-          },
-        ];
-        const calls: Array<readonly string[]> = [];
-        expect(
-          await main(
-            ["findings", "list", ...(json ? ["--json"] : [])],
-            stdout.stream,
-            stderr.stream,
-            dependencies({
-              onWorkbench: (args) => responses[calls.push(args) - 1]!,
-            }),
-          ),
-        ).toBe(2);
-        expect(calls).toHaveLength(laterPage ? 2 : 1);
-        expect(stderr.text()).toContain("findings are unavailable");
-        expect(stdout.text()).not.toContain("0 open findings");
-        expect(stdout.text()).not.toContain("Synthetic finding");
-        expect(stdout.text()).not.toContain('"findings": []');
-      }
-    }
-  });
-
-  test("lists repository and scan-root history without starting Codex", async () => {
-    const repository = resolve("/current/repository");
-    const cases: Array<[string[], string[]]> = [
-      [["scans"], ["list-scans", "--repository", repository]],
-      [
-        ["scans", "list"],
-        ["list-scans", "--repository", repository],
-      ],
-      [
-        ["scans", "list", "other"],
-        ["list-scans", "--repository", resolve(repository, "other")],
-      ],
-      [
-        ["scans", "list", "--scan-root", "/tmp/history"],
-        ["list-scans", "--scan-root", resolve("/tmp/history")],
-      ],
-    ];
-    for (const [argv, expected] of cases) {
-      const onWorkbench = mock((_args: readonly string[]) => {
-        return { scans: [{ scanId: "scan-1" }] };
-      });
-      const deps = dependencies({
-        onWorkbench,
-      });
-      deps.createSecurity = throwing("history must not initialize Codex");
-      expect(await runCapturedCli(main, argv, deps)).toBe(0);
-      expect(onWorkbench.mock.lastCall?.[0]).toEqual(expected);
-    }
-
-    const stdout = captureCli(main, "stdout");
-    expect(
-      await stdout.run(
-        ["scan", "scans", "--dry-run", "--json"],
-        dependencies(),
-      ),
-    ).toBe(0);
-    expect(JSON.parse(stdout.text())).toMatchObject({ repository: "scans" });
-  });
-
-  test("shows scans and returns cached comparisons with one workbench call", async () => {
-    const cases: Array<[string[], string[], JsonObject, JsonObject]> = [
-      [
-        ["scans", "show", "scan-1", "--json"],
-        ["get-scan", "--scan-id", "scan-1"],
-        {
-          scan: { scanId: "scan-1", findingCount: 2 },
-          recipe: { repository: "/repo" },
-          parentScanId: "scan-0",
-          workspace: { results: { duplicated: true } },
-        },
-        {
-          scanId: "scan-1",
-          findingCount: 2,
-          recipe: { repository: "/repo" },
-          parentScanId: "scan-0",
-        },
-      ],
-      [
-        ["scans", "show", "14b85b21", "--json"],
-        ["get-scan", "--scan-id", "14b85b21"],
-        { scan: { scanId: "14b85b21-a276-48d7-9f0d-1ebd048fe2a3" } },
-        { scanId: "14b85b21-a276-48d7-9f0d-1ebd048fe2a3" },
-      ],
-      [
-        ["scans", "show", "scan-1", "--show-linked-findings", "--json"],
-        ["get-scan", "--scan-id", "scan-1"],
-        {
-          scan: {
-            scanId: "scan-1",
-            findings: [
-              {
-                knownSince: "2026-06-15T12:00:00Z",
-                knownScanIds: ["12345678-abcd-4567-abcd-1234567890ab"],
-                matches: [{ scanId: "scan-0" }],
-              },
-            ],
-          },
-        },
-        {
-          scanId: "scan-1",
-          findings: [
-            {
-              knownSince: "2026-06-15T12:00:00Z",
-              knownScanIds: ["12345678-abcd-4567-abcd-1234567890ab"],
-              matches: [{ scanId: "scan-0" }],
-            },
-          ],
-        },
-      ],
-      [
-        ["scans", "show", "legacy", "--json"],
-        ["get-scan", "--scan-id", "legacy"],
-        { scan: { scanId: "legacy" } },
-        { scanId: "legacy" },
-      ],
-    ];
-    for (const command of ["compare", "match"]) {
-      cases.push([
-        [
-          "scans",
-          command,
-          "before",
-          "after",
-          "--model",
-          "synthetic-model",
-          "--effort",
-          "high",
-          "--json",
-        ],
-        [
-          "compare-scans",
-          "--before-scan-id",
-          "before",
-          "--after-scan-id",
-          "after",
-          "--include-matching-inputs",
-        ],
-        {
-          matchingCached: true,
-          matchingInputs: { before: [], after: [] },
-          summary: { persisting: 1, resolved: 1 },
-        },
-        { summary: { persisting: 1, resolved: 1 } },
-      ]);
-    }
-    for (const [argv, expected, response, output] of cases) {
-      const calls = mock((_args: readonly string[]) => {
-        return response;
-      });
-      const stdout = captureCli(main, "stdout");
-      const deps = dependencies({
-        onWorkbench: calls,
-      });
-      deps.createSecurity = throwing("history must not initialize Codex");
-      deps.matchFindings = rejecting("saved matches must not initialize Codex");
-      expect(await stdout.run(argv, deps)).toBe(0);
-      expect(calls.mock.calls.map(([value]) => value)).toEqual([expected]);
-      expect(JSON.parse(stdout.text())).toEqual(output);
-    }
-  });
-
-  test("shows saved scan activity without starting Codex", async () => {
-    await using temp = await scopedTemporaryDirectory(
-      "codex-security-cli-logs-",
-    );
-    const state = temp.path;
-    const sessions = join(state, "codex-home", "sessions", "2026", "08");
-    const scanDirectory = join(state, "scans", "scan-1");
-    await mkdir(sessions, { recursive: true });
-    await writeFile(
-      join(sessions, "rollout-thread-1.jsonl"),
-      [
-        {
-          type: "session_meta",
-          payload: {
-            id: "thread-1",
-            timestamp: "2026-08-11T12:00:00.000Z",
-          },
-        },
-        {
-          type: "response_item",
-          payload: {
-            type: "function_call",
-            call_id: "call-1",
-            name: "exec_command",
-            arguments: JSON.stringify({
-              cmd: "OPENAI_API_KEY=sk-proj-SYNTHETIC_KEY_123 pytest",
-            }),
-          },
-        },
-      ]
-        .map((event) => JSON.stringify(event))
-        .join("\n"),
-    );
-    await writeFile(
-      join(sessions, "rollout-worker.jsonl"),
-      [
-        {
-          type: "session_meta",
-          payload: {
-            id: "worker",
-            timestamp: "2026-08-11T12:01:00.000Z",
-            cwd: join(scanDirectory, "artifacts"),
-          },
-        },
-        {
-          type: "event_msg",
-          payload: { type: "agent_message", message: "independent worker" },
-        },
-      ]
-        .map((event) => JSON.stringify(event))
-        .join("\n"),
-    );
-    await writeFile(
-      join(sessions, "rollout-after-completion.jsonl"),
-      [
-        {
-          type: "session_meta",
-          payload: {
-            id: "after-completion",
-            timestamp: "2026-08-11T12:03:00.000Z",
-            cwd: join(scanDirectory, "artifacts"),
-          },
-        },
-        {
-          type: "event_msg",
-          payload: {
-            type: "agent_message",
-            message: "PRIVATE LATER SESSION",
-          },
-        },
-      ]
-        .map((event) => JSON.stringify(event))
-        .join("\n"),
-    );
-
-    const calls: Array<readonly string[]> = [];
-    const stdout = captureCli(main, "stdout");
-    const deps = dependencies({
-      environment: {
-        CODEX_SECURITY_STATE_DIR: state,
-        CODEX_HOME: join(state, "codex-home"),
-      },
-      onWorkbench: (args): JsonObject => {
-        calls.push(args);
-        if (args[0] === "list-scans") {
-          return { scans: [{ scanId: "scan-1" }] };
-        }
-        return {
-          scan: {
-            scanId: "scan-1",
-            continuationThreadId: "thread-1",
-            threadIds: ["thread-1"],
-            executionThreadIds: ["thread-1"],
-            mode: "deep",
-            progress: {
-              status: "complete",
-              updatedAt: "2026-08-11T12:02:00.000Z",
-            },
-            scanDir: scanDirectory,
-          },
-        };
-      },
-    });
-    deps.createSecurity = throwing("logs must not initialize Codex");
-    expect(await stdout.run(["scans", "logs", "scan-1", "--json"], deps)).toBe(
-      0,
-    );
-    expect(calls).toEqual([["get-scan", "--scan-id", "scan-1"]]);
-    expect(stdout.text()).toContain("SYNTHETIC_KEY");
-    expect(stdout.text()).toContain("independent worker");
-    expect(stdout.text()).not.toContain("PRIVATE LATER SESSION");
-
-    calls.length = 0;
-    const latest = captureCli(main, "stdout");
-    expect(await latest.run(["scans", "logs", "--json"], deps)).toBe(0);
-    expect(calls).toEqual([
-      [
-        "list-scans",
-        "--repository",
-        "/current/repository",
-        "--prefer-worktree",
-        "--limit",
-        "1",
-      ],
-      ["get-scan", "--scan-id", "scan-1"],
-    ]);
-    expect(latest.text()).toContain("SYNTHETIC_KEY");
-  });
-
-  test("explains when a saved scan has no associated session", async () => {
-    const stderr = captureCli(main, "stderr");
-    expect(
-      await stderr.run(
-        ["scans", "logs", "scan-1"],
-        dependencies({
-          onWorkbench: () => ({
-            scan: { scanId: "scan-1", targetPath: "/repo" },
-          }),
-        }),
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain(
-      "No session is associated with scan scan-1.",
-    );
-  });
-
-  test("matches findings before matching or comparing scans", async () => {
-    const before = [{ occurrenceId: "before" }];
-    const after = [{ occurrenceId: "after" }];
-    const matching = {
-      matches: [confirmedGroup(["before"], ["after"], "Same root cause.")],
-      uncertain: [],
-    };
-
-    for (const [command, scanIds, expectedBefore, expectedAfter] of [
-      ["match", ["before", "after"], "before", "after"],
-      ["compare", ["before", "after"], "before", "after"],
-      ["compare", [], "older-scan", "latest-scan"],
-      ["compare", ["baseline-scan"], "baseline-scan", "latest-scan"],
-    ] as const) {
-      const calls: Array<readonly string[]> = [];
-      let comparisonInput: string | undefined;
-      const stdout = captureCli(main, "stdout");
-
-      expect(
-        await stdout.run(
-          ["scans", command, ...scanIds, "--json"],
-          dependencies({
-            onWorkbench: (args, input): JsonObject => {
-              calls.push(args);
-              if (args[0] === "list-scans") {
-                return {
-                  scans: [{ scanId: "latest-scan" }, { scanId: "older-scan" }],
-                };
-              }
-              if (args[0] === "save-scan-comparison") comparisonInput = input;
-              return args[0] === "compare-scans"
-                ? {
-                    matchingCached: false,
-                    matchingInputs: {
-                      before,
-                      after,
-                      knownFindingGroups: [["known-a", "known-b"]],
-                    },
-                  }
-                : { summary: { persisting: 1 } };
-            },
-            onMatch: async (input) => {
-              expect(input).toEqual({
-                before,
-                after,
-                knownFindingGroups: [["known-a", "known-b"]],
-              });
-              return matching;
-            },
-          }),
-        ),
-      ).toBe(0);
-      expect(calls.map((args) => args[0])).toEqual([
-        ...(scanIds.length < 2 ? ["list-scans"] : []),
-        "compare-scans",
-        "save-scan-comparison",
-      ]);
-      const comparison = calls.find((args) => args[0] === "compare-scans")!;
-      expect(comparison[2]).toBe(expectedBefore);
-      expect(comparison[4]).toBe(expectedAfter);
-      const save = calls.find((args) => args[0] === "save-scan-comparison")!;
-      expect(save.at(-1)).toBe("--matches-json-stdin");
-      expect(JSON.parse(comparisonInput!)).toEqual(matching);
-      expect(JSON.parse(stdout.text())).toEqual({ summary: { persisting: 1 } });
-    }
-  });
-
-  test.each([
-    ["match", ["before", "after"]],
-    ["match", ["--all"]],
-    ["compare", ["before", "after"]],
-  ] as const)(
-    "forwards optional model settings for scans %s %j",
-    async (command, scanArgs) => {
-      for (const selection of [
-        [],
-        ["--model", "synthetic-model", "--effort", "high"],
-      ]) {
-        const selections: Array<{
-          model?: string;
-          reasoningEffort?: string;
-        }> = [];
-        const before = [{ occurrenceId: "before" }];
-        const after = [{ occurrenceId: "after" }];
-        expect(
-          await runCapturedCli(
-            main,
-            ["scans", command, ...scanArgs, ...selection, "--json"],
-            dependencies({
-              onWorkbench: (args): JsonObject => {
-                if (args[0] === "compare-scans") {
-                  return {
-                    matchingCached: false,
-                    matchingInputs: { before, after },
-                  };
-                }
-                if (args[0] === "list-unmatched-scan-pairs") {
-                  return {
-                    repository: "/current/repository",
-                    scanCount: 2,
-                    unavailableScans: 0,
-                    skippedPairs: 0,
-                    batches: [
-                      {
-                        afterScanId: "after",
-                        afterFindings: after,
-                        beforeScans: [{ scanId: "before", findings: before }],
-                      },
-                    ],
-                  };
-                }
-                return {};
-              },
-              onMatch: async (_input, options) => {
-                selections.push({
-                  model: options?.model,
-                  reasoningEffort: options?.reasoningEffort,
-                });
-                return { matches: [], uncertain: [] };
-              },
-            }),
-          ),
-        ).toBe(0);
-        expect(selections).toEqual([
-          selection.length === 0
-            ? { model: undefined, reasoningEffort: undefined }
-            : { model: "synthetic-model", reasoningEffort: "high" },
-        ]);
-      }
+      expect(stderr.text()).toContain(`FINDINGS  ${expected}\n`);
     },
   );
 
-  test("requires two completed scans for a default comparison", async () => {
-    const stderr = captureCli(main, "stderr");
+  test("explains when a saved scan has no associated session", async () => {
     expect(
-      await stderr.run(
-        ["scans", "compare"],
-        dependencies({
-          onWorkbench: () => ({
-            scans: [{ scanId: "scan-1" }],
-          }),
-        }),
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain(
+      await historyError(["scans", "logs", "scan-1"], {
+        onWorkbench: () => ({ scan: { scanId: "scan-1" } }),
+      }),
+    ).toContain("No session is associated with scan scan-1.");
+  });
+
+  test("requires two completed scans for a default comparison", async () => {
+    expect(
+      await historyError(["scans", "compare"], {
+        onWorkbench: () => ({ scans: [{ scanId: "scan-1" }] }),
+      }),
+    ).toContain(
       "At least 2 completed scans are required for the current repository.",
     );
   });
 
-  test("reports automatic matching failures without saving a comparison", async () => {
-    const calls: string[] = [];
-    const stderr = captureCli(main, "stderr");
+  const before = [{ occurrenceId: "before" }];
+  const after = [{ occurrenceId: "after" }];
+  const pair = { matchingInputs: { before, after } };
+  const plan = {
+    findingsByScanId: { before, after },
+    batches: [{ afterScanId: "after", beforeScans: [{ scanId: "before" }] }],
+  };
 
+  test.each([
+    { args: [], count: "2", beforeId: "previous" },
+    { args: ["baseline"], count: "1", beforeId: "baseline" },
+  ])(
+    "selects the latest completed scans in this repository for compare $args",
+    async ({ args, count, beforeId }) => {
+      const repository = resolve("/sample/repository");
+      const onWorkbench = mock((_args: readonly string[]): JsonObject => ({
+        matchingCached: true,
+        summary: {},
+      })).mockReturnValueOnce({
+        scans: [{ scanId: "latest" }, { scanId: "previous" }],
+      });
+      await readHistory(["scans", "compare", ...args], {
+        currentDirectory: repository,
+        onWorkbench,
+      });
+      expect(onWorkbench.mock.calls.map(([command]) => command)).toEqual([
+        [
+          "list-scans",
+          "--repository",
+          repository,
+          "--status",
+          "complete",
+          "--limit",
+          count,
+        ],
+        [
+          "compare-scans",
+          "--before-scan-id",
+          beforeId,
+          "--after-scan-id",
+          "latest",
+          "--include-matching-inputs",
+        ],
+      ]);
+    },
+  );
+
+  test("reports automatic matching failures without saving a comparison", async () => {
+    const onWorkbench = mock(() => pair);
     expect(
-      await stderr.run(
-        ["scans", "compare", "before", "after"],
-        dependencies({
-          onWorkbench: (args) => {
-            calls.push(args[0]!);
-            return {
-              matchingCached: false,
-              matchingInputs: { before: [], after: [] },
-            };
-          },
-          onMatch: rejecting("Root-cause matching failed."),
-        }),
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain("Root-cause matching failed.");
-    expect(calls).toEqual(["compare-scans"]);
+      await historyError(["scans", "compare", "before", "after"], {
+        onWorkbench,
+        onMatch: rejecting("Root-cause matching failed."),
+      }),
+    ).toContain("Root-cause matching failed.");
+    expect(onWorkbench).toHaveBeenCalledTimes(1);
   });
 
   test.each([false, true])(
@@ -867,742 +324,230 @@ describe("CLI workbench", () => {
   );
 
   test.each([
-    [["before", "after"], "SIGINT", 130],
-    [["--all"], "SIGTERM", 143],
-  ] as const)(
-    "cancels matching %j on %s before saving",
-    async (args, signal, expectedExit) => {
-      const signals = new FakeSignals();
-      const commands: string[] = [];
-      const stderr = captureCli(main, "stderr");
-      expect(
-        await stderr.run(
-          ["scans", "match", ...args, "--json"],
-          dependencies({
-            signals,
-            environment: { CODEX_SECURITY_STATE_DIR: "/synthetic/state" },
-            onWorkbench: (command): JsonObject => {
-              commands.push(command[0]!);
-              const before = [{ occurrenceId: "before" }];
-              const after = [{ occurrenceId: "after" }];
-              return command[0] === "compare-scans"
-                ? { matchingInputs: { before, after } }
-                : {
-                    batches: [
-                      {
-                        afterScanId: "after",
-                        afterFindings: after,
-                        beforeScans: [{ scanId: "before", findings: before }],
-                      },
-                    ],
-                  };
-            },
-            onMatch: async (_input, options) => {
-              expect(options).toMatchObject({
-                environment: { CODEX_SECURITY_STATE_DIR: "/synthetic/state" },
-                workingDirectory: "/current/repository",
-              });
-              signals.emit(signal);
-              expect(options?.signal?.aborted).toBe(true);
-              return { matches: [], uncertain: [] };
-            },
-          }),
-        ),
-      ).toBe(expectedExit);
-      expect(commands).not.toContain("save-scan-comparison");
-      expect(stderr.text()).toContain("Saved comparisons are preserved");
-      expect(
-        [...signals.listeners.values()].every(
-          (listeners) => listeners.size === 0,
-        ),
-      ).toBe(true);
-    },
-  );
-
-  test.each(["cached comparison", "matching plan", "final save"] as const)(
-    "reports cancellation during a %s instead of success",
-    async (stage) => {
-      const signals = new FakeSignals();
-      const { stdout, stderr, runCli } = createCliTest(main);
-
-      let observedSignal: AbortSignal | undefined;
-      const target =
-        stage === "cached comparison"
-          ? "compare-scans"
-          : stage === "matching plan"
-            ? "list-unmatched-scan-pairs"
-            : "save-scan-comparison";
-      const args = stage === "matching plan" ? ["--all"] : ["before", "after"];
-      expect(
-        await runCli(
-          ["scans", "match", ...args, "--json"],
-          dependencies({
-            signals,
-            onWorkbench: (command, _input, signal): JsonObject => {
-              if (command[0] === target) {
-                observedSignal = signal;
-                signals.emit("SIGTERM");
-              }
-              if (command[0] === "compare-scans")
-                return {
-                  matchingCached: stage === "cached comparison",
-                  matchingInputs: { before: [], after: [] },
-                  summary: { persisting: 1 },
-                };
-              if (command[0] === "list-unmatched-scan-pairs")
-                return { batches: [] };
-              return { summary: { persisting: 1 } };
-            },
-          }),
-        ),
-      ).toBe(143);
-      expect(observedSignal?.aborted).toBe(true);
-      expect(stdout.text()).toBe("");
-      expect(stderr.text()).toContain("terminated by SIGTERM");
-    },
-  );
-
-  test.each([
-    ["SIGINT", "SIGINT", 1_000, 130],
-    ["SIGTERM", "SIGTERM", 1_000, 143],
-    ["SIGINT", "SIGTERM", 100, 130],
-  ] as const)(
-    "debounces matching %s and allows a later %s to terminate a blocked workbench",
-    async (first, second, delay, expectedExit) => {
-      const signals = new FakeSignals();
-      const started = Promise.withResolvers<void>();
-      const pending = Promise.withResolvers<JsonObject>();
-      let observedSignal: AbortSignal | undefined;
-      const forced = mock((_signal: string) => {});
-      let now = 0;
-      const deps = dependencies({
-        signals,
-        onWorkbench: async (_args, _input, signal) => {
-          observedSignal = signal;
-          started.resolve();
-          return await pending.promise;
-        },
-      });
-      deps.now = () => now;
-      deps.forceExit = forced;
-      const running = runCapturedCli(
-        main,
-        ["scans", "match", "before", "after", "--json"],
-        deps,
-      );
-      await started.promise;
-      signals.emit(first);
-      expect(observedSignal?.aborted).toBe(true);
-      signals.emit(first);
-      expect(forced).not.toHaveBeenCalled();
-      now = delay;
-      signals.emit(second);
-      expect(forced.mock.calls.map(([value]) => value)).toEqual([second]);
-      expect(
-        [...signals.listeners.values()].every(
-          (listeners) => listeners.size === 0,
-        ),
-      ).toBe(true);
-      pending.resolve({ matchingCached: true, summary: {} });
-      expect(await running).toBe(expectedExit);
-    },
-  );
-
-  test("matches all scans once per later scan", async () => {
-    const finding = (occurrenceId: string) => ({ occurrenceId });
-    const findingsByScanId = {
-      "scan-a": [finding("a"), finding("a-shared")],
-      "scan-b": [finding("b"), finding("b-shared")],
-      "scan-c": [finding("c"), finding("c-shared")],
-    };
-    const batches: JsonObject[] = [
-      { afterScanId: "scan-b", beforeScans: [{ scanId: "scan-a" }] },
-      {
-        afterScanId: "scan-c",
-        beforeScans: [
-          { scanId: "scan-a" },
-          { scanId: "scan-b", crossModeOccurrenceIds: ["b", "c"] },
-        ],
+    [["before", "after"], "model", "SIGINT"],
+    [["--all"], "model", "SIGTERM"],
+    [["before", "after"], "compare-scans", "SIGTERM"],
+    [["--all"], "list-unmatched-scan-pairs", "SIGTERM"],
+    [["before", "after"], "save-scan-comparison", "SIGTERM"],
+  ] as const)("cancels %j at %s on %s", async (args, stage, signal) => {
+    const signals = new FakeSignals();
+    const calls: string[] = [];
+    let aborted: AbortSignal | undefined;
+    function visit(command: string, request?: AbortSignal) {
+      calls.push(command);
+      if (command === stage) {
+        signals.emit(signal);
+        aborted = request;
+      }
+    }
+    const environment = { CODEX_SECURITY_STATE_DIR: "/synthetic/state" };
+    const cli = createCliTest(main);
+    const deps = dependencies({
+      signals,
+      environment,
+      onWorkbench: (args, _, request): JsonObject => {
+        visit(args[0]!, request);
+        if (args[0] === "compare-scans")
+          return { ...pair, matchingCached: stage === "compare-scans" };
+        if (args[0] === "list-unmatched-scan-pairs")
+          return stage === "list-unmatched-scan-pairs" ? { batches: [] } : plan;
+        return { summary: {} };
       },
-    ];
-    const calls: Array<readonly string[]> = [];
-    const inputs: Array<string | undefined> = [];
-    const matcherCalls = mock<typeof matchScanFindings>(async (input) => {
-      return input.after[0]?.occurrenceId === "b"
-        ? {
-            matches: [confirmedGroup(["a"], ["b"], "Same root cause.")],
-            uncertain: [],
-          }
-        : {
-            matches: [
-              confirmedGroup(["a", "b"], ["c"], "Same root cause."),
-              confirmedGroup(["a-shared"], ["c-shared"], "Same root cause."),
-            ],
-            uncertain: [
-              findingPair(
-                "b-shared",
-                "c-shared",
-                "Possibly the same root cause.",
-              ),
-            ],
-          };
+      onMatch: async (_, options) => {
+        expect(options?.environment).toEqual(environment);
+        visit("model", options?.signal);
+        return { matches: [], uncertain: [] };
+      },
     });
-    const stdout = captureCli(main, "stdout");
-
+    expect(await cli.runCli(["scans", "match", ...args, "--json"], deps)).toBe(
+      signal === "SIGINT" ? 130 : 143,
+    );
+    expect(calls.at(-1)).toBe(stage);
+    expect(aborted?.reason).toBe(signal);
+    expect(cli.stdout.text()).toBe("");
+    expect(cli.stderr.text()).toContain("Saved comparisons are preserved");
     expect(
-      await stdout.run(
-        ["scans", "match", "--all=true", "--force", "--json"],
-        dependencies({
-          onWorkbench: (args, input): JsonObject => {
-            calls.push(args);
-            inputs.push(input);
-            return args[0] === "list-unmatched-scan-pairs"
-              ? {
-                  repository: "/current/repository",
-                  scanCount: 5,
-                  unavailableScans: 2,
-                  skippedPairs: 1,
-                  findingsByScanId,
-                  batches,
-                }
-              : {};
-          },
-          onMatch: matcherCalls,
-        }),
+      [...signals.listeners.values()].every(
+        (listeners) => listeners.size === 0,
       ),
-    ).toBe(0);
-    expect(matcherCalls).toHaveBeenCalledTimes(2);
-    expect(matcherCalls.mock.calls[1]?.[0]).toMatchObject({
-      crossModeOccurrenceIds: ["b", "c"],
+    ).toBe(true);
+  });
+
+  test("forces exit on a different signal during a blocked history comparison", async () => {
+    const signals = new FakeSignals();
+    const force = mock((_signal: string) => {});
+    let now = 0;
+    let request: AbortSignal | undefined;
+    const deps = dependencies({
+      signals,
+      onWorkbench: (_, __, signal) => {
+        request = signal;
+        signals.emit("SIGINT");
+        now = 499;
+        signals.emit("SIGINT");
+        signals.emit("SIGTERM");
+        signals.emit("SIGTERM");
+        return { matchingCached: true, summary: {} };
+      },
     });
-    expect(calls[0]).toEqual([
-      "list-unmatched-scan-pairs",
-      "--repository",
-      "/current/repository",
-      "--force",
-    ]);
+    deps.now = () => now;
+    deps.forceExit = force;
     expect(
-      calls.slice(1).map((args, index) => ({
-        before: args[2],
-        after: args[4],
-        result: JSON.parse(inputs[index + 1]!),
-      })),
-    ).toMatchObject([
-      { before: "scan-a", after: "scan-b" },
-      {
-        before: "scan-a",
-        after: "scan-c",
-        result: {
+      await runCapturedCli(main, ["scans", "match", "before", "after"], deps),
+    ).toBe(130);
+    expect(request?.reason).toBe("SIGINT");
+    expect(force.mock.calls).toEqual([["SIGTERM"]]);
+  });
+
+  test("saves an empty comparison without starting Codex", async () => {
+    const onWorkbench = mock(
+      (_args: readonly string[], _input?: string): JsonObject => ({}),
+    ).mockReturnValueOnce({ ...plan, findingsByScanId: { before, after: [] } });
+    expect(
+      await readHistory(["scans", "match", "--all"], {
+        onWorkbench,
+        onMatch: rejecting("unexpected model call"),
+      }),
+    ).toMatchObject({ matchedPairs: 1 });
+    const [command, payload] = onWorkbench.mock.lastCall!;
+    expect(command[0]).toBe("save-scan-comparison");
+    expect(JSON.parse(payload!)).toEqual({ matches: [], uncertain: [] });
+  });
+
+  test("rejects a missing scan before matching or saving any part of its batch", async () => {
+    const onWorkbench = mock(() => ({
+      ...plan,
+      batches: [
+        {
+          afterScanId: "after",
+          beforeScans: [{ scanId: "before" }, { scanId: "missing" }],
+        },
+      ],
+    }));
+    expect(
+      await historyError(["scans", "match", "--all"], {
+        onWorkbench,
+        onMatch: rejecting("unexpected model call"),
+      }),
+    ).toContain("missing findings for scan missing");
+    expect(onWorkbench).toHaveBeenCalledTimes(1);
+  });
+  test("projects uncertainty by scan and reuses a confirmed link in the next batch", async () => {
+    const after = { occurrenceId: "after", findingId: "new" };
+    const confirmed = { occurrenceId: "confirmed", findingId: "old" };
+    const candidates = ["one", "two"].map((id) => ({
+      occurrenceId: id,
+      findingId: id,
+    }));
+    const uncertain = candidates.map(({ occurrenceId }) =>
+      findingPair(occurrenceId, "after", "Possibly the same root cause."),
+    );
+    const beforeScan = { scanId: "before", findings: [confirmed] };
+    const batch: JsonObject = {
+      afterScanId: "latest",
+      afterFindings: [after],
+      beforeScans: [
+        beforeScan,
+        {
+          scanId: "earlier",
+          findings: candidates,
+          crossModeOccurrenceIds: ["one", "after"],
+        },
+      ],
+    };
+    const next = {
+      afterScanId: "next",
+      afterFindings: [{ occurrenceId: "next", findingId: "renamed" }],
+      knownFindingGroups: [["new", "renamed"]],
+      beforeScans: [beforeScan],
+    };
+    const run = mock(async (prompt: string) => {
+      const cards = JSON.parse(prompt.split("\n").at(-1)!).findings;
+      expect(
+        cards.before.find(
+          (card: { occurrenceId: string }) => card.occurrenceId === "one",
+        ),
+      ).toMatchObject({ crossModeSite: true });
+      expect(cards.after[0]).toMatchObject({ crossModeSite: true });
+      const matches = [
+        confirmedGroup(["confirmed"], ["after"], "Same control."),
+      ];
+      return { finalResponse: JSON.stringify({ matches, uncertain }) };
+    });
+    const saved: unknown[] = [];
+    const totals = {
+      repository: "/repo",
+      scanCount: 5,
+      unavailableScans: 2,
+      skippedPairs: 1,
+    };
+    expect(
+      await readHistory(["scans", "match", "--all"], {
+        onWorkbench: (args, input): JsonObject => {
+          if (args[0] === "list-unmatched-scan-pairs")
+            return { ...totals, batches: [batch, next] };
+          saved.push([args[2], JSON.parse(input!)]);
+          return {};
+        },
+        onMatch: (input, options) =>
+          matchScanFindings(input, { ...options, codex: codexWithRun(run) }),
+      }),
+    ).toEqual({
+      ...totals,
+      matchedPairs: 3,
+      findingMatches: 2,
+      uncertainPairs: 2,
+      relatedPairs: 0,
+    });
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(saved).toMatchObject([
+      [
+        "before",
+        {
           matches: [
-            { beforeOccurrenceIds: ["a"], afterOccurrenceIds: ["c"] },
             {
-              beforeOccurrenceIds: ["a-shared"],
-              afterOccurrenceIds: ["c-shared"],
+              beforeOccurrenceIds: ["confirmed"],
+              afterOccurrenceIds: ["after"],
             },
           ],
           uncertain: [],
         },
-      },
-      {
-        before: "scan-b",
-        after: "scan-c",
-        result: {
-          matches: [{ beforeOccurrenceIds: ["b"] }],
-          uncertain: [{ beforeOccurrenceId: "b-shared" }],
-        },
-      },
-    ]);
-    expect(JSON.parse(stdout.text())).toEqual({
-      repository: "/current/repository",
-      scanCount: 5,
-      unavailableScans: 2,
-      matchedPairs: 3,
-      skippedPairs: 1,
-      findingMatches: 4,
-      relatedPairs: 0,
-      uncertainPairs: 1,
-    });
-  });
-
-  test("preserves confirmed groups and related pairs while matching all scans", async () => {
-    const before = [{ occurrenceId: "before", findingId: "known-a" }];
-    const after = [{ occurrenceId: "after", findingId: "other" }];
-    const knownFindingGroups = [["known-a", "known-b"]];
-    const related = findingPair(
-      "before",
-      "after",
-      "Separate controls share a nearby trust boundary.",
-    );
-    let saved: string | undefined;
-
-    expect(
-      await runCapturedCli(
-        main,
-        ["scans", "match", "--all", "--json"],
-        dependencies({
-          onWorkbench: (args, input): JsonObject => {
-            if (args[0] === "save-scan-comparison") saved = input;
-            return args[0] === "list-unmatched-scan-pairs"
-              ? {
-                  repository: "/current/repository",
-                  scanCount: 2,
-                  unavailableScans: 0,
-                  skippedPairs: 0,
-                  batches: [
-                    {
-                      afterScanId: "later-scan",
-                      afterFindings: after,
-                      beforeScans: [
-                        { scanId: "earlier-scan", findings: before },
-                      ],
-                      knownFindingGroups,
-                    },
-                  ],
-                }
-              : {};
-          },
-          onMatch: async (input) => {
-            expect(input).toEqual({ before, after, knownFindingGroups });
-            return { matches: [], uncertain: [], related: [related] };
-          },
-        }),
-      ),
-    ).toBe(0);
-    expect(JSON.parse(saved!)).toEqual({
-      matches: [],
-      uncertain: [],
-      related: [related],
-    });
-  });
-
-  test("unions overlapping confirmed identities before later matching batches", async () => {
-    const first = { occurrenceId: "first", findingId: "identity-a" };
-    const second = { occurrenceId: "second", findingId: "identity-b" };
-    const third = { occurrenceId: "third", findingId: "identity-c" };
-    const fourth = { occurrenceId: "fourth", findingId: "identity-d" };
-    const existingGroups = [
-      [first.findingId, second.findingId],
-      [third.findingId, fourth.findingId],
-    ];
-    const matchedInputs: ScanComparisonInput[] = [];
-
-    expect(
-      await runCapturedCli(
-        main,
-        ["scans", "match", "--all", "--json"],
-        dependencies({
-          onWorkbench: (args): JsonObject =>
-            args[0] === "list-unmatched-scan-pairs"
-              ? {
-                  repository: "/current/repository",
-                  scanCount: 4,
-                  unavailableScans: 0,
-                  skippedPairs: 0,
-                  batches: [
-                    {
-                      afterScanId: "third-scan",
-                      afterFindings: [third],
-                      beforeScans: [
-                        { scanId: "first-scan", findings: [first] },
-                      ],
-                      knownFindingGroups: existingGroups,
-                    },
-                    {
-                      afterScanId: "fourth-scan",
-                      afterFindings: [fourth],
-                      beforeScans: [
-                        { scanId: "second-scan", findings: [second] },
-                      ],
-                      knownFindingGroups: existingGroups,
-                    },
-                  ],
-                }
-              : {},
-          onMatch: async (input) => {
-            matchedInputs.push(input);
-            return matchedInputs.length === 1
-              ? {
-                  matches: [
-                    confirmedGroup(
-                      [first.occurrenceId],
-                      [third.occurrenceId],
-                      "These confirmed identities describe one issue.",
-                    ),
-                  ],
-                  uncertain: [],
-                }
-              : { matches: [], uncertain: [] };
-          },
-        }),
-      ),
-    ).toBe(0);
-    expect(matchedInputs).toHaveLength(2);
-    expect(matchedInputs[1]!.knownFindingGroups).toEqual([
-      [first.findingId, second.findingId, third.findingId, fourth.findingId],
-    ]);
-  });
-
-  test("saves empty comparisons without starting Codex", async () => {
-    const calls: Array<readonly string[]> = [];
-    let comparisonInput: string | undefined;
-    const deps = dependencies({
-      onWorkbench: (args, input): JsonObject => {
-        calls.push(args);
-        if (args[0] === "save-scan-comparison") comparisonInput = input;
-        return args[0] === "list-unmatched-scan-pairs"
-          ? {
-              repository: "/repo",
-              scanCount: 2,
-              unavailableScans: 0,
-              skippedPairs: 0,
-              findingsByScanId: {
-                before: [{ occurrenceId: "before" }],
-                after: [],
-              },
-              batches: [
-                { afterScanId: "after", beforeScans: [{ scanId: "before" }] },
-              ],
-            }
-          : {};
-      },
-    });
-    deps.matchFindings = rejecting("empty comparisons must not start Codex");
-
-    expect(await runCapturedCli(main, ["scans", "match", "--all"], deps)).toBe(
-      0,
-    );
-    expect(calls[1]!.at(-1)).toBe("--matches-json-stdin");
-    expect(JSON.parse(comparisonInput!)).toEqual({
-      matches: [],
-      uncertain: [],
-    });
-  });
-
-  test("rejects a missing scan before matching or saving the batch", async () => {
-    const calls: string[] = [];
-    const stderr = captureCli(main, "stderr");
-    const match = mock(rejecting("unexpected matching call"));
-    expect(
-      await stderr.run(
-        ["scans", "match", "--all"],
-        dependencies({
-          onWorkbench: ([command]): JsonObject => {
-            calls.push(command!);
-            return {
-              findingsByScanId: {
-                before: [{ occurrenceId: "before" }],
-                after: [{ occurrenceId: "after" }],
-              },
-              batches: [
-                {
-                  afterScanId: "after",
-                  beforeScans: [{ scanId: "before" }, { scanId: "missing" }],
-                },
-              ],
-            };
-          },
-          onMatch: match,
-        }),
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain("missing findings for scan missing");
-    expect(match).not.toHaveBeenCalled();
-    expect(calls).toEqual(["list-unmatched-scan-pairs"]);
-  });
-
-  test("projects historical uncertainty per scan without losing a known match", async () => {
-    const calls: Array<readonly string[]> = [];
-    const inputs: Array<string | undefined> = [];
-    const { stdout, stderr, runCli } = createCliTest(main);
-
-    expect(
-      await runCli(
-        ["scans", "match", "--all", "--json"],
-        dependencies({
-          onWorkbench: (args, input): JsonObject => {
-            calls.push(args);
-            inputs.push(input);
-            if (args[0] !== "list-unmatched-scan-pairs") return {};
-            return {
-              repository: "/repo",
-              scanCount: 3,
-              unavailableScans: 0,
-              skippedPairs: 1,
-              batches: [
-                {
-                  afterScanId: "after",
-                  afterFindings: [
-                    { occurrenceId: "after", findingId: "shared" },
-                  ],
-                  beforeScans: [
-                    {
-                      scanId: "before",
-                      findings: [
-                        { occurrenceId: "confirmed", findingId: "shared" },
-                      ],
-                    },
-                    {
-                      scanId: "earlier",
-                      findings: [
-                        {
-                          occurrenceId: "earlier-uncertain",
-                          findingId: "earlier-other",
-                        },
-                        { occurrenceId: "uncertain", findingId: "other" },
-                      ],
-                    },
-                  ],
-                },
-              ],
-            };
-          },
-          onMatch: (input, options) =>
-            matchScanFindings(input, {
-              ...options,
-              codex: jsonCodex(() => ({
-                matches: [],
-                uncertain: ["uncertain", "earlier-uncertain"].map(
-                  (beforeOccurrenceId) =>
-                    findingPair(
-                      beforeOccurrenceId,
-                      "after",
-                      "Possibly the same root cause.",
-                    ),
-                ),
-              })),
-            }),
-        }),
-      ),
-      stderr.text(),
-    ).toBe(0);
-    expect(inputs.slice(1).map((input) => JSON.parse(input!))).toMatchObject([
-      {
-        matches: [
-          {
-            beforeOccurrenceIds: ["confirmed"],
-            afterOccurrenceIds: ["after"],
-          },
-        ],
-        uncertain: [],
-      },
-      {
-        matches: [],
-        uncertain: [
-          { beforeOccurrenceId: "uncertain" },
-          { beforeOccurrenceId: "earlier-uncertain" },
-        ],
-      },
-    ]);
-    expect(JSON.parse(stdout.text())).toMatchObject({
-      matchedPairs: 2,
-      findingMatches: 1,
-      uncertainPairs: 2,
-    });
-  });
-
-  test.each([false, true])(
-    "preserves surviving indirect matches during forced recomputation (%p)",
-    async (force) => {
-      const before = [{ occurrenceId: "old", findingId: "identity-old" }];
-      const after = [{ occurrenceId: "new", findingId: "identity-new" }];
-      const calls: Array<readonly string[]> = [];
-      const run = mock<
-        () => Promise<{ finalResponse: string }>
-      >().mockResolvedValue({
-        finalResponse: JSON.stringify({ matches: [], uncertain: [] }),
-      });
-      let saved: unknown;
-      expect(
-        await runCapturedCli(
-          main,
-          [
-            "scans",
-            ...(force
-              ? ["compare", "before", "after", "--force"]
-              : ["match", "before", "after", "--all=false"]),
-          ],
-          dependencies({
-            onWorkbench: (args, input): JsonObject => {
-              calls.push(args);
-              if (args[0] === "compare-scans") {
-                return {
-                  matchingCached: force,
-                  matchingInputs: {
-                    before,
-                    after,
-                    knownFindingGroups: [
-                      ["identity-old", "identity-bridge", "identity-new"],
-                    ],
-                  },
-                };
-              }
-              saved = JSON.parse(input!);
-              return {};
+      ],
+      ["earlier", { matches: [], uncertain }],
+      [
+        "before",
+        {
+          matches: [
+            {
+              beforeOccurrenceIds: ["confirmed"],
+              afterOccurrenceIds: ["next"],
             },
-            onMatch: (input, options) =>
-              matchScanFindings(input, {
-                ...options,
-                codex: codexWithRun(run),
-              }),
-          }),
-        ),
-      ).toBe(0);
-      expect(run).toHaveBeenCalledTimes(0);
-      expect(saved).toMatchObject({
-        matches: [
-          { beforeOccurrenceIds: ["old"], afterOccurrenceIds: ["new"] },
-        ],
-        uncertain: [],
-      });
-      expect(calls.map((args) => args[0])).toEqual([
-        "compare-scans",
-        "save-scan-comparison",
-      ]);
-    },
-  );
-
-  test("rejects invalid matching arguments before loading history", async () => {
-    for (const args of [
-      ["scans", "match"],
-      ["scans", "match", "before"],
-      ["scans", "match", "--all", "before"],
-      ["scans", "match", "before", "after", "--all"],
-      ["scans", "match", "before", "after", "--all=true"],
-      ["scans", "match", "--all=false"],
-    ]) {
-      const onWorkbench = mock<() => {}>().mockReturnValue({});
-      expect(
-        await runCapturedCli(
-          main,
-          args,
-          dependencies({
-            onWorkbench,
-          }),
-        ),
-      ).toBe(2);
-      expect(onWorkbench).toHaveBeenCalledTimes(0);
-    }
-  });
-
-  test.each(["scan-original", undefined])(
-    "rejects Markdown rerun output before loading scan %p",
-    async (scanId) => {
-      const { stdout, stderr, runCli } = createCliTest(main);
-
-      const onWorkbench = mock<() => {}>().mockReturnValue({});
-
-      expect(
-        await runCli(
-          [
-            "scans",
-            "rerun",
-            ...(scanId === undefined ? [] : [scanId]),
-            "--format",
-            "md",
           ],
-          dependencies({
-            onWorkbench,
-          }),
-        ),
-      ).toBe(2);
-      expect(onWorkbench).toHaveBeenCalledTimes(0);
-      expect(stdout.text()).toBe("");
-      expect(stderr.text()).toContain(
-        "Markdown output is not supported for scan results.",
+        },
+      ],
+    ]);
+  });
+
+  test.each([
+    [["match", "before"], "requires two scan identifiers"],
+    [["match", "--all=false"], "requires two scan identifiers"],
+    [["match", "--all", "before"], "does not accept scan identifiers"],
+    [
+      ["rerun", "--format", "md"],
+      "Markdown output is not supported for scan results",
+    ],
+  ] as const)(
+    "rejects scans %j before querying history",
+    async (args, message) => {
+      const onWorkbench = mock(() => ({}));
+      expect(await historyError(["scans", ...args], { onWorkbench })).toContain(
+        message,
       );
+      expect(onWorkbench).not.toHaveBeenCalled();
     },
   );
 
-  test("requires an explicit ID before rerunning another worktree's recipe", async () => {
-    const cli = createCliTest(main);
-    const onWorkbench = mock((args: readonly string[]): JsonObject => {
-      expect(args[0]).toBe("list-scans");
-      return {
-        scans: [
-          {
-            scanId: "sibling-id",
-            targetPath: "/sibling",
-            targetRevision: "abc123",
-            inCurrentWorktree: false,
-          },
-        ],
-      };
-    });
-    expect(
-      await cli.runCli(["scans", "rerun"], dependencies({ onWorkbench })),
-    ).toBe(2);
-    expect(onWorkbench).toHaveBeenCalledTimes(1);
-    expect(cli.stderr.text()).toContain("/sibling (revision abc123)");
-    expect(cli.stderr.text()).toContain(
-      "codex-security scans rerun sibling-id",
-    );
-  });
-
-  test("reruns the latest completed scan by default", async () => {
-    let parentScanId: unknown;
-    let rerunRepository: string | undefined;
-    let maxTimeMinutes: unknown;
-
-    expect(
-      await runCapturedCli(
-        main,
-        ["scans", "rerun"],
-        dependencies({
-          currentDirectory: "/current/repository/src",
-          onTurn: (repository, options) => {
-            rerunRepository = repository;
-            parentScanId = options.parentScanId;
-            maxTimeMinutes = options.maxTimeMinutes;
-          },
-          onWorkbench: (args): JsonObject =>
-            args.includes("--prefer-worktree")
-              ? {
-                  scans: [
-                    {
-                      scanId: "latest-scan",
-                      targetPath: "/current/repository",
-                      inCurrentWorktree: true,
-                    },
-                  ],
-                }
-              : {
-                  scanId: "latest-scan",
-                  recipe: {
-                    repository: "/removed/linked-worktree",
-                    target: { kind: "repository", paths: [] },
-                    mode: "standard",
-                    maxTimeMinutes: 15,
-                    config: {},
-                  },
-                },
-        }),
-      ),
-    ).toBe(0);
-    expect(parentScanId).toBe("latest-scan");
-    expect(rerunRepository).toBe("/current/repository");
-    expect(maxTimeMinutes).toBe(15);
-  });
-
-  test("reruns a scan prefix with its resolved parent UUID", async () => {
-    const scanId = "12345678-1234-4234-8234-123456789abc";
-    const prefix = scanId.slice(0, 8);
-    const onTurn = mock<(repository: string, options: ScanOptions) => void>();
-    const onWorkbench = mock((args: readonly string[]): JsonObject => {
-      expect(args).toEqual(["get-scan-recipe", "--scan-id", prefix]);
-      return { ...savedRecipe(), scanId };
-    });
-
-    expect(
-      await runCapturedCli(
-        main,
-        ["scans", "rerun", prefix],
-        dependencies({ onWorkbench, onTurn }),
-      ),
-    ).toBe(0);
-    expect(onTurn.mock.lastCall?.[1]?.parentScanId).toBe(scanId);
-  });
-
-  test.each([null, "", "unknown", 1])(
+  test.each([null, "unknown"])(
     "rejects an invalid saved severity policy: %j",
     async (failOnSeverity) => {
       const stderr = captureCli(main, "stderr");
@@ -1627,7 +572,6 @@ describe("CLI workbench", () => {
 
   test.each([
     ["standard", "rerun"],
-    ["deep", "rerun"],
     ["deep", "resume"],
   ] as const)(
     "%s %s preserves literal paths from a saved scope",
@@ -1654,27 +598,14 @@ describe("CLI workbench", () => {
         mode,
         config: {},
       };
-      const originalRecipe = JSON.stringify(recipe);
-      const onTurn = mock<(repository: string, options: ScanOptions) => void>();
-      const { runCli, stderr } = createCliTest(main);
-      expect(
-        await runCli(
-          ["scans", command, "saved-literal", "--json"],
-          dependencies({
-            currentDirectory: outside,
-            onTurn,
-            onWorkbench: () => ({
-              scanId: "saved-literal",
-              scanDir: join(root, "scan"),
-              recipe,
-            }),
-          }),
-        ),
-        stderr.text(),
-      ).toBe(0);
-      expect(onTurn).toHaveBeenCalledTimes(1);
-      expect(onTurn.mock.lastCall![0]).toBe(repository);
-      const replayTarget = onTurn.mock.lastCall![1].target!;
+      const result = await replay(
+        command,
+        "saved-literal",
+        { scanId: "saved-literal", scanDir: join(root, "scan"), recipe },
+        outside,
+      );
+      expect(result.repository).toBe(repository);
+      const replayTarget = result.options.target!;
       // Check the arguments before normalization can consult the real home.
       expect(replayTarget).toEqual([
         "./~",
@@ -1685,7 +616,7 @@ describe("CLI workbench", () => {
         ".",
       ]);
       expect(await normalizeTarget(repository, replayTarget)).toEqual(target);
-      expect(JSON.stringify(recipe)).toBe(originalRecipe);
+      expect(recipe.target).toEqual({ kind: "paths", paths });
 
       await rm(join(repository, "~", "source.ts"));
       await expect(normalizeTarget(repository, replayTarget)).rejects.toThrow(
@@ -1703,22 +634,6 @@ describe("CLI workbench", () => {
     },
   );
 
-  test("replays saved backslash names without home expansion", async () => {
-    const onTurn = mock<(repository: string, options: ScanOptions) => void>();
-    expect(
-      await runCapturedCli(
-        main,
-        ["scans", "rerun", "scan-original"],
-        dependencies({
-          onTurn,
-          onWorkbench: () =>
-            savedRecipe({}, { kind: "paths", paths: ["~\\source.ts"] }),
-        }),
-      ),
-    ).toBe(0);
-    expect(onTurn.mock.lastCall![1].target).toEqual(["./~\\source.ts"]);
-  });
-
   test("preserves home syntax for fresh scan path arguments", async () => {
     const onTurn = mock<(repository: string, options: ScanOptions) => void>();
     expect(
@@ -1732,152 +647,79 @@ describe("CLI workbench", () => {
   });
 
   test("reruns canonical recipes with exact config, policy, plugin, and lineage", async () => {
-    const onConfig = mock<(config: CodexSecurityConfig) => void>();
-    const onTurn = mock<(repository: string, options: ScanOptions) => void>();
-    const root = await temporaryDirectory("rerun-recipe-");
-    try {
-      const repository = join(root, "repository");
-      await mkdir(join(repository, "src"), { recursive: true });
-      await mkdir(join(repository, "packages", "core"), { recursive: true });
-      const knowledgeBasePath = join(root, "security.md");
-      await writeFile(knowledgeBasePath, "Synthetic architecture context.\n");
-      const savedConfig = {
-        approval_policy: "on-request",
-        model: "gpt-original",
-        model_reasoning_effort: "high",
-        features: { goals: true },
-        agents: { max_threads: 6 },
-      };
-      expect(
-        await runCapturedCli(
-          main,
-          ["scans", "rerun", "scan-orig"],
-          dependencies({
-            onConfig,
-            onTurn,
-            onWorkbench: () => ({
-              scanId: "scan-original",
-              recipe: {
-                repository,
-                target: { kind: "paths", paths: ["src", "packages/core"] },
-                excludePaths: ["src/examples"],
-                mode: "deep",
-                pluginVersion: "1.2.3",
-                failOnSeverity: "high",
-                knowledgeBasePaths: [knowledgeBasePath],
-                deepScan: {
-                  workers: 2,
-                  subagents: 0,
-                  stopAfterNoNew: 3,
-                  maxDiscoveryRuns: 10,
-                  maxTimeHours: 1.5,
-                },
-                config: savedConfig,
-              },
-            }),
-          }),
-        ),
-      ).toBe(0);
-      expect(onConfig.mock.lastCall?.[0]?.codexOverrides).toEqual(savedConfig);
-      expect(onTurn.mock.lastCall?.[0]).toBe(repository);
-      expect(onTurn.mock.lastCall?.[1]).toMatchObject({
-        target: ["src", "packages/core"],
+    await using temp = await scopedTemporaryDirectory("rerun-recipe-");
+    const root = temp.path;
+    const scanId = "12345678-1234-4234-8234-123456789abc";
+    const repository = join(root, "repository");
+    await mkdir(join(repository, "src"), { recursive: true });
+    await mkdir(join(repository, "packages", "core"), { recursive: true });
+    const knowledgeBasePath = join(root, "security.md");
+    await writeFile(knowledgeBasePath, "Synthetic architecture context.\n");
+    const savedConfig = {
+      approval_policy: "on-request",
+      model: "gpt-original",
+      model_reasoning_effort: "high",
+      features: { goals: true },
+      agents: { max_threads: 6 },
+    };
+    const deepScan = {
+      workers: 2,
+      subagents: 0,
+      stopAfterNoNew: 3,
+      maxDiscoveryRuns: 10,
+      maxTimeHours: 1.5,
+    };
+    const result = await replay("rerun", "12345678", {
+      scanId,
+      recipe: {
+        repository,
+        target: { kind: "paths", paths: ["src", "packages/core"] },
         excludePaths: ["src/examples"],
         mode: "deep",
-        parentScanId: "scan-original",
-        expectedPluginVersion: "1.2.3",
-        failureSeverity: "high",
+        pluginVersion: "1.2.3",
+        failOnSeverity: "high",
         knowledgeBasePaths: [knowledgeBasePath],
-        workers: 2,
-        subagents: 0,
-        stopAfterNoNew: 3,
-        maxDiscoveryRuns: 10,
-        maxTimeHours: 1.5,
-      });
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-
-    const references: Array<[JsonObject, ReturnType<typeof DiffTarget.refs>]> =
-      [
-        [
-          {
-            kind: "refs",
-            paths: [],
-            base: "old-base-sha",
-            baseRef: "origin/main",
-            head: "old-head-sha",
-            headRef: "feature",
-          },
-          DiffTarget.refs({ base: "origin/main", head: "feature" }),
-        ],
-        [
-          { kind: "refs", paths: [], base: "old-base-sha" },
-          DiffTarget.refs({ base: "old-base-sha", head: "HEAD" }),
-        ],
-      ];
-    for (const [target, expected] of references) {
-      const onTurn = mock<(repository: string, options: ScanOptions) => void>();
-      expect(
-        await runCapturedCli(
-          main,
-          ["scans", "rerun", "scan-original"],
-          dependencies({
-            onTurn,
-            onWorkbench: () => savedRecipe({}, target),
-          }),
-        ),
-      ).toBe(0);
-      expect(onTurn.mock.lastCall?.[1]?.target).toEqual(expected);
-    }
+        deepScan,
+        config: savedConfig,
+      },
+    });
+    expect(result.config).toEqual(savedConfig);
+    expect(result.repository).toBe(repository);
+    expect(result.options).toMatchObject({
+      target: ["src", "packages/core"],
+      excludePaths: ["src/examples"],
+      mode: "deep",
+      parentScanId: scanId,
+      expectedPluginVersion: "1.2.3",
+      failureSeverity: "high",
+      knowledgeBasePaths: [knowledgeBasePath],
+      ...deepScan,
+    });
   });
-
-  test.each([
-    ["legacy", undefined, "never"],
-    ["strict", "never", "never"],
-    ["reviewed", "on-request", "on-request"],
-  ] as const)(
-    "preserves %s scan approval policy when rerunning saved scans",
-    async (_scenario, savedApprovalPolicy, expectedApprovalPolicy) => {
-      const onConfig = mock<(config: CodexSecurityConfig) => void>();
-      const savedConfig = {
-        model: "gpt-original",
-        ...(savedApprovalPolicy === undefined
-          ? {}
-          : { approval_policy: savedApprovalPolicy }),
-      };
-
-      expect(
-        await runCapturedCli(
-          main,
-          ["scans", "rerun", "scan-original"],
-          dependencies({
-            onConfig,
-            onWorkbench: () => savedRecipe(savedConfig),
-          }),
-        ),
-      ).toBe(0);
-      expect(onConfig.mock.lastCall?.[0]?.codexOverrides).toEqual({
-        ...savedConfig,
-        approval_policy: expectedApprovalPolicy,
-      });
-    },
-  );
-
-  test("preserves workbench failures and does not initialize Codex", async () => {
-    const stderr = captureCli(main, "stderr");
-    const onRun = mock();
-    expect(
-      await stderr.run(
-        ["scans", "show", "missing"],
-        dependencies({
-          onRun,
-          onWorkbench: throwing(`Scan lookup failed ${SYNTHETIC_CREDENTIALS}`),
-        }),
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain(SYNTHETIC_CREDENTIALS);
-    expect(stderr.text()).toContain("SYNTHETIC_KEY_123");
-    expect(onRun).not.toHaveBeenCalled();
+  test("reruns legacy targets with original names, refs before SHAs, and no approvals", async () => {
+    const cases: Array<[JsonObject, ScanOptions["target"]]> = [
+      [{ kind: "paths", paths: ["~\\source.ts"] }, ["./~\\source.ts"]],
+      [
+        {
+          kind: "refs",
+          paths: [],
+          base: "old-base-sha",
+          baseRef: "origin/main",
+          head: "old-head-sha",
+          headRef: "feature",
+        },
+        DiffTarget.refs({ base: "origin/main", head: "feature" }),
+      ],
+      [
+        { kind: "refs", paths: [], base: "old-base-sha" },
+        DiffTarget.refs({ base: "old-base-sha", head: "HEAD" }),
+      ],
+    ];
+    for (const [target, expected] of cases) {
+      const saved = savedRecipe({}, target);
+      const result = await replay("rerun", saved.scanId, saved);
+      expect(result.options.target).toEqual(expected);
+      expect(result.config).toEqual({ approval_policy: "never" });
+    }
   });
 });

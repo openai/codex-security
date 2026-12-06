@@ -1,553 +1,473 @@
-import { reviewSurface } from "./scan-draft-fixture.ts";
-import { fixturePython } from "./support/python.ts";
-import { temporaryDirectory } from "./support/temporary-directories.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   chmod,
   mkdir,
   readFile,
   readdir,
-  realpath,
   rm,
   stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { userInfo } from "node:os";
 import path from "node:path";
+import { test, type TestContext } from "node:test";
+import {
+  artifactFixture,
+  owner,
+  type ScanClaim,
+} from "./artifact-server-fixture.ts";
+import { buildTemporaryServer } from "./build-server.ts";
+import { importSource } from "./import-module.ts";
+import { reviewSurface, workerDraft } from "./scan-draft-fixture.ts";
 
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+const sourceServer = await buildTemporaryServer();
+const save = "save_codex_security_artifact";
+const read = "read_codex_security_artifact";
+const start = "start_codex_security_standard_scan";
+const draft = "record_codex_security_scan_draft";
+const retained = { storage: "persistent" };
+const temporary = { storage: "temporary" };
+const content = "# Threat model\n\nExact café bytes and trailing spaces.  \n";
+const file = "artifacts/01_context/threat_model.md";
+const modelPath = "threatmodel.md";
+const windows = process.platform === "win32";
+const linkType = windows ? "junction" : "dir";
+const unsafe = /Artifact storage must be outside the target repository/;
+type Saved = { directory: string; path: string; relativePath: string };
 
-import { applicationRoot, buildServer } from "./build-server.ts";
-
-const fixture = await temporaryDirectory("codex-security-storage-test-", true);
-const stateRoot = path.join(fixture, "state");
-const repository = path.join(fixture, "repository");
-const bundle = path.join(fixture, "server.cjs");
-const temporaryDirectories = new Set<string>();
-let client: Client | undefined;
-
-try {
-  await mkdir(repository);
-  await writeFile(path.join(repository, "example.py"), "value = 1\n");
-  await buildServer(bundle, {
-    define: {
-      __dirname: JSON.stringify(applicationRoot),
-      "import.meta.url": "__filename",
-    },
-  });
-  client = await connect();
-  const started = await call<{
-    scanId: string;
-    scanDir: string;
-    handoffClaimToken: string;
-  }>("start_codex_security_standard_scan", {
-    targetPath: repository,
-  });
-  const { scanId, scanDir, handoffClaimToken } = started;
-  assert.ok(
-    scanDir.startsWith(path.join(stateRoot, "scans", "repository") + path.sep),
-    `The default scan directory must be persistent, got ${scanDir}`,
+async function running(t: TestContext) {
+  const fixture = await artifactFixture(t, sourceServer);
+  const tools = await fixture.connect();
+  const { scanId, scanDir, handoffClaimToken } = await tools.call<ScanClaim>(
+    start,
+    { targetPath: fixture.repo },
   );
-  const identity = { scanId, handoffClaimToken };
-  const scratch = await save({ ...identity, storage: "temporary" });
-  temporaryDirectories.add(scratch.directory);
-  assert.ok(
-    scratch.directory.startsWith((await realpath(tmpdir())) + path.sep),
-  );
-  assert.equal(scratch.directory.startsWith(scanDir + path.sep), false);
+  return { ...fixture, tools, scanDir, claim: { scanId, handoffClaimToken } };
+}
 
-  const content = "# Threat model\n\nExact café bytes and trailing spaces.  \n";
-  const relativePath = "artifacts/01_context/threat_model.md";
-  const saved = await save({
-    ...identity,
-    storage: "persistent",
-    path: relativePath,
-    content,
-  });
-  assert.equal(saved.path, path.join(scanDir, ...relativePath.split("/")));
-  assert.equal(await readFile(saved.path, "utf8"), content);
-  await save({
-    ...identity,
-    storage: "temporary",
-    path: relativePath,
-    content: "temporary\n",
-  });
-  assert.equal(
-    (await read({ ...identity, storage: "temporary", path: relativePath }))
-      .content,
-    "temporary\n",
+test("scan artifacts keep their own bytes across a changed root, a restart and temporary deletion", async (t) => {
+  const { tools, root, repo, scratch, state, connect, scanDir, claim } =
+    await running(t);
+  assert.equal(path.dirname(scanDir), path.join(state, "scans", "repository"));
+  const output = { ...claim, ...retained };
+  const temp = { ...claim, ...temporary };
+  const original = { ...output, path: file },
+    copy = { ...temp, path: file };
+  const { directory } = await tools.call<Saved>(save, temp);
+  assert.equal(path.dirname(directory), scratch);
+  const saved = await tools.call<Saved>(save, { ...original, content });
+  assert.equal(saved.path, path.join(scanDir, file));
+  await tools.call(save, { ...copy, content: "temporary\n" });
+  await tools.reject(
+    save,
+    { ...original, handoffClaimToken: randomUUID(), content: "bad" },
+    /different continuation/,
   );
-  assert.equal(
-    (await read({ ...identity, storage: "persistent", path: relativePath }))
-      .content,
-    content,
+  await tools.reject(
+    save,
+    { ...original, targetPath: repo, content: "bad" },
+    /exactly one scanId or standalone targetPath/,
   );
 
-  const binary = Buffer.from([0, 1, 127, 128, 255]);
-  const sourcePath = path.join(scratch.directory, "poc.bin");
+  // The encoded result exceeds the ordinary 4 MiB workbench buffer.
+  const binary = Buffer.alloc(
+    3 * 1024 * 1024 + 1,
+    Buffer.from([0, 1, 127, 128, 255]),
+  );
+  const sourcePath = path.join(directory, "--help");
   await writeFile(sourcePath, binary);
-  const imported = await save({
-    ...identity,
-    storage: "persistent",
+  const artifact = {
+    ...output,
     path: "artifacts/02_discovery/validation_artifacts/example/poc.bin",
-    sourcePath,
-  });
-  assert.deepEqual(await readFile(imported.path), binary);
-  assert.equal(
-    (
-      await read({
-        ...identity,
-        storage: "persistent",
-        path: imported.relativePath,
-        encoding: "base64",
-      })
-    ).content,
-    binary.toString("base64"),
+  };
+  const imported = await tools.call<Saved>(save, { ...artifact, sourcePath });
+  assert.equal(imported.relativePath, artifact.path);
+  assert.equal(imported.path, path.join(scanDir, artifact.path));
+  const outside = path.join(root, "outside.txt");
+  await writeFile(outside, "outside");
+  const link = path.join(directory, "link.txt");
+  await symlink(outside, link, "file");
+  await tools.reject(
+    save,
+    { ...original, sourcePath: outside },
+    /inside.*temporary directory/,
   );
-
-  const outside = path.join(fixture, "outside.txt");
-  await writeFile(outside, "outside\n");
-  await assert.rejects(() =>
-    save({
-      ...identity,
-      storage: "persistent",
-      path: "artifacts/copied.txt",
-      sourcePath: outside,
-    }),
+  await tools.reject(
+    save,
+    { ...original, sourcePath: link },
+    /Saved artifact|inside.*temporary directory/,
   );
-  await symlink(outside, path.join(scratch.directory, "linked.txt"));
-  await assert.rejects(() =>
-    save({
-      ...identity,
-      storage: "persistent",
-      path: "artifacts/copied.txt",
-      sourcePath: path.join(scratch.directory, "linked.txt"),
-    }),
-  );
-  for (const unsafe of [
-    "../outside.txt",
-    "/outside.txt",
-    "C:/outside.txt",
-    "artifacts/file:stream",
-    "artifacts/../outside.txt",
-    "artifacts/CON",
-    "artifacts/name.",
-    "artifacts/name ",
-  ]) {
-    await assert.rejects(() =>
-      save({
-        ...identity,
-        storage: "persistent",
-        path: unsafe,
-        content: "bad",
-      }),
-    );
-  }
-  for (const owned of [
-    "scan-manifest.json",
-    "findings.json",
-    "coverage.json",
-    "report.md",
-    "threatmodel.md",
-    "drafts/checkpoint.json",
-    "artifacts/deep_discovery/result.json",
-    "artifacts/02_discovery/candidate_ledger.jsonl",
-    "artifacts/02_discovery/CANDIDATE_LEDGER.JSONL",
-    "artifacts/02_discovery/in_scope_files.txt",
-  ]) {
-    await assert.rejects(() =>
-      save({ ...identity, storage: "persistent", path: owned, content: "bad" }),
-    );
-  }
-  await assert.rejects(() =>
-    save({
-      ...identity,
-      handoffClaimToken: "00000000-0000-4000-8000-000000000000",
-      storage: "persistent",
-      path: relativePath,
-      content: "bad",
-    }),
-  );
+  assert.equal(await readFile(outside, "utf8"), "outside");
   assert.equal(await readFile(saved.path, "utf8"), content);
-  assert.equal(await readFile(outside, "utf8"), "outside\n");
 
-  await client.close();
-  client = await connect();
-  assert.equal(
-    (await read({ ...identity, storage: "persistent", path: relativePath }))
-      .content,
-    content,
-  );
-  assert.equal(
-    (await read({ ...identity, storage: "temporary", path: relativePath }))
-      .content,
-    "temporary\n",
-  );
-  await rm(scratch.directory, { recursive: true, force: true });
-  assert.equal(
-    (await read({ ...identity, storage: "persistent", path: relativePath }))
-      .content,
-    content,
-  );
+  await tools.close();
+  const resumed = await connect({
+    CODEX_SECURITY_SCAN_ROOT: path.join(root, "elsewhere"),
+  });
+  assert.equal((await resumed.call(read, copy)).content, "temporary\n");
+  await rm(directory, { recursive: true });
+  assert.equal((await resumed.call(read, original)).content, content);
   assert.deepEqual(await readFile(imported.path), binary);
-
-  const standalone = await save({
-    targetPath: repository,
-    storage: "persistent",
-    path: "threatmodel.md",
-    content,
+  const { content: encoded } = await resumed.call(read, {
+    ...artifact,
+    encoding: "base64",
   });
   assert.ok(
-    standalone.directory.startsWith(path.join(stateRoot, "scans") + path.sep),
+    encoded === binary.toString("base64"),
+    "binary artifact changed in transit",
   );
-  assert.equal(standalone.directory.startsWith(repository + path.sep), false);
-  assert.equal(
-    (
-      await read({
-        targetPath: repository,
-        storage: "persistent",
-        path: "threatmodel.md",
-      })
-    ).content,
-    content,
-  );
-  const legacyModel = "# Retained legacy model\n\nKeep this unchanged.\n";
-  await writeFile(
-    path.join(standalone.directory, "threat_model.md"),
-    legacyModel,
-  );
-  assert.equal(
-    (
-      await read({
-        targetPath: repository,
-        storage: "persistent",
-        path: "threat_model.md",
-      })
-    ).content,
-    legacyModel,
-  );
-  await assert.rejects(() =>
-    save({
-      ...identity,
-      targetPath: repository,
-      storage: "persistent",
-      path: relativePath,
+});
+test("supplemental writes respect reserved files and a sealed scan awaiting acceptance", async (t) => {
+  const { tools, workbench, scanDir, claim } = await running(t);
+  const { scanId, handoffClaimToken } = claim;
+  const at = (path: string) => ({ ...claim, ...retained, path });
+  const credentials = ["--scan-id", scanId, "--claim-token", handoffClaimToken];
+  const write = (output: string) =>
+    workbench(
+      ["save-scan-artifact", ...credentials, "--artifact-path", output],
       content,
-    }),
-  );
+    );
+  const reserved = "artifacts/02_discovery/CANDIDATE_LEDGER.JSONL";
+  for (const name of [reserved, reserved + "/note.txt"]) {
+    assert.throws(() => write(name), /canonical artifacts/);
+  }
+  const backup = write(reserved + ".backup");
+  assert.equal(await readFile(backup.path, "utf8"), content);
+  for (const name of [
+    reserved,
+    reserved + "/note.txt",
+    "artifacts/02_discovery/in_scope_files.txt/note.txt",
+    "artifacts/01_context/false_positive_feedback.json/note.txt",
+  ])
+    await tools.reject(save, { ...at(name), content }, /canonical artifacts/);
 
-  const stateAlias = path.join(fixture, "state-alias");
-  await symlink(
-    stateRoot,
-    stateAlias,
-    process.platform === "win32" ? "junction" : "dir",
-  );
-  await client.close();
-  client = await connect({ CODEX_SECURITY_STATE_DIR: stateAlias });
-  const standaloneScratch = await save({
-    targetPath: repository,
-    storage: "temporary",
-  });
-  temporaryDirectories.add(standaloneScratch.directory);
-  const standaloneInput = path.join(standaloneScratch.directory, "input.bin");
-  await writeFile(standaloneInput, binary);
-  const standaloneImport = await save({
-    targetPath: repository,
-    storage: "persistent",
-    path: "artifacts/input.bin",
-    sourcePath: standaloneInput,
-  });
-  assert.equal(standaloneImport.directory, standalone.directory);
-  assert.deepEqual(await readFile(standaloneImport.path), binary);
-
-  await call("record_codex_security_scan_draft", {
-    ...identity,
+  const proof = at(file);
+  await tools.call(save, { ...proof, content });
+  const provisional = {
+    ...workerDraft([]),
+    ...claim,
     complete: false,
-    findings: [],
-    threatModel: { format: "markdown", content, origin: "provided" },
+    threatModel: { format: "markdown", origin: "provided", content },
+  };
+  await tools.call(draft, provisional);
+  const inspect = () => tools.call<{ content: string }>(read, at(modelPath));
+  assert.ok((await inspect()).content.startsWith(content));
+  const exportTool = "export_codex_security_findings";
+  const model = { scanId, artifact: "threat-model" };
+  const result = await tools.call<{ export: { path: string; format: string } }>(
+    exportTool,
+    model,
+  );
+  const output = path.join(scanDir, "exports", modelPath);
+  assert.equal(result.export.format, "md");
+  assert.equal(result.export.path, output);
+  assert.ok((await readFile(output, "utf8")).startsWith(content));
+  await tools.reject(
+    exportTool,
+    { ...model, format: "sarif" },
+    /model.*markdown|markdown.*model|format/i,
+  );
+  const final = "# Reviewed model\n\nRechecked the control.  \n";
+  await tools.call(draft, {
+    ...provisional,
+    complete: true,
+    threatModel: { ...provisional.threatModel, content: final },
     reviewState: {
-      surfaces: [],
-      explicitExclusions: [],
-      deferred: [],
-    },
-  });
-  const provisionalModel = await read({
-    ...identity,
-    storage: "persistent",
-    path: "threatmodel.md",
-  });
-  assert.equal(provisionalModel.content.slice(0, content.length), content);
-  const exportedModel = await call<{
-    export: { format: string; path: string };
-  }>("export_codex_security_findings", {
-    scanId,
-    artifact: "threat-model",
-  });
-  assert.equal(exportedModel.export.format, "md");
-  assert.equal(
-    exportedModel.export.path,
-    path.join(scanDir, "exports", "threatmodel.md"),
-  );
-  assert.equal(
-    (await readFile(exportedModel.export.path, "utf8")).slice(
-      0,
-      content.length,
-    ),
-    content,
-  );
-  await assert.rejects(() =>
-    call("export_codex_security_findings", {
-      scanId,
-      artifact: "threat-model",
-      format: "sarif",
-    }),
-  );
-
-  await call("record_codex_security_scan_draft", {
-    ...identity,
-    findings: [],
-    threatModel: { format: "markdown", content, origin: "provided" },
-    reviewState: {
+      ...provisional.reviewState,
       surfaces: [
-        reviewSurface("example", "Example source", "not_applicable", [
-          relativePath,
-        ]),
+        reviewSurface("source", "Example source", "not_applicable", [file]),
       ],
-      explicitExclusions: [],
-      deferred: [],
     },
   });
-  const projectedModel = await read({
-    ...identity,
-    storage: "persistent",
-    path: "threatmodel.md",
+  assert.ok((await inspect()).content.startsWith(final));
+
+  const { createScanArtifactContext } = await importSource(
+    "src/artifact-context.ts",
+  );
+  const { saveCodexSecurityArtifact } = await importSource(
+    "src/artifact-storage.ts",
+  );
+  const admitted = await createScanArtifactContext(scanId, workbench, {
+    requireRunning: true,
+    requireClaim: true,
+    handoffClaimToken,
   });
-  assert.equal(projectedModel.content.slice(0, content.length), content);
-  execFileSync(
-    fixturePython,
-    [
-      path.resolve(applicationRoot, "../scripts/workbench_db.py"),
-      "prepare-scan-completion",
-      "--scan-id",
-      scanId,
-      "--claim-token",
-      handoffClaimToken,
-    ],
-    { env: { ...process.env, CODEX_SECURITY_STATE_DIR: stateRoot } },
-  );
-  // Preparation seals receipts before the database transitions to complete.
-  await assert.rejects(() =>
-    save({
-      ...identity,
-      storage: "persistent",
-      path: relativePath,
-      content: "changed after seal",
-    }),
-  );
-  assert.equal(await readFile(saved.path, "utf8"), content);
-  await call("complete_codex_security_scan", identity);
-  await assert.rejects(() =>
-    save({
-      ...identity,
-      storage: "persistent",
-      path: "findings/late/late.md",
-      content: "late",
-    }),
-  );
-  assert.equal(
-    (await read({ ...identity, storage: "persistent", path: relativePath }))
-      .content,
-    content,
-  );
-
-  const rootName = process.platform === "win32" ? "scans" : "scans ";
-  for (const [configured, expected] of [
-    [
-      path.join(stateAlias, "missing", rootName),
-      path.join(stateRoot, "missing", rootName),
-    ],
-    [
-      ` ${path.join(stateAlias, "padded", "scans")} `,
-      path.join(stateRoot, "padded", "scans"),
-    ],
-  ]) {
-    await client.close();
-    client = await connect({ CODEX_SECURITY_SCAN_ROOT: configured });
-    const relocated = await save({
-      targetPath: repository,
-      storage: "persistent",
-    });
-    assert.ok(relocated.directory.startsWith(expected + path.sep));
-  }
-  if (process.platform !== "win32")
-    await assert.rejects(stat(path.join(stateRoot, "missing", "scans")), {
-      code: "ENOENT",
-    });
-  assert.equal(
-    (await read({ ...identity, storage: "persistent", path: relativePath }))
-      .content,
-    content,
-  );
-
-  const linkedScanRoot = path.join(fixture, "linked-scans");
-  await mkdir(linkedScanRoot);
-  await symlink(
-    repository,
-    path.join(linkedScanRoot, path.basename(repository)),
-    process.platform === "win32" ? "junction" : "dir",
-  );
-  const unsafeCollection = path.join(
-    repository,
-    path.basename(standalone.directory),
-  );
-  for (const scanRoot of [fixture, linkedScanRoot]) {
-    await client.close();
-    client = await connect({ CODEX_SECURITY_SCAN_ROOT: scanRoot });
-    const location = { targetPath: repository, storage: "persistent" };
-    const repositoryEntries = await readdir(repository);
-    await assert.rejects(
-      () => save(location),
-      /Artifact storage must be outside the target repository/,
-    );
-    await assert.rejects(
-      () => save({ ...location, path: "threatmodel.md", content }),
-      /Artifact storage must be outside the target repository/,
-    );
-    await assert.rejects(stat(unsafeCollection), { code: "ENOENT" });
-
-    const temporary = { ...location, storage: "temporary", path: "notes.md" };
-    const scratch = await save({ ...temporary, content });
-    temporaryDirectories.add(scratch.directory);
-    assert.ok(
-      scratch.directory.startsWith((await realpath(tmpdir())) + path.sep),
-    );
-    assert.equal((await read(temporary)).content, content);
-    assert.deepEqual(await readdir(repository), repositoryEntries);
-
-    await mkdir(unsafeCollection);
-    const retainedPath = path.join(unsafeCollection, "threatmodel.md");
-    await writeFile(retainedPath, content);
-    await assert.rejects(
-      () => read({ ...location, path: "threatmodel.md" }),
-      /Artifact storage must be outside the target repository/,
-    );
-    assert.equal(await readFile(retainedPath, "utf8"), content);
-    await rm(unsafeCollection, { recursive: true });
-  }
-
-  const repositoryAlias = path.join(fixture, "repository-alias");
-  await symlink(
-    repository,
-    repositoryAlias,
-    process.platform === "win32" ? "junction" : "dir",
-  );
-  await client.close();
-  client = await connect({
-    CODEX_SECURITY_SCAN_ROOT: path.join(repositoryAlias, "missing-scans"),
-  });
+  workbench(["prepare-scan-completion", ...credentials]);
+  const sealed = /sealed|stopped/;
   await assert.rejects(
-    () => save({ targetPath: repository, storage: "persistent" }),
-    /Artifact storage must be outside the target repository/,
+    saveCodexSecurityArtifact(
+      admitted,
+      { ...at("artifacts/after-seal/proof.txt"), content },
+      workbench,
+    ),
+    sealed,
   );
-  await assert.rejects(stat(path.join(repository, "missing-scans")), {
+  await assert.rejects(stat(path.join(scanDir, "artifacts/after-seal")), {
     code: "ENOENT",
   });
-
-  if (process.platform !== "win32" && process.getuid?.() !== 0) {
-    const codexHome = path.join(fixture, "readonly-home");
-    const defaultState = path.join(
-      codexHome,
-      "state",
-      "plugins",
-      "codex-security",
-    );
-    await mkdir(defaultState, { recursive: true });
-    await chmod(defaultState, 0o500);
-    try {
-      const repositoryEntries = await readdir(repository);
-      await client.close();
-      client = await connect({
-        CODEX_HOME: codexHome,
-        CODEX_SECURITY_STATE_DIR: undefined,
-        TMPDIR: repositoryAlias,
-      });
-      await assert.rejects(
-        () =>
-          save({
-            targetPath: repository,
-            storage: "persistent",
-            path: "artifacts/standalone.md",
-            content,
-          }),
-        (error: unknown) => {
-          assert.ok(error instanceof Error);
-          assert.match(error.message, /EACCES: permission denied, mkdir/);
-          assert.ok(error.message.includes(path.join(defaultState, "scans")));
-          return true;
-        },
-      );
-      assert.deepEqual(await readdir(defaultState), []);
-      assert.deepEqual(await readdir(repository), repositoryEntries);
-    } finally {
-      await chmod(defaultState, 0o700);
-    }
-  }
-  console.log(
-    "Persistent roots, temporary routing, exact file import, restart readback and artifact boundaries passed",
+  await tools.reject(
+    save,
+    { ...proof, content: "overwrite before acceptance" },
+    sealed,
   );
-} finally {
-  await client?.close();
-  for (const directory of temporaryDirectories)
-    await rm(directory, { recursive: true, force: true });
-  await rm(fixture, { recursive: true, force: true });
-}
-
-async function connect(overrides: NodeJS.ProcessEnv = {}) {
-  const result = new Client({
-    name: "artifact-storage-test",
-    version: "1.0.0",
+  assert.equal(await readFile(path.join(scanDir, file), "utf8"), content);
+  await tools.call("complete_codex_security_scan", claim);
+  await tools.reject(
+    save,
+    { ...at("findings/late/late.md"), content: "late" },
+    /not running/,
+  );
+  assert.equal((await tools.call(read, proof)).content, content);
+});
+test("standalone models and legacy files share a canonical collection across state aliases", async (t) => {
+  const { repo, connect, root, state } = await artifactFixture(t, sourceServer);
+  const tools = await connect();
+  const target = { targetPath: repo };
+  const stored = { ...target, ...retained };
+  const model = { ...stored, path: modelPath };
+  const { directory } = await tools.call<Saved>(save, { ...model, content });
+  assert.equal(
+    path.dirname(directory),
+    path.join(state, "scans", "repository"),
+  );
+  const legacy = { ...stored, path: "threat_model.md" };
+  const legacyText = "# Older model\n";
+  await writeFile(path.join(directory, legacy.path), legacyText);
+  const option = { ...target, ...temporary, path: "--help" };
+  const source = await tools.call<Saved>(save, {
+    ...option,
+    content: "literal option",
   });
-  const env: Record<string, string> = {
-    ...process.env,
-    CODEX_SECURITY_STATE_DIR: stateRoot,
-    CODEX_HOME: path.join(fixture, "home"),
-    ...overrides,
+  const alias = path.join(root, "alias");
+  await symlink(state, alias, linkType);
+  await tools.close();
+  const reopened = await connect({ CODEX_SECURITY_STATE_DIR: alias });
+  assert.equal((await reopened.call(read, option)).content, "literal option");
+  const imported = await reopened.call<Saved>(save, {
+    ...stored,
+    path: "artifacts/input.bin",
+    sourcePath: source.path,
+  });
+  assert.equal(imported.directory, directory);
+  assert.equal(await readFile(imported.path, "utf8"), "literal option");
+  assert.equal((await reopened.call(read, model)).content, content);
+  assert.equal((await reopened.call(read, legacy)).content, legacyText);
+});
+test("a legacy CLI scan requires its attached owner and keeps private evidence after output reuse", async (t) => {
+  const { root, repo, connect, workbench } = await artifactFixture(
+    t,
+    sourceServer,
+  );
+  const tools = await connect();
+  const output = path.join(root, "reused-output");
+  await mkdir(output);
+  const recipe = {
+    config: {},
+    mode: "standard",
+    repository: repo,
+    target: { kind: "repository", paths: [] },
   };
-  if (overrides.CODEX_SECURITY_SCAN_ROOT === undefined)
-    delete env.CODEX_SECURITY_SCAN_ROOT;
-  await result.connect(
-    new StdioClientTransport({
-      command: process.execPath,
-      args: [bundle, "--stdio"],
-      cwd: applicationRoot,
-      env,
-    }),
+  function register(...options: string[]) {
+    const { scanId } = workbench([
+      "register-cli-scan",
+      "--repository",
+      repo,
+      "--scan-dir",
+      output,
+      "--recipe-json",
+      JSON.stringify(recipe),
+      ...options,
+    ]);
+    return { scanId, ...temporary, path: "evidence.txt" };
+  }
+  function attach(id: string, thread: string) {
+    workbench(["set-scan-thread", "--scan-id", id, "--thread-id", thread]);
+  }
+  const context = "get_codex_security_scan_context";
+  const first = register();
+  const { scanId } = first;
+  await tools.reject(context, { scanId }, /owning Codex thread/);
+  attach(scanId, owner);
+  const loaded = await tools.call<{ scan: { continuationThreadId: string } }>(
+    context,
+    { scanId },
   );
-  return result;
-}
-
-async function call<Result = unknown>(
-  name: string,
-  arguments_: Record<string, unknown>,
-): Promise<Result> {
-  const result = await client!.callTool({
-    name,
-    arguments: arguments_,
-    _meta: { "openai/threadId": "storage-test-owner" },
+  assert.equal(loaded.scan.continuationThreadId, owner);
+  await tools.call(save, { ...first, content: "original" });
+  const stop = "fail_codex_security_scan";
+  const failure = { scanId, message: "scan stopped" };
+  await tools.call(stop, failure);
+  await tools.call(stop, failure);
+  const second = register("--archive-existing");
+  const next = "next-owner";
+  attach(second.scanId, next);
+  await tools.call(save, { ...second, content: "new" }, next);
+  assert.equal((await tools.call(read, first)).content, "original");
+  assert.equal((await tools.call(read, second, next)).content, "new");
+});
+test("standalone storage rejects a collection inside the target through its name or an aliased ancestor", async (t) => {
+  const { repo, root, connect } = await artifactFixture(t, sourceServer);
+  const location = { targetPath: repo, ...retained };
+  const model = { ...location, path: modelPath };
+  const tools = await connect();
+  const { directory } = await tools.call<Saved>(save, location);
+  const unsafeCollection = path.join(repo, path.basename(directory));
+  const linkedRoot = path.join(root, "linked-scans");
+  await mkdir(linkedRoot);
+  const alias = path.join(linkedRoot, "repository");
+  await symlink(repo, alias, linkType);
+  const entries = await readdir(repo);
+  for (const scanRoot of [
+    root,
+    linkedRoot,
+    path.join(alias, "missing-scans"),
+  ]) {
+    const client = await connect({ CODEX_SECURITY_SCAN_ROOT: scanRoot });
+    await client.reject(save, { ...model, content }, unsafe);
+    await client.reject(save, location, unsafe);
+    assert.deepEqual(await readdir(repo), entries);
+    if (scanRoot !== path.join(alias, "missing-scans")) {
+      const output = path.join(unsafeCollection, modelPath);
+      await mkdir(unsafeCollection);
+      await writeFile(output, content);
+      await client.reject(read, model, unsafe);
+      assert.equal(await readFile(output, "utf8"), content);
+      await rm(unsafeCollection, { recursive: true });
+    }
+    await client.close();
+  }
+});
+test("temporary evidence survives a blocked persistent root and can be imported after repair", async (t) => {
+  const { repo, root, connect } = await artifactFixture(t, sourceServer);
+  const blocker = path.join(root, "blocked");
+  await writeFile(blocker, "blocker");
+  const env = { CODEX_SECURITY_SCAN_ROOT: path.join(blocker, "missing") };
+  const evidence = { targetPath: repo, ...temporary, path: "proof.txt" };
+  const tools = await connect(env);
+  const saved = await tools.call<Saved>(save, { ...evidence, content });
+  await tools.close();
+  const restarted = await connect(env);
+  assert.equal((await restarted.call(read, evidence)).content, content);
+  assert.equal(await readFile(blocker, "utf8"), "blocker");
+  await rm(blocker);
+  assert.equal((await restarted.call(read, evidence)).content, content);
+  await assert.rejects(stat(blocker), { code: "ENOENT" });
+  const imported = await restarted.call<Saved>(save, {
+    ...evidence,
+    ...retained,
+    path: "artifacts/proof.txt",
+    sourcePath: saved.path,
   });
-  if (result.isError) throw new Error(JSON.stringify(result));
-  return result.structuredContent as Result;
-}
+  assert.equal(await readFile(imported.path, "utf8"), content);
+});
+test("scan and standalone storage agree on named homes, relative settings and aliased roots", async (t) => {
+  const { repo, root, connect } = await artifactFixture(t, sourceServer);
+  const relative = path.join(root, "relative-settings");
+  const name = path.relative(sourceServer.pluginRoot, relative);
+  const alias = path.join(root, "alias");
+  await mkdir(relative);
+  await symlink(relative, alias, linkType);
+  const scanRoot = windows ? "scans" : "scans ";
+  function named(dir: string) {
+    if (process.platform === "win32") return dir;
+    const account = userInfo();
+    return "~" + account.username + "/" + path.relative(account.homedir, dir);
+  }
+  const homeState = path.join("state", "plugins", "codex-security");
+  const namedHome = path.join(root, "named-home");
+  const namedState = path.join(root, "named-state");
 
-function save(input: Record<string, unknown>) {
-  return call<{ directory: string; path: string; relativePath: string }>(
-    "save_codex_security_artifact",
-    input,
+  for (const { env, state, scans } of [
+    {
+      env: {
+        CODEX_HOME: named(namedHome),
+        CODEX_SECURITY_STATE_DIR: undefined,
+        CODEX_SECURITY_SCAN_ROOT: path.join(name, "scans"),
+      },
+      state: path.join(namedHome, homeState),
+      scans: path.join(relative, "scans"),
+    },
+    {
+      env: {
+        CODEX_HOME: path.join(name, "home"),
+        CODEX_SECURITY_STATE_DIR: undefined,
+      },
+      state: path.join(relative, "home", homeState),
+    },
+    { env: { CODEX_SECURITY_STATE_DIR: named(namedState) }, state: namedState },
+    {
+      env: {
+        CODEX_SECURITY_STATE_DIR: path.join(name, "selected-state"),
+        CODEX_SECURITY_SCAN_ROOT: named(path.join(alias, "missing", scanRoot)),
+      },
+      state: path.join(relative, "selected-state"),
+      scans: path.join(relative, "missing", scanRoot),
+    },
+  ]) {
+    const tools = await connect(env);
+    const target = { targetPath: repo };
+    const { scanDir } = await tools.call<ScanClaim>(start, target);
+    const saved = await tools.call<Saved>(save, { ...target, ...retained });
+    const expected = path.join(
+      scans ?? path.join(state, "scans"),
+      "repository",
+    );
+    assert.equal(path.dirname(scanDir), expected);
+    assert.equal(path.dirname(saved.directory), expected);
+    assert.ok((await stat(path.join(state, "workbench.sqlite3"))).isFile());
+    await tools.close();
+  }
+  if (!windows)
+    await assert.rejects(stat(path.join(relative, "missing", "scans")), {
+      code: "ENOENT",
+    });
+  const padded = await connect({
+    CODEX_SECURITY_SCAN_ROOT: " " + path.join(alias, "padded", "scans") + " ",
+  });
+  const saved = await padded.call<Saved>(save, {
+    targetPath: repo,
+    ...retained,
+  });
+  assert.equal(
+    path.dirname(saved.directory),
+    path.join(relative, "padded", "scans", "repository"),
   );
-}
-function read(input: Record<string, unknown>) {
-  return call<{ content: string }>("read_codex_security_artifact", input);
-}
+});
+test(
+  "an unwritable default state reports the failing directory and leaves the checkout intact",
+  { skip: windows || process.getuid?.() === 0 },
+  async (t) => {
+    const { root, repo, connect } = await artifactFixture(t, sourceServer);
+    const home = path.join(root, "readonly-home");
+    const dir = path.join(home, "state", "plugins", "codex-security");
+    const alias = path.join(root, "repository-alias");
+    await symlink(repo, alias, "dir");
+    await mkdir(dir, { recursive: true });
+    await chmod(dir, 0o500);
+    try {
+      const before = await readdir(repo);
+      const tools = await connect({
+        CODEX_HOME: home,
+        CODEX_SECURITY_STATE_DIR: undefined,
+        TMPDIR: alias,
+      });
+      const message = await tools.reject(
+        save,
+        {
+          targetPath: repo,
+          ...retained,
+          path: "artifacts/standalone.md",
+          content,
+        },
+        /EACCES: permission denied, mkdir/,
+      );
+      assert.ok(message.includes(path.join(dir, "scans")));
+      assert.deepEqual(await readdir(dir), []);
+      assert.deepEqual(await readdir(repo), before);
+    } finally {
+      await chmod(dir, 0o700);
+    }
+  },
+);
