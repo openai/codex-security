@@ -55,7 +55,16 @@ export async function repository(
     `export const name = "${name}";\n`,
   );
   git(path, "init", "-q", `--object-format=${objectFormat}`);
+  return { path, revision: commit(path) };
+}
+
+export function commit(path: string) {
   git(path, "add", ".");
+  commitStaged(path, "snapshot");
+  return git(path, "rev-parse", "HEAD");
+}
+
+export function commitStaged(path: string, message: string) {
   git(
     path,
     "-c",
@@ -64,9 +73,8 @@ export async function repository(
     "user.email=multiscan@example.test",
     "commit",
     "-qm",
-    "initial",
+    message,
   );
-  return { path, revision: git(path, "rev-parse", "HEAD") };
 }
 
 export async function customPlugin(
@@ -264,10 +272,13 @@ export function createMultiscanFixtures() {
       repository: string;
       revision: string;
       digest: string;
+      maxCostUsd?: number;
+      ownerSuggestions?: boolean;
       target: NormalizedTarget;
     }
   >();
   let fixtureState: string | undefined;
+  let emptyDatabase: Buffer | undefined;
   async function cleanup() {
     await cleanupDirectories();
     fixtureRoots.clear();
@@ -280,17 +291,25 @@ export function createMultiscanFixtures() {
     fixtureRoots.add(root);
     if (fixtureState === undefined) {
       fixtureState = join(root, "state");
-      await runWorkbench(
-        {
-          python: PYTHON,
-          pluginRoot: PLUGIN_ROOT,
-          environment: {
-            ...process.env,
-            CODEX_SECURITY_STATE_DIR: fixtureState,
+      // Clone the closed, empty workbench after applying the real migrations once.
+      const path = join(fixtureState, "workbench.sqlite3");
+      if (emptyDatabase) {
+        await mkdir(fixtureState, { mode: 0o700 });
+        await writeFile(path, emptyDatabase, { mode: 0o600 });
+      } else {
+        await runWorkbench(
+          {
+            python: PYTHON,
+            pluginRoot: PLUGIN_ROOT,
+            environment: {
+              ...process.env,
+              CODEX_SECURITY_STATE_DIR: fixtureState,
+            },
           },
-        },
-        ["database-info"],
-      );
+          ["database-info"],
+        );
+        emptyDatabase = await readFile(path);
+      }
     }
     return {
       root,
@@ -374,15 +393,19 @@ export function createMultiscanFixtures() {
               .join("/") || ".";
         }
       }
-      const includePaths = [normalizedScope];
+      const scoped = scope || request?.target.kind === "paths";
+      const includePaths =
+        !scope && request?.target.kind === "paths"
+          ? [...request.target.paths]
+          : [normalizedScope];
       manifest.scan.scope.includePaths = includePaths;
       coverage.includePaths = includePaths;
-      coverage.mode = scope
+      coverage.mode = scoped
         ? "scoped_path"
         : task["mode"]?.trim() === "deep"
           ? "deep_repository"
           : "repository";
-      coverage.inventoryStrategy = scope ? "scoped_path" : "repository";
+      coverage.inventoryStrategy = scoped ? "scoped_path" : "repository";
     }
     for (const finding of findings.findings)
       setFindingIdentity(manifest.scan, finding);
@@ -422,6 +445,8 @@ export function createMultiscanFixtures() {
       repository,
       revision,
       digest: scanRequestDigest(config, settings, repository),
+      maxCostUsd: settings.maxCostUsd,
+      ownerSuggestions: settings.ownerSuggestions,
       target: Array.isArray(settings.target)
         ? await normalizeTarget(repository, settings.target)
         : { kind: "repository", paths: [] },
@@ -470,6 +495,8 @@ export function createMultiscanFixtures() {
           timestamp,
           JSON.stringify({
             scanRequestDigest: request.digest,
+            maxCostUsd: request.maxCostUsd,
+            ownerSuggestions: request.ownerSuggestions,
             target: request.target,
           }),
           bytes ? `sha256:${sha256(bytes)}` : null,

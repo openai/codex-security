@@ -214,10 +214,14 @@ Codex session, including an explicit Standard selection. Discovery workers retai
 persisted turn context, workers use their runner configuration; CLI and SDK scans
 use the explicit scan settings above.
 
-Daybreak requires the built-in OpenAI provider and compatible account or API
+The Daybreak toggle requires the built-in OpenAI provider and compatible account or API
 project access. Codex selects the available program; this setting does not
 grant access. An explicit [Cyber access program](#select-a-cyber-access-program)
 takes precedence over the toggle for that turn.
+
+On Amazon Bedrock, set `AWS_REGION` and pass
+`--provider amazon-bedrock --model <mantle-model-id>` for your provisioned model.
+See [Daybreak model IDs and Mantle regions](https://github.com/openai/codex-security/blob/main/docs/bedrock.md#daybreak-blue-and-red).
 
 ### Daybreak Blue with an API key
 
@@ -1720,12 +1724,19 @@ path or the configured Python interpreter, recovery can restore the missing
 tracked files from the pinned revision. It uses local Git objects when available
 and fetches the revision if necessary.
 
-Each nonempty committed line in `results.jsonl` must be valid JSON with a string
-task ID from the manifest and a positive safe integer attempt number. For an invalid line,
-the command reports its line number and preserves the ledger. Restore a complete
-ledger backup that includes every committed attempt, or start a separate campaign
-in a new `--output-dir`. If a repository exhausts its attempt numbers, starting
-a fresh attempt requires a new campaign.
+Each nonempty committed line in `results.jsonl` must be a JSON object with a task ID
+from the manifest, a supported status, and a positive safe integer attempt number.
+Its `outputDir` must be an absolute path ending in
+`artifacts/<task ID>/attempt-<number>`. To skip a completed attempt, the saved
+path must point to that attempt under the canonical or user-selected campaign
+directory. An occupied checkout or knowledge base failure happens before
+scanning, so its receipt must have failed status and omit the policy verdict.
+Optional receipt flags must be booleans, and a pending checkout cleanup must name
+`checkout` or `recovery-checkout`. If a line fails these checks, the command
+reports its line number and preserves the ledger and campaign manifest. Restore
+a complete ledger backup that includes every committed attempt, or start a
+separate campaign in a new `--output-dir`. If a repository exhausts its attempt
+numbers, starting a fresh attempt requires a new campaign.
 
 New attempts use `recovery-checkouts/<id>/attempt-<n>/<id>`. Recovery defaults to four
 workers and one recovery/new attempt per repository. A resume connection failure
