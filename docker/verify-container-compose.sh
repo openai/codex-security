@@ -9,24 +9,16 @@ jq -e '
     all(.args, .includes, .excludes; length == 0))
 ' docker/codex-security-seccomp.json > /dev/null
 
-# Resolve the environment on the host; these checks need no running container.
-for compose_file in compose.yaml compose.runner.yaml; do
-  endpoint="https://embeddings.example.com/custom/v1/embeddings?api-version=synthetic"
-  CODEX_SECURITY_EMBEDDINGS_URL="$endpoint" \
+# The container needs to distinguish an unset endpoint from an explicitly empty one.
+check_endpoint() {
+  for compose_file in compose.yaml compose.runner.yaml; do
     docker compose --env-file /dev/null -f "$compose_file" config --format json |
-    jq --exit-status --arg endpoint "$endpoint" \
-      '.services["codex-security"].environment | .CODEX_SECURITY_EMBEDDINGS_URL == $endpoint' > /dev/null
-
-  env -u CODEX_SECURITY_EMBEDDINGS_URL \
-    docker compose --env-file /dev/null -f "$compose_file" config --format json |
-    jq --exit-status \
-      '.services["codex-security"].environment | .CODEX_SECURITY_EMBEDDINGS_URL == null' > /dev/null
-
-  CODEX_SECURITY_EMBEDDINGS_URL="" \
-    docker compose --env-file /dev/null -f "$compose_file" config --format json |
-    jq --exit-status \
-      '.services["codex-security"].environment | .CODEX_SECURITY_EMBEDDINGS_URL == ""' > /dev/null
-done
+      jq -e '.services["codex-security"].environment.CODEX_SECURITY_EMBEDDINGS_URL == env.CODEX_SECURITY_EMBEDDINGS_URL' > /dev/null
+  done
+}
+(unset CODEX_SECURITY_EMBEDDINGS_URL; check_endpoint)
+CODEX_SECURITY_EMBEDDINGS_URL='' check_endpoint
+CODEX_SECURITY_EMBEDDINGS_URL='https://embeddings.example.com/custom/v1/embeddings?api-version=synthetic' check_endpoint
 
 mkdir -p results state
 chmod 700 results state

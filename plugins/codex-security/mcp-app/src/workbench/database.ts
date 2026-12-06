@@ -12,8 +12,6 @@ import { sqliteFilename } from "../windows-path";
 import { setTimeout } from "node:timers/promises";
 import { applyMigrations } from "./migrations";
 import { decodePosixBytes, encodePosixPath } from "../helpers/posix-path";
-import { windowsBinding } from "../native";
-import { widePath, windowsFileSystem } from "../../../native/windows-files.mjs";
 
 export function requireSqliteText(
   values: readonly (string | null | undefined)[],
@@ -43,9 +41,7 @@ function createStateDirectory(path: string): void {
     if (parent !== path) createStateDirectory(parent);
   }
   try {
-    if (process.platform === "win32")
-      windowsFileSystem(windowsBinding()).mkdirPrivate(widePath(path));
-    else mkdirSync(nativePath, { mode: 0o700 });
+    mkdirSync(nativePath, { mode: 0o700 });
   } catch (error) {
     if (!statSync(nativePath, { throwIfNoEntry: false })?.isDirectory())
       throw error;
