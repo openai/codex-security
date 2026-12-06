@@ -1,4 +1,4 @@
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
@@ -107,7 +107,7 @@ export function launcher(path: string, blocked: Boundary) {
 const createPrivate = `
 $ErrorActionPreference = 'Stop'
 $dir = $env:CAPTURE_PATH
-$security = New-Object System.Security.AccessControl.DirectorySecurity
+$security = [System.Security.AccessControl.DirectorySecurity]::new()
 $access = [System.Security.AccessControl.AccessControlSections]::Access
 $security.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)')
 $folder = [IO.Directory]::CreateDirectory($dir, $security)
@@ -138,13 +138,25 @@ function privateDirectory(path: string, blocked: Boundary) {
     join(system, "System32/WindowsPowerShell/v1.0/powershell.exe"),
     blocked,
   );
+  // PowerShell 5.1 resolves Documents and LocalAppData during startup.
+  // Use the OS account directory independently of the vendor profile.
+  const profile = userInfo().homedir;
   execFileSync(
     shell,
     ["-NoProfile", "-NonInteractive", "-Command", createPrivate],
     {
       windowsHide: true,
       cwd: dirname(shell),
-      env: { ...windowsEnvironment, SystemRoot: system, CAPTURE_PATH: path },
+      env: {
+        ...windowsEnvironment,
+        SystemRoot: system,
+        WINDIR: system,
+        USERPROFILE: profile,
+        LOCALAPPDATA: join(profile, "AppData", "Local"),
+        PSModulePath: join(dirname(shell), "Modules"),
+        PSModuleAnalysisCachePath: "NUL",
+        CAPTURE_PATH: path,
+      },
     },
   );
 }
