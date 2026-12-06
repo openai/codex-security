@@ -37,13 +37,9 @@ def worker_usage_directory(scan_id: str) -> Path:
 
 
 def _ordinary_windows_name(name: str) -> bool:
-    from finalize_scan_contract import _windows_unsafe_path_component
+    from windows_scan_local_files import ordinary_windows_name
 
-    return (
-        name not in {".", ".."}
-        and not _windows_unsafe_path_component(name)
-        and not _windows_unsafe_path_component(name.partition(".")[0].rstrip(" "))
-    )
+    return ordinary_windows_name(name)
 
 
 def scan_directory_spellings(directory: Path) -> tuple[Path, ...]:

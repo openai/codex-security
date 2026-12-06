@@ -337,8 +337,19 @@ def _extended_path(path: Path) -> str:
     return "\\\\?\\" + value
 
 
+def ordinary_windows_name(name: str) -> bool:
+    """Whether a component can pass between DOS and verbatim namespaces unchanged."""
+    return bool(name) and not (
+        name.endswith((" ", "."))
+        or any(ord(c) < 32 or c in _INVALID_COMPONENT_CHARACTERS for c in name)
+        or name.partition(".")[0].rstrip(" ").upper() in _RESERVED_DEVICE_NAMES
+    )
+
+
 def windows_path_spellings(path: Path) -> tuple[Path, Path, tuple[str, ...]] | None:
     """Return ordinary and extended drive or UNC names, and the components subject to DOS aliases."""
+    if not path.is_absolute():
+        return None
     value = str(path)
     if value[:8].upper() == "\\\\?\\UNC\\":
         ordinary = type(path)("\\\\" + value[8:])
@@ -376,13 +387,7 @@ def workbench_sqlite_paths(path: Path) -> tuple[Path, Path]:
         return path, path
     ordinary, native, components = spellings
     # The verbatim namespace bypasses DOS aliases such as trailing dots and device names.
-    if any(
-        not name
-        or name.endswith((" ", "."))
-        or any(ord(c) < 32 or c in _INVALID_COMPONENT_CHARACTERS for c in name)
-        or name.partition(".")[0].rstrip(" ").upper() in _RESERVED_DEVICE_NAMES
-        for name in components
-    ):
+    if not all(ordinary_windows_name(name) for name in components):
         return path, path
     # Win32's default VFS allows 1,040 UTF-8 bytes; the pager reserves eight for "-journal".
     limit = 260 * 4 - 8
