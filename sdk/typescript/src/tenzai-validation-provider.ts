@@ -414,7 +414,6 @@ export class TenzaiValidationProvider implements ValidationProvider {
       signal,
     );
     requireOutputOutsideRepositories([repository, ...roots], state, "state");
-    let checked: Promise<void> | undefined;
     return async (
       occurrenceId: string,
       lead: TenzaiLeadRequest,
@@ -445,11 +444,16 @@ export class TenzaiValidationProvider implements ValidationProvider {
               );
             return receipt.parse(data);
           }
-          if (context.checkSubmissionTarget)
-            await (checked ??= context.checkSubmissionTarget(signal));
           const submittedAt = now().toISOString();
           // The POST has no idempotency key. Preserve uncertainty across lost responses and crashes.
           await writeAtomicJson(path, { pending: true, submittedAt });
+          try {
+            await context.checkSubmissionTarget?.(signal);
+            signal.throwIfAborted();
+          } catch (error) {
+            await rm(path);
+            throw error;
+          }
           try {
             const created = await api.call(
               `/v1/applications/${applicationId}/tests`,

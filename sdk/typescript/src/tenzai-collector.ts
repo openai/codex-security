@@ -20,7 +20,8 @@ const PAGE_SIZE = 100;
  * The lowercase UUID an identifier names. Tenzai console links carry a UUID
  * as 22 base62 characters; the API takes the UUID itself.
  */
-export function tenzaiId(value: string, label: string): string {
+export function tenzaiId(input: unknown, label: string): string {
+  const value = requiredText(input, label).trim();
   if (tenzaiUUID.test(value)) return value.toLowerCase();
   if (/^[0-9A-Za-z]{22}$/u.test(value)) {
     let number = 0n;
@@ -131,10 +132,7 @@ export async function collectTenzaiFindings(
     environment,
     options.token,
   );
-  const testId = tenzaiId(
-    requiredText(options.testId, "Tenzai Test ID"),
-    "Tenzai Test ID",
-  );
+  const testId = tenzaiId(options.testId, "Tenzai Test ID");
   const { getJson, signal } = hostedScannerHttp(dependencies, options.signal);
   const base = `${origin}/v1/tests/${encodeURIComponent(testId)}`;
   // Collectors keep vendor numbers exact on the wire; Tenzai findings carry

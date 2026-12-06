@@ -8,6 +8,7 @@ import { loadSealedContract } from "./sealed-contract.js";
 import {
   codexSecurityStateDirectory,
   validationProviderFromConfiguration,
+  tenzaiId,
   assessPluginFindings,
   continuumAssessmentVersion,
   savedContinuumAssessments,
@@ -94,7 +95,7 @@ export async function bindValidationProviderConfiguration(
   const checkGrant =
     name === "tenzai" || saved?.include_local_validation === true;
   if (!created && selection && checkGrant) {
-    let candidate: JsonObject | undefined;
+    let confirmed = false;
     let problem: unknown;
     try {
       const { input } = await readSelectedProjectConfig(
@@ -103,22 +104,25 @@ export async function bindValidationProviderConfiguration(
         selection.mode,
       );
       const validation = input.scan?.validation;
-      if (validation?.provider.trim().toLowerCase() === name)
-        candidate = asRecord(validation[name]);
+      const candidate = asRecord(validation?.[name]);
+      if (
+        validation?.provider.trim().toLowerCase() === name &&
+        candidate &&
+        saved
+      ) {
+        confirmed =
+          name === "tenzai"
+            ? candidate.target_url === saved.target_url &&
+              tenzaiId(candidate.application_id, "Tenzai application_id") ===
+                tenzaiId(saved.application_id, "Tenzai application_id")
+            : candidate.include_local_validation === true &&
+              candidate.environment_id === saved.environment_id &&
+              candidate.aws_region === saved.aws_region &&
+              candidate.aws_profile === saved.aws_profile;
+      }
     } catch (error) {
       problem = error;
     }
-    const confirmed =
-      candidate &&
-      saved &&
-      (name === "tenzai"
-        ? candidate.target_url === saved.target_url &&
-          String(candidate.application_id).toLowerCase() ===
-            String(saved.application_id).toLowerCase()
-        : candidate.include_local_validation === true &&
-          candidate.environment_id === saved.environment_id &&
-          candidate.aws_region === saved.aws_region &&
-          candidate.aws_profile === saved.aws_profile);
     if (!confirmed) {
       // Persist the withdrawal for detached coordinators and later rejoins.
       await mkdir(dirname(path), { recursive: true, mode: 0o700 });

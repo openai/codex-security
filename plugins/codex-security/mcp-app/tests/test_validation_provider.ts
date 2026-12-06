@@ -373,7 +373,12 @@ test("a conflicting rejoin blocks automatic upload by the original caller", asyn
     provider: "Tenzai",
     tenzai: { ...app, ...change, wait_minutes: 3 },
   });
+  const consoleConfig = {
+    provider: "tenzai",
+    tenzai: { ...app, application_id: "5C2goB0vVRsXMguFbVunOA" },
+  };
   const cases = [
+    [consoleConfig, selected({ application_id: "5C2goB0vVRsXMguFbVunOa" })],
     [continuum, configuration],
     [tenzai, undefined],
     [tenzai, selected({ target_url: "https://other.example.test/" })],
@@ -403,7 +408,11 @@ test("a conflicting rejoin blocks automatic upload by the original caller", asyn
       await select(
         enabled === tenzai
           ? selected({ application_id: app.application_id.toUpperCase() })
-          : enabled,
+          : enabled === consoleConfig
+            ? selected({
+                application_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+              })
+            : enabled,
       );
       assert.equal(await rejoin(), undefined);
       // A scan-ID-only recovery keeps the original grant without reading the file.

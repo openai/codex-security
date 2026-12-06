@@ -412,19 +412,24 @@ test("a finding without an identity starts no test", async () => {
   expect(started(service)).toHaveLength(1);
 });
 
-test("the saved scan is checked once before the first new test", async () => {
+test("withdrawal after the first submission blocks the rest, but permits receipt polls", async () => {
   const service = tenzai();
-  const { provider: tenzaiProvider, context } = await provider(service);
-  let checks = 0;
-
-  await tenzaiProvider.validateBatch([finding(1), finding(2)], {
+  const { provider: adapter, context } = await provider(service);
+  const items = [finding(1), finding(2)];
+  const checked = {
     ...context,
     checkSubmissionTarget: async () => {
-      checks += 1;
+      if (started(service).length) throw Error("grant withdrawn");
     },
-  });
-
-  expect(checks).toBe(1);
+  };
+  for (let i = 0; i < 2; i++) {
+    const [first, second] = await adapter.validateBatch(items, checked);
+    expect(first?.disposition).toBe("reportable");
+    expect(second?.unavailable).toContain("grant withdrawn");
+    expect(started(service)).toHaveLength(1);
+  }
+  await adapter.validateBatch(items, context);
+  expect(started(service)).toHaveLength(2);
 });
 
 test("a missing token or target is reported before any request", async () => {

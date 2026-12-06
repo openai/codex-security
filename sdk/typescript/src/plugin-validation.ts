@@ -22,6 +22,7 @@ import {
 } from "./validation-provider.js";
 
 export { validationProviderFromConfiguration };
+export { tenzaiId } from "./tenzai-collector.js";
 export { codexSecurityStateDirectory } from "./runtime.js";
 export { continuumAssessmentVersion } from "./continuum-assessment-store.js";
 export { savedContinuumAssessments } from "./saved-continuum-assessment.js";
