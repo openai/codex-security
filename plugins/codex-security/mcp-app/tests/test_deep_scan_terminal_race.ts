@@ -82,7 +82,8 @@ async function scanAt(t: TestContext, stage: "worker" | "finish" | "cleanup") {
     calls.push(cmd);
     await before[cmd]?.();
     const result = await run(args);
-    if (cmd === "begin-deep-scan") scanId = result.deepScan.scanId;
+    if (cmd === "begin-deep-scan" && result.deepScan)
+      scanId = result.deepScan.scanId;
     if (cmd === "finish-deep-scan") finished = true;
     if (
       finished &&

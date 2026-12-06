@@ -1146,7 +1146,9 @@ test("deep worker startup stays retryable and resumed cancellation reports a pub
   const { root, stateDir, repository, connect } = await fixture(t);
   const target = await repository(windows ? "repository" : "repository ");
   if (!windows) await repository("repository");
-  const config = path.join(root, "config.toml");
+  const settings = path.join(root, "settings");
+  await mkdir(settings);
+  const config = path.join(settings, "config.toml");
   await writeFile(config, "[deep_scan]\nworkers = 1\nsubagents = 1\n");
   const server = await connect({
     env: {

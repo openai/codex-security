@@ -404,6 +404,7 @@ describe("project configuration resolution", () => {
       workers: 8,
     });
     expect(config).toEqual({
+      executableSourcePaths: [project.path],
       codexOverrides: {
         model: "gpt-5.6-sol",
         profile: "reviewCase",
