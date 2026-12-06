@@ -6,7 +6,7 @@ import {
   resolveCodexCommand,
 } from "../../src/runtime.js";
 
-const nativeTestTimeoutMs = Number(
+export const nativeTestTimeoutMs = Number(
   process.env["CODEX_SECURITY_TEST_TIMEOUT_MS"] ?? 30_000,
 );
 
@@ -39,12 +39,15 @@ export async function nativeRequest(
   const probeTimeoutMs = nativeTestTimeoutMs / 2;
   let timedOut = false;
   let reply;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    // A descendant may retain stdout, so EOF cannot be the signal to stop reading.
-    lines.close();
-    child.kill("SIGKILL");
-  }, probeTimeoutMs);
+  using _timer =
+    probeTimeoutMs === 0
+      ? undefined
+      : setTimeout(() => {
+          timedOut = true;
+          // A descendant may retain stdout, so EOF cannot be the signal to stop reading.
+          lines.close();
+          child.kill("SIGKILL");
+        }, probeTimeoutMs);
   const send = (message: unknown) =>
     child.stdin.write(JSON.stringify(message) + "\n");
   try {
@@ -75,11 +78,7 @@ export async function nativeRequest(
     // Bun on Windows can keep these pipes open after the app-server process exits.
     child.stdout.destroy();
     child.stderr.destroy();
-    try {
-      await closed;
-    } finally {
-      clearTimeout(timer);
-    }
+    await closed;
   }
   if (timedOut) {
     const phase = reply ? "shutdown" : "response";
