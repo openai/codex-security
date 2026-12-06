@@ -42,7 +42,11 @@ import { strToU8, zipSync } from "fflate";
 import { main } from "../src/cli.js";
 import { scanPreflightCodexConfig, type ScanOptions } from "../src/api.js";
 import { writeCodexConfig, type JsonObject } from "../src/config.js";
-import { resolvePluginSource, runWorkbench } from "../src/runtime.js";
+import {
+  probeCodexSandbox,
+  resolvePluginSource,
+  runWorkbench,
+} from "../src/runtime.js";
 import { readKnowledgeBaseSnapshot } from "../src/knowledge-base.js";
 import { saveScanKnowledge, scanInputIdentity } from "../src/scan-inputs.js";
 import { workflowDigest } from "../src/finding-workflow.js";
@@ -1750,6 +1754,55 @@ test("bulk recovery passes saved executable source paths to SDK startup", async 
   );
   expect(startupPaths, stderr.text() + stdout.text()).toEqual([[projectPath]]);
 });
+
+test.skipIf(process.platform === "win32")(
+  "resumed Deep Scan uses an external interpreter for the Codex sandbox preflight",
+  async () => {
+    const { checkout, source } = await modelInputCheckout();
+    const f = await interruptedScan({
+      settings: {
+        registrationFiles: {
+          codexOverrides: { model_instructions_file: source },
+        },
+      },
+    });
+    await rm(join(checkout, ".git"), { recursive: true });
+    const state = await f.scanCommand(
+      "get-deep-scan",
+      "--thread-id",
+      f.threadId,
+    );
+    expect((state["deepScan"] as JsonObject)["configSourcePaths"]).toContain(
+      checkout,
+    );
+    const command = join(f.root, "codex.cjs");
+    const mode = { mode: 0o700 };
+    await writeFile(
+      join(checkout, "node"),
+      "#!/bin/sh\necho 'unexpected checkout interpreter' >&2\nexit 23\n",
+      mode,
+    );
+    await writeFile(
+      command,
+      "#!/usr/bin/env node\nconsole.error('external launcher', process.argv[2]); process.exit(24);\n",
+      mode,
+    );
+    await using client = new TestClient(
+      {},
+      {
+        environment: {
+          ...f.environment,
+          CODEX_CLI_PATH: command,
+          PATH: [checkout, f.environment["PATH"]].join(delimiter),
+        },
+        probeCodexSandbox,
+      },
+    );
+    await expect(client.run(f.repository, f.resumeOptions)).rejects.toThrow(
+      "external launcher sandbox",
+    );
+  },
+);
 
 async function sealWithOriginalPlugin(
   f: Awaited<ReturnType<typeof interruptedScan>>,

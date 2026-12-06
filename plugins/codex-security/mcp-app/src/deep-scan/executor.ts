@@ -3,6 +3,10 @@ import {
   workerConfigSourcePaths,
   workerExecutableRoots,
 } from "./executable-roots.js";
+import {
+  inventoryToolPath,
+  needsScriptPath,
+} from "../helpers/inventory-git.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   type BigIntStats,
@@ -274,6 +278,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       !discovery || this.modelSettings.deepScanConfig === undefined
         ? undefined
         : resolve(dirname(discovery.promptPath), `limits-${randomUUID()}.toml`);
+    let toolPath: ReturnType<typeof inventoryToolPath> | undefined;
     try {
       request.signal.throwIfAborted();
       const parentSandbox = this.modelSettings.parentSandbox;
@@ -461,6 +466,17 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         runtimeSettings,
       );
       await verifyBoundCodexExecutable(executable, request.signal);
+      if (this.executableRoots.size && needsScriptPath(executable.path)) {
+        toolPath = inventoryToolPath(
+          childEnv.PATH ?? "/usr/bin:/bin",
+          originalCwd,
+          [...this.executableRoots],
+          "campaign",
+        );
+        if (!toolPath.allows(executable.path)) throw protectedExecutableError();
+        // Preflight and execution share this path, including the launcher's interpreter.
+        childEnv.PATH = toolPath.path;
+      }
       const preflightOptions = {
         codexPath: executable.path,
         cwd: request.workingDirectory,
@@ -646,6 +662,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         throw error;
       throw classifyCodexWorkerError(error);
     } finally {
+      toolPath?.cleanup();
       if (includePathsFile !== undefined)
         await fs.rm(includePathsFile, { force: true });
       if (deepConfigFile !== undefined)

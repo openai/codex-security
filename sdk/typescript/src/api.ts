@@ -136,7 +136,7 @@ import {
   type SeverityRubricSnapshot,
 } from "./severity-rubric.js";
 import {
-  canonicalExecutableSource,
+  executableSourceRoots,
   scanConfigSourcePaths,
   deepScanOptions,
   requireDeepScanExecutable,
@@ -276,6 +276,7 @@ import {
   readSavedScanLifecycle,
   savedCheckoutBoundaries,
   savedScanWorkbench,
+  withSavedDeepScanLauncher,
 } from "./saved-scan-bootstrap.js";
 import {
   bundledCodexSdkEnvironment,
@@ -349,7 +350,6 @@ import {
   nullIfMissingFile,
   nullIfMissingPath,
   gitMarkerRoot,
-  gitProtectionRoots,
   repositoryRevision,
   resolveRepositoryPath,
   resolveTargetPath,
@@ -992,11 +992,25 @@ export class CodexSecurity {
       ...options,
       severityRubric: options.severityRubric && { ...options.severityRubric },
     };
+    const run = () =>
+      options.workflowId === undefined
+        ? this.#run(repository, options)
+        : this.#runWorkflow(repository, options, options.workflowId);
     return await this.#trackOperation(
       () =>
-        options.workflowId === undefined
-          ? this.#run(repository, options)
-          : this.#runWorkflow(repository, options, options.workflowId),
+        options.resumeScanId &&
+        options.mode === "deep" &&
+        !options.requireSealedResume &&
+        !options.mock &&
+        !this.#dependencies.hostedScan
+          ? withSavedDeepScanLauncher(
+              this.#dependencies.environment,
+              repository,
+              options.resumeScanId,
+              options.signal,
+              run,
+            )
+          : run(),
       options.mock
         ? undefined
         : {
@@ -3316,27 +3330,18 @@ export class CodexSecurity {
         deepScan: deepScanConfiguration?.settings,
       });
       if (configPaths) {
-        const resolvedSources = await Promise.all(
-          configPaths.model.map(canonicalExecutableSource),
-        );
-        const executableSources = [
-          ...new Set([
+        // Detached workers need the original configuration boundaries even if a
+        // symlink or Git marker changes after registration.
+        const sourceRoots = await Promise.all(
+          [
             ...inputs.executableSourcePaths,
             ...configPaths.model,
-            ...resolvedSources,
-          ]),
-        ];
-        const sourceRoots = await Promise.all(
-          [...executableSources, ...configPaths.nested].map((path) =>
-            gitProtectionRoots(path, signal),
-          ),
-        );
-        recipe["executableSourceRoots"] = [
-          ...new Set([
-            ...inputs.pythonRoots.protected,
             ...configPaths.nested,
-            ...sourceRoots.flat(),
-          ]),
+          ].map((path) => executableSourceRoots(path, signal)),
+        );
+        const executableSources = [...new Set(sourceRoots.flat())];
+        recipe["executableSourceRoots"] = [
+          ...new Set([...inputs.pythonRoots.protected, ...executableSources]),
         ];
         recipe["pythonDiscoveryRoots"] = inputs.pythonRoots.discovery;
         recipe["sealedPricing"] = {

@@ -185,6 +185,7 @@ import {
   savedCheckoutBoundaries,
   savedDiscoveryRoots,
   savedScanWorkbench,
+  withSavedDeepScanLauncher,
 } from "./saved-scan-bootstrap.js";
 import { deduplicateScanInternal } from "./deduplication/scan.js";
 import {
@@ -12279,7 +12280,22 @@ async function chooseInteractiveAuthentication(
         signal,
       );
   }
-  if (!(await abortable(() => hasStoredSignIn(signal), signal))) return auth;
+  const status = () => hasStoredSignIn(signal);
+  const scan = options.deepScan;
+  const hasSignIn = await abortable(
+    () =>
+      scan?.resumeScanId && scan.repository
+        ? withSavedDeepScanLauncher(
+            dependencies.environment,
+            scan.repository,
+            scan.resumeScanId,
+            signal,
+            status,
+          )
+        : status(),
+    signal,
+  );
+  if (!hasSignIn) return auth;
   const source = authentication.source;
   try {
     errorOutput.write(

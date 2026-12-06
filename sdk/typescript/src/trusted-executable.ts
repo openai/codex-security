@@ -61,6 +61,11 @@ export async function trustedHostPathResolver(
   return protectedHostPathResolver(cwd, roots);
 }
 
+export async function needsScriptPath(command: string): Promise<boolean> {
+  const helpers = await bundledToolHelpers();
+  return helpers.needsScriptPath(command);
+}
+
 async function campaignPathHelper() {
   const { inventoryToolPath: project } = await bundledToolHelpers();
   if (typeof project !== "function")
