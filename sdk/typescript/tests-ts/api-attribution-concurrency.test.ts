@@ -19,7 +19,10 @@ import { InternalSecurity } from "./support/internal-security.js";
 import { VERSION } from "../src/version.js";
 import { requestMetadata } from "./support/request-metadata.js";
 
-import { mockWorkbench } from "./support/api-client.js";
+import {
+  deepScanTestDependencies,
+  mockWorkbench,
+} from "./support/api-client.js";
 
 const fixtures = createApiTestFixtures();
 
@@ -255,6 +258,7 @@ test.each([
               recipe = JSON.parse(input!).recipe;
             return mockWorkbench(args, input);
           },
+          ...deepScanTestDependencies,
           createCodex: (options: CodexOptions) => ({
             startThread: (thread: ThreadOptions) => ({
               id: null,
