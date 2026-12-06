@@ -921,7 +921,6 @@ def git_submodule_entries(target: Path) -> tuple[tuple[Path, str], ...]:
     if staged is None:
         raise SystemExit("Could not inspect Git submodules in the selected working tree.")
     entries = []
-    linked_prefixes: dict[str, bool] = {}
     for record in (item for item in staged.split(b"\0") if item):
         try:
             metadata, raw_path = record.split(b"\t", 1)
@@ -933,9 +932,13 @@ def git_submodule_entries(target: Path) -> tuple[tuple[Path, str], ...]:
         if mode != b"160000":
             continue
         relative_path = Path(os.fsdecode(raw_path)).relative_to(pathspec)
-        # Git omits children of populated gitlinks from its ordinary file listing.
-        # A file replacing the gitlink belongs to that listing and must be replayed.
-        submodule = target / relative_path
+        entries.append((target / relative_path, object_id.decode("ascii")))
+    return tuple(entries)
+
+
+def require_clean_submodule_worktrees(target: Path) -> None:
+    linked_prefixes: dict[str, bool] = {}
+    for submodule, expected_revision in git_submodule_entries(target):
         try:
             if _directory_link_boundary(target, submodule, linked_prefixes) != submodule:
                 continue
@@ -946,12 +949,7 @@ def git_submodule_entries(target: Path) -> tuple[tuple[Path, str], ...]:
                     continue
         except (FileNotFoundError, NotADirectoryError):
             continue
-        entries.append((submodule, object_id.decode("ascii")))
-    return tuple(entries)
-
-
-def require_clean_submodule_worktrees(target: Path) -> None:
-    for submodule, expected_revision in git_submodule_entries(target):
+        # The outer file listing omits everything under a populated gitlink.
         relative_path = str(submodule.relative_to(target))
         root = git_output(submodule, "rev-parse", "--show-toplevel")
         try:
@@ -1371,7 +1369,11 @@ def restore_directory_junctions(source: Path, destination: Path, junctions: list
 
 
 def copy_git_worktree_files(
-    source: Path, destination: Path, excluded: tuple[Path, ...]
+    source: Path,
+    destination: Path,
+    excluded: tuple[Path, ...],
+    *,
+    indexed_gitlinks: frozenset[Path] = frozenset(),
 ) -> tuple[Path, list[Path]]:
     repository, pathspec = git_worktree_context(source)
     listed = git_bytes(
@@ -1430,6 +1432,12 @@ def copy_git_worktree_files(
         elif stat.S_ISREG(metadata.st_mode):
             shutil.copy2(source_path, destination_path, follow_symlinks=False)
         elif stat.S_ISDIR(metadata.st_mode):
+            if relative in indexed_gitlinks:
+                # Git treats an empty directory as a deinitialized submodule,
+                # and a missing directory as a deleted gitlink.
+                destination_path.mkdir()
+                nested_worktrees.append(relative)
+                continue
             nested_root = git_output(source_path, "rev-parse", "--show-toplevel")
             if nested_root is None:
                 raise SystemExit(f"Could not inspect nested Git working tree: {relative}")

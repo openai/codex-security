@@ -2341,6 +2341,27 @@ def test_reviewed_patch_keeps_replaced_index_paths(tmp_path: Path, replacement: 
 
 
 @pytest.mark.cross_platform
+@pytest.mark.parametrize("initialized", [False, True])
+def test_reviewed_patch_replays_an_unchanged_gitlink(tmp_path: Path, initialized: bool) -> None:
+    target = tmp_path / "target"
+    revision = initialize_git_repository(target)
+    child = target / "submodule"
+    if initialized:
+        revision = initialize_git_repository(child)
+    else:
+        child.mkdir()
+    add_submodule_gitlink(target, revision, ".")
+    git_in(target, "commit", "-qm", "record gitlink")
+    verify = prepare_reviewed_change(
+        target, tmp_path, revision=workbench_target.git_revision(target)
+    )
+    assert verify() == workbench_target.worktree_content_digest(target)
+    child.rename(tmp_path / "removed")
+    with pytest.raises(SystemExit, match="changes outside the reviewed patch"):
+        verify()
+
+
+@pytest.mark.cross_platform
 @pytest.mark.parametrize("kind", ["gitlink", "bare"])
 def test_reviewed_patch_rejects_an_uninspectable_nested_checkout(tmp_path: Path, kind: str) -> None:
     target = tmp_path / "target"

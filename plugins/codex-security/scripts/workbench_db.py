@@ -2301,7 +2301,9 @@ def require_reviewed_patch_applied(
         repository, pathspec = git_worktree_context(target)
         if git_dir is None:
             raise SystemExit("Could not inspect the selected Git working tree.")
-        excluded += tuple(path for path, _ in git_submodule_entries(target))
+        indexed_gitlinks = frozenset(
+            Path(pathspec) / path.relative_to(target) for path, _ in git_submodule_entries(target)
+        )
     with (
         tempfile.TemporaryDirectory(prefix="codex-security-remediation-") as temporary,
         ExitStack() as pins,
@@ -2321,7 +2323,9 @@ def require_reviewed_patch_applied(
             checkout = checkout_root
             junctions = copy_directory_excluding(target, checkout, excluded)
         else:
-            _, junctions = copy_git_worktree_files(target, checkout_root, excluded)
+            _, junctions = copy_git_worktree_files(
+                target, checkout_root, excluded, indexed_gitlinks=indexed_gitlinks
+            )
         short, replay_root = remediation_state.reverse_reviewed_patch(
             target,
             checkout_root,
