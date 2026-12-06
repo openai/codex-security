@@ -478,6 +478,9 @@ describe("multiscan", () => {
         { id: "CON" },
         { status: "pending" },
         { outputDir: undefined },
+        { outputDir: join("artifacts", "repo", "attempt-1") },
+        { outputDir: join(paths.output, "artifacts", "other", "attempt-1") },
+        { outputDir: join(paths.output, "artifacts", "repo", "attempt-2") },
         { knowledgeBaseFailure: "false" },
         { cleanupPending: "recover" },
         { checkoutOccupied: "false" },
@@ -504,6 +507,8 @@ describe("multiscan", () => {
       await verify(line, false);
       await verify(line, true);
     }
+    await writeFile(ledger, JSON.stringify({ ...receipt, id: "REPO" }) + "\n");
+    expect((await bulk()).summary.skipped).toBe(1);
     expect(run).toHaveBeenCalledTimes(1);
   });
 
@@ -630,7 +635,12 @@ describe("multiscan", () => {
       JSON.stringify({ version: 2, tasks }),
     );
     const tail = '{"id":"failed","status":';
-    const receipt = { ...tasks[0], status: "failed", attempt: 1 };
+    const receipt = {
+      ...tasks[0],
+      status: "failed",
+      attempt: 1,
+      outputDir: join(paths.output, "artifacts", "failed", "attempt-1"),
+    };
     const ledger = join(paths.output, "results.jsonl");
     await writeFile(ledger, JSON.stringify(receipt) + "\n" + tail);
     const run = mock(completeRun);

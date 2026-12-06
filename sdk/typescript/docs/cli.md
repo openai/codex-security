@@ -1711,10 +1711,11 @@ failed or interrupted attempt:
   revision, preserving old artifacts and checkouts.
 
 Each nonempty committed line in `results.jsonl` must be a JSON object with a task
-ID from the manifest, a nonempty output directory, a supported status, and a positive safe
-integer attempt number. An occupied checkout or knowledge base failure happens
-before scanning, so its receipt must have failed status and omit the policy
-verdict. Resume evaluates the campaign severity threshold against the sealed
+ID from the manifest, a supported status, and a positive safe integer attempt
+number. Its absolute output directory must end with the corresponding
+`artifacts/<task-id>/attempt-<number>` path. An occupied checkout or knowledge base
+failure happens before scanning, so its receipt must have failed status and omit
+the policy verdict. Resume evaluates the campaign severity threshold against the sealed
 findings when reusing a completed scan. Optional receipt flags must be booleans, and a pending checkout
 cleanup must name `checkout` or `recovery-checkout`. If a line fails these checks,
 the command reports its line number and preserves the ledger. Restore a complete
