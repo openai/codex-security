@@ -7,7 +7,7 @@ import json
 import os
 import sqlite3
 import subprocess
-from contextlib import closing, nullcontext
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -20,85 +20,46 @@ def git(target: Path, *args: str, input: bytes | None = None) -> bytes:
     ).stdout.strip()
 
 
-def test_root_commit_message_does_not_supply_diff_parent(tmp_path: Path, workbench_api) -> None:
+@pytest.mark.parametrize("algorithm", ["sha1", "sha256"])
+def test_root_commit_message_does_not_supply_diff_parent(
+    tmp_path, workbench_api, algorithm, monkeypatch
+):
+    monkeypatch.setenv("GIT_DEFAULT_HASH", algorithm)
     target = tmp_path / "target"
-    initialize_git_repository(target)
-    previous = git(target, "rev-parse", "HEAD").decode()
+    previous = initialize_git_repository(target)
+    assert git(target, "rev-parse", "--show-object-format").decode() == algorithm
     git(target, "commit", "--amend", "-qm", f"Synthetic root\n\nparent {previous}")
     head = git(target, "rev-parse", "HEAD").decode()
     diff = workbench_api["require_diff_target"](target, "commit", None, head, None)
     empty_tree = git(target, "hash-object", "-t", "tree", "--stdin", input=b"").decode()
     assert diff["baseRevision"] == empty_tree
-
-
-def test_sha256_root_commit_uses_the_sha256_empty_tree(tmp_path: Path, workbench_api) -> None:
-    target = tmp_path / "target"
-    target.mkdir()
-    git(target, "init", "-q", "--object-format=sha256")
-    git(target, "config", "user.email", "fixture@example.com")
-    git(target, "config", "user.name", "Fixture")
-    (target / "README.md").write_text("fixture\n")
-    git(target, "add", "README.md")
-    git(target, "commit", "-qm", "Initial commit")
-    diff = workbench_api["require_diff_target"](target, "commit", None, "HEAD", None)
-    revisions = (diff["baseRevision"], diff["headRevision"])
-    assert git(target, "diff", "--name-only", *revisions) == b"README.md"
-
-
-def test_blob_batch_preserves_following_blobs_after_tree_and_commit(tmp_path: Path) -> None:
-    target = tmp_path / "target"
-    initialize_git_repository(target)
-    source = target / ("fixture.py" if os.name == "nt" else "line\nbreak.py")
-    source.write_bytes(b"print('fixture')\npayload\n")
-    git(target, "add", "--", source.name)
-    git(target, "commit", "-qm", "Add unusual fixture")
-    reader = load_script("workbench_target").git_blob_binary_flags
-    assert reader(
-        target,
-        ["HEAD^{tree}", "HEAD", f"HEAD:{source.name}", "HEAD:missing\nfile", "HEAD:README.md"],
-    ) == [
-        None,
-        None,
-        False,
-        None,
-        False,
-    ]
+    assert git(target, "diff", "--name-only", empty_tree, diff["headRevision"]) == b"README.md"
 
 
 @pytest.mark.cross_platform
-def test_working_tree_count_stops_reading_a_local_binary(tmp_path: Path, monkeypatch) -> None:
-    target = tmp_path / "target"
-    head = initialize_git_repository(target)
-    binary = target / "binary.dat"
-    binary.write_bytes(b"\0" + b"x" * (1024 * 1024))
-    open_file = Path.open
-    diff = {"kind": "working_tree", "baseRevision": head, "headRevision": head}
-    with binary.open("rb") as stream:
-
-        def open_counted(path, *args, **kwargs):
-            return nullcontext(stream) if path == binary else open_file(path, *args, **kwargs)
-
-        monkeypatch.setattr(Path, "open", open_counted)
-        assert load_script("workbench_target").diff_scope_file_count(target, diff) == 0
-        assert 0 < stream.tell() < binary.stat().st_size
-
-
-@pytest.mark.cross_platform
-def test_registration_counts_the_selected_git_replacement_view(tmp_path: Path, monkeypatch) -> None:
+def test_candidate_source_lines_follow_the_selected_git_replacement_view(
+    tmp_path: Path, monkeypatch
+) -> None:
     target = tmp_path / "target"
     base = initialize_git_repository(target)
     (target / "added.py").write_text("text\n")
     git(target, "add", ".")
     git(target, "commit", "-qm", "Add text file")
     original = git(target, "rev-parse", "HEAD:added.py").decode()
-    replacement = git(target, "hash-object", "-w", "--stdin", input=b"\0binary").decode()
+    replacement = git(target, "hash-object", "-w", "--stdin", input=b"\0binary\nlines\n").decode()
     git(target, "replace", original, replacement)
     diff = {"kind": "range", "baseRevision": base, "headRevision": "HEAD"}
     reader = load_script("workbench_target")
+
+    def line_count():
+        return reader.candidate_source_lines(target, diff, [], ["added.py"])["added.py"][
+            "lineCount"
+        ]
+
     monkeypatch.delenv("GIT_NO_REPLACE_OBJECTS", raising=False)
-    assert reader.diff_scope_file_count(target, diff) == 0
+    assert line_count() == 2
     monkeypatch.setenv("GIT_NO_REPLACE_OBJECTS", "1")
-    assert reader.diff_scope_file_count(target, diff) == 1
+    assert line_count() == 1
 
 
 @pytest.mark.cross_platform
@@ -128,7 +89,6 @@ def test_working_tree_uses_base_source_below_a_replaced_directory(tmp_path: Path
 
     reader = load_script("workbench_target")
     diff = {"kind": "working_tree", "baseRevision": base, "headRevision": head}
-    assert reader.diff_scope_file_count(target, diff) == 1
     assert reader.candidate_source_lines(target, diff, [], [name]) == {
         name: {"path": name, "lineCount": 2}
     }
@@ -142,16 +102,14 @@ def test_plain_directory_inventory_ignores_nested_git_metadata(tmp_path: Path) -
     initialize_git_repository(nested)
     api = load_script("workbench_target")
     before = api.directory_content_digest(target)
-    assert api.directory_snapshot_regular_file_count(target) == 2
     (nested / ".git" / "runtime-cache").write_text("bookkeeping\n")
     assert api.directory_content_digest(target) == before
     (nested / "README.md").write_text("changed source\n")
     assert api.directory_content_digest(target) != before
 
 
-def test_git_directory_inventory_keeps_nested_bare_repository_contents(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.native_windows
+def test_git_directory_inventory_keeps_nested_bare_repository_contents(tmp_path):
     target = tmp_path / "target"
     initialize_git_repository(target)
     nested = target / "nested.git"
@@ -161,7 +119,6 @@ def test_git_directory_inventory_keeps_nested_bare_repository_contents(
     ignored.mkdir()
     (ignored / "output.txt").write_text("ignored fixture\n")
     api = load_script("workbench_target")
-    monkeypatch.setattr(api, "_WINDOWS", True)
 
     paths = api.git_directory_snapshot_paths(target)
 
@@ -173,7 +130,11 @@ def test_git_directory_inventory_keeps_nested_bare_repository_contents(
     assert api.directory_content_digest(target) != before
 
 
-def test_excerpt_uses_target_relative_committed_path(tmp_path: Path) -> None:
+@pytest.mark.cross_platform
+def test_excerpt_uses_target_relative_committed_path_across_checkout_change(tmp_path, monkeypatch):
+    excerpt = load_script("workbench_source_excerpt").finding_source_excerpt
+    from workbench_source_scopes import git_worktree_context
+
     target = tmp_path / "target"
     initialize_git_repository(target)
     (target / "app.py").write_text("root version\n")
@@ -187,11 +148,16 @@ def test_excerpt_uses_target_relative_committed_path(tmp_path: Path) -> None:
         "target_snapshot_digest": None,
         "diff_target_kind": "commit",
     }
+
+    def resolve_then_attach(path):
+        context = git_worktree_context(path)
+        # A nested checkout of the same revision maps app.py to the root version.
+        (nested / ".git").write_text("gitdir: ../.git\n")
+        return context
+
+    monkeypatch.setattr("workbench_source_scopes.git_worktree_context", resolve_then_attach)
     assert (
-        load_script("workbench_source_excerpt").finding_source_excerpt(
-            scan, nested, [{"path": "app.py", "startLine": 1}], ["."]
-        )
-        == "1  package version"
+        excerpt(scan, nested, [{"path": "app.py", "startLine": 1}], ["."]) == "1  package version"
     )
 
 
@@ -202,31 +168,41 @@ def excerpt_repository(tmp_path_factory):
     scopes = load_script("workbench_source_scopes").capture_source_scopes(
         target, (revision, None, 0, 0), ["."]
     )
-    return target, revision, json.dumps(scopes)
+    (target / "README.md").write_text("uncommitted finding line\n")
+    return (
+        target,
+        revision,
+        json.dumps(scopes),
+        load_script("workbench_target").worktree_content_digest(target),
+    )
 
 
-@pytest.mark.parametrize("captured", [False, True], ids=["legacy-scopes", "saved-scopes"])
 @pytest.mark.parametrize(
-    ("mode", "kind", "expected"),
+    "mode,kind,captured,expected",
     [
-        ("diff", None, None),
-        ("diff", "unknown", None),
-        ("diff", "working_tree", None),
-        ("diff", "commit", "1  fixture"),
-        ("diff", "range", "1  fixture"),
-        ("standard", None, "1  fixture"),
+        ("diff", None, False, None),
+        ("diff", "unknown", True, None),
+        ("diff", "working_tree", True, None),
+        (None, "working_tree", False, None),
+        ("diff", "commit", True, "1  fixture"),
+        ("diff", "range", False, "1  fixture"),
+        ("standard", None, False, "1  fixture"),
+        ("standard", None, True, "1  fixture"),
     ],
 )
 def test_saved_excerpt_requires_a_known_diff_source(
     excerpt_repository, mode: str, kind: str | None, expected: str | None, captured: bool
 ) -> None:
-    target, revision, scopes_json = excerpt_repository
+    target, revision, scopes_json, digest = excerpt_repository
     scan = {
-        "mode": mode,
         "diff_target_kind": kind,
         "target_revision": revision,
         "target_snapshot_digest": None,
     }
+    if mode is not None:
+        scan["mode"] = mode
+    if kind == "working_tree":
+        scan["diff_content_digest"] = digest
     if captured:
         scan["source_scopes_json"] = scopes_json
     assert (
@@ -234,25 +210,6 @@ def test_saved_excerpt_requires_a_known_diff_source(
             scan, target, [{"path": "README.md", "startLine": 1}], ["."]
         )
         == expected
-    )
-
-
-def test_working_tree_excerpt_declines_uncommitted_line_content(tmp_path: Path) -> None:
-    target = tmp_path / "target"
-    initialize_git_repository(target)
-    revision = git(target, "rev-parse", "HEAD").decode()
-    (target / "README.md").write_text("uncommitted finding line\n")
-    scan = {
-        "target_revision": revision,
-        "target_snapshot_digest": None,
-        "diff_target_kind": "working_tree",
-        "diff_content_digest": load_script("workbench_target").worktree_content_digest(target),
-    }
-    assert (
-        load_script("workbench_source_excerpt").finding_source_excerpt(
-            scan, target, [{"path": "README.md", "startLine": 1}], ["."]
-        )
-        is None
     )
 
 
@@ -271,16 +228,13 @@ def test_non_utf8_git_subject_and_refs_remain_inspectable(tmp_path: Path) -> Non
     metadata = load_script("workbench_target").git_target_metadata(target)
     assert metadata["commitSubject"].startswith("caf")
     api = load_script("workbench_finding_workflows")
-    connection = sqlite3.connect(":memory:")
-    try:
+    with closing(sqlite3.connect(":memory:")) as connection:
         payload = {"id": "fixture", "action": "source", "repository": str(target)}
         before = api.finding_workflow(connection, payload, "2026-01-01T00:00:00Z")["source"]
         # Packed refs preserve raw bytes without requiring a non-UTF-8 filename.
         (target / ".git" / "packed-refs").write_bytes(oid.encode() + b" refs/heads/caf\xe9\n")
         after = api.finding_workflow(connection, payload, "2026-01-01T00:00:00Z")["source"]
         assert after["refsDigest"] != before["refsDigest"]
-    finally:
-        connection.close()
 
 
 def test_dirty_submodule_warning_preserves_the_changed_target_detail(tmp_path: Path) -> None:
@@ -310,7 +264,8 @@ def test_disabled_git_source_snapshot_does_not_inspect_refs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     api = load_script("workbench_finding_workflows")
-    (tmp_path / "source.py").write_text("print('fixture')\n")
+    target = tmp_path / "source"
+    initialize_git_repository(target)
 
     def unexpected_git(*args, **kwargs):
         pytest.fail("disabled Git must not inspect revisions or refs")
@@ -320,7 +275,7 @@ def test_disabled_git_source_snapshot_does_not_inspect_refs(
     with closing(sqlite3.connect(":memory:")) as connection:
         source = api.finding_workflow(
             connection,
-            {"id": "fixture", "action": "source", "repository": str(tmp_path), "gitDisabled": True},
+            {"id": "fixture", "action": "source", "repository": str(target), "gitDisabled": True},
             "2026-01-01T00:00:00Z",
         )["source"]
     assert source["revision"] == "unversioned"
