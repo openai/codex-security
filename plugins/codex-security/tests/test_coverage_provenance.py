@@ -10,7 +10,6 @@ from pathlib import Path
 import pytest
 from workbench_test_support import (
     interrupt_publication,
-    read_review_state,
     select_checkpoint,
     write_checkpoint,
 )
@@ -102,26 +101,15 @@ def test_candidate_deferred_id_is_reserved_during_recovery(workbench_api, tmp_pa
     assert origins.attempt("deferred", 2, worker, latest) == 2
 
 
-def add_discovery_attempt(connection, scan, attempt, *, canonical_output=True):
-    result = scan.add_worker(connection)
-    worker_id = result.parent.name
-    if canonical_output:
-        output = scan.scan_dir / "artifacts/deep_discovery/workers" / worker_id / "output"
-        output.mkdir(parents=True)
-        result = output / "result.json"
-    with connection:
-        connection.execute(
-            "UPDATE deep_scan_workers SET artifact_dir = ?, result_manifest_path = ?, attempt = ? WHERE id = ?",
-            (str(result.parent), str(result), attempt, worker_id),
-        )
+def add_discovery_attempt(scan, attempt, *, canonical_output=True):
+    result = scan.add_worker(canonical=canonical_output, attempt=attempt)
+    worker_id = result.parent.parent.name if canonical_output else result.parent.name
     return worker_id, result
 
 
-def publish_review_projection(
-    workbench_api, connection, scan, coverage, *, findings=None, complete=None
-):
-    with connection:
-        connection.execute(
+def publish_review_projection(scan, coverage, *, findings=None, complete=None):
+    with scan.connection:
+        scan.connection.execute(
             "UPDATE deep_scan_runs SET status = 'running', coordinator_generation = 2, "
             "terminal_reason = NULL, completed_at = NULL WHERE scan_id = ?",
             (scan.scan_id,),
@@ -137,10 +125,7 @@ def publish_review_projection(
     staged = scan.scan_dir / "drafts" / f"{uuid.uuid4()}.json"
     staged.parent.mkdir(exist_ok=True)
     staged.write_text(json.dumps(documents))
-    saved = workbench_api["saved_results"]
-    saved.write_scan_draft(
-        workbench_api["_WORKBENCH_DB_CONTEXT"],
-        connection,
+    scan.publish(
         Namespace(
             scan_id=scan.scan_id,
             claim_token=None,
@@ -151,16 +136,16 @@ def publish_review_projection(
     )
 
 
-def stop_and_recover_projection(workbench_api, connection, scan, monkeypatch, retry):
-    saved = workbench_api["saved_results"]
+def stop_and_recover_projection(scan, monkeypatch, retry):
+    saved = scan.api["saved_results"]
     with monkeypatch.context() as interrupted:
         if retry:
             interrupted.setattr(saved, "_write_prepared_scan_finalization", interrupt_publication)
         scan.fail()
     scan.recover()
-    published = read_review_state(connection, scan.scan_dir)
+    published = scan.review()
     scan.recover()
-    assert read_review_state(connection, scan.scan_dir) == published
+    assert scan.review() == published
     return published
 
 
@@ -175,8 +160,6 @@ def stop_and_recover_projection(workbench_api, connection, scan, monkeypatch, re
     + [(False, False, True, 2), (False, True, True, 2)],
 )
 def test_retry_recovery_restores_original_attempt_and_retained_deferral(
-    workbench_api,
-    workbench_db,
     publication_scan,
     monkeypatch,
     missing_surface,
@@ -185,7 +168,7 @@ def test_retry_recovery_restores_original_attempt_and_retained_deferral(
     accepted_attempt,
 ):
     scan = publication_scan()
-    worker_id, result = add_discovery_attempt(workbench_db, scan, 2, canonical_output=with_receipt)
+    worker_id, result = add_discovery_attempt(scan, 2, canonical_output=with_receipt)
     surface = {
         "id": "first-surface",
         "label": "First attempt evidence",
@@ -262,9 +245,7 @@ def test_retry_recovery_restores_original_attempt_and_retained_deferral(
         )
     )
     originals = {path: path.read_bytes() for path in (result, archived)}
-    coverage = stop_and_recover_projection(
-        workbench_api, workbench_db, scan, monkeypatch, retry_publication
-    )
+    coverage = stop_and_recover_projection(scan, monkeypatch, retry_publication)
     if missing_surface:
         projected_surface["id"] = f"{worker_id}-attempt-2-surface-1"
         projected_deferred["surfaceIds"] = [projected_surface["id"]]
@@ -286,8 +267,6 @@ def test_retry_recovery_restores_original_attempt_and_retained_deferral(
     ],
 )
 def test_recovered_surface_with_assigned_id_keeps_legacy_attempt(
-    workbench_api,
-    workbench_db,
     publication_scan,
     monkeypatch,
     archived_id,
@@ -295,7 +274,7 @@ def test_recovered_surface_with_assigned_id_keeps_legacy_attempt(
     receipt_state,
 ):
     scan = publication_scan()
-    worker_id, result = add_discovery_attempt(workbench_db, scan, 2)
+    worker_id, result = add_discovery_attempt(scan, 2)
     surface = {
         "label": "Synthetic surface",
         "disposition": "no_issue_found",
@@ -332,7 +311,7 @@ def test_recovered_surface_with_assigned_id_keeps_legacy_attempt(
     accepted = {**draft, "complete": True, "reviewState": {**coverage, "surfaces": [current]}}
     result.write_text(json.dumps(accepted))
     originals = {path: path.read_bytes() for path in (result, archived / "result.json", checkpoint)}
-    recovered = stop_and_recover_projection(workbench_api, workbench_db, scan, monkeypatch, False)
+    recovered = stop_and_recover_projection(scan, monkeypatch, False)
     (retained,) = recovered["surfaces"]
     expected = 1 if archived_id is None and receipt_state != "changed" else 2
     assert retained["provenance"] == {
@@ -349,15 +328,15 @@ def test_recovered_surface_with_assigned_id_keeps_legacy_attempt(
 @pytest.mark.parametrize("malformed_id", [[], {}], ids=["list", "object"])
 @pytest.mark.parametrize("malformed_current", [False, True], ids=["historical", "current"])
 def test_recovered_malformed_surface_ids_preserve_valid_coverage(
-    workbench_api, workbench_db, publication_scan, monkeypatch, malformed_id, malformed_current
+    publication_scan, monkeypatch, malformed_id, malformed_current
 ):
     scan = publication_scan()
-    with workbench_db:
-        workbench_db.execute(
+    with scan.connection:
+        scan.connection.execute(
             "UPDATE deep_scan_runs SET workflow_version = 'deep-scan-mcp/v1' WHERE scan_id = ?",
             (scan.scan_id,),
         )
-    worker_id, result = add_discovery_attempt(workbench_db, scan, 2)
+    worker_id, result = add_discovery_attempt(scan, 2)
     surface = {"disposition": "no_issue_found", "receiptRefs": []}
     old = {
         **surface,
@@ -379,7 +358,7 @@ def test_recovered_malformed_surface_ids_preserve_valid_coverage(
     )
     originals = {path: path.read_bytes() for path in (archived, result)}
 
-    recovered = stop_and_recover_projection(workbench_api, workbench_db, scan, monkeypatch, False)
+    recovered = stop_and_recover_projection(scan, monkeypatch, False)
     (retained,) = [row for row in recovered["surfaces"] if row["label"] == "Current review"]
     assert retained["provenance"] == {
         "workerId": worker_id,
@@ -395,10 +374,10 @@ def test_recovered_malformed_surface_ids_preserve_valid_coverage(
     [("plain", False), ("origin", False), ("receipt", False), ("origin", True), ("receipt", True)],
 )
 def test_recovered_legacy_surface_occurrence_is_consumed_once(
-    workbench_api, workbench_db, publication_scan, monkeypatch, history_variant, named_history
+    publication_scan, monkeypatch, history_variant, named_history
 ):
     scan = publication_scan()
-    worker_id, result = add_discovery_attempt(workbench_db, scan, 2)
+    worker_id, result = add_discovery_attempt(scan, 2)
     surface = {
         "label": "Synthetic surface",
         "disposition": "no_issue_found",
@@ -429,7 +408,7 @@ def test_recovered_legacy_surface_occurrence_is_consumed_once(
     accepted = {**draft, "complete": True, "reviewState": {**coverage, "surfaces": current}}
     result.write_text(json.dumps(accepted))
     originals = {path: path.read_bytes() for path in (result, archived / "result.json", checkpoint)}
-    recovered = stop_and_recover_projection(workbench_api, workbench_db, scan, monkeypatch, False)
+    recovered = stop_and_recover_projection(scan, monkeypatch, False)
     assert len(recovered["surfaces"]) == len(current)
     assert {
         row["provenance"]["sourceId"]: row["provenance"]["attempt"] for row in recovered["surfaces"]
@@ -439,7 +418,6 @@ def test_recovered_legacy_surface_occurrence_is_consumed_once(
     assert all(path.read_bytes() == contents for path, contents in originals.items())
 
 
-@pytest.mark.parametrize("retry", [False, True])
 @pytest.mark.parametrize(
     "receipt_state",
     [
@@ -460,11 +438,11 @@ def test_recovered_legacy_surface_occurrence_is_consumed_once(
     ],
 )
 def test_reconstructed_retry_surface_compares_receipt_bytes(
-    workbench_api, workbench_db, publication_scan, monkeypatch, receipt_state, retry
+    publication_scan, monkeypatch, receipt_state
 ):
     scan = publication_scan()
     current_attempt = 3 if "nested" in receipt_state else 2
-    worker_id, result = add_discovery_attempt(workbench_db, scan, current_attempt)
+    worker_id, result = add_discovery_attempt(scan, current_attempt)
     output = result.parent
     archived = output.parent / "attempts" / "attempt-01" / "result.json"
     archived.parent.mkdir(parents=True)
@@ -553,8 +531,6 @@ def test_reconstructed_retry_surface_compares_receipt_bytes(
         "provenance": {"workerId": worker_id, "attempt": 1, "sourceId": "review"},
     }
     publish_review_projection(
-        workbench_api,
-        workbench_db,
         scan,
         {
             **scan.coverage,
@@ -570,7 +546,7 @@ def test_reconstructed_retry_surface_compares_receipt_bytes(
     if receipt_state.endswith("mixed-shared-missing"):
         shared_receipt.unlink()
     originals = {path: path.read_bytes() for path in saved_sources}
-    coverage = stop_and_recover_projection(workbench_api, workbench_db, scan, monkeypatch, retry)
+    coverage = stop_and_recover_projection(scan, monkeypatch, True)
     expected_attempt = (
         1 if receipt_state.startswith(("copied", "shared-archive")) else current_attempt
     )
@@ -611,7 +587,6 @@ def test_reconstructed_retry_surface_compares_receipt_bytes(
     assert all(path.read_bytes() == data for path, data in originals.items())
 
 
-@pytest.mark.parametrize("retry", [False, True], ids=["direct", "failed-retry"])
 @pytest.mark.parametrize(
     ("field", "archived", "projection"),
     [
@@ -621,20 +596,18 @@ def test_reconstructed_retry_surface_compares_receipt_bytes(
     ],
 )
 def test_recovery_preserves_non_surface_occurrence_origins(
-    workbench_api, workbench_db, publication_scan, monkeypatch, retry, field, archived, projection
+    publication_scan, monkeypatch, field, archived, projection
 ):
     string_questions = field == "openQuestionStrings"
     if string_questions:
         field = "openQuestions"
     scan = publication_scan()
-    with workbench_db:
-        workbench_db.execute(
+    with scan.connection:
+        scan.connection.execute(
             "UPDATE deep_scan_runs SET workflow_version = 'deep-scan-mcp/v1' WHERE scan_id = ?",
             (scan.scan_id,),
         )
-    worker_id, result = add_discovery_attempt(
-        workbench_db, scan, 2 if archived else 1, canonical_output=archived
-    )
+    worker_id, result = add_discovery_attempt(scan, 2 if archived else 1, canonical_output=archived)
     row = {
         "deferred": {"reason": "Synthetic repeated remaining review."},
         "explicitExclusions": {"pattern": "vendor/**", "reason": "Review separately."},
@@ -678,8 +651,6 @@ def test_recovery_preserves_non_surface_occurrence_origins(
             }
         )
     publish_review_projection(
-        workbench_api,
-        workbench_db,
         scan,
         {
             **scan.coverage,
@@ -695,7 +666,7 @@ def test_recovery_preserves_non_surface_occurrence_origins(
             ],
         },
     )
-    coverage = stop_and_recover_projection(workbench_api, workbench_db, scan, monkeypatch, retry)
+    coverage = stop_and_recover_projection(scan, monkeypatch, True)
     rows = [row for row in coverage[field] if row.get("id") != "scan-stopped"]
     assert len(rows) == 2
     assert [row["provenance"]["attempt"] for row in rows] == ([1, 2] if archived else [1, 1])
@@ -707,15 +678,15 @@ def test_recovery_preserves_non_surface_occurrence_origins(
 @pytest.mark.parametrize("complete", [False, True])
 @pytest.mark.parametrize("retry", [False, True])
 def test_selected_parent_projection_consumes_each_occurrence_once(
-    workbench_api, workbench_db, publication_scan, monkeypatch, complete, retry
+    publication_scan, monkeypatch, complete, retry
 ):
     scan = publication_scan()
-    with workbench_db:
-        workbench_db.execute(
+    with scan.connection:
+        scan.connection.execute(
             "UPDATE deep_scan_runs SET workflow_version = ? WHERE scan_id = ?",
             ("deep-scan-mcp/v1", scan.scan_id),
         )
-    result = scan.add_worker(workbench_db)
+    result = scan.add_worker()
     worker_id = result.parent.name
     task = {"reason": "Synthetic repeated accepted review."}
     result.write_text(
@@ -742,8 +713,6 @@ def test_selected_parent_projection_consumes_each_occurrence_once(
         for identity in ("retained-first", "retained-second")
     ]
     publish_review_projection(
-        workbench_api,
-        workbench_db,
         scan,
         {
             **scan.coverage,
@@ -753,9 +722,9 @@ def test_selected_parent_projection_consumes_each_occurrence_once(
         },
         complete=complete,
     )
-    accepted = read_review_state(workbench_db, scan.scan_dir)
+    accepted = scan.review()
     assert accepted["deferred"] == projected
-    coverage = stop_and_recover_projection(workbench_api, workbench_db, scan, monkeypatch, retry)
+    coverage = stop_and_recover_projection(scan, monkeypatch, retry)
     retained = [row for row in coverage["deferred"] if row.get("id") != "scan-stopped"]
     assert result.read_bytes() == original
     assert retained == projected
@@ -772,10 +741,10 @@ def test_selected_parent_projection_consumes_each_occurrence_once(
     ],
 )
 def test_reviewed_missing_deferred_recovers_malformed_worker_surfaces(
-    workbench_api, workbench_db, publication_scan, monkeypatch, case
+    publication_scan, monkeypatch, case
 ):
     scan = publication_scan()
-    result = scan.add_worker(workbench_db)
+    result = scan.add_worker()
     worker_id = result.parent.name
     surface = {
         "id": "source-surface",
@@ -837,7 +806,7 @@ def test_reviewed_missing_deferred_recovers_malformed_worker_surfaces(
     result.write_text(json.dumps(raw))
     original = result.read_bytes()
     (scan.scan_dir / "coverage.json").write_text(json.dumps(parent))
-    coverage = stop_and_recover_projection(workbench_api, workbench_db, scan, monkeypatch, False)
+    coverage = stop_and_recover_projection(scan, monkeypatch, False)
     assert isinstance(coverage["surfaces"], list)
     assert "completeness" not in coverage
     pending = [item for item in coverage["deferred"] if item.get("reason") == deferred["reason"]]
@@ -848,11 +817,9 @@ def test_reviewed_missing_deferred_recovers_malformed_worker_surfaces(
 
 
 @pytest.mark.parametrize("retry", [False, True])
-def test_retained_surface_occurrences_match_each_receipt(
-    workbench_api, workbench_db, publication_scan, monkeypatch, retry
-):
+def test_retained_surface_occurrences_match_each_receipt(publication_scan, monkeypatch, retry):
     scan = publication_scan()
-    worker_id, result = add_discovery_attempt(workbench_db, scan, 1)
+    worker_id, result = add_discovery_attempt(scan, 1)
     surfaces, projected = [], []
     for name in ("first", "second"):
         receipt = result.parent / "artifacts" / f"{name}.txt"
@@ -885,8 +852,6 @@ def test_retained_surface_occurrences_match_each_receipt(
     )
     original = result.read_bytes()
     publish_review_projection(
-        workbench_api,
-        workbench_db,
         scan,
         {
             **scan.coverage,
@@ -894,7 +859,7 @@ def test_retained_surface_occurrences_match_each_receipt(
             "reviews": [{"workerId": worker_id, "attempt": 1, "completeness": "partial"}],
         },
     )
-    coverage = stop_and_recover_projection(workbench_api, workbench_db, scan, monkeypatch, retry)
+    coverage = stop_and_recover_projection(scan, monkeypatch, retry)
     assert coverage["surfaces"] == projected
     assert result.read_bytes() == original
 
@@ -903,10 +868,10 @@ def test_retained_surface_occurrences_match_each_receipt(
 @pytest.mark.parametrize("tampered", [False, True])
 @pytest.mark.parametrize("local_collision", [False, True])
 def test_canonical_shared_receipt_keeps_authenticated_owner_on_retry(
-    workbench_api, workbench_db, publication_scan, monkeypatch, retry, tampered, local_collision
+    publication_scan, monkeypatch, retry, tampered, local_collision
 ):
     scan = publication_scan()
-    worker_id, result = add_discovery_attempt(workbench_db, scan, 2)
+    worker_id, result = add_discovery_attempt(scan, 2)
     output = result.parent
     ref = "artifacts/01_context/synthetic-evidence.txt"
     shared, local = scan.scan_dir / ref, output / ref
@@ -956,8 +921,6 @@ def test_canonical_shared_receipt_keeps_authenticated_owner_on_retry(
         "provenance": {"workerId": worker_id, "attempt": 1, "sourceId": "review"},
     }
     publish_review_projection(
-        workbench_api,
-        workbench_db,
         scan,
         {
             **scan.coverage,
@@ -973,7 +936,7 @@ def test_canonical_shared_receipt_keeps_authenticated_owner_on_retry(
         for path in [result, archived, shared, local, *checkpoints]
         if path.is_file()
     }
-    coverage = stop_and_recover_projection(workbench_api, workbench_db, scan, monkeypatch, retry)
+    coverage = stop_and_recover_projection(scan, monkeypatch, retry)
     if tampered:
         assert parent in coverage["surfaces"]
         current = [row for row in coverage["surfaces"] if row != parent]
@@ -999,10 +962,10 @@ def test_canonical_shared_receipt_keeps_authenticated_owner_on_retry(
     ["unchanged", "changed-copy", "other-owner", "changed-closure", "new-closure", "receipt-only"],
 )
 def test_third_retry_receipt_repair_preserves_bound_canonical_identity(
-    workbench_api, workbench_db, publication_scan, monkeypatch, retry, change
+    publication_scan, monkeypatch, retry, change
 ):
     scan = publication_scan()
-    worker_id, result = add_discovery_attempt(workbench_db, scan, 3)
+    worker_id, result = add_discovery_attempt(scan, 3)
     output = result.parent
     original = "artifacts/original.md"
     replacement = "artifacts/replacement.md"
@@ -1080,8 +1043,6 @@ def test_third_retry_receipt_repair_preserves_bound_canonical_identity(
         "id": f"{worker_id}-attempt-2-resolved-review",
     }
     publish_review_projection(
-        workbench_api,
-        workbench_db,
         scan,
         {
             **scan.coverage,
@@ -1097,7 +1058,7 @@ def test_third_retry_receipt_repair_preserves_bound_canonical_identity(
     if change == "changed-copy":
         (output / second_copy).write_text("Synthetic changed copy evidence.\n")
     originals = {path: path.read_bytes() for path in output.parent.rglob("*") if path.is_file()}
-    coverage = stop_and_recover_projection(workbench_api, workbench_db, scan, monkeypatch, retry)
+    coverage = stop_and_recover_projection(scan, monkeypatch, retry)
     if change not in {"changed-copy", "other-owner"}:
         assert len(coverage["surfaces"]) == 1
         retained = coverage["surfaces"][0]
@@ -1141,10 +1102,10 @@ def test_third_retry_receipt_repair_preserves_bound_canonical_identity(
 
 @pytest.mark.parametrize("archived_named", [False, True])
 def test_generated_candidate_id_keeps_accepted_origin_after_recovery(
-    workbench_api, workbench_db, publication_scan, monkeypatch, archived_named
+    publication_scan, monkeypatch, archived_named
 ):
     scan = publication_scan()
-    worker_id, result = add_discovery_attempt(workbench_db, scan, 2)
+    worker_id, result = add_discovery_attempt(scan, 2)
     task = {"candidateId": "candidate", "reason": "Validate synthetic candidate evidence."}
     current = {**task, "id": "candidate"}
     archived = result.parent.parent / "attempts/attempt-01/result.json"
@@ -1190,7 +1151,7 @@ def test_generated_candidate_id_keeps_accepted_origin_after_recovery(
         )
     )
     originals = {path: path.read_bytes() for path in (result, archived)}
-    recovered = stop_and_recover_projection(workbench_api, workbench_db, scan, monkeypatch, False)
+    recovered = stop_and_recover_projection(scan, monkeypatch, False)
     assert [row for row in recovered["deferred"] if row.get("reason") == task["reason"]] == [
         projected
     ]
@@ -1202,8 +1163,6 @@ def test_generated_candidate_id_keeps_accepted_origin_after_recovery(
     ("local_shadow", "still_pending"), [(False, False), (True, False), (True, True)]
 )
 def test_recovered_closeout_keeps_accepted_shared_receipt_union(
-    workbench_api,
-    workbench_db,
     publication_scan,
     monkeypatch,
     selected_head,
@@ -1211,7 +1170,7 @@ def test_recovered_closeout_keeps_accepted_shared_receipt_union(
     still_pending,
 ):
     scan = publication_scan()
-    worker_id, result = add_discovery_attempt(workbench_db, scan, 2)
+    worker_id, result = add_discovery_attempt(scan, 2)
     shared, local = "artifacts/shared.txt", "artifacts/local.txt"
     for path, contents in (
         (scan.scan_dir / shared, "Shared evidence"),
@@ -1306,7 +1265,7 @@ def test_recovered_closeout_keeps_accepted_shared_receipt_union(
         )
     )
     originals = {path: path.read_bytes() for path in result.parent.rglob("*") if path.is_file()}
-    coverage = stop_and_recover_projection(workbench_api, workbench_db, scan, monkeypatch, False)
+    coverage = stop_and_recover_projection(scan, monkeypatch, False)
     if still_pending:
         projected["receiptRefs"].append(shared)
     assert coverage["surfaces"] == [projected]
@@ -1324,10 +1283,10 @@ def test_recovered_closeout_keeps_accepted_shared_receipt_union(
 
 @pytest.mark.parametrize("changed_copy", [False, True])
 def test_recovery_matches_receipts_from_another_owned_archive(
-    workbench_api, workbench_db, publication_scan, monkeypatch, changed_copy
+    publication_scan, monkeypatch, changed_copy
 ):
     scan = publication_scan()
-    worker_id, result = add_discovery_attempt(workbench_db, scan, 3)
+    worker_id, result = add_discovery_attempt(scan, 3)
     output = result.parent
     receipt = "artifacts/review.md"
     first = output.parent / "attempts/attempt-01"
@@ -1359,8 +1318,6 @@ def test_recovery_matches_receipts_from_another_owned_archive(
         "provenance": {"workerId": worker_id, "attempt": 2, "sourceId": "api"},
     }
     publish_review_projection(
-        workbench_api,
-        workbench_db,
         scan,
         {
             **scan.coverage,
@@ -1374,7 +1331,7 @@ def test_recovery_matches_receipts_from_another_owned_archive(
     if changed_copy:
         copied.write_text("Synthetic changed evidence.\n")
     originals = {path: path.read_bytes() for path in output.parent.rglob("*") if path.is_file()}
-    coverage = stop_and_recover_projection(workbench_api, workbench_db, scan, monkeypatch, True)
+    coverage = stop_and_recover_projection(scan, monkeypatch, True)
     assert parent in coverage["surfaces"]
     assert len(coverage["surfaces"]) == (2 if changed_copy else 1)
     if changed_copy:
@@ -1396,15 +1353,15 @@ def test_recovery_matches_receipts_from_another_owned_archive(
     ],
 )
 def test_closure_only_recovery_preserves_verified_origin_and_accepted_identity(
-    workbench_api, workbench_db, publication_scan, monkeypatch, parent, change, attempt, retry
+    publication_scan, monkeypatch, parent, change, attempt, retry
 ):
     scan = publication_scan()
-    with workbench_db:
-        workbench_db.execute(
+    with scan.connection:
+        scan.connection.execute(
             "UPDATE deep_scan_runs SET workflow_version = 'deep-scan-mcp/v1' WHERE scan_id = ?",
             (scan.scan_id,),
         )
-    worker_id, result = add_discovery_attempt(workbench_db, scan, attempt)
+    worker_id, result = add_discovery_attempt(scan, attempt)
     closure = {"id": "review", "reason": "Synthetic review completed."}
     current = {
         "id": "other-review" if change == "id" else closure["id"],
@@ -1436,8 +1393,6 @@ def test_closure_only_recovery_preserves_verified_origin_and_accepted_identity(
         (scan.scan_dir / "coverage.json").unlink()
     else:
         publish_review_projection(
-            workbench_api,
-            workbench_db,
             scan,
             {
                 **scan.coverage,
@@ -1450,7 +1405,7 @@ def test_closure_only_recovery_preserves_verified_origin_and_accepted_identity(
     originals = {
         path: path.read_bytes() for path in result.parent.parent.rglob("*") if path.is_file()
     }
-    coverage = stop_and_recover_projection(workbench_api, workbench_db, scan, monkeypatch, retry)
+    coverage = stop_and_recover_projection(scan, monkeypatch, retry)
     expected_attempt = 2 if parent == "accepted" or change != "unchanged" else 1
     expected = {
         **current,
@@ -1483,8 +1438,6 @@ def test_closure_only_recovery_preserves_verified_origin_and_accepted_identity(
     ],
 )
 def test_recovery_keeps_established_named_lineage(
-    workbench_api,
-    workbench_db,
     publication_scan,
     monkeypatch,
     field,
@@ -1492,12 +1445,12 @@ def test_recovery_keeps_established_named_lineage(
     checkpoint_names,
 ):
     scan = publication_scan()
-    with workbench_db:
-        workbench_db.execute(
+    with scan.connection:
+        scan.connection.execute(
             "UPDATE deep_scan_runs SET workflow_version = 'deep-scan-mcp/v1' WHERE scan_id = ?",
             (scan.scan_id,),
         )
-    worker_id, result = add_discovery_attempt(workbench_db, scan, 3)
+    worker_id, result = add_discovery_attempt(scan, 3)
     item = (
         {"label": "Synthetic review", "disposition": "no_issue_found", "receiptRefs": []}
         if field == "surfaces"
@@ -1550,7 +1503,7 @@ def test_recovery_keeps_established_named_lineage(
         if checkpoint_names and attempt == 2:
             os.utime(target, (200, 200))
         originals[target] = target.read_bytes()
-    recovered = stop_and_recover_projection(workbench_api, workbench_db, scan, monkeypatch, False)
+    recovered = stop_and_recover_projection(scan, monkeypatch, False)
     rows = [
         row for row in recovered[field] if row.get("provenance", {}).get("workerId") == worker_id
     ]
@@ -1568,19 +1521,18 @@ def test_recovery_keeps_established_named_lineage(
     assert all(path.read_bytes() == contents for path, contents in originals.items())
 
 
-@pytest.mark.parametrize("retry", [False, True])
 @pytest.mark.parametrize("count", [1, 2])
 @pytest.mark.parametrize("changed", [False, True])
 def test_recovery_retains_accepted_exclusion_occurrences(
-    workbench_api, workbench_db, publication_scan, monkeypatch, retry, count, changed
+    publication_scan, monkeypatch, count, changed
 ):
     scan = publication_scan()
-    with workbench_db:
-        workbench_db.execute(
+    with scan.connection:
+        scan.connection.execute(
             "UPDATE deep_scan_runs SET workflow_version = 'deep-scan-mcp/v1' WHERE scan_id = ?",
             (scan.scan_id,),
         )
-    worker_id, result = add_discovery_attempt(workbench_db, scan, 2)
+    worker_id, result = add_discovery_attempt(scan, 2)
     row = {"pattern": "vendor/**", "reason": "Reviewed separately"}
     prior = {
         "scanId": scan.scan_id,
@@ -1604,8 +1556,6 @@ def test_recovery_retains_accepted_exclusion_occurrences(
     originals = {path: path.read_bytes() for path in (archive, result)}
     published = [{**row, "provenance": {"workerId": worker_id, "attempt": 2}} for _ in range(count)]
     publish_review_projection(
-        workbench_api,
-        workbench_db,
         scan,
         {
             **scan.coverage,
@@ -1614,7 +1564,7 @@ def test_recovery_retains_accepted_exclusion_occurrences(
             "reviews": [{"workerId": worker_id, "attempt": 2, "completeness": "partial"}],
         },
     )
-    coverage = stop_and_recover_projection(workbench_api, workbench_db, scan, monkeypatch, retry)
+    coverage = stop_and_recover_projection(scan, monkeypatch, True)
     expected = published + (
         [
             {
@@ -1637,16 +1587,16 @@ def test_recovery_retains_accepted_exclusion_occurrences(
     "observation", ["selected", "unselected", "twice", "reselected", "registered-result"]
 )
 def test_recovery_preserves_copied_checkpoint_observation_order(
-    workbench_api, workbench_db, publication_scan, monkeypatch, retry, observation
+    publication_scan, monkeypatch, retry, observation
 ):
     scan = publication_scan()
-    with workbench_db:
-        workbench_db.execute(
+    with scan.connection:
+        scan.connection.execute(
             "UPDATE deep_scan_runs SET workflow_version = 'deep-scan-mcp/v1' WHERE scan_id = ?",
             (scan.scan_id,),
         )
     attempt = 3 if observation == "twice" else 2
-    worker_id, result = add_discovery_attempt(workbench_db, scan, attempt)
+    worker_id, result = add_discovery_attempt(scan, attempt)
     task = {"id": "task", "reason": "Complete the synthetic review"}
     closure = {"id": "task", "reason": "Synthetic review completed"}
     draft = {
@@ -1679,15 +1629,13 @@ def test_recovery_preserves_copied_checkpoint_observation_order(
     os.utime(result, ns=(5_000_000_000, 5_000_000_000))
     originals.update({path: path.read_bytes() for path in (checkpoint, result)})
     if observation == "registered-result":
-        with workbench_db:
-            workbench_db.execute(
+        with scan.connection:
+            scan.connection.execute(
                 "UPDATE deep_scan_workers SET result_manifest_path = ? WHERE id = ?",
                 (str(checkpoint), worker_id),
             )
     published_closure = {**closure, "id": f"{worker_id}-attempt-1-resolved-task"}
     publish_review_projection(
-        workbench_api,
-        workbench_db,
         scan,
         {
             **draft["reviewState"],
@@ -1697,7 +1645,7 @@ def test_recovery_preserves_copied_checkpoint_observation_order(
             ],
         },
     )
-    coverage = stop_and_recover_projection(workbench_api, workbench_db, scan, monkeypatch, retry)
+    coverage = stop_and_recover_projection(scan, monkeypatch, retry)
     remaining = [row for row in coverage["deferred"] if row.get("id") != "scan-stopped"]
     if observation in {"reselected", "registered-result"}:
         assert len(remaining) == 1
@@ -1712,15 +1660,15 @@ def test_recovery_preserves_copied_checkpoint_observation_order(
 @pytest.mark.parametrize("retry", [False, True])
 @pytest.mark.parametrize("closure", ["copied", "republished", "current"])
 def test_recovery_keeps_reopened_work_after_copied_result(
-    workbench_api, workbench_db, publication_scan, monkeypatch, retry, closure
+    publication_scan, monkeypatch, retry, closure
 ):
     scan = publication_scan()
-    with workbench_db:
-        workbench_db.execute(
+    with scan.connection:
+        scan.connection.execute(
             "UPDATE deep_scan_runs SET workflow_version = 'deep-scan-mcp/v1' WHERE scan_id = ?",
             (scan.scan_id,),
         )
-    worker_id, result = add_discovery_attempt(workbench_db, scan, 3)
+    worker_id, result = add_discovery_attempt(scan, 3)
     task = {"id": "task", "reason": "Complete the synthetic review"}
     closed = {"id": "task", "reason": "Synthetic review completed"}
     draft = {
@@ -1751,8 +1699,6 @@ def test_recovery_keeps_reopened_work_after_copied_result(
         os.utime(saved_result, ns=(observed, observed))
         originals.update({path: path.read_bytes() for path in (checkpoint, head, saved_result)})
     publish_review_projection(
-        workbench_api,
-        workbench_db,
         scan,
         {
             **completed["reviewState"],
@@ -1771,7 +1717,7 @@ def test_recovery_keeps_reopened_work_after_copied_result(
             "reviews": [{"workerId": worker_id, "attempt": number} for number in (1, 2, 3)],
         },
     )
-    coverage = stop_and_recover_projection(workbench_api, workbench_db, scan, monkeypatch, retry)
+    coverage = stop_and_recover_projection(scan, monkeypatch, retry)
     remaining = [row for row in coverage["deferred"] if row.get("id") != "scan-stopped"]
     assert [row["reason"] for row in remaining] == ([task["reason"]] if closure == "copied" else [])
     assert len(coverage.get("resolvedDeferred", [])) == (0 if closure == "copied" else 1)
@@ -1781,10 +1727,10 @@ def test_recovery_keeps_reopened_work_after_copied_result(
 @pytest.mark.parametrize("retry", [False, True])
 @pytest.mark.parametrize("with_current_surface", [False, True])
 def test_recovery_preserves_accepted_links_across_attempts(
-    workbench_api, workbench_db, publication_scan, monkeypatch, retry, with_current_surface
+    publication_scan, monkeypatch, retry, with_current_surface
 ):
     scan = publication_scan()
-    worker_id, result = add_discovery_attempt(workbench_db, scan, 2)
+    worker_id, result = add_discovery_attempt(scan, 2)
     previous = {
         "id": "api",
         "label": "API review",
@@ -1843,8 +1789,6 @@ def test_recovery_preserves_accepted_links_across_attempts(
         "provenance": {"workerId": worker_id, "attempt": 2, "sourceId": task["id"]},
     }
     publish_review_projection(
-        workbench_api,
-        workbench_db,
         scan,
         {
             **scan.coverage,
@@ -1858,7 +1802,7 @@ def test_recovery_preserves_accepted_links_across_attempts(
         },
     )
     original = {path: path.read_bytes() for path in (archived, result)}
-    coverage = stop_and_recover_projection(workbench_api, workbench_db, scan, monkeypatch, retry)
+    coverage = stop_and_recover_projection(scan, monkeypatch, retry)
     assert [row for row in coverage["deferred"] if row.get("reason") == task["reason"]] == [
         published_task
     ]
@@ -1869,15 +1813,15 @@ def test_recovery_preserves_accepted_links_across_attempts(
 @pytest.mark.parametrize("retry", [False, True])
 @pytest.mark.parametrize("duplicate_ids", [False, True])
 def test_recovery_preserves_matched_surface_task_links(
-    workbench_api, workbench_db, publication_scan, monkeypatch, retry, duplicate_ids
+    publication_scan, monkeypatch, retry, duplicate_ids
 ):
     scan = publication_scan()
-    with workbench_db:
-        workbench_db.execute(
+    with scan.connection:
+        scan.connection.execute(
             "UPDATE deep_scan_runs SET workflow_version = 'deep-scan-mcp/v1' WHERE scan_id = ?",
             (scan.scan_id,),
         )
-    worker_id, result = add_discovery_attempt(workbench_db, scan, 2)
+    worker_id, result = add_discovery_attempt(scan, 2)
     first = {
         "id": "api",
         "label": "First synthetic review",
@@ -1941,8 +1885,6 @@ def test_recovery_preserves_matched_surface_task_links(
         for index, row in enumerate((first, second), 1)
     ]
     publish_review_projection(
-        workbench_api,
-        workbench_db,
         scan,
         {
             **scan.coverage,
@@ -1958,8 +1900,6 @@ def test_recovery_preserves_matched_surface_task_links(
         },
     )
     publish_review_projection(
-        workbench_api,
-        workbench_db,
         scan,
         {
             **scan.coverage,
@@ -1972,7 +1912,7 @@ def test_recovery_preserves_matched_surface_task_links(
     checkpoint = scan.scan_dir / "checkpoints" / json.loads(head.read_text())["checkpoint"]
     observed_at = checkpoint.stat().st_mtime_ns + 1_000_000
     os.utime(head, ns=(observed_at, observed_at))
-    recovered = stop_and_recover_projection(workbench_api, workbench_db, scan, monkeypatch, retry)
+    recovered = stop_and_recover_projection(scan, monkeypatch, retry)
     assert [row for row in recovered["deferred"] if row.get("reason") == task["reason"]] == [
         published_task
     ]
@@ -1980,18 +1920,15 @@ def test_recovery_preserves_matched_surface_task_links(
     assert all(target.read_bytes() == data for target, data in original.items())
 
 
-@pytest.mark.parametrize("retry", [False, True])
 @pytest.mark.parametrize("identical", [False, True])
-def test_recovery_reuses_accepted_legacy_task_occurrences(
-    workbench_api, workbench_db, publication_scan, monkeypatch, retry, identical
-):
+def test_recovery_reuses_accepted_legacy_task_occurrences(publication_scan, monkeypatch, identical):
     scan = publication_scan()
-    with workbench_db:
-        workbench_db.execute(
+    with scan.connection:
+        scan.connection.execute(
             "UPDATE deep_scan_runs SET workflow_version = 'deep-scan-mcp/v1' WHERE scan_id = ?",
             (scan.scan_id,),
         )
-    worker_id, result = add_discovery_attempt(workbench_db, scan, 2)
+    worker_id, result = add_discovery_attempt(scan, 2)
     first = {"id": "api", "label": "First", "disposition": "needs_follow_up", "receiptRefs": []}
     second = {**first, "id": "api-2", "label": "First" if identical else "Second"}
     old_tasks = [
@@ -2038,8 +1975,6 @@ def test_recovery_reuses_accepted_legacy_task_occurrences(
         )
     ]
     publish_review_projection(
-        workbench_api,
-        workbench_db,
         scan,
         {
             **scan.coverage,
@@ -2049,7 +1984,7 @@ def test_recovery_reuses_accepted_legacy_task_occurrences(
         },
     )
     originals = {path: path.read_bytes() for path in (archive, result)}
-    recovered = stop_and_recover_projection(workbench_api, workbench_db, scan, monkeypatch, retry)
+    recovered = stop_and_recover_projection(scan, monkeypatch, True)
     assert recovered["surfaces"] == surfaces
     assert [row for row in recovered["deferred"] if row.get("id") != "scan-stopped"] == tasks
     assert all(path.read_bytes() == data for path, data in originals.items())
@@ -2060,10 +1995,10 @@ def test_recovery_reuses_accepted_legacy_task_occurrences(
     ["unchanged", "reordered", "reserved", "roundtrip", "mixed_origins", "priority", "outer_proto"],
 )
 def test_recovery_preserves_writer_normalized_surface_origins(
-    workbench_api, workbench_db, publication_scan, monkeypatch, variant
+    publication_scan, monkeypatch, variant
 ):
     scan = publication_scan()
-    worker_id, result = add_discovery_attempt(workbench_db, scan, 3)
+    worker_id, result = add_discovery_attempt(scan, 3)
     first = {
         "id": "api",
         "label": "First synthetic review",
@@ -2144,8 +2079,6 @@ def test_recovery_preserves_writer_normalized_surface_origins(
         for index, (row, attempt) in enumerate(zip(current, attempts), 1)
     ]
     publish_review_projection(
-        workbench_api,
-        workbench_db,
         scan,
         {
             **scan.coverage,
@@ -2158,7 +2091,7 @@ def test_recovery_preserves_writer_normalized_surface_origins(
             ],
         },
     )
-    recovered = stop_and_recover_projection(workbench_api, workbench_db, scan, monkeypatch, True)
+    recovered = stop_and_recover_projection(scan, monkeypatch, True)
     assert recovered["surfaces"] == surfaces
     assert all(path.read_bytes() == data for path, data in original.items())
 

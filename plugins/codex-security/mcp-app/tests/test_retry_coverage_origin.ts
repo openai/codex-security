@@ -11,30 +11,16 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { importSource } from "./import-module.ts";
 import {
+  workerHistoryRuntime,
   workerHistoryFixture,
   workerDraft,
   reviewDraft,
   scanId,
 } from "./scan-draft-fixture.ts";
 
-const { readAcceptedDiscovery } = await importSource(
-  fileURLToPath(
-    new URL("../src/deep-scan/artifact-validation.ts", import.meta.url),
-  ),
-);
-const {
-  recordCodexSecurityWorkerScanDraft,
-  readArchivedWorkerCheckpoints,
-  parseScanDraft,
-} = await importSource(
-  fileURLToPath(new URL("../src/artifact-scan-draft.ts", import.meta.url)),
-);
-const { archiveDirectory, createDeepScanArtifacts } = await importSource(
-  fileURLToPath(new URL("../src/deep-scan/artifacts.ts", import.meta.url)),
-);
+const { parseScanDraft, readArchivedWorkerCheckpoints, readAcceptedDiscovery } =
+  await workerHistoryRuntime();
 
 test("three actual cumulative worker attempts retain original coverage ownership", async (t) => {
   const f = await workerHistoryFixture(t, 3);
@@ -321,11 +307,7 @@ for (const field of ["surfaces", "deferred"] as const) {
       const checkpointPath = path.join(directory, "saved.json");
       await writeFile(checkpointPath, checkpoint);
 
-      const accepted = await readAcceptedDiscovery(
-        createDeepScanArtifacts(f.scanRoot),
-        f.worker,
-        scanId,
-      );
+      const accepted = await f.readAccepted();
       assert.deepEqual(
         accepted.coverage[field].map(
           (row: { provenance: { sourceId?: string } }) =>
@@ -647,8 +629,7 @@ test("current typed checkpoint receipt aliases retain one source observation", a
     path.join(f.output, surface.receiptRefs[0]!),
     "Synthetic evidence",
   );
-  await recordCodexSecurityWorkerScanDraft(
-    f.workerContext,
+  await f.record(
     workerDraft([], {
       complete: false,
       reviewState: {
@@ -676,11 +657,7 @@ test("current typed checkpoint receipt aliases retain one source observation", a
     }),
   );
   await writeFile(f.resultPath, current);
-  const { coverage } = await readAcceptedDiscovery(
-    createDeepScanArtifacts(f.scanRoot),
-    f.worker,
-    scanId,
-  );
+  const { coverage } = await f.readAccepted();
   assert.equal(coverage.surfaces.length, 1);
   assert.equal(coverage.surfaces[0].provenance.attempt, 1);
   assert.equal(coverage.surfaces[0].provenance.sourceId, undefined);
@@ -726,11 +703,7 @@ for (const changedReceipt of [false, true]) {
     const archived = path.join(archive, "result.json");
     await writeFile(archived, old);
     await writeFile(f.resultPath, current);
-    const { coverage } = await readAcceptedDiscovery(
-      createDeepScanArtifacts(f.scanRoot),
-      f.worker,
-      scanId,
-    );
+    const { coverage } = await f.readAccepted();
     assert.equal(coverage.surfaces.length, changedReceipt ? 2 : 1);
     assert.equal(
       coverage.surfaces[0].provenance.attempt,
@@ -772,11 +745,7 @@ for (const currentId of [undefined, "different-review"]) {
     );
     await writeFile(path.join(archive, "result.json"), old);
     await writeFile(f.resultPath, current);
-    const { coverage } = await readAcceptedDiscovery(
-      createDeepScanArtifacts(f.scanRoot),
-      f.worker,
-      scanId,
-    );
+    const { coverage } = await f.readAccepted();
     assert.deepEqual(
       coverage.deferred.map(
         (row: { provenance: { attempt: number; sourceId?: string } }) => [
@@ -839,11 +808,7 @@ for (const [identical, contracted] of [
     });
     await writeFile(path.join(archive, "result.json"), old);
     await writeFile(f.resultPath, current);
-    const { coverage } = await readAcceptedDiscovery(
-      createDeepScanArtifacts(f.scanRoot),
-      f.worker,
-      scanId,
-    );
+    const { coverage } = await f.readAccepted();
     assert.deepEqual(
       coverage.surfaces.map(
         (row: { provenance: { sourceId: string; attempt: number } }) => [
@@ -891,8 +856,7 @@ for (const shadow of [
       local = "artifacts/local.txt";
     await mkdir(path.join(f.scanRoot, "artifacts"), { recursive: true });
     await writeFile(path.join(f.scanRoot, shared), "Scan-owned evidence");
-    await recordCodexSecurityWorkerScanDraft(
-      f.workerContext,
+    await f.record(
       workerDraft([], {
         complete: false,
         reviewState: {
@@ -943,11 +907,7 @@ for (const shadow of [
         return [file, await readFile(file)] as const;
       }),
     );
-    const { coverage } = await readAcceptedDiscovery(
-      createDeepScanArtifacts(f.scanRoot),
-      f.worker,
-      scanId,
-    );
+    const { coverage } = await f.readAccepted();
     assert.equal(coverage.surfaces.length, 1);
     assert.equal(
       coverage.surfaces[0].disposition,
@@ -1008,15 +968,13 @@ for (const [field, change] of [
       change === "checkpoint" || change === "checkpoint-only-names";
     if (checkpoint) {
       if (change === "checkpoint-only-names")
-        await recordCodexSecurityWorkerScanDraft(
-          f.workerContext,
+        await f.record(
           workerDraft([], {
             complete: false,
             reviewState: { ...coverage, [field]: [alpha] },
           }),
         );
-      await recordCodexSecurityWorkerScanDraft(
-        f.workerContext,
+      await f.record(
         workerDraft([], {
           complete: false,
           reviewState: { ...coverage, [field]: [beta, alpha] },
@@ -1045,7 +1003,7 @@ for (const [field, change] of [
     );
     if (checkpoint) await utimes(f.resultPath, 200, 200);
     const baseline = await readAcceptedDiscovery(
-      createDeepScanArtifacts(f.scanRoot),
+      f.artifacts,
       { ...f.worker, attempt: 2 },
       scanId,
     );
@@ -1068,7 +1026,7 @@ for (const [field, change] of [
             ],
     );
     const second = path.join(f.workerRoot, "attempts/attempt-02");
-    await archiveDirectory(f.output, second);
+    await f.archive(second);
     await mkdir(f.output, { recursive: true });
     const current =
       change === "anonymous"
@@ -1102,11 +1060,7 @@ for (const [field, change] of [
     const originals = await Promise.all(
       paths.map((file) => readFile(file, "utf8")),
     );
-    const accepted = await readAcceptedDiscovery(
-      createDeepScanArtifacts(f.scanRoot),
-      f.worker,
-      scanId,
-    );
+    const accepted = await f.readAccepted();
     const expected =
       change === "anonymous"
         ? [["alpha", 1]]
@@ -1138,13 +1092,9 @@ for (const history of ["removed", "invalid", "none"]) {
     const f = await workerHistoryFixture(t, 2);
     const state = { surfaces: [], explicitExclusions: [], deferred: [] };
     if (history !== "none") {
-      await recordCodexSecurityWorkerScanDraft(
-        f.workerContext,
-        workerDraft([], { complete: false, reviewState: state }),
-      );
+      await f.record(workerDraft([], { complete: false, reviewState: state }));
     }
-    await recordCodexSecurityWorkerScanDraft(
-      f.workerContext,
+    await f.record(
       workerDraft([], {
         complete: false,
         reviewState: {
@@ -1176,7 +1126,7 @@ for (const history of ["removed", "invalid", "none"]) {
       }),
     );
     const accepted = await readAcceptedDiscovery(
-      createDeepScanArtifacts(f.scanRoot),
+      f.artifacts,
       f.worker,
       scanId,
       {},
@@ -1190,14 +1140,7 @@ for (const history of ["removed", "invalid", "none"]) {
       ["task"],
     );
     if (history !== "none") {
-      await assert.rejects(
-        readAcceptedDiscovery(
-          createDeepScanArtifacts(f.scanRoot),
-          f.worker,
-          scanId,
-        ),
-        /names no saved generic deferral/,
-      );
+      await assert.rejects(f.readAccepted(), /names no saved generic deferral/);
     }
     assert.equal(await readFile(f.resultPath, "utf8"), result);
     for (const [file, original] of saved)
@@ -1270,8 +1213,7 @@ for (const copies of [1, 2]) {
     test(`retry keeps checkpoint chronology: ${observation}, copies=${copies}`, async (t) => {
       const f = await workerHistoryFixture(t, copies + 1);
       const state = { surfaces: [], explicitExclusions: [], deferred: [] };
-      await recordCodexSecurityWorkerScanDraft(
-        f.workerContext,
+      await f.record(
         workerDraft([], {
           complete: false,
           reviewState: {
@@ -1318,11 +1260,7 @@ for (const copies of [1, 2]) {
       if (observation === "copied-unselected") await rm(headPath);
       if (observation === "reselected") await utimes(headPath, 5, 5);
       const checkpointBytes = await readFile(checkpoint);
-      const { coverage, result: acceptedResult } = await readAcceptedDiscovery(
-        createDeepScanArtifacts(f.scanRoot),
-        f.worker,
-        scanId,
-      );
+      const { coverage, result: acceptedResult } = await f.readAccepted();
       const pending = observation === "reselected";
       assert.equal(coverage.deferred.length, pending ? 1 : 0);
       assert.equal((coverage.resolvedDeferred ?? []).length, pending ? 0 : 1);
@@ -1515,8 +1453,7 @@ for (const [reservedSuffix, completed, reversed, roundtrip] of [
       disposition: "no_issue_found",
     }));
     if (reversed) current.reverse();
-    await recordCodexSecurityWorkerScanDraft(
-      f.workerContext,
+    await f.record(
       workerDraft([], {
         complete: true,
         reviewState: {
@@ -1534,7 +1471,7 @@ for (const [reservedSuffix, completed, reversed, roundtrip] of [
     const files = [archived, f.resultPath];
     if (roundtrip) {
       const second = path.join(f.workerRoot, "attempts/attempt-2");
-      await archiveDirectory(f.output, second);
+      await f.archive(second);
       files.push(path.join(second, "result.json"));
       await writeFile(
         f.resultPath,
@@ -1551,13 +1488,7 @@ for (const [reservedSuffix, completed, reversed, roundtrip] of [
       );
     }
     const original = await Promise.all(files.map((file) => readFile(file)));
-    const accepted = (
-      await readAcceptedDiscovery(
-        createDeepScanArtifacts(f.scanRoot),
-        f.worker,
-        scanId,
-      )
-    ).coverage;
+    const accepted = (await f.readAccepted()).coverage;
     assert.equal(accepted.surfaces.length, surfaces.length);
     assert.deepEqual(
       accepted.surfaces.map((surface: { label: string }) => surface.label),
@@ -1623,7 +1554,7 @@ test("typed retry keeps named occurrence priority beside an older anonymous surf
     receiptRefs: [],
   };
   const named = { ...anonymous, id: "api" };
-  const artifacts = createDeepScanArtifacts(f.scanRoot);
+  const artifacts = f.artifacts;
   const files: string[] = [];
   for (const attempt of [1, 2]) {
     await mkdir(f.output, { recursive: true });
@@ -1650,12 +1581,11 @@ test("typed retry keeps named occurrence priority beside an older anonymous surf
       attempt === 1 ? [1] : [1, 2, 2],
     );
     const archived = path.join(f.workerRoot, "attempts", `attempt-${attempt}`);
-    await archiveDirectory(f.output, archived);
+    await f.archive(archived);
     files.push(path.join(archived, "result.json"));
   }
   await mkdir(f.output, { recursive: true });
-  await recordCodexSecurityWorkerScanDraft(
-    f.workerContext,
+  await f.record(
     workerDraft([], {
       complete: true,
       reviewState: {

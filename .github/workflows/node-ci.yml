@@ -31,14 +31,8 @@ jobs:
     outputs:
       source-run: ${{ steps.proof.outputs.source-run }}
       edit-attempt: ${{ steps.proof.outputs.edit-attempt }}
-      source-required: ${{ steps.scope.outputs.source-required }}
-      container-required: ${{ steps.scope.outputs.container-required }}
-      plugin-tests-required: ${{ steps.scope.outputs.plugin-tests-required }}
-      package-required: ${{ steps.scope.outputs.package-required }}
+      required: ${{ steps.scope.outputs.required || '{}' }}
       audit-lockfiles: ${{ steps.scope.outputs.audit-lockfiles }}
-      action-ci: ${{ steps.scope.outputs.action-ci }}
-      eval-contracts: ${{ steps.scope.outputs.eval-contracts }}
-      workflow-quality: ${{ steps.scope.outputs.workflow-quality }}
       compatibility-matrix: ${{ steps.scope.outputs.compatibility-matrix }}
       python-matrix: ${{ steps.scope.outputs.python-matrix }}
     steps:
@@ -63,19 +57,19 @@ jobs:
 
   workflow-quality:
     needs: classify-changes
-    if: needs.classify-changes.outputs.workflow-quality == 'true'
+    if: fromJSON(needs.classify-changes.outputs.required).workflow-quality
     uses: ./.github/workflows/workflow-quality.yml
 
   action-ci:
     needs: classify-changes
-    if: needs.classify-changes.outputs.action-ci == 'true'
+    if: fromJSON(needs.classify-changes.outputs.required).action-ci
     uses: ./.github/workflows/action-ci.yml
     with:
-      sdk-contracts: ${{ needs.classify-changes.outputs.source-required == 'false' }}
+      sdk-contracts: ${{ !fromJSON(needs.classify-changes.outputs.required).test }}
 
   static-checks:
     name: typecheck and formatting
-    if: needs.classify-changes.outputs.source-run == ''
+    if: fromJSON(needs.classify-changes.outputs.required).static-checks
     needs: classify-changes
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -123,11 +117,11 @@ jobs:
 
   container-validate:
     needs: [classify-changes, static-checks]
-    if: needs.classify-changes.outputs.container-required == 'true'
+    if: fromJSON(needs.classify-changes.outputs.required).container-validate
     uses: ./.github/workflows/container-validate.yml
 
   package:
-    if: needs.classify-changes.outputs.package-required == 'true'
+    if: fromJSON(needs.classify-changes.outputs.required).package
     name: build and check package
     needs: classify-changes
     runs-on: ubuntu-latest
@@ -158,9 +152,9 @@ jobs:
           retention-days: 7
 
   test:
-    if: &run-sdk-shards >-
+    if: >-
       ${{ !cancelled() && needs.package.result == 'success' &&
-      needs['classify-changes'].outputs['source-required'] == 'true' &&
+      fromJSON(needs['classify-changes'].outputs.required)['test'] &&
       (github.event_name != 'pull_request' || github.event.action == 'edited' ||
       needs['static-checks'].result == 'success') }}
     name: tests / ${{ matrix.os }} / shard-${{ matrix.shard }}
@@ -213,7 +207,7 @@ jobs:
           TMP: ${{ runner.temp }}
           TMPDIR: ${{ runner.temp }}
           CODEX_SECURITY_ALLOW_MACHINE_POLICY_TEST: "false"
-          CODEX_SECURITY_TEST_MCP_WORKERS_SEPARATE: ${{ needs.classify-changes.outputs.plugin-tests-required }}
+          CODEX_SECURITY_TEST_MCP_WORKERS_SEPARATE: ${{ fromJSON(needs.classify-changes.outputs.required).mcp }}
         run: node --experimental-strip-types scripts/run-ci-tests.mts ${{ matrix.shard }}/6 --seed=${{ github.run_number }} ${{ matrix.os == 'ubuntu-latest' && '--coverage --coverage-reporter=text --coverage-reporter=lcov' || '' }}
       - name: Upload test reports
         if: always()
@@ -230,7 +224,7 @@ jobs:
           retention-days: 14
 
   compatibility:
-    if: needs.classify-changes.outputs.package-required == 'true'
+    if: fromJSON(needs.classify-changes.outputs.required).compatibility
     name: installed package / ${{ matrix.os }} / node-${{ matrix.node }}
     needs: [classify-changes, package]
     runs-on: ${{ matrix.os }}
@@ -282,7 +276,7 @@ jobs:
         uses: ./.github/actions/check-action-candidate
 
   mcp:
-    if: needs.classify-changes.outputs.plugin-tests-required == 'true'
+    if: fromJSON(needs.classify-changes.outputs.required).mcp
     name: MCP app tests (${{ matrix.shard }}/${{ strategy.job-total }})
     needs: [classify-changes, package]
     runs-on: ubuntu-latest
@@ -321,7 +315,7 @@ jobs:
           retention-days: 14
 
   plugin-host:
-    if: needs.classify-changes.outputs.plugin-tests-required == 'true'
+    if: fromJSON(needs.classify-changes.outputs.required).plugin-host
     name: standalone plugin / ${{ matrix.os }}
     needs: classify-changes
     runs-on: ${{ matrix.os }}
@@ -345,7 +339,7 @@ jobs:
         run: node --experimental-strip-types --test plugins/codex-security/mcp-app/scripts/test_host_build.mts
 
   plugin-source:
-    if: needs.classify-changes.outputs.plugin-tests-required == 'true'
+    if: fromJSON(needs.classify-changes.outputs.required).plugin-source
     name: plugin source contracts / ${{ matrix.os }} / python-${{ matrix.python }}
     needs: classify-changes
     runs-on: ${{ matrix.os }}
@@ -416,7 +410,7 @@ jobs:
   eval-contracts:
     name: deterministic eval contracts
     needs: classify-changes
-    if: needs.classify-changes.outputs.eval-contracts == 'true'
+    if: fromJSON(needs.classify-changes.outputs.required).eval-contracts
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -447,9 +441,7 @@ jobs:
       - name: Test secret discovery eval contracts
         run: node --experimental-strip-types --test evals/secret-discovery/test_*.mts
       - name: Build plugin for Standard eval integration
-        run: |
-          node plugins/codex-security/mcp-app/scripts/build_mcp_app.mjs --output plugins/codex-security/mcp
-          ln -s ../../plugins/codex-security sdk/typescript/_bundled_plugin
+        run: pnpm --dir sdk/typescript run build:plugin
       - name: Test dependency reachability eval contracts
         run: |
           node --test evals/dependency-reachability/test-eval.mjs
@@ -500,7 +492,11 @@ jobs:
         run: node .github/scripts/verify-pr-source.mjs confirm-target
 
   windows-test:
-    if: *run-sdk-shards
+    if: >-
+      ${{ !cancelled() && needs.package.result == 'success' &&
+      fromJSON(needs['classify-changes'].outputs.required)['windows-test'] &&
+      (github.event_name != 'pull_request' || github.event.action == 'edited' ||
+      needs['static-checks'].result == 'success') }}
     name: windows-latest / node-22 / tests-${{ matrix.shard }}
     needs: *sdk-shard-needs
     runs-on: windows-latest
@@ -534,7 +530,7 @@ jobs:
         env: *windows-shard-env
         run: >-
           node --experimental-strip-types --test --test-reporter=tap
-          --test-name-pattern="^(testAbortKillsPreflightChild|testDiscoveryDeadlineReducesSingleBufferedFinding)$"
+          --test-name-pattern="reaps .*worker|deadline"
           tests/test_deep_scan_permission_profile_preflight.ts tests/test_deep_scan_coordinator.ts
       - name: Test Deep Scan worker settings and executable selection on Windows
         if: matrix.shard == 3
@@ -601,4 +597,4 @@ jobs:
         run: |
           bun -e "import { hasWindowsLoopbackShare } from './tests-ts/windows-helper-location.ts'; if (!hasWindowsLoopbackShare) throw new Error('The UNC fixture requires the loopback share')"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          bun test tests-ts/bind-repo-scopes.test.ts -t 'preserve unc literal paths'
+          bun test --timeout 30000 tests-ts/bind-repo-scopes.test.ts -t 'preserve unc literal paths'

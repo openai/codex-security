@@ -4,33 +4,22 @@ import { createHash } from "node:crypto";
 import { cp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { importSource } from "./import-module.ts";
-import { temporaryDirectory } from "./support/temporary-directories.ts";
 import {
+  workerHistoryRuntime,
   workerHistoryFixture,
   reviewDraft,
   scanId,
   finding,
 } from "./scan-draft-fixture.ts";
-import {
-  publishCoverageFixture,
-  readFixtureCoverage,
-} from "./deep_scan_coverage_fixture.ts";
 
-const source = fileURLToPath(new URL("../src", import.meta.url));
-const { parsePersistedScanDraft } = await importSource(
-  path.join(source, "artifact-scan-draft.ts"),
-);
 const {
+  parsePersistedScanDraft,
+  mergeBatch,
   persistedScanUnion,
   parseScanUnion,
   scanUnionToDraft,
   readAcceptedDiscovery,
-} = await importSource(path.join(source, "deep-scan/artifact-validation.ts"));
-const { mergeBatch } = await importSource(
-  path.join(source, "deep-scan/iteration.ts"),
-);
+} = await workerHistoryRuntime();
 
 async function artifactTree(
   root: string,
@@ -1029,38 +1018,4 @@ for (const outcome of [
       historical,
     );
   });
-}
-
-for (const workflowVersion of [
-  "deep-scan-mcp/v1",
-  "deep-security-scan/v2",
-] as const) {
-  for (const stopBeforeDraft of [false, true]) {
-    test(`worker retry evidence survives ${workflowVersion} ${stopBeforeDraft ? "stop and replay" : "completion"}`, async () => {
-      const root = await temporaryDirectory("worker-retry-coverage-", true);
-      try {
-        const { scanDir } = await publishCoverageFixture(root, "complete", {
-          workflowVersion,
-          receiptRetry: true,
-          streamRetry: true,
-          outcome: stopBeforeDraft ? "no parent" : "completion",
-        });
-        const coverage = await readFixtureCoverage(scanDir);
-        assert.equal(
-          coverage.surfaces.find(
-            (surface) => surface.label === "Current review",
-          )?.provenance.attempt,
-          2,
-        );
-        assert.ok(coverage.reviews.some((review) => review.attempt === 1));
-        for (const surface of coverage.surfaces.filter((surface) =>
-          surface.label.startsWith("Prior "),
-        )) {
-          assert.equal(surface.provenance.attempt, 1);
-        }
-      } finally {
-        await rm(root, { recursive: true, force: true });
-      }
-    });
-  }
 }

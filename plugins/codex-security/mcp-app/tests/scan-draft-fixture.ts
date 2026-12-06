@@ -73,17 +73,22 @@ export function reviewDraft<Finding extends Record<string, unknown>>(
 function loadHistoryRuntime() {
   return importModule({
     stdin: {
-      contents: `export { recordCodexSecurityWorkerScanDraft } from "./artifact-scan-draft.ts";
+      contents: `export { recordCodexSecurityWorkerScanDraft, parsePersistedScanDraft, parseScanDraft, readArchivedWorkerCheckpoints } from "./artifact-scan-draft.ts";
         export { archiveDirectory, createDeepScanArtifacts } from "./deep-scan/artifacts.ts";
-        export { readAcceptedDiscovery, validateDiscoveryArtifacts } from "./deep-scan/artifact-validation.ts";`,
+        export { mergeBatch } from "./deep-scan/iteration.ts";
+        export { persistedScanUnion, parseScanUnion, scanUnionToDraft, readAcceptedDiscovery, validateDiscoveryArtifacts } from "./deep-scan/artifact-validation.ts";`,
       resolveDir: path.join(import.meta.dirname, "../src"),
     },
   });
 }
 let historyRuntime: ReturnType<typeof loadHistoryRuntime> | undefined;
 
+export function workerHistoryRuntime() {
+  return (historyRuntime ??= loadHistoryRuntime());
+}
+
 export async function workerHistoryFixture(t: TestContext, attempt: number) {
-  const runtime = await (historyRuntime ??= loadHistoryRuntime());
+  const runtime = await workerHistoryRuntime();
   const root = await temporaryDirectory("worker-history-", true);
   t.after(() => rm(root, { recursive: true, force: true }));
   const scanRoot = path.join(root, "scan");
