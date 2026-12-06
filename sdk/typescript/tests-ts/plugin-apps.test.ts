@@ -9,9 +9,10 @@ test("hosted connectors are optional and security access uses the plugin MCP ser
   ) as {
     apps: Record<string, { id: string; required?: boolean }>;
   };
-  expect(apps["codex-security-cloud"]?.id).toBe(
-    "connector_openai_defense_factory",
-  );
+  expect(apps["codex-security-cloud"]).toMatchObject({
+    id: "connector_openai_defense_factory",
+    category: "Code Hosting & Security Findings",
+  });
   expect(apps).not.toHaveProperty("codex-security-access");
   for (const app of Object.values(apps)) {
     expect(app.required).toBe(false);
