@@ -15,7 +15,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
-import { PassThrough } from "node:stream";
+import { PassThrough, Readable, Writable } from "node:stream";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { createCliTest } from "./support/cli-run.js";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
@@ -25,6 +25,7 @@ import {
   readThreatModelPath,
   runArtifactExport,
   runArtifactHelper,
+  writeArtifactOutput,
   writeThreatModel,
 } from "../src/artifact-export.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
@@ -46,6 +47,70 @@ const caseInsensitiveVolume = await stat(join(caseProbe, "REPORTS")).then(
 await rm(caseProbe, { recursive: true, force: true });
 
 describe("offline artifact export", () => {
+  const scanDir = join(PLUGIN_ROOT, "examples", "completed-scan");
+  const json = { format: "json", output: "-" } as const;
+
+  test("reports a stdout failure while the exporter is waiting for the next chunk", async () => {
+    const gate = Promise.withResolvers<void>();
+    async function* produce() {
+      yield Buffer.from("A");
+      await gate.promise;
+    }
+    const error = new Error("destination closed");
+    const output = new Writable({
+      write(_chunk, _encoding, callback) {
+        setImmediate(() => callback(error));
+      },
+    });
+    // Release the stalled read on the next turn even if the writer never rejects.
+    output.once("error", () => setImmediate(gate.resolve));
+    try {
+      const writing = writeArtifactOutput(output, Readable.from(produce()));
+      await expect(Promise.race([writing, gate.promise])).rejects.toBe(error);
+    } finally {
+      gate.resolve();
+      output.destroy();
+    }
+  });
+
+  test.each([undefined, new Error("late write failure")])(
+    "cancels directory JSON stdout before a pending write reports %s",
+    async (error) => {
+      const controller = new AbortController();
+      let settleWrite!: (error?: Error | null) => void;
+      const output = new Writable({
+        write(_chunk, _encoding, callback) {
+          settleWrite = callback;
+          controller.abort();
+        },
+      });
+      const args = { scanDir, ...json, signal: controller.signal };
+      await expect(runArtifactExport(args, output)).rejects.toMatchObject({
+        name: "AbortError",
+      });
+      expect(output.destroyed).toBe(false);
+      settleWrite(error);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(output.listenerCount("error")).toBe(0);
+      output.destroy();
+    },
+  );
+
+  const request = { source: { directory: scanDir }, ...json };
+
+  test("honors an explicit interpreter for SDK directory JSON stdout", async () => {
+    const pythonPath = join(PLUGIN_ROOT, "missing-python");
+    await expect(exportArtifact({ ...request, pythonPath })).rejects.toThrow(
+      "configured plugin Python",
+    );
+  });
+
+  test("rejects unknown artifact kinds from JavaScript callers requesting JSON stdout", async () => {
+    // @ts-expect-error JavaScript callers can supply an invalid artifact name.
+    const result = exportArtifact({ ...request, artifact: "threatmodel" });
+    await expect(result).rejects.toThrow("--export-artifact");
+  });
+
   test("exports persisted run warnings without changing sealed documents", async () => {
     const root = await fixtures.temporaryDirectory();
     const scanDir = join(root, "scan");

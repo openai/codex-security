@@ -523,24 +523,38 @@ try {
     { recursive: true },
   );
   if (process.platform !== "win32") await chmod(publicationScan, 0o700);
-  const trackingIds = run(
-    process.execPath,
-    [
-      join(installedRoot, "_bundled_plugin", "mcp", "helpers.mjs"),
-      "validate-tracking-source",
-      publicationScan,
-    ],
-    {
-      cwd: consumer,
+  const python = join(consumer, "unavailable-python");
+  if (process.platform !== "win32")
+    await writeFile(python, '#!/bin/sh\n: > "$0.called"\nexit 1\n', {
+      mode: 0o700,
+    });
+  function runWithoutPython(...args) {
+    return run(process.execPath, args, {
+      cwd: publicationScan,
       capture: true,
-      env: {
-        ...process.env,
-        PATH: "",
-        PYTHON: join(consumer, "unavailable-python"),
-      },
-    },
+      env: { ...process.env, PATH: "", PYTHON: python },
+    });
+  }
+  const trackingIds = runWithoutPython(
+    join(installedRoot, "_bundled_plugin", "mcp", "helpers.mjs"),
+    "validate-tracking-source",
+    publicationScan,
   );
   assert.equal(trackingIds, "csf_852f90d6e1177502ff113d4a\n");
+  const findings = await readFile(
+    join(publicationScan, "findings.json"),
+    "utf8",
+  );
+  const cliArgs = ["export", ".", "--export-format", "json", "--output", "-"];
+  assert.equal(runWithoutPython(launcher, ...cliArgs), findings);
+  const probe = "export-findings-json.mjs";
+  const entry = join(consumer, probe);
+  await cp(join(packageRoot, "scripts", "fixtures", probe), entry);
+  assert.equal(
+    runWithoutPython(entry, JSON.stringify({ directory: "." })),
+    findings,
+  );
+  await assert.rejects(readFile(`${python}.called`), { code: "ENOENT" });
   assert.match(runLauncher(["publish", "scan", "--help"]), /--skip-existing/u);
   const missingHistory = spawnSync(
     process.execPath,

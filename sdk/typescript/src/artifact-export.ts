@@ -4,12 +4,14 @@ import { realpath as callbackRealpath } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { Writable as NodeWritable } from "node:stream";
-import { pipeline } from "node:stream/promises";
+import { finished, pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import type { JsonObject } from "./config.js";
 import { resolveConfigPath } from "./config-path.js";
+import { readSealedFindingsBytes } from "./contract.js";
 import { CodexSecurityError } from "./errors.js";
 import {
+  abortable,
   pathAncestors,
   relativePathIsOutside as isOutsidePath,
 } from "./targets.js";
@@ -43,6 +45,7 @@ export type ExportArtifactKind = "findings" | "threat-model";
 
 export interface ArtifactExportArguments {
   scanDir: string;
+  scanId?: string;
   artifact?: ExportArtifactKind;
   format: ExportFormat;
   output: string;
@@ -242,46 +245,64 @@ export async function readThreatModelPath(
 }
 
 export async function runArtifactExport(
-  arguments_: ArtifactExportArguments,
+  args: ArtifactExportArguments,
   output?: ArtifactOutput,
   diagnostics: ArtifactOutput = process.stderr,
 ): Promise<string | undefined> {
-  const artifact = arguments_.artifact ?? "findings";
-  resolveArtifactFormat(artifact, arguments_.format, arguments_.avitTemplate);
-  const source = await resolveArtifactSource(arguments_.sourceRoot);
+  const { scanDir, format, avitTemplate, pythonPath, signal } = args;
+  const artifact = args.artifact ?? "findings";
+  const toStdout = args.output === "-";
+  resolveArtifactFormat(artifact, format, avitTemplate);
+  if (
+    args.scanId === undefined &&
+    artifact === "findings" &&
+    format === "json" &&
+    toStdout &&
+    pythonPath === undefined
+  ) {
+    if (args.sourceRoot !== undefined) {
+      throw new CodexSecurityError(
+        "source-root is only supported for SARIF exports",
+      );
+    }
+    const findingsBytes = await readSealedFindingsBytes(scanDir, signal);
+    if (output === undefined) return findingsBytes.toString("utf8");
+    // Let the writer handle its pending callback and any late stream error.
+    await abortable(
+      () => writeArtifactOutput(output, findingsChunks(findingsBytes, signal)),
+      signal,
+    );
+    return;
+  }
+  const source = await resolveArtifactSource(args.sourceRoot);
   const result = await runArtifactHelper(
     [
       "--scan-dir",
-      arguments_.scanDir,
+      scanDir,
       ...(artifact === "findings" ? [] : ["--export-artifact", artifact]),
       "--export-format",
-      arguments_.format,
-      ...(arguments_.avitTemplate === undefined
-        ? []
-        : ["--avit-template", arguments_.avitTemplate]),
-      ...(arguments_.output === "-"
-        ? []
-        : ["--export-output", arguments_.output]),
+      format,
+      ...(avitTemplate === undefined ? [] : ["--avit-template", avitTemplate]),
+      ...(toStdout ? [] : ["--export-output", args.output]),
       ...(source === undefined ? [] : ["--source-root", source.path]),
-      ...(arguments_.includeMetadata ? ["--export-metadata"] : []),
-      ...(arguments_.noClobber ? ["--no-clobber"] : []),
+      ...(args.includeMetadata ? ["--export-metadata"] : []),
+      ...(args.noClobber ? ["--no-clobber"] : []),
     ],
     {
-      pythonPath: arguments_.pythonPath,
+      pythonPath,
       protectedRoot: source?.protectedRoots,
-      signal: arguments_.signal,
+      signal,
       failureMessage:
         artifact === "findings"
-          ? `Could not export Codex Security findings as ${arguments_.format.toUpperCase()}.`
+          ? `Could not export Codex Security findings as ${format.toUpperCase()}.`
           : "Could not export the saved threat model as Markdown.",
-      ...(arguments_.output === "-" && output !== undefined ? { output } : {}),
+      output: toStdout ? output : undefined,
     },
   );
-  if (arguments_.format === "servicenow-avit" && result.stderr) {
+  if (format === "servicenow-avit" && result.stderr) {
     diagnostics.write(result.stderr);
   }
-  return (arguments_.output === "-" && output === undefined) ||
-    arguments_.includeMetadata
+  return (toStdout && output === undefined) || args.includeMetadata
     ? result.stdout
     : undefined;
 }
@@ -418,8 +439,9 @@ export async function exportArtifact(
     CODEX_SECURITY_STATE_DIR: codexSecurityStateDirectory(),
   };
   let directory: string;
-  if (options.source.directory !== undefined) {
-    directory = resolveInputPath(options.source.directory);
+  const { directory: scanDir, scanId } = options.source;
+  if (scanDir !== undefined) {
+    directory = resolveInputPath(scanDir);
   } else {
     const python = await resolvePluginPython({
       configuredPath: options.pythonPath,
@@ -428,25 +450,23 @@ export async function exportArtifact(
       signal: options.signal,
     });
     const pluginRoot = await bundledPluginRoot();
-    directory = await resolveSavedArtifactDirectory(
-      options.source.scanId,
-      artifact,
-      (args) =>
-        runWorkbench(
-          {
-            python,
-            pluginRoot,
-            environment,
-            signal: options.signal,
-            failureMessage: "Could not export Codex Security scan artifacts",
-          },
-          args,
-        ),
+    directory = await resolveSavedArtifactDirectory(scanId, artifact, (args) =>
+      runWorkbench(
+        {
+          python,
+          pluginRoot,
+          environment,
+          signal: options.signal,
+          failureMessage: "Could not export Codex Security scan artifacts",
+        },
+        args,
+      ),
     );
   }
   const arguments_ = await resolveArtifactExportOutput(
     {
       scanDir: directory,
+      scanId,
       artifact,
       format,
       output:
@@ -471,6 +491,14 @@ export async function exportArtifact(
     path: arguments_.output === "-" ? null : arguments_.output,
     provenance: description?.provenance ?? null,
   };
+}
+
+async function* findingsChunks(bytes: Buffer, signal?: AbortSignal) {
+  const chunkSize = 64 * 1024;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    if (signal?.aborted) return;
+    yield bytes.subarray(offset, offset + chunkSize);
+  }
 }
 
 export async function writeArtifactOutput(
@@ -501,12 +529,16 @@ export async function writeArtifactOutput(
   };
   if (output instanceof NodeWritable) output.once("error", forwardError);
   try {
-    await pipeline(
+    const source =
       typeof value === "string" || value instanceof Uint8Array
         ? [value]
-        : value,
-      destination,
-    );
+        : value;
+    // An exporter may wait for the destination before producing another chunk.
+    // Observe write failures before pipeline waits for the source to close.
+    await Promise.all([
+      finished(destination, { cleanup: true }),
+      pipeline(source, destination),
+    ]);
   } finally {
     if (output instanceof NodeWritable) {
       output.removeListener("error", forwardError);

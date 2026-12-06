@@ -62,12 +62,12 @@ async function contractHelper() {
   ).default;
 }
 
-async function translateContractError<T>(
-  operation: () => Promise<T>,
-  signal?: AbortSignal,
+async function withContractHelper<T>(
+  signal: AbortSignal | undefined,
+  operation: (helper: Awaited<ReturnType<typeof contractHelper>>) => Promise<T>,
 ): Promise<T> {
   try {
-    return await operation();
+    return await operation(await contractHelper());
   } catch (error) {
     if (signal?.aborted) throw abortReason(signal);
     if (error instanceof ContractValidationError) throw error;
@@ -90,12 +90,28 @@ export async function loadContract(
   return (await loadContractWithScanDirectory(scanDirectory, options)).contract;
 }
 
+export async function readSealedFindingsBytes(
+  scanDirectory: string,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  return withContractHelper(signal, async (helper) => {
+    const { findingsBytes } = await helper.loadSealedContract(scanDirectory, {
+      profile: "findings-export",
+      signal,
+    });
+    if (!Buffer.isBuffer(findingsBytes))
+      throw new ContractValidationError(
+        "Missing verified findings.json bytes.",
+      );
+    return findingsBytes;
+  });
+}
+
 export async function loadContractWithScanDirectory(
   scanDirectory: string,
   options: LoadContractOptions,
 ): Promise<{ contract: LoadedContract; scanDirectory: string }> {
-  return translateContractError(async () => {
-    const helper = await contractHelper();
+  return withContractHelper(options.signal, async (helper) => {
     const result = (await helper.loadSealedContract(scanDirectory, {
       pluginRoot: options.pluginRoot,
       expectedScanId: options.expectedScanId,
@@ -118,7 +134,7 @@ export async function loadContractWithScanDirectory(
       contract: result.contract,
       scanDirectory: result.scanDirectory,
     };
-  }, options.signal);
+  });
 }
 
 export async function requireScanFile(
@@ -127,15 +143,8 @@ export async function requireScanFile(
   context: string,
   signal?: AbortSignal,
 ): Promise<string> {
-  return translateContractError(
-    async () =>
-      (await contractHelper()).requireSealedScanFile(
-        scanDirectory,
-        relativePath,
-        context,
-        signal,
-      ),
-    signal,
+  return withContractHelper(signal, (helper) =>
+    helper.requireSealedScanFile(scanDirectory, relativePath, context, signal),
   );
 }
 
@@ -145,15 +154,8 @@ export async function readScanFile(
   context: string,
   signal?: AbortSignal,
 ): Promise<Buffer> {
-  return translateContractError(
-    async () =>
-      (await contractHelper()).readSealedScanFile(
-        scanDirectory,
-        relativePath,
-        context,
-        signal,
-      ),
-    signal,
+  return withContractHelper(signal, (helper) =>
+    helper.readSealedScanFile(scanDirectory, relativePath, context, signal),
   );
 }
 

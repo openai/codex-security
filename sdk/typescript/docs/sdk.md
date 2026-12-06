@@ -26,8 +26,9 @@ Before version `1.0.0`, minor releases may change the public API.
 Supported runtimes:
 
 - Node.js 22.13.0+ within 22.x, or Node.js 24.x or 26.x, on macOS, Linux, or Windows.
-- Python 3.10+ for scans, policy generation, exports, scan history, and saved
-  findings. Python 3.10 also needs `tomli`.
+- Python 3.10+ for scans, policy generation, scan history, saved findings, and
+  exports except [streaming findings JSON from a scan directory](#exports-and-ci).
+  Python 3.10 also needs `tomli`.
 
 Compressed Codex session logs (`.jsonl.zst`) are readable on all supported Node.js
 versions. The bundled streaming decoder reads concatenated frames and reports
@@ -652,6 +653,22 @@ cs export /path/to/scan-results --output results.sarif
 
 Replace `/path/to/scan-results` with the results directory printed by `scan`.
 Export reads saved results, so you don't need to rerun the scan or sign in.
+
+With Node.js alone, `exportArtifact()` can verify a sealed scan directory and
+write its original `findings.json` bytes to stdout.
+
+```ts
+import { exportArtifact } from "@openai/codex-security";
+
+await exportArtifact({
+  source: { directory: "/path/to/scan-results" },
+  format: "json",
+  output: "-",
+});
+```
+
+Selecting a scan by ID, writing to a file, or choosing another artifact or
+format requires Python. Setting `pythonPath` uses that interpreter.
 
 See [exports and CI](cli.md#exports-and-ci) for source fingerprints, other
 formats, threat models, and the `exportArtifact()` SDK method. For repository or
