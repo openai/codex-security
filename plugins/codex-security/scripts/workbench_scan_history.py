@@ -29,6 +29,7 @@ from review_state import deferred_review, finalized_deferred_review, review_stat
 from workbench_constants import ARTIFACTS, FINDINGS_PAGE_MAX, PRIMARY_FINDING_LOCATION_SQL
 from workbench_scan_usage import stored_scan_cost_fields
 from workbench_source_scopes import (
+    OBJECT_ID,
     load_source_scopes,
     public_scan_recipe,
     requested_scan_paths,
@@ -844,20 +845,27 @@ def compare_scans(
     after_coverage = read_coverage(after)
     after_revision = after["target_revision"]
     target = Path(after["target_path"])
-    requested = requested_scan_paths(after)
 
     @cache
-    def committed_scopes() -> tuple[Path, str, list[dict[str, str]]] | None:
+    def committed_scopes() -> tuple[Path, str, list[dict[str, str]], set[PurePosixPath]] | None:
         if (
-            not after["source_scopes_json"]
+            not OBJECT_ID.fullmatch(after_revision or "")
+            or not after["source_scopes_json"]
             or after["diff_target_kind"] not in {"commit", "range"}
             and after["target_snapshot_digest"] != clean_worktree_content_digest()
         ):
             return None
         try:
-            return load_source_scopes(after, target, requested)
-        except (OSError, SystemExit):
-            # An unavailable checkout cannot verify affected files in the saved tree.
+            requested = requested_scan_paths(after)
+            binding = load_source_scopes(after, target, requested)
+            if binding is None:
+                return None
+            unbound = set(map(PurePosixPath, requested)) - {
+                PurePosixPath(s["path"]) for s in binding[2]
+            }
+            return (*binding, unbound)
+        except (OSError, SystemExit, ValueError, KeyError, TypeError, RecursionError):
+            # An unavailable checkout or unreadable scope cannot verify the saved tree.
             return None
 
     @cache
@@ -865,12 +873,10 @@ def compare_scans(
         binding = committed_scopes()
         if binding is None:
             return False
-        repository, tree, scopes = binding
+        repository, tree, scopes, unbound = binding
         # An explicitly selected path with no binding can contain local-only content.
-        bound = {PurePosixPath(scope["path"]) for scope in scopes}
-        if any(
-            _path_within(path, scope) for scope in requested if PurePosixPath(scope) not in bound
-        ):
+        candidate = PurePosixPath(path)
+        if candidate in unbound or not unbound.isdisjoint(candidate.parents):
             return False
         return any(
             source_object_for_path(repository, tree, target, path, scope) for scope in scopes

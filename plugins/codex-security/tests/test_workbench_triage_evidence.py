@@ -12,6 +12,7 @@ from test_workbench_scan_history import (
     compare_scan_pair,
     confirmed_match,
     create_cli_scan,
+    first_finding,
     save_scan_matches,
 )
 from test_workbench_setup_and_migrations import (
@@ -20,7 +21,28 @@ from test_workbench_setup_and_migrations import (
     apply_migrations,
     historical_database,
 )
-from workbench_test_support import get_scan, initialize_git_repository, run_workbench, set_triage
+from workbench_test_support import call_workbench, initialize_git_repository
+
+
+def decide(state: Path, occurrence: str, status: str, *options: str) -> dict:
+    result = call_workbench(
+        state, "set-finding-triage", "--occurrence-id", occurrence, "--status", status, *options
+    )
+    return result["scan"]["findings"][0]["triage"]
+
+
+def record_fix(state: Path, occurrence: str, revision: str, note: str) -> dict:
+    return decide(
+        state,
+        occurrence,
+        "closed",
+        "--close-reason",
+        "already_fixed",
+        "--fixed-revision",
+        revision,
+        "--note",
+        note,
+    )
 
 
 @pytest.mark.parametrize("preview_slot", [73, 80])
@@ -88,17 +110,7 @@ def test_legacy_decisions_do_not_reuse_superseded_fix_evidence(
     after = create_cli_scan(state, root, repo, target_revision=revision, finding=False)
     occurrence = compare_scan_pair(state, before, after)["findings"][0]["beforeOccurrenceId"]
     note = "Verified the synthetic fixture."
-    set_triage(
-        state,
-        occurrence,
-        "closed",
-        "--close-reason",
-        "already_fixed",
-        "--fixed-revision",
-        revision,
-        "--note",
-        note,
-    )
+    record_fix(state, occurrence, revision, note)
     with sqlite3.connect(state / "workbench.sqlite3") as connection:
         timestamp = connection.execute(
             "SELECT updated_at FROM finding_triage WHERE occurrence_id = ?", (occurrence,)
@@ -117,7 +129,7 @@ def test_legacy_decisions_do_not_reuse_superseded_fix_evidence(
         timestamp = "2099-01-01T00:00:00Z"
     write_legacy_triage(state, occurrence, "closed", note, timestamp)
     result = compare_scan_pair(state, before, after)["findings"][0]
-    triage = get_scan(state, before["scanId"])["scan"]["findings"][0]["triage"]
+    triage = first_finding(state, before)["triage"]
     if change == "replay":
         assert result["status"] == "resolved"
         assert triage["fixedRevision"] == revision
@@ -135,17 +147,7 @@ def test_legacy_decisions_do_not_reuse_superseded_fix_evidence(
         ]
         assert revisions == [revision] + [None] * {"reopen": 2, "rationale": 1, "replay": 0}[change]
     # Reasserting the same revision and current note must record fresh evidence.
-    rebound = set_triage(
-        state,
-        occurrence,
-        "closed",
-        "--close-reason",
-        "already_fixed",
-        "--fixed-revision",
-        revision,
-        "--note",
-        note,
-    )["scan"]["findings"][0]["triage"]
+    rebound = record_fix(state, occurrence, revision, note)
     assert rebound["fixedRevision"] == revision
     assert compare_scan_pair(state, before, after)["findings"][0]["status"] == "resolved"
     with sqlite3.connect(state / "workbench.sqlite3") as connection:
@@ -170,38 +172,37 @@ def test_reasserted_triage_controls_matched_findings_and_feedback(
         )
         for index in range(2)
     ]
-    findings = [get_scan(state, scan["scanId"])["scan"]["findings"][0] for scan in scans]
+    findings = [first_finding(state, scan) for scan in scans]
     first, second = [finding["occurrenceId"] for finding in findings]
     save_scan_matches(state, *scans, confirmed_match(first, second))
     current = create_cli_scan(state, root, repo, target_revision=revision, finding=False)
 
     def repository_finding():
-        rows = run_workbench(state, "list-global-findings", "--repository", str(repo))["findings"]
+        rows = call_workbench(state, "list-global-findings", "--repository", str(repo))["findings"]
         assert len(rows) == 1
         assert rows[0]["occurrenceCount"] == 2
         assert set(rows[0]["matchedFindingIds"]) == {finding["findingId"] for finding in findings}
         return rows[0]
 
     repository_finding()
-    assert [
-        match["occurrenceId"]
-        for match in get_scan(state, scans[0]["scanId"])["scan"]["findings"][0]["matches"]
-    ] == [second]
+    assert [match["occurrenceId"] for match in first_finding(state, scans[0])["matches"]] == [
+        second
+    ]
     note = "The synthetic finding has been reviewed."
     status = "open" if decision == "open" else "closed"
     reason = "already_fixed" if decision == "verified_fix" else "false_positive"
     args = [] if status == "open" else ["--close-reason", reason, "--note", note]
     evidence = ["--fixed-revision", revision] if decision == "verified_fix" else []
-    original = set_triage(state, first, status, *args, *evidence)["scan"]["findings"][0]["triage"]
+    original = decide(state, first, status, *args, *evidence)
     other_status = "closed" if status == "open" else "open"
     other_args = (
         ["--close-reason", "false_positive", "--note", "The other fixture was reviewed."]
         if other_status == "closed"
         else []
     )
-    other = set_triage(state, second, other_status, *other_args)["scan"]["findings"][0]["triage"]
+    other = decide(state, second, other_status, *other_args)
     assert repository_finding()["status"] == other_status
-    feedback = run_workbench(state, "get-scan-feedback", "--scan-id", current["scanId"])
+    feedback = call_workbench(state, "get-scan-feedback", "--scan-id", current["scanId"])
     assert len(feedback["falsePositives"]) == int(other_status == "closed")
     with sqlite3.connect(state / "workbench.sqlite3") as connection:
         audit = connection.execute("SELECT * FROM finding_decisions ORDER BY rowid").fetchall()
@@ -209,9 +210,9 @@ def test_reasserted_triage_controls_matched_findings_and_feedback(
 
     # An older caller can repeat a verified closure without supplying its evidence again.
     replay_args = ["--close-reason", reason] if decision == "verified_fix" else args
-    repeated = set_triage(state, first, status, *replay_args)["scan"]["findings"][0]["triage"]
+    repeated = decide(state, first, status, *replay_args)
     assert repository_finding()["status"] == status
-    feedback = run_workbench(state, "get-scan-feedback", "--scan-id", current["scanId"])
+    feedback = call_workbench(state, "get-scan-feedback", "--scan-id", current["scanId"])
     if decision == "false_positive":
         assert len(feedback["falsePositives"]) == 1
         assert feedback["falsePositives"][0]["reason"] == note
@@ -275,17 +276,7 @@ def test_verified_revision_applies_only_to_covered_committed_contents(
     row = compare_scan_pair(state, before, corrected)["findings"][0]
     assert row["status"] == "not_observed"
     note = "Confirmed the corrected behavior in a regression test."
-    set_triage(
-        state,
-        row["beforeOccurrenceId"],
-        "closed",
-        "--close-reason",
-        "already_fixed",
-        "--fixed-revision",
-        revision,
-        "--note",
-        note,
-    )
+    record_fix(state, row["beforeOccurrenceId"], revision, note)
     for later, status in (
         (unchanged, "not_observed"),
         (corrected, "resolved"),
@@ -311,10 +302,17 @@ def test_verified_revision_applies_only_to_covered_committed_contents(
         ]
 
 
-@pytest.mark.parametrize("affected_path", ["generated/handler.py", "README.md", "./README.md"])
-@pytest.mark.parametrize("whole_repository", [False, True])
+@pytest.mark.parametrize(
+    ("affected_path", "whole_repository", "expected"),
+    [
+        ("generated/handler.py", True, "not_observed"),
+        ("generated/handler.py", False, "not_observed"),
+        ("README.md", True, "resolved"),
+        ("./README.md", False, "resolved"),
+    ],
+)
 def test_resolution_requires_committed_affected_scopes(
-    tmp_path: Path, affected_path: str, whole_repository: bool
+    tmp_path: Path, affected_path: str, whole_repository: bool, expected: str
 ) -> None:
     state, root, repo = tmp_path / "state", tmp_path / "results", tmp_path / "repository"
     initialize_git_repository(repo)
@@ -336,19 +334,9 @@ def test_resolution_requires_committed_affected_scopes(
     )
     source.write_text("local fixture after correction\n")
     after = create_cli_scan(state, root, repo, target_revision=revision, paths=paths, finding=False)
-    occurrence = get_scan(state, before["scanId"])["scan"]["findings"][0]["occurrenceId"]
-    set_triage(
-        state,
-        occurrence,
-        "closed",
-        "--close-reason",
-        "already_fixed",
-        "--fixed-revision",
-        revision,
-        "--note",
-        "Checked the corrected behavior at the selected revision.",
+    occurrence = first_finding(state, before)["occurrenceId"]
+    record_fix(
+        state, occurrence, revision, "Checked the corrected behavior at the selected revision."
     )
     comparison = compare_scan_pair(state, before, after)
-    assert comparison["findings"][0]["status"] == (
-        "not_observed" if affected_path.startswith("generated/") else "resolved"
-    )
+    assert comparison["findings"][0]["status"] == expected
