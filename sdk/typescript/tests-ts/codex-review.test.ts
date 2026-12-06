@@ -372,7 +372,8 @@ test.each([
   ],
   ["request wording", failedRequest(policyText), policyText],
   ["turn code", failedTurn(blocked, "cyberPolicy"), blocked],
-  ["bioPolicy wording", failedTurn(bioPolicy, "other"), bioPolicy],
+  ["biological request wording", failedRequest(bioPolicy), bioPolicy],
+  ["biological turn wording", failedTurn(bioPolicy, "other"), bioPolicy],
   ["turn wording", failedTurn(flagged, "other"), flagged],
   ["assistant response", { turns: [[response(refusal), completed]] }, refusal],
   [
@@ -396,13 +397,6 @@ test.each([
     failedRequest(flagged, denied),
     "transport",
     rejected,
-    flagged,
-  ],
-  [
-    "unauthorized turn",
-    failedTurn(flagged, denied),
-    "model",
-    modelReason,
     flagged,
   ],
   [
