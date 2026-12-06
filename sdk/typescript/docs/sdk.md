@@ -361,7 +361,12 @@ console.log(plan);
 ```
 
 `preflight()` checks local inputs without starting Codex or using the network. The returned `stateDirectory` identifies the checked storage root, including when the final scan directory will be allocated automatically.
-It does not verify credentials, model access, Python, or the plugin. The CLI
+The optional `configuredParentSessionThreadLimit` counts the parent and its
+delegated threads. Direct Deep Scan can run without a parent, and each
+discovery worker gets its own session with up to `subagents` children.
+Use nested keys in `codexOverrides`. Preflight omits the limit when literal
+dotted keys overlap the nested setting.
+Preflight does not verify credentials, model access, Python, or the plugin. The CLI
 equivalent is `scan --dry-run`.
 Neither preflight starts a Deep Scan worker or executes a command under its
 generated permissions, so neither qualifies the worker sandbox. See [Deep Scan

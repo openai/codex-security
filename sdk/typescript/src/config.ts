@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
 import { parse, stringify } from "smol-toml";
 import { ConfigurationError, errorMessage } from "./errors.js";
+import { isSafeNonNegativeInteger } from "./value.js";
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | JsonObject;
@@ -138,6 +139,53 @@ export function scanModelConfiguration(
     );
   }
   return { model, reasoningEffort };
+}
+
+// The SDK emits leaf paths and empty tables as CLI overrides. Native Codex
+// splits on the first equals sign and trims Unicode White_Space in each segment.
+function* nativeOverridePaths(
+  config: JsonObject,
+  setting: string,
+  prefix = "",
+): Generator<string> {
+  for (const [key, value] of Object.entries(config)) {
+    const name = prefix + key;
+    // Count the setting itself once, even when its value is an invalid table.
+    if (name !== setting && isObject(value) && Object.keys(value).length > 0) {
+      yield* nativeOverridePaths(value, setting, name + ".");
+    } else {
+      yield name
+        .split("=", 1)[0]!
+        .split(".")
+        .map((part) =>
+          part.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, ""),
+        )
+        .filter(Boolean)
+        .join(".");
+    }
+  }
+}
+
+/** Parent session capacity in a resolved Codex profile, including its root thread. */
+export function configuredParentSessionThreadLimit(
+  resolved: Readonly<JsonObject>,
+): number | undefined {
+  const features = resolved["features"];
+  const agents = isObject(features) ? features["multi_agent_v2"] : undefined;
+  const key = "max_concurrent_threads_per_session";
+  const capacity = isObject(agents) ? agents[key] : undefined;
+  if (capacity === undefined) return undefined;
+  const setting = `features.multi_agent_v2.${key}`;
+  let matches = 0;
+  for (const path of nativeOverridePaths(resolved, setting)) {
+    if (path === setting && ++matches > 1) return undefined;
+    if (setting.startsWith(path + ".") || path.startsWith(setting + "."))
+      return undefined;
+  }
+  if (!isSafeNonNegativeInteger(capacity) || capacity === 0) {
+    throw new ConfigurationError(`${setting} must be a positive integer.`);
+  }
+  return capacity;
 }
 
 export function scanModel(config: Readonly<JsonObject>): unknown {

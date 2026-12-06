@@ -542,6 +542,7 @@ describe("CodexSecurity orchestration", () => {
       outputDir,
       model: "gpt-5.6-sol",
       reasoningEffort: "xhigh",
+      configuredParentSessionThreadLimit: 9,
     });
     expect(existsSync(outputDir)).toBe(false);
   });
@@ -554,7 +555,13 @@ describe("CodexSecurity orchestration", () => {
         model: "unpriced",
         model_reasoning_effort: "high",
         profiles: {
-          review: { model: "gpt-5.6-terra", model_reasoning_effort: "low" },
+          review: {
+            model: "gpt-5.6-terra",
+            model_reasoning_effort: "low",
+            features: {
+              multi_agent_v2: { max_concurrent_threads_per_session: 1 },
+            },
+          },
         },
       },
     }).client;
@@ -563,8 +570,33 @@ describe("CodexSecurity orchestration", () => {
     ).resolves.toMatchObject({
       model: "gpt-5.6-terra",
       reasoningEffort: "low",
+      configuredParentSessionThreadLimit: 1,
       maxCostUsd: 5,
     });
+  });
+
+  test("omits the parent thread limit only for overlapping dotted SDK keys", async () => {
+    const { repository } = await repositoryDirectories();
+    const table = "features.multi_agent_v2";
+    const key = "max_concurrent_threads_per_session";
+    const overrides: [JsonObject, number | undefined][] = [
+      [{ [table]: { enabled: true } }, 9],
+      [{ "features. multi_agent_v2 ": { enabled: true } }, 9],
+      [{ [table]: { [`\u0085${key}`]: 3 } }, undefined],
+      [{ [`${table}.${key}.value`]: 3 }, undefined],
+      [{ [`${table}.${key}=3#`]: 0 }, undefined],
+      [{ [table]: {} }, undefined],
+      [{ [table]: { [key]: 4 } }, undefined],
+      [{ [`${table}.${key}`]: 0 }, undefined],
+      [{ features: { [`multi_agent_v2.${key}`]: 4 } }, undefined],
+    ];
+    for (const [settings, expected] of overrides) {
+      await using client = localClient({
+        codexOverrides: { profile: "review", profiles: { review: settings } },
+      }).client;
+      const plan = await client.preflight(repository);
+      expect(plan.configuredParentSessionThreadLimit).toBe(expected);
+    }
   });
 
   test("rejects invalid settings during preflight", async () => {
@@ -585,6 +617,16 @@ describe("CodexSecurity orchestration", () => {
       [{}, { mode: "deep", workers: 1.5 }, "integer"],
       [{}, { mode: "deep", maxTimeHours: 96.5 }, "no greater than 96"],
     ];
+    for (const limit of [0, -1, 1.5, { value: 3 }])
+      invalid.push([
+        {
+          features: {
+            multi_agent_v2: { max_concurrent_threads_per_session: limit },
+          },
+        },
+        {},
+        "max_concurrent_threads_per_session must be a positive integer",
+      ]);
     for (const [codexOverrides, options, message] of invalid) {
       await using client = localClient({ codexOverrides }).client;
       await expect(client.preflight(repository, options)).rejects.toThrow(

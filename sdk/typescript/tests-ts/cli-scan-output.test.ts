@@ -106,11 +106,18 @@ describe("scan output schema", () => {
     expect(validate(-1)).toBe(false);
   });
 
-  test("accepts an optional positive time budget in a dry-run", async () => {
+  test("accepts positive thread and time limits in a dry-run", async () => {
+    const limits = {
+      maxTimeMinutes: 2.5,
+      configuredParentSessionThreadLimit: 4,
+    };
     const output = await scanJson(["--dry-run", "--json"], {
-      preflight: { ...fakePreflight(), maxTimeMinutes: 2.5 },
+      preflight: { ...fakePreflight(), ...limits },
     });
-    expect(output.maxTimeMinutes).toBe(2.5);
+    expect(output).toMatchObject(limits);
+    expect(validate({ ...output, configuredParentSessionThreadLimit: 0 })).toBe(
+      false,
+    );
     expect(validate({ ...output, mode: "deep", maxTimeMinutes: 5760 })).toBe(
       true,
     );

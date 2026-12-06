@@ -664,6 +664,10 @@ as bare flags or use lowercase `=true` or `=false`.
 When a cost limit is configured, `scan --dry-run` shows the resolved
 `maxCostUsd` and a `costLimitNote` explaining how the scan measures usage
 against the limit and why in-flight requests can exceed it.
+The dry-run field `configuredParentSessionThreadLimit` includes the root
+thread. Deep Scan workers use separate sessions. Set
+`features.multi_agent_v2.max_concurrent_threads_per_session` with
+`--codex KEY=VALUE` or nested project keys. See [SDK preflight](sdk.md#check-inputs-before-scanning).
 
 Whole-codebase and path scans also accept ordinary directories, including SVN
 working copies. Their source inventories exclude `.git` and `.svn` metadata.

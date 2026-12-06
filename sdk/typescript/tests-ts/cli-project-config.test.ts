@@ -1295,6 +1295,7 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
     model: "gpt-5.6-terra",
     reasoningEffort: "medium",
     target: { kind: "paths", paths: ["src"] },
+    configuredParentSessionThreadLimit: 2,
     workers: 8,
     subagents: 0,
     stopAfterNoNew: 5,
