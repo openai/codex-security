@@ -7,7 +7,7 @@ import argparse
 import json
 import re
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterator
 from itertools import chain
 from typing import Any
 
@@ -101,8 +101,9 @@ def _string_values(value: Any) -> Iterator[str]:
         yield from (item for item in value if isinstance(item, str))
 
 
-def _strings(value: Any) -> list[str]:
-    return [text for item in _string_values(value) if (text := _text(item, ""))]
+def _strings(value: Any, *, inline: bool = False) -> list[str]:
+    render = _text if inline else _paragraph
+    return [text for item in _string_values(value) if (text := render(item, ""))]
 
 
 def _path_label(value: str, *, ensure_ascii: bool = False) -> str:
@@ -261,11 +262,8 @@ def _hardening_portfolio_path(scan: dict[str, Any]) -> str | None:
     return portfolio_path
 
 
-def _bullet_section(heading: str, items: Iterable[str], *, distinct: bool = False) -> list[str]:
-    bullets = [f"- {_protect_marker(item)}" for item in items]
-    if distinct:
-        bullets = list(dict.fromkeys(bullets))
-    return ["", heading, *bullets] if bullets else []
+def _bullet_section(heading: str, items: Collection[str]) -> list[str]:
+    return ["", heading, *(f"- {item}" for item in items)] if items else []
 
 
 def code_evidence_rows(*catalogs: Any) -> Iterator[dict[str, Any]]:
@@ -564,7 +562,7 @@ def _remediation_section(finding: dict[str, Any]) -> list[str]:
         ("preventiveControls", "Preventive controls"),
     ):
         values = (value for _, original in originals for value in _strings(original.get(field)))
-        lines.extend(_bullet_section(f"{label}:", values, distinct=True))
+        lines.extend(_bullet_section(f"{label}:", dict.fromkeys(values)))
     return lines
 
 
@@ -689,7 +687,7 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
         if dataflow.get(key):
             lines.extend(["", f"- **{label}:** {_text(dataflow[key], 'not recorded')}"])
     lines.extend(
-        _bullet_section("Transformations:", [_text(value, "") for value in transformations])
+        _bullet_section("Transformations:", [_paragraph(value) for value in transformations])
     )
     lines.extend(_code_evidence_lines(dataflow_code_evidence))
     lines.extend(["", "#### Reachability", "", reachability_summary])
@@ -705,7 +703,7 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
     preconditions = chain(
         _strings(attack_path.get("preconditions")), _strings(reachability.get("preconditions"))
     )
-    lines.extend(_bullet_section("Preconditions:", preconditions, distinct=True))
+    lines.extend(_bullet_section("Preconditions:", dict.fromkeys(preconditions)))
     for label, key in (
         ("Assumptions", "assumptions"),
         ("Existing controls", "controls"),
@@ -834,7 +832,7 @@ def build_report_markdown(
         f"- Included paths: {', '.join(include_paths) or 'none'}",
         f"- Excluded paths: {', '.join(exclude_paths) or 'none'}",
     ]
-    artifacts_reviewed = _strings(scope.get("artifactsReviewed"))
+    artifacts_reviewed = _strings(scope.get("artifactsReviewed"), inline=True)
     if artifacts_reviewed:
         lines.extend(["- Artifacts reviewed: " + ", ".join(artifacts_reviewed)])
     context = _text(scope.get("context"), "")
