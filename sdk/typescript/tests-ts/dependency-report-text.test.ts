@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import {
+  renderDependencyReportMarkdown,
   renderPreparedDependencyReportMarkdown,
   summarizeDependencyReport,
 } from "../src/exploitability/report/text.js";
@@ -29,6 +30,31 @@ test("Markdown attaches the missing check and scoped exclusion to their respecti
     parts.filter((p) => p.includes("Shared document helper")),
   ).toHaveLength(1);
   expect(output).toContain("enabled implementation has not been linked");
+});
+
+test("Markdown keeps underscores in saved report text literal", () => {
+  const links =
+    "参照https://example.org/__init__.py URL=https://example.org/_next/ www.example.org/a_b";
+  const reason =
+    "__proto__ _only_ merge_deep `__len__` src/www.app.__init__.py www.module.__proto__() " +
+    links;
+  const markdown = renderDependencyReportMarkdown(
+    repositoryReport(report([], [unresolved(1, { reason })])),
+  );
+  expect(markdown).toContain(
+    "\\_\\_proto\\_\\_ \\_only\\_ merge_deep `__len__` src/www.app.\\_\\_init\\_\\_.py www.module.\\_\\_proto\\_\\_() " +
+      links,
+  );
+});
+
+test("a trailing URL underscore belongs to the link inside prose wrappers", () => {
+  const reason = `(https://example.org/~sample/?q=x&k=_next_), "www.example.org/a_b_". ftp://example.org/_a_ https://example.org/wiki/(_a_) https://example.org/?q=&copy;_end_`;
+  const markdown = renderDependencyReportMarkdown(
+    repositoryReport(report([], [unresolved(1, { reason })])),
+  );
+  expect(markdown).toContain(
+    String.raw`(<https://example.org/~sample/?q=x&k=_next_>), "[www\.example.org/a\_b\_](<http://www.example.org/a_b_>)". <ftp://example.org/_a_> https://example.org/wiki/(_a_) [https\://example.org/?q=&amp;copy;\_end\_](<https://example.org/?q=&amp;copy;_end_>)`,
+  );
 });
 
 test("a grouped handoff counts once and keeps both candidate locations in JSON", () => {
