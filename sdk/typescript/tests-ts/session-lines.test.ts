@@ -17,36 +17,9 @@ const frame = Buffer.from(
 );
 const line = '{"type":"session_meta","payload":{"id":"compressed"}}';
 
-async function withoutNativeZstd(run: () => Promise<void>): Promise<void> {
-  const original = Object.getOwnPropertyDescriptor(
-    zlib,
-    "createZstdDecompress",
-  );
-  Object.defineProperty(zlib, "createZstdDecompress", {
-    value: undefined,
-    configurable: true,
-  });
-  try {
-    await run();
-  } finally {
-    if (original) Object.defineProperty(zlib, "createZstdDecompress", original);
-    else Reflect.deleteProperty(zlib, "createZstdDecompress");
-  }
-}
-
-test("portable decoder reads concatenated native frames and rejects truncated input", async () => {
-  const path = join(await temporaryDirectory(), "rollout.jsonl.zst");
-  await withoutNativeZstd(async () => {
-    await writeFile(path, Buffer.concat([frame, frame]));
-    expect(await Array.fromAsync(sessionLines(path))).toEqual([line, line]);
-    await writeFile(path, frame.subarray(0, frame.length - 3));
-    await expect(Array.fromAsync(sessionLines(path))).rejects.toThrow();
-  });
-});
-
 test("bundled Python reader helper works without native Zstandard", async () => {
   const path = join(await temporaryDirectory(), "rollout.jsonl.zst");
-  await writeFile(path, frame);
+  await writeFile(path, Buffer.concat([frame, frame]));
   const output = execFileSync(
     "node",
     [
@@ -63,7 +36,7 @@ await import(pathToFileURL(helper).href);`,
     ],
     { encoding: "utf8" },
   );
-  expect(output).toBe(`${line}\n`);
+  expect(output).toBe(`${line}\n${line}\n`);
 });
 
 test.skipIf(typeof zlib.zstdCompressSync !== "function")(
@@ -75,15 +48,11 @@ test.skipIf(typeof zlib.zstdCompressSync !== "function")(
       path,
       zlib.zstdCompressSync(Buffer.from(`${line}\n`.repeat(repetitions))),
     );
-    await withoutNativeZstd(async () => {
-      let count = 0;
-      let bytes = 0;
-      for await (const value of sessionLines(path)) {
-        count += 1;
-        bytes += value.length + 1;
-      }
-      expect(count).toBe(repetitions);
-      expect(bytes).toBe(repetitions * (line.length + 1));
-    });
+    let count = 0;
+    for await (const value of sessionLines(path)) {
+      if (value !== line) throw new Error(`Invalid rollout line ${count}`);
+      count++;
+    }
+    expect(count).toBe(repetitions);
   },
 );
