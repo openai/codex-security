@@ -891,18 +891,13 @@ def test_default_deep_config_with_limited_parallelism(tmp_path):
 
 
 @pytest.mark.cross_platform
-def test_largest_safe_discovery_count_survives_registration(tmp_path: Path) -> None:
-    count = 2**53 - 1
+@pytest.mark.parametrize("count", (2**53 - 1, 2**53, 1e30))
+def test_discovery_count_must_fit_sdk_integer_range(tmp_path: Path, count: int | float) -> None:
     begin = target_request(tmp_path)
     write_deep_config(tmp_path / "codex-home", f"[deep_scan]\nmax_discovery_runs = {count}\n")
-    assert begin()["deepScan"]["config"]["maxDiscoveryRuns"] == count
-
-
-@pytest.mark.cross_platform
-@pytest.mark.parametrize("count", (str(2**53), "1e30"))
-def test_unsafe_discovery_count_fails_before_scan_creation(tmp_path: Path, count: str) -> None:
-    begin = target_request(tmp_path)
-    write_deep_config(tmp_path / "codex-home", f"[deep_scan]\nmax_discovery_runs = {count}\n")
+    if count == 2**53 - 1:
+        assert begin()["deepScan"]["config"]["maxDiscoveryRuns"] == count
+        return
     reject(f"deep_scan.max_discovery_runs must be no greater than {2**53 - 1}", begin)
     with workbench_transaction(tmp_path / "state") as db:
         assert not db.execute("SELECT 1 FROM scans").fetchone()
