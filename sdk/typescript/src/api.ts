@@ -393,7 +393,7 @@ interface PreparedSession {
   modelProvider: unknown;
   providerEnvKey?: string;
   nativeProviderEnvironment?: Record<string, string>;
-  modelEnvironment: ProcessEnvironment;
+  mappedCredentials?: Record<string, string>;
   apiKey: string | null;
   scanEnvironment: ProcessEnvironment;
   authentication: ScanAuthentication;
@@ -1428,6 +1428,7 @@ export class CodexSecurity {
             ? {}
             : { CODEX_SECURITY_KNOWLEDGE_BASE: knowledgeBase.path }),
         },
+        options.auth,
         git,
         undefined,
         [
@@ -1623,6 +1624,7 @@ export class CodexSecurity {
           CODEX_SECURITY_PLUGIN_ROOT: session.runtime.plugin.pluginRoot,
           CODEX_SECURITY_SURFACE: this.#surface,
         },
+        options.auth,
         undefined,
         undefined,
         [
@@ -2074,6 +2076,7 @@ export class CodexSecurity {
             ? {}
             : { CODEX_SECURITY_KNOWLEDGE_BASE: knowledgeBase.path }),
         },
+        options.auth,
         undefined,
         policyCodexConfig(session.sessionConfig),
         [
@@ -2500,7 +2503,15 @@ export class CodexSecurity {
       checkOpen();
 
       const workerProviderEnvironment = {
-        ...withoutOpenAiApiKeys(session.modelEnvironment),
+        ...session.mappedCredentials,
+        ...withoutOpenAiApiKeys(
+          selectedScanEnvironment(
+            runtime.environment,
+            options.auth,
+            modelProvider,
+            session.providerEnvKey,
+          ),
+        ),
         ...(session.apiKey === null
           ? {}
           : {
@@ -3587,6 +3598,7 @@ export class CodexSecurity {
           session,
           { command: "scan", mode, pluginReadRoot: stagedPluginRoot },
           runtimePaths,
+          options.auth,
           git,
         );
       const threadOptions: ThreadOptions = {
@@ -4803,6 +4815,7 @@ export class CodexSecurity {
       pluginReadRoot?: string;
     },
     runtimePaths: ProcessEnvironment,
+    auth: ScanAuthMode = "auto",
     git?: InspectedExecutable,
     config?: JsonObject,
     configOverrides: string[] = [],
@@ -4945,16 +4958,27 @@ export class CodexSecurity {
       runtime,
       runtimeHome,
       python,
+      modelProvider,
       providerEnvKey,
       apiKey,
       sessionConfig,
     } = session;
+    const commandAuth = hasCommandAuth(sessionConfig);
     const environment = bindRuntimeEnvironment(
       {
         ...environmentWithGit(
           pluginExecutionEnvironment(
             python,
-            withoutCodexHome(session.modelEnvironment),
+            withoutCodexHome(
+              selectedScanEnvironment(
+                commandAuth
+                  ? withoutOpenAiApiKeys(runtime.environment)
+                  : runtime.environment,
+                auth,
+                modelProvider,
+                providerEnvKey,
+              ),
+            ),
           ),
           git,
         ),
@@ -5011,6 +5035,7 @@ export class CodexSecurity {
         ? undefined
         : this.#codexCommand().command;
     let sdkEnvironment = definedEnvironment({
+      ...session.mappedCredentials,
       ...session.nativeProviderEnvironment,
       ...withoutOpenAiApiKeys(environment),
       ...(providerEnvKey === undefined ? {} : { [providerEnvKey]: apiKey! }),
@@ -5128,11 +5153,6 @@ export class CodexSecurity {
         preflightConfig,
         sessionConfig: preflightConfig,
         modelProvider: "host",
-        modelEnvironment: selectedScanEnvironment(
-          runtime.environment,
-          options.auth,
-          "host",
-        ),
         apiKey: null,
         scanEnvironment: environment,
         authentication: { method: "host", verified: false },
@@ -5352,20 +5372,12 @@ export class CodexSecurity {
           requestedConfig,
         ),
       );
-      // Parent and worker turns share the same credential selection. Keep
-      // explicitly mapped headers out of startup and workbench processes.
-      const modelEnvironment = {
-        ...selectedScanEnvironment(
-          commandAuth
-            ? withoutOpenAiApiKeys(runtime.environment)
-            : runtime.environment,
-          options.auth,
-          modelProvider,
-          providerEnvKey,
+      // Return only the selected mapped credential to model processes.
+      const mappedCredentials = Object.fromEntries(
+        Object.entries(credentials).filter(([key]) =>
+          isStandardComputeKey(key),
         ),
-      };
-      for (const [key, value] of Object.entries(credentials))
-        if (isStandardComputeKey(key)) modelEnvironment[key] = value;
+      );
       return {
         runtime,
         safetyIdentifier: options.safetyIdentifier,
@@ -5380,7 +5392,7 @@ export class CodexSecurity {
           runtime.environment,
         ),
         providerEnvKey,
-        modelEnvironment,
+        mappedCredentials,
         nativeProviderEnvironment:
           providerEnvKey !== undefined &&
           apiKey !== null &&
