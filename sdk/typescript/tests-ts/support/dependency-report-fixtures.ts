@@ -1,3 +1,5 @@
+import { prepareDependencyReport } from "../../src/exploitability/report/model.js";
+import { summarizeDependencyReport } from "../../src/exploitability/report/text.js";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { main } from "../../src/cli.js";
 import { dependencies } from "../cli-fixtures.js";
@@ -346,4 +348,8 @@ export async function checkReportSchema(report: unknown) {
     validateFormats: false,
   }).compile(JSON.parse(stdout.text()).output);
   expect(validate(report), JSON.stringify(validate.errors)).toBe(true);
+}
+
+export function terminalSummary(report: unknown) {
+  return summarizeDependencyReport(prepareDependencyReport(report));
 }

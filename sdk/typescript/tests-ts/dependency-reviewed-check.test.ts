@@ -9,7 +9,10 @@ import { expect, test } from "bun:test";
 import { git as runGit, initGitFixture } from "./git-fixture.js";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { reviewedBatch } from "./support/dependency-report-fixtures";
+import {
+  reviewedBatch,
+  terminalSummary,
+} from "./support/dependency-report-fixtures";
 import { scopedTemporaryDirectory } from "./support/temporary-directories";
 import {
   DependencyAttemptStore,
@@ -27,10 +30,7 @@ import {
 } from "../src/exploitability/investigation-session";
 import { renderDependencyReport } from "../src/exploitability/report/renderer";
 import { prepareDependencyReport } from "../src/exploitability/report/model";
-import {
-  renderDependencyReportMarkdown,
-  summarizeDependencyReport,
-} from "../src/exploitability/report/text";
+import { renderDependencyReportMarkdown } from "../src/exploitability/report/text";
 import {
   runPreparedAnalyzers,
   type AnalyzerBatch,
@@ -2810,9 +2810,7 @@ test.each([true, false])("summarizes MCP lookups (success %p)", async (ok) => {
     },
   );
   const check = firstIssue(result);
-  const summary = summarizeDependencyReport(
-    prepareDependencyReport(published(result)),
-  );
+  const summary = terminalSummary(published(result));
   expect(
     summary.split("\n").filter((line) => line.startsWith("  Evidence source")),
   ).toEqual([

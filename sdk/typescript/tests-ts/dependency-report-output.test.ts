@@ -8,16 +8,13 @@ import {
 } from "../src/exploitability/check-output.js";
 import { synthesizeVulnerabilityResult } from "../src/exploitability/report/synthesis.js";
 import { renderDependencyReport } from "../src/exploitability/report/renderer.js";
-import {
-  renderDependencyReportMarkdown,
-  summarizeDependencyReport,
-} from "../src/exploitability/report/text.js";
-import { prepareDependencyReport } from "../src/exploitability/report/model.js";
+import { renderDependencyReportMarkdown } from "../src/exploitability/report/text.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import {
   repositoryReport,
   repositoryBatch,
   reviewedBatch,
+  terminalSummary,
   reviewed,
   report,
   unresolved,
@@ -304,9 +301,7 @@ test.each(["returned", "matches", "no_match"] as const)(
       },
       { ...lookup, result: "unknown", completeness: "error" },
     );
-    const first = summarizeDependencyReport(
-      prepareDependencyReport(reviewedBatch(input.cve, batch)),
-    );
+    const first = terminalSummary(reviewedBatch(input.cve, batch));
     expect(first).toContain(gap);
     expect(first.split("builds · unavailable at startup")).toHaveLength(2);
     expect(first).not.toContain("Earlier startup failure.");
@@ -333,7 +328,7 @@ test.each(["returned", "matches", "no_match"] as const)(
         },
       },
     );
-    const blocked = summarizeDependencyReport(prepareDependencyReport(raw));
+    const blocked = terminalSummary(raw);
     expect(blocked).toContain("Investigation blocked · Synthesis unavailable");
     expect(blocked).not.toContain("builds");
     expect(blocked).toContain("deployments · skipped · No lookup.");
