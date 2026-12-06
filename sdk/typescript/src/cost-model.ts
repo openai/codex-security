@@ -65,54 +65,59 @@ function directRate(
 }
 
 const gpt55 = directRate(
-  "2026-09-14",
+  "2026-12-04",
   [5_000, 500, 5_000, 30_000],
   [10_000, 1_000, 10_000, 45_000],
   "https://developers.openai.com/api/docs/models/gpt-5.5",
 );
 const gpt56Sol = directRate(
-  "2026-09-14",
-  [4_000, 400, 5_000, 20_000],
-  [8_000, 800, 10_000, 30_000],
+  "2026-12-04",
+  [5_000, 500, 6_250, 30_000],
+  [10_000, 1_000, 12_500, 45_000],
+  "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
 );
 const directPricing: Readonly<Record<string, ReturnType<typeof directRate>>> = {
   "gpt-5.5": gpt55,
   "gpt-5.5-2026-04-23": gpt55,
   "gpt-6-sol": directRate(
-    "2026-10-10",
+    "2026-12-04",
     [2_000, 200, 2_500, 10_000],
     [4_000, 400, 5_000, 15_000],
     "https://developers.openai.com/api/docs/models/gpt-6-sol",
   ),
   "gpt-6.1-sol": directRate(
-    "2026-09-30",
+    "2026-12-04",
     [2_000, 100, 2_500, 10_000],
     [4_000, 200, 5_000, 15_000],
   ),
   "gpt-6-astra": directRate(
-    "2026-09-14",
+    "2026-12-04",
     [10_000, 1_000, 12_500, 50_000],
     [20_000, 2_000, 25_000, 75_000],
   ),
   "gpt-6-luna": directRate(
-    "2026-09-30",
+    "2026-12-04",
     [100, 10, 125, 500],
     [200, 20, 250, 750],
   ),
   "gpt-5.6": gpt56Sol,
   "gpt-5.6-sol": gpt56Sol,
   "gpt-5.6-terra": directRate(
-    "2026-09-14",
+    "2026-12-04",
     [2_000, 200, 2_500, 12_000],
     [4_000, 400, 5_000, 18_000],
   ),
   "gpt-5.6-luna": directRate(
-    "2026-09-14",
+    "2026-12-04",
     [200, 20, 250, 1_200],
     [400, 40, 500, 1_800],
   ),
-  "gpt-5.6-cyber": directRate("2026-10-06", [12_500, 1_250, 15_625, 75_000]),
-  "gpt-6-cyber": directRate("2026-11-05", [20_000, 2_000, 25_000, 100_000]),
+  "gpt-5.6-cyber": directRate("2026-12-04", [12_500, 1_250, 15_625, 75_000]),
+  "gpt-6-cyber": directRate(
+    "2026-12-04",
+    [20_000, 2_000, 25_000, 100_000],
+    [40_000, 4_000, 50_000, 150_000],
+  ),
 };
 
 function usdPerMillionTokens(pricing: ModelPricing, unitsPerUsd: number) {
@@ -126,7 +131,10 @@ function usdPerMillionTokens(pricing: ModelPricing, unitsPerUsd: number) {
   };
 }
 
-export function tokenUsage(value: unknown): ScanTokenUsage | null {
+export function tokenUsage(
+  value: unknown,
+  onOverflow?: () => void,
+): ScanTokenUsage | null {
   if (!isRecord(value)) return null;
   const input = value["input_tokens"];
   const cached = value["cached_input_tokens"] ?? 0;
@@ -148,13 +156,25 @@ export function tokenUsage(value: unknown): ScanTokenUsage | null {
     !isSafeNonNegativeInteger(cached) ||
     !isSafeNonNegativeInteger(cacheWrite) ||
     !isSafeNonNegativeInteger(output) ||
-    !isSafeNonNegativeInteger(reasoning) ||
-    cached + cacheWrite > input ||
-    reasoning > output ||
-    !isSafeNonNegativeInteger(input + output)
+    !isSafeNonNegativeInteger(reasoning)
   ) {
+    if (
+      [input, cached, cacheWrite, output, reasoning].some(
+        (n) => typeof n === "number" && n > Number.MAX_SAFE_INTEGER,
+      )
+    )
+      onOverflow?.();
     return null;
   }
+  const total = input + output;
+  if (
+    !Number.isSafeInteger(total) ||
+    !Number.isSafeInteger(cached + cacheWrite)
+  ) {
+    onOverflow?.();
+    return null;
+  }
+  if (cached + cacheWrite > input || reasoning > output) return null;
   return {
     input_tokens: input,
     cached_input_tokens: cached,
@@ -165,8 +185,51 @@ export function tokenUsage(value: unknown): ScanTokenUsage | null {
       : {}),
     output_tokens: output,
     reasoning_output_tokens: reasoning,
-    total_tokens: input + output,
+    total_tokens: total,
   };
+}
+
+/** A sum of disjoint receipts cannot become exact again after overflow. */
+export class TokenUsageSum {
+  #total: ScanTokenUsage | "overflow" | null = null;
+
+  get usage() {
+    return this.#total === "overflow" ? null : this.#total;
+  }
+  get overflowed() {
+    return this.#total === "overflow";
+  }
+
+  read(value: unknown) {
+    return tokenUsage(value, () => {
+      this.#total = "overflow";
+    });
+  }
+
+  add(next: ScanTokenUsage) {
+    const previous = this.#total;
+    if (previous === "overflow") return null;
+    const usage = this.read(
+      previous === null
+        ? next
+        : {
+            input_tokens: previous.input_tokens + next.input_tokens,
+            cached_input_tokens:
+              previous.cached_input_tokens + next.cached_input_tokens,
+            cache_write_input_tokens:
+              previous.cache_write_input_tokens + next.cache_write_input_tokens,
+            ...(previous.cache_write_input_tokens_reported === false ||
+            next.cache_write_input_tokens_reported === false
+              ? { cache_write_input_tokens_reported: false }
+              : {}),
+            output_tokens: previous.output_tokens + next.output_tokens,
+            reasoning_output_tokens:
+              previous.reasoning_output_tokens + next.reasoning_output_tokens,
+          },
+    );
+    if (usage !== null) this.#total = usage;
+    return usage;
+  }
 }
 
 function providerModelPricing(

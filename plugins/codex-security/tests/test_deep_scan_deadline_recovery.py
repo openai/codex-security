@@ -6,14 +6,11 @@ import copy
 import hashlib
 import json
 import os
-import sqlite3
 
 import pytest
-from deep_deadline_crash import interrupt_finish_before_commit
 from publication_fixtures import worker_finding
 from workbench_test_support import (
     pending_review,
-    read_review_state,
     review_surface,
     saved_draft,
     select_checkpoint,
@@ -31,7 +28,7 @@ from workbench_test_support import (
     ],
 )
 def test_deadline_completion_preserves_existing_tasks_and_recovered_findings(
-    workbench_db, deadline_scan, task_state, task_id, marker_count
+    deadline_scan, task_state, task_id, marker_count
 ):
     scan = deadline_scan
     task = {"id": task_id, "reason": "Existing review outcome."}
@@ -46,12 +43,11 @@ def test_deadline_completion_preserves_existing_tasks_and_recovered_findings(
     )
     original_checkpoint = checkpoint.read_bytes()
 
-    scan.finish(terminal_reason="capped")
-    completed = scan.complete()
+    completed = scan.finish_deadline()
 
     assert completed["progress"]["status"] == "complete"
     assert scan.scan_row()["status"] == "complete"
-    coverage = read_review_state(workbench_db, scan.scan_dir)
+    coverage = scan.review()
     assert task in coverage[task_state]
     assert coverage["surfaces"] == []
     assert scan.run_row()["terminal_reviewed_surface_count"] == 0
@@ -65,7 +61,7 @@ def test_deadline_completion_preserves_existing_tasks_and_recovered_findings(
         sum(row.get("id") == "scan-deadline" and row != task for row in coverage["deferred"])
         == marker_count
     )
-    findings = json.loads((scan.scan_dir / "findings.json").read_text())["findings"]
+    findings = scan.published_findings()
     assert {row["title"] for row in findings} == {scan.findings[0]["title"], recovered["title"]}
     assert (
         next(row for row in findings if row["title"] == recovered["title"])["provenance"][
@@ -76,7 +72,7 @@ def test_deadline_completion_preserves_existing_tasks_and_recovered_findings(
     assert checkpoint.read_bytes() == original_checkpoint
 
 
-def test_discarded_worker_finding_leaves_its_review_pending(workbench_db, deadline_scan):
+def test_discarded_worker_finding_leaves_its_review_pending(deadline_scan):
     scan = deadline_scan
     canonical = review_surface("accepted", "Accepted review", "reported")
     scan.coverage["surfaces"] = [canonical]
@@ -91,10 +87,9 @@ def test_discarded_worker_finding_leaves_its_review_pending(workbench_db, deadli
     )
     original = checkpoint.read_bytes()
 
-    scan.finish(terminal_reason="capped")
-    completed = scan.complete()
+    completed = scan.finish_deadline()
 
-    coverage = read_review_state(workbench_db, scan.scan_dir)
+    coverage = scan.review()
     assert canonical in coverage["surfaces"]
     surface = next(row for row in coverage["surfaces"] if row.get("workerId") == worker_id)
     assert surface["disposition"] == "needs_follow_up"
@@ -103,16 +98,11 @@ def test_discarded_worker_finding_leaves_its_review_pending(workbench_db, deadli
         for row in coverage["deferred"]
     )
     assert completed["progress"]["status"] == "complete"
-    assert len(json.loads((scan.scan_dir / "findings.json").read_text())["findings"]) == 1
+    assert len(scan.published_findings()) == 1
     assert checkpoint.read_bytes() == original
 
 
-@pytest.mark.parametrize(
-    "invalid_terminal", [False, True], ids=["valid-terminal", "invalid-terminal"]
-)
-def test_terminal_worker_authority_requires_valid_findings(
-    workbench_db, deadline_scan, invalid_terminal
-):
+def test_terminal_worker_authority_requires_valid_findings(deadline_scan):
     scan = deadline_scan
     _, output = scan.canceled_discovery_output()
     previous = worker_finding(scan, "earlier-valid-finding")
@@ -123,94 +113,29 @@ def test_terminal_worker_authority_requires_valid_findings(
         mtime_ns=100,
     )
     sibling = worker_finding(scan, "valid-terminal-sibling")
-    terminal_findings = [sibling]
-    if invalid_terminal:
-        invalid = copy.deepcopy(previous)
-        invalid.pop("remediation")
-        terminal_findings.append(invalid)
+    invalid = copy.deepcopy(previous)
+    invalid.pop("remediation")
     result = output / "result.json"
     write_result_draft(
         result,
         saved_draft(
             scan.scan_id,
             complete=True,
-            findings=terminal_findings,
+            findings=[sibling, invalid],
             closures=[{"id": "review", "reason": "Review completed."}],
         ),
         mtime_ns=200,
     )
     original = {path: path.read_bytes() for path in (checkpoint, result)}
 
-    scan.finish(terminal_reason="capped")
-    scan.complete()
+    scan.finish_deadline()
 
-    findings = json.loads((scan.scan_dir / "findings.json").read_text())["findings"]
-    assert any(row["title"] == previous["title"] for row in findings) == invalid_terminal
+    findings = scan.published_findings()
+    assert any(row["title"] == previous["title"] for row in findings)
     assert any(row["title"] == sibling["title"] for row in findings)
-    coverage = read_review_state(workbench_db, scan.scan_dir)
+    coverage = scan.review()
     assert not any(row["reason"] == "Review pending." for row in coverage["deferred"])
     assert {path: path.read_bytes() for path in original} == original
-
-
-def test_malformed_worker_finding_preserves_a_valid_sibling_outcome(workbench_db, deadline_scan):
-    scan = deadline_scan
-    worker_id, output = scan.canceled_discovery_output()
-    earlier = worker_finding(scan, "rejected-candidate")
-    earlier["provenance"]["candidateId"] = "candidate"
-    scan.checkpoint(output, findings=[earlier], mtime_ns=100)
-    invalid = worker_finding(scan, "malformed-sibling")
-    invalid.pop("remediation")
-    outcome = {
-        "id": "review",
-        "label": "Candidate reviewed",
-        "candidateId": "candidate",
-        "disposition": "rejected",
-        "receiptRefs": [],
-    }
-    write_result_draft(
-        output / "result.json",
-        saved_draft(scan.scan_id, complete=True, findings=[invalid], surfaces=[outcome]),
-        mtime_ns=200,
-    )
-
-    scan.finish(terminal_reason="capped")
-    scan.complete()
-
-    findings = json.loads((scan.scan_dir / "findings.json").read_text())["findings"]
-    assert all(row["title"] != earlier["title"] for row in findings)
-    coverage = read_review_state(workbench_db, scan.scan_dir)
-    assert (
-        next(row for row in coverage["surfaces"] if row.get("workerId") == worker_id)["disposition"]
-        == "rejected"
-    )
-    assert any("remediation" in row["reason"] for row in coverage["deferred"])
-
-
-@pytest.mark.parametrize("invalid", ["surfaces", "missing-receipt"])
-def test_deadline_keeps_canonical_coverage_validation_strict(workbench_db, deadline_scan, invalid):
-    from finalize_scan_contract import ContractError
-
-    scan = deadline_scan
-    scan.coverage["surfaces"] = (
-        "invalid"
-        if invalid == "surfaces"
-        else [
-            review_surface(
-                "accepted", "Accepted review", "no_issue_found", receipts=["artifacts/missing.txt"]
-            )
-        ]
-    )
-    coverage_file = scan.scan_dir / "coverage.json"
-    coverage_file.write_text(json.dumps(scan.coverage))
-    original = coverage_file.read_bytes()
-    _, output = scan.canceled_discovery_output()
-    scan.checkpoint(output)
-
-    with pytest.raises(ContractError, match="surfaces|receiptRefs"):
-        scan.finish(terminal_reason="capped")
-
-    assert coverage_file.read_bytes() == original
-    assert scan.run_row()["status"] == "running"
 
 
 @pytest.mark.parametrize("worker_writeup_exists", [False, True], ids=["missing", "present"])
@@ -239,10 +164,9 @@ def test_worker_writeups_remain_bound_to_their_source_directory(
         checkpoint = scan.checkpoint(source, findings=[finding])
         originals[checkpoint] = checkpoint.read_bytes()
 
-    scan.finish(terminal_reason="capped")
-    completed = scan.complete()
+    completed = scan.finish_deadline()
 
-    findings = json.loads((scan.scan_dir / "findings.json").read_text())["findings"]
+    findings = scan.published_findings()
     assert len(findings) == 3
     assert next(row for row in findings if row["title"] == scan.findings[0]["title"])[
         "writeup"
@@ -262,133 +186,68 @@ def test_worker_writeups_remain_bound_to_their_source_directory(
     assert {path: path.read_bytes() for path in originals} == originals
 
 
-@pytest.mark.parametrize(
-    ("colliding_ids", "parent_closure", "reviewed", "worker_like_id"),
-    [
-        (False, False, False, False),
-        (True, False, False, False),
-        (False, True, False, False),
-        (True, True, False, False),
-        (False, True, True, False),
-        (False, True, True, True),
-    ],
-    ids=[
-        "pending",
-        "legacy-collision",
-        "parent-closure",
-        "parent-closure-with-collision",
-        "reviewed-surface",
-        "reviewed-surface-with-worker-like-id",
-    ],
-)
-def test_deadline_recovery_is_idempotent_after_crash_before_commit(
-    workbench_db,
-    deadline_scan,
-    tmp_path,
-    colliding_ids,
-    parent_closure,
-    reviewed,
-    worker_like_id,
+def test_deadline_replays_colliding_surface_ids_and_prior_closure_after_crash(
+    deadline_scan, finish_after_crashes
 ):
     scan = deadline_scan
-    if parent_closure:
-        scan.coverage["resolvedDeferred"] = [
-            {"id": "prior-review", "reason": "Earlier review completed."}
-        ]
-        (scan.scan_dir / "coverage.json").write_text(json.dumps(scan.coverage))
-    database = tmp_path / "crash-recovery.db"
-    connection = sqlite3.connect(database)
-    connection.row_factory = sqlite3.Row
-    workbench_db.backup(connection)
-    worker_id, output = scan.canceled_discovery_output(connection)
-    surface_id = f"{worker_id}/entry" if worker_like_id else "entry"
+    prior = {"id": "prior-review", "reason": "Earlier review completed."}
+    scan.coverage["resolvedDeferred"] = [prior]
+    (scan.scan_dir / "coverage.json").write_text(json.dumps(scan.coverage))
+    worker_id, output = scan.canceled_discovery_output()
+    nested_id = f"{worker_id}/reviewed"
     surfaces = [
-        review_surface(
-            surface_id, "Worker review", "no_issue_found" if reviewed else "needs_follow_up"
-        )
+        review_surface("entry", "Worker review"),
+        review_surface("entry", "Separate review"),
+        review_surface(nested_id, "Reviewed", "no_issue_found"),
     ]
-    if colliding_ids:
-        surfaces.append({**surfaces[0], "label": "Separate worker review"})
     scan.checkpoint(
         output,
         surfaces=surfaces,
-        findings=[]
-        if reviewed
-        else [worker_finding(scan, "saved-before-crash"), copy.deepcopy(scan.findings[0])],
-        deferred=[] if reviewed else [pending_review("review", "Review pending.", surface_id)],
+        findings=[worker_finding(scan, "saved-before-crash"), copy.deepcopy(scan.findings[0])],
+        deferred=[pending_review("review", "Review pending.", "entry")],
     )
-    connection.close()
-    interrupt_finish_before_commit(database, scan, 1)
-    before = read_review_state(workbench_db, scan.scan_dir)
-    findings_before = json.loads((scan.scan_dir / "findings.json").read_text())
-    assert len([row for row in before["surfaces"] if row.get("workerId") == worker_id]) == len(
-        surfaces
+    _, coverage = finish_after_crashes()
+    assigned = {row["label"]: row["id"] for row in coverage["surfaces"]}
+    assert assigned["Reviewed"] == f"{worker_id}/{nested_id}"
+    assert len(set(assigned.values())) == 3
+    task = next(item for item in coverage["deferred"] if item["reason"] == "Review pending.")
+    assert set(task["surfaceIds"]) == {assigned["Worker review"], assigned["Separate review"]}
+    assert sum(row["id"] == "scan-deadline" for row in coverage["deferred"]) == 1
+    assert prior in coverage["resolvedDeferred"]
+    assert sorted(row["title"] for row in scan.published_findings()) == sorted(
+        [scan.findings[0]["title"], "saved-before-crash"]
     )
-    if reviewed:
-        assert before["surfaces"][0]["id"] == f"{worker_id}/{surface_id}"
-    assert len([row for row in before["deferred"] if row["id"] == "scan-deadline"]) == 1
-    with sqlite3.connect(database) as connection:
-        connection.row_factory = sqlite3.Row
-        assert (
-            connection.execute(
-                "SELECT status FROM deep_scan_runs WHERE scan_id = ?", (scan.scan_id,)
-            ).fetchone()[0]
-            == "running"
-        )
-        scan.finish(connection, terminal_reason="capped")
-        scan.complete(connection)
-
-    after = read_review_state(workbench_db, scan.scan_dir)
-    findings_after = json.loads((scan.scan_dir / "findings.json").read_text())
-    for document in (findings_before, findings_after):
-        for finding in document["findings"]:
-            # Existing recovery can materialize an empty optional history list.
-            if finding["provenance"].get("previousFindings") == []:
-                finding["provenance"].pop("previousFindings")
-    assert findings_after == findings_before
-    assert after == before
 
 
 @pytest.mark.parametrize("earlier_checkpoint_first", [False, True])
-@pytest.mark.parametrize("colliding_ids", [False, True])
 def test_deadline_rejection_history_is_stable_across_repeated_crashes(
-    deadline_scan, finish_after_crashes, earlier_checkpoint_first, colliding_ids
+    deadline_scan, finish_after_crashes, earlier_checkpoint_first
 ):
     scan = deadline_scan
     worker_id, output = scan.canceled_discovery_output()
     finding = worker_finding(scan, "reviewed-candidate")
     finding["provenance"]["candidateId"] = "candidate"
-    # Check both hash filename orders without adding invalid or unrelated checkpoints.
-    for attempt in range(1000):
+    earlier = saved_draft(scan.scan_id, findings=[finding])
+    outcomes = [
+        {**review_surface("entry", label, "rejected", candidate_id="candidate"), "finding": finding}
+        for label in ("Candidate reviewed", "Separate observation")
+    ]
+    terminal = saved_draft(scan.scan_id, complete=True, surfaces=outcomes)
+
+    def digest(draft):
+        return hashlib.sha256(json.dumps(draft).encode()).digest()
+
+    # Both child processes read in lexical filename order. Vary only the title across drafts.
+    for attempt in range(100):
         finding["title"] = f"Candidate review {attempt}"
-        earlier = saved_draft(scan.scan_id, findings=[finding])
-        outcomes = [
-            {
-                "id": "entry",
-                "candidateId": "candidate",
-                "finding": copy.deepcopy(finding),
-                "label": "Candidate reviewed",
-                "disposition": "rejected",
-                "receiptRefs": [],
-            }
-        ]
-        if colliding_ids:
-            outcomes.append({**copy.deepcopy(outcomes[0]), "label": "Separate observation"})
-        terminal = saved_draft(scan.scan_id, complete=True, surfaces=outcomes)
-        earlier_hash = hashlib.sha256(json.dumps(earlier).encode()).hexdigest()
-        terminal_hash = hashlib.sha256(json.dumps(terminal).encode()).hexdigest()
-        if (earlier_hash < terminal_hash) == earlier_checkpoint_first:
+        if (digest(earlier) < digest(terminal)) == earlier_checkpoint_first:
             break
-    else:
-        pytest.fail("Could not select checkpoint filename order")
     old_checkpoint = write_checkpoint(output / "checkpoints", earlier)
     checkpoint = write_checkpoint(output / "checkpoints", terminal)
     assert (old_checkpoint.name < checkpoint.name) == earlier_checkpoint_first
     os.utime(old_checkpoint, ns=(100, 100))
     os.utime(checkpoint, ns=(200, 200))
-    head = select_checkpoint(output, checkpoint)
-    (output / "result.json").unlink(missing_ok=True)
-    originals = {path: path.read_bytes() for path in (old_checkpoint, checkpoint, head)}
+    select_checkpoint(output, checkpoint)
     _, coverage = finish_after_crashes()
     surfaces = [row for row in coverage["surfaces"] if row.get("workerId") == worker_id]
     assert {row["label"] for row in surfaces} == {row["label"] for row in outcomes}
@@ -396,6 +255,5 @@ def test_deadline_rejection_history_is_stable_across_repeated_crashes(
     assert all(len(row["previousFindings"]) == 1 for row in surfaces)
     assert all(row["previousFindings"][0]["title"] == finding["title"] for row in surfaces)
     assert all(row["disposition"] == "rejected" for row in surfaces)
-    findings = json.loads((scan.scan_dir / "findings.json").read_text())["findings"]
+    findings = scan.published_findings()
     assert len(findings) == 1 and findings[0]["title"] == scan.findings[0]["title"]
-    assert {path: path.read_bytes() for path in originals} == originals

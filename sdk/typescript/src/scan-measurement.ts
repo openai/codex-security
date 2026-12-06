@@ -1,9 +1,9 @@
-import { addTokenUsage, type ScanUsageMeasurement } from "./cost.js";
+import type { ScanUsageMeasurement } from "./cost.js";
 import {
   estimateScanCost,
   tokenUsage,
   type ScanPricingContext,
-  type ScanTokenUsage,
+  TokenUsageSum,
 } from "./cost-model.js";
 
 export function measurementFromUsage(
@@ -28,23 +28,16 @@ export function combineMeasurements(
   model: string,
   pricingContext?: ScanPricingContext,
 ): ScanUsageMeasurement {
-  let usage: ScanTokenUsage | null = null;
-  let usageOverflow = false;
+  const total = new TokenUsageSum();
   for (const value of values) {
-    if (value.usage !== null && !usageOverflow) {
-      usage = addTokenUsage(usage, value.usage);
-      if (usage === null) usageOverflow = true;
-    }
+    if (value.usage !== null) total.add(value.usage);
   }
-  const warnings = [
-    ...new Set([
-      ...values.flatMap((value) => value.warnings ?? []),
-      ...(usageOverflow ? ["token_usage_overflow"] : []),
-    ]),
-  ].sort();
+  const usage = total.usage;
+  const warnings = new Set(values.flatMap((value) => value.warnings ?? []));
+  if (total.overflowed) warnings.add("token_usage_overflow");
   return {
     ...measurementFromUsage(usage, model, pricingContext),
-    ...(warnings.length ? { warnings } : {}),
+    ...(warnings.size ? { warnings: [...warnings].sort() } : {}),
     coverage:
       usage === null
         ? "unavailable"

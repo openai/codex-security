@@ -10,9 +10,7 @@ import {
 import { createDependencyCoordinatorSession } from "../src/exploitability/analyzers/repository/coordinator.js";
 import { runReviewedDependencyCheck } from "../src/exploitability/analyzers/repository/check.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
-import { execFileSync } from "node:child_process";
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { initGitFixture } from "./git-fixture.js";
 
 const target = { server: "builds", name: "lookup" };
 const details = {
@@ -44,15 +42,17 @@ function fixture() {
     status = "completed",
   ) => {
     const r = capture({
-      type: "item.completed",
-      item: {
-        type: "mcp_tool_call",
-        id: "call",
-        server: "builds",
-        tool: "lookup",
-        arguments: args,
-        result: payload,
-        status,
+      method: "item/completed",
+      params: {
+        item: {
+          type: "mcpToolCall",
+          id: "call",
+          server: "builds",
+          tool: "lookup",
+          arguments: args,
+          result: payload,
+          status,
+        },
       },
     });
     if (r) {
@@ -113,17 +113,20 @@ test("observed coverage must enumerate distinct selected requests and the curren
       "root",
       [],
     );
-  expect(verify({ checks: [first, first] })).toThrow();
+  expect(verify({ checks: [first, first] })).toThrow(
+    /distinct required checks/,
+  );
+  expect(verify({ checked: 3 })).toThrow(/matching checked/);
   expect(
     verify({ checks: [{ ...first, requiredRecord: "forged" }, second] }),
-  ).toThrow();
+  ).toThrow(/record identity/);
   expect(() =>
     block.verify(
       { ...proposal, evidenceReferences: ["unobserved"] },
       "root",
       [],
     ),
-  ).toThrow();
+  ).toThrow(/Unknown saved evidence/);
   expect(() =>
     block.verify(
       { ...proposal, tool: { ...target, name: "unrelated" } },
@@ -159,11 +162,13 @@ test("observed coverage must enumerate distinct selected requests and the curren
     { structuredContent: { status: "failed" } },
     "failed",
   );
-  expect(
-    verify({
-      checks: [{ ...first, selection: select(failed, "status") }, row("two")],
-    }),
-  ).not.toThrow();
+  const failedChecks = [
+    { ...first, selection: select(failed, "status") },
+    row("two"),
+  ];
+  expect(verify({ checks: failedChecks })).not.toThrow();
+  result({ release: "one" }, { structuredContent: { artifact: "restored" } });
+  expect(verify({ checks: failedChecks })).toThrow(/current original/);
 });
 test("one provider response can block only the requested scope it marks unavailable", () => {
   const { block, result } = fixture();
@@ -324,24 +329,11 @@ test("only the active root turn can block on a current required startup failure"
 
 test("a validated block stops the advisory even when the investigator returns a final answer", async () => {
   await using dir = await scopedTemporaryDirectory("dependency-blocked-");
-  const git = (...args: string[]) =>
-    execFileSync("git", args, { cwd: dir.path });
-  git("init", "-q");
-  await writeFile(
-    join(dir.path, "package.json"),
-    '{"name":"app","dependencies":{"codec":"1.0.0"}}',
-  );
-  git("add", ".");
-  git(
-    "-c",
-    "user.name=Test",
-    "-c",
-    "user.email=t@example.invalid",
-    "commit",
-    "-qm",
-    "fixture",
-  );
+  initGitFixture(dir.path, {
+    "package.json": '{"name":"app","dependencies":{"codec":"1.0.0"}}',
+  });
   let calls = 0;
+  let receiptId: string | undefined;
   const execution = runReviewedDependencyCheck(
     {
       directory: dir.path,
@@ -357,11 +349,12 @@ test("a validated block stops the advisory even when the investigator returns a 
         calls++;
         req.onEvidenceStartup!("builds", "failed", true, "Unreachable");
         const tools = await req.investigationTools!();
-        const page = (await tools.call("read_dependency_evidence", {
+        const page = (await tools.call("read-evidence", {
           server: "builds",
         })) as { receipts: { id: string }[] };
         const id = page.receipts[0]!.id;
-        const archive = (await tools.call("read_dependency_evidence", {
+        receiptId = id;
+        const archive = (await tools.call("read-evidence", {
           id,
         })) as { text: string };
         expect(archive.text).toContain("Unreachable");
@@ -376,6 +369,7 @@ test("a validated block stops the advisory even when the investigator returns a 
     },
   );
   const result = await execution;
+  expect(receiptId).toBeDefined();
   expect(result.vulnerabilities[0]).toMatchObject({
     id: "CVE-2099-1000",
     status: "blocked",
@@ -385,7 +379,7 @@ test("a validated block stops the advisory even when the investigator returns a 
         audit: {
           block: {
             nativeThreadId: "root",
-            retainedEvidence: { inventoryReceiptIds: [expect.any(String)] },
+            retainedEvidence: { inventoryReceiptIds: [receiptId] },
           },
         },
       },
