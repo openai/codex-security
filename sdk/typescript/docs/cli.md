@@ -1457,6 +1457,21 @@ normal filesystem permissions. The state directory controls who can access
 stored credentials. Staged plugin files inherit permissions from their
 containing directory.
 
+If a sandbox can write to your profile, provision a private directory outside
+its writable tree and the scanned repository. Only you and trusted
+administrators should be able to access its contents or replace the directory.
+New entries should inherit those permissions.
+
+Set the provisioned path in each PowerShell session before using the CLI or SDK.
+
+```powershell
+$env:CODEX_SECURITY_STATE_DIR = (Resolve-Path -LiteralPath 'D:\Private\MyAccount\codex-security' -ErrorAction Stop).ProviderPath
+```
+
+After setting it, check `codex-security login status`. If it reports
+"not logged in", run `codex-security login`. Protect any credentials and
+reports retained in the previous directory.
+
 ### Progress and cost
 
 Interactive scans show full-screen progress. The dashboard title uses the resolved
