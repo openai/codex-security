@@ -1,4 +1,7 @@
-import type { ThreadOptions } from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
+import type {
+  CyberAccessProgram,
+  ThreadOptions,
+} from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
 import { createHash } from "node:crypto";
 import { cp, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -31,7 +34,11 @@ export interface EvalCodex {
   startThread(settings: ThreadOptions): {
     runStreamed(
       prompt: string,
-      options: { outputSchema: unknown; signal: AbortSignal },
+      options: {
+        outputSchema: unknown;
+        signal: AbortSignal;
+        cyberAccessProgram?: CyberAccessProgram;
+      },
     ): Promise<{ events: AsyncIterable<EvalEvent> }>;
   };
 }
@@ -313,7 +320,15 @@ export async function runStructuredTurn(
   codex: EvalCodex,
   prompt: string,
   schema: unknown,
-  { model, signal }: { model?: string; signal?: AbortSignal } = {},
+  {
+    model,
+    signal,
+    cyberAccessProgram,
+  }: {
+    model?: string;
+    signal?: AbortSignal;
+    cyberAccessProgram?: CyberAccessProgram;
+  } = {},
 ) {
   const thread = codex.startThread(threadSettings(prepared, model));
   const controller = new AbortController();
@@ -323,6 +338,7 @@ export async function runStructuredTurn(
   const { events } = await thread.runStreamed(prompt, {
     outputSchema: schema,
     signal: combinedSignal,
+    ...(cyberAccessProgram && { cyberAccessProgram }),
   });
   let finalResponse = "";
   let usage;
