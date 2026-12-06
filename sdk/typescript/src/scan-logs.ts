@@ -457,6 +457,9 @@ async function* retainedTurnEvents(
         startsAfterCompletion(timestamp, window.completedAt))
     )
       finish(timestamp);
+    // A compaction checkpoint embeds the thread's earlier conversation,
+    // including turns outside this invocation's retention window.
+    if (type === "compacted") continue;
     const input = rolloutInput(type, payload);
     // This native record binds the submitted user input to both IDs, even when exec fails.
     const item =

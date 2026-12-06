@@ -129,6 +129,43 @@ const desktop = {
 const allowMissingRoot = { allowMissingRoot: true };
 
 describe("saved scan logs", () => {
+  test("retains a resumed turn without carrying earlier input through compaction", async () => {
+    const home = await temporaryHome();
+    const previous = injected("prior request", "001");
+    const prompt = user("scan prompt", "004");
+    const command = commandEvent("scan activity", "tail", at("006"));
+    const complete = task("007", "task_complete");
+    await writeSession(home, "root", [
+      task("000", "task_started"),
+      previous,
+      task("002", "task_complete"),
+      task("003", "task_started"),
+      prompt,
+      {
+        type: "compacted",
+        timestamp: at("005"),
+        payload: {
+          message: "earlier summary",
+          replacement_history: [previous.payload],
+        },
+      },
+      command,
+      complete,
+    ]);
+    const [root] = await scanRolloutSessions({
+      codexHome: home,
+      rootThreadId: "root",
+      rootPrompt: "scan prompt",
+      startedAt: at("003"),
+      completedAt: at("008"),
+    });
+    expect(await Array.fromAsync(root!.events())).toEqual([
+      prompt,
+      command,
+      complete,
+    ]);
+  });
+
   test("withholds a coordinator prompt first observed at the interruption cutoff", async () => {
     const home = await temporaryHome();
     await writeSession(home, "root", [

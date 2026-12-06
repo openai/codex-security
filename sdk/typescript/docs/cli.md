@@ -2515,7 +2515,8 @@ Older index entries can lack attribution. The index can also be available after 
 
 Pass `--retain-rollout-sessions` to `scan` or `bulk-scan` to save private JSONL
 files of attributable scan events alongside the index. These files may include
-prompts, source code, and tool output. Sessions with ambiguous turn ownership
+prompts, source code, and tool output. Compaction checkpoints are omitted because
+they can embed earlier conversations. Sessions with ambiguous turn ownership
 can appear in the index without an event file. For retried Deep workers, the
 exporter accepts native turn IDs from the scan’s receipts. When the native
 launcher omits an ID, opted-in discovery workers add their attempt ID to the
