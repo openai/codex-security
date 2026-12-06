@@ -81,6 +81,7 @@ const bedrock =
 test.each([
   ["gpt-6-astra", 13.95, 25.4, "2026-12-04", openai + "/pricing"],
   ["gpt-6-sol", 2.79, 5.08, "2026-12-04", openai + "/models/gpt-6-sol"],
+  ["gpt-6.2-sol", 2.77, 5.04, "2026-12-06", openai + "/models/gpt-6.2-sol"],
   ["gpt-5.6-cyber", 18.6875, null, "2026-12-04", openai + "/pricing"],
   ["gpt-6-cyber", 27.9, 50.8, "2026-12-04", openai + "/pricing"],
   [
