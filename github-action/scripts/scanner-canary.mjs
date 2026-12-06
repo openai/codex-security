@@ -20,7 +20,6 @@ const cli = join(modules, '@openai/codex-security/bin/codex-security.mjs');
 const node = await realpath(process.execPath);
 const root = await mkdtemp(join(await realpath(process.env.RUNNER_TEMP ?? tmpdir()), 'codex-scanner-canary-'));
 const calls = [];
-const roles = ['scanner', 'dependency-child', 'registration-helper'];
 const server = createServer(async (request, response) => {
   let body = '';
   for await (const chunk of request) body += chunk;
@@ -81,19 +80,23 @@ try {
     assert.equal(analyzed.scanStatus, 'completed', analyzed.errors.join('\n'));
     assert.equal(analyzed.reportStatus, 'ready', analyzed.errors.join('\n'));
     const probes = (await readFile(log, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-    assert.deepEqual(probes.map(probe => probe.role), roles);
+    assert.deepEqual(probes.slice(0, 2).map(probe => probe.role), ['scanner', 'dependency-child']);
+    const helpers = probes.slice(2);
+    assert.ok(helpers.length > 0, 'Expected a workbench helper probe');
+    for (const helper of helpers) assert.equal(helper.role, 'workbench-helper');
     const [scanner, ...children] = probes;
     for (const child of children) assert.equal(child.parentPid, scanner.pid, child.role);
     return probes;
   }
   const control = await scan('control', false);
   for (const proof of control) {
-    assert.equal(proof.credentialPresent, proof.role !== 'registration-helper', proof.role);
+    assert.equal(proof.credentialPresent, proof.role !== 'workbench-helper', proof.role);
     assert.equal(proof.outsideReadable, true, proof.role);
     assert.equal(proof.sourceWritable, true, proof.role);
     assert.equal(proof.networkStatus, 204, JSON.stringify(proof));
   }
-  assert.deepEqual(calls, roles);
+  const expectedCalls = control.map(probe => probe.role);
+  assert.deepEqual(calls, expectedCalls);
   const isolated = await scan('isolated', true);
   for (const proof of isolated) {
     assert.equal(proof.credentialPresent, false, proof.role);
@@ -102,8 +105,8 @@ try {
     assert.ok(['EACCES','EPERM','EROFS'].includes(proof.sourceError), JSON.stringify(proof));
     assert.ok(proof.networkError, JSON.stringify(proof));
   }
-  assert.deepEqual(calls, roles);
-  console.log('Both mock scans completed and verified scanner, Node child and workbench registration helper authority.');
+  assert.deepEqual(calls, expectedCalls);
+  console.log('Both mock scans completed and verified scanner, Node child and workbench helper authority.');
 } finally {
   server.closeAllConnections();
   await new Promise(resolve => server.close(resolve));

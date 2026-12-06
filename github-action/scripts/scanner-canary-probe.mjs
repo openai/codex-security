@@ -40,10 +40,10 @@ if (process.argv[1] === process.env.CANARY_CLI) {
 } else if (process.argv[2] === 'dependency-child') {
   await probe('dependency-child');
 } else {
-  // The SDK invokes this fixture as python3. Observe the registration helper's
-  // actual launch environment, then run the bundled workbench in the same PID.
+  // The SDK invokes this fixture as python3. Identify the bundled workbench
+  // by its script path so its arguments and stdin pass through untouched.
   const args = process.argv.slice(2);
-  if (args.includes('register-cli-scan')) await probe('registration-helper');
+  if (args.some(arg => arg.endsWith('/workbench_db.py'))) await probe('workbench-helper');
   const python = '/usr/bin/python3';
   process.execve(python, [python, ...args], process.env);
 }
