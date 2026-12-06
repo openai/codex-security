@@ -565,11 +565,11 @@ async function runCampaign(
             status: "started",
             maxCostUsd,
           });
-        const reserveBudget = () => {
-          if (!pool) return undefined;
+        const reserveBudget = (requested = budget) => {
+          if (!pool) return requested;
           try {
-            reservation ??= pool.reserve(budget.maxCostUsd);
-            return reservation.maxCostUsd;
+            reservation ??= pool.reserve(requested.maxCostUsd);
+            return { ...requested, maxCostUsd: reservation.maxCostUsd };
           } catch (error) {
             exhaustedBudget = true;
             throw error;
@@ -617,7 +617,9 @@ async function runCampaign(
               result = await options.recoverScan(scanDir, {
                 ...options,
                 reserveResumeBudget(settings) {
-                  const resumed = batchScanBudget(reserveBudget(), settings);
+                  const resumed = reserveBudget(
+                    batchScanBudget(pool && budget.maxCostUsd, settings),
+                  );
                   startAttempt(resumed.maxCostUsd);
                   return resumed;
                 },
@@ -632,10 +634,10 @@ async function runCampaign(
           }
           if (result === undefined) {
             // A denied reservation must leave the saved attempt available for recovery.
-            const maxCostUsd = reserveBudget() ?? budget.maxCostUsd;
+            const reserved = reserveBudget();
             if (options.recoverScan !== undefined) attempt = nextAttempt();
             scanDir = join(artifactRoot, `attempt-${attempt}`);
-            startAttempt(maxCostUsd);
+            startAttempt(reserved.maxCostUsd);
             if (options.recoverScan === undefined)
               await validateOutputDir(scanDir);
             if (knowledge?.failure !== undefined) {
@@ -715,8 +717,7 @@ async function runCampaign(
               ...(options.postScanPrompt === undefined
                 ? {}
                 : { postScanPrompt: options.postScanPrompt }),
-              ...budget,
-              maxCostUsd,
+              ...reserved,
               ...observers,
               onWarning: (warning) => {
                 runWarnings.push(warning);

@@ -138,7 +138,14 @@ second,${source.path},${source.revision}
   test("recovers completed results after the invocation budget runs out", async () => {
     const paths = await fixture();
     const source = await repository(paths.root, "source");
-    const ids = ["overrun", "sealed", "active", "pending"];
+    const ids = [
+      "capped",
+      "overrun",
+      "remaining",
+      "sealed",
+      "active",
+      "pending",
+    ];
     await writeFile(
       paths.input,
       [
@@ -155,14 +162,14 @@ second,${source.path},${source.revision}
           cachedInputTokens: 0,
           cacheWriteInputTokens: 0,
           outputTokens: 10,
-          estimatedUsd: 5,
+          estimatedUsd: scan.outputDir === overrunDir ? 5 : 0.5,
         },
         scan.outputDir!,
       );
     });
     const campaign = options(paths, client(attempts), {
       maxAttempts: 1,
-      maxTotalCostUsd: 4,
+      maxTotalCostUsd: 6,
     });
     await expect(
       runMultiscan({
@@ -180,7 +187,8 @@ second,${source.path},${source.revision}
     }
     const sealedDir = join(paths.output, "artifacts", "sealed", "attempt-1");
     const sealed = await completedScan(sealedDir);
-    const activeDir = join(paths.output, "artifacts", "active", "attempt-1");
+    const cappedDir = join(paths.output, "artifacts", "capped", "attempt-1");
+    const pendingDir = join(paths.output, "artifacts", "pending", "attempt-1");
     const overrunDir = join(paths.output, "artifacts", "overrun", "attempt-1");
     const started: unknown[] = [];
     const summary = await runMultiscan({
@@ -190,23 +198,32 @@ second,${source.path},${source.revision}
       },
       recoverScan: async (scanDir, prompts) => {
         if (scanDir === sealedDir) return { ...sealed, alreadyCompleted: true };
-        if (scanDir === activeDir || scanDir === overrunDir) {
-          return attempts(source.path, {
-            outputDir: scanDir,
-            ...prompts.reserveResumeBudget({ maxCostUsd: 0.5 }),
-          });
-        }
-        return undefined;
+        if (scanDir === pendingDir) return undefined;
+        return attempts(source.path, {
+          outputDir: scanDir,
+          ...prompts.reserveResumeBudget({
+            maxCostUsd: scanDir === cappedDir ? 0.5 : 1,
+          }),
+        });
       },
     });
 
     expect(started).toEqual([
-      { repository: "overrun", attempt: 1, status: "started", maxCostUsd: 0.5 },
+      { repository: "capped", attempt: 1, status: "started", maxCostUsd: 0.5 },
+      { repository: "overrun", attempt: 1, status: "started", maxCostUsd: 1 },
+      {
+        repository: "remaining",
+        attempt: 1,
+        status: "started",
+        maxCostUsd: 0.5,
+      },
     ]);
-    expect(summary).toMatchObject({ completed: 1, failed: 3 });
-    expect(attempts).toHaveBeenCalledTimes(1);
+    expect(summary).toMatchObject({ completed: 1, failed: 5 });
+    expect(attempts).toHaveBeenCalledTimes(3);
     expect(await results(summary.resultsPath)).toMatchObject([
+      { id: "capped", attempt: 1, status: "failed" },
       { id: "overrun", attempt: 1, status: "failed" },
+      { id: "remaining", attempt: 1, status: "failed" },
       { id: "sealed", attempt: 1, status: "completed" },
       {
         id: "active",
@@ -222,7 +239,6 @@ second,${source.path},${source.revision}
       },
     ]);
 
-    const pendingDir = join(paths.output, "artifacts", "pending", "attempt-1");
     const nowSealed = await completedScan(pendingDir);
     const retried = await runMultiscan({
       ...campaign,
