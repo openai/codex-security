@@ -284,6 +284,13 @@ comparisons, and deduplication preserve that selection. Relative helper paths an
 `auth.cwd` resolve from `CODEX_HOME` (default `~/.codex`). Comparisons and reviews
 also honor the selected command provider in that home's `config.toml`.
 
+To check a native profile, run its scan command with `--dry-run --json`.
+Check `modelProvider`, `model` and the credential variable in
+`authentication.source` when using an environment key. This checks local
+selection. To exercise streaming and namespaced tools, use a small repository
+you can share with the provider, remove `--dry-run` and add `--full-output`.
+Check that `data.manifest.scan.status` is `completed` and open `data.reportPath`.
+
 For OrcaRouter, save this profile in `$CODEX_HOME/orcarouter.config.toml`
 (default `~/.codex/orcarouter.config.toml`), then run
 `codex-security scan . --codex 'profile="orcarouter"'`. Sign in to the 1Password CLI and
@@ -321,6 +328,25 @@ Codex profile file can use the default model. An explicit
 `--provider openai` selects OpenAI. Omit `--provider` to retain the configured
 provider.
 
+For MartLLM, save this profile in `$CODEX_HOME/martllm.config.toml`
+(default `~/.codex/martllm.config.toml`).
+
+```toml
+model_provider = "martllm"
+model = "deepseek/deepseek-v4.1-flash"
+
+[model_providers.martllm]
+name = "MartLLM"
+base_url = "https://api.martllm.com/v1"
+wire_api = "responses"
+env_key = "MARTLLM_API_KEY"
+```
+
+Set `MARTLLM_API_KEY` and run
+`codex-security scan . --codex 'profile="martllm"' --dry-run --json`.
+This profile completed a Standard scan with a local Responses fixture.
+Live completion remains unverified. [MartLLM setup](https://martllm.com/docs/codex)
+
 For Opper, save this profile in `$CODEX_HOME/opper.config.toml`
 (default `~/.codex/opper.config.toml`). Opper requires `web_search = "disabled"`.
 
@@ -341,26 +367,6 @@ Set `OPPER_API_KEY` in your environment and run
 tool calling and streaming. Verification covered profile loading and a request to
 a local Responses endpoint.
 See [Opper's Codex setup guide](https://docs.opper.ai/integrations/coding-agents/codex).
-
-To try MartLLM, save this profile in `$CODEX_HOME/martllm.config.toml`
-(default `~/.codex/martllm.config.toml`).
-
-```toml
-model_provider = "martllm"
-model = "deepseek/deepseek-v4.1-flash"
-
-[model_providers.martllm]
-name = "MartLLM"
-base_url = "https://api.martllm.com/v1"
-wire_api = "responses"
-env_key = "MARTLLM_API_KEY"
-```
-
-Set `MARTLLM_API_KEY` and check the selected model and credential with
-`codex-security scan . --codex 'profile="martllm"' --dry-run`. Profile selection
-passed this check. Omit `--dry-run` to try a full scan, which requires streaming
-and namespaced completion tools. Live scan completion with this model remains
-unverified. [MartLLM setup](https://martllm.com/docs/codex)
 
 ### xAI Responses API through a local gateway
 
