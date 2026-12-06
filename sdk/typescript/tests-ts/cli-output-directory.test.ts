@@ -1,4 +1,4 @@
-import { chmod, mkdir, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { CodexSecurity } from "../src/api.js";
@@ -32,21 +32,25 @@ async function scanFixture() {
 }
 
 describe("CLI output directory permissions", () => {
-  test("identifies the file blocking a nested output directory", async () => {
-    const { repository, output, deps } = await scanFixture();
-    await writeFile(output, "existing file");
-    const requested = join(output, "team", "scan");
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
-        ["scan", repository, "--dry-run", "--output-dir", requested],
-        deps,
-      ),
-    ).toBe(2);
-    expect(cli.stderr.text()).toContain(
-      `Scan output parent is not a directory: ${output}\n`,
-    );
-  });
+  test.each(["file", "dangling link"])(
+    "identifies the %s blocking a nested output directory",
+    async (kind) => {
+      const { root, repository, output, deps } = await scanFixture();
+      if (kind === "file") await writeFile(output, "existing file");
+      else await symlink(join(root, "missing"), output, "junction");
+      const requested = join(output, "team", "scan");
+      const cli = createCliTest(main);
+      expect(
+        await cli.runCli(
+          ["scan", repository, "--dry-run", "--output-dir", requested],
+          deps,
+        ),
+      ).toBe(2);
+      expect(cli.stderr.text()).toContain(
+        `Scan output parent is not a directory: ${output}\n`,
+      );
+    },
+  );
 
   test.skipIf(process.platform === "win32")(
     "preflights a caller-owned output directory without changing its permissions",

@@ -1328,9 +1328,12 @@ export async function validateOutputDir(
     }
 
     for (const parent of pathAncestors(dirname(path))) {
-      const ancestor = await stat(parent).catch(missingOrBlocked);
-      if (ancestor === null) continue;
-      if (!ancestor.isDirectory()) {
+      const entry = await lstat(parent).catch(missingOrBlocked);
+      if (entry === null) continue;
+      const ancestor = entry.isSymbolicLink()
+        ? await stat(parent).catch(missingOrBlocked)
+        : entry;
+      if (!ancestor?.isDirectory()) {
         throw new OutputDirectoryError(
           `Scan output parent is not a directory: ${parent}`,
           { cause: blocked },
