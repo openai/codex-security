@@ -327,13 +327,10 @@ test("invalid dimensions, positions and zero vectors cannot be assigned to findi
 });
 
 test("rejects vectors returned for a different embedding model", async () => {
-  const embedder = new OpenAiFindingEmbedder("synthetic-key", async () =>
-    Response.json({
-      model: "text-embedding-3-small",
-      data: [{ index: 0, embedding: vector() }],
-    }),
-  );
-  await expect(embedder.embed([example])).rejects.toMatchObject({
-    code: "embedding_failed",
+  const { embed, observations } = provider({
+    request: async () =>
+      Response.json({ model: "text-embedding-3-small", data }),
   });
+  await expect(embed()).rejects.toMatchObject({ code: "embedding_failed" });
+  expect(observations).toEqual([batch("failed", null)]);
 });
