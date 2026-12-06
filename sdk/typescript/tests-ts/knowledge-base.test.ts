@@ -355,7 +355,7 @@ test.each([
     "<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr>" +
       "<w:r><w:t>Rotate keys.</w:t></w:r>" +
       '<w:r><w:rPr><w:vanish/></w:rPr>\n<w:t xml:space="preserve"> Replace this guidance.</w:t></w:r>' +
-      '<w:r><w:rPr><w:vanish w:val="0"/></w:rPr><w:t xml:space="preserve"> Audit weekly.</w:t></w:r></w:p>',
+      '<w:r><w:rPr><w:vanish w:val="&#x20;false&#x20;"/></w:rPr><w:t xml:space="preserve"> Audit weekly.</w:t></w:r></w:p>',
     "Rotate keys. Audit weekly.\n",
   ],
   [
