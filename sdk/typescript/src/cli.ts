@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { withoutModelCredentials } from "./codex-sdk-environment.js";
 import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { severityRubricSchema } from "./severity-rubric.js";
 import { explicitlyCanceled } from "./scan-executor.js";
@@ -1668,7 +1669,10 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
     }
     const result = execFile(executable.executable, [...args], {
       cwd: repository,
-      env: { ...executable.environment, ...options?.environment },
+      env: withoutModelCredentials({
+        ...executable.environment,
+        ...options?.environment,
+      }),
       windowsHide: true,
       maxBuffer: Infinity,
     });
