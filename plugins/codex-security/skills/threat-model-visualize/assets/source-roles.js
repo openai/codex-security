@@ -39,7 +39,7 @@
     const relatedEdges = selected?.relatedEdges ?? scenario?.affectedEdges ?? [];
     const jointRequirement = scenario?.sourceMode === 'combined' && sources.length > 1
       ? 'All listed starting positions are required together.' : '';
-    return {sources, allSources, selected, nodes, relatedNodes, relatedEdges, jointRequirement};
+    return {route, sources, allSources, selected, nodes, relatedNodes, relatedEdges, jointRequirement};
   }
   const api = {resolve, palette, basis};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
