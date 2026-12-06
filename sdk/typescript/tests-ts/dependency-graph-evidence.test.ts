@@ -2,8 +2,8 @@ import { expect, test } from "bun:test";
 import {
   createDependencyGraphEvidenceTools,
   type DependencyEvidenceGraph,
-} from "../src/dependency-graph-evidence.js";
-import type { DependencyEvidenceRecord } from "../src/dependency-evidence-sources.js";
+} from "../src/exploitability/graph-evidence.js";
+import type { DependencyEvidenceRecord } from "../src/exploitability/evidence-sources.js";
 
 function tools(entries?: DependencyEvidenceRecord[]) {
   const graph: DependencyEvidenceGraph = {
@@ -25,32 +25,24 @@ function tools(entries?: DependencyEvidenceRecord[]) {
   );
 }
 
-const resolve = "resolve_codex_security_services";
+const resolve = "resolve-services";
 
 test("without external sources the investigator can still search local project references", async () => {
   const local = tools();
-  expect(local["ingest_dependency_graph_evidence"]).toBeUndefined();
+  expect(local["ingest-graph-evidence"]).toBeUndefined();
   const input = { project: "jobs" };
   expect(await local[resolve]!(input)).toEqual({ name: resolve, input });
 });
 
-test("binds returned service IDs and empty scoped lookups to the consumer", async () => {
-  const original = {
+test("only a cited declaration can settle a catalog lookup; observed rows survive uncertainty", async () => {
+  const row = { id: 93, name: "mailer", full: true };
+  const make = (data: object): DependencyEvidenceRecord => ({
     sha256: "receipt",
     server: "service-registry",
     tool: "list",
-    arguments: { project: "jobs" },
-    result: {
-      structuredContent: {
-        data: {
-          services: [
-            { id: 93, name: "mailer" },
-            { id: 22, name: "nightly" },
-          ],
-        },
-      },
-    },
-  };
+    arguments: { project: "jobs", token: "do-not-forward" },
+    result: { structuredContent: { data } },
+  });
   const input = {
     path: "jobs/send.js",
     project: "jobs",
@@ -65,48 +57,46 @@ test("binds returned service IDs and empty scoped lookups to the consumer", asyn
       },
     ],
   };
-  const run = (r: DependencyEvidenceRecord) => tools([r])[resolve]!(input);
-  expect(await run(original)).toMatchObject({
-    path: "jobs/send.js",
-    project: "jobs",
+  const lookup = (data: object, complete?: boolean) =>
+    tools([
+      {
+        ...make(data),
+        result: { structuredContent: { data, coverage: { complete } } },
+      },
+    ])[resolve]!(input);
+  expect(await lookup({ services: [] }, true)).toMatchObject({
+    complete: true,
+    services: [],
+    receiptSelections: [
+      { record: ["data", "services"] },
+      { record: ["coverage", "complete"] },
+    ],
+  });
+  expect(await lookup({ services: [row] }, false)).toMatchObject({
+    complete: false,
     services: [
       {
         scope: "service-registry:93",
         name: "mailer",
-        receiptSelections: [
-          {
-            receiptId: "receipt",
-            textBlock: null,
-            record: ["data", "services", 0],
-          },
-        ],
+        receiptSelections: [{ record: ["data", "services", 0] }],
       },
-      { scope: "service-registry:22", name: "nightly" },
     ],
   });
-  expect(
-    await run({
-      ...original,
-      result: { structuredContent: { data: { services: [] } } },
-    }),
-  ).toMatchObject({
-    services: [],
-    receiptSelections: [{ record: ["data", "services"] }],
+  expect(await lookup({ services: [] }, false)).toMatchObject({
+    complete: false,
   });
-  await expect(
-    run({ ...original, arguments: { project: "other" } }),
-  ).rejects.toThrow(/file or its project/);
-  await expect(
-    run({
-      ...original,
-      result: {
-        structuredContent: { data: { services: [], truncated: true } },
-      },
-    }),
-  ).rejects.toThrow(/incomplete/);
-  await expect(
-    run({ ...original, result: { structuredContent: { data: {} } } }),
-  ).rejects.toThrow(/Selector/);
+  expect(await lookup({ services: [] })).toMatchObject({ complete: false });
+  const linked = {
+    ...make({ services: [], everyPageRead: true }),
+    tool: "read_mcp_resource",
+  };
+  expect(await tools([linked])[resolve]!(input)).toMatchObject({
+    complete: false,
+  });
+  const wrong = { ...make({ services: [] }), arguments: { project: "other" } };
+  await expect(tools([wrong])[resolve]!(input)).rejects.toThrow(
+    /file or its project/,
+  );
 });
 
 test("keeps the exact text block and offset path of the original sampled resource", () => {
@@ -140,15 +130,21 @@ test("keeps the exact text block and offset path of the original sampled resourc
       },
     ]);
   const args = { receiptId: "capture", textBlock: 1, document: ["sample"] };
-  expect(sample(packet)["ingest_dependency_graph_evidence"]!(args)).toEqual({
+  const ingest = (value: unknown) =>
+    sample(value)["ingest-graph-evidence"]!(args);
+  expect(ingest(packet)).toEqual({
     id: "capture",
     path: ["sample", "observations"],
     block: 1,
     observations: [witness],
   });
-  expect(() =>
-    sample({ ...packet, frame_order: "leaf_first" })[
-      "ingest_dependency_graph_evidence"
-    ]!(args),
-  ).toThrow();
+  for (const metadata of [
+    { join_basis: "inferred_creator_code" },
+    { instance_correlation_verified: false },
+    { scope: { query: { kind: "async_parent" } } },
+  ])
+    expect(() => ingest({ ...packet, metadata })).toThrow(
+      /inferred graph join/i,
+    );
+  expect(() => ingest({ ...packet, frame_order: "leaf_first" })).toThrow();
 });
