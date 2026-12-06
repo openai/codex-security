@@ -2671,12 +2671,13 @@ leading apostrophes; import removes the escape. Use JSON to recover ambiguous
 apostrophes from older CSV exports.
 
 HTML writes an offline report to `./findings.html` by default. The header identifies
-the target and any recorded revision, revision range, or snapshot digest. It shows
+the target, recorded revision or snapshot, scan mode, paths and limitations. It shows
 the severity, locations, summary, and remediation for each finding. The index
 shows the primary location, and the details include all recorded locations.
-It lists scan warnings and reasons for deferred review, including when the scan
-reported zero findings. Consult `report.md` for detailed coverage and the
-workbench for current finding status.
+The report includes scan warnings and any deferred review reasons present in
+the seal, including when the scan reported zero findings. Compact seals retain
+exclusions and omit deferred review details. Consult the original `report.md`
+for detailed coverage and the workbench for current finding status.
 
 ```bash
 codex-security export --scan SCAN_ID --export-format html --output findings.html

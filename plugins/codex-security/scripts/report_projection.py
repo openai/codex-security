@@ -531,13 +531,21 @@ def _finding_sort_key(finding: dict[str, Any]) -> tuple[int, str, str]:
     )
 
 
-def _target_fields(target: dict[str, Any], *, markdown: bool = False) -> Iterator[tuple[str, str]]:
-    def field(key: str) -> str:
-        value = target.get(key)
-        if markdown:
-            return _text(value, "")
-        return value if isinstance(value, str) and value.strip() else ""
+def _plain_text(value: Any, fallback: str = "") -> str:
+    return value if isinstance(value, str) and value.strip() else fallback
 
+
+def _scope_fields(
+    scan: dict[str, Any], coverage: dict[str, Any], *, markdown: bool = False
+) -> Iterator[tuple[str, str]]:
+    text = _text if markdown else _plain_text
+    path = _path_text if markdown else _path_label
+    scope = scan.get("scope", {})
+
+    def field(key: str) -> str:
+        return text(scan["target"].get(key), "")
+
+    yield "Scan mode", coverage["mode"]
     yield "Target kind", field("kind") or "not recorded"
     yield "Target ID", field("targetId") or "not recorded"
     base, head = field("baseRevision"), field("headRevision")
@@ -547,6 +555,31 @@ def _target_fields(target: dict[str, Any], *, markdown: bool = False) -> Iterato
         yield "Revision", revision
     if digest := field("snapshotDigest"):
         yield "Snapshot digest", digest
+    for label, key in (("Included paths", "includePaths"), ("Excluded paths", "excludePaths")):
+        paths = coverage.get(key, scope.get(key, []))
+        yield label, ", ".join(path(item) for item in paths) or "none"
+    artifacts = [text(item, "") for item in _string_values(scope.get("artifactsReviewed"))]
+    if reviewed := ", ".join(filter(None, artifacts)):
+        yield "Artifacts reviewed", reviewed
+    if context := text(scope.get("context"), ""):
+        yield "Scan context", context
+
+
+def _scope_limitations(
+    scan: dict[str, Any], coverage: dict[str, Any], *, markdown: bool = False
+) -> list[str]:
+    text = _text if markdown else _plain_text
+    limitations = [
+        value
+        for item in _string_values(scan.get("scope", {}).get("limitations"))
+        if (value := text(item, ""))
+    ]
+    for exclusion in coverage.get("explicitExclusions", []):
+        if isinstance(exclusion, dict):
+            pattern = text(exclusion.get("pattern"), "unspecified")
+            reason = text(exclusion.get("reason"), "reason not recorded")
+            limitations.append(f"Excluded {pattern}: {reason}")
+    return limitations
 
 
 def _surface_notes(surface: dict[str, Any]) -> str:
@@ -851,14 +884,6 @@ def build_report_markdown(
             _, finding, _ = entry
             deep_finding_groups.setdefault(_deep_candidate_id(finding), []).append(entry)
     hardening_portfolio_path = _hardening_portfolio_path(scan)
-    include_paths = [
-        _path_text(path) for path in coverage.get("includePaths", scope.get("includePaths", []))
-    ]
-    exclude_paths = [
-        _path_text(path) for path in coverage.get("excludePaths", scope.get("excludePaths", []))
-    ]
-    limitations = _strings(scope.get("limitations"))
-    explicit_exclusions = coverage.get("explicitExclusions", [])
     lines = [
         f"# Security Review: {_text(target['displayName'], 'Unknown target')}",
         "",
@@ -869,23 +894,9 @@ def build_report_markdown(
             "The scan was configured for the include paths and exclusions listed below.",
         ),
         "",
-        f"- Scan mode: {coverage['mode']}",
-        *(f"- {label}: {value}" for label, value in _target_fields(target, markdown=True)),
-        f"- Included paths: {', '.join(include_paths) or 'none'}",
-        f"- Excluded paths: {', '.join(exclude_paths) or 'none'}",
+        *(f"- {label}: {value}" for label, value in _scope_fields(scan, coverage, markdown=True)),
     ]
-    artifacts_reviewed = _strings(scope.get("artifactsReviewed"))
-    if artifacts_reviewed:
-        lines.extend(["- Artifacts reviewed: " + ", ".join(artifacts_reviewed)])
-    context = _text(scope.get("context"), "")
-    if context:
-        lines.extend([f"- Scan context: {context}"])
-    for exclusion in explicit_exclusions:
-        if isinstance(exclusion, dict):
-            limitations.append(
-                f"Excluded {_text(exclusion.get('pattern'), 'unspecified')}: "
-                f"{_text(exclusion.get('reason'), 'reason not recorded')}"
-            )
+    limitations = _scope_limitations(scan, coverage, markdown=True)
     lines.extend(_bullet_section("Limitations and exclusions:", limitations))
     summary_count_lines = (
         [
@@ -1097,10 +1108,15 @@ def build_html_projection(
         if scan["status"] != "completed":
             summary += ". The scan stopped before completing its review."
     meta = " · ".join(escape(scan[key]) for key in ("id", "status", "completedAt"))
-    target = "".join(
-        f"<dt>{label}</dt><dd>{escape(value)}</dd>"
-        for label, value in _target_fields(scan["target"])
-    )
+    fields = list(_scope_fields(scan, coverage))
+    if scope_summary := scan["scope"].get("summary"):
+        fields.append(("Scope", scope_summary))
+    if limitations := _scope_limitations(scan, coverage):
+        fields.append(("Limitations and exclusions", "\n".join(limitations)))
+    scope = "".join(f"<dt>{label}</dt><dd>{escape(value)}</dd>" for label, value in fields)
+    note = "This sealed snapshot excludes triage status and detailed review coverage."
+    if "review" in scan and "reviewState" not in scan and "coverageRef" not in scan:
+        note += " The compact seal omits details of deferred review."
     rows: list[str] = []
     details: list[str] = []
     for index, finding in enumerate(items, start=1):
@@ -1147,8 +1163,8 @@ def build_html_projection(
 <style>{_HTML_EXPORT_STYLE}</style>
 </head>
 <body>
-<header><h1>{heading}</h1><p>{meta}</p><dl>{target}</dl>
-<p>This sealed snapshot excludes triage status and detailed review coverage.</p><p>{summary}</p></header>
+<header><h1>{heading}</h1><p>{meta}</p><dl>{scope}</dl>
+<p>{note}</p><p>{summary}</p></header>
 {warnings}
 <table>
 <thead><tr><th>Severity</th><th>Finding</th><th>Location</th></tr></thead>

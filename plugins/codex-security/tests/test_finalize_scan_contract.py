@@ -921,6 +921,32 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertIn("<li>Source unavailable.</li>", report)
         self.assertIn("0 findings", report)
 
+    def test_html_export_describes_scope_and_review_limits_of_compact_seal(self) -> None:
+        self.findings["findings"] = []
+        scan = self.manifest["scan"]
+        scan.pop("coverageRef", None)
+        scan["scope"].update(
+            includePaths=["only/web/"],
+            excludePaths=["vendor/"],
+            limitations=["Verify <route> manually."],
+        )
+        scan["mode"] = "scoped_path"
+        scan["reviewState"] = {
+            "surfaces": [],
+            "deferred": [{"id": "pending", "reason": "Awaiting a deployment."}],
+            "explicitExclusions": [{"pattern": "generated/", "reason": "Generated code"}],
+        }
+        self.write_sealed_scan()
+
+        report = FINALIZER.build_findings_export(self.scan_dir, "html").decode()
+        self.assertIn("<dt>Scan mode</dt><dd>scoped_path</dd>", report)
+        self.assertIn("<dt>Included paths</dt><dd>only/web/</dd>", report)
+        self.assertIn("<dt>Excluded paths</dt><dd>vendor/</dd>", report)
+        self.assertIn("Verify &lt;route&gt; manually.", report)
+        self.assertIn("Excluded generated/", report)
+        self.assertIn("The compact seal omits details of deferred review.", report)
+        self.assertIn("0 findings", report)
+
     def test_html_export_distinguishes_empty_stopped_scans(self) -> None:
         self.findings["findings"] = []
         for status in ("completed", "failed", "interrupted", "canceled"):
