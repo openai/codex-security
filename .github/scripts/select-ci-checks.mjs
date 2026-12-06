@@ -12,7 +12,7 @@ const sdkTest = /^sdk\/typescript\/tests-ts\/[^/]+\.test\.ts$/;
 const actionFiles =
   /^(?:action\.yml|github-action\/(?:README\.md|(?:runtime\/)?package(?:-lock)?\.json|dist\/(?:index|post)\.cjs|(?:src|scripts|tests)\/[^/]+\.(?:mjs|ts)))$/;
 const evalFiles =
-  /^evals\/(?:standard-time-budget\/(?:[^/]+\.mts|experiment\.json|README\.md)|triage-finding\/(?:package\.json|pnpm-lock\.yaml|README\.md|(?:assertions|scripts)\/[^/]+\.mts))$/;
+  /^evals\/(?:(?:dependency-reachability|package-application-mapping)\/.+|standard-time-budget\/(?:[^/]+\.mts|experiment\.json|README\.md)|triage-finding\/(?:package\.json|pnpm-lock\.yaml|README\.md|(?:assertions|scripts)\/[^/]+\.mts))$/;
 
 const packageManifest = JSON.parse(
   readFileSync(
@@ -109,25 +109,33 @@ export function selectChecks(paths, options) {
       markers: "cross_platform or native_windows",
     },
   ];
+  const build = source || pythonTestsOnly || scope === "action";
+  const plugin = sourceBeyondSdkTests || pythonTestsOnly;
   return {
-    "source-required": String(source),
-    "container-required": String(sourceBeyondSdkTests),
-    "plugin-tests-required": String(sourceBeyondSdkTests || pythonTestsOnly),
-    "package-required": String(source || pythonTestsOnly || scope === "action"),
-    "action-ci": String(action),
-    "eval-contracts": String(
-      sourceBeyondSdkTests ||
+    required: {
+      "static-checks": true,
+      package: build,
+      compatibility: build,
+      test: source,
+      "windows-test": source,
+      "container-validate": sourceBeyondSdkTests,
+      mcp: plugin,
+      "plugin-host": plugin,
+      "plugin-source": plugin,
+      "workflow-quality": full || pythonTestsOnly,
+      "action-ci": action,
+      "eval-contracts":
+        sourceBeyondSdkTests ||
         scope === "evals" ||
         paths.includes("sdk/typescript/tests-ts/codex-dependency-pins.test.ts"),
-    ),
-    "workflow-quality": String(full || pythonTestsOnly),
-    "compatibility-matrix": JSON.stringify({
+    },
+    "compatibility-matrix": {
       include:
         scope === "action" || sdkTestsOnly
           ? [{ os: "ubuntu-latest", node: "24" }]
           : compatibility,
-    }),
-    "python-matrix": JSON.stringify({ include: pythonMatrix }),
+    },
+    "python-matrix": { include: pythonMatrix },
   };
 }
 
@@ -162,14 +170,10 @@ if (
       : [];
   const paths = changes.filter((_, i) => i % 2);
   const modifiedOnly = changes.every((field, i) => i % 2 || field === "M");
-  const selected = {
-    ...selectChecks(paths, { event, baseChanged, modifiedOnly }),
-    "audit-lockfiles": selectLockfileAudits(paths, { event, baseChanged }),
-  };
-  appendFileSync(
-    process.env.GITHUB_OUTPUT,
-    Object.entries(selected)
-      .map(([key, value]) => `${key}=${value}\n`)
-      .join(""),
+  const options = { event, baseChanged, modifiedOnly };
+  const outputs = Object.entries(selectChecks(paths, options)).map(
+    ([key, value]) => `${key}=${JSON.stringify(value)}\n`,
   );
+  outputs.push(`audit-lockfiles=${selectLockfileAudits(paths, options)}\n`);
+  appendFileSync(process.env.GITHUB_OUTPUT, outputs.join(""));
 }
