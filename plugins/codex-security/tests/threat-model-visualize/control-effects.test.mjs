@@ -41,7 +41,8 @@ test('barrier split follows polyline distance and orientation, including a repea
  const split=engine.split([[0,0],[0,0],[100,0],[100,100]],.75);
  assert.deepEqual(Array.from(split.point),[100,50]);
  assert.deepEqual(Array.from(split.normal),[-1,0]);
- assert.deepEqual(Array.from(split.before.at(-1)),Array.from(split.after[0]));
+ assert.deepEqual(Array.from(split.before.at(-1)),[100,50]);
+ assert.deepEqual(Array.from(split.after[0]),[100,50]);
  assert.throws(()=>engine.split([[0,0],[0,0]],.5),/nonzero/);
 });
 test('source and route control scope intersect and switching clears stale selection and blocker',()=>{
