@@ -3,7 +3,7 @@ import { hash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path/posix";
 import { parseArgs } from "node:util";
-import { canonicalJson, isRecord } from "../../sdk/typescript/src/record.ts";
+import { asRecord, canonicalJson } from "../../sdk/typescript/src/record.ts";
 
 type Package = { SPDXID: string; name: string; [key: string]: unknown };
 interface Sbom {
@@ -25,14 +25,10 @@ interface Components {
   bundled_native: unknown[];
 }
 
-function requireFields<K extends string>(
-  item: unknown,
-  ...keys: K[]
-): asserts item is Record<K, string> {
-  for (const key of keys) {
-    if (!isRecord(item) || typeof item[key] !== "string")
-      throw new Error(`Missing or invalid ${key}`);
-  }
+function stringField(item: unknown, key: string) {
+  const value = asRecord(item)?.[key];
+  if (typeof value !== "string") throw new Error(`Missing or invalid ${key}`);
+  return value;
 }
 
 function quote(value: string): string {
@@ -43,47 +39,40 @@ function quote(value: string): string {
 }
 
 function library(item: unknown, licenseDeclared: string, purl?: string) {
-  requireFields(item, "name", "version");
-  const { name, version } = item;
-  const referenceLocator =
-    purl ?? `pkg:npm/${quote(name).replaceAll("%2F", "/")}@${quote(version)}`;
-  return {
-    name,
-    versionInfo: version,
-    licenseDeclared,
-    externalRefs: [
-      {
-        referenceCategory: "PACKAGE-MANAGER",
-        referenceType: "purl",
-        referenceLocator,
-      },
-    ],
+  const name = stringField(item, "name");
+  const versionInfo = stringField(item, "version");
+  const reference = {
+    referenceCategory: "PACKAGE-MANAGER",
+    referenceType: "purl",
+    referenceLocator:
+      purl ??
+      `pkg:npm/${quote(name).replaceAll("%2F", "/")}@${quote(versionInfo)}`,
   };
+  return { name, versionInfo, licenseDeclared, externalRefs: [reference] };
 }
 
 function archiveChecksum(integrity: string) {
   const digest = Buffer.from(integrity.slice("sha512-".length), "base64");
-  if (
-    digest.length !== 64 ||
-    integrity !== `sha512-${digest.toString("base64")}`
-  )
+  const canonical = `sha512-${digest.toString("base64")}`;
+  if (digest.length !== 64 || integrity !== canonical)
     throw new Error("Missing or invalid integrity");
   return { algorithm: "SHA512", checksumValue: digest.toString("hex") };
 }
 
 function enrich(sbom: Sbom, components: Components) {
-  for (const pkg of sbom.packages) requireFields(pkg, "SPDXID", "name");
-  const [image, extraImage] = sbom.packages.filter((p) =>
-    sbom.documentDescribes.includes(p.SPDXID),
-  );
-  if (!image || extraImage || image.name !== components.image_manifest)
+  function onlyPackage(key: "name" | "SPDXID", values: string[]) {
+    const matches = sbom.packages.filter((pkg) =>
+      values.includes(stringField(pkg, key)),
+    );
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+  const image = onlyPackage("SPDXID", sbom.documentDescribes);
+  const apk = onlyPackage("name", ["codex-security"]);
+  if (!image || image.name !== components.image_manifest)
     throw new Error(
       "apko SBOM and payload inventory describe different images",
     );
-  const [apk, extraApk] = sbom.packages.filter(
-    (p) => p.name === "codex-security",
-  );
-  if (!apk || extraApk) throw new Error("Expected one local scanner APK");
+  if (!apk) throw new Error("Expected one local scanner APK");
   const install = "/usr/lib/codex-security";
 
   function add(parentId: string | undefined, pkg: Package) {
@@ -94,53 +83,53 @@ function enrich(sbom: Sbom, components: Components) {
       relationshipType: "CONTAINS",
       relatedSpdxElement: pkg.SPDXID,
     });
+    return pkg.SPDXID;
   }
 
   // Use the manifest name for npm aliases and keep each installed path distinct.
   const npmIds = new Map<string, string>();
   for (const [i, item] of components.installed_npm.entries()) {
-    requireFields(item, "path", "license", "source", "integrity");
-    const id = `SPDXRef-npm-${i}`;
-    npmIds.set(item.path, id);
-    add(apk.SPDXID, {
-      SPDXID: id,
-      ...library(item, item.license),
-      downloadLocation: item.source,
-      sourceInfo: `Installed at ${join(install, item.path)}; SHA512 identifies the source archive.`,
-      checksums: [archiveChecksum(item.integrity)],
+    const path = stringField(item, "path");
+    const id = add(apk.SPDXID, {
+      SPDXID: `SPDXRef-npm-${i}`,
+      ...library(item, stringField(item, "license")),
+      downloadLocation: stringField(item, "source"),
+      sourceInfo: `Installed at ${join(install, path)}; SHA512 identifies the source archive.`,
+      checksums: [archiveChecksum(stringField(item, "integrity"))],
     });
+    npmIds.set(path, id);
   }
 
   const scanner = npmIds.get("node_modules/@openai/codex-security");
   const { bundled_tokenizer: tokenizer = [] } = components;
   for (const [i, item] of tokenizer.entries()) {
-    requireFields(item, "purl");
-    const license = item.licenses[0].license;
-    requireFields(license, "id");
+    const purl = stringField(item, "purl");
+    const license = stringField(item.licenses[0].license, "id");
     add(scanner, {
       SPDXID: `SPDXRef-tokenizer-${i}`,
-      ...library(item, license.id, item.purl),
+      ...library(item, license, purl),
       downloadLocation: "NOASSERTION",
       sourceInfo: "Bundled in the SDK embedding tokenizer.",
     });
   }
 
   for (const [i, item] of components.bundled_native.entries()) {
-    requireFields(item, "path", "source", "sha256");
-    if (!/^[a-f0-9]{64}$/i.test(item.sha256))
+    const path = stringField(item, "path");
+    const sha256 = stringField(item, "sha256");
+    if (!/^[a-f0-9]{64}$/i.test(sha256))
       throw new Error("Missing or invalid sha256");
     // The closest installed package owns the file, including nested packages.
-    let parent = dirname(item.path);
+    let parent = dirname(path);
     while (!npmIds.has(parent) && parent !== dirname(parent))
       parent = dirname(parent);
     add(npmIds.get(parent), {
       SPDXID: `SPDXRef-native-${i}`,
-      name: basename(item.path),
+      name: basename(path),
       downloadLocation: "NOASSERTION",
       primaryPackagePurpose: "FILE",
-      packageFileName: join(install, item.path),
-      sourceInfo: item.source,
-      checksums: [{ algorithm: "SHA256", checksumValue: item.sha256 }],
+      packageFileName: join(install, path),
+      sourceInfo: stringField(item, "source"),
+      checksums: [{ algorithm: "SHA256", checksumValue: sha256 }],
     });
   }
 
@@ -150,26 +139,24 @@ function enrich(sbom: Sbom, components: Components) {
   sbom.documentNamespace = `https://github.com/openai/codex-security/spdx/wolfi-${digest}`;
 }
 
+const utf8 = new TextDecoder("utf-8", { fatal: true });
+function readJson(path: string) {
+  return JSON.parse(utf8.decode(readFileSync(path)));
+}
+
 const { values, positionals } = parseArgs({
   options: { help: { type: "boolean", short: "h" } },
   allowPositionals: true,
 });
 const usage =
   "Usage: node docker/wolfi/release-sbom.mts SBOM COMPONENTS DESTINATION";
-if (values.help) {
-  console.log(usage);
-  process.exit(0);
-}
 const [source, inventory, destination] = positionals;
-if (!source || !inventory || !destination || positionals.length !== 3) {
+if (values.help) console.log(usage);
+else if (!source || !inventory || !destination || positionals.length !== 3) {
   console.error(usage);
-  process.exit(2);
+  process.exitCode = 2;
+} else {
+  const sbom: Sbom = readJson(source);
+  enrich(sbom, readJson(inventory));
+  writeFileSync(destination, JSON.stringify(sbom, null, 2) + "\n");
 }
-function readJson(path: string) {
-  return JSON.parse(
-    new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(path)),
-  );
-}
-const sbom: Sbom = readJson(source);
-enrich(sbom, readJson(inventory));
-writeFileSync(destination, JSON.stringify(sbom, null, 2) + "\n");
