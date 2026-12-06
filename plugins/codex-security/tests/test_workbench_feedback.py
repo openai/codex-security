@@ -118,6 +118,9 @@ def test_feedback_is_scoped_to_explained_false_positives(workspace, tmp_path):
 
     with sqlite3.connect(state / "workbench.sqlite3") as db:
         db.execute("UPDATE scans SET status='failed' WHERE id=?", (previous["scanId"],))
+    assert feedback(state, current["scanId"]) == [row]
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        db.execute("UPDATE scans SET seal_manifest_digest=NULL WHERE id=?", (previous["scanId"],))
     assert feedback(state, current["scanId"]) == []
 
 

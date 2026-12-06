@@ -2663,9 +2663,7 @@ def get_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[s
             }
         }
     context_claim = getattr(args, "context_claim_token", None)
-    if args.occurrence_id is not None or not scan_history.is_unbound_standard_handoff(
-        connection, scan, context_claim
-    ):
+    if args.occurrence_id is not None:
         scan_history.require_finding_checkout_owner(connection, scan)
     if getattr(args, "progress_only", False):
         scan = connection.execute(
@@ -2741,6 +2739,8 @@ def get_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[s
         model_thread_id=model_thread,
         include_investigation_policy=True,
     )
+    if args.occurrence_id is None and result["scan"]["findings"]:
+        scan_history.require_finding_checkout_owner(connection, scan)
     if result["scan"]["progress"]["status"] != "running":
         scan = require_scan(connection, args.scan_id)
         include_details = (
