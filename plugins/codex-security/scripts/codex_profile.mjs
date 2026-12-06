@@ -223,6 +223,19 @@ async function* execute(options, args, input, signal) {
   const stderr = [];
   child.stderr.on("data", (chunk) => stderr.push(chunk));
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  // spawn sends SIGTERM on abort. Start the grace period even while the
+  // iterator is waiting for output from a worker that ignores that signal.
+  let force;
+  function onAbort() {
+    force = setTimeout(() => {
+      child.kill("SIGKILL");
+      lines.close();
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }, 1_000);
+  }
+  if (signal?.aborted) onAbort();
+  else signal?.addEventListener("abort", onAbort, { once: true });
   child.stdin.end(input);
   try {
     for await (const line of lines) yield line;
@@ -239,18 +252,8 @@ async function* execute(options, args, input, signal) {
     lines.close();
     if (child.exitCode === null && child.signalCode === null && !child.killed)
       child.kill();
-    if (signal?.aborted) {
-      // A stopped worker can still be writing the draft its caller will validate.
-      const force = setTimeout(() => {
-        child.kill("SIGKILL");
-        child.stdout.destroy();
-        child.stderr.destroy();
-      }, 1_000);
-      try {
-        await closed;
-      } finally {
-        clearTimeout(force);
-      }
-    }
+    signal?.removeEventListener("abort", onAbort);
+    if (signal?.aborted) await closed;
+    clearTimeout(force);
   }
 }
