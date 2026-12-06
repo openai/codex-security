@@ -36,6 +36,7 @@
 - share scanner evidence checks across capture and replay ([#2979](https://github.com/openai/codex-security/pull/2979))
 - share scoped requests in GitHub and Continuum adapters ([#2980](https://github.com/openai/codex-security/pull/2980))
 - bump cross-spawn from 7.0.6 to 7.1.2 in /sdk/mutation ([#3012](https://github.com/openai/codex-security/pull/3012))
+- bump hono and node-server in MCP app ([#3014](https://github.com/openai/codex-security/pull/3014))
 
 </details>
 
