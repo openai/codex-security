@@ -3,6 +3,8 @@ import { splitCommand } from "../src/command-words.js";
 
 test.each([
   ["\\\n\\\n", []],
+  ["printf \\\n\\\n ''", ["printf", ""]],
+  ["printf \\\\\nvalue", ["printf", "\\", "value"]],
   ["printf \\\n value", ["printf", "value"]],
   ["printf value \\\n", ["printf", "value"]],
   ["printf val\\\nue", ["printf", "value"]],
