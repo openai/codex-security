@@ -2516,8 +2516,8 @@ Older index entries can lack attribution. The index can also be available after 
 Pass `--retain-rollout-sessions` to `scan` or `bulk-scan` to save private JSONL
 files of attributable scan events alongside the index. These files may include
 prompts, source code, and tool output. The exporter omits compaction checkpoints,
-marked compaction responses, and sender context attached to tool results because
-they can embed earlier conversations. Sessions with ambiguous turn ownership
+marked summaries, and inherited messages. From host response metadata it
+keeps only the sequence number, excluding original images and sender context. Sessions with ambiguous turn ownership
 can appear in the index without an event file. An opted-in discovery worker
 tags its prompt with an attempt ID and records the input digest in its receipt.
 The exporter uses the native turn ID when the receipt includes it. If that ID

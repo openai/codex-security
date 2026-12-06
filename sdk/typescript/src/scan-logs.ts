@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { firstNativeSessionLine, sessionLines } from "./session-lines.js";
-import { parseJson } from "./value.js";
-import { isRecord } from "./record.js";
+import { parseJson, isSafeNonNegativeInteger } from "./value.js";
+import { asRecord, isRecord } from "./record.js";
 import { sessionFiles, workerUsageReceipts } from "./cost.js";
 import { CodexSecurityError } from "./errors.js";
 import type { JsonObject } from "./config.js";
@@ -41,10 +41,20 @@ export type ScanLogSource = JsonObject & {
   progress?: { status?: string; updatedAt?: string };
 };
 
+export function isTerminalScanProgress(
+  value: unknown,
+): value is Record<string, unknown> {
+  return (
+    isRecord(value) &&
+    (value["status"] === "complete" ||
+      value["status"] === "failed" ||
+      value["status"] === "canceled")
+  );
+}
+
 export function savedScanLogBoundaries(scan: ScanLogSource) {
   const status = scan.progress?.status;
-  const terminal =
-    status === "complete" || status === "failed" || status === "canceled";
+  const terminal = isTerminalScanProgress(scan.progress);
   return {
     // Legacy completion still bounds inferred workers, but cannot identify the
     // final scan turn when sealed artifacts were completed before a resume.
@@ -458,17 +468,23 @@ async function* retainedTurnEvents(
     )
       finish(timestamp);
     const metadata =
-      type === "response_item" && isRecord(event["metadata"])
-        ? event["metadata"]
-        : undefined;
-    // Local compaction saves its summary as a response before the checkpoint.
-    // Both records can contain input from outside this invocation.
-    if (type === "compacted" || metadata?.["compaction_output"] === true) {
+      type === "response_item" ? asRecord(event["metadata"]) : undefined;
+    // Compaction and inherited inputs can embed conversation from earlier turns.
+    if (
+      type === "compacted" ||
+      metadata?.["compaction_output"] === true ||
+      metadata?.["inherited_user_message"] === true
+    ) {
       if (awaitingWorkerInput || workerInputWindow) finish(timestamp);
       continue;
     }
-    // The harness can also attach a sender's earlier requests to a tool result.
-    if (metadata) delete metadata["sender_user_messages"];
+    // Host replay metadata can retain original images and other senders' input.
+    if (type === "response_item") {
+      const sequence = metadata?.["history_sequence"];
+      if (isSafeNonNegativeInteger(sequence))
+        event["metadata"] = { history_sequence: sequence };
+      else delete event["metadata"];
+    }
     const input = rolloutInput(type, payload);
     // This native record binds the submitted user input to both IDs, even when exec fails.
     const item =

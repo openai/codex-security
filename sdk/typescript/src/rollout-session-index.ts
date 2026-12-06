@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -20,6 +19,7 @@ import {
   requirePrivateOutputDirectory,
   validatePreparedOutputDir,
 } from "./runtime.js";
+import { readRegularInputFile } from "./prompt-files.js";
 import type { ScanRolloutSession } from "./scan-logs.js";
 import { nullIfMissingFile } from "./targets.js";
 import { compareTimestamps } from "./timestamps.js";
@@ -58,6 +58,17 @@ function requireUnique(items: string[]): void {
   }
 }
 
+async function privateRolloutFile(path: string) {
+  const metadata = await lstat(path, { bigint: true });
+  if (!metadata.isFile() || metadata.nlink !== 1n)
+    throw new CodexSecurityError("Invalid rollout session file.");
+  requirePrivateOutputDirectory(
+    { uid: Number(metadata.uid), mode: Number(metadata.mode) },
+    path,
+  );
+  return metadata;
+}
+
 async function readIndex(
   root: string,
   scanId: string,
@@ -76,35 +87,10 @@ async function readIndex(
   if (validated === null) return null;
   requirePrivateOutputDirectory(await lstat(directory), directory);
   const path = join(directory, "index.json");
-  const file = await open(
-    path,
-    constants.O_RDONLY |
-      (constants.O_NOFOLLOW ?? 0) |
-      (constants.O_NONBLOCK ?? 0),
-  ).catch(nullIfMissingFile);
-  if (!file) return null;
-  let index: RolloutSessionIndex;
-  try {
-    const metadata = await file.stat();
-    if (!metadata.isFile() || metadata.nlink > 1) {
-      throw new CodexSecurityError("Invalid rollout session index file.");
-    }
-    if (!constants.O_NOFOLLOW) {
-      const leaf = await lstat(path);
-      if (
-        !leaf.isFile() ||
-        leaf.dev !== metadata.dev ||
-        leaf.ino !== metadata.ino
-      )
-        throw new CodexSecurityError(
-          "The rollout session index must remain a regular file.",
-        );
-    }
-    requirePrivateOutputDirectory(metadata, path);
-    index = indexSchema.parse(JSON.parse(await file.readFile("utf8")));
-  } finally {
-    await file.close();
-  }
+  const metadata = await privateRolloutFile(path).catch(nullIfMissingFile);
+  if (!metadata) return null;
+  const contents = await readRegularInputFile(path, directory, metadata);
+  const index = indexSchema.parse(JSON.parse(contents));
   if (index.scanId !== scanId)
     throw new CodexSecurityError(
       "The rollout session index belongs to another scan.",
@@ -126,14 +112,8 @@ async function readIndex(
     return eventSegments.map(({ path }) => path);
   });
   requireUnique(eventPaths);
-  for (const filename of eventPaths) {
-    const eventPath = join(directory, filename);
-    const event = await lstat(eventPath);
-    if (!event.isFile() || event.nlink !== 1) {
-      throw new CodexSecurityError("Invalid retained rollout event file.");
-    }
-    requirePrivateOutputDirectory(event, eventPath);
-  }
+  for (const filename of eventPaths)
+    await privateRolloutFile(join(directory, filename));
   return index;
 }
 
@@ -228,14 +208,15 @@ export async function writeRolloutSessionIndex(options: {
         entry.attribution = attribution;
       entries.set(threadId, entry);
     }
-    const index = indexSchema.parse({
+    const index = {
       schemaVersion: 1,
       scanId,
       rootThreadIds: [
         ...new Set([...(previous?.rootThreadIds ?? []), ...rootThreadIds]),
       ],
       sessions: [...entries.values()],
-    });
+    };
+    indexSchema.parse(index);
     const stage = await prepareOutputDir(
       undefined,
       "rollout-stage",
@@ -247,16 +228,12 @@ export async function writeRolloutSessionIndex(options: {
       if (options.retainEvents) {
         try {
           const startedAt = timestamp.parse(options.startedAt);
-          const sources = new Map(
-            sessions.map((session) => [session.threadId, session]),
-          );
-          for (const entry of index.sessions) {
-            const source = sources.get(entry.threadId);
+          for (const source of sessions) {
+            const entry = entries.get(source.threadId)!;
             // Published segments are immutable. An overlapping terminal callback for
             // this invocation may already have retained the same thread.
             const segments = entry.eventSegments ?? [];
             if (
-              !source ||
               segments.some(
                 (s) => compareTimestamps(s.startedAt, startedAt) === 0,
               )

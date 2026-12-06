@@ -171,9 +171,17 @@ describe("saved scan logs", () => {
       },
       {
         ...delivery,
+        metadata: { inherited_user_message: true },
+      },
+      {
+        ...delivery,
         metadata: {
           ...delivery.metadata,
           sender_user_messages: { text: "earlier sender request" },
+          image_replay_sources: [
+            { original_data_url: "original unsanitized image" },
+          ],
+          delivered_assistant_message: "host copy of a message",
         },
       },
       command,

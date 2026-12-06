@@ -121,7 +121,11 @@ import {
 import type { ScanPricingContext, ScanTokenUsage } from "./cost-model.js";
 import { measuredScanCost, combineMeasurements } from "./scan-measurement.js";
 import { ScanProgressTracker, type DeepScanProgress } from "./scan-progress.js";
-import { findScanSession, scanRolloutSessions } from "./scan-logs.js";
+import {
+  findScanSession,
+  scanRolloutSessions,
+  isTerminalScanProgress,
+} from "./scan-logs.js";
 import { compareTimestamps } from "./timestamps.js";
 import {
   rolloutDirectoryIdentity,
@@ -7204,17 +7208,6 @@ export function selectedScanEnvironment(
     );
   }
   return selected;
-}
-
-function isTerminalScanProgress(
-  value: unknown,
-): value is Record<string, unknown> {
-  return (
-    isRecord(value) &&
-    (value["status"] === "complete" ||
-      value["status"] === "failed" ||
-      value["status"] === "canceled")
-  );
 }
 
 function notifyScanLifecycle(

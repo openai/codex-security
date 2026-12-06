@@ -3264,21 +3264,15 @@ export async function main(
         return presentHistory(
           await history(getScan, async (value) => {
             const { scan, recipe, parentScanId } = value;
-            const saved = scan as JsonObject;
+            const saved = scan as ScanLogSource;
             await showHistoryNavigation(
-              scan as ScanLogSource,
+              saved,
               format,
               requestedId === "latest" ? "latest completed scan" : undefined,
             );
             return {
               ...saved,
-              ...(typeof saved["scanDir"] === "string" &&
-              typeof saved["scanId"] === "string"
-                ? await rolloutSessionIndexOutput(
-                    saved["scanDir"],
-                    saved["scanId"],
-                  )
-                : {}),
+              ...(await rolloutSessionIndexOutput(saved)),
               ...(recipe === undefined ? {} : { recipe }),
               ...(parentScanId === undefined ? {} : { parentScanId }),
             };
@@ -6845,7 +6839,6 @@ export async function main(
             mode: settings.mode,
             maxAttempts: options.maxAttempts,
             retainRolloutSessions: options.retainRolloutSessions,
-
             maxTotalCostUsd: options.maxTotalCost,
             ...(settings.maxCostUsd === undefined
               ? {}
@@ -12249,10 +12242,13 @@ async function withTerminalErrorsHandled<T>(
   }
 }
 
-async function rolloutSessionIndexOutput(
-  scanDir: string,
-  scanId: string,
-): Promise<{ rolloutSessionIndexPath?: string }> {
+async function rolloutSessionIndexOutput({
+  scanDir,
+  scanId,
+}: Pick<ScanLogSource, "scanDir" | "scanId">): Promise<{
+  rolloutSessionIndexPath?: string;
+}> {
+  if (typeof scanDir !== "string" || typeof scanId !== "string") return {};
   try {
     if (await readRolloutSessionIndex(scanDir, scanId)) {
       return {
@@ -13230,10 +13226,7 @@ async function executeScan(
       }
     }
     if (registeredScan !== undefined) {
-      const index = await rolloutSessionIndexOutput(
-        registeredScan.scanDir,
-        registeredScan.scanId,
-      );
+      const index = await rolloutSessionIndexOutput(registeredScan);
       if (index.rolloutSessionIndexPath !== undefined) {
         failureData = {
           scanDir: registeredScan.scanDir,
