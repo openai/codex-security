@@ -1456,13 +1456,13 @@ On Windows, the CLI creates `codex-home` inside its state directory using
 normal filesystem permissions. Staged plugin files inherit permissions from
 their containing directory.
 
-Audit explicit and inherited access to credential files and check who can
-replace the state directory or its ancestors. For each file or directory,
-set `$path` to its location in PowerShell and inspect the security descriptor
-with `(Get-Acl -LiteralPath $path).Sddl`. In an SDDL allow entry on a
-filesystem directory, `DC` (`0x2`, `FILE_ADD_FILE`) grants file creation.
-`DT` (`0x40`, `FILE_DELETE_CHILD`) permits deleting even a child with
-private permissions. Restrict that right to trusted accounts.
+Check who can access credential files or replace the state directory and its
+ancestors. For each path, inspect explicit and inherited permissions with
+`(Get-Acl -LiteralPath $path).Sddl` in PowerShell. In an allow entry applying
+to a directory, `DC` (`0x2`, `FILE_ADD_FILE`) grants file creation and
+`DT` (`0x40`, `FILE_DELETE_CHILD`) grants deletion even of protected children.
+Entries flagged `IO` (inherit only) apply to descendants. Restrict deletion
+rights on credential paths to trusted accounts.
 
 ### Progress and cost
 
