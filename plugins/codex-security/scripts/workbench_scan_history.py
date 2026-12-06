@@ -372,27 +372,21 @@ def _same_repository(
     if before_state.repository is None or after_state.repository is None:
         if same_repository_worktree(Path(before_state.target_path), Path(after_state.target_path)):
             return True
-        before_relative = repository_relative_path(Path(before_state.target_path))
-        after_relative = repository_relative_path(Path(after_state.target_path))
-        after_origin = identities.origin(after_state)
-        return (
-            before_relative is not None
-            and before_relative == after_relative
-            and after_origin is not None
-            and identities.origin(before_state) == after_origin
-        )
-    before_identity = before_state.live_identity
-    after_identity = after_state.live_identity
-    if before_identity is not None and before_identity == after_identity:
-        return True
-    if before_identity is None or after_identity is None:
-        return False
+        relative = repository_relative_path(Path(before_state.target_path))
+        if relative is None or relative != repository_relative_path(Path(after_state.target_path)):
+            return False
+    else:
+        before_identity = before_state.live_identity
+        after_identity = after_state.live_identity
+        if before_identity is None or after_identity is None:
+            return False
+        if before_identity == after_identity:
+            return True
+        if before_state.repository.relative_path != after_state.repository.relative_path:
+            return False
+
     after_origin = identities.origin(after_state)
-    return (
-        after_origin is not None
-        and identities.origin(before_state) == after_origin
-        and before_state.repository.relative_path == after_state.repository.relative_path
-    )
+    return after_origin is not None and identities.origin(before_state) == after_origin
 
 
 SCAN_SUMMARY_COLUMNS = """

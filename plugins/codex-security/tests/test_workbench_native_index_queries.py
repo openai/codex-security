@@ -317,7 +317,7 @@ def test_scan_root_filter_matches_windows_path_aliases(
     assert {scan["scanId"] for scan in scans} == {SCAN_IDS[0], SCAN_IDS[2]}
 
 
-def test_scan_list_probes_requested_repository_once(
+def test_non_git_list_and_worktree_comparison_stop_after_one_probe(
     workbench_api, indexed_collections, monkeypatch
 ):
     import workbench_target as target_module
@@ -335,6 +335,11 @@ def test_scan_list_probes_requested_repository_once(
     result = history.list_scans(connection, query_args(repository=str(targets[0]), limit=1))
 
     assert [scan["scanId"] for scan in result["scans"]] == [SCAN_IDS[0]]
+    assert len(probes) <= 1
+    assert all(target == targets[0] for target, _ in probes)
+
+    probes.clear()
+    assert not history.same_repository_worktree(targets[0], targets[1])
     assert len(probes) <= 1
     assert all(target == targets[0] for target, _ in probes)
 
