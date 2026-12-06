@@ -8,6 +8,22 @@ const {
   DeepScanNonRetryableError,
 } = await importSource("src/deep-scan/errors.ts");
 
+test("an inference hook denial is a permanent worker failure", () => {
+  const denial = "Your workspace inference hook blocked this request.";
+  for (const message of [
+    denial,
+    `Error running remote compact task: ${denial}`,
+  ]) {
+    const error = codexWorkerTurnError(message);
+    assert.equal(error.constructor, DeepScanNonRetryableError);
+    assert.equal(error.message, message);
+  }
+  assert.equal(
+    codexWorkerTurnError(`Command failed: ${denial}`).constructor,
+    Error,
+  );
+});
+
 test("only an explicit terminal classification survives a worker exception", () => {
   for (const original of [
     new DeepScanNonRetryableError("Rejected worker permission profile."),
@@ -57,20 +73,4 @@ test(function testNativeTurnFailureClassification() {
     assert.ok(!(error instanceof DeepScanNonRetryableError), message);
     assert.equal(error.message, message);
   }
-});
-
-test("an inference hook denial is a permanent worker failure", () => {
-  const denial = "Your workspace inference hook blocked this request.";
-  for (const message of [
-    denial,
-    `Error running remote compact task: ${denial}`,
-  ]) {
-    const error = codexWorkerTurnError(message);
-    assert.equal(error.constructor, DeepScanNonRetryableError);
-    assert.equal(error.message, message);
-  }
-  assert.equal(
-    codexWorkerTurnError(`Command failed: ${denial}`).constructor,
-    Error,
-  );
 });
