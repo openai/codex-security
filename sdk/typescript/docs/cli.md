@@ -3400,6 +3400,10 @@ representation. This adds reads proportional to the materialized data in
 the snapshot and submodules. Copies of externally smudged content can require
 manual review.
 
+Choose `origin` URLs and applicable URL rewrites in Git administration
+or through operator configuration outside the checkout. The CLI checks
+where these settings and their includes came from before preflight and
+again on the publication branch, including when resuming a saved commit.
 When `origin` pushes to multiple distinct URLs, select each effective
 `remote.origin.pushurl` explicitly in the system, user, or command scope.
 A conditional include in your user Git configuration can select mirrors

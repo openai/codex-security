@@ -1799,6 +1799,8 @@ describe("scan and patch workflow", () => {
       git("config", "diff.ignoreSubmodules", "all");
       git("config", "submodule.src/dependency.ignore", "all");
       git("push", "--set-upstream", "origin", "main");
+      git("tag", "-a", "private-note", "-m", "Local review notes");
+      git("config", "push.followTags", "true");
       // A real bare remote without push-options support rejects any leaked option.
       git("config", "--add", "push.pushOption", "merge_request.create");
       git(
@@ -1934,6 +1936,7 @@ describe("scan and patch workflow", () => {
       expect(outcome.stderr).toContain("Patch risk assessment:");
       expect(outcome.stderr).toContain(summary);
       expect(git("branch", "--show-current")).toBe("codex-security/patch-scan");
+      expect(git("ls-remote", "origin", "refs/tags/private-note")).toBe("");
       expect(git("rev-parse", "--abbrev-ref", "@{upstream}")).toBe(
         "origin/codex-security/patch-scan",
       );
@@ -3550,6 +3553,7 @@ describe("scan and patch workflow", () => {
                 expect(args).toEqual([
                   "push",
                   "--no-signed",
+                  "--no-follow-tags",
                   "--recurse-submodules=check",
                   `--force-with-lease=refs/heads/${branch}:`,
                   "origin",

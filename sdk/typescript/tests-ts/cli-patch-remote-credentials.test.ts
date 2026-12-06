@@ -15,6 +15,8 @@ import { pathToFileURL } from "node:url";
 import { runRepositoryCommand } from "../src/cli.js";
 import {
   completePatches,
+  createSavedPatchBranch,
+  gitWithEnvironment,
   directoryLinkType,
   fixSavedFinding,
   publicationRepository,
@@ -451,6 +453,85 @@ test.each([
   expect(new Set(commands)).toEqual(new Set(["git"]));
   expect(model).not.toHaveBeenCalled();
 });
+
+test.each([
+  ["create", "pushurl"],
+  ["resume", "url"],
+  ["create", "pushInsteadOf"],
+  ["resume", "insteadOf"],
+  ["resume", "nested include"],
+  ["resume", "operator"],
+] as const)(
+  "checks the destination selected on the publication branch: %s, %s",
+  async (mode, rule) => {
+    const { directory, git } = await publicationRepository(fixtures);
+    const external = await fixtures.create("patch-url-config-");
+    const global = join(external, "global.config");
+    const tracked = join(directory, "tracked.config");
+    const operator = join(external, "operator.config");
+    const source = "https://gitlab.com/example/project.git";
+    const destination = "https://gitlab.com/another/project.git";
+    const branch = "codex-security/patch-scan-1";
+    const config = (path: string, key: string, value: string) =>
+      git("config", "--file", path, key, value);
+    git("remote", "set-url", "origin", source);
+    const condition = "includeIf.onbranch:codex-security/**.path";
+    config(global, condition, tracked);
+    if (rule === "url") {
+      git("config", "--unset-all", "remote.origin.url");
+      config(tracked, "remote.origin.url", destination);
+    } else if (rule === "pushurl") {
+      config(tracked, "remote.origin.pushurl", destination);
+    } else if (rule === "operator" || rule === "nested include") {
+      config(operator, "remote.origin.pushurl", destination);
+      if (rule === "operator") {
+        config(tracked, `url.${destination}.insteadOf`, "unused:");
+        git("config", "--file", global, "--add", condition, operator);
+      } else config(tracked, "include.path", operator);
+    } else config(tracked, `url.${destination}.${rule}`, source);
+    git("add", "tracked.config");
+    git("commit", "-m", "Add conditional configuration");
+    if (mode === "resume") {
+      createSavedPatchBranch(git, branch);
+      git("switch", branch);
+    }
+    const environment = { GIT_CONFIG_GLOBAL: global };
+    const runGit = gitWithEnvironment(environment);
+    const target = () =>
+      runGit(
+        "git",
+        ["remote", "get-url", "--push", "--all", "origin"],
+        directory,
+      );
+    if (mode === "create") expect(await target()).toBe(source);
+    const pushes: string[] = [];
+    const result = await runSavedPublication(
+      directory,
+      {
+        environment,
+        onCodex: fixSavedFinding(directory),
+        onRepositoryCommand: async (command, args, cwd, options) => {
+          if (command !== "git" || args.includes("ls-remote")) return "";
+          if (args.includes("push")) {
+            pushes.push(await target());
+            throw new Error("Synthetic push stopped");
+          }
+          return runGit(command, args, cwd, options);
+        },
+      },
+      {
+        localHosting: false,
+        resumeBranch: mode === "resume" ? branch : undefined,
+      },
+    );
+    expect(await target()).toBe(destination);
+    expect(pushes, result.stderr).toEqual(
+      rule === "operator" ? [destination] : [],
+    );
+    if (rule !== "operator")
+      expect(result.stderr).toContain("checkout-selected destination");
+  },
+);
 
 test.each([
   ["preflight", "vcs"],

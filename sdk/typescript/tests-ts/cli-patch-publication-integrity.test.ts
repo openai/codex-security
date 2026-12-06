@@ -64,14 +64,15 @@ const assessedPublication = [
 ];
 const fixtures = patchDirectories();
 
-const askpassScript = '#!/bin/sh\nprintf "%s\\n" "${0##*/}"\n';
+const askpassScript = '#!/bin/sh\nprintf "%s\\n" "$0"\n';
 
 function expectAskpass(path: string | undefined, selected: string) {
   const response = gitText(["-c", "credential.helper=", "credential", "fill"], {
     env: { ...process.env, GIT_ASKPASS: path, GIT_TERMINAL_PROMPT: "0" },
     input: "protocol=https\nhost=example.invalid\nusername=fixture\n\n",
   });
-  expect(response.split(/\r?\n/u)).toContain("password=" + basename(selected));
+  const prompt = response.match(/^password=(.+)$/mu)?.[1];
+  expect(basename(prompt ?? "")).toBe(basename(selected));
 }
 
 describe("patch change tracking", () => {

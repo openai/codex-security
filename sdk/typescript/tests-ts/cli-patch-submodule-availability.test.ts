@@ -517,6 +517,7 @@ describe("deinitialized patch submodule availability", () => {
           Array.from({ length: interrupted ? 2 : 1 }, () => [
             "push",
             "--no-signed",
+            "--no-follow-tags",
             configuration.expected === "opt-out"
               ? "--recurse-submodules=no"
               : "--recurse-submodules=check",

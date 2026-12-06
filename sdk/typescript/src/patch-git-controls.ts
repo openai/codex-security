@@ -433,6 +433,35 @@ export interface PatchSnapshotConfig {
 
 export { snapshotConfigBytes } from "./windows-git-config.js";
 
+export async function expandGitConfigurationPath(
+  path: string,
+  run: (args: string[]) => Promise<string>,
+  optional = true,
+) {
+  try {
+    return (
+      await run([
+        "-c",
+        `codexsecurity.patchcontrolpath=${path}`,
+        "config",
+        "--null",
+        "--type=path",
+        "--get",
+        "codexsecurity.patchcontrolpath",
+      ])
+    ).replace(/\0$/u, "");
+  } catch (error) {
+    // Per-user defaults and inactive includes can name an unavailable home.
+    if (
+      optional &&
+      error instanceof Error &&
+      error.message.includes("failed to expand user dir")
+    )
+      return undefined;
+    throw error;
+  }
+}
+
 const includeSetting = /^include(?:if\..*)?\.path$/u;
 
 function parseConfigEntry(entry: string) {
@@ -1705,7 +1734,7 @@ function trimDirectorySeparators(path: string): string {
   );
 }
 
-async function directoryLinks(path: string): Promise<string[]> {
+export async function directoryLinks(path: string): Promise<string[]> {
   const links = new Set<string>();
   const inspected = new Set<string>();
   const inspect = async (path: string): Promise<void> => {
@@ -2127,34 +2156,16 @@ export async function capturePatchGitControls(
       inaccessibleConfigs.set(path, "configuration");
     }
   };
-  const expandConfigurationPath = async (
+  const expandConfigurationPath = (
     path: string,
     checkout = root,
     optional = true,
-  ) => {
-    try {
-      return (
-        await runConfig(checkout, [
-          "-c",
-          `codexsecurity.patchcontrolpath=${path}`,
-          "config",
-          "--null",
-          "--type=path",
-          "--get",
-          "codexsecurity.patchcontrolpath",
-        ])
-      ).replace(/\0$/u, "");
-    } catch (error) {
-      // Per-user defaults and inactive includes can name an unavailable home.
-      if (
-        optional &&
-        error instanceof Error &&
-        error.message.includes("failed to expand user dir")
-      )
-        return undefined;
-      throw error;
-    }
-  };
+  ) =>
+    expandGitConfigurationPath(
+      path,
+      (args) => runConfig(checkout, args),
+      optional,
+    );
   // An untrusted delegate can select "store" itself, even when no helper was
   // configured. Deny the default stores as well as explicitly named files.
   let hostMayReadStore = false;
