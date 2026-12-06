@@ -3816,35 +3816,32 @@ command="synthetic-auth"`,
     expect(stderr.text()).toContain("FINDINGS  0\n");
   });
 
-  test.each(["standard", "deep"] as const)(
-    "validates a %s dry run without starting a scan",
-    async (mode) => {
-      const { stdout, stderr, runCli } = createCliTest(main);
+  test.each(["standard", "deep"] as const)("dry run (%s)", async (mode) => {
+    const { stdout, stderr, runCli } = createCliTest(main);
 
-      const onRun = mock();
-      expect(
-        await runCli(
-          ["scan", "repo", "--dry-run"],
-          dependencies({
-            onRun,
-            preflight: { ...fakePreflight("repo"), mode },
-          }),
-        ),
-      ).toBe(0);
-      expect(onRun).not.toHaveBeenCalled();
-      expect(stdout.text()).toContain("dryRun: true");
-      expect(stdout.text()).toContain("repository: repo");
-      expect(stdout.text()).toContain("mode: " + mode);
-      if (mode === "standard")
-        expect(stdout.text()).toMatch(
-          /checkpointNote: .*first incomplete draft.*usable threat model.*before it validates a finding/u,
-        );
-      else expect(stdout.text()).not.toContain("checkpointNote");
-      expect(stderr.text()).toContain("Validating scan inputs");
-      expect(stderr.text()).toContain("Preflight complete");
-      expect(stderr.text()).not.toContain("Running scan");
-    },
-  );
+    const onRun = mock();
+    expect(
+      await runCli(
+        ["scan", "repo", "--mode", mode, "--dry-run"],
+        dependencies({
+          onRun,
+          preflight: { ...fakePreflight("repo"), mode },
+        }),
+      ),
+    ).toBe(0);
+    expect(onRun).not.toHaveBeenCalled();
+    if (mode === "standard")
+      expect(stdout.text()).toMatch(
+        /checkpointNote: .*first incomplete draft.*usable threat model.*before it validates a finding/u,
+      );
+    else expect(stdout.text()).not.toContain("checkpointNote");
+    expect(stdout.text()).toContain("dryRun: true");
+    expect(stdout.text()).toContain("repository: repo");
+    expect(stdout.text()).toContain(`mode: ${mode}`);
+    expect(stderr.text()).toContain("Validating scan inputs");
+    expect(stderr.text()).toContain("Preflight complete");
+    expect(stderr.text()).not.toContain("Running scan");
+  });
 
   test("explains the resolved cost limit in a dry-run plan", async () => {
     const { stdout, runCli } = createCliTest(main);

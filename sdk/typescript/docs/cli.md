@@ -641,9 +641,12 @@ codex-security scan . --owner-suggestions
 codex-security scan . --output-dir /path/outside/repository/results --dry-run
 ```
 
-Standard mode runs discovery and validation for the selected scope. Deep mode
-uses repeated discovery workers, then combines and validates their findings.
-Deep scans support repository and path targets.
+Standard mode runs discovery and validation for the selected scope. Its default
+dry-run preview explains when the scan can first save an incomplete draft. The
+draft can hold a usable threat model before any findings have been validated.
+
+Deep mode uses repeated discovery workers, then combines and validates their
+findings. Deep scans support repository and path targets.
 
 `--path` selects files or directories. Repeat `--exclude-path` to exclude literal
 repository-relative files or directories, including all descendants of a directory.
@@ -658,12 +661,8 @@ requested work separately from optional `coverage.openQuestions` follow-up.
 Human-readable output quotes ambiguous paths, while JSON retains their original strings.
 
 A dry run reports `stateDirectory`, the root for saved scan state. It checks the
-storage location without creating a scan directory. The default Standard
-preview explains when the scan can save its first incomplete draft. Once a
-usable threat model is available, the draft can retain it with an empty findings
-list.
-
-Pass boolean scan options as bare flags or use lowercase `=true` or `=false`.
+storage location without creating a scan directory. Pass boolean scan options
+as bare flags or use lowercase `=true` or `=false`.
 
 When a cost limit is configured, `scan --dry-run` shows the resolved
 `maxCostUsd` and a `costLimitNote` explaining how the scan measures usage
