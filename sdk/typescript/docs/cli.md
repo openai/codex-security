@@ -1724,19 +1724,20 @@ path or the configured Python interpreter, recovery can restore the missing
 tracked files from the pinned revision. It uses local Git objects when available
 and fetches the revision if necessary.
 
-Each nonempty committed line in `results.jsonl` must be a JSON object with a task ID
-from the manifest, a supported status, and a positive safe integer attempt number.
-Its `outputDir` must be an absolute path ending in
-`artifacts/<task ID>/attempt-<number>`. To skip a completed attempt, the saved
-path must point to that attempt under the canonical or user-selected campaign
-directory. An occupied checkout or knowledge base failure happens before
-scanning, so its receipt must have failed status and omit the policy verdict.
-Optional receipt flags must be booleans, and a pending checkout cleanup must name
-`checkout` or `recovery-checkout`. If a line fails these checks, the command
-reports its line number and preserves the ledger and campaign manifest. Restore
-a complete ledger backup that includes every committed attempt, or start a
-separate campaign in a new `--output-dir`. If a repository exhausts its attempt
-numbers, starting a fresh attempt requires a new campaign.
+Each nonempty committed line in `results.jsonl` must be a JSON object with a task
+ID from the manifest, a supported status, and a positive safe integer attempt
+number. Older recovery runs could record a failure as attempt zero before the
+first scan started. Resume validates that record and skips it when selecting
+a scan to recover. Each absolute output directory must end with the corresponding
+`artifacts/<task-id>/attempt-<number>` path. An occupied checkout or knowledge base
+failure happens before scanning, so its receipt must have failed status and omit
+the policy verdict. Resume evaluates the campaign severity threshold against the sealed
+findings when reusing a completed scan. Optional receipt flags must be booleans, and a pending checkout
+cleanup must name `checkout` or `recovery-checkout`. If a line fails these checks,
+the command reports its line number and preserves the ledger and campaign manifest. Restore a complete
+ledger backup that includes every committed attempt, or start a separate campaign
+in a new `--output-dir`. If a repository exhausts its attempt numbers, starting
+a fresh attempt requires a new campaign.
 
 New attempts use `recovery-checkouts/<id>/attempt-<n>/<id>`. Recovery defaults to four
 workers and one recovery/new attempt per repository. A resume connection failure
