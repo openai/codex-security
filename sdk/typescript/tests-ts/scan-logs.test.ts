@@ -81,10 +81,14 @@ function commandEvent(command: string, id: string, timestamp?: string) {
 }
 
 const at = (fraction: string) => "2026-08-11T12:00:00." + fraction + "Z";
-const task = (fraction: string, type: string) => ({
+const task = (fraction: string, type: string, turnId?: string) => ({
   timestamp: at(fraction),
   type: "event_msg",
-  payload: { type, started_at: Date.parse(at(fraction)) / 1000 },
+  payload: {
+    type,
+    started_at: Date.parse(at(fraction)) / 1000,
+    ...(turnId && { turn_id: turnId }),
+  },
 });
 
 const user = (message: string, fraction: string) => ({
@@ -329,10 +333,16 @@ describe("saved scan logs", () => {
         task("001", "task_started"),
         user("concurrent", "001"),
         commandEvent("outside", "outside"),
-        task("001", "task_started"),
+        task("001", "task_started", "scan-turn"),
         injected("scan", "001"),
         user("scan", "001"),
         commandEvent("inside", "inside"),
+        {
+          type: "event_msg",
+          timestamp: at("003"),
+          payload: { type: "item_started", turn_id: "another-turn" },
+        },
+        commandEvent("outside", "mismatched"),
         task("003", "task_complete"),
         user("orphan", "003"),
         commandEvent("outside", "orphan", "2026-08-11T12:00:00.003Z"),
@@ -389,10 +399,10 @@ describe("saved scan logs", () => {
       home,
       "ambiguous",
       [
-        task("001", "task_started"),
+        task("001", "task_started", "first"),
         user("scan", "001"),
         commandEvent("ambiguous", "private"),
-        task("002", "task_started"),
+        task("002", "task_started", "second"),
         user("scan", "002"),
         commandEvent("ambiguous", "private2"),
       ],
@@ -532,11 +542,21 @@ describe("saved scan logs", () => {
           turnId !== "manual"
         )
           continue;
-        const started = task(start, "task_started");
         events.push(
-          { ...started, payload: { ...started.payload, turn_id: turnId } },
+          task(start, "task_started", turnId),
           user("submitted " + turnId, start),
           commandEvent("result", turnId, at(start)),
+          {
+            type: "event_msg",
+            timestamp: at(end),
+            payload: {
+              type: "item_completed",
+              thread_id: "worker",
+              turn_id: "unrelated",
+              item: { type: "AgentMessage" },
+            },
+          },
+          commandEvent("unrelated response", "unrelated", at(end)),
           task(
             end,
             turnId === "failed-attempt" ? "turn_aborted" : "task_complete",
@@ -568,7 +588,7 @@ describe("saved scan logs", () => {
       const ids = [];
       for (const session of sessions) {
         for await (const event of session.events()) {
-          expect(JSON.stringify(event)).not.toContain("submitted ");
+          expect(JSON.stringify(event)).not.toMatch(/submitted |unrelated/u);
           if (event["type"] === "response_item")
             ids.push((event["payload"] as Record<string, unknown>)["call_id"]);
         }

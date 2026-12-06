@@ -433,7 +433,7 @@ async function* retainedTurnEvents(
       workerResponded = false;
       turnStart = typeof timestamp === "string" ? timestamp : undefined;
       turnId =
-        worker && typeof payload["turn_id"] === "string" && payload["turn_id"]
+        typeof payload["turn_id"] === "string" && payload["turn_id"]
           ? payload["turn_id"]
           : undefined;
       const recordedTurn =
@@ -444,11 +444,11 @@ async function* retainedTurnEvents(
       if (eligible && prompt === undefined) begin(turnStart!);
     }
     if (
-      (awaitingWorkerInput || workerInputWindow) &&
-      (task === "thread_rolled_back" ||
-        type === "compacted" ||
-        ("turn_id" in payload && payload["turn_id"] !== turnId) ||
-        ("thread_id" in payload && payload["thread_id"] !== session.threadId))
+      task === "thread_rolled_back" ||
+      (turnId !== undefined &&
+        "turn_id" in payload &&
+        payload["turn_id"] !== turnId) ||
+      ("thread_id" in payload && payload["thread_id"] !== session.threadId)
     )
       finish(timestamp);
     if (
@@ -459,7 +459,10 @@ async function* retainedTurnEvents(
       finish(timestamp);
     // A compaction checkpoint embeds the thread's earlier conversation,
     // including turns outside this invocation's retention window.
-    if (type === "compacted") continue;
+    if (type === "compacted") {
+      if (awaitingWorkerInput || workerInputWindow) finish(timestamp);
+      continue;
+    }
     const input = rolloutInput(type, payload);
     // This native record binds the submitted user input to both IDs, even when exec fails.
     const item =
@@ -682,8 +685,9 @@ export async function scanRolloutSessions(
       for await (const _ of events(match)) {
         /* drain */
       }
-      // Duplicate starts for one ID (including the legacy no-ID case) are ambiguous.
-      return match.count > 0 && match.count === match.windows.size
+      // Only worker receipts can identify several distinct turns in one thread.
+      return match.count > 0 &&
+        match.count === (proofs ? match.windows.size : 1)
         ? { match, events }
         : null;
     })();
