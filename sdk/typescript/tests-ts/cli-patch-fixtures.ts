@@ -1,4 +1,4 @@
-import { expect, beforeEach, afterEach } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, expect } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve, win32 } from "node:path";
@@ -329,6 +329,21 @@ export const directoryLinkType =
   process.platform === "win32" ? "junction" : "dir";
 
 export function patchDirectories() {
+  // Keep installed filters and helpers out of synthetic patch workflows.
+  const config = join(import.meta.dir, "support", "empty.gitconfig");
+  for (const name of ["GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL"]) {
+    let original: string | undefined;
+    beforeAll(() => {
+      original = process.env[name];
+      process.env[name] = config;
+    });
+    afterAll(() => {
+      // A containing fixture owns restoration when the setting is already isolated.
+      if (original === config) return;
+      if (original === undefined) delete process.env[name];
+      else process.env[name] = original;
+    });
+  }
   const fixtures = createTemporaryDirectories(true);
   afterEach(fixtures.cleanup);
   return fixtures;
