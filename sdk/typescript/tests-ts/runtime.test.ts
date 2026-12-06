@@ -1554,13 +1554,16 @@ describe("runtime directories and plugin Python boundary", () => {
     expect(await prepareCodexSecurityCredentialHome(environment)).toBe(
       expectedHome,
     );
-    await writeFile(join(expectedHome, "existing-state"), "preserved\n");
+    const cache = join(expectedHome, "plugins", "cache");
+    await mkdir(cache, { recursive: true });
+    const cached = join(cache, "existing-state");
+    await writeFile(cached, "preserved\n");
+    using listing = spyOn(fsPromises, "readdir");
     expect(await prepareCodexSecurityCredentialHome(environment)).toBe(
       expectedHome,
     );
-    expect(await readFile(join(expectedHome, "existing-state"), "utf8")).toBe(
-      "preserved\n",
-    );
+    expect(listing).not.toHaveBeenCalled();
+    expect(await readFile(cached, "utf8")).toBe("preserved\n");
     if (process.platform !== "win32") {
       expect((await stat(expectedHome)).mode & 0o777).toBe(0o700);
     }
