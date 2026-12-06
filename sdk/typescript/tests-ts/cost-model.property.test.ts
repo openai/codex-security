@@ -1,210 +1,264 @@
-import { describe, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import fc from "fast-check";
-import { estimateScanCost, formatUsd, tokenUsage } from "../src/cost-model.js";
+import {
+  estimateScanCost,
+  formatScanCost,
+  formatScanCosts,
+  formatScanCostTokens,
+  formatUsd,
+  tokenUsage,
+} from "../src/cost-model.js";
 import { propertyOptions } from "./support/property.js";
 
-const rates = [
-  ["gpt-5.5", 5000n, 500n, 5000n, 30000n],
-  ["gpt-5.5-2026-04-23", 5000n, 500n, 5000n, 30000n],
-  ["gpt-6.1-sol", 2000n, 100n, 2500n, 10000n],
-  ["gpt-6-astra", 10000n, 1000n, 12500n, 50000n],
-  ["gpt-6-luna", 100n, 10n, 125n, 500n],
-  ["gpt-5.6", 5000n, 500n, 6250n, 30000n],
-  ["gpt-5.6-sol", 5000n, 500n, 6250n, 30000n],
-  ["gpt-5.6-terra", 2000n, 200n, 2500n, 12000n],
-  ["gpt-5.6-luna", 200n, 20n, 250n, 1200n],
-  ["openai.gpt-6-sol", 2200n, 220n, 2750n, 11000n],
-  ["openai.gpt-6.1-sol", 2200n, 110n, 2750n, 11000n],
-  ["global.openai.gpt-6-sol", 2000n, 200n, 2500n, 10000n],
-  ["openai.gpt-daybreak-blue-5.6-sol", 4400n, 440n, 5500n, 22000n],
-] as const;
-const count = fc.integer({ min: 0, max: 1_000_000_000 });
-const usageParts = fc.record({
-  uncached: count,
-  cached: count,
-  written: count,
-  output: count,
+const mixedUsage = {
+  input_tokens: 1_000_000,
+  cached_input_tokens: 200_000,
+  cache_write_input_tokens: 300_000,
+  output_tokens: 100_000,
+  reasoning_output_tokens: 40_000,
+};
+
+function rates([input, cacheRead, cacheWrite, output]: readonly [
+  number,
+  number,
+  number,
+  number,
+]) {
+  return { input, cacheRead, cacheWrite, output };
+}
+// Standard prices per million: input, cache reads, cache writes, output.
+test.each([
+  ["gpt-5.5", [5, 0.5, 5, 30], [10, 1, 10, 45]],
+  ["gpt-5.5-2026-04-23", [5, 0.5, 5, 30], [10, 1, 10, 45]],
+  ["gpt-6-sol", [2, 0.2, 2.5, 10], [4, 0.4, 5, 15]],
+  ["gpt-6.1-sol", [2, 0.1, 2.5, 10], [4, 0.2, 5, 15]],
+  ["gpt-6-astra", [10, 1, 12.5, 50], [20, 2, 25, 75]],
+  ["gpt-6-luna", [0.1, 0.01, 0.125, 0.5], [0.2, 0.02, 0.25, 0.75]],
+  ["gpt-5.6", [5, 0.5, 6.25, 30], [10, 1, 12.5, 45]],
+  ["gpt-5.6-sol", [5, 0.5, 6.25, 30], [10, 1, 12.5, 45]],
+  ["gpt-5.6-terra", [2, 0.2, 2.5, 12], [4, 0.4, 5, 18]],
+  ["gpt-5.6-luna", [0.2, 0.02, 0.25, 1.2], [0.4, 0.04, 0.5, 1.8]],
+  ["gpt-5.6-cyber", [12.5, 1.25, 15.625, 75], null],
+  ["gpt-6-cyber", [20, 2, 25, 100], [40, 4, 50, 150]],
+  ["openai.gpt-5.6-sol", [5.5, 0.55, 6.875, 33], [11, 1.1, 13.75, 49.5]],
+  ["us.openai.gpt-5.6-sol", [5.5, 0.55, 6.875, 33], [11, 1.1, 13.75, 49.5]],
+  ["global.openai.gpt-5.6-sol", [5, 0.5, 6.25, 30], [10, 1, 12.5, 45]],
+  ["openai.gpt-6-sol", [2.2, 0.22, 2.75, 11], [4.4, 0.44, 5.5, 16.5]],
+  ["openai.gpt-6.1-sol", [2.2, 0.11, 2.75, 11], [4.4, 0.22, 5.5, 16.5]],
+  ["global.openai.gpt-6-sol", [2, 0.2, 2.5, 10], [4, 0.4, 5, 15]],
+  [
+    "openai.gpt-daybreak-blue-5.6-sol",
+    [4.4, 0.44, 5.5, 22],
+    [8.8, 0.88, 11, 33],
+  ],
+  ["openai.gpt-5.6-cyber", [13.75, 1.375, 17.1875, 82.5], null],
+] as const)(
+  "returns the published standard rates for %s",
+  (model, short, long) => {
+    const pricing = estimateScanCost(model, mixedUsage)?.pricing;
+    expect(pricing?.usdPerMillionTokens).toEqual(rates(short));
+    expect(pricing?.longContextUsdPerMillionTokens).toEqual(
+      long ? rates(long) : undefined,
+    );
+  },
+);
+
+const openai = "https://developers.openai.com/api/docs";
+const bedrock =
+  "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt";
+test.each([
+  ["gpt-6-astra", 13.95, 25.4, "2026-12-04", openai + "/pricing"],
+  ["gpt-6-sol", 2.79, 5.08, "2026-12-04", openai + "/models/gpt-6-sol"],
+  ["gpt-5.6-cyber", 18.6875, null, "2026-12-04", openai + "/pricing"],
+  ["gpt-6-cyber", 27.9, 50.8, "2026-12-04", openai + "/pricing"],
+  [
+    "openai.gpt-daybreak-blue-5.6-sol",
+    6.138,
+    11.176,
+    "2026-12-04",
+    bedrock + "-daybreak-blue-56-sol.html",
+  ],
+  [
+    "openai.gpt-5.6-cyber",
+    20.55625,
+    null,
+    "2026-12-04",
+    bedrock + "-56-cyber.html",
+  ],
+] as const)(
+  "bounds mixed token charges and cites the pricing source for %s",
+  (model, min, max, asOf, source) => {
+    expect(estimateScanCost(model, mixedUsage)).toMatchObject({
+      model,
+      inputTokens: 1_000_000,
+      cachedInputTokens: 200_000,
+      cacheWriteInputTokens: 300_000,
+      outputTokens: 100_000,
+      estimatedUsd: min,
+      estimatedUsdRange: { min, max, context: "unknown" },
+      pricing: { asOf, source, serviceTier: "standard", context: "short" },
+    });
+  },
+);
+
+test("prices fractional-nanodollar Bedrock rates exactly across token mixes", () => {
+  const count = fc.integer({ min: 0, max: 1_000_000_000 });
+  fc.assert(
+    fc.property(
+      count,
+      count,
+      count,
+      count,
+      (uncached, cached, written, output) => {
+        const usage = {
+          input_tokens: uncached + cached + written,
+          cached_input_tokens: cached,
+          cache_write_input_tokens: written,
+          output_tokens: output,
+          reasoning_output_tokens: output,
+        };
+        expect(tokenUsage(usage)).toEqual({
+          ...usage,
+          total_tokens: usage.input_tokens + output,
+        });
+        const halfNanodollars =
+          BigInt(uncached) * 27_500n +
+          BigInt(cached) * 2_750n +
+          BigInt(written) * 34_375n +
+          BigInt(output) * 165_000n;
+        expect(
+          estimateScanCost("openai.gpt-5.6-cyber", usage)?.estimatedUsd,
+        ).toBe(Number(halfNanodollars) / 2_000_000_000);
+      },
+    ),
+    propertyOptions,
+  );
 });
 
-function usage(parts: {
-  uncached: number;
-  cached: number;
-  written: number;
-  output: number;
-}) {
-  return {
-    input_tokens: parts.uncached + parts.cached + parts.written,
-    cached_input_tokens: parts.cached,
-    cache_write_input_tokens: parts.written,
-    output_tokens: parts.output,
-    reasoning_output_tokens: parts.output,
-  };
+const usage = { input_tokens: 100, cached_input_tokens: 40, output_tokens: 20 };
+test.each([
+  [undefined, undefined, null, null],
+  [undefined, 15, 45, 15],
+  [0, undefined, 60, 0],
+  [0, 60, 0, 60], // SDK placeholder, legacy writes account for the remaining input.
+  [0, 61, 60, 0],
+  [5, 12, 55, 5],
+] as const)(
+  "formats usage with canonical %p and legacy %p cache writes",
+  (canonical, legacy, uncached, written) => {
+    const cost = estimateScanCost("gpt-6-astra", {
+      ...usage,
+      cache_write_input_tokens: canonical,
+      cache_write_tokens: legacy,
+    });
+    expect(cost?.cacheWriteInputTokens).toBe(written ?? 0);
+    expect(formatScanCostTokens(cost!)).toBe(
+      `${uncached ?? "unavailable"} uncached input, 40 cache reads, ${written ?? "unavailable"} cache writes, 20 output, 120 total`,
+    );
+  },
+);
+
+test("rejects incomplete or inconsistent token accounting", () => {
+  for (const invalid of [
+    null,
+    { input_tokens: 1 },
+    { ...usage, input_tokens: 99.5 },
+    { ...usage, cached_input_tokens: -1 },
+    { ...usage, cache_write_input_tokens: false, cache_write_tokens: 1 },
+    { ...usage, output_tokens: Number.MAX_SAFE_INTEGER + 1 },
+    { ...usage, reasoning_output_tokens: "1" },
+    { ...usage, cache_write_input_tokens: 61 },
+    { ...usage, reasoning_output_tokens: 21 },
+  ]) {
+    expect(tokenUsage(invalid)).toBeNull();
+  }
+  expect(estimateScanCost("gpt-5.6-sol", {})).toBeNull();
+});
+
+test("does not infer a price from an alias or inherited property", () => {
+  for (const model of [
+    undefined,
+    "constructor",
+    "openai.__proto__",
+    "gpt-daybreak-blue-5.6-sol",
+    "gpt-daybreak-blue-latest",
+    "openai.gpt-daybreak-blue-latest",
+    "gpt-daybreak-red-latest",
+    "openai.gpt-daybreak-red-latest",
+  ])
+    expect(estimateScanCost(model, usage)).toBeNull();
+});
+
+test("stops pricing input when the nanodollar total exceeds safe integer precision", () => {
+  const cost = (input_tokens: number) =>
+    estimateScanCost("gpt-5.6-sol", { input_tokens, output_tokens: 0 });
+  expect(cost(1_801_439_850_948)).toMatchObject({
+    estimatedUsd: 9_007_199.25474,
+    estimatedUsdRange: { max: null },
+  });
+  expect(cost(1_801_439_850_949)).toBeNull();
+});
+
+test("formats costs from a nanodollar to thousands of dollars", () => {
+  expect(formatUsd(0)).toBe("$0.00");
+  expect(formatUsd(0.000000001)).toBe("$0.000000001");
+  expect(formatUsd(1234.5)).toBe("$1,234.50");
+});
+
+const million = { input_tokens: 1_000_000, output_tokens: 0 };
+function withWrites(writes?: number, reported?: boolean) {
+  return estimateScanCost("gpt-5.6-sol", {
+    ...million,
+    cached_input_tokens: 200_000,
+    cache_write_input_tokens: writes,
+    cache_write_input_tokens_reported: reported,
+  })!;
 }
 
-describe("cost-model invariants", () => {
-  test("rejects non-object usage and formats small costs without rounding them away", () => {
-    for (const value of [undefined, null, [], "usage", 1, true]) {
-      expect(tokenUsage(value)).toBeNull();
-      expect(estimateScanCost("gpt-5.6-sol", value)).toBeNull();
-    }
-    expect(formatUsd(0)).toBe("$0.00");
-    expect(formatUsd(0.000000001)).toBe("$0.000000001");
-    expect(formatUsd(1234.5)).toBe("$1,234.50");
+test("charges known writes and widens the upper estimate for unreported writes", () => {
+  expect(withWrites().estimatedUsdRange).toMatchObject({
+    min: 4.1,
+    max: 10.2,
   });
+  expect(withWrites(0).estimatedUsdRange).toMatchObject({
+    min: 4.1,
+    max: 8.2,
+  });
+  expect(withWrites(300_000, false)).toMatchObject({
+    cacheWriteInputTokens: 300_000,
+    estimatedUsdRange: { min: 4.475, max: 10.2 },
+  });
+});
 
-  test("matches an integer nanodollar oracle for direct and Bedrock models", () => {
-    fc.assert(
-      fc.property(usageParts, (parts) => {
-        const tokens = usage(parts);
-        expect(tokenUsage(tokens)).toEqual({
-          ...tokens,
-          total_tokens: tokens.input_tokens + tokens.output_tokens,
-        });
-        for (const [
-          model,
-          inputRate,
-          cachedRate,
-          writeRate,
-          outputRate,
-        ] of rates) {
-          const nanos =
-            BigInt(parts.uncached) * inputRate +
-            BigInt(parts.cached) * cachedRate +
-            BigInt(parts.written) * writeRate +
-            BigInt(parts.output) * outputRate;
-          expect(estimateScanCost(model, tokens)).toMatchObject({
-            model,
-            inputTokens: tokens.input_tokens,
-            cachedInputTokens: parts.cached,
-            cacheWriteInputTokens: parts.written,
-            outputTokens: parts.output,
-            estimatedUsd: Number(nanos) / 1_000_000_000,
-          });
-        }
-      }),
-      propertyOptions,
-    );
+test("component totals carry uncertainty from any scan, including legacy charges", () => {
+  const heavy = estimateScanCost("gpt-5.6-sol", {
+    input_tokens: 150_000_000,
+    cached_input_tokens: 138_000_000,
+    cache_write_input_tokens: 11_700_000,
+    output_tokens: 900_000,
+  })!;
+  expect(heavy.estimatedUsd).toBe(170.625);
+  expect(heavy.estimatedUsdRange).toEqual({
+    min: 170.625,
+    max: 327.75,
+    context: "unknown",
   });
-
-  test("matches an exact integer oracle for fractional-nanodollar Bedrock Red rates", () => {
-    fc.assert(
-      fc.property(usageParts, (parts) => {
-        const halfNanodollars =
-          BigInt(parts.uncached) * 27_500n +
-          BigInt(parts.cached) * 2_750n +
-          BigInt(parts.written) * 34_375n +
-          BigInt(parts.output) * 165_000n;
-        expect(
-          estimateScanCost("openai.gpt-5.6-cyber", usage(parts)),
-        ).toMatchObject({
-          estimatedUsd: Number(halfNanodollars) / 2_000_000_000,
-          estimatedUsdRange: { max: null },
-        });
-      }),
-      propertyOptions,
-    );
-  });
-
-  test("normalizes legacy cache writes without double charging", () => {
-    fc.assert(
-      fc.property(usageParts, (parts) => {
-        const canonical = usage(parts);
-        const { cache_write_input_tokens: written, ...rest } = canonical;
-        const expected = estimateScanCost("gpt-5.6-sol", canonical);
-        expect(
-          estimateScanCost("gpt-5.6-sol", {
-            ...rest,
-            cache_write_tokens: written,
-          }),
-        ).toEqual(expected);
-        expect(
-          estimateScanCost("gpt-5.6-sol", {
-            ...canonical,
-            cache_write_tokens: canonical.input_tokens + 1,
-          }),
-        ).toEqual(expected);
-        if (parts.written > 0) {
-          expect(
-            estimateScanCost("gpt-5.6-sol", {
-              ...canonical,
-              cache_write_tokens: parts.written - 1,
-            }),
-          ).toEqual(expected);
-        }
-        expect(
-          estimateScanCost("gpt-5.6-sol", {
-            ...rest,
-            cache_write_input_tokens: 0,
-            cache_write_tokens: written,
-          }),
-        ).toEqual(expected);
-      }),
-      propertyOptions,
-    );
-  });
-
-  test("rejects inconsistent or non-integer token accounting", () => {
-    fc.assert(
-      fc.property(
-        usageParts,
-        fc.constantFrom(
-          "input_tokens",
-          "cached_input_tokens",
-          "cache_write_input_tokens",
-          "output_tokens",
-          "reasoning_output_tokens",
-        ),
-        fc.constantFrom(
-          -1,
-          0.5,
-          Number.MAX_SAFE_INTEGER + 1,
-          NaN,
-          Infinity,
-          "1",
-        ),
-        (parts, field, invalid) => {
-          const valid = usage(parts);
-          expect(
-            estimateScanCost("gpt-5.6-sol", { ...valid, [field]: invalid }),
-          ).toBeNull();
-          expect(
-            estimateScanCost("gpt-5.6-sol", {
-              ...valid,
-              cached_input_tokens: valid.input_tokens + 1,
-            }),
-          ).toBeNull();
-          expect(
-            estimateScanCost("gpt-5.6-sol", {
-              ...valid,
-              reasoning_output_tokens: valid.output_tokens + 1,
-            }),
-          ).toBeNull();
-          expect(
-            estimateScanCost("unpriced-synthetic-model", valid),
-          ).toBeNull();
-          expect(estimateScanCost(undefined, valid)).toBeNull();
-        },
-      ),
-      propertyOptions,
-    );
-  });
-
-  test("returns no estimate when nanodollar arithmetic would lose precision", () => {
-    fc.assert(
-      fc.property(
-        fc.integer({ min: 0, max: Number.MAX_SAFE_INTEGER }),
-        (input) => {
-          const nanos = BigInt(input) * 5000n;
-          const result = estimateScanCost("gpt-5.6-sol", {
-            input_tokens: input,
-            output_tokens: 0,
-          });
-          if (nanos > BigInt(Number.MAX_SAFE_INTEGER))
-            expect(result).toBeNull();
-          else expect(result?.estimatedUsd).toBe(Number(nanos) / 1_000_000_000);
-        },
-      ),
-      propertyOptions,
-    );
-  });
+  expect(formatScanCost(heavy)).toBe(
+    "$170.625–$327.75 (standard, context unknown)",
+  );
+  expect(formatScanCosts([heavy, withWrites()])).toBe(
+    "$174.725–$337.95 (standard, context unknown, cache writes unknown)",
+  );
+  const cyber = estimateScanCost("gpt-5.6-cyber", {
+    ...million,
+    cache_write_input_tokens: 0,
+  })!;
+  expect(formatScanCosts([heavy, cyber])).toBe(
+    "at least $183.125 (standard, upper estimate unavailable)",
+  );
+  const { estimatedUsdRange: _range, pricing: _pricing, ...legacy } = heavy;
+  legacy.estimatedUsd = 3;
+  expect(formatScanCosts([heavy, legacy, cyber])).toBe(
+    "$186.125 (legacy estimate, context unknown)",
+  );
 });

@@ -482,13 +482,15 @@ export async function withCredentialHomeLock<T>(
 
 export async function acquireCodexSecurityCredentialHomeLock(
   codexHome: string,
-  acquisitionSignal?: AbortSignal,
+  signal?: AbortSignal,
 ): Promise<() => Promise<void>> {
-  throwIfSignalAborted(acquisitionSignal);
+  throwIfSignalAborted(signal);
   const homeMetadata = await requireSecureCredentialHome(codexHome);
+  const checkHome = () =>
+    requireSecureCredentialHome(codexHome, { expected: homeMetadata });
   const poll = () =>
     delay(CREDENTIAL_LOCK_POLL_MILLISECONDS, undefined, {
-      signal: acquisitionSignal,
+      signal,
     });
   const lock = join(codexHome, CREDENTIAL_LOCK_NAME);
   const ownerPath = join(lock, "owner.json");
@@ -526,10 +528,8 @@ export async function acquireCodexSecurityCredentialHomeLock(
 
     database.exec("PRAGMA busy_timeout = 0");
     while (true) {
-      throwIfSignalAborted(acquisitionSignal);
-      await requireSecureCredentialHome(codexHome, {
-        expected: homeMetadata,
-      });
+      throwIfSignalAborted(signal);
+      await checkHome();
       try {
         database.exec("BEGIN EXCLUSIVE");
         break;
@@ -544,11 +544,9 @@ export async function acquireCodexSecurityCredentialHomeLock(
       );
 
     // Hold the SQLite transaction while acquiring the directory lease used by older clients.
-    const checkLeaseHome = () =>
-      requireSecureCredentialHome(codexHome, { expected: homeMetadata });
     while (true) {
       if ((await lstat(lock).catch(nullIfMissingFileError)) === null) {
-        await checkLeaseHome();
+        await checkHome();
         try {
           await mkdir(lock, { mode: 0o700 });
           break;
@@ -557,8 +555,8 @@ export async function acquireCodexSecurityCredentialHomeLock(
         }
       }
       if (!(await recoverStaleCredentialHomeLock(lock))) await poll();
-      throwIfSignalAborted(acquisitionSignal);
-      await checkLeaseHome();
+      throwIfSignalAborted(signal);
+      await checkHome();
     }
 
     try {
@@ -585,7 +583,7 @@ export async function acquireCodexSecurityCredentialHomeLock(
       if (released) return;
       released = true;
       try {
-        await checkLeaseHome();
+        await checkHome();
         const owner = JSON.parse(await readFile(ownerPath, "utf8")) as {
           token?: unknown;
         };

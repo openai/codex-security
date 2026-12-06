@@ -4499,7 +4499,7 @@ export class CodexSecurity {
           command,
           environment,
           apiKey,
-          this.#abortController.signal,
+          this.#operationSignal(),
         );
         if (!result.success) {
           throw new CodexSecurityError(
@@ -4566,12 +4566,12 @@ export class CodexSecurity {
             ambientHome,
             authentication.codexHome,
           ),
-        this.#abortController.signal,
+        this.#operationSignal(),
       );
       return await accountStatus(
         await this.#providerPreflightCommand(),
         authentication.environment,
-        this.#abortController.signal,
+        this.#operationSignal(),
       );
     });
   }
@@ -4579,7 +4579,7 @@ export class CodexSecurity {
   public async logout(): Promise<void> {
     await this.#trackOperation(async () => {
       const { codexHome, environment } = await this.#authentication();
-      const signal = this.#abortController.signal;
+      const signal = this.#operationSignal();
       this.#requireOpen();
       await withCredentialHomeLock(
         codexHome,
@@ -4705,12 +4705,8 @@ export class CodexSecurity {
       this.#runtime.credentialsAvailable = source === "api_key" ? null : true;
   }
 
-  get #abortController() {
-    return this.#activeOperation!.controller;
-  }
-
   #operationSignal(external?: AbortSignal) {
-    const signal = this.#abortController.signal;
+    const signal = this.#activeOperation!.controller.signal;
     return external === undefined
       ? signal
       : AbortSignal.any([signal, external]);

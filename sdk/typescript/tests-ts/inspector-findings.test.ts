@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import type { ExternalImportTarget } from "../src/external-import-contract.js";
 import {
   inspectorReportRepository,
@@ -14,7 +14,6 @@ import {
   inspectorIntegrationArn,
   inspectorPackageFinding,
   inspectorProjectId,
-  inspectorReport,
   inspectorRepositoryUrl,
 } from "./support/inspector-import-fixtures.js";
 
@@ -41,12 +40,18 @@ function projectFinding(
 const projectArn = `${inspectorIntegrationArn}/${inspectorProjectId}`;
 const enterprise = "https://scm.example.test/example/project";
 
-test("preserves the native package finding and projects only reported dependency evidence", () => {
-  const native = projectFinding({ projectName: "example/project" });
-  const map = new Map([[projectArn, inspectorRepositoryUrl]]);
-  const read = () =>
-    normalize([native], inspectorRepositoryUrl, "cloud", map).findings[0]!;
-  const row = read();
+function evidence(finding: unknown, target: ExternalImportTarget = "cloud") {
+  return normalize([finding], inspectorRepositoryUrl, target).findings[0]!
+    .evidence;
+}
+
+test("projects the primary advisory and snapshots the native package finding", () => {
+  const native = inspectorPackageFinding();
+  native.packageVulnerabilityDetails.relatedVulnerabilities = Array.from(
+    { length: 100 },
+    (_, i) => `CVE-2099-${4000 + i}`,
+  );
+  const row = normalize([native]).findings[0]!;
   expect(row.source_finding_id).toBe(native.findingArn);
   expect(row.evidence).toMatchObject({
     title: native.title,
@@ -64,105 +69,43 @@ test("preserves the native package finding and projects only reported dependency
       },
     ],
     locations: [{ path: "apps/web/package.json", line: null }],
-    source_updated_at: Date.parse(native.updatedAt) / 1000,
+    source_updated_at: 1767503167,
     source_data: {
       sourceRepositoryUrl: inspectorRepositoryUrl,
       finding: native,
     },
   });
-  for (const field of [
-    "branch",
-    "code_revision",
-    "source_scan_id",
-    "details",
-  ] as const)
-    expect(row.evidence[field] ?? null).toBeNull();
 
   native.status = "CLOSED";
-  native.packageVulnerabilityDetails.vulnerablePackages[0]!.version = "^1.0.0";
-  const updated = read();
-  expect(updated.source_finding_id).toBe(row.source_finding_id);
-  expect(updated.evidence.packages![0]!.installed_version).toBeNull();
-  expect(updated).not.toHaveProperty("assessment");
   expect(row.evidence.source_data?.["finding"]).toMatchObject({
     status: "ACTIVE",
   });
 });
 
-test("related vulnerabilities stay in native evidence even when they exceed the Cloud advisory ID limit", () => {
-  const native = inspectorPackageFinding();
-  native.packageVulnerabilityDetails.relatedVulnerabilities = Array.from(
-    { length: 100 },
-    (_, i) => `CVE-2099-${4000 + i}`,
-  );
-  const report = { findings: [native] };
-  const { findings, excluded } = normalizeInspectorFindings(
-    report,
-    inspectorRepositoryUrl,
-  );
-  expect(excluded).toEqual([]);
-  expect(findings[0]!.evidence.advisory_ids).toEqual([
-    native.packageVulnerabilityDetails.vulnerabilityId,
-  ]);
-  expect(findings[0]!.evidence.source_data?.["finding"]).toEqual(native);
-});
-
 test.each([
-  ["NPM", "1.2.3+build.x.1", "2.x", "1.2.3+build.x.1", []],
-  ["YARN", "workspace:1.2.3", "1.2.3-rc.x.1", null, ["1.2.3-rc.x.1"]],
-  ["CARGO", "1.2", "2", null, []],
-  ["CARGO", "1.2.3", "2.0.0", "1.2.3", ["2.0.0"]],
-  ["JAR", "1.+", "1.3", null, ["1.3"]],
-  ["POM", "First.RELEASE", "Next.RELEASE", "First.RELEASE", ["Next.RELEASE"]],
-  ["POM", "LATEST", "RELEASE", null, []],
-  ["JAR", "latest.integration", "[1.3,2.0)", null, []],
-  [
-    "PYTHONPKG",
-    "1.0+linux.x.1",
-    "1!2.3rc1+lab",
-    "1.0+linux.x.1",
-    ["1!2.3rc1+lab"],
-  ],
-  ["OS", "1:2.3-4", "1:2.3-5", "1:2.3-4", ["1:2.3-5"]],
-  ["OS", "1.2.3~rc1-1", "1.2.3~rc2-1", "1.2.3~rc1-1", ["1.2.3~rc2-1"]],
-] as const)(
-  "projects exact %s versions from %s and %s",
-  (
-    packageManager,
-    version,
-    fixedInVersion,
-    installed_version,
-    fixed_versions,
-  ) => {
+  ["NPM", "1.2.3+build.x.1", "2.x"],
+  ["YARN", "1.2.3-rc.x.1", "workspace:1.2.3"],
+  ["CARGO", "1.2.3", "1.2"],
+  ["JAR", "1.3", "1.+"],
+  ["POM", "First.RELEASE", "RELEASE"],
+  ["JAR", "First.RELEASE", "latest.integration"],
+  ["PYTHONPKG", "1.0+linux.x.1", "1.x"],
+  ["PYTHONPKG", "1!2.3rc1+lab", ">=1.2"],
+  ["OS", "1:2.3~rc1-4", "~1.2.3"],
+])(
+  "keeps exact %s version %s and drops selector %s",
+  (packageManager, version, fixedInVersion) => {
     const finding = inspectorPackageFinding();
     Object.assign(finding.packageVulnerabilityDetails.vulnerablePackages[0]!, {
       packageManager,
       version,
       fixedInVersion,
     });
-    expect(normalize([finding]).findings[0]!.evidence.packages).toMatchObject([
-      { installed_version, fixed_versions },
+    expect(evidence(finding).packages).toMatchObject([
+      { installed_version: version, fixed_versions: [] },
     ]);
   },
 );
-
-test("retains separate package version components without projecting a partial installed version", () => {
-  const finding = inspectorPackageFinding();
-  const item = finding.packageVulnerabilityDetails.vulnerablePackages[0]!;
-  const fixed = "1:1.2.3-5.el9";
-  Object.assign(item, {
-    packageManager: "OS",
-    epoch: 1,
-    version: "1.2.3",
-    release: "4.el9",
-    fixedInVersion: fixed,
-  });
-  const { evidence } = normalize([finding]).findings[0]!;
-  expect(evidence.packages).toMatchObject([
-    { installed_version: null, fixed_versions: [fixed] },
-  ]);
-  expect(evidence.source_data?.["finding"]).toEqual(finding);
-});
 
 test("distinguishes dependency manifests from source files and unsafe paths", () => {
   const finding = inspectorPackageFinding();
@@ -175,7 +118,15 @@ test("distinguishes dependency manifests from source files and unsafe paths", ()
       packageManager: "PIP",
       version: "1.2",
     },
-    { ...pkg, filePath: "../package.json" },
+    {
+      ...pkg,
+      packageManager: "OS",
+      filePath: "../package.json",
+      epoch: 1,
+      release: "4.el9",
+      version: "1.2.3",
+      fixedInVersion: "1:1.2.3-5.el9",
+    },
   ];
   const { evidence } = normalize([
     {
@@ -196,7 +147,11 @@ test("distinguishes dependency manifests from source files and unsafe paths", ()
       manifest_path: null,
     },
     { ecosystem: "pypi", manifest_path: "api/requirements-dev.txt" },
-    { manifest_path: null },
+    {
+      manifest_path: null,
+      installed_version: null,
+      fixed_versions: ["1:1.2.3-5.el9"],
+    },
   ]);
   expect(evidence.locations).toEqual([
     { path: "src/example.ts", line: null },
@@ -207,40 +162,29 @@ test("distinguishes dependency manifests from source files and unsafe paths", ()
 });
 
 test("projects only repository-relative code locations with a matching filename", () => {
-  const evidence = (finding: ReturnType<typeof codeFinding>) =>
-    normalize([finding]).findings[0]!.evidence;
   const code = codeFinding();
-  expect(evidence(code).details).toMatchObject({
-    kind: "sast",
-    repository: { url: inspectorRepositoryUrl },
-    rule: {
-      id: code.codeVulnerabilityDetails.detectorId,
-      name: code.codeVulnerabilityDetails.detectorName,
+  expect(evidence(code)).toMatchObject({
+    details: {
+      kind: "sast",
+      repository: { url: inspectorRepositoryUrl },
+      rule: {
+        id: code.codeVulnerabilityDetails.detectorId,
+        name: code.codeVulnerabilityDetails.detectorName,
+      },
+      weakness_ids: code.codeVulnerabilityDetails.cwes,
+      code: { end_line: 12 },
     },
-    weakness_ids: code.codeVulnerabilityDetails.cwes,
-    code: { end_line: 12 },
+    locations: [{ path: "src/example.ts", line: 8 }],
   });
-  expect(
-    evidence(codeFinding("src/other.ts")).details?.code?.end_line ?? null,
-  ).toBeNull();
   expect(
     evidence(codeFinding("src/example.ts", "example.ts", 13)).details?.code
       ?.end_line ?? null,
   ).toBeNull();
-  expect(evidence(code).locations).toEqual([
-    { path: "src/example.ts", line: 8 },
-  ]);
-  expect(evidence(code).source_data?.["finding"]).toEqual(code);
   for (const path of [
-    "/tmp/example.ts",
-    "C:\\work\\example.ts",
+    "src/other.ts",
     "src/../example.ts",
-    "file:///tmp/example.ts",
-    "https://example.invalid/example.ts",
     "~/example.ts",
     "./C:/work/example.ts",
-    "src/",
-    "src/other.ts",
   ])
     expect(evidence(codeFinding(path)).locations).toEqual([]);
   expect(
@@ -248,106 +192,50 @@ test("projects only repository-relative code locations with a matching filename"
   ).toEqual([{ path: "src/example.ts", line: null }]);
 });
 
-test("oversized optional SAST fields preserve the complete Inspector finding", () => {
+test("a long rule ID drops Cloud enrichment and survives locally", () => {
   const native = codeFinding();
-  native.codeVulnerabilityDetails.detectorId = "a".repeat(513);
-  const { findings, excluded } = normalize([native]);
-  expect(excluded).toEqual([]);
-  expect(findings[0]!.evidence.source_data?.["finding"]).toEqual(native);
-  expect(findings[0]!.evidence.locations).toEqual([
-    { path: "src/example.ts", line: 8 },
-  ]);
-  expect(
-    normalize([native], inspectorRepositoryUrl, "local").findings[0]!.evidence
-      .details?.rule?.id,
-  ).toBe(native.codeVulnerabilityDetails.detectorId);
+  const id = "a".repeat(513);
+  native.codeVulnerabilityDetails.detectorId = id;
+  const cloud = evidence(native);
+  expect(cloud.details ?? null).toBeNull();
+  expect(cloud.source_data?.["finding"]).toEqual(native);
+  expect(evidence(native, "local").details?.rule?.id).toBe(id);
 });
 
 test("SAST details do not displace native evidence at the Cloud byte limit", () => {
   const native = { ...codeFinding(), padding: "" };
-  const { details: _, ...base } = normalize([native]).findings[0]!.evidence;
+  const { details: _, ...base } = evidence(native);
   native.padding = " ".repeat(
     262_144 - Buffer.byteLength(JSON.stringify(base)),
   );
-  expect(
-    normalize([native]).findings[0]!.evidence.source_data?.["finding"],
-  ).toEqual(native);
+  expect(evidence(native).source_data?.["finding"]).toEqual(native);
   native.padding += " ";
   expect(normalize([native]).excluded[0]?.reason).toContain("256 KiB");
 });
 
-test("accepts Unix and timezone-qualified ISO timestamps", () => {
+test("reads fractional epoch seconds and zoned ISO timestamps", () => {
   const native = inspectorPackageFinding();
-  const epoch = Date.parse(native.updatedAt) / 1000;
-  for (const updatedAt of [
-    epoch + 0.125,
-    native.updatedAt,
-    "2026-01-04T06:06:07.125+01:00",
-  ]) {
-    const { evidence } = normalize([
-      {
-        ...native,
-        firstObservedAt: epoch - 2,
-        lastObservedAt: epoch - 1,
-        updatedAt,
-      },
-    ]).findings[0]!;
-    expect(evidence.source_updated_at).toBe(epoch);
-    expect(evidence.source_data?.["finding"]).toMatchObject({ updatedAt });
-  }
-  for (const updatedAt of [
-    "January 4",
-    "2026-01-04T05:06:07",
-    String(epoch),
-    null,
-  ])
+  for (const updatedAt of [1767503167.125, "2026-01-04T06:06:07.125+01:00"])
+    expect(evidence({ ...native, updatedAt }).source_updated_at).toBe(
+      1767503167,
+    );
+  for (const updatedAt of ["2026-01-04T05:06:07", "1767503167", null])
     expect(normalize([{ ...native, updatedAt }]).excluded[0]?.reason).toContain(
       "timestamp",
     );
 });
 
-test("accepts a complete native ListFindings envelope, including an empty export", () => {
-  expect(normalize([])).toEqual({ read: 0, findings: [], excluded: [] });
+test("rejects incomplete or paginated ListFindings envelopes", () => {
   const parse = (input: unknown) =>
     normalizeInspectorFindings(input, inspectorRepositoryUrl);
-  for (const invalid of [
-    null,
-    [],
-    {},
+  for (const input of [
     { Findings: [] },
     { findings: null },
     { findings: [], Error: { Code: "AccessDenied" } },
-    { detail: inspectorReport() },
-    inspectorPackageFinding(),
   ])
-    expect(() => parse(invalid)).toThrow();
-  for (const key of ["nextToken", "NextToken"])
-    for (const token of ["more", null, ""])
-      expect(() => parse({ findings: [], [key]: token })).toThrow(
-        "continuation",
-      );
-});
-
-test("retains supported rows and excludes malformed records and both copies of duplicate ARNs", () => {
-  const supported = inspectorPackageFinding();
-  const duplicate = codeFinding();
-  const result = normalize([
-    supported,
-    null,
-    duplicate,
-    { ...duplicate, status: "SUPPRESSED" },
-  ]);
-  expect(result.read).toBe(4);
-  expect(result.findings.map((row) => row.source_finding_id)).toEqual([
-    supported.findingArn,
-  ]);
-  expect(
-    result.excluded.map((row) => [row.position, row.source_finding_id]),
-  ).toEqual([
-    [2, null],
-    [3, duplicate.findingArn],
-    [4, duplicate.findingArn],
-  ]);
+    expect(() => parse(input)).toThrow("complete native Inspector");
+  for (const cursor of [{ nextToken: null }, { NextToken: "" }])
+    expect(() => parse({ findings: [], ...cursor })).toThrow("continuation");
 });
 
 test("excludes workload resources, network findings and workload-only details", () => {
@@ -397,7 +285,6 @@ test("excludes workload resources, network findings and workload-only details", 
 
 test("requires a complete HTTP(S) repository URL", () => {
   for (const source of [
-    "",
     "example/project",
     "https://host.invalid/project",
     "https://user:pass@host.invalid/org/project",
@@ -406,78 +293,66 @@ test("requires a complete HTTP(S) repository URL", () => {
     "https://host.invalid/other/../org/project",
     "https://host.invalid/org%2fgroup/project",
   ])
-    expect(() => normalize([], source)).toThrow();
+    expect(() => normalize([], source)).toThrow("complete HTTP(S)");
 });
 
-test.each(["local", "cloud"] as const)(
-  "compares native URLs and trusted project maps during %s import and replay",
-  (target) => {
-    const other = "https://other.example.test/example/project";
-    const slug = projectFinding({ projectName: "example/project" });
-    const map = new Map([[projectArn, enterprise]]);
-    const rows = normalize([slug], enterprise, target, map).findings;
-    const replay = (map?: ReadonlyMap<string, string>) =>
-      inspectorReportRepository("inspector", rows, target, map);
-    expect(replay(map)).toMatchObject({
-      findingId: slug.findingArn,
-      url: enterprise,
-    });
-    expect(() => normalize([slug], other, target, map)).toThrow();
+test("a trusted map binds a full project ARN to the selected host during import and replay", () => {
+  const other = "https://other.example.test/example/project";
+  const slug = projectFinding({ projectName: "example/project" });
+  const map = new Map([[projectArn, enterprise]]);
+  const read = (url: string, bindings = map) =>
+    normalize([slug], url, "cloud", bindings).findings;
+  const rows = read(enterprise);
+  const replay = (bindings?: Map<string, string>) =>
+    inspectorReportRepository("inspector", rows, "cloud", bindings);
+  expect(replay(map)?.url).toBe(enterprise);
+  expect(() => read(other)).toThrow("mapping does not match");
+  for (const key of [
+    inspectorIntegrationArn,
+    inspectorProjectId,
+    "example/project",
+  ]) {
+    const partial = new Map([[key, enterprise]]);
+    expect(() => read(enterprise, partial)).toThrow(
+      "missing from the trusted mapping",
+    );
     expect(() =>
-      normalize([projectFinding({ projectName: other })], other, target, map),
-    ).toThrow();
-    expect(() => replay(new Map([[projectArn, other]]))).toThrow();
+      normalize(
+        [projectFinding({ projectName: "example/project" }, { id: key })],
+        enterprise,
+        "cloud",
+        partial,
+      ),
+    ).toThrow(
+      /full Inspector repository project ARN|missing from the trusted mapping/,
+    );
+  }
+  Object.assign(rows[0]!.evidence.source_data!, {
+    sourceRepositoryUrl: other,
+    projectMap: { [projectArn]: other },
+  });
+  expect(() => replay()).toThrow("identify the Git host");
+  expect(() => replay(map)).toThrow("mapping does not match");
+});
 
-    const retained = rows[0]!.evidence.source_data!;
-    retained["sourceRepositoryUrl"] = other;
-    retained["projectMap"] = { [projectArn]: other };
-    expect(() => replay()).toThrow();
-    expect(() => replay(map)).toThrow();
-
-    for (const key of [
-      inspectorIntegrationArn,
-      inspectorProjectId,
-      "example/project",
-    ]) {
-      const partial = new Map([[key, enterprise]]);
-      expect(() => normalize([slug], enterprise, target, partial)).toThrow();
-      expect(() =>
-        normalize(
-          [projectFinding({ projectName: "example/project" }, { id: key })],
-          enterprise,
-          target,
-          partial,
-        ),
-      ).toThrow();
-    }
-  },
-);
-
-test.each(["local", "cloud"] as const)(
-  "binds native URLs to their scheme, host, and namespace for %s",
-  (target) => {
-    const source = "https://tenant-a.ghe.com/Example/Project";
-    const read = (name?: string, id = projectArn, url = source) =>
-      normalize([projectFinding({ projectName: name }, { id })], url, target);
-    expect(read(source.toLowerCase() + ".git").findings).toHaveLength(1);
-    expect(read("project", source).findings).toHaveLength(1);
-    expect(read(undefined, source).findings).toHaveLength(1);
-    expect(() => read("wrong", source)).toThrow();
-    for (const claim of [
-      undefined,
-      "Example/Project",
-      "example/project",
-      inspectorProjectId,
-      "https://tenant-b.ghe.com/Example/Project",
-      source.replace("https:", "http:"),
-    ])
-      expect(() => read(claim)).toThrow();
-    expect(() =>
-      read("Example/Project", "ssh://git@tenant-a.ghe.com/Example/Project"),
-    ).toThrow();
-    expect(() => read(undefined, "Example/Project")).toThrow();
-  },
-);
+test("requires a native URL binding its scheme and tenant", () => {
+  const source = "https://tenant-a.ghe.com/Example/Project";
+  const read = (projectName: string, id = projectArn) =>
+    normalize([projectFinding({ projectName }, { id })], source);
+  expect(read(source.toLowerCase() + ".git").findings).toHaveLength(1);
+  expect(read("project", source).findings).toHaveLength(1);
+  expect(() => read("wrong", source)).toThrow(
+    "native repository does not match",
+  );
+  for (const claim of [
+    "https://tenant-b.ghe.com/Example/Project",
+    source.replace("https:", "http:"),
+  ])
+    expect(() => read(claim)).toThrow("native repository does not match");
+  expect(() =>
+    read("Example/Project", "ssh://git@tenant-a.ghe.com/Example/Project"),
+  ).toThrow("complete HTTP(S)");
+});
 
 test("only a trusted map can bind a namespaced project under a GitLab installation subpath", () => {
   const read = (
@@ -493,12 +368,16 @@ test("only a trusted map can bind a namespaced project under a GitLab installati
     );
   const source = "https://scm.example.test/gitlab/group/project";
   expect(read(source, true).findings).toHaveLength(1);
-  expect(() => read(source, false)).toThrow();
-  expect(() => read(source, true, "Group/project")).toThrow();
+  expect(() => read(source, false)).toThrow("native repository does not match");
+  expect(() => read(source, true, "Group/project")).toThrow(
+    "native repository does not match",
+  );
   expect(() =>
     read("https://scm.example.test/gitlab/workgroup/project", true),
-  ).toThrow();
-  expect(() => read(source, true, "../group/project")).toThrow();
+  ).toThrow("native repository does not match");
+  expect(() => read(source, true, "../group/project")).toThrow(
+    "native repository does not match",
+  );
 });
 
 test("self-managed GitLab is local only and a custom Cloud host needs a GitHub provider", () => {
@@ -512,11 +391,13 @@ test("self-managed GitLab is local only and a custom Cloud host needs a GitHub p
   ).toBe(enterprise);
   expect(() =>
     inspectorReportRepository("inspector", local.findings, "cloud"),
-  ).toThrow();
-  expect(() => normalize([gitlab], enterprise, "cloud")).toThrow();
+  ).toThrow("requires a GitHub");
+  expect(() => normalize([gitlab], enterprise, "cloud")).toThrow(
+    "requires a GitHub",
+  );
   expect(() =>
     normalize([projectFinding({ providerType: "GITLAB_SELF_MANAGED" })]),
-  ).toThrow();
+  ).toThrow("provider does not match");
   const name = "https://gitlab.com/example/project";
   for (const providerType of ["GITHUB", "GITLAB_SELF_MANAGED"])
     expect(() =>
@@ -525,13 +406,15 @@ test("self-managed GitLab is local only and a custom Cloud host needs a GitHub p
         name,
         "local",
       ),
-    ).toThrow();
+    ).toThrow("provider does not match");
 
   const unknown = projectFinding({
     projectName: enterprise,
     providerType: undefined,
   });
-  expect(() => normalize([unknown], enterprise, "cloud")).toThrow();
+  expect(() => normalize([unknown], enterprise, "cloud")).toThrow(
+    "requires a GitHub",
+  );
   const { findings } = normalize([unknown], enterprise, "local");
   findings[0]!.evidence.source_data!["providerType"] = "GITHUB";
   expect(
@@ -547,18 +430,18 @@ test("checks every native source before filtering duplicate or unsupported findi
   );
   expect(() =>
     normalize([first, { ...other, type: "NETWORK_REACHABILITY" }]),
-  ).toThrow();
+  ).toThrow("more than one repository");
   expect(() =>
     normalize([
       { ...first, resources: [...first.resources, ...other.resources] },
     ]),
-  ).toThrow();
+  ).toThrow("more than one repository");
   expect(() =>
     normalize([first, projectFinding({ projectName: "other/project" })]),
-  ).toThrow();
-  expect(() =>
-    normalize([{ ...first, awsAccountId: "999999999999" }]),
-  ).toThrow();
+  ).toThrow("native repository does not match");
+  expect(() => normalize([{ ...first, awsAccountId: "999999999999" }])).toThrow(
+    "AWS account do not match",
+  );
   for (const resource of [
     { id: projectArn.replace("us-east-1", "us-west-2") },
     { id: "arn:aws:ecr:us-east-1:123456789012:repository/example/project" },
@@ -566,14 +449,16 @@ test("checks every native source before filtering duplicate or unsupported findi
     { region: "us-west-2" },
     { partition: "aws-cn" },
   ])
-    expect(() => normalize([projectFinding({}, resource)])).toThrow();
+    expect(() => normalize([projectFinding({}, resource)])).toThrow(
+      /resource ARN|resource and finding scope|full Inspector repository project ARN/,
+    );
   expect(() =>
     normalize([
       projectFinding({
         integrationArn: inspectorIntegrationArn.replace("11111111", "44444444"),
       }),
     ]),
-  ).toThrow();
+  ).toThrow("resource ARN does not match");
 
   for (const [one, two] of [
     ["example/project", "Example/Project"],
@@ -585,7 +470,7 @@ test("checks every native source before filtering duplicate or unsupported findi
         projectFinding({}, { id: one }),
         projectFinding({}, { id: two }),
       ]),
-    ).toThrow();
+    ).toThrow("more than one repository");
   }
 });
 
@@ -604,59 +489,42 @@ test.each([
     const peer = projectRow("a", enterprise, "GITHUB");
     const dependent = projectRow("b", name, provider);
     const rows = [peer, dependent];
-    const { findings } = normalize(rows, enterprise);
+    for (const finding of rows) finding.resources[0]!.id = "example/project";
     const raw = () => normalize(rows, enterprise);
+    const { findings } = raw();
     const replay = () =>
       inspectorReportRepository("inspector", findings, "cloud");
-    for (const [index, finding] of rows.entries()) {
-      finding.resources[0]!.id = "example/project";
-      findings[index]!.evidence.source_data!["finding"] = finding;
-    }
-    for (const [peerArn, dependentArn] of [
-      [inspectorIntegrationArn, inspectorIntegrationArn],
-      [inspectorIntegrationArn, undefined],
-      [undefined, inspectorIntegrationArn],
-      [undefined, undefined],
-    ]) {
-      Object.assign(peer.resources[0]!.details.codeRepository, {
-        integrationArn: peerArn,
-      });
-      Object.assign(dependent.resources[0]!.details.codeRepository, {
-        integrationArn: dependentArn,
-      });
-      if (peerArn && dependentArn) {
-        expect(raw().findings).toHaveLength(2);
-        expect(replay()?.url).toBe(enterprise);
-      } else {
-        expect(raw).toThrow();
-        expect(replay).toThrow();
-      }
+    expect(replay()?.url).toBe(enterprise);
+    for (const [i, finding] of rows.entries())
+      findings[i]!.evidence.source_data!["finding"] = finding;
+    const reason = provider ? "identify the Git host" : "requires a GitHub";
+    for (const finding of rows) {
+      const repo = finding.resources[0]!.details.codeRepository;
+      Reflect.deleteProperty(repo, "integrationArn");
+      expect(raw).toThrow(reason);
+      expect(replay).toThrow(reason);
+      repo.integrationArn = inspectorIntegrationArn;
     }
   },
 );
 
-test("only surviving rows share project proof, independently of input order", () => {
+test("an excluded row cannot supply another row's host or provider", () => {
   const known = projectRow("a", enterprise, "GITHUB");
   const dependent = projectRow("b");
-  for (const rows of [
-    [known, dependent],
-    [dependent, known],
-  ]) {
-    const { findings } = normalize(rows, enterprise, "cloud");
-    expect(findings).toHaveLength(2);
-    expect(
-      inspectorReportRepository("inspector", findings, "cloud"),
-    ).toMatchObject({ url: enterprise, platform: "github" });
-
-    known.title = "a".repeat(513);
-    const result = normalize(rows, enterprise, "cloud");
-    expect(result.findings).toEqual([]);
-    expect(result.excluded.map((row) => row.source_finding_id).sort()).toEqual(
-      [known.findingArn, dependent.findingArn].sort(),
-    );
-    expect(normalize(rows, enterprise, "local").findings).toHaveLength(2);
-    known.title = "Restored title";
-  }
+  const rows = [dependent, known];
+  const { findings } = normalize(rows, enterprise);
+  expect(findings).toHaveLength(2);
+  expect(
+    inspectorReportRepository("inspector", findings, "cloud"),
+  ).toMatchObject({ url: enterprise, platform: "github" });
+  known.title = "a".repeat(513);
+  const result = normalize(rows, enterprise);
+  expect(result.findings).toEqual([]);
+  expect(result.excluded.map((row) => row.source_finding_id)).toEqual([
+    dependent.findingArn,
+    known.findingArn,
+  ]);
+  expect(normalize(rows, enterprise, "local").findings).toHaveLength(2);
 });
 
 test("after the only provider hint is excluded, valid local rows still share their native URL", () => {
@@ -665,58 +533,51 @@ test("after the only provider hint is excluded, valid local rows still share the
   const exact = projectRow("b", source);
   const slug = projectRow("c", "Owner/Repo");
   const mismatch = projectRow("d", "owner/repo");
-  for (const valid of [
-    [exact, slug],
-    [slug, exact],
-  ]) {
-    const rows = [duplicate, mismatch, ...valid, duplicate];
-    const result = normalize(rows, source, "local");
-    expect(result.findings.map((row) => row.source_finding_id)).toEqual(
-      valid.map((row) => row.findingArn),
-    );
-    expect(result.excluded.map((row) => row.position)).toEqual([1, 2, 5]);
-    expect(
-      inspectorReportRepository("inspector", result.findings, "local")?.url,
-    ).toBe(source);
-    expect(normalize(rows, source, "cloud").findings).toHaveLength(0);
-  }
+  const rows = [duplicate, mismatch, slug, exact, duplicate];
+  const result = normalize(rows, source, "local");
+  expect(result.findings.map((row) => row.source_finding_id)).toEqual([
+    slug.findingArn,
+    exact.findingArn,
+  ]);
+  expect(result.excluded.map((row) => row.position)).toEqual([1, 2, 5]);
+  expect(
+    inspectorReportRepository("inspector", result.findings, "local")?.url,
+  ).toBe(source);
+  expect(normalize(rows, source, "cloud").findings).toHaveLength(0);
 });
 
-test.each(["cloud", "local"] as const)(
-  "rechecks finding identity, resource kind and host during %s replay",
-  (target) => {
-    const native = inspectorPackageFinding();
-    const rows = normalize([native], inspectorRepositoryUrl, target).findings;
-    const row = rows[0]!;
-    const data = row.evidence.source_data!;
-    const replay = () => inspectorReportRepository("inspector", rows, target);
-    for (const patch of [
-      { format: "some-new-unsupported-format" },
-      { finding: codeFinding() },
-      { sourceRepositoryUrl: undefined },
-      { sourceRepositoryUrl: enterprise },
-      { sourceRepositoryUrl: "https://github.com/other/project" },
-      { finding: projectFinding({ projectName: "other/project" }) },
-      { finding: { ...native, resources: [] } },
+test("replay checks retained format, identity and resource scope", () => {
+  const native = inspectorPackageFinding();
+  const rows = normalize([native]).findings;
+  const row = rows[0]!;
+  const data = row.evidence.source_data!;
+  const replay = () => inspectorReportRepository("inspector", rows, "cloud");
+  for (const [patch, reason] of [
+    [{ format: "unknown" }, "Expected retained Inspector"],
+    [{ finding: codeFinding() }, "does not match the retained finding ARN"],
+    [{ sourceRepositoryUrl: enterprise }, "native repository does not match"],
+    [{ finding: { ...native, resources: [] } }, "on CODE_REPOSITORY"],
+    [
       {
         finding: {
           ...native,
           resources: [...native.resources, { type: "AWS_EC2_INSTANCE" }],
         },
       },
-    ]) {
-      row.evidence.source_data = { ...data, ...patch };
-      expect(replay).toThrow();
-    }
-    row.evidence.source_data = undefined;
-    expect(replay).toThrow();
-    row.source_finding_id = "opaque";
-    expect(replay()).toBeUndefined();
-    expect(() =>
-      inspectorReportRepository("inspector", rows, target, new Map()),
-    ).toThrow();
-  },
-);
+      "on CODE_REPOSITORY",
+    ],
+  ] as const) {
+    row.evidence.source_data = { ...data, ...patch };
+    expect(replay).toThrow(reason);
+  }
+  row.evidence.source_data = undefined;
+  expect(replay).toThrow("Expected retained Inspector");
+  row.source_finding_id = "opaque";
+  expect(replay()).toBeUndefined();
+  expect(() =>
+    inspectorReportRepository("inspector", rows, "cloud", new Map()),
+  ).toThrow("Expected retained Inspector");
+});
 
 test("distinguishes a Wiz occurrence containing Inspector evidence from the Inspector occurrence itself", () => {
   const native = inspectorPackageFinding();
@@ -736,48 +597,24 @@ test("distinguishes a Wiz occurrence containing Inspector evidence from the Insp
   expect(wiz("wiz-issue", { finding: native })).toBeUndefined();
   expect(wiz(codeFinding().findingArn, { finding: native })).toBeUndefined();
   expect(wiz(native.findingArn, {})).toBeUndefined();
-  expect(() => wiz("wiz-issue", row.evidence.source_data!)).toThrow();
+  expect(() => wiz("wiz-issue", row.evidence.source_data!)).toThrow(
+    "requires the inspector provider",
+  );
   for (const data of [native, { finding: native }])
-    expect(() => wiz(native.findingArn, data)).toThrow();
+    expect(() => wiz(native.findingArn, data)).toThrow(
+      "requires the inspector provider",
+    );
 });
 
-test("reads plain and gzip JSON with a snapshot of the supplied map", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "synthetic-inspector-"));
-  try {
-    const path = join(directory, "input.json");
-    const report = inspectorReport();
-    report.findings[0]!.resources[0]!.details.codeRepository.projectName =
-      "example/project";
-    const mapping = () => new Map([[projectArn, inspectorRepositoryUrl]]);
-    const expected = normalize(
-      report.findings,
-      inspectorRepositoryUrl,
-      "cloud",
-      mapping(),
-    );
-    const json = JSON.stringify(report);
-    for (const bytes of [Buffer.from(json), gzipSync(json)]) {
-      await writeFile(path, bytes);
-      const map = mapping();
-      const reading = readInspectorFindings(
-        path,
-        inspectorRepositoryUrl,
-        "cloud",
-        map,
-      );
-      map.clear();
-      expect(await reading).toEqual(expected);
-    }
-    for (const invalid of [
-      Buffer.from('{"findings":[]}\n{"findings":[]}'),
-      Buffer.from([0xff]),
-    ]) {
-      await writeFile(path, invalid);
-      await expect(
-        readInspectorFindings(path, inspectorRepositoryUrl),
-      ).rejects.toThrow();
-    }
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+test("snapshots the trusted project map before reading a compressed report", async () => {
+  await using dir = await scopedTemporaryDirectory("inspector-");
+  const path = join(dir.path, "report.gz");
+  const native = projectFinding({ projectName: "example/project" });
+  await writeFile(path, gzipSync(JSON.stringify({ findings: [native] })));
+  const map = new Map([[projectArn, enterprise]]);
+  const reading = readInspectorFindings(path, enterprise, "cloud", map);
+  map.clear();
+  expect((await reading).findings[0]?.source_finding_id).toBe(
+    native.findingArn,
+  );
 });

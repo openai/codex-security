@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, rm } from "node:fs/promises";
-import { join } from "node:path";
-import test from "node:test";
+import { hash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { join, relative } from "node:path";
+import test, { type TestContext } from "node:test";
 import { readJson } from "../../plugins/codex-security/mcp-app/tests/support/json.ts";
 import { startMcpClient } from "../../plugins/codex-security/mcp-app/tests/support/mcp-client.ts";
 import { temporaryDirectory } from "../../plugins/codex-security/mcp-app/tests/support/temporary-directories.ts";
@@ -9,11 +11,11 @@ import type { ThreadEvent } from "../../sdk/typescript/node_modules/@openai/code
 import * as sdk from "../../sdk/typescript/dist/api.js";
 import {
   bundledPluginRoot,
-  pluginMetadata,
   resolvePluginPython,
 } from "../../sdk/typescript/dist/runtime.js";
 import type { FindingsDocument } from "../../sdk/typescript/src/models.js";
-import { prepareStandardEval } from "./fixtures.mts";
+import { runComparison, type Variant } from "./experiment.mts";
+import { prepareStandardEval, type Fixture } from "./fixtures.mts";
 import { createStandardRunner } from "./production.mts";
 
 const { CodexSecurity } =
@@ -26,225 +28,340 @@ async function readCheckpoint(scanDir: string) {
   return readJson(scanDir, "checkpoints", checkpoint);
 }
 
-for (const deferLast of [false, true]) {
-  test(`completion retains checkpoint findings and grades ${deferLast ? "only validated" : "all"} cases`, async (t) => {
-    const root = await temporaryDirectory("eval-validation-survival-", true);
-    t.after(() => rm(root, { recursive: true, force: true }));
-    const pluginRoot = await bundledPluginRoot();
-    const prepared = await prepareStandardEval(root, pluginRoot);
-    const { positives, files } = prepared.fixture;
-    const candidates = positives.map(({ id, path, line, cwes }) => ({
-      ruleId: id,
-      identity: { anchor: `fixture-${id}` },
-      title: `Synthetic ${id}`,
-      summary: "Synthetic benchmark finding.",
-      severity: { level: "high" },
-      confidence: { level: "high", rationale: "Source review." },
-      taxonomy: { category: id, cwe: [cwes[0]] },
-      locations: [{ path, startLine: line, role: "sink" }],
-      codeEvidence: [
-        {
-          id,
-          label: "Sink",
-          path,
-          startLine: line,
-          code: files[path].split("\n")[line - 1],
-          explanation: "The cited sink.",
-        },
-      ],
-      remediation: "Use the corresponding safe control.",
-    }));
-    const accepted = (deferLast ? candidates.slice(0, -1) : candidates).map(
-      (candidate) => ({
-        ...candidate,
-        validation: {
-          disposition: "reportable",
-          method: "Static review",
-          summary: `Verified ${candidate.ruleId} against its cited sink.`,
-          limitations: ["Synthetic review."],
-        },
-        provenance: {
-          source: "local_plugin",
-          candidateId: `candidate-${candidate.ruleId}`,
-        },
-      }),
-    );
-    const withheld = candidates.at(-1)!;
-    const deferred = deferLast
-      ? [
-          {
-            id: `verify-${withheld.ruleId}`,
-            candidateId: `candidate-${withheld.ruleId}`,
-            candidate: withheld,
-            reason: `Verify ${withheld.title}.`,
-            paths: [withheld.locations[0]!.path],
-          },
-        ]
-      : [];
+const usage = {
+  input_tokens: 1,
+  cached_input_tokens: 0,
+  cache_write_input_tokens: 0,
+  output_tokens: 2,
+  reasoning_output_tokens: 0,
+};
 
-    function assertAcceptedFindings(findings: FindingsDocument["findings"]) {
-      assert.equal(findings.length, accepted.length);
-      for (const expected of accepted) {
-        const retained = findings.find(
-          ({ ruleId }) => ruleId === expected.ruleId,
-        );
-        assert.ok(retained, expected.ruleId);
-        assert.equal(
-          retained.provenance.candidateId,
-          expected.provenance.candidateId,
-        );
-        for (const field of [
-          "identity",
-          "locations",
-          "validation",
-          "codeEvidence",
-        ] as const)
-          assert.deepEqual(retained[field], expected[field]);
-      }
-    }
+async function recordSessions(home: string) {
+  const sessions = join(home, "sessions", "2026", "01", "01");
+  await mkdir(sessions, { recursive: true });
+  await writeFile(
+    join(sessions, `rollout-${threadId}.jsonl`),
+    [
+      `{"type":"session_meta","payload":{"id":"${threadId}"}}`,
+      '{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"output_tokens":20}}}}',
+      "",
+    ].join("\n"),
+  );
+  await writeFile(
+    join(sessions, "rollout-worker.jsonl"),
+    [
+      `{"type":"session_meta","payload":{"id":"worker","parent_thread_id":"${threadId}"}}`,
+      '{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":50,"output_tokens":7}}}}',
+      "",
+    ].join("\n"),
+  );
+}
 
-    async function* scanEvents(
-      env: Record<string, string>,
-    ): AsyncGenerator<ThreadEvent> {
-      yield { type: "thread.started", thread_id: threadId };
-      yield { type: "turn.started" };
-      // Discovery mentions every candidate, including any deferred case.
-      yield {
-        type: "item.completed",
-        item: {
-          type: "agent_message",
-          id: "discovery",
-          text: JSON.stringify({ findings: candidates }),
-        },
-      };
-      const client = await startMcpClient(
-        {
-          command: process.execPath,
-          args: [join(pluginRoot, "mcp", "server.mjs"), "--stdio"],
-          env,
-        },
-        "validation-survival",
-      );
-      try {
-        for (const complete of [false, true]) {
-          const result = await client.request("tools/call", {
-            name: "record_codex_security_scan_draft",
-            arguments: {
-              scanId: env.CODEX_SECURITY_SCAN_ID,
-              complete,
-              threatModel: { summary: "Synthetic account portal." },
-              findings: complete ? [] : accepted,
-              reviewState: {
-                surfaces: [],
-                explicitExclusions: [],
-                deferred: complete ? [] : deferred,
-              },
-            },
-            _meta: { "openai/threadId": threadId },
-          });
-          assert.notEqual(result.isError, true, JSON.stringify(result.content));
-          const checkpoint = await readCheckpoint(env.CODEX_SECURITY_SCAN_DIR!);
-          assert.equal(checkpoint.complete !== false, complete);
-          assertAcceptedFindings(checkpoint.findings);
-          assert.deepEqual(checkpoint.reviewState.deferred, deferred);
-        }
-      } finally {
-        await client.close();
-      }
-      yield {
-        type: "turn.completed",
-        usage: {
-          input_tokens: 0,
-          cached_input_tokens: 0,
-          cache_write_input_tokens: 0,
-          output_tokens: 0,
-          reasoning_output_tokens: 0,
-        },
-      };
-    }
-
-    const codexHome = join(root, "home");
-    await mkdir(codexHome);
-    const run = createStandardRunner({
-      stateRoot: join(root, "states"),
-      outputRoot: join(root, "results"),
-      environment: {
-        PATH: process.env.PATH,
-        LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH,
-        PYTHON: await resolvePluginPython(),
-        SystemRoot: process.env.SystemRoot,
-        HOME: root,
-        USERPROFILE: root,
-        CODEX_HOME: codexHome,
-      },
-      createClient: (config, dependencies) =>
-        new CodexSecurity(
-          config,
-          {
-            ...dependencies,
-            prepareRuntime: async () => ({
-              codexHome,
-              plugin: {
-                pluginRoot,
-                installedRoot: pluginRoot,
-                marketplaceRoot: pluginRoot,
-                marketplaceName: "codex-security-sdk",
-                ...(await pluginMetadata(pluginRoot)),
-              },
-              environment: Object.fromEntries(
-                Object.entries(dependencies.environment).filter(
-                  (entry): entry is [string, string] => entry[1] !== undefined,
-                ),
-              ),
-              credentialsAvailable: true,
-            }),
-          },
-          { surface: "sdk" },
-        ),
-      createCodex: async ({ env }) => ({
-        startThread: () => ({
-          id: threadId,
-          runStreamed: async (prompt) => {
-            for (const { id } of positives) assert.ok(!prompt.includes(id), id);
-            return { events: scanEvents(env!) };
-          },
-        }),
-      }),
-    });
-    const { report, semanticResult } = await run(prepared, {
-      model: "synthetic-model",
-      pair: 1,
-      variant: "baseline",
-      observation: {},
-    });
-    assert.equal(report.passed, !deferLast);
-    assert.equal(report.foundCount, accepted.length);
-    assert.equal(report.safeControlFindings, 0);
-    assert.deepEqual(report.evidenceErrors, []);
-    assert.deepEqual(
-      report.cases,
-      positives.map(({ id }, index) => ({
+function draft({ positives, files }: Fixture, deferLast: boolean) {
+  const candidates = positives.map(({ id, path, line, cwes }) => ({
+    ruleId: id,
+    identity: { anchor: `fixture-${id}` },
+    title: `Synthetic ${id}`,
+    summary: "Synthetic benchmark finding.",
+    severity: { level: "high" },
+    confidence: { level: "high", rationale: "Source review." },
+    taxonomy: { category: id, cwe: [cwes[0]] },
+    locations: [{ path, startLine: line, role: "sink" }],
+    codeEvidence: [
+      {
         id,
-        found: index < accepted.length,
-      })),
+        label: "Sink",
+        path,
+        startLine: line,
+        code: files[path].split("\n")[line - 1],
+        explanation: "The cited sink.",
+      },
+    ],
+    remediation: "Use the corresponding safe control.",
+  }));
+  const accepted = (deferLast ? candidates.slice(0, -1) : candidates).map(
+    (candidate) => ({
+      ...candidate,
+      validation: {
+        disposition: "reportable",
+        method: "Static review",
+        summary: `Verified ${candidate.ruleId} against its cited sink.`,
+        limitations: ["Synthetic review."],
+      },
+      provenance: {
+        source: "local_plugin",
+        candidateId: `candidate-${candidate.ruleId}`,
+      },
+    }),
+  );
+  const withheld = candidates.at(-1)!;
+  const deferred = deferLast
+    ? [
+        {
+          id: `verify-${withheld.ruleId}`,
+          candidateId: `candidate-${withheld.ruleId}`,
+          candidate: withheld,
+          reason: `Verify ${withheld.title}.`,
+          paths: [withheld.locations[0]!.path],
+        },
+      ]
+    : [];
+
+  return { accepted, deferred, candidates };
+}
+
+type Draft = ReturnType<typeof draft>;
+
+function assertAccepted(
+  findings: FindingsDocument["findings"],
+  { accepted }: Draft,
+) {
+  assert.equal(findings.length, accepted.length);
+  for (const {
+    ruleId,
+    identity,
+    locations,
+    codeEvidence,
+    validation,
+    provenance,
+  } of accepted) {
+    const retained = findings.find((f) => f.ruleId === ruleId);
+    assert.partialDeepStrictEqual(
+      retained,
+      { identity, locations, codeEvidence, validation, provenance },
+      ruleId,
     );
-    const scanDir = report.scanDir!;
-    const archived: FindingsDocument = await readJson(scanDir, "findings.json");
-    assert.deepEqual(semanticResult.findings, archived.findings);
-    assertAcceptedFindings(archived.findings);
-    const markdown = await readFile(report.reportPath!, "utf8");
-    const sections = markdown.split(/^### \[\d+\] /m).slice(1);
-    assert.equal(sections.length, accepted.length);
-    for (const { title, validation } of accepted) {
-      const section = sections.find((body) => body.startsWith(title + "\n"));
-      assert.ok(section?.includes(validation.summary), title);
+  }
+}
+
+async function* scanEvents(
+  env: Record<string, string>,
+  pluginRoot: string,
+  input: Draft,
+  incomplete: boolean,
+): AsyncGenerator<ThreadEvent> {
+  const { accepted, deferred, candidates } = input;
+  await recordSessions(env.CODEX_HOME);
+  yield { type: "thread.started", thread_id: threadId };
+  yield { type: "turn.started" };
+  // Discovery mentions every candidate, including any deferred case.
+  yield {
+    type: "item.completed",
+    item: {
+      type: "agent_message",
+      id: "discovery",
+      text: JSON.stringify({ findings: candidates }),
+    },
+  };
+  const client = await startMcpClient(
+    {
+      command: process.execPath,
+      args: [join(pluginRoot, "mcp", "server.mjs"), "--stdio"],
+      env,
+    },
+    "validation-survival",
+  );
+  try {
+    for (const complete of incomplete ? [false] : [false, true]) {
+      const result = await client.callTool({
+        name: "record_codex_security_scan_draft",
+        arguments: {
+          scanId: env.CODEX_SECURITY_SCAN_ID,
+          complete,
+          threatModel: { summary: "Synthetic account portal." },
+          findings: complete ? [] : accepted,
+          reviewState: {
+            surfaces: [],
+            explicitExclusions: [],
+            deferred: complete ? [] : deferred,
+          },
+        },
+        _meta: { "openai/threadId": threadId },
+      });
+      assert.notEqual(result.isError, true, JSON.stringify(result.content));
+      const checkpoint = await readCheckpoint(env.CODEX_SECURITY_SCAN_DIR!);
+      assert.equal(checkpoint.complete !== false, complete);
+      assertAccepted(checkpoint.findings, input);
+      assert.deepEqual(checkpoint.reviewState.deferred, deferred);
     }
-    const { scan } = await readJson(scanDir, "scan-manifest.json");
-    assert.equal(scan.id, report.scanId);
-    assert.equal(scan.status, "completed");
-    assert.ok(scan.artifacts.length);
-    const terminal = await readCheckpoint(scanDir);
-    assert.notEqual(terminal.complete, false);
-    assert.deepEqual(terminal.reviewState.deferred, deferred);
+  } finally {
+    await client.close();
+  }
+  yield { type: "turn.completed", usage };
+}
+
+type Attempt = {
+  deferLast?: boolean;
+  incomplete?: boolean;
+  failClose?: boolean;
+};
+
+async function runPair(t: TestContext, attempts: Record<Variant, Attempt>) {
+  const root = await temporaryDirectory("eval-validation-survival-", true);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const pluginRoot = await bundledPluginRoot();
+  const prepared = await prepareStandardEval(root, pluginRoot);
+  const drafts = {
+    baseline: draft(prepared.fixture, attempts.baseline.deferLast ?? false),
+    "time-aware": draft(
+      prepared.fixture,
+      attempts["time-aware"].deferLast ?? false,
+    ),
+  };
+  const stateRoot = join(root, "states");
+  const outputRoot = join(root, "results");
+  const states = new Set<string>();
+  const environment = {
+    HOME: root,
+    USERPROFILE: root,
+    OPENAI_API_KEY: "synthetic-test-key",
+    PATH: process.env.PATH,
+    LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH,
+    SystemRoot: process.env.SystemRoot,
+    PYTHON: await resolvePluginPython(),
+  };
+
+  return runComparison({
+    prepared,
+    config: { model: "gpt-5.6-sol", pairs: 1, budgetMinutes: 5 },
+    run: (prepared, options) => {
+      const { incomplete = false, failClose } = attempts[options.variant];
+      const input = drafts[options.variant];
+      const run = createStandardRunner({
+        stateRoot,
+        outputRoot,
+        environment,
+        createClient(config, dependencies) {
+          const state = dependencies.environment.CODEX_SECURITY_STATE_DIR!;
+          assert.ok(!states.has(state));
+          states.add(state);
+          const client = new CodexSecurity(
+            config,
+            { ...dependencies, now: () => Date.UTC(2026, 0, 1) },
+            { surface: "sdk" },
+          );
+          return {
+            run: client.run.bind(client),
+            async close() {
+              await client.close();
+              if (failClose) throw new Error("synthetic cleanup failure");
+            },
+          };
+        },
+        createCodex: async ({ env }) => ({
+          startThread: (thread) => ({
+            id: threadId,
+            runStreamed: async (prompt) => {
+              assert.ok(env);
+              assert.equal(
+                thread?.workingDirectory,
+                env.CODEX_SECURITY_SCAN_DIR,
+              );
+              for (const path of [
+                env.CODEX_HOME,
+                env.CODEX_SECURITY_SCAN_DIR,
+                env.CODEX_SECURITY_STATE_DIR,
+              ]) {
+                assert.doesNotMatch(
+                  relative(root, path),
+                  /baseline|time-aware|results/u,
+                );
+              }
+              for (const { id } of prepared.fixture.positives)
+                assert.ok(!prompt.includes(id), id);
+              if (options.variant === "time-aware")
+                assert.ok(prompt.includes("2026-01-01T00:05:00.000Z"));
+              else
+                assert.ok(!prompt.includes("# Investigation time allowance"));
+              assert.equal(options.observation.prompt, prompt);
+              return { events: scanEvents(env, pluginRoot, input, incomplete) };
+            },
+          }),
+        }),
+      });
+      return run(prepared, options);
+    },
+    onResult: async (record, result, _, prompt) => {
+      for (const state of states) assert.ok(!existsSync(state));
+      assert.ok(prompt, record.error ?? "missing prompt");
+      assert.equal(record.promptSha256, hash("sha256", prompt));
+      assert.partialDeepStrictEqual(
+        record.usage,
+        { input_tokens: 150, output_tokens: 27 },
+        record.error ?? "missing aggregate usage",
+      );
+      const scanDir = join(outputRoot, `pair-1-${record.variant}`, "scan");
+      const { deferLast = false, incomplete = false } =
+        attempts[record.variant];
+      const input = drafts[record.variant];
+      const terminal = await readCheckpoint(scanDir);
+      assert.equal(terminal.complete === false, incomplete);
+      assert.deepEqual(terminal.reviewState.deferred, input.deferred);
+      if (incomplete) return;
+      const reportPath = join(scanDir, "report.md");
+      await assertReport(reportPath, input);
+      if (record.status === "failed") return;
+
+      const archived: FindingsDocument = await readJson(
+        scanDir,
+        "findings.json",
+      );
+      assert.deepEqual(result?.findings, archived.findings);
+      assertAccepted(archived.findings, input);
+      const { scan } = await readJson(scanDir, "scan-manifest.json");
+      assert.equal(scan.status, "completed");
+      assert.ok(scan.artifacts.length);
+      assert.partialDeepStrictEqual(record.report, {
+        scanDir,
+        reportPath,
+        scanId: scan.id,
+        passed: !deferLast,
+        foundCount: input.accepted.length,
+        safeControlFindings: 0,
+      });
+      assert.deepEqual(record.report.evidenceErrors, []);
+      assert.deepEqual(
+        record.report.cases,
+        input.candidates.map(({ ruleId }, index) => ({
+          id: ruleId,
+          found: index < input.accepted.length,
+        })),
+      );
+    },
   });
 }
+
+async function assertReport(path: string, { accepted }: Draft) {
+  const sections = (await readFile(path, "utf8"))
+    .split(/^### \[\d+\] /m)
+    .slice(1);
+  assert.equal(sections.length, accepted.length);
+  for (const { title, validation } of accepted) {
+    const section = sections.find((body) => body.startsWith(title + "\n"));
+    assert.ok(section?.includes(validation.summary), title);
+  }
+}
+
+test("grades accepted checkpoint findings after canonical completion, withholding a deferred discovery", async (t) => {
+  const records = await runPair(t, {
+    baseline: {},
+    "time-aware": { deferLast: true },
+  });
+  assert.deepEqual(
+    records.map((record) => record.status),
+    ["completed", "completed"],
+    JSON.stringify(records),
+  );
+});
+
+test("keeps aggregate usage and the archive after failed completion or cleanup", async (t) => {
+  const [baseline, treatment] = await runPair(t, {
+    baseline: { incomplete: true, failClose: true },
+    "time-aware": { failClose: true },
+  });
+  assert.equal(baseline.status, "failed");
+  assert.match(baseline.error, /draft is incomplete/);
+  assert.match(baseline.error, /synthetic cleanup failure/);
+  assert.equal(treatment.status, "failed");
+  assert.equal(treatment.error, "synthetic cleanup failure");
+});
