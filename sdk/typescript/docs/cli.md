@@ -3272,6 +3272,10 @@ absolute external path. Publication also checks `SSH_SK_PROVIDER`,
 
 For a `git://` origin using `core.gitProxy` or `GIT_PROXY_COMMAND`,
 publication also rechecks the selected executable before starting Git.
+Proxy and HTTPS askpass programs run from the root of their executable’s
+volume. Use absolute paths for any files they need. Publication creates
+temporary launchers outside patch-writable directories and removes them
+after Git exits.
 A pre-push hook can run before Git launches another process for packing
 or authentication, or between connections to multiple push URLs. Publication
 checks hard links on the host commands it launches directly and on the
