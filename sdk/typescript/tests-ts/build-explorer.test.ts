@@ -642,8 +642,14 @@ test("failed validation preserves an earlier explorer", () => {
 });
 
 test("invalid UTF-8 diagnostics include the byte offset before checking quotations", () => {
-  const bytes = Buffer.concat([Buffer.alloc(8192, "x"), Buffer.from([255])]);
-  inputs(fixture().model, bytes).fail("byte 0xff in position 8192");
+  const bytes = Buffer.concat([
+    Buffer.from("\ufeff雪�"),
+    Buffer.alloc(8192, "x"),
+    Buffer.from([0xe2, 0x82, 0xff]),
+  ]);
+  inputs(fixture().model, bytes).fail(
+    "bytes in position 8201-8202: invalid continuation byte",
+  );
 });
 
 for (const field of ["modelPath", "assessmentPath"] as const) {

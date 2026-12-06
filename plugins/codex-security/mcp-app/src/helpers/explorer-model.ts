@@ -1,7 +1,7 @@
+import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import { isRecord } from "../record";
 import { parseJsonNumbers, stringifyJson } from "./json";
-import { decodePosixBytes } from "./posix-path";
 
 type Item = Record<string, unknown>;
 type Named = Item & { id: string };
@@ -579,18 +579,20 @@ function* connectorWarnings(graph: Graph): Generator<string> {
 }
 
 function strictText(bytes: Buffer) {
-  const text = decodePosixBytes(bytes);
-  const invalid = /[\udc80-\udcff]/u.exec(text);
-  if (!invalid) return text;
-  const start = Buffer.byteLength(text.slice(0, invalid.index));
-  // Feed the malformed sequence a byte at a time to locate the broken prefix.
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  let end = start;
+  if (isUtf8(bytes)) return bytes.toString("utf8");
+  // Track the start of each code point until the decoder encounters the first error.
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let start = 0;
+  let end = 0;
   let reason = "unexpected end of data";
   try {
-    while (end < bytes.length) {
-      decoder.decode(bytes.subarray(end, end + 1), { stream: true });
-      end++;
+    for (; end < bytes.length; end++) {
+      const ascii = start === end && bytes[end]! < 0x80;
+      if (
+        ascii ||
+        decoder.decode(bytes.subarray(end, end + 1), { stream: true })
+      )
+        start = end + 1;
     }
   } catch {
     reason = end === start ? "invalid start byte" : "invalid continuation byte";
