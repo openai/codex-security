@@ -157,9 +157,11 @@ def restore_v53_schema(state_dir: Path) -> None:
         snapshot.execute("ATTACH DATABASE ? AS current", (str(database),))
         snapshot.execute("BEGIN")
         snapshot.execute("PRAGMA defer_foreign_keys = ON")
+        # Copy thread history before worker inserts trigger an INSERT OR IGNORE into it.
         tables = snapshot.execute(
             "SELECT name FROM main.sqlite_master WHERE type='table'"
             " AND name NOT IN ('schema_migrations', 'sqlite_sequence')"
+            " ORDER BY name = 'deep_scan_workers'"
         )
         for (table,) in tables:
             columns = ", ".join(
@@ -999,9 +1001,13 @@ def test_sdk_scan_begin_claims_its_existing_scan(tmp_path: Path) -> None:
     assert begun["scanId"] == scan_id
     assert begun["scanDir"] == str(scan_dir)
     assert begun["userContext"] == user_context
+    scan = DeepScan(state_dir, codex_home, scan_id, scan_dir)
+    scan.upsert_worker(new_worker(scan_dir, "worker"), thread_id="worker-thread")
     restore_v53_schema(state_dir)
     # An existing run from a host without tier metadata keeps using its config.
-    assert resume("sdk-thread", "--service-tier", "default")["deepScan"]["serviceTier"] is None
+    resumed = resume("sdk-thread", "--service-tier", "default")["deepScan"]
+    assert resumed["serviceTier"] is None
+    assert resumed["workers"][0]["sdkThreadId"] == "worker-thread"
     reject("owning Codex thread", resume, "another-thread")
     with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
         assert connection.execute("SELECT COUNT(*) FROM scans").fetchone() == (1,)
