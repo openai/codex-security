@@ -77,6 +77,8 @@ jobs:
         run: npm ci --prefix runtime --ignore-scripts --no-audit --no-fund
       - name: Published CLI result and SARIF compatibility (no model calls)
         run: npm run test:cli
+      - name: Scanner and child process probes under a test sandbox (synthetic only)
+        run: node scripts/scanner-canary.mjs
       - name: Save generated release metadata
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
