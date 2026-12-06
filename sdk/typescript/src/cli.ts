@@ -3625,19 +3625,11 @@ export async function main(
         "Diff findings from two saved scans by finding identity, without model calls.",
       examples: [
         {
-          args: { beforeId: "BEFORE", afterId: "AFTER" },
-          description:
-            "Compare finding identities in two scans without running a model.",
-        },
-        {
-          args: {
-            beforeId: "./scan-a",
-            afterId: "./scan-b",
-          },
-          description: "Diff two sealed scan directories by path.",
+          args: { beforeId: "./scan-a", afterId: "./scan-b" },
+          description: "Diff two sealed scan directories.",
         },
       ],
-      hint: "Matches findings by findingId. Title and summary changes do not count as new. Does not call the model; use scans compare for root-cause matching. Exits 0 when the diff is produced, including when AFTER has new findings, and 2 when a scan cannot be read. For a CI gate require completionVerified and inspect summary.new. Use explicit paths (./scan, ./findings.json) for filesystem inputs. Detached findings have unverified completion.",
+      hint: "Matches findingId across saved scans. A successful diff exits 0 even with new findings. For a CI gate require completionVerified and inspect summary.new. Use scans compare for root-cause matching.",
       args: z.object({
         beforeId: z
           .string()
@@ -3699,7 +3691,7 @@ export async function main(
     return {
       scanId: scan.scanId,
       findings,
-      completionVerified: true,
+      completionVerified: Boolean(scan["sealManifestDigest"]),
       ...(typeof targetId === "string" && { targetId }),
     };
   };

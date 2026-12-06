@@ -95,6 +95,7 @@ function catalog(scanId: string, fields: JsonObject = {}) {
     scan: {
       ...(scanId === before.scanId ? before : after),
       progress: { status: "complete" },
+      sealManifestDigest: "sha256:" + "a".repeat(64),
       ...fields,
     },
   };
@@ -145,4 +146,12 @@ test("rejects an incomplete catalog scan", async () => {
   );
   expect(result.status).toBe(2);
   expect(result.error).toContain("Scan before is not complete.");
+});
+
+test("keeps legacy catalog records without a seal readable but unverified", async () => {
+  const result = await runDiff(["before", "after", "--json"], (args) =>
+    catalog(args[2]!, { sealManifestDigest: null }),
+  );
+  expect(result.status, result.error).toBe(0);
+  expect(JSON.parse(result.text).completionVerified).toBe(false);
 });

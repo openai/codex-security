@@ -2580,68 +2580,35 @@ to update campaign receipts. Individual resume does not update `results.jsonl`.
 
 ### Diffing saved scans
 
-Use `scans diff BEFORE AFTER` to compare two already-saved scans without calling
-the model. A scan ID selects a completed scan from the catalog. Use an explicit
-path such as `./scan-a` to compare completed scan directories. The CLI validates
-the manifest and findings together, including when selecting `./scan-a/findings.json`.
-An explicit `./findings.json` without an adjacent manifest is a detached document.
-The comparison still runs and reports `completionVerified: false`.
-Any declared document type and schema version must identify `codex-security.findings` 1.0.
-If both scans have recorded target IDs, they must match.
-
-Findings match when they share `findingId`. That ID is derived from the scan
-target, `ruleId`, `identity.anchor`, and optional `identity.instance`. Title and
-summary are not part of the identity, so rewriting a description does not count
-as a new finding. `occurrenceId` is unique per scan and is reported only to
-point at the saved rows.
-
-Each status describes the presence of a finding identity in the supplied records.
-
-- **new** appears only in AFTER.
-- **not observed** (`not_observed` in JSON) appears only in BEFORE. A narrower
-  scope or incomplete coverage can explain an absence.
-- **persisting** appears in both, including when the severity or description changed.
-
-Use comparable targets and scopes, and use `scans compare` for lifecycle
-decisions backed by review and closure evidence.
-
-Human-readable output is the default in a terminal. `--json` (or
-`--format json`) prints the same buckets plus `identity.rule`.
+Compare finding identities offline using two completed scan IDs or explicit paths.
+IDs read the saved catalog rows. A directory or its `findings.json` uses the
+sealed contract. A detached `./findings.json` and legacy catalog rows without a
+recorded seal are readable with `completionVerified: false`. For a legacy scan
+with its original artifacts, pass the directory to verify completion.
 
 ```bash
 codex-security scans diff SCAN_A SCAN_B
 codex-security scans diff ./scan-a ./scan-b --json
 ```
 
-Exit codes follow other history commands rather than `git diff`:
+The diff groups occurrences by `findingId`, derived from the target, rule and
+identity anchor (including the instance when present). A rewritten title can
+keep the same identity. The statuses describe presence in the supplied records.
 
-- `0` — the diff was produced, including when AFTER has new findings
-- `2` — a scan is missing, incomplete, or unreadable
-- `130` / `143` — interrupted by Ctrl-C or SIGTERM
+- **new** appears only in AFTER.
+- **not observed** (`not_observed` in JSON) appears only in BEFORE. A narrower
+  scope or incomplete coverage can explain an absence.
+- **persisting** appears in both.
 
-A successful diff with new findings still exits `0`, matching `scans compare`
-and the default scan policy. Gate CI on a successful exit and
-`.completionVerified and .summary.new == 0` in the JSON output. The SDK’s
-`diffScanFindings` compares supplied records in memory. Its caller owns verification
-of input provenance and scan completion.
+Recorded target IDs must agree. Use comparable scopes and `scans compare` for
+lifecycle decisions backed by closure evidence. A successful diff exits `0`,
+including when it finds new issues. Gate CI on a successful exit and
+`.completionVerified and .summary.new == 0` in JSON. Missing, incomplete or
+unreadable inputs exit `2`.
 
-For root-cause matching that can use the model and save decisions, use
-`scans compare` below.
-
-```ts
-import { readFile } from "node:fs/promises";
-import { diffScanFindings, type ScanDiffInput } from "@openai/codex-security";
-
-const before = JSON.parse(
-  await readFile("/path/to/earlier-scan/findings.json", "utf8"),
-) as ScanDiffInput;
-const after = JSON.parse(
-  await readFile("/path/to/later-scan/findings.json", "utf8"),
-) as ScanDiffInput;
-
-const diff = diffScanFindings(before, after);
-console.log(diff.summary, diff.findings);
-```
+The SDK's `diffScanFindings(before, after)` accepts two `ScanDiffInput` objects
+with `scanId`, optional `targetId` and `findings`. It returns the same statuses
+and counts. The caller verifies the provenance and completion of these inputs.
 
 ### Matching saved scans
 
