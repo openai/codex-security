@@ -276,7 +276,6 @@ import {
   readSavedScanLifecycle,
   savedCheckoutBoundaries,
   savedScanWorkbench,
-  withSavedDeepScanLauncher,
 } from "./saved-scan-bootstrap.js";
 import {
   bundledCodexSdkEnvironment,
@@ -323,6 +322,7 @@ import {
   requireOutputOutsideRepository,
   preparePolicyOutputDirectory,
   resolveCodexCommand,
+  configuredCodexPath,
   resolveInputPath,
   resolveParentTraversal,
   resolvePluginPath,
@@ -362,6 +362,8 @@ import {
 import { startHeadDriftMonitor } from "./target-drift.js";
 import {
   campaignExecutable,
+  withProtectedScriptLauncher,
+  usesScriptLauncher,
   inspectTrustedExecutable,
   isWithin,
   type InspectedExecutable,
@@ -998,16 +1000,12 @@ export class CodexSecurity {
         : this.#runWorkflow(repository, options, options.workflowId);
     return await this.#trackOperation(
       () =>
-        options.resumeScanId &&
         options.mode === "deep" &&
         !options.requireSealedResume &&
         !options.mock &&
         !this.#dependencies.hostedScan
-          ? withSavedDeepScanLauncher(
-              this.#dependencies.environment,
-              repository,
-              options.resumeScanId,
-              options.signal,
+          ? withProtectedScriptLauncher(
+              configuredCodexPath(this.#dependencies.environment),
               run,
             )
           : run(),
@@ -5681,10 +5679,21 @@ export class CodexSecurity {
           undefined,
           this.#dependencies.environment,
         );
-        if (model.length || nested.length)
+        const paths = [...model, ...nested];
+        if (usesScriptLauncher()) {
+          const saved = deepScan.previous;
+          const checkout = saved?.byTarget.get(deepScan.repository);
+          paths.push(
+            ...deepScan.protectedRoots,
+            ...deepScan.documentPaths,
+            ...(saved?.inputRoots ?? []),
+          );
+          if (checkout) paths.push(checkout);
+        }
+        if (paths.length)
           await requireDeepScanExecutable(
             this.#codexCommand().command,
-            [...model, ...nested],
+            paths,
             signal,
           );
       }

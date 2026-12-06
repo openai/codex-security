@@ -30,7 +30,9 @@ interface ToolPathView {
   allows: (path: string) => boolean;
 }
 
-const campaignScope = new AsyncLocalStorage<{
+interface ToolScope {
+  command?: string;
+  parent?: ToolScope;
   roots: readonly string[];
   views: Map<string, ToolPathView>;
   project: (
@@ -39,7 +41,15 @@ const campaignScope = new AsyncLocalStorage<{
     roots: readonly string[],
     mode: "campaign",
   ) => ToolPathView;
-}>();
+}
+
+const campaignScope = new AsyncLocalStorage<ToolScope>();
+
+function scopeFor(candidate?: string) {
+  let scope = campaignScope.getStore();
+  while (scope?.command && scope.command !== candidate) scope = scope.parent;
+  return scope;
+}
 
 function canonicalRoot(root: string): Promise<string> {
   return realpath(root).catch(() => resolve(root));
@@ -61,9 +71,27 @@ export async function trustedHostPathResolver(
   return protectedHostPathResolver(cwd, roots);
 }
 
-export async function needsScriptPath(command: string): Promise<boolean> {
-  const helpers = await bundledToolHelpers();
-  return helpers.needsScriptPath(command);
+/** Limit interpreter search to trusted paths for this launcher during a scan. */
+export async function withProtectedScriptLauncher<T>(
+  command: string | undefined,
+  run: () => Promise<T>,
+): Promise<T> {
+  if (!command || process.platform === "win32") return run();
+  const { needsScriptPath } = await bundledToolHelpers();
+  if (!needsScriptPath(command)) return run();
+  return withProtectedExecutableRoots([], run, command);
+}
+
+export function usesScriptLauncher(): boolean {
+  return campaignScope.getStore()?.command !== undefined;
+}
+
+export function includeScriptLauncherRoots(
+  command: string,
+  roots: readonly string[],
+) {
+  const scope = scopeFor(command);
+  if (scope?.command) scope.roots = [...new Set([...scope.roots, ...roots])];
 }
 
 async function campaignPathHelper() {
@@ -75,19 +103,20 @@ async function campaignPathHelper() {
 
 /** @internal The additional checkout boundaries used by the current campaign. */
 export function campaignProtectedRoots(): readonly string[] {
-  return campaignScope.getStore()?.roots ?? [];
+  return scopeFor()?.roots ?? [];
 }
 
 /** Include every selected source when a campaign launches tools from a new checkout. */
 export async function withProtectedExecutableRoots<T>(
   roots: readonly string[],
   run: () => Promise<T>,
+  command?: string,
 ): Promise<T> {
   const canonical = await Promise.all(roots.map(canonicalRoot));
   const scope = {
-    roots: [
-      ...new Set([...(campaignScope.getStore()?.roots ?? []), ...canonical]),
-    ],
+    command,
+    parent: campaignScope.getStore(),
+    roots: [...new Set([...(scopeFor(command)?.roots ?? []), ...canonical])],
     views: new Map<string, ToolPathView>(),
     project: await campaignPathHelper(),
   };
@@ -104,7 +133,7 @@ export function campaignExecutable(
   environment:
     Readonly<NodeJS.ProcessEnv> | (() => Readonly<NodeJS.ProcessEnv>),
 ): Promise<TrustedExecutable> | undefined {
-  if (!campaignScope.getStore()) return;
+  if (!scopeFor(candidate)) return;
   const env = typeof environment === "function" ? environment() : environment;
   return resolveTrustedExecutable(candidate, env, []).then(async (command) => {
     if (!command)
@@ -124,7 +153,7 @@ export function campaignExecutable(
 export function campaignCommandEnvironment(
   environment: Record<string, string | undefined>,
 ): Promise<Record<string, string | undefined>> | undefined {
-  if (!campaignScope.getStore()) return undefined;
+  if (!scopeFor()) return undefined;
   return inspectTrustedExecutable("git", environment, []).then(
     (command) => command.environment,
   );
@@ -166,7 +195,7 @@ export async function inspectTrustedExecutable(
       canonicalRoot,
     ),
   );
-  const campaign = campaignScope.getStore();
+  const campaign = scopeFor(candidate);
   const extra = campaign
     ? selectedRoots.filter(
         (root) => !campaign.roots.some((base) => isWithin(base, root)),
@@ -215,7 +244,7 @@ export async function inspectTrustedExecutable(
     // every row, including its pending child processes, has settled.
     const path = entries.join(delimiter);
     const cwd = process.cwd();
-    const key = JSON.stringify([cwd, extra, path]);
+    const key = JSON.stringify([cwd, extra, path, campaign.roots.length]);
     view = campaign.views.get(key);
     if (!view) {
       view = campaign.project(path || "/dev/null", cwd, roots, "campaign");

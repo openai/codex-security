@@ -1,30 +1,20 @@
-import {
-  canonicalExecutableSource,
-  executableSourceRoots,
-  scanConfigSourcePaths,
-} from "./deep-config.js";
+import { executableSourceRoots, scanConfigSourcePaths } from "./deep-config.js";
 import { isRecord } from "./record.js";
 import type { JsonObject, JsonValue } from "./config.js";
 import { environmentEntry } from "./auth.js";
-import {
-  inspectTrustedExecutable,
-  needsScriptPath,
-  withProtectedExecutableRoots,
-} from "./trusted-executable.js";
+import { inspectTrustedExecutable } from "./trusted-executable.js";
 import { access } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import {
   gitHistoryIdentity,
   gitMarkerRoot,
   gitProtectionRoots,
-  resolveRepositoryPath,
 } from "./targets.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import type { SavedScanDependencies } from "./saved-scan.js";
 import {
   canonicalConfigPath,
   codexSecurityStateDirectory,
-  resolveCodexCommand,
   resolvePluginPython,
   runWorkbench,
   sameFile,
@@ -424,32 +414,6 @@ export async function savedCheckoutBoundaries(
     ...checkouts,
     inputRoots: await savedInputRoots(targets, [], signal),
   };
-}
-
-/** Resolve an external script launcher's interpreters outside the saved scan's inputs. */
-export async function withSavedDeepScanLauncher<T>(
-  environment: ProcessEnvironment,
-  repository: string,
-  scanId: string,
-  signal: AbortSignal | undefined,
-  run: () => Promise<T>,
-): Promise<T> {
-  if (
-    process.platform === "win32" ||
-    !environment["CODEX_CLI_PATH"] ||
-    !(await needsScriptPath(resolveCodexCommand(environment).command))
-  )
-    return run();
-  const saved = await savedCheckoutBoundaries(environment, scanId, signal);
-  const target = resolveRepositoryPath(repository);
-  const roots = await Promise.all(
-    [target, ...(saved?.inputRoots ?? [])].map((path) =>
-      executableSourceRoots(path, signal),
-    ),
-  );
-  const checkout = saved?.byTarget.get(await canonicalExecutableSource(target));
-  if (checkout) roots.push([checkout]);
-  return withProtectedExecutableRoots(roots.flat(), run);
 }
 
 /** @internal Exclude both recorded checkout roots and the currently visible checkouts. */
