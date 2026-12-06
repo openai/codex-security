@@ -279,3 +279,26 @@ describe("completed scan follow-up instructions", () => {
     expect(await readFile(manifest, "utf8")).toBe("untouched");
   });
 });
+
+test.skipIf(process.platform !== "linux")(
+  "recovery needs its Python writer only when the saved bytes differ",
+  async () => {
+    const root = await temporaryDirectory();
+    const restorer = await runtime.prepareScanArtifactRestorer(
+      {
+        python: join(root, "missing-python"),
+        pluginRoot: PLUGIN_ROOT,
+        environment: {},
+      },
+      root,
+    );
+    const bytes = Buffer.alloc(128 * 1024 + 1, 0xff);
+    await writeFile(join(root, "notes.bin"), bytes);
+    await restorer.restore("notes.bin", bytes);
+
+    bytes[bytes.length - 1] = 0;
+    await expect(restorer.restore("notes.bin", bytes)).rejects.toBeInstanceOf(
+      OutputDirectoryError,
+    );
+  },
+);

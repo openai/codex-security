@@ -9,6 +9,8 @@ import {
   type BigIntStats,
 } from "node:fs";
 import { join, resolve } from "node:path";
+import { scheduler } from "node:timers/promises";
+import { trackingPortableRelativePath } from "./tracking-contract-compat.js";
 import { fsPath } from "./helpers/helper-files.js";
 
 const linux = process.platform === "linux";
@@ -31,6 +33,7 @@ function verifyIdentity(before: BigIntStats, after: BigIntStats) {
 function heldFile(descriptor: number) {
   let fd: number | undefined = descriptor;
   return {
+    stat: () => identity(fd!),
     read(size: number) {
       if (fd === undefined) throw new Error("Scan file is closed");
       const buffer = Buffer.allocUnsafe(size);
@@ -103,6 +106,37 @@ export function openScanReadRoot(path: string, readable = false) {
   }
 
   return {
+    async matches(
+      expected: BigIntStats,
+      relativePath: string,
+      contents: Uint8Array,
+    ) {
+      verifyIdentity(expected, root);
+      const file = this.openFile(relativePath);
+      if (!file) return false;
+      try {
+        const before = file.stat();
+        if (before.size !== BigInt(contents.byteLength)) return false;
+        let offset = 0;
+        while (offset < contents.byteLength) {
+          const chunk = file.read(
+            Math.min(64 * 1024, contents.byteLength - offset),
+          );
+          const end = offset + chunk.length;
+          if (!chunk.length || !chunk.equals(contents.subarray(offset, end)))
+            return false;
+          offset = end;
+          if (offset < contents.byteLength) await scheduler.yield();
+        }
+        if (file.read(1).length) return false;
+        const after = withLeaf(relativePath.split("/"), [], metadata);
+        verifyIdentity(before, after);
+        verify();
+        return before.ctimeNs === after.ctimeNs;
+      } finally {
+        file.close();
+      }
+    },
     // The caller validates the portable relative path before opening it.
     openFile(relativePath: string) {
       const parents = [verify()];
@@ -143,7 +177,7 @@ export function openScanReadRoot(path: string, readable = false) {
   };
 }
 
-export function scanRestorationIdentity(path: string) {
+export function prepareScanRestoration(path: string) {
   if (
     (!linux && process.platform !== "darwin") ||
     !path.isWellFormed() ||
@@ -152,13 +186,28 @@ export function scanRestorationIdentity(path: string) {
     return null;
   const root = openScanReadRoot(path, true);
   try {
-    const { dev, ino } = root.verify();
-    // Node's bigint stats can represent unsigned inode numbers as negative.
-    return [
-      path,
-      String(BigInt.asUintN(64, dev)),
-      String(BigInt.asUintN(64, ino)),
-    ];
+    const expected = root.verify();
+    return {
+      // Node's bigint stats can represent unsigned inode numbers as negative.
+      identity: [
+        path,
+        String(BigInt.asUintN(64, expected.dev)),
+        String(BigInt.asUintN(64, expected.ino)),
+      ],
+      async matches(relativePath: string, contents: Uint8Array) {
+        if (!linux) return false;
+        const name = trackingPortableRelativePath(
+          relativePath,
+          "Saved artifact",
+        );
+        const current = openScanReadRoot(path, true);
+        try {
+          return await current.matches(expected, name, contents);
+        } finally {
+          current.close();
+        }
+      },
+    };
   } finally {
     root.close();
   }

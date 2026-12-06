@@ -1379,6 +1379,8 @@ export async function prepareScanArtifactRestorer(
   scanDirectory: string,
 ): Promise<ScanArtifactRestorer> {
   let helperPath: string;
+  let matches:
+    ((name: string, bytes: Uint8Array) => Promise<boolean>) | undefined;
   let identity: [canonicalPath: string, dev: string, ino: string];
   async function run(args: string[], contents?: Uint8Array) {
     const setup = contents === undefined;
@@ -1406,11 +1408,12 @@ export async function prepareScanArtifactRestorer(
       "finalize_scan_contract.py",
     );
     const helper = await contractHelper().catch(() => null);
-    const nativeIdentity = options.signal?.aborted
+    const native = options.signal?.aborted
       ? null
-      : helper?.scanRestorationIdentity(scanDirectory);
+      : helper?.prepareScanRestoration(scanDirectory);
+    matches = native?.matches;
     const prepared: unknown =
-      nativeIdentity ?? JSON.parse(await run([scanDirectory]));
+      native?.identity ?? JSON.parse(await run([scanDirectory]));
     const decimal = (part: unknown): part is string =>
       typeof part === "string" && /^(?:0|[1-9]\d*)$/u.test(part);
     if (
@@ -1434,6 +1437,7 @@ export async function prepareScanArtifactRestorer(
   return {
     async restore(relativePath, contents) {
       try {
+        if (await matches?.(relativePath, contents).catch(() => false)) return;
         await run([...identity, relativePath], contents);
       } catch (error) {
         throw new OutputDirectoryError(
