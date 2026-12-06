@@ -76,6 +76,16 @@ function card(slug: string, ...offers: ReturnType<typeof offer>[]) {
   };
 }
 
+const foundationModelPriceList =
+  "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261203074512/index.json";
+
+function daybreak6(short: Prices, long: Prices) {
+  return {
+    source: foundationModelPriceList,
+    offers: [offer({ regional: ["us-east-1"] }, short, long)],
+  };
+}
+
 // Prefer AWS's route-specific model card, including its GovCloud prices.
 // GPT-5.4 and GPT-5.5 list no separate write fee for their implicit cache.
 // Their cards publish regional rates. AWS prices geographic inference at the
@@ -118,6 +128,15 @@ const cards: Readonly<Record<string, ReturnType<typeof card>>> = {
     offer({ regional: ["us-east-2"] }, [13.75, 1.375, 17.1875, 82.5]),
     offer({ regional: ["us-gov-east-1"] }, [16.875, 1.6875, 21.09375, 101.25]),
   ),
+  "openai.gpt-daybreak-blue-6-sol": daybreak6(
+    [2.2, 0.22, 2.75, 11],
+    [4.4, 0.44, 5.5, 16.5],
+  ),
+  "openai.gpt-daybreak-blue-6-luna": daybreak6(
+    [0.11, 0.011, 0.1375, 0.55],
+    [0.22, 0.022, 0.275, 0.825],
+  ),
+  "openai.gpt-6-cyber": daybreak6([22, 2.2, 27.5, 110], [44, 4.4, 55, 165]),
   "openai.gpt-5.6-luna": card(
     "56-luna",
     offer(
@@ -151,8 +170,7 @@ const cards: Readonly<Record<string, ReturnType<typeof card>>> = {
     ),
   ),
   "openai.gpt-5.6-sol": {
-    source:
-      "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261203074512/index.json",
+    source: foundationModelPriceList,
     offers: [
       offer(
         { regional: usEast, us: usGeo },

@@ -52,6 +52,17 @@ test.each([
     [8.8, 0.88, 11, 33],
   ],
   ["openai.gpt-5.6-cyber", [13.75, 1.375, 17.1875, 82.5], null],
+  [
+    "openai.gpt-daybreak-blue-6-sol",
+    [2.2, 0.22, 2.75, 11],
+    [4.4, 0.44, 5.5, 16.5],
+  ],
+  [
+    "openai.gpt-daybreak-blue-6-luna",
+    [0.11, 0.011, 0.1375, 0.55],
+    [0.22, 0.022, 0.275, 0.825],
+  ],
+  ["openai.gpt-6-cyber", [22, 2.2, 27.5, 110], [44, 4.4, 55, 165]],
 ] as const)(
   "returns the published standard rates for %s",
   (model, short, long) => {
@@ -84,6 +95,13 @@ test.each([
     null,
     "2026-12-04",
     bedrock + "-56-cyber.html",
+  ],
+  [
+    "openai.gpt-6-cyber",
+    30.69,
+    55.88,
+    "2026-12-04",
+    "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261203074512/index.json",
   ],
 ] as const)(
   "bounds mixed token charges and cites the pricing source for %s",
