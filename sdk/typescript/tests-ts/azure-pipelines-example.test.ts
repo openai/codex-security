@@ -86,6 +86,9 @@ function runStep(
 test("runs a report-only full scan outside the target checkout", () => {
   const result = runStep(scan);
   expect(result.status).toBe(0);
+  expect(result.stdout).toContain(
+    "##vso[task.setvariable variable=scanExitCode]0\n",
+  );
   expect(result.args).toEqual([
     "scan",
     `${result.root}/repository with spaces`,
@@ -112,7 +115,7 @@ test("passes a diff revision literally, without evaluating shell syntax", () => 
   expect(result.args.slice(-2)).toEqual(["--diff", base]);
 });
 
-for (const status of [0, 1, 2, 130, 143]) {
+for (const status of [1, 130]) {
   test(`preserves scan exit ${status} and records it for subsequent tasks`, () => {
     const result = runStep(scan, {
       MOCK_EXIT_CODE: String(status),

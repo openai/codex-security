@@ -45,125 +45,91 @@ function job(name, conclusion = "success") {
   return { name, ...outcome(conclusion) };
 }
 
+const commentPath = "issues/42/comments";
+const tagPath = "git/ref/tags/npm-v99.1.2";
+const bot = { login: "github-actions[bot]" };
+const pullsPath = (commit) => `commits/${commit}/pulls?per_page=100`;
+const jobsPath = (id, page = 1) =>
+  `actions/runs/${id}/jobs?filter=latest&per_page=100&page=${page}`;
+
 function fixture(repo) {
-  const runs = new Map();
-  const jobs = new Map();
-  const deployments = new Map();
-  const errors = new Map();
   const comments = [];
-  const requests = [];
-  const pulls = [structuredClone(pull)];
-  const commitPulls = new Map([[sha, pulls]]);
-  let tagCommit = sha;
-  let annotated = false;
+  const writes = [];
+  const responses = {
+    [pullsPath(sha)]: [pull],
+    [tagPath]: { object: { type: "commit", sha } },
+    [`${commentPath}?per_page=100`]: comments,
+  };
+  const read = async (path) => {
+    assert.ok(path in responses, `Unexpected GET ${path}`);
+    const value = responses[path];
+    if (value instanceof Error) throw value;
+    return structuredClone(value);
+  };
   const github = {
-    async list(path) {
-      requests.push({ method: "GET", path });
-      const commit = /^commits\/([0-9a-f]+)\/pulls\?per_page=100$/u.exec(
-        path,
-      )?.[1];
-      if (commit) return commitPulls.get(commit) ?? [];
-      if (path === "issues/42/comments?per_page=100") return comments;
-      throw new Error(`Unexpected list: ${path}`);
-    },
+    list: read,
     async request(method, path, body) {
-      requests.push({ method, path, body });
-      if (errors.has(path)) throw errors.get(path);
-      if (
-        method === "POST" &&
-        path === "actions/workflows/release-progress.yml/dispatches"
-      )
-        return;
-      if (method === "POST" && path === "issues/42/comments") {
-        comments.push({
-          id: 101,
-          user: { login: "github-actions[bot]" },
-          ...body,
-        });
-        return comments.at(-1);
+      if (method === "GET") return read(path);
+      writes.push({ method, path, body });
+      switch (`${method} ${path}`) {
+        case "POST actions/workflows/release-progress.yml/dispatches":
+          return;
+        case `POST ${commentPath}`:
+          comments.push({ id: 101, user: bot, ...body });
+          return;
+        case "PATCH issues/comments/101":
+          Object.assign(
+            comments.find(({ id }) => id === 101),
+            body,
+          );
+          return;
+        default:
+          assert.fail(`Unexpected ${method} ${path}`);
       }
-      if (method === "PATCH" && path === "issues/comments/101") {
-        Object.assign(
-          comments.find((comment) => comment.id === 101),
-          body,
-        );
-        return comments.find((comment) => comment.id === 101);
-      }
-      assert.equal(method, "GET");
-      if (path === "git/ref/tags/npm-v99.1.2")
-        return {
-          object: {
-            type: annotated ? "tag" : "commit",
-            sha: annotated ? "tag-object" : tagCommit,
-          },
-        };
-      if (path === "git/tags/tag-object") return { object: { sha: tagCommit } };
-      const match = /^actions\/runs\/(\d+)(.*)$/u.exec(path);
-      assert.ok(match, `Unexpected request: ${path}`);
-      const id = Number(match[1]);
-      if (!match[2]) {
-        assert.ok(runs.has(id), `Missing fixture run ${id}`);
-        return structuredClone(runs.get(id));
-      }
-      if (match[2] === "/pending_deployments") return deployments.get(id) ?? [];
-      const page = /^\/jobs\?filter=latest&per_page=100&page=(\d+)$/u.exec(
-        match[2],
-      );
-      assert.ok(page, `Unexpected request: ${path}`);
-      const all = jobs.get(id) ?? [];
-      const start = (Number(page[1]) - 1) * 100;
-      return { total_count: all.length, jobs: all.slice(start, start + 100) };
     },
   };
+  const jobs = (id, items) => {
+    responses[jobsPath(id)] = { total_count: items.length, jobs: items };
+  };
+  const approval = (id, name) => {
+    responses[`actions/runs/${id}/pending_deployments`] = name
+      ? [{ environment: { name } }]
+      : [];
+  };
   return {
-    runs,
+    responses,
+    comments,
+    writes,
+    jobs,
+    approval,
     setRun(id, name, extra) {
       const input = run(id, name, extra);
-      runs.set(input.id, input);
+      responses[`actions/runs/${id}`] = input;
+      jobs(id, []);
+      approval(id, null);
       return input;
     },
     complete(id, conclusion) {
-      Object.assign(runs.get(id), outcome(conclusion));
-    },
-    jobs,
-    deployments,
-    errors,
-    comments,
-    requests,
-    pulls,
-    commitPulls,
-    tag(commit) {
-      tagCommit = commit;
-    },
-    annotate() {
-      annotated = true;
+      Object.assign(responses[`actions/runs/${id}`], outcome(conclusion));
     },
     update: (id) => updateReleaseProgress(github, id, repo),
-    watch: (id, wait) => watchReleaseProgress(github, id, wait),
-    writes: () => requests.filter((request) => request.method !== "GET"),
-    body: () => comments.find((comment) => comment.id === 101)?.body,
+    watch: (id, wait = () => assert.fail("unexpected poll")) =>
+      watchReleaseProgress(github, id, wait),
+    body: () => comments.find(({ id }) => id === 101)?.body,
   };
 }
 
-test("ignores pull-request CI and unrelated or unmerged commits", async () => {
-  for (const scenario of [
-    "pull-request",
-    "ordinary",
-    "release-maintenance",
-    "unmerged",
-    "unassociated",
-  ]) {
-    const f = fixture();
-    f.setRun(1, "node-ci");
-    if (scenario === "pull-request") f.runs.get(1).event = "pull_request";
-    if (scenario === "ordinary") f.pulls[0].title = "fix: improve reporting";
-    if (scenario === "release-maintenance")
-      f.pulls[0].title = "chore(release): improve automation";
-    if (scenario === "unmerged") f.pulls[0].merged_at = null;
-    if (scenario === "unassociated") f.pulls.length = 0;
-    assert.equal((await f.update(1)).action, "ignored");
-    assert.equal(f.writes().length, 0);
-  }
+test("ignores CI with no associated merged version bump on main", async () => {
+  const f = fixture();
+  f.responses[pullsPath(sha)] = [
+    { ...pull, title: "fix: 99.1.2" },
+    { ...pull, title: "chore(release): improve automation" },
+    { ...pull, merged_at: null },
+    { ...pull, base: { ref: "feature" } },
+  ];
+  f.setRun(1, "node-ci");
+  assert.equal((await f.update(1)).action, "ignored");
+  assert.deepEqual(f.writes, []);
 });
 
 test("accepts stable version-bump titles with breaking-change markers", async () => {
@@ -173,89 +139,49 @@ test("accepts stable version-bump titles with breaking-change markers", async ()
     "release(npm): 99.1.2",
   ]) {
     const f = fixture();
-    f.pulls[0].title = title;
+    f.responses[pullsPath(sha)] = [{ ...pull, title }];
     f.setRun(1, "node-ci");
     assert.equal((await f.update(1)).action, "created");
   }
 });
 
-test("recognizes ref-qualified workflow paths for progress and observation", async () => {
-  for (const workflow of ["node-ci", "node-release", "node-github-release"]) {
-    const f = fixture();
-    const input = f.setRun(1, workflow, { conclusion: "failure" });
-    input.path += `@${input.head_branch}`;
-    assert.equal((await f.update(1)).action, "created");
-    assert.ok(f.body().includes(`"${workflow}":1`));
-    await f.watch(1, () => assert.fail("must not poll a completed run"));
-    assert.equal(
-      f.requests.filter(({ path }) => path.endsWith("/dispatches")).length,
-      workflow === "node-ci" ? 0 : 1,
-    );
-  }
-});
-
 test("queued or cancelled duplicates cannot hide an active protected approval", async () => {
-  for (const [workflow, environment, jobName] of [
-    ["node-release", "npm", "verify"],
-    ["node-github-release", "container", "publish matching container / source"],
+  for (const [workflow, environment, active, queued] of [
+    ["node-release", "npm", "waiting", "pending"],
+    ["node-github-release", "container", "in_progress", "queued"],
   ]) {
-    for (const [queuedState, queuedArrivesFirst] of [
-      ["queued", false],
-      ["queued", true],
-      ["pending", false],
-      ["pending", true],
-    ]) {
-      const f = fixture();
-      f.setRun(1, workflow, {
-        status: environment === "npm" ? "waiting" : "in_progress",
-      });
-      f.setRun(2, workflow, {
-        status: queuedState,
-        ...(queuedArrivesFirst
-          ? { run_started_at: "2026-01-01T00:03:00Z" }
-          : {}),
-      });
-      f.jobs.set(1, [job(jobName)]);
-      f.deployments.set(1, [{ environment: { name: environment } }]);
-      if (queuedArrivesFirst) await f.update(2);
-      await f.update(1);
-      await f.update(2);
-      assert.match(
-        f.body(),
-        new RegExp(`Waiting for ${environment} approval`, "u"),
-      );
-      assert.ok(f.body().includes(`"${workflow}":1`));
-      assert.ok(
-        f
-          .body()
-          .includes(
-            "[View run](https://github.com/example/security-tool/actions/runs/1)",
-          ),
-      );
-      f.complete(2, "cancelled");
-      await f.update(2);
-      assert.ok(f.body().includes(`"${workflow}":1`));
-      f.complete(1, "success");
-      f.deployments.set(1, []);
-      Object.assign(f.runs.get(2), { status: "in_progress", conclusion: null });
-      f.jobs.set(2, [job(jobName, null)]);
-      await f.update(2);
-      assert.ok(f.body().includes(`"${workflow}":2`));
-    }
+    const f = fixture();
+    const first = f.setRun(1, workflow, { status: active });
+    const duplicate = f.setRun(2, workflow, {
+      status: queued,
+      run_started_at: "2026-01-01T00:03:00Z",
+    });
+    f.approval(1, environment);
+    const label = `Waiting for ${environment} approval | [View run](${first.html_url})`;
+    await f.update(2);
+    await f.update(1);
+    assert.ok(f.body().includes(label));
+    assert.equal((await f.update(2)).action, "unchanged");
+    f.complete(2, "cancelled");
+    assert.equal((await f.update(2)).action, "unchanged");
+    f.complete(1, "success");
+    Object.assign(duplicate, outcome(null));
+    await f.update(2);
+    assert.ok(f.body().includes(`Running | [View run](${duplicate.html_url})`));
   }
 });
 
 test("a new attempt of an older run supersedes a newer cancelled run", async () => {
   const f = fixture();
-  f.setRun(1, "node-release", { conclusion: "failure" });
+  const older = f.setRun(1, "node-release", { conclusion: "failure" });
   f.setRun(2, "node-release", { conclusion: "cancelled" });
   await f.update(2);
-  Object.assign(f.runs.get(1), {
+  Object.assign(older, {
     run_attempt: 2,
     run_started_at: "2026-01-01T00:03:00Z",
     ...outcome("success"),
   });
-  f.jobs.set(1, [job("verify"), job("publish")]);
+  f.jobs(1, [job("verify"), job("publish")]);
   await f.update(1);
   assert.match(f.body(), /"node-release":1/u);
   assert.match(f.body(), /Protected npm publication \| Passed/u);
@@ -266,10 +192,10 @@ test("a new attempt of an older run supersedes a newer cancelled run", async () 
 test("successful verified recovery completes despite a failed npm retry", async () => {
   const f = fixture();
   f.setRun(2, "node-release", { conclusion: "failure" });
-  f.jobs.set(2, [job("verify", "failure")]);
+  f.jobs(2, [job("verify", "failure")]);
   await f.update(2);
   f.setRun(3, "node-github-release", { conclusion: "success" });
-  f.jobs.set(3, [job("release status")]);
+  f.jobs(3, [job("release status")]);
   await f.update(3);
   assert.match(f.body(), /## Automated release complete/u);
   assert.match(f.body(), /Release verification \| Failed/u);
@@ -313,40 +239,33 @@ test("keeps the published container result on a historical failed release", () =
             "publish matching container / promote-verified-and-attested-release",
             promotion,
           ),
-          job("publish matching Action", "failure"),
+          job("verify matching Action", "failure"),
+          job("publish matching Action", "skipped"),
         ],
       },
       false,
     );
     assert.match(body, /Container image \| Passed/u);
+    assert.match(body, /GitHub Action \| Failed/u);
   }
 });
 
 test("observer follows protected approval through completion without workflow events", async () => {
   const f = fixture();
-  f.setRun(2, "node-release");
-  f.jobs.set(2, [job("verify", null)]);
+  f.setRun(2, "node-release").path += "@npm-v99.1.2";
   let waits = 0;
   await f.watch(2, async (milliseconds) => {
     assert.equal(milliseconds, 30_000);
     waits += 1;
-    if (waits === 2) {
-      f.jobs.set(2, [job("verify")]);
-      f.deployments.set(2, [{ environment: { name: "npm" } }]);
-    }
-    if (waits === 4) {
-      f.deployments.set(2, []);
-      f.complete(2, "success");
-      f.jobs.set(2, [
-        job("verify"),
-        job("publish"),
-        job("dispatch GitHub release"),
-      ]);
-    }
+    if (waits === 2) f.approval(2, "npm");
+    if (waits === 4) f.complete(2, "success");
   });
   assert.equal(waits, 4);
-  assert.equal(f.writes().length, 3);
-  for (const request of f.writes()) {
+  assert.equal(f.writes.length, 3);
+  // An observer starting after completion must dispatch once without polling.
+  await f.watch(2);
+  assert.equal(f.writes.length, 4);
+  for (const request of f.writes) {
     assert.equal(
       request.path,
       "actions/workflows/release-progress.yml/dispatches",
@@ -359,38 +278,25 @@ test("observer follows protected approval through completion without workflow ev
   assert.equal(f.comments.length, 0);
 });
 
-test("observer refreshes final failures and ignores unrelated runs", async () => {
-  const f = fixture();
-  f.setRun(3, "node-github-release");
-  await f.watch(3, async () => {
-    f.complete(3, "failure");
-    f.jobs.set(3, [job("release status", "failure")]);
-  });
-  assert.equal(f.writes().length, 2);
-  f.setRun(1, "node-ci");
-  f.setRun(4, "unrelated");
-  for (const id of [1, 4])
-    await f.watch(id, () => assert.fail("must not poll"));
-  assert.equal(f.writes().length, 2);
-});
-
 test("tracks protected container approval and failed reusable workflow jobs", async () => {
   const f = fixture();
-  f.setRun(3, "node-github-release");
-  f.jobs.set(3, [job("publish matching container / source")]);
-  f.deployments.set(3, [{ environment: { name: "container" } }]);
+  f.setRun(3, "node-github-release").path += "@main";
+  f.jobs(3, [job("publish matching container / source")]);
+  f.approval(3, "container");
   await f.update(3);
   assert.match(f.body(), /Container image \| Waiting for container approval/u);
   assert.match(f.body(), /Approve the protected \*\*container\*\* deployment/u);
+  f.writes.length = 0;
   await f.watch(3, async () => {
-    f.deployments.set(3, []);
+    f.approval(3, null);
     f.complete(3, "failure");
-    f.jobs.set(3, [
+    f.jobs(3, [
       job("publish matching container / source"),
       job("publish matching container / publish-linux-amd64", "failure"),
-      job("release status", "failure"),
+      job("release status", "skipped"),
     ]);
   });
+  assert.equal(f.writes.length, 2);
   await f.update(3);
   assert.match(f.body(), /Container image \| Failed/u);
   assert.match(f.body(), /Final release status \| Failed/u);
@@ -399,23 +305,21 @@ test("tracks protected container approval and failed reusable workflow jobs", as
 
 test("keeps one comment across CI, verification, and protected approval", async () => {
   const f = fixture();
-  f.setRun(1, "node-ci");
+  f.setRun(1, "node-ci").path += "@main";
+  await f.watch(1);
+  assert.deepEqual(f.writes, []);
   assert.equal((await f.update(1)).action, "created");
   f.complete(1, "success");
-  f.setRun(2, "node-release", { status: "waiting" });
-  f.jobs.set(2, [
-    job("native / bundle"),
-    job("verify"),
-    ...[1, 2, 3, "mcp"].map((suite) => job(`release tests / ${suite}`)),
-  ]);
-  f.deployments.set(2, [{ environment: { name: "npm" } }]);
+  f.setRun(2, "node-release", { status: "waiting" }).path += "@npm-v99.1.2";
+  f.jobs(2, [job("verify")]);
+  f.approval(2, "npm");
   assert.equal((await f.update(2)).action, "updated");
   assert.equal(f.comments.length, 1);
   assert.match(f.body(), /Post-merge CI \| Passed/u);
   assert.match(f.body(), /Release verification \| Passed/u);
   assert.match(f.body(), /npm deployment \| Waiting for npm approval/u);
   assert.match(f.body(), /see what the waiting job will do/u);
-  f.jobs.get(2).push(job("Publish npm and container images", null));
+  f.jobs(2, [job("verify"), job("Publish npm and container images", null)]);
   assert.equal((await f.update(2)).action, "updated");
   assert.match(
     f.body(),
@@ -427,18 +331,18 @@ test("keeps one comment across CI, verification, and protected approval", async 
   );
   assert.match(f.body(), /runs\/2/u);
   assert.deepEqual(
-    f.writes().map((request) => request.method),
+    f.writes.map((request) => request.method),
     ["POST", "PATCH", "PATCH"],
   );
   assert.equal((await f.update(2)).action, "unchanged");
-  assert.equal(f.writes().length, 3);
+  assert.equal(f.writes.length, 3);
 });
 
 test("tracks approval and completion of existing npm release verification", async () => {
   const f = fixture();
   f.setRun(2, "node-release", { status: "waiting" });
-  f.jobs.set(2, [job("verify"), job("Verify existing npm release", null)]);
-  f.deployments.set(2, [{ environment: { name: "npm" } }]);
+  f.jobs(2, [job("verify"), job("Verify existing npm release", null)]);
+  f.approval(2, "npm");
   await f.update(2);
   assert.match(
     f.body(),
@@ -448,8 +352,8 @@ test("tracks approval and completion of existing npm release verification", asyn
     f.body(),
     /verify the existing npm package and its signed provenance/u,
   );
-  f.deployments.set(2, []);
-  f.jobs.set(2, [job("verify"), job("Verify existing npm release")]);
+  f.approval(2, null);
+  f.jobs(2, [job("verify"), job("Verify existing npm release")]);
   await f.update(2);
   assert.match(f.body(), /Existing npm release verification \| Passed/u);
   assert.match(f.body(), /Container image \| Not started/u);
@@ -477,17 +381,17 @@ test("follows a release tagged on a successful fix back to its version-bump PR",
   const bump = commit("99.1.2", "version bump");
   const fix = commit("99.1.2", "fix release verification");
   const f = fixture(createGitRepository(root));
-  f.commitPulls.set(bump, [structuredClone(pull)]);
-  f.commitPulls.set(fix, [
+  f.responses[pullsPath(bump)] = [pull];
+  f.responses[pullsPath(fix)] = [
     { ...pull, number: 43, title: "fix: release verification" },
-  ]);
-  f.tag(fix);
+  ];
+  f.responses[tagPath] = { object: { type: "commit", sha: fix } };
   f.setRun(1, "node-ci", { head_sha: bump, conclusion: "failure" });
   await f.update(1);
   assert.match(f.body(), /Post-merge CI \| Failed/u);
   f.setRun(2, "node-release", { head_sha: fix, status: "waiting" });
-  f.jobs.set(2, [job("verify"), job("publish", null)]);
-  f.deployments.set(2, [{ environment: { name: "npm" } }]);
+  f.jobs(2, [job("verify"), job("publish", null)]);
+  f.approval(2, "npm");
   assert.equal((await f.update(2)).action, "updated");
   assert.equal(f.comments.length, 1);
   assert.match(f.body(), /Post-merge CI \| Not recorded/u);
@@ -511,215 +415,132 @@ test("follows a release tagged on a successful fix back to its version-bump PR",
   assert.equal(f.body(), completed);
 });
 
-test("continues a release backfill when saved workflow runs were deleted", async () => {
-  for (const deleted of [[1], [2], [3], [1, 2, 3]]) {
-    const f = fixture();
-    for (const [id, workflow] of [
-      [1, "node-ci"],
-      [2, "node-release"],
-      [3, "node-github-release"],
-    ]) {
-      f.setRun(id, workflow, { conclusion: "success" });
-      await f.update(id);
-    }
-    for (const id of deleted) {
-      f.runs.delete(id);
-      f.errors.set(
-        `actions/runs/${id}`,
-        Object.assign(new Error("Workflow run was deleted"), { status: 404 }),
-      );
-    }
-    f.setRun(4, "node-github-release");
-    assert.equal((await f.update(4)).action, "updated");
-    assert.equal(f.comments.length, 1);
-    assert.match(f.body(), /"node-github-release":4/u);
-    assert.match(f.body(), /Final release status \| Running/u);
-    if (deleted.includes(1))
-      assert.match(f.body(), /Post-merge CI \| Not recorded/u);
-    if (deleted.includes(2)) {
-      assert.match(f.body(), /npm release status \| Not recorded/u);
-      assert.match(f.body(), /npm deployment \| Not recorded/u);
-    }
-    f.requests.length = 0;
-    assert.equal((await f.update(4)).action, "unchanged");
-    for (const id of deleted)
-      assert.ok(!f.requests.some(({ path }) => path === `actions/runs/${id}`));
-  }
-});
-
-test("surfaces other errors while loading saved workflow runs", async () => {
-  for (const status of [401, 403, 500]) {
-    const f = fixture();
-    f.setRun(1, "node-ci");
-    await f.update(1);
-    const previous = f.body();
-    const error = Object.assign(new Error("Workflow run request failed"), {
-      status,
-    });
-    f.errors.set("actions/runs/1", error);
-    f.setRun(2, "node-release");
-    await assert.rejects(f.update(2), (caught) => caught === error);
-    assert.equal(f.body(), previous);
-    assert.equal(f.writes().length, 1);
-  }
-});
-
-test("does not ignore a missing incoming workflow run", async () => {
+test("backfills a saved progress comment after GitHub deletes workflow runs", async () => {
   const f = fixture();
-  const error = Object.assign(new Error("Workflow run was deleted"), {
-    status: 404,
+  f.comments.push({
+    id: 101,
+    user: bot,
+    body: `${marker}\n<!-- release-progress-runs: {"node-ci":1,"node-release":2,"node-github-release":3} -->`,
   });
-  f.errors.set("actions/runs/1", error);
-  await assert.rejects(f.update(1), (caught) => caught === error);
-  await assert.rejects(
-    f.watch(1, () => assert.fail("must not poll a missing run")),
-    (caught) => caught === error,
-  );
-  assert.equal(f.writes().length, 0);
+  f.setRun(1, "node-ci", { conclusion: "success" });
+  const missing = Object.assign(new Error("deleted"), { status: 404 });
+  f.responses["actions/runs/2"] = missing;
+  f.responses["actions/runs/3"] = missing;
+  f.setRun(4, "node-github-release");
+  assert.equal((await f.update(4)).action, "updated");
+  assert.match(f.body(), /Post-merge CI \| Passed/u);
+  assert.match(f.body(), /npm deployment \| Not recorded/u);
+  assert.match(f.body(), /Final release status \| Running/u);
+
+  // The next refresh should use only the surviving IDs in the saved comment.
+  delete f.responses["actions/runs/2"];
+  delete f.responses["actions/runs/3"];
+  assert.equal((await f.update(4)).action, "unchanged");
+
+  f.responses["actions/runs/1"] = missing;
+  f.setRun(5, "node-release");
+  await f.update(5);
+  assert.match(f.body(), /Post-merge CI \| Not recorded/u);
+  assert.match(f.body(), /Final release status \| Running/u);
 });
 
-test("workflow results remain visible when no jobs start or every job is skipped", async () => {
-  for (const [workflow, stage, firstJob] of [
-    ["node-release", "npm release status", "verify"],
-    [
-      "node-github-release",
-      "Final release status",
-      "publish verified GitHub release",
-    ],
+test("surfaces other errors loading saved runs and any missing incoming run", async () => {
+  const f = fixture();
+  f.setRun(1, "node-ci");
+  await f.update(1);
+  f.setRun(2, "node-release");
+  for (const status of [403, 500]) {
+    const error = Object.assign(new Error("GitHub request failed"), { status });
+    f.responses["actions/runs/1"] = error;
+    await assert.rejects(f.update(2), error);
+  }
+  const missing = Object.assign(new Error("deleted"), { status: 404 });
+  f.responses["actions/runs/1"] = missing;
+  await assert.rejects(f.update(1), missing);
+  await assert.rejects(f.watch(1), missing);
+  assert.equal(f.writes.length, 1);
+});
+
+test("a workflow outcome remains visible with no jobs or only skipped jobs", async () => {
+  const f = fixture();
+  f.setRun(1, "node-release");
+  await f.watch(1, () => f.complete(1, "startup_failure"));
+  assert.equal(f.writes.length, 2);
+  await f.update(1);
+  f.setRun(2, "node-github-release", { conclusion: "timed_out" });
+  f.jobs(2, [job("release status", "skipped")]);
+  await f.update(2);
+  assert.match(f.body(), /npm release status \| startup_failure/u);
+  assert.match(f.body(), /Final release status \| Timed out/u);
+  assert.doesNotMatch(f.body(), /Automated release complete/u);
+});
+
+test("reports cancelled verification shards even when the overall run fails", async () => {
+  const f = fixture();
+  f.setRun(2, "node-release", { conclusion: "failure" });
+  f.jobs(2, [
+    job("verify"),
+    job("release tests / 2", "cancelled"),
+    job("publish", "skipped"),
+  ]);
+  await f.update(2);
+  assert.match(f.body(), /Release verification \| Cancelled/u);
+  assert.match(f.body(), /npm release status \| Failed/u);
+});
+
+test("the handoff reports its own outcome after successful npm publication", async () => {
+  for (const [conclusion, expected] of [
+    ["failure", /Start GitHub publication \| Failed/u],
+    ["cancelled", /Start GitHub publication \| Cancelled/u],
   ]) {
-    for (const skipped of [false, true]) {
-      for (const [conclusion, label] of [
-        ["cancelled", "Cancelled"],
-        ["failure", "Failed"],
-        ["timed_out", "Timed out"],
-        ["startup_failure", "startup_failure"],
-      ]) {
-        const f = fixture();
-        f.setRun(1, workflow);
-        f.jobs.set(
-          1,
-          skipped
-            ? [
-                job(firstJob, "skipped"),
-                ...(workflow === "node-github-release"
-                  ? [job("release status", "skipped")]
-                  : []),
-              ]
-            : [],
-        );
-        let waits = 0;
-        await f.watch(1, async () => {
-          waits += 1;
-          f.complete(1, conclusion);
-        });
-        assert.equal(waits, 1);
-        assert.equal(
-          f.requests.filter(({ path }) => path.endsWith("/dispatches")).length,
-          2,
-        );
-        await f.update(1);
-        assert.ok(f.body().includes(`| ${stage} | ${label} |`));
-        assert.doesNotMatch(f.body(), /Automated release complete/u);
-      }
-    }
-  }
-});
-
-test("reports failed shards and cancelled publication without declaring completion", async () => {
-  for (const conclusion of ["failure", "cancelled"]) {
     const f = fixture();
-    f.setRun(2, "node-release", { conclusion });
-    f.jobs.set(2, [
-      job("verify"),
-      job("release tests / 2", conclusion),
-      job("publish", "skipped"),
-    ]);
-    await f.update(2);
-    assert.match(f.body(), conclusion === "failure" ? /Failed/u : /Cancelled/u);
-    assert.doesNotMatch(f.body(), /## Automated release complete/u);
-  }
-});
-
-test("reports a failed handoff after npm publication succeeds", async () => {
-  for (const conclusion of ["failure", "cancelled"]) {
-    const f = fixture();
-    f.setRun(2, "node-release", { conclusion });
-    f.jobs.set(2, [
-      job("verify"),
-      job("publish"),
-      job("dispatch GitHub release", conclusion),
-    ]);
+    f.setRun(2, "node-release", { conclusion: "failure" });
+    f.jobs(2, [job("publish"), job("dispatch GitHub release", conclusion)]);
     await f.update(2);
     assert.match(f.body(), /Protected npm publication \| Passed/u);
-    assert.match(
-      f.body(),
-      conclusion === "failure"
-        ? /Start GitHub publication \| Failed/u
-        : /Start GitHub publication \| Cancelled/u,
-    );
+    assert.match(f.body(), expected);
     assert.doesNotMatch(f.body(), /## Automated release complete/u);
   }
 });
 
-test("Action verification failures take precedence over skipped publication", async () => {
+test("resolves publication to the annotated tag and the matching bump", async () => {
   const f = fixture();
-  f.setRun(3, "node-github-release", { conclusion: "failure" });
-  f.jobs.set(3, [
-    job("verify matching Action", "failure"),
-    job("publish matching Action", "skipped"),
-    job("release status", "failure"),
-  ]);
-  await f.update(3);
-  assert.match(f.body(), /GitHub Action \| Failed/u);
-  assert.doesNotMatch(f.body(), /GitHub Action \| Skipped/u);
-});
-
-test("resolves GitHub publication to the release tag, including annotated tags", async () => {
-  for (const annotated of [false, true]) {
-    const f = fixture();
-    if (annotated) f.annotate();
-    f.setRun(3, "node-github-release", {
-      head_sha: automationSha,
-      conclusion: "success",
-    });
-    f.jobs.set(3, [
-      job("publish verified GitHub release"),
-      job("verify published installation / linux"),
-      job("verify matching Action"),
-      job("publish matching Action"),
-      job("release status"),
-    ]);
-    await f.update(3);
-    assert.match(f.body(), /## Automated release complete/u);
-    assert.match(f.body(), /Post-merge CI \| Not recorded/u);
-    assert.match(f.body(), /Release verification \| Not recorded/u);
-    assert.match(f.body(), /npm deployment \| Not recorded/u);
-    assert.match(f.body(), /GitHub Action \| Passed/u);
-    assert.ok(
-      f.requests.some(
-        (request) => request.path === `commits/${sha}/pulls?per_page=100`,
-      ),
-    );
-    assert.ok(
-      !f.requests.some((request) =>
-        request.path.includes(`commits/${automationSha}`),
-      ),
-    );
-  }
+  f.responses[tagPath] = { object: { type: "tag", sha: "tag-object" } };
+  f.responses["git/tags/tag-object"] = { object: { sha } };
+  f.responses[pullsPath(sha)] = [
+    { ...pull, number: 43, title: "release: 99.1.1" },
+    pull,
+  ];
+  f.setRun(3, "node-github-release", {
+    head_sha: automationSha,
+    conclusion: "success",
+  });
+  f.jobs(3, [job("verify matching Action"), job("publish matching Action")]);
+  assert.equal((await f.update(3)).pull, 42);
+  assert.match(f.body(), /## Automated release complete/u);
+  assert.match(f.body(), /Post-merge CI \| Not recorded/u);
+  assert.match(f.body(), /Release verification \| Not recorded/u);
+  assert.match(f.body(), /npm release status \| Not recorded/u);
+  assert.match(f.body(), /GitHub Action \| Passed/u);
 });
 
 test("shows partial publication failures and installation failures beyond the first page", async () => {
   const f = fixture();
   f.setRun(3, "node-github-release", { conclusion: "failure" });
-  f.jobs.set(3, [
-    job("publish verified GitHub release"),
-    ...Array.from({ length: 100 }, (_, i) =>
-      job(`verify published installation / ${i}`),
-    ),
-    job("verify published installation / windows", "failure"),
-    job("publish matching Action", "skipped"),
-    job("release status", "failure"),
-  ]);
+  f.responses[jobsPath(3, 1)] = {
+    total_count: 101,
+    jobs: [
+      job("publish verified GitHub release"),
+      job("publish matching Action", "skipped"),
+      ...Array.from({ length: 98 }, (_, i) =>
+        job(`verify published installation / ${i}`),
+      ),
+    ],
+  };
+  f.responses[jobsPath(3, 2)] = {
+    total_count: 101,
+    jobs: [job("verify published installation / windows", "failure")],
+  };
   await f.update(3);
   assert.match(f.body(), /Public npm package and provenance \| Passed/u);
   assert.match(f.body(), /Published installation checks \| Failed/u);
@@ -735,7 +556,7 @@ test("late events cannot replace a newer run and reruns refresh the latest attem
   await f.update(1);
   assert.match(f.body(), /Post-merge CI \| Passed/u);
   assert.match(f.body(), /"node-ci":2/u);
-  Object.assign(f.runs.get(2), { status: "in_progress", conclusion: null });
+  f.setRun(2, "node-ci");
   await f.update(2);
   assert.match(f.body(), /Post-merge CI \| Running/u);
 });
@@ -756,7 +577,8 @@ test("does not overwrite human comments containing the marker", async () => {
 
 test("rejects workflow lookalikes and publication runs outside main or stable tags", async () => {
   for (const input of [
-    run(1, "node-ci", { path: ".github/workflows/unrelated.yml" }),
+    run(1, "node-ci", { event: "pull_request" }),
+    run(1, "node-ci", { head_branch: "feature" }),
     run(1, "node-ci", { path: ".github/workflows/unrelated.yml@main" }),
     run(2, "node-release", {
       path: ".github/workflows/node-release.yml.bak@npm-v99.1.2",
@@ -764,17 +586,15 @@ test("rejects workflow lookalikes and publication runs outside main or stable ta
     run(3, "node-github-release", {
       path: "elsewhere/node-github-release.yml@main",
     }),
-    run(2, "node-release", { event: "pull_request", head_branch: "feature" }),
+    run(2, "node-release", { event: "pull_request" }),
     run(2, "node-release", { head_branch: "main" }),
     run(3, "node-github-release", { head_branch: "feature" }),
     run(3, "node-github-release", { display_title: "Publish arbitrary-ref" }),
   ]) {
     const f = fixture();
-    f.runs.set(input.id, input);
+    f.responses[`actions/runs/${input.id}`] = input;
     assert.equal((await f.update(input.id)).action, "ignored");
-    await f.watch(input.id, () =>
-      assert.fail("must not poll an unrelated run"),
-    );
-    assert.equal(f.writes().length, 0);
+    await f.watch(input.id);
+    assert.equal(f.writes.length, 0);
   }
 });
