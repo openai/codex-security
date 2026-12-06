@@ -1419,6 +1419,23 @@ explicit path that selects an executable. Use an absolute path or a `./`
 prefix for filenames beginning or ending in whitespace. Bare command names
 are trimmed before lookup.
 
+#### Helper Node runtime
+
+If macOS reports `different Team IDs` when loading `unix.node`, update the
+CLI or plugin that launched the helper. The npm CLI removed the addon in
+[0.12.0](https://github.com/openai/codex-security/releases/tag/npm-v0.12.0).
+
+For a pinned build, select Homebrew’s installed Node 24 by its absolute path.
+
+```sh
+node_prefix=$(brew --prefix node@24) &&
+  test -x "$node_prefix/bin/node" &&
+  export CODEX_MCP_NODE_PATH="$node_prefix/bin/node"
+```
+
+Restart the CLI or plugin host from that terminal. To restore automatic
+selection, run `unset CODEX_MCP_NODE_PATH` and restart.
+
 ### Troubleshooting
 
 Use `--verbose` or `CODEX_SECURITY_LOG_LEVEL=debug` for lifecycle, configuration,
@@ -1457,23 +1474,6 @@ On Windows, the CLI creates `codex-home` inside its state directory using
 normal filesystem permissions. The state directory controls who can access
 stored credentials. Staged plugin files inherit permissions from their
 containing directory.
-
-#### Helper Node runtime
-
-If macOS reports `different Team IDs` when loading `unix.node`, update the
-CLI or plugin that launched the helper. The npm CLI removed the addon in
-[0.12.0](https://github.com/openai/codex-security/releases/tag/npm-v0.12.0).
-
-For a pinned build, select Homebrew’s installed Node 24 by its absolute path.
-
-```sh
-node_prefix=$(brew --prefix node@24) &&
-  test -x "$node_prefix/bin/node" &&
-  export CODEX_MCP_NODE_PATH="$node_prefix/bin/node"
-```
-
-Restart the CLI or plugin host from that terminal. To restore automatic
-selection, run `unset CODEX_MCP_NODE_PATH` and restart.
 
 ### Progress and cost
 
