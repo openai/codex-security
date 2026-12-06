@@ -23,7 +23,7 @@ export const grypeReportFormat = "grype-scan/v1";
 
 type NativeRecord = Record<string, unknown>;
 
-function parseMatch(value: unknown, directory: boolean) {
+function parseMatch(value: unknown, directory: boolean, index: number) {
   const match = record(value, "Grype match");
   const vulnerability = record(match["vulnerability"], "Grype vulnerability");
   const artifact = record(match["artifact"], "Grype artifact");
@@ -62,6 +62,7 @@ function parseMatch(value: unknown, directory: boolean) {
   ).map((value) => record(value, "Grype related vulnerability")["id"]);
   const severity = text(vulnerability["severity"])?.toLowerCase();
   return {
+    index,
     id,
     match,
     advisoryIds: [advisory, ...strings(related)],
@@ -109,12 +110,16 @@ function artifactLocations(
 ) {
   const paths = new Set<string>();
   const coordinates = new Set<string>();
-  // Grype 0.80 serialized only coordinates, leaving Java members in
-  // metadata.virtualPath. Shaded entries append their Maven coordinate.
+  // Older reports keep Java members in metadata.virtualPath. Syft appended
+  // :artifactId for shaded packages before switching to :groupId:artifactId.
   const metadata = asRecord(artifact["metadata"]);
   let virtualPath = text(metadata?.["virtualPath"]);
-  if (coordinate && virtualPath?.endsWith(":" + coordinate))
-    virtualPath = virtualPath.slice(0, -coordinate.length - 1);
+  for (const suffix of [coordinate, text(metadata?.["pomArtifactID"])]) {
+    if (suffix && virtualPath?.endsWith(":" + suffix)) {
+      virtualPath = virtualPath.slice(0, -suffix.length - 1);
+      break;
+    }
+  }
   const java = artifact["type"] === "java-archive" || !!virtualPath;
   for (const value of array(
     artifact["locations"] ?? [],
@@ -169,11 +174,11 @@ function compareMatches(a: Match, b: Match) {
 // A lockfile can contain multiple installations of one dependency. Keep their
 // versions on the same occurrence so partial upgrades update its evidence.
 function groupMatches(values: unknown[], directory: boolean) {
-  const rows = values.map((value) => {
+  const rows = values.map((value, index) => {
     try {
-      return parseMatch(value, directory);
+      return parseMatch(value, directory, index);
     } catch (error) {
-      return { error };
+      return { index, error };
     }
   });
   const groups = Map.groupBy(
@@ -188,7 +193,7 @@ function groupMatches(values: unknown[], directory: boolean) {
     // Leave ambiguous matches in their original positions for normalizeRecords.
     if (versions.has(null) || versions.size < group.length) groups.delete(id);
   }
-  return rows.flatMap<Match[] | { error: unknown }>((row) => {
+  return rows.flatMap<Match[] | { index: number; error: unknown }>((row) => {
     if ("error" in row) return [row];
     const group = groups.get(row.id);
     if (!group || group.length === 1) return [[row]];
@@ -216,8 +221,9 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
   const target = asRecord(source?.["target"]);
   const { config, manifest, layers, ...identifiers } = target ?? {};
   const findingSource = target ? { ...source, target: identifiers } : source;
-  return normalizeRecords(
-    groupMatches(document["matches"], directory),
+  const groups = groupMatches(document["matches"], directory);
+  const result = normalizeRecords(
+    groups,
     (rows) => {
       if ("error" in rows) throw rows.error;
       const first = rows[0]!;
@@ -251,6 +257,13 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
       },
     },
   );
+  for (const excluded of result.excluded) {
+    const group = groups[excluded.position - 1]!;
+    const rows = Array.isArray(group) ? group : [group];
+    const paths = rows.map(({ index }) => `matches[${index}]`);
+    excluded.reason = `${paths.join(", ")}: ${excluded.reason}`;
+  }
+  return result;
 }
 
 export const readGrypeFindings = scannerJsonReader(normalizeGrypeFindings);

@@ -135,7 +135,7 @@ test("excludes a malformed match and retains valid siblings", () => {
     {
       position: 1,
       source_finding_id: null,
-      reason: "Grype match must be an object.",
+      reason: "matches[0]: Grype match must be an object.",
     },
   ]);
 });
@@ -151,7 +151,9 @@ test("keeps co-located versions on one stable occurrence with deterministic evid
   expect(both).toMatchObject({
     report: { native_match_count: 3 },
     read: 2,
-    excluded: [{ position: 2 }],
+    excluded: [
+      { position: 2, reason: "matches[2]: Grype match must be an object." },
+    ],
     findings: [
       {
         source_finding_id: findingFor(a).source_finding_id,
@@ -266,6 +268,7 @@ test("Grype Java archive coordinates survive changes in report format", () => {
     name: "org.example:parser",
   });
   for (const copy of [
+    java({ path }, legacy + ":parser"),
     java({ path }, legacy + ":org.example:parser"),
     java({ path, accessPath: "/" + path, fullPath: path }, legacy),
     java({ path: "/build/" + path, fullPath, accessPath: "/" + legacy }),
