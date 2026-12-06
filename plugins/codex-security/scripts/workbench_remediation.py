@@ -89,15 +89,20 @@ def patch_artifact_preview(
 
 def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
     additions = deletions = files = remaining = 0
-    mail = signature = False
+    mail_start = None
     separator = None
-    git_header = old_header = bare_git_diff = False
+    signature = git_header = old_header = bare_git_diff = False
     for index, raw in enumerate(lines):
-        if index == 0:
-            mail = _FORMAT_PATCH_FROM.fullmatch(raw) is not None
+        if (index == 0 or mail_start is not None) and _FORMAT_PATCH_FROM.fullmatch(raw):
+            mail_start = (additions, deletions, files)
+            separator = None
+            signature = git_header = False
+            remaining = 0
+            continue
+        mail = mail_start is not None
         line = raw.rstrip(b"\r\n")
         starts_file = line.startswith(b"diff --git ")
-        if mail:
+        if mail_start is not None:
             # The generated diffstat ends the commit message, which can quote a patch.
             if line == b"---":
                 separator = "stat"
@@ -108,7 +113,9 @@ def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
                 separator = "body"
             else:
                 if separator == "body" and starts_file:
-                    additions = deletions = files = remaining = 0
+                    # Discard examples quoted by this message, preserving earlier commits.
+                    additions, deletions, files = mail_start
+                    remaining = 0
                     signature = False
                 separator = None
         if signature:
@@ -123,7 +130,7 @@ def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
         if mail and git_header and re.match(_GIT_FILE_METADATA, line):
             files += 1
         git_header = False
-        if mail and not files:
+        if mail_start is not None and files == mail_start[2]:
             continue
         if hunk := _HUNK_HEADER.match(line):
             bare_git_diff = old_header = False

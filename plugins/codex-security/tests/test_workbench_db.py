@@ -1964,3 +1964,21 @@ def test_patch_preview_counts_a_unified_file_after_a_git_hunk_without_path_heade
         tmp_path, "remediation.patch", digest, lambda *_: io.BytesIO(patch)
     )
     assert stats == {"fileCount": 2, "deletions": 3, "additions": 3, "previewTruncated": False}
+
+
+@pytest.mark.cross_platform
+def test_patch_preview_counts_each_commit_in_a_format_patch_series(tmp_path, workbench_api):
+    repo = tmp_path / "repo"
+    initialize_git_repository(repo)
+    for name in ("one", "two"):
+        (repo / name).write_text("added\n")
+        git_in(repo, "add", name)
+        git_in(repo, "commit", "-qm", name)
+    patch = subprocess.check_output(
+        ["git", "format-patch", "--stdout", "--no-signature", "-2"], cwd=repo
+    )
+    workbench_api["remediation_state"].require_valid_patch(repo, patch)
+    (tmp_path / "series.patch").write_bytes(patch)
+    digest = f"sha256:{hashlib.sha256(patch).hexdigest()}"
+    _, stats = workbench_api["patch_artifact_preview"](tmp_path, "series.patch", digest)
+    assert stats == {"fileCount": 2, "additions": 2, "deletions": 0, "previewTruncated": False}
