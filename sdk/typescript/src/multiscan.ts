@@ -1233,6 +1233,70 @@ async function prepareManifest(
     };
 }
 
+function parseReceipt(
+  path: string,
+  line: string,
+  lineNumber: number,
+  campaignIds: ReadonlyMap<string, string>,
+): MultiscanReceipt {
+  try {
+    const saved = JSON.parse(line);
+    if (!isValidTaskId(saved?.id))
+      throw new Error("Expected a receipt with a valid task id");
+    const taskId = campaignIds.get(saved.id.toLowerCase());
+    if (taskId === undefined)
+      throw new Error("Receipt task id is absent from the campaign manifest");
+    if (!Number.isSafeInteger(saved.attempt) || saved.attempt < 1)
+      throw new Error("Expected a positive integer receipt attempt");
+    if (saved.status === "completed_with_incomplete_coverage")
+      saved.status = "completed";
+    if (saved.status !== "completed" && saved.status !== "failed")
+      throw new Error("Expected a completed or failed receipt status");
+    const attemptPath = join("artifacts", taskId, `attempt-${saved.attempt}`);
+    if (
+      typeof saved.outputDir !== "string" ||
+      !isAbsolute(saved.outputDir) ||
+      saved.outputDir.includes("\0") ||
+      !saved.outputDir.endsWith(sep + attemptPath)
+    )
+      throw new Error(
+        "Expected outputDir to match the receipt task and attempt",
+      );
+    if (
+      saved.cleanupPending !== undefined &&
+      saved.cleanupPending !== "checkout" &&
+      saved.cleanupPending !== "recovery-checkout"
+    )
+      throw new Error(
+        "Expected cleanupPending to be checkout or recovery-checkout",
+      );
+    for (const flag of [
+      "knowledgeBaseFailure",
+      "checkoutOccupied",
+      "policyFailed",
+    ]) {
+      if (saved[flag] !== undefined && typeof saved[flag] !== "boolean")
+        throw new Error(`Expected a boolean ${flag}`);
+    }
+    if (
+      (saved.knowledgeBaseFailure || saved.checkoutOccupied) &&
+      (saved.status !== "failed" || saved.policyFailed !== undefined)
+    )
+      throw new Error(
+        "A pre-scan failure requires failed status and no policyFailed verdict",
+      );
+    saved.warnings = Array.isArray(saved.warnings)
+      ? saved.warnings.filter((warning: unknown) => typeof warning === "string")
+      : undefined;
+    return saved as MultiscanReceipt;
+  } catch (cause) {
+    throw new Error(
+      `${path}:${lineNumber}: ${errorMessage(cause)}. Restore a complete ledger backup that includes every committed attempt, or start a separate campaign in a new --output-dir.`,
+      { cause },
+    );
+  }
+}
+
 async function readReceipts(
   path: string,
   campaignIds: ReadonlyMap<string, string>,
@@ -1241,76 +1305,14 @@ async function readReceipts(
   interrupted?: { offset: number; tail: Buffer };
 }> {
   const receipts = new Map<string, MultiscanHistory>();
-  let contents: Buffer;
-  try {
-    contents = await readFile(path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { receipts };
-    throw error;
-  }
+  const contents = await readFile(path).catch(undefinedIfMissingFile);
+  if (!contents) return { receipts };
   const end = contents.lastIndexOf(10) + 1;
   const lines = contents.subarray(0, end).toString("utf8").split("\n");
   for (const [index, line] of lines.entries()) {
     if (!line) continue;
-    let saved;
-    let id: string;
-    try {
-      saved = JSON.parse(line);
-      if (!isValidTaskId(saved?.id))
-        throw new Error("Expected a receipt with a valid task id");
-      id = saved.id.toLowerCase();
-      const taskId = campaignIds.get(id);
-      if (taskId === undefined)
-        throw new Error("Receipt task id is absent from the campaign manifest");
-      if (!Number.isSafeInteger(saved.attempt) || saved.attempt < 1)
-        throw new Error("Expected a positive integer receipt attempt");
-      if (saved.status === "completed_with_incomplete_coverage")
-        saved.status = "completed";
-      if (saved.status !== "completed" && saved.status !== "failed")
-        throw new Error("Expected a completed or failed receipt status");
-      const attemptPath = join("artifacts", taskId, `attempt-${saved.attempt}`);
-      if (
-        typeof saved.outputDir !== "string" ||
-        !isAbsolute(saved.outputDir) ||
-        saved.outputDir.includes("\0") ||
-        !saved.outputDir.endsWith(sep + attemptPath)
-      )
-        throw new Error(
-          "Expected outputDir to match the receipt task and attempt",
-        );
-      if (
-        saved.cleanupPending !== undefined &&
-        saved.cleanupPending !== "checkout" &&
-        saved.cleanupPending !== "recovery-checkout"
-      )
-        throw new Error(
-          "Expected cleanupPending to be checkout or recovery-checkout",
-        );
-      for (const flag of [
-        "knowledgeBaseFailure",
-        "checkoutOccupied",
-        "policyFailed",
-      ]) {
-        if (saved[flag] !== undefined && typeof saved[flag] !== "boolean")
-          throw new Error(`Expected a boolean ${flag}`);
-      }
-      if (
-        (saved.knowledgeBaseFailure || saved.checkoutOccupied) &&
-        (saved.status !== "failed" || saved.policyFailed !== undefined)
-      )
-        throw new Error(
-          "A pre-scan failure requires failed status and no policyFailed verdict",
-        );
-    } catch (cause) {
-      throw new Error(
-        `${path}:${index + 1}: ${errorMessage(cause)}. Restore a complete ledger backup that includes every committed attempt, or start a separate campaign in a new --output-dir.`,
-        { cause },
-      );
-    }
-    saved.warnings = Array.isArray(saved.warnings)
-      ? saved.warnings.filter((warning: unknown) => typeof warning === "string")
-      : undefined;
-    const receipt = saved as MultiscanReceipt;
+    const receipt = parseReceipt(path, line, index + 1, campaignIds);
+    const id = receipt.id.toLowerCase();
     const previous = receipts.get(id);
     receipts.set(id, {
       maxAttempt: Math.max(previous?.maxAttempt ?? 0, receipt.attempt),

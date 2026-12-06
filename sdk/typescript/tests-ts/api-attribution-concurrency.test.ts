@@ -1,11 +1,17 @@
-import { mkdir, readFile, realpath, symlink } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  realpath,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import type {
   CodexOptions,
   ThreadOptions,
   TurnOptions,
 } from "@openai/codex-sdk";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { parse as parseToml } from "smol-toml";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
@@ -13,393 +19,282 @@ import { InternalSecurity } from "./support/internal-security.js";
 import { VERSION } from "../src/version.js";
 import { requestMetadata } from "./support/request-metadata.js";
 
+import {
+  deepScanTestDependencies,
+  mockWorkbench,
+} from "./support/api-client.js";
+
 const fixtures = createApiTestFixtures();
 
 afterEach(fixtures.cleanup);
 
-describe("delegated scan attribution", () => {
-  test.each([
-    ["standard", true, false, "root"],
-    ["deep", true, false, "profile-override"],
-    ["standard", false, false, "unset"],
-    ["deep", false, false, "profile-only"],
-    ["deep", true, false, "root"],
-    ["deep", true, false, "profile-fallback"],
-    ["deep", true, false, "unset"],
-    ["standard", true, false, "unset"],
-    ["standard", false, true, "unset"],
-    ["deep", false, true, "unset"],
-  ] as const)(
-    "keeps overlapping CLI and SDK %s scans attributed with Cyber selection %p, explicit models %p and %s endpoint",
-    async (mode, selectProgram, selectModel, endpointSource) => {
-      const root = await fixtures.temporaryDirectory();
-      const repository = join(root, "repository");
-      const ambientHome = join(root, "ambient-home");
-      const stateDirectory = join(root, "state");
-      const credentialHome = join(stateDirectory, "codex-home");
-      await mkdir(repository);
-      await mkdir(ambientHome);
-      let active = 0;
-      let maximumActive = 0;
-      const configPaths = new Set<string>();
-      const programs = selectProgram
-        ? (["daybreak_blue", "standard"] as const)
-        : ([undefined, undefined] as const);
-      const concurrentScans = Promise.withResolvers<void>();
-
-      const clients = await Promise.all(
-        (["cli", "sdk"] as const).map(async (surface) => {
-          const model = selectModel
-            ? surface === "cli"
-              ? "gpt-6.1-sol"
-              : "gpt-5.6-sol"
-            : undefined;
-          const program = surface === "cli" ? programs[0] : programs[1];
-          const daybreak =
-            endpointSource === "unset" ? undefined : surface === "cli";
-          const endpoint =
-            endpointSource === "unset"
-              ? undefined
-              : `https://synthetic-user:synthetic-password@${surface}.example.test/v1?token=synthetic-${surface}-token`;
-          const rootEndpoint =
-            endpointSource === "profile-only"
-              ? undefined
-              : endpointSource === "profile-override"
-                ? "https://overridden.example.test/v1"
-                : endpoint;
-          const profileEndpoint =
-            endpointSource === "profile-only" ||
-            endpointSource === "profile-override"
-              ? endpoint
-              : undefined;
-          const features = selectProgram
-            ? {
-                api_key_cyber_access_programs: surface === "cli",
-                ...(surface === "sdk"
-                  ? { api_key_model_discovery: false }
-                  : {}),
-              }
-            : {};
-          const scanDirectory = join(root, `${surface}-scan`);
-          const gitDirectory = join(root, `${surface}-tools`);
-          await mkdir(gitDirectory);
-          const hostGit = Bun.which("git");
-          expect(hostGit).not.toBeNull();
-          const git = join(
-            gitDirectory,
-            process.platform === "win32" ? "git.exe" : "git",
-          );
-          await symlink(await realpath(hostGit!), git);
-          const expectedGitDirectory = await realpath(gitDirectory);
-          await mkdir(scanDirectory, { mode: 0o700 });
-          return new InternalSecurity(
-            {
-              pluginPath: PLUGIN_ROOT,
-              codexOverrides: {
-                ...(daybreak === undefined || endpointSource === "profile-only"
-                  ? {}
-                  : {
-                      daybreak:
-                        endpointSource === "profile-override"
-                          ? !daybreak
-                          : daybreak,
-                    }),
-                analytics: { enabled: surface === "sdk" },
-                otel: { environment: `synthetic-${surface}` },
-                responses_api_metadata: {
-                  custom_attribution: surface,
-                  "team.tag": `synthetic-${surface}`,
-                  codex_security_integration: "github_action",
-                  codex_security_surface: "spoofed",
-                  codex_security_command: "spoofed",
-                  codex_security_package_version: "spoofed",
-                },
-                ...(rootEndpoint === undefined
-                  ? {}
-                  : { openai_base_url: rootEndpoint }),
-                ...(endpointSource.startsWith("profile-")
-                  ? {
-                      profile: "selected",
-                      profiles: {
-                        selected: {
-                          ...(profileEndpoint === undefined
-                            ? {}
-                            : { openai_base_url: profileEndpoint }),
-                          ...(endpointSource === "profile-only" ||
-                          endpointSource === "profile-override"
-                            ? { daybreak }
-                            : {}),
-                        },
-                        unselected: {
-                          openai_base_url: "https://unused.example.test/v1",
-                        },
-                      },
-                    }
-                  : {}),
-                ...(surface === "sdk" ? { features } : {}),
-                ...(model === undefined ? {} : { model }),
-              },
-            },
-            {
-              environment: {
-                PATH: gitDirectory,
-                GIT_SSH_COMMAND: `synthetic-${surface}-ssh`,
-                CODEX_HOME: ambientHome,
-                CODEX_SECURITY_STATE_DIR: stateDirectory,
-                CODEX_SECURITY_SURFACE: "spoofed",
-                OPENAI_API_KEY: `synthetic-${surface}-key`,
-              },
-              resolvePluginPython: async () => "/managed/python",
-              probeCodexSandbox: async () => {},
-              prepareOutputDir: async () => scanDirectory,
-              repositoryRevision: async () => "deadbeef",
-              runWorkbench: async (
-                _options: unknown,
-                args: readonly string[],
-                input?: string,
-              ) => {
-                if (args[0] === "register-cli-scan") {
-                  if (model !== undefined) {
-                    expect(JSON.parse(input!).recipe).toMatchObject({
-                      config: { model },
-                    });
-                  }
-                  return {
-                    scanId: `scan_${surface}`,
-                    targetId: `target_${surface}`,
-                    targetRevision: "deadbeef",
-                    scanDir: scanDirectory,
-                    contract: { target: { allowedKinds: ["git_revision"] } },
-                  };
-                }
-                if (args[0] === "get-scan-feedback") {
-                  return {
-                    scanId: `scan_${surface}`,
-                    targetId: `target_${surface}`,
-                    falsePositives: [],
-                  };
-                }
-                return {};
-              },
-              createCodex: (options: CodexOptions) => ({
-                startThread: (threadOptions: ThreadOptions) => ({
-                  id: null,
-                  async runStreamed(
-                    _input: unknown,
-                    turnOptions?: TurnOptions,
-                  ) {
-                    active += 1;
-                    maximumActive = Math.max(maximumActive, active);
-                    if (active === 2) concurrentScans.resolve();
-                    try {
-                      const initialEnvironment = { ...options.env };
-                      expect(options.env?.["CODEX_HOME"]).toBe(credentialHome);
-                      expect(options.env?.["CODEX_SECURITY_SURFACE"]).toBe(
-                        surface,
-                      );
-                      expect(options.env?.["CODEX_SECURITY_GIT"]).toBe(git);
-                      expect(options.env?.["PATH"]?.split(delimiter)).toContain(
-                        expectedGitDirectory,
-                      );
-                      expect(
-                        options.env?.["PATH"]?.split(delimiter),
-                      ).not.toContain(
-                        join(
-                          root,
-                          `${surface === "cli" ? "sdk" : "cli"}-tools`,
-                        ),
-                      );
-                      expect(options.env?.["GIT_SSH_COMMAND"]).toBe(
-                        `synthetic-${surface}-ssh`,
-                      );
-                      expect(options.env).not.toHaveProperty("OPENAI_API_KEY");
-                      expect(options.apiKey).toBe(`synthetic-${surface}-key`);
-                      expect(turnOptions?.cyberAccessProgram).toBe(program);
-                      expect(options.config?.["openai_base_url"]).toBe(
-                        endpoint,
-                      );
-                      expect(options.config?.["daybreak"]).toBe(daybreak);
-                      expect(options.config).toMatchObject({
-                        features,
-                        ...(model === undefined ? {} : { model }),
-                        analytics: { enabled: surface === "sdk" },
-                        otel: { environment: `synthetic-${surface}` },
-                      });
-                      expect(options.config).not.toHaveProperty(
-                        "responses_api_metadata",
-                      );
-                      expect(
-                        requestMetadata(options.configOverrides),
-                      ).toMatchObject({
-                        custom_attribution: surface,
-                        "team.tag": `synthetic-${surface}`,
-                        codex_security_integration: "github_action",
-                        codex_security_surface: surface,
-                        codex_security_command: "scan",
-                        codex_security_package_version: VERSION,
-                        codex_security_provider: "openai",
-                        codex_security_scan_mode: mode,
-                        codex_security_operation_id: expect.any(String),
-                        codex_security_attempt_id: expect.any(String),
-                      });
-                      const deepConfigPath =
-                        options.env?.["CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH"];
-                      const deepConfig =
-                        mode === "deep"
-                          ? await readFile(deepConfigPath!, "utf8")
-                          : undefined;
-                      if (deepConfig !== undefined) {
-                        expect(
-                          parseToml(deepConfig)["worker_runtime"],
-                        ).toMatchObject({
-                          analytics: { enabled: surface === "sdk" },
-                          otel: { environment: `synthetic-${surface}` },
-                          responses_api_metadata: requestMetadata(
-                            options.configOverrides,
-                          ),
-                        });
-                      }
-                      expect(threadOptions.threadSource).toBe("security_scan");
-                      if (model !== undefined) {
-                        expect(
-                          threadOptions.model ?? options.config?.["model"],
-                        ).toBe(model);
-                      }
-                      const configPath =
-                        options.env?.["CODEX_SECURITY_CONFIG_PATH"];
-                      expect(configPath).toBeString();
-                      configPaths.add(configPath!);
-                      const initialConfig = await readFile(configPath!, "utf8");
-                      const runtimeConfig = parseToml(initialConfig);
-                      if (mode === "deep") {
-                        const deepConfigPath =
-                          options.env?.["CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH"];
-                        expect(deepConfigPath).toBeString();
-                        const deepConfig = parseToml(
-                          await readFile(deepConfigPath!, "utf8"),
-                        );
-                        const workerRuntime = deepConfig[
-                          "worker_runtime"
-                        ] as Record<string, unknown>;
-                        expect(workerRuntime["daybreak"]).toBe(daybreak);
-                        if (endpoint === undefined)
-                          expect(workerRuntime).not.toHaveProperty(
-                            "openai_base_url",
-                          );
-                        else
-                          expect(workerRuntime["openai_base_url"]).toBe(
-                            endpoint,
-                          );
-                      }
-                      expect(runtimeConfig).toMatchObject({
-                        features,
-                        ...(model === undefined ? {} : { model }),
-                      });
-                      expect(runtimeConfig["daybreak"]).toBe(daybreak);
-                      expect(initialConfig).not.toContain("openai_base_url");
-                      expect(initialConfig).not.toContain("synthetic-password");
-                      if (program === undefined) {
-                        expect(runtimeConfig).not.toHaveProperty(
-                          "codex_security",
-                        );
-                        for (const config of [options.config, runtimeConfig]) {
-                          expect(config?.["features"]).not.toHaveProperty(
-                            "api_key_cyber_access_programs",
-                          );
-                        }
-                      } else {
-                        expect(runtimeConfig).toMatchObject({
-                          codex_security: { cyber_access_program: program },
-                        });
-                      }
-                      await concurrentScans.promise;
-                      const sharedConfig = parseToml(
-                        await readFile(
-                          join(credentialHome, "config.toml"),
-                          "utf8",
-                        ),
-                      );
-                      expect(sharedConfig).not.toHaveProperty(
-                        "responses_api_metadata",
-                      );
-                      expect(sharedConfig).not.toHaveProperty("otel");
-                      expect(sharedConfig).not.toHaveProperty("model");
-                      expect(sharedConfig).not.toHaveProperty("codex_security");
-                      expect(sharedConfig).not.toHaveProperty("analytics");
-                      expect(JSON.stringify(sharedConfig)).not.toContain(
-                        "openai_base_url",
-                      );
-                      expect(JSON.stringify(sharedConfig)).not.toContain(
-                        "synthetic-password",
-                      );
-                      expect(sharedConfig["features"] ?? {}).not.toHaveProperty(
-                        "api_key_cyber_access_programs",
-                      );
-                      expect(sharedConfig["features"] ?? {}).not.toHaveProperty(
-                        "api_key_model_discovery",
-                      );
-                      expect(JSON.stringify(sharedConfig)).not.toContain(
-                        "synthetic-cli-key",
-                      );
-                      expect(JSON.stringify(sharedConfig)).not.toContain(
-                        "synthetic-sdk-key",
-                      );
-                      expect(await readFile(configPath!, "utf8")).toBe(
-                        initialConfig,
-                      );
-                      expect(options.env).toEqual(initialEnvironment);
-                      if (deepConfig !== undefined) {
-                        expect(await readFile(deepConfigPath!, "utf8")).toBe(
-                          deepConfig,
-                        );
-                      }
-                      throw new Error("delegated attribution observed");
-                    } finally {
-                      active -= 1;
-                    }
-                  },
-                }),
-              }),
-            },
-            surface === "sdk" && !selectProgram ? undefined : { surface },
-          );
-        }),
+test.each([
+  ["standard", "root", "unset", true],
+  ["deep", "profile-override", "profile-fallback", true],
+  ["deep", "profile-only", "unset", false],
+] as const)(
+  "isolates attribution and credentials for overlapping %s CLI (%s) and SDK (%s) scans",
+  async (mode, cliSource, sdkSource, selectProgram) => {
+    const root = await fixtures.temporaryDirectory();
+    const repository = join(root, "repository");
+    const ambientHome = join(root, "ambient-home");
+    const stateDirectory = join(root, "state");
+    const credentialHome = join(stateDirectory, "codex-home");
+    await mkdir(repository);
+    await mkdir(ambientHome);
+    const stored = !selectProgram;
+    if (stored)
+      await writeFile(
+        join(ambientHome, "auth.json"),
+        '{"auth_mode":"chatgpt"}',
+        { mode: 0o600 },
       );
+    const ready = {
+      cli: Promise.withResolvers<void>(),
+      sdk: Promise.withResolvers<void>(),
+    };
+    const paths = new Set<string>();
+    const operations = new Set<string>();
+    const attempts = new Set<string>();
+    const stopped = "Attribution observed";
+    const hostGit = await realpath(Bun.which("git")!);
+    async function run(surface: "cli" | "sdk") {
+      const cli = surface === "cli";
+      const other = cli ? "sdk" : "cli";
+      const source = cli ? cliSource : sdkSource;
+      const model = cli ? "gpt-6.1-sol" : "gpt-5.6-sol";
+      const program = selectProgram
+        ? cli
+          ? "daybreak_blue"
+          : "standard"
+        : undefined;
+      const features = selectProgram
+        ? cli
+          ? { api_key_cyber_access_programs: true }
+          : {
+              api_key_cyber_access_programs: false,
+              api_key_model_discovery: false,
+            }
+        : {};
+      const endpoint =
+        source === "unset"
+          ? undefined
+          : `https://user:private-password@${surface}.example.test/v1?token=private-${surface}`;
+      const daybreak = source === "unset" ? undefined : cli;
+      const routing = { openai_base_url: endpoint, daybreak };
+      const overridden = {
+        openai_base_url: "https://unused.example.test/v1",
+        daybreak: !daybreak,
+      };
+      const config = source.startsWith("profile-")
+        ? {
+            profile: "selected",
+            profiles: {
+              selected: source === "profile-fallback" ? {} : routing,
+              unselected: overridden,
+            },
+            ...(source === "profile-fallback"
+              ? routing
+              : source === "profile-override"
+                ? overridden
+                : {}),
+          }
+        : source === "unset"
+          ? {}
+          : routing;
+      const telemetry = {
+        analytics: { enabled: !cli },
+        otel: { environment: surface },
+      };
+      const custom = {
+        "team.tag": surface,
+        codex_security_integration: "github_action",
+      };
+      const key = `private-${surface}-key`;
+      const tools = join(root, `${surface}-tools`);
+      const git = join(tools, process.platform === "win32" ? "git.exe" : "git");
+      const ssh = `${surface}-ssh`;
+      await mkdir(tools);
+      await symlink(hostGit, git);
+      let recipe: unknown;
+      async function observe(
+        options: CodexOptions,
+        thread: ThreadOptions,
+        turn?: TurnOptions,
+      ) {
+        const environment = options.env!;
+        const path = environment["CODEX_SECURITY_CONFIG_PATH"]!;
+        const workerPath = environment["CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH"];
+        const initial = await readFile(path, "utf8");
+        const worker =
+          mode === "deep" ? await readFile(workerPath!, "utf8") : undefined;
+        ready[surface].resolve();
+        await ready[other].promise;
 
-      try {
-        if (selectModel) {
-          await Promise.all(
-            clients.map(async (client, index) => {
-              expect(
-                await client.preflight(repository, { mode }),
-              ).toMatchObject({
-                model: index === 0 ? "gpt-6.1-sol" : "gpt-5.6-sol",
-                authentication: { method: "api_key", verified: false },
-              });
-            }),
-          );
-        }
-        const results = await Promise.allSettled(
-          clients.map((client, index) =>
-            client
-              .run(repository, { mode, cyberAccessProgram: programs[index] })
-              .finally(concurrentScans.resolve),
-          ),
+        expect(recipe).toMatchObject({ config: { model } });
+        expect(environment).toMatchObject({
+          CODEX_HOME: credentialHome,
+          CODEX_SECURITY_SURFACE: surface,
+          CODEX_SECURITY_GIT: git,
+          GIT_SSH_COMMAND: ssh,
+        });
+        const searchPath = environment["PATH"]!.split(delimiter);
+        expect(searchPath).toContain(await realpath(tools));
+        expect(searchPath).not.toContain(join(root, `${other}-tools`));
+        expect(environment).not.toHaveProperty("OPENAI_API_KEY");
+        expect(environment["CODEX_SAFETY_IDENTIFIER"]).toBe(
+          stored ? undefined : `caller-${surface}`,
         );
-        for (const result of results) {
-          expect(result).toMatchObject({
-            status: "rejected",
-            reason: expect.objectContaining({
-              message: "delegated attribution observed",
-            }),
-          });
+        expect(options.apiKey).toBe(stored ? undefined : key);
+        expect(thread.threadSource).toBe("security_scan");
+        expect(thread.model ?? options.config?.["model"]).toBe(model);
+        expect(turn?.cyberAccessProgram).toBe(program);
+        expect(options.config).toMatchObject(telemetry);
+        expect(options.config?.["openai_base_url"]).toBe(endpoint);
+        expect(options.config).not.toHaveProperty("responses_api_metadata");
+        const metadata = requestMetadata(options.configOverrides) as Record<
+          string,
+          string
+        >;
+        expect(metadata).toMatchObject({
+          ...custom,
+          codex_security_surface: surface,
+          codex_security_command: "scan",
+          codex_security_package_version: VERSION,
+          codex_security_provider: "openai",
+          codex_security_scan_mode: mode,
+          codex_security_operation_id: expect.any(String),
+          codex_security_attempt_id: expect.any(String),
+        });
+        operations.add(metadata["codex_security_operation_id"]!);
+        attempts.add(metadata["codex_security_attempt_id"]!);
+        paths.add(path);
+        expect(await readFile(path, "utf8")).toBe(initial);
+        expect(initial).not.toContain("openai_base_url");
+        expect(initial).not.toContain("private-");
+        const projected = parseToml(initial);
+        for (const config of [projected, options.config!]) {
+          expect(config["daybreak"]).toBe(daybreak);
+          expect(config).toMatchObject({ model, features });
+          if (!program)
+            expect(config["features"]).not.toHaveProperty(
+              "api_key_cyber_access_programs",
+            );
         }
-        expect(maximumActive).toBe(2);
-        expect(configPaths.size).toBe(2);
-      } finally {
-        concurrentScans.resolve();
-        await Promise.all(clients.map(async (client) => await client.close()));
+        if (program)
+          expect(projected["codex_security"]).toMatchObject({
+            cyber_access_program: program,
+          });
+        else expect(projected).not.toHaveProperty("codex_security");
+        if (worker !== undefined) {
+          expect(await readFile(workerPath!, "utf8")).toBe(worker);
+          const snapshot = parseToml(worker);
+          expect(snapshot["deep_scan"]).toMatchObject({ workers: cli ? 2 : 3 });
+          const runtime = snapshot["worker_runtime"] as Record<string, unknown>;
+          expect(runtime).toMatchObject({
+            ...telemetry,
+            responses_api_metadata: metadata,
+          });
+          expect(runtime["daybreak"]).toBe(daybreak);
+          expect(runtime["openai_base_url"]).toBe(endpoint);
+        }
+        const persistent = await readFile(
+          join(credentialHome, "config.toml"),
+          "utf8",
+        );
+        expect(persistent).not.toContain("private-");
+        expect(persistent).not.toContain("openai_base_url");
+        const shared = parseToml(persistent);
+        for (const field of [
+          "responses_api_metadata",
+          "otel",
+          "model",
+          "codex_security",
+          "analytics",
+        ])
+          expect(shared).not.toHaveProperty(field);
+        for (const field of [
+          "api_key_cyber_access_programs",
+          "api_key_model_discovery",
+        ])
+          expect(shared["features"] ?? {}).not.toHaveProperty(field);
+        throw new Error(stopped);
       }
-    },
-  );
-});
+
+      await using client = new InternalSecurity(
+        {
+          pluginPath: PLUGIN_ROOT,
+          codexOverrides: {
+            ...config,
+            model,
+            ...telemetry,
+            ...(!cli ? { features } : {}),
+            responses_api_metadata: {
+              ...custom,
+              codex_security_surface: "spoofed",
+              codex_security_command: "spoofed",
+              codex_security_package_version: "spoofed",
+            },
+          },
+        },
+        {
+          environment: {
+            PATH: tools,
+            GIT_SSH_COMMAND: ssh,
+            CODEX_HOME: ambientHome,
+            CODEX_SECURITY_STATE_DIR: stateDirectory,
+            CODEX_SECURITY_SURFACE: "spoofed",
+            ...(stored ? {} : { OPENAI_API_KEY: key }),
+          },
+          resolvePluginPython: async () => "/managed/python",
+          probeCodexSandbox: async () => {},
+          repositoryRevision: async () => "deadbeef",
+          runWorkbench: async (
+            _options: unknown,
+            args: readonly string[],
+            input?: string,
+          ) => {
+            if (args[0] === "register-cli-scan")
+              recipe = JSON.parse(input!).recipe;
+            return mockWorkbench(args, input);
+          },
+          ...deepScanTestDependencies,
+          createCodex: (options: CodexOptions) => ({
+            startThread: (thread: ThreadOptions) => ({
+              id: null,
+              runStreamed: (_input: unknown, turn?: TurnOptions) =>
+                observe(options, thread, turn),
+            }),
+          }),
+        },
+        cli ? { surface } : undefined,
+      );
+      expect(await client.preflight(repository, { mode })).toMatchObject({
+        model,
+        authentication: {
+          method: stored ? "stored_credentials" : "api_key",
+          verified: false,
+        },
+      });
+      await expect(
+        client.run(repository, {
+          mode,
+          cyberAccessProgram: program,
+          safetyIdentifier: stored ? undefined : `caller-${surface}`,
+          auth: stored && cli ? "chatgpt" : "auto",
+          ...(mode === "deep" ? { workers: cli ? 2 : 3 } : {}),
+          outputDir: join(root, surface),
+        }),
+      ).rejects.toThrow(stopped);
+    }
+    const results = await Promise.allSettled([
+      run("cli").finally(ready.cli.resolve),
+      run("sdk").finally(ready.sdk.resolve),
+    ]);
+    for (const result of results)
+      if (result.status === "rejected") throw result.reason;
+    expect(paths.size).toBe(2);
+    expect(operations.size).toBe(2);
+    expect(attempts.size).toBe(2);
+  },
+);

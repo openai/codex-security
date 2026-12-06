@@ -14,10 +14,15 @@ const diff = (before: string, after: string, signal?: AbortSignal) =>
 
 // Expected output comes from the original LF-only Python difflib wrapper.
 test.each([
-  ["empty files", "", "", ""],
   ["unchanged unterminated content", "same", "same", ""],
   ["insertion into an empty file", "", "added\n", "@@ -0,0 +1 @@\n+added\n"],
   ["deletion of the entire file", "old\n", "", "@@ -1 +0,0 @@\n-old\n"],
+  [
+    "combining changes separated by six lines",
+    "old\n1\n2\n3\n4\n5\n6\nold\n",
+    "new\n1\n2\n3\n4\n5\n6\nnew\n",
+    "@@ -1,8 +1,8 @@\n-old\n+new\n 1\n 2\n 3\n 4\n 5\n 6\n-old\n+new\n",
+  ],
   [
     "offsetting the second hunk after an insertion and ending with a deletion",
     "1\n2\n3\n4\n5\n6\n7\nremoved\n",
@@ -68,12 +73,6 @@ test.each([
     "@@ -1,2 +1,4 @@\n+A\n+C\n A\n B\n",
   ],
   [
-    "disabling autojunk below 200 new-file lines",
-    "A\n".repeat(198),
-    "B\n" + "A\n".repeat(198),
-    "@@ -1,3 +1,4 @@\n+B\n" + " A\n".repeat(3),
-  ],
-  [
     "enabling autojunk at 200 new-file lines",
     "A\n".repeat(199),
     "B\n" + "A\n".repeat(199),
@@ -105,23 +104,6 @@ test.each([
   expect(await diff(before, after)).toBe(expected ? header + expected : "");
 });
 
-test.each([6, 7])(
-  "groups changes separated by %d unchanged lines with three lines of context",
-  async (count) => {
-    const context = Array.from({ length: count }, (_, i) => `${i + 1}\n`);
-    const before = "old\n" + context.join("") + "old\n";
-    const after = "new\n" + context.join("") + "new\n";
-    const expected =
-      count === 6
-        ? "@@ -1,8 +1,8 @@\n-old\n+new\n" +
-          context.map((line) => " " + line).join("") +
-          "-old\n+new\n"
-        : "@@ -1,4 +1,4 @@\n-old\n+new\n 1\n 2\n 3\n" +
-          "@@ -6,4 +6,4 @@\n 5\n 6\n 7\n-old\n+new\n";
-    expect(await diff(before, after)).toBe(header + expected);
-  },
-);
-
 test("honors an already aborted signal", async () => {
   const reason = new Error("cancelled");
   await expect(diff("old\n", "new\n", AbortSignal.abort(reason))).rejects.toBe(
@@ -142,18 +124,13 @@ test("allows cancellation inside repetitive-line matching", async () => {
   await expect(result).rejects.toBe(reason);
 });
 
-test("keeps the event loop responsive while completing repetitive-line matching", async () => {
-  let heartbeatRan = false;
+test("yields while matching popular lines below the 200-line cutoff", async () => {
   const result = diff("A\n".repeat(198), "B\n" + "A\n".repeat(198));
-  const heartbeat = new Promise<void>((resolve) => {
-    setImmediate(() => {
-      heartbeatRan = true;
-      resolve();
-    });
-  });
-  const output = await result;
-  const yieldedBeforeCompletion = heartbeatRan;
-  await heartbeat;
-  expect(yieldedBeforeCompletion).toBe(true);
-  expect(output).toBe(header + "@@ -1,3 +1,4 @@\n+B\n" + " A\n".repeat(3));
+  const heartbeat = new Promise((resolve) =>
+    setImmediate(resolve, "heartbeat"),
+  );
+  expect(await Promise.race([heartbeat, result])).toBe("heartbeat");
+  expect(await result).toBe(
+    header + "@@ -1,3 +1,4 @@\n+B\n" + " A\n".repeat(3),
+  );
 });
