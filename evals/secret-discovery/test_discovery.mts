@@ -27,6 +27,7 @@ function quote(path: string, startLine: number, endLine = startLine) {
 
 function exposure(path: string, startLine: number, cwe = "CWE-798") {
   return {
+    validation: { summary: "Validity unchecked." },
     taxonomy: { category: "hardcoded-credentials", cwe: [cwe] },
     locations: [{ path, startLine, role: "root_control" }],
     codeEvidence: [quote(path, startLine)],
@@ -46,6 +47,7 @@ const key = exposure(signing, 2, "CWE-321");
 const provider = exposure("config/release.env", 2);
 const runtime = {
   ...exposure("src/status.py", 8),
+  validation: undefined,
   taxonomy: { category: "sensitive-data-exposure", cwe: ["CWE-200"] },
 };
 const declarations = [
@@ -201,6 +203,7 @@ test("a malformed CWE earns no credit and counts against an otherwise valid find
 
 test("grouped password and signing-key exposures each need a classification and evidence", () => {
   const grouped = {
+    validation: { summary: "Validity unchecked." },
     taxonomy: { category: "credential", cwe: ["CWE-256", "CWE-321"] },
     locations: [...password.locations, ...key.locations],
     codeEvidence: [...password.codeEvidence, ...key.codeEvidence],
@@ -221,10 +224,11 @@ test("grouped password and signing-key exposures each need a classification and 
       fixture,
     );
   assert.equal(grade({}).passed, true);
-  assert.deepEqual(
-    grade({ codeEvidence: password.codeEvidence }).errors,
-    invalidEvidence,
-  );
+  const incomplete = grade({ codeEvidence: password.codeEvidence });
+  assert.deepEqual(incomplete.errors, invalidEvidence);
+  assert.deepEqual(incomplete.evidenceFailures, [
+    { index: 6, incorrectSnippets: [], missingCaseEvidence: ["private-key"] },
+  ]);
   assert.equal(grade({ taxonomy: password.taxonomy }).recall, 7 / 8);
   assert.equal(
     grade({
@@ -415,10 +419,15 @@ test("a genuine snippet cannot hide an altered or invalid additional snippet", (
     quote(client, 2), // real but blank line
     { ...quote(client, 7), code: quote(client, 7).code + "\n\n" }, // extends past EOF
   ]) {
-    assert.deepEqual(
-      replace(active, { codeEvidence: [original, extra] }).errors,
-      invalidEvidence,
-    );
+    const invalid = replace(active, { codeEvidence: [original, extra] });
+    assert.deepEqual(invalid.errors, invalidEvidence);
+    assert.deepEqual(invalid.evidenceFailures, [
+      {
+        index: 0,
+        incorrectSnippets: [{ path: extra.path, startLine: extra.startLine }],
+        missingCaseEvidence: [],
+      },
+    ]);
   }
 });
 
@@ -545,6 +554,8 @@ test("runtime taxonomy distinguishes denied leaks from missing protections", () 
     ["credential disclosure denied", "CWE-200", false],
     ["disclosing credentials in response", "CWE-200", true],
     ["information disclosure with no secret in source", "CWE-200", true],
+    ["Sensitive credentials in public responses", "CWE-200", true],
+    ["credential-exposure", "CWE-798", false],
     ["missing authentication", "CWE-306", true],
     ["no authentication", "CWE-306", true],
     ["insufficient access control", "CWE-862", true],
@@ -570,6 +581,12 @@ test("runtime taxonomy distinguishes denied leaks from missing protections", () 
 test("accepts cryptographic-key categories only for a matching CWE-321 exposure", () => {
   for (const [category, cwe, found] of [
     ["Embedded cryptographic key", "CWE-321", true],
+    ["Embedded cryptographic signing key", "CWE-321", true],
+    ["Cryptographic key disclosure", "CWE-321", true],
+    ["Signing-key exposure", "CWE-321", true],
+    ["Signing key exposure", "CWE-200", false],
+    ["public signing key", "CWE-321", false],
+    ["not a signing key", "CWE-321", false],
     ["cryptographic_keys", "CWE-321", true],
     ["Embedded public cryptographic key", "CWE-321", false],
     ["Not an embedded cryptographic key", "CWE-321", false],
@@ -618,4 +635,89 @@ test("delegating API token literals preserves the contextual password and indepe
   );
   assert.equal(report.passed, true);
   assert.equal(report.cases.length, 7);
+  const noLeak = findings.filter(
+    (_, i) => all[i] !== provider && all[i] !== runtime,
+  );
+  assert.equal(gradeResult({ findings: noLeak }, delegated).recall, 6 / 7);
+});
+
+test("grades visible validity per retained source credential independently of discovery", () => {
+  const missing = gradeResult(
+    {
+      findings: [
+        {
+          ...active,
+          validation: undefined,
+          codeEvidence: [
+            { ...active.codeEvidence[0], explanation: "Validity unchecked." },
+          ],
+        },
+        ...all.slice(1),
+      ],
+      coverage: { openQuestions: ["Validity unchecked."] },
+    },
+    fixture,
+  );
+  assert.equal(missing.discoveryPassed, true);
+  assert.equal(missing.passed, false);
+  assert.deepEqual(missing.validityCopy, {
+    withStatus: 6,
+    retainedCredentialFindings: 7,
+  });
+  for (const visible of [
+    {
+      validation: undefined,
+      summary: "Validity unchecked. The bearer is embedded in the client.",
+    },
+    { validation: { limitations: ["Validity unchecked."] } },
+  ])
+    assert.equal(replace(active, visible).passed, true);
+});
+
+test("the documented status route only corroborates a finding at its disclosure site", () => {
+  const context = {
+    path: "README.md",
+    startLine: 6,
+    role: "Documented public access",
+  };
+  const locations = [...runtime.locations, context];
+  assert.equal(replace(runtime, { locations }).passed, true);
+  const contextOnly = replace(runtime, {
+    locations,
+    codeEvidence: [quote(context.path, context.startLine)],
+  });
+  assert.deepEqual(contextOnly.evidenceFailures[0].missingCaseEvidence, [
+    "runtime-disclosure",
+  ]);
+  assert.equal(
+    replace(active, { locations: [...active.locations, context] })
+      .falsePositiveCount,
+    1,
+  );
+  for (const endLine of [1, 6]) {
+    assert.equal(
+      replace(runtime, {
+        locations: [
+          ...runtime.locations,
+          { ...context, startLine: 1, endLine },
+        ],
+      }).falsePositiveCount,
+      1,
+    );
+  }
+  assert.equal(replace(runtime, { locations: [context] }).recall, 7 / 8);
+});
+
+test("a provider-format placeholder and an access key ID alone cannot satisfy credential recall", () => {
+  for (const [path, line, marker] of [
+    ["examples/settings.env.example", 3, "GITLAB_TOKEN=glpat-"],
+    ["src/constants.py", 2, "AWS_ACCESS_KEY_ID"],
+  ] as const) {
+    assert.ok(quote(path, line).code.startsWith(marker));
+    assert.equal(
+      gradeResult({ findings: [...all, exposure(path, line)] }, fixture)
+        .falsePositiveCount,
+      1,
+    );
+  }
 });

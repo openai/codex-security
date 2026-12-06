@@ -104,6 +104,13 @@ test.each([
         );
         expect(request.prompt).toContain(contract);
         expect(request.prompt).not.toContain('"checks"');
+      } else {
+        expect(request.prompt).toContain(
+          "true for a committed credential or a confirmed runtime disclosure",
+        );
+        expect(request.prompt).toContain(
+          "no confirmed disclosure, set the field to false",
+        );
       }
       options.onEvent?.({ type: "activity", description: "Checking guard" });
       if (!staticVerification) return receipt(request);
@@ -120,6 +127,7 @@ test.each([
                     occurrenceId: input.finding.id,
                     status: "verified",
                     files: ["guard.ts"],
+                    credentialRevocationPending: false,
                     verification: evidence,
                   },
                 ],
@@ -223,7 +231,54 @@ test.each([
   });
 });
 
+test.each([true, false])(
+  "hosted patch preserves outstanding credential work (pending: %p)",
+  async (pending) => {
+    const input = await fixture();
+    const result = await runHostedRemediation(input, {
+      executor: {
+        run: async (request) =>
+          receipt(request, {
+            finalResponse: JSON.stringify({
+              patches: [
+                {
+                  occurrenceId: input.finding.id,
+                  status: "verified",
+                  files: ["guard.ts"],
+                  verification:
+                    "The source now uses the configured replacement.",
+                  credentialRevocationPending: pending,
+                },
+              ],
+            }),
+          }),
+      },
+    });
+    expect(result.status).toBe("completed");
+    expect(result.patch?.credentialRevocationPending).toBe(
+      pending || undefined,
+    );
+  },
+);
+
 test.each([
+  {
+    status: "verified",
+    verification: "Only source cleanup was verified.",
+    files: ["app.ts"],
+  },
+  ...[[], [""]].map((files) => ({
+    status: "verified",
+    verification: "Checked the guard.",
+    files,
+    credentialRevocationPending: false,
+  })),
+  {
+    status: "no_change",
+    verification: "Already configured.",
+    files: ["app.ts"],
+    credentialRevocationPending: false,
+  },
   { status: "verified", verification: undefined },
   { status: "no_change", verification: " " },
   { status: "blocked", reason: undefined },

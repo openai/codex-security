@@ -1,7 +1,10 @@
 import { chmod, readFile, realpath, symlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
-import { prepareScanPublication } from "../src/publication.js";
+import {
+  linearPublicationArguments,
+  prepareScanPublication,
+} from "../src/publication.js";
 import type {
   CoverageDocument,
   Finding,
@@ -523,5 +526,51 @@ test("preserves unsafe-to-link snippets from both catalogs as text", async () =>
     expect(description).not.toContain("[`" + path + ":12`](");
     expect(description).toContain("current_" + index + "()");
     expect(description).toContain("old_" + index + "()");
+  }
+});
+
+test("Linear receives original credential diagnostics and issuer retirement guidance", async () => {
+  const title = "Example Registry token in release configuration";
+  const summary =
+    "The release job reads a token from the checked-in configuration.";
+  const remediation =
+    "Revoke the old token in Example Registry, update the release job, and confirm retirement with its owner.";
+  const validation = {
+    summary: "Traced the token to the release job.",
+    limitations: ["Validity unchecked."],
+  };
+  const evidence = {
+    id: "token-assignment",
+    label: "Release configuration",
+    path: "config/release.env",
+    startLine: 7,
+    code: 'SERVICE_TOKEN="synthetic-example-only"',
+    explanation: "The release job reads this assignment.",
+  };
+  const [issue] = await prepareVariants([
+    {
+      taxonomy: { category: "credential-exposure", cwe: ["CWE-798"] },
+      title,
+      summary,
+      remediation,
+      validation,
+      locations: [{ path: evidence.path, startLine: evidence.startLine }],
+      codeEvidence: [evidence],
+    },
+  ]);
+  const payload = linearPublicationArguments(
+    { type: "linear", teamId: "example" },
+    issue!,
+  );
+  expect(payload.title).toContain(title);
+  for (const detail of [
+    summary,
+    remediation,
+    validation.summary,
+    ...validation.limitations,
+    evidence.code,
+    evidence.path + ":" + evidence.startLine,
+  ]) {
+    expect(payload.description).toContain(detail);
   }
 });
