@@ -25,13 +25,63 @@ import {
 
 const signal = new AbortController().signal;
 
-test("failed synthesis retains completed searches and its reason when another analyzer was skipped", async () => {
-  const detail = "Could not inspect the installed version.";
-  const ref = "receipt:lookup";
+const searchDetail = "Could not inspect the installed version.";
+const startedAt = "2099-02-01T00:30:00Z";
+const search = partialSearch({
+  source: "Checkout trace graph",
+  tool: "trace_codex_security_code",
+  scope: ["searched=lib/__init__.py", "C:\\sample\\trace`copy.ts"],
+  startedAt,
+  details: [searchDetail],
+  evidenceReferences: ["receipt:lookup", "", "<span>`ref"],
+});
+
+test("Markdown retains repository and stack searches separately from report limitations", () => {
+  const limitation = "The optional workspace was outside the review scope.";
   const input = report([]);
-  input.searches.push(
-    partialSearch({ details: [detail], evidenceReferences: [ref] }),
-  );
+  input.limitations.push(limitation);
+  input.searches.push(search);
+  const raw = repositoryReport(input);
+  const stackDetail = "No scheduled-job stack was captured.";
+  raw.vulnerabilities[0]!.analyses.push({
+    analyzer: "stacks",
+    status: "complete",
+    coverage: {
+      assumptions: [],
+      dispositions: [],
+      limitations: [],
+      searches: [
+        {
+          ...search,
+          source: "Stack capture",
+          tool: "find_stack",
+          result: "no_match",
+          completeness: "complete",
+          details: [stackDetail],
+        },
+      ],
+    },
+  });
+  const markdown = renderDependencyReportMarkdown(raw);
+  const searches = markdown
+    .split(/^#{1,6} /mu)
+    .find((s) => s.includes(stackDetail));
+  expect(searches).toContain(searchDetail);
+  expect(searches).toContain("`trace_codex_security_code`");
+  expect(searches).toContain("`searched=lib/__init__.py`");
+  expect(searches).toContain("``C:\\sample\\trace`copy.ts``");
+  expect(searches).toContain('`receipt:lookup`, `""`, ``<span>`ref``');
+  expect(searches).toContain(startedAt);
+  expect(searches).toContain(search.finishedAt);
+  expect(searches).toContain(search.result);
+  expect(searches).toContain(search.completeness);
+  expect(searches).not.toContain(limitation);
+  expect(markdown).toContain(limitation);
+});
+
+test("failed synthesis retains completed searches and its reason when another analyzer was skipped", async () => {
+  const input = report([]);
+  input.searches.push(search);
   const batch = repositoryBatch(input);
   const reason = "Synthesis unavailable";
   const output = await runPreparedAnalyzers(
@@ -56,8 +106,8 @@ test("failed synthesis retains completed searches and its reason when another an
     await writeDependencyReportFile(path, output, signal, format);
     const saved = await readFile(path, "utf8");
     expect(saved).toContain(reason);
-    expect(saved).toContain(detail);
-    expect(saved).toContain(ref);
+    expect(saved).toContain(searchDetail);
+    expect(saved).toContain("receipt:lookup");
   }
 });
 
