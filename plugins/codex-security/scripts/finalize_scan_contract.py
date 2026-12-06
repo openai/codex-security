@@ -2468,11 +2468,7 @@ def _finding_evidence_strength(finding: dict[str, Any]) -> int:
 
 
 def _sarif_locations(finding: dict[str, Any]) -> list[dict[str, Any]]:
-    primary = report_projection.primary_finding_location(finding)
-    locations = [
-        primary,
-        *(location for location in finding["locations"] if location is not primary),
-    ]
+    locations = report_projection.primary_first_locations(finding)
     for evidence in _merged_code_evidence(finding):
         path = evidence.get("path")
         start_line = evidence.get("startLine")

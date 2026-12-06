@@ -505,6 +505,11 @@ def primary_finding_location(finding: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def primary_first_locations(finding: dict[str, Any]) -> list[dict[str, Any]]:
+    primary = primary_finding_location(finding)
+    return [primary, *(location for location in finding["locations"] if location is not primary)]
+
+
 def _line_suffix(location: dict[str, Any]) -> str:
     start = location["startLine"]
     end = location.get("endLine", start)
@@ -1097,19 +1102,17 @@ def build_html_projection(
     rows: list[str] = []
     details: list[str] = []
     for index, finding in enumerate(items, start=1):
-        primary = primary_finding_location(finding)
         locations = [
-            escape(_path_label(loc["path"]) + _line_suffix(loc))
-            for loc in [primary, *(loc for loc in finding["locations"] if loc is not primary)]
+            f"<code>{escape(_path_label(loc['path']) + _line_suffix(loc))}</code>"
+            for loc in primary_first_locations(finding)
         ]
         location_label = "Location" if len(locations) == 1 else "Locations"
-        location_list = "<br>".join(f"<code>{loc}</code>" for loc in locations)
         severity = escape(finding["severity"]["level"])
         badge = f'<span class="sev {severity}">{severity}</span>'
         title = escape(finding["title"])
         rows.append(
             f'<tr><td>{badge}</td><td><a href="#finding-{index}">{title}</a></td>'
-            f"<td><code>{locations[0]}</code></td></tr>"
+            f"<td>{locations[0]}</td></tr>"
         )
         description = "".join(
             f"<dt>{label}</dt><dd>{escape(finding[key])}</dd>"
@@ -1122,7 +1125,7 @@ def build_html_projection(
         )
         details.append(
             f'<article class="finding" id="finding-{index}"><h2>{title}</h2>'
-            f"<dl><dt>Severity</dt><dd>{badge}</dd><dt>{location_label}</dt><dd>{location_list}</dd>"
+            f"<dl><dt>Severity</dt><dd>{badge}</dd><dt>{location_label}</dt><dd>{'<br>'.join(locations)}</dd>"
             f"{description}</dl></article>"
         )
     if not items:
