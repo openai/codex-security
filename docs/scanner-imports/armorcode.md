@@ -1,11 +1,10 @@
 # Import ArmorCode findings
 
 Import a saved response from ArmorCode's `POST /api/findings` endpoint into the
-local workbench. Cloud publication of ArmorCode findings is unverified. The reader
-accepts the API's `data.findings` envelope, as well as a top-level `findings`
-array for exported reports. Each finding needs a stable numeric or string `id`
-and a `title`. Reuse the same source key for repeat imports from the same
-ArmorCode organization and finding selection.
+local workbench. The response can use the API's `data.findings` envelope or an
+exported report's top-level `findings` array. Each finding needs a stable numeric
+or string `id` and a `title`. Reuse the source key for repeat imports from the
+same organization and finding selection. Cloud publication is unverified.
 
 Choose SAST findings for one repository in ArmorCode. Set `ARMORCODE_QUERY` to
 the path of the JSON request body for that selection. Severity and status

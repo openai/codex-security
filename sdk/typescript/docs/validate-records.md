@@ -1,9 +1,9 @@
 # Host-provided standalone validation (protocol v1)
 
-Run `codex-security validate --records` with that flag alone to assess findings
-against source evidence. Your host provides the authorized checkout, runs the
-model and decides whether to update stored findings. For the CLI-managed model
-and sandbox, use [standalone validation](cli.md#validate-and-patch-findings).
+`codex-security validate --records` assesses findings against source
+evidence. Pass `--records` alone. Your host provides the authorized checkout,
+runs the model, and decides whether to update stored findings. To let the CLI
+manage the model and sandbox, use [standalone validation](cli.md#validate-and-patch-findings).
 
 ## Send the findings
 

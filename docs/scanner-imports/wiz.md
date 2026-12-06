@@ -83,8 +83,8 @@ importable rows stop the import. Review any excluded rows.
 
 Raw package findings retain their reported severity and source data. Only
 repository-branch file paths become source locations. Container and workload
-paths stay in the vendor evidence. External network scans fall outside this
-mapping.
+paths stay in the vendor evidence. The reader does not import external network
+scans.
 
 ## SAST, repository secrets, and IaC inputs
 

@@ -1,7 +1,7 @@
 # CLI and workflows
 
-The global installation provides both `codex-security` and its short alias `cs`.
-They accept the same arguments and options. The examples below use
+The global installation includes `codex-security` and its short alias `cs`.
+Both accept the same arguments and options. The examples below use
 `codex-security`; you can also use `cs` or, without a global installation,
 `npx @openai/codex-security`. See the [installation guide](../README.md#install).
 
@@ -41,21 +41,6 @@ including file names that begin with a dash.
 - [Use a hosted executor](#hosted-standard-scan) or
   [run bulk scans in containers](#containerized-bulk-scans).
 
-## Experimental dependency investigations
-
-Use `cs exploitability check` to investigate whether a CVE or suspected vulnerability applies to a dependency used by your checkout. Enable the experimental command with `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1`.
-
-```sh
-export CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1
-cs exploitability check CVE-2019-10744 --format md --report-file review.md
-```
-
-To trace a particular path, add `--sources handle --sinks defaultsDeep`. Repeat either flag for more functions. Omit a flag to discover that end of the path.
-
-If your platform already runs an agent, give it the Markdown from `cs exploitability run skill`. The agent can drive the investigation with `cs exploitability run` without starting another model.
-
-The [dependency exploitability guide](dependency-exploitability.md) covers [source and sink selection](dependency-exploitability.md#trace-an-input-to-a-vulnerable-function), captured stacks, report verdicts and hosted agent integration.
-
 ## Updating the CLI
 
 Run `cs update` to update an npm global installation managed by the running
@@ -66,11 +51,10 @@ package manager’s update command directly.
 The legacy `cs --update` spelling also works. Invoke the updater or the stdio
 server (`cs --mcp`) on its own.
 
-For a project dependency, `cs update` prints the package-manager command for
-you to run in the declaring project. For other global installations it prints
-the corresponding package-manager command and installation location. For npx,
-use `npx @openai/codex-security@latest` on the next run. For a standalone
-release, download and extract the latest release.
+For a project dependency, `cs update` prints the package-manager command to run
+in the declaring project. Other global installations receive the corresponding
+command and installation location. With npx, run `npx @openai/codex-security@latest`
+next time; for a standalone installation, download and extract the latest release.
 
 Interactive update notices use the same installation detection. Set
 `CODEX_SECURITY_NO_UPDATE_NOTICE=1` to disable these notices. Explicit updates
@@ -178,7 +162,7 @@ If Codex Security reports that the refresh token was already used, run
 `codex-security logout`, then `codex-security login`. If your Codex CLI or app
 reports that error, sign out and sign back in there.
 
-Use `codex-security login status --json` in automation. Its stdout reports `authenticated`, the effective authentication `method`, and the environment variable name when an API key takes precedence. When an API key takes precedence, stderr names the variable that configures it. This offline status check also labels the separate stored sign-in diagnostic. The command keeps the exit status of the human-readable status check.
+In automation, `codex-security login status --json` reports `authenticated` and the effective authentication `method` on stdout. When an API key takes precedence, stdout and stderr both name the variable that configures it. This offline check also labels the separate stored sign-in diagnostic and keeps the exit status of the human-readable status check.
 
 For other refresh errors, check `codex-security login status`. Retry if the
 sign-in recently changed. Otherwise run `codex-security logout`, then
@@ -1795,7 +1779,7 @@ Choose the command by what you want to keep. [Scanner guides](https://github.com
 | Collect live Sonar issues                                    | [`import sonar --dry-run`](#import-sonarqube-cloud-issues)                                         | SonarQube Cloud during collection | The `capture` field gives a private file path. Replay it to save locally or save locally and publish to Cloud. |
 | Save Codex Security findings CSV or JSON as a completed scan | [`scan import`](#import-findings-as-a-saved-scan)                                                  | None                              | `scans list --scan-root DIR --json` shows imports under the artifact root.                                     |
 
-For `publish findings`, `--to` is required. With `--to local`, `--repository`
+`publish findings` requires `--to`. With `--to local`, `--repository`
 takes a checkout path. Select the reader with `--provider` and give the source a stable `--source-key`.
 The reader detects the file format. `--format json` selects the output format. A local preview checks the file offline without
 saving findings or calling a model. For example, preview a complete Endor
@@ -1813,11 +1797,11 @@ After reviewing the findings and exclusions, rerun the command without
 When you pass `--source-repository-url` to `publish findings`, the command warns
 on stderr to verify that every finding belongs to the repository you specify.
 
-For Tenable One Code Repository findings, use `--provider tenable --to local` and set `--source-repository-url` to the checkout’s verified HTTPS remote. [Tenable export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenable.md)
+These providers import locally only:
 
-For Tenzai Test findings, export all pages with `tenzai --output json finding list --test-id UUID --paginate`, then use `--provider tenzai --to local` and `--source-repository-url` for the verified source repository. The URL must match a Git fetch remote of the selected checkout. Native code references and runtime evidence are retained without guessing checkout locations. [Tenzai export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenzai.md)
-
-For CrowdStrike FCS CLI 4.x IaC reports, use `--provider crowdstrike --to local` and select the directory where FCS ran with `--repository`. It does not need to be a Git checkout, but each scanned file must be unchanged since the scan. Add `--source-repository-url` to record the repository; it must match a fetch remote when the directory is a Git checkout. A `git::https://` report names its repository, and a different `--source-repository-url` stops the import. [CrowdStrike import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/crowdstrike.md)
+- **Tenable One Code Repository.** Use `--provider tenable --to local` and set `--source-repository-url` to the checkout’s verified HTTPS remote. See the [Tenable export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenable.md).
+- **Tenzai Test.** Export all pages with `tenzai --output json finding list --test-id UUID --paginate`, then use `--provider tenzai --to local` and `--source-repository-url` for the verified source repository. The URL must match a Git fetch remote of the selected checkout. Native code references and runtime evidence are retained without guessing checkout locations. See the [Tenzai export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenzai.md).
+- **CrowdStrike FCS CLI 4.x IaC.** Use `--provider crowdstrike --to local` and select the directory where FCS ran with `--repository`. It does not need to be a Git checkout, but each scanned file must be unchanged since the scan. Add `--source-repository-url` to record the repository; it must match a fetch remote when the directory is a Git checkout. A `git::https://` report names its repository, and a different `--source-repository-url` stops the import. See the [CrowdStrike import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/crowdstrike.md).
 
 Local readback uses `findings imported [PATH]`. The path defaults to the current
 directory. Each imported record starts as `not_assessed`. Unknown revisions and
@@ -2071,10 +2055,9 @@ The provider guide describes [package JSON and CSV](https://github.com/openai/co
 
 ### Publish completed scans
 
-The public `publish scan --help` menu describes Linear and custom publication
-from saved scans. The CSV input below belongs to Cloud publication.
-The following workflow is available to installations with Cloud publication access.
-Preview selected completed scans locally before uploading them.
+Use `publish scan --help` for Linear and custom publication from saved scans. If
+your installation has Cloud publication access, preview completed scans locally
+before uploading them. The CSV input described below is for Cloud publication.
 
 ```bash
 codex-security publish scan --to cloud --dry-run --json
@@ -3264,3 +3247,18 @@ capabilities, no-new-privileges, and seccomp policy. Hosts that permit nested us
 namespaces do not need it. The legacy Landlock fallback is unsupported.
 See the [Docker guide](https://github.com/openai/codex-security/blob/main/docker/README.md)
 for deployment and source-build instructions.
+
+## Experimental dependency investigations
+
+Use `cs exploitability check` to investigate whether a CVE or suspected vulnerability applies to a dependency used by your checkout. Enable the experimental command with `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1`.
+
+```sh
+export CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1
+cs exploitability check CVE-2019-10744 --format md --report-file review.md
+```
+
+To trace a particular path, add `--sources handle --sinks defaultsDeep`. Repeat either flag for more functions. Omit a flag to discover that end of the path.
+
+If your platform already runs an agent, give it the Markdown from `cs exploitability run skill`. The agent can drive the investigation with `cs exploitability run` without starting another model.
+
+The [dependency exploitability guide](dependency-exploitability.md) covers [source and sink selection](dependency-exploitability.md#trace-an-input-to-a-vulnerable-function), captured stacks, report verdicts and hosted agent integration.

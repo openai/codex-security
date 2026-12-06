@@ -1,9 +1,6 @@
 # Repository-installed skill routing eval
 
-This opt-in cohort checks whether a fresh Codex thread loads the appropriate
-production security skill for a natural-language request. The request does not
-name a skill. The eval stops after workflow selection and loading, before source
-review, scan startup, triage, patching, or verification.
+Each case gives a fresh Codex thread a natural-language request without naming a skill and checks whether the thread loads the appropriate production security skill. The evaluation stops at loading, before source review, scanning, triage, patching, or verification.
 
 See [the routing cases](cases.mts) for each prompt and expected skill.
 
@@ -11,9 +8,7 @@ The negative controls catch accidental security-workflow activation. In
 particular, testing a fix does not automatically request the standalone
 `verify-fix` workflow, and an ordinary repository scan does not request Deep Scan.
 
-## Run
-
-[Build the evaluation tools](../README.md#build-the-evaluation-tools), then run the commands below from the repository root.
+Before running either check, [build the evaluation tools](../README.md#build-the-evaluation-tools). Run the commands from the repository root.
 
 ## Deterministic checks
 
@@ -25,7 +20,7 @@ node --experimental-strip-types --test evals/workflow-routing/test_*.mts
 
 ## Run a model evaluation
 
-To measure model routing accuracy, run the following command from the same directory. It consumes model usage. Pass a model name as a positional argument to select one explicitly. If omitted, Codex selects a default and the SDK does not report its name.
+The model run consumes usage. Pass a model name as a positional argument to select one; otherwise, Codex chooses a default that the SDK does not identify.
 
 ```sh
 node --experimental-strip-types evals/workflow-routing/run.mts
@@ -62,10 +57,4 @@ distinguish a partial or interrupted run from all-case success. A failed or inco
 pass; unavailable usage remains `null`. No monetary cost or efficiency threshold
 is inferred from token counts.
 
-This checks repository skill discovery and loading, not marketplace installation,
-the packed npm layout, successful workflow execution, target handoff, saved
-artifacts, finding quality, or missing-tool recovery. The harness explicitly
-stops at the routing boundary; a passing case must not be presented as a completed
-security task. It does not parse arbitrary shell programs to prove what they
-read. Unsupported command-output formats can fail the content-based grader and
-should be reviewed in the retained transcript before changing the assertion.
+A passing case establishes that the repository-installed skill loaded. Marketplace installation, npm package layout, workflow execution, target handoff, saved artifacts, finding quality, and recovery from missing tools are outside the evaluation, so a pass cannot be reported as a completed security task. The grader also cannot prove what an arbitrary shell program read. If an unsupported output format fails grading, review the retained transcript before changing the assertion.

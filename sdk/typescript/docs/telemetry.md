@@ -1,8 +1,8 @@
 # Telemetry and measurement
 
-Codex Security keeps model-request attribution, native analytics, local usage
-accounting, and host-owned telemetry export separate. It does not configure a new
-remote collector.
+Codex Security keeps model-request attribution, native analytics, and local usage
+accounting separate. Your host controls telemetry export; Codex Security does not
+configure a remote collector.
 
 ## Controls and collection
 
@@ -35,14 +35,14 @@ The [hosted remediation executor](./hosted-remediation.md) owns request
 attribution, durable attempt tracking, and usage reporting for
 `runHostedRemediation`.
 
-Local operational receipts are saved under `telemetry/` in the existing Codex
-Security state directory. These are local history, not an analytics upload.
-Removing that directory removes these receipts and their resume bindings.
-Receipts are never written inside the protected repository; a journal failure
-remains observable and does not override the main operation.
-Retention and remote deletion in a host's collector remain the host's
-responsibility. Existing scan output, diagnostics, and explicit feedback retain
-their existing behavior.
+Local operation receipts are saved under `telemetry/` in the Codex Security
+state directory; they are not uploaded as analytics. Deleting that directory
+also deletes the receipts and their resume bindings. Receipts are never written
+inside the protected repository. A journal failure produces a warning without
+overriding the main operation.
+
+The host controls retention and deletion in its remote collector. Scan output,
+diagnostics, and explicit feedback keep their existing behavior.
 
 ## Operation receipts
 

@@ -1,18 +1,21 @@
 # Hosted patching and fix verification
 
-`runHostedRemediation(input, { executor, signal, onEvent })` runs one patch or
-verification using the same skills, prompts, and result schemas as the local
-CLI. It requires a host executor and never starts local inference. This API is
-separate from the Standard scan API and does not create scan/workbench state.
+`runHostedRemediation(input, { executor, signal, onEvent })` generates one
+patch or verifies one fix with your host's executor. It uses the same skills,
+prompts, and result schemas as the local CLI, without starting local inference.
+It is separate from the Standard scan API and creates no scan or workbench state.
 
-The host prepares an isolated checkout, freezes its HEAD, supplies the original
-finding evidence and repository instructions, and enforces the requested
-sandbox. For patching, the agent must edit the supplied checkout and leave its
-changes uncommitted so the host can capture the diff. For verification, the
-host must first apply the exact candidate patch to its recorded base. The API
-does not apply a patch or infer a branch from the finding. It checks HEAD
-before dispatch and before accepting a completed execution. The host checks
-the candidate's bytes/digest and verifies that verification did not change them.
+The host prepares an isolated checkout at a frozen HEAD, supplies the original
+finding evidence and repository instructions, and enforces the requested sandbox.
+
+- For patching, the agent must edit the checkout and leave changes uncommitted so
+  the host can capture the diff.
+- For verification, the host must first apply the exact candidate patch to its
+  recorded base. The API does not apply the patch or infer a branch from the
+  finding. The host checks the candidate's bytes and digest, and confirms that
+  verification did not change them.
+
+The API checks HEAD before dispatch and before accepting completed execution.
 
 In this TypeScript host integration, `executor` is your application's
 `RemediationExecutor`. It runs the request in the prepared checkout and returns
@@ -106,9 +109,10 @@ returns `verification.checks`. The executor's original report, when supplied,
 remains in `execution.finalResponse`. Invalid or contradictory verdicts return
 `INVALID_RESULT` with the execution receipt.
 
-The host owns durable attempts, cancellation/reconciliation, usage, artifact
-storage and publication. No operation publishes a pull request or marks a
-finding closed. Retrying persistence must not resubmit execution.
+The host saves attempts and artifacts, handles cancellation and reconciliation,
+tracks usage, and controls publication. Neither operation publishes a pull
+request or closes a finding. If saving a result fails, retry that write without
+resubmitting execution.
 
 ## JSON-RPC launcher
 

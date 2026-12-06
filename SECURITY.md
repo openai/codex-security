@@ -8,10 +8,10 @@ details out of public issues and pull requests.
 
 ## What qualifies
 
-A report must show a software flaw that lets a less-privileged attacker bypass
-an enforced security restriction in a current, supported release and
-configuration. Examples include bypassing a filesystem or network restriction,
-a required approval, or an administrator-enforced control.
+A report must demonstrate a software flaw that lets a less-privileged attacker
+bypass an enforced security restriction in a current, supported release and
+configuration. Examples include filesystem and network restrictions, required
+approvals, and administrator-enforced controls.
 
 Prompt injection or a model misusing access it already has does not qualify
 by itself, even if it leaks data or performs an unwanted action. Model-behavior
@@ -19,8 +19,9 @@ reports may qualify under the separate
 [Safety Bug Bounty](https://bugcrowd.com/engagements/openai-safety).
 
 Missed findings, false positives, incorrect scan results, and performance issues
-are ordinary bugs unless they also demonstrate such a flaw. Report ordinary
-bugs through [GitHub issues](https://github.com/openai/codex-security/issues) with a synthetic example that can be shared publicly.
+are ordinary bugs unless they demonstrate a security restriction bypass. Report
+ordinary bugs through [GitHub issues](https://github.com/openai/codex-security/issues)
+with a synthetic example that can be shared publicly.
 
 ## Scan permissions
 
@@ -34,12 +35,12 @@ checkpoints. We accept the access granted by those permissions. Anyone with
 read access may be able to read stored tokens and findings. Anyone with
 write access may be able to replace plugin code or modify saved results.
 
-Deep-scan workers use read-only execution to prevent concurrent workspace
-writes. This does not make the worker an isolated, offline environment or
-disable inherited MCP servers. Workers must stay within the parent session's
-permissions. Use of an inherited tool's existing access is not, by itself, a
-security-boundary bypass; enforced restrictions that apply to that tool or
-operation still matter.
+Deep-scan workers run read-only to prevent concurrent workspace writes. Read-only
+execution does not isolate workers, make them offline, or disable inherited MCP
+servers. Workers must stay within the parent session's permissions. Using an
+inherited tool's existing access does not qualify as a security-boundary bypass
+by itself; a report must show that an enforced restriction on the tool or
+operation was bypassed.
 
 ## What to report
 

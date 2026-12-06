@@ -1,11 +1,12 @@
 # Findings storage and deduplication
 
-Choose where the duplicate candidates and groups should live.
+Codex Security can search for duplicate findings in a local database or a shared
+findings endpoint:
 
 - **Local workbench.** The CLI stores saved scans and findings in SQLite.
   Use this default to search the current checkout's stored findings. New
   embeddings and fresh reviews still need provider access.
-- **Independently operated endpoint.** To search a shared corpus, use a
+- **Shared endpoint.** To search a shared corpus, use a
   [compatible findings endpoint](#compatible-endpoint-contract) that already
   holds your candidates. [Publish the scan](#publish-a-scan) or import its
   findings into the service with the matching `repositoryId` first.
@@ -59,7 +60,7 @@ For older history, use an absolute `PYTHON` path when selecting system Python.
 If Bun cannot locate a trusted Node.js helper, run local deduplication with
 Node.js.
 
-By default, candidates come from its manifest's `scan.target.targetId`. Use
+By default, candidates come from the scan manifest's `scan.target.targetId`. Use
 `--all-repositories` to search the whole selected database or service.
 
 ```typescript
@@ -448,7 +449,7 @@ these `payload` fields:
 | `list-dedupe-groups`        | `findingId`.                                                                                                                                                                                |
 | `local-dedupe`              | `action: "prepare"` with `findings`, `repositoryPath`, `anchorRepositoryId`, optional `repositoryId`, and `space`; or `action: "embed"` with `entries`, `space`, `model`, and `dimensions`. |
 
-Local embedding preparation and cache writes now use the bundled Node helper
+Local embedding preparation and cache writes use the bundled Node helper
 instead of `workbench_db.py local-dedupe`. Each embed entry contains `findingId`,
 the preparation response's `cacheKey`, and an `embedding` with `model` and
 `vector`. Preparation returns `cacheKeys` and `findingsToEmbed`; embedding returns

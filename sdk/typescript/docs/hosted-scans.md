@@ -1,8 +1,9 @@
 # Hosted Standard scans (protocol v2)
 
-`codex-security scan --host` runs one scan using newline-delimited JSON-RPC on
-stdin/stdout. The only optional flag is `--diff REF`. Hosted scans perform no
-login, update check, local inference, or model fallback.
+`codex-security scan --host` runs one Standard scan with your host’s executor
+over newline-delimited JSON-RPC on stdin and stdout. The only optional flag is
+`--diff REF`. The CLI does not log in, check for updates, run inference locally,
+or fall back to another model.
 
 For hosted patch generation and verification, use the separate
 [hosted remediation API](hosted-remediation.md).
@@ -14,13 +15,14 @@ function to run one hosted Standard scan. `CodexSecurity.run()` retains its loca
 scan behavior; it does not accept a hosted executor. The CLI command is a thin
 JSON-RPC adapter around the same standalone function.
 
-The CLI owns scan registration, plugin lifecycle, target checks, finalization,
-report generation and sealed artifact validation. The host owns authorization,
-frozen checkout, execution, durable run state, replay, reconciliation, usage,
-billing and cleanup. It collects authoritative usage before cleanup and persists
-accepted output independently from inference. Findings ingestion and
-deduplication consume that accepted output separately. CLI workbench state
-remains scan-domain state; there is no hosted-attempt replay store.
+The CLI registers the scan, manages the plugin, checks the target, finalizes the
+scan, generates the report, and validates sealed artifacts. The host authorizes
+the run, freezes the checkout, executes the request, saves run state, handles
+replay and reconciliation, and tracks usage and billing. It collects authoritative
+usage before cleaning up execution state and saves accepted output separately
+from inference. Findings ingestion and deduplication use that accepted output
+independently. The CLI workbench stores scan state, not hosted-attempt replay
+state.
 
 In this TypeScript integration, `host` is your application's executor and
 receipt store. Substitute your authorized model, checkout and frozen revision.

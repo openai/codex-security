@@ -1,7 +1,7 @@
 # Import AWS Continuum code issues and findings
 
-Import Continuum issues to create one Codex Security record per issue ARN. The
-issue provides exploitability and severity analysis, supporting details, and an
+Import Continuum issues to create one Codex Security record per issue ARN. An
+issue includes exploitability and severity analysis, supporting details, and an
 initial patch when available.
 
 For follow-up validation of Codex Security scans, see [validation providers](../validation-providers.md).

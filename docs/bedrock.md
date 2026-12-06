@@ -1,7 +1,7 @@
 # Amazon Bedrock setup and verification
 
-Codex Security's bundled Codex executable uses the `amazon-bedrock` provider.
-Choose an AWS identity, region, and Bedrock model ID the identity can invoke.
+Run Codex Security with the `amazon-bedrock` provider and an AWS identity,
+region, and Bedrock model ID that the identity can invoke.
 For CI with short-lived credentials, use the
 [GitHub Action](../github-action/README.md#scan-with-amazon-bedrock),
 [direct CLI workflow for GitHub Actions](../examples/github-actions/README.md), or
@@ -20,11 +20,11 @@ npx @openai/codex-security scan /path/to/repository \
   --provider amazon-bedrock --model "$model"
 ```
 
-Replace the profile, region, model ID, and repository path with your own. This
-scan makes billable model requests. To inspect the local scan configuration
-first, add `--dry-run`. Only an inference call verifies that the AWS identity
-can invoke the model. For an access-denied response, check the identity,
-region, and permission to invoke that exact model.
+Replace the profile, region, model ID, and repository path with your own. The
+scan makes billable model requests. Add `--dry-run` to inspect the local
+configuration first; a dry run does not verify model access. If an inference
+request is denied, check the AWS identity, region, and permission to invoke that
+model.
 
 Alternatively, use `AWS_BEARER_TOKEN_BEDROCK`, or export the credentials supplied
 by your AWS credential workflow:
@@ -36,19 +36,19 @@ export AWS_SESSION_TOKEN="<temporary-session-token>"
 export AWS_REGION="us-east-2"
 ```
 
-When using temporary credentials, include the session token. Other options
-include web identity, container credentials, and the default AWS credential
-chain. When using a named profile, clear environment credentials for other
-identities from the scan process.
+Temporary credentials must include the session token. Bedrock also supports web
+identity, container credentials, and the default AWS credential chain. If you
+use a named profile, clear environment credentials for other identities from the
+scan process.
 
 Bedrock uses AWS credentials for inference. [Daybreak Blue and Red](#daybreak-blue-and-red)
 require separate approval and provisioning. Saved reports, `scans show`, and
 `export` are local. [Publishing to Cloud](../sdk/typescript/docs/cli.md#publish-completed-scans)
 requires ChatGPT credentials and access to the destination.
 
-If Codex reports missing model metadata, record the bundled Codex version from
-`info --json`. The metadata comes from the executable shipped with the package.
-An AWS inference request can succeed even when the bundled metadata is incomplete.
+Model metadata comes from the Codex executable bundled with the package. If
+Codex reports that metadata is missing, record the executable version from
+`info --json`; AWS inference can still succeed when the metadata is incomplete.
 
 Bedrock defaults `model_reasoning_summary` to `none` because some models reject
 `reasoning.summary`. This setting reaches Deep Scan discovery workers,
@@ -78,9 +78,9 @@ sudo apt-get install --yes bubblewrap apparmor-profiles
 sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
 ```
 
-On a self-hosted agent, have its administrator configure the sandbox in the
-runner image. A sandbox startup error points to the runner. A Bedrock
-access-denied response points to the AWS identity or its model permissions.
+On a self-hosted agent, ask its administrator to configure the sandbox in the
+runner image. Investigate sandbox startup errors on the runner; for Bedrock
+access-denied responses, check the AWS identity and model permissions.
 The [GitHub Action](../github-action/README.md#ubuntu-sandbox-setup) includes its
 own Codex sandbox check and conditional setup on supported GitHub-hosted VMs.
 
@@ -166,11 +166,11 @@ For example, the GPT OSS Safeguard 120B output SKU in Tokyo and São Paulo is
 $0.73 per million tokens. The [Bedrock pricing page](https://aws.amazon.com/bedrock/pricing/#OpenAI)
 groups both regions at $0.71. AWS bills actual usage.
 
-Usage is reported across the scan, so the estimate gives a range where AWS
-publishes both short- and long-context rates. Spending limits use the
-short-context baseline. For GPT-5.6 Cyber, AWS publishes only short-context
-rates and the upper estimate stays unavailable. A model or route without rates
-in the SDK has no cost estimate and cannot be used with `--max-cost`. For example, AWS
+Because usage is reported for the scan as a whole, estimates give a range when
+AWS publishes both short- and long-context rates. Spending limits use the
+short-context rate. AWS publishes only short-context rates for GPT-5.6 Cyber, so
+there is no upper estimate. Models and routes without rates in the SDK have no
+cost estimate and cannot be used with `--max-cost`. For example, AWS
 lists global inference profiles for GPT-5.4 and GPT-5.5 but gives no exact
 Standard rate for either global profile. The GPT OSS and Safeguard cards also
 list Melbourne, Seoul, and Singapore. The regional price list has no Standard
@@ -180,12 +180,12 @@ token rates for those models in those three regions.
 
 ## Maintainers: verify a Bedrock release
 
-Run this check to verify Standard and Deep scans, worker settings, and local
-export for a release. It makes billable Bedrock requests against a synthetic
-repository. Use an installed, pinned package version or a built
-package under test, with its bundled executable and plugin. Record `--version`
-and `info --json`; avoid a `CODEX_CLI_PATH` or `--plugin-path` override when testing
-the published package.
+This release check exercises Standard and Deep scans, worker settings, and local
+export against a synthetic repository. It makes billable Bedrock requests. Use
+an installed, pinned package version or the built package under test, including
+its bundled executable and plugin. Record `--version` and `info --json`, and
+avoid overriding `CODEX_CLI_PATH` or `--plugin-path` when testing the published
+package.
 
 The following POSIX-shell recipe uses an existing profile. Keep these variables
 in the same shell for all steps. Replace the executable path and profile with

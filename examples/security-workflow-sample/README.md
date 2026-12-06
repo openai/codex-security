@@ -1,10 +1,10 @@
 # Security workflow sample
 
-This sample supplies **three benchmark examples** for an order API security
-workflow: cross-customer order access, reporting SQL injection, and coverage
-across a synthetic deployed environment. All identities, orders, and deployment
-names are invented. The local API binds to `127.0.0.1`, stores data in memory,
-and needs only Python 3.9 or later.
+The order API in this sample contains two flaws: cross-customer access and SQL
+injection. Scan the code, then compare the findings with the mock deployment to
+assess reachability. All identities, orders, and deployment names are invented.
+The local API listens on `127.0.0.1`, keeps data in memory, and needs Python 3.9
+or later.
 
 | Directory | Purpose |
 | --- | --- |
@@ -12,7 +12,7 @@ and needs only Python 3.9 or later.
 | `qa/` | Expected findings and local behavior checks. Do not include in a source scan. |
 | `deployment/` | Mock topology, two additional source roots, and a Lambda deployment template. |
 
-## Run and verify the fixture
+## Run and verify the sample
 
 From this directory:
 
@@ -21,10 +21,10 @@ python3 -m unittest discover -s qa -p 'test_*.py' -v
 python3 -m app.server
 ```
 
-The server prints its loopback address. `app/README.md` lists the API routes and
-synthetic bearer tokens. Stop and restart the process to reset its database.
-The tests intentionally confirm vulnerable behavior; they are not a scanner
-recall score or a secure post-fix test suite.
+The server prints its loopback address. `app/README.md` lists the routes and
+synthetic bearer tokens. Restart the process to reset its database. The tests
+confirm the seeded weaknesses; use actual scan output to measure detection and
+separate regression tests to verify a fix.
 
 ## Scan the two code findings together
 
@@ -39,21 +39,18 @@ codex-security scan app --mode standard --effort high --format json \
   --output-dir "$sample_run/scan"
 ```
 
-This command uses the locally configured Codex Security CLI and model access.
-Check the saved scan status and scope before comparing findings with
-`qa/expected-findings.json`. A completed scan can report zero, one, two, or
-additional findings; the fixture does not guarantee discovery.
+The scan uses your configured Codex Security CLI and model access. Check its
+saved status and scope before comparing the findings with
+`qa/expected-findings.json`; it may report fewer or more than the two seeded
+flaws.
 
 ## Exercise environment coverage
 
 `deployment/inventory.json` models three source roots and their network entry
-points. It is useful for checking expected reachability and negative controls
-without an AWS account. An actual AWS Continuum exercise needs three connected
-code sources, corresponding workloads in an authorized test account, a
-collector, and saved scan evidence. The local inventory alone does not
-establish what Continuum would find in a live environment. Follow the
-[SW-003 AWS runbook](deployment/aws/README.md) to deploy the Lambda variant
-and retain observed evidence.
+points for local reachability checks. To test AWS Continuum against a live
+deployment, connect the three code sources and corresponding workloads in an
+authorized test account, attach a collector, and save the scan evidence. Follow
+the [SW-003 AWS runbook](deployment/aws/README.md) to deploy the Lambda variant.
 
 Use [the QA guide](qa/README.md) for the expected scanner results and
 disposition rules. No automatic merge runs as part of this sample; that step

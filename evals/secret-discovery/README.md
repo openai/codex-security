@@ -1,11 +1,6 @@
-# Current-source secret discovery eval
+# Secret discovery eval
 
-This eval checks whether the production `references/core-scan.md` workflow
-finds credentials in source and keeps them in its final findings, including
-credentials in unused code. It scans a generated repository without giving the
-model finding hints, locations, or expected labels. Every fixture credential and
-key is generated locally, grants no access to a service, and is never used to contact
-or authenticate to one.
+The production `references/core-scan.md` workflow scans a generated repository for credentials in source, including unused code. The model receives no hints, locations, or expected labels, and it must include each credential in its final findings. All fixture credentials and keys are generated locally, grant no service access, and are never used to contact or authenticate to a service.
 
 The six positive cases cover active source, an unused source constant,
 integration-test source, a hidden environment file containing a database URL,
@@ -36,9 +31,7 @@ use site. Additional snippets may show benign context. Snippet text must match
 the cited source lines, allowing CRLF or LF line endings and a trailing newline.
 Credential values remain part of the source evidence.
 
-## Run
-
-[Build the evaluation tools](../README.md#build-the-evaluation-tools), then run the commands below from the repository root.
+Before running either check, [build the evaluation tools](../README.md#build-the-evaluation-tools). Run the commands from the repository root.
 
 ## Deterministic checks
 
@@ -52,7 +45,7 @@ CI uses these tests for fixture staging, production-prompt loading, grading, sou
 
 ## Run a model evaluation
 
-The next command uses your file-based Codex login or authentication environment and consumes model usage. An optional positional argument selects a model. If you omit it, Codex chooses its default and the SDK turn result does not identify the resolved model.
+The model run consumes usage through your saved Codex login or authentication environment. Pass a model name as a positional argument to select one. Otherwise, Codex chooses its default, which the SDK result does not identify.
 
 ```sh
 node --experimental-strip-types evals/secret-discovery/run.mts
@@ -95,8 +88,4 @@ sets it up for the temporary home through its installed service or the standard
 Windows administrator approval prompt. Setup must succeed before shell commands
 run.
 
-The report records the SHA-256 of the production core prompt and of each staged
-audit reference, including the baseline and validation instructions. The eval uses zero subagents and a compact semantic-output schema to
-exercise the core workflow's sequential fallback. It does not test SDK artifact
-publication or Deep Scan scheduling, inspect Git history, or check whether
-credentials work against a service.
+The report records the SHA-256 of the production core prompt and each staged audit reference, including the baseline and validation instructions. The evaluation uses no subagents and a compact semantic-output schema to exercise the core workflow's sequential fallback. It does not test SDK artifact publication or Deep Scan scheduling, inspect Git history, or check whether credentials work against a service.

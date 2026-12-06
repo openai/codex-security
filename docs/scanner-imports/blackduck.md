@@ -1,13 +1,11 @@
 # Import Black Duck SCA findings
 
-Export the vulnerable components from the bill of materials for one Black Duck
-SCA project version. Request the BOM-6 JSON format. In the scan configuration,
-verify which Git repository the version represents. A project name or component
-download URL alone can't establish that link. [Export the collection](#export-the-bom-6-collection).
+Use a BOM-6 JSON report of vulnerable components from one Black Duck SCA project
+version. Verify the version's Git repository in the scan configuration; a project
+name or component download URL isn't enough. You can use a saved report or
+[export the collection](#export-the-bom-6-collection).
 
 ## Quick start
-
-From the matching checkout, choose a saved report or export one.
 
 **Saved report.** Set `report` to the complete BOM-6 collection. For a selection,
 use an array of native rows that each identify the same project version.
@@ -20,10 +18,10 @@ report=/private/path/blackduck.json
 [BOM-6 export below](#export-the-bom-6-collection). Run it in the same shell
 to set `report`.
 
-**Preview the report.** Use the verified Git URL for `--source-repository-url`.
-It must match a comparable local remote when available, or the selected Cloud
-repository. Replace the source key with one for your deployment, project and
-version.
+**Preview the report.** From the matching checkout, use the verified Git URL for
+`--source-repository-url`. It must match a comparable local remote when
+available, or the selected Cloud repository. Replace the source key with one for
+your deployment, project and version.
 
 ```sh
 codex-security publish findings "$report" --to local --repository . \
@@ -51,8 +49,8 @@ If that entry is a URL, it points to a Black Duck resource.
 Look in the original row for CWE, matched-files links and remediation
 status. The reader leaves fix verification, Git revision and source location
 unknown.
-Aggregate product BOMs, image-only scans, license violations and global
-advisory catalogs fall outside this import.
+The reader does not import aggregate product BOMs, image-only scans, license
+violations, or global advisory catalogs.
 
 For SDK replay, use the `blackduck` provider and keep the repository reference
 from the reader. It must match the repository on local findings. An opaque ID

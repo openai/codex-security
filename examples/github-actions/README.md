@@ -1,8 +1,8 @@
 # GitHub Actions with Amazon Bedrock
 
-The [workflow](codex-security.yml) runs the CLI directly with Amazon Bedrock.
-It assumes an AWS role through GitHub OIDC, scans PR changes or a full
-repository, and uploads completed findings to GitHub Code Scanning. Choose the
+The [workflow](codex-security.yml) runs the CLI with Amazon Bedrock, assumes an
+AWS role through GitHub OIDC, and scans PR changes or a full repository. It
+uploads findings from completed scans to GitHub Code Scanning. Use the
 [Codex Security GitHub Action](../../github-action/README.md#scan-with-amazon-bedrock)
 if you prefer a scan step with managed CLI installation and sandbox setup.
 
@@ -37,8 +37,7 @@ if you prefer a scan step with managed CLI installation and sandbox setup.
    restricts user namespaces, follow the [sandbox setup](../../docs/bedrock.md#check-the-sandbox-on-an-ubuntu-ci-runner)
    before checkout and AWS authentication.
 5. Copy `codex-security.yml` into the target repository's `.github/workflows/`
-   directory, review it, and merge it into the default branch. This example does
-   not enable scanning until copied.
+   directory, review it, and merge it into the default branch.
 6. In **Actions → Codex Security (Amazon Bedrock) → Run workflow**, run a baseline
    on the default branch, then open a same-repository test PR. Check coverage,
    alert locations, deduplication, and fixed-alert behavior in the destination
@@ -47,8 +46,8 @@ if you prefer a scan step with managed CLI installation and sandbox setup.
 ## Configuration
 
 PR scans compare GitHub's default PR merge checkout against the event's immutable
-base SHA. Draft, fork, and Dependabot-triggered PRs are skipped; newer runs cancel
-older ones. Uncomment the schedule for weekly full scans after setup works.
+base SHA. The workflow skips draft, fork, and Dependabot-triggered PRs; newer
+runs cancel older ones. Uncomment the schedule to enable weekly full scans.
 Scans consume Bedrock inference usage.
 
 The workflow uses standard mode with high reasoning effort. See
@@ -79,18 +78,17 @@ exclusions and deferred investigations do not fail the scan or bypass the
 findings policy. Full and diff scans use separate SARIF categories so a diff
 does not replace the full-repository baseline.
 
-Reports are saved as seven-day artifacts even after a scan or SARIF upload fails
-(cancelled jobs may not save them). Only result JSON, report, coverage, findings,
-and SARIF files are uploaded.
-Reports can contain sensitive source snippets and vulnerability details; review
-repository access and retention accordingly.
+The workflow saves result JSON, report, coverage, findings, and SARIF files as
+seven-day artifacts, including after scan or upload failures. Canceled jobs may
+not save them. Reports can contain source snippets and vulnerability details;
+review repository access and retention.
 
 ## Trust boundary
 
 Use this example only for trusted contributors on GitHub-hosted Linux runners.
 A same-repository PR can change workflow code and receives model-invocation
-credentials. Skipping forks does not protect against someone who can push a
-branch. For a wider contributor set, require reviewers through a protected
+credentials. Anyone who can push a branch can therefore affect this privileged
+job, even if forks are skipped. For a wider contributor set, require reviewers through a protected
 GitHub environment and [update the OIDC subject](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws).
 
 Do not use `pull_request_target` to scan untrusted PR code with credentials, or

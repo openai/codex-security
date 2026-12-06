@@ -1,14 +1,14 @@
 # Codex Security skills
 
-With the plugin enabled, you can ask Codex to "check my uncommitted changes for security bugs." To pick the skill yourself, include its name in the request, as in `$security-diff-scan`. [Setup and CLI examples](https://github.com/openai/codex-security/blob/main/docs/agent-workflows.md)
+With the plugin enabled, ask Codex to "check my uncommitted changes for security bugs" or include a skill name, such as `$security-diff-scan`, in your request. See [setup and CLI examples](https://github.com/openai/codex-security/blob/main/docs/agent-workflows.md).
 
-## Choosing a scan
+## Choose a scan
 
 - [security-scan](security-scan/SKILL.md) audits a repo or folder in one pass. Start here for a general review.
 - [security-diff-scan](security-diff-scan/SKILL.md) looks for vulnerabilities introduced or exposed by a PR, commit, branch diff, or local edits.
 - [deep-security-scan](deep-security-scan/SKILL.md) makes several passes over the same code and combines the findings in one report.
 
-## Before you merge or install something
+## Review a patch or skill
 
 - [assess-patch-risk](assess-patch-risk/SKILL.md) takes a patch file, PR diff, or commit range. It explains what could break, whether the tests would catch it, and whether the patch is ready to merge.
 - [check-skills](check-skills/SKILL.md) reviews a downloaded agent skill before you install it. Open Codex in a separate, trusted workspace and point it to the skill folder. It reads the instructions and scripts without running them.
@@ -19,7 +19,7 @@ With the plugin enabled, you can ask Codex to "check my uncommitted changes for 
 - [threat-model](threat-model/SKILL.md) maps what the current code protects and where an attacker could get in. Look for `threatmodel.md` in the scan output directory, or in the plugin's artifact storage for that repo if you run the skill on its own.
 - [threat-model-visualize](threat-model-visualize/SKILL.md) turns an existing model into a diagram you can explore.
 
-## Investigating a finding
+## Investigate a finding
 
 - [triage-finding](triage-finding/SKILL.md) checks a reported bug against your code and security policy. Give it the alert or ticket.
 - [resolve-dependency-alert](resolve-dependency-alert/SKILL.md) traces what pulled a flagged package into your checkout or image and checks your upgrade options.
@@ -27,7 +27,7 @@ With the plugin enabled, you can ask Codex to "check my uncommitted changes for 
 - [validation](validation/SKILL.md) checks whether a suspected bug is real by tracing the code or trying to reproduce it.
 - [attack-path-analysis](attack-path-analysis/SKILL.md) traces how an attacker could trigger the bug and what they'd gain.
 
-## Fixing a bug
+## Fix a bug
 
 - [fix-finding](fix-finding/SKILL.md) patches a vulnerability and checks that the fix stops the attack and preserves normal use.
 - [verify-fix](verify-fix/SKILL.md) checks an existing fix. Give it the original finding and the current checkout to see whether the fix worked or what evidence is missing.

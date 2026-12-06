@@ -1,10 +1,6 @@
-# Standard Scan time allowance comparison
+# Standard Scan time budget comparison
 
-Compare production Standard scans with and without `maxTimeMinutes`. Both
-arms call `CodexSecurity.run`, including setup, delegation, canonical artifact
-validation, report generation, and completion. The treatment uses the shared
-[investigation-time-budget.md](../../plugins/codex-security/references/investigation-time-budget.md)
-policy, not an eval-only prompt.
+Compare production Standard scans with and without `maxTimeMinutes`. Both runs call `CodexSecurity.run` through setup, delegation, artifact validation, report generation, and completion. The timed run uses the production [investigation time budget policy](../../plugins/codex-security/references/investigation-time-budget.md).
 
 The SDK stamps one shared UTC deadline after setup, immediately before the
 first scan turn. The allowance is advisory: there is no abort timer, automatic
@@ -136,12 +132,7 @@ cached input is a subset of input tokens, and no dollar cost is inferred.
 Use the `fixtures.mts` hash in `experiment.json` to identify the corpus revision.
 If two runs have different revisions, compare their results on the shared case IDs.
 
-Review findings
-without variant labels and compare grounded recall, adjudicated false
-positives, completion, tokens, and elapsed time together. More findings or a
-longer run alone is not an improvement, and these arms do not have matched
-spend. Expand the corpus if both arms saturate the fixture; use more pairs and
-pinned public repository revisions before drawing quality/cost conclusions.
+Review findings without variant labels. Compare grounded recall, adjudicated false positives, completion, tokens, and elapsed time together. More findings or a longer run alone does not establish an improvement, and the runs do not have matched spend. Expand the corpus if both runs saturate the fixture; use more pairs and pinned public repository revisions before drawing conclusions about quality or cost.
 
 After the builds above, run deterministic checks without model calls:
 

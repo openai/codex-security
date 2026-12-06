@@ -1,6 +1,6 @@
 # Package-to-application mapping
 
-These five cases run the installed dependency investigator on synthetic Git checkouts. Each one supplies the same package and vulnerability description. The CLI receives the caller scope and, when available, a read-only service-catalog MCP. The catalog records, grading oracle and result directory live outside the checkout. The grader reads host-recorded graph queries from the reviewed report and verifies the catalog IDs, tool citations, consumer path and graph revision.
+These five cases run the installed dependency investigator on synthetic Git checkouts with the same package and vulnerability description. The CLI receives the caller scope and, when available, a read-only service-catalog MCP. Catalog records, expected answers, and results stay outside the checkout. The grader verifies catalog IDs, tool citations, consumer paths, and graph revisions against host-recorded queries in the reviewed report.
 
 | Case                      | What must be established                                                                                    |
 | ------------------------- | ----------------------------------------------------------------------------------------------------------- |

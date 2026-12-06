@@ -14,17 +14,16 @@ with access to the selected model. OpenAI is the default provider. See
 
 Add your API key as a repository secret named `CODEX_SECURITY_API_KEY`, then
 save this workflow in `.github/workflows/codex-security.yml`.
-Open the [GitHub releases](https://github.com/openai/codex-security/releases) and
-select the `action-vX.Y.Z` release you have reviewed. Copy the **full distribution
-commit SHA** from its release notes into `REPLACE_WITH_REVIEWED_COMMIT`. The
-distribution commit contains the Action bundles and CLI dependency lock.
-When updating the SHA, review the new release and run the workflow manually
-before relying on its scheduled runs. For a fork, use its owner and release.
+Review an `action-vX.Y.Z` release on the [GitHub releases page](https://github.com/openai/codex-security/releases).
+Replace `REPLACE_WITH_REVIEWED_COMMIT` with the **full distribution commit SHA**
+listed in its notes. That commit contains the Action bundles and CLI dependency lock.
+When updating the pin, review the new release and run the workflow manually
+before relying on scheduled scans. For a fork, use its owner and release.
 
-The [repository workflow](examples/repository.yml) below uses `gpt-5.6-sol` and
-an estimated $5 cost limit. Change `max-cost` to adjust the budget, or remove it
-for no estimated cost limit. Requests already in progress can exceed the limit.
-Daybreak is optional; see [Daybreak access and refusals](#daybreak-access-and-refusals).
+The [repository workflow](examples/repository.yml) uses `gpt-5.6-sol` with a $5
+estimated cost limit. Set `max-cost` to change that limit, or remove it to scan
+without one. Requests already in progress can exceed the limit. For optional
+Daybreak access, see [Daybreak access and refusals](#daybreak-access-and-refusals).
 
 <!-- action-workflow:repository:start -->
 
@@ -227,10 +226,10 @@ the [CLI workflow](../examples/github-actions/README.md) to run without the Acti
 
 Daybreak is optional. You can use the Action with a general-purpose model your
 credentials can access under standard safeguards. Some security tasks may trigger
-model refusals or API cybersecurity safety blocks. **If a refusal or safety
-block aborts the scan, the Action fails**, even with `fail-on-severity: none`.
-The findings setting does not suppress scanner errors. Check the job summary and logs for the reason. A failed scan does not
-mean the repository has no vulnerabilities.
+model refusals or API cybersecurity safety blocks. If a refusal or safety block
+aborts the scan, the Action fails even with `fail-on-severity: none`, which
+applies only to findings. Check the job summary and logs for the reason. A failed
+scan does not mean the repository has no vulnerabilities.
 
 For authorized security work that needs reduced refusals,
 [request Daybreak access](https://openai.com/form/enterprise-trusted-access-for-cyber/).
@@ -252,37 +251,38 @@ use an approved model ID and AWS provisioning as described in
 
 ## Scan pull requests
 
-Use the same API-key secret and Action commit as above. The
+Use the same API-key secret and Action commit as in the quick start. The
 [pull-request workflow](examples/pull-request.yml) checks out the PR head with
-full history and requires a completed scan of the event's snapshot. For each protected target branch,
-require its matching **Codex Security / <target-branch>** check (for example,
-**Codex Security / main** on `main`) from the GitHub Actions app as part of the
-branch's merge policy. An independent merge-time gate must require fresh scan
-qualification whenever the live base changes, including after this check passes.
-GitHub can reuse a successful head check after a base-only update, even with
-strict up-to-date checks when the new base is already an ancestor of the head.
-This example does not implement that merge-time gate: the named check alone
-cannot establish that the current merge diff was scanned. Require this check
-only for branches that do not use a merge queue. The Action
-does not support `merge_group` events, so this workflow cannot provide the required
-check for a merge queue.
+full history and requires a completed scan of the event's snapshot (or a verified
+empty diff). In each protected target branch's
+merge policy, require the matching `Codex Security / <target-branch>` check
+from the GitHub Actions app; for example, require **Codex Security / main** on `main`.
+
+You also need an independent merge-time gate that requires a fresh scan whenever
+the live base changes, including after this check passes. GitHub can reuse a
+successful head check after a base-only update, even with strict up-to-date
+checks if the new base is already an ancestor of the head. This example does
+not implement that gate, so its check alone cannot establish that the current
+merge diff was scanned. The Action does not support `merge_group` events;
+require this check only on branches without a merge queue.
 
 If branch protection requires a check named **Codex Security**, let the
 target-specific check run once, then replace the old requirement with
-**Codex Security / <target-branch>**. Otherwise GitHub waits for the old check
+`Codex Security / <target-branch>`. Otherwise GitHub waits for the old check
 before allowing a merge.
 
-The check name includes the target branch because GitHub can evaluate checks on
-the shared head commit when a test merge commit has no status. The workflow uses
-read-only pull request and Git-ref access on the triggering GitHub host to verify
-the event's head, target branch, and live base SHA before the scan and before
-accepting its result. The pull record's base SHA alone can lag the branch tip.
-Retargeted PRs get a new review. During a run, a changed snapshot fails verification.
-Each push gets its own concurrency group through `github.run_id`. A new push
-can therefore start a scan while the previous one finishes. A rerun of an old
-event cannot cancel a newer review, even if the target branch changed only in case.
-Run the workflow from the current PR event after retargeting. If the target has
-advanced since that event, update the PR branch to trigger a fresh review.
+GitHub can evaluate checks on the shared head commit when a test merge commit
+has no status, so the check name includes the target branch. Before scanning
+and before accepting a result, the workflow uses read-only pull request and
+Git-ref access on the triggering GitHub host to verify the event's head, target
+branch, and live base SHA. The pull record's base SHA alone can lag the branch
+tip. Verification fails if the snapshot changes during a run.
+
+Each push gets a separate concurrency group through `github.run_id`, so a new
+scan can start while the previous one finishes. Rerunning an old event cannot
+cancel a newer review, even if the target branch changed only in case. After retargeting, run
+the workflow from the current PR event. If the target has advanced since that
+event, update the PR branch to trigger a fresh review.
 See GitHub's [required-check evaluation](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)
 and [rerun semantics](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs).
 
@@ -394,20 +394,20 @@ job can read any validated reports through the Action outputs. Set
 `upload-artifacts: 'true'` to make those reports downloadable after the job ends.
 File and line annotations are enabled by default.
 
-The repository workflow above reruns when a PR's base branch changes, even when
+The PR workflow reruns when a PR's base branch changes, even when
 the head commit is unchanged. Title and body edits skip the scan and use a
 separate concurrency group and check name, preserving the active scan and its
-required **Codex Security** result.
+required `Codex Security / <target-branch>` result.
 
 For `pull_request`, GitHub runs required ruleset workflows on `opened`,
 `synchronize`, and `reopened`. After retargeting a PR covered by that rule, push
 a new commit or close and reopen the PR to scan the new base.
 See [GitHub's supported ruleset triggers](https://docs.github.com/en/enterprise-cloud@latest/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#supported-event-triggers).
 
-For scan-triggering events, the separate **Codex Security** job runs even if the
-scan job is skipped. It passes only after a successful scan job that reports a completed scan or a
-verified empty diff. A dry run, cancellation, or skipped scan job fails this
-required check.
+For scan-triggering events, the separate `Codex Security / <target-branch>`
+job runs even if the scan job is skipped. It passes only when the scan job
+succeeds and reports a completed scan or a verified empty diff. A dry run,
+cancellation, or skipped scan job fails the required check.
 
 Use PR scanning for trusted contributors with branches in the calling repository.
 To scan Dependabot PRs, also configure `CODEX_SECURITY_API_KEY` as a
@@ -463,22 +463,22 @@ reports, which can contain source code and vulnerability details. Set
 When the scan records scope limitations, the job summary displays them. For
 example, a time-limited Deep scan can finish before any source review completes.
 
-The job summary includes the configured provider, reported input/cached/output
-token usage, and estimated USD cost, including a range when supplied by the CLI.
-Missing measurements or pricing appear as `unavailable`; measured zeros remain
-zero. Cost estimates are not billing totals.
+The job summary shows the configured provider, reported input/cached/output token
+usage, and estimated USD cost. If the CLI supplies a cost range, the summary
+shows it. Missing measurements or prices appear as `unavailable`; a measured zero
+appears as zero. Estimates are not billing totals.
 
-The Action uses the normal Actions job check. Its summary and final log message
-distinguish findings above the failure threshold from a scan that could not
-complete or a required reporting failure. With `fail-on-severity: none`, findings
-are report-only; scanner and required reporting failures still fail the job.
+The Action reports through the normal Actions job check. The summary and final
+log message distinguish a severity-threshold failure from an incomplete scan or
+required reporting error. With `fail-on-severity: none`, findings are report-only;
+scanner and required reporting errors still fail the job.
 
 A completed scan means the configured analysis produced a valid result. Scope
 exclusions, deferred investigations, and other coverage notes remain in the
-review notes, they do not create a separate scan outcome or bypass the
+review notes. They do not create a separate scan outcome or bypass the
 findings policy. Completion does not certify that every vulnerability was found.
 
-The Action follows the CLI outcome consistently:
+CLI outcomes map to Action results as follows:
 
 | CLI exit                      | Action result                                                                  |
 | ----------------------------- | ------------------------------------------------------------------------------ |
@@ -628,15 +628,15 @@ npm --prefix github-action run test:cli
 node github-action/scripts/linux-smoke.mjs
 ```
 
-Validation checks types, tests, Action metadata, documentation, and bundle
-reproducibility. CI also tests the result adapter against the pinned CLI and its
-SARIF exporter using synthetic scans. A local inference fixture checks request
-attribution and the analytics opt-out with synthetic credentials. These tests run
-without external model calls. The `@openai/codex-security` dependency in
-`runtime/package.json` is the installed CLI version source. Main keeps an already
-published CLI baseline so its checks remain runnable while a release PR prepares
-the next product version. This development pin does not necessarily track the
-latest CLI release. To upgrade it, update it and regenerate
+Validation covers types, tests, Action metadata, documentation, and reproducible
+bundles. CI tests the result adapter against the pinned CLI and SARIF exporter
+with synthetic scans; a local inference fixture checks request attribution and
+the analytics opt-out with synthetic credentials. Neither calls an external model.
+
+The `@openai/codex-security` dependency in `runtime/package.json` determines the
+installed CLI version. Main uses an already published CLI baseline so checks can
+run while a release PR prepares the next version; that baseline may lag the
+latest release. To upgrade it, update the dependency, regenerate
 `runtime/package-lock.json`, rebuild the bundles, and run validation.
 
 See [the release process](../RELEASING.md) for publication, verification, and

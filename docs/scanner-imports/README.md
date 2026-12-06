@@ -1,12 +1,10 @@
 # Import external scanner findings
 
-Preview a scanner report with the CLI, then save the findings in the local
-workbench or send a supported report to Codex Security Cloud.
-
-In Codex, ask to import a saved report or fetch selected findings with an
-available CLI, API, or MCP connection. You can publish selected findings from
-the local workbench in a later session using their stored IDs and versions.
-[Walk through acquisition, local import, and publication in Codex](workbench.md)
+Preview a report from another scanner, then save its findings locally or publish
+them to Codex Security Cloud. Use the CLI directly, or
+[ask Codex to collect and import findings](workbench.md) through an available
+CLI, API, or MCP connection. You can also publish locally saved findings later
+using their stored IDs and versions.
 
 ## Choose your input
 
@@ -18,9 +16,9 @@ the local workbench in a later session using their stored IDs and versions.
 
 ## Choose your scanner
 
-The `--provider` value selects the reader for a saved report. To see which
-readers your installed CLI supports, run `codex-security publish findings --help`.
-The guides cover local and Cloud imports unless a row limits its scope.
+The `--provider` value selects the reader for a saved report. Run
+`codex-security publish findings --help` to list the readers in your installed
+CLI. The guides cover local and Cloud imports unless the table says otherwise.
 
 | Guide                                                       | `--provider`  | Supported input                                                                 |
 | ----------------------------------------------------------- | ------------- | ------------------------------------------------------------------------------- |
@@ -78,10 +76,11 @@ from the preview for your destination](sonar.md#import-and-verify).
 **Save locally.** Remove `--dry-run` and confirm. In automation, use `--yes`
 after reviewing the preview.
 
-**Send to Cloud.** Tenable One, Tenzai and CrowdStrike reports support local import only. For a Cloud-supported report, keep the file, provider,
-source key, and scanner options from your local preview. Change the destination
-to `--to cloud`, and pass the connected repository URL or Cloud ID to
-`--repository`. Preview again with `--dry-run --format json`. [Cloud setup](../../sdk/typescript/docs/cli.md#preview-and-publish)
+**Send to Cloud.** Tenable One, Tenzai, and CrowdStrike reports support local
+imports only. For a supported Cloud report, keep the file, provider, source key,
+and scanner options from the local preview. Set `--to cloud` and pass the
+connected repository URL or Cloud ID to `--repository`, then preview again with
+`--dry-run --format json`. See [Cloud setup](../../sdk/typescript/docs/cli.md#preview-and-publish).
 
 Check the account, endpoint, repository, selected findings, and exclusions.
 The preview shows where your workspace will store the evidence. A

@@ -1,9 +1,11 @@
 # Classify canonical records with host-provided execution
 
-`codex-security classify-severity --records` accepts canonical reports without a
-repository, saved scan, synthetic provenance, local Codex login, or filesystem
-state. It uses the same bidirectional JSON-RPC transport as [record deduplication](dedupe-records.md).
-Use `--records` alone or with `--runs N`; model execution remains host-provided.
+`codex-security classify-severity --records` classifies canonical reports
+without a repository or saved scan. The CLI sends model review requests to your
+host over the same bidirectional JSON-RPC transport used for
+[record deduplication](dedupe-records.md). You do not need a local Codex login,
+filesystem state, or synthetic scan provenance. Use `--records` alone or with
+`--runs N`.
 
 The SDK exports `classifySeverityRecords`, `classifySeverityRecordsInputSchema`,
 and their input, result, and review-request types. The protocol and input use version `1`.
@@ -38,14 +40,16 @@ console.log(
 );
 ```
 
-The `rubric` field is optional. Omit it to classify with the
-[built-in severity rubric](https://github.com/openai/codex-security/blob/main/plugins/codex-security/references/default-severity-rubric.md), using the same configured
-independent host reviews and usage accounting. The result echoes its built-in
-revision and exact Markdown SHA-256. Supplying a custom rubric
-replaces the default completely and preserves the supplied revision/hash binding.
-Do not reuse cached results across differing rubric hashes; preserve the default
-snapshot from the review prompt alongside its returned binding. Default revisions
-are local to the bundled policy, not workspace rubric revisions.
+Omit the optional `rubric` field to use the
+[built-in severity rubric](https://github.com/openai/codex-security/blob/main/plugins/codex-security/references/default-severity-rubric.md).
+The host still runs the configured independent reviews and accounts for their
+usage. The result includes the built-in revision and SHA-256 of its exact
+Markdown. A custom rubric replaces the default and keeps the revision and hash
+you supplied.
+
+Cache results only for the same rubric hash. Save the default snapshot from the
+review prompt with its returned revision and hash. A default revision refers to
+the bundled policy, not a workspace rubric revision.
 
 `findingJson` is the exact JSON text of an object with nonblank `findingId`,
 `title`, and `summary`. `findingId` must equal the canonical `id`. Optional
@@ -143,9 +147,9 @@ votes and earlier assessments in that invocation are discarded. Invalid input,
 protocol errors, and cancellation use JSON-RPC error responses. Exit codes are 0 for completion, 1 for unresolved review, and 2 for
 input/protocol failure (130/143 for SIGINT/SIGTERM).
 
-Prefer one canonical record per workflow invocation when the host needs independent
-retries and partial success. The host should retain immutable rubric/report
-snapshots, compare every echoed binding including `classificationRuns`, and conditionally persist only computed
-prioritization fields if the expected canonical version and rubric still apply.
-Keep manual edits and original severity intact. Repeating the same inputs binds
-results to the same hashes; it does not promise deterministic model answers.
+If the host needs independent retries or partial success, send one canonical
+record per invocation. Save immutable rubric and report snapshots, and compare
+every returned binding, including `classificationRuns`. Update only computed
+prioritization fields, and only if the expected canonical version and rubric
+still apply. Preserve manual edits and the original severity. Identical inputs
+produce identical hashes but can produce different model answers.

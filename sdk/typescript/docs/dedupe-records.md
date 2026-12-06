@@ -1,10 +1,11 @@
 # Host-provided records deduplication (protocol v1)
 
-Run `codex-security dedupe --records` inside the authorized checkout. Use this
-flag alone. Unlike saved-scan dedupe, this mode needs neither scan history nor a
-Findings API. It performs no authentication, update checks, local Codex launches,
-candidate retrieval, or persistence. The host owns repository authorization,
-model execution, sessions, credentials, cancellation of remote work, and cleanup.
+`codex-security dedupe --records` reviews duplicate candidates supplied by your
+host. Run it inside the authorized checkout and pass `--records` alone. This mode
+does not need scan history or a Findings API, and it does not retrieve candidates
+or save results. The host authorizes repository access and manages model
+execution, sessions, credentials, remote cancellation, and cleanup. The CLI does
+not authenticate, check for updates, or launch Codex locally.
 
 ## A minimal exchange
 
@@ -204,9 +205,9 @@ For failure or an inconclusive review, send an explicit error:
 A host error ends the review without another submission. Invalid final model
 answers, missing final decisions, and host errors make the whole batch unresolved;
 previous successful reviews in that run do not become persistence decisions.
-The CLI treats a validated `DISTINCT` as a nonmatch, when
-supplied finding content is insufficient to establish a shared correction. If the host considers the review
-inconclusive, it must return an error rather than manufacture a `DISTINCT` answer.
+The CLI treats a validated `DISTINCT` as a nonmatch when the supplied finding
+content does not establish a shared correction. If the host considers the review
+inconclusive, return an error instead of inventing a `DISTINCT` answer.
 No new `INCONCLUSIVE` model decision is introduced.
 
 ### Continuing a review

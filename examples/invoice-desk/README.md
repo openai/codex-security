@@ -1,12 +1,12 @@
 # Invoice Desk security sample
 
-This is a deliberately insecure, self-contained application for Codex Security
-QA. All people, workspaces, invoices, and credentials are synthetic. Run it only
-locally; do not deploy it or supply real data or credentials.
+Invoice Desk is a deliberately vulnerable app for trying Codex Security. Its
+people, workspaces, invoices, and credentials are synthetic. Run it locally;
+do not deploy it or use real data or credentials.
 
-For a first scan, follow the [walkthrough](walkthrough.md). It copies only
-`app/` into a new directory, then takes you through inspecting a finding,
-patching it and verifying the fix. Keep this sample guide, the [sample threat
+The [walkthrough](walkthrough.md) takes you from a first scan through inspecting
+a finding, patching it, and verifying the fix. It starts by copying only `app/`
+into a new directory. Keep this guide, the [sample threat
 model](SECURITY.md), the [QA answer key](qa/README.md), and previous results
 outside the copy. All ten seeded scenarios are in the app itself.
 
@@ -21,10 +21,10 @@ From the repository root:
 node examples/invoice-desk/app/server.mjs
 ```
 
-Open `http://127.0.0.1:4310`. There is no install, build, Docker, database service,
-external API, or model credential requirement. Node.js 22.13 or later is enough.
-The app uses in-memory storage, binds to loopback, and makes no outbound network
-requests. `PORT=4311` selects another local port. Stop and restart to reset it.
+Open `http://127.0.0.1:4310`. You need only Node.js 22.13 or later; the app has
+no dependencies and does not need model access. It stores data in memory,
+listens on loopback, and makes no outbound requests. Set `PORT=4311` to use
+another port. Restart the process to reset its data.
 
 | Account                    | Password           | Workspace      | Role          |
 | -------------------------- | ------------------ | -------------- | ------------- |
@@ -32,9 +32,9 @@ requests. `PORT=4311` selects another local port. Stop and restart to reset it.
 | `jules@north.example.test` | `meadow-paper-56`  | North Studio   | Administrator |
 | `sam@cedar.example.test`   | `cedar-window-81`  | Cedar Workshop | Administrator |
 
-These fixed login accounts are setup data. The connector secrets are generated
-anew on each start, and are valid only for the same process's Ledger adapter.
-They are never copied from environment variables, credentials, or the host.
+The login accounts are fixed sample data. Each start generates new connector
+secrets that work only with that process's Ledger adapter; they do not come from
+the host or its environment.
 
 ## Verify
 
@@ -42,24 +42,23 @@ They are never copied from environment variables, credentials, or the host.
 node --test examples/invoice-desk/qa/app.test.mjs
 ```
 
-The tests start their own loopback servers on available ports and clean them up.
-They exercise all ten seeded behaviors, ordinary application workflows, and
-secure controls. **Passing scenario tests mean the intended weaknesses remain
-present.** They do not mean the application is secure or that a scanner found
-ten issues. The repository's Invoice Desk workflow runs this suite in CI without
+The tests start and clean up their own loopback servers. They cover all ten
+seeded weaknesses, ordinary workflows, and secure controls. **A passing scenario
+test confirms that its intended weakness is still present.** It does not measure
+scanner detection. The Invoice Desk CI workflow runs this suite without
 installing dependencies.
 
 ## Scan without including the answer key
 
-Copy only [`app/`](app/) to a fresh directory outside this checkout. Its
-README describes the product and roles. The copy has no dependency on the
-surrounding repository and the source scan can run with the server stopped.
+Copy only [`app/`](app/) to a fresh directory outside this checkout. Its README
+describes the product and roles. The copy is self-contained, and you can scan
+the source without starting the server.
 The [walkthrough](walkthrough.md#1-prepare-a-standalone-copy) gives the commands.
 
 After the scan, use the [scoring guide](qa/README.md#scanner-evaluation) and
 [scenario manifest](qa/expected-findings.json) to match distinct root causes.
-The fixed seed accounts, loopback HTTP, and in-memory storage are fixture
-assumptions. Compare each finding with the intended boundary before counting it.
+Fixed sample accounts, loopback HTTP, and in-memory storage are intentional.
+Compare each finding with the intended boundary before counting it.
 
 ## CI and OpenAI scans
 
@@ -119,9 +118,8 @@ before it checks out PR source or receives inference credentials. The scan job
 restores that cache read-only. Its key includes the cache schema, OS,
 architecture, Node major, and CLI version. On a miss, npm downloads the packages.
 
-Each scan starts with fresh analysis state. A package-cache hit explains time
-saved during setup. To assess inference costs, use the token and cost metrics
-reported by the CLI.
+Package-cache hits can reduce setup time, but each scan starts with fresh
+analysis state. Use the CLI's token and cost metrics to assess inference costs.
 
 ### Establishing the first baseline
 

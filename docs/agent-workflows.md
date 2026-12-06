@@ -1,14 +1,14 @@
 # Security workflows in Codex
 
-Use Codex Security to scan code, investigate a supplied finding, or make and
-verify a security fix. Choose the task that matches the evidence you already
-have; a repository scan is the default when you are looking for new findings.
+Start with a repository scan to look for vulnerabilities. You can also use
+Codex Security to investigate a reported finding, make a fix, or verify an
+existing fix.
 
 ## Get started
 
-Open your repository in Codex. Find **Codex Security** in the desktop plugin
-browser, or enter `/plugins` in the interactive Codex CLI. Install the plugin,
-confirm it is enabled, and start a new chat. See the
+With your repository open in Codex, find **Codex Security** in the desktop
+plugin browser or enter `/plugins` in the interactive Codex CLI. Once the plugin
+is installed and enabled, start a new chat. See the
 [plugin quickstart](https://learn.chatgpt.com/docs/security/plugin) for host setup
 and access requirements.
 
@@ -18,9 +18,9 @@ security context:
 > Scan this repository with Codex Security. Focus on authorization boundaries,
 > use the existing SECURITY.md, and return the saved report and coverage limits.
 
-The [task map](#choose-a-task) below also gives explicit skill names. Local scans
-do not require the optional Cloud connection. To read existing Cloud findings,
-follow the separate [Cloud setup](../sdk/typescript/docs/sdk.md#read-existing-cloud-findings).
+The [task map](#choose-a-task) lists the skill names you can use directly. Local
+scans work without a Cloud connection. To read saved Cloud findings, follow the
+[Cloud setup](../sdk/typescript/docs/sdk.md#read-existing-cloud-findings).
 
 The terminal package includes the plugin used by its own scans. You can follow
 [the CLI quick start](../README.md#quick-start) without setting up an interactive
@@ -46,14 +46,14 @@ to list the records saved for that checkout. Give the relevant record to
 `$resolve-dependency-alert` to check installed versions and upgrade options.
 To bring in an alert from your scanner, use the [scanner import guides](scanner-imports/README.md).
 
-A scan or triage request produces findings. Ask to fix a specific finding when
-you want a patch. A separate fix verification reports `fixed`,
-`still_vulnerable`, or `inconclusive` with evidence.
+A scan or triage request produces findings. To get a patch, ask Codex to fix a
+specific finding. You can then verify the fix; the result is `fixed`,
+`still_vulnerable`, or `inconclusive`, with supporting evidence.
 
-For a Standard or diff scan in Codex, you can ask for an investigation allowance,
-such as “spend 15 minutes reviewing this change.” The workbench saves the advisory
-deadline and returns it when you resume. Before starting another Deep Scan,
-Codex lists the active Deep Scans and asks whether to run them concurrently.
+For a Standard or diff scan in Codex, you can request a time allowance, such as
+“spend 15 minutes reviewing this change.” This is advisory, and the saved deadline
+is available when you resume. Before starting another Deep Scan, Codex lists any
+active Deep Scans and asks whether to run them concurrently.
 
 Existing root and component `SECURITY.md` files already guide scans. Use
 [policy generation](../README.md#generate-securitymd) to draft or update one.
@@ -71,28 +71,27 @@ its path to the checker. If you already opened the checkout as your workspace
 or enabled its skills, start a clean chat with the target outside discovery.
 The previous chat may have loaded its `AGENTS.md` or a replacement checker.
 
-Point it at a file, an extracted bundle, a checkout containing several skills,
-or paste the skill text. It returns a per-skill **PASS**, **REVIEW**, **BLOCK**,
-or **INCOMPLETE** with source evidence and coverage limits. A file review covers
-only that file. Supply the folder to include helpers and references. The review
-does not install the target or require the plugin MCP server.
+Pass a file, an extracted bundle, a checkout containing several skills, or the
+skill text. The checker returns **PASS**, **REVIEW**, **BLOCK**, or **INCOMPLETE**
+for each skill, with source evidence and coverage limits. Pass the whole folder
+to include helpers and references; a file review covers only that file. The
+checker does not install the skill or require the plugin MCP server.
 
 ## Read the result
 
-Open the report at the path in the completion summary. Read the source
-locations and validation evidence for each finding. Check the
-`scan.review.excludedPaths` list in `scan-manifest.json` for additional
-exclusions. To find the files selected for discovery, [check the retained
-scope list](#check-a-revision-range-scan-for-missing-files).
+Open the report at the path in the completion summary for each finding's source
+locations and validation evidence. Additional exclusions are recorded in
+`scan-manifest.json` under `scan.review.excludedPaths`. The [retained scope list](#check-a-revision-range-scan-for-missing-files)
+shows which files were selected for discovery.
 
 For new plugin-managed output, set `CODEX_SECURITY_SCAN_ROOT` to override the
 scan directory root. The default is `scans/` under `CODEX_SECURITY_STATE_DIR`,
 which defaults to `$CODEX_HOME/state/plugins/codex-security`. Relative overrides
 resolve from the plugin directory. Existing scans keep their saved paths.
 
-A report with zero findings can still list exclusions or unresolved questions.
-Static triage reports what the source supports. An inconclusive fix verification
-identifies what evidence would resolve the question.
+A report with zero findings may still list exclusions or unresolved questions.
+Static triage explains what the source supports, and inconclusive fix
+verification identifies the missing evidence.
 
 For automation, scan exit codes distinguish these outcomes:
 
@@ -163,8 +162,7 @@ If Codex stops waiting for a Deep Scan in chat, ask it to continue the same
 scan ID. The scan can keep running after the turn ends. If a scan reports an
 error, keep its ID, output directory, and error message.
 
-For terminal scans, inspect an explicit ID so history commands refer to the same
-run:
+For terminal scans, use the scan ID to inspect the same run in each command:
 
 ```bash
 cs scans show SCAN_ID
