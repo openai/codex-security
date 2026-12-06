@@ -20,6 +20,9 @@ permissions:
 
 env:
   CODEX_SECURITY_VERSION: "0.1.30"
+  INVOICE_DESK_MODEL: "gpt-5.6-sol"
+  INVOICE_DESK_EFFORT: "high"
+  INVOICE_DESK_MODE: "standard"
 
 jobs:
   target:
@@ -172,7 +175,7 @@ jobs:
           "$RUNNER_TEMP/codex-security-cli/node_modules/.bin/codex-security" scan . \
             --provider openai --auth api-key \
             --codex 'openai_base_url="https://us.api.openai.com/v1"' \
-            --model gpt-5.6-sol --effort high --mode standard \
+            --model "$INVOICE_DESK_MODEL" --effort "$INVOICE_DESK_EFFORT" --mode "$INVOICE_DESK_MODE" \
             --headless --format json \
             --output-dir "$RUNNER_TEMP/invoice-desk-scan" \
             > "$RUNNER_TEMP/invoice-desk-result.json" || scan_status=$?
