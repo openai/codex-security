@@ -2330,9 +2330,11 @@ def test_reviewed_patch_keeps_a_directory_that_replaced_a_tracked_file(tmp_path:
         verify()
 
 
+@pytest.mark.cross_platform
 def test_git_context_rejects_an_unrelated_configured_worktree(tmp_path: Path) -> None:
     outer = tmp_path / "outer"
-    initialize_git_repository(outer)
+    revision = initialize_git_repository(outer)
+    verify = prepare_reviewed_change(outer, tmp_path, revision=revision)
     target = outer / "target"
     unrelated = tmp_path / "unrelated"
     initialize_git_repository(target)
@@ -2348,6 +2350,10 @@ def test_git_context_rejects_an_unrelated_configured_worktree(tmp_path: Path) ->
     assert not destination.exists()
     with pytest.raises(SystemExit, match="nested Git working tree"):
         workbench_target.copy_git_worktree_files(outer, destination, ())
+    # The target lies within this configured root, so only replay catches the redirect.
+    git_in(target, "config", "core.worktree", outer.as_posix())
+    with pytest.raises(SystemExit, match="nested Git working tree"):
+        verify()
 
 
 @pytest.mark.cross_platform
