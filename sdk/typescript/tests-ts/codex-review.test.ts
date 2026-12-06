@@ -364,14 +364,13 @@ const serviceOutage =
   "Safety policy: request refused because the service timed out";
 const rejected = "Codex rejected the review request.";
 const denied = { httpConnectionFailed: { httpStatusCode: 401 } };
+const policyCodes = ["cyberPolicy", "bioPolicy", "misalignmentPolicyViolation"];
 test.each([
-  [
-    "request code",
-    failedRequest(blocked, "misalignmentPolicyViolation"),
-    blocked,
-  ],
+  ...policyCodes.flatMap((code) => [
+    [`${code} request`, failedRequest(blocked, code), blocked] as const,
+    [`${code} turn`, failedTurn(blocked, code), blocked] as const,
+  ]),
   ["request wording", failedRequest(policyText), policyText],
-  ["turn code", failedTurn(blocked, "cyberPolicy"), blocked],
   ["turn wording", failedTurn(flagged, "other"), flagged],
   ["assistant response", { turns: [[response(refusal), completed]] }, refusal],
   ["content request", failedRequest(contentPolicy, "other"), contentPolicy],
