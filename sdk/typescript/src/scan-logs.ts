@@ -459,12 +459,30 @@ async function* retainedTurnEvents(
     else if (type === "response_item" && payload["role"] === "user")
       input = userText(payload["content"], "input_text");
 
-    if (input !== undefined && prompt === undefined) {
+    if (input !== undefined) {
       // Several user-role setup records can precede the native submitted
       // item. Further input after that item (or a reply) is a steer.
       if (turn?.phase === "active" || turn?.phase === "receipt")
         finish(timestamp);
-      if (!worker && taggedWorkerInput(input)) {
+      if (prompt !== undefined) {
+        if (input !== prompt) {
+          if (turn?.phase === "setup") finish(timestamp);
+          continue;
+        }
+        if (
+          turn?.phase === "waiting" &&
+          inRolloutWindow(timestamp, turn.window)
+        ) {
+          turn.window.startedAt = timestamp;
+          begin(turn, "setup");
+        } else if (!sawStart && inRolloutWindow(timestamp, window)) {
+          // Direct Deep Scan injects one known user item without starting a model turn.
+          match.count++;
+          match.windows.set(undefined, undefined);
+          yield event;
+        }
+        if (turn?.phase === "setup") yield event;
+      } else if (!worker && taggedWorkerInput(input)) {
         // A missing receipt must not permit fallback to a tagged request.
         match.windows.clear();
         return;
@@ -500,20 +518,6 @@ async function* retainedTurnEvents(
       }
       // Never export the submitted worker prompt.
       continue;
-    }
-    if (input !== undefined) {
-      if (input === prompt) {
-        if (turn?.phase === "waiting") {
-          if (inRolloutWindow(timestamp, turn.window))
-            turn.window.startedAt = timestamp;
-          begin(turn, "active");
-        } else if (!sawStart && inRolloutWindow(timestamp, window)) {
-          // Direct Deep Scan injects one known user item without starting a model turn.
-          match.count++;
-          match.windows.set(undefined, undefined);
-          yield event;
-        }
-      } else if (turn?.phase === "active") finish(timestamp);
     }
     if (!turn) continue;
     const output =
