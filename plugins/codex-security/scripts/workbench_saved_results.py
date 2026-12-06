@@ -229,13 +229,13 @@ def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
 
 
 def _recovery_source_digests(
-    db: Any, connection: Any, scan: Any
+    db: Any, connection: Any, scan: Any, *, check_frozen_only: bool = False
 ) -> tuple[dict[str, str], bool, dict[str, str | None]]:
     scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
     retained = _retained_source_state(scan["retained_source_digests_json"])
     frozen_sources = retained.get("sources")
     include_parent = frozen_sources is None
-    if retained.get("sourceTimes") is not None:
+    if not check_frozen_only and retained.get("sourceTimes") is not None:
         _restore_frozen_model_capture(
             scan_dir,
             scan["id"],
@@ -302,6 +302,9 @@ def _recovery_source_digests(
             raise ContractError("checkpoint changed after the scan stopped")
         if not _is_source_order_snapshot(relative):
             source_times.setdefault(relative, observed)
+
+    if check_frozen_only:
+        return recovery_sources, include_parent, checkpoint_heads
 
     snapshot_error = None
     captured_records = {}
@@ -377,10 +380,12 @@ def scan_results_recovery_needed(db: Any, connection: Any, scan: Any) -> bool:
         prepared = _prepare_scan_finalization(
             scan_dir,
             expected_coverage_mode=db.expected_coverage_mode(scan),
-            render_sealed_report=False,
         )
         db.verify_manifest_binding(scan, prepared.manifest)
-        return prepared.was_sealed
+        if not prepared.was_sealed:
+            return False
+        _recovery_source_digests(db, connection, scan, check_frozen_only=True)
+        return True
     except (ContractError, OSError, SystemExit, ValueError):
         return False
 

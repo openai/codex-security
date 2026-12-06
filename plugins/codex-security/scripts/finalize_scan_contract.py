@@ -3084,7 +3084,6 @@ def _prepare_scan_finalization(
     allow_missing_writeups: bool = False,
     draft_documents: tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None = None,
     finding_scope: list[tuple[str, bool]] | None = None,
-    render_sealed_report: bool = True,
 ) -> PreparedScanFinalization:
     """Prepare validated documents and warnings without writing any output files."""
 
@@ -3229,11 +3228,8 @@ def _prepare_scan_finalization(
         _validate_sealed_coverage_receipts(scan, coverage)
         _validate_manifest(manifest)
         validate_against_schema(manifest, schema_dir / "scan-manifest.schema.json")
-        report_markdown_bytes = (
-            _generate_report_projection(manifest, findings, coverage)
-            if render_sealed_report
-            else None
-        )
+        # Readers only need the validated seal. Render its derived report at publication.
+        report_markdown_bytes = None
         _validate_scan_local_output_path(scan_dir, scan_dir / "report.md", "report.md")
     else:
         findings_bytes = _contract_json_bytes("findings.json", findings)
