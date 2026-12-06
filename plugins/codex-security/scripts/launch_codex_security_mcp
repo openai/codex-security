@@ -64,23 +64,20 @@ if [ -n "${CODEX_MCP_NODE_PATH:-}" ] && [ -x "$CODEX_MCP_NODE_PATH" ]; then
 fi
 
 first_node=
-can_load_native() {
+select_node() {
   selected_node=$1
   if [ -z "$first_node" ]; then
     first_node=$1
   fi
-  # Database helpers need SQLite. On macOS, library validation can also
-  # prevent a managed runtime from loading the plugin's addon.
+  # Database helpers need SQLite.
   # Capture output without opening a writable file for read-only callers.
-  if _native_probe_output=$("$1" -e '
+  if _sqlite_probe_output=$("$1" -e '
     if (process.platform === "linux") {
       try { require("node:sqlite"); } catch { process.exitCode = 78; }
     } else if (process.platform === "darwin") {
       require("node:sqlite");
-      require(require("node:path").join(process.argv[1], "native",
-        `${process.platform}-${process.arch}`, "unix.node"));
     }
-  ' "$launcher_dir/../mcp" </dev/null 2>&1); then
+  ' </dev/null 2>&1); then
     return 0
   elif [ "$?" -ne 78 ]; then
     return 1
@@ -96,7 +93,7 @@ can_load_native() {
       esac
     fi
     if [ -x "$system_candidate" ] &&
-      _native_probe_output=$("$system_candidate" -e 'require("node:sqlite")' </dev/null 2>&1); then
+      _sqlite_probe_output=$("$system_candidate" -e 'require("node:sqlite")' </dev/null 2>&1); then
       selected_node=$system_candidate
       break
     fi
@@ -110,7 +107,7 @@ for candidate in \
   "$codex_resources/cua_node/bin/node" \
   "$cache_root/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node"
 do
-  if [ -n "$candidate" ] && [ -x "$candidate" ] && can_load_native "$candidate"; then
+  if [ -n "$candidate" ] && [ -x "$candidate" ] && select_node "$candidate"; then
     launch_node "$selected_node" "$@"
   fi
 done
@@ -123,7 +120,7 @@ fi
 while [ -n "$remaining_path" ]; do
   path_entry=${remaining_path%%:*}
   node_path=${path_entry:-.}/node
-  if [ -x "$node_path" ] && can_load_native "$node_path"; then
+  if [ -x "$node_path" ] && select_node "$node_path"; then
     launch_node "$selected_node" "$@"
   fi
   case "$remaining_path" in
@@ -133,7 +130,7 @@ while [ -n "$remaining_path" ]; do
 done
 
 if [ -n "$first_node" ]; then
-  # Helpers that do not use the addon can still run with the original default.
+  # Helpers that do not use SQLite can still run with the original default.
   launch_node "$first_node" "$@"
 fi
 
