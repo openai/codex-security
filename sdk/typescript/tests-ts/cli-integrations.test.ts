@@ -282,8 +282,9 @@ describe("integration command dispatch", () => {
     const executable = String.raw`C:\Program Files\tool's "server".exe`;
     const existingExecutable = join(temp.path, "répertoire server.exe");
     const parentExecutable = join("..", "répertoire server.exe");
-    const localExecutable = "." + sep + "server with spaces.exe";
-    await writeFile(join(project, localExecutable), "");
+    const relativeExecutable = join("tools", "server with spaces.exe");
+    await mkdir(join(project, "tools"));
+    await writeFile(join(project, relativeExecutable), "");
     await writeFile(existingExecutable, "", { mode: 0o700 });
     const args = ["--mcp", "", "two words", "--json", "one=two"];
     for (const [launcher, expected] of [
@@ -304,18 +305,14 @@ describe("integration command dispatch", () => {
           args: [String.raw`C:\tools\server.js`, "--label=two words", "--mcp"],
         },
       ],
-      [
-        [`--command=${existingExecutable}`],
-        { command: existingExecutable, args: [] },
-      ],
-      [
-        [`--command=${localExecutable}`],
-        { command: localExecutable, args: [] },
-      ],
-      [
-        [`--command=${parentExecutable}`],
-        { command: parentExecutable, args: [] },
-      ],
+      ...[
+        existingExecutable,
+        parentExecutable,
+        "." + sep + relativeExecutable,
+        relativeExecutable,
+      ].map(
+        (command) => [[`--command=${command}`], { command, args: [] }] as const,
+      ),
       [
         [String.raw`--command=.\"server with spaces.exe" --label "two words"`],
         {

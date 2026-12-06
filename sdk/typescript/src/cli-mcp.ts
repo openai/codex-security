@@ -9,7 +9,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { splitCommand } from "./command-words.js";
 import { isRecord } from "./record.js";
 import { isWithin } from "./trusted-executable.js";
@@ -58,9 +58,9 @@ function mcpServerConfig(
   // a command line and can be followed by positional arguments or flags.
   const isPath = /^(?:\/|~(?:\/|$)|\.{1,2}\/|[A-Za-z]:[\\/]|\\\\)/u.test(value);
   const argsAt = isPath ? value.search(/\s/u) : 0;
-  const windowsRelative =
-    process.platform === "win32" && /^\.{1,2}\\/u.test(value);
-  if (argsAt === -1 || ((isPath || windowsRelative) && existsSync(value)))
+  const firstWord = value.split(/\s/u, 1)[0]!;
+  const hasPath = isPath || basename(firstWord) !== firstWord;
+  if (argsAt === -1 || (hasPath && existsSync(value)))
     return { command: value, args: [] };
   const words = value.slice(argsAt).trim();
   // Quotes group launcher words. Keep backslashes literal, including in
