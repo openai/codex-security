@@ -244,9 +244,9 @@ def archive_scan(
             scan_dir.rename(archived_scan_dir)
             moved = True
             if os.name == "nt":
-                from windows_scan_local_files import create_directory_with_same_dacl
+                from windows_scan_local_files import create_windows_output_directory
 
-                create_directory_with_same_dacl(scan_dir, archived_scan_dir)
+                create_windows_output_directory(scan_dir)
             else:
                 scan_dir.mkdir(mode=0o700)
                 scan_dir.chmod(0o700)
@@ -429,7 +429,6 @@ def insert_running_scan(
     source_scopes: dict[str, Any],
     target_root: Path,
     target_summary: str | None,
-    scope_file_count: int | None,
     timestamp: str,
     handoff_status: str = "pending",
     model: str | None = None,
@@ -502,11 +501,11 @@ def insert_running_scan(
     connection.execute(
         """
         INSERT INTO scan_progress (
-            scan_id, scope_file_count, review_items_total, review_items_completed,
+            scan_id, review_items_total, review_items_completed,
             reportable_findings_count, updated_at
-        ) VALUES (?, ?, 0, 0, 0, ?)
+        ) VALUES (?, 0, 0, 0, ?)
         """,
-        (scan_id, scope_file_count, timestamp),
+        (scan_id, timestamp),
     )
     connection.execute(
         "UPDATE workspaces SET active_scan_id = ?, updated_at = ? WHERE id = ?",

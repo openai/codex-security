@@ -179,21 +179,23 @@ describe("CodexSecurity preflight configuration", () => {
           client.preflight(repository, { mode }),
         ).resolves.toMatchObject({
           mode,
-          model: explicitRoot ? "gpt-5.6-terra" : "gpt-6.1-sol",
-          reasoningEffort: explicitRoot ? "low" : "high",
+          model: explicitRoot ? "gpt-5.6-terra" : "gpt-5.6-sol",
+          reasoningEffort: explicitRoot ? "low" : "xhigh",
         });
       }
     },
   );
 
-  test.each([
+  for (const [mode, model, region = "us-east-2"] of [
     ["standard", "openai.gpt-daybreak-blue-5.6-sol"],
     ["deep", "openai.gpt-daybreak-blue-5.6-sol"],
     ["standard", "openai.gpt-5.6-cyber"],
     ["deep", "openai.gpt-5.6-cyber"],
-  ] as const)(
-    "accepts a cost limit for a %s Bedrock %s scan without starting inference",
-    async (mode, model) => {
+    ["standard", "openai.gpt-daybreak-blue-6-sol", "us-east-1"],
+    ["deep", "openai.gpt-daybreak-blue-6-luna", "us-east-1"],
+    ["deep", "openai.gpt-6-cyber", "us-east-1"],
+  ] as const) {
+    test(`accepts a cost limit for a ${mode} Bedrock ${model} scan in ${region} without starting inference`, async () => {
       const root = await temporaryDirectory();
       const repository = join(root, "repository");
       await mkdir(repository);
@@ -207,7 +209,7 @@ describe("CodexSecurity preflight configuration", () => {
         {
           environment: {
             AWS_PROFILE: "synthetic-bedrock-profile",
-            AWS_REGION: "us-east-2",
+            AWS_REGION: region,
             CODEX_SECURITY_STATE_DIR: join(root, "state"),
           },
           prepareRuntime: async () => {
@@ -228,8 +230,8 @@ describe("CodexSecurity preflight configuration", () => {
           verified: false,
         },
       });
-    },
-  );
+    });
+  }
 
   test("separates writable scans from read-only policy permissions", () => {
     const original = {
