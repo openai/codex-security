@@ -181,13 +181,14 @@ function retryAfterMs(response: Response): number | undefined {
 // Bound only the remote diagnostic; successful vendor findings use the normal parser.
 const HTTP_ERROR_DETAIL_BYTES = 64 * 1024;
 
-async function scannerHttpError(
+export async function scannerHttpError(
+  method: "GET" | "POST",
   url: URL,
   response: Response,
   signal?: AbortSignal,
 ) {
   const retry = response.headers.get("retry-after");
-  const status = `GET ${url.origin}${url.pathname} failed (HTTP ${response.status})${retry ? `; Retry-After: ${retry}` : ""}`;
+  const status = `${method} ${url.origin}${url.pathname} failed (HTTP ${response.status})${retry ? `; Retry-After: ${retry}` : ""}`;
   const reader = response.body?.getReader();
   if (!reader) return new CodexSecurityError(`${status}.`);
   const decoder = new TextDecoder();
@@ -255,7 +256,8 @@ export function hostedScannerHttp(
       signal?.throwIfAborted();
       response = await get();
     }
-    if (!response.ok) throw await scannerHttpError(url, response, signal);
+    if (!response.ok)
+      throw await scannerHttpError("GET", url, response, signal);
     return parseHostedScannerJson(
       new TextDecoder("utf-8", { fatal: true }).decode(
         await response.arrayBuffer(),

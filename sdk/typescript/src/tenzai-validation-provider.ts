@@ -3,6 +3,7 @@ import { readFile, realpath, rm } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import { scannerHttpError } from "./hosted-scanner-http.js";
 import { commandGitProtectionRoots } from "./local-git-metadata.js";
 import type { Finding } from "./models.js";
 import { withPublicationLock, writeAtomicJson } from "./publication-state.js";
@@ -207,7 +208,8 @@ function connect(options: TenzaiValidationOptions, signal: AbortSignal) {
     async call(path: string, body?: TenzaiLeadRequest): Promise<unknown> {
       signal.throwIfAborted();
       const method = body ? "POST" : "GET";
-      const response = await request(new URL(path, origin), {
+      const url = new URL(path, origin);
+      const response = await request(url, {
         method,
         headers: {
           authorization,
@@ -218,11 +220,11 @@ function connect(options: TenzaiValidationOptions, signal: AbortSignal) {
         redirect: "error",
         signal,
       });
-      if (!response.ok)
-        throw new HttpError(
-          response.status,
-          `Tenzai ${method} ${path} failed (HTTP ${response.status}): ${await response.text()}`,
-        );
+      if (!response.ok) {
+        // Keep the status for receipt recovery even if the diagnostic stream is aborted.
+        const error = await scannerHttpError(method, url, response);
+        throw new HttpError(response.status, `Tenzai ${error.message}`);
+      }
       return response.json();
     },
   };

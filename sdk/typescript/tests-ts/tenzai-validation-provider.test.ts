@@ -402,6 +402,31 @@ test("a rejected test start is reported per finding with Tenzai's answer", async
   expect(service.tests.size).toBe(0);
 });
 
+test("a rejected POST with a broken diagnostic stream can be retried", async () => {
+  const service = tenzai();
+  let reject = true;
+  const { provider: adapter, context } = await provider(service, {
+    fetch: async (url, init) => {
+      if (reject && init.method === "POST") {
+        reject = false;
+        const body = new ReadableStream({
+          start(controller) {
+            controller.error(new Error("stream interrupted"));
+          },
+        });
+        return new Response(body, { status: 403 });
+      }
+      return service.fetch(url, init);
+    },
+  });
+  const first = await adapter.validate(finding(), context);
+  const second = await adapter.validate(finding(), context);
+  expect(second.disposition).toBe("reportable");
+  expect(first.unavailable).toContain("HTTP 403");
+  expect(first.unavailable).toContain("stream interrupted");
+  expect(started(service)).toHaveLength(1);
+});
+
 test("a finding without an identity starts no test", async () => {
   const service = tenzai();
   const { provider: tenzaiProvider, context } = await provider(service);
