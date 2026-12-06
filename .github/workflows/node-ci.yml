@@ -187,11 +187,12 @@ jobs:
         run: |
           tar -xzf dist/*.tgz --strip-components=1 -C sdk/typescript package/_bundled_plugin
           python3 -I -m compileall -q --invalidation-mode checked-hash sdk/typescript/_bundled_plugin/scripts
-      - name: Set up Linux test tools and sandbox
+      - name: Set up the Ubuntu sandbox
         if: matrix.os == 'ubuntu-latest'
-        run: |
-          bash github-action/scripts/setup-ubuntu-sandbox.sh
-          .github/scripts/install-ripgrep.sh
+        run: bash github-action/scripts/setup-ubuntu-sandbox.sh
+      - name: Install ripgrep
+        if: matrix.os == 'ubuntu-latest'
+        run: .github/scripts/install-ripgrep.sh
       - name: Warm campaign executable lookup
         if: matrix.os == 'ubuntu-latest'
         working-directory: sdk/typescript
