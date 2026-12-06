@@ -287,3 +287,17 @@ test("rejects contradictory scores in saved runs and exported baselines", () => 
   attempt.report.passed = true;
   assert.throws(() => validateReleaseBaseline(snapshot), /passing/i);
 });
+
+test("literal expected CWE changes follow the grader when comparing saved scores", () => {
+  const edited = createFixture();
+  const entry = edited.positives[0]!;
+  entry.cwes = entry.cwes.map((cwe) => cwe.toLowerCase());
+  const result = compareBaselines(
+    createReleaseBaseline(saved(fixture)),
+    createReleaseBaseline(
+      saved(edited, [completed(edited, fixture.positives)]),
+    ),
+  );
+  assert.deepEqual(result.corpus.positives.changed, [entry.id]);
+  assert.deepEqual(result.arms.baseline.flags.regressedCases, []);
+});

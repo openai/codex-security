@@ -14,7 +14,7 @@ import {
   mapFields,
   mean,
   sumKnown,
-  summarizeUsage,
+  summarizeAttempts,
   usageFields,
   variants,
 } from "./summary.mts";
@@ -92,14 +92,16 @@ function corpusCases(entries: BaselineCase[], source: Snapshot) {
         endLine >= line,
       `Invalid case span: ${id}`,
     );
-    const accepted = [...new Set(cwes.map((cwe) => cwe.trim().toUpperCase()))];
-    check(!!accepted.length && !accepted.includes(""), `Missing CWE: ${id}`);
+    check(
+      cwes.length > 0 && cwes.every((cwe) => !!cwe.trim()),
+      `Missing CWE: ${id}`,
+    );
     return {
       id,
       path,
       line,
       ...(endLine > line ? { endLine } : {}),
-      cwes: accepted,
+      cwes: [...new Set(cwes)].sort(),
       fileSha256,
     };
   });
@@ -418,8 +420,7 @@ function diffEntries<T>(before: Map<string, T>, after: Map<string, T>) {
 }
 
 function diffCorpus(base: ReleaseBaseline, cand: ReleaseBaseline) {
-  const byId = (cases: BaselineCase[]) =>
-    new Map(cases.map((c) => [c.id, { ...c, cwes: new Set(c.cwes) }]));
+  const byId = (cases: BaselineCase[]) => new Map(cases.map((c) => [c.id, c]));
   const files = (s: Snapshot) =>
     new Map(
       Object.keys(s)
@@ -520,7 +521,8 @@ function summarizeArm(
   const adjudicationRequiredRuns = reports.filter(
     (r) => r.needsAdjudication,
   ).length;
-  const { missingUsageRuns, ...totals } = summarizeUsage(attempts);
+  const { usage, ...attemptStats } = summarizeAttempts(attempts, completed);
+  const { missingUsageRuns, ...totals } = usage;
   return {
     caseRate(id: string) {
       const foundRuns = found.get(id) ?? 0;
@@ -542,11 +544,8 @@ function summarizeArm(
     },
     summary: {
       configured,
-      attempted: attempts.length,
-      completed,
-      failed: failures.length,
+      ...attemptStats,
       missing: configured - attempts.length,
-      successRate: rate(completed, attempts.length),
       completionRate: completed / configured,
       failures,
       comparableRecall: shared.score,
@@ -570,7 +569,6 @@ function summarizeArm(
       meanEvidenceErrors: rate(evidenceErrors, completed),
       adjudicationRequiredRuns,
       adjudicationRate: rate(adjudicationRequiredRuns, completed),
-      meanElapsedMs: mean(attempts.map((r) => r.elapsedMs)),
       meanCompletedElapsedMs: mean(finished.map((r) => r.elapsedMs)),
       usage: {
         totals,

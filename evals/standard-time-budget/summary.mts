@@ -48,7 +48,7 @@ export function sumKnown(values: (number | null)[]) {
     : null;
 }
 
-export function summarizeUsage(records: Pick<RunRecord, "usage">[]) {
+function summarizeUsage(records: Pick<RunRecord, "usage">[]) {
   return {
     ...mapFields(usageFields, (field) =>
       sumKnown(records.map((record) => usageValue(record, field))),
@@ -57,6 +57,20 @@ export function summarizeUsage(records: Pick<RunRecord, "usage">[]) {
     missingUsageRuns: records.filter((record) =>
       usageFields.some((field) => usageValue(record, field) === null),
     ).length,
+  };
+}
+
+export function summarizeAttempts(
+  records: Pick<RunRecord, "elapsedMs" | "usage">[],
+  completed: number,
+) {
+  return {
+    attempted: records.length,
+    completed,
+    failed: records.length - completed,
+    successRate: records.length ? completed / records.length : null,
+    meanElapsedMs: mean(records.map((record) => record.elapsedMs)),
+    usage: summarizeUsage(records),
   };
 }
 
@@ -69,11 +83,7 @@ function summarizeArm(records: RunRecord[]) {
       ? completed.reduce((total, record) => total + getValue(record.report), 0)
       : null;
   return {
-    attempted: records.length,
-    completed: completed.length,
-    failed: records.length - completed.length,
-    successRate: records.length ? completed.length / records.length : null,
-    meanElapsedMs: mean(records.map((record) => record.elapsedMs)),
+    ...summarizeAttempts(records, completed.length),
     meanRecall: mean(completed.map((record) => record.report.recall)),
     foundCount: qualityCount((report) => report.foundCount),
     expectedCount: qualityCount((report) => report.expectedCount),
@@ -82,7 +92,6 @@ function summarizeArm(records: RunRecord[]) {
       (report) => report.unmatchedFindings.length,
     ),
     evidenceErrors: qualityCount((report) => report.evidenceErrors.length),
-    usage: summarizeUsage(records),
   };
 }
 
