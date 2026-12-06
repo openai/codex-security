@@ -36,8 +36,12 @@ deployment. The detailed answer key is in `expected-findings.json`.
 
 `test_aws_adapters.py` also checks the Lambda entry points and confirms the
 deployment archives exclude the answer key. These tests do not create AWS
-resources. If the test environment disallows loopback sockets, run the adapter,
-query, request-handler, and inventory cases separately.
+resources. If the test environment disallows loopback sockets, the Lambda adapter
+exercises the same routes and queries. From the sample root, run
+
+```bash
+python3 -m unittest qa.test_aws_adapters qa.test_scenarios.DeploymentInventoryScenario
+```
 
 To score a real scan, record the scanner version, input revision, scan status,
 source scope, findings, proof artifacts, patches, test output, and review/merge
