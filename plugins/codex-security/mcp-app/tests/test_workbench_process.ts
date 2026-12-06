@@ -1,9 +1,17 @@
 import { fixturePython } from "./support/python.ts";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
@@ -22,6 +30,9 @@ async function fixture(t: TestContext, python = fixturePython) {
   const root = await temporaryDirectory("workbench-process-", true);
   t.after(() => rm(root, { recursive: true, force: true }));
   const env = {
+    CODEX_HOME: process.env.CODEX_HOME,
+    CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH:
+      process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH,
     CODEX_SECURITY_PYTHON_COMMAND: process.env.CODEX_SECURITY_PYTHON_COMMAND,
     CODEX_SECURITY_STATE_DIR: process.env.CODEX_SECURITY_STATE_DIR,
     CODEX_MCP_NODE_PATH: process.env.CODEX_MCP_NODE_PATH,
@@ -284,4 +295,71 @@ await test("large saved context retains cancellation results and diagnostics", a
       return true;
     },
   );
+});
+
+await test("native scan starts record the MCP host's selected instruction bundle", async (t) => {
+  const root = await fixture(t);
+  const state = path.join(root, "state");
+  const target = path.join(root, "target");
+  const scanRoot = path.join(root, "scans");
+  const pluginRoot = path.join(root, "plugin");
+  await mkdir(path.join(pluginRoot, "skills"), { recursive: true });
+  await mkdir(path.join(pluginRoot, "references"));
+  const instructions = "Synthetic scan instructions.\n";
+  await writeFile(path.join(pluginRoot, "references/audit.md"), instructions);
+  await symlink(
+    path.resolve(import.meta.dirname, "../../scripts"),
+    path.join(pluginRoot, "scripts"),
+    "junction",
+  );
+  process.env.CODEX_HOME = path.join(root, "home");
+  process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = path.join(
+    root,
+    "config.toml",
+  );
+  const runWorkbench = await workbench(pluginRoot);
+  await mkdir(target);
+  await writeFile(path.join(target, "example.py"), "value = 1");
+  const workspaceId = randomUUID();
+  await runWorkbench(workbenchArgs("create-workspace", { workspaceId }));
+  await runWorkbench(
+    workbenchArgs("save-workspace", {
+      workspaceId,
+      targetPath: target,
+      scope: ".",
+      mode: "standard",
+    }),
+  );
+  await runWorkbench(workbenchArgs("start-scan", { workspaceId, scanRoot }));
+  for (const command of [
+    "start-prompt-only-scan",
+    "start-headless-standard-scan",
+    "begin-deep-scan",
+  ]) {
+    await runWorkbench(
+      workbenchArgs(command, {
+        targetPath: target,
+        threadId: randomUUID(),
+        scope: ".",
+        scanRoot,
+        mode: command === "start-prompt-only-scan" ? "standard" : undefined,
+      }),
+    );
+  }
+  const db = new DatabaseSync(path.join(state, "workbench.sqlite3"), {
+    readOnly: true,
+  });
+  try {
+    const rows = db.prepare("SELECT instruction_digest FROM scans").all();
+    const expected = createHash("sha256")
+      .update("references/audit.md\0")
+      .update(createHash("sha256").update(instructions).digest())
+      .digest("hex");
+    assert.deepEqual(
+      rows.map((row) => row.instruction_digest),
+      Array(4).fill(`sha256:${expected}`),
+    );
+  } finally {
+    db.close();
+  }
 });

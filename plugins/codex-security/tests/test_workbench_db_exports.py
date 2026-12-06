@@ -865,7 +865,9 @@ def test_csv_export_preserves_a_sealed_export(tmp_path: Path, workbench_api) -> 
     with workbench_transaction(state_dir) as connection:
         connection.row_factory = sqlite3.Row
         scan = workbench_api["require_scan"](connection, scan_id)
-        binding = workbench_api["workbench_completion_binding"](scan, workbench_api["now"]())
+        binding = workbench_api["workbench_completion_binding"](
+            connection, scan, workbench_api["now"]()
+        )
     manifest, _, _ = workbench_api["finalize_scan"](scan_dir, completion_binding=binding)
     csv_path = scan_dir / "exports" / "findings.csv"
     sealed_csv = b"original,sealed,export\n"
@@ -1054,7 +1056,7 @@ def test_deep_draft_recovery_follows_interrupted_admissions_and_reselected_input
     with workbench_transaction(state) as db:
         db.row_factory = sqlite3.Row
         scan = workbench_api["require_scan"](db, scan_id)
-        binding = workbench_api["workbench_completion_binding"](scan, workbench_api["now"]())
+        binding = workbench_api["workbench_completion_binding"](db, scan, workbench_api["now"]())
 
     def check(expected):
         warnings = []

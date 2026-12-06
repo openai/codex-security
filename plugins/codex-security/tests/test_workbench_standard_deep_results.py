@@ -2725,3 +2725,55 @@ def test_interrupted_worker_reopening_preserves_candidate_identity(
     workers = [saved_discovery_worker(output, "worker", 1)]
     coverage = replayed_review(tmp_path, REVIEW_SCAN, workers)[2]
     assert all(row in coverage["deferred"] for row in pending["coverage"]["deferred"])
+
+
+def test_recovery_checks_instruction_digests_after_stopped_seal_write(accepted_scan):
+    state, codex_home, _, folder, scan_id, _, result = accepted_scan
+    # Crash after replacing the files but before recording the accepted digest.
+    crash = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import os, workbench_db as db; db._WORKBENCH_DB_CONTEXT.published_manifest_digest = lambda *_: os._exit(73); db.main()",
+            "fail-deep-scan",
+            "--scan-id",
+            scan_id,
+            "--message",
+            "Stopped",
+        ],
+        cwd=scripts_dir,
+        env={**os.environ, "CODEX_SECURITY_STATE_DIR": str(state), "CODEX_HOME": str(codex_home)},
+    )
+    assert crash.returncode == 73
+    path = folder / "scan-manifest.json"
+    original = path.read_bytes()
+    manifest = json.loads(original)
+    assert manifest["scan"]["status"] == "failed"
+    assert result.relative_to(folder).as_posix() in manifest["scan"]["preservedSources"]
+    with workbench_transaction(state) as db:
+        assert db.execute(
+            "SELECT seal_manifest_digest FROM scans WHERE id = ?", (scan_id,)
+        ).fetchone() == (None,)
+
+    producer = manifest["scan"]["producer"]
+    assert "instructionDigests" not in producer  # The worker did not report a measurement.
+    producer["instructionDigests"] = ["sha256:" + "f" * 64]
+    changed = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
+    path.write_bytes(changed)
+    env = {"CODEX_HOME": str(codex_home)}
+    for command, args in [
+        ("preserve-scan-results", ("--thread-id", "standard-worker-thread")),
+        ("recover-scan-results", ()),
+    ]:
+        rejected = scan_command(state, command, scan_id, *args, environment=env, check=False)
+        assert rejected["returncode"] != 0
+        assert "instructionDigests" in rejected["stderr"]
+        assert path.read_bytes() == changed
+
+    path.write_bytes(original)
+    preserve_scan_results(state, scan_id, "standard-worker-thread", environment=env)
+    assert path.read_bytes() == original
+    with workbench_transaction(state) as db:
+        assert db.execute(
+            "SELECT seal_manifest_digest FROM scans WHERE id = ?", (scan_id,)
+        ).fetchone() == ("sha256:" + hashlib.sha256(original).hexdigest(),)

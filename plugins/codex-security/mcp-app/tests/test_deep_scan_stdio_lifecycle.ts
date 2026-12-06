@@ -548,6 +548,10 @@ lifecycle(
       ),
       after,
     );
+    const measurements = (await fixture.helpers()).filter(
+      (call) => call.command === "measure-deep-scan-instructions",
+    );
+    assert.equal(measurements.length, 2);
     const { instructions } = replay.result.structuredContent;
     assert.match(
       instructions,

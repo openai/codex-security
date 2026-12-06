@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sqlite3
@@ -1832,3 +1833,73 @@ def test_saturated_run_without_manifest_can_be_marked_failed_or_interrupted(
     assert scan["progress"]["independentReviews"]["consolidating"] is False
     assert scan["failureMessage"] == terminal["error"]
     assert scan["logCompletedAt"] == terminal["completedAt"]
+
+
+def test_deep_worker_keeps_bundle_selected_by_its_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deep = start_target_scan(tmp_path, config="[deep_scan]\nworkers = 2\nmax_discovery_runs = 3\n")
+    plugin = tmp_path / "plugin"
+    (plugin / "skills").mkdir(parents=True)
+    (plugin / "references").mkdir()
+    reference = plugin / "references/core-scan.md"
+    roles = {"discovery": hashlib.sha256(b"discovery").hexdigest()}
+
+    def measure(text: str) -> str:
+        reference.write_text(text)
+        return run_workbench(
+            deep.state_dir,
+            "measure-deep-scan-instructions",
+            input_text=json.dumps({"pluginRoot": str(plugin), "roleDigests": roles}),
+        )["instructionDigest"]
+
+    first = deep.claim()
+    generation = first["deepScan"]["coordinatorGeneration"]
+    marker = "_CODEX_SECURITY_WORKER_INSTRUCTION_DIGEST"
+    initial = measure("first")
+    monkeypatch.setenv(marker, initial)
+    known = deep.dispatch_discovery_worker(
+        name="known", succeed=False, coordinator_generation=generation
+    )
+    monkeypatch.delenv(marker)
+    unknown = deep.dispatch_discovery_worker(
+        name="unknown", succeed=False, coordinator_generation=generation
+    )
+
+    updated = measure("updated")
+    assert initial != updated
+    monkeypatch.setenv(marker, updated)
+    for worker in (known, unknown):
+        deep.upsert_worker(worker, coordinator_generation=generation)
+        worker.result.write_text("{}\n")
+        deep.upsert_worker(
+            worker,
+            status="succeeded",
+            result_path=worker.result,
+            coordinator_generation=generation,
+        )
+
+    observer = deep.claim()
+    assert observer["coordinatorDisposition"] == "observing"
+    deep.expire()
+    replacement = deep.claim()
+    assert replacement["coordinatorDisposition"] == "adopted"
+    stale = deep.upsert_worker(
+        known,
+        status="succeeded",
+        result_path=known.result,
+        coordinator_generation=generation,
+        check=False,
+    )
+    assert stale["returncode"] != 0 and "newer generation" in stale["stderr"]
+    generation = replacement["deepScan"]["coordinatorGeneration"]
+    new_worker = deep.dispatch_discovery_worker(
+        name="replacement", coordinator_generation=generation
+    )
+    with deep.db() as connection:
+        digests = dict(connection.execute("SELECT id, instruction_digest FROM deep_scan_workers"))
+    assert digests == {
+        known.id: initial,
+        unknown.id: None,
+        new_worker.id: updated,
+    }
