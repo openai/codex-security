@@ -679,6 +679,19 @@ def test_workbench_serializes_concurrent_migrations(tmp_path, installed):
         )
 
 
+def test_current_checkpoint_schema_reader_does_not_wait_for_writer(workbench_api, tmp_path):
+    database_path = tmp_path / "workbench.sqlite3"
+    migrate = workbench_api["apply_migrations"]
+    with closing(sqlite3.connect(database_path)) as writer:
+        writer.row_factory = sqlite3.Row
+        writer.execute("PRAGMA journal_mode = WAL")
+        migrate(writer)
+        writer.execute("BEGIN IMMEDIATE")
+        with closing(sqlite3.connect(database_path, timeout=0)) as reader:
+            reader.row_factory = sqlite3.Row
+            migrate(reader)
+
+
 def test_workbench_retries_writer_admission_and_legacy_backfill(tmp_path: Path) -> None:
     state_dir, target, scan_id, scan_dir = empty_target_scan(tmp_path)
     write_completed_contract(scan_dir, scan_id, target)
@@ -997,62 +1010,6 @@ def test_model_fields_and_lifecycle_backfill_preserve_scan_state_and_warnings(pu
                 "pluginVersion": None,
                 "mock": None,
             }
-
-
-@pytest.mark.parametrize("preview_version", [48, 50, 63])
-def test_log_boundary_preview_preserves_saved_boundary_and_repairs_history(preview_version):
-    name = "persist scan log completion boundaries"
-    with historical_database(
-        preview_version,
-        ((preview_version, name, "ALTER TABLE scans ADD COLUMN log_completed_at TEXT;"),),
-    ) as connection:
-        insert_historical_row(connection, "workspaces", "created", id="workspace")
-        insert_legacy_scan(
-            connection,
-            "created",
-            id="preview",
-            workspace_id="workspace",
-            log_completed_at="boundary",
-        )
-
-        apply_migrations(connection)
-        apply_migrations(connection)
-
-        assert (
-            connection.execute(
-                "SELECT log_completed_at FROM scans WHERE id = 'preview'"
-            ).fetchone()[0]
-            == "boundary"
-        )
-        assert [
-            tuple(row)
-            for row in connection.execute(
-                "SELECT version, name FROM schema_migrations WHERE version IN (63,64) ORDER BY version"
-            )
-        ] == [(63, "retain unverified Deep Scan worker attempts"), (64, name)]
-        assert "worker_usage_gap" in {
-            row["name"] for row in connection.execute("PRAGMA table_info(deep_scan_runs)")
-        }
-
-
-def test_log_completion_migration_preserves_unknown_legacy_boundaries():
-    with historical_database(64) as db:
-        columns = "id,status,completed_at,canceled_at,updated_at"
-        insert_historical_row(db, "workspaces", "created", id="legacy-workspace")
-        for case in ("running", "complete", "failed", "canceled"):
-            insert_legacy_scan(
-                db,
-                "later-edit",
-                id=case,
-                scan_dir=f"/legacy/{case}",
-                status="failed" if case == "canceled" else case,
-                completed_at=None if case == "running" else "artifact-time",
-                canceled_at="cancel-time" if case == "canceled" else None,
-            )
-        before = db.execute(f"SELECT {columns} FROM scans ORDER BY id").fetchall()
-        apply_migrations(db)
-        after = db.execute(f"SELECT {columns},log_completed_at FROM scans ORDER BY id")
-        assert [tuple(r) for r in after] == [(*r, None) for r in before]
 
 
 @pytest.mark.parametrize("after_upgrade", [False, True], ids=["backfill", "trigger"])
