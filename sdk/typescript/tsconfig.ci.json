@@ -1,9 +1,6 @@
 {
   "extends": "./tsconfig.json",
-  "include": [
-    "../../.github/scripts/*.mts",
-    "../../plugins/codex-security/native/*.mts"
-  ],
+  "include": ["../../.github/scripts/*.mts"],
   "compilerOptions": {
     "rootDir": "../..",
     "noEmit": false,

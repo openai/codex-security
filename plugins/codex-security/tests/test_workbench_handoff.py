@@ -2,157 +2,99 @@
 
 from __future__ import annotations
 
-import sqlite3
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 
 import pytest
 from workbench_test_support import (
     attach_continuation,
     cancel_scan,
-    create_saved_workspace,
-    create_workspace,
     empty_target_paths,
     get_scan,
     mark_handoff_delivered,
-    run_workbench,
-    save_workspace,
+    reject,
     scan_claim_command,
     scan_command,
-    start_scan_command,
+    start_pending_scan,
     update_progress,
+    workbench_transaction,
 )
 
 
+def new_claim(state, scan_id):
+    token = str(uuid.uuid4())
+    scan_claim_command(state, "claim-handoff-delivery", scan_id, token)
+    return token
+
+
 @pytest.mark.parametrize("mode", ("standard", "deep"))
-def test_running_scan_context_is_owned_by_attached_continuation(tmp_path: Path, mode: str) -> None:
-    state_dir, target = empty_target_paths(tmp_path)
-    original_thread_id = "original-thread"
-    continuation_thread_id = "continuation-thread"
-    saved = create_saved_workspace(state_dir, target, thread_id=original_thread_id, mode=mode)
-    started = start_scan_command(state_dir, str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    claim_token = str(uuid.uuid4())
-    scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, claim_token)
-    attach_continuation(state_dir, scan_id, claim_token, continuation_thread_id)
-
-    updated_context = "Prioritize password-reset token validation."
-    updated = scan_command(
-        state_dir,
-        "update-scan-context",
-        scan_id,
-        "--thread-id",
-        continuation_thread_id,
-        "--claim-token",
-        claim_token,
-        "--user-context",
-        updated_context,
-    )
-    assert updated["scan"]["userContext"] == updated_context
-    assert updated["workspace"]["userContext"] == updated_context
-
-    for rejected_thread_id in (original_thread_id, "unrelated-thread"):
-        rejected_owner = scan_command(
-            state_dir,
-            "update-scan-context",
-            scan_id,
-            "--thread-id",
-            rejected_thread_id,
-            "--claim-token",
-            claim_token,
-            "--user-context",
-            "Unauthorized replacement.",
-            check=False,
-        )
-        assert rejected_owner["returncode"] != 0
-        assert "current Codex thread" in str(rejected_owner["stderr"])
-
-    rejected_claim = scan_command(
-        state_dir,
-        "update-scan-context",
-        scan_id,
-        "--thread-id",
-        continuation_thread_id,
-        "--claim-token",
-        str(uuid.uuid4()),
-        "--user-context",
-        "Unauthorized replacement.",
-        check=False,
-    )
-    assert rejected_claim["returncode"] != 0
-    assert "owned by another continuation" in str(rejected_claim["stderr"])
-
-    persisted = get_scan(state_dir, scan_id)
-    assert persisted["scan"]["userContext"] == updated_context
-    assert persisted["workspace"]["userContext"] == updated_context
+def test_continuation_owns_scan_context_and_can_cancel_the_pending_scan(tmp_path, mode):
+    state, target = empty_target_paths(tmp_path)
+    _, scan_id = start_pending_scan(state, target, thread_id="original", mode=mode)
+    token = new_claim(state, scan_id)
+    attach_continuation(state, scan_id, token, "continuation")
+    update = partial(scan_claim_command, state, "update-scan-context", scan_id)
+    context = "Prioritize password reset."
+    saved = update(token, "--thread-id", "continuation", "--user-context", context)
+    for thread, claim, error in [
+        ("original", token, "current Codex thread"),
+        ("unrelated", token, "current Codex thread"),
+        ("continuation", str(uuid.uuid4()), "owned by another continuation"),
+    ]:
+        reject(error, update, claim, "--thread-id", thread, "--user-context", "Replacement")
+    for response in [saved, get_scan(state, scan_id)]:
+        assert response["scan"]["userContext"] == response["workspace"]["userContext"] == context
+    canceled = cancel_scan(state, scan_id, "continuation")
+    assert canceled["results"]["progress"]["status"] == "canceled"
 
 
-def test_workbench_serializes_concurrent_handoff_delivery(tmp_path: Path) -> None:
-    state_dir, target = empty_target_paths(tmp_path)
-    saved = create_saved_workspace(state_dir, target)
-    started = start_scan_command(state_dir, str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    claim_token = str(uuid.uuid4())
-    scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, claim_token)
-
+def test_racing_claims_and_confirmations_begin_one_standard_review(tmp_path):
+    state, target = empty_target_paths(tmp_path)
+    _, scan_id = start_pending_scan(state, target, thread_id="owner")
+    tokens = [str(uuid.uuid4()), str(uuid.uuid4())]
+    claim = partial(scan_claim_command, state, "claim-handoff-delivery", scan_id)
+    deliver = partial(mark_handoff_delivered, state, scan_id)
     with ThreadPoolExecutor(max_workers=2) as executor:
-        results = list(
-            executor.map(
-                lambda _: mark_handoff_delivered(state_dir, scan_id, claim_token),
-                range(2),
-            )
-        )
-
-    assert [result["results"]["handoffStatus"] for result in results] == [
-        "delivered",
-        "delivered",
-    ]
-    assert all(result["results"]["handoffClaimToken"] == claim_token for result in results)
-    assert all(
-        result["results"]["progress"]["phaseProgress"]
-        == {"completed": 0, "total": 0, "unit": "checks"}
-        for result in results
-    )
-    assert all(
-        result["results"]["progress"]["preflightProgress"] == {"completed": 0, "total": 0}
-        for result in results
-    )
-
-
-def test_standard_context_begins_delivered_scan_once_without_checkout_identity(
-    tmp_path: Path,
-) -> None:
-    state_dir, target = empty_target_paths(tmp_path)
-    saved = create_saved_workspace(state_dir, target, thread_id="owner")
-    scan_id = start_scan_command(state_dir, str(saved["id"]))["results"]["scanId"]
-    claim_token = str(uuid.uuid4())
-    scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, claim_token)
-    delivered = mark_handoff_delivered(state_dir, scan_id, claim_token)
-    assert delivered["results"]["progress"]["phase"] == "preflight"
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute("UPDATE scans SET target_inode = NULL WHERE id = ?", (scan_id,))
-    inspected = get_scan(state_dir, scan_id)
-    assert inspected["scan"]["progress"]["phase"] == "preflight"
-
-    args = (state_dir, scan_id, claim_token, "--thread-id", "owner", "--return-context")
-    context = mark_handoff_delivered(*args)
-    assert context["scan"]["targetPath"] == str(target)
-    assert context["scan"]["progress"]["phase"] == "threat_model"
-    assert "securityPolicyPaths" not in context
-    assert context["beganStandardReview"] is True
-    assert "beganStandardReview" not in mark_handoff_delivered(*args)
+        claims = list(executor.map(claim, tokens))
+        (owner,) = {row["results"]["handoffClaimToken"] for row in claims}
+        assert owner in tokens
+        other = next(token for token in tokens if token != owner)
+        wrong_release = scan_claim_command(state, "release-handoff-delivery", scan_id, other)
+        assert wrong_release["results"]["handoffClaimToken"] == owner
+        reject("delivery could not be recorded", deliver, other)
+        reject("owning Codex thread", deliver, owner, "--thread-id", "other")
+        deliveries = list(executor.map(deliver, [owner, owner]))
+        for row in deliveries:
+            result = row["results"]
+            assert (result["handoffStatus"], result["handoffClaimToken"]) == ("delivered", owner)
+            progress = result["progress"]
+            assert progress["phase"] == "preflight"
+            assert progress["phaseProgress"] == {"completed": 0, "total": 0, "unit": "checks"}
+            assert progress["preflightProgress"] == {"completed": 0, "total": 0}
+        reject("owned by another continuation", deliver, other, "--thread-id", "owner")
+        with workbench_transaction(state) as db:
+            db.execute("UPDATE scans SET target_inode=NULL WHERE id=?", (scan_id,))
+        assert get_scan(state, scan_id)["scan"]["progress"]["phase"] == "preflight"
+        contexts = [
+            executor.submit(deliver, owner, "--thread-id", "owner", "--return-context")
+            for _ in range(2)
+        ]
+        pair = [f.result() for f in contexts]
+    [started] = [response for response in pair if "beganStandardReview" in response]
+    assert started["beganStandardReview"] is True
+    for response in pair:
+        assert response["scan"]["targetPath"] == str(target)
+        assert response["scan"]["progress"]["phase"] == "threat_model"
+        assert "securityPolicyPaths" not in response
 
 
 def test_deep_handoff_leaves_preflight_progress_to_coordinator(tmp_path: Path) -> None:
     state_dir, target = empty_target_paths(tmp_path)
-    workspace_id = str(uuid.uuid4())
-    create_workspace(state_dir, workspace_id, "--target-path", str(target))
-    save_workspace(state_dir, workspace_id, str(target), ".", "deep")
-    started = start_scan_command(state_dir, workspace_id)
-    scan_id = str(started["results"]["scanId"])
-    claim_token = str(uuid.uuid4())
-    scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, claim_token)
+    context = "Triage archive writes."
+    _, scan_id = start_pending_scan(state_dir, target, mode="deep", user_context=context)
+    claim_token = new_claim(state_dir, scan_id)
 
     delivered = mark_handoff_delivered(state_dir, scan_id, claim_token)
 
@@ -166,7 +108,7 @@ def test_deep_handoff_leaves_preflight_progress_to_coordinator(tmp_path: Path) -
         "total": 0,
     }
 
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as other_writer:
+    with workbench_transaction(state_dir) as other_writer:
         other_writer.execute("BEGIN IMMEDIATE")
         model_progress = update_progress(
             state_dir,
@@ -181,206 +123,77 @@ def test_deep_handoff_leaves_preflight_progress_to_coordinator(tmp_path: Path) -
         "deepPreflight": True,
         "scan": {
             "scanId": scan_id,
-            "userContext": delivered["results"]["userContext"],
+            "userContext": context,
             "progress": delivered["results"]["progress"],
         },
     }
-    rejected = update_progress(state_dir, scan_id, "--model-update", check=False)
-    assert "owned by another continuation" in rejected["stderr"]
+    reject("owned by another continuation", update_progress, state_dir, scan_id, "--model-update")
 
 
-def test_workbench_upgrade_keeps_preexisting_delivered_continuation_writable(
-    tmp_path: Path,
-) -> None:
-    state_dir = tmp_path / "state"
-    delivered_target = tmp_path / "delivered-target"
-    pending_target = tmp_path / "pending-target"
-    delivered_target.mkdir()
-    pending_target.mkdir()
-    delivered_workspace = create_saved_workspace(state_dir, delivered_target)
-    pending_workspace = create_saved_workspace(state_dir, pending_target)
-    delivered_scan = start_scan_command(state_dir, str(delivered_workspace["id"]))
-    pending_scan = start_scan_command(state_dir, str(pending_workspace["id"]))
-    delivered_scan_id = str(delivered_scan["results"]["scanId"])
-    pending_scan_id = str(pending_scan["results"]["scanId"])
-    delivered_token = str(uuid.uuid4())
-    pending_token = str(uuid.uuid4())
-    scan_claim_command(state_dir, "claim-handoff-delivery", delivered_scan_id, delivered_token)
-    mark_handoff_delivered(state_dir, delivered_scan_id, delivered_token)
-    scan_claim_command(state_dir, "claim-handoff-delivery", pending_scan_id, pending_token)
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute("DELETE FROM schema_migrations WHERE version = 18")
-
-    run_workbench(state_dir, "database-info")
-
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute(
-            "SELECT handoff_claim_token FROM scans WHERE id = ?", (delivered_scan_id,)
-        ).fetchone() == (None,)
-        assert connection.execute(
-            "SELECT handoff_claim_token FROM scans WHERE id = ?", (pending_scan_id,)
-        ).fetchone() == (pending_token,)
-    updated = update_progress(state_dir, delivered_scan_id, "--phase", "discovery")
-    assert updated["scan"]["progress"]["phase"] == "discovery"
+def test_legacy_cleanup_reopens_a_delivered_scan_without_releasing_a_pending_claim(tmp_path):
+    state, target = empty_target_paths(tmp_path)
+    _, delivered = start_pending_scan(state, target)
+    _, pending = start_pending_scan(state, target)
+    token = new_claim(state, delivered)
+    mark_handoff_delivered(state, delivered, token)
+    replacement = new_claim(state, pending)
+    with workbench_transaction(state) as db:
+        db.execute("DELETE FROM schema_migrations WHERE version=18")
+    changed = update_progress(state, delivered, "--phase", "discovery")["scan"]
+    assert changed["progress"]["phase"] == "discovery"
+    assert changed["handoffClaimToken"] is None
+    reject("owned by another continuation", update_progress, state, pending, "--phase", "discovery")
+    assert (
+        mark_handoff_delivered(state, pending, replacement)["results"]["handoffStatus"]
+        == "delivered"
+    )
 
 
-def test_workbench_handoff_claim_is_owned_by_one_token(tmp_path: Path) -> None:
-    state_dir, target = empty_target_paths(tmp_path)
-    saved = create_saved_workspace(state_dir, target)
-    started = start_scan_command(state_dir, str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    tokens = [str(uuid.uuid4()), str(uuid.uuid4())]
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        claims = list(
-            executor.map(
-                lambda token: scan_claim_command(
-                    state_dir, "claim-handoff-delivery", scan_id, token
-                ),
-                tokens,
-            )
-        )
-    owners = {claim["results"]["handoffClaimToken"] for claim in claims}
-    assert len(owners) == 1
-    owner = owners.pop()
-    non_owner = next(token for token in tokens if token != owner)
-    wrong_release = scan_claim_command(state_dir, "release-handoff-delivery", scan_id, non_owner)
-    assert wrong_release["results"]["handoffClaimToken"] == owner
-    wrong_delivery = mark_handoff_delivered(state_dir, scan_id, non_owner, check=False)
-    assert "delivery could not be recorded" in str(wrong_delivery["stderr"])
-
-
-def test_workbench_handoff_claim_only_allows_stale_takeover(tmp_path: Path) -> None:
-    state_dir, target = empty_target_paths(tmp_path)
-    saved = create_saved_workspace(state_dir, target)
-    started = start_scan_command(state_dir, str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    owner = str(uuid.uuid4())
+@pytest.mark.parametrize("transfer", ["expired", "released"])
+def test_only_the_replacement_continuation_can_deliver_after_transfer(tmp_path, transfer):
+    state, target = empty_target_paths(tmp_path)
+    _, scan_id = start_pending_scan(state, target, thread_id="owner")
+    token = new_claim(state, scan_id)
     replacement = str(uuid.uuid4())
-    scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, owner)
-    attach_continuation(state_dir, scan_id, owner, "stale-continuation")
-    live = scan_claim_command(
-        state_dir, "claim-handoff-delivery", scan_id, replacement, "--take-over-stale"
-    )
-    assert live["results"]["handoffClaimToken"] == owner
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE scans SET handoff_claimed_at = ? WHERE id = ?",
-            ("2000-01-01T00:00:00Z", scan_id),
-        )
-    stale = scan_claim_command(
-        state_dir, "claim-handoff-delivery", scan_id, replacement, "--take-over-stale"
-    )
-    assert stale["results"]["handoffClaimToken"] == replacement
-    assert stale["results"]["continuationThreadId"] is None
-    for claim_token in (None, owner):
-        rejected_update = update_progress(
-            state_dir,
+    claim = partial(scan_claim_command, state, "claim-handoff-delivery", scan_id, replacement)
+    attach = partial(attach_continuation, state, scan_id)
+    deliver = partial(mark_handoff_delivered, state, scan_id)
+    assert attach(token, "first")["results"]["continuationThreadId"] == "first"
+    if transfer == "expired":
+        assert claim("--take-over-stale")["results"]["handoffClaimToken"] == token
+        with workbench_transaction(state) as db:
+            db.execute("UPDATE scans SET handoff_claimed_at='2000-01-01T00:00:00Z'")
+        assert claim()["results"]["handoffClaimToken"] == token
+        claimed = claim("--take-over-stale")["results"]
+    else:
+        released = scan_claim_command(state, "release-handoff-delivery", scan_id, token)["results"]
+        assert released["handoffClaimToken"] is released["continuationThreadId"] is None
+        for command, *args in (
+            ("update-progress", "--phase", "discovery"),
+            ("complete-scan",),
+            ("fail-scan", "--message", "Previous continuation stopped."),
+        ):
+            reject("owned by another continuation", scan_command, state, command, scan_id, *args)
+        assert get_scan(state, scan_id)["scan"]["handoffStatus"] == "pending"
+        claimed = claim()["results"]
+
+    assert claimed["handoffClaimToken"] == replacement
+    assert claimed["continuationThreadId"] is None
+    for args in [(), ("--claim-token", token)]:
+        reject(
+            "owned by another continuation",
+            update_progress,
+            state,
             scan_id,
             "--phase",
             "discovery",
-            *(() if claim_token is None else ("--claim-token", claim_token)),
-            check=False,
+            *args,
         )
-        assert "owned by another continuation" in str(rejected_update["stderr"])
-    attached = attach_continuation(state_dir, scan_id, replacement, "replacement-continuation")
-    assert attached["results"]["continuationThreadId"] == "replacement-continuation"
-    delivered = mark_handoff_delivered(state_dir, scan_id, replacement)
-    assert delivered["results"]["handoffClaimToken"] == replacement
-    superseded_delivery = mark_handoff_delivered(state_dir, scan_id, owner, check=False)
-    assert "owned by another continuation" in str(superseded_delivery["stderr"])
-
-
-def test_workbench_attaches_one_continuation_thread_to_claimed_scan(
-    tmp_path: Path,
-) -> None:
-    state_dir, target = empty_target_paths(tmp_path)
-    saved = create_saved_workspace(state_dir, target)
-    started = start_scan_command(state_dir, str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    claim_token = str(uuid.uuid4())
-    scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, claim_token)
-
-    attached = attach_continuation(state_dir, scan_id, claim_token, "continuation-thread")
-    assert attached["results"]["continuationThreadId"] == "continuation-thread"
-
-    delivered = mark_handoff_delivered(
-        state_dir, scan_id, claim_token, "--thread-id", "continuation-thread"
-    )
-    assert delivered["results"]["handoffStatus"] == "delivered"
-
-    replayed = attach_continuation(state_dir, scan_id, claim_token, "continuation-thread")
-    assert replayed["results"]["continuationThreadId"] == "continuation-thread"
-
-    wrong_token = attach_continuation(
-        state_dir, scan_id, str(uuid.uuid4()), "continuation-thread", check=False
-    )
-    assert "claim token" in str(wrong_token["stderr"])
-
-    different_thread = attach_continuation(
-        state_dir, scan_id, claim_token, "different-thread", check=False
-    )
-    assert "another continuation" in str(different_thread["stderr"])
-
-
-def test_workbench_allows_attached_continuation_thread_to_cancel_scan(
-    tmp_path: Path,
-) -> None:
-    state_dir, target = empty_target_paths(tmp_path)
-    saved = create_saved_workspace(state_dir, target, thread_id="workspace-thread")
-    started = start_scan_command(state_dir, str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    claim_token = str(uuid.uuid4())
-    scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, claim_token)
-    attach_continuation(state_dir, scan_id, claim_token, "continuation-thread")
-
-    canceled = cancel_scan(state_dir, scan_id, "continuation-thread")
-
-    assert canceled["results"]["progress"]["status"] == "canceled"
-
-
-def test_workbench_releases_attached_continuation_for_a_fresh_handoff(
-    tmp_path: Path,
-) -> None:
-    state_dir, target = empty_target_paths(tmp_path)
-    saved = create_saved_workspace(state_dir, target)
-    started = start_scan_command(state_dir, str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    first_token = str(uuid.uuid4())
-    second_token = str(uuid.uuid4())
-    scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, first_token)
-    attach_continuation(state_dir, scan_id, first_token, "failed-continuation")
-
-    released = scan_claim_command(state_dir, "release-handoff-delivery", scan_id, first_token)
-    assert released["results"]["handoffClaimToken"] is None
-    assert released["results"]["continuationThreadId"] is None
-
-    scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, second_token)
-    attached = attach_continuation(state_dir, scan_id, second_token, "replacement-continuation")
-
-    assert attached["results"]["continuationThreadId"] == "replacement-continuation"
-
-
-@pytest.mark.parametrize(
-    ("command", "arguments"),
-    (
-        ("update-progress", ("--phase", "discovery")),
-        ("complete-scan", ()),
-        ("fail-scan", ("--message", "stale continuation stopped")),
-    ),
-)
-def test_released_pending_handoff_rejects_tokenless_mutations(
-    tmp_path: Path, command: str, arguments: tuple[str, ...]
-) -> None:
-    state_dir, target = empty_target_paths(tmp_path)
-    saved = create_saved_workspace(state_dir, target)
-    started = start_scan_command(state_dir, str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    claim_token = str(uuid.uuid4())
-    scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, claim_token)
-    attach_continuation(state_dir, scan_id, claim_token, "released-continuation")
-    scan_claim_command(state_dir, "release-handoff-delivery", scan_id, claim_token)
-
-    rejected = scan_command(state_dir, command, scan_id, *arguments, check=False)
-
-    assert "owned by another continuation" in str(rejected["stderr"])
-    assert get_scan(state_dir, scan_id)["scan"]["handoffStatus"] == "pending"
+    assert attach(replacement, "second")["results"]["continuationThreadId"] == "second"
+    reject("owning Codex thread", deliver, replacement, "--thread-id", "owner")
+    saved = deliver(replacement, "--thread-id", "second")["results"]
+    assert (saved["handoffStatus"], saved["handoffClaimToken"]) == ("delivered", replacement)
+    assert attach(replacement, "second")["results"]["continuationThreadId"] == "second"
+    reject("claim token does not match", attach, token, "second")
+    reject("owned by another continuation", attach, replacement, "first")
+    reject("owned by another continuation", deliver, token)
