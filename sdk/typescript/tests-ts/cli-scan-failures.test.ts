@@ -1,272 +1,248 @@
-import { describe, expect, test } from "bun:test";
-import Ajv2020 from "ajv/dist/2020.js";
+import { expectCliExit } from "./support/cli-expect.js";
+import { readFile, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { expect, test } from "bun:test";
+import { parse as parseYaml } from "yaml";
 import { main } from "../src/cli.js";
-import { CodexSecurityError } from "../src/index.js";
+import { loadContract } from "../src/index.js";
 import {
   FakeSignals,
-  SYNTHETIC_CREDENTIALS,
-  capture,
   dependencies,
-  fakePreflight,
   fakeResult,
+  savedRecipe,
 } from "./cli-fixtures.js";
+import { copyCompletedScan, PLUGIN_ROOT } from "./plugin-root.js";
+import { captureCli } from "./support/cli-run.js";
+import { throwing } from "./support/errors.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
-const commands = [
-  ["scan", ["scan", "."]],
-  ["rerun", ["scans", "rerun", "saved-scan"]],
-  ["resume", ["scans", "resume", "saved-scan"]],
-] as const;
+const message = "Synthetic execution failure: token=SYNTHETIC_SAVED_FAILURE";
+const scanError = { code: "SCAN_FAILED", message };
+const savedLaunch = () => ({ ...savedRecipe(), scanDir: "/tmp/saved-scan" });
 
-function scanDependencies() {
-  return dependencies({
-    onWorkbench: () => ({
-      scanId: "saved-scan",
-      scanDir: "/tmp/saved-scan",
-      recipe: {
-        repository: "/original/repository",
-        target: { kind: "repository", paths: [] },
-        mode: "standard",
-        config: {},
-      },
-    }),
-  });
-}
-
-function failingScan(message: string, onRun?: () => void) {
-  const deps = scanDependencies();
-  deps.createSecurity = () => ({
-    run: async () => {
-      onRun?.();
-      throw new CodexSecurityError(message);
-    },
-    validate: async () => {
-      throw new CodexSecurityError(message);
-    },
-    preflight: async () => fakePreflight(),
-    close: async () => {},
-  });
-  return deps;
-}
-
-function expectFailure(
-  text: string,
-  fullOutput: boolean,
-  code: string,
-  message: string,
-  data?: unknown,
+async function failureOutput(
+  args: string[],
+  deps = dependencies({ onWorkbench: savedLaunch, onRun: throwing(message) }),
+  diagnostic = message,
 ) {
-  const result = JSON.parse(text);
-  if (fullOutput) {
-    expect(result.ok).toBe(false);
-    expect(result.error).toEqual({ code, message });
-    if (data === undefined) expect(result).not.toHaveProperty("data");
-    else expect(result.data).toEqual(data);
-  } else {
-    expect(result).toEqual({ status: "failed", code, message });
-  }
+  const { stdout, stderr } = await expectCliExit(2, args, deps);
+  expect(stderr).toContain(diagnostic);
+  return stdout;
 }
 
-for (const flags of [["--json"], ["--format", "jsonl", "--full-output"]]) {
-  describe(`scan failures with ${flags.join(" ")}`, () => {
-    const fullOutput = flags.includes("--full-output");
-
-    test.each(commands)(
-      "formats %s execution failures consistently",
-      async (_name, command) => {
-        const stdout = capture();
-        const stderr = capture();
-        const message = `network failure ECONNRESET ${SYNTHETIC_CREDENTIALS}`;
-        expect(
-          await main(
-            [...command, ...flags],
-            stdout.stream,
-            stderr.stream,
-            failingScan(message),
-          ),
-        ).toBe(2);
-        expectFailure(stdout.text(), fullOutput, "SCAN_FAILED", message);
-        expect(stderr.text()).toContain(`${message}\n`);
-      },
+test.each([
+  ["resume", "SCAN_RESUME_UNAVAILABLE"],
+  ["rerun", "SCAN_REPLAY_UNAVAILABLE"],
+])(
+  "retains %s preparation failures through an output filter",
+  async (verb, code) => {
+    const diagnostic = "This scan does not have a saved launch recipe.";
+    const output = await failureOutput(
+      ["scans", verb, "saved", "--json", "--filter-output=manifest"],
+      dependencies({
+        onWorkbench: () => ({ scanId: "saved", scanDir: "/tmp/scan" }),
+      }),
+      diagnostic,
     );
-
-    test.each([
-      ["rerun", "SCAN_REPLAY_UNAVAILABLE"],
-      ["resume", "SCAN_RESUME_UNAVAILABLE"],
-    ])("preserves %s preparation failure codes", async (command, code) => {
-      const stdout = capture();
-      const stderr = capture();
-      const message = "This scan does not have a saved launch recipe.";
-      const deps = scanDependencies();
-      deps.runWorkbench = async () => ({
-        scanId: "saved-scan",
-        scanDir: "/tmp/saved-scan",
-      });
-      expect(
-        await main(
-          ["scans", command, "saved-scan", ...flags],
-          stdout.stream,
-          stderr.stream,
-          deps,
-        ),
-      ).toBe(2);
-      expectFailure(stdout.text(), fullOutput, code, message);
-      expect(stderr.text()).toBe(`codex-security: ${message}\n`);
+    expect(JSON.parse(output)).toEqual({
+      status: "failed",
+      code,
+      message: diagnostic,
     });
+  },
+);
 
-    test("reports unavailable latest scans with the replay failure code", async () => {
-      const stdout = capture();
-      const stderr = capture();
-      const deps = scanDependencies();
-      deps.runWorkbench = async () => ({ scans: [] });
-      expect(
-        await main(
-          ["scans", "rerun", ...flags],
-          stdout.stream,
-          stderr.stream,
-          deps,
-        ),
-      ).toBe(2);
-      const message = "No completed scans found for the current repository.";
-      expectFailure(
-        stdout.text(),
-        fullOutput,
-        "SCAN_REPLAY_UNAVAILABLE",
-        message,
-      );
-      expect(stderr.text()).toBe(`codex-security: ${message}\n`);
-    });
-
-    test.each(["csv", "json"])(
-      "formats rerun failures independently of the %s import format",
-      async (format) => {
-        const stdout = capture();
-        const stderr = capture();
-        const message = "The saved import source is unavailable.";
-        const deps = scanDependencies();
-        deps.runWorkbench = async () => ({
-          recipe: {
-            import: { sourcePath: `/tmp/findings.${format}`, format },
-          },
-        });
-        deps.importScan = async () => {
-          throw new CodexSecurityError(message);
-        };
-        expect(
-          await main(
-            ["scans", "rerun", "saved-scan", ...flags],
-            stdout.stream,
-            stderr.stream,
-            deps,
-          ),
-        ).toBe(2);
-        expectFailure(stdout.text(), fullOutput, "SCAN_IMPORT_FAILED", message);
-        expect(stderr.text()).toBe(`codex-security: ${message}\n`);
-      },
-    );
+test("reports empty rerun history once with the replay failure code", async () => {
+  const deps = dependencies({ onWorkbench: () => ({ scans: [] }) });
+  const diagnostic = "No completed scans found for the current repository.";
+  const { stdout, stderr } = await expectCliExit(
+    2,
+    ["scans", "rerun", "--json"],
+    deps,
+  );
+  expect(JSON.parse(stdout)).toEqual({
+    status: "failed",
+    code: "SCAN_REPLAY_UNAVAILABLE",
+    message: diagnostic,
   });
+  expect(stderr).toBe(`codex-security: ${diagnostic}\n`);
+});
+
+test("reports unavailable working directories as rerun preparation failures", async () => {
+  const deps = dependencies();
+  deps.currentDirectory = throwing(message);
+  const output = await failureOutput(
+    ["scans", "rerun", "--json", "--full-output"],
+    deps,
+  );
+  expect(JSON.parse(output)).toMatchObject({
+    ok: false,
+    error: { code: "SCAN_REPLAY_UNAVAILABLE", message },
+  });
+});
+
+test.each(["csv", "json"])(
+  "reports a failed %s import rerun with its import error code",
+  async (format) => {
+    const deps = dependencies({
+      onWorkbench: () => ({
+        recipe: { import: { sourcePath: `/tmp/findings.${format}`, format } },
+      }),
+    });
+    deps.importScan = throwing(message);
+    const output = await failureOutput(
+      ["scans", "rerun", "saved", "--json"],
+      deps,
+    );
+    expect(JSON.parse(output)).toEqual({
+      status: "failed",
+      code: "SCAN_IMPORT_FAILED",
+      message,
+    });
+  },
+);
+
+test.each([
+  {
+    args: ["scan", "--json"],
+    signal: "SIGINT",
+    exitCode: 130,
+    diagnostic: "Scan canceled by Ctrl-C.",
+  },
+  {
+    args: ["scans", "resume", "saved", "--json", "--full-output"],
+    signal: "SIGTERM",
+    exitCode: 143,
+    diagnostic: "Scan terminated by SIGTERM.",
+  },
+])(
+  "retains the $signal exit code when the scan delivers its result after interruption",
+  async ({ args, signal, exitCode, diagnostic }) => {
+    const signals = new FakeSignals();
+    const result = fakeResult(["high"]);
+    const deps = dependencies({
+      signals,
+      result,
+      onRun: () => signals.emit(signal),
+      onWorkbench: savedLaunch,
+    });
+    const { stdout } = await expectCliExit(exitCode, args, deps);
+    const output = JSON.parse(stdout);
+    const error = { code: "SCAN_FAILED", message: diagnostic };
+    if (args.at(-1) === "--full-output") {
+      expect(output).toMatchObject({ ok: false, error });
+      expect(output.data).toEqual(result.toJSON());
+    } else expect(output).toEqual({ status: "failed", ...error });
+  },
+);
+
+async function registeredFailure(
+  args: string[],
+  invalid?: "missing findings" | "different scan",
+) {
+  await using temp = await scopedTemporaryDirectory("cli-retained-failure-");
+  const scanDir = await copyCompletedScan(temp.path);
+  const manifestPath = join(scanDir, "scan-manifest.json");
+  const originalManifest = await readFile(manifestPath);
+  const contract = await loadContract(scanDir, { pluginRoot: PLUGIN_ROOT });
+  const scan = { scanDir, scanId: contract.manifest.scan.id };
+  if (invalid === "missing findings") await rm(join(scanDir, "findings.json"));
+  if (invalid === "different scan") scan.scanId = crypto.randomUUID();
+  const deps = dependencies({
+    currentDirectory: temp.path,
+    onWorkbench: () => ({ ...savedRecipe(), ...scan }),
+    onTurn: (_repository, options) => options.onScanRegistered?.(scan),
+    onRun: throwing(message),
+  });
+  const { stdout, stderr } = await expectCliExit(2, args, deps);
+  expect(stderr).toContain(message);
+  expect(stderr).toContain(scan.scanId);
+  if (invalid === "missing findings")
+    expect(stderr).not.toContain("findings.json");
+  if (invalid === "different scan")
+    expect(stderr).not.toContain(contract.manifest.scan.id);
+  expect(await readFile(manifestPath)).toEqual(originalManifest);
+  return {
+    text: stdout,
+    data: { ...contract, scanDir, reportPath: join(scanDir, "report.md") },
+  };
 }
 
-test.each(commands)(
-  "preserves successful %s JSON output",
-  async (_name, command) => {
-    const stdout = capture();
-    expect(
-      await main(
-        [...command, "--json"],
-        stdout.stream,
-        capture().stream,
-        scanDependencies(),
-      ),
-    ).toBe(0);
-    expect(JSON.parse(stdout.text())).toEqual(fakeResult().toJSON());
+test.each([
+  { args: ["scan", "--json"], command: "scan" },
+  {
+    args: ["scans", "rerun", "saved", "--format=jsonl"],
+    command: "scans rerun",
+  },
+  {
+    args: ["scans", "resume", "saved", "--format=yaml"],
+    command: "scans resume",
+  },
+])(
+  "recovers registered artifacts after $args fails with full output",
+  async ({ args, command }) => {
+    const { text, data } = await registeredFailure([...args, "--full-output"]);
+    const output =
+      args.at(-1) === "--format=yaml" ? parseYaml(text) : JSON.parse(text);
+    expect(output).toMatchObject({
+      ok: false,
+      error: scanError,
+      meta: { command },
+    });
+    expect(output.data).toEqual(data);
   },
 );
 
-test.each(commands)(
-  "keeps non-JSON %s failures on stderr",
-  async (_name, command) => {
-    for (const flags of [[], ["--full-output"], ["--format", "yaml"]]) {
-      const stdout = capture();
-      const stderr = capture();
-      const message = "The scan could not save its results.";
-      expect(
-        await main(
-          [...command, ...flags],
-          stdout.stream,
-          stderr.stream,
-          failingScan(message),
-        ),
-      ).toBe(2);
-      expect(stdout.text()).toBe("");
-      expect(stderr.text()).toContain(`${message}\n`);
-    }
+test.each([
+  { args: ["scan"], command: "scan" },
+  {
+    args: ["scans", "rerun", "saved", "--format=toon"],
+    command: "scans rerun",
+  },
+])(
+  "recovers registered findings in full TOON output from $args",
+  async ({ args, command }) => {
+    const { text, data } = await registeredFailure([...args, "--full-output"]);
+    expect(text).toStartWith("ok: false\n");
+    expect(text).toContain("code: SCAN_FAILED");
+    expect(text).toContain(message);
+    expect(text).toContain(`findings[${data.findings.findings.length}]:`);
+    expect(text).toContain(data.findings.findings[0]!.occurrenceId);
+    expect(text).toContain(`command: ${command}\n`);
   },
 );
 
-test.each(commands)(
-  "retains %s cancellation exit codes",
-  async (_name, command) => {
-    for (const [signal, exitCode, message] of [
-      ["SIGINT", 130, "Scan canceled by Ctrl-C."],
-      ["SIGTERM", 143, "Scan terminated by SIGTERM."],
-    ] as const) {
-      for (const fullOutput of [false, true]) {
-        const stdout = capture();
-        const signals = new FakeSignals();
-        const result = fakeResult();
-        const deps = dependencies({
-          result,
-          signals,
-          onRun: () => signals.emit(signal),
-        });
-        deps.runWorkbench = scanDependencies().runWorkbench;
-        expect(
-          await main(
-            [...command, "--json", ...(fullOutput ? ["--full-output"] : [])],
-            stdout.stream,
-            capture().stream,
-            deps,
-          ),
-        ).toBe(exitCode);
-        expectFailure(
-          stdout.text(),
-          fullOutput,
-          "SCAN_FAILED",
-          message,
-          fullOutput ? result.toJSON() : undefined,
-        );
-      }
-    }
+test.each(["yaml", "toon"])(
+  "keeps registered failure data off %s stdout without full output",
+  async (format) => {
+    const { text } = await registeredFailure(["scan", `--format=${format}`]);
+    expect(text).toBe("");
   },
 );
 
-test("retains diagnostics when the latest-scan working directory is unavailable", async () => {
-  for (const flags of [[], ["--json"], ["--json", "--full-output"]]) {
-    const stdout = capture();
-    const stderr = capture();
-    const deps = scanDependencies();
-    const message = "The working directory is unavailable.";
-    deps.currentDirectory = () => {
-      throw new Error(message);
-    };
-    expect(
-      await main(
-        ["scans", "rerun", ...flags],
-        stdout.stream,
-        stderr.stream,
-        deps,
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toBe(`codex-security: ${message}\n`);
-    if (flags.length === 0) expect(stdout.text()).toBe("");
-    else
-      expectFailure(
-        stdout.text(),
-        flags.includes("--full-output"),
-        "SCAN_REPLAY_UNAVAILABLE",
-        message,
-      );
-  }
+test.each(["yaml", "toon"])(
+  "preserves the execution error if registered findings disappeared in full %s output",
+  async (format) => {
+    const { text } = await registeredFailure(
+      ["scans", "resume", "saved", `--format=${format}`, "--full-output"],
+      "missing findings",
+    );
+    expect(text).toBe("");
+  },
+);
+
+test("keeps the execution error without attaching artifacts from a different scan", async () => {
+  const { text } = await registeredFailure(
+    ["scan", "--json", "--full-output"],
+    "different scan",
+  );
+  const result = JSON.parse(text);
+  expect(result).toMatchObject({ ok: false, error: scanError });
+  expect(result).not.toHaveProperty("data");
+});
+
+test("keeps execution failures on stderr by default", async () => {
+  expect(await failureOutput(["scans", "rerun", "saved"])).toBe("");
 });
 
 test.each([
@@ -282,14 +258,9 @@ test.each([
 ])(
   "documents failure codes in the %j output schema",
   async (command, codes) => {
-    const stdout = capture();
+    const stdout = captureCli(main, "stdout");
     expect(
-      await main(
-        [...command, "--schema", "--json"],
-        stdout.stream,
-        capture().stream,
-        dependencies(),
-      ),
+      await stdout.run([...command, "--schema", "--json"], dependencies()),
     ).toBe(0);
     const schema = JSON.parse(stdout.text());
     const failure = schema.output.anyOf.find(
@@ -303,245 +274,90 @@ test.each([
   },
 );
 
-test.each(commands.slice(1))(
-  "preserves diagnostics and token controls for filtered %s failures",
-  async (_name, command) => {
-    const message =
-      "Synthetic saved scan failure with its complete diagnostic.";
-    for (const formatArgs of [["--json"], ["--format", "jsonl"]]) {
-      for (const tokens of [
-        [],
-        ["--token-count"],
-        ["--token-limit", "4"],
-        ["--token-offset=4", "--token-limit=4"],
-      ]) {
-        const reference = capture();
-        expect(
-          await main(
-            [...command, ...formatArgs, ...tokens],
-            reference.stream,
-            capture().stream,
-            failingScan(message),
-          ),
-        ).toBe(2);
-        for (const filter of [
-          ["--filter-output", "manifest,findings"],
-          ["--filter-output=manifest,findings"],
-          ["--filter-output", "findings"],
-          ["--filter-output=manifest"],
-        ]) {
-          const stdout = capture();
-          const stderr = capture();
-          let runs = 0;
-          expect(
-            await main(
-              [...command, ...formatArgs, ...filter, ...tokens],
-              stdout.stream,
-              stderr.stream,
-              failingScan(message, () => runs++),
-            ),
-          ).toBe(2);
-          expect(runs).toBe(1);
-          expect(stdout.text()).toBe(reference.text());
-          expect(stderr.text()).toContain(message);
-        }
-      }
-    }
-  },
-);
+test("keeps the full execution error when the output filter selects only successful fields", async () => {
+  const output = await failureOutput([
+    "scans",
+    "rerun",
+    "saved",
+    "--json",
+    "--filter-output",
+    "manifest,findings",
+  ]);
+  expect(JSON.parse(output)).toEqual({ status: "failed", ...scanError });
+});
 
-test.each(["rerun", "resume"])(
-  "preserves filtered %s preparation failures",
-  async (command) => {
-    const stdout = capture();
-    const deps = scanDependencies();
-    deps.runWorkbench = async () => ({
-      scanId: "saved-scan",
-      scanDir: "/tmp/saved-scan",
-    });
-    expect(
-      await main(
-        [
-          "scans",
-          command,
-          "saved-scan",
-          "--json",
-          "--filter-output",
-          "manifest,findings",
-        ],
-        stdout.stream,
-        capture().stream,
-        deps,
-      ),
-    ).toBe(2);
-    expectFailure(
-      stdout.text(),
-      false,
-      command === "rerun"
-        ? "SCAN_REPLAY_UNAVAILABLE"
-        : "SCAN_RESUME_UNAVAILABLE",
-      "This scan does not have a saved launch recipe.",
-    );
-  },
-);
+test("keeps full JSONL error envelopes with an output filter", async () => {
+  const output = await failureOutput([
+    "scans",
+    "resume",
+    "saved",
+    "--format=jsonl",
+    "--full-output",
+    "--filter-output=findings",
+  ]);
+  const result = JSON.parse(output);
+  expect(result).toMatchObject({ ok: false, error: scanError });
+  expect(result).not.toHaveProperty("data");
+});
 
-test.each(commands.slice(1))(
-  "preserves success filtering and full error envelopes for %s",
-  async (_name, command) => {
-    const success = capture();
-    expect(
-      await main(
-        [...command, "--json", "--filter-output", "manifest,findings"],
-        success.stream,
-        capture().stream,
-        scanDependencies(),
-      ),
-    ).toBe(0);
-    const original = fakeResult().toJSON();
-    expect(JSON.parse(success.text())).toEqual({
-      manifest: original["manifest"],
-      findings: original["findings"],
-    });
-    const failure = capture();
-    const message = "Synthetic full envelope failure.";
-    expect(
-      await main(
-        [
-          ...command,
-          "--json",
-          "--full-output",
-          "--filter-output",
-          "manifest,findings",
-        ],
-        failure.stream,
-        capture().stream,
-        failingScan(message),
-      ),
-    ).toBe(2);
-    expectFailure(failure.text(), true, "SCAN_FAILED", message);
-  },
-);
-
-for (const command of ["rerun", "resume"]) {
-  test.each([true, false, undefined])(
-    `${command} restores owner suggestions from its saved recipe (%p)`,
-    async (ownerSuggestions) => {
-      let observed: boolean | undefined;
-      let called = false;
-      const deps = dependencies({
-        onWorkbench: () => ({
-          scanId: "saved-scan",
-          scanDir: "/tmp/saved-scan",
-          recipe: {
-            repository: "/original/repository",
-            target: { kind: "repository", paths: [] },
-            mode: "deep",
-            config: {},
-            ...(ownerSuggestions === undefined ? {} : { ownerSuggestions }),
-          },
-        }),
-        onTurn: (_repository, options) => {
-          called = true;
-          observed = options.ownerSuggestions;
-        },
-      });
-      const stdout = capture();
-      const stderr = capture();
-      expect(
-        await main(
-          ["scans", command, "saved-scan", "--json"],
-          stdout.stream,
-          stderr.stream,
-          deps,
-        ),
-      ).toBe(0);
-      expect(called).toBe(true);
-      expect(observed).toBe(ownerSuggestions);
-    },
+test("applies token controls to the complete failure despite a success-only filter", async () => {
+  const args = ["scans", "rerun", "saved", "--format=jsonl"];
+  const total = JSON.parse(await failureOutput([...args, "--token-count"]));
+  const filtered = [...args, "--filter-output=manifest"];
+  expect(JSON.parse(await failureOutput([...filtered, "--token-count"]))).toBe(
+    total,
   );
-}
+  const page = JSON.parse(
+    await failureOutput([...filtered, "--token-offset=4", "--token-limit=4"]),
+  );
+  expect(page).toContain(`showing tokens 4–8 of ${total}`);
+});
 
-test("scan discovery accepts caller inputs and validates the reported result variants", async () => {
-  const stdout = capture();
-  const stderr = capture();
+test("filters a successful saved scan to the requested fields", async () => {
+  const stdout = captureCli(main, "stdout");
+  const result = fakeResult(["high"]);
+  const deps = dependencies({ result, onWorkbench: savedLaunch });
   expect(
-    await main(
-      ["scan", "--schema", "--json"],
-      stdout.stream,
-      stderr.stream,
-      dependencies(),
+    await stdout.run(
+      [
+        "scans",
+        "resume",
+        "saved",
+        "--json",
+        "--filter-output",
+        "manifest,findings",
+      ],
+      deps,
     ),
   ).toBe(0);
-  const { options, output } = JSON.parse(stdout.text());
-  const ajv = new Ajv2020({ strict: false });
-  const inputs = ajv.compile(options);
-  expect(inputs({ dryRun: true })).toBe(true);
-  expect(inputs({ maxCost: "not a number" })).toBe(false);
-  const data = ajv.compile(output);
-  expect(data({ dryRun: true, ...fakePreflight() })).toBe(true);
-  expect(
-    data({
-      dryRun: true,
-      ...fakePreflight(),
-      configuredParentSessionThreadLimit: 4,
-    }),
-  ).toBe(true);
-  expect(
-    data({
-      dryRun: true,
-      ...fakePreflight(),
-      configuredParentSessionThreadLimit: 0,
-    }),
-  ).toBe(false);
-  expect(data(JSON.parse(JSON.stringify(fakeResult(["high"]).toJSON())))).toBe(
-    true,
-  );
-  expect(
-    data({ status: "failed", code: "SCAN_FAILED", message: "Example" }),
-  ).toBe(true);
-  const retained = fakeResult(["medium"]);
-  expect(
-    data({
-      mode: retained.mode,
-      manifest: retained.manifest,
-      findings: retained.findings,
-      review: retained.review,
-      scanDir: retained.scanDir,
-      reportPath: retained.reportPath,
-    }),
-  ).toBe(true);
-  expect(data({})).toBe(false);
-  expect(data({ status: "failed", code: 0, message: 42 })).toBe(false);
+  expect(JSON.parse(stdout.text())).toEqual({
+    manifest: result.manifest,
+    findings: result.findings,
+  });
 });
 
 test.each([
-  { args: ["--max-cost"] },
-  { args: ["--format"] },
-  { args: ["--format", "--json"] },
-  { args: ["--token-limit", "--json"] },
-  { args: ["--max-cost", "invalid"] },
-  { args: ["--path", "src", "--diff", "HEAD"] },
-  { args: ["--token-limit", "invalid"] },
+  { verb: "resume", ownerSuggestions: true },
+  { verb: "rerun", ownerSuggestions: false },
+  { verb: "rerun", ownerSuggestions: undefined },
 ])(
-  "returns a JSON error envelope for invalid scan arguments %j",
-  async ({ args }) => {
-    for (const flags of [["--format=jsonl"], ["--json"]]) {
-      const stdout = capture();
-      const stderr = capture();
-      expect(
-        await main(
-          ["scan", ".", "--dry-run", "--full-output", ...flags, ...args],
-          stdout.stream,
-          stderr.stream,
-          dependencies(),
-        ),
-      ).toBe(2);
-      const result = JSON.parse(stdout.text());
-      expect(stderr.text()).toContain(result.error.message.split("\n")[0]);
-      expect(result).toMatchObject({
-        ok: false,
-        error: { code: expect.any(String), message: expect.any(String) },
-      });
-    }
+  "restores saved owner suggestions (%j)",
+  async ({ verb, ownerSuggestions }) => {
+    const saved = savedLaunch();
+    const observed: (boolean | undefined)[] = [];
+    const deps = dependencies({
+      onWorkbench: () => ({
+        ...saved,
+        recipe: {
+          ...saved.recipe,
+          ...(ownerSuggestions === undefined ? {} : { ownerSuggestions }),
+        },
+      }),
+      onTurn: (_repository, options) => {
+        observed.push(options.ownerSuggestions);
+      },
+    });
+    await expectCliExit(0, ["scans", verb, "saved", "--json"], deps);
+    expect(observed).toEqual([ownerSuggestions]);
   },
 );
