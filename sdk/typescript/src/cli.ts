@@ -11182,7 +11182,7 @@ async function executeDependencyAgent(
         request.usage && {
           onExecEvent(event) {
             if (event["type"] === "turn.completed")
-              request.usage?.add(request.usage.read(event["usage"]));
+              request.usage?.add(event["usage"]);
           },
         }),
       stdout: {

@@ -3410,11 +3410,9 @@ function readSessionEvent(
       return;
     }
     const total = session.responses.read(payload["thread_token_usage"]);
-    const usage = session.responses.read(payload["usage"]);
-    if (usage === null) return;
-    session.responseIds.add(responseId);
-    const responses = session.responses.add(usage);
+    const responses = session.responses.add(payload["usage"]);
     if (responses === null) return;
+    session.responseIds.add(responseId);
     // Native thread totals include compaction and any earlier turns. They are
     // scoped to thread_id, unlike inherited legacy token_count snapshots.
     const recorded =

@@ -206,13 +206,14 @@ export class TokenUsageSum {
     });
   }
 
-  add(next: ScanTokenUsage | null) {
+  add(value: unknown) {
+    const next = this.read(value);
     const previous = this.#total;
     if (previous === "overflow" || next === null) return null;
-    const usage = this.read(
+    const usage =
       previous === null
         ? next
-        : {
+        : tokenUsage({
             input_tokens: previous.input_tokens + next.input_tokens,
             cached_input_tokens:
               previous.cached_input_tokens + next.cached_input_tokens,
@@ -225,9 +226,8 @@ export class TokenUsageSum {
             output_tokens: previous.output_tokens + next.output_tokens,
             reasoning_output_tokens:
               previous.reasoning_output_tokens + next.reasoning_output_tokens,
-          },
-    );
-    if (usage !== null) this.#total = usage;
+          });
+    this.#total = usage ?? "overflow";
     return usage;
   }
 }
