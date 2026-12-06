@@ -36,7 +36,14 @@ function finalizationCommand(status: string) {
   ];
 }
 
-test.each(["pending", "finalized", "unavailable", "standard"] as const)(
+test.each([
+  "pending",
+  "finalized",
+  "unavailable",
+  "standard",
+  "lost-reply",
+  "uncommitted",
+] as const)(
   "finalizes saved completion-turn usage when accounting is %s",
   async (scenario) => {
     const mode = scenario === "standard" ? "standard" : "deep";
@@ -53,12 +60,35 @@ test.each(["pending", "finalized", "unavailable", "standard"] as const)(
     const accountingFailure = "Synthetic usage storage failure: token=fixture";
     const completionWarning = "Synthetic saved scan warning";
     let turnFinished = false;
+    let attempts = 0;
+    const writeFailure = new Error("Lost completion acknowledgement");
     await using client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
       canRunDirectDeepScan: () => false,
-      runWorkbench: async (_options, args, input) => {
+      runWorkbench: async (_options, args, input): Promise<JsonObject> => {
         commands.push(args);
+        if (args[0] === "get-scan" && attempts)
+          return {
+            scan: {
+              scanId: "scan_example_001",
+              progress: {
+                status: scenario === "uncommitted" ? "running" : "complete",
+              },
+            },
+          };
         if (args[0] === "complete-scan") {
+          attempts++;
+          if (
+            (scenario === "lost-reply" || scenario === "uncommitted") &&
+            attempts === 1
+          )
+            throw writeFailure;
+          if (scenario === "lost-reply")
+            expect(args).toEqual([
+              "complete-scan",
+              "--scan-id",
+              "scan_example_001",
+            ]);
           return {
             scan: {
               warnings: [completionWarning],
@@ -91,7 +121,7 @@ test.each(["pending", "finalized", "unavailable", "standard"] as const)(
         return { events: events() };
       }),
     });
-    const result = await client.run(repository, {
+    const pending = client.run(repository, {
       mode,
       onWarning: (warning) => {
         warnings.push(warning);
@@ -100,11 +130,21 @@ test.each(["pending", "finalized", "unavailable", "standard"] as const)(
       },
       onObserverError: (observer) => observerErrors.push(observer),
     });
+    if (scenario === "uncommitted") {
+      await expect(pending).rejects.toBe(writeFailure);
+      expect(attempts).toBe(1);
+      return;
+    }
+    const result = await pending;
     expect(result).toMatchObject({ scanDir, threadId: "thread-1" });
     const finalization = commands.filter(
       (args) => args[0] === "finalize-scan-usage",
     );
-    if (scenario === "pending" || scenario === "unavailable") {
+    if (
+      scenario === "pending" ||
+      scenario === "unavailable" ||
+      scenario === "lost-reply"
+    ) {
       expect(finalization).toEqual([finalizationCommand("completed")]);
     } else {
       expect(finalization).toEqual([]);

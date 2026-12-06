@@ -91,6 +91,7 @@ try {
         `Validated installed SDK direct Deep Scan${retryMissingResult ? " and worker retry" : ""}.`,
       ),
     ),
+    runInstalledSdk(installedPlugin, executable, true),
     runDetachedPlugin(detachedPlugin, executable).then(() =>
       console.log("Validated detached plugin restart and finalization."),
     ),
@@ -169,38 +170,7 @@ async function runDetachedPlugin(pluginRoot, executable) {
     if (Object.hasOwn(staleTarget, key)) f.env[key] = staleTarget[key];
   }
   const owner = "package-detached-owner";
-  const meta = {
-    "openai/threadId": owner,
-    "codex/sandbox-state-meta": {
-      permissionProfile: readOnlyProfile,
-      sandboxCwd: pathToFileURL(f.target).href,
-    },
-    "x-codex-turn-metadata": { model: "gpt-5.5", reasoning_effort: "high" },
-  };
-  async function withServer(action) {
-    const rpc = await startRpc(
-      process.execPath,
-      [join(pluginRoot, "mcp/server.mjs"), "--stdio"],
-      {
-        cwd: f.target,
-        env: f.env,
-        requestTimeoutMs: packageSmokeTimeouts().commandTimeoutMs,
-      },
-    );
-    try {
-      return await action((name, args) => rpc.call(name, args, meta));
-    } finally {
-      await rpc.close();
-    }
-  }
-  async function savedRun(scanId) {
-    const { deepScan } = await runWorkbench(
-      { python: f.env.PYTHON, environment: f.env, pluginRoot },
-      ["get-deep-scan", "--scan-id", scanId, "--thread-id", owner],
-    );
-    return deepScan;
-  }
-
+  const { withServer, savedRun } = launchHarness(f, owner);
   const hold = join(f.directory, "hold-second-worker");
   f.env.PACKAGE_DEEP_HOLD = hold;
   await writeFile(hold, "hold");
@@ -246,25 +216,7 @@ async function runDetachedPlugin(pluginRoot, executable) {
     return { scanId, scanDir, generation: run.coordinatorGeneration };
   });
 
-  // Expire the lease while preserving the real worker records and results.
-  await rm(
-    join(
-      scanDir,
-      "artifacts/deep_discovery",
-      "coordinator-heartbeat-" + generation + ".json",
-    ),
-    { force: true },
-  );
-  await promisify(execFile)(
-    f.env.PYTHON,
-    [
-      "-c",
-      "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('UPDATE deep_scan_runs SET updated_at = ? WHERE scan_id = ?', ('2000-01-01T00:00:00Z',sys.argv[2])); c.commit()",
-      join(f.env.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
-      scanId,
-    ],
-    { env: f.env },
-  );
+  await expireLease(f, scanDir, scanId, generation);
   await rm(hold);
   const bound = { scanId, handoffClaimToken: claimToken };
   const titles = (findings) => findings.map((f) => f.title).sort();
@@ -298,10 +250,82 @@ async function runDetachedPlugin(pluginRoot, executable) {
   await assertExecutions(f, scanId);
 }
 
-async function runInstalledSdk(pluginRoot, executable) {
-  const f = await fixture("installed", pluginRoot, executable);
-  Object.assign(f.env, staleTarget);
-  if (retryMissingResult) {
+function launchHarness(f, owner) {
+  const { pluginRoot } = f;
+  const meta = {
+    "openai/threadId": owner,
+    "codex/sandbox-state-meta": {
+      permissionProfile: readOnlyProfile,
+      sandboxCwd: pathToFileURL(f.target).href,
+    },
+    "x-codex-turn-metadata": { model: "gpt-5.5", reasoning_effort: "high" },
+  };
+  async function withServer(action) {
+    const rpc = await startRpc(
+      process.execPath,
+      [join(pluginRoot, "mcp/server.mjs"), "--stdio"],
+      {
+        cwd: f.target,
+        env: f.env,
+        requestTimeoutMs: packageSmokeTimeouts().commandTimeoutMs,
+      },
+    );
+    try {
+      return await action((name, args) => rpc.call(name, args, meta));
+    } finally {
+      await rpc.close();
+    }
+  }
+  async function savedRun(scanId) {
+    const { deepScan } = await runWorkbench(
+      { python: f.env.PYTHON, environment: f.env, pluginRoot },
+      ["get-deep-scan", "--scan-id", scanId, "--thread-id", owner],
+    );
+    return deepScan;
+  }
+
+  return { withServer, savedRun };
+}
+async function expireLease(f, scanDir, scanId, generation) {
+  // Expire the lease while preserving the real worker records and results.
+  await rm(
+    join(
+      scanDir,
+      "artifacts/deep_discovery",
+      "coordinator-heartbeat-" + generation + ".json",
+    ),
+    { force: true },
+  );
+  await promisify(execFile)(
+    f.env.PYTHON,
+    [
+      "-c",
+      "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('UPDATE deep_scan_runs SET updated_at = ? WHERE scan_id = ?', ('2000-01-01T00:00:00Z',sys.argv[2])); c.commit()",
+      join(f.env.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
+      scanId,
+    ],
+    { env: f.env },
+  );
+}
+
+async function runInstalledSdk(pluginRoot, executable, changeInput = false) {
+  const f = await fixture(
+    changeInput ? "input-recovery" : "installed",
+    pluginRoot,
+    executable,
+  );
+  let configPath;
+  if (changeInput) {
+    f.env.PACKAGE_DEEP_CHANGE_INPUT = join(f.home, "instructions.md");
+    await writeFile(f.env.PACKAGE_DEEP_CHANGE_INPUT, "Original input.");
+    configPath = join(f.home, "selected-config.toml");
+    await writeFile(
+      configPath,
+      `model_instructions_file = ${JSON.stringify(f.env.PACKAGE_DEEP_CHANGE_INPUT)}\n`,
+    );
+    f.env.CODEX_SECURITY_CONFIG_PATH = configPath;
+  }
+  if (retryMissingResult && !changeInput) {
     f.env.PACKAGE_DEEP_EMPTY_ONCE = join(
       f.directory,
       "missing-result-completion",
@@ -315,14 +339,23 @@ async function runInstalledSdk(pluginRoot, executable) {
   );
   const owner = "package-sdk-owner";
   let scanId;
+  const sdkEnvironment = { ...f.env, ...staleTarget };
   const client = new sdk.CodexSecurity(
-    { pythonPath: f.env.PYTHON },
     {
-      environment: f.env,
+      pythonPath: f.env.PYTHON,
+      ...(changeInput && {
+        codexOverrides: {
+          model_instructions_file: f.env.PACKAGE_DEEP_CHANGE_INPUT,
+        },
+      }),
+    },
+    {
+      environment: sdkEnvironment,
       prepareRuntime: async () => ({
         codexHome: f.home,
+        configPath,
         deepScanConfigPath: join(f.home, "deep-scan-config.toml"),
-        environment: f.env,
+        environment: sdkEnvironment,
         credentialsAvailable: true,
         plugin: {
           pluginRoot,
@@ -343,7 +376,7 @@ async function runInstalledSdk(pluginRoot, executable) {
     },
   );
   try {
-    const result = await client.run(f.target, {
+    const operation = client.run(f.target, {
       mode: "deep",
       onScanRegistered: (scan) => {
         scanId = scan.scanId;
@@ -355,6 +388,44 @@ async function runInstalledSdk(pluginRoot, executable) {
       stopAfterNoNew: 2,
       outputDir: join(f.directory, "output"),
     });
+    if (changeInput) {
+      await assert.rejects(operation, /model_instructions_file changed/);
+      const { savedRun, withServer } = launchHarness(f, owner);
+      const successful = (run) =>
+        run.workers.filter(
+          (w) => w.kind === "discovery" && w.status === "succeeded",
+        );
+      const paused = await savedRun(scanId);
+      assert.equal(paused.status, "running");
+      const accepted = successful(paused);
+      assert.equal(accepted.length, 1);
+      const receipt = await readFile(accepted[0].resultManifestPath);
+      await writeFile(f.env.PACKAGE_DEEP_CHANGE_INPUT, "Original input.");
+      await expireLease(
+        f,
+        join(f.directory, "output"),
+        scanId,
+        paused.coordinatorGeneration,
+      );
+      const { manifestPath } = await withServer((call) =>
+        call("start_codex_security_deep_scan", { scanId }),
+      );
+      const workers = successful(await savedRun(scanId));
+      assert.equal(workers.length, 2);
+      assert.ok(workers.some((w) => w.id === accepted[0].id));
+      assert.deepEqual(await readFile(accepted[0].resultManifestPath), receipt);
+      const { targetId, displayName, snapshotDigest } = (
+        await readJson(manifestPath)
+      ).scan.target;
+      await assertExecutions(
+        f,
+        scanId,
+        { kind: "directory_snapshot", targetId, displayName, snapshotDigest },
+        true,
+      );
+      return;
+    }
+    const result = await operation;
     const { targetId, displayName, snapshotDigest } =
       result.manifest.scan.target;
     await assertExecutions(f, scanId, {
@@ -377,7 +448,12 @@ async function runInstalledSdk(pluginRoot, executable) {
   }
 }
 
-async function assertExecutions(f, scanId, expectedTarget = {}) {
+async function assertExecutions(
+  f,
+  scanId,
+  expectedTarget = {},
+  resumedInMcp = false,
+) {
   const executions = (await readFile(f.env.PACKAGE_DEEP_TRACE, "utf8"))
     .trim()
     .split("\n")
@@ -410,8 +486,11 @@ async function assertExecutions(f, scanId, expectedTarget = {}) {
     if (phase === "worker" || phase === "held")
       assert.ok(checked.delete(cwd), "Missing permission preflight for " + cwd);
   }
-  for (const execution of workers) {
-    assert.deepEqual(execution.target, expectedTarget);
+  for (const [index, execution] of workers.entries()) {
+    assert.deepEqual(
+      execution.target,
+      resumedInMcp && index ? {} : expectedTarget,
+    );
     assert.equal(execution.scanId, scanId);
     assert.equal(execution.home, f.home);
     assert.equal(execution.hasApiKey, true);

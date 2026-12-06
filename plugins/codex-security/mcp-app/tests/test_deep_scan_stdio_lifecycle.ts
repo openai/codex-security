@@ -833,7 +833,9 @@ async function createFixture(t: TestContext) {
   const stateDir = at("state]");
   const scanRoot = at("scans ");
   const python = at("python-wrapper ");
-  const codex = at("codex.mjs");
+  const executableRoot = await temporaryDirectory("stdio-runtime-");
+  t.after(() => rm(executableRoot, { recursive: true, force: true }));
+  const codex = path.join(executableRoot, "codex.mjs");
   const installed = path.join(codexHome, "plugins", "installed");
   const serverPath = path.join(installed, "mcp", "server.cjs");
   const sandbox = readOnlyParentSandboxState(pluginRoot);

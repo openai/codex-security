@@ -1,3 +1,4 @@
+import { TestClient } from "./support/api-client.js";
 import assert from "node:assert/strict";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
@@ -6,6 +7,7 @@ import Ajv from "ajv";
 import packagedSchema from "../schemas/project-config.schema.json" with { type: "json" };
 import {
   readProjectConfig,
+  loadProjectConfig,
   resolveScanSettings,
 } from "../src/project-config.js";
 import {
@@ -402,6 +404,7 @@ describe("project configuration resolution", () => {
       workers: 8,
     });
     expect(config).toEqual({
+      executableSourcePaths: [project.path],
       codexOverrides: {
         model: "gpt-5.6-sol",
         profile: "reviewCase",
@@ -556,4 +559,117 @@ describe("project configuration resolution", () => {
       );
     },
   );
+});
+
+test.skipIf(process.platform === "win32")(
+  "project config resolves relative settings from its symlink-traversed parent",
+  async () => {
+    const root = await temporaryDirectory();
+    const selected = join(root, "selected");
+    const documents = join(root, "documents");
+    await mkdir(documents);
+    const physical = join(root, "physical");
+    await mkdir(selected);
+    await mkdir(join(physical, "nested"), { recursive: true });
+    await symlink(join(physical, "nested"), join(selected, "link"));
+    const file = "scan.json";
+    await writeFile(
+      join(selected, file),
+      JSON.stringify({ scan: { instructions_file: "unrelated.md" } }),
+    );
+    await writeFile(
+      join(documents, file),
+      JSON.stringify({
+        scan: {
+          instructions_file: "instructions.md",
+          knowledge_base: ["context.md"],
+        },
+      }),
+    );
+    await symlink(join(documents, file), join(physical, file));
+    const loaded = await loadProjectConfig(`link/../${file}`, selected);
+    expect<string | undefined>(loaded.options.scanPromptFile).toBe(
+      join(physical, "instructions.md"),
+    );
+    expect<readonly string[] | undefined>(
+      loaded.options.knowledgeBasePaths,
+    ).toEqual([join(physical, "context.md")]);
+    expect(loaded.config.executableSourcePaths).toEqual([
+      join(selected, file),
+      join(physical, file),
+      join(documents, file),
+    ]);
+  },
+);
+
+test("Deep preflight excludes executables from each checkout supplying its config", async () => {
+  const root = await temporaryDirectory();
+  const repo = join(root, "target");
+  await mkdir(repo);
+  await writeFile(join(repo, "example.txt"), "fixture");
+  const selected = join(root, "selected");
+  const canonical =
+    process.platform === "win32" ? selected : join(root, "canonical");
+  const sources = [...new Set([selected, canonical])];
+  for (const path of sources) {
+    await mkdir(join(path, ".git"), { recursive: true });
+    await mkdir(join(path, "settings"));
+    await mkdir(join(path, "bin"));
+  }
+  const file = join(selected, "settings", "project.json");
+  await writeFile(
+    join(canonical, "settings", "project.json"),
+    JSON.stringify({ scan: { mode: "deep" } }),
+  );
+  if (selected !== canonical)
+    await symlink(join(canonical, "settings", "project.json"), file);
+  const { config, options } = await loadProjectConfig(file);
+  const commands = sources.map((path) => join(path, "bin", "codex.exe"));
+  for (const command of commands)
+    await writeFile(command, "inert fixture", { mode: 0o700 });
+  async function expectProtected(source: typeof config, command: string) {
+    await using client = new TestClient(source, {
+      environment: {
+        CODEX_HOME: join(root, "codex-home"),
+        CODEX_SECURITY_STATE_DIR: join(root, "state"),
+      },
+      resolveCodexCommand: () => ({ command }),
+    });
+    const operation =
+      source === config
+        ? client.preflight(repo, options)
+        : client.run(repo, options);
+    await expect(operation).rejects.toThrow("protected configuration checkout");
+  }
+  if (process.platform !== "win32") {
+    const alias = join(root, "config-link");
+    await symlink(join(canonical, "settings"), alias);
+    commands.push(`${alias}/../bin/codex.exe`);
+
+    const instructions = join(root, "standalone-instructions");
+    await writeFile(instructions, "inert fixture", { mode: 0o700 });
+    await symlink(instructions, join(canonical, "model.txt"));
+    const model = {
+      codexOverrides: { model_instructions_file: `${alias}/../model.txt` },
+    };
+    await expectProtected(model, instructions);
+    await expectProtected(model, join(canonical, "bin", "codex.exe"));
+    await expectProtected(
+      { codexOverrides: { skills: { config: [{ path: instructions }] } } },
+      instructions,
+    );
+
+    const relay = join(canonical, "bin", "relay");
+    const launcher = join(root, "launcher");
+    await symlink(instructions, relay);
+    await symlink(relay, launcher);
+    commands.push(launcher);
+  }
+  const skill = {
+    codexOverrides: { skills: { config: [{ path: file, enabled: true }] } },
+  };
+  for (const command of commands) {
+    await expectProtected(config, command);
+    await expectProtected(skill, command);
+  }
 });

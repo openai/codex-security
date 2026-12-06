@@ -56,8 +56,10 @@ export async function testDeepScanContextSnapshots() {
   const previousConfig = process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH;
   const { root } = await fakeCodexFixture(null);
   const executable = path.join(root, "context-worker.mjs");
-  const config = path.join(root, "config.toml");
-  const projectConfigPath = path.join(root, "selected.json");
+  const inputs = path.join(root, "inputs");
+  await mkdir(inputs);
+  const config = path.join(inputs, "config.toml");
+  const projectConfigPath = path.join(inputs, "selected.json");
   const scanRoot = path.join(root, "scans");
   const existing = path.join(root, "registered");
   const repo = path.join(root, "repo");

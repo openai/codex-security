@@ -25,6 +25,8 @@ export const {
   DeepScanCoordinatorRegistry,
   WorkbenchDeepScanStore,
   DeepScanNonRetryableError,
+  readModelFileInputs,
+  validateModelFileInputs,
   DeepScanRemoteCoordinator,
   codexWorkerTurnError,
   startOrJoinDeepScanCoordinator,
@@ -33,6 +35,7 @@ export const {
   stdin: {
     contents: `
       export * from "./registry.ts";
+      export { readModelFileInputs, validateModelFileInputs } from "./model-file-inputs.ts";
       export { WorkbenchDeepScanStore } from "./store.ts";
       export { codexWorkerTurnError } from "./errors.ts";
       export { recordCodexSecurityWorkerScanDraft } from "../artifact-scan-draft.ts";

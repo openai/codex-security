@@ -320,10 +320,11 @@ try {
   };
   const configPath = join(consumer, "scan.json");
   await writeFile(configPath, JSON.stringify(input));
-  for (const project of [
-    await sdk.loadProjectConfig(configPath),
-    sdk.resolveProjectConfig(input),
-  ]) {
+  const loaded = await sdk.loadProjectConfig(configPath);
+  assert.deepEqual(loaded.config.executableSourcePaths, [
+    ...new Set([resolve(configPath), await realpath(configPath)]),
+  ]);
+  for (const project of [loaded, sdk.resolveProjectConfig(input)]) {
     assert.equal(project.options.subagents, 0);
     assert.equal(project.options.failureSeverity, "high");
     assert.equal(project.sources["scan.deep.subagents_per_worker"], "project");

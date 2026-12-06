@@ -696,3 +696,17 @@ testPosix("rejects unreadable source documents", async () => {
     await chmod(source, 0o600);
   }
 });
+
+test("a knowledge-base alias protects the checkout containing its link", async () => {
+  const root = await temporaryDirectory();
+  const external = await temporaryDirectory();
+  await mkdir(join(root, ".git"));
+  await writeFile(join(external, "guide.md"), "Scan the boundary.");
+  const link = join(root, "current");
+  await symlink(external, link, "junction");
+  const knowledge = await readKnowledgeBaseSnapshot([
+    join(link, "guide.md"),
+    external,
+  ]);
+  expect(knowledge.protectedRoots).toContain(await filesystem.realpath(root));
+});

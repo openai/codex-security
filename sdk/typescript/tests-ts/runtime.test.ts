@@ -1,7 +1,11 @@
 import { readPid, waitForExit } from "./support/publication.js";
 import { collidingInodes } from "./support/colliding-inodes.js";
 import { nativeRequest } from "./support/native-request.js";
-import { execNodePython, runNodePython } from "./support/python-probe.js";
+import {
+  createPythonVenv,
+  execNodePython,
+  runNodePython,
+} from "./support/python-probe.js";
 import { useTestPython } from "./support/python.js";
 import { nodeCommand } from "./support/shell.js";
 import { scanRegistrationArguments } from "./support/workbench-command.js";
@@ -3342,4 +3346,55 @@ print(json.dumps({"focus":getattr(args, "after_scan_id", None)}))
     .split("\n")
     .map((line) => JSON.parse(line));
   expect(attempts).toEqual([args, args, args.slice(0, -2), args]);
+});
+
+test("legacy recovery probes managed Python only outside a checkout", async () => {
+  const root = await temporaryDirectory();
+  const installation = join(root, "installation");
+  const windows = process.platform === "win32";
+  const python = createPythonVenv(pythonWithLauncher()!, installation);
+  const bin = dirname(python);
+  const library = execNodePython(
+    python,
+    ["-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+    process.env,
+  ).trimEnd();
+  const marker = join(root, "probed");
+  await writeFile(
+    join(library, "probe.pth"),
+    `import pathlib; pathlib.Path(${JSON.stringify(marker)}).touch()\n`,
+  );
+  const managed = join(root, "managed");
+  const linkedBin = join(
+    managed,
+    "dependencies",
+    "python",
+    ...(windows ? [] : ["bin"]),
+  );
+  await mkdir(dirname(linkedBin), { recursive: true });
+  await symlink(bin, linkedBin, "junction");
+  const options = {
+    environment: { PATH: "", SystemRoot: process.env["SystemRoot"] },
+    managedRuntimeRoots: [managed],
+    excludeCheckoutPython: true,
+  };
+  expect(await realpath(await resolvePluginPython(options))).toBe(
+    await realpath(python),
+  );
+  expect(existsSync(marker)).toBe(true);
+  await rm(marker);
+  await mkdir(join(installation, ".git"));
+  for (const excludeCheckoutPython of [true, "discovery"] as const) {
+    await expect(
+      resolvePluginPython({ ...options, excludeCheckoutPython }),
+    ).rejects.toBeInstanceOf(PluginPythonUnavailableError);
+    expect(existsSync(marker)).toBe(false);
+  }
+  const explicit = await resolvePluginPython({
+    ...options,
+    configuredPath: python,
+    excludeCheckoutPython: "discovery",
+  });
+  expect(await realpath(explicit)).toBe(await realpath(python));
+  expect(existsSync(marker)).toBe(true);
 });

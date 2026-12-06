@@ -36,6 +36,7 @@ import {
 import { EMBEDDING_MODEL } from "../src/server/embeddings.js";
 import { mockEmbeddingApi } from "./support/deduplication.js";
 import { readJson } from "./support/json.js";
+import { createPythonVenv } from "./support/python-probe.js";
 import type { FindingsDocument, Finding } from "../src/models.js";
 import type { CodexReview } from "../src/deduplication/codex-review.js";
 import { screeningPairSlot } from "../src/deduplication/deduplication-reviewer.js";
@@ -969,26 +970,7 @@ test("latest and workflow accept a configured interpreter inside unrelated saved
     );
     return result["workflow"];
   }
-  const runtime = join(target, "venv");
-  const configured = join(
-    runtime,
-    process.platform === "win32" ? "Scripts/python.exe" : "bin/python3",
-  );
-  // Build from the base interpreter and inherit packages like tomli from the parent venv.
-  execFileSync(f.python, [
-    "-I",
-    "-c",
-    [
-      "import pathlib, site, subprocess, sys",
-      "base = pathlib.Path(sys.base_prefix)",
-      "names = ['python.exe'] if sys.platform == 'win32' else [f'bin/python{sys.version_info.major}.{sys.version_info.minor}', 'bin/python3', 'bin/python']",
-      "python = next(base / name for name in names if (base / name).is_file())",
-      "subprocess.run([str(python), '-I', '-m', 'venv', '--copies', '--without-pip', '--system-site-packages', sys.argv[1]], check=True)",
-      "library = next(pathlib.Path(sys.argv[1]).rglob('site-packages'))",
-      "(library / 'parent.pth').write_text('\\n'.join(site.getsitepackages()), encoding='utf-8')",
-    ].join("\n"),
-    runtime,
-  ]);
+  const configured = createPythonVenv(f.python, join(target, "venv"));
   expect(await f.select("latest", f.repository, { PYTHON: configured })).toBe(
     f.second,
   );
@@ -1417,4 +1399,57 @@ test("generation-bound history survives removal and replacement of a linked work
   expect(await f.select("latest")).toBe(other!.scanId);
   git(linked, "init", "-q");
   expect(await f.select("latest")).toBe(other!.scanId);
+});
+
+test.skipIf(process.platform !== "win32")(
+  "saved model input roots survive a case-only Windows output directory rename",
+  async () => {
+    const state = await temporaryDirectory();
+    const scanDir = join(state, "résumé");
+    const savedScanDir = join(state, "RÉSUMÉ");
+    const inputRoot = join(state, "model-inputs");
+    await mkdir(scanDir);
+    await mkdir(join(inputRoot, ".git"), { recursive: true });
+    const database = new Database(join(state, "workbench.sqlite3"), {
+      create: true,
+    });
+    try {
+      database.exec(
+        "CREATE TABLE scans (id, target_path, scan_dir, recipe_json)",
+      );
+      database.query("INSERT INTO scans VALUES (?, ?, ?, ?)").run(
+        "synthetic",
+        state,
+        savedScanDir,
+        JSON.stringify({
+          config: {
+            model_instructions_file: join(inputRoot, "instructions.md"),
+          },
+        }),
+      );
+    } finally {
+      database.close();
+    }
+
+    const boundaries = await savedCheckoutBoundaries(
+      { CODEX_SECURITY_STATE_DIR: state },
+      { scanDir },
+    );
+    expect(boundaries?.inputRoots).toContain(inputRoot);
+  },
+);
+
+test("latest excludes completed discovery passes in preview databases", async () => {
+  const f = await pair();
+  using db = f.open();
+  db.query("UPDATE scan_progress SET updated_at=? WHERE scan_id=?").run(
+    "2099-01-01T00:00:00Z",
+    f.second,
+  );
+  expect(await f.select("latest")).toBe(f.second);
+  db.exec("ALTER TABLE scans ADD COLUMN parent_scan_role TEXT");
+  db.query("UPDATE scans SET parent_scan_role='deep_pass' WHERE id=?").run(
+    f.second,
+  );
+  expect(await f.select("latest")).toBe(f.first);
 });

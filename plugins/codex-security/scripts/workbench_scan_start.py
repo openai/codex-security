@@ -523,7 +523,7 @@ def insert_running_scan(
     return scan_id
 
 
-def parse_scan_recipe(value: str, repository: Path) -> dict[str, Any]:
+def parse_scan_recipe(value: str, repository: Path, *, sealed: bool = False) -> dict[str, Any]:
     try:
         recipe = json.loads(value, parse_constant=reject_non_finite_json)
     except (TypeError, UnicodeError, ValueError) as exc:
@@ -531,10 +531,22 @@ def parse_scan_recipe(value: str, repository: Path) -> dict[str, Any]:
     if not isinstance(recipe, dict):
         raise SystemExit("Scan launch recipe must be a JSON object.")
     requested_repository = recipe.get("repository")
-    if (
-        not isinstance(requested_repository, str)
-        or require_target(requested_repository) != repository
-    ):
+    if not isinstance(requested_repository, str):
+        raise SystemExit("Scan launch recipe repository must match the scanned repository.")
+    try:
+        if sealed:
+            requested_path = Path(requested_repository).expanduser()
+            # A canonical stored path stays bound to its seal after checkout replacement.
+            matches = requested_path.is_absolute() and (
+                requested_path == repository or requested_path.resolve() == repository
+            )
+        else:
+            matches = require_target(requested_repository) == repository
+    except (RuntimeError, OSError) as exc:
+        raise SystemExit(
+            "Scan launch recipe repository must match the scanned repository."
+        ) from exc
+    if not matches:
         raise SystemExit("Scan launch recipe repository must match the scanned repository.")
     if recipe.get("mode") not in {"standard", "deep"}:
         raise SystemExit("Scan launch recipe mode must be standard or deep.")
@@ -562,8 +574,8 @@ def parse_scan_recipe(value: str, repository: Path) -> dict[str, Any]:
             or candidate.is_absolute()
             or ".." in candidate.parts
             or "\\" in path
-            or not (repository / candidate).exists()
-            or not (repository / candidate).resolve().is_relative_to(repository)
+            or (not sealed and not (repository / candidate).exists())
+            or (not sealed and not (repository / candidate).resolve().is_relative_to(repository))
         ):
             raise SystemExit("Scan launch recipe target paths must exist inside the repository.")
     exclusions = recipe.get("excludePaths", [])

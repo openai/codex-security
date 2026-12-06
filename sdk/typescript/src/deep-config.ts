@@ -1,9 +1,27 @@
 import { isRecord } from "./record.js";
-import { lstat, readFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { lstat, readFile, realpath } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { parse as parseToml, type TomlTable } from "smol-toml";
-import { writeCodexConfig, type JsonObject } from "./config.js";
-import { canonicalConfigPath } from "./runtime.js";
+import {
+  MODEL_FILE_SETTINGS,
+  nestedConfigPathEntries,
+  resolveCodexProfile,
+  writeCodexConfig,
+  type JsonObject,
+} from "./config.js";
+import { gitProtectionRoots } from "./targets.js";
+import {
+  includeScriptLauncherRoots,
+  isWithin,
+  trustedHostPathResolver,
+} from "./trusted-executable.js";
+import {
+  canonicalConfigPath,
+  expandHome,
+  resolveInputPath,
+  resolveParentTraversal,
+  type ProcessEnvironment,
+} from "./runtime.js";
 import {
   DEEP_SCAN_SETTINGS,
   DEFAULT_DEEP_SCAN_SETTINGS,
@@ -26,7 +44,68 @@ export interface ResolvedDeepScanConfig {
   settings: Required<DeepScanOptions>;
   sources: DeepScanSources;
   source: string;
+  sourcePaths?: readonly string[];
   document: TomlTable;
+}
+
+/** File inputs that identify source checkouts during saved interpreter discovery. */
+export function scanConfigSourcePaths(
+  config: JsonObject,
+  scanDir: string | undefined,
+  environment: ProcessEnvironment,
+): { model: string[]; nested: string[] } {
+  const selected = resolveCodexProfile(config);
+  function resolvePath(path: unknown) {
+    if (typeof path !== "string" || !path) return [];
+    if (!scanDir && !isAbsolute(expandHome(path, environment))) return [];
+    return [resolveInputPath(path, scanDir, environment)];
+  }
+  return {
+    model: MODEL_FILE_SETTINGS.flatMap((key) => resolvePath(selected[key])),
+    nested: [...nestedConfigPathEntries(selected)].flatMap(([object, key]) =>
+      resolvePath(object[key]),
+    ),
+  };
+}
+
+export async function canonicalExecutableSource(path: string): Promise<string> {
+  return canonicalConfigPath(
+    await resolveParentTraversal(path, { allowMissing: true }),
+  );
+}
+
+export async function executableSourceRoots(
+  path: string,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  return [
+    path,
+    await canonicalExecutableSource(path),
+    ...(await gitProtectionRoots(path, signal)),
+  ];
+}
+
+export async function requireDeepScanExecutable(
+  command: string,
+  paths: readonly string[],
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!paths.length) return;
+  const sources = await Promise.all(
+    paths.map((path) => executableSourceRoots(path, signal)),
+  );
+  const roots = sources.flat();
+  includeScriptLauncherRoots(command, roots);
+  const resolveHostPath = await trustedHostPathResolver(process.cwd(), roots);
+  signal?.throwIfAborted();
+  if (
+    roots.some((root) => isWithin(root, command)) ||
+    resolveHostPath(command) === null
+  ) {
+    throw new CodexSecurityError(
+      "The selected Codex executable is inside a protected configuration checkout.",
+    );
+  }
 }
 
 export function deepScanOptions(
@@ -95,9 +174,19 @@ export async function resolveDeepScanConfig(
 ): Promise<ResolvedDeepScanConfig> {
   const explicit = deepScanOptions({ ...options, mode: "deep" });
   let document: TomlTable = {};
+  let sourcePaths: string[] | undefined;
   // Complete saved settings do not depend on today's ambient configuration.
   if (!DEEP_SCAN_SETTINGS.every(([name]) => explicit[name] !== undefined)) {
-    document = await readDeepScanDocument(source, signal);
+    let destination: string | undefined;
+    try {
+      destination = await realpath(source);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (destination !== undefined) {
+      sourcePaths = source === destination ? [source] : [source, destination];
+      document = await readDeepScanDocument(destination, signal);
+    }
   }
   const existing = document["deep_scan"];
   if (
@@ -141,6 +230,7 @@ export async function resolveDeepScanConfig(
     settings,
     sources,
     source,
+    ...(sourcePaths ? { sourcePaths } : {}),
     document,
   };
 }

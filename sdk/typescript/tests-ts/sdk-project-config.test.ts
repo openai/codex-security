@@ -1,4 +1,4 @@
-import { mkdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, realpath, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { stringify } from "yaml";
@@ -59,7 +59,10 @@ test("a typed project and its file resolve to the same usable SDK settings", asy
   const loaded = await loadProjectConfig("settings/scan.yaml", root);
   expect(input).toEqual(original);
   expect(loaded.projectConfig?.path).toBe(file);
-  expect(typed.config).toEqual(loaded.config);
+  expect(loaded.config).toEqual({
+    ...typed.config,
+    executableSourcePaths: [...new Set([file, await realpath(file)])],
+  });
   expect(typed.options).toEqual(loaded.options);
   expect(loaded.options).toMatchObject({
     auth: "api-key",
