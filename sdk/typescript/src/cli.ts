@@ -2682,7 +2682,9 @@ export async function main(
   // Build the command tree with no executable arguments for shell callbacks.
   // Completion words, including literal action flags, belong to the shell.
   const completion = completionShell.safeParse(process.env["COMPLETE"]);
-  const shellArgv = argv;
+  const shellWords = completion.success
+    ? argv.slice(argv[0] === "--" ? 1 : 0)
+    : [];
   if (completion.success) argv = [];
   const separator = argv.indexOf("--");
   const literalArgs = separator < 0 ? [] : argv.slice(separator + 1);
@@ -8353,19 +8355,14 @@ export async function main(
     );
   }
 
-  if (completion.success) {
-    await writeCliOutput(
-      output,
-      completeCli(cli, cliOptions, completion.data, shellArgv),
-    );
-    return 0;
-  }
-
   const commands = Cli.toCommands.get(cli)!;
   const valueOptions = prepareCliCommands(
     commands,
     argv.includes("--schema") || argv.includes("--llms-full"),
   );
+  // Share positional command lookup for dispatch and format completion.
+  // The shell includes the executable as its first word.
+  if (completion.success) argv = shellWords.slice(1);
   const isPositional = (value: string, index: number) =>
     (value === "-" || !value.startsWith("-")) &&
     (index === 0 || !valueOptions.has(argv[index - 1]!));
@@ -8405,6 +8402,7 @@ export async function main(
   );
   argv = importArgs.args;
   if (
+    !completion.success &&
     command === "scan" &&
     !scanImport &&
     (literalArgs.length ||
@@ -8449,6 +8447,18 @@ export async function main(
   const subcommand = selectedIndex === commandIndex ? undefined : following;
   const optionFields =
     selected && "options" in selected ? selected.options?.shape : undefined;
+  // The report-file option marks the exploitability operations that publish a
+  // completed report (check and run finalize).
+  const dependencyReport =
+    command === "exploitability" && !!optionFields?.["reportFile"];
+  if (completion.success) {
+    const formats = cliOutputFormats(dependencyReport, commandPath);
+    await writeCliOutput(
+      output,
+      completeCli(cli, cliOptions, completion.data, shellWords, formats),
+    );
+    return 0;
+  }
   const protocolFlag =
     ["scan", "patch", "verify-fix"].includes(command ?? "") && !scanImport
       ? "--host"
@@ -8644,10 +8654,6 @@ export async function main(
     return frameworkFlags.tokenError;
   }
   const scanCommand = command === "scan" && !scanImport;
-  // The report-file option marks the exploitability operations that publish a
-  // completed report (check and run finalize).
-  const dependencyReport =
-    command === "exploitability" && !!optionFields?.["reportFile"];
   const frameworkFlags = parseFrameworkArguments(argv, {
     scan: command === "scan",
     dependencyReport,

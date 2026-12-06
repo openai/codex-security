@@ -7,9 +7,14 @@ import { registerMcp } from "./cli-mcp.js";
 
 const cliName = "codex-security";
 const formats = ["toon", "json", "yaml", "md", "jsonl"] as const;
-export const cliOutputFormats = (
+export function cliOutputFormats(
   dependencyReport: boolean,
-): readonly string[] => (dependencyReport ? [...formats, "html"] : formats);
+  command = "",
+): readonly string[] {
+  if (["scan", "scan import", "scans rerun", "scans resume"].includes(command))
+    return formats.filter((format) => format !== "md");
+  return dependencyReport ? [...formats, "html"] : formats;
+}
 export const completionShell = z.enum(["bash", "fish", "nushell", "zsh"]);
 const depth = z
   .number()
@@ -272,9 +277,9 @@ export function completeCli(
   cli: Cli.Cli,
   cliOptions: Cli.create.Options,
   shell: z.infer<typeof completionShell>,
-  argv: readonly string[],
+  words: string[],
+  outputFormats: readonly string[],
 ) {
-  const words = argv[0] === "--" ? argv.slice(1) : [...argv];
   if (words.length === 0)
     return [cliName, ...(cliOptions.aliases ?? [])]
       .map((name) => Completions.register(shell, name))
@@ -284,21 +289,8 @@ export function completeCli(
     return "";
   integrationGroups(cli, cliOptions);
   const commands = Cli.toCommands.get(cli)!;
-  // Ask the completion engine which options the current leaf accepts.
-  // Only report-producing operations offer HTML as an output format.
-  const reportFormat =
-    words[index - 1] === "--format" &&
-    words.slice(0, index).includes("exploitability") &&
-    Completions.complete(
-      commands,
-      undefined,
-      [...words.slice(0, index), "--report-file"],
-      index,
-    ).some((candidate) => candidate.value === "--report-file");
   const candidates = Completions.complete(commands, undefined, words, index, {
-    schema: z.object({
-      format: z.enum(cliOutputFormats(reportFormat)),
-    }),
+    schema: z.object({ format: z.enum(outputFormats) }),
   });
   return Completions.format(shell, candidates);
 }
