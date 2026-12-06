@@ -2599,12 +2599,16 @@ keep the same identity. The statuses describe presence in the supplied records.
 - **not observed** (`not_observed` in JSON) appears only in BEFORE. A narrower
   scope or incomplete coverage can explain an absence.
 - **persisting** appears in both.
+- **unknown** means a missing identity prevents comparison. Each record without
+  a stable ID has `findingId: null` and keeps its occurrence ID when available.
+  An unmatched ID is also unknown if the opposite scan contains an unidentified
+  record. The reason names the scan where the record appeared.
 
 Recorded target IDs must agree. Use comparable scopes and `scans compare` for
 lifecycle decisions backed by closure evidence. A successful diff exits `0`,
 including when it finds new issues. Gate CI on a successful exit and
-`.completionVerified and .summary.new == 0` in JSON. Missing, incomplete or
-unreadable inputs exit `2`.
+`.completionVerified and .summary.unknown == 0 and .summary.new == 0` in JSON.
+Missing, incomplete or unreadable inputs exit `2`.
 
 The SDK's `diffScanFindings(before, after)` accepts two `ScanDiffInput` objects
 with `scanId`, optional `targetId` and `findings`. It returns the same statuses

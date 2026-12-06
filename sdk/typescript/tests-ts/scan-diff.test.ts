@@ -46,7 +46,12 @@ describe("diffScanFindings", () => {
         ],
       },
     );
-    expect(diff.summary).toEqual({ new: 0, not_observed: 0, persisting: 1 });
+    expect(diff.summary).toEqual({
+      new: 0,
+      not_observed: 0,
+      persisting: 1,
+      unknown: 0,
+    });
     expect(diff.findings).toEqual([
       {
         status: "persisting",
@@ -93,18 +98,40 @@ describe("diffScanFindings", () => {
     ).toThrow(CodexSecurityError);
   });
 
-  test("treats findings without findingId as unmatched", () => {
+  test("keeps records with colliding occurrence IDs separate when they lack a findingId", () => {
+    const orphan = { occurrenceId: "same" };
     const diff = diffScanFindings(
-      {
-        scanId: "before",
-        findings: [{ occurrenceId: "occ_only_before", title: "Orphan" }],
-      },
-      {
-        scanId: "after",
-        findings: [{ occurrenceId: "occ_only_after", title: "Orphan" }],
-      },
+      { scanId: "before", findings: [orphan] },
+      { scanId: "after", findings: [orphan] },
     );
-    expect(diff.summary).toEqual({ new: 1, not_observed: 1, persisting: 0 });
+    expect(diff.summary).toEqual({
+      new: 0,
+      not_observed: 0,
+      persisting: 0,
+      unknown: 2,
+    });
+    expect(diff.findings).toMatchObject([
+      { status: "unknown", findingId: null, beforeOccurrenceId: "same" },
+      { status: "unknown", findingId: null, afterOccurrenceId: "same" },
+    ]);
+  });
+
+  test("checks whether the opposite scan has an unidentified record before claiming absence", () => {
+    const shared = { findingId: "shared" };
+    const partial = { scanId: "a", findings: [shared, {}, { findingId: "a" }] };
+    const complete = { scanId: "b", findings: [shared, { findingId: "b" }] };
+    expect(diffScanFindings(partial, complete).summary).toEqual({
+      new: 0,
+      not_observed: 1,
+      persisting: 1,
+      unknown: 2,
+    });
+    expect(diffScanFindings(complete, partial).summary).toEqual({
+      new: 1,
+      not_observed: 0,
+      persisting: 1,
+      unknown: 2,
+    });
   });
 });
 

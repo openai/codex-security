@@ -23,7 +23,10 @@ export const SCAN_DIFF_IDENTITY_FIELD = "findingId" as const;
 export const SCAN_DIFF_IDENTITY_RULE =
   "Findings are the same issue when they share findingId. That ID is derived from the scan target, ruleId, identity.anchor, and optional identity.instance. Title and summary are not part of the identity.";
 
-export type ScanDiffStatus = "new" | "not_observed" | "persisting";
+const EMPTY_SUMMARY = { new: 0, not_observed: 0, persisting: 0, unknown: 0 };
+const STATUS_ORDER = Object.keys(EMPTY_SUMMARY);
+
+export type ScanDiffStatus = keyof typeof EMPTY_SUMMARY;
 
 export type ScanDiffFinding = {
   findingId?: unknown;
@@ -42,7 +45,8 @@ export interface ScanDiffInput {
 
 export type ScanDiffEntry = {
   status: ScanDiffStatus;
-  findingId: string;
+  findingId: string | null;
+  reason?: string;
   title: string;
   severity?: string;
   path?: string;
@@ -62,12 +66,6 @@ export interface ScanDiffResult {
   summary: Record<ScanDiffStatus, number>;
   findings: ScanDiffEntry[];
 }
-
-const STATUS_ORDER: readonly ScanDiffStatus[] = [
-  "new",
-  "not_observed",
-  "persisting",
-];
 
 export function findingIdentityKey(
   finding: ScanDiffFinding,
@@ -89,24 +87,35 @@ export function diffScanFindings(
   const afterGroups = groupByIdentity(after.findings);
   const identities = new Set([...beforeGroups.keys(), ...afterGroups.keys()]);
   const findings: ScanDiffEntry[] = [];
-  const summary: Record<ScanDiffStatus, number> = {
-    new: 0,
-    not_observed: 0,
-    persisting: 0,
-  };
+  const summary = { ...EMPTY_SUMMARY };
+  // An unidentified record on the opposite side could be a match.
+  const afterOnly = before.findings.every(findingIdentityKey)
+    ? "new"
+    : "unknown";
+  const beforeOnly = after.findings.every(findingIdentityKey)
+    ? "not_observed"
+    : "unknown";
   for (const identity of identities) {
     const previous = beforeGroups.get(identity);
     const current = afterGroups.get(identity);
-    const status = !previous ? "new" : !current ? "not_observed" : "persisting";
+    const findingId = typeof identity === "string" ? identity : null;
+    let status: ScanDiffStatus = "persisting";
+    if (findingId === null) status = "unknown";
+    else if (!previous) status = afterOnly;
+    else if (!current) status = beforeOnly;
     const selected = (current ?? previous)![0]!;
     const entry: ScanDiffEntry = {
       status,
-      findingId:
-        typeof identity === "string"
-          ? identity
-          : (nonblank(selected.occurrenceId) ?? "(unidentified)"),
+      findingId,
       title: nonblank(selected.title) ?? "Untitled finding",
     };
+    if (status === "unknown") {
+      const side = previous ? "BEFORE" : "AFTER";
+      entry.reason =
+        findingId === null
+          ? `The ${side} record has no findingId.`
+          : `Observed in ${side}. The other scan has records without a findingId.`;
+    }
     const severity = findingSeverity(selected);
     const path = findingPath(selected);
     if (severity !== undefined) entry.severity = severity;
@@ -119,7 +128,7 @@ export function diffScanFindings(
   findings.sort(
     (left, right) =>
       STATUS_ORDER.indexOf(left.status) - STATUS_ORDER.indexOf(right.status) ||
-      left.findingId.localeCompare(right.findingId),
+      (left.findingId ?? "").localeCompare(right.findingId ?? "", "en"),
   );
   return {
     beforeScanId: before.scanId,

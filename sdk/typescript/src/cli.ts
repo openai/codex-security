@@ -3629,7 +3629,7 @@ export async function main(
           description: "Diff two sealed scan directories.",
         },
       ],
-      hint: "Matches findingId across saved scans. A successful diff exits 0 even with new findings. For a CI gate require completionVerified and inspect summary.new. Use scans compare for root-cause matching.",
+      hint: "Matches findingId across saved scans. A successful diff exits 0 even with new findings. For a CI gate require completionVerified with zero counts for summary.new and summary.unknown. Use scans compare for root-cause matching.",
       args: z.object({
         beforeId: z
           .string()
