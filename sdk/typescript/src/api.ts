@@ -69,6 +69,9 @@ import {
   accountStatus,
   configuredCodexHome,
   environmentEntry,
+  declaredProviderEnvironment,
+  withoutProviderKey,
+  scopedProviderEnvironment,
   CodexLoginHandle,
   loginApiKey as persistApiKey,
   prepareLoginConfig,
@@ -5368,6 +5371,7 @@ export class CodexSecurity {
           providerEnvKey,
           requestedConfig,
         ),
+        STANDARD_COMPUTE_CODEX_PROVIDER.env_key,
       );
       return {
         runtime,
@@ -7023,42 +7027,6 @@ export async function runtimeScanAuthentication(
   return authentication;
 }
 
-/** Local helpers do not authenticate model requests. */
-function withoutProviderKey<Value>(
-  environment: Record<string, Value>,
-  key: string | undefined,
-): Record<string, Value> {
-  if (key === undefined) return environment;
-  const child = { ...environment };
-  for (const name of Object.keys(child)) {
-    if (name.toUpperCase() === key.toUpperCase()) delete child[name];
-  }
-  return child;
-}
-
-/** Only the selected provider can request the opt-in credential. */
-export function standardComputeEnvironment<Value>(
-  environment: Record<string, Value>,
-  config?: JsonObject,
-  provider = config && scanModelProvider(config),
-): Record<string, Value> {
-  if (!Object.keys(environment).some(isStandardComputeKey)) return environment;
-  // Codex ignores provider tables for the built-in OpenAI and local providers.
-  if (
-    config &&
-    typeof provider === "string" &&
-    !["openai", "ollama", "lmstudio"].includes(provider) &&
-    providerCredentialNames(selectedProviderTable(config, provider)).some(
-      isStandardComputeKey,
-    )
-  )
-    return environment;
-  return withoutProviderKey(
-    environment,
-    STANDARD_COMPUTE_CODEX_PROVIDER.env_key,
-  );
-}
-
 /** @internal */
 export function selectedScanEnvironment(
   environment: ProcessEnvironment,
@@ -7067,7 +7035,7 @@ export function selectedScanEnvironment(
   providerEnvKey?: string,
   config?: JsonObject,
 ): ProcessEnvironment {
-  environment = standardComputeEnvironment(environment, config, modelProvider);
+  environment = scopedProviderEnvironment(environment, config, modelProvider);
   const standardProviderKey = isExternalModelProvider(modelProvider)
     ? EXTERNAL_CODEX_PROVIDERS[modelProvider].env_key
     : null;
@@ -7114,6 +7082,7 @@ export function selectedScanEnvironment(
           ? { selected: selectedProviderTable(config, modelProvider) }
           : resolveCodexProfile(config)["model_providers"],
         auth === "chatgpt" ? withoutOpenAiApiKeys(environment) : environment,
+        STANDARD_COMPUTE_CODEX_PROVIDER.env_key,
       ),
     );
   }
@@ -7733,38 +7702,6 @@ async function requireCurrentDeepScanPlugin(
   }
 }
 
-function providerCredentialNames(table: unknown): string[] {
-  if (!isRecord(table)) return [];
-  const headers = table["env_http_headers"];
-  return [
-    // Native auth commands can read the ambient key without declaring env_key.
-    ...(table["auth"] != null ? [STANDARD_COMPUTE_CODEX_PROVIDER.env_key] : []),
-    table["env_key"],
-    ...(isRecord(headers) ? Object.values(headers) : []),
-  ].filter((name): name is string => typeof name === "string");
-}
-
-function declaredProviderEnvironment(
-  providers: unknown,
-  environment: ProcessEnvironment,
-): Record<string, string> {
-  const names = isRecord(providers)
-    ? Object.values(providers).flatMap(providerCredentialNames)
-    : [];
-  return Object.fromEntries(
-    names.flatMap((name) => {
-      const key =
-        process.platform === "win32"
-          ? Object.keys(environment)
-              .sort()
-              .find((key) => key.toUpperCase() === name.toUpperCase())
-          : name;
-      const value = key === undefined ? undefined : environment[key];
-      return value === undefined ? [] : [[name, value]];
-    }),
-  );
-}
-
 function selectedWorkerRuntimeConfig(
   config: JsonObject,
   selectedProvider: unknown,
@@ -7779,6 +7716,7 @@ function selectedWorkerRuntimeConfig(
   const providerEnvironment = declaredProviderEnvironment(
     providers,
     environment,
+    STANDARD_COMPUTE_CODEX_PROVIDER.env_key,
   );
   // Workers use separate directories; preserve the parent scan's native paths.
   for (const key of [...MODEL_FILE_SETTINGS, "sqlite_home"]) {

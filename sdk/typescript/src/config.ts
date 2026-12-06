@@ -249,8 +249,8 @@ export function scanPricingContext(
 /** @internal Use the selected native provider's configured credential key. */
 export function scanProviderEnvKey(
   config: Readonly<JsonObject>,
+  selected = scanModelProvider(config),
 ): string | undefined {
-  const selected = scanModelProvider(config);
   if (
     typeof selected !== "string" ||
     ["openai", "ollama", "lmstudio", "amazon-bedrock"].includes(selected)

@@ -17,7 +17,6 @@ import {
   scanCodexHome,
   scanAuthentication,
   selectedScanEnvironment,
-  standardComputeEnvironment,
   definedEnvironment,
   type CodexSecuritySurface,
   type ScanAuthMode,
@@ -28,6 +27,7 @@ import {
   environmentEntry,
   readCodexHomeConfig,
   withoutOpenAiApiKeys,
+  scopedProviderEnvironment,
 } from "./auth.js";
 import {
   DEFAULT_CODEX_CONFIG,
@@ -1214,7 +1214,7 @@ export function comparisonHelperEnvironment(
   environment: Record<string, string>,
   config: JsonObject,
 ) {
-  const helpers = standardComputeEnvironment(environment);
+  const helpers = scopedProviderEnvironment(environment);
   return isStandardComputeKey(scanProviderEnvKey(config))
     ? withoutOpenAiApiKeys(helpers)
     : helpers;
@@ -1235,7 +1235,7 @@ export async function comparisonEnvironment(
   if (!hasCommandAuth(config) && isStandardComputeKey(selectedKey))
     nativeKey ??= selectedKey;
   const environment = definedEnvironment(
-    standardComputeEnvironment(source, config),
+    scopedProviderEnvironment(source, config),
   );
   const home = configuredCodexHome(environment);
   for (const key of Object.keys(environment)) {
@@ -1279,7 +1279,7 @@ export async function comparisonEnvironment(
     storedEnvironment["CODEX_HOME"] = canonicalCredentialHome;
     const status = await nativeAccountStatus(
       await providerPreflightCommand(resolveCodexCommand(source), config),
-      standardComputeEnvironment(storedEnvironment),
+      scopedProviderEnvironment(storedEnvironment),
       signal,
     );
     if (status.authenticated) return storedEnvironment;
