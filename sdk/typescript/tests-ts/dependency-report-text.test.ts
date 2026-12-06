@@ -56,31 +56,42 @@ test("a grouped handoff counts once and keeps both candidate locations in JSON",
     expect(render(model)).toContain("1 unresolved coverage item");
 });
 
+function searchSummary(
+  searches: ReturnType<typeof partialSearch>[],
+  limitations: string[] = [],
+  status: "complete" | "blocked" = "complete",
+) {
+  const raw = repositoryReport({ ...report([]), searches, limitations });
+  if (status === "blocked") {
+    const issue = raw.vulnerabilities[0]!;
+    raw.status = issue.status = status;
+    raw.reason = "Synthesis unavailable";
+    issue.result = null;
+  }
+  return summarizeDependencyReport(prepareDependencyReport(raw));
+}
+
 test.each(["complete", "blocked"] as const)(
   "the terminal shows distinct partial search reasons when synthesis is %s",
   (status) => {
     const gap = "Time budget reached.";
     const detail = "The installed version is unreadable.";
-    const raw = repositoryReport({ ...report([]), limitations: [gap, gap] });
-    const issue = raw.vulnerabilities[0]!;
-    issue.analyses[0]!.coverage!.searches.push(
-      partialSearch({ details: [gap, detail, detail] }),
-      partialSearch({ source: "Registry", details: [detail] }),
-      partialSearch({ completeness: "complete", details: ["Finished."] }),
-      partialSearch({ tool: "resolve-services", details: [" "] }),
+    const text = searchSummary(
+      [
+        partialSearch({ details: [gap, detail, detail] }),
+        partialSearch({ source: "Registry", details: [detail] }),
+        partialSearch({ completeness: "complete", details: ["Finished."] }),
+        partialSearch({ tool: "resolve-services", details: [" "] }),
+      ],
+      [gap, gap],
+      status,
     );
-    if (status === "blocked") {
-      raw.status = issue.status = status;
-      raw.reason = "Synthesis unavailable";
-      issue.result = null;
-    }
-    const text = summarizeDependencyReport(prepareDependencyReport(raw));
     expect(text.split(gap)).toHaveLength(2);
     expect(text.split(detail)).toHaveLength(2);
     expect(text).toContain("repository, Registry · " + detail);
     expect(text).toContain("resolve-services");
     expect(text).not.toContain("Finished.");
-    if (status === "blocked") expect(text).toContain(raw.reason!);
+    if (status === "blocked") expect(text).toContain("Synthesis unavailable");
   },
 );
 
@@ -111,13 +122,7 @@ test.each([1, 2])(
         {},
       ),
     });
-    const raw = repositoryReport({ ...report([]), limitations: [gap, gap] });
-    // Repeated searches must not inflate the count of distinct scopes.
-    raw.vulnerabilities[0]!.analyses[0]!.coverage!.searches.push(
-      search,
-      search,
-    );
-    const text = summarizeDependencyReport(prepareDependencyReport(raw));
+    const text = searchSummary([search, search], [gap, gap]);
     expect(text.split(gap)).toHaveLength(2);
     const reasons = text
       .split("\n")
@@ -137,13 +142,11 @@ test.each([1, 2])(
 
 test("trace counts alone fall back to the search identity without filtering other tools", () => {
   const trace = partialSearch({ tool: "trace-code", ...traceSearch({}, {}) });
-  const raw = repositoryReport(report([]));
-  raw.vulnerabilities[0]!.analyses[0]!.coverage!.searches.push(
+  const text = searchSummary([
     trace,
     partialSearch({ details: trace.details }),
     partialSearch({ source: "", tool: "" }),
-  );
-  const text = summarizeDependencyReport(prepareDependencyReport(raw));
+  ]);
   expect(text).toContain("Checkout trace graph / trace-code");
   expect(text.split(trace.details[0]!)).toHaveLength(2);
   expect(text).toContain("No reason recorded");
@@ -152,28 +155,26 @@ test("trace counts alone fall back to the search identity without filtering othe
 test("saved legacy traces group omissions once across search details and limitations", () => {
   const aggregate = "2 source search omissions";
   const gap = "Budget exhausted";
-  const raw = repositoryReport({
-    ...report([]),
-    limitations: [aggregate, gap],
-  });
-  raw.vulnerabilities[0]!.analyses[0]!.coverage!.searches.push(
-    partialSearch({
-      tool: "trace_codex_security_code",
-      details: [
-        ` ${gap} `,
-        "Not visited: path=src/caller.ts",
-        "Not visited: path=src/caller.ts ",
-        "Broad discovery omission: path=a.test.ts",
-        "Broad discovery omission: path=b.test.ts",
-        "2 structural trace entries and 1 text match groups.",
-      ],
-    }),
-    partialSearch({
-      tool: "trace-code",
-      details: ["Source search omission: path=a.test.ts"],
-    }),
+  const summary = searchSummary(
+    [
+      partialSearch({
+        tool: "trace_codex_security_code",
+        details: [
+          ` ${gap} `,
+          "Not visited: path=src/caller.ts",
+          "Not visited: path=src/caller.ts ",
+          "Broad discovery omission: path=a.test.ts",
+          "Broad discovery omission: path=b.test.ts",
+          "2 structural trace entries and 1 text match groups.",
+        ],
+      }),
+      partialSearch({
+        tool: "trace-code",
+        details: ["Source search omission: path=a.test.ts"],
+      }),
+    ],
+    [aggregate, gap],
   );
-  const summary = summarizeDependencyReport(prepareDependencyReport(raw));
   expect(summary).not.toContain("3 source search omissions");
   expect(summary.split(aggregate)).toHaveLength(2);
   expect(summary.split(gap)).toHaveLength(2);
