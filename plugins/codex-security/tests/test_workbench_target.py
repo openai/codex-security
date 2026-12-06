@@ -2331,6 +2331,26 @@ def test_reviewed_patch_keeps_a_directory_that_replaced_a_tracked_file(tmp_path:
 
 
 @pytest.mark.cross_platform
+@pytest.mark.parametrize("kind", ["gitlink", "bare"])
+def test_reviewed_patch_rejects_an_uninspectable_nested_checkout(tmp_path: Path, kind: str) -> None:
+    target = tmp_path / "target"
+    revision = initialize_git_repository(target)
+    verify = prepare_reviewed_change(target, tmp_path, revision=revision)
+    hidden = target / "hidden"
+    if kind == "gitlink":
+        git_in(target, "update-index", "--add", "--cacheinfo", f"160000,{revision},hidden")
+        hidden.mkdir()
+    else:
+        hidden.touch()
+        git_in(target, "add", "hidden")
+        hidden.unlink()
+        git_in(target, "init", "--bare", "hidden")
+    (hidden / "extra.py").write_text("unreviewed = True\n")
+    with pytest.raises(SystemExit, match="nested Git working tree: hidden"):
+        verify()
+
+
+@pytest.mark.cross_platform
 def test_git_context_rejects_an_unrelated_configured_worktree(tmp_path: Path) -> None:
     outer = tmp_path / "outer"
     revision = initialize_git_repository(outer)

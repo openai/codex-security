@@ -943,7 +943,13 @@ def require_clean_submodule_worktrees(target: Path) -> None:
             continue
         try:
             (submodule / ".git").lstat()
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
+            # Git omits children of an uninitialized gitlink from its file listing.
+            with os.scandir(submodule) as entries:
+                if next(entries, None) is not None:
+                    raise SystemExit(
+                        f"Could not inspect nested Git working tree: {relative_path}"
+                    ) from exc
             continue
         root = git_output(submodule, "rev-parse", "--show-toplevel")
         try:
@@ -1421,7 +1427,9 @@ def copy_git_worktree_files(
             shutil.copy2(source_path, destination_path, follow_symlinks=False)
         elif stat.S_ISDIR(metadata.st_mode):
             nested_root = git_output(source_path, "rev-parse", "--show-toplevel")
-            if nested_root is not None and not Path(nested_root).samefile(source_path):
+            if nested_root is None:
+                raise SystemExit(f"Could not inspect nested Git working tree: {relative}")
+            if not Path(nested_root).samefile(source_path):
                 if raw_path.endswith(b"/") or os.path.lexists(source_path / ".git"):
                     raise SystemExit(f"Unexpected root for nested Git working tree: {relative}")
                 # The outer listing already includes children of a replaced index path.
