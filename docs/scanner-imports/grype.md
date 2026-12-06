@@ -37,7 +37,7 @@ replays a [synthetic report](../../examples/normalized-import/grype-report.json)
 with npm and Python matches.
 
 - `advisory_ids` starts with the match `id` and adds each `relatedVulnerabilities` id. `evidence.url` uses the first HTTP(S) link from `dataSource` or `urls`.
-- `packages[0]` carries the qualified package name from a recognized PURL (or the native artifact name), the PURL type as its ecosystem, the installed version, the `fix.versions` as fixed versions, and the manifest or lockfile path when exactly one reported checkout location has a recognized manifest filename.
+- Each entry in `packages` carries the qualified package name from a recognized PURL (or the native artifact name), the PURL type as its ecosystem, the installed version, the `fix.versions` as fixed versions, and the manifest or lockfile path when exactly one reported checkout location has a recognized manifest filename.
 - `locations` lists each checkout-relative artifact location. For directory scans, Grype can report an `accessPath` such as `/app/package-lock.json` rooted at the scanned directory. The reader imports it as `app/package-lock.json`. For a nested archive member the checkout location points to its outer archive. The full member path is available in the native evidence. Grype reports no line numbers. All image paths stay in `source_data` only.
 - Grype ranks Negligible below Low. A Negligible match imports as `informational`; an Unknown or missing severity imports as `unknown`.
 - `evidence.source_data` keeps the native match, Grype version and scan source. Image configs, manifests and layer lists appear only once in the preview under `report.source`. Stored findings retain the image identifiers. Review the preview before sharing it.
@@ -45,6 +45,10 @@ with npm and Python matches.
 ## Repeat an import
 
 The reader identifies a match by ecosystem, advisory, package name, architecture when available (`artifact.architecture` or the PURL’s `arch`), and the sorted set of artifact coordinates, including nested archive members. Directory paths use the normalized checkout location when available. A new severity, installed version or fix updates the same occurrence. A
-different advisory, package, architecture or set of paths is a separate finding. Two matches with
-the same identity are excluded as a group, even if their versions differ. Keep the same source key for one
-project and branch.
+different advisory, package, architecture or set of paths is a separate finding. When several matches have the same
+identity and distinct known versions, one finding lists all affected versions
+and their fixes. The most severe match supplies the summary and
+`source_data.match`. Other native matches appear in `source_data.additional_matches`.
+The preview counts these groups as records. `report.native_match_count` counts
+the input matches. Repeated or missing versions within a group are ambiguous
+and cause an exclusion. Keep the same source key for one project and branch.

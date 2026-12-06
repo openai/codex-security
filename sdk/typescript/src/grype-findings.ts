@@ -2,6 +2,7 @@ import { CodexSecurityError } from "./errors.js";
 import type { ExternalFindings } from "./external-findings.js";
 import { validateExternalEvidence } from "./external-import-contract.js";
 import { asRecord } from "./record.js";
+import { SCAN_SEVERITIES } from "./scan-settings.js";
 import {
   array,
   manifestPath,
@@ -21,20 +22,50 @@ export const grypeReportFormat = "grype-scan/v1";
 
 type NativeRecord = Record<string, unknown>;
 
-function matchFields(value: unknown) {
+function parseMatch(value: unknown, directory: boolean) {
   const match = record(value, "Grype match");
   const vulnerability = record(match["vulnerability"], "Grype vulnerability");
   const artifact = record(match["artifact"], "Grype artifact");
   const advisory = requiredText(vulnerability["id"], "Grype vulnerability id");
   const artifactName = requiredText(artifact["name"], "Grype artifact name");
   const purl = text(artifact["purl"]);
-  const pkg = parsePackageUrl(purl);
-  const name = pkg?.name ?? artifactName;
+  const name = parsePackageUrl(purl)?.name ?? artifactName;
   const ecosystem =
     purl?.match(/^pkg:([a-z][a-z\d.+-]*)\//iu)?.[1]?.toLowerCase() ??
     text(artifact["language"]) ??
     text(artifact["type"]);
-  return { match, vulnerability, artifact, advisory, name, ecosystem };
+  const { paths, coordinates } = artifactLocations(artifact, directory);
+  const architecture =
+    text(artifact["architecture"]) ??
+    URL.parse(purl ?? "")?.searchParams.get("arch");
+  const id = stableId("grype", [
+    ecosystem,
+    advisory,
+    name,
+    coordinates,
+    ...(architecture ? [architecture] : []),
+  ]);
+  const manifests = paths.filter(manifestPath);
+  const severity = text(vulnerability["severity"])?.toLowerCase();
+  return {
+    id,
+    match,
+    paths,
+    advisoryIds: advisoryIds(match, advisory),
+    title: `${advisory} in ${name}`,
+    severity: scannerSeverity(
+      severity === "negligible" ? "informational" : severity,
+    ),
+    description: text(vulnerability["description"]),
+    url: advisoryUrl(vulnerability),
+    package: {
+      name,
+      ecosystem,
+      installed_version: text(artifact["version"]),
+      fixed_versions: strings(asRecord(vulnerability["fix"])?.["versions"]),
+      manifest_path: manifests.length === 1 ? manifests[0] : null,
+    },
+  };
 }
 
 function artifactLocations(artifact: NativeRecord, directory: boolean) {
@@ -81,7 +112,43 @@ function advisoryUrl(vulnerability: NativeRecord): string | null {
   );
 }
 
-/** Import native `grype -o json` SCA matches as one dependency finding each. Grype
+type Match = ReturnType<typeof parseMatch>;
+const severityOrder = [...SCAN_SEVERITIES, "unknown"];
+
+// A lockfile can contain multiple installations of one dependency. Keep their
+// versions on the same occurrence so partial upgrades update its evidence.
+function groupMatches(values: unknown[], directory: boolean) {
+  const groups = new Map<string, Map<string, Match>>();
+  const rows: (Map<string, Match> | { error: unknown })[] = [];
+  for (const value of values) {
+    try {
+      const match = parseMatch(value, directory);
+      const version = match.package.installed_version ?? "";
+      let group = groups.get(match.id);
+      if (!group || !version || group.has("") || group.has(version)) {
+        // Leave unknown and repeated versions to normal duplicate handling.
+        group = new Map();
+        groups.set(match.id, group);
+        rows.push(group);
+      }
+      group.set(version, match);
+    } catch (error) {
+      rows.push({ error });
+    }
+  }
+  return rows.map((group) => {
+    if ("error" in group) return group;
+    return [...group.keys()]
+      .sort()
+      .map((version) => group.get(version)!)
+      .sort(
+        (a, b) =>
+          severityOrder.indexOf(a.severity) - severityOrder.indexOf(b.severity),
+      );
+  });
+}
+
+/** Import native `grype -o json` SCA matches as dependency findings. Grype
  * records no source-control URL, so findings bind to the selected local checkout. */
 export function normalizeGrypeFindings(input: unknown): ExternalFindings {
   const document = record(input, "Grype report");
@@ -102,60 +169,42 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
   const { config, manifest, layers, ...identifiers } = target ?? {};
   const findingSource = target ? { ...source, target: identifiers } : source;
   return normalizeRecords(
-    document["matches"],
-    (value) => {
-      const { match, vulnerability, artifact, advisory, name, ecosystem } =
-        matchFields(value);
-      const { paths } = artifactLocations(artifact, directory);
-      const manifests = paths.filter(manifestPath);
-      const severity = text(vulnerability["severity"])?.toLowerCase();
+    groupMatches(document["matches"], directory),
+    (rows) => {
+      if ("error" in rows) throw rows.error;
+      const first = rows[0]!;
       return validateExternalEvidence(
         {
-          title: `${advisory} in ${name}`,
-          severity:
-            severity === "negligible"
-              ? "informational"
-              : scannerSeverity(severity),
-          description: text(vulnerability["description"]),
-          url: advisoryUrl(vulnerability),
-          advisory_ids: advisoryIds(match, advisory),
-          packages: [
-            {
-              name,
-              ecosystem,
-              installed_version: text(artifact["version"]),
-              fixed_versions: strings(
-                asRecord(vulnerability["fix"])?.["versions"],
-              ),
-              manifest_path: manifests.length === 1 ? manifests[0] : null,
-            },
-          ],
-          locations: paths.map((path) => ({ path, line: null })),
+          title: first.title,
+          severity: first.severity,
+          description: first.description,
+          url: first.url,
+          advisory_ids: [...new Set(rows.flatMap((row) => row.advisoryIds))],
+          packages: rows.map((row) => row.package),
+          locations: first.paths.map((path) => ({ path, line: null })),
           source_data: structuredClone({
             ...report,
             ...(findingSource && { source: findingSource }),
-            match,
+            match: first.match,
+            ...(rows.length > 1
+              ? { additional_matches: rows.slice(1).map((row) => row.match) }
+              : {}),
           }),
         },
         "local",
       );
     },
-    (value) => {
-      const { artifact, advisory, name, ecosystem } = matchFields(value);
-      const architecture =
-        text(artifact["architecture"]) ??
-        URL.parse(text(artifact["purl"]) ?? "")?.searchParams.get("arch");
-      return stableId("grype", [
-        ecosystem,
-        advisory,
-        name,
-        artifactLocations(artifact, directory).coordinates,
-        ...(architecture ? [architecture] : []),
-      ]);
+    (rows) => {
+      if ("error" in rows) throw rows.error;
+      return rows[0]!.id;
     },
     "local",
     {
-      report: { ...report, ...(source && { source: structuredClone(source) }) },
+      report: {
+        ...report,
+        native_match_count: document["matches"].length,
+        ...(source && { source: structuredClone(source) }),
+      },
     },
   );
 }

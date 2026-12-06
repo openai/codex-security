@@ -135,6 +135,36 @@ test("excludes a malformed match and retains valid siblings", () => {
   ]);
 });
 
+test("keeps co-located versions on one stable occurrence with deterministic evidence", () => {
+  const a = match(),
+    b = match();
+  b.artifact.version = "2.0.0";
+  b.artifact.purl = "pkg:npm/%40example/parser@2.0.0";
+  b.vulnerability.severity = "Critical";
+  b.vulnerability.fix.versions = ["2.0.1"];
+  const both = normalizeGrypeFindings(report(a, b, null));
+  expect(both).toMatchObject({
+    report: { native_match_count: 3 },
+    read: 2,
+    excluded: [{ position: 2 }],
+    findings: [
+      {
+        source_finding_id: findingFor(a).source_finding_id,
+        evidence: {
+          severity: "critical",
+          packages: [
+            { installed_version: "2.0.0", fixed_versions: ["2.0.1"] },
+            { installed_version: "1.0.0", fixed_versions: ["1.0.1"] },
+          ],
+          source_data: { match: b, additional_matches: [a] },
+        },
+      },
+    ],
+  });
+  expect(normalizeGrypeFindings(report(b, a, null))).toEqual(both);
+  expect(findingFor(b).source_finding_id).toBe(findingFor(a).source_finding_id);
+});
+
 test("excludes ambiguous duplicate matches sharing an identity", () => {
   const output = normalizeGrypeFindings(report(match(), match()));
   expect(output.read).toBe(2);

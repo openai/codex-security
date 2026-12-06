@@ -93,6 +93,23 @@ test("previews, replays unchanged, and updates only the changed occurrence", asy
   expect(byAdvisory("CVE-2099-0002")?.version).toBe(1);
 });
 
+test("replays a multi-version lockfile and updates the occurrence when a version disappears", async () => {
+  await using fixture = await localReportFixture("grype-report.json", source);
+  const first = report.matches[0]!;
+  const second = structuredClone(first);
+  second.artifact.version = "2.0.0";
+  second.artifact.purl = "pkg:npm/%40example/parser@2.0.0";
+  const save = async (...matches: unknown[]) => {
+    await fixture.writeJson({ ...report, matches });
+    return (await (await fixture.prepare()).import()).counts;
+  };
+  expect(await save(first, second)).toMatchObject({ created: 1, updated: 0 });
+  expect((await fixture.read())[0]!.evidence.packages).toHaveLength(2);
+  expect(await save(second, first)).toMatchObject({ unchanged: 1 });
+  expect(await save(second)).toMatchObject({ created: 0, updated: 1 });
+  expect(await fixture.read()).toHaveLength(1);
+});
+
 test("the reader rejects a source repository URL grype cannot corroborate", async () => {
   await using fixture = await localReportFixture("grype-report.json", source);
   await fixture.writeJson(report);
