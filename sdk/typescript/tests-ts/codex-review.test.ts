@@ -356,22 +356,29 @@ test("a required check can block a pending verdict without saving a checkpoint",
 });
 
 const flagged = "Request flagged for possible cybersecurity risk.";
+const bioMessage = "This content was flagged for possible biological risk.";
 const refusal = "I’m sorry, but I can’t assist with your request.";
 const blocked = "Request blocked.";
+const contentMessage = "The input was rejected by the content policy.";
 const policyText = "Request rejection due to cyber_policy.";
 const serviceOutage =
   "Safety policy: request refused because the service timed out";
 const rejected = "Codex rejected the review request.";
 const denied = { httpConnectionFailed: { httpStatusCode: 401 } };
+const nativeErrors = [
+  ["cyberPolicy", blocked],
+  ["bioPolicy", blocked],
+  ["misalignmentPolicyViolation", blocked],
+  ["other", flagged],
+  ["other", contentMessage],
+  [undefined, bioMessage],
+  [undefined, policyText],
+] as const;
 test.each([
-  [
-    "request code",
-    failedRequest(blocked, "misalignmentPolicyViolation"),
-    blocked,
-  ],
-  ["request wording", failedRequest(policyText), policyText],
-  ["turn code", failedTurn(blocked, "cyberPolicy"), blocked],
-  ["turn wording", failedTurn(flagged, "other"), flagged],
+  ...nativeErrors.flatMap(([code, text]) => [
+    [`request ${code} ${text}`, failedRequest(text, code), text] as const,
+    [`turn ${code} ${text}`, failedTurn(text, code ?? "other"), text] as const,
+  ]),
   ["assistant response", { turns: [[response(refusal), completed]] }, refusal],
   [
     "required check",
@@ -389,20 +396,14 @@ test.each([
 );
 
 test.each([
-  [
-    "unauthorized request",
-    failedRequest(flagged, denied),
-    "transport",
-    rejected,
-    flagged,
-  ],
-  [
-    "unauthorized turn",
-    failedTurn(flagged, denied),
-    "model",
-    modelReason,
-    flagged,
-  ],
+  ...[flagged, bioMessage, contentMessage].flatMap((text) => {
+    const request = failedRequest(text, denied);
+    const turn = failedTurn(text, denied);
+    return [
+      [`unauthorized request (${text})`, request, "transport", rejected, text],
+      [`unauthorized turn (${text})`, turn, "model", modelReason, text],
+    ] as const;
+  }),
   [
     "unknown model error",
     failedTurn("Unknown failure", "other"),
@@ -1003,8 +1004,10 @@ test.each([
   "Safety policy: request refused as the upstream service is unavailable.",
   "Failed to contact safety policy: request refused by upstream with 503",
   "Connection refused while fetching content-policy.ts",
+  "Command failed: " + bioMessage,
   "Artifact upload failed due to content policy violation",
   "Artifact upload failed due to safety policy violation",
+  "Command failed: " + contentMessage,
   "Content policy refusal report upload failed",
   "Artifact publication was refused due to the content policy.",
   "Artifact publication refusal due to the content policy.",
