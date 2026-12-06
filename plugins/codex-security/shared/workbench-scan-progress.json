@@ -1,5 +1,6 @@
 [
-  "SELECT p.*, p.updated_at AS progress_updated_at, coalesce(run.updated_at, '') AS review_updated_at,",
+  "SELECT p.scan_id, p.scope_file_count, p.updated_at AS progress_updated_at,",
+  "       coalesce(run.updated_at, '') AS review_updated_at,",
   "       json_patch(",
   "           json_object(",
   "               'candidates', json_object('reportable', p.reportable_findings_count),",

@@ -1116,7 +1116,6 @@ export async function runWorkbench(
   const bundledHelper =
     (args[0] === "local-dedupe" || progressPoll) &&
     (await sameFile(options.pluginRoot, await bundledPluginRoot()));
-  const nativeLocalDedupe = bundledHelper && args[0] === "local-dedupe";
   const run = async (
     arguments_: readonly string[],
     input?: string,
@@ -1166,7 +1165,7 @@ export async function runWorkbench(
         codexSecurityStateDirectory(options.environment))
       : undefined;
     // Validate one JSON document before framing its unchanged source as payload.
-    if (nativeLocalDedupe && input !== undefined) JSON.parse(input);
+    if (bundledHelper && input !== undefined) JSON.parse(input);
     const result = await runCodexCommand(
       { command },
       native
@@ -1199,7 +1198,7 @@ export async function runWorkbench(
           : {}),
       }),
       // The SDK owns configuration normalization; the helper receives its resolved location.
-      nativeLocalDedupe
+      bundledHelper
         ? `{"stateDirectory":${JSON.stringify(stateDirectory)},"payload":${input ?? "null"}}`
         : native
           ? JSON.stringify(

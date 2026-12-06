@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import type { JsonValue } from "../src/config.js";
 import type { CoverageDocument } from "../src/models.js";
 import { loadContract } from "../src/contract.js";
 import { readReviewState } from "./support/review-state.js";
@@ -102,6 +103,7 @@ async function workspace() {
   return {
     root,
     repository,
+    stateDir,
     configDir,
     scanDir,
     command,
@@ -111,6 +113,27 @@ async function workspace() {
     report: () => readFile(join(scanDir, "report.md"), "utf8"),
   };
 }
+
+test("registered Deep polls without Python follow the run through cancellation", async () => {
+  const { root, stateDir, register } = await workspace();
+  const { call, begin, scanId } = await register();
+  const withoutPython = workbench(join(root, "missing-python"), stateDir);
+  const poll = () =>
+    withoutPython(["get-scan", "--scan-id", scanId, "--progress-only"]);
+  expect(await poll()).not.toHaveProperty("scan.progress.independentReviews");
+  await begin();
+  const started = await poll();
+  const full = (await call("get-scan"))["scan"] as { progress: JsonValue };
+  expect(started).toEqual({ scan: { progress: full.progress } });
+  expect(started).toHaveProperty("scan.progress.independentReviews", {
+    active: 0,
+    completed: 0,
+    maximum: 40,
+    consolidating: false,
+  });
+  await call("cancel-scan");
+  expect(await poll()).toHaveProperty("scan.progress.status", "canceled");
+});
 
 test.each([
   ["large scoped", ["api", "background jobs"], "  --café\r\n\t".repeat(30_000)],
