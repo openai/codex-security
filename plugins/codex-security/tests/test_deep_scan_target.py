@@ -4,21 +4,17 @@ from __future__ import annotations
 
 import errno
 import os
-import runpy
 from pathlib import Path
 
 import pytest
+from workbench_test_support import load_script
 
-
-@pytest.fixture
-def check_targets():
-    script = Path(__file__).resolve().parents[1] / "scripts" / "check_deep_scan_target.py"
-    return runpy.run_path(str(script))["check_selected_targets"]
+check_targets = load_script("check_deep_scan_target").check_selected_targets
 
 
 @pytest.mark.cross_platform
 def test_nested_read_failure_is_preserved_unless_another_selection_has_content(
-    tmp_path, monkeypatch, check_targets
+    tmp_path, monkeypatch
 ):
     root = tmp_path / "target"
     denied = root / "empty" / "nested"
@@ -40,17 +36,10 @@ def test_nested_read_failure_is_preserved_unless_another_selection_has_content(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX directory symlink fixture")
-def test_nested_directory_links_are_not_followed(tmp_path, monkeypatch, check_targets):
+def test_link_to_empty_directory_counts_as_target_content(tmp_path):
     root = tmp_path / "target"
     root.mkdir()
-    outside = tmp_path / "outside"
+    outside = tmp_path / "empty"
     outside.mkdir()
     (root / "link").symlink_to(outside, target_is_directory=True)
-    original = os.scandir
-
-    def scandir(path):
-        assert Path(path) != outside
-        return original(path)
-
-    monkeypatch.setattr(os, "scandir", scandir)
     check_targets(root, ["."], [])

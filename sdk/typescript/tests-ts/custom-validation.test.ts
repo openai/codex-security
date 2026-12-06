@@ -312,7 +312,7 @@ describe("custom validation", () => {
       const f = await fixture();
       const files = await import("node:fs/promises");
       const original = files.lstat;
-      using _inspecting = spyOn(files, "lstat").mockImplementation((async (
+      const inspecting = spyOn(files, "lstat").mockImplementation((async (
         ...args: Parameters<typeof original>
       ) => {
         const metadata = await original(...args);
@@ -326,10 +326,14 @@ describe("custom validation", () => {
         return metadata;
       }) as typeof original);
       const run = mock(async () => JSON.stringify(result("reportable")));
-      await expect(runCustomValidation({ ...f, run })).rejects.toThrow(
-        "must be owned by the current user",
-      );
-      expect(run).not.toHaveBeenCalled();
+      try {
+        await expect(runCustomValidation({ ...f, run })).rejects.toThrow(
+          "must be owned by the current user",
+        );
+        expect(run).not.toHaveBeenCalled();
+      } finally {
+        inspecting.mockRestore();
+      }
     },
   );
 
