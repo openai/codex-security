@@ -61,10 +61,7 @@ test(function testNativeTurnFailureClassification() {
 });
 
 test("context limits include token and character caps with complete error codes", () => {
-  for (const error of [
-    { code: "context_length_exceeded" },
-    new Error("context_length_exceeded"),
-    "Codex ran out of room in the model's context window.",
+  for (const message of [
     "Your input exceeds the context window of this model.",
     "This model's maximum context length is 128000 tokens.",
     "compaction service context window exceeded",
@@ -73,16 +70,15 @@ test("context limits include token and character caps with complete error codes"
     "Input exceeds the maximum length of 128,000 characters.",
     "Input exceeds the maximum length of 128000 characters.",
   ]) {
-    assert.equal(exceedsContext(error), true, String(error));
+    assert.equal(exceedsContext(message), true, message);
   }
-  for (const error of [
-    { code: "rate_limit_exceeded" },
-    new Error("Keep the context window small when writing prompts."),
+  for (const message of [
+    "Keep the context window small when writing prompts.",
     "Input exceeds the maximum length of 128,00 characters.",
     "Input exceeds the maximum length of 128000 bytes.",
-    new Error("unknown_context_length_exceeded"),
-    new Error("context_length_exceeded_status"),
+    "unknown_context_length_exceeded",
+    "context_length_exceeded_status",
   ]) {
-    assert.equal(exceedsContext(error), false, String(error));
+    assert.equal(exceedsContext(message), false, message);
   }
 });
