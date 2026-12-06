@@ -292,7 +292,8 @@ def test_invalid_request_is_rejected_before_creating_state(
 
 def test_damaged_seal_is_rejected_before_creating_state(tmp_path, source, issues) -> None:
     scan_dir, validated = source
+    state = tmp_path / "state"
     (scan_dir / "findings.json").write_text("{}")
     with pytest.raises(SystemExit, match="source validation failed"):
         issues(scan_dir, "record", receipts=[receipt_for(validated)])
-    assert not (tmp_path / "state").exists()
+    assert not state.exists()
