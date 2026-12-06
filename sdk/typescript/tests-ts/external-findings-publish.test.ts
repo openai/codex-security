@@ -1,3 +1,4 @@
+import tenzaiFindings from "../../../examples/tenzai/findings.json";
 import { readCrowdStrikeFindings } from "../src/crowdstrike-findings.js";
 import { sonarCapture } from "./support/sonar-import-fixtures.js";
 import {
@@ -1149,8 +1150,7 @@ async function privateUploadFixture<
   const settings = { ...options, provider };
   f.state.catalogHeaders[privateProvidersHeader] = provider;
   f.state.catalogHeaders[jobVersionHeader] = String(jobVersion ?? 2);
-  const prefix = jobVersion ? `/v${jobVersion}` : "";
-  const jobsPath = `${prefix}/finding-imports/jobs`;
+
   const inbox = {
     version: "original-inbox",
     formats: ["security.findings.v1"],
@@ -1203,6 +1203,11 @@ async function privateUploadFixture<
           ? Response.json(privateFileMetadata(fileId, prior.bytes))
           : new Response(null, { status: 404 });
       }
+      const prefix =
+        jobVersion && f.state.mediaType === "application/json"
+          ? `/v${jobVersion}`
+          : "";
+      const jobsPath = `${prefix}/finding-imports/jobs`;
       if (path.startsWith(jobsPath))
         expect(headers.get("Accept")).toBe(f.state.mediaType);
       if (path === jobsPath) {
@@ -4590,47 +4595,48 @@ test("readback retry preserves acknowledged findings and scanner diagnostics", a
   expect(retried.report?.["errors"]).toEqual(input.errors);
 });
 
-test("each discovery page requests the repository and refreshes its private import capabilities", async () => {
+test("discovery checks every page and stops when the workspace no longer advertises the provider", async () => {
   const f = await fixture(blackDuckBomReport());
   const repository = `${f.destination().url}.git`;
   const queries: URLSearchParams[] = [];
-  const prepared = await prepareExternalPublication(
-    f.file,
-    {
-      ...options,
-      repository,
-      provider: "blackduck",
-      sourceRepositoryUrl: f.destination().url,
-    },
-    {
-      ...f.deps,
-      fetch: async (input, init) => {
-        const url = new URL(input);
-        if (!url.pathname.endsWith("/repositories"))
-          return f.deps.fetch(input, init);
-        queries.push(url.searchParams);
-        const first = queries.length === 1;
-        return Response.json(
-          {
-            object: "page",
-            data: first ? [] : [f.destination()],
-            has_more: first,
-            next: first ? "next-page" : null,
-          },
-          {
-            headers: first
-              ? {
-                  "Codex-Security-Private-Import-Job-Version": "3",
-                  "Codex-Security-Private-Import-Providers": "blackduck",
-                }
-              : {},
-          },
-        );
+  const prepare = () =>
+    prepareExternalPublication(
+      f.file,
+      {
+        ...options,
+        repository,
+        provider: "blackduck",
+        sourceRepositoryUrl: f.destination().url,
       },
-    },
-  );
-  expect(prepared.preview.privateImport).toBeUndefined();
-  expect(prepared.preview.destination.id).toBe(options.repository);
+      {
+        ...f.deps,
+        fetch: async (input, init) => {
+          const url = new URL(input);
+          if (!url.pathname.endsWith("/repositories"))
+            return f.deps.fetch(input, init);
+          queries.push(url.searchParams);
+          const first = queries.length === 1;
+          return Response.json(
+            {
+              object: "page",
+              data: first ? [] : [f.destination()],
+              has_more: first,
+              next: first ? "next-page" : null,
+            },
+            {
+              headers: first
+                ? {
+                    "Codex-Security-Private-Import-Job-Version": "3",
+                    "Codex-Security-Private-Import-Providers": "blackduck",
+                  }
+                : {},
+            },
+          );
+        },
+      },
+    );
+  await expect(prepare()).rejects.toThrow("unavailable");
+  expect(f.state.sourceLookups).toEqual([]);
   expect(queries.map((query) => query.get("repository"))).toEqual([
     repository,
     repository,
@@ -7171,4 +7177,98 @@ test("ArmorCode negotiates scanner imports and requires an explicit account scop
   expect(uploads).toHaveLength(1);
   expect(jobs).toHaveLength(1);
   expect(polls).toHaveLength(1);
+});
+
+const tenableAssetId = "10000000-0000-4000-8000-000000000001";
+const tenableFinding = {
+  asset_id: tenableAssetId,
+  finding_id: "0017",
+  finding_name: "Example finding",
+  severity: "High",
+  state: "ACTIVE",
+};
+for (const [provider, raw, native] of [
+  ["tenzai", tenzaiFindings, tenzaiFindings[0]],
+  [
+    "tenable",
+    {
+      format: "tenable-one-code-repository/v1",
+      asset: {
+        asset_id: tenableAssetId,
+        asset_class: "CODE_REPOSITORY",
+        asset_name: "example/project",
+      },
+      repository_url: exampleRepository,
+      findings: [tenableFinding],
+    },
+    tenableFinding,
+  ],
+] as const)
+  test(`${provider} requires workspace enrollment and uploads the reviewed native evidence`, async () => {
+    const { f, inbox, uploads, jobs, prepareFile } = await privateUploadFixture(
+      raw,
+      provider,
+      exampleRepository,
+    );
+    const prepare = () =>
+      prepareFile({ sourceRepositoryUrl: exampleRepository });
+    f.state.mediaType = scannerMedia;
+    f.state.catalogHeaders = { [scopeHeader]: "workspace" };
+    await expect(prepare()).rejects.toThrow("unavailable");
+    expect(f.posts).toHaveLength(0);
+    expect(uploads).toHaveLength(0);
+    f.state.catalogHeaders[privateProvidersHeader] = provider;
+    inbox.interruptUpload = false;
+    const prepared = await prepare();
+    expect((await prepared.publish()).privateJob?.status).toBe("completed");
+    expect(jobs[0]).toMatchObject({
+      source: { provider },
+      input: { format: "security.findings.v1" },
+    });
+    expect(
+      JSON.parse(uploads[0]!.bytes).findings[0].evidence.source_data.finding,
+    ).toEqual(native);
+  });
+
+test("a versioned private upload resumes through the negotiated scanner route after an upgrade", async () => {
+  const { f, inbox, prepareFile, uploads, jobs } = await privateUploadFixture(
+    sonarReport,
+    "sonar",
+    undefined,
+    3,
+  );
+  const prepare = () => prepareFile({ sourceRepositoryUrl: exampleRepository });
+  inbox.interruptUpload = false;
+  inbox.status = "interrupted";
+  await expect((await prepare()).publish()).rejects.toThrow(
+    "Lost job response",
+  );
+  f.state.mediaType = scannerMedia;
+  f.state.catalogHeaders = {
+    [scopeHeader]: "workspace",
+    [privateProvidersHeader]: "sonar",
+  };
+  inbox.status = "queued";
+  const resumed = await prepare();
+  expect(resumed.preview.resumed).toBe(true);
+  expect((await resumed.publish()).privateJob?.status).toBe("completed");
+  expect(jobs).toHaveLength(2);
+  expect(jobs[1]).toEqual(jobs[0]);
+  expect(uploads).toHaveLength(1);
+});
+
+test("a legacy workspace cannot fall back to a repository when the scanner is disabled", async () => {
+  const { f, prepareFile, uploads } = await privateUploadFixture(
+    sonarReport,
+    "sonar",
+    undefined,
+    3,
+  );
+  f.state.catalogHeaders[privateProvidersHeader] = "wiz, endor, snyk";
+  await expect(
+    prepareFile({ sourceRepositoryUrl: exampleRepository }),
+  ).rejects.toThrow("unavailable");
+  expect(f.state.sourceLookups).toEqual([]);
+  expect(f.posts).toEqual([]);
+  expect(uploads).toEqual([]);
 });

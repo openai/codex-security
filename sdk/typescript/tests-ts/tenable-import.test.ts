@@ -1,8 +1,16 @@
 import { expect, mock, test } from "bun:test";
+import { rm } from "node:fs/promises";
+import { main } from "../src/cli.js";
+import { prepareStoredFindingsPublication } from "../src/stored-findings-publication.js";
+import { createCliTest } from "./support/cli-run.js";
+import {
+  createPublicationFixture,
+  options,
+} from "./support/publication-fixture.js";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
 import { readTenableFindings } from "../src/tenable-findings.js";
 import { localReportFixture } from "./external-findings-local-helpers.js";
-import { fileReader, localOnlyPreview } from "./support/local-only-import.js";
+import { fileReader, localPreview } from "./support/scanner-import.js";
 
 const repositoryUrl = "https://github.com/example/repo";
 const asset = {
@@ -98,10 +106,10 @@ test("the reader rejects ambiguous assets, findings and locations", async () => 
     await expect(read({ ...report, ...override })).rejects.toThrow(message);
 });
 
-test("Tenable previews are local-only and update by the literal vendor ID", async () => {
+test("Local Tenable imports update by the literal vendor ID", async () => {
   await using fixture = await checkout();
   await fixture.writeJson(report);
-  const preview = await localOnlyPreview(fixture, source);
+  const preview = await localPreview(fixture, source);
   const prepared = await fixture.prepareNormalized(preview);
   expect((await prepared.import()).counts.created).toBe(1);
   expect(preview.findings[0]).toMatchObject({
@@ -170,4 +178,132 @@ test("file and normalized imports verify repository and finding identity, even f
     unchanged: 0,
   });
   expect(runWorkbench).not.toHaveBeenCalled();
+});
+
+const cloudFixture = createPublicationFixture();
+async function destination() {
+  const cloud = await cloudFixture(report, repositoryUrl);
+  cloud.state.mediaType =
+    "application/vnd.openai.codex-security.scanner-imports.v1+json";
+  cloud.state.catalogHeaders = { "Codex-Security-Import-Scope": "personal" };
+  return cloud;
+}
+
+test("Cloud excludes oversized Tenable fields and IDs while retaining eligible findings", async () => {
+  await using fixture = await checkout();
+  await fixture.writeJson({
+    ...report,
+    findings: [
+      { ...row, description: "x".repeat(65_537) },
+      { ...row, finding_id: "00018", description: "  " },
+      { ...row, finding_id: "x".repeat(513) },
+    ],
+  });
+  const result = await readTenableFindings(
+    fixture.file,
+    repositoryUrl,
+    "cloud",
+  );
+  expect(result.read).toBe(3);
+  expect(result.findings.map((item) => item.source_finding_id)).toEqual([
+    "00018",
+  ]);
+  expect(result.findings[0]!.evidence.source_data).toMatchObject({
+    finding: { description: "  " },
+  });
+  expect(result.excluded).toMatchObject([
+    { position: 1, source_finding_id: row.finding_id },
+    { position: 3, source_finding_id: null },
+  ]);
+});
+
+test("the CLI publishes a Tenable finding with its literal ID, source and evidence", async () => {
+  const cloud = await destination();
+  const cli = createCliTest(main);
+  const code = await cli.runCli(
+    [
+      ...cloud.commandFor("tenable"),
+      `--source-repository-url=${repositoryUrl}`,
+      "--yes",
+    ],
+    cloud.cliDeps,
+  );
+  expect(code, cli.stderr.text()).toBe(0);
+  expect(cloud.reports.get(row.finding_id)).toMatchObject({
+    source: { provider: "tenable", source_key: options.sourceKey },
+    source_finding_id: "00017",
+    evidence: {
+      locations: [{ path: "src/app.ts", line: 7 }],
+      source_data: {
+        asset,
+        finding: report.findings[0],
+        repository_url: repositoryUrl,
+      },
+    },
+  });
+});
+
+test("stored Tenable selections require the matching Cloud repository even after the report is removed", async () => {
+  const cloud = await destination();
+  await using local = await checkout();
+  await local.writeJson(report);
+  await (await local.prepare()).import();
+  const [stored] = await local.read();
+  await rm(local.file);
+  const prepare = () =>
+    prepareStoredFindingsPublication(
+      {
+        repository: local.repository,
+        findings: [{ id: stored!.id, version: stored!.version }],
+      },
+      options,
+      {
+        fetch: cloud.deps.fetch,
+        environment: {
+          ...local.environment,
+          CODEX_HOME: cloud.environment.CODEX_HOME,
+        },
+      },
+    );
+  cloud.state.repositoryUrl = "https://github.com/example/another";
+  await expect(prepare()).rejects.toThrow(/repository/i);
+  expect(cloud.posts).toHaveLength(0);
+  cloud.state.repositoryUrl = repositoryUrl;
+  const {
+    groups: [group],
+  } = await prepare();
+  expect((await group!.publish(group!.reviewId)).verified).toBe(1);
+  expect(cloud.reports.get(row.finding_id)?.evidence.source_data).toEqual(
+    stored!.evidence.source_data,
+  );
+});
+
+test("normalized Tenable publication rejects changed identities and mislabeled native rows before upload", async () => {
+  const cloud = await destination();
+  const parsed = await readTenableFindings(cloud.file, repositoryUrl, "cloud");
+  const settings = { ...options, ...source };
+  const otherId = structuredClone(parsed);
+  otherId.findings[0]!.source_finding_id = "17";
+  await expect(cloud.prepareNormalized(otherId, settings)).rejects.toThrow(
+    /finding ID/i,
+  );
+  const otherAsset = structuredClone(parsed);
+  otherAsset.report!["asset"] = {
+    ...asset,
+    asset_id: "20000000-0000-4000-8000-000000000002",
+  };
+  await expect(cloud.prepareNormalized(otherAsset, settings)).rejects.toThrow(
+    /asset/i,
+  );
+  const otherRepository = structuredClone(parsed);
+  otherRepository.findings[0]!.evidence.source_data!["repository_url"] =
+    "https://github.com/example/other";
+  await expect(
+    cloud.prepareNormalized(otherRepository, settings),
+  ).rejects.toThrow(/repository/i);
+  await expect(
+    cloud.prepareNormalized({ ...parsed, report: undefined }, options),
+  ).rejects.toThrow(/tenable/i);
+  expect(cloud.state.catalogReads).toBe(0);
+  expect(cloud.posts).toHaveLength(0);
 });

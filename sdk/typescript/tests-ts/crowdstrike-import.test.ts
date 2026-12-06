@@ -10,7 +10,7 @@ import {
   localReportFixture,
   updateStoredFinding,
 } from "./external-findings-local-helpers.js";
-import { fileReader, localPreview } from "./support/local-only-import.js";
+import { fileReader, localPreview } from "./support/scanner-import.js";
 import { createHash } from "node:crypto";
 import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";

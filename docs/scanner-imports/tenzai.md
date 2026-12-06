@@ -1,7 +1,7 @@
-# Import Tenzai Test findings locally
+# Import Tenzai Test findings
 
 Export findings from one Tenzai Test and import them into the local workbench
-with `--provider tenzai --to local`. This reader does not support Cloud publication.
+or a connected Cloud repository with `--provider tenzai`.
 It accepts the JSON array returned by the Tenzai CLI's `--paginate` option, a
 complete single-page `items` response, or one `tenzai finding get` response
 for a native per-Test finding UUID (containing `testId`).
@@ -28,7 +28,7 @@ tenzai --output json --no-ui-links finding list \
 Verify in Tenzai that every selected finding belongs to this source repository.
 A Test can cover multiple sources. Select only the findings for the checkout
 you intend to assess. Set `SOURCE_REPOSITORY_URL` to its verified HTTP(S) clone
-URL; it must match a configured Git fetch remote of the selected checkout.
+URL. For a local import, it must match a Git fetch remote of the checkout.
 The native export does not independently identify that repository.
 
 ```sh
@@ -43,6 +43,22 @@ to save, then run `codex-security findings imported . --format json` to read
 back the stored evidence. No Tenzai credentials are needed to import a saved
 file. See the [synthetic export](../../examples/tenzai/findings.json) for an
 example of the accepted JSON.
+
+## Preview in Cloud
+
+Use the same source key and verified repository URL. The Cloud destination
+must refer to that repository. Review the native evidence, including runtime
+details and reproduction steps, before uploading it.
+
+```sh
+codex-security publish findings "$report_dir/tenzai-findings.json" \
+  --provider tenzai --to cloud --repository "$SOURCE_REPOSITORY_URL" \
+  --source-repository-url "$SOURCE_REPOSITORY_URL" \
+  --source-key "$TENZAI_APP_ID/$TENZAI_TEST_ID" --dry-run --format json
+```
+
+Check the destination, findings and exclusions. If the account supports this
+import, [confirm and verify the upload](README.md#save-or-publish-and-verify).
 
 ## Identity and evidence
 

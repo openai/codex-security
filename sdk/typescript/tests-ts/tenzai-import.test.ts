@@ -1,9 +1,15 @@
 import { expect, test } from "bun:test";
+import { rm } from "node:fs/promises";
 import exampleFindings from "../../../examples/tenzai/findings.json";
 import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
+import { prepareStoredFindingsPublication } from "../src/stored-findings-publication.js";
 import { readTenzaiFindings } from "../src/tenzai-findings.js";
 import { localReportFixture } from "./external-findings-local-helpers.js";
-import { fileReader, localOnlyPreview } from "./support/local-only-import.js";
+import {
+  createPublicationFixture,
+  options,
+} from "./support/publication-fixture.js";
+import { fileReader, localPreview } from "./support/scanner-import.js";
 
 const repositoryUrl = "https://github.com/example/project";
 const source = {
@@ -18,6 +24,16 @@ function checkout() {
 }
 
 const read = fileReader(readTenzaiFindings, source);
+const publication = createPublicationFixture();
+const cloudOptions = { ...options, ...source };
+
+async function cloudFixture(records: unknown = [finding]) {
+  const cloud = await publication(records, repositoryUrl);
+  cloud.state.mediaType =
+    "application/vnd.openai.codex-security.scanner-imports.v1+json";
+  cloud.state.catalogHeaders["Codex-Security-Import-Scope"] = "personal";
+  return cloud;
+}
 
 test("Tenzai accepts a complete items page and rejects missing or inconsistent pagination", async () => {
   const page = { items: [finding], page: 1, pages: 1, total: 1, size: 50 };
@@ -70,10 +86,10 @@ test("Tenzai keeps informational and unknown severities and does not substitute 
   expect(findings[1]!.evidence.severity).toBe("unknown");
 });
 
-test("a local-only Tenzai preview retains runtime evidence and accepts a single updated finding", async () => {
+test("a local Tenzai preview retains runtime evidence and accepts a single updated finding", async () => {
   await using fixture = await checkout();
   await fixture.writeJson([finding]);
-  const preview = await localOnlyPreview(fixture, source);
+  const preview = await localPreview(fixture, source);
   const prepared = await fixture.prepareNormalized(preview);
   expect((await prepared.import()).counts.created).toBe(1);
   const { evidence } = preview.findings[0]!;
@@ -102,6 +118,90 @@ test("a local-only Tenzai preview retains runtime evidence and accepts a single 
       assessment: { state: "not_assessed" },
     },
   ]);
+});
+
+test("Tenzai Cloud imports retain native evidence and report rows that exceed Cloud limits", async () => {
+  const cloud = await cloudFixture([
+    finding,
+    { ...finding, id: "x".repeat(513) },
+  ]);
+  const raw = await cloud.prepareFile(cloudOptions);
+  expect(raw.preview.excluded).toMatchObject([{ position: 2 }]);
+  expect(cloud.posts).toHaveLength(0);
+  expect((await raw.publish()).verified).toBe(1);
+  expect(cloud.reports.get(finding.id)?.evidence).toMatchObject({
+    source_scan_id: finding.testId,
+    locations: [],
+    source_data: { finding },
+  });
+  const replay = await cloud.prepareNormalized(
+    await read(finding),
+    cloudOptions,
+  );
+  expect((await replay.publish()).counts.unchanged).toBe(1);
+});
+
+test("Tenzai Cloud verifies the retained Test and repository before sending evidence", async () => {
+  const cloud = await cloudFixture();
+  const input = await read(finding);
+  await expect(
+    cloud.prepareNormalized(input, { ...cloudOptions, provider: "wiz" }),
+  ).rejects.toThrow(/tenzai provider/i);
+  const changed = structuredClone(input);
+  changed.findings[0]!.evidence.source_scan_id = "different-test";
+  await expect(cloud.prepareNormalized(changed, cloudOptions)).rejects.toThrow(
+    /native identity/,
+  );
+  await expect(
+    cloud.prepareNormalized({ ...input, report: undefined }, cloudOptions),
+  ).rejects.toThrow(/require a report/);
+  await expect(
+    cloud.prepareNormalized(input, {
+      ...cloudOptions,
+      sourceRepositoryUrl: "https://github.com/example/other",
+    }),
+  ).rejects.toThrow(/does not match/);
+  expect(cloud.state.catalogReads).toBe(0);
+  cloud.state.repositoryUrl = "https://github.com/example/other";
+  await expect(cloud.prepareFile(cloudOptions)).rejects.toThrow(
+    /selected Cloud repository/,
+  );
+  expect(cloud.posts).toHaveLength(0);
+});
+
+test("stored Tenzai findings publish using their verified Git remote after the export is removed", async () => {
+  const cloud = await cloudFixture();
+  await using local = await checkout();
+  await local.writeJson([finding]);
+  await (await local.prepare()).import();
+  const [row] = await local.read();
+  await rm(local.file);
+  const prepare = () =>
+    prepareStoredFindingsPublication(
+      {
+        repository: local.repository,
+        findings: [{ id: row!.id, version: row!.version }],
+      },
+      options,
+      {
+        fetch: cloud.deps.fetch,
+        environment: {
+          ...local.environment,
+          CODEX_HOME: cloud.environment.CODEX_HOME,
+        },
+      },
+    );
+  cloud.state.repositoryUrl = "https://github.com/example/other";
+  await expect(prepare()).rejects.toThrow(/selected Cloud repository/);
+  cloud.state.repositoryUrl = repositoryUrl;
+  const { groups, excluded } = await prepare();
+  expect(excluded).toEqual([]);
+  expect(cloud.posts).toHaveLength(0);
+  const [group] = groups;
+  expect((await group!.publish(group!.reviewId)).verified).toBe(1);
+  expect(cloud.reports.get(finding.id)?.evidence.source_data).toEqual(
+    row!.evidence.source_data,
+  );
 });
 
 test("Tenzai verifies the declared checkout even for empty reports and normalized replay", async () => {

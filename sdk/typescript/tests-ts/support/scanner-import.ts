@@ -1,13 +1,7 @@
-import { expect, mock } from "bun:test";
+import { expect } from "bun:test";
 import { join } from "node:path";
 import { main } from "../../src/cli.js";
 import type { ExternalFindings } from "../../src/external-findings.js";
-import {
-  type NormalizedExternalPublicationOptions,
-  prepareExternalPublication,
-  prepareNormalizedExternalPublication,
-} from "../../src/external-findings-publish.js";
-import type { LOCAL_ONLY_PROVIDERS } from "../../src/external-findings-read.js";
 import type { localReportFixture } from "../external-findings-local-helpers.js";
 import { dependencies } from "../cli-fixtures.js";
 import { createCliTest } from "./cli-run.js";
@@ -15,7 +9,7 @@ import { writeJson } from "./json.js";
 import { scopedTemporaryDirectory } from "./temporary-directories.js";
 
 type Source = {
-  provider: keyof typeof LOCAL_ONLY_PROVIDERS | "crowdstrike";
+  provider: "tenable" | "tenzai" | "crowdstrike";
   sourceKey: string;
   sourceRepositoryUrl: string;
 };
@@ -69,44 +63,5 @@ export async function localPreview(
   });
   expect(preview.findings).toHaveLength(1);
 
-  return preview;
-}
-
-export async function localOnlyPreview(
-  fixture: Awaited<ReturnType<typeof localReportFixture>>,
-  source: Source & { provider: keyof typeof LOCAL_ONLY_PROVIDERS },
-) {
-  const preview = await localPreview(fixture, source);
-  const { file, repository, environment } = fixture;
-  const unexpected = mock(async () => {
-    throw new Error("Unexpected Cloud access");
-  });
-  const deps = { environment, credentials: unexpected, fetch: unexpected };
-  // Untyped callers can pass any provider. Reject before opening the input.
-  const options = {
-    ...source,
-    repository,
-  } as unknown as NormalizedExternalPublicationOptions;
-  const empty = { read: 0, findings: [], excluded: [] };
-  const message = "require a local import";
-  await expect(
-    prepareExternalPublication(file + ".missing", options, deps),
-  ).rejects.toThrow(message);
-  await expect(
-    prepareNormalizedExternalPublication(empty, options, deps),
-  ).rejects.toThrow(message);
-  // Either the report or one retained native row is sufficient to detect relabeling.
-  for (const input of [
-    { ...empty, report: preview.report },
-    { read: 1, findings: preview.findings, excluded: [] },
-  ])
-    await expect(
-      prepareNormalizedExternalPublication(
-        input,
-        { ...options, provider: "wiz" },
-        deps,
-      ),
-    ).rejects.toThrow(message);
-  expect(unexpected).not.toHaveBeenCalled();
   return preview;
 }

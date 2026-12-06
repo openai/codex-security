@@ -1,4 +1,3 @@
-import { LOCAL_ONLY_PROVIDERS } from "./external-findings-read.js";
 import { relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -943,7 +942,8 @@ export function distinctSourceRepositories(
 }
 
 const checkoutScannerNames = {
-  ...LOCAL_ONLY_PROVIDERS,
+  tenable: "Tenable",
+  tenzai: "Tenzai",
   crowdstrike: "CrowdStrike",
 } as const;
 
@@ -1012,8 +1012,7 @@ export async function prepareCrowdStrikeCloudReport(
 /** @internal Prepare evidence using settings captured by either local import entrypoint. */
 export async function prepareLocalImport(
   input: ExternalFindings & Partial<SnykIssuesFindings>,
-  options: NormalizedLocalImportOptions &
-    ({ provider: "tenable" } | { provider: "tenzai" } | { provider: Provider }),
+  options: NormalizedLocalImportOptions & { provider: Provider },
   dependencies: LocalExternalImportDependencies,
   readerSources = distinctSourceRepositories(
     snapshotSourceRepositories(dependencies.sourceRepositories),

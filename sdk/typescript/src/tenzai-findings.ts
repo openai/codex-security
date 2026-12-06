@@ -4,6 +4,8 @@ import type {
   ExternalSourceRepository,
 } from "./external-findings.js";
 import {
+  cloudRepositoryUrlKey,
+  type ExternalImportTarget,
   repositoryUrlKey,
   validateExternalEvidence,
 } from "./external-import-contract.js";
@@ -64,11 +66,12 @@ function reportRows(input: unknown) {
 export async function readTenzaiFindings(
   path: string,
   sourceRepositoryUrl: string,
+  target: ExternalImportTarget = "local",
 ): Promise<ExternalFindings> {
   const repositoryUrl = declaredScannerRepositoryUrl(
     sourceRepositoryUrl,
     "Tenzai",
-    "local",
+    target,
   );
   const rows = reportRows(await readScannerJson(path)).map((row) =>
     record(row, "Tenzai finding"),
@@ -110,11 +113,11 @@ export async function readTenzaiFindings(
             finding: structuredClone(finding),
           },
         },
-        "local",
+        target,
       );
     },
     (finding) => requiredText(finding["id"], "Tenzai finding ID"),
-    "local",
+    target,
     { report: { format: tenzaiReportFormat, repositoryUrl, ...scope } },
   );
 }
@@ -124,34 +127,48 @@ export function tenzaiSourceRepository(
   input: ExternalFindings,
   declared: string | undefined,
   references: readonly ExternalSourceRepository[],
+  target: ExternalImportTarget = "local",
 ): ExternalSourceRepository {
-  const url = declaredScannerRepositoryUrl(declared, "Tenzai", "local");
-  if (input.report?.["format"] !== tenzaiReportFormat)
+  const { report } = input;
+  // Stored selections retain the verified Git remote as provenance, without
+  // the report envelope. Native Test rows do not identify a repository.
+  if (
+    report
+      ? report["format"] !== tenzaiReportFormat
+      : target === "local" || !references.length
+  )
     throw new CodexSecurityError(
       "Tenzai imports require a report from the tenzai reader.",
     );
+  const url = declaredScannerRepositoryUrl(
+    declared ??
+      (target === "cloud"
+        ? (report?.["repositoryUrl"] ?? references[0]?.url)
+        : undefined),
+    "Tenzai",
+    target,
+  );
+  const key = target === "cloud" ? cloudRepositoryUrlKey : repositoryUrlKey;
   for (const claim of [
-    input.report["repositoryUrl"],
+    ...(report ? [report["repositoryUrl"]] : []),
     ...references.map((ref) => ref.url),
   ]) {
-    if (
-      repositoryUrlKey(
-        declaredScannerRepositoryUrl(claim, "Tenzai", "local"),
-      ) !== repositoryUrlKey(url)
-    )
+    if (key(declaredScannerRepositoryUrl(claim, "Tenzai", target)) !== key(url))
       throw new CodexSecurityError(
         "Tenzai repository URL does not match --source-repository-url.",
       );
   }
   const rows = input.findings.map(({ source_finding_id, evidence }) => {
-    validateExternalEvidence(evidence, "local");
+    validateExternalEvidence(evidence, target);
     const data = evidence.source_data;
     const finding = record(data?.["finding"], "Tenzai retained finding");
     if (
       data?.["format"] !== tenzaiReportFormat ||
       finding["id"] !== source_finding_id ||
-      finding["testId"] !== input.report!["testId"] ||
-      (finding["appId"] != null && finding["appId"] !== input.report!["appId"])
+      finding["testId"] !== evidence.source_scan_id ||
+      (report &&
+        (finding["testId"] !== report["testId"] ||
+          (finding["appId"] != null && finding["appId"] !== report["appId"])))
     )
       throw new CodexSecurityError(
         "Tenzai findings must retain their native identity, Test and application.",

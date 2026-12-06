@@ -1,6 +1,6 @@
-# Import Tenable One code repository findings locally
+# Import Tenable One code repository findings
 
-Select a **Code Repository** in Tenable Exposure Management Inventory. Copy its asset UUID and the finding UUIDs you want. Verify the HTTPS clone URL independently in your source control system and use a checkout with a matching Git fetch remote. [Tenable asset details](https://docs.tenable.com/exposure-management/Content/inventory/asset-details.htm)
+Select a **Code Repository** in Tenable Exposure Management Inventory. Copy its asset UUID and the finding UUIDs you want. Verify the HTTPS clone URL independently in your source control system and, for local imports, use a checkout with a matching Git fetch remote. [Tenable asset details](https://docs.tenable.com/exposure-management/Content/inventory/asset-details.htm)
 
 ## Export the selection
 
@@ -52,3 +52,17 @@ Remove `--dry-run` and confirm to save. Run
 the exact Tenable finding ID and its initial `not_assessed` Codex assessment.
 Reusing the source key updates changed evidence and preserves the version of
 an identical finding.
+
+## Preview in Cloud
+
+Use the same asset, verified clone URL and source key. Cloud checks that the
+asset's repository matches the connected destination.
+
+```sh
+codex-security publish findings "$reports/selection.json" --provider tenable \
+  --to cloud --repository "$repository_url" --source-repository-url "$repository_url" \
+  --source-key "TENANT_ALIAS/$asset_id" --dry-run --format json
+```
+
+Check the destination, findings and exclusions. If the account supports this
+import, [confirm and verify the upload](README.md#save-or-publish-and-verify).

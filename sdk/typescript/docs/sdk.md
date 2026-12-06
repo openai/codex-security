@@ -785,8 +785,9 @@ and errors. If the approved ID was lost or the preview changed, show the new
 preview for review.
 `listLocalFindingPublications({ repository, id })` returns receipts for a
 stored version, including completed private inbox job IDs. Custom provider
-names and Tenable can be used locally. Cloud eligibility follows its provider
-contract and the selected destination.
+names are local only. All built-in report readers can prepare Cloud imports
+when the destination supports the provider. Tenable and Tenzai reports require
+a verified source repository URL.
 
 For a saved scanner report, call `prepareLocalExternalImport` for a checkout
 or `prepareExternalPublication` for a connected Cloud repository. Review the

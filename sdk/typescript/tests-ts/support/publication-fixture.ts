@@ -133,7 +133,7 @@ async function fixture(
         );
       if (
         state.mediaType !== "application/json" &&
-        (incoming.headers.accept !== state.mediaType ||
+        (incoming.headers.accept?.split(",", 1)[0] !== state.mediaType ||
           (incoming.method === "POST" &&
             incoming.headers["content-type"] !== state.mediaType))
       )

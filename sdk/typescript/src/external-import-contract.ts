@@ -7,27 +7,22 @@ import type {
   ExternalFindingEvidence,
   FindingImportRequest,
   FindingImportReceipt,
-  Provider,
   ImportRepositoryPage,
   SourceReportPage,
   SourceReport,
 } from "./external-import-models.js";
 
-const SCANNER_IMPORT_MEDIA_TYPE =
+export const SCANNER_IMPORT_MEDIA_TYPE =
   "application/vnd.openai.codex-security.scanner-imports.v1+json";
 
-function importResponseMediaType(response: Response): string | undefined {
+export function importResponseMediaType(
+  response: Response,
+): string | undefined {
   return response.headers
     .get("Content-Type")
     ?.split(";", 1)[0]
     ?.trim()
     .toLowerCase();
-}
-
-export function scannerImportMediaType(provider: Provider) {
-  return provider === "armorcode" || provider === "crowdstrike"
-    ? SCANNER_IMPORT_MEDIA_TYPE
-    : "application/json";
 }
 
 export function checkScannerImportMedia(response: Response, expected: string) {

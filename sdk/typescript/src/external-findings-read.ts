@@ -5,7 +5,6 @@ import type {
 } from "./external-findings.js";
 import { readScannerJson, sarifRunRepositories } from "./scanner-import.js";
 import type { Provider } from "./external-import-models.js";
-import { CodexSecurityError } from "./errors.js";
 import { readTenableFindings } from "./tenable-findings.js";
 import { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
 import { readTenzaiFindings } from "./tenzai-findings.js";
@@ -39,14 +38,7 @@ import { isRecord } from "./record.js";
 import { readWizSelection, wizFindingRepository } from "./wiz-findings.js";
 import { normalizeArmorCodeFindings } from "./armorcode-findings.js";
 
-/** Readers whose findings Cloud does not accept, with their display names. */
-export const LOCAL_ONLY_PROVIDERS = {
-  tenable: "Tenable",
-  tenzai: "Tenzai",
-} as const;
-type LocalOnlyProvider = keyof typeof LOCAL_ONLY_PROVIDERS;
-
-export type LocalFindingProvider = Provider | LocalOnlyProvider;
+export type LocalFindingProvider = Provider;
 
 /** File reader names mapped to the provider stored with each finding. */
 export const EXTERNAL_FINDINGS_PROVIDERS = {
@@ -71,27 +63,11 @@ export const EXTERNAL_FINDINGS_PROVIDERS = {
 } as const satisfies Record<string, LocalFindingProvider>;
 
 export type ExternalFindingsReader = keyof typeof EXTERNAL_FINDINGS_PROVIDERS;
-export type CloudFindingsReader = Exclude<
-  ExternalFindingsReader,
-  LocalOnlyProvider
->;
-
-export function requireCloudReader(
-  options: ExternalFindingsReaderOptions,
-): asserts options is ExternalFindingsReaderOptions & {
-  provider: CloudFindingsReader;
-} {
-  if (Object.hasOwn(LOCAL_ONLY_PROVIDERS, options.provider))
-    throw new CodexSecurityError(
-      `${LOCAL_ONLY_PROVIDERS[options.provider as LocalOnlyProvider]} findings require a local import (--to local).`,
-    );
-}
-
 export const EXTERNAL_FINDINGS_READERS = Object.keys(
   EXTERNAL_FINDINGS_PROVIDERS,
 ) as ExternalFindingsReader[];
 
-/** File readers available in this SDK. Cloud supports a subset of these readers. */
+/** File readers available in this SDK. */
 export interface ExternalFindingsReaderOptions {
   provider: ExternalFindingsReader;
   sourceRepositoryUrl?: string;
@@ -198,12 +174,10 @@ export async function readExternalFindings(
   const { provider } = options;
   const url = options.sourceRepositoryUrl ?? "";
   if (provider === "tenable") {
-    if (target === "cloud") requireCloudReader(options);
-    return { findings: await readTenableFindings(path, url) };
+    return { findings: await readTenableFindings(path, url, target) };
   }
   if (provider === "tenzai") {
-    if (target === "cloud") requireCloudReader(options);
-    return { findings: await readTenzaiFindings(path, url) };
+    return { findings: await readTenzaiFindings(path, url, target) };
   }
   if (provider === "crowdstrike") {
     return {
