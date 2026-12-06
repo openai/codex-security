@@ -11,7 +11,7 @@ type Item = Record<string, unknown>;
 
 interface Translation {
   body: Item;
-  events: (frames: AsyncIterable<string>) => AsyncIterable<string>;
+  events: (frames: AsyncIterable<Item>) => AsyncIterable<Item | null>;
   response?: (value: unknown) => unknown;
 }
 
@@ -31,11 +31,28 @@ async function* compatFrames(body: AsyncIterable<Uint8Array>) {
         .filter((line) => line === "data" || line.startsWith("data:"))
         .map((line) => line.slice(5).replace(/^ /, ""))
         .join("\n");
-      if (data) yield data;
+      if (data === "[DONE]") return;
+      if (!data) continue;
+      const event: unknown = JSON.parse(data);
+      if (!isRecord(event)) throw new Error("Invalid provider stream event.");
+      yield event;
     }
   }
   if ((buffer + decoder.decode()).trim())
     throw new Error("Incomplete provider stream.");
+}
+
+async function* encodeEvents(events: AsyncIterable<Item | null>) {
+  const frame = (value: Item) => `data: ${JSON.stringify(value)}\n\n`;
+  try {
+    for await (const event of events)
+      yield event ? frame(event) : ": upstream\n\n";
+  } catch (error) {
+    yield frame({
+      type: "response.failed",
+      response: { status: "failed", error: { message: errorMessage(error) } },
+    });
+  }
 }
 
 const connectionHeaders = [
@@ -126,7 +143,8 @@ export async function startProviderTransport(
         /^text\/event-stream(?:\s*;|$)/i.test(forwarded["content-type"] ?? "")
       ) {
         response.writeHead(result.status, forwarded);
-        await pipeline(translation.events(compatFrames(result.body)), response);
+        const events = translation.events(compatFrames(result.body));
+        await pipeline(encodeEvents(events), response);
       } else {
         if (!translation.response) {
           const diagnostic = await result.text();
@@ -160,15 +178,17 @@ export async function startProviderTransport(
   if (address === null || typeof address === "string")
     throw new Error("Responses compat proxy did not bind a TCP port.");
   let closing: Promise<void> | undefined;
+  function close() {
+    closing ??= Promise.all([
+      server[Symbol.asyncDispose](),
+      dispatcher.destroy(),
+    ]).then(() => undefined);
+    server.closeAllConnections();
+    return closing;
+  }
   return {
     baseUrl: `http://127.0.0.1:${address.port}${path}`,
-    close() {
-      closing ??= Promise.all([
-        server[Symbol.asyncDispose](),
-        dispatcher.destroy(),
-      ]).then(() => undefined);
-      server.closeAllConnections();
-      return closing;
-    },
+    close,
+    [Symbol.asyncDispose]: close,
   };
 }

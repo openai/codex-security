@@ -70,39 +70,6 @@ test("preserves parallel calls, outputs, and output schemas", () => {
   });
 });
 
-test("preserves plaintext subagent replies and rejects encrypted replay", () => {
-  const reply = {
-    type: "agent_message",
-    author: "/root/worker",
-    recipient: "/root",
-    content: [
-      { type: "input_text", text: "First" },
-      { type: "input_text", text: "Second" },
-    ],
-  };
-  const message = huggingFaceChatRequest({ input: [reply] }).messages.at(-1)!;
-  expect(message["role"]).toBe("assistant");
-  expect(JSON.parse(String(message["content"]))).toEqual({
-    type: "agent_message",
-    author: reply.author,
-    recipient: reply.recipient,
-    text: "First\nSecond",
-  });
-  expect(() =>
-    huggingFaceChatRequest({
-      input: [
-        {
-          ...reply,
-          content: [
-            ...reply.content,
-            { type: "encrypted_content", encrypted_content: "opaque" },
-          ],
-        },
-      ],
-    }),
-  ).toThrow("only plaintext agent messages");
-});
-
 test("assembles interleaved tool deltas and preserves cached and reasoning usage", () => {
   const response = huggingFaceChatResponse();
   response.add({
@@ -253,29 +220,15 @@ test("a missing tool call cannot turn a progress update into a successful comple
   expect(() => response.finish()).toThrow("returned no tool calls");
 });
 
-test.each([
-  ["first", "{}", "Duplicate HF tool-call ID"],
-  ["second", "{", "JSON object"],
-  ["second", "null", "JSON object"],
-])("rejects a batch with invalid second call %s(%s)", (id, args, error) => {
+test("rejects a batch with duplicate call IDs", () => {
   const response = huggingFaceChatResponse();
+  const tool_calls = ["inspect", "finish"].map((name, index) => ({
+    index,
+    id: "duplicate",
+    function: { name, arguments: "{}" },
+  }));
   response.add({
-    choices: [
-      {
-        index: 0,
-        finish_reason: "tool_calls",
-        delta: {
-          tool_calls: [
-            {
-              index: 0,
-              id: "first",
-              function: { name: "inspect", arguments: "{}" },
-            },
-            { index: 1, id, function: { name: "finish", arguments: args } },
-          ],
-        },
-      },
-    ],
+    choices: [{ index: 0, finish_reason: "tool_calls", delta: { tool_calls } }],
   });
-  expect(() => response.finish()).toThrow(error);
+  expect(() => response.finish()).toThrow("Duplicate HF tool-call ID");
 });

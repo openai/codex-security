@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { isRecord } from "./record.js";
-import { parseJson } from "./value.js";
 
 /** Map the text/function subset used by the scanner to HF's chat endpoint. */
 export function huggingFaceChatRequest(request: Record<string, unknown>) {
@@ -50,29 +49,6 @@ export function huggingFaceChatRequest(request: Record<string, unknown>) {
         tool_call_id: item["call_id"],
         content: typeof output === "string" ? output : content(output),
       });
-    } else if (item["type"] === "agent_message") {
-      // Chat has no agent-to-agent item. Keep the sender and recipient with
-      // the assistant's text so a worker reply retains its provenance.
-      const parts = item["content"];
-      if (!Array.isArray(parts)) throw new Error("Invalid HF agent message.");
-      const text = parts.map((part: unknown) => {
-        if (
-          !isRecord(part) ||
-          part["type"] !== "input_text" ||
-          typeof part["text"] !== "string"
-        )
-          throw new Error("HF chat can replay only plaintext agent messages.");
-        return part["text"];
-      });
-      messages.push({
-        role: "assistant",
-        content: JSON.stringify({
-          type: "agent_message",
-          author: item["author"],
-          recipient: item["recipient"],
-          text: text.join("\n"),
-        }),
-      });
     } else if (typeof item["role"] === "string") {
       messages.push({
         role: item["role"] === "developer" ? "system" : item["role"],
@@ -96,6 +72,12 @@ export function huggingFaceChatRequest(request: Record<string, unknown>) {
   ) {
     throw new Error("Unsupported HF response format.");
   }
+  let choice = request["tool_choice"];
+  if (isRecord(choice)) {
+    if (choice["type"] !== "function")
+      throw new Error(`HF does not support tool choice ${choice["type"]}.`);
+    choice = { type: "function", function: { name: choice["name"] } };
+  }
   const reasoning = request["reasoning"];
   return {
     model: request["model"],
@@ -104,28 +86,21 @@ export function huggingFaceChatRequest(request: Record<string, unknown>) {
       (tool) => {
         if (!isRecord(tool) || tool["type"] !== "function")
           throw new Error(
-            "HF scans require local function tools; remote MCP tools are not supported.",
+            'Hugging Face does not support hosted tools. Disable hosted web search with web_search="disabled".',
           );
-        const { type: _type, ...definition } = tool;
-        return { type: "function", function: definition };
+        const { name, parameters, description, strict } = tool;
+        return {
+          type: "function",
+          function: { name, parameters, description, strict },
+        };
       },
     ),
-    ...(request["tool_choice"] === undefined
-      ? {}
-      : { tool_choice: request["tool_choice"] }),
-    ...(request["parallel_tool_calls"] === undefined
-      ? {}
-      : { parallel_tool_calls: request["parallel_tool_calls"] }),
-    ...(request["max_output_tokens"] === undefined
-      ? {}
-      : { max_tokens: request["max_output_tokens"] }),
-    ...(request["temperature"] === undefined
-      ? {}
-      : { temperature: request["temperature"] }),
-    ...(request["top_p"] === undefined ? {} : { top_p: request["top_p"] }),
-    ...(isRecord(reasoning) && reasoning["effort"] !== undefined
-      ? { reasoning_effort: reasoning["effort"] }
-      : {}),
+    tool_choice: choice,
+    parallel_tool_calls: request["parallel_tool_calls"],
+    max_tokens: request["max_output_tokens"],
+    temperature: request["temperature"],
+    top_p: request["top_p"],
+    reasoning_effort: isRecord(reasoning) ? reasoning["effort"] : undefined,
     ...(responseFormat === undefined
       ? {}
       : { response_format: responseFormat }),
@@ -220,8 +195,6 @@ export function huggingFaceChatResponse() {
         if (!call.id || !call.name) throw new Error("Incomplete HF tool call.");
         if (ids.has(call.id)) throw new Error("Duplicate HF tool-call ID.");
         ids.add(call.id);
-        if (!isRecord(parseJson(() => call.arguments)))
-          throw new Error("HF tool-call arguments must form a JSON object.");
         output.push({
           type: "function_call",
           id: `fc_${randomUUID()}`,

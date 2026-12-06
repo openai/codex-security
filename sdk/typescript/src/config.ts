@@ -59,9 +59,9 @@ export function usesHuggingFaceRouter(definition: unknown): boolean {
 }
 
 function huggingFaceTable(config: Readonly<JsonObject>) {
-  const resolved = resolveCodexProfile(config);
-  validateNestedProviderSettings(resolved, "huggingface");
-  const providers = resolved["model_providers"];
+  const providers = resolveCodexProfile(config, "huggingface")[
+    "model_providers"
+  ];
   return isObject(providers) ? providers["huggingface"] : undefined;
 }
 
@@ -230,34 +230,6 @@ export function scanModel(config: Readonly<JsonObject>): unknown {
 export function scanModelProvider(config: Readonly<JsonObject>): unknown {
   const selectedProfile = selectedScanProfile(config);
   return selectedProfile?.["model_provider"] ?? config["model_provider"];
-}
-
-/** The SDK flattens literal keys into CLI overrides that outrank a private
- * file profile. Keep the selected endpoint and credentials in one table. */
-export function validateNestedProviderSettings(
-  resolved: Readonly<JsonObject>,
-  id: string,
-): void {
-  // Rust trims Unicode White_Space, including U+0085.
-  const trim = (segment: string) =>
-    segment.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
-  for (const name of Object.keys(resolved)) {
-    if (name === "model_providers" || !name.includes("model_providers"))
-      continue;
-    const [table, provider] = name
-      .split("=", 1)[0]!
-      .split(".")
-      .map(trim)
-      .filter(Boolean);
-    if (
-      table === "model_providers" &&
-      (provider === undefined || provider === trim(id))
-    ) {
-      throw new ConfigurationError(
-        "Use a nested model_providers table so the provider endpoint and credentials resolve together.",
-      );
-    }
-  }
 }
 
 function bedrockPricingRegion(
@@ -451,12 +423,41 @@ export function selectedScanProfile(
   return isObject(configuredProfile) ? configuredProfile : undefined;
 }
 
-export function resolveCodexProfile(config: JsonObject): JsonObject {
+export function resolveCodexProfile(
+  config: JsonObject,
+  preset?: string,
+): JsonObject {
   const normalized = parse(serializeCodexConfig(config)) as JsonObject;
   const resolved = deepMerge(normalized, selectedScanProfile(normalized) ?? {});
   delete resolved["profile"];
   delete resolved["profiles"];
+  const providers = resolved["model_providers"];
+  const ids = isObject(providers) ? Object.keys(providers) : [];
+  if (preset) ids.push(preset);
+  if (ids.length) validateProviderPaths(resolved, ids);
   return resolved;
+}
+
+// The SDK flattens literal keys into CLI overrides that outrank private
+// provider tables. Compare the resulting paths using native Unicode trimming.
+function validateProviderPaths(config: JsonObject, ids: string[]) {
+  const trim = (s: string) =>
+    s.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+  for (const key of Object.keys(config)) {
+    if (key === "model_providers" || !key.includes("model_providers")) continue;
+    const [table, id] = key
+      .split("=", 1)[0]!
+      .split(".")
+      .map(trim)
+      .filter(Boolean);
+    if (
+      table === "model_providers" &&
+      (!id || ids.some((name) => trim(name) === id))
+    )
+      throw new ConfigurationError(
+        "Use a nested model_providers table so the provider endpoint and credentials resolve together.",
+      );
+  }
 }
 
 /** @internal */
