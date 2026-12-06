@@ -1,4 +1,7 @@
 # Development test and lint dependencies; install from the repository root.
+# CI installs requirements-test.lock.txt. If Dependabot updates a pin without
+# updating that lock, regenerate it with an installed uv:
+# python .github/scripts/check_python_test_dependencies.py update
 backports.zstd==1.8.1; python_version < "3.14"
 jsonschema==4.26.0
 packaging==26.4
