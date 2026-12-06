@@ -10,6 +10,7 @@ import {
   deepMerge,
   EXTERNAL_CODEX_PROVIDERS,
   isStandardComputeKey,
+  STANDARD_COMPUTE_CODEX_PROVIDER,
   isExternalModelProvider,
   modelProviderConfigOverride,
   scanModelProvider,
@@ -61,7 +62,10 @@ export function resolveSkillAuthentication(
   let authentication: ScanAuthentication;
   let configOverrides: string[] = [];
   const requiredKey =
-    provider === "standardcompute" && isStandardComputeKey(providerEnvKey)
+    provider === "standardcompute" &&
+    providerConfiguration?.["base_url"] ===
+      STANDARD_COMPUTE_CODEX_PROVIDER.base_url &&
+    isStandardComputeKey(providerEnvKey)
       ? providerEnvKey
       : undefined;
   if (

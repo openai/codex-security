@@ -14306,18 +14306,18 @@ export function parseCodexOverrides(
     defaults,
   );
   const effective = defaults ? mergeCodexOverrides(defaults, result) : result;
+  const usePreset =
+    provider === "standardcompute" &&
+    !selectedProviderTable(effective, provider);
   requireExternalProviderModel(
     effective,
     scanModelProvider(effective),
     undefined,
-    provider === "standardcompute",
+    usePreset,
   );
   // Only an explicit preset selection may introduce its endpoint and key.
   // Never combine either with an existing native provider table.
-  if (
-    provider === "standardcompute" &&
-    !selectedProviderTable(effective, provider)
-  ) {
+  if (usePreset) {
     return mergeCodexOverrides(
       { model_providers: { [provider]: STANDARD_COMPUTE_CODEX_PROVIDER } },
       result,

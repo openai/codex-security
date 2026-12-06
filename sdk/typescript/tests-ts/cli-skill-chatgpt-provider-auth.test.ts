@@ -82,14 +82,20 @@ describe("skill authentication configuration", () => {
         { model_providers: { [provider]: table } },
       );
     const credential = { [key]: "synthetic" };
-    const preset = resolve("standardcompute", "auto");
+    const table = { env_key: key, base_url: "https://api.stdcmpt.com/v1" };
+    const preset = resolve("standardcompute", "auto", table);
     expect(preset.requiresOpenAiAuth).toBe(false);
     expect(preset.environment).toEqual(credential);
-    expect(() => resolve("standardcompute", "chatgpt")).toThrow(/ChatGPT/);
+    expect(() => resolve("standardcompute", "chatgpt", table)).toThrow(
+      /ChatGPT/,
+    );
     expect(resolve("openai", "auto").environment).toEqual({
       OPENAI_API_KEY: "account",
     });
-    const primary = resolve("gateway", "chatgpt");
+    const primary = resolve("standardcompute", "chatgpt", {
+      ...table,
+      base_url: "https://gateway.example.test/v1",
+    });
     expect(primary.requiresOpenAiAuth).toBe(true);
     expect(primary.environment).toEqual({});
     const header = resolve("gateway", "chatgpt", {

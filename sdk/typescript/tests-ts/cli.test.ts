@@ -2304,7 +2304,6 @@ CodexSecurity.prototype.run = async (repository, options) => {
           "scan",
           ".",
           "--provider=standardcompute",
-          "--model=synthetic",
           "--auth=api-key",
           "--codex",
           override,
