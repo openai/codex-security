@@ -1699,20 +1699,29 @@ async function testTerminalFailureStopsDispatchBeforeWorkerShutdown(
       resumed ? [undefined, "fixture-terminal-thread"] : [undefined],
     );
 
-    if (resumed) {
-      const snapshot = await store.get();
-      assert.equal(snapshot.error, message);
-      const replacement = new FakeExecutor();
-      const adopted = await runCoordinator(fixture, store, replacement, {
-        run: snapshot,
-      });
-      assert.equal(adopted?.status, "failed");
-      assert.equal(adopted.error, message);
-      assert.equal(replacement.discoveryCalls, 0);
+    // An adopting coordinator observes the persisted cause before dispatch.
+    const status = resumed ? "failed" : "interrupted";
+    const snapshot = await store.get();
+    assert.equal(snapshot.error, message);
+    const replacement = new FakeExecutor();
+    let published = false;
+    const adopted = await runCoordinator(fixture, store, replacement, {
+      run: snapshot,
+      onStopped: async () => {
+        published = true;
+      },
+    });
+    assert.equal(adopted?.status, status);
+    assert.equal(adopted.error, message);
+    assert.equal(replacement.discoveryCalls, 0);
+    if (status === "interrupted") {
+      assert.equal(published, false);
+      await assertNoPublishedCandidates(fixture.run.scanDir);
     }
+
     shutdown.resolve();
     const result = await terminal;
-    assert.equal(result?.status, resumed ? "failed" : "interrupted");
+    assert.equal(result?.status, status);
     assert.equal(result?.error, message);
     assert.equal(signals.length, callsAtFailure);
     assert.equal(
@@ -1736,26 +1745,6 @@ async function testTerminalFailureStopsDispatchBeforeWorkerShutdown(
     shutdown.resolve();
     await terminal;
   }
-}
-
-async function testPersistedQuotaInterruptsBeforeDispatch() {
-  const { fixture, store } = await coordinatorFixture(twoRunConfig());
-  const message = "You’ve hit your usage limit. Try again later.";
-  store.run.error = message;
-  const executor = new FakeExecutor();
-  let publications = 0;
-  const terminal = await runCoordinator(fixture, store, executor, {
-    run: await store.get(),
-    onStopped: async () => {
-      publications++;
-    },
-  });
-  assert.equal(terminal?.status, "interrupted");
-  assert.equal(terminal.error, message);
-  assert.equal(executor.discoveryCalls, 0);
-  assert.equal(publications, 0);
-  assert.equal(store.finishCalls.length, 0);
-  await assertNoPublishedCandidates(fixture.run.scanDir);
 }
 
 after(() => temporaryDirectories.cleanup());
@@ -1785,7 +1774,6 @@ test(testCoordinatorHeartbeatsStopAfterOwnershipChanges);
 test(testCoordinatorHeartbeatsContinueDuringBlockedOwnershipRead);
 test(testStaleMutationObservesReplacement);
 test(testDiscoveryDeadlineWithoutAcceptedWorkersReturnsPartialEvidence);
-test(testPersistedQuotaInterruptsBeforeDispatch);
 for (const resumed of [false, true])
   test(`terminal ${resumed ? "policy" : "quota"} failure stops dispatch before worker shutdown`, () =>
     testTerminalFailureStopsDispatchBeforeWorkerShutdown(resumed));
