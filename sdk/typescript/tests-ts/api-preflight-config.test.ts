@@ -99,7 +99,7 @@ describe("CodexSecurity preflight configuration", () => {
   );
 
   test.each([undefined, "low"])(
-    "preserves resolved file-profile worker settings and explicit verbosity: %s",
+    "preserves resolved file-profile worker settings and explicit verbosity: %p",
     async (verbosity) => {
       const home = await temporaryDirectory();
       await writeFile(
@@ -175,12 +175,14 @@ excluded_tool_namespaces = ["synthetic_tools"]
     },
   );
 
-  test.each([
+  for (const [mode, model, region = "us-east-2"] of [
     ["standard", "openai.gpt-daybreak-blue-5.6-sol"],
     ["deep", "openai.gpt-5.6-cyber"],
-  ] as const)(
-    "accepts a cost limit for a %s Bedrock %s scan without starting inference",
-    async (mode, model) => {
+    ["standard", "openai.gpt-daybreak-blue-6-sol", "us-east-1"],
+    ["deep", "openai.gpt-daybreak-blue-6-luna", "us-east-1"],
+    ["deep", "openai.gpt-6-cyber", "us-east-1"],
+  ] as const) {
+    test(`accepts a cost limit for a ${mode} Bedrock ${model} scan in ${region} without starting inference`, async () => {
       const root = await temporaryDirectory();
       const repository = join(root, "repository");
       await mkdir(repository);
@@ -195,7 +197,7 @@ excluded_tool_namespaces = ["synthetic_tools"]
           environment: {
             AWS_BEARER_TOKEN_BEDROCK: "   ",
             AWS_PROFILE: "synthetic-bedrock-profile",
-            AWS_REGION: "us-east-2",
+            AWS_REGION: region,
             CODEX_SECURITY_STATE_DIR: join(root, "state"),
           },
           prepareRuntime: async () => {
@@ -216,8 +218,8 @@ excluded_tool_namespaces = ["synthetic_tools"]
           verified: false,
         },
       });
-    },
-  );
+    });
+  }
 
   test("separates writable scans from read-only policy permissions", () => {
     const original = {

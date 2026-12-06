@@ -123,7 +123,7 @@ test.each([
   ["untrusted", "patch", ""],
   [undefined, "patch", ""],
 ] as const)(
-  "stored %s trust for %s takes precedence over the credential home in %s",
+  "stored %p trust for %s takes precedence over the credential home",
   async (trust, command, subdirectory) => {
     await using temp = await scopedTemporaryDirectory("stored-trust-");
     const { repository, environment, ambientHome, sharedHome } =
