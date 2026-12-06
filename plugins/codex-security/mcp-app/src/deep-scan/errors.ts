@@ -37,7 +37,9 @@ const USAGE_LIMIT_MESSAGES = new Set([
 
 // Codex exec exposes a message on turn.failed. A streamed denial uses the
 // default message, HTTP 400 surfaces the API body, and HTTP 403 adds metadata.
-function isAccessProgramDenial(reason: string): boolean {
+function isPermanentAccessDenial(reason: string): boolean {
+  if (reason === "Your workspace inference hook blocked this request.")
+    return true;
   const forbidden =
     /^unexpected status 403 Forbidden: (\{.*\}|.*?)(?:, url: https?:\/\/\S|, (?:cf-ray|request id|auth error(?: code)?): \S|$)/s.exec(
       reason,
@@ -72,7 +74,7 @@ function isAccessProgramDenial(reason: string): boolean {
 // Classify only terminal turn failures; diagnostics can contain arbitrary output.
 export function codexWorkerTurnError(message: string): Error {
   const reason = message.replace(/^Error running remote compact task: /, "");
-  if (isAccessProgramDenial(reason))
+  if (isPermanentAccessDenial(reason))
     return new DeepScanNonRetryableError(message);
   if (
     CYBERSECURITY_POLICY_REFUSAL_MESSAGES.has(message) ||
