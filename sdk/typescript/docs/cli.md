@@ -2672,7 +2672,8 @@ apostrophes from older CSV exports.
 
 HTML writes an offline report to `./findings.html` by default. The header identifies
 the target and any recorded revision, revision range, or snapshot digest. It shows
-the severity, primary location, summary, and remediation for each finding.
+the severity, locations, summary, and remediation for each finding. The index
+shows the primary location, and the details include all recorded locations.
 It lists scan warnings and reasons for deferred review, including when the scan
 reported zero findings. Consult `report.md` for detailed coverage and the
 workbench for current finding status.

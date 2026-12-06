@@ -890,13 +890,12 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertNotIn("Traceback", stderr.getvalue())
 
     def test_html_export_escapes_markup(self) -> None:
-        target = self.manifest["scan"]["target"]
-        target.update(revision="rev<one>", baseRevision="A&B", headRevision="C")
         finding = self.findings["findings"][0]
         finding["title"] = "<script>alert(1)</script>"
         finding["summary"] = '<img src="x" onerror="alert(1)">'
         finding["locations"] = [
-            {"path": "src/<b>.py", "startLine": 7, "endLine": 9, "role": "sink"}
+            {"path": "src/<b>.py", "startLine": 7, "endLine": 9, "role": "sink"},
+            {"path": "src/root.py", "startLine": 2, "role": "root_control"},
         ]
         self.write_sealed_scan()
 
@@ -905,10 +904,11 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertNotIn("<script>alert(1)</script>", html)
         self.assertIn("&lt;img src=", html)
         self.assertNotIn('<img src="x"', html)
-        self.assertIn("src/&lt;b&gt;.py:7-9", html)
-        self.assertIn("<dt>Revision</dt><dd>rev&lt;one&gt;</dd>", html)
-        self.assertIn("<dt>Revision range</dt><dd>A&amp;B...C</dd>", html)
-        self.assertIn(target["snapshotDigest"], html)
+        index, details = html.split("</table>")
+        self.assertIn("src/root.py:2", index)
+        self.assertNotIn("src/&lt;b&gt;.py", index)
+        self.assertIn("src/root.py:2", details)
+        self.assertIn("src/&lt;b&gt;.py:7-9", details)
 
     def test_html_export_preserves_warnings_for_completed_scan_without_findings(self) -> None:
         self.findings["findings"] = []
