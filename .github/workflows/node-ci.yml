@@ -524,13 +524,13 @@ jobs:
           TMPDIR: ${{ steps.windows-temp.outputs.path }}
           CODEX_SECURITY_ALLOW_MACHINE_POLICY_TEST: "false"
         run: node --experimental-strip-types sdk/typescript/scripts/run-ci-tests.mts ${{ matrix.shard }}/14 --seed=${{ github.run_number }}
-      - name: Test Deep Scan worker cleanup and discovery deadlines on Windows
+      - name: Test Deep Scan worker cleanup, deadlines, and recovery on Windows
         if: matrix.shard == 2
         working-directory: plugins/codex-security/mcp-app
         env: *windows-shard-env
         run: >-
           node --experimental-strip-types --test --test-reporter=tap
-          --test-name-pattern="reaps .*worker|deadline"
+          --test-name-pattern="reaps .*worker|deadline|resumed worker path aliases preserve coverage"
           tests/test_deep_scan_permission_profile_preflight.ts tests/test_deep_scan_coordinator.ts
       - name: Test Deep Scan worker settings and executable selection on Windows
         if: matrix.shard == 3
