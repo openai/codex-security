@@ -93,6 +93,7 @@ import { resolveSkillAuthentication } from "./skill-authentication.js";
 import { scanLogsJson } from "./cli-scan-logs-json.js";
 import {
   ARTIFACT_EXPORT_FILENAMES,
+  type ExportFormat,
   exportEnvironment,
   resolveArtifactFormat,
   artifactSourceProtectionRoots,
@@ -578,7 +579,6 @@ const VALIDATION_PROMPT_OPTION = optionalValue("--validation-prompt-file");
 const POST_SCAN_PROMPT_OPTION = optionalValue(
   "--post-scan-prompt-file",
 ).describe("Run FILE after each scan, including failures.");
-const EXPORT_DEFAULT_OUTPUTS = ARTIFACT_EXPORT_FILENAMES;
 const PROVIDER_OPTION = z
   .enum(["openai", "openrouter", "fireworks", "amazon-bedrock"])
   .optional()
@@ -6982,8 +6982,9 @@ export async function main(
         "  codex-security export\n" +
         "  codex-security export --export-format json --output -\n" +
         "  codex-security export ../scan-results --export-format csv\n" +
+        "  codex-security export --export-format html --output findings.html\n" +
         "  codex-security export --artifact threat-model --output -\n\n" +
-        "Implicit filenames: results.sarif, findings.json, findings.csv, servicenow-avit.csv, or threatmodel.md.\n" +
+        `Implicit filenames: ${Object.values(ARTIFACT_EXPORT_FILENAMES).join(", ")}.\n` +
         "Use --export-format for artifact format. The global --format option controls\n" +
         "framework output such as --schema; it does not change exported files.",
       destructive: true,
@@ -7003,10 +7004,10 @@ export async function main(
             "Saved scan ID, unique prefix, or latest completed scan ('latest').",
           ),
           exportFormat: z
-            .enum(["csv", "json", "sarif", "md", "servicenow-avit"])
+            .enum(Object.keys(ARTIFACT_EXPORT_FILENAMES) as ExportFormat[])
             .optional()
             .describe(
-              "Findings: csv, json, servicenow-avit, or sarif (default). Threat models use md.",
+              "Findings: csv, html, json, servicenow-avit, or sarif (default). Threat models use md.",
             ),
           avitTemplate: optionalValue("--avit-template").describe(
             "Per-application CSV template required for servicenow-avit exports.",
@@ -7041,18 +7042,18 @@ export async function main(
                 `${frameworkFlags.transformFlag} cannot be used with raw artifact stdout. Omit it to pipe the complete artifact.`,
               );
             }
-            const markdown =
-              options.artifact === "threat-model" ||
-              options.exportFormat === "md";
-            const csv =
-              options.exportFormat === "csv" ||
-              options.exportFormat === "servicenow-avit";
-            const expectedFormat = markdown ? "md" : csv ? undefined : "json";
+            let encoding = options.exportFormat ?? "sarif";
+            if (options.artifact === "threat-model") encoding = "md";
+            if (encoding === "sarif") encoding = "json";
+            if (encoding === "servicenow-avit") encoding = "csv";
+            const expectedFormat =
+              encoding === "md" || encoding === "json" ? encoding : undefined;
             const incompatible = frameworkFlags.formats.find(
               (value) => value !== expectedFormat,
             );
             if (incompatible !== undefined) {
-              const label = markdown ? "Markdown" : csv ? "CSV" : "JSON";
+              const label =
+                encoding === "md" ? "Markdown" : encoding.toUpperCase();
               throw new CodexSecurityError(
                 `${label} stdout cannot be combined with --format ${incompatible}. Omit the response format to pipe the complete artifact.`,
               );
@@ -7101,7 +7102,8 @@ export async function main(
                 ),
             );
           }
-          const destination = options.output ?? EXPORT_DEFAULT_OUTPUTS[format];
+          const destination =
+            options.output ?? ARTIFACT_EXPORT_FILENAMES[format];
           const outputPath =
             destination === "-"
               ? "-"

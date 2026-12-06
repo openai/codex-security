@@ -100,6 +100,26 @@ describe("CLI", () => {
     ).toBe(0);
     expect(cli.stdout.text()).toStartWith("occurrence_id,finding_id,");
     expect(cli.stdout.text()).toContain("src/extract.py");
+    const html = createCliTest(main);
+    expect(
+      await html.runCli(
+        ["export", scan, "--output", "-", "--export-format", "html"],
+        deps,
+      ),
+    ).toBe(0);
+    expect(html.stdout.text()).toStartWith("<!DOCTYPE html>");
+    const output = join(root, "findings.html");
+    expect(
+      await createCliTest(main).runCli(
+        ["export", scan, "--output", output, "--export-format", "html"],
+        deps,
+      ),
+    ).toBe(0);
+    expect(await readFile(output, "utf8")).toBe(html.stdout.text());
+    const source = JSON.parse(
+      await readFile(join(scan, "findings.json"), "utf8"),
+    );
+    expect(html.stdout.text()).toContain(source.findings[0].occurrenceId);
     expect(cli.stderr.text()).toBe("");
     const failure = dependencies();
     failure.exportFindings = async () => {
@@ -432,6 +452,10 @@ describe("CLI", () => {
       [
         ["saved", "--artifact", "threat-model", "--output", "-", "--json"],
         "Markdown stdout cannot",
+      ],
+      [
+        ["saved", "--export-format", "html", "--output", "-", "--json"],
+        "HTML stdout cannot",
       ],
     ] as const) {
       const stderr = captureCli(main, "stderr");

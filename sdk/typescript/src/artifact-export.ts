@@ -33,10 +33,11 @@ export type ArtifactOutput = Pick<NodeJS.WriteStream, "write">;
 
 export const ARTIFACT_EXPORT_FILENAMES = {
   csv: "findings.csv",
-  "servicenow-avit": "servicenow-avit.csv",
+  html: "findings.html",
   json: "findings.json",
   sarif: "results.sarif",
   md: "threatmodel.md",
+  "servicenow-avit": "servicenow-avit.csv",
 } as const;
 export type ExportFormat = keyof typeof ARTIFACT_EXPORT_FILENAMES;
 export type ExportArtifactKind = "findings" | "threat-model";
@@ -70,7 +71,7 @@ export type ExportArtifactOptions = {
     }
   | {
       artifact?: "findings";
-      format?: "csv" | "json" | "sarif";
+      format?: Exclude<ExportFormat, "md" | "servicenow-avit">;
       sourceRoot?: string;
       avitTemplate?: never;
     }
@@ -127,7 +128,7 @@ export function resolveArtifactFormat(
     throw new CodexSecurityError(
       artifact === "threat-model"
         ? "Threat-model exports only support --export-format md."
-        : "Findings exports support --export-format csv, json, sarif, or servicenow-avit.",
+        : "Findings exports support --export-format csv, html, json, sarif, or servicenow-avit.",
     );
   }
   if (selected === "servicenow-avit" && !avitTemplate) {

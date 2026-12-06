@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import re
 from collections import Counter
@@ -11,6 +12,30 @@ from collections.abc import Iterator
 from itertools import chain
 from typing import Any
 
+_HTML_EXPORT_STYLE = """
+:root { color-scheme: light dark; }
+body { font: 15px/1.45 system-ui, sans-serif; margin: 1.5rem auto; max-width: 72rem;
+  padding: 0 1rem; overflow-wrap: anywhere; }
+h1 { font-size: 1.5rem; margin: 0 0 .35rem; }
+table { border-collapse: collapse; width: 100%; margin: 1rem 0 2rem; }
+th, td { border-bottom: 1px solid #ccc; text-align: left; padding: .45rem .5rem;
+  vertical-align: top; }
+th { font-size: .8rem; letter-spacing: .04em; text-transform: uppercase; }
+.sev { display: inline-block; border-radius: .25rem; font-size: .75rem;
+  font-weight: 600; padding: .1rem .45rem; text-transform: uppercase; color: white; }
+.critical { background: #7f1d1d; }
+.high { background: #b91c1c; }
+.medium { background: #b45309; }
+.low { background: #1d4ed8; }
+.informational { background: #4b5563; }
+.finding { border-top: 1px solid #ccc; margin: 1.5rem 0; padding-top: 1rem; }
+.finding h2 { font-size: 1.1rem; }
+dl { display: grid; gap: .25rem 1rem; grid-template-columns: max-content 1fr; }
+dt { font-weight: 600; }
+dd { margin: 0; white-space: pre-wrap; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .9em; }
+a { color: inherit; }
+""".strip()
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "informational": 4}
 CONFIDENCE_ORDER = {"high": 0, "medium": 1, "low": 2}
 REPORTABLE_SEVERITIES = {"critical", "high", "medium", "low"}
@@ -457,14 +482,45 @@ def _level_mix(findings: list[dict[str, Any]], field: str, order: dict[str, int]
     return ", ".join(f"{level}: {counts[level]}" for level in order if counts[level]) or "none"
 
 
+def review_warnings(manifest: dict[str, Any], coverage: dict[str, Any]) -> list[str]:
+    """Collect deferred work and scan diagnostics for exported reports."""
+    # SARIF reports one notification per deferred unit, even when reasons coincide.
+    reasons = [item["reason"] for item in coverage["deferred"]]
+    warnings = dict.fromkeys(manifest["scan"].get("warnings", []))
+    for reason in reasons:
+        warnings.pop(reason, None)
+    return [*reasons, *warnings]
+
+
+def _empty_findings_message(scan: dict[str, Any], note: str = "") -> str:
+    if scan.get("status") in {"failed", "canceled", "interrupted"}:
+        message = note or "No findings were retained before the scan stopped."
+        return message + " The scan did not complete. No vulnerability conclusion can be drawn."
+    return note or "No findings were reported."
+
+
+def primary_finding_location(finding: dict[str, Any]) -> dict[str, Any]:
+    return next(
+        (location for location in finding["locations"] if location.get("role") == "root_control"),
+        finding["locations"][0],
+    )
+
+
+def primary_first_locations(finding: dict[str, Any]) -> list[dict[str, Any]]:
+    primary = primary_finding_location(finding)
+    return [primary, *(location for location in finding["locations"] if location is not primary)]
+
+
+def _line_suffix(location: dict[str, Any]) -> str:
+    start = location["startLine"]
+    end = location.get("endLine", start)
+    return f":{start}" if end == start else f":{start}-{end}"
+
+
 def _locations(finding: dict[str, Any]) -> str:
-    rendered = []
-    for location in finding["locations"]:
-        start = location["startLine"]
-        end = location.get("endLine", start)
-        suffix = f":{start}" if end == start else f":{start}-{end}"
-        rendered.append(f"{_path_text(location['path'])}{suffix}")
-    return ", ".join(rendered)
+    return ", ".join(
+        _path_text(location["path"]) + _line_suffix(location) for location in finding["locations"]
+    )
 
 
 def _finding_sort_key(finding: dict[str, Any]) -> tuple[int, str, str]:
@@ -475,24 +531,22 @@ def _finding_sort_key(finding: dict[str, Any]) -> tuple[int, str, str]:
     )
 
 
-def _target_scope_lines(target: dict[str, Any]) -> list[str]:
-    lines = [
-        f"- Target kind: {_text(target.get('kind'), 'not recorded')}",
-        f"- Target ID: {_text(target.get('targetId'), 'not recorded')}",
-    ]
-    base_revision = _text(target.get("baseRevision"), "")
-    head_revision = _text(target.get("headRevision"), "")
-    if base_revision or head_revision:
-        lines.append(
-            f"- Revision range: {base_revision or 'unknown'}...{head_revision or 'unknown'}"
-        )
-    revision = _text(target.get("revision"), "")
-    if revision:
-        lines.append(f"- Revision: {revision}")
-    snapshot_digest = _text(target.get("snapshotDigest"), "")
-    if snapshot_digest:
-        lines.append(f"- Snapshot digest: {snapshot_digest}")
-    return lines
+def _target_fields(target: dict[str, Any], *, markdown: bool = False) -> Iterator[tuple[str, str]]:
+    def field(key: str) -> str:
+        value = target.get(key)
+        if markdown:
+            return _text(value, "")
+        return value if isinstance(value, str) and value.strip() else ""
+
+    yield "Target kind", field("kind") or "not recorded"
+    yield "Target ID", field("targetId") or "not recorded"
+    base, head = field("baseRevision"), field("headRevision")
+    if base or head:
+        yield "Revision range", f"{base or 'unknown'}...{head or 'unknown'}"
+    if revision := field("revision"):
+        yield "Revision", revision
+    if digest := field("snapshotDigest"):
+        yield "Snapshot digest", digest
 
 
 def _surface_notes(surface: dict[str, Any]) -> str:
@@ -816,7 +870,7 @@ def build_report_markdown(
         ),
         "",
         f"- Scan mode: {coverage['mode']}",
-        *_target_scope_lines(target),
+        *(f"- {label}: {value}" for label, value in _target_fields(target, markdown=True)),
         f"- Included paths: {', '.join(include_paths) or 'none'}",
         f"- Excluded paths: {', '.join(exclude_paths) or 'none'}",
     ]
@@ -947,20 +1001,8 @@ def build_report_markdown(
             else:
                 lines.extend(["", *_finding_section(number, finding)])
     else:
-        stopped = manifest.get("scan", {}).get("status") in {
-            "failed",
-            "canceled",
-            "interrupted",
-        }
         heading = "### No reportable findings" if informational_note else "### No findings"
-        message = informational_note or (
-            "No findings were retained before the scan stopped."
-            if stopped
-            else "No findings were reported."
-        )
-        if stopped:
-            message += " The scan did not complete. No vulnerability conclusion can be drawn."
-        lines.extend([heading, "", message])
+        lines.extend([heading, "", _empty_findings_message(scan, informational_note)])
     if hardening_portfolio_path is not None:
         lines.extend(
             [
@@ -1039,6 +1081,83 @@ def build_report_markdown(
             if prompt:
                 lines.append(f"  - Follow-up prompt: {prompt}")
     return "\n".join(lines).rstrip() + "\n"
+
+
+def build_html_projection(
+    manifest: dict[str, Any], findings: dict[str, Any], coverage: dict[str, Any]
+) -> bytes:
+    """Render a standalone HTML export from a validated, sealed scan."""
+    escape = html.escape
+    scan = manifest["scan"]
+    heading = "Codex Security findings — " + escape(scan["target"]["displayName"])
+    items = findings["findings"]
+    summary = "1 finding" if len(items) == 1 else f"{len(items)} findings"
+    if items:
+        summary += f" · {_level_mix(items, 'severity', SEVERITY_ORDER)}"
+        if scan["status"] != "completed":
+            summary += ". The scan stopped before completing its review."
+    meta = " · ".join(escape(scan[key]) for key in ("id", "status", "completedAt"))
+    target = "".join(
+        f"<dt>{label}</dt><dd>{escape(value)}</dd>"
+        for label, value in _target_fields(scan["target"])
+    )
+    rows: list[str] = []
+    details: list[str] = []
+    for index, finding in enumerate(items, start=1):
+        locations = [
+            f"<code>{escape(_path_label(loc['path']) + _line_suffix(loc))}</code>"
+            for loc in primary_first_locations(finding)
+        ]
+        location_label = "Location" if len(locations) == 1 else "Locations"
+        severity = escape(finding["severity"]["level"])
+        badge = f'<span class="sev {severity}">{severity}</span>'
+        title = escape(finding["title"])
+        rows.append(
+            f'<tr><td>{badge}</td><td><a href="#finding-{index}">{title}</a></td>'
+            f"<td>{locations[0]}</td></tr>"
+        )
+        description = "".join(
+            f"<dt>{label}</dt><dd>{escape(finding[key])}</dd>"
+            for label, key in (
+                ("Finding ID", "findingId"),
+                ("Occurrence ID", "occurrenceId"),
+                ("Summary", "summary"),
+                ("Remediation", "remediation"),
+            )
+        )
+        details.append(
+            f'<article class="finding" id="finding-{index}"><h2>{title}</h2>'
+            f"<dl><dt>Severity</dt><dd>{badge}</dd><dt>{location_label}</dt><dd>{'<br>'.join(locations)}</dd>"
+            f"{description}</dl></article>"
+        )
+    if not items:
+        rows.append(f'<tr><td colspan="3">{_empty_findings_message(scan)}</td></tr>')
+    warnings = "".join(
+        f"<li>{escape(message)}</li>"
+        for message in dict.fromkeys(review_warnings(manifest, coverage))
+    )
+    if warnings:
+        warnings = f"<aside><h2>Review warnings</h2><ul>{warnings}</ul></aside>"
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{heading}</title>
+<style>{_HTML_EXPORT_STYLE}</style>
+</head>
+<body>
+<header><h1>{heading}</h1><p>{meta}</p><dl>{target}</dl>
+<p>This sealed snapshot excludes triage status and detailed review coverage.</p><p>{summary}</p></header>
+{warnings}
+<table>
+<thead><tr><th>Severity</th><th>Finding</th><th>Location</th></tr></thead>
+<tbody>{"".join(rows)}</tbody>
+</table>
+{"".join(details)}
+</body>
+</html>
+""".encode("utf-8")
 
 
 def generate_report_markdown(
