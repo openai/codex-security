@@ -30,6 +30,7 @@ including file names that begin with a dash.
 - [Choose an import command](#import-vendor-findings-locally) to save a scan,
   collect upstream alerts, or store vendor evidence locally or in Cloud.
 - [Inspect saved scans and rerun them](#scan-history-and-reruns),
+  [diff two saved scans](#diffing-saved-scans),
   [classify severity](#classify-finding-severity), or
   [suggest owners](#suggest-finding-owners).
 - [Validate and patch findings](#validate-and-patch-findings) or
@@ -2426,6 +2427,7 @@ in the workbench, without changing sealed report timestamps.
 | `scans rerun [SCAN_ID]`                               | Rerun a saved recipe in its checkout.                                            |
 | `scans match --all`                                   | Match completed scans in this repository generation, including linked worktrees. |
 | `scans compare [BEFORE] [AFTER]`                      | Compare scans; defaults to latest two completed.                                 |
+| `scans diff BEFORE AFTER`                             | Offline identity-only diff of two saved scans; no model calls.                   |
 | `findings list [REPOSITORY]`                          | List open findings.                                                              |
 | `findings imported [REPOSITORY]`                      | Read locally imported, unassessed vendor evidence.                               |
 | `findings false-positive OCCURRENCE_ID --reason TEXT` | Dismiss a finding while the reason applies.                                      |
@@ -2575,6 +2577,42 @@ original producer version. Unsupported artifacts are rejected without rewriting 
 
 For bulk scans, use [bulk recovery](#recovering-failed-or-interrupted-bulk-scans)
 to update campaign receipts. Individual resume does not update `results.jsonl`.
+
+### Diffing saved scans
+
+Compare finding identities offline using two completed scan IDs or explicit paths.
+IDs read the saved catalog rows. A directory or its `findings.json` uses the
+sealed contract. A detached `./findings.json` and legacy catalog rows without a
+recorded seal are readable with `completionVerified: false`. For a legacy scan
+with its original artifacts, pass the directory to verify completion.
+
+```bash
+codex-security scans diff SCAN_A SCAN_B
+codex-security scans diff ./scan-a ./scan-b --json
+```
+
+The diff groups occurrences by `findingId`, derived from the target, rule and
+identity anchor (including the instance when present). A rewritten title can
+keep the same identity. The statuses describe presence in the supplied records.
+
+- **new** appears only in AFTER.
+- **not observed** (`not_observed` in JSON) appears only in BEFORE. A narrower
+  scope or incomplete coverage can explain an absence.
+- **persisting** appears in both.
+- **unknown** means a missing identity prevents comparison. Each record without
+  a stable ID has `findingId: null` and keeps its occurrence ID when available.
+  An unmatched ID is also unknown if the opposite scan contains an unidentified
+  record. The reason names the scan where the record appeared.
+
+Recorded target IDs must agree. Use comparable scopes and `scans compare` for
+lifecycle decisions backed by closure evidence. A successful diff exits `0`,
+including when it finds new issues. Gate CI on a successful exit and
+`.completionVerified and .summary.unknown == 0 and .summary.new == 0` in JSON.
+Missing, incomplete or unreadable inputs exit `2`.
+
+The SDK's `diffScanFindings(before, after)` accepts two `ScanDiffInput` objects
+with `scanId`, optional `targetId` and `findings`. It returns the same statuses
+and counts. The caller verifies the provenance and completion of these inputs.
 
 ### Matching saved scans
 

@@ -510,6 +510,7 @@ describe("CLI", () => {
       "scans rerun [scanId]",
       "scans match [beforeId] [afterId]",
       "scans compare [beforeId] [afterId]",
+      "scans diff <beforeId> <afterId>",
       "info",
     ]) {
       expect(manifest.text()).toContain(`codex-security ${usage}`);
@@ -1291,6 +1292,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
     [["show"], false],
     [["list"], true],
     [["compare", "before", "after"], false],
+    [["diff", "before", "after"], false],
     [["match", "before", "after"], true],
     [["match", "--all"], true],
   ] as const)(
