@@ -196,7 +196,7 @@ def validate(model, assessment_bytes: bytes):
 
     def step_number(step, steps, label):
         require(
-            isinstance(step, int) and not isinstance(step, bool) and 1 <= step <= len(steps),
+            type(step) is int and 1 <= step <= len(steps),
             f"{label} must be a one-based scenario step",
         )
         return step
