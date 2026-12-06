@@ -19,6 +19,7 @@ from finalize_scan_contract import (
     _validate_schema_node,
     finding_candidate_id,
     finding_within_scope,
+    manifest_is_sealed,
     write_scan_local_bytes,
 )
 from review_state import uses_legacy_review
@@ -214,7 +215,7 @@ def merge_saved_results(
                         *(["coverage.json"] if uses_legacy_review(parent_scan) else []),
                     )
                 )
-            if not parent_scan.get("sealedAt") or allow_frozen_legacy_parent:
+            if not manifest_is_sealed(parent_scan) or allow_frozen_legacy_parent:
                 payload = _encoded(parent)
                 parent_digest = hashlib.sha256(payload).hexdigest()
                 parent_checkpoint = f"checkpoints/{parent_digest}.json"
@@ -913,7 +914,7 @@ def merge_saved_results(
         return None
     if (
         parent_manifest
-        and parent_manifest["scan"].get("sealedAt")
+        and manifest_is_sealed(parent_manifest["scan"])
         and parent_manifest["scan"].get("status") == binding["status"]
         and parent_manifest["scan"].get("preservedSources") == source_digests
         and parent_manifest["scan"].get("preservedCheckpointHeads", {}) == checkpoint_heads
@@ -1172,7 +1173,7 @@ def merge_saved_results(
     represented_candidate_history: dict[tuple[str, str, Any, Any, Any], set[str]] = {}
     rejected_history: dict[tuple[str, str], list[dict[str, Any]]] = {}
     stopped_parent_seal = bool(
-        stopped and parent_manifest and parent_manifest["scan"].get("sealedAt")
+        stopped and parent_manifest and manifest_is_sealed(parent_manifest["scan"])
     )
 
     # A damaged canonical row must not replace a checkpoint's established identity.
@@ -2645,7 +2646,7 @@ def merge_saved_results(
             all_sources,
             prospective_tasks,
             surface_is_retained=surface_is_retained,
-            ambiguous_surface_ids=ambiguous_surface_ids,
+            ambiguous_pending_surface=ambiguous_pending_surface,
         )
 
         replaced_surfaces, surface_updates = _generic_surface_updates(
@@ -2972,6 +2973,7 @@ def merge_saved_results(
             _digest,
             preserve_canonical_parent=preserve_canonical_parent,
             all_sources=all_sources,
+            source_owners=source_owners,
             source_order=source_order,
             coverage_sources=coverage_sources,
             surface_ids_by_source=surface_ids_by_source,
