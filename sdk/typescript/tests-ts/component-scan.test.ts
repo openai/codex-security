@@ -944,6 +944,9 @@ test("keeps related and uncertain findings separate even when fingerprints agree
   });
   const saved = await json(summary.findingsPath!);
   expect(groups(saved)).toEqual([["a"], ["b"], ["c"]]);
+  const report = await readFile(summary.reportPath!, "utf8");
+  expect(report).toContain("3 finding groups.");
+  expect(report).toContain("1 possible duplicate pair separate");
   expect(saved.findings).toMatchObject([
     { finding: { findingId: "same" } },
     { finding: { findingId: "same" } },
@@ -974,6 +977,9 @@ test.each([0, 1])(
       ),
       matchFindings,
     });
+    expect(await readFile(summary.reportPath!, "utf8")).toContain(
+      populated ? "1 finding group." : "0 finding groups.",
+    );
     expect(matchFindings).toHaveBeenCalledTimes(0);
     expect(summary.deduplication).toEqual({
       status: "completed",
