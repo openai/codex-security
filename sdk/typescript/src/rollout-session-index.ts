@@ -18,6 +18,7 @@ import {
   prepareOutputDir,
   runCodexCommand,
   requirePrivateOutputDirectory,
+  requireTrustedRolloutArtifacts,
   validatePreparedOutputDir,
 } from "./runtime.js";
 import { readRegularInputFile } from "./prompt-files.js";
@@ -80,13 +81,12 @@ async function readIndex(
   if (!parent.isDirectory())
     throw new CodexSecurityError("Rollout artifacts must be a real directory.");
   const directory = join(artifacts, "rollout-sessions");
-  const validated = await validatePreparedOutputDir(
-    directory,
-    undefined,
-    true,
-  ).catch(nullIfMissingFile);
-  if (validated === null) return null;
-  requirePrivateOutputDirectory(await lstat(directory), directory);
+  const saved = await lstat(directory).catch(nullIfMissingFile);
+  if (saved === null) return null;
+  if (!saved.isDirectory())
+    throw new CodexSecurityError("Rollout sessions must be a real directory.");
+  requireTrustedRolloutArtifacts(await lstat(root), parent, artifacts);
+  requirePrivateOutputDirectory(saved, directory);
   const path = join(directory, "index.json");
   const metadata = await privateRolloutFile(path).catch(nullIfMissingFile);
   if (!metadata) return null;

@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import {
+  chmod,
   mkdir,
   readFile,
   readdir,
@@ -254,6 +255,13 @@ test("a delayed export cannot publish into a replacement scan directory", async 
 
 test("metadata retries and failed refreshes preserve published events and unrelated files", async () => {
   const scanDir = await temporaryDirectory();
+  // Deep scans create artifacts with the caller's umask (0775 under 0002).
+  const artifacts = join(scanDir, "artifacts");
+  await mkdir(artifacts);
+  if (process.platform !== "win32") {
+    await chmod(scanDir, 0o700);
+    await chmod(artifacts, 0o775);
+  }
   const options = {
     scanDir,
     scanId,
@@ -402,6 +410,19 @@ test("refuses a linked artifact directory without writing through it", async () 
   ).rejects.toThrow();
   expect(await readdir(other)).toEqual([]);
 });
+
+test.skipIf(process.platform === "win32")(
+  "rejects writable artifacts under a searchable scan directory",
+  async () => {
+    const scanDir = await temporaryDirectory();
+    const options = { scanDir, scanId, startedAt, rootThreadIds, sessions: [] };
+    await chmod(scanDir, 0o755);
+    await writeRolloutSessionIndex(options);
+    await chmod(join(scanDir, "artifacts"), 0o775);
+    await expect(readRolloutSessionIndex(scanDir, scanId)).rejects.toThrow();
+    await expect(writeRolloutSessionIndex(options)).rejects.toThrow();
+  },
+);
 
 test("refuses mismatched or unsafe saved indexes without replacing them", async () => {
   const scanDir = await temporaryDirectory();

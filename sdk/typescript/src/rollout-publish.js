@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   requirePrivateOutputDirectory,
   requireTrustedOutputAncestor,
+  requireTrustedRolloutArtifacts,
 } from "./runtime.js";
 
 // The OS pins the child's working directory at launch. Relative writes continue
@@ -21,9 +22,9 @@ if (`${root.dev}-${root.ino}` !== expected)
 
 // Enter each verified directory before touching its children. An archive or
 // substituted link cannot redirect relative mkdir, copies, or rollback.
+const scan = await lstat(".");
+if (process.platform !== "win32") requireTrustedOutputAncestor(scan, ".");
 for (const name of ["artifacts", "rollout-sessions"]) {
-  if (process.platform !== "win32")
-    requireTrustedOutputAncestor(await lstat("."), ".");
   try {
     await mkdir(name, { mode: 0o700 });
   } catch (error) {
@@ -36,6 +37,8 @@ for (const name of ["artifacts", "rollout-sessions"]) {
   const opened = await lstat(".", { bigint: true });
   if (opened.dev !== selected.dev || opened.ino !== selected.ino)
     throw new Error("The rollout directory changed before publication.");
+  if (name === "artifacts")
+    requireTrustedRolloutArtifacts(scan, await lstat("."), name);
 }
 requirePrivateOutputDirectory(await lstat("."), ".");
 let input = "";

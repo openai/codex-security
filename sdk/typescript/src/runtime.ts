@@ -1787,6 +1787,19 @@ export function requireTrustedOutputAncestor(
   }
 }
 
+export function requireTrustedRolloutArtifacts(
+  scan: Stats,
+  artifacts: Stats,
+  path: string,
+): void {
+  if (process.platform === "win32") return;
+  requireTrustedOutputAncestor(scan, dirname(path));
+  // Deep scans create artifacts with the caller's umask. An owner-private
+  // scan prevents other accounts from traversing to its owned artifacts.
+  if ((scan.mode & 0o077) === 0 && scan.uid === artifacts.uid) return;
+  requireTrustedOutputAncestor(artifacts, path);
+}
+
 async function removeEmptyDirectories(
   path: string,
   root: string,
