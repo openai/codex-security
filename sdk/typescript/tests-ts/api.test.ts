@@ -428,73 +428,34 @@ describe("CodexSecurity orchestration", () => {
   });
 
   test.each([
-    ["root configuration", { approval_policy: "never" }, "never", undefined],
-    [
-      "selected never profile",
-      {
-        approval_policy: "on-request",
-        profile: "strict",
-        profiles: {
-          strict: { approval_policy: "never", model: "profile-model" },
-        },
-      },
-      "never",
-      undefined,
-    ],
-    [
-      "selected on-request profile",
-      {
-        approval_policy: "never",
-        profile: "review",
-        profiles: {
-          review: { approval_policy: "on-request", model: "profile-model" },
-        },
-      },
-      "on-request",
-      undefined,
-    ],
-    [
-      "invalid root configuration",
-      { approval_policy: "synthetic-invalid" },
-      "on-request",
-      "the effective configuration",
-    ],
-    [
-      "invalid selected profile",
-      {
-        approval_policy: "never",
-        profile: "review",
-        profiles: {
-          review: { approval_policy: "synthetic-invalid" },
-        },
-      },
-      "on-request",
-      "the selected profile",
-    ],
+    ["never", undefined, "never", undefined],
+    ["on-request", "never", "never", undefined],
+    ["never", "on-request", "on-request", undefined],
+    ["invalid", undefined, "on-request", "effective configuration"],
+    ["never", "invalid", "on-request", 'selected profile "review"'],
   ] as const)(
-    "preserves approvals from %s in scan threads and saved recipes",
-    async (_source, codexOverrides, approvalPolicy, warningLocation) => {
+    "preserves approvals from root %s and profile %s in the thread and recipe",
+    async (root, selected, expected, warningLocation) => {
+      const codexOverrides: JsonObject = { approval_policy: root };
+      if (selected) {
+        codexOverrides["profile"] = "review";
+        codexOverrides["profiles"] = { review: { approval_policy: selected } };
+      }
       await using start = captureScanStart(await scanDirectories(), {
         codexOverrides,
       });
       const warnings: string[] = [];
       const { thread, recipe, codex } = await start.run({
-        onWarning: (warning) => warnings.push(warning),
+        onWarning: (message) => {
+          if (message.includes("approval_policy")) warnings.push(message);
+        },
       });
-      expect(thread.approvalPolicy).toBe(approvalPolicy);
-      expect(codex.config?.["approval_policy"]).toBe(approvalPolicy);
-      expect(recipe?.["config"]).toMatchObject({
-        approval_policy: approvalPolicy,
-      });
-      expect(
-        warnings.filter((warning) => warning.includes("Codex approval_policy")),
-      ).toEqual(
-        warningLocation === undefined
-          ? []
-          : [
-              `Unrecognized Codex approval_policy in ${warningLocation}. Scans use on-request.`,
-            ],
+      expect(warnings).toEqual(
+        warningLocation ? [expect.stringContaining(warningLocation)] : [],
       );
+      expect(thread.approvalPolicy).toBe(expected);
+      expect(codex.config?.["approval_policy"]).toBe(expected);
+      expect(recipe?.["config"]).toMatchObject({ approval_policy: expected });
     },
   );
 

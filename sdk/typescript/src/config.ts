@@ -2,7 +2,7 @@ import type { ScanPricingContext } from "./cost-model.js";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import type { ApprovalMode, CyberAccessProgram } from "@openai/codex-sdk";
+import type { CyberAccessProgram } from "@openai/codex-sdk";
 import { parse, stringify } from "smol-toml";
 import { ConfigurationError, errorMessage } from "./errors.js";
 
@@ -315,13 +315,6 @@ export function inlineToml(value: JsonValue): string {
   return stringify({ value }).slice("value = ".length).trim();
 }
 
-const CODEX_APPROVAL_MODES = {
-  never: true,
-  "on-request": true,
-  "on-failure": true,
-  untrusted: true,
-} satisfies Record<ApprovalMode, true>;
-
 export function scanApprovalPolicy(
   config: Readonly<JsonObject>,
   onWarning?: (warning: string) => void,
@@ -329,21 +322,13 @@ export function scanApprovalPolicy(
   const profilePolicy = selectedScanProfile(config)?.["approval_policy"];
   const configured = profilePolicy ?? config["approval_policy"];
   if (configured === "never") return "never";
-  if (
-    onWarning &&
-    configured != null &&
-    (typeof configured !== "string" ||
-      !Object.hasOwn(CODEX_APPROVAL_MODES, configured))
-  ) {
+  if (onWarning && configured != null && configured !== "on-request") {
     const location =
       profilePolicy == null
         ? "the effective configuration"
-        : "the selected profile";
-    const reason = isObject(configured)
-      ? "Unsupported structured"
-      : "Unrecognized";
+        : `the selected profile ${JSON.stringify(config["profile"])}`;
     onWarning(
-      `${reason} Codex approval_policy in ${location}. Scans use on-request.`,
+      `Ignoring approval_policy in ${location}. Scans use on-request unless you select never.`,
     );
   }
   return "on-request";

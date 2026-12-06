@@ -2,7 +2,7 @@ import { describe, expect, mock, test } from "bun:test";
 import { scanApprovalPolicy } from "../src/config.js";
 
 describe("scan approval policy", () => {
-  test.each(["on-request", "on-failure", "untrusted", null])(
+  test.each(["on-request", null])(
     "uses the default for %p without a warning",
     (approval_policy) => {
       const warn = mock();
@@ -11,18 +11,13 @@ describe("scan approval policy", () => {
     },
   );
 
-  test("warns even for a valid granular policy because scans ignore its restrictions", () => {
-    const granular = {
-      sandbox_approval: false,
-      rules: false,
-      skill_approval: false,
-      request_permissions: false,
-      mcp_elicitations: false,
-    };
+  test.each([
+    "on-failure",
+    "untrusted",
+    { granular: { sandbox_approval: false } },
+  ])("reports the fallback when a scan would ignore %p", (approval_policy) => {
     const warn = mock();
-    expect(scanApprovalPolicy({ approval_policy: { granular } }, warn)).toBe(
-      "on-request",
-    );
+    expect(scanApprovalPolicy({ approval_policy }, warn)).toBe("on-request");
     expect(warn).toHaveBeenCalledTimes(1);
   });
 

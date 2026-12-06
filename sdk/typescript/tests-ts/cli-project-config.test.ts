@@ -35,12 +35,7 @@ afterEach(cleanup);
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
-async function dryRun(
-  input: Fixture,
-  flags: string[] = [],
-  environment: NodeJS.ProcessEnv = { CODEX_HOME: join(input.root, "ambient") },
-  error?: string,
-) {
+function preflightDependencies(input: Fixture, environment: NodeJS.ProcessEnv) {
   const env = {
     CODEX_SECURITY_STATE_DIR: join(input.root, "state"),
     ...environment,
@@ -54,6 +49,19 @@ async function dryRun(
       { environment: env, prepareRuntime, createCodex },
       { surface: "cli" },
     );
+  return { deps, createCodex, prepareRuntime };
+}
+
+async function dryRun(
+  input: Fixture,
+  flags: string[] = [],
+  environment: NodeJS.ProcessEnv = { CODEX_HOME: join(input.root, "ambient") },
+  error?: string,
+) {
+  const { deps, createCodex, prepareRuntime } = preflightDependencies(
+    input,
+    environment,
+  );
   const { runCli, stdout, stderr } = createCliTest(main);
   const status = await runCli(
     ["scan", "-c", input.config, "--dry-run", "--json", ...flags],
@@ -234,24 +242,9 @@ test.each(["info", "scan"])(
         },
       },
     });
-    const environment = {
+    const { deps } = preflightDependencies(input, {
       CODEX_HOME: join(input.root, "home"),
-      CODEX_SECURITY_STATE_DIR: join(input.root, "state"),
-    };
-    await mkdir(environment.CODEX_HOME);
-    const deps = input.dependencies({ environment });
-    deps.createSecurity = (config) =>
-      new CodexSecurity(
-        config,
-        {
-          environment,
-          createCodex: throwing("Unexpected inference during preflight"),
-          prepareRuntime: rejecting(
-            "Unexpected runtime setup during preflight",
-          ),
-        },
-        { surface: "cli" },
-      );
+    });
     const args = command === "info" ? ["info"] : ["scan", "--dry-run"];
     const { runCli, stdout, stderr } = createCliTest(main);
     expect(await runCli([...args, "-c", input.config, "--json"], deps)).toBe(0);
