@@ -42,11 +42,11 @@ async function register(mode: "standard" | "deep" = "standard") {
   const args = pollArgs(scanId);
   const poll = () => runWorkbench(withoutPython, args);
   async function compare() {
-    const [expected] = await runWorkbenchFixtureCommands(python, environment, [
+    const expected = await runWorkbenchFixtureCommands(python, environment, [
       args,
     ]);
     const actual = await poll();
-    expect(actual).toEqual(expected);
+    expect([actual]).toEqual(expected);
     return actual;
   }
   return {
