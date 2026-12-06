@@ -219,6 +219,7 @@ class GitRepositoryIdentity:
     previous_value: str | None = None
     common_volume_uuid: str | None = None
     previous_device: int | str | None = None
+    volume_creation_ns: int | None = None
 
     @property
     def legacy_value(self) -> str:
@@ -294,6 +295,7 @@ def _repository_identity_details(
     previous_value = None
     common_uuid = None
     previous_device = None
+    volume_creation_ns = None
     value = digest(2, device, filesystem.serialize_filesystem_identity(object_metadata.st_dev))
     if sys.platform == "linux":
         try:
@@ -307,24 +309,18 @@ def _repository_identity_details(
         common = filesystem.volume_identity(common_directory)
         objects = filesystem.volume_identity(object_directory)
         if common and objects:
-            common_uuid, created_ns = common
+            common_uuid = common[0]
+            volume_creation_ns = max(common[1], objects[1])
             previous_device = device
             previous_value, value = value, digest(3, common_uuid, objects[0])
             if common == objects and legacy_scans:
-                # Reproduce the entire v2 digest using the device seen by a scan
-                # on this volume. APFS restores copy directory birth times, so
-                # the volume itself must already have existed at scan time.
-                for generation, saved_device, created_at in legacy_scans:
-                    if digest(2, saved_device, saved_device) != generation:
-                        continue
-                    scan_time = _timestamp_ns(created_at)
-                    if scan_time is None:
-                        continue
-                    if created_ns <= scan_time:
+                digests = {device: previous_value}
+                for generation, saved_device in legacy_scans:
+                    if saved_device not in digests:
+                        digests[saved_device] = digest(2, saved_device, saved_device)
+                    if digests[saved_device] == generation:
                         previous_value, previous_device = generation, saved_device
                         break
-                    if previous_value == generation:
-                        previous_value = None
     return GitRepositoryIdentity(
         value,
         relative,
@@ -336,6 +332,7 @@ def _repository_identity_details(
         previous_value,
         common_uuid,
         previous_device,
+        volume_creation_ns,
     )
 
 
@@ -429,21 +426,41 @@ class RepositoryTargetState:
 def _identity_for_history(
     connection: sqlite3.Connection, target: Path, stored: str | None, scan_columns: set[str]
 ) -> GitRepositoryIdentity | None:
-    if (
-        sys.platform == "darwin"
-        and {"repository_generation", "target_device", "created_at"} <= scan_columns
-        and (stored is None or str(stored).startswith("repository_sha256_"))
+    if sys.platform != "darwin":
+        return _repository_identity_details(target)
+    scans = []
+    if {"repository_generation", "target_device"} <= scan_columns and (
+        stored is None or str(stored).startswith("repository_sha256_")
     ):
         # A new linked worktree can discover the shared generation through a peer.
         scans = connection.execute(
-            "SELECT repository_generation, target_device, MIN(created_at) FROM scans "
-            "WHERE repository_generation GLOB ? AND typeof(target_device) = 'integer' "
-            "GROUP BY repository_generation, target_device",
+            "SELECT DISTINCT repository_generation, target_device FROM scans "
+            "WHERE repository_generation GLOB ? AND typeof(target_device) = 'integer'",
             (stored or "repository_sha256_*",),
         ).fetchall()
-        if scans:
-            return _repository_identity_details(target, scans)
-    return _repository_identity_details(target)
+    identity = (
+        _repository_identity_details(target, scans)
+        if scans
+        else _repository_identity_details(target)
+    )
+    if identity is None or identity.volume_creation_ns is None:
+        return identity
+    # APFS restores copy directory birth times and may reuse the device number.
+    # Both Git volumes must already have existed for every scan of the matched generation.
+    if {"target_id", "created_at"} <= scan_columns and supports_repository_identity(connection):
+        generation = "repository_generation" if "repository_generation" in scan_columns else "NULL"
+        dates = connection.execute(
+            f"SELECT created_at FROM scans WHERE {generation} = ?1 OR ({generation} IS NULL "
+            "AND target_id IN (SELECT id FROM security_targets WHERE repository_identity = ?1))",
+            (identity.previous_value,),
+        )
+        if all(
+            (timestamp := _timestamp_ns(date)) is not None
+            and identity.volume_creation_ns <= timestamp
+            for (date,) in dates
+        ):
+            return identity
+    return replace(identity, previous_value=None, previous_device=None)
 
 
 def _inspect_repository_target(

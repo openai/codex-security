@@ -746,3 +746,50 @@ def test_concurrent_workspace_change_rejects_scan_registration(
             start(reader, args)
         assert not reader.in_transaction
         assert reader.execute("SELECT count(*) FROM scans").fetchone()[0] == 2
+
+
+@pytest.mark.native_macos
+@pytest.mark.parametrize(
+    ("earliest", "history"),
+    [
+        ("2030-01-01T00:00:00Z", "original"),
+        ("2030-01-01T01:00:00+01:00", "renumbered"),
+        ("0-invalid", "original"),
+        ("2030-01-01T00:00:00Z", "missing-device"),
+        ("2030-01-01T00:00:00Z", "unbound"),
+    ],
+)
+def test_apfs_restore_cannot_inherit_a_generation_older_than_the_volume(
+    earliest,
+    history,
+    tmp_path,
+    workbench_db,
+    register,
+    repository,
+    linked,
+    monkeypatch,
+):
+    import workbench_target_state as state
+    from test_workbench_scan_history import change_repository_metadata
+
+    monkeypatch.setattr(state, "sys", Namespace(platform="darwin"))
+    monkeypatch.setattr(state, "_repository_birth_time_ns", lambda *_: 1)
+    monkeypatch.setattr(state.filesystem, "volume_identity", lambda _: None)
+    first, second = register(linked), register(repository)
+    later = "2030-01-01T00:00:00.000000001Z"
+    workbench_db.execute("UPDATE scans SET created_at=?", (later,))
+    if history == "unbound":
+        workbench_db.execute("UPDATE scans SET repository_generation=NULL")
+    if history == "missing-device":
+        workbench_db.execute("UPDATE scans SET target_device=NULL WHERE id=?", (first,))
+    if history in ("renumbered", "missing-device"):
+        change_repository_metadata(monkeypatch, tmp_path, "device")
+    volume = ("ab" * 16, 1_893_456_000_000_000_001)
+    monkeypatch.setattr(state.filesystem, "volume_identity", lambda _: volume)
+    assert second in listed(workbench_db, repository)
+
+    workbench_db.execute("UPDATE scans SET created_at=? WHERE id=?", (earliest, first))
+    workbench_db.commit()
+    assert listed(workbench_db, repository) == []
+    with pytest.raises(SystemExit, match=FOREIGN):
+        register(repository)
