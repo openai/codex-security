@@ -449,6 +449,22 @@ describe("multiscan", () => {
     ]);
   });
 
+  test("rejects corrupt receipts before binding repaired knowledge inputs", async () => {
+    const { paths } = await repositoryFixture("knowledge-repair");
+    const document = join(paths.root, "context.md");
+    const configured = options(paths, client(completeRun), {
+      knowledgeBasePaths: [document],
+      maxAttempts: 1,
+    });
+    const { resultsPath } = await runMultiscan(configured);
+    const manifest = join(paths.output, "manifest.json");
+    const before = await readFile(manifest);
+    await writeFile(resultsPath, "{}\n");
+    await writeFile(document, "Provisional context.");
+    await expect(runMultiscan(configured)).rejects.toThrow(resultsPath + ":1:");
+    expect(await readFile(manifest)).toEqual(before);
+  });
+
   test("pinpoints invalid committed receipts before scanning or backing up a torn tail", async () => {
     const { paths } = await repositoryFixture("repo");
     const run = mock(completeRun);
