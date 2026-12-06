@@ -305,9 +305,9 @@ def test_invalid_source_is_rejected_before_creating_state(
 @pytest.mark.parametrize("root", ["C:\\", "\\\\host\\share\\"])
 @pytest.mark.parametrize("directory", ["state #%", "x" * 242], ids=["short", "long"])
 def test_receipt_inspection_uses_extended_windows_paths(
-    tmp_path: Path, monkeypatch, root: str, directory: str
+    source, monkeypatch, root: str, directory: str
 ) -> None:
-    scan_dir, _ = source(tmp_path)
+    scan_dir, _ = source
     publication = load_script("workbench_publication")
     path = PureWindowsPath(root) / directory / "workbench.sqlite3"
     extended = "\\\\?\\UNC\\" + str(path)[2:] if root.startswith("\\\\") else "\\\\?\\" + str(path)
@@ -329,9 +329,9 @@ def test_receipt_inspection_uses_extended_windows_paths(
 @pytest.mark.skipif(os.name != "nt", reason="requires native Windows SQLite")
 @pytest.mark.parametrize("spelling", ["ordinary", "extended", "multibyte"])
 def test_inspection_reads_a_long_windows_store_without_modifying_it(
-    tmp_path: Path, spelling: str
+    tmp_path: Path, source, issues, monkeypatch, spelling: str
 ) -> None:
-    scan_dir, validated = source(tmp_path)
+    scan_dir, validated = source
     seed = tmp_path / "seed" / "workbench.sqlite3"
     legacy_database(seed, validated, LINEAR)
     directory = tmp_path / ("state #% " + "x" * (234 - len(str(tmp_path))))
@@ -345,8 +345,9 @@ def test_inspection_reads_a_long_windows_store_without_modifying_it(
     native.write_bytes(original)
     if spelling == "extended":
         directory = native.parent
-    assert issues(directory, scan_dir, "inspect")["receipts"][0]["issueIdentifier"] == "SEC-101"
+    monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(directory))
+    assert issues(scan_dir, "inspect")["receipts"][0]["issueIdentifier"] == "SEC-101"
     assert native.read_bytes() == original
     assert list(native.parent.iterdir()) == [native]
     native.unlink()
-    assert not issues(directory, scan_dir, "inspect")["storeExists"]
+    assert not issues(scan_dir, "inspect")["storeExists"]
