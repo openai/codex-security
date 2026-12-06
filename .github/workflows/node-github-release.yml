@@ -484,7 +484,7 @@ jobs:
         id: distribution-identity
         run: |
           digest="$(node automation/github-action/scripts/promote.mjs record \
-            "$GITHUB_WORKSPACE/release-source/github-action" "$RUNNER_TEMP/action-verified-distribution.json")"
+            "$GITHUB_WORKSPACE/release-source/github-action")"
           printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
           printf 'attempt=%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 

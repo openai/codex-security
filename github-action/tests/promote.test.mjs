@@ -24,7 +24,7 @@ async function fixture(t) {
   for (const name of distributionFiles) {
     const path = join(source, name);
     await mkdir(dirname(path), { recursive: true });
-    await writeFile(path, `verified ${name}\n`);
+    await writeFile(path, `\uFEFFverified ${name} 🚀\r\n`);
   }
   const digest = await record(source, payload, context);
   return { source, target, payload, digest };
@@ -38,6 +38,12 @@ test('promotes the independently verified payload on a failed-job retry', async 
     assert.deepEqual(await readFile(join(target, name)), await readFile(join(source, name)));
   }
   assert.equal(await record(target, payload, retry), digest);
+});
+
+test('rejects invalid UTF-8 in a built file before recording its digest', async t => {
+  const { source } = await fixture(t);
+  await writeFile(join(source, 'dist/index.cjs'), Buffer.from([0xff]));
+  await assert.rejects(record(source, undefined, context), { code: 'ERR_ENCODING_INVALID_ENCODED_DATA' });
 });
 
 test('verifies the exact digest before parsing or writing', async t => {
@@ -65,7 +71,7 @@ test('rejects invalid file contents before replacing any checkout files', async 
   const first = join(target, 'package.json');
   await writeFile(first, 'original');
   const document = JSON.parse(await readFile(payload, 'utf8'));
-  for (const malformed of [null, 'invalid base64!']) {
+  for (const malformed of [null, '\uD800']) {
     document.files['build/sbom.cdx.json'] = malformed;
     const bytes = JSON.stringify(document);
     await writeFile(payload, bytes);

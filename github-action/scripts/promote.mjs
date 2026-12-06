@@ -8,6 +8,7 @@ export const distributionFiles = [
   'package.json', 'package-lock.json', 'runtime/package.json', 'runtime/package-lock.json',
   'dist/index.cjs', 'dist/post.cjs', 'build/release-manifest.json', 'build/sbom.cdx.json',
 ];
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const identity = env => ({
   version: env.RELEASE_VERSION, source: env.RELEASE_SHA, integrity: env.CLI_INTEGRITY,
@@ -23,9 +24,11 @@ export async function record(actionRoot, output, env = process.env) {
   const context = identity(env);
   assert.ok(Object.values(context).every(value => typeof value === 'string' && value.length), 'Missing release/run identity');
   const files = {};
-  for (const name of distributionFiles) files[name] = (await regularFile(join(actionRoot, name))).toString('base64');
+  for (const name of distributionFiles) {
+    files[name] = utf8.decode(await regularFile(join(actionRoot, name)));
+  }
   const payload = Buffer.from(JSON.stringify({ identity: context, files }) + '\n');
-  await writeFile(output, payload);
+  if (output !== undefined) await writeFile(output, payload);
   return sha256(payload);
 }
 
@@ -50,15 +53,14 @@ export async function promote(expectedDigest, payloadPath, actionRoot, env = pro
   assert.match(expectedDigest, /^[a-f0-9]{64}$/, 'Missing verifier digest');
   const bytes = await regularFile(payloadPath);
   assert.equal(sha256(bytes), expectedDigest, 'Independent Action rebuild differs from verification');
-  const payload = JSON.parse(bytes);
+  const payload = JSON.parse(utf8.decode(bytes));
   assert.deepEqual(payload.identity, identity(env), 'Verified distribution belongs to a different release/run');
   assert.deepEqual(Object.keys(payload.files).sort(), [...distributionFiles].sort(), 'Unexpected verified file set');
   assert.ok((await lstat(actionRoot)).isDirectory(), 'Action root must be a directory');
   const distribution = new Map();
   for (const name of distributionFiles) {
-    const encoded = payload.files[name];
-    const contents = Buffer.from(encoded, 'base64');
-    assert.ok(contents.toString('base64') === encoded, `Invalid encoding for ${name}`);
+    const contents = payload.files[name];
+    assert.ok(typeof contents === 'string' && contents.isWellFormed(), `Invalid encoding for ${name}`);
     distribution.set(await destination(actionRoot, name), contents);
   }
   for (const [path, contents] of distribution) await writeFile(path, contents);
@@ -66,7 +68,7 @@ export async function promote(expectedDigest, payloadPath, actionRoot, env = pro
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const [command, ...args] = process.argv.slice(2);
-  if (command === 'record' && args.length === 2) console.log(await record(...args));
+  if (command === 'record' && (args.length === 1 || args.length === 2)) console.log(await record(...args));
   else if (command === 'promote' && args.length === 3) await promote(...args);
-  else throw new Error('Usage: promote.mjs record ACTION_ROOT OUTPUT | promote SHA256 PAYLOAD ACTION_ROOT');
+  else throw new Error('Usage: promote.mjs record ACTION_ROOT [OUTPUT] | promote SHA256 PAYLOAD ACTION_ROOT');
 }
