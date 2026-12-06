@@ -25,7 +25,7 @@ import {
 
 const signal = new AbortController().signal;
 
-const searchDetail = "Could not inspect the installed version.";
+const searchDetail = "Could not inspect src/__init__.py.";
 const startedAt = "2099-02-01T00:30:00Z";
 const search = partialSearch({
   source: "Checkout trace graph",
@@ -66,7 +66,7 @@ test("Markdown retains repository and stack searches separately from report limi
   const searches = markdown
     .split(/^#{1,6} /mu)
     .find((s) => s.includes(stackDetail));
-  expect(searches).toContain(searchDetail);
+  expect(searches).toContain("`" + searchDetail + "`");
   expect(searches).toContain("`trace_codex_security_code`");
   expect(searches).toContain("`searched=lib/__init__.py`");
   expect(searches).toContain("``C:\\sample\\trace`copy.ts``");
