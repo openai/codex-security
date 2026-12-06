@@ -171,6 +171,16 @@ def validate_issue_receipts(receipts: Any, selected: dict[str, str]) -> list[dic
     return receipts
 
 
+def _receipt_store_location(path: Path) -> tuple[Path, str]:
+    if os.name != "nt":
+        return path, readonly_sqlite_uri(path)
+    from windows_scan_local_files import _extended_path
+
+    path = Path(_extended_path(path))
+    # SQLite's default Win32 VFS limits even extended filenames by their UTF-8 size.
+    return path, readonly_sqlite_uri(path) + "&vfs=win32-longpath"
+
+
 def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
     if not isinstance(payload, dict) or payload.get("action") not in {
         "inspect",
@@ -213,13 +223,9 @@ def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
     }
     inspect = payload["action"] == "inspect"
     if inspect or require_history:
-        path = db.database_path()
-        if os.name == "nt":
-            from windows_scan_local_files import _extended_path
-
-            path = Path(_extended_path(path))
+        path, uri = _receipt_store_location(db.database_path())
         try:
-            os.stat(path)
+            path.stat()
         except FileNotFoundError:
             if require_history:
                 raise SystemExit(
@@ -231,10 +237,6 @@ def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
         except PermissionError:
             pass  # Let SQLite report the open failure used by the host's state fallback.
     if inspect:
-        uri = readonly_sqlite_uri(path)
-        if os.name == "nt":
-            # The default Win32 VFS can reject even extended paths at its UTF-8 byte limit.
-            uri += "&vfs=win32-longpath"
         try:
             connection = sqlite3.connect(uri, uri=True, timeout=5)
         except sqlite3.OperationalError as exc:

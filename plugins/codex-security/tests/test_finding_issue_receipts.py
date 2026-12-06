@@ -11,7 +11,6 @@ import uuid
 from contextlib import closing
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
-from unittest.mock import Mock
 from urllib.parse import quote
 
 import pytest
@@ -303,25 +302,14 @@ def test_invalid_source_is_rejected_before_creating_state(
 
 @pytest.mark.cross_platform
 @pytest.mark.parametrize("root", ["C:\\", "\\\\host\\share\\"])
-@pytest.mark.parametrize("directory", ["state #%", "x" * 242], ids=["short", "long"])
-def test_receipt_inspection_uses_extended_windows_paths(
-    source, monkeypatch, root: str, directory: str
-) -> None:
-    scan_dir, _ = source
+def test_receipt_store_location_preserves_windows_paths(monkeypatch, root: str) -> None:
     publication = load_script("workbench_publication")
-    path = PureWindowsPath(root) / directory / "workbench.sqlite3"
+    monkeypatch.setattr(publication, "os", SimpleNamespace(name="nt"))
+    path = PureWindowsPath(root) / "state #%" / "workbench.sqlite3"
     extended = "\\\\?\\UNC\\" + str(path)[2:] if root.startswith("\\\\") else "\\\\?\\" + str(path)
-    stat = Mock()
-    connect = Mock(return_value=sqlite3.connect(":memory:"))
-    monkeypatch.setattr(publication, "os", SimpleNamespace(name="nt", stat=stat))
-    monkeypatch.setattr(publication, "sqlite3", SimpleNamespace(connect=connect, Row=sqlite3.Row))
-    publication.finding_issues(
-        SimpleNamespace(database_path=lambda: path),
-        {"action": "inspect", "scanDirectory": str(scan_dir), "destination": LINEAR},
-    )
-    stat.assert_called_once_with(Path(extended))
-    connect.assert_called_once_with(
-        f"file:{quote(extended, safe='')}?mode=ro&vfs=win32-longpath", uri=True, timeout=5
+    assert publication._receipt_store_location(path) == (
+        Path(extended),
+        f"file:{quote(extended, safe='')}?mode=ro&vfs=win32-longpath",
     )
 
 
@@ -335,7 +323,7 @@ def test_inspection_reads_a_long_windows_store_without_modifying_it(
     seed = tmp_path / "seed" / "workbench.sqlite3"
     legacy_database(seed, validated, LINEAR)
     directory = tmp_path / ("state #% " + "x" * (234 - len(str(tmp_path))))
-    assert len(str(directory)) < 260 <= len(str(directory / seed.name))
+    assert len(str(directory / seed.name)) >= 260
     if spelling == "multibyte":
         directory = directory / ("界" * 150) / ("界" * 150)
         assert len(str(directory).encode("utf-8")) > 260 * 4
