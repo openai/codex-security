@@ -1402,6 +1402,7 @@ test.each([
   "model_providers.huggingface.base_url",
   "model_providers.huggingface",
   " model_providers.huggingface.base_url ",
+  "\u0085model_providers.huggingface.base_url",
   "model_providers=",
 ])(
   "rejects an ambiguous Hugging Face override %s before launch",
