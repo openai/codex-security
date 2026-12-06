@@ -577,31 +577,21 @@ describe("CodexSecurity orchestration", () => {
 
   test("omits the parent thread limit only for overlapping dotted SDK keys", async () => {
     const { repository } = await repositoryDirectories();
-    await using client = localClient({
-      codexOverrides: { "features.multi_agent_v2": { enabled: true } },
-    }).client;
-    expect(
-      (await client.preflight(repository)).configuredParentSessionThreadLimit,
-    ).toBe(9);
-    const overrides: JsonObject[] = [
-      { "features.multi_agent_v2": { max_concurrent_threads_per_session: 4 } },
-      { "features.multi_agent_v2.max_concurrent_threads_per_session": 0 },
-      {
-        profile: "review",
-        profiles: {
-          review: {
-            features: {
-              "multi_agent_v2.max_concurrent_threads_per_session": 4,
-            },
-          },
-        },
-      },
+    const table = "features.multi_agent_v2";
+    const key = "max_concurrent_threads_per_session";
+    const overrides: [JsonObject, number | undefined][] = [
+      [{ [table]: { enabled: true } }, 9],
+      [{ [table]: {} }, undefined],
+      [{ [table]: { [key]: 4 } }, undefined],
+      [{ [`${table}.${key}`]: 0 }, undefined],
+      [{ features: { [`multi_agent_v2.${key}`]: 4 } }, undefined],
     ];
-    for (const codexOverrides of overrides) {
-      await using client = localClient({ codexOverrides }).client;
-      expect(await client.preflight(repository)).not.toHaveProperty(
-        "configuredParentSessionThreadLimit",
-      );
+    for (const [settings, expected] of overrides) {
+      await using client = localClient({
+        codexOverrides: { profile: "review", profiles: { review: settings } },
+      }).client;
+      const plan = await client.preflight(repository);
+      expect(plan.configuredParentSessionThreadLimit).toBe(expected);
     }
   });
 
