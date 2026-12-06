@@ -41,6 +41,7 @@ import {
 import {
   blobSamples,
   changedPaths,
+  type DiffSelection,
   directoryPaths,
   encodeGitPath,
   ignoredTrackedPaths,
@@ -67,7 +68,7 @@ export interface InventoryOptions {
   previewBytes?: number;
   base?: string;
   head?: string;
-  mode?: string;
+  mode?: DiffSelection["mode"];
   excludePaths?: readonly string[];
 }
 
@@ -388,7 +389,7 @@ export async function generateInventory(
     const mode = options.mode ?? "revisions",
       base = options.base!,
       head = options.head ?? "HEAD";
-    const changes = await changedPaths(repo, base, head, mode).catch(
+    const changes = await changedPaths(repo, { base, head, mode }).catch(
       (error: unknown) => {
         if (inventory)
           throw new Error(
@@ -400,22 +401,15 @@ export async function generateInventory(
     const selectedChanges = changes.filter(
       ({ path }) => !excluded(path, exclusions),
     );
-    const refs = selectedChanges.filter(
-      ({ status }) => mode === "revisions" || status === "D",
-    );
-    const samples = new Map(refs.map((change, index) => [change.path, index]));
-    const blobs = await blobSamples(
-      repo,
-      refs.map(({ path, status }) => `${status === "D" ? base : head}:${path}`),
-    );
-    for (const { path, status } of selectedChanges) {
+    const refs = selectedChanges.flatMap(({ blob }) => (blob ? [blob] : []));
+    const samples = await blobSamples(repo, refs);
+    let index = 0;
+    for (const { path, status, blob } of selectedChanges) {
       let preview = "";
-      if (samples.has(path)) {
-        const sample = blobs[samples.get(path)!];
+      if (blob) {
+        const sample = samples[index++];
         if (!sample)
-          throw new Error(
-            `Unable to read committed diff blob: ${status === "D" ? base : head}:${path}`,
-          );
+          throw new Error(`Unable to read committed diff blob: ${blob}`);
         if (sample[1]) continue;
         if (!inventory && status !== "D")
           preview = previewForBytes(sample[0], options.previewBytes)[0];
@@ -600,7 +594,7 @@ Defaults: scope=., head=HEAD, mode=revisions, preview-bytes=1024; area uses the 
             : Number(values["preview-bytes"]),
         base: (values["diff-base"] ?? values.base) as string | undefined,
         head: (values["diff-head"] ?? values.head) as string | undefined,
-        mode: (values["diff-mode"] ?? values.mode) as string | undefined,
+        mode: (values["diff-mode"] ?? values.mode) as InventoryOptions["mode"],
       },
       home,
     );

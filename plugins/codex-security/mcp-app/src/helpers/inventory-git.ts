@@ -23,6 +23,7 @@ import {
 } from "node:fs";
 import type { Writable } from "node:stream";
 import {
+  posix,
   basename,
   dirname,
   delimiter,
@@ -956,7 +957,7 @@ function gitLine(data: Buffer): string {
 function paths(data: Buffer): string[] {
   return decodeGitPath(data).split("\0").filter(Boolean);
 }
-export function requireSuccess(result: ToolResult): Buffer {
+function requireSuccess(result: ToolResult): Buffer {
   if (result.status !== 0)
     throw new Error(
       result.stderr.trim() ||
@@ -1100,13 +1101,32 @@ async function changed(repo: string, args: string[]): Promise<Change[]> {
   }
   return changes;
 }
+export interface DiffSelection {
+  base: string;
+  head: string;
+  mode: "local-patch" | "revisions";
+}
+
+/** Bind each changed file to a Git blob or the live working tree. */
 export async function changedPaths(
   repo: string,
-  base: string,
-  head: string,
-  mode: string,
-): Promise<Change[]> {
-  if (mode === "revisions") return changed(repo, [`${base}..${head}`]);
+  { base, head, mode }: DiffSelection,
+) {
+  const committed = mode === "revisions";
+  const changes = committed
+    ? await changed(repo, [`${base}..${head}`])
+    : await localChanges(repo, base);
+  return changes.map(({ path, status }) => {
+    const revision = status === "D" ? base : committed ? head : undefined;
+    return {
+      path,
+      status,
+      blob: revision === undefined ? undefined : `${revision}:${path}`,
+    };
+  });
+}
+
+async function localChanges(repo: string, base: string): Promise<Change[]> {
   const unstaged = await changed(repo, [base]),
     staged = await changed(repo, ["--cached", base]);
   const result = new Map(staged.map((change) => [change.path, change]));
@@ -1142,6 +1162,65 @@ export async function changedPaths(
   ))
     if (!path.endsWith("/") && localStatus(path, "A")) selected.set(path, "A");
   return [...selected].map(([path, status]) => ({ path, status }));
+}
+
+export class GitTreeLookupError extends Error {}
+
+/** Include supporting files at the selected head, while retaining the base for deletions. */
+export async function diffSourceLookup(repo: string, selection: DiffSelection) {
+  const local = selection.mode === "local-patch";
+  const entries = new Map(
+    (await changedPaths(repo, selection)).map(({ path, blob }) => [
+      path,
+      { path, blob },
+    ]),
+  );
+  async function includeTree(path?: string) {
+    const args =
+      path === undefined
+        ? ["-r", "-t", selection.head]
+        : [selection.head, "--", path];
+    let tree: Buffer;
+    try {
+      tree = requireSuccess(await git(repo, ["ls-tree", "-z", ...args]));
+    } catch (error) {
+      throw new GitTreeLookupError((error as Error).message, { cause: error });
+    }
+    for (const row of paths(tree)) {
+      const name = row.slice(row.indexOf("\t") + 1);
+      if (!entries.has(name))
+        entries.set(name, {
+          path: name,
+          blob: row.startsWith("100") ? `${selection.head}:${name}` : undefined,
+        });
+    }
+  }
+
+  const aliases = new Map<string, string | null>();
+  if (windows) {
+    if (!local) await includeTree();
+    for (const path of entries.keys()) {
+      const key = path.toLowerCase();
+      aliases.set(key, aliases.has(key) ? null : path);
+    }
+  }
+  return async (raw: string) => {
+    const path = posix.normalize(raw).replace(/\/$/u, "");
+    if (!local && !windows && !entries.has(path)) await includeTree(path);
+    const name = entries.has(path) ? path : aliases.get(path.toLowerCase());
+    const entry = name == null ? undefined : entries.get(name);
+    if (local && name !== null && !entry?.blob) return;
+    if (!entry)
+      throw Object.assign(new Error(`path: no selected source for ${raw}`), {
+        code: "ENOENT",
+      });
+    if (!entry.blob) throw new Error("path: expected a regular file");
+    return { path: entry.path, blob: entry.blob };
+  };
+}
+
+export async function readBlob(repo: string, blob: string) {
+  return requireSuccess(await git(repo, ["cat-file", "blob", blob]));
 }
 
 /** Consume each complete blob while retaining at most the preview prefix. */

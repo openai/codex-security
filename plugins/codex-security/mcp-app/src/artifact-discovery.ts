@@ -1,14 +1,15 @@
 import { createRequire } from "node:module";
 import { Worker } from "node:worker_threads";
-import { asRecord } from "./record.js";
 import {
   stableJson,
   type CandidateNormalizationInput,
   type normalizeCandidateBatch,
 } from "./helpers/normalize-candidates.js";
-import type { CandidateDiffTarget } from "./helpers/candidate-sources.js";
 import type * as z from "zod/v4";
-import type { ArtifactContext } from "./artifact-context.js";
+import {
+  artifactDiffSelection,
+  type ArtifactContext,
+} from "./artifact-context.js";
 import {
   artifactDestination,
   type ArtifactPage,
@@ -67,8 +68,7 @@ export async function recordCodexSecurityDiscoveryCandidates(
   const workerData: CandidateNormalizationInput = {
     repoRoot: context.repoRoot,
     scopePath: inventory,
-    diffTarget:
-      context.mode === "diff" ? candidateDiffTarget(context) : undefined,
+    diff: artifactDiffSelection(context, discoveryLabel),
     candidates,
   };
   // Inventory traversal and source reads must not block other MCP requests.
@@ -90,23 +90,6 @@ export async function recordCodexSecurityDiscoveryCandidates(
     rows.map((row) => `${stableJson(row)}\n`).join(""),
   );
   return { operation: "replace" as const, candidatesRecorded: rows.length };
-}
-
-function candidateDiffTarget(context: ArtifactContext): CandidateDiffTarget {
-  const { kind, baseRevision, headRevision } =
-    asRecord(context.targetContract?.diffTarget) ?? {};
-  if (
-    (kind !== "working_tree" && kind !== "commit" && kind !== "range") ||
-    typeof baseRevision !== "string" ||
-    !baseRevision ||
-    typeof headRevision !== "string" ||
-    !headRevision
-  ) {
-    throw new Error(
-      "discovery candidates: the diff scan has no authoritative change set.",
-    );
-  }
-  return { kind, baseRevision, headRevision };
 }
 
 /** Read the actual compact ledger, including records added by later shared phases. */

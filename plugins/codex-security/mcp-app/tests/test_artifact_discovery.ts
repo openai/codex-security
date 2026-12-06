@@ -26,12 +26,6 @@ const {
 } = await importSource("src/artifact-discovery.ts", {
   define: bundledMcpDefine("server"),
 });
-const { diffCandidateSources } = await importSource(
-  "src/helpers/candidate-sources.ts",
-  {
-    define: bundledMcpDefine("helpers"),
-  },
-);
 const windows = process.platform === "win32";
 const pluginRoot = path.resolve(import.meta.dirname, "../..");
 
@@ -430,9 +424,10 @@ test(
   "CRLF inventory paths are resolved in the selected commit even when the checkout has a literal CR alias",
   { skip: windows },
   async (t) => {
-    const { put, commit, select, inventory, write } = await gitFixture(t, [
-      "source.ts",
-    ]);
+    const { put, commit, select, inventory, write, reject } = await gitFixture(
+      t,
+      ["source.ts"],
+    );
     await put("source.ts", "first");
     const base = commit();
     await put("source.ts", "second");
@@ -440,6 +435,21 @@ test(
     await put("source.ts\r", "checkout only");
     await writeFile(inventory, "source.ts\r\n");
     await write(target, [["source.ts", 1]]);
+
+    // Failure to inspect the literal CR path must abort the replacement.
+    const shim = path.join(target.root, "git-probe");
+    await writeFile(
+      shim,
+      '#!/bin/sh\nfor arg do [ "$arg" = ls-tree ] && exit 73; done\nexec git "$@"\n',
+      { mode: 0o700 },
+    );
+    const saved = process.env.CODEX_SECURITY_GIT;
+    t.after(() => {
+      if (saved === undefined) delete process.env.CODEX_SECURITY_GIT;
+      else process.env.CODEX_SECURITY_GIT = saved;
+    });
+    process.env.CODEX_SECURITY_GIT = shim;
+    await reject(target, [["source.ts", 1]], /Git exited with status 73/);
   },
 );
 
@@ -461,7 +471,9 @@ test("working diffs distinguish live sources from deleted, ignored and metadata 
   await put(".git/info/exclude", "ignored.ts\n");
   git("rm", "--", metadata[0]!);
   await remove(metadata[1]!);
-  await remove(support);
+  git("config", "diff.renames", "true");
+  await mkdir(path.join(repo, ".svn"), { recursive: true });
+  git("mv", support, ".svn/destination.ts");
   const scan = select("working_tree", base);
   const sources: Source[] = [
     ["changed.ts", 1],
@@ -500,79 +512,39 @@ test("working diffs distinguish live sources from deleted, ignored and metadata 
   await remove("ignored.ts");
   await symlink(scan.root, path.join(repo, "ignored.ts"), "junction");
   await write(scan, sources);
-  for (const fold of [false, true]) {
-    const found = await diffCandidateSources(
-      repo,
-      scan.targetContract.diffTarget,
-      [],
-      ["IGNORED.TS"],
-      fold,
-    );
-    assert.deepEqual(
-      found.get("IGNORED.TS"),
-      fold ? { path: "ignored.ts", lineCount: 2 } : undefined,
-    );
-  }
 });
 
-test("case aliases match the selected tree only when unambiguous", async (t) => {
-  const { repo: repository, git, put, commit, blob } = await gitFixture(t, []);
-  await put("Support.ts", "support\nsecond\n");
+test("exact selected names stay distinct on case-insensitive filesystems", async (t) => {
+  const { git, put, commit, blob, select, write, reject } = await gitFixture(
+    t,
+    ["Foo.ts"],
+  );
+  await put("folder/support.ts", "text");
+  const base = commit("link.ts");
   git("config", "core.ignorecase", "false");
-  const baseRevision = commit();
-  for (const [name, mode, contents] of [
-    ["Foo.ts", "100644", "upper\n"],
-    ["foo.ts", "100644", "lower\nsecond\nthird\n"],
-    ["folder/file.ts", "100644", "nested\n"],
-    ["link.ts", "120000", "Support.ts"],
-  ]) {
+  // Build a tree that cannot be checked out on case-insensitive filesystems.
+  for (const [name, contents] of [
+    ["Foo.ts", "one"],
+    ["foo.ts", "one\ntwo"],
+  ])
     git(
       "update-index",
       "--add",
       "--cacheinfo",
-      `${mode},${blob(contents)},${name}`,
+      `100644,${blob(contents)},${name}`,
     );
-  }
-  git("commit", "-qm", "selected tree");
-  const headRevision = git("rev-parse", "HEAD");
-  await rm(path.join(repository, "Support.ts"));
-  git("update-index", "--force-remove", "Support.ts", "Foo.ts");
-  git("commit", "-qm", "later tree");
-  await writeFile(path.join(repository, "foo.ts"), "later content\n");
-  const target = { kind: "range", baseRevision, headRevision };
-  const missing = { error: "missing" };
-  for (const fold of [false, true]) {
-    const requested = [
-      "Foo.ts",
-      "foo.ts",
-      "FOO.ts",
-      "SUPPORT.TS",
-      "./SUPPORT.TS",
-      "LINK.TS",
-      "FOLDER",
-    ];
-    const sources = await diffCandidateSources(
-      repository,
-      target,
-      ["folder/file.ts"],
-      requested,
-      fold,
+  git("commit", "-qm", "distinct names");
+  const range = select("range", base, git("rev-parse", "HEAD"));
+  const upper: Source = ["Foo.ts", 1];
+  await write(range, [upper, ["foo.ts", 2]]);
+  await reject(range, [["Foo.ts", 2]], /line range/);
+  await reject(range, [upper, ["FOO.ts", 1]], /no selected source/);
+  for (const path of ["folder", "link.ts"])
+    await reject(
+      range,
+      [upper, [windows ? path.toUpperCase() : path, 1]],
+      /regular file/,
     );
-    assert.deepEqual(sources.get("folder/file.ts"), { path: "folder/file.ts" });
-    assert.deepEqual(sources.get("Foo.ts"), { path: "Foo.ts", lineCount: 1 });
-    assert.deepEqual(sources.get("foo.ts"), { path: "foo.ts", lineCount: 3 });
-    assert.deepEqual(sources.get("FOO.ts"), missing);
-    for (const name of ["SUPPORT.TS", "./SUPPORT.TS"])
-      assert.deepEqual(
-        sources.get(name),
-        fold ? { path: "Support.ts", lineCount: 2 } : missing,
-      );
-    for (const name of ["LINK.TS", "FOLDER"])
-      assert.deepEqual(
-        sources.get(name),
-        fold ? { error: "not_file" } : missing,
-      );
-  }
 });
 
 test("working diffs read the base below a replaced parent directory", async (t) => {
@@ -615,27 +587,6 @@ test("blob line counts follow Git replacement settings", async (t) => {
   } finally {
     if (previous === undefined) delete process.env.GIT_NO_REPLACE_OBJECTS;
     else process.env.GIT_NO_REPLACE_OBJECTS = previous;
-  }
-});
-
-test("working diffs use the deleted rename source when the destination is missing or excluded", async (t) => {
-  for (const kind of ["live", "missing", "metadata"]) {
-    const dest = kind === "metadata" ? ".svn/new.ts" : "new.ts";
-    const { repo, git, put, remove, commit, select, write, reject } =
-      await gitFixture(t, ["old.ts", dest]);
-    await put("old.ts", "historical text\n");
-    const scan = select("working_tree", commit());
-    git("config", "diff.renames", "true");
-    await mkdir(path.dirname(path.join(repo, dest)), { recursive: true });
-    git("mv", "old.ts", dest);
-    if (kind === "missing") {
-      git("update-index", "--skip-worktree", dest);
-      await remove(dest);
-    }
-    if (kind === "live") {
-      await write(scan, [[dest, 1]]);
-      await reject(scan, [["old.ts", 1]], /ENOENT/);
-    } else await write(scan, [["old.ts", 1]]);
   }
 });
 

@@ -44,14 +44,14 @@ test("normalizer preserves filename whitespace and accepts a missing scope file 
   t.mock.method(console, "error", (message: string) => errors.push(message));
 
   await writeFile(inventory, "\ndeleted\r\n" + file);
-  assert.equal(normalizeCandidatesCommand(args), 2);
+  assert.equal(await normalizeCandidatesCommand(args), 2);
   assert.match(
     errors.join("\n"),
     /in-scope file row 2:.*(?:ENOENT|Windows filesystem error 2:)/u,
   );
   await assert.rejects(readFile(output), { code: "ENOENT" });
   assert.equal(
-    normalizeCandidatesCommand([...args, "--allow-missing-in-scope"]),
+    await normalizeCandidatesCommand([...args, "--allow-missing-in-scope"]),
     0,
   );
   assert.equal(
@@ -59,7 +59,7 @@ test("normalizer preserves filename whitespace and accepts a missing scope file 
     file,
   );
   await writeFile(inventory, file + "\r\n");
-  assert.equal(normalizeCandidatesCommand(args), 0);
+  assert.equal(await normalizeCandidatesCommand(args), 0);
 });
 
 test("reports the candidate field that invalidates the second batch row", async (t) => {

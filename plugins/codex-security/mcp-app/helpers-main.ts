@@ -56,7 +56,7 @@ if (
 ) {
   if (isMainThread) runHelper();
   else {
-    normalizeCandidateBatch(workerData).then(
+    withInventoryToolPaths(() => normalizeCandidateBatch(workerData)).then(
       (rows) => parentPort!.postMessage(rows),
       (error) => {
         queueMicrotask(() => {
@@ -130,7 +130,9 @@ function runHelper(): void {
   } else if (command === "resolve-security-md") {
     process.exitCode = resolveSecurityMdCommand(args, posixHome);
   } else if (command === "normalize-candidates") {
-    process.exitCode = normalizeCandidatesCommand(args, posixHome);
+    void normalizeCandidatesCommand(args, posixHome).then((code) => {
+      process.exitCode = code;
+    });
   } else if (command === "validate-patch-risk-assessment") {
     void import("./src/helpers/validate-patch-risk-assessment").then(
       ({ validatePatchRiskAssessmentCommand }) => {

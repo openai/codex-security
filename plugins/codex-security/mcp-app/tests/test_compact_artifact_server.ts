@@ -566,6 +566,7 @@ test("a diff retains the selected changes and reads sealed artifacts after the c
     cwe_ids: [],
     locations: [
       { path: "src/handler.py", start_line: 1, role: "root_control" },
+      { path: "src/guard.py", start_line: 1, role: "root_control" },
     ],
     summary: "The changed handler may rely on the removed guard.",
     evidence: "The selected change removes a neighboring guard.",
@@ -585,10 +586,15 @@ test("a diff retains the selected changes and reads sealed artifacts after the c
       scanId,
       candidates: [
         { ...candidateInput, summary: "Updated evidence." },
-        { ...candidateInput, evidence: "  " },
+        {
+          ...candidateInput,
+          locations: [
+            { path: "src/guard.py", start_line: 2, role: "root_control" },
+          ],
+        },
       ],
     },
-    /Input validation error/,
+    /candidate input row 2: line range/,
   );
   assert.equal(await readFile(ledger, "utf8"), before);
   const candidates = await tools.call<{

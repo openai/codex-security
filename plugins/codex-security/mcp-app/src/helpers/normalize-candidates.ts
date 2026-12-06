@@ -1,11 +1,9 @@
 import {
-  candidateRelativePath,
-  countSourceLines,
-  diffCandidateSources,
-  type CandidateDiffTarget,
-  type CandidateSource,
-} from "./candidate-sources";
-import { withInventoryToolPaths } from "./inventory-git";
+  diffSourceLookup,
+  GitTreeLookupError,
+  readBlob,
+  type DiffSelection,
+} from "./inventory-git";
 import type { RawDiscoveryCandidate } from "../artifact-discovery.js";
 import type { z } from "zod";
 import type { candidateSchemaV1 } from "../deep-scan/artifact-contracts.js";
@@ -80,48 +78,81 @@ function inside(path: string, root: string, allowMissing = false): string {
   return result.split(sep).join("/");
 }
 
-export function relativeFile(
-  value: unknown,
-  root: string,
-  sources?: ReadonlyMap<string, CandidateSource>,
-): [string, string, number?] {
-  const raw = candidateRelativePath(value);
-  const source = sources?.get(raw);
-  if (source) {
-    if ("error" in source)
-      throw Object.assign(
-        new Error(
-          source.error === "missing"
-            ? `path: no selected source for ${raw}`
-            : "path: expected a regular file",
-        ),
-        source.error === "missing" ? { code: "ENOENT" } : {},
-      );
-    return [source.path, source.path, source.lineCount];
+function candidateRelativePath(value: unknown): string {
+  if (typeof value !== "string" || value === "" || value.includes("\0"))
+    throw new Error("path: expected a non-empty repository-relative path");
+  const raw = windows ? value.replaceAll("\\", "/") : value;
+  if (
+    raw.startsWith("/") ||
+    raw.split("/").includes("..") ||
+    (windows && /^[A-Za-z]:/u.test(raw))
+  )
+    throw new Error(
+      "path: expected a repository-relative path without traversal",
+    );
+  return raw;
+}
+
+function countSourceLines(bytes: Buffer): number {
+  let count = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] === 0x0d) {
+      count++;
+      if (bytes[i + 1] === 0x0a) i++;
+    } else if (bytes[i] === 0x0a || i === bytes.length - 1) {
+      count++;
+    }
   }
-  const path = resolvedPath(join(root, raw));
-  const name = inside(path, root);
-  if (!stat(path).isFile()) throw new Error("path: expected a regular file");
-  return [name, path];
+  return count;
 }
 
-function readScopeLines(path: string): string[] {
-  const bytes = readFile(path);
-  return (windows ? decodeUtf8(bytes) : decodePosixBytes(bytes)).split("\n");
+function liveSource(root: string, raw: string) {
+  const file = resolvedPath(join(root, raw));
+  const path = inside(file, root);
+  if (!stat(file).isFile()) throw new Error("path: expected a regular file");
+  return { path, file };
 }
 
-function normalizeScope(
-  lines: string[],
+async function sourceReader(root: string, diff?: DiffSelection) {
+  const lookup = diff && (await diffSourceLookup(root, diff));
+  const counts = new Map<string, number>();
+  return async (value: unknown) => {
+    const raw = candidateRelativePath(value);
+    const source = (await lookup?.(raw)) ?? liveSource(root, raw);
+    return {
+      path: source.path,
+      async lineCount() {
+        const key = "blob" in source ? source.blob : pathKey(source.file);
+        if (!counts.has(key)) {
+          const bytes =
+            "blob" in source
+              ? await readBlob(root, source.blob)
+              : readFile(source.file);
+          counts.set(key, countSourceLines(bytes));
+        }
+        return counts.get(key)!;
+      },
+    };
+  };
+}
+type SourceReader = Awaited<ReturnType<typeof sourceReader>>;
+
+async function readScope(
+  path: string,
   root: string,
   allowMissing: boolean,
-  sources?: ReadonlyMap<string, CandidateSource>,
-): Set<string> {
+  source: SourceReader,
+) {
+  const bytes = readFile(path);
+  const contents = windows ? decodeUtf8(bytes) : decodePosixBytes(bytes);
+  const lines = contents.split("\n");
   const listedRows = new Set(lines);
-  const isScopeFile = (value: string): boolean => {
+  const isScopeFile = async (value: string) => {
     try {
-      relativeFile(value, root, sources);
+      await source(value);
       return true;
-    } catch {
+    } catch (error) {
+      if (error instanceof GitTreeLookupError) throw error;
       return false;
     }
   };
@@ -130,8 +161,8 @@ function normalizeScope(
     for (const line of lines) {
       if (line.endsWith("\r") && line !== "\r") {
         carriageRows.set(line, [
-          isScopeFile(line),
-          isScopeFile(line.slice(0, -1)),
+          await isScopeFile(line),
+          await isScopeFile(line.slice(0, -1)),
         ]);
       }
     }
@@ -176,7 +207,7 @@ function normalizeScope(
     }
     if (line === "") continue;
     try {
-      scope.add(relativeFile(line, root, sources)[0]);
+      scope.add((await source(line)).path);
     } catch (error) {
       if (allowMissing && (error as NodeJS.ErrnoException).code === "ENOENT") {
         try {
@@ -234,12 +265,10 @@ function positiveLine(value: unknown, field: string): number {
   return value;
 }
 
-function normalizeLocations(
+async function normalizeLocations(
   row: Row,
-  root: string,
-  lineCounts: Map<string, number>,
-  sources?: ReadonlyMap<string, CandidateSource>,
-): Location[] {
+  source: SourceReader,
+): Promise<Location[]> {
   if (!Array.isArray(row.locations) || row.locations.length === 0)
     throw new Error("locations: expected a non-empty array");
   const normalized = new Map<string, Location>();
@@ -250,11 +279,7 @@ function normalizeLocations(
       .sort();
     if (unknown.length)
       throw new Error(`locations: unsupported fields ${unknown.join(", ")}`);
-    const [name, source, selectedLineCount] = relativeFile(
-      item.path,
-      root,
-      sources,
-    );
+    const { path: name, lineCount } = await source(item.path);
     if (name.trim() === "" || name.includes("\\") || name.includes(":"))
       throw new Error("path: expected a safe repository-relative POSIX path");
     const start = positiveLine(item.start_line, "start_line");
@@ -264,11 +289,7 @@ function normalizeLocations(
     );
     if (end < start)
       throw new Error("end_line: must be greater than or equal to start_line");
-    const key = pathKey(source);
-    if (selectedLineCount === undefined && !lineCounts.has(key)) {
-      lineCounts.set(key, countSourceLines(readFile(source)));
-    }
-    const count = selectedLineCount ?? lineCounts.get(key)!;
+    const count = await lineCount();
     if (end > count)
       throw new Error(`line range ${start}-${end} exceeds ${name}:${count}`);
     if (typeof item.role !== "string" || !roles.includes(item.role))
@@ -290,20 +311,18 @@ function normalizeLocations(
   );
 }
 
-function normalizeCandidate(
+async function normalizeCandidate(
   row: Row,
-  root: string,
   scope: Set<string>,
-  lineCounts: Map<string, number>,
-  sources?: ReadonlyMap<string, CandidateSource>,
-): Candidate {
+  source: SourceReader,
+): Promise<Candidate> {
   const unknown = Object.keys(row)
     .filter((key) => !fields.has(key))
     .sort();
   if (unknown.length)
     throw new Error(`unsupported fields ${unknown.join(", ")}`);
   if ("candidate_id" in row) textField(row, "candidate_id");
-  const locations = normalizeLocations(row, root, lineCounts, sources);
+  const locations = await normalizeLocations(row, source);
   if (!locations.some((item) => scope.has(item.path)))
     throw new Error("locations: expected at least one in-scope file");
   const result: Candidate = {
@@ -345,28 +364,22 @@ function combine(groups: Map<string, Candidate[]>) {
     });
 }
 
-function createCandidateNormalizer(
+async function createCandidateNormalizer(
   repoRoot: string,
-  scopeLines: string[],
+  scopePath: string,
   allowMissing = false,
-  sources?: ReadonlyMap<string, CandidateSource>,
+  diff?: DiffSelection,
 ) {
   const root = resolvedPath(repoRoot);
   if (!stat(root).isDirectory())
     throw new Error("--repo-root: expected a directory");
-  const scope = normalizeScope(scopeLines, root, allowMissing, sources);
-  const lineCounts = new Map<string, number>();
+  const source = await sourceReader(root, diff);
+  const scope = await readScope(scopePath, root, allowMissing, source);
   const groups = new Map<string, Candidate[]>();
   return {
-    add(row: unknown) {
+    async add(row: unknown) {
       if (!object(row)) throw new Error("expected a JSON object");
-      const candidate = normalizeCandidate(
-        row,
-        root,
-        scope,
-        lineCounts,
-        sources,
-      );
+      const candidate = await normalizeCandidate(row, scope, source);
       const key = stableJson({
         cwe_ids: candidate.cwe_ids,
         locations: candidate.locations,
@@ -383,52 +396,30 @@ function createCandidateNormalizer(
 export interface CandidateNormalizationInput {
   repoRoot: string;
   scopePath: string;
-  diffTarget?: CandidateDiffTarget;
+  diff?: DiffSelection;
   candidates: RawDiscoveryCandidate[];
 }
 
-function candidateInputError(index: number, cause: unknown) {
-  return new Error(
-    `discovery candidates: candidate input row ${index + 1}: ${(cause as Error).message}`,
-    { cause },
-  );
-}
-
-export async function normalizeCandidateBatch(
-  input: CandidateNormalizationInput,
-) {
-  const { diffTarget, repoRoot, scopePath, candidates } = input;
-  const lines = readScopeLines(scopePath);
-  let sources;
-  if (diffTarget) {
-    // Resolve both spellings against the selected source for normalizeScope's CRLF check.
-    const paths = lines.filter(Boolean);
-    for (const path of lines)
-      if (path.endsWith("\r") && path !== "\r") paths.push(path.slice(0, -1));
-    const locations = candidates.flatMap((candidate, index) => {
-      try {
-        return candidate.locations.map((location) =>
-          candidateRelativePath(location.path),
-        );
-      } catch (error) {
-        throw candidateInputError(index, error);
-      }
-    });
-    sources = await withInventoryToolPaths(() =>
-      diffCandidateSources(repoRoot, diffTarget, paths, locations),
-    );
-  }
-  const normalizer = createCandidateNormalizer(
+export async function normalizeCandidateBatch({
+  repoRoot,
+  scopePath,
+  candidates,
+  diff,
+}: CandidateNormalizationInput) {
+  const normalizer = await createCandidateNormalizer(
     repoRoot,
-    lines,
-    !!diffTarget,
-    sources,
+    scopePath,
+    !!diff,
+    diff,
   );
   for (const [index, candidate] of candidates.entries()) {
     try {
-      normalizer.add(candidate);
+      await normalizer.add(candidate);
     } catch (error) {
-      throw candidateInputError(index, error);
+      throw new Error(
+        `discovery candidates: candidate input row ${index + 1}: ${(error as Error).message}`,
+        { cause: error },
+      );
     }
   }
   return normalizer.finish();
@@ -464,10 +455,10 @@ function argumentsFor(args: string[]) {
   return values;
 }
 
-export function normalizeCandidatesCommand(
+export async function normalizeCandidatesCommand(
   args: string[],
   posixHome = process.env.HOME,
-): number {
+): Promise<number> {
   try {
     const values = argumentsFor(args);
     if (values.help) {
@@ -498,9 +489,9 @@ export function normalizeCandidatesCommand(
       throw new Error("--out: must not also be an input");
     if (pathKey(output) === pathKey(scopePath))
       throw new Error("--out: must not replace --in-scope-files");
-    const normalizer = createCandidateNormalizer(
+    const normalizer = await createCandidateNormalizer(
       root,
-      readScopeLines(scopePath),
+      scopePath,
       values["allow-missing-in-scope"] ?? false,
     );
     let rowCount = 0;
@@ -509,7 +500,7 @@ export function normalizeCandidatesCommand(
       for (const [index, line] of lines.entries()) {
         if (line.trim() === "") continue;
         try {
-          normalizer.add(JSON.parse(line));
+          await normalizer.add(JSON.parse(line));
         } catch (error) {
           throw new Error(
             `${source} row ${index + 1}: ${(error as Error).message}`,
