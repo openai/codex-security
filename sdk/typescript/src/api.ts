@@ -83,7 +83,6 @@ import {
 } from "./codex-prompt.js";
 import {
   CODEX_AUTH_CONFIG_KEYS,
-  DEFAULT_CODEX_CONFIG,
   EXTERNAL_CODEX_PROVIDERS,
   inlineToml,
   isExternalModelProvider,
@@ -307,7 +306,6 @@ import {
   requireModelSafeOutputDir,
   requireOutputOutsideRepositories,
   requireOutputOutsideRepository,
-  requirePrivateCredentialHome,
   preparePolicyOutputDirectory,
   resolveCodexCommand,
   resolvePluginPath,
@@ -777,7 +775,12 @@ interface ClientDependencies {
     executor: ScanExecutor;
     context: Pick<
       ScanExecutionRequest,
-      "repository" | "revision" | "scope" | "identity" | "severityRubric"
+      | "repository"
+      | "revision"
+      | "baseRevision"
+      | "scope"
+      | "identity"
+      | "severityRubric"
     >;
     onEvent(event: ScanExecutionEvent): void;
   };
@@ -2928,10 +2931,6 @@ export class CodexSecurity {
         knowledgeBasePaths: knowledgeBase?.sources,
         deepScan: deepScanConfiguration?.settings,
       });
-      if (fileProfile)
-        recipe["modelDefaults"] = {
-          ...scanModelConfiguration(DEFAULT_CODEX_CONFIG),
-        };
       if (savedProviderProfile !== undefined) {
         recipe["providerProfile"] = {
           name: savedProviderProfile.name,
@@ -3504,7 +3503,7 @@ export class CodexSecurity {
           typeof registration["userContext"] === "string"
           ? registration["userContext"]
           : options.scanPrompt,
-        options.maxCostUsd !== undefined,
+        hosted || options.maxCostUsd !== undefined,
         discoveryPrompt,
         modelProvider,
         options.ownerSuggestions,
@@ -5263,8 +5262,9 @@ export class CodexSecurity {
         modelProvider,
         providerEnvKey,
       );
+      let credentialHome: string | undefined;
       if (this.#dependencies.prepareRuntime === undefined) {
-        const credentialHome = await prepareCodexSecurityCredentialHome(
+        credentialHome = await prepareCodexSecurityCredentialHome(
           scanEnvironment,
           (path) =>
             requireOutputOutsideRepositories(protectedRoots, path, "runtime"),
@@ -5276,14 +5276,22 @@ export class CodexSecurity {
       }
       this.#requireOpen();
       if (this.#runtime === null) {
-        this.#runtime = await this.#prepareRuntime(
-          signal,
-          temporaryRoot,
-          (path) =>
-            requireOutputOutsideRepositories(protectedRoots, path, "runtime"),
-          options.auth,
-          requestedConfig,
-        );
+        this.#runtime =
+          this.#dependencies.prepareRuntime !== undefined
+            ? await this.#dependencies.prepareRuntime(this.config, signal)
+            : await this.#prepareRuntime(
+                credentialHome!,
+                signal,
+                temporaryRoot,
+                (path) =>
+                  requireOutputOutsideRepositories(
+                    protectedRoots,
+                    path,
+                    "runtime",
+                  ),
+                options.auth,
+                requestedConfig,
+              );
         this.#requireOpen();
         this.#runtimeCredentialSource = this.#runtime.credentialsAvailable
           ? "stored_credentials"
@@ -5957,15 +5965,13 @@ export class CodexSecurity {
   }
 
   async #prepareRuntime(
+    codexHome: string,
     signal: AbortSignal,
     temporaryRoot: string | undefined,
     validateLocation: (path: string) => void,
     auth: ScanAuthMode | undefined,
     requestedConfig: JsonObject,
   ): Promise<PreparedRuntime> {
-    if (this.#dependencies.prepareRuntime !== undefined) {
-      return await this.#dependencies.prepareRuntime(this.config, signal);
-    }
     const modelProvider = scanModelProvider(requestedConfig);
     const providerEnvKey = scanProviderEnvKey(requestedConfig);
     const processEnvironment = selectedScanEnvironment(
@@ -5976,9 +5982,6 @@ export class CodexSecurity {
       modelProvider,
       providerEnvKey,
     );
-    const codexHome = await realpath(
-      codexSecurityCredentialHome(processEnvironment),
-    );
     let bootstrapWorkspace: string | undefined;
     let deepScanConfigDirectory: string | undefined;
     try {
@@ -5988,10 +5991,6 @@ export class CodexSecurity {
         // staging beside the validated home, outside it so ZIP plugins are readable.
         process.platform === "win32" ? dirname(codexHome) : temporaryRoot,
         validateLocation,
-      );
-      await requirePrivateCredentialHome(
-        await lstat(bootstrapWorkspace),
-        bootstrapWorkspace,
       );
       const { root: pluginRoot, zip: pluginZipSource } =
         await resolvePluginSource(
@@ -6547,7 +6546,7 @@ function scanPrompt(
   scanId: string,
   hasKnowledgeBase = false,
   additionalPrompt?: string,
-  enforceCostLimit = false,
+  requireSdkCompletion = false,
   discoveryPrompt?: string,
   modelProvider?: unknown,
   ownerSuggestions = false,
@@ -6557,7 +6556,7 @@ function scanPrompt(
   const python = pluginPythonCommand();
   const sdkCompletes =
     skillName === "security-scan" ||
-    enforceCostLimit ||
+    requireSdkCompletion ||
     discoveryPrompt !== undefined;
   const ownership = ownerSuggestions
     ? [

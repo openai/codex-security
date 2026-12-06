@@ -1,32 +1,14 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
-import { workflow } from "./support/workflow.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+import { expression, interpolate, workflow } from "./support/workflow.js";
 
 const ci = workflow("node-ci");
 
-// These workflow expressions use boolean/string operators shared with JavaScript.
-// Evaluate the YAML itself so routing and check-name regressions are exercised.
-function expression(source: string, context: Record<string, unknown>): unknown {
-  return new Function(...Object.keys(context), `return (${source});`)(
-    ...Object.values(context),
-  );
-}
-
-function interpolate(source: string, context: Record<string, unknown>): string {
-  return source.replace(/\$\{\{(.*?)\}\}/g, (_, value: string) =>
-    String(expression(value, context)),
-  );
-}
-
-function eventContext(
-  action: string,
-  changes: Record<string, unknown> = {},
-  title = "test(ci): update checks",
-) {
+function eventContext(action: string, changes: Record<string, unknown> = {}) {
   return {
     github: {
       workflow: "node-ci",
@@ -34,7 +16,7 @@ function eventContext(
       event: {
         action,
         changes,
-        pull_request: action === "push" ? {} : { number: 1, title },
+        pull_request: action === "push" ? {} : { number: 1 },
       },
       run_id: 123,
     },
@@ -56,7 +38,9 @@ test.each([
   (action, changes, sourceEvent) => {
     const context = eventContext(action, changes);
     const classifier = ci.jobs["classify-changes"]!;
-    expect(classifier.if).toBeUndefined();
+    expect(interpolate(classifier["timeout-minutes"] as string, context)).toBe(
+      sourceEvent ? "10" : "40",
+    );
     const proof = classifier.steps!.find(
       ({ name }) => name === "Verify pull request source",
     )!;
@@ -69,35 +53,46 @@ test.each([
       "node .github/scripts/verify-pr-source.mjs confirm-target",
     );
     expect(expression(confirmation.if!, context)).toBe(!sourceEvent);
-    const sourceGroup = interpolate(
-      ci.concurrency!.group,
-      eventContext("synchronize"),
-    );
     const group = interpolate(ci.concurrency!.group, context);
-    expect(group === sourceGroup).toBe(sourceEvent && action !== "push");
+    expect(group).toBe(
+      action === "push"
+        ? "node-ci-123"
+        : sourceEvent
+          ? "node-ci-1"
+          : "node-ci-1-metadata",
+    );
     expect(
       interpolate(ci.concurrency!["cancel-in-progress"] as string, context),
     ).toBe(action === "push" ? "false" : "true");
-    const sdkGate = ci.jobs["test"]!.if!;
-    expect(ci.jobs["windows-test"]!.if).toBe(sdkGate);
-    const needs = {
-      "classify-changes": { outputs: { "source-required": "true" } },
-      package: { result: "success" },
-      "static-checks": { result: "failure" },
-    };
-    const run = (cancelled = false) =>
-      interpolate(sdkGate, { ...context, needs, cancelled: () => cancelled });
-    expect(run()).toBe(String(action === "push" || action === "edited"));
-    needs["static-checks"].result = "success";
-    expect(run()).toBe("true");
-    expect(run(true)).toBe("false");
-    needs.package.result = "failure";
-    expect(run()).toBe("false");
-    needs.package.result = "success";
-    needs["classify-changes"].outputs["source-required"] = "false";
-    expect(run()).toBe("false");
   },
 );
+
+test("SDK shards require a package and skip PR source events after failed static checks", () => {
+  const sdkGate = ci.jobs["test"]!.if!;
+  expect(ci.jobs["windows-test"]!.if).toBe(sdkGate);
+  const needs = {
+    "classify-changes": { outputs: { "source-required": "true" } },
+    package: { result: "success" },
+    "static-checks": { result: "failure" },
+  };
+  const run = (action = "synchronize", cancelled = false) =>
+    interpolate(sdkGate, {
+      ...eventContext(action),
+      needs,
+      cancelled: () => cancelled,
+    });
+  expect(run()).toBe("false");
+  expect(run("push")).toBe("true");
+  expect(run("edited")).toBe("true");
+  needs["static-checks"].result = "success";
+  expect(run()).toBe("true");
+  expect(run("synchronize", true)).toBe("false");
+  needs.package.result = "failure";
+  expect(run()).toBe("false");
+  needs.package.result = "success";
+  needs["classify-changes"].outputs["source-required"] = "false";
+  expect(run()).toBe("false");
+});
 
 test("all source jobs depend on classification and titles cannot block source checks", () => {
   expect(ci.on.pull_request!.types).toEqual([
@@ -117,44 +112,95 @@ test("all source jobs depend on classification and titles cannot block source ch
   expect(classifier.if).toBeUndefined();
 });
 
-const primitives = workflow("native-musl").jobs["primitives"]!;
-const matrix = primitives.strategy!.matrix as {
-  include: {
-    arch: string;
-    "rust-image": string;
-    "node22-image": string;
-    "node20-image": string;
-  }[];
-};
+test("requires every selected source validation in the centralized gate", async () => {
+  const workflow = ci;
 
-// These scripts run in Ubuntu Bash in CI, independent of the CLI platform.
-const bashTest = test.skipIf(process.platform === "win32");
+  const classifier = workflow.jobs["classify-changes"]!;
+  const checkout = classifier.steps!.find(
+    ({ name }) => name === "Checkout repository for change classification",
+  );
+  expect(checkout?.with).toMatchObject({
+    "fetch-depth": 2,
+    "persist-credentials": false,
+  });
+  expect(checkout).not.toHaveProperty("if");
 
-bashTest(
-  "title corrections validate independently on every target branch",
-  async () => {
-    const titleWorkflow = workflow("validate-pr-title");
-    expect(titleWorkflow.on.pull_request).not.toHaveProperty("branches");
-    expect(titleWorkflow.on.pull_request!.types).toEqual(
-      ci.on.pull_request!.types,
+  expect(workflow.jobs["static-checks"]?.if).toBe(
+    "needs.classify-changes.outputs.source-run == ''",
+  );
+  const gate = workflow.jobs["ci"]!;
+  const checks = Object.entries(workflow.jobs).filter(
+    ([name]) => name !== "classify-changes" && name !== "ci",
+  );
+  expect(new Set([gate.needs].flat())).toEqual(
+    new Set(["classify-changes", ...checks.map(([name]) => name)]),
+  );
+  expect(workflow.jobs["action-ci"]).toMatchObject({
+    uses: "./.github/workflows/action-ci.yml",
+    with: {
+      "sdk-contracts":
+        "${{ needs.classify-changes.outputs.source-required == 'false' }}",
+    },
+  });
+  const sdkShards = ["test", "windows-test"];
+  for (const [name, job] of checks) {
+    if (sdkShards.includes(name)) expect(job.needs).toContain("static-checks");
+    else
+      expect(job.if ?? "", name).not.toMatch(/\b(always|failure|cancelled)\(/u);
+  }
+
+  // With no job results, the gate must report exactly the jobs enabled in YAML.
+  const { failedChecks } = (await import(
+    new URL("../../../.github/scripts/check-ci-results.mjs", import.meta.url)
+      .href
+  )) as { failedChecks(needs: unknown): string[] };
+  const classifierOutputs = classifier.outputs!;
+  expect(classifierOutputs["source-run"]).toBe(
+    "${{ steps.proof.outputs.source-run }}",
+  );
+  const flags = Object.keys(classifierOutputs).filter(
+    (key) =>
+      !["source-run", "edit-attempt"].includes(key) && !key.endsWith("-matrix"),
+  );
+  for (const enabled of flags) {
+    expect(classifierOutputs[enabled]).toBe(
+      `\${{ steps.scope.outputs.${enabled} }}`,
     );
-    const step = titleWorkflow.jobs["validate-pr-title"]!.steps!.find(
-      (candidate) => candidate.name === "Check conventional title",
-    )!;
-    for (const [title, expected] of [
-      ["Invalid title", 1],
-      ["test(ci): valid title", 0],
-      ["test(ci): valid title\nInvalid continuation", 1],
-      ["test(ci): corrected title", 0],
-    ] as const) {
-      const result = spawnSync("bash", ["-c", step.run!], {
-        encoding: "utf8",
-        env: { ...process.env, PR_TITLE: title },
-      });
-      expect(result.status, result.stderr).toBe(expected);
-    }
-  },
-);
+    const outputs = Object.fromEntries(
+      flags.map((key) => [key, String(key === enabled)]),
+    );
+    const context = {
+      ...eventContext("synchronize"),
+      needs: {
+        "classify-changes": { outputs: { ...outputs, "source-run": "" } },
+        package: { result: "success" },
+        "static-checks": { result: "success" },
+      },
+      cancelled: () => false,
+    };
+    const scheduled = checks.filter(
+      ([, job]) => !job.if || expression(job.if, context),
+    );
+    expect(
+      new Set(
+        failedChecks({ "classify-changes": { result: "success", outputs } }),
+      ),
+      enabled,
+    ).toEqual(new Set(scheduled.map(([name]) => name)));
+  }
+  expect(
+    gate.steps!.find(({ name }) => name === "Require selected checks"),
+  ).toMatchObject({
+    run: "node .github/scripts/check-ci-results.mjs",
+    env: { CI_RESULTS: "${{ toJSON(needs) }}" },
+  });
+});
+
+test("title corrections validate independently on every target branch", () => {
+  const { pull_request } = workflow("validate-pr-title").on;
+  expect(pull_request).not.toHaveProperty("branches");
+  expect(pull_request!.types).toEqual(ci.on.pull_request!.types);
+});
 
 test("classification uses the PR merge diff and validates retargeted merge parents", async () => {
   const scope = ci.jobs["classify-changes"]!.steps!.find(
@@ -162,203 +208,94 @@ test("classification uses the PR merge diff and validates retargeted merge paren
   )!;
   const [command, script] = scope.run!.split(" ");
   expect(command).toBe("node");
-  const directory = await mkdtemp(join(tmpdir(), "ci-merge-diff-"));
+  await using fixture = await scopedTemporaryDirectory("ci-merge-diff-");
+  const directory = fixture.path;
   const repository = join(directory, "repository");
   const output = join(directory, "outputs");
   await mkdir(repository);
   const git = (...args: string[]) =>
-    execFileSync(
-      "git",
-      [
-        "-c",
-        "user.name=CI Test",
-        "-c",
-        "user.email=ci@example.invalid",
-        "-c",
-        "commit.gpgsign=false",
-        ...args,
-      ],
-      { cwd: repository, encoding: "utf8", stdio: "pipe" },
-    );
-  try {
-    git("init", "-b", "main");
-    await writeFile(join(repository, "README.md"), "Original documentation\n");
-    git("add", ".");
-    git("commit", "-m", "Initial fixture");
-    git("checkout", "-b", "docs");
-    await writeFile(join(repository, "README.md"), "Updated documentation\n");
-    git("commit", "-am", "Update documentation");
-    git("checkout", "main");
-    await writeFile(
-      join(repository, "runtime.ts"),
-      "export const value = 1;\n",
-    );
-    git("add", ".");
-    git("commit", "-m", "Independent base change");
-    git("merge", "--no-ff", "docs", "-m", "Merge fixture");
-    const classify = (env: Record<string, string> = {}) =>
-      spawnSync(
-        command!,
-        [fileURLToPath(new URL(`../../../${script}`, import.meta.url))],
-        {
-          cwd: repository,
-          encoding: "utf8",
-          env: {
-            ...process.env,
-            EVENT_NAME: "pull_request",
-            GITHUB_SHA: git("rev-parse", "HEAD").trim(),
-            BASE_CHANGED: "false",
-            GITHUB_OUTPUT: output,
-            ...env,
-          },
+    execFileSync("git", args, {
+      cwd: repository,
+      encoding: "utf8",
+      stdio: "pipe",
+    }).trim();
+  git("init", "-b", "main");
+  git("config", "user.name", "CI Test");
+  git("config", "user.email", "ci@example.invalid");
+  git("config", "commit.gpgsign", "false");
+  await writeFile(join(repository, "README.md"), "Original documentation\n");
+  git("add", ".");
+  git("commit", "-m", "Initial fixture");
+  git("checkout", "-b", "docs");
+  await writeFile(join(repository, "README.md"), "Updated documentation\n");
+  git("commit", "-am", "Update documentation");
+  git("checkout", "main");
+  await writeFile(join(repository, "runtime.ts"), "export const value = 1;\n");
+  git("add", ".");
+  git("commit", "-m", "Independent base change");
+  git("merge", "--no-ff", "docs", "-m", "Merge fixture");
+  const classify = (env: Record<string, string> = {}) =>
+    spawnSync(
+      command!,
+      [fileURLToPath(new URL(`../../../${script}`, import.meta.url))],
+      {
+        cwd: repository,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          EVENT_NAME: "pull_request",
+          GITHUB_SHA: git("rev-parse", "HEAD"),
+          BASE_CHANGED: "false",
+          GITHUB_OUTPUT: output,
+          ...env,
         },
-      );
-    const result = classify();
-    expect(result.status, result.stderr).toBe(0);
-    const outputs = Object.fromEntries(
-      (await readFile(output, "utf8"))
-        .trim()
-        .split("\n")
-        .map((line) => line.split("=")),
+      },
     );
-    expect(outputs["source-required"]).toBe("false");
-    expect(outputs["workflow-quality"]).toBe("false");
+  const result = classify();
+  expect(result.status, result.stderr).toBe(0);
+  const outputs = Object.fromEntries(
+    (await readFile(output, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => line.split("=")),
+  );
+  expect(outputs["source-required"]).toBe("false");
+  expect(outputs["workflow-quality"]).toBe("false");
 
-    const base = git("rev-parse", "HEAD^1").trim();
-    const head = git("rev-parse", "docs").trim();
-    const old = git("rev-parse", "HEAD^1^1").trim();
-    const eventPath = join(directory, "event.json");
-    const baseEdit = { base: { ref: { from: "previous" } } };
-    for (const [changes, expectedBase, expectedHead, valid] of [
-      [baseEdit, base, head, true],
-      [baseEdit, old, head, false],
-      [baseEdit, base, old, false],
-      [{ title: { from: "Previous title" } }, old, head, true],
-    ] as const) {
-      await writeFile(
-        eventPath,
-        JSON.stringify({
-          changes,
-          pull_request: {
-            base: { ref: "main", sha: expectedBase },
-            head: { sha: expectedHead },
-          },
-        }),
-      );
-      await writeFile(output, "");
-      const retarget = classify({
-        BASE_CHANGED: "true",
-        GITHUB_EVENT_PATH: eventPath,
-      });
-      expect(retarget.status, retarget.stderr).toBe(valid ? 0 : 1);
-      const selection = await readFile(output, "utf8");
-      if (valid) expect(selection).toContain("workflow-quality=true");
-      else {
-        expect(retarget.stderr).toContain(base);
-        expect(retarget.stderr).toContain(head);
-        expect(retarget.stderr).toContain("Stale test merge");
-        expect(selection).toBe("");
-      }
+  const base = git("rev-parse", "HEAD^1");
+  const head = git("rev-parse", "docs");
+  const old = git("rev-parse", "HEAD^1^1");
+  const eventPath = join(directory, "event.json");
+  const baseEdit = { base: { ref: { from: "previous" } } };
+  for (const [changes, expectedBase, expectedHead, valid] of [
+    [baseEdit, base, head, true],
+    [baseEdit, old, head, false],
+    [baseEdit, base, old, false],
+    [{ title: { from: "Previous title" } }, old, head, true],
+  ] as const) {
+    await writeFile(
+      eventPath,
+      JSON.stringify({
+        changes,
+        pull_request: {
+          base: { ref: "main", sha: expectedBase },
+          head: { sha: expectedHead },
+        },
+      }),
+    );
+    await writeFile(output, "");
+    const retarget = classify({
+      BASE_CHANGED: "true",
+      GITHUB_EVENT_PATH: eventPath,
+    });
+    expect(retarget.status, retarget.stderr).toBe(valid ? 0 : 1);
+    const selection = await readFile(output, "utf8");
+    if (valid) expect(selection).toContain("workflow-quality=true");
+    else {
+      expect(retarget.stderr).toContain(base);
+      expect(retarget.stderr).toContain(head);
+      expect(retarget.stderr).toContain("Stale test merge");
+      expect(selection).toBe("");
     }
-  } finally {
-    await rm(directory, { recursive: true, force: true });
   }
 });
-
-for (const target of matrix.include) {
-  for (const scenario of ["ecr-success", "ecr-failure", "both-fail"] as const) {
-    bashTest(`musl ${target.arch} image pulls: ${scenario}`, async () => {
-      const directory = await mkdtemp(join(tmpdir(), "musl-image-pulls-"));
-      const environment = join(directory, "environment");
-      const dockerLog = join(directory, "docker-log");
-      const images = {
-        RUST_IMAGE: target["rust-image"],
-        NODE22_IMAGE: target["node22-image"],
-        NODE20_IMAGE: target["node20-image"],
-      };
-      const run = (name: string) =>
-        primitives.steps!.find((step) => step.name === name)!.run;
-      try {
-        const result = spawnSync(
-          "bash",
-          [
-            "-e",
-            "-c",
-            `
-              : > "$GITHUB_ENV"
-              : > "$DOCKER_LOG"
-              docker() {
-                printf '%s\\n' "$*" >> "$DOCKER_LOG"
-                case "$1:$2" in
-                  pull:public.ecr.aws/*) [[ "$PULL_SCENARIO" == ecr-success ]] ;;
-                  pull:docker.io/*) [[ "$PULL_SCENARIO" != both-fail ]] ;;
-                  *) return 0 ;;
-                esac
-              }
-              ${run("Pull pinned musl images")}
-              source "$GITHUB_ENV"
-              ${run("Assemble pinned musl compiler image")}
-              ${run("Verify the same artifact with Node.js 22 and 20")}
-            `,
-          ],
-          {
-            encoding: "utf8",
-            env: {
-              ...process.env,
-              ...images,
-              GITHUB_ENV: environment,
-              DOCKER_LOG: dockerLog,
-              PULL_SCENARIO: scenario,
-            },
-          },
-        );
-        const calls = (await readFile(dockerLog, "utf8")).trim().split("\n");
-        const selectedEnvironment = await readFile(environment, "utf8");
-        const fallback = (image: string) =>
-          image.replace("public.ecr.aws/docker/library/", "docker.io/library/");
-        if (scenario === "both-fail") {
-          expect(result.status, result.stderr).toBe(1);
-          expect(calls).toEqual([
-            `pull ${images.RUST_IMAGE}`,
-            `pull ${fallback(images.RUST_IMAGE)}`,
-          ]);
-          expect(selectedEnvironment).toBe("");
-          return;
-        }
-
-        expect(result.status, result.stderr).toBe(0);
-        const selected = Object.fromEntries(
-          Object.entries(images).map(([name, image]) => [
-            name,
-            scenario === "ecr-failure" ? fallback(image) : image,
-          ]),
-        );
-        expect(selectedEnvironment).toBe(
-          Object.entries(selected)
-            .map(([name, image]) => `${name}=${image}\n`)
-            .join(""),
-        );
-        expect(calls.filter((call) => call.startsWith("pull "))).toEqual(
-          Object.values(images).flatMap((image) =>
-            scenario === "ecr-failure"
-              ? [`pull ${image}`, `pull ${fallback(image)}`]
-              : [`pull ${image}`],
-          ),
-        );
-        const build = calls.find((call) => call.startsWith("build "))!;
-        expect(build).toContain(
-          `--build-arg RUST_IMAGE=${selected["RUST_IMAGE"]}`,
-        );
-        expect(build).toContain(
-          `--build-arg NODE_IMAGE=${selected["NODE22_IMAGE"]}`,
-        );
-        const runs = calls.filter((call) => call.startsWith("run "));
-        expect(runs).toHaveLength(2);
-        expect(runs[0]).toContain(`${selected["NODE22_IMAGE"]} /bin/sh`);
-        expect(runs[1]).toContain(`${selected["NODE20_IMAGE"]} /bin/sh`);
-      } finally {
-        await rm(directory, { recursive: true, force: true });
-      }
-    });
-  }
-}

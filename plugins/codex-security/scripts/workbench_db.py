@@ -131,10 +131,8 @@ from workbench_target import (
     clean_worktree_content_digest,
     copy_directory_excluding,
     copy_git_worktree_files,
-    diff_scope_file_count,
     diff_snapshot_digest,
     directory_content_digest,
-    directory_snapshot_regular_file_count,
     git_command,
     git_output,
     git_revision,
@@ -149,7 +147,6 @@ from workbench_target import (
     restore_directory_junctions,
     scan_target_warning,
     scoped_git_discovery,
-    scoped_regular_file_count,
     worktree_content_digest,
     worktree_content_digest_for_context,
 )
@@ -699,17 +696,6 @@ def scan_target_root(scan_root: str | None, target: Path) -> Path:
     return target_root
 
 
-def scan_scope_file_count(
-    target: Path, paths: list[str], diff_target: dict[str, str] | None
-) -> int | None:
-    if diff_target is not None:
-        return diff_scope_file_count(target, diff_target)
-    return sum(
-        1 if (target / path).is_file() else directory_snapshot_regular_file_count(target / path)
-        for path in paths
-    )
-
-
 def require_working_tree_unchanged(target: Path, diff_target: dict[str, str] | None) -> None:
     if (
         diff_target is not None
@@ -792,7 +778,6 @@ def start_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict
         )
         if diff_target is not None and not target_summary:
             target_summary = diff_target_summary(diff_target)
-        scope_file_count = scan_scope_file_count(target, [scope], diff_target)
         target_identity = scan_target_identity(
             target,
             diff_target,
@@ -862,7 +847,6 @@ def start_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict
             source_scopes=source_scopes,
             target_root=target_root,
             target_summary=target_summary,
-            scope_file_count=scope_file_count,
             timestamp=timestamp,
             model=args.model,
             reasoning_effort=args.reasoning_effort,
@@ -908,7 +892,6 @@ def _start_prompt_driven_scan(
     target_summary = optional_text(args.target_summary, maximum=2400)
     if diff_target is not None and not target_summary:
         target_summary = diff_target_summary(diff_target)
-    scope_file_count = scan_scope_file_count(target, [scope], diff_target)
     diff_identity = scan_diff_identity(diff_target)
     target_identity = scan_target_identity(target, diff_target)
     source_scopes = capture_source_scopes(
@@ -1045,7 +1028,6 @@ def _start_prompt_driven_scan(
                 source_scopes=source_scopes,
                 target_root=target_root,
                 target_summary=target_summary,
-                scope_file_count=scope_file_count,
                 timestamp=timestamp,
                 handoff_status="delivered",
                 model=args.model,
@@ -1422,12 +1404,22 @@ def complete_scan_locked(
     }
     manifest_digest = published_manifest_digest(scan_dir, manifest)
     reported_count = progress.reported_scope_file_count(_WORKBENCH_DB_CONTEXT, scan)
+    finalized_review_json = None
+    if not prepared.was_sealed and "coverageRef" not in manifest["scan"]:
+        finalized_review_json = json.dumps(
+            {"manifestDigest": manifest_digest, "deferred": prepared.coverage["deferred"]},
+            allow_nan=False,
+        )
     if prepare_only:
         connection.execute("BEGIN IMMEDIATE")
         with connection:
             updated = connection.execute(
-                "UPDATE scans SET completion_warnings_json = ? WHERE id = ? AND status = 'running'",
-                (json.dumps(warnings), scan["id"]),
+                """
+                UPDATE scans SET completion_warnings_json = ?,
+                    finalized_review_json = COALESCE(?, finalized_review_json)
+                WHERE id = ? AND status = 'running'
+                """,
+                (json.dumps(warnings), finalized_review_json, scan["id"]),
             )
             if updated.rowcount != 1:
                 raise SystemExit("Only a running scan can be prepared for completion.")
@@ -1523,7 +1515,9 @@ def complete_scan_locked(
             UPDATE scans
             SET status = 'complete', phase = 'reporting', completed_at = ?, updated_at = ?,
                 log_completed_at = ?, seal_manifest_digest = ?, cost_json = ?,
-                completion_warnings_json = ?
+                completion_warnings_json = ?,
+                finalized_review_json = COALESCE(?, finalized_review_json),
+                completed_scope_file_count = ?
             WHERE id = ? AND status = 'running'
             """,
             (
@@ -1533,6 +1527,8 @@ def complete_scan_locked(
                 manifest_digest,
                 cost_json,
                 json.dumps(warnings),
+                finalized_review_json,
+                reported_count,
                 scan["id"],
             ),
         )
@@ -1544,11 +1540,7 @@ def complete_scan_locked(
 
 
 def require_cli_scan_directory(repository: Path, args: argparse.Namespace) -> Path:
-    # Registration uses an empty output, including the replacement created with
-    # the original DACL after archival. Check that ACL before moving any results.
-    scan_dir = require_canonical_scan_directory(
-        Path(args.scan_dir).expanduser(), writable_output=True
-    )
+    scan_dir = require_canonical_scan_directory(Path(args.scan_dir).expanduser())
     if scan_dir == repository or repository in scan_dir.parents or scan_dir in repository.parents:
         raise SystemExit(
             "The scan artifact directory must be outside and not contain the selected target."
@@ -1609,6 +1601,7 @@ def register_cli_scan(
     requested_target = recipe["target"]
     paths = requested_target["paths"]
     recipe.pop("_codexSecurityFileScopes", None)
+    recipe.pop("_codexSecurityHostedScanId", None)
     # Capture host-observed kinds once; resumes and publication use the saved recipe.
     recipe.pop("scopeFilePaths", None)
     if file_paths := [path for path in paths if (repository / path).is_file()]:
@@ -1637,20 +1630,6 @@ def register_cli_scan(
         target_identity,
         paths or ["."],
         diff_target_kind=diff_target["kind"] if diff_target is not None else None,
-    )
-    exclusions = recipe.get("excludePaths", [])
-    scope_file_count = (
-        (
-            diff_scope_file_count(repository, diff_target, exclusions)
-            if diff_target is not None
-            else scoped_regular_file_count(repository, paths or ["."], exclusions)
-        )
-        if exclusions
-        else (
-            scoped_regular_file_count(repository, paths)
-            if mode == "standard" and len(paths) > 1
-            else scan_scope_file_count(repository, paths or ["."], diff_target)
-        )
     )
     require_working_tree_unchanged(repository, diff_target)
     parent_scan_id = (
@@ -1743,7 +1722,6 @@ def register_cli_scan(
                 source_scopes=source_scopes,
                 target_root=scan_dir.parent,
                 target_summary=None,
-                scope_file_count=scope_file_count,
                 timestamp=timestamp,
                 handoff_status="delivered",
                 scan_dir=scan_dir,
@@ -1752,6 +1730,8 @@ def register_cli_scan(
                 launch_kind=launch_kind,
                 hosted=hosted,
             )
+            if hosted and mode == "standard" and launch_kind == "scan":
+                recipe["_codexSecurityHostedScanId"] = scan_id
             connection.execute(
                 "UPDATE scans SET recipe_json = ?, parent_scan_id = ?, user_context = ? WHERE id = ?",
                 (
@@ -1790,23 +1770,14 @@ def register_cli_scan(
         ),
         "scanDir": str(scan_dir),
         "scanId": scan_id,
-        "scopeFileCount": scope_file_count,
+        "scopeFileCount": None,
         "targetId": target_id,
         "targetRevision": scan["target_revision"],
     }
 
 
 def set_scan_thread(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
-    scan = require_scan(connection, args.scan_id)
-    with connection:
-        connection.execute(
-            """UPDATE scans SET continuation_thread_id = ?1, updated_at = ?2,
-               recipe_json = CASE WHEN ?3 IS NULL THEN recipe_json
-                   ELSE json_insert(recipe_json, '$.timeBudgetStartedAt', ?3) END
-               WHERE id = ?4""",
-            (args.thread_id, now(), getattr(args, "time_budget_started_at", None), scan["id"]),
-        )
-    return {"scanId": scan["id"], "threadId": args.thread_id}
+    return handoff.set_scan_thread(connection, require_scan(connection, args.scan_id), args, now())
 
 
 def set_scan_cost_limit(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
@@ -1834,9 +1805,14 @@ def set_scan_cost_limit(connection: sqlite3.Connection, args: argparse.Namespace
     return {"scanId": scan["id"], "maxCostUsd": limit}
 
 
-def coverage_summary_for_history(scan: sqlite3.Row) -> dict[str, Any]:
+def coverage_summary_for_history(
+    scan: sqlite3.Row, *, include_deferred: bool = False
+) -> dict[str, Any]:
     return scan_history.coverage_summary_for_history(
-        _WORKBENCH_DB_CONTEXT, scan, require_canonical_scan_directory
+        _WORKBENCH_DB_CONTEXT,
+        scan,
+        require_canonical_scan_directory,
+        include_deferred=include_deferred,
     )
 
 
@@ -2756,8 +2732,23 @@ def get_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[s
     )
     if result["scan"]["progress"]["status"] != "running":
         scan = require_scan(connection, args.scan_id)
+        include_details = (
+            getattr(args, "include_coverage_details", False) and scan["status"] == "complete"
+        )
+        if include_details:
+            files_total = result["scan"]["progress"]["coverage"]["filesTotal"]
+            if files_total is not None:
+                result["scan"]["sourceFileCountEstimated"] = (
+                    scan["completed_scope_file_count"] != files_total
+                )
         try:
-            result["scan"] = dict(result["scan"], coverage=coverage_summary_for_history(scan))
+            result["scan"] = dict(
+                result["scan"],
+                coverage=coverage_summary_for_history(
+                    scan,
+                    include_deferred=include_details,
+                ),
+            )
         except (OSError, RuntimeError, SystemExit):
             pass  # Historical artifacts may no longer be available or verifiable.
     return result
@@ -3265,7 +3256,7 @@ def artifact_path(scan_dir: Path, file_name: str, *, required: bool) -> Path | N
     return resolved
 
 
-def require_canonical_scan_directory(scan_dir: Path, *, writable_output: bool = False) -> Path:
+def require_canonical_scan_directory(scan_dir: Path) -> Path:
     scan_dir = scan_dir.absolute()
     try:
         metadata = scan_dir.lstat()
@@ -3278,12 +3269,11 @@ def require_canonical_scan_directory(scan_dir: Path, *, writable_output: bool = 
         scan_dir
     ):
         raise SystemExit("Scan directory must be an existing canonical non-symlink directory.")
-    # Re-check ownership and parents so the scan directory cannot be substituted.
     if os.name == "nt":
         from windows_scan_local_files import require_windows_output_path
 
         try:
-            require_windows_output_path(scan_dir, writable_output=writable_output)
+            require_windows_output_path(scan_dir)
         except OSError as exc:
             raise SystemExit(str(exc)) from exc
     else:
@@ -3415,6 +3405,7 @@ def main(*, before_archive: Callable[[], None] | None = None) -> None:
             "recover-scan-results": partial(
                 saved_results.recover_scan_results, _WORKBENCH_DB_CONTEXT
             ),
+            "prepare-scan-draft": partial(handoff.prepare_scan_draft, command_context),
             "write-scan-draft": partial(saved_results.write_scan_draft, _WORKBENCH_DB_CONTEXT),
             "save-scan-artifact": partial(saved_results.save_scan_artifact, _WORKBENCH_DB_CONTEXT),
             "mark-handoff-delivered": partial(handoff.mark_handoff_delivered, command_context),

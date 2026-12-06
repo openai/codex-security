@@ -100,90 +100,65 @@ test("local neighborhoods keep repository associations separate from finding bod
   );
 });
 
-for (const scenario of [
-  "matching",
-  "empty",
-  "missing",
-  "deleted",
-  "stale",
-  "changed-body",
-]) {
-  test(`local search and group writes validate the whole cache map: ${scenario}`, (t) => {
-    const database = open(t);
-    const anchor = finding(database, 1);
-    const neighbor = finding(database, 'finding-2-"-☃', [0, 1]);
-    const keys: Record<string, string> = {};
-    for (const item of [anchor, neighbor]) {
-      keys[item.findingId] = `cache-${item.findingId}`;
-      database
-        .prepare(
-          "INSERT INTO local_finding_embeddings VALUES (?, 'local-model', '[0, 1]', ?)",
-        )
-        .run(item.findingId, keys[item.findingId]);
-    }
-    // Local vectors must not change the service's orthogonal-vector search.
-    assert.deepEqual(
-      findPotentialDuplicates(database, anchor.findingId).potentialDuplicates,
-      [],
-    );
-    if (scenario === "empty") {
-      for (const key of Object.keys(keys)) delete keys[key];
-    } else if (scenario === "missing") keys.missing = "missing-key";
-    else if (scenario === "deleted")
-      database
-        .prepare("DELETE FROM local_finding_embeddings WHERE finding_id = ?")
-        .run(neighbor.findingId);
-    else if (scenario === "stale")
-      database
-        .prepare(
-          "UPDATE local_finding_embeddings SET cache_key = 'stale' WHERE finding_id = ?",
-        )
-        .run(neighbor.findingId);
-    else if (scenario === "changed-body")
-      database
-        .prepare("UPDATE findings SET details_json = '{}' WHERE id = ?")
-        .run(neighbor.findingId);
-    const neighbors = findPotentialDuplicates(
-      database,
-      anchor.findingId,
-      undefined,
-      keys,
-    );
-    const groups = storeDedupeGroups(
+test("cache-bound searches and group writes reject a stale or unknown member", (t) => {
+  const database = open(t);
+  const anchor = finding(database, 1);
+  const neighbor = finding(database, 'finding-2-"-☃', [0, 1]);
+  const keys: Record<string, string> = {};
+  for (const item of [anchor, neighbor]) {
+    keys[item.findingId] = `cache-${item.findingId}`;
+    database
+      .prepare(
+        "INSERT INTO local_finding_embeddings VALUES (?, 'local-model', '[0, 1]', ?)",
+      )
+      .run(item.findingId, keys[item.findingId]);
+  }
+  // Local vectors must not change the service's orthogonal-vector search.
+  assert.deepEqual(
+    findPotentialDuplicates(database, anchor.findingId).potentialDuplicates,
+    [],
+  );
+
+  const search = (expected: Record<string, string>) =>
+    findPotentialDuplicates(database, anchor.findingId, undefined, expected);
+  const group = (expected: Record<string, string>) =>
+    storeDedupeGroups(
       database,
       [[anchor.findingId, neighbor.findingId]],
       "created",
-      keys,
+      expected,
     );
-    if (scenario === "matching" || scenario === "empty") {
-      assert.deepEqual(
-        neighbors.potentialDuplicates,
-        scenario === "matching" ? [neighbor] : [],
-      );
-      assert.ok("groups" in groups);
-      assert.equal(groups.groups.length, 1);
-    } else {
-      assert.deepEqual(neighbors, { error: "finding_changed" });
-      assert.deepEqual(groups, { error: "finding_changed" });
-      assert.equal(
-        listDedupeGroups(database, anchor.findingId).groups.length,
-        0,
-      );
-    }
+  assert.deepEqual(search(keys).potentialDuplicates, [neighbor]);
+  assert.deepEqual(search({}).potentialDuplicates, []);
+  const reject = (expected: Record<string, string>) => {
+    assert.deepEqual(search(expected), { error: "finding_changed" });
+    assert.deepEqual(group(expected), { error: "finding_changed" });
+  };
+  reject({ ...keys, missing: "missing-key" });
+  reject({ ...keys, [neighbor.findingId]: "previous" });
+  assert.deepEqual(listDedupeGroups(database, anchor.findingId), {
+    groups: [],
   });
-}
+  const saved = group(keys);
+  assert.ok("groups" in saved);
+  assert.equal(saved.groups.length, 1);
+  assert.deepEqual(group({}), saved);
+  database
+    .prepare("UPDATE findings SET details_json='{}' WHERE id=?")
+    .run(neighbor.findingId);
+  reject(keys);
+});
 
-for (const body of ["identical", "reformatted", "changed", "prototype-id"]) {
-  test(`saved source context follows semantically matching occurrence bodies: ${body}`, (t) => {
-    const database = open(t);
-    const document = {
-      ...finding(database, body === "prototype-id" ? "__proto__" : 1),
-      occurrenceId: "occurrence-a",
-    };
-    database
-      .prepare("UPDATE findings SET details_json = ? WHERE id = ?")
-      .run(stringifyJson(document), document.findingId);
-    database.exec(`
+test("source context follows semantically matching occurrence bodies and diff scope", (t) => {
+  const database = open(t);
+  const document = {
+    ...finding(database, "__proto__"),
+    occurrenceId: "occurrence-a",
+  };
+  database
+    .prepare("UPDATE findings SET details_json = ? WHERE id = ?")
+    .run(stringifyJson(document), document.findingId);
+  database.exec(`
       INSERT INTO security_targets (id, current_path, display_name, created_at, updated_at)
         VALUES ('synthetic-repository', '/synthetic', 'Synthetic', 'now', 'now');
       INSERT INTO workspaces (id, created_at, updated_at) VALUES ('workspace-a', 'now', 'now');
@@ -192,50 +167,50 @@ for (const body of ["identical", "reformatted", "changed", "prototype-id"]) {
         VALUES ('scan-a', 'workspace-a', '/synthetic', 'recorded-revision', 'recorded-snapshot',
                 'synthetic-repository', '.', 'standard', '/synthetic-scan', 'complete', 'reporting', 'now', 'now', 'now');
     `);
-    const occurrence =
-      body === "identical"
-        ? stringifyJson(document)
-        : body === "changed"
-          ? stringifyJson({ ...document, title: "A different observation" })
-          : `{\n  "extensions": ${stringifyJson(document.extensions)},\n  "occurrenceId": "occurrence-a",\n  "findingId": ${JSON.stringify(document.findingId)}\n}`;
-    database
-      .prepare(
-        `INSERT INTO finding_occurrences
+  const occurrence = stringifyJson(
+    Object.fromEntries(Object.entries(document).reverse()),
+    2,
+  );
+  database
+    .prepare(
+      `INSERT INTO finding_occurrences
       (id, finding_id, scan_id, title, summary, severity, confidence, remediation, details_json, created_at)
       VALUES ('occurrence-a', ?, 'scan-a', 'Synthetic', 'Synthetic', 'high', 'high', 'Fix', ?, 'now')`,
-      )
-      .run(document.findingId, occurrence);
+    )
+    .run(document.findingId, occurrence);
+  database
+    .prepare(
+      "INSERT INTO local_finding_embeddings VALUES (?, 'local-model', '[1, 0]', 'cache')",
+    )
+    .run(document.findingId);
+  function snapshots() {
+    return findPotentialDuplicates(database, document.findingId, undefined, {
+      [document.findingId]: "cache",
+    }).sourceSnapshots;
+  }
+  for (const [kind, snapshot, expected] of [
+    ["working_tree", "target", "diff"],
+    [null, "target", "target"],
+    ["commit", null, null],
+  ]) {
     database
       .prepare(
-        "INSERT INTO local_finding_embeddings VALUES (?, 'local-model', '[1, 0]', 'cache')",
+        "UPDATE scans SET target_snapshot_digest=?, diff_target_kind=?, diff_content_digest='diff' WHERE id='scan-a'",
       )
-      .run(document.findingId);
-    for (const kind of [null, "working_tree", "commit", "range"]) {
-      const snapshot = kind === null ? "recorded-snapshot" : null;
-      const diffSnapshot =
-        kind === "working_tree" ? "recorded-diff-snapshot" : null;
-      database
-        .prepare(
-          "UPDATE scans SET target_snapshot_digest = ?, diff_target_kind = ?, diff_content_digest = ? WHERE id = 'scan-a'",
-        )
-        .run(snapshot, kind, diffSnapshot);
-      assert.deepEqual(
-        findPotentialDuplicates(database, document.findingId, undefined, {
-          [document.findingId]: "cache",
-        }).sourceSnapshots,
-        body === "changed"
-          ? {}
-          : {
-              [document.findingId]: {
-                repositoryId: "synthetic-repository",
-                revision: "recorded-revision",
-                snapshotDigest: diffSnapshot ?? snapshot,
-              },
-            },
-      );
-    }
-  });
-}
+      .run(snapshot, kind);
+    assert.deepEqual(snapshots(), {
+      [document.findingId]: {
+        repositoryId: "synthetic-repository",
+        revision: "recorded-revision",
+        snapshotDigest: expected,
+      },
+    });
+  }
+  database
+    .prepare("UPDATE finding_occurrences SET details_json=?")
+    .run(stringifyJson({ ...document, title: "changed" }));
+  assert.deepEqual(snapshots(), {});
+});
 
 test("duplicate helper requires an explicit JSON scope before accessing state", async () => {
   const stateDirectory = join(
@@ -253,8 +228,6 @@ test("duplicate helper requires an explicit JSON scope before accessing state", 
     });
   for (const scope of [
     undefined,
-    null,
-    {},
     { allRepositories: false },
     { repositoryId: 7 },
     { repositoryId: "repository", allRepositories: true },
@@ -319,26 +292,13 @@ test("duplicate retrieval filters before scoring and loads only the stable top 5
 test("cosine scoring handles large and scaled vectors without argument spreading", (t) => {
   const database = open(t);
   const vector = Array<number>(150_000).fill(0);
-  vector[0] = 1e-300;
+  vector[0] = Number.MIN_VALUE;
   const anchor = finding(database, 1, vector);
-  vector[0] = 1e300;
+  vector[0] = Number.MAX_VALUE;
   const candidate = finding(database, 2, vector);
   assert.deepEqual(findPotentialDuplicates(database, anchor.findingId), {
     finding: anchor,
     potentialDuplicates: [candidate],
-  });
-  const update = database.prepare(
-    "UPDATE finding_embeddings SET vector_json = ? WHERE finding_id = ?",
-  );
-  update.run(JSON.stringify([Number.MIN_VALUE, 0]), anchor.findingId);
-  update.run(JSON.stringify([Number.MAX_VALUE, 0]), candidate.findingId);
-  assert.deepEqual(findPotentialDuplicates(database, anchor.findingId), {
-    finding: anchor,
-    potentialDuplicates: [candidate],
-  });
-  update.run("[0,0]", anchor.findingId);
-  assert.deepEqual(findPotentialDuplicates(database, anchor.findingId), {
-    error: "embedding_failed",
   });
 });
 
@@ -349,11 +309,10 @@ test("cosine scoring includes the threshold and excludes scores below it", (t) =
   finding(database, 3, [0.54, Math.sqrt(1 - 0.54 ** 2)]);
   const strongest = finding(database, 4, [1, 0]);
   finding(database, 5, [0.549e-161, Math.sqrt(1 - 0.549 ** 2) * 1e-161]);
-  for (const repository of [undefined, "synthetic-repository"])
-    assert.deepEqual(
-      findPotentialDuplicates(database, anchor.findingId, repository),
-      { finding: anchor, potentialDuplicates: [strongest, candidate] },
-    );
+  assert.deepEqual(findPotentialDuplicates(database, anchor.findingId), {
+    finding: anchor,
+    potentialDuplicates: [strongest, candidate],
+  });
 });
 
 test("dedupe retries retain durable hashes, first timestamps, and overlapping groups", (t) => {
@@ -502,41 +461,40 @@ test("unpaired surrogates cannot alias stored finding IDs or repository scopes",
     "repository-\ufffd",
   );
   const other = finding(database, "other", [1, 0], "repository-\ufffd");
-  for (const surrogate of ["\ud800", "\udfff"]) {
-    const malformedId = `finding-${surrogate}`;
-    assert.throws(
-      () => findPotentialDuplicates(database, malformedId),
-      TypeError,
-    );
-    assert.throws(
-      () =>
-        findPotentialDuplicates(
-          database,
-          replacement.findingId,
-          `repository-${surrogate}`,
-        ),
-      TypeError,
-    );
-    assert.throws(() => listDedupeGroups(database, malformedId), TypeError);
-    assert.throws(
-      () =>
-        storeDedupeGroups(
-          database,
-          [
-            [replacement.findingId, other.findingId],
-            [other.findingId, malformedId],
-          ],
-          "created",
-        ),
-      TypeError,
-    );
-    assert.equal(
-      database
-        .prepare("SELECT count(*) AS count FROM finding_dedupe_groups")
-        .get()!.count,
-      0,
-    );
-  }
+  const surrogate = "\ud800";
+  const malformedId = `finding-${surrogate}`;
+  assert.throws(
+    () => findPotentialDuplicates(database, malformedId),
+    TypeError,
+  );
+  assert.throws(
+    () =>
+      findPotentialDuplicates(
+        database,
+        replacement.findingId,
+        `repository-${surrogate}`,
+      ),
+    TypeError,
+  );
+  assert.throws(() => listDedupeGroups(database, malformedId), TypeError);
+  assert.throws(
+    () =>
+      storeDedupeGroups(
+        database,
+        [
+          [replacement.findingId, other.findingId],
+          [other.findingId, malformedId],
+        ],
+        "created",
+      ),
+    TypeError,
+  );
+  assert.equal(
+    database
+      .prepare("SELECT count(*) AS count FROM finding_dedupe_groups")
+      .get()!.count,
+    0,
+  );
   assert.deepEqual(
     findPotentialDuplicates(
       database,

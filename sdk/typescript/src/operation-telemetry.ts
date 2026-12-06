@@ -45,7 +45,8 @@ export interface OperationTelemetryEvent {
     | "policy"
     | "verify-fix"
     | "assess-patch-risk"
-    | "exploitability check";
+    | "exploitability"
+    | "exploitability check"; // Older local journals.
   surface: "cli" | "sdk";
   packageVersion: string;
   mode?: "standard" | "deep";
