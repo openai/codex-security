@@ -207,28 +207,36 @@ export class TokenUsageSum {
   }
 
   add(value: unknown) {
-    const next = this.read(value);
     const previous = this.#total;
-    if (previous === "overflow" || next === null) return null;
-    const usage =
-      previous === null
-        ? next
-        : tokenUsage({
-            input_tokens: previous.input_tokens + next.input_tokens,
-            cached_input_tokens:
-              previous.cached_input_tokens + next.cached_input_tokens,
-            cache_write_input_tokens:
-              previous.cache_write_input_tokens + next.cache_write_input_tokens,
-            ...(previous.cache_write_input_tokens_reported === false ||
-            next.cache_write_input_tokens_reported === false
-              ? { cache_write_input_tokens_reported: false }
-              : {}),
-            output_tokens: previous.output_tokens + next.output_tokens,
-            reasoning_output_tokens:
-              previous.reasoning_output_tokens + next.reasoning_output_tokens,
-          });
-    this.#total = usage ?? "overflow";
-    return usage;
+    if (previous === "overflow") return null;
+    const next = this.read(value);
+    if (next === null) return null;
+    if (previous === null) {
+      this.#total = next;
+      return next;
+    }
+    // Both receipts are normalized. Every component is bounded by the total.
+    const total = previous.total_tokens + next.total_tokens;
+    if (!Number.isSafeInteger(total)) {
+      this.#total = "overflow";
+      return null;
+    }
+    this.#total = {
+      input_tokens: previous.input_tokens + next.input_tokens,
+      cached_input_tokens:
+        previous.cached_input_tokens + next.cached_input_tokens,
+      cache_write_input_tokens:
+        previous.cache_write_input_tokens + next.cache_write_input_tokens,
+      ...(previous.cache_write_input_tokens_reported === false ||
+      next.cache_write_input_tokens_reported === false
+        ? { cache_write_input_tokens_reported: false }
+        : {}),
+      output_tokens: previous.output_tokens + next.output_tokens,
+      reasoning_output_tokens:
+        previous.reasoning_output_tokens + next.reasoning_output_tokens,
+      total_tokens: total,
+    };
+    return this.#total;
   }
 }
 
