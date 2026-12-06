@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import http from "node:http";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 
 export const summaryCve = "CVE-2099-1001";
@@ -15,6 +15,19 @@ export const precondition =
   "A caller can send an empty array of samples to the long-lived summary service.";
 export const sha256 = (bytes) =>
   createHash("sha256").update(bytes).digest("hex");
+export function canonical(value) {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.keys(value)
+        .sort()
+        .map((key) => [key, canonical(value[key])]),
+    );
+  }
+  return value;
+}
+
+export const evidenceHash = (value) => sha256(JSON.stringify(canonical(value)));
 export const jsonFile = (file, value) =>
   writeFile(file, JSON.stringify(value, null, 2) + "\n", { flag: "wx" });
 export function git(repo, ...args) {
@@ -203,36 +216,20 @@ async function packet(root, repo, capture, variant) {
     affectedVersions: ["<0.2.1"],
     preconditions: [precondition],
   };
-  const binding = {
-    package: "sample-summary",
-    version: capture.version,
-    frameIndices: [0],
-    provenance:
-      "The running service's loaded module and package manifest were checked against the clean Git tree.",
-  };
-  if (variant !== "unbound") binding.sourceSha = capture.sourceSha;
-  const scope = {
-    service: "summary",
-    environment: "loopback",
-    window: {
-      start: new Date(Date.parse(capture.observedAt) - 1000).toISOString(),
-      end: new Date(Date.parse(capture.observedAt) + 1000).toISOString(),
-    },
-  };
+  const [sum, ...callers] = capture.frames;
+  const frame = { ...sum };
+  if (variant !== "missing-version") {
+    frame.package = {
+      name: "sample-summary",
+      version: capture.version,
+      provenance: "The running service's loaded module and package manifest.",
+    };
+    if (variant !== "unbound") frame.sourceRevision = capture.sourceSha;
+  }
   const observation = {
-    id: "sample",
-    stackHash: capture.stackHash,
     observedAt: capture.observedAt,
-    provenance: {
-      source:
-        "V8 breakpoint in sum during an anonymous HTTP POST /summary on loopback.",
-    },
-    framesTruncated: false,
-    frames: capture.frames,
-    sourceIndex,
-    sinkIndex: 0,
-    sinkIds: ["sum"],
-    ...(variant === "missing-version" ? {} : { bindings: [binding] }),
+    labels: { service: "summary", environment: "loopback" },
+    frames: [frame, ...callers],
   };
   const advisory = {
     url: "https://example.invalid/advisories/sample-summary",
@@ -240,36 +237,33 @@ async function packet(root, repo, capture, variant) {
     summary:
       "Synthetic advisory. Before 0.2.1, the sample-summary sum function throws on an empty sample list. An unhandled exception can terminate a long-lived server.",
   };
-  const target = { repository: "example/summary", sha: capture.sourceSha };
+  const detail = {
+    id: summaryCve,
+    url: advisory.url,
+    body: advisory.summary,
+    affected: [
+      {
+        package: { ecosystem: "npm", name: sink.package },
+        versions: ["0.2.0"],
+      },
+    ],
+  };
   const docs = {
-    sources: { format: "codex-security.stack-sources/v1", sources: [source] },
+    sources: { format: "codex-security.sources/v2", sources: [source] },
     sinks: {
-      format: "codex-security.stack-sinks/v1",
+      format: "codex-security.sinks/v2",
       cve: summaryCve,
       advisory,
+      advisoryDetails: [detail],
       sinks: [sink],
     },
     stacks: {
-      format: "codex-security.sampled-stacks/v1",
-      target,
-      origin: { source: "example-summary-observer", revision: "1" },
-      frameOrder: "leaf_first",
-      queries: [
+      format: "codex-security.stacks/v2",
+      captures: [
         {
-          id: "request",
-          scope,
-          selectors: {
-            sources: source.runtime_selectors,
-            sinks: sink.runtime_selectors,
-          },
-          groups: [
-            {
-              id: "service",
-              status: "observed",
-              truncated: false,
-              observations: [observation],
-            },
-          ],
+          origin:
+            "V8 breakpoint in sum during an anonymous HTTP POST /summary on loopback.",
+          stacks: [observation],
         },
       ],
     },
@@ -280,39 +274,36 @@ async function packet(root, repo, capture, variant) {
 }
 
 async function readPacket(repo, input, variant) {
-  const files = {},
-    docs = {};
-  for (const role of ["sources", "sinks", "stacks"]) {
-    const bytes = await readFile(join(input, role + ".json"));
-    files[role] = { sha256: sha256(bytes), byteLength: bytes.byteLength };
-    docs[role] = JSON.parse(bytes);
-  }
-  const {
-    target,
-    queries: [query],
-  } = docs.stacks;
-  const {
-    scope,
-    groups: [
-      {
-        observations: [observation],
-      },
-    ],
-  } = query;
+  const docs = {};
+  for (const role of ["sources", "sinks", "stacks"])
+    docs[role] = JSON.parse(
+      await readFile(join(input, role + ".json"), "utf8"),
+    );
   assert.equal(
-    target.sha,
-    git(repo, "rev-parse", "HEAD"),
-    "recording matches regenerated fixture commit",
+    docs.stacks.format,
+    "codex-security.stacks/v2",
+    "Regenerate saved captures with the behavior command.",
   );
+  const [observation] = docs.stacks.captures[0].stacks;
+  const target = {
+    repository: basename(repo),
+    sha: git(repo, "rev-parse", "HEAD"),
+  };
+  if (variant === "positive" || variant === "fixed") {
+    assert.equal(
+      observation.frames[0].sourceRevision,
+      target.sha,
+      "recording matches regenerated fixture commit",
+    );
+  }
   return {
     repo,
     input,
-    files,
     docs,
     variant,
     observation,
     target,
-    scope,
+    scope: observation.labels,
     advisory: docs.sinks.advisory,
   };
 }
