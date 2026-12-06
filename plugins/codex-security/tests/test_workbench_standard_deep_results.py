@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import shutil
-import sqlite3
 import subprocess
 import sys
 import uuid
@@ -47,6 +46,7 @@ from workbench_test_support import (
     seed_legacy_reducer,
     select_checkpoint,
     upsert_deep_worker,
+    workbench_transaction,
     worker_paths,
     workspace_command,
     write_checkpoint,
@@ -55,6 +55,7 @@ from workbench_test_support import (
     write_draft_checkpoint,
     write_frozen_source,
     write_result_draft,
+    write_selected_checkpoint,
 )
 
 scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
@@ -106,7 +107,7 @@ def test_stopped_deep_scan_ignores_late_worker_checkpoints_without_reducer(
     select_checkpoint(result_path.parent, head)
     # The latest incomplete attempt need not be parseable for a saved checkpoint to survive.
     result_path.write_text("{incomplete")
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         connection.execute(
             "UPDATE deep_scan_workers SET status = 'running' WHERE id = ?", (worker_id,)
         )
@@ -218,7 +219,7 @@ def test_stopped_model_selection_survives_publication_retry(
                 "--thread-id",
                 "standard-worker-thread",
             )
-        with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+        with workbench_transaction(state_dir) as connection:
             assert json.loads(retained_source_json(connection, scan_id)) == frozen
 
     checkpoint["threatModel"] = {"summary": "The later worker model."}
@@ -267,7 +268,7 @@ def test_scan_reads_require_explicit_late_result_recovery(accepted_scan) -> None
     manifest_path = scan_dir / "scan-manifest.json"
     published_after_checkpoint = late_path.stat().st_mtime_ns + 1_000_000
     os.utime(manifest_path, ns=(published_after_checkpoint, published_after_checkpoint))
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         workspace_id = connection.execute(
             "SELECT workspace_id FROM scans WHERE id = ?", (scan_id,)
         ).fetchone()[0]
@@ -313,7 +314,7 @@ def test_explicit_recovery_preserves_unfrozen_parent_with_late_checkpoint(
         "Worker stopped.",
         before_freeze=True,
     )
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         assert retained_source_json(connection, scan_id) is None
 
     late_finding = new_finding("Late")
@@ -335,7 +336,7 @@ def install_sealed_parent(tmp_path, state_dir, scan_dir, scan_id, target, *, emp
         document["scan"]["preservedSources"] = {}
         path.write_text(json.dumps(document))
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         connection.execute(
             "UPDATE scans SET seal_manifest_digest=? WHERE id=?", ("sha256:" + digest, scan_id)
         )
@@ -417,7 +418,7 @@ def test_explicit_recovery_retries_frozen_parent_after_write_failure(
     result_path.write_text(json.dumps(late))
     interrupt_stop(state_dir, codex_home, scan_id, "fail-deep-scan", "--message", "Worker stopped.")
     assert (scan_dir / "scan-manifest.json").read_bytes() == parent_manifest
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         seal_digest, frozen_before = connection.execute(
             "SELECT seal_manifest_digest, retained_source_digests_json FROM scans WHERE id = ?",
             (scan_id,),
@@ -453,7 +454,7 @@ def test_unsealed_manifest_without_saved_results_does_not_offer_recovery(
 ) -> None:
     state_dir, _, _, scan_dir, scan_id = deep_scan_fixture(tmp_path)
     (scan_dir / "scan-manifest.json").write_text(json.dumps({"scan": {"status": "failed"}}))
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         connection.execute(
             "UPDATE scans SET status = 'failed', failure_message = 'Worker stopped.' WHERE id = ?",
             (scan_id,),
@@ -517,7 +518,7 @@ def test_stopped_recovery_accepts_trailing_slash_scope(accepted_scan) -> None:
     )
     write_checkpoint(result_path.parent / "checkpoints", checkpoint)
     result_path.write_text("{incomplete")
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         connection.execute("UPDATE scans SET scope = 'src/' WHERE id = ?", (scan_id,))
 
     fail_deep_scan(state_dir, codex_home, scan_id)
@@ -583,7 +584,7 @@ def test_canceled_scan_retries_failed_publication_from_frozen_sources(
     checkpoint = saved_draft(scan_id, findings=[finding])
     write_checkpoint(result_path.parent / "checkpoints", checkpoint)
     result_path.write_text("{incomplete")
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         connection.execute(
             "UPDATE deep_scan_workers SET status = 'running' WHERE id = ?", (worker_id,)
         )
@@ -591,7 +592,7 @@ def test_canceled_scan_retries_failed_publication_from_frozen_sources(
     interrupt_stop(
         state_dir, codex_home, scan_id, "cancel-scan", "--thread-id", "standard-worker-thread"
     )
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         row = connection.execute(
             "SELECT retained_source_digests_json, completion_warnings_json FROM scans WHERE id = ?",
             (scan_id,),
@@ -614,7 +615,7 @@ def test_canceled_scan_retries_failed_publication_from_frozen_sources(
         "Raise if the service becomes internet-reachable."
     )
     assert manifest(scan_dir)["status"] == "canceled"
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         warnings = json.loads(
             connection.execute(
                 "SELECT completion_warnings_json FROM scans WHERE id = ?", (scan_id,)
@@ -659,7 +660,7 @@ def test_existing_non_canceled_output_recovers_structured_publication_failure(
         )["deepScan"]
         assert after_race["error"] == original
 
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         connection.execute(
             "UPDATE deep_scan_runs SET publication_error_message = ? WHERE scan_id = ?",
             (publication, scan_id),
@@ -675,7 +676,7 @@ def test_existing_non_canceled_output_recovers_structured_publication_failure(
         state_dir, scan_id, "standard-worker-thread", environment=environment
     )["deepScan"]
     assert recovered["error"] == original
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         assert (
             connection.execute(
                 "SELECT publication_error_message FROM deep_scan_runs WHERE scan_id = ?",
@@ -698,7 +699,7 @@ def test_canceled_scan_reports_noop_coordinator_publication(interrupt_stop, acce
         "standard-worker-thread",
         before_freeze=True,
     )
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         assert retained_source_json(connection, scan_id) is None
 
     preserved = preserve_scan_results(
@@ -739,7 +740,7 @@ def test_stopped_scan_reseals_prepared_completion(
             ).hexdigest()
         }
         manifest_path.write_text(json.dumps(manifest))
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         connection.execute(
             "UPDATE deep_scan_runs SET status = 'succeeded', phase = 'terminal', "
             "terminal_reason = 'saturated', manifest_path = ?, completed_at = updated_at "
@@ -803,7 +804,7 @@ def test_legacy_parent_is_captured_when_retrying_a_failed_terminal_publication(
     for artifact in legacy["scan"]["artifacts"]:
         artifact["sha256"] = hashlib.sha256((scan_dir / artifact["path"]).read_bytes()).hexdigest()
     (scan_dir / "scan-manifest.json").write_text(json.dumps(legacy))
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
+    with workbench_transaction(state) as connection:
         connection.execute(
             "UPDATE scans SET seal_manifest_digest=NULL, retained_source_digests_json=NULL WHERE id=?",
             (scan_id,),
@@ -887,12 +888,12 @@ def sealed_files(scan_dir):
 
 
 def stored_sources(state, scan_id):
-    with sqlite3.connect(state / "workbench.sqlite3") as db:
+    with workbench_transaction(state) as db:
         return json.loads(retained_source_json(db, scan_id))
 
 
 def restore_plain_source_map(state, scan_id, sources):
-    with sqlite3.connect(state / "workbench.sqlite3") as db:
+    with workbench_transaction(state) as db:
         db.execute(
             "UPDATE scans SET retained_source_digests_json=? WHERE id=?",
             (json.dumps(sources), scan_id),
@@ -900,7 +901,7 @@ def restore_plain_source_map(state, scan_id, sources):
 
 
 def assert_seal_matches_manifest(state, scan_id, scan_dir):
-    with sqlite3.connect(state / "workbench.sqlite3") as db:
+    with workbench_transaction(state) as db:
         digest = db.execute(
             "SELECT seal_manifest_digest FROM scans WHERE id=?", (scan_id,)
         ).fetchone()[0]
@@ -1189,16 +1190,16 @@ def test_stopped_rejection_recovers_malformed_parent_surfaces(
     malformed_coverage["surfaces"] = None
     (scan_dir / "coverage.json").write_text(json.dumps(malformed_coverage))
     if tied_head:
-        parent_checkpoint = write_checkpoint(
-            scan_dir / "checkpoints",
+        write_selected_checkpoint(
+            scan_dir,
             {
                 "scanId": scan_id,
                 "complete": True,
                 "findings": [finding],
                 "coverage": {**malformed_coverage, "surfaces": []},
             },
+            head_mtime_ns=200,
         )
-        select_checkpoint(scan_dir, parent_checkpoint, mtime_ns=200)
         os.utime(scan_dir / "coverage.json", ns=(200, 200))
     current = json.loads(result_path.read_text())
     checkpoint = copy.deepcopy(current)
@@ -1248,7 +1249,7 @@ def test_stopped_findings_cannot_enter_remediation(accepted_scan) -> None:
         ("cancel-finding-remediation-request",),
         ("set-finding-remediation", "--expected-version", "1", "--state", "failed"),
     )
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         for command in commands:
             blocked = run_workbench(
                 state_dir,
@@ -1407,7 +1408,7 @@ def test_canceled_reducer_checkpoint_supersedes_discovery_result(accepted_scan, 
         output.mkdir(parents=True)
     (output / "result.json").write_text(json.dumps(reduced))
     write_checkpoint(output / "checkpoints", reduced)
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         connection.execute(
             "UPDATE deep_scan_workers SET status = 'canceled', completed_at = ? WHERE id = ?",
             (datetime.now(timezone.utc).isoformat(), reducer_id),
@@ -1459,7 +1460,7 @@ def test_stopped_scan_recovers_latest_numbered_iteration_after_upgrade(tmp_path:
         "--consecutive-errors",
         "0",
     )
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         connection.execute(
             "UPDATE deep_scan_workers SET completed_at = ? WHERE scan_id = ? AND kind = 'dedup'",
             ("2026-10-27T00:00:00Z", scan_id),
@@ -1490,7 +1491,7 @@ def test_recovery_selects_strongest_same_finding_checkpoint(accepted_scan) -> No
             json.dumps(saved_draft(scan_id, findings=[finding]))
         )
     result_path.write_text("{incomplete")
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         connection.execute(
             "UPDATE deep_scan_workers SET status = 'running' WHERE id = ?", (worker_id,)
         )
@@ -1785,7 +1786,7 @@ def test_standard_worker_deadline_can_finish_without_any_completed_worker(
     ]
     coverage_path.write_text(json.dumps(coverage))
     manifest_path = scan_dir / "scan-manifest.json"
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         connection.execute(
             "UPDATE deep_scan_runs SET created_at = ? WHERE scan_id = ?",
             ((datetime.now(timezone.utc) - timedelta(hours=97)).isoformat(), scan_id),
@@ -1820,7 +1821,7 @@ def test_budget_exhaustion_preserves_validated_standard_results_without_candidat
     rejected = finish_deep_scan(*finish_args, environment=env, check=False)
     assert rejected["returncode"] != 0
     assert "Canonical parent findings.json must be an existing path" in rejected["stderr"]
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as db:
+    with workbench_transaction(state_dir) as db:
         assert db.execute(
             "SELECT status, manifest_path FROM deep_scan_runs WHERE scan_id=?", (scan_id,)
         ).fetchone() == ("running", None)
@@ -2580,8 +2581,7 @@ def test_worker_head_candidate_outcome_respects_newer_pending(
     terminal["coverage"]["surfaces"] = [
         review_surface("outcome", "API", "rejected", candidate_id="review")
     ]
-    selected = write_checkpoint(output / "checkpoints", terminal, mtime_ns=150)
-    select_checkpoint(output, selected, mtime_ns=300)
+    write_selected_checkpoint(output, terminal, mtime_ns=150, head_mtime_ns=300)
     workers = [saved_discovery_worker(output, "worker", 1)]
     first = replayed_review(tmp_path, REVIEW_SCAN, workers)
     assert (candidate in first[2]["deferred"]) is (pending_time >= 300)
@@ -2691,8 +2691,7 @@ def test_selected_candidate_outcome_keeps_its_evidence(
         other_finding["extensions"]["candidateId"] = "other-candidate"
         other_finding["identity"]["anchor"] = "another-entry-point"
         terminal["findings"] = [finding, other_finding]
-    selected = write_checkpoint(output / "checkpoints", terminal, mtime_ns=300)
-    select_checkpoint(output, selected, mtime_ns=300)
+    write_selected_checkpoint(output, terminal, mtime_ns=300, head_mtime_ns=300)
     workers = [saved_discovery_worker(output, "worker", 1)]
     if not stopped:
         parent = copy.deepcopy(closed)

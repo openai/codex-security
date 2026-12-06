@@ -524,9 +524,13 @@ describe("CLI", () => {
     );
   });
 
-  test.each([1, 65536])(
-    "terminates the exporter after a write fails with high water mark %i",
-    async (highWaterMark) => {
+  test.each([
+    ["success", 1],
+    ["failure", 1],
+    ["failure", 65536],
+  ] as const)(
+    "forwards a live export through write %s with high water mark %i",
+    async (outcome, highWaterMark) => {
       const pluginRoot = await temporaryDirectory();
       const scripts = join(pluginRoot, "scripts");
       const pidFile = join(pluginRoot, "pid");
@@ -536,22 +540,40 @@ describe("CLI", () => {
         `import os, sys, time
 with open(sys.argv[1], "w") as f:
     f.write(str(os.getpid()))
-print("small export", flush=True)
-time.sleep(30)
+sys.stdout.buffer.write(b"A")
+sys.stdout.buffer.flush()
+deadline = time.monotonic() + 5
+while not os.path.exists(sys.argv[1] + ".received"):
+    if time.monotonic() > deadline:
+        open(sys.argv[1] + ".expired", "w").close()
+        sys.exit("The destination never received the first byte")
+    time.sleep(0.01)
+sys.stdout.buffer.write(b"B")
 `,
       );
       const error = new Error("destination closed");
+      let received = "";
       const output = new Writable({
         highWaterMark,
-        write(_chunk, _encoding, cb) {
-          setImmediate(() => cb(error));
+        write(chunk, _encoding, cb) {
+          received += chunk.toString();
+          if (outcome === "failure") setImmediate(() => cb(error));
+          else if (received === "A") {
+            writeFile(pidFile + ".received", "").then(() => cb(), cb);
+          } else cb();
         },
       });
       try {
-        await expect(
-          runArtifactHelper([pidFile], { output, pluginRoot }),
-        ).rejects.toThrow(error.message);
+        const pending = runArtifactHelper([pidFile], { output, pluginRoot });
+        if (outcome === "failure") {
+          await expect(pending).rejects.toThrow(error.message);
+          expect(received).toBe("A");
+        } else {
+          await pending;
+          expect(received).toBe("AB");
+        }
         await waitForExit(Number(await readFile(pidFile, "utf8")));
+        expect(await Bun.file(pidFile + ".expired").exists()).toBe(false);
       } finally {
         output.destroy();
       }

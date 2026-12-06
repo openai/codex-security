@@ -9,6 +9,7 @@ import subprocess
 import sys
 import uuid
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,30 @@ from workbench_test_support import (
     write_completed_contract,
     write_remediation_patch,
 )
+
+
+@pytest.mark.parametrize("column", ["pending_action_claimed_at", "pending_action_delivered_at"])
+def test_resend_compares_lease_timestamps_by_instant(pending_generation, column):
+    attempt = pending_generation
+    attempt.args.action_token = str(uuid.uuid4())
+    resend = attempt.api["claim_finding_remediation_resend"]
+
+    def set_timestamp(instant, offset):
+        value = instant.astimezone(timezone(timedelta(hours=offset))).isoformat()
+        with attempt.connection:
+            attempt.connection.execute(
+                f"UPDATE finding_remediation_attempts SET {column} = ? WHERE request_id = ?",
+                (value, attempt.args.request_id),
+            )
+
+    now = datetime.now(timezone.utc)
+    set_timestamp(now, -8)
+    with pytest.raises(SystemExit, match="lease"):
+        resend(attempt.connection, attempt.args)
+
+    set_timestamp(now - timedelta(hours=1), 8)
+    scan = resend(attempt.connection, attempt.args)["scan"]
+    assert scan["findings"][0]["remediationState"]["actionClaimToken"] == attempt.args.action_token
 
 
 def update_remediation(

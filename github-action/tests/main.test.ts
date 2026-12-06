@@ -28,6 +28,8 @@ function assertAttribution(args: readonly string[], provider: string): void {
 }
 
 async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUrl = 'https://github.com') {
+  preserveEnvironment(t);
+  t.after(() => { core.summary.emptyBuffer(); });
   const root = await testDirectory(t);
   const repository = join(root, 'repo');
   const git = await initGitFixture(repository);
@@ -41,8 +43,6 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
     git('add', '.'); git('commit', '-qm', 'PR change');
     sha = git('rev-parse', 'HEAD');
   }
-  preserveEnvironment(t);
-  const previousExitCode = process.exitCode;
   for (const name of inputNames) delete process.env[inputKey(name)];
   const eventPath = join(root, 'event.json');
   const outputPath = join(root, 'outputs');
@@ -78,7 +78,6 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
     core.summary.emptyBuffer();
     return core.summary;
   });
-  t.after(() => { core.summary.emptyBuffer(); });
   let capturedArgs: readonly string[] = [];
   let capturedEnvironment: NodeJS.ProcessEnv = {};
   async function reports(): Promise<void> {
@@ -110,6 +109,7 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
     run: async () => {
       const logs: string[] = [];
       const originalWrite = process.stdout.write;
+      const previousExitCode = process.exitCode;
       process.stdout.write = ((chunk: string | Uint8Array, encodingOrCallback?: unknown, callback?: unknown): boolean => {
         logs.push(String(chunk));
         if (typeof encodingOrCallback === 'function') encodingOrCallback();
@@ -622,7 +622,7 @@ test('missing SARIF does not mask a findings threshold failure', async (t) => {
   assert.match(result.summary, /\*\*Scan completed\. Findings meet the configured failure threshold\.\*\*/);
 });
 
-async function artifactService(t: TestContext, accept: boolean) {
+async function artifactHarness(t: TestContext, accept: boolean, serverUrl?: string) {
   const requests: {url?: string; body: any; authorization?: string}[] = [];
   const server = createServer(async (request, response) => {
     let body = '';
@@ -632,23 +632,23 @@ async function artifactService(t: TestContext, accept: boolean) {
     response.end(JSON.stringify({ok: accept, signed_upload_url: 'https://example.invalid/artifact'}));
   });
   server.listen(0, '127.0.0.1');
+  t.after(() => server[Symbol.asyncDispose]());
   await once(server, 'listening');
-  t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
+  const app = await harness(t, 'schedule', serverUrl);
+  app.setInput('upload-artifacts', 'true');
   const payload = Buffer.from(JSON.stringify({scp: 'Actions.Results:synthetic-run:synthetic-job'})).toString('base64url');
   Object.assign(process.env, {
     ACTIONS_RESULTS_URL: `http://127.0.0.1:${address.port}`,
     ACTIONS_RUNTIME_TOKEN: `e30.${payload}.synthetic-signature`,
   });
-  return requests;
+  return { app, requests };
 }
 
 test('enterprise artifact service refusal fails reporting while retaining local reports without SARIF', async t => {
-  const app = await harness(t, 'schedule', enterprise);
+  const { app, requests } = await artifactHarness(t, false, enterprise);
   app.configure({missingSarif: true});
-  app.setInput('upload-artifacts', 'true');
-  const requests = await artifactService(t, false);
   const result = await app.run();
   assert.equal(requests.length, 1);
   const [request] = requests;
@@ -670,9 +670,7 @@ test('enterprise artifact service refusal fails reporting while retaining local 
 test('archive read failure preserves scan reports, summary and cleanup', {
   skip: process.platform === 'win32' || process.getuid?.() === 0,
 }, async t => {
-  const app = await harness(t);
-  app.setInput('upload-artifacts', 'true');
-  const requests = await artifactService(t, true);
+  const { app, requests } = await artifactHarness(t, true);
   let signal: AbortSignal | undefined;
   t.mock.method(BlobClient.prototype, 'getBlockBlobClient', () => ({
     uploadStream: async (input: AsyncIterable<Buffer>, _bufferSize: number, _concurrency: number, options: {abortSignal: AbortSignal}) => {

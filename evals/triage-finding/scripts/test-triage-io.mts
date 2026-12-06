@@ -44,23 +44,24 @@ test("the benchmark label constrains the configured verdict even when the answer
   const vars = {
     expected_ids: "input",
     expected_source_types: "scanner_ticket",
-    expected_verdicts: "confirmed",
   };
-  const grade = (label: string) =>
-    triageIo(output, { vars: { ...vars, expected_binary_label: label } });
+  const grade = (
+    expected_binary_label: string,
+    expected_verdicts = "confirmed",
+    answer: unknown = output,
+  ) =>
+    triageIo(answer, {
+      vars: { ...vars, expected_binary_label, expected_verdicts },
+    });
   assert.equal(grade("positive").pass, true);
   rejects(grade("negative"), /must be not_actionable/);
-  const fixed = finding("input", "not_actionable", null);
-  assert.equal(
-    triageIo(result(fixed), {
-      vars: {
-        ...vars,
-        expected_verdicts: "not_actionable",
-        expected_binary_label: "negative",
-      },
-    }).pass,
-    true,
+  rejects(grade("positve"), /expected_binary_label/);
+  rejects(
+    grade("negative", "confirmed, not_actionable"),
+    /must be not_actionable/,
   );
+  const fixed = finding("input", "not_actionable", null);
+  assert.equal(grade("negative", "not_actionable", result(fixed)).pass, true);
   assert.throws(
     () => triageIo("no json", { vars }),
     /parseable triage-finding/,

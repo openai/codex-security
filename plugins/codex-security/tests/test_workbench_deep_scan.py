@@ -39,10 +39,12 @@ from workbench_test_support import (
     scan_command,
     seal_legacy_reducer,
     seed_legacy_reducer,
+    sqlite_transaction,
     stable_target_id,
     start_delivered_scan,
     start_scan_command,
     upsert_deep_worker,
+    workbench_transaction,
     worker_paths,
     write_checkpoint,
     write_completed_contract,
@@ -155,7 +157,15 @@ def restore_v53_schema(state_dir: Path) -> None:
     database = state_dir / "workbench.sqlite3"
     with historical_database(54) as snapshot:
         snapshot.execute("ATTACH DATABASE ? AS current", (str(database),))
-        for table in ("security_targets", "workspaces", "scans", "scan_progress", "deep_scan_runs"):
+        snapshot.execute("BEGIN")
+        snapshot.execute("PRAGMA defer_foreign_keys = ON")
+        # Copy thread history before worker inserts trigger an INSERT OR IGNORE into it.
+        tables = snapshot.execute(
+            "SELECT name FROM main.sqlite_master WHERE type='table'"
+            " AND name NOT IN ('schema_migrations', 'sqlite_sequence')"
+            " ORDER BY name = 'deep_scan_workers'"
+        )
+        for (table,) in tables:
             columns = ", ".join(
                 row["name"] for row in snapshot.execute(f"PRAGMA main.table_info({table})")
             )
@@ -884,7 +894,7 @@ def test_explicit_config_allows_retry_after_invalid_home_config(tmp_path, monkey
     begin = target_request(tmp_path)
     write_deep_config(tmp_path / "codex-home", "[deep_scan]\nsubagents = -1\n")
     reject("deep_scan.subagents must be a non-negative integer", begin)
-    with sqlite3.connect(tmp_path / "state" / "workbench.sqlite3") as db:
+    with workbench_transaction(tmp_path / "state") as db:
         assert not db.execute("SELECT 1 FROM scans").fetchone()
 
     config = tmp_path / "explicit.toml"
@@ -939,7 +949,7 @@ def test_concurrent_target_requests_share_one_scan_and_its_original_config(tmp_p
     scan = get_scan(state, scan_id)["scan"]
     assert scan["contract"]["target"]["targetId"] == stable_target_id(target)
     assert scan["progress"]["coverage"]["filesTotal"] is None
-    with sqlite3.connect(state / "workbench.sqlite3") as db:
+    with workbench_transaction(state) as db:
         for table in ("scans", "workspaces"):
             assert db.execute(f"SELECT target_id, user_context FROM {table}").fetchall() == [
                 (stable_target_id(target), context)
@@ -993,11 +1003,15 @@ def test_sdk_scan_begin_claims_its_existing_scan(tmp_path: Path) -> None:
     assert begun["scanId"] == scan_id
     assert begun["scanDir"] == str(scan_dir)
     assert begun["userContext"] == user_context
+    scan = DeepScan(state_dir, codex_home, scan_id, scan_dir)
+    scan.upsert_worker(new_worker(scan_dir, "worker"), thread_id="worker-thread")
     restore_v53_schema(state_dir)
     # An existing run from a host without tier metadata keeps using its config.
-    assert resume("sdk-thread", "--service-tier", "default")["deepScan"]["serviceTier"] is None
+    resumed = resume("sdk-thread", "--service-tier", "default")["deepScan"]
+    assert resumed["serviceTier"] is None
+    assert resumed["workers"][0]["sdkThreadId"] == "worker-thread"
     reject("owning Codex thread", resume, "another-thread")
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         assert connection.execute("SELECT COUNT(*) FROM scans").fetchone() == (1,)
         assert connection.execute("SELECT thread_id FROM workspaces").fetchone() == ("sdk-thread",)
         assert connection.execute(
@@ -1025,7 +1039,7 @@ def test_sdk_scan_joins_only_with_current_delivered_handoff(
     token = str(uuid.uuid4())
     stored = {"legacy": None, "ordinary": token, "recovery": f"recovery_{token}"}[claim_kind]
     database = state_dir / "workbench.sqlite3"
-    with sqlite3.connect(database) as db:
+    with sqlite_transaction(database) as db:
         db.execute(
             "UPDATE scans SET deep_scan_owner_thread_id = NULL, handoff_claim_token = ?", (stored,)
         )
@@ -1135,7 +1149,7 @@ def test_target_continuation_reuses_only_the_same_snapshot_across_threads(tmp_pa
         "maximum": 40,
         "consolidating": True,
     }
-    with sqlite3.connect(state / "workbench.sqlite3") as db:
+    with workbench_transaction(state) as db:
         assert db.execute("SELECT deep_scan_owner_thread_id FROM scans").fetchall() == [("owner",)]
         assert db.execute("SELECT scan_id FROM deep_scan_runs").fetchall() == [(scan_id,)]
         assert db.execute("SELECT COUNT(*) FROM workspaces").fetchone() == (1,)
@@ -1210,10 +1224,13 @@ def test_v53_headless_target_recovers_its_unfinished_result_after_upgrade(
     run = begin()["deepScan"]
     scan_id = run["scanId"]
     if already_complete:
-        assert complete_target_scan(state_dir, run)["reportAvailable"]
+        completed = complete_target_scan(state_dir, run)
+        assert completed["reportAvailable"]
+        [finding] = completed["findings"]
     restore_v53_schema(state_dir)
     if already_complete:
         assert begin()["startDisposition"] == "created"
+        assert get_scan(state_dir, scan_id)["scan"]["findings"] == [finding]
         return
 
     assert begin()["deepScan"]["scanId"] == scan_id
@@ -1271,7 +1288,7 @@ def test_target_continuation_does_not_reuse_another_threads_app_scan(
         write_deep_contract(scan_dir, app_scan_id, target, relative_path="fixture.py")
         scan_command(state_dir, "complete-scan", app_scan_id)
     else:
-        with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+        with workbench_transaction(state_dir) as connection:
             connection.execute(
                 """
                 UPDATE scans
@@ -1318,7 +1335,7 @@ def test_competing_native_launches_require_consent_for_the_current_scans(tmp_pat
     assert [scan["scanId"] for scan in pending["otherRunningDeepScans"]] == [first]
     waiting = targets[results.index(pending)]
     assert not (root / waiting.name).exists()
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
+    with workbench_transaction(state) as connection:
         assert connection.execute("SELECT COUNT(*) FROM scans").fetchone() == (1,)
         assert connection.execute("SELECT COUNT(*) FROM workspaces").fetchone() == (1,)
 
@@ -1402,7 +1419,7 @@ def test_pending_app_workspace_does_not_block_target_bootstrap(tmp_path: Path) -
     started = begin(thread_id="owner")
     assert started["startDisposition"] == "created"
     assert started["deepScan"]["status"] == "running"
-    with sqlite3.connect(state / "workbench.sqlite3") as db:
+    with workbench_transaction(state) as db:
         [owner] = db.execute("SELECT workspace_id FROM scans").fetchone()
         assert owner != draft
         assert {row[0] for row in db.execute("SELECT id FROM workspaces")} == {owner, draft}

@@ -41,7 +41,6 @@ export const {
     },
   ],
   define: { __dirname: JSON.stringify(applicationRoot) },
-  loader: { ".md": "text" },
 });
 
 export const threadId = "fixture-owner";

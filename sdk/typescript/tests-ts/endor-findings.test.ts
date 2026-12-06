@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import {
   normalizeEndorFindings,
+  normalizeEndorObjects,
   normalizeEndorSarif,
-  requiresStructuredEndorReport,
 } from "../src/endor-findings.js";
 import { endorFinding, endorSarif } from "./support/endor-import-fixtures.js";
 
@@ -66,7 +66,9 @@ test("projects the fallback package and distinct malware IDs when they both fit"
     advisory_ids: ["CVE-2099-0001", "GHSA-2222-3333-4444", "malware", "alias"],
     packages: [{ name: "npm://example@1" }, { name: "npm://example@1" }],
   });
-  expect(requiresStructuredEndorReport(output)).toBe(false);
+  const nativeUpload = () =>
+    normalizeEndorObjects([{ ...finding, spec }], "native-upload");
+  expect(nativeUpload()).toEqual(output);
   spec.target_dependency_package_name = "x".repeat(513);
   spec.finding_metadata.malware.spec.aliases = Array.from(
     { length: 100 },
@@ -78,7 +80,7 @@ test("projects the fallback package and distinct malware IDs when they both fit"
     packages: [],
     source_data: { spec },
   });
-  expect(requiresStructuredEndorReport(reduced)).toBe(true);
+  expect(nativeUpload().findings).toEqual([]);
 });
 test("Endor keeps its original projection for duplicate or malformed malware metadata", () => {
   const base = endorFinding();

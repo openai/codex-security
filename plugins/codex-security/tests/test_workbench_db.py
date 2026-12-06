@@ -87,7 +87,7 @@ def budget_candidate(path: str = "app.py", **fields: Any) -> dict[str, Any]:
     }
 
 
-def test_cli_scan_exclusions_bind_scope_and_file_count(tmp_path):
+def test_cli_registration_records_exclusions_with_an_unknown_file_count(tmp_path):
     state, target = empty_target_paths(tmp_path)
     (target / "examples").mkdir()
     (target / "examples/vulnerable.py").touch()
@@ -102,9 +102,6 @@ def test_cli_scan_exclusions_bind_scope_and_file_count(tmp_path):
     )
     assert registered["contract"]["scope"]["requiredExcludePaths"] == ["examples"]
     assert registered["scopeFileCount"] is None
-    excluded = registered["contract"]["scope"]["requiredExcludePaths"]
-    inventory = load_script("workbench_target")
-    assert inventory.scoped_regular_file_count(target, ["."], excluded) == 1
 
 
 def budget_scan_fixture(

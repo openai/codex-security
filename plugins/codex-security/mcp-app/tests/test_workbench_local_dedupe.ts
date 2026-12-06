@@ -1,19 +1,16 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { after, test, type TestContext } from "node:test";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
+import { applyMigrations, openRaw } from "./workbench-database-fixture.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import type * as Local from "../src/workbench/local-dedupe.ts";
-import type * as Migrations from "../src/workbench/migrations.ts";
 import type { Finding } from "../src/workbench/findings.ts";
 
 const { localDedupe } = (await importSource("src/workbench/local-dedupe.ts", {
   define: bundledMcpDefine("server"),
 })) as typeof Local;
-const { applyMigrations } = (await importSource(
-  "src/workbench/migrations.ts",
-)) as typeof Migrations;
 const temporary = createTemporaryDirectories(true);
 after(() => temporary.cleanup());
 const timestamp = "2026-01-01T00:00:00Z";
@@ -24,10 +21,8 @@ async function fixture(
   encoding: "UTF-8" | "UTF-16le" | "UTF-16be" = "UTF-8",
 ) {
   const root = await temporary.create("local-dedupe-");
-  const database = new DatabaseSync(":memory:");
-  t.after(() => database.close());
+  const database = openRaw(t);
   database.exec(`PRAGMA encoding = '${encoding}'`);
-  database.exec("PRAGMA foreign_keys = ON");
   applyMigrations(database);
   const targetId = `target_sha256_${createHash("sha256").update(`local-workspace\0${root}`).digest("hex")}`;
   const prepare = (

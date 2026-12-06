@@ -26,6 +26,22 @@ async function* commandOutput(...events: object[]) {
   for (const event of events) yield JSON.stringify(event) + "\n";
 }
 
+test.each([
+  "exploitability run finalize --json --full-output",
+  "--json --full-output -- exploitability run finalize",
+])("names the missing option in the nested command for %s", async (command) => {
+  const { stdout, runCli } = createCliTest(main);
+  const argv = command.split(" ");
+  expect(await runCli(argv, dependencies({ environment: enabled }))).toBe(2);
+  expect(JSON.parse(stdout.text())).toMatchObject({
+    error: {
+      code: "VALIDATION_ERROR",
+      message: "Missing required option --state.",
+    },
+    meta: { command: "exploitability run finalize" },
+  });
+});
+
 test("check rejects invalid analyzer options before launching an investigation", async () => {
   await using repo = await scopedTemporaryDirectory(
     "dependency-analyzer-options-",

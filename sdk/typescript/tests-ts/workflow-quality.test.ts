@@ -21,6 +21,7 @@ function eventContext(action: string, changes: Record<string, unknown> = {}) {
       run_id: 123,
     },
     always: () => true,
+    fromJSON: JSON.parse,
   };
 }
 
@@ -67,32 +68,38 @@ test.each([
   },
 );
 
-test("SDK shards require a package and skip PR source events after failed static checks", () => {
-  const sdkGate = ci.jobs["test"]!.if!;
-  expect(ci.jobs["windows-test"]!.if).toBe(sdkGate);
-  const needs = {
-    "classify-changes": { outputs: { "source-required": "true" } },
-    package: { result: "success" },
-    "static-checks": { result: "failure" },
-  };
-  const run = (action = "synchronize", cancelled = false) =>
-    interpolate(sdkGate, {
-      ...eventContext(action),
-      needs,
-      cancelled: () => cancelled,
+test.each(["test", "windows-test"])(
+  "%s shards require a package and skip PR source events after failed static checks",
+  (shard) => {
+    const sdkGate = ci.jobs[shard]!.if!;
+    const needs = {
+      "classify-changes": {
+        outputs: { required: JSON.stringify({ [shard]: true }) },
+      },
+      package: { result: "success" },
+      "static-checks": { result: "failure" },
+    };
+    const run = (action = "synchronize", cancelled = false) =>
+      interpolate(sdkGate, {
+        ...eventContext(action),
+        needs,
+        cancelled: () => cancelled,
+      });
+    expect(run()).toBe("false");
+    expect(run("push")).toBe("true");
+    expect(run("edited")).toBe("true");
+    needs["static-checks"].result = "success";
+    expect(run()).toBe("true");
+    expect(run("synchronize", true)).toBe("false");
+    needs.package.result = "failure";
+    expect(run()).toBe("false");
+    needs.package.result = "success";
+    needs["classify-changes"].outputs.required = JSON.stringify({
+      [shard]: false,
     });
-  expect(run()).toBe("false");
-  expect(run("push")).toBe("true");
-  expect(run("edited")).toBe("true");
-  needs["static-checks"].result = "success";
-  expect(run()).toBe("true");
-  expect(run("synchronize", true)).toBe("false");
-  needs.package.result = "failure";
-  expect(run()).toBe("false");
-  needs.package.result = "success";
-  needs["classify-changes"].outputs["source-required"] = "false";
-  expect(run()).toBe("false");
-});
+    expect(run()).toBe("false");
+  },
+);
 
 test("all source jobs depend on classification and titles cannot block source checks", () => {
   expect(ci.on.pull_request!.types).toEqual([
@@ -113,9 +120,7 @@ test("all source jobs depend on classification and titles cannot block source ch
 });
 
 test("requires every selected source validation in the centralized gate", async () => {
-  const workflow = ci;
-
-  const classifier = workflow.jobs["classify-changes"]!;
+  const classifier = ci.jobs["classify-changes"]!;
   const checkout = classifier.steps!.find(
     ({ name }) => name === "Checkout repository for change classification",
   );
@@ -125,21 +130,18 @@ test("requires every selected source validation in the centralized gate", async 
   });
   expect(checkout).not.toHaveProperty("if");
 
-  expect(workflow.jobs["static-checks"]?.if).toBe(
-    "needs.classify-changes.outputs.source-run == ''",
-  );
-  const gate = workflow.jobs["ci"]!;
-  const checks = Object.entries(workflow.jobs).filter(
+  const gate = ci.jobs["ci"]!;
+  const checks = Object.entries(ci.jobs).filter(
     ([name]) => name !== "classify-changes" && name !== "ci",
   );
   expect(new Set([gate.needs].flat())).toEqual(
     new Set(["classify-changes", ...checks.map(([name]) => name)]),
   );
-  expect(workflow.jobs["action-ci"]).toMatchObject({
+  expect(ci.jobs["action-ci"]).toMatchObject({
     uses: "./.github/workflows/action-ci.yml",
     with: {
       "sdk-contracts":
-        "${{ needs.classify-changes.outputs.source-required == 'false' }}",
+        "${{ !fromJSON(needs.classify-changes.outputs.required).test }}",
     },
   });
   const sdkShards = ["test", "windows-test"];
@@ -149,30 +151,27 @@ test("requires every selected source validation in the centralized gate", async 
       expect(job.if ?? "", name).not.toMatch(/\b(always|failure|cancelled)\(/u);
   }
 
-  // With no job results, the gate must report exactly the jobs enabled in YAML.
-  const { failedChecks } = (await import(
-    new URL("../../../.github/scripts/check-ci-results.mjs", import.meta.url)
+  const { selectChecks } = await import(
+    new URL("../../../.github/scripts/select-ci-checks.mjs", import.meta.url)
       .href
-  )) as { failedChecks(needs: unknown): string[] };
+  );
+  const jobs = Object.keys(selectChecks([], { event: "push" }).required);
+  expect(new Set(jobs)).toEqual(new Set(checks.map(([name]) => name)));
   const classifierOutputs = classifier.outputs!;
   expect(classifierOutputs["source-run"]).toBe(
     "${{ steps.proof.outputs.source-run }}",
   );
-  const flags = Object.keys(classifierOutputs).filter(
-    (key) =>
-      !["source-run", "edit-attempt"].includes(key) && !key.endsWith("-matrix"),
+  expect(classifierOutputs["required"]).toBe(
+    "${{ steps.scope.outputs.required || '{}' }}",
   );
-  for (const enabled of flags) {
-    expect(classifierOutputs[enabled]).toBe(
-      `\${{ steps.scope.outputs.${enabled} }}`,
-    );
-    const outputs = Object.fromEntries(
-      flags.map((key) => [key, String(key === enabled)]),
-    );
+  for (const enabled of [undefined, ...jobs]) {
+    const outputs = {
+      required: JSON.stringify(enabled ? { [enabled]: true } : {}),
+    };
     const context = {
       ...eventContext("synchronize"),
       needs: {
-        "classify-changes": { outputs: { ...outputs, "source-run": "" } },
+        "classify-changes": { outputs },
         package: { result: "success" },
         "static-checks": { result: "success" },
       },
@@ -181,12 +180,7 @@ test("requires every selected source validation in the centralized gate", async 
     const scheduled = checks.filter(
       ([, job]) => !job.if || expression(job.if, context),
     );
-    expect(
-      new Set(
-        failedChecks({ "classify-changes": { result: "success", outputs } }),
-      ),
-      enabled,
-    ).toEqual(new Set(scheduled.map(([name]) => name)));
+    expect(scheduled.map(([name]) => name)).toEqual(enabled ? [enabled] : []);
   }
   expect(
     gate.steps!.find(({ name }) => name === "Require selected checks"),
@@ -259,8 +253,10 @@ test("classification uses the PR merge diff and validates retargeted merge paren
       .split("\n")
       .map((line) => line.split("=")),
   );
-  expect(outputs["source-required"]).toBe("false");
-  expect(outputs["workflow-quality"]).toBe("false");
+  expect(JSON.parse(outputs["required"]!)).toMatchObject({
+    test: false,
+    "workflow-quality": false,
+  });
 
   const base = git("rev-parse", "HEAD^1");
   const head = git("rev-parse", "docs");
@@ -290,7 +286,7 @@ test("classification uses the PR merge diff and validates retargeted merge paren
     });
     expect(retarget.status, retarget.stderr).toBe(valid ? 0 : 1);
     const selection = await readFile(output, "utf8");
-    if (valid) expect(selection).toContain("workflow-quality=true");
+    if (valid) expect(selection).toContain('"workflow-quality":true');
     else {
       expect(retarget.stderr).toContain(base);
       expect(retarget.stderr).toContain(head);

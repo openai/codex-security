@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import argparse
 import io
-import runpy
 import sqlite3
 import sys
 import uuid
 from contextlib import closing
-from pathlib import Path
 
 import pytest
 
@@ -24,9 +22,10 @@ from publication_fixtures import (  # noqa: F401 -- pytest discovers these share
 
 @pytest.fixture(scope="session")
 def workbench_api():
-    """Return the script globals used to exercise the workbench directly without starting its CLI."""
-    script = Path(__file__).resolve().parents[1] / "scripts" / "workbench_db.py"
-    return runpy.run_path(str(script), run_name="codex_security_test_workbench")
+    """Return live workbench globals for tests that call or patch the CLI in process."""
+    import workbench_db
+
+    return vars(workbench_db)
 
 
 @pytest.fixture(scope="session")

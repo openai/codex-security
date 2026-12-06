@@ -1,3 +1,4 @@
+import { expectCliExit } from "./support/cli-expect.js";
 import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "bun:test";
@@ -11,7 +12,7 @@ import {
   savedRecipe,
 } from "./cli-fixtures.js";
 import { copyCompletedScan, PLUGIN_ROOT } from "./plugin-root.js";
-import { createCliTest, captureCli } from "./support/cli-run.js";
+import { captureCli } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -24,10 +25,9 @@ async function failureOutput(
   deps = dependencies({ onWorkbench: savedLaunch, onRun: throwing(message) }),
   diagnostic = message,
 ) {
-  const { stdout, stderr, runCli } = createCliTest(main);
-  expect(await runCli(args, deps)).toBe(2);
-  expect(stderr.text()).toContain(diagnostic);
-  return stdout.text();
+  const { stdout, stderr } = await expectCliExit(2, args, deps);
+  expect(stderr).toContain(diagnostic);
+  return stdout;
 }
 
 test.each([
@@ -53,16 +53,19 @@ test.each([
 );
 
 test("reports empty rerun history once with the replay failure code", async () => {
-  const { stdout, stderr, runCli } = createCliTest(main);
   const deps = dependencies({ onWorkbench: () => ({ scans: [] }) });
   const diagnostic = "No completed scans found for the current repository.";
-  expect(await runCli(["scans", "rerun", "--json"], deps)).toBe(2);
-  expect(JSON.parse(stdout.text())).toEqual({
+  const { stdout, stderr } = await expectCliExit(
+    2,
+    ["scans", "rerun", "--json"],
+    deps,
+  );
+  expect(JSON.parse(stdout)).toEqual({
     status: "failed",
     code: "SCAN_REPLAY_UNAVAILABLE",
     message: diagnostic,
   });
-  expect(stderr.text()).toBe(`codex-security: ${diagnostic}\n`);
+  expect(stderr).toBe(`codex-security: ${diagnostic}\n`);
 });
 
 test("reports unavailable working directories as rerun preparation failures", async () => {
@@ -115,7 +118,6 @@ test.each([
 ])(
   "retains the $signal exit code when the scan delivers its result after interruption",
   async ({ args, signal, exitCode, diagnostic }) => {
-    const { stdout, runCli } = createCliTest(main);
     const signals = new FakeSignals();
     const result = fakeResult(["high"]);
     const deps = dependencies({
@@ -124,8 +126,8 @@ test.each([
       onRun: () => signals.emit(signal),
       onWorkbench: savedLaunch,
     });
-    expect(await runCli(args, deps)).toBe(exitCode);
-    const output = JSON.parse(stdout.text());
+    const { stdout } = await expectCliExit(exitCode, args, deps);
+    const output = JSON.parse(stdout);
     const error = { code: "SCAN_FAILED", message: diagnostic };
     if (args.at(-1) === "--full-output") {
       expect(output).toMatchObject({ ok: false, error });
@@ -152,17 +154,16 @@ async function registeredFailure(
     onTurn: (_repository, options) => options.onScanRegistered?.(scan),
     onRun: throwing(message),
   });
-  const { stdout, stderr, runCli } = createCliTest(main);
-  expect(await runCli(args, deps)).toBe(2);
-  expect(stderr.text()).toContain(message);
-  expect(stderr.text()).toContain(scan.scanId);
+  const { stdout, stderr } = await expectCliExit(2, args, deps);
+  expect(stderr).toContain(message);
+  expect(stderr).toContain(scan.scanId);
   if (invalid === "missing findings")
-    expect(stderr.text()).not.toContain("findings.json");
+    expect(stderr).not.toContain("findings.json");
   if (invalid === "different scan")
-    expect(stderr.text()).not.toContain(contract.manifest.scan.id);
+    expect(stderr).not.toContain(contract.manifest.scan.id);
   expect(await readFile(manifestPath)).toEqual(originalManifest);
   return {
-    text: stdout.text(),
+    text: stdout,
     data: { ...contract, scanDir, reportPath: join(scanDir, "report.md") },
   };
 }
@@ -356,8 +357,7 @@ test.each([
         observed.push(options.ownerSuggestions);
       },
     });
-    const { runCli } = createCliTest(main);
-    expect(await runCli(["scans", verb, "saved", "--json"], deps)).toBe(0);
+    await expectCliExit(0, ["scans", verb, "saved", "--json"], deps);
     expect(observed).toEqual([ownerSuggestions]);
   },
 );
