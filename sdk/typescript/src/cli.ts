@@ -4308,7 +4308,7 @@ export async function main(
         provider: z
           .enum(EXTERNAL_FINDINGS_READERS)
           .describe(
-            "Select the file reader for this report. OpenGrep findings use the semgrep storage provider. Tenable and Tenzai require --to local and --source-repository-url. CrowdStrike requires --to local.",
+            "Select the file reader for this report. OpenGrep findings use the semgrep storage provider. Tenable and Tenzai require --to local and --source-repository-url. For CrowdStrike Cloud imports, run from the scanned Git directory and supply --source-repository-url if the report does not name its Git repository.",
           ),
         sourceRepositoryUrl: optionalValue("--source-repository-url").describe(
           "Source repository URL when required by the selected reader. Checked against the Cloud destination or configured local Git remotes.",
@@ -4504,6 +4504,10 @@ export async function main(
               report,
               publicationOptions,
               {
+                sourceCheckout:
+                  publicationOptions.provider === "crowdstrike"
+                    ? dependencies.currentDirectory()
+                    : undefined,
                 environment: dependencies.environment,
                 fetch: dependencies.cloudFetch,
                 signal: controller.signal,

@@ -1,12 +1,16 @@
-import { expect, test } from "bun:test";
+import { expect, mock, test } from "bun:test";
 import { readCrowdStrikeFindings } from "../src/crowdstrike-findings.js";
+import {
+  prepareExternalPublication,
+  prepareNormalizedExternalPublication,
+} from "../src/external-findings-publish.js";
 import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
 import {
   createAndReplayFinding,
   localReportFixture,
   updateStoredFinding,
 } from "./external-findings-local-helpers.js";
-import { fileReader, localOnlyPreview } from "./support/local-only-import.js";
+import { fileReader, localPreview } from "./support/local-only-import.js";
 import { createHash } from "node:crypto";
 import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -273,10 +277,10 @@ test("the reader rejects legacy reports and excludes paths outside the checkout"
 
 const single = { ...report, rule_detections: [misconfiguration] };
 
-test("CrowdStrike previews publish only locally and retain their identity on replay", async () => {
+test("Local CrowdStrike previews retain their identity on replay", async () => {
   await using fixture = await checkout();
   await fixture.writeJson(single);
-  const preview = await localOnlyPreview(fixture, source);
+  const preview = await localPreview(fixture, source);
   const saved = await createAndReplayFinding(fixture, preview);
   expect(saved.provider).toBe("crowdstrike");
   await fixture.writeJson({
@@ -373,4 +377,94 @@ test("replayed findings keep the location of their native detection", async () =
       /locations must match the native detection/u,
     );
   }
+  await rm(join(fixture.repository, "infra", "net", "main.tf"));
+  const cleared = structuredClone(preview);
+  cleared.findings[0]!.evidence.locations = [];
+  await expect(fixture.prepareNormalized(cleared)).rejects.toThrow(
+    /locations must match the native detection/u,
+  );
+});
+
+test("Cloud verifies the scanned checkout and retained evidence before authentication", async () => {
+  await using fixture = await checkout();
+  await fixture.writeJson(single);
+  const options = { ...source, repository: repositoryUrl };
+  const unexpected = mock(async () => {
+    throw new Error("Unexpected Cloud call");
+  });
+  const deps = {
+    environment: fixture.environment,
+    sourceCheckout: fixture.repository,
+    fetch: unexpected,
+    credentials: unexpected,
+  };
+  const { preview } = await fixture.prepare();
+  await expect(
+    prepareNormalizedExternalPublication(
+      preview,
+      { ...options, provider: "wiz" },
+      deps,
+    ),
+  ).rejects.toThrow(/crowdstrike provider/i);
+  fixture.git(
+    "remote",
+    "set-url",
+    "origin",
+    "https://github.com/example/other",
+  );
+  await expect(
+    prepareExternalPublication(fixture.file, options, deps),
+  ).rejects.toThrow(/fetch remote/i);
+  fixture.git("remote", "set-url", "origin", repositoryUrl);
+  await writeFile(join(fixture.repository, "infra", "net", "main.tf"), "stale");
+  await expect(
+    prepareExternalPublication(fixture.file, options, deps),
+  ).rejects.toThrow(/changed after the FCS scan/);
+  await expect(
+    prepareNormalizedExternalPublication(preview, options, deps),
+  ).rejects.toThrow(/changed after the FCS scan/);
+  expect(unexpected).not.toHaveBeenCalled();
+});
+
+test("Cloud binds a git:: report to its scanned subdirectory even when file hashes match", async () => {
+  await using fixture = await checkout();
+  await writeFile(join(fixture.repository, "main.tf"), "");
+  await fixture.writeJson({
+    ...single,
+    path: `${scanned}/net///?ref=${revision}`,
+    rule_detections: [
+      { ...misconfiguration, detections: [{ ...detection, file: "/main.tf" }] },
+    ],
+  });
+  const credentials = mock(async () => {
+    throw new Error("Scanned directory verified");
+  });
+  const prepare = (sourceCheckout: string, sourceRepositoryUrl?: string) =>
+    prepareExternalPublication(
+      fixture.file,
+      { ...source, sourceRepositoryUrl, repository: repositoryUrl },
+      { environment: fixture.environment, sourceCheckout, credentials },
+    );
+  await expect(prepare(fixture.repository, repositoryUrl)).rejects.toThrow(
+    /scanned Git directory/,
+  );
+  expect(credentials).not.toHaveBeenCalled();
+  await expect(
+    prepare(join(fixture.repository, "infra", "net")),
+  ).rejects.toThrow("Scanned directory verified");
+});
+
+test("Cloud rejects an unverifiable Git scan URL even with a declared remote", async () => {
+  await using fixture = await checkout();
+  await fixture.writeJson({
+    ...single,
+    path: "git::http://github.com/example/other.git",
+  });
+  await expect(
+    prepareExternalPublication(
+      fixture.file,
+      { ...source, repository: repositoryUrl },
+      { environment: fixture.environment, sourceCheckout: fixture.repository },
+    ),
+  ).rejects.toThrow(/verified HTTPS Git scan URL/);
 });

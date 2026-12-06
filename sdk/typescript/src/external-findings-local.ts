@@ -1,4 +1,5 @@
-import { resolve } from "node:path";
+import { LOCAL_ONLY_PROVIDERS } from "./external-findings-read.js";
+import { relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   semgrepPlatformFindingBinding,
@@ -51,7 +52,6 @@ import {
   EXTERNAL_FINDINGS_READERS,
   localFindingRepositories,
   semgrepSarifRepositories,
-  LOCAL_ONLY_PROVIDERS,
 } from "./external-findings-read.js";
 import {
   tenableReportFormat,
@@ -60,6 +60,7 @@ import {
 import {
   crowdstrikeCheckout,
   crowdstrikeReportFormat,
+  projectCrowdStrikeFinding,
 } from "./crowdstrike-findings.js";
 import {
   tenzaiReportFormat,
@@ -504,7 +505,7 @@ export function sonarRepositoryForRemote(origin: string): string | undefined {
 }
 
 /** Use the same executable and configuration boundaries for every Git query proving a binding. */
-export function boundSonarWorktree(
+export function boundGitWorktree(
   repository: string,
   protectedRoots: string | readonly string[],
   environment: NodeJS.ProcessEnv | undefined,
@@ -599,7 +600,7 @@ export async function configuredFetchRemotes(
     );
   if (
     provider === "sonar" &&
-    !(await boundSonarWorktree(
+    !(await boundGitWorktree(
       repository,
       gitProtectedRoots,
       environment,
@@ -941,16 +942,78 @@ export function distinctSourceRepositories(
   });
 }
 
+const checkoutScannerNames = {
+  ...LOCAL_ONLY_PROVIDERS,
+  crowdstrike: "CrowdStrike",
+} as const;
+
+async function requireScannerFetchRemote(
+  source: ExternalSourceRepository,
+  provider: keyof typeof checkoutScannerNames,
+  { repository, options }: Awaited<ReturnType<typeof localContext>>,
+) {
+  const remotes = await hostedCheckoutRemotes(
+    repository,
+    options.protectedRoot,
+    options.environment,
+    options.signal,
+  );
+  if (!remotes?.some((remote) => hostedRepositoryMatches(source, remote)))
+    throw new CodexSecurityError(
+      `${checkoutScannerNames[provider]}'s source repository must match a configured Git fetch remote of the selected checkout.`,
+    );
+}
+
+/** Verify the native FCS paths, then project Cloud locations and IDs from the Git root. */
+export async function prepareCrowdStrikeCloudReport(
+  input: ExternalFindings,
+  declared: string | undefined,
+  references: readonly ExternalSourceRepository[],
+  checkout: string,
+  dependencies: Pick<LocalExternalImportDependencies, "environment" | "signal">,
+  localSourceIds = new Map<string, string>(),
+) {
+  const context = await localContext(checkout, dependencies);
+  const root = await boundGitWorktree(
+    context.repository,
+    context.options.protectedRoot,
+    context.options.environment,
+    dependencies.signal,
+  );
+  if (!root)
+    throw new CodexSecurityError(
+      "CrowdStrike Cloud imports require a Git worktree for the selected checkout.",
+    );
+  const prefix = relative(root, context.repository).split(sep).join("/");
+  const source = await crowdstrikeCheckout(
+    input,
+    declared,
+    references,
+    context.repository,
+    prefix,
+  );
+  if (!source)
+    throw new CodexSecurityError(
+      "CrowdStrike Cloud imports require a verified source repository URL.",
+    );
+  await requireScannerFetchRemote(source, "crowdstrike", context);
+  const findings = input.findings.map((finding) => {
+    const projected = projectCrowdStrikeFinding(finding, prefix);
+    if (projected.source_finding_id !== finding.source_finding_id)
+      localSourceIds.set(
+        projected.source_finding_id,
+        finding.source_finding_id,
+      );
+    return projected;
+  });
+  return { source, report: { ...input, findings }, localSourceIds };
+}
+
 /** @internal Prepare evidence using settings captured by either local import entrypoint. */
 export async function prepareLocalImport(
   input: ExternalFindings & Partial<SnykIssuesFindings>,
   options: NormalizedLocalImportOptions &
-    (
-      | { provider: "tenable" }
-      | { provider: "crowdstrike" }
-      | { provider: "tenzai" }
-      | { provider: Provider }
-    ),
+    ({ provider: "tenable" } | { provider: "tenzai" } | { provider: Provider }),
   dependencies: LocalExternalImportDependencies,
   readerSources = distinctSourceRepositories(
     snapshotSourceRepositories(dependencies.sourceRepositories),
@@ -989,7 +1052,7 @@ export async function prepareLocalImport(
         ))
     )
       throw new CodexSecurityError(
-        `Retained ${LOCAL_ONLY_PROVIDERS[provider]} evidence requires the ${provider} provider.`,
+        `Retained ${checkoutScannerNames[provider]} evidence requires the ${provider} provider.`,
       );
   checkTrivyReportProvider(options.provider, current.report);
   let dependabotSource: string | undefined;
@@ -1014,29 +1077,13 @@ export async function prepareLocalImport(
     dependabotSource = native;
   }
   const context = await localContext(options.repository, dependencies);
-  // Neither report records the checkout, so check the operator's URL against its remotes.
-  const requireFetchRemote = async (
-    source: ExternalSourceRepository,
-    provider: keyof typeof LOCAL_ONLY_PROVIDERS,
-  ) => {
-    const remotes = await hostedCheckoutRemotes(
-      context.repository,
-      context.options.protectedRoot,
-      context.options.environment,
-      dependencies.signal,
-    );
-    if (!remotes?.some((remote) => hostedRepositoryMatches(source, remote)))
-      throw new CodexSecurityError(
-        `${LOCAL_ONLY_PROVIDERS[provider]}'s source repository must match a configured Git fetch remote of the selected checkout.`,
-      );
-  };
   if (options.provider === "tenable") {
     const source = tenableSourceRepository(
       current,
       options.sourceRepositoryUrl,
       [...readerSources, ...parsedSources],
     );
-    await requireFetchRemote(source, "tenable");
+    await requireScannerFetchRemote(source, "tenable", context);
     return preparedLocalStorage(current, options, context, dependencies, true, {
       sourceRepositories: [source],
     });
@@ -1047,7 +1094,7 @@ export async function prepareLocalImport(
       options.sourceRepositoryUrl,
       [...readerSources, ...parsedSources],
     );
-    await requireFetchRemote(source, "tenzai");
+    await requireScannerFetchRemote(source, "tenzai", context);
     return preparedLocalStorage(current, options, context, dependencies, true, {
       sourceRepositories: [source],
     });
@@ -1063,7 +1110,7 @@ export async function prepareLocalImport(
     const bound =
       source !== undefined &&
       (await hasGitMetadata(context.repository, dependencies.signal));
-    if (bound) await requireFetchRemote(source, "crowdstrike");
+    if (bound) await requireScannerFetchRemote(source, "crowdstrike", context);
     return preparedLocalStorage(
       current,
       options,

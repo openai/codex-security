@@ -42,7 +42,6 @@ import { normalizeArmorCodeFindings } from "./armorcode-findings.js";
 /** Readers whose findings Cloud does not accept, with their display names. */
 export const LOCAL_ONLY_PROVIDERS = {
   tenable: "Tenable",
-  crowdstrike: "CrowdStrike",
   tenzai: "Tenzai",
 } as const;
 type LocalOnlyProvider = keyof typeof LOCAL_ONLY_PROVIDERS;
@@ -207,7 +206,6 @@ export async function readExternalFindings(
     return { findings: await readTenzaiFindings(path, url) };
   }
   if (provider === "crowdstrike") {
-    if (target === "cloud") requireCloudReader(options);
     return {
       findings: await readCrowdStrikeFindings(
         path,
