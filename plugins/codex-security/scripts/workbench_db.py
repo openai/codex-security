@@ -3142,7 +3142,7 @@ def artifact_path(scan_dir: Path, file_name: str, *, required: bool) -> Path | N
     candidate = scan_dir / file_name
     try:
         resolved = candidate.resolve(strict=True)
-        resolved.relative_to(scan_dir.resolve())
+        resolved.relative_to(scan_dir)
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
         if not required and isinstance(exc, FileNotFoundError):
             return None
