@@ -342,6 +342,28 @@ tool calling and streaming. Verification covered profile loading and a request t
 a local Responses endpoint.
 See [Opper's Codex setup guide](https://docs.opper.ai/integrations/coding-agents/codex).
 
+For Morse, save this profile in `$CODEX_HOME/morse.config.toml`
+(default `~/.codex/morse.config.toml`).
+
+```toml
+model_provider = "morse"
+model = "moonshotai/kimi-k3.1-pro-uncensored"
+web_search = "disabled"
+
+[model_providers.morse]
+name = "Morse"
+base_url = "https://inference.trymorse.ai/v1"
+wire_api = "responses"
+env_key = "MORSE_API_KEY"
+```
+
+Set `MORSE_API_KEY` and run
+`codex-security scan . --codex 'profile="morse"' --dry-run --json`.
+Check that `modelProvider` is `morse`, `model` matches the profile and
+`authentication.source` is `MORSE_API_KEY`. Omit `--dry-run` to try a scan.
+Live completion with streaming and namespaced tools remains unverified for
+this model. [Morse setup](https://trymorse.ai/inference/docs/tools/codex)
+
 ### xAI Responses API through a local gateway
 
 Codex 0.167.0 sends collaboration and Codex Security MCP tools as `namespace`
