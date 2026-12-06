@@ -8,7 +8,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { homedir } from "node:os";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { runCommand } from "./support/shell.js";
@@ -278,9 +278,12 @@ describe("integration command dispatch", () => {
 
   test("MCP launchers preserve literal arguments and use npm only when selected", async () => {
     await using temp = await scopedTemporaryDirectory("cli-mcp-launcher-");
-    const { home, run } = await isolatedCli(temp.path);
+    const { home, project, run } = await isolatedCli(temp.path);
     const executable = String.raw`C:\Program Files\tool's "server".exe`;
-    const existingExecutable = join(temp.path, "server with spaces");
+    const existingExecutable = join(temp.path, "répertoire server.exe");
+    const parentExecutable = join("..", "répertoire server.exe");
+    const localExecutable = "." + sep + "server with spaces.exe";
+    await writeFile(join(project, localExecutable), "");
     await writeFile(existingExecutable, "", { mode: 0o700 });
     const args = ["--mcp", "", "two words", "--json", "one=two"];
     for (const [launcher, expected] of [
@@ -306,6 +309,21 @@ describe("integration command dispatch", () => {
         { command: existingExecutable, args: [] },
       ],
       [
+        [`--command=${localExecutable}`],
+        { command: localExecutable, args: [] },
+      ],
+      [
+        [`--command=${parentExecutable}`],
+        { command: parentExecutable, args: [] },
+      ],
+      [
+        [String.raw`--command=.\"server with spaces.exe" --label "two words"`],
+        {
+          command: String.raw`.\server with spaces.exe`,
+          args: ["--label", "two words"],
+        },
+      ],
+      [
         ['--command=/usr/bin/node "server entry.js" --mcp'],
         { command: "/usr/bin/node", args: ["server entry.js", "--mcp"] },
       ],
@@ -329,39 +347,6 @@ describe("integration command dispatch", () => {
       expect(amp["amp.mcpServers"]["codex-security"]).toEqual(expected);
     }
   });
-
-  test.skipIf(process.platform !== "win32")(
-    "MCP registration preserves relative Windows launchers and their arguments",
-    async () => {
-      await using temp = await scopedTemporaryDirectory("cli-mcp-relative-");
-      const { home, project, run } = await isolatedCli(temp.path);
-      await writeFile(join(project, "server with spaces.exe"), "");
-      await writeFile(join(temp.path, "répertoire server.exe"), "");
-      const cases = [
-        [".\\server with spaces.exe", ".\\server with spaces.exe", []],
-        ["..\\répertoire server.exe", "..\\répertoire server.exe", []],
-        [
-          '.\\"server with spaces.exe" --label "two words"',
-          ".\\server with spaces.exe",
-          ["--label", "two words"],
-        ],
-      ] as const;
-      for (const [launcher, command, args] of cases) {
-        const result = await run(
-          "mcp",
-          "add",
-          "--agent=cursor",
-          `--command=${launcher}`,
-          "--json",
-        );
-        expect(result.status, result.stderr).toBe(0);
-        const config = JSON.parse(
-          await readFile(join(home, ".cursor", "mcp.json"), "utf8"),
-        );
-        expect(config.mcpServers["codex-security"]).toEqual({ command, args });
-      }
-    },
-  );
 
   test("project registration keeps linked configurations inside the project", async () => {
     await using temp = await scopedTemporaryDirectory("cli-project-links-");
