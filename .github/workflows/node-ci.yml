@@ -350,7 +350,7 @@ jobs:
     steps:
       - *checkout-repository
       - name: Install plugin dependencies and compile source checks
-        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        if: matrix.os == 'ubuntu-latest'
         uses: ./.github/actions/setup-tools
         with:
           compile: true
@@ -366,6 +366,10 @@ jobs:
       - name: Install ripgrep
         if: runner.os == 'Linux'
         run: .github/scripts/install-ripgrep.sh
+      - name: Test saved request identity
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: plugins/codex-security/mcp-app
+        run: node --experimental-strip-types --test --test-name-pattern="saved request identity" tests/test_deep_scan_store_integration.ts
       - name: Check plugin source compatibility
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         run: |
