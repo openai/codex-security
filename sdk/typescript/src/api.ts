@@ -136,6 +136,7 @@ import {
   type SeverityRubricSnapshot,
 } from "./severity-rubric.js";
 import {
+  canonicalExecutableSource,
   scanConfigSourcePaths,
   deepScanOptions,
   requireDeepScanExecutable,
@@ -3317,11 +3318,7 @@ export class CodexSecurity {
       });
       if (configPaths) {
         const resolvedSources = await Promise.all(
-          configPaths.model.map(async (path) =>
-            canonicalConfigPath(
-              await resolveParentTraversal(path, { allowMissing: true }),
-            ),
-          ),
+          configPaths.model.map(canonicalExecutableSource),
         );
         const executableSources = [
           ...new Set([

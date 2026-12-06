@@ -15,6 +15,7 @@ import {
   canonicalConfigPath,
   expandHome,
   resolveInputPath,
+  resolveParentTraversal,
   type ProcessEnvironment,
 } from "./runtime.js";
 import {
@@ -63,13 +64,19 @@ export function scanConfigSourcePaths(
   };
 }
 
+export async function canonicalExecutableSource(path: string): Promise<string> {
+  return canonicalConfigPath(
+    await resolveParentTraversal(path, { allowMissing: true }),
+  );
+}
+
 export async function executableSourceRoots(
   path: string,
   signal?: AbortSignal,
 ): Promise<string[]> {
   return [
     path,
-    await canonicalConfigPath(path),
+    await canonicalExecutableSource(path),
     ...(await gitProtectionRoots(path, signal)),
   ];
 }
