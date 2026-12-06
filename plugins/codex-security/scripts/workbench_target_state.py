@@ -25,6 +25,7 @@ from filesystem_identity import (
     stored_filesystem_identity_matches,
 )
 from workbench_target import (
+    GitWorktreeContextError,
     _protected_repository_root,
     git_bytes,
     git_output,
@@ -48,7 +49,7 @@ def repository_relative_path(target: Path) -> str | None:
 def _repository_worktree(target: Path) -> tuple[Path, str] | None:
     try:
         return git_worktree_context(target)
-    except SystemExit:
+    except GitWorktreeContextError:
         return None
 
 
