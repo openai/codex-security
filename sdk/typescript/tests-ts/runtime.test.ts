@@ -2886,6 +2886,24 @@ print(json.dumps({"args": sys.argv[1:], "payload": payload, "details": "x" * 500
     });
   });
 
+  test("checks a selected launcher's identity before probing Python", async () => {
+    const tools = await realpath(await temporaryDirectory());
+    const name = process.platform === "win32" ? "python.exe" : "python";
+    const path = join(tools, name);
+    await writeFile(path, '#!/bin/sh\n: > "$0.probed"\n', { mode: 0o700 });
+    await expect(
+      resolvePluginPython({
+        environment: { PATH: tools, PYTHON: name },
+        verifyExecutable(candidate, executable) {
+          expect(candidate).toBe(name);
+          expect(executable).toBe(path);
+          throw new Error("Selected launcher changed");
+        },
+      }),
+    ).rejects.toThrow("Selected launcher changed");
+    expect(existsSync(path + ".probed")).toBe(false);
+  });
+
   test("allows six seconds for a cold Python probe", async () => {
     const selected = await realpath(
       Bun.which(process.platform === "win32" ? "whoami.exe" : "true")!,

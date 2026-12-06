@@ -2185,20 +2185,12 @@ child.on("exit", (code, signal) => {
 `;
 
 let coordinatorSid: string | undefined;
-async function windowsGitConfigRuntime(
-  environment: NodeJS.ProcessEnv,
-  protectedRoot: string[],
-  signal?: AbortSignal,
-) {
-  const python = await resolvePluginPython({
-    environment,
-    protectedRoot,
-    signal,
-  });
+async function windowsGitConfigRuntime(options: PluginPythonOptions) {
+  const python = await resolvePluginPython(options);
   const server = windowsGitConfigServer;
   if (!coordinatorSid) {
     const sid = execFileSync(python, ["-I", "-B", "-S", "-c", server], {
-      env: environment,
+      env: options.environment,
       windowsHide: true,
       timeout: 10_000,
       encoding: "utf8",
@@ -2273,19 +2265,20 @@ export async function runRepositoryCommand(
     ...(options?.protectedRoots ?? []),
     ...processRelativePaths,
   ];
+  const toolEnvironment = sandbox?.environment ?? process.env;
+  const verifyExecutable = (name: string, path: string) =>
+    options?.verifyHostExecutable?.(
+      JSON.stringify([name, environmentEntry(toolEnvironment, "PATH")]),
+      path,
+    );
   const resolveTool = async (name: string) => {
-    const environment = sandbox?.environment ?? process.env;
     const tool = await resolveTrustedExecutable(
       name,
-      environment,
+      toolEnvironment,
       protectedRoots,
       { hostDirectory: repository },
     );
-    if (tool)
-      await options?.verifyHostExecutable?.(
-        JSON.stringify([name, environmentEntry(environment, "PATH")]),
-        tool.executable,
-      );
+    if (tool) await verifyExecutable(name, tool.executable);
     return tool;
   };
   const executable = await resolveTool(command);
@@ -2314,11 +2307,12 @@ export async function runRepositoryCommand(
     const windowsConfig: WindowsGitConfig | undefined =
       process.platform === "win32" && sandbox?.snapshotConfig?.files.length
         ? {
-            ...(await windowsGitConfigRuntime(
-              sandbox.environment,
-              protectedRoots,
-              options?.signal,
-            )),
+            ...(await windowsGitConfigRuntime({
+              environment: toolEnvironment,
+              protectedRoot: protectedRoots,
+              verifyExecutable,
+              signal: options?.signal,
+            })),
             prefix: gitConfigPipePrefix(randomUUID()),
             config: sandbox.snapshotConfig,
           }

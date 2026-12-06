@@ -232,6 +232,8 @@ export interface PluginPythonOptions {
   discoveryProtectedRoots?: readonly string[];
   /** @internal Ambient PATH lookup requires a known boundary for saved Git targets. */
   allowPathLookup?: boolean;
+  /** @internal Apply patch launcher identity checks before probing a resolved interpreter. */
+  verifyExecutable?: (name: string, executable: string) => Promise<void> | void;
   currentDirectory?: string;
   signal?: AbortSignal;
 }
@@ -3009,11 +3011,10 @@ export async function resolvePluginPython(
     return await requirePython(
       options.configuredPath,
       "configured plugin Python",
-      environment,
       isPythonPathCandidate(options.configuredPath)
         ? protectedRoot
         : discoveryRoots,
-      options.signal,
+      options,
     );
   }
   const inherited = environmentValue(environment, "PYTHON", true);
@@ -3033,13 +3034,7 @@ export async function resolvePluginPython(
       ))
         ? inherited
         : inherited.trim();
-    return await requirePython(
-      candidate,
-      "PYTHON",
-      environment,
-      roots,
-      options.signal,
-    );
+    return await requirePython(candidate, "PYTHON", roots, options);
   }
 
   let managedRoots = options.managedRuntimeRoots;
@@ -3073,12 +3068,7 @@ export async function resolvePluginPython(
   for (const root of managedRoots) {
     for (const relativeCandidate of relativeCandidates) {
       const candidate = join(root, relativeCandidate);
-      const resolved = await usablePython(
-        candidate,
-        environment,
-        protectedRoot,
-        options.signal,
-      );
+      const resolved = await usablePython(candidate, protectedRoot, options);
       if (resolved !== null) return resolved;
     }
   }
@@ -3088,12 +3078,7 @@ export async function resolvePluginPython(
   for (const candidate of process.platform === "win32"
     ? ["python", "python3", "py"]
     : ["python3", "python"]) {
-    const resolved = await usablePython(
-      candidate,
-      environment,
-      discoveryRoots,
-      options.signal,
-    );
+    const resolved = await usablePython(candidate, discoveryRoots, options);
     if (resolved !== null) return resolved;
   }
   throw new PluginPythonUnavailableError(
@@ -3494,16 +3479,10 @@ function safeArchivePath(value: string): string {
 async function requirePython(
   candidate: string,
   source: string,
-  environment: ProcessEnvironment,
-  protectedRoot: string | readonly string[],
-  signal?: AbortSignal,
+  protectedRoot: readonly string[],
+  options: PluginPythonOptions,
 ): Promise<string> {
-  const resolved = await usablePython(
-    candidate,
-    environment,
-    protectedRoot,
-    signal,
-  );
+  const resolved = await usablePython(candidate, protectedRoot, options);
   if (resolved !== null) return resolved;
   throw new PluginPythonUnavailableError(
     `The ${source} interpreter is unavailable or unusable: ${candidate}. ` +
@@ -3513,9 +3492,8 @@ async function requirePython(
 
 async function usablePython(
   candidate: string,
-  environment: ProcessEnvironment = process.env,
-  protectedRoot: string | readonly string[] = process.cwd(),
-  signal?: AbortSignal,
+  protectedRoot: readonly string[],
+  { environment = process.env, verifyExecutable, signal }: PluginPythonOptions,
 ): Promise<string | null> {
   const command = await resolveTrustedExecutable(
     isPythonPathCandidate(candidate)
@@ -3525,6 +3503,7 @@ async function usablePython(
     protectedRoot,
   );
   if (command === null) return null;
+  if (verifyExecutable) await verifyExecutable(candidate, command.executable);
   try {
     const { stdout } = await execFile(
       command.executable,
