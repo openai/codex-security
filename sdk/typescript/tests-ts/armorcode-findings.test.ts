@@ -1,182 +1,123 @@
-import { describe, expect, test } from "bun:test";
-import { normalizeArmorCodeFindings } from "../src/armorcode-findings.js";
+import { expect, test } from "bun:test";
 import { localReportFixture } from "./external-findings-local-helpers.js";
 
-describe("ArmorCode finding imports", () => {
-  const repositoryUrl = "https://github.com/example/project";
-  const source = { provider: "armorcode", sourceKey: "org/app" } as const;
+const repositoryUrl = "https://github.com/example/project";
+const other = "https://github.com/example/other";
+const checkout = () =>
+  localReportFixture(
+    "armorcode.json",
+    { provider: "armorcode", sourceKey: "org/app" },
+    { remote: repositoryUrl },
+  );
 
-  test("uses a declared source for SAST rows without changing the stored source record", async () => {
-    await using fixture = await localReportFixture("armorcode.json", source, {
-      remote: repositoryUrl,
-    });
-    const row = { id: 1, title: "Unchecked index", scanType: ["SAST"] };
-    await fixture.writeJson({ data: { findings: [row] } });
-    const { preview } = await fixture.prepare({
-      sourceRepositoryUrl: repositoryUrl,
-    });
-    expect(preview.excluded).toEqual([]);
-    expect(preview.findings[0]?.evidence.details).toMatchObject({
-      kind: "sast",
-      repository: { url: repositoryUrl },
-    });
-    expect(preview.findings[0]?.evidence.source_data).toEqual(row);
-    await expect(
-      fixture.prepare({
-        sourceRepositoryUrl: "https://github.com/example/other",
-      }),
-    ).rejects.toThrow(/does not match/iu);
-  });
-
-  test("rejects a mixed report when a generic row belongs to another checkout", async () => {
-    await using fixture = await localReportFixture("armorcode.json", source, {
-      remote: repositoryUrl,
-    });
-    const report = {
-      data: {
-        findings: [
-          {
-            id: 1,
-            title: "Unchecked index",
-            scanType: ["SAST"],
-            repositoryUrl,
-          },
-          {
-            id: 2,
-            title: "Vulnerable package",
-            scanType: ["SCA"],
-            repository: { url: "https://github.com/example/other" },
-          },
-        ],
+test("a declared checkout admits SAST rows and preserves both scanner links in storage", async () => {
+  await using fixture = await checkout();
+  const row = {
+    findingId: "AC-42",
+    name: "Buffer index access",
+    location: { filePath: "src/buffer.ts", startLine: 18 },
+    severity: "HIGH",
+    description: "Query: Buffer index access",
+    mitigation: "Validate the buffer index.",
+    source: "Checkmarx",
+    status: "OPEN",
+    toolStatusOriginal: "TO VERIFY",
+    scanType: ["SAST"],
+    ruleId: ["CX-101"],
+    cwe: "CWE-129",
+    url: "https://scanner.example/findings/42",
+    findingUrl: "https://armorcode.example/findings/42",
+  };
+  await fixture.writeJson({ findings: [row] });
+  await expect(fixture.prepare({ sourceRepositoryUrl: other })).rejects.toThrow(
+    /does not match/iu,
+  );
+  const plan = await fixture.prepare({ sourceRepositoryUrl: repositoryUrl });
+  await plan.import();
+  const [stored] = await fixture.read();
+  expect(stored).toMatchObject({
+    sourceFindingId: "AC-42",
+    evidence: {
+      title: row.name,
+      severity: "high",
+      locations: [{ path: "src/buffer.ts", line: 18 }],
+      url: row.url,
+      description: row.description,
+      details: {
+        kind: "sast",
+        repository: { url: repositoryUrl },
+        source_status: row.status,
+        scanner_origin: "Checkmarx",
+        scanner_verdict: "TO VERIFY",
+        rule: { id: "CX-101" },
+        weakness_ids: ["CWE-129"],
+        remediation_instructions: row.mitigation,
       },
-    };
-    await fixture.writeJson(report);
-    await expect(fixture.prepare()).rejects.toThrow(
-      /single source repository/iu,
-    );
-    await expect(
-      fixture.prepareNormalized(normalizeArmorCodeFindings(report, "local")),
-    ).rejects.toThrow(/single source repository/iu);
+    },
   });
+  expect(stored?.evidence.source_data).toEqual(row);
+});
 
-  test("normalizes findings and retains the source records", () => {
-    const result = normalizeArmorCodeFindings({
-      findings: [
-        {
-          findingId: "AC-42",
-          name: "Unsafe query construction",
-          severity: "HIGH",
-          description: "Untrusted input reaches a query.",
-          location: { filePath: "src/query.ts", startLine: 18 },
-          status: "open",
-        },
-      ],
-    });
-
-    expect(result.findings).toHaveLength(1);
-    expect(result.findings[0]).toMatchObject({
-      source_finding_id: "AC-42",
-      evidence: {
-        title: "Unsafe query construction",
-        severity: "high",
-        locations: [{ path: "src/query.ts", line: 18 }],
-        source_data: { status: "open" },
-      },
-    });
-  });
-
-  test("excludes colliding source IDs instead of selecting one", () => {
-    const result = normalizeArmorCodeFindings(
-      [
-        { id: "same", title: "First" },
-        { id: "same", title: "Second" },
-      ],
-      "local",
-    );
-
-    expect(result.findings).toHaveLength(0);
-    expect(result.excluded).toHaveLength(2);
-  });
-
-  test("normalizes the ArmorCode findings API response envelope", () => {
-    const result = normalizeArmorCodeFindings({
-      data: {
-        findings: [
-          {
-            id: 1097722461,
-            title: "Container(s) run as root",
-            severity: "CRITICAL",
-            description: "Container is configured to run as root.",
-            mitigation: "Set runAsUser to a non-zero ID.",
-            findingUrl: "https://armorcode.example/findings/1097722461",
-            filePath: "deploy/workload.yaml",
-            lineNumber: 12,
-            cve: [],
-            status: "OPEN",
-            lastUpdated: 1792740664000,
-          },
-        ],
-      },
-      success: true,
-    });
-
-    expect(result.findings).toHaveLength(1);
-    expect(result.findings[0]).toMatchObject({
+test("the API envelope binds generic findings to the same checkout as native SAST rows", async () => {
+  await using fixture = await checkout();
+  const sast = {
+    id: 1,
+    title: "Unchecked index",
+    scanType: ["SAST"],
+    repositoryUrl,
+  };
+  const config = {
+    id: 1097722461,
+    title: "Container(s) run as root",
+    severity: "CRITICAL",
+    description: "Container is configured to run as root.",
+    mitigation: "Set runAsUser to a non-zero ID.",
+    findingUrl: "https://armorcode.example/findings/1097722461",
+    filePath: "deploy/workload.yaml",
+    lineNumber: 12,
+    lastUpdated: 1792740664000,
+    cve: ["CVE-2099-1001"],
+    repository: { url: repositoryUrl },
+  };
+  const report = { data: { findings: [sast, config] }, success: true };
+  await fixture.writeJson(report);
+  const { preview } = await fixture.prepare();
+  expect(preview.findings).toMatchObject([
+    { evidence: { details: { repository: { url: repositoryUrl } } } },
+    {
       source_finding_id: "1097722461",
       evidence: {
-        title: "Container(s) run as root",
         severity: "critical",
         description:
           "Container is configured to run as root.\n\nMitigation: Set runAsUser to a non-zero ID.",
-        url: "https://armorcode.example/findings/1097722461",
+        url: config.findingUrl,
         locations: [{ path: "deploy/workload.yaml", line: 12 }],
         source_updated_at: 1792740664,
-        source_data: { status: "OPEN" },
+        advisory_ids: ["CVE-2099-1001"],
       },
-    });
-  });
+    },
+  ]);
 
-  test("projects typed SAST metadata and keeps both scanner links", () => {
-    const result = normalizeArmorCodeFindings({
-      data: {
-        findings: [
-          {
-            id: 42,
-            title: "Buffer index access",
-            repositoryUrl: "https://github.com/example/repository",
-            severity: "HIGH",
-            description: "Query: Buffer index access",
-            mitigation: "Validate the buffer index.",
-            source: "Checkmarx",
-            status: "OPEN",
-            toolStatusOriginal: "TO VERIFY",
-            scanType: ["SAST"],
-            ruleId: ["CX-101"],
-            cwe: "CWE-129",
-            url: "https://scanner.example/findings/42",
-            findingUrl: "https://armorcode.example/findings/42",
-          },
-        ],
-      },
-    });
+  config.repository.url = other;
+  await fixture.writeJson(report);
+  await expect(fixture.prepare()).rejects.toThrow(/single source repository/iu);
+  preview.findings[1]!.evidence.source_data = config;
+  await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
+    /single source repository/iu,
+  );
+});
 
-    expect(result.findings[0]).toMatchObject({
-      source_finding_id: "42",
-      evidence: {
-        url: "https://scanner.example/findings/42",
-        description: "Query: Buffer index access",
-        details: {
-          kind: "sast",
-          repository: { url: "https://github.com/example/repository" },
-          source_status: "OPEN",
-          scanner_origin: "Checkmarx",
-          scanner_verdict: "TO VERIFY",
-          rule: { id: "CX-101" },
-          weakness_ids: ["CWE-129"],
-          remediation_instructions: "Validate the buffer index.",
-        },
-        source_data: { findingUrl: "https://armorcode.example/findings/42" },
-      },
-    });
-  });
+test("numeric and text aliases for the same ArmorCode ID exclude both rows", async () => {
+  await using fixture = await checkout();
+  await fixture.writeJson([
+    { id: 42, title: "First" },
+    { findingId: "42", title: "Second" },
+    { id: 43, title: "Third" },
+  ]);
+  const { preview } = await fixture.prepare();
+  expect(preview.findings).toMatchObject([{ source_finding_id: "43" }]);
+  expect(preview.excluded).toMatchObject([
+    { source_finding_id: "42", position: 1 },
+    { source_finding_id: "42", position: 2 },
+  ]);
 });

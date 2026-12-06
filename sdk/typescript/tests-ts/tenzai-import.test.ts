@@ -1,0 +1,150 @@
+import { expect, test } from "bun:test";
+import exampleFindings from "../../../examples/tenzai/findings.json";
+import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
+import { readTenzaiFindings } from "../src/tenzai-findings.js";
+import { localReportFixture } from "./external-findings-local-helpers.js";
+import { fileReader, localOnlyPreview } from "./support/local-only-import.js";
+
+const repositoryUrl = "https://github.com/example/project";
+const source = {
+  provider: "tenzai",
+  sourceKey: "example/application/test",
+  sourceRepositoryUrl: repositoryUrl,
+} as const;
+const finding = exampleFindings[0]!;
+
+function checkout() {
+  return localReportFixture("tenzai.json", source, { remote: repositoryUrl });
+}
+
+const read = fileReader(readTenzaiFindings, source);
+
+test("Tenzai accepts a complete items page and rejects missing or inconsistent pagination", async () => {
+  const page = { items: [finding], page: 1, pages: 1, total: 1, size: 50 };
+  expect((await read(page)).findings[0]?.source_finding_id).toBe(finding.id);
+  for (const field of ["page", "pages", "total"] as const) {
+    const { [field]: _, ...incomplete } = page;
+    await expect(read(incomplete)).rejects.toThrow("--paginate");
+    await expect(read({ ...page, [field]: 2 })).rejects.toThrow("--paginate");
+  }
+  await expect(read({ items: [finding] })).rejects.toThrow("--paginate");
+  await expect(read({ error: "HTTP 403" })).rejects.toThrow(
+    "Expected Tenzai Test findings",
+  );
+});
+
+test("Tenzai requires one Test and application, and excludes ambiguous finding identities", async () => {
+  for (const other of [
+    { ...finding, testId: "another-test" },
+    { ...finding, appId: "another-application" },
+    { ...finding, testId: undefined, state: "OPEN" },
+  ]) {
+    await expect(
+      read([finding, { ...other, id: "another-finding" }]),
+    ).rejects.toThrow(/Test|application/u);
+  }
+  const result = await read([
+    finding,
+    finding,
+    { ...finding, id: "unique", name: "" },
+  ]);
+  expect(result.findings).toEqual([]);
+  expect(result.excluded.map(({ position }) => position)).toEqual([1, 2, 3]);
+});
+
+test("Tenzai keeps informational and unknown severities and does not substitute CVSS for severity", async () => {
+  const { findings } = await read([
+    {
+      ...finding,
+      severity: "INFORMATIONAL",
+      status: "FIXED",
+      cve: "CVE-2026-12345",
+    },
+    { ...finding, id: "unknown", severity: "UNRATED", cvss: { score: 9.8 } },
+  ]);
+  expect(findings[0]!.evidence).toMatchObject({
+    severity: "informational",
+    advisory_ids: ["CVE-2026-12345"],
+    source_data: { finding: { status: "FIXED" } },
+  });
+  expect(findings[1]!.evidence.severity).toBe("unknown");
+});
+
+test("a local-only Tenzai preview retains runtime evidence and accepts a single updated finding", async () => {
+  await using fixture = await checkout();
+  await fixture.writeJson([finding]);
+  const preview = await localOnlyPreview(fixture, source);
+  const prepared = await fixture.prepareNormalized(preview);
+  expect((await prepared.import()).counts.created).toBe(1);
+  const { evidence } = preview.findings[0]!;
+  expect(evidence).toMatchObject({
+    title: finding.name,
+    severity: "high",
+    source_scan_id: finding.testId,
+    locations: [],
+    source_data: { finding },
+  });
+  expect(evidence.description).toContain(finding.impact);
+  expect(evidence.description).toContain("Check ownership.");
+  await fixture.writeJson({
+    ...finding,
+    name: "Revised finding",
+    severity: "MEDIUM",
+  });
+  expect((await (await fixture.prepare()).import()).counts.updated).toBe(1);
+  expect(await fixture.read()).toMatchObject([
+    {
+      sourceFindingId: finding.id,
+      provider: "tenzai",
+      sourceKey: source.sourceKey,
+      version: 2,
+      evidence: { title: "Revised finding", severity: "medium" },
+      assessment: { state: "not_assessed" },
+    },
+  ]);
+});
+
+test("Tenzai verifies the declared checkout even for empty reports and normalized replay", async () => {
+  await using fixture = await checkout();
+  await fixture.writeJson([finding]);
+  await expect(
+    fixture.prepare({ sourceRepositoryUrl: undefined }),
+  ).rejects.toThrow(/source-repository-url/u);
+  const { preview } = await fixture.prepare();
+  const wrongId = structuredClone(preview);
+  wrongId.findings[0]!.source_finding_id = "different-id";
+  await expect(fixture.prepareNormalized(wrongId)).rejects.toThrow(/identity/u);
+  for (const field of ["testId", "appId"]) {
+    const other = structuredClone(preview);
+    other.report![field] = "foreign";
+    await expect(fixture.prepareNormalized(other)).rejects.toThrow(
+      "Test and application",
+    );
+  }
+  const wrongRepository = structuredClone(preview);
+  wrongRepository.report!["repositoryUrl"] = "https://github.com/example/other";
+  await expect(fixture.prepareNormalized(wrongRepository)).rejects.toThrow(
+    /repository/u,
+  );
+  fixture.git(
+    "remote",
+    "set-url",
+    "origin",
+    "https://github.com/example/other",
+  );
+  await fixture.writeJson([]);
+  await expect(fixture.prepare()).rejects.toThrow(/fetch remote/u);
+  fixture.git("remote", "set-url", "origin", repositoryUrl);
+  expect((await (await fixture.prepare()).import()).counts).toEqual({
+    created: 0,
+    updated: 0,
+    unchanged: 0,
+  });
+  await expect(
+    prepareNormalizedLocalImport(
+      preview,
+      { ...source, provider: "wiz", repository: fixture.repository },
+      { environment: fixture.environment },
+    ),
+  ).rejects.toThrow(/tenzai provider/u);
+});
