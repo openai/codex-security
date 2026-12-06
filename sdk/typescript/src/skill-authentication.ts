@@ -22,7 +22,7 @@ export function resolveSkillAuthentication(
     auth: ScanAuthMode;
     modelProvider?: string;
     codexOverrides?: JsonObject;
-    command: "validate" | "patch" | "verify-fix" | "exploitability check";
+    command: "validate" | "patch" | "verify-fix" | "exploitability";
   },
   processEnvironment: NodeJS.ProcessEnv,
   ambientConfig: JsonObject,

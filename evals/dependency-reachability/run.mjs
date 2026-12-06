@@ -9,8 +9,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { invokeCli, writeCliLogs } from "./cli.mjs";
 import { gradeMixed, gradeStack } from "./grade.mjs";
@@ -96,38 +95,24 @@ async function runJson(repo, args, input) {
   return JSON.parse(result.stdout.toString("utf8"));
 }
 async function initialize(fixture) {
-  const { prepareStackPacket } = await import(
-    pathToFileURL(
-      join(
-        dirname(cli),
-        "..",
-        "dist",
-        "exploitability/analyzers/stacks/packet.js",
-      ),
-    ).href
+  const state = join(
+    await mkdtemp(join(scratch, "investigation-")),
+    "state.sqlite",
   );
-  const attempt = await mkdtemp(join(scratch, "attempt-"));
-  const inputs = join(attempt, "inputs"),
-    state = join(attempt, "state.sqlite");
-  const { manifest } = await prepareStackPacket({
-    cve: summaryCve,
-    sourcesPath: join(fixture.input, "sources.json"),
-    sinksPath: join(fixture.input, "sinks.json"),
-    stacksPath: join(fixture.input, "stacks.json"),
-    inputsDir: inputs,
-    repository: fixture.repo,
-    toolRevision: "eval-harness",
-  });
-  await runJson(fixture.repo, [
+  const [sink] = fixture.docs.sinks.sinks;
+  const { summary } = fixture.advisory;
+  const initial = await runJson(fixture.repo, [
     "run",
     "init",
+    summaryCve,
     "--state",
     state,
-    "--inputs",
-    inputs,
     "--repo",
     fixture.repo,
+    "--analyzer-input",
+    "stacks=" + fixture.input,
   ]);
+  assert.equal(initial.stage, "advisory_analysis");
   const tool = (verb, input) =>
     runJson(
       fixture.repo,
@@ -140,56 +125,100 @@ async function initialize(fixture) {
       ],
       input,
     );
-  return { manifest, tool };
-}
-
-// This scripted handoff exercises the public host and the grader without a model.
-async function contracts(fixture) {
-  const { manifest, tool } = await initialize(fixture);
-  const { workItem: item, receiptId } = await tool("next");
-  const pkg = item.stack.frames[0].package;
-  const result = await tool("record-claims", {
-    claims: [
+  await tool("record-trigger-analysis", {
+    triggerAnalysis: [
       {
-        id: "running-version",
-        scope: fixture.scope,
-        payload: pkg,
-        receiptSelections: [
+        sinkId: sink.id,
+        conditions: [
           {
-            receiptId,
-            textBlock: null,
-            record: ["stack", "frames", 0, "package"],
+            advisoryId: summaryCve,
+            label: sink.preconditions[0],
+            quote: summary,
           },
         ],
       },
     ],
   });
-  const supportingClaims = result.claims.map(({ id, revision, hash }) => ({
-    id,
-    revision,
-    hash,
+  return tool;
+}
+
+// Exercise the public host and grader without a model.
+async function contracts(fixture) {
+  const tool = await initialize(fixture);
+  const {
+    observations: [{ id: observationId, receiptId }],
+    scopes,
+  } = await tool("next");
+  const {
+    result: { structuredContent: item },
+  } = await tool("read-evidence", { id: receiptId });
+  const { frames } = item.stack;
+  const pkg = frames[0].package;
+  const caller = frames.findIndex((frame) => frame.name === "parseBatch");
+  const receiptSelections = [0, caller].map((index) => ({
+    receiptId,
+    textBlock: null,
+    record: ["stack", "frames", index],
   }));
-  await tool("record-assessments", {
-    items: [
+  const { claims } = await tool("record-claims", {
+    claims: [
       {
-        workItemId: item.id,
-        verdict: "ruled_out",
-        reason: "The recorded version is outside the advisory range.",
-        supportingClaims,
+        id: "running-version",
+        scope: fixture.scope.service,
+        expectedRevision: 0,
+        statement: pkg.name + " " + pkg.version + " was loaded by the service.",
+        receiptSelections: [receiptSelections[0]],
+        receiptIds: [],
+        sources: [],
+        dependencies: [],
       },
     ],
   });
-  const report = await tool("finalize");
-  const stack = report.vulnerabilities[0].analyses.find(
-    (analysis) => analysis.analyzer === "stacks",
-  );
-  assert.equal(stack.audit.runId, manifest.runId);
-  assert.equal(stack.audit.attemptId, manifest.attemptId);
+  const site = { path: frames[caller].location, line: frames[caller].line };
+  await tool("record-assessments", {
+    items: [
+      {
+        id: "summary-call",
+        observationId,
+        use: {
+          scope: scopes[0].id,
+          location: fixture.scope.service,
+          verdict: "ruled_out",
+          version: pkg.version,
+          reason: "The recorded version is outside the advisory range.",
+          premises: claims,
+          receiptSelections,
+          evidence: [
+            {
+              path: site.path,
+              startLine: site.line,
+              endLine: site.line,
+              supports: ["exclusion"],
+            },
+          ],
+          proof: {
+            sink: { function: frames[0].name, callSite: site },
+            conditions: [],
+          },
+          observations: [],
+          remainingQuestions: [],
+        },
+      },
+    ],
+  });
+  const draft = await tool("draft");
+  assert.equal((await tool("next")).stage, "investigation");
+  const final = await tool("finalize");
+  assert.deepEqual(final, draft, "final report matches the draft");
+  const { report } = final;
   await jsonFile(join(out, "scripted-report.json"), report);
   const grade = gradeStack(report, fixture, { reviewed: false });
   const tampered = structuredClone(report);
-  tampered.vulnerabilities[0].analyses[0].claims[0].receipts[0].result.version =
-    "0.2.0";
+  const { receipts } = tampered.vulnerabilities[0].analyses[0].evidence;
+  const sink = Object.values(receipts).find(
+    (row) => row.selection?.record.at(-1) === 0,
+  );
+  sink.result.package.version = "0.2.0";
   assert.throws(
     () => gradeStack(tampered, fixture, { reviewed: false }),
     /original capture selection/u,
@@ -200,29 +229,28 @@ async function contracts(fixture) {
 async function benchmark(fixture) {
   const trials = [];
   for (let i = 1; i <= 5; i++) {
-    const { manifest, tool } = await initialize(fixture);
+    const tool = await initialize(fixture);
     const claims = Array.from({ length: 10 }, (_, index) => ({
       id: "sample-" + index,
-      payload: { sample: index },
-      scope: { service: "summary" },
-      evidence: [
-        { path: "sample-summary/index.cjs", startLine: 2, endLine: 3 },
-      ],
+      expectedRevision: 0,
+      statement: "Sample " + index + " examines the summary operation.",
+      scope: "summary",
+      sources: [{ path: "sample-summary/index.cjs", startLine: 2, endLine: 3 }],
+      dependencies: [],
+      receiptIds: [],
     }));
-    const ids = claims.map((c) => c.id);
     const start = performance.now();
-    await tool("record-claims", { claims });
-    const read = await tool("query-claims", { ids });
+    const { claims: written } = await tool("record-claims", { claims });
+    const read = await tool("query-claims", { ids: written.map((c) => c.id) });
     const elapsedMs = performance.now() - start;
     assert.equal(read.claims.length, 10);
-    assert.deepEqual(read.missingIds, []);
-    for (const { id, payload } of claims) {
-      const claim = read.claims.find((entry) => entry.id === id);
+    for (const [index, ref] of written.entries()) {
+      const claim = read.claims.find((entry) => entry.id === ref.id);
       assert.equal(claim?.revision, 1);
-      assert.match(claim.hash, /^[a-f0-9]{64}$/u);
-      assert.deepEqual(claim.payload, payload);
+      assert.equal(claim.hash, ref.hash);
+      assert.equal(claim.value.statement, claims[index].statement);
     }
-    trials.push({ attemptId: manifest.attemptId, elapsedMs });
+    trials.push({ elapsedMs });
   }
   const medianMs = trials.map((t) => t.elapsedMs).sort((a, b) => a - b)[2];
   return {
@@ -338,7 +366,7 @@ try {
         sourceSha: mixed ? fixture.sha : fixture.target.sha,
         fixtureDigest: mixed
           ? fixture.sha
-          : sha256(JSON.stringify(fixture.files)),
+          : sha256(JSON.stringify(fixture.docs)),
       };
       const start = performance.now();
       try {

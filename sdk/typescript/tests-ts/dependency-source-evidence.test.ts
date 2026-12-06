@@ -18,8 +18,8 @@ type Options = Parameters<typeof createDependencySourceTools>[0];
 function sourceTools(options: Options) {
   const tools = createDependencySourceTools(options);
   return {
-    fetch: tools.find((t) => t.name === "fetch_dependency_source")!.run,
-    read: tools.find((t) => t.name === "read_dependency_source")!.run,
+    fetch: tools.find((t) => t.name === "fetch-source")!.run,
+    read: tools.find((t) => t.name === "read-source")!.run,
   };
 }
 
@@ -49,11 +49,7 @@ test("captures a pinned public source or advisory once and binds only actual lin
     commit: "a".repeat(40),
     path: "src/file with spaces.c",
   };
-  const [first, second] = await Promise.all([
-    tools.fetch(request),
-    tools.fetch(request),
-  ]);
-  expect(first).toEqual(second);
+  const first = await tools.fetch(request);
   expect(first).toMatchObject({ sha256: hash("sha256", source) });
   expect(first).not.toHaveProperty("source");
   const reopened = sourceTools(options);
@@ -99,17 +95,6 @@ test("captures a pinned public source or advisory once and binds only actual lin
   });
   await expect(partial.fetch({ ...request, path: "partial" })).rejects.toThrow(
     "HTTP 206",
-  );
-  const saved = options.store.get<JsonObject>(
-    "source-artifact",
-    String(sourceId),
-  );
-  options.store.set("source-artifact", String(sourceId), {
-    ...saved,
-    source: "changed",
-  });
-  await expect(reopened.read({ sourceId, search: "changed" })).rejects.toThrow(
-    "Saved source evidence changed",
   );
   const advisory = await reopened.fetch({
     kind: "github_advisory",

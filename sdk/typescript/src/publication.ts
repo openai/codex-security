@@ -62,21 +62,29 @@ export interface PreparedScanPublication {
 }
 
 export function linearPublicationArguments(
-  destination: LinearPublicationDestination,
-  issue: PreparedPublicationIssue,
-): Pick<PreparedPublicationIssue, "title" | "description" | "priority"> & {
-  team: string;
-  project?: string;
-} {
+  { teamId, projectId }: LinearPublicationDestination,
+  { title, description, priority }: PreparedPublicationIssue,
+) {
   return {
-    team: destination.teamId,
-    ...(destination.projectId === undefined
-      ? {}
-      : { project: destination.projectId }),
-    title: issue.title,
-    description: issue.description,
-    ...(issue.priority === undefined ? {} : { priority: issue.priority }),
+    team: teamId,
+    ...(projectId === undefined ? {} : { project: projectId }),
+    title,
+    description,
+    ...(priority === undefined ? {} : { priority }),
   };
+}
+
+export type PlannedLinearIssue = ReturnType<typeof planLinearIssues>[number];
+
+export function planLinearIssues({
+  destination,
+  issues,
+}: PreparedScanPublication) {
+  return issues.map((issue) => ({
+    findingId: issue.findingId,
+    occurrenceId: issue.occurrenceId,
+    arguments: linearPublicationArguments(destination, issue),
+  }));
 }
 
 const LINEAR_PRIORITIES = {
