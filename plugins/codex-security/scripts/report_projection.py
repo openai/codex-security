@@ -43,6 +43,7 @@ WEB_LINK_RE = (
     r'(?ai:(?<![a-z])https?://|(?<![^\s("\x27])www\.)[A-Za-z0-9.:-]+[/?#][^\s<>\\`*[\]|"]+'
 )
 EMPHASIS_UNDERSCORE_RE = re.compile(r"(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])")
+LINK_LABEL_RE = re.compile(r":(?=//)|(?ai:(?<=www)\.)|[_~@]|" + ENTITY_AMP_RE)
 MARKDOWN_ESCAPE_RE = re.compile(f"{PUNCTUATION}|{ENTITY_AMP_RE}")
 MARKDOWN_SPAN_RE = re.compile(
     rf"(?P<code>{INLINE_CODE_RE})|(?P<link>{WEB_LINK_RE})|{MARKDOWN_ESCAPE_RE.pattern}"
@@ -105,9 +106,8 @@ def _escape_markdown(value: str, *, link_label: bool = False) -> str:
                 end -= 1
             url = token[:end]
             # Bare links can lose a final underscore or turn __names__ into emphasis.
-            # Quote the first scheme colon or www dot to suppress autolinking inside the label.
-            label = re.sub(r"[:.]", r"\\\g<0>", url, count=1)
-            label = re.sub(r"[_~]|" + ENTITY_AMP_RE, r"\\\g<0>", label)
+            # Suppress nested autolinks throughout the visible label.
+            label = LINK_LABEL_RE.sub(r"\\\g<0>", url)
             if link_label:
                 return label + token[end:]
             target = "http://" + url if url.lower().startswith("www.") else url

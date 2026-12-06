@@ -28,7 +28,10 @@ const markdown = new RegExp(
   `${inlineCode.source}|(${webLink.source})|${literals.source}`,
   "gi",
 );
-const linkLabel = new RegExp("[_~]|" + entityAmp.source, "gu");
+const linkLabel = new RegExp(
+  ":(?=//)|(?<=www)\\.|[_~@]|" + entityAmp.source,
+  "gi",
+);
 
 /** Match report_projection._escape_markdown, including bare web link handling. */
 function escapeMarkdown(value: string): string {
@@ -67,7 +70,7 @@ function escapeMarkdown(value: string): string {
       }
       if (value[offset - 1] === "'" && match[end - 1] === "'") end--;
       const url = match.slice(0, end);
-      const label = url.replace(/[:.]/u, "\\$&").replace(linkLabel, "\\$&");
+      const label = url.replace(linkLabel, "\\$&");
       const target = /^www\./iu.test(url) ? "http://" + url : url;
       return `[${label}](<${target.replaceAll("&", "&amp;")}>)${match.slice(end)}`;
     }

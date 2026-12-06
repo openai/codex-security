@@ -581,8 +581,8 @@ def test_projection_preserves_inline_code_and_existing_url_escapes() -> None:
 
 
 def test_projection_preserves_emphasis_and_trailing_underscores_in_web_links() -> None:
-    url = "https://example.com/__init__.py?q=a&key=_private_"
-    label = r"https\://example.com/\_\_init\_\_.py?q=a&key=\_private\_"
+    url = "https://www.example.com/__init__.py?q=a&key=_private_"
+    label = r"https\://www\.example.com/\_\_init\_\_.py?q=a&key=\_private\_"
     markdown = report_with_finding(
         title=url, summary=f"See ({url}), www.example.com/_end_. Keep snake_case and `{url}`."
     )
