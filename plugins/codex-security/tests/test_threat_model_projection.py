@@ -66,48 +66,6 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
             FINALIZER.finalize_scan(self.scan_dir)
         self.assertNotIn("artifacts", self.read_json("scan-manifest.json")["scan"])
 
-    def test_provenance_is_plain_text_while_authored_markdown_is_unchanged(self) -> None:
-        body = "# Authored [model]\n\nKeep **this** formatting.\n"
-        document = FINALIZER.threat_model_projection.render_threat_model(
-            {
-                "format": "markdown",
-                "content": body,
-                "scope": {
-                    "includePaths": ["src/[queue]"],
-                    "excludePaths": ["tmp/*"],
-                    "summary": "Service\nboundaries.",
-                },
-            },
-            {"target": "Sample [workspace]\nwith details"},
-        )
-        self.assertTrue(document.startswith(body.encode()))
-        self.assertIn(b"Sample \\[workspace\\] with details", document)
-        self.assertIn(b"src/\\[queue\\]", document)
-        self.assertIn(b"tmp/\\*", document)
-        self.assertIn(b"Service boundaries.", document)
-
-    def test_scope_paths_distinguish_ambiguous_literals_from_empty_paths(self):
-        scope = {
-            "includePaths": ["a  b", "Résumé.md", "Résumé, final.md", "\U0001fae9,notes.md"],
-            "excludePaths": [" "],
-        }
-        empty = {"includePaths": [""], "excludePaths": [""]}
-        document = (
-            FINALIZER.threat_model_projection.render_threat_model(
-                {"summary": "Model", "scope": scope}, {"scanScope": empty}
-            )
-            .decode()
-            .splitlines()
-        )
-        self.assertIn(
-            '- Model scope: `"a  b"`, Résumé.md, `"R\\u00e9sum\\u00e9, final.md"`, '
-            '`"\\ud83e\\udee9,notes.md"`',
-            document,
-        )
-        self.assertIn('- Model scope exclusions: `" "`', document)
-        self.assertIn("- Scan scope: none", document)
-        self.assertIn("- Scan scope exclusions: none", document)
-
     def test_legacy_structured_model_survives_blank_markdown_extension(self):
         model = {
             "summary": "Existing structured model.",
@@ -362,35 +320,6 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
         self.assertIn("threatModel.assets[0]", warning)
         self.assertEqual(self.read_json("scan-manifest.json"), self.manifest)
         self.assertFalse((self.scan_dir / "threatmodel.md").exists())
-
-    def test_invalid_model_reports_offending_field(self):
-        markdown = {"format": "markdown", "content": "# Queue"}
-        legacy = {**markdown, "origin": "legacy-import"}
-        structured = {**legacy, "summary": "Queue"}
-        for model, field in (
-            ({"summary": "Queue", "assets": "records"}, "assets"),
-            ({**markdown, "origin": {"tool": "legacy"}}, "origin"),
-            ({**markdown, "scope": None}, "scope"),
-            ({**markdown, "scope": {}}, "scope"),
-            ({**markdown, "scope": {"includePaths": "src"}}, "scope.includePaths"),
-            ({**markdown, "scope": {"includePaths": [""]}}, "scope.includePaths"),
-            (
-                {**markdown, "scope": {"includePaths": [], "excludePaths": [None]}},
-                "scope.excludePaths",
-            ),
-            ({**markdown, "scope": {"includePaths": [], "summary": ""}}, "scope.summary"),
-            ({**legacy, "summary": ""}, "origin"),
-            ({**legacy, "summary": 42}, "origin"),
-            ({**structured, "assets": None}, "origin"),
-            ({**structured, "trustBoundaries": [""]}, "origin"),
-            ({**structured, "attackerCapabilities": [None]}, "origin"),
-            ({**structured, "securityObjectives": "Unavailable"}, "origin"),
-            ({**structured, "assumptions": {}}, "origin"),
-        ):
-            with self.subTest(model=model):
-                with self.assertRaises(ValueError) as failure:
-                    FINALIZER.threat_model_projection.render_threat_model(model, {})
-                self.assertIn(f"threatModel.{field}:", str(failure.exception))
 
     def test_exports_legacy_documents_without_reformatting_or_mutating_them(self) -> None:
         body = b"# Existing Model\r\n\r\n    Preserve indentation.\r\n"
