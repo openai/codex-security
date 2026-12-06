@@ -511,9 +511,9 @@ test.each([
     failure("no-submission", 6, noVerdict + ".", noVerdict),
   ],
   [
-    "restricted capacity",
-    failedTurn(restrictedCapacity, "policyCapacityUnavailable"),
-    failure("model", 3, modelReason, restrictedCapacity),
+    "restricted capacity on request",
+    failedRequest(restrictedCapacity, "policyCapacityUnavailable"),
+    failure("transport", 3, rejected, restrictedCapacity),
   ],
   [
     "turn errors",
