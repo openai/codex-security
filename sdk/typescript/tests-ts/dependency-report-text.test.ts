@@ -107,7 +107,11 @@ test.each([1, 2])(
             complete: false,
             limits: [gap],
             searched_paths: [],
-            partial: [],
+            partial: Array.from({ length: size }, (_, i) => ({
+              kind: "search",
+              path: `lib/caller-${i}.ts`,
+              reason: "Lookup did not finish.",
+            })),
             frontier: Array.from({ length: size }, (_, i) => ({
               kind: "search",
               package: "sample-codec",
@@ -127,12 +131,15 @@ test.each([1, 2])(
     const reasons = text
       .split("\n")
       .filter((line) => line.includes("Partial repository search"));
-    expect(reasons).toHaveLength(2);
+    expect(reasons).toHaveLength(3);
+    expect(text.split("Lookup did not finish.")).toHaveLength(2);
     if (size === 1) {
       expect(text).toContain("src/caller-0.ts");
+      expect(text).toContain("lib/caller-0.ts");
       expect(text).toContain("tests/caller-0.ts");
     } else {
-      expect(text).toContain(`${size} unvisited trace scopes`);
+      expect(text).toContain(`${size} recorded unvisited trace scopes`);
+      expect(text).toContain(`${size} incomplete trace scopes`);
       expect(text).toContain(`${size} source search omissions`);
       expect(text).not.toContain("caller-0.ts");
     }
@@ -165,6 +172,8 @@ test("saved legacy traces group omissions once across search details and limitat
           "Not visited: path=src/caller.ts ",
           "Broad discovery omission: path=a.test.ts",
           "Broad discovery omission: path=b.test.ts",
+          "Incomplete: Legacy reason",
+          'Incomplete: {"reason":"Missing manifest."}',
           "2 structural trace entries and 1 text match groups.",
         ],
       }),
@@ -175,6 +184,8 @@ test("saved legacy traces group omissions once across search details and limitat
     ],
     [aggregate, gap],
   );
+  expect(summary).toContain("Legacy reason");
+  expect(summary).toContain("Missing manifest.");
   expect(summary).not.toContain("3 source search omissions");
   expect(summary.split(aggregate)).toHaveLength(2);
   expect(summary.split(gap)).toHaveLength(2);
