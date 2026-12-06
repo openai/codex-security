@@ -1094,6 +1094,14 @@ async function collectCredentialPointers(
       defaultSshConfigs(undefined, environment),
       environment,
     );
+  if (process.getuid) {
+    const uid = String(process.getuid());
+    selected.add(`/tmp/krb5cc_${uid}`);
+    selected.add("/etc/krb5.keytab");
+    selected.add(`/var/lib/krb5/user/${uid}/client.keytab`);
+    if (process.platform === "linux")
+      paths.directories.add(`/run/user/${uid}/krb5cc`);
+  }
   const pipConfig = process.platform === "win32" ? "pip.ini" : "pip.conf";
   const binstarDirs = new Set<string>();
   const devpi = environment["DEVPI_CLIENTDIR"];
@@ -1395,7 +1403,21 @@ async function collectCredentialPointers(
   for (const [name, value] of entries) {
     if (typeof value !== "string" || !value) continue;
     const variable = name.toUpperCase();
-    if (patchCredentialKind(variable) === "file") {
+    const kind = patchCredentialKind(variable);
+    if (kind === "kerberos") {
+      // DIR: selects a collection, while DIR:: selects a single cache file.
+      const collection = /^DIR:([^:].*)$/isu.exec(value);
+      if (collection) selectStoreDirectory(paths.directories, collection[1]!);
+      else {
+        const file = value.replace(/^(?:FILE:|WRFILE:|SRVTAB:|DIR::)/iu, "");
+        // Untyped paths include drive letters. Other backends such as KCM
+        // and KEYRING use names that do not identify filesystem paths.
+        if (file && (file !== value || !/^[a-z][a-z0-9_-]+:/iu.test(value)))
+          selectPointer(file);
+      }
+      continue;
+    }
+    if (kind === "file") {
       // These rclone selectors request an in-memory configuration.
       if (
         variable === "RCLONE_CONFIG" &&

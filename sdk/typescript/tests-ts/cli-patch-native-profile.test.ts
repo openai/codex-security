@@ -964,8 +964,15 @@ test("patch model and clean filters cannot read selected authentication files", 
       "SOPS_AGE_SSH_PRIVATE_KEY_FILE",
     ].map((name) => [name, at(name)]),
   );
+  const tickets = at("selected ticket cache");
+  const collection = at("policy ticket collection");
+  const serverKeytab = at("selected server keytab");
+  const clientKeytab = at("selected client keytab");
   const pointers = {
     ...selectedFiles,
+    KRB5CCNAME: `FILE:${tickets}`,
+    KRB5_KTNAME: `WRFILE:${serverKeytab}`,
+    KRB5_CLIENT_KTNAME: clientKeytab,
     GIT_SSH_COMMAND:
       'ssh -i "$HOME/ssh transport key" -i~/joined-identity -oIdentityFile=%d/option-identity',
     KUBECONFIG: clusterList(clusterFiles),
@@ -1012,6 +1019,7 @@ test("patch model and clean filters cannot read selected authentication files", 
   };
   const policySet = {
     ...pointers,
+    KRB5CCNAME: `DIR:${collection}`,
     GIT_SSH_COMMAND: `ssh -o 'IdentityFile="${policyIdentity}" # comment'`,
     KUBECONFIG: clusterList([...clusterFiles, policyCluster]),
     FILTER_FIXTURE_SETTING: "from shell policy",
@@ -1176,6 +1184,7 @@ test("patch model and clean filters cannot read selected authentication files", 
     join(pointers.GLAB_CONFIG_DIR, "config.yml"),
     glabRoots.map((dir) => join(dir, "glab-cli/config.yml")),
     Object.values(selectedFiles),
+    [tickets, serverKeytab, clientKeytab, join(collection, "tkt")],
     "pip client.pem",
     "selected boto.cfg",
     files(xdg, join("pip", pipConfig), "sops/age/keys.txt"),
@@ -1425,7 +1434,7 @@ for (const path of ${JSON.stringify(selectedGhFiles)}) {
         program,
       );
     },
-    { set: policySet, paths: [policyCluster, policyIdentity] },
+    { set: policySet, paths: [policyCluster, policyIdentity, collection] },
   );
 }, 180_000);
 
