@@ -97,10 +97,13 @@ Review this policy before enabling automation for `1.x`.
 
 ## Rolling release PRs
 
-`node-release-pr` runs after pushes to `main` and supports manual dispatch. By
-default, it previews changes read-only; it cannot merge, tag, or publish a
-release. Previews and writes share one queue, where a newer push can replace a
-pending push but manual runs retain their place. Publication gates do not change.
+`node-release-pr` previews the proposal after a push to `main` unless
+`RELEASE_PR_ENABLED` is `true`. Manual runs preview by default. Disable
+**dry_run** to let a manual run create or update the PR. A maintainer merges
+the reviewed PR to start the protected release process.
+
+A newer push can replace a pending push. Each manual run keeps its place.
+Preview and update jobs share one queue so a preview sees a consistent proposal.
 
 After the first change reaches `main` following the current package version, the
 updater opens one ready-for-review proposal on `release/next-<base-version>`. It
@@ -155,13 +158,12 @@ proposal or retargeting it away from `main` also pauses updates; reopen it or
 restore its `main` base to resume. Both drafts and ready proposals receive
 updates, and marking a draft ready does not pause them.
 
-Edits beyond the version in a package file, citation, or standalone example also
-pause the updater, as do edits to files outside the release proposal. The notes
-and ownership-state files are part of the proposal and can be edited as described
-below. Before advancing the branch, the updater rechecks these conditions and
-returns `action: "held"` without failing the workflow. Preserve or merge the
-additional changes, then rerun it. If `main` has advanced, review the current
-head before merging.
+The updater also pauses if you edit files outside the proposal or change more
+than the version in a package file, the citation, or the standalone example.
+You can edit the proposal’s notes and ownership state as described below.
+The updater checks again before advancing the branch. A paused run succeeds with
+`action: "held"`. Preserve or merge the additional changes, then rerun the
+updater. If `main` has advanced, review the current head before merging.
 
 ### Editing the release notes
 

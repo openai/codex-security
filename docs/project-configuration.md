@@ -113,11 +113,12 @@ The corresponding tool input is `projectConfigPath`. Standard scans and change
 reviews accept `scan.validation` and, optionally, `scan.mode: standard`. Any
 other setting, including path exclusions, causes an error before the scan starts.
 
-Setup inspection returns the provider name in `setup.validationProvider`, and
-the scan saves the selection before analysis begins. Rejoining uses those saved
-settings. If you enabled sharing local validation text and select a file again
-when rejoining, it must confirm the same permission and destination. See
-[validation providers](validation-providers.md) for recovery after a conflict.
+Setup inspection returns the provider name in `setup.validationProvider`. Saving
+setup or starting a conversational scan stores the selection before analysis
+begins. Rejoining uses those saved settings. If you enabled sharing local
+validation text and select a file again when rejoining, it must confirm the
+same permission and destination. See [validation providers](validation-providers.md)
+for recovery after a conflict.
 
 ## Desktop and conversational Deep Scans
 
@@ -323,13 +324,15 @@ const { config, options } = resolveProjectConfig(input, process.cwd());
 ```
 
 Both helpers return constructor `config`, scan `options`, and an immutable
-`sources` map; `loadProjectConfig()` also returns the `projectConfig` path and
-source metadata. Their optional directory argument defaults to the current
-directory and locates the selected configuration file. Context, prompt, and
-output paths resolve from a loaded file's directory or, for an in-memory object,
-from the directory argument. On POSIX,
-`link/../scan.yaml` selects the file in the parent of the
-directory that `link` points to.
+`sources` map. `loadProjectConfig()` also returns the selected path and setting
+sources in `projectConfig.path` and `projectConfig.sources`.
+
+The optional directory argument defaults to the current directory.
+`loadProjectConfig()` uses it to locate the file, then resolves context, prompt,
+and output paths from the file's directory. On POSIX, `link/../scan.yaml`
+selects the file in the parent of the directory that `link` points to.
+`resolveProjectConfig()` resolves paths in the supplied object from the
+directory argument.
 
 Neither helper reads prompt contents or starts a runtime. Resolved context,
 prompt, and output paths use the SDK's `AbsolutePath` type; scope paths remain
@@ -421,16 +424,17 @@ limits:
 The deep settings above are the defaults shared with the Python plugin; the $10
 cost limit is an example. Legacy per-user `[deep_scan]` TOML is still supported,
 including `workers = "auto"`. Project-file and CLI values override individual
-settings. Codex resolves all six effective values before starting the runtime and
-saves them in new scan recipes. If the runtime shares the user's TOML file, only
-explicit overrides are written back. Isolated runtime files receive a complete
-snapshot.
+settings. The SDK resolves all six effective values before preparing the runtime
+and saves them in new scan recipes. If the runtime shares the user's TOML file,
+only explicit overrides are written back. Isolated runtime files receive a
+complete snapshot.
 
 A valid `scan.deep` block is inactive in standard mode. Deep CLI options require
-deep mode. Deep diff scans and custom validation are unsupported. Worker and run
-counts must be within their allowed ranges; zero subagents is valid, and discovery
-time cannot exceed 96 hours. `stop_after_no_new` counts consecutive discovery runs
-without new findings and resets when new findings appear.
+deep mode. Diff scans and custom validation prompts (`scan.validation_file`)
+require standard mode. Worker and run counts must be within their allowed
+ranges. Zero subagents is valid, and discovery time cannot exceed 96 hours.
+`stop_after_no_new` counts consecutive discovery runs without new findings and
+resets when new findings appear.
 
 `scan.max_time_minutes` accepts positive fractional minutes: an optional advisory
 allowance in Standard, or the enforced discovery limit in Deep (default and
@@ -486,11 +490,10 @@ that the selected scan configuration still matches the campaign.
 ## Dry run and editor support
 
 `info [-c FILE] --json` reports resolved settings, effective model details, and
-setting sources without reading prompt files, checking credentials, or starting
-the runtime. It needs no scan target and shows defaults when no file is selected;
-active deep mode also resolves legacy TOML. The same provider and model
-requirements as `scan` apply, but this command does not check the filesystem,
-target, or model availability, or expose raw native values.
+setting sources without a scan target. It reads the selected project file and
+shows defaults when no file is selected. In deep mode it also resolves legacy
+TOML. It checks the same provider and model requirements as `scan` without
+reading prompt files, checking credentials, or starting the runtime.
 
 `scan ... --dry-run --json` checks local inputs without starting Codex, verifying
 credentials, or establishing model availability. Removing `--dry-run` starts a
@@ -546,12 +549,12 @@ that saved configuration instead of loading the project file again. Complete
 saved deep settings do not use the current legacy file; older partial recipes
 still use applicable defaults for missing values.
 
-Recipes do not snapshot source or context contents, so a rerun reads the current
-checkout and context files. If the original scan used custom instructions, the
-recipe records that requirement and `scans rerun` requires a nonempty replacement.
-Supply it with `scans rerun [SCAN_ID] --scan-prompt-file FILE`; the path resolves
-from the invocation directory. Custom validation also requires replacement text
-through `scans rerun --validation-prompt-file FILE`.
+A rerun reads the current checkout and context files. When you supply custom
+scan instructions, new recipes record that a rerun needs them again. Supply
+a nonempty replacement with `scans rerun [SCAN_ID] --scan-prompt-file FILE`.
+The path resolves from the invocation directory. If the original scan used a
+custom validation prompt, supply it again with
+`scans rerun --validation-prompt-file FILE`.
 
 `scans resume SCAN_ID` and eligible `bulk-scan --recover` attempts continue the
 original session with its saved instructions, authentication choice, and deep

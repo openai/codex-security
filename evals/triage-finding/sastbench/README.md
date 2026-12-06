@@ -1,6 +1,6 @@
 # SastBench triage-finding eval
 
-This Promptfoo evaluation measures how accurately the checkout's `triage-finding` skill triages scanner findings from public SastBench v0.1. It measures triage of supplied findings, not repository-wide vulnerability discovery.
+This Promptfoo evaluation scores the checkout’s triage decisions on scanner findings supplied by public SastBench v0.1. Each case uses the [triage-finding skill](../../../plugins/codex-security/skills/triage-finding/SKILL.md).
 
 SastBench contains 2,737 findings: 299 labeled true positive and 2,438 labeled false positive. The [evaluation design](DESIGN.md#label-boundary) explains how the runner keeps labels out of the model's working directory.
 

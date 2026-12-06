@@ -1,4 +1,4 @@
 interface:
   display_name: "Deep Security Scan"
-  short_description: "Run repeated scans and combine their findings"
+  short_description: "Repeat Standard scans and merge their findings"
   default_prompt: "Use $codex-security:deep-security-scan to run a deep Codex Security scan."

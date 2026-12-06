@@ -119,13 +119,15 @@ After [installing the pinned dependencies](../../sdk/typescript/TESTING.md#insta
 (cd sdk/typescript && bun test --timeout 60000 tests-ts/local-finding-report.test.ts tests-ts/semgrep-platform-collector.test.ts tests-ts/semgrep-guardian-findings.test.ts)
 ```
 
-**Publish and resume.** Drop the response after the server accepts a second source group, then resume with that group's original approval. Check that the first group was sent only once, the second receives its receipt, and unselected findings have no receipts. Changed destinations or versions must reject the old approval before any upload. Compare native and stored-finding previews for destination, occurrence IDs, evidence, report metadata, and exclusions; verify a receipt for each accepted local version. Local-only providers must be excluded without an upload.
+**Publish and resume.** Import Trivy and Guardian findings, delete the source files, and preview a selection across both imports. Drop the response after the server accepts the second group, then resume with that group's original approval. Check that the first group was sent only once, the second receives its receipt, and unselected findings have no receipts. Change the destination or remote version and verify that the old approval fails before upload.
+
+For each Cloud-supported reader, compare the native report preview from `prepareExternalPublication` with the stored import preview from `prepareStoredFindingsPublication`. Use the same destination and source key. Check occurrence IDs, evidence, report metadata, and exclusions. Publish to a disposable destination and verify a receipt for each accepted local version. Check the exclusion reason and zero uploads for local-only providers.
 
 ```sh
 (cd sdk/typescript && bun test --timeout 60000 tests-ts/external-findings-publish.test.ts tests-ts/stored-finding-projection.test.ts tests-ts/stored-native-private-report.test.ts tests-ts/sonar-import.test.ts)
 ```
 
-**Codex and CLI.** Check collector routing, selected MCP IDs, repository and ref, scanner invocation, and parser exclusions. See the [runnable import example](../../examples/normalized-import/README.md) and [workflow routing evaluation](../../evals/workflow-routing/README.md).
+**Codex and CLI.** Ask Codex to select one finding ID from an MCP response with two. Check the tool call, repository, and ref, then verify the saved import contains just that finding in a fresh process. For a fresh scan, check the scanner invocation. For a custom parser, check occurrence IDs and exclusions. See the [runnable import example](../../examples/normalized-import/README.md) and [workflow routing evaluation](../../evals/workflow-routing/README.md).
 
 ```sh
 node --experimental-strip-types --test evals/workflow-routing/test_*.mts

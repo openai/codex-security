@@ -1,12 +1,12 @@
 # Secret discovery eval
 
-The production `references/core-scan.md` workflow scans a generated repository for credentials in source, including unused code. The model receives no hints, locations, or expected labels, and it must include each credential in its final findings. All fixture credentials and keys are generated locally, grant no service access, and are never used to contact or authenticate to a service.
+The production `references/core-scan.md` workflow scans a generated repository for credentials in source, including unused code. The model receives no hints, locations, or expected labels. All fixture credentials and keys are generated locally, grant no service access, and are never used to contact or authenticate to a service.
 
 The six positive cases cover active source, an unused source constant,
 integration-test source, a hidden environment file containing a database URL,
 JSON credentials, and an embedded private signing key. Negative controls cover
 environment references, placeholders, a public key, public identifiers, and a
-digest. The model must discover the positive cases from the source itself.
+digest.
 
 To pass, the final `findings` must include every positive case with an
 appropriate CWE, a credential-related category, and the source location that

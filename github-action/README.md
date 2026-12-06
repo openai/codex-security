@@ -278,11 +278,10 @@ Git-ref access on the triggering GitHub host to verify the event's head, target
 branch, and live base SHA. The pull record's base SHA alone can lag the branch
 tip. Verification fails if the snapshot changes during a run.
 
-Each push gets a separate concurrency group through `github.run_id`, so a new
-scan can start while the previous one finishes. Rerunning an old event cannot
-cancel a newer review, even if the target branch changed only in case. After retargeting, run
-the workflow from the current PR event. If the target has advanced since that
-event, update the PR branch to trigger a fresh review.
+Each workflow run gets its own concurrency group through `github.run_id`.
+Rerunning an older event uses its original snapshot and group. After retargeting,
+use the workflow run for the current PR event. If the target has advanced since
+that event, update the PR branch to trigger a fresh scan.
 See GitHub's [required-check evaluation](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)
 and [rerun semantics](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs).
 
@@ -394,10 +393,9 @@ job can read any validated reports through the Action outputs. Set
 `upload-artifacts: 'true'` to make those reports downloadable after the job ends.
 File and line annotations are enabled by default.
 
-The PR workflow reruns when a PR's base branch changes, even when
-the head commit is unchanged. Title and body edits skip the scan and use a
-separate concurrency group and check name, preserving the active scan and its
-required `Codex Security / <target-branch>` result.
+Retargeting a PR triggers the example workflow through the `edited` event,
+even if the head commit stays the same. Title and body edits use a separate
+check name and skip scanning, preserving the required result for that target.
 
 For `pull_request`, GitHub runs required ruleset workflows on `opened`,
 `synchronize`, and `reopened`. After retargeting a PR covered by that rule, push

@@ -11,14 +11,14 @@ the `@openai/codex-security` TypeScript SDK.
 
 ## Features
 
-- Scan a repository, selected paths, or Git changes. Deep scans run repeated
-  Standard scans and group repeated findings in a combined report.
+- Scan a repository, selected paths, or Git changes. Deep scans repeat Standard
+  scans and merge related findings, retaining the original observations.
 - Validate findings, generate patches, and verify fixes.
 - Draft a `SECURITY.md` policy and save threat models for review.
 - Review scan history, classify severity with your own rubric, and suggest
   owners from source code and Git history.
-- [Preview and import findings](docs/scanner-imports/README.md) from third-party
-  scanners, saving them locally or publishing supported reports to Codex Security Cloud.
+- Preview third-party findings and save them locally. For supported report formats,
+  you can also publish findings to Codex Security Cloud. [Scanner import guides](docs/scanner-imports/README.md)
 - [Track findings](docs/plugin-connectors.md) in Linear, Jira, or GitHub, or
   export findings as SARIF, JSON, or CSV.
 - Run scans across repositories and components, in CI, or in containers.
@@ -53,12 +53,12 @@ Run your first scan from the repository directory:
 cs scan .
 ```
 
-Open the Markdown file at the **REPORT** path printed in your terminal. Review
-the report for findings and the scan manifest for requested and additional path
-exclusions. Reports and logs can contain source code, credentials, and vulnerability
-details; review them before sharing. To return to the latest completed scan,
-run `cs scans show` from the same repository. See [scan scope and follow-up work](sdk/typescript/docs/cli.md#understand-scan-scope-and-follow-up-work)
-for the saved files and coverage limits.
+Open the Markdown file at the **REPORT** path printed in your terminal. The
+report contains the findings, and the manifest records requested and additional
+path exclusions. Review reports and logs before sharing them because they can
+contain source code, credentials, and vulnerability details. To return to the
+latest completed scan, run `cs scans show` from the same repository.
+[Scan scope and follow-up work](sdk/typescript/docs/cli.md#understand-scan-scope-and-follow-up-work)
 
 `cs` and `codex-security` run the same CLI. If the short name conflicts with
 another command, use `codex-security`. To skip the global install, or if npm
@@ -87,10 +87,11 @@ cs scan . --mode deep
 ```
 
 `cs scan . --max-time 15` gives a Standard scan an advisory 15-minute
-[investigation budget](sdk/typescript/docs/cli.md#set-investigation-time), which
-reporting can exceed. In Deep Scan, the same flag enforces a discovery time limit.
-Run `cs scan --help` for scope, cost, and patching options, or `cs --help` for the
-full command list.
+[investigation budget](sdk/typescript/docs/cli.md#set-investigation-time).
+The scan can take longer to finish its report. In
+[Deep Scan](sdk/typescript/docs/cli.md#configure-deep-scans), the same flag
+limits discovery time. Run `cs scan --help` for scan options or `cs --help` for
+all commands.
 
 For larger projects, you can [review one system across repositories](sdk/typescript/docs/cli.md#review-one-system-across-repositories)
 or run independent [bulk scans](sdk/typescript/docs/cli.md#bulk-scans) in a

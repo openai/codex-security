@@ -35,12 +35,10 @@ checkpoints. We accept the access granted by those permissions. Anyone with
 read access may be able to read stored tokens and findings. Anyone with
 write access may be able to replace plugin code or modify saved results.
 
-Deep-scan workers run read-only to prevent concurrent workspace writes. Read-only
-execution does not isolate workers, make them offline, or disable inherited MCP
-servers. Workers must stay within the parent session's permissions. Using an
-inherited tool's existing access does not qualify as a security-boundary bypass
-by itself; a report must show that an enforced restriction on the tool or
-operation was bypassed.
+Deep Scan workers use read-only execution to prevent concurrent workspace writes.
+They must stay within the parent session's permissions, which may allow network
+access and the use of inherited MCP servers. To report a bypass involving an
+inherited tool, show which enforced restriction on the tool or operation failed.
 
 ## What to report
 

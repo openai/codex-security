@@ -1,10 +1,10 @@
 # Validation providers
 
-AWS Continuum can assess code findings after a Codex scan finishes. Codex sends
-the findings to AWS and retrieves verdicts and issue scores without changing the
-original scan report, Codex severities, or `--fail-on-severity` result. Because
-AWS provider work is excluded from Codex cost estimates, a scan cost limit cannot
-be combined with `scan --validate`.
+AWS Continuum can assess code findings after a Codex scan finishes. The host
+sends the findings to AWS and retrieves verdicts and issue scores. The sealed
+report, Codex severities, and `--fail-on-severity` result reflect the original
+scan. AWS provider work falls outside Codex cost accounting, so `scan --validate`
+cannot be combined with a scan cost limit.
 
 ## Choose the destination
 
@@ -55,14 +55,17 @@ After you review the destination in setup, the plugin saves it and submits
 findings automatically once the scan report is sealed. Rejoining uses the saved
 settings.
 
-If the scan was allowed to send local validation text, you can rejoin by scan ID
-alone to retain that permission. If you select a file again, it must allow the
-same provider, environment, Region, and profile. A conflict or unreadable file
+If the scan was allowed to send local validation text, rejoining by scan ID
+alone retains that permission. To retain it when you explicitly select a project
+file on rejoin, the file must set `include_local_validation: true` for the saved
+provider, environment, Region, and profile. A conflicting or unreadable file
 disables automatic submission for the scan, even if the original caller later
-completes it. An upload already in progress may finish. For a running Deep Scan,
-rejoining with a conflicting file returns a notice immediately. Rejoin by scan
-ID alone to wait for the local result, then review and submit findings with
-`validate --scan`. A standalone plugin source build has no AWS provider.
+completes it. An upload already in progress may finish.
+
+If this happens during a Deep Scan, the rejoin returns a notice immediately.
+Rejoin by scan ID alone to wait for the local result. After reviewing the
+findings, use `validate --scan` to submit them. A standalone plugin source
+build has no AWS provider.
 
 ## Review a saved scan before sending
 
@@ -104,9 +107,9 @@ finding's identity, evidence, timestamps, and disposition.
 | How old is the evidence?                  | See `validationArtifactId`, `scoringArtifactId` and `freshness`. `joinedValidatedIssue` indicates pre-existing issue validation. A recent timestamp does not establish the deployed revision.     |
 
 Codex checks issue membership and reads validation runs newest first. If
-applicable runs share the newest timestamp, it defers the verdict until a newer
-run is available. While a finding is being submitted or validated, only current
-evidence specific to that finding can end polling.
+applicable runs share the newest timestamp, Codex defers the verdict. Retry
+once a newer run appears. While a finding is being submitted or validated,
+only current evidence specific to that finding can end polling.
 It skips bundles explicitly for other findings when looking for a member
 result. A newer failed or partial run for the issue takes precedence over
 an older conclusive member result. A reason labelled `FINDING` comes from

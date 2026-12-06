@@ -1,4 +1,4 @@
 interface:
   display_name: "Propose Security Hardening"
-  short_description: "Compare structural security improvements"
+  short_description: "Propose and compare structural security improvements"
   default_prompt: "Use $propose-security-hardening to develop and compare structural security hardening options from these disclosures, findings, or scan results."

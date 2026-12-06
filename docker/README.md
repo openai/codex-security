@@ -1,9 +1,9 @@
 # Container releases
 
 Codex Security publishes Debian and Wolfi scanner images at
-`ghcr.io/openai/codex-security`. Each release builds both from the same verified
-npm tarball and runtime dependency lock. The Compose runner keeps saved scans in
-a local SQLite database for deduplication.
+`ghcr.io/openai/codex-security`. Each new scanner release builds both from the
+same verified npm tarball and runtime dependency lock. Both images use the
+runner's local SQLite database to deduplicate saved scans.
 
 | Tag                                       | Image                             | Platforms             |
 | ----------------------------------------- | --------------------------------- | --------------------- |
@@ -25,10 +25,10 @@ index: title, description, source, license, vendor, version, source commit,
 build timestamp, release notes, and documentation pinned to that commit. GHCR
 reads the multiarchitecture description from the index.
 
-The release workflow generates metadata for both architectures, verifies the
-candidate, then signs and promotes its digest. Changing metadata requires a new
-release and digest. The successful run's summary lists the digest, platforms,
-documentation, and pull and verification commands.
+The release workflow generates metadata once for both architectures, verifies it
+on the published candidate, then signs and promotes that digest. Changing
+metadata requires a new release and digest. The successful run's summary lists
+the digest, platforms, documentation, and pull and verification commands.
 
 Replace `VERSION` with an available stable version. Resolve its index digest once
 and use that reference for inspection, verification, and deployment:
@@ -111,7 +111,7 @@ the host directories (default `./results` and `./state`):
 
 Preserve both host mounts when replacing a runner. The results mount includes
 the wrapper's private credential directory. Later source reviews also need the
-checkout at the same container path. For example, put a checkout under
+approved checkout at the same container path. For example, put a checkout under
 `results/repository` and keep scan artifacts outside it:
 
 ```bash

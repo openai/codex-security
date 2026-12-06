@@ -6,8 +6,8 @@ groups:
 - **Local workbench.** The CLI stores saved scans and findings in SQLite.
   Use this default to search the current checkout's stored findings. New
   embeddings and fresh reviews still need provider access.
-- **Shared endpoint.** To search a shared corpus, use a
-  [compatible findings endpoint](#compatible-endpoint-contract) that already
+- **Shared endpoint.** To search a shared corpus, use an independently
+  operated [compatible findings endpoint](#compatible-endpoint-contract) that already
   holds your candidates. [Publish the scan](#publish-a-scan) or import its
   findings into the service with the matching `repositoryId` first.
 

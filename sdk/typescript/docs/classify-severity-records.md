@@ -47,7 +47,7 @@ usage. The result includes the built-in revision and SHA-256 of its exact
 Markdown. A custom rubric replaces the default and keeps the revision and hash
 you supplied.
 
-Do not reuse cached results across different rubric hashes. Save the default
+Reuse a cached classification only when the rubric hash matches. Save the default
 snapshot from the review prompt with its returned revision and hash. A default
 revision refers to the bundled policy, not a workspace rubric revision.
 

@@ -1,6 +1,6 @@
 # Wolfi scanner image
 
-Each scanner release includes a Linux amd64 Wolfi image. The build uses
+Each new scanner release includes a Linux amd64 Wolfi image. The build uses
 [melange](https://github.com/chainguard-dev/melange) to create the scanner APK
 and [apko](https://github.com/chainguard-dev/apko) to assemble the image with
 packages from the [public Wolfi repository](https://github.com/wolfi-dev/os).

@@ -1,6 +1,6 @@
 # Evaluations
 
-Start with the [deterministic triage checks](triage-finding/README.md#check-the-harness) or another suite's harness tests. They run locally without model calls. Model evaluations consume usage on the account you configure.
+Start with the [deterministic triage checks](triage-finding/README.md#check-the-harness) or another suite's harness tests. They run locally without model calls. Model evaluations are opt-in and consume usage on the account you configure.
 
 - [Dependency reachability](dependency-reachability/README.md) grades CVE and package investigations against controlled builds and measured stack evidence.
 - [Package-to-application mapping](package-application-mapping/README.md) checks how the dependency investigator identifies applications that use a package.

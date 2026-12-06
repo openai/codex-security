@@ -41,7 +41,7 @@ Security plugin.
 
 To inspect the bundled npm plugin, run `pnpm --dir sdk/typescript run build:plugin` from the repository root. The build writes `sdk/typescript/_bundled_plugin/`. Packaging also generates this directory during `prepack`. Edit the plugin source and leave generated files out of commits.
 
-Artifact contracts live in `plugins/codex-security/mcp-app/src/artifact-contracts.ts`, with shared finding and threat-model definitions in `finding-detail-schemas.ts` and `threat-model-schema.ts`. The canonical findings, scan-manifest, and coverage exports are in `mcp-app/scripts/canonical-schemas.mts`; patch-risk exports and their static type are in `mcp-app/src/patch-risk-schema.ts`. Generated JSON schemas support compatibility and runtime validation for the selected plugin, while [`artifact-schema-loader.ts`](plugins/codex-security/mcp-app/src/artifact-schema-loader.ts) projects model-facing MCP schemas.
+Compact artifact contracts live in `plugins/codex-security/mcp-app/src/artifact-contracts.ts`, with shared finding and threat-model definitions in `finding-detail-schemas.ts` and `threat-model-schema.ts`. The canonical findings, scan-manifest, and coverage exports are in `mcp-app/scripts/canonical-schemas.mts`. Patch-risk exports and their static type are in `mcp-app/src/patch-risk-schema.ts`. Runtime validation uses the selected plugin's JSON schemas. [`artifact-schema-loader.ts`](plugins/codex-security/mcp-app/src/artifact-schema-loader.ts) projects model-facing MCP schemas.
 
 After changing a contract, run `node plugins/codex-security/mcp-app/scripts/generate-artifact-schemas.mjs`. MCP `typecheck` verifies that generated resources are current. SDK models are generated from the canonical JSON exports.
 
