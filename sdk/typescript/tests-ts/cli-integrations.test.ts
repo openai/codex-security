@@ -49,6 +49,8 @@ async function isolatedCli(root: string, environment: NodeJS.ProcessEnv = {}) {
     project,
     env,
     run: (...args: string[]) => runFrom(project, env, ...args),
+    inSubprocess: (name: string) =>
+      runTestInSubprocess(import.meta.path, name, env, project),
   };
 }
 
@@ -276,15 +278,19 @@ describe("integration command dispatch", () => {
     expect(await readdir(home)).toEqual([]);
   });
 
-  test("MCP launchers preserve literal arguments and use npm only when selected", async () => {
+  const launchers = "MCP registration preserves the selected launcher";
+  test(launchers, async () => {
     await using temp = await scopedTemporaryDirectory("cli-mcp-launcher-");
-    const { home, project, run } = await isolatedCli(temp.path);
+    const isolated = await isolatedCli(temp.path);
+    if (isolated.inSubprocess(launchers)) return;
+    const home = homedir();
+    const { expectCliExit } = await import("./support/cli-expect.js");
     const executable = String.raw`C:\Program Files\tool's "server".exe`;
-    const existingExecutable = join(temp.path, "répertoire server.exe");
     const parentExecutable = join("..", "répertoire server.exe");
+    const existingExecutable = join(process.cwd(), parentExecutable);
     const relativeExecutable = join("tools", "server with spaces.exe");
-    await mkdir(join(project, "tools"));
-    await writeFile(join(project, relativeExecutable), "");
+    await mkdir("tools");
+    await writeFile(relativeExecutable, "");
     await writeFile(existingExecutable, "", { mode: 0o700 });
     const args = ["--mcp", "", "two words", "--json", "one=two"];
     for (const [launcher, expected] of [
@@ -325,15 +331,11 @@ describe("integration command dispatch", () => {
         { command: "/usr/bin/node", args: ["server entry.js", "--mcp"] },
       ],
     ] as const) {
-      const result = await run(
-        "mcp",
-        "add",
-        "--agent=cursor",
-        "--agent=amp",
-        "--json",
-        ...launcher,
+      await expectCliExit(
+        0,
+        ["mcp", "add", "--agent=cursor", "--agent=amp", "--json", ...launcher],
+        undefined,
       );
-      expect(result.status, result.stderr).toBe(0);
       const cursor = JSON.parse(
         await readFile(join(home, ".cursor", "mcp.json"), "utf8"),
       );
@@ -366,15 +368,7 @@ describe("integration command dispatch", () => {
   test(grouping, async () => {
     await using temp = await scopedTemporaryDirectory("cli-skill-grouping-");
     const isolated = await isolatedCli(temp.path);
-    if (
-      runTestInSubprocess(
-        import.meta.path,
-        grouping,
-        isolated.env,
-        isolated.project,
-      )
-    )
-      return;
+    if (isolated.inSubprocess(grouping)) return;
     const project = process.cwd();
     const home = homedir();
     const { main } = await import("../src/cli.js");
