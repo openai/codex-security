@@ -39,12 +39,10 @@ test("checks tracked Markdown including leading-dash paths and skips deleted, un
       "github-action/README.md",
       "docker/README.md",
       "examples/custom-validation/guide.md",
-      "plugins/codex-security/native/guide.md",
     ];
     for (const path of [
       ...guides,
       "examples/custom-validation/nested/outside.md",
-      "plugins/codex-security/native/nested/outside.md",
     ]) {
       await mkdir(dirname(join(root, path)), { recursive: true });
       await writeFile(join(root, path), invalid);

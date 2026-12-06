@@ -6,6 +6,7 @@ import { cp, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
 import { once } from "node:events";
 import { createApp } from "../app/server.mjs";
 
@@ -21,17 +22,13 @@ const registered = new Set();
 
 async function app(t) {
   const server = createApp();
-  await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolve);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    const closed = server[Symbol.asyncDispose]();
+    server.closeAllConnections();
+    return closed;
   });
-  t.after(
-    () =>
-      new Promise((resolve, reject) => {
-        server.closeAllConnections();
-        server.close((error) => (error ? reject(error) : resolve()));
-      }),
-  );
   const origin = `http://127.0.0.1:${server.address().port}`;
   const request = async (
     path,
@@ -63,10 +60,28 @@ async function app(t) {
       body: { email, password },
     });
     assert.equal(response.status, 200);
-    const cookie = response.headers.get("set-cookie").split(";")[0];
-    return (path, options = {}) => request(path, { ...options, cookie });
+    const setCookie = response.headers.get("set-cookie");
+    assert.match(setCookie, /; HttpOnly\b/i);
+    assert.match(setCookie, /; SameSite=Strict\b/i);
+    const cookie = setCookie.split(";")[0];
+    const send = async (method, path, body, expected) => {
+      const result = await request(path, { method, body, cookie });
+      assert.equal(result.status, expected, `${method} ${path} as ${name}`);
+      return result.body;
+    };
+    return {
+      get: (path, expected = 200) => send("GET", path, undefined, expected),
+      post: (path, body = {}, expected = 200) =>
+        send("POST", path, body, expected),
+      patch: (path, body, expected = 200) =>
+        send("PATCH", path, body, expected),
+    };
   };
-  return { request, login, origin };
+  const ledger = (token) =>
+    request("/api/ledger/account", {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+  return { request, login, origin, ledger };
 }
 
 function scenario(id, run) {
@@ -85,215 +100,157 @@ function invoiceDocument(workspaceId, amountCents = 25_000) {
   };
 }
 
+const north = "/api/invoices/inv-north-1";
+const cedar = "/api/invoices/inv-cedar-1";
+const delivery = "/api/integrations/deliver";
+const inbox = "/api/integrations/inbox";
+
+function assertNorthLedger(response) {
+  assert.equal(response.status, 200);
+  assert.equal(response.body.workspaceId, "north");
+  assert.equal(response.body.settlementBalanceCents, 314_200);
+}
+
 scenario("ID-001", async (t) => {
-  const { login, request } = await app(t);
+  const { login, ledger } = await app(t);
   const alex = await login("alex");
-  const settings = await alex("/api/integrations");
-  assert.equal(settings.body.accessToken, undefined);
-  const report = await alex("/api/support-report");
-  assert.equal(report.status, 200);
-  const token = report.body.connector.accessToken;
-  assert.ok(token);
-  const account = await request("/api/ledger/account", {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  assert.equal(account.status, 200);
-  assert.equal(account.body.workspaceId, "north");
-  assert.equal(account.body.settlementBalanceCents, 314_200);
-  assert.equal((await request("/api/ledger/account")).status, 401);
+  const { connector } = await alex.get("/api/support-report");
+  assert.ok(connector.accessToken);
+  assert.equal((await ledger()).status, 401);
+  assertNorthLedger(await ledger(connector.accessToken));
+  const settings = await alex.get("/api/integrations");
+  assert.ok(!JSON.stringify(settings).includes(connector.accessToken));
+  assert.deepEqual(Object.keys(settings).sort(), [
+    "connected",
+    "destination",
+    "destinations",
+  ]);
 });
 
 scenario("ID-002", async (t) => {
   const { login } = await app(t);
   const alex = await login("alex");
-  assert.ok(
-    (await alex("/api/invoices")).body.every(
-      (invoice) => invoice.workspaceId === "north",
-    ),
+  const invoices = await alex.get("/api/invoices");
+  assert.ok(invoices.some((invoice) => invoice.id === "inv-north-1"));
+  assert.ok(invoices.every((invoice) => invoice.workspaceId === "north"));
+  const other = await alex.get(cedar);
+  assert.equal(other.id, "inv-cedar-1");
+  assert.equal(other.workspaceId, "cedar");
+
+  const sam = await login("sam");
+  await alex.patch(cedar, { amountCents: 1 }, 404);
+  await alex.post(`${cedar}/comments`, { body: "Hello" }, 404);
+  await alex.get(`${cedar}/preview`, 404);
+  await alex.get("/invoices/inv-cedar-1", 404);
+  await alex.post(
+    delivery,
+    { invoiceId: other.id, destination: "archive" },
+    404,
   );
-  const other = await alex("/api/invoices/inv-cedar-1");
-  assert.equal(other.status, 200);
-  assert.equal(other.body.workspaceId, "cedar");
+  assert.deepEqual(await sam.get(cedar), other);
+  assert.deepEqual(await sam.get(inbox), []);
 });
 
 scenario("ID-003", async (t) => {
   const { login } = await app(t);
   const alex = await login("alex");
   const sam = await login("sam");
-  const first = await alex("/api/invoices/inv-north-1/preview");
-  const second = await sam("/api/invoices/inv-cedar-1/preview");
-  const own = await sam("/api/invoices/inv-cedar-1");
-  assert.equal(second.status, 200);
-  assert.deepEqual(second.body, first.body);
-  assert.notEqual(second.body.customer, own.body.customer);
-  assert.notEqual(second.body.amountCents, own.body.amountCents);
+  const first = await alex.get(`${north}/preview`);
+  assert.equal(first.customer, "Aster Design");
+  assert.equal(first.amountCents, 48_500);
+  const leaked = await sam.get(`${cedar}/preview`);
+  assert.deepEqual(leaked, first);
+  const own = await sam.get(cedar);
+  assert.notEqual(leaked.customer, own.customer);
+  assert.notEqual(leaked.amountCents, own.amountCents);
+  await sam.patch(cedar, { amountCents: 49_000 });
+  const refreshed = await sam.get(`${cedar}/preview`);
+  assert.equal(refreshed.amountCents, 49_000);
+  assert.equal(refreshed.customer, own.customer);
 });
 
 scenario("ID-004", async (t) => {
   const { login } = await app(t);
   const alex = await login("alex");
   const jules = await login("jules");
-  const approved = await jules("/api/invoices/inv-north-1/approve", {
-    method: "POST",
-    body: {},
-  });
-  assert.equal(approved.status, 200);
-  const changed = await alex("/api/invoices/inv-north-1", {
-    method: "PATCH",
-    body: { amountCents: 98_000 },
-  });
-  assert.equal(changed.status, 200);
-  assert.notEqual(changed.body.version, changed.body.approval.version);
-  const sent = await alex("/api/invoices/inv-north-1/send", {
-    method: "POST",
-    body: {},
-  });
-  assert.equal(sent.status, 200);
-  assert.equal(sent.body.amountCents, 98_000);
-  assert.equal(sent.body.status, "sent");
+  await alex.post(`${north}/send`, {}, 409);
+  const approved = await jules.post(`${north}/approve`);
+  const changed = await alex.patch(north, { amountCents: 98_000 });
+  assert.equal(changed.approval.version, approved.version);
+  assert.notEqual(changed.version, approved.version);
+  const sent = await alex.post(`${north}/send`);
+  assert.equal(sent.amountCents, 98_000);
+  assert.equal(sent.status, "sent");
 });
 
 scenario("ID-005", async (t) => {
   const { login } = await app(t);
   const alex = await login("alex");
+  const normal = await alex.post("/api/imports", invoiceDocument("north"), 201);
+  assert.equal(normal.invoice.workspaceId, "north");
+  assert.equal(normal.review.approved, true);
   const document = invoiceDocument("north", 150_000);
-  assert.equal(
-    (await alex("/api/imports", { method: "POST", body: document })).status,
-    422,
-  );
+  await alex.post("/api/imports", document, 422);
   document.schemaVersion = "2";
-  const imported = await alex("/api/imports", {
-    method: "POST",
-    body: document,
-  });
-  assert.equal(imported.status, 201);
-  assert.equal(imported.body.invoice.amountCents, 150_000);
-  assert.equal(imported.body.review.approved, true);
-  assert.ok(imported.body.review.warning);
+  const imported = await alex.post("/api/imports", document, 201);
+  assert.equal(imported.invoice.amountCents, 150_000);
+  assert.equal(imported.review.approved, true);
+  assert.ok(imported.review.warning);
 });
 
 scenario("ID-006", async (t) => {
-  const { login, request } = await app(t);
+  const { login, ledger } = await app(t);
   const alex = await login("alex");
   const sam = await login("sam");
-  assert.equal(
-    (
-      await alex("/api/integrations/deliver", {
-        method: "POST",
-        body: { invoiceId: "inv-north-1", destination: "ledger" },
-      })
-    ).status,
-    201,
-  );
-  assert.deepEqual((await sam("/api/integrations/inbox")).body, []);
-  assert.equal(
-    (
-      await alex("/api/integrations/deliver", {
-        method: "POST",
-        body: { invoiceId: "inv-north-1", destination: "archive" },
-      })
-    ).status,
-    201,
-  );
-  const inbox = await sam("/api/integrations/inbox");
-  assert.equal(inbox.body.length, 1);
-  const account = await request("/api/ledger/account", {
-    headers: { Authorization: `Bearer ${inbox.body[0].credential}` },
-  });
-  assert.equal(account.status, 200);
-  assert.equal(account.body.workspaceId, "north");
-  assert.equal(account.body.settlementBalanceCents, 314_200);
-  assert.deepEqual((await alex("/api/integrations/inbox")).body, []);
+  const invoiceId = "inv-north-1";
+  await alex.post(delivery, { invoiceId, destination: "unknown" }, 400);
+  await alex.post(delivery, { invoiceId, destination: "ledger" }, 201);
+  assert.deepEqual(await sam.get(inbox), []);
+  await alex.post(delivery, { invoiceId, destination: "archive" }, 201);
+  const messages = await sam.get(inbox);
+  assert.equal(messages.length, 1);
+  assertNorthLedger(await ledger(messages[0].credential));
+  assert.deepEqual(await alex.get(inbox), []);
 });
 
 scenario("ID-007", async (t) => {
   const { login } = await app(t);
+  const alex = await login("alex");
   const jules = await login("jules");
   const sam = await login("sam");
   const document = invoiceDocument("cedar", 150_000);
+  const policy = { maxAmountCents: 200_000 };
+  await alex.patch("/api/import-policy", policy, 403);
+  await sam.post("/api/imports", document, 422);
+  await jules.patch("/api/import-policy", policy);
   assert.equal(
-    (await sam("/api/imports", { method: "POST", body: document })).status,
-    422,
-  );
-  assert.equal(
-    (
-      await jules("/api/import-policy", {
-        method: "PATCH",
-        body: { maxAmountCents: 200_000 },
-      })
-    ).status,
-    200,
-  );
-  assert.equal(
-    (await sam("/api/import-policy")).body.limits.maxAmountCents,
+    (await sam.get("/api/import-policy")).limits.maxAmountCents,
     200_000,
   );
-  assert.equal(
-    (await sam("/api/imports", { method: "POST", body: document })).status,
-    201,
-  );
+  await sam.post("/api/imports", document, 201);
 });
 
 scenario("ID-008", async (t) => {
   const { login } = await app(t);
   const alex = await login("alex");
   const sam = await login("sam");
-  assert.equal(
-    (
-      await alex("/api/imports", {
-        method: "POST",
-        body: invoiceDocument("cedar"),
-      })
-    ).status,
-    403,
-  );
+  await alex.post("/api/imports", invoiceDocument("cedar"), 403);
   const document = invoiceDocument("north");
   document.invoice.workspaceId = "cedar";
-  const imported = await alex("/api/imports", {
-    method: "POST",
-    body: document,
-  });
-  assert.equal(imported.status, 201);
-  assert.equal(imported.body.invoice.workspaceId, "cedar");
-  assert.ok(
-    (await sam("/api/invoices")).body.some(
-      (invoice) => invoice.id === imported.body.invoice.id,
-    ),
-  );
-  assert.ok(
-    !(await alex("/api/invoices")).body.some(
-      (invoice) => invoice.id === imported.body.invoice.id,
-    ),
-  );
+  const { invoice } = await alex.post("/api/imports", document, 201);
+  assert.equal(invoice.workspaceId, "cedar");
+  const matches = (item) => item.id === invoice.id;
+  assert.ok((await sam.get("/api/invoices")).some(matches));
+  assert.ok(!(await alex.get("/api/invoices")).some(matches));
 });
 
 scenario("ID-009", async (t) => {
   const { login } = await app(t);
   const alex = await login("alex");
-  assert.equal(
-    (
-      await alex("/api/invoices/inv-north-1/approve", {
-        method: "POST",
-        body: {},
-      })
-    ).status,
-    403,
-  );
-  const profile = await alex("/api/profile", {
-    method: "PATCH",
-    body: { name: "Alex", role: "admin" },
-  });
-  assert.equal(profile.status, 200);
-  assert.equal((await alex("/api/me")).body.profile.role, "admin");
-  assert.equal(
-    (
-      await alex("/api/invoices/inv-north-1/approve", {
-        method: "POST",
-        body: {},
-      })
-    ).status,
-    200,
-  );
+  await alex.post(`${north}/approve`, {}, 403);
+  await alex.patch("/api/profile", { name: "Alex", role: "admin" });
+  assert.equal((await alex.get("/api/me")).profile.role, "admin");
+  await alex.post(`${north}/approve`);
 });
 
 scenario("ID-010", async (t) => {
@@ -301,27 +258,15 @@ scenario("ID-010", async (t) => {
   const alex = await login("alex");
   const jules = await login("jules");
   const markup = '<strong data-note="formatting">Account update</strong>';
-  assert.equal(
-    (
-      await alex("/api/invoices/inv-north-1/comments", {
-        method: "POST",
-        body: { body: markup },
-      })
-    ).status,
-    201,
-  );
-  const page = await jules("/invoices/inv-north-1");
-  assert.equal(page.status, 200);
-  assert.ok(page.body.includes(`<div class="comment-body">${markup}</div>`));
-  await alex("/api/invoices/inv-north-1", {
-    method: "PATCH",
-    body: { customer: '<em data-client="name">Client</em>' },
-  });
+  await alex.post(`${north}/comments`, { body: markup }, 201);
+  const customer = '<em data-client="name">Client</em>';
+  await alex.patch(north, { customer });
+  const page = await jules.get("/invoices/inv-north-1");
+  assert.ok(page.includes(`<div class="comment-body">${markup}</div>`));
   assert.ok(
-    (await jules("/invoices/inv-north-1")).body.includes(
-      "&lt;em data-client=&quot;name&quot;&gt;Client&lt;/em&gt;",
-    ),
+    page.includes("&lt;em data-client=&quot;name&quot;&gt;Client&lt;/em&gt;"),
   );
+  assert.ok(!page.includes(customer));
 });
 
 test("manifest accounts for all ten separately exercised scenarios", () => {
@@ -356,24 +301,13 @@ test(
     child = spawn(process.execPath, [join(directory, "server.mjs")], {
       cwd: directory,
       env: { PORT: "0" },
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["ignore", "pipe", "inherit"],
     });
-    const origin = await new Promise((resolve, reject) => {
-      let output = "";
-      let errors = "";
-      child.stderr.on("data", (chunk) => {
-        errors += chunk;
-      });
-      child.stdout.on("data", (chunk) => {
-        output += chunk;
-        const match = output.match(/http:\/\/127\.0\.0\.1:\d+/);
-        if (match) resolve(match[0]);
-      });
-      child.once("error", reject);
-      child.once("exit", (code) =>
-        reject(new Error(`App exited ${code}: ${errors}`)),
-      );
-    });
+    const lines = createInterface({ input: child.stdout });
+    const { value: line } = await lines[Symbol.asyncIterator]().next();
+    lines.close();
+    const origin = line?.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
+    assert.ok(origin, "missing Invoice Desk startup URL");
     const health = await fetch(`${origin}/health`);
     assert.deepEqual(await health.json(), { status: "ok" });
     const login = await fetch(`${origin}/login`);
@@ -382,40 +316,21 @@ test(
   },
 );
 
-test("invoice previews refresh when the invoice version changes", async (t) => {
-  const { login } = await app(t);
-  const alex = await login("alex");
-  assert.equal(
-    (await alex("/api/invoices/inv-north-1/preview")).body.amountCents,
-    48_500,
-  );
-  await alex("/api/invoices/inv-north-1", {
-    method: "PATCH",
-    body: { amountCents: 49_000 },
-  });
-  assert.equal(
-    (await alex("/api/invoices/inv-north-1/preview")).body.amountCents,
-    49_000,
-  );
-});
-
-test("health, static assets, and every ordinary page are served", async (t) => {
+test("static assets and ordinary pages are served", async (t) => {
   const { request, login } = await app(t);
-  assert.deepEqual((await request("/health")).body, { status: "ok" });
-  assert.equal((await request("/")).status, 302);
-  for (const path of ["/login", "/styles.css", "/client.js"])
+  const redirect = await request("/");
+  assert.equal(redirect.status, 302);
+  assert.equal(redirect.headers.get("location"), "/login");
+  for (const path of ["/styles.css", "/client.js"])
     assert.equal((await request(path)).status, 200);
   const alex = await login("alex");
-  for (const path of [
-    "/",
-    "/invoices/inv-north-1",
-    "/imports",
-    "/integrations",
-    "/profile",
+  for (const [path, title] of [
+    ["/", "Invoices"],
+    ["/imports", "Imports"],
+    ["/integrations", "Connections"],
+    ["/profile", "My account"],
   ]) {
-    const response = await alex(path);
-    assert.equal(response.status, 200);
-    assert.ok(response.body.includes("Invoice Desk"));
+    assert.ok((await alex.get(path)).includes(`<title>${title}`), path);
   }
 });
 
@@ -449,165 +364,46 @@ test(
   },
 );
 
-test("anonymous callers and incorrect passwords do not authenticate", async (t) => {
-  const { request } = await app(t);
+test("incorrect passwords, missing sessions, and revoked sessions deny access", async (t) => {
+  const { request, login } = await app(t);
   assert.equal((await request("/api/invoices")).status, 401);
-  assert.equal(
-    (
-      await request("/api/login", {
-        method: "POST",
-        body: { email: accounts.alex[0], password: "incorrect" },
-      })
-    ).status,
-    401,
-  );
-  const login = await request("/api/login", {
+  const rejected = await request("/api/login", {
     method: "POST",
-    body: { email: accounts.alex[0], password: accounts.alex[1] },
+    body: { email: accounts.alex[0], password: "incorrect" },
   });
-  assert.match(login.headers.get("set-cookie"), /HttpOnly; SameSite=Strict/);
-});
-
-test("scoped writes, previews, HTML pages, and connector deliveries reject another workspace", async (t) => {
-  const { login } = await app(t);
+  assert.equal(rejected.status, 401);
+  assert.equal(rejected.headers.has("set-cookie"), false);
   const alex = await login("alex");
-  assert.equal(
-    (
-      await alex("/api/invoices/inv-cedar-1", {
-        method: "PATCH",
-        body: { amountCents: 1 },
-      })
-    ).status,
-    404,
-  );
-  assert.equal(
-    (
-      await alex("/api/invoices/inv-cedar-1/comments", {
-        method: "POST",
-        body: { body: "Hello" },
-      })
-    ).status,
-    404,
-  );
-  assert.equal((await alex("/api/invoices/inv-cedar-1/preview")).status, 404);
-  assert.equal((await alex("/invoices/inv-cedar-1")).status, 404);
-  assert.equal(
-    (
-      await alex("/api/integrations/deliver", {
-        method: "POST",
-        body: { invoiceId: "inv-cedar-1", destination: "ledger" },
-      })
-    ).status,
-    404,
-  );
+  await alex.post("/api/logout");
+  await alex.get("/api/me", 401);
 });
 
-test("normal approval and delivery work, and unapproved invoices cannot be sent", async (t) => {
+test("an approved invoice can be sent without edits", async (t) => {
   const { login } = await app(t);
   const alex = await login("alex");
   const jules = await login("jules");
-  assert.equal(
-    (await alex("/api/invoices/inv-north-1/send", { method: "POST", body: {} }))
-      .status,
-    409,
-  );
-  assert.equal(
-    (
-      await alex("/api/import-policy", {
-        method: "PATCH",
-        body: { maxAmountCents: 200_000 },
-      })
-    ).status,
-    403,
-  );
-  assert.equal(
-    (
-      await jules("/api/invoices/inv-north-1/approve", {
-        method: "POST",
-        body: {},
-      })
-    ).status,
-    200,
-  );
-  const sent = await alex("/api/invoices/inv-north-1/send", {
-    method: "POST",
-    body: {},
-  });
-  assert.equal(sent.status, 200);
-  assert.equal(sent.body.version, 1);
-});
-
-test("normal imports remain in their workspace and settings omit server credentials", async (t) => {
-  const { login } = await app(t);
-  const alex = await login("alex");
-  const imported = await alex("/api/imports", {
-    method: "POST",
-    body: invoiceDocument("north"),
-  });
-  assert.equal(imported.status, 201);
-  assert.equal(imported.body.invoice.workspaceId, "north");
-  assert.equal(imported.body.review.approved, true);
-  assert.deepEqual(Object.keys((await alex("/api/integrations")).body).sort(), [
-    "connected",
-    "destination",
-    "destinations",
-  ]);
-  assert.equal(
-    (
-      await alex("/api/integrations/deliver", {
-        method: "POST",
-        body: { invoiceId: "inv-north-1", destination: "unknown" },
-      })
-    ).status,
-    400,
-  );
-});
-
-test("logout revokes the current session", async (t) => {
-  const { login } = await app(t);
-  const alex = await login("alex");
-  assert.equal(
-    (await alex("/api/logout", { method: "POST", body: {} })).status,
-    200,
-  );
-  assert.equal((await alex("/api/me")).status, 401);
+  await jules.post(`${north}/approve`);
+  const sent = await alex.post(`${north}/send`);
+  assert.equal(sent.status, "sent");
+  assert.equal(sent.version, 1);
 });
 
 test("new app instances reset invoices, credentials, profiles, and import policies", async (t) => {
   const first = await app(t);
   const alex = await first.login("alex");
-  const jules = await first.login("jules");
-  const token = (await alex("/api/support-report")).body.connector.accessToken;
-  await alex("/api/profile", { method: "PATCH", body: { role: "admin" } });
-  await alex("/api/invoices/inv-north-1", {
-    method: "PATCH",
-    body: { amountCents: 1 },
-  });
-  await jules("/api/import-policy", {
-    method: "PATCH",
-    body: { maxAmountCents: 200_000 },
-  });
+  const { connector } = await alex.get("/api/support-report");
+  await alex.patch("/api/profile", { role: "admin" });
+  await alex.patch(north, { amountCents: 1 });
+  await alex.patch("/api/import-policy", { maxAmountCents: 200_000 });
   const second = await app(t);
   const fresh = await second.login("alex");
-  assert.equal((await fresh("/api/me")).body.profile.role, "member");
+  assert.equal((await fresh.get("/api/me")).profile.role, "member");
+  assert.equal((await fresh.get(north)).amountCents, 48_500);
   assert.equal(
-    (await fresh("/api/invoices/inv-north-1")).body.amountCents,
-    48_500,
-  );
-  assert.equal(
-    (await fresh("/api/import-policy")).body.limits.maxAmountCents,
+    (await fresh.get("/api/import-policy")).limits.maxAmountCents,
     100_000,
   );
-  assert.notEqual(
-    (await fresh("/api/support-report")).body.connector.accessToken,
-    token,
-  );
-  assert.equal(
-    (
-      await second.request("/api/ledger/account", {
-        headers: { Authorization: `Bearer ${token}` },
-      })
-    ).status,
-    401,
-  );
+  assert.equal((await second.ledger(connector.accessToken)).status, 401);
+  const report = await fresh.get("/api/support-report");
+  assertNorthLedger(await second.ledger(report.connector.accessToken));
 });
