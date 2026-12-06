@@ -148,12 +148,9 @@ class ProfileThread {
 }
 
 function nativeArguments(options, thread, id, turn, schemaPath) {
-  const args = [
-    "exec",
-    "--experimental-json",
-    "--profile",
-    options.profileName,
-  ];
+  const args = ["exec", "--experimental-json"];
+  if (options.profileName !== undefined)
+    args.push("--profile", options.profileName);
   const config = (key, value) => args.push("--config", `${key}=${toml(value)}`);
   for (const override of profileConfigOverrides(options.config ?? {}))
     args.push("--config", override);
@@ -240,6 +237,20 @@ async function* execute(options, args, input, signal) {
     if (inputError) throw inputError;
   } finally {
     lines.close();
-    if (child.exitCode === null && child.signalCode === null) child.kill();
+    if (child.exitCode === null && child.signalCode === null && !child.killed)
+      child.kill();
+    if (signal?.aborted) {
+      // A stopped worker can still be writing the draft its caller will validate.
+      const force = setTimeout(() => {
+        child.kill("SIGKILL");
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }, 1_000);
+      try {
+        await closed;
+      } finally {
+        clearTimeout(force);
+      }
+    }
   }
 }

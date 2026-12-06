@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import type { ChildProcess } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, test, type TestContext } from "node:test";
@@ -56,11 +57,11 @@ async function fixture(
       CODEX_API_KEY: "synthetic-worker-key",
     }),
   );
-  const signals: AbortSignal[] = [];
+  const workers: { child: ChildProcess; signal: AbortSignal }[] = [];
   t.after(
-    mockWorkerSpawn(fake.executablePath, (_child, _args, options) => {
+    mockWorkerSpawn(fake.executablePath, (child, _args, options) => {
       const signal = options.signal!;
-      signals.push(signal);
+      workers.push({ child, signal });
       if (onAbort) signal.addEventListener("abort", onAbort, { once: true });
     }),
   );
@@ -71,10 +72,12 @@ async function fixture(
   let sequence = 0;
   return {
     root: fake.root,
-    signals,
+    workers,
     async run(events: unknown[], request?: Partial<CodexWorkerRequest>) {
       const promptPath = path.join(fake.root, `events-${++sequence}.md`);
-      const continuationPrompt = "STREAM_EVENTS\n" + JSON.stringify(events);
+      // The fake process buffers turn.completed and delays its exit after SIGTERM.
+      const continuationPrompt =
+        "STREAM_EVENTS COMPLETE_THEN_HANG\n" + JSON.stringify(events);
       await writeFile(promptPath, continuationPrompt);
       return executor.run(
         workerRequest(promptPath, fake.root, {
@@ -144,8 +147,13 @@ test("schema, handler and transport errors stop the attempt despite intervening 
         return true;
       },
     );
+    const worker = f.workers.at(-1)!;
+    assert.ok(worker.signal.aborted);
+    assert.ok(
+      worker.child.exitCode !== null || worker.child.signalCode !== null,
+      "stopped worker must exit before draft validation",
+    );
   }
-  assert.ok(f.signals.every((s) => s.aborted));
   assert.equal(signal.aborted, false);
   assert.equal(onUsage.mock.callCount(), 0);
 });
@@ -163,7 +171,7 @@ test("a persisted submission resets the count and unrelated failures are ignored
     submission("failed", { tool: "read_deep_scan_peer_notes" }),
     { ...failure, type: "item.updated" },
   ]);
-  assert.equal(f.signals[0].aborted, false);
+  assert.equal(f.workers[0].signal.aborted, false);
   assert.equal((await readJson(f.root, "result.json")).findings.length, 1);
 });
 
@@ -178,7 +186,7 @@ test("resumed turns sharing an executor count their own submission failures", as
     f.run([failed, failed], { resumeThreadId: "second" }),
   ]);
   assert.equal(result.threadId, "second");
-  assert.equal(f.signals.filter((s) => s.aborted).length, 1);
+  assert.equal(f.workers.filter((w) => w.signal.aborted).length, 1);
 });
 
 for (const outcome of ["succeeded", "failed", "canceled"] as const) {

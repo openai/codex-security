@@ -19,11 +19,7 @@ import {
   sep,
   win32,
 } from "node:path";
-import {
-  Codex,
-  type CyberAccessProgram,
-  type ThreadEvent,
-} from "@openai/codex-sdk";
+import type { CyberAccessProgram, ThreadEvent } from "@openai/codex-sdk";
 import { readCodexSessionTurn } from "../../../scripts/codex_session.mjs";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import {
@@ -450,26 +446,16 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         request.kind === "compare"
           ? request.prompt
           : await fs.readFile(request.promptPath, "utf8");
-      const codexOptions = {
+      const codex = createCodexProfileClient<ThreadEvent>({
+        profileName: runtimeSettings.nativeProfile,
         codexPathOverride: executablePathForSpawn(executable.path),
         env: childEnv,
-        // Codex exec reads CODEX_API_KEY; the SDK maps apiKey to that variable.
+        // Codex exec reads CODEX_API_KEY; the adapter maps apiKey to that variable.
         // Keep native credentials unless the worker has no configured account.
         ...(useOpenAiApiKey ? { apiKey: openAiApiKey } : {}),
         // Raw overrides preserve literal filesystem and MCP keys.
         configOverrides,
-      };
-      const codex =
-        runtimeSettings.nativeProfile === undefined
-          ? new Codex(codexOptions)
-          : createCodexProfileClient<ThreadEvent>({
-              ...codexOptions,
-              profileName: runtimeSettings.nativeProfile,
-            });
-      // The pinned SDK defaults missing cache writes to zero; native profiles
-      // preserve field presence before defaulting in our profile adapter.
-      const readUsage = (value: unknown) =>
-        workerTokenUsage(value, runtimeSettings.nativeProfile === undefined);
+      });
       const threadOptions = {
         ...(this.modelSettings.model
           ? { model: this.modelSettings.model }
@@ -526,7 +512,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
               turnId = event.turn_id;
             if (event.type === "turn.completed") {
               try {
-                await request.onUsage?.(readUsage(event.usage), turnId);
+                await request.onUsage?.(workerTokenUsage(event.usage), turnId);
               } catch {
                 // Retaining optional usage must not change turn acceptance.
               }
@@ -551,7 +537,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
                 item.server === "cs_artifacts" &&
                 item.tool === "record_codex_security_scan_draft"
               ) {
-                // The SDK also observes schema errors rejected before the writer runs.
+                // The stream also reports schema errors rejected before the writer runs.
                 if (item.status === "completed") failedSubmissions = 0;
                 if (item.status === "failed") failedSubmissions++;
                 if (failedSubmissions >= submissionErrorLimit) {
@@ -589,7 +575,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           finalResponse: turn.finalResponse,
           threadId: turn.threadId ?? thread.id ?? undefined,
           ...(turnId === undefined ? {} : { turnId }),
-          usage: readUsage(turn.usage),
+          usage: workerTokenUsage(turn.usage),
           ...(diagnostics.length > 0 ? { diagnostics } : {}),
         };
       } finally {
