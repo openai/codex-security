@@ -7127,11 +7127,7 @@ export function selectedScanEnvironment(
   const bedrockProvider = modelProvider === "amazon-bedrock";
   environment = scopedProviderEnvironment(
     environment,
-    auth === "chatgpt" &&
-      !isExternalModelProvider(modelProvider) &&
-      !hasCommandAuth(config ?? {})
-      ? undefined
-      : config,
+    config,
     modelProvider,
     providerEnvKey,
   );

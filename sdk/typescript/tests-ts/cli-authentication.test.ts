@@ -1667,6 +1667,28 @@ describe("CLI authentication", () => {
 });
 
 describe("skill authentication", () => {
+  test.each(["chatgpt", "api-key"] as const)(
+    "%s authentication preserves a native gateway's mapped Hub header",
+    async (auth) => {
+      const result = await runProviderSkill(stateDirectory, {
+        auth,
+        storedCredentials: auth === "chatgpt",
+        overrides: ['model_provider="gateway"'],
+        ambientConfig: [
+          ...GATEWAY_TABLE,
+          "requires_openai_auth=true",
+          'env_http_headers.X-Billing="HF_TOKEN"',
+        ].join("\n"),
+        environment: {
+          OPENAI_API_KEY: "SYNTHETIC_ACCOUNT",
+          HF_TOKEN: "SYNTHETIC_BILLING",
+        },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.launch.environment["HF_TOKEN"]).toBe("SYNTHETIC_BILLING");
+    },
+  );
+
   test.each(["patch", "verify-fix"] as const)(
     "%s inherits ambient command authentication through a null optional override",
     async (command) => {

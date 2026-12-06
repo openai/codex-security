@@ -13,6 +13,7 @@ record({
   args: process.argv.slice(2),
   config: existsSync(configPath) ? readFileSync(configPath, "utf8") : "",
   environment: {
+    HF_TOKEN: process.env.HF_TOKEN,
     GATEWAY_API_KEY: process.env.GATEWAY_API_KEY,
     OPENAI_API_KEY: process.env.OPENAI_API_KEY,
     CODEX_API_KEY: process.env.CODEX_API_KEY,
