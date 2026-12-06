@@ -45,6 +45,9 @@ type Submission = ContinuumReceipt & {
   issueId?: string;
   issueArn?: string;
   issueUnlinked?: true;
+  // A retry can leave and return to the same issue before polling ends.
+  issueChanged?: true;
+  provisional?: PollResult;
 };
 
 class ScoreReadError extends Error {}
@@ -118,84 +121,66 @@ function occurrence(finding: AnyFinding): string {
   );
 }
 
-function locations(finding: AnyFinding) {
+const locationPriorities = new Map([
+  ["sink", 0],
+  ["outcome", 0],
+  ["root_control", 0],
+  ["vulnerable", 0],
+  ["source", 3],
+  ["user_input", 3],
+  ["entrypoint", 4],
+]);
+
+// OCSF assigns IDs 1–5 in order of severity, with 0 for unknown.
+const severities = ["informational", "low", "medium", "high", "critical"];
+
+function affectedCode(finding: AnyFinding) {
   const detailed = Array.isArray(finding["codeEvidence"])
     ? finding["codeEvidence"]
     : [];
   const broad = Array.isArray(finding["locations"]) ? finding["locations"] : [];
-  const suppliedLocation = text(finding["location"]);
-  const fallback =
-    broad.length > 0 || detailed.length > 0
-      ? []
-      : text(finding["path"] ?? finding["filePath"])
-        ? [
-            {
-              path: text(finding["path"] ?? finding["filePath"]),
-              startLine: finding["lineNumber"],
-              endLine: finding["endLine"],
-            },
-          ]
-        : suppliedLocation
-          ? [
-              (() => {
-                const match = /^(.*?):(\d+)(?:-(\d+))?$/u.exec(
-                  suppliedLocation,
-                );
-                return match
-                  ? {
-                      path: match[1],
-                      startLine: Number(match[2]),
-                      endLine: Number(match[3] ?? match[2]),
-                    }
-                  : { path: suppliedLocation };
-              })(),
-            ]
-          : [];
-  const priorities: Record<string, number> = {
-    sink: 0,
-    outcome: 0,
-    root_control: 0,
-    vulnerable: 0,
-    source: 3,
-    user_input: 3,
-    entrypoint: 4,
-  };
-  return [...detailed, ...broad, ...fallback]
-    .map((raw, index) => {
-      const row = object(raw);
-      const path =
-        repositoryFilePath(row["path"]) ?? repositoryFilePath(row["filePath"]);
-      const role = (text(row["role"]) ?? "").toLowerCase();
-      return {
+  const rows = [...detailed, ...broad];
+  if (!rows.length) {
+    const suppliedLocation = text(finding["location"]);
+    const path = text(finding["path"] ?? finding["filePath"]);
+    if (path) {
+      rows.push({
         path,
-        start:
-          typeof row["startLine"] === "number" ? row["startLine"] : undefined,
-        end: typeof row["endLine"] === "number" ? row["endLine"] : undefined,
-        role,
-        priority: priorities[role] ?? (index < detailed.length ? 2 : 5),
-        index,
-      };
-    })
-    .filter((row): row is typeof row & { path: string } => !!row.path)
-    .sort(
-      (left, right) =>
-        left.priority - right.priority || left.index - right.index,
-    );
-}
+        startLine: finding["lineNumber"],
+        endLine: finding["endLine"],
+      });
+    } else if (suppliedLocation) {
+      const range = /^(.*?):(\d+)(?:-(\d+))?$/u.exec(suppliedLocation);
+      rows.push({
+        path: range?.[1] ?? suppliedLocation,
+        startLine: range ? Number(range[2]) : undefined,
+        endLine: range ? Number(range[3] ?? range[2]) : undefined,
+      });
+    }
+  }
 
-function severityId(level: string): number {
-  return (
-    (
-      {
-        unknown: 0,
-        informational: 1,
-        low: 2,
-        medium: 3,
-        high: 4,
-        critical: 5,
-      } as Record<string, number>
-    )[level] ?? 0
-  );
+  const locations = [];
+  for (const [index, raw] of rows.entries()) {
+    const row = object(raw);
+    const path =
+      repositoryFilePath(row["path"]) ?? repositoryFilePath(row["filePath"]);
+    const role = (text(row["role"]) ?? "").toLowerCase();
+    const start =
+      typeof row["startLine"] === "number" ? row["startLine"] : undefined;
+    const end = typeof row["endLine"] === "number" ? row["endLine"] : undefined;
+    const priority =
+      locationPriorities.get(role) ?? (index < detailed.length ? 2 : 5);
+    if (path) locations.push({ priority, path, start, end });
+  }
+  return locations
+    .sort((a, b) => a.priority - b.priority)
+    .map(({ path, start, end }) => ({
+      file: { name: path.split("/").at(-1), path, type_id: 1 },
+      ...(start !== undefined && { start_line: start }),
+      ...((end !== undefined || start !== undefined) && {
+        end_line: end ?? start,
+      }),
+    }));
 }
 
 /** Convert a code finding to sink-first OCSF 2002. */
@@ -215,16 +200,9 @@ export function findingToOcsf(
         summary += `\n\nCodex local validation ${field}\n${value}`;
     }
   }
-  const selected = locations(finding);
-  if (selected.length === 0)
+  const affected = affectedCode(finding);
+  if (affected.length === 0)
     throw new Error(`${id} has no code location with real lines`);
-  const affected = selected.map(({ path, start, end }) => ({
-    file: { name: path.split("/").at(-1), path, type_id: 1 },
-    ...(start === undefined ? {} : { start_line: start }),
-    ...(end === undefined && start === undefined
-      ? {}
-      : { end_line: end ?? start }),
-  }));
   const cwes = object(finding["taxonomy"])["cwe"];
   const firstCwe = Array.isArray(cwes) ? text(cwes[0]) : text(cwes);
   const vulnerability: Record<string, unknown> = {
@@ -251,7 +229,7 @@ export function findingToOcsf(
     },
     message: summary,
     osint: [{ type_id: 0, value: "Codex Security finding" }],
-    severity_id: severityId(severityLevel(finding)),
+    severity_id: severities.indexOf(severityLevel(finding)) + 1,
     time: now.getTime(),
     type_uid: 200201,
     vulnerabilities: [vulnerability],
@@ -633,10 +611,9 @@ export class ContinuumValidationProvider implements ValidationProvider {
           );
         } catch (error) {
           invalid.add(index);
-          const reason = error instanceof Error ? error.message : String(error);
           results[index] = unavailableAssessment(
             this,
-            `${reason} No upload attempted for this finding. Correct the input before submitting again.`,
+            `${errorMessage(error)} No upload attempted for this finding. Correct the input before submitting again.`,
           );
           return;
         }
@@ -653,16 +630,14 @@ export class ContinuumValidationProvider implements ValidationProvider {
         results[index] = unavailableAssessment(this, error);
       pending = [];
     }
-    // A finished verdict remains useful if its linked score misses the deadline.
-    const waiting = new Map<number, PollResult>();
-    // A retry can leave and return to the same issue before polling ends.
-    const changed = new Set<number>();
     const membership = (submission: Submission) =>
       submission.issueUnlinked ? null : submission.issueArn;
     while (pending.length > 0 && !timedOut()) {
       await forEachPending(pending, async (index) => {
         const submission = submissions[index]!;
         const previousIssue = membership(submission);
+        const partial = submission.provisional;
+        delete submission.provisional;
         try {
           const assessment = await this.#poll(
             supplied[index] as AnyFinding,
@@ -670,27 +645,18 @@ export class ContinuumValidationProvider implements ValidationProvider {
             request,
             timedOut,
           );
-          if (assessment && "waiting" in assessment)
-            waiting.set(index, assessment.waiting);
-          else {
-            waiting.delete(index);
-            if (assessment) results[index] = assessment;
-          }
+          if (assessment) results[index] = assessment;
         } catch (error) {
-          if (timedOut() && membership(submission) === previousIssue) {
-            const partial = waiting.get(index);
-            if (partial) {
-              results[index] = partial;
-              return;
-            }
-          }
-          results[index] = unavailableAssessment(this, error);
+          results[index] =
+            timedOut() && membership(submission) === previousIssue && partial
+              ? partial
+              : unavailableAssessment(this, error);
         } finally {
           if (
             previousIssue !== undefined &&
             membership(submission) !== previousIssue
           )
-            changed.add(index);
+            submission.issueChanged = true;
         }
       });
       pending = pending.filter((index) => !results[index]);
@@ -710,7 +676,7 @@ export class ContinuumValidationProvider implements ValidationProvider {
     }
     for (const index of pending) {
       results[index] =
-        waiting.get(index) ??
+        submissions[index]!.provisional ??
         unavailableAssessment(
           this,
           `timed out waiting for Continuum validation evidence for ${submissions[index]!.findingId}`,
@@ -734,7 +700,7 @@ export class ContinuumValidationProvider implements ValidationProvider {
       record.disposition = assessment.disposition;
       const submission = submissions[index];
       if (!submission) return { ...assessment, record };
-      const { submittedAt, ...ids } = submission;
+      const { submittedAt, provisional: _, issueChanged, ...ids } = submission;
       const issueUrl = continuumIssueUrl(this.#options, submission);
       const issue = issueUrl ? `[${ids.issueArn}](${issueUrl})` : ids.issueArn;
       const linked = {
@@ -743,8 +709,7 @@ export class ContinuumValidationProvider implements ValidationProvider {
         issueUrl,
         submittedAt: submittedAt.toISOString(),
       };
-      if (changed.has(index))
-        observation = { ...observation, issueChanged: true };
+      if (issueChanged) observation = { ...observation, issueChanged };
       if (observation) continuumObservations.set(linked, observation);
       return {
         ...assessment,
@@ -782,7 +747,7 @@ export class ContinuumValidationProvider implements ValidationProvider {
       } catch (error) {
         if (
           !/throttl|rate exceeded|too many requests/iu.test(
-            error instanceof Error ? error.message : String(error),
+            errorMessage(error),
           ) ||
           now().getTime() + backoff > deadline
         )
@@ -798,7 +763,7 @@ export class ContinuumValidationProvider implements ValidationProvider {
     submission: Submission,
     request: ContinuumRequest,
     timedOut: () => boolean,
-  ): Promise<PollResult | { waiting: PollResult } | undefined> {
+  ): Promise<PollResult | undefined> {
     const { findingId, findingArn, submittedAt } = submission;
     const environmentArgs = ["--environment-id", this.#options.environmentId];
     const current = await request("get-code-finding", [
@@ -883,6 +848,15 @@ export class ContinuumValidationProvider implements ValidationProvider {
 
     // A score describes the issue, even if this member has a different verdict.
     // AWS can expose validation before publishing the corresponding score.
+    const deferScore = (
+      pendingScoreReason: string,
+      conflictingScoreTime?: string,
+    ) =>
+      this.#report(finding, submittedAt, outcome, {
+        ...details,
+        pendingScoreReason,
+        conflictingScoreTime,
+      });
     const readScore: ContinuumRequest = (...args) =>
       request(...args).catch((error: unknown) => {
         throw new ScoreReadError(errorMessage(error));
@@ -898,19 +872,9 @@ export class ContinuumValidationProvider implements ValidationProvider {
           // Two eligible scores with the same time cannot be ordered. Leave
           // scoring pending until a newer, unambiguous score arrives.
           if (score && score["artifactId"] !== candidate["artifactId"])
-            return this.#report(
-              finding,
-              submittedAt,
-              {
-                ...outcome,
-                unavailable:
-                  "Continuum returned conflicting linked issue scores at the same time. Retry validation for a newer score.",
-              },
-              {
-                ...details,
-                scoringPending: true,
-                conflictingScoreTime: createdAt(score),
-              },
+            return deferScore(
+              "Continuum returned conflicting linked issue scores at the same time. Retry validation for a newer score.",
+              createdAt(score),
             );
           score = candidate;
         }
@@ -925,19 +889,10 @@ export class ContinuumValidationProvider implements ValidationProvider {
       const reason = timedOut()
         ? scoreTimeout
         : "Could not read the linked issue score.";
-      return this.#report(
-        finding,
-        submittedAt,
-        { ...outcome, unavailable: `${reason} ${error.message}` },
-        { ...details, scoringPending: true },
-      );
+      return deferScore(`${reason} ${error.message}`);
     }
-    return {
-      waiting: this.#report(finding, submittedAt, outcome, {
-        ...details,
-        scoringPending: true,
-      }),
-    };
+    // A finished verdict remains useful if its linked score misses the deadline.
+    submission.provisional = deferScore(scoreTimeout);
   }
 
   #report(
@@ -954,7 +909,7 @@ export class ContinuumValidationProvider implements ValidationProvider {
       issue = {},
       validation,
       score,
-      scoringPending,
+      pendingScoreReason,
       conflictingScoreTime,
       issueFindingCount,
       issueVerdict,
@@ -962,7 +917,7 @@ export class ContinuumValidationProvider implements ValidationProvider {
       issue?: Record<string, unknown>;
       validation?: SelectedValidation;
       score?: Record<string, unknown>;
-      scoringPending?: boolean;
+      pendingScoreReason?: string;
       conflictingScoreTime?: string;
       issueFindingCount?: number;
       issueVerdict?: string;
@@ -999,8 +954,7 @@ export class ContinuumValidationProvider implements ValidationProvider {
       `Codex finding severity: ${severity} (retained).`,
     ];
     if (statusMessage) report.push(statusMessage);
-    if (unavailable && !terminalStatus && !scoringPending)
-      report.push(unavailable);
+    if (unavailable && !terminalStatus) report.push(unavailable);
     if (validationArtifactId) {
       report.push(
         "Codex has not independently verified that this result reproduces the submitted flaw. Deployment source identity is not compared.",
@@ -1056,8 +1010,8 @@ export class ContinuumValidationProvider implements ValidationProvider {
           })),
         ),
       );
-    } else if (scoringPending) {
-      unavailable ??= scoreTimeout;
+    } else if (pendingScoreReason) {
+      unavailable = pendingScoreReason;
       disposition = "deferred";
       reasons.push({ basis: "INFERRED", reason: unavailable });
       report.push(unavailable);
@@ -1074,7 +1028,7 @@ export class ContinuumValidationProvider implements ValidationProvider {
         ...(terminalStatus && { terminalStatus }),
         validationArtifactId,
         ...(score && { scoringArtifactId: text(score["artifactId"]) }),
-        ...(scoringPending && { scoringPending }),
+        ...(pendingScoreReason && { scoringPending: true }),
         ...(statusMessage && { statusMessage }),
         ...(unavailable && { unavailable }),
         severityBefore: severity,
