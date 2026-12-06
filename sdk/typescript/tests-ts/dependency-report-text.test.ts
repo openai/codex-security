@@ -32,24 +32,6 @@ test("Markdown attaches the missing check and scoped exclusion to their respecti
   expect(output).toContain("enabled implementation has not been linked");
 });
 
-test("a grouped handoff counts once and keeps both candidate locations in JSON", () => {
-  const locations = [
-    { path: "src/upload.ts", line: 3 },
-    { path: "src/import.ts", line: 7 },
-  ];
-  const output = repositoryReport(report([], [unresolved(1, { locations })]));
-  const json = JSON.parse(JSON.stringify(output));
-  expect(
-    json.vulnerabilities[0].analyses[0].coverage.dispositions[0].locations,
-  ).toEqual(locations);
-  const model = prepareDependencyReport(output);
-  for (const render of [
-    renderPreparedDependencyReportMarkdown,
-    summarizeDependencyReport,
-  ])
-    expect(render(model)).toContain("1 unresolved coverage item");
-});
-
 test("Markdown keeps underscores in saved report text literal", () => {
   const links =
     '参照https://example.org/__init__.py URL=https://example.org/_next/ "ftp://example.org/_a_" www.example.org/a_b';
@@ -66,11 +48,29 @@ test("Markdown keeps underscores in saved report text literal", () => {
 });
 
 test("a trailing URL underscore belongs to the link inside prose wrappers", () => {
-  const reason = `(https://example.org/_next_), "www.example.org/a_b_". https://example.org/wiki/(_a_)`;
+  const reason = `(https://example.org/~sample/_next_), "www.example.org/a_b_". https://example.org/wiki/(_a_)`;
   const markdown = renderDependencyReportMarkdown(
     repositoryReport(report([], [unresolved(1, { reason })])),
   );
   expect(markdown).toContain(
-    String.raw`(<https://example.org/_next_>), "[www.example.org/a\_b\_](<http://www.example.org/a_b_>)". https://example.org/wiki/(_a_)`,
+    String.raw`(<https://example.org/~sample/_next_>), "[www.example.org/a\_b\_](<http://www.example.org/a_b_>)". https://example.org/wiki/(_a_)`,
   );
+});
+
+test("a grouped handoff counts once and keeps both candidate locations in JSON", () => {
+  const locations = [
+    { path: "src/upload.ts", line: 3 },
+    { path: "src/import.ts", line: 7 },
+  ];
+  const output = repositoryReport(report([], [unresolved(1, { locations })]));
+  const json = JSON.parse(JSON.stringify(output));
+  expect(
+    json.vulnerabilities[0].analyses[0].coverage.dispositions[0].locations,
+  ).toEqual(locations);
+  const model = prepareDependencyReport(output);
+  for (const render of [
+    renderPreparedDependencyReportMarkdown,
+    summarizeDependencyReport,
+  ])
+    expect(render(model)).toContain("1 unresolved coverage item");
 });
