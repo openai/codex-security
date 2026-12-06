@@ -109,6 +109,7 @@ import {
   publicationConfigSelector,
   defaultSshConfigs,
   githubConfigDirectory,
+  publicationStartupPaths,
   githubConfigFiles,
   githubSocketSetting,
   gitlabConfigFiles,
@@ -2236,6 +2237,7 @@ function isPatchStartupOverride(name: string): boolean {
     // Bundler settings select Gemfiles and gem stores. BUNDLER_ORIG_* can
     // also restore interpreter overrides in a wrapper's children.
     /^BUNDLER?_/iu.test(name) ||
+    /^fish_user_paths$/iu.test(name) ||
     /^(?:RHOME$|R_)/iu.test(name) ||
     /^(?:AWKPATH|AWKLIBPATH|GAWK_PERSIST_FILE)$/iu.test(name) ||
     /^(?:PERL(?:5?LIB|5OPT)|GITPERLLIB|RUBY(?:LIB|OPT)|RUBYGEMS_GEMDEPS|GEMRC|GEM_(?:HOME|PATH|VENDOR)|BASH_ENV|ENV|ZDOTDIR|BASH_FUNC_.+%%)$/iu.test(
@@ -12032,9 +12034,69 @@ async function patchPreflightRemoteSettings(
   return settings;
 }
 
-async function requirePatchDestinationSources(
+async function requirePatchPublicationSources(
   repository: string,
   dependencies: CliDependencies,
+) {
+  const { protectedRoots, directory } = await publicationToolDirectories(
+    repository,
+    dependencies,
+    true,
+  );
+  const host = await trustedHostPathResolver(directory, [
+    ...protectedRoots,
+    ...processRelativePaths,
+    ...(dependencies.patchTransportAccess?.writable ?? []),
+  ]);
+  const access = dependencies.patchTransportAccess;
+  const { directories, files, snippets } = publicationStartupPaths(
+    dependencies.environment,
+    repository,
+    directory,
+  );
+  function check(path: string) {
+    const target = host(path);
+    if (!target)
+      throw new CodexSecurityError(
+        `Patch publication requires user startup paths outside the checkout and patch-writable directories. Select a protected home and configuration for ${path}.`,
+      );
+    access?.invocations.set(path, target);
+    return target;
+  }
+  for (const directory of directories) check(directory);
+  // Fish loads scripts from these directories even in noninteractive mode.
+  // Inspect links that could expose a writable file under a trusted directory.
+  for (const path of snippets) {
+    if (!lstatSync(path, { throwIfNoEntry: false })) continue;
+    const target = check(path);
+    if (!lstatSync(target, { throwIfNoEntry: false })?.isDirectory()) continue;
+    for (const name of await readdir(target)) {
+      if (name !== "fish_variables" && !name.endsWith(".fish")) continue;
+      const file = join(target, name);
+      const item = lstatSync(file, { throwIfNoEntry: false });
+      if (item && (item.isSymbolicLink() || item.nlink > 1)) files.add(file);
+    }
+  }
+  for (const path of files) {
+    const target = check(path);
+    if (existsSync(target)) {
+      await bindPatchTransportFile(target, "file", dependencies);
+      access?.afterHook.add(target);
+    }
+  }
+  await requirePatchDestinationSources(
+    repository,
+    directory,
+    dependencies,
+    host,
+  );
+}
+
+async function requirePatchDestinationSources(
+  repository: string,
+  directory: string,
+  dependencies: CliDependencies,
+  host: (path: string) => string | null,
 ) {
   const entries = await patchScopedConfig(
     "^(remote\\..*\\.url|remote\\.origin\\.pushurl|url\\..*\\.(insteadof|pushinsteadof)|include(if\\..*)?\\.path)$",
@@ -12067,15 +12129,6 @@ async function requirePatchDestinationSources(
   }
   if (!files.size && !records.some(({ origin }) => origin.startsWith("file:")))
     return;
-  const { protectedRoots, directory } = await publicationToolDirectories(
-    repository,
-    dependencies,
-    true,
-  );
-  const host = await trustedHostPathResolver(directory, [
-    ...protectedRoots,
-    ...(dependencies.patchTransportAccess?.writable ?? []),
-  ]);
   const inputs: string[] = [];
   const remoteSources = new Set<string>();
   const rewrites: { key: string; value: string; file: string | undefined }[] =
@@ -12208,7 +12261,7 @@ async function patchPublicationDestination(
       environment && { environment },
     );
   const settings = await patchPreflightRemoteSettings(repository, dependencies);
-  await requirePatchDestinationSources(repository, dependencies);
+  await requirePatchPublicationSources(repository, dependencies);
   const pushRemotes = (
     await patchGitOutput(
       repository,

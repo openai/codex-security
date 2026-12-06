@@ -4,13 +4,14 @@ import {
   chmod,
   copyFile,
   link,
+  mkdir,
   readFile,
   realpath,
   symlink,
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { delimiter, join } from "node:path";
+import { delimiter, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { runRepositoryCommand } from "../src/cli.js";
 import {
@@ -662,8 +663,9 @@ async function runSshPreflight(
   global: string,
   marker: string,
   hostnameEnvironment?: NodeJS.ProcessEnv,
-  afterHostname?: () => Promise<void>,
+  options: { afterHostname?: () => Promise<void>; resumeBranch?: string } = {},
 ) {
+  const { afterHostname, resumeBranch } = options;
   repositoryGit(selected)(
     "remote",
     "set-url",
@@ -686,6 +688,8 @@ async function runSshPreflight(
 
       onCodex: model,
       onRepositoryCommand: async (command, args, cwd, options) => {
+        if (command === "gh" && args[0] === "repo")
+          return "https://127.0.0.1/team/repository";
         if (command !== "git") return "[]";
         const phase = args.includes("codex-security-ssh-config")
           ? "hostname"
@@ -709,7 +713,7 @@ async function runSshPreflight(
         return result;
       },
     },
-    { localHosting: false },
+    { localHosting: false, resumeBranch },
   );
   expect(outcome.exitCode).toBe(2);
   const invoked = await readFile(marker, "utf8").catch(
@@ -721,6 +725,77 @@ async function runSshPreflight(
   expect(model).not.toHaveBeenCalled();
   return { invoked: invoked.trim(), stderr: outcome.stderr, hostnameCommand };
 }
+
+test.each([
+  "checkout home",
+  "home via checkout",
+  ".cshrc",
+  ".tcshrc",
+  "fish snippet",
+  "operator home",
+  "relative operator home",
+])("verifies the user home before launching host SSH: %s", async (source) => {
+  const { directory, git } = await publicationRepository(fixtures);
+  const external = await fixtures.create("patch-ssh-home-");
+  const global = join(external, "gitconfig");
+  const wrapper = join(external, "transport.cjs");
+  const marker = join(external, "invoked");
+  let home = external;
+  if (source === "checkout home") home = directory;
+  if (source === "relative operator home") home = relative(directory, external);
+  if (source === "home via checkout") {
+    const hop = join(directory, "hop");
+    home = join(external, "alias");
+    await symlink(external, hop, directoryLinkType);
+    await symlink(hop, home, directoryLinkType);
+  }
+  if (source === "fish snippet") {
+    const fish = join(home, ".config", "fish", "conf.d");
+    await mkdir(fish, { recursive: true });
+    await symlink(
+      join(directory, "src/finding-1.ts"),
+      join(fish, "startup.fish"),
+      "file",
+    );
+  }
+  if (source === ".cshrc" || source === ".tcshrc") {
+    await symlink(
+      join(directory, "src/finding-1.ts"),
+      join(home, source),
+      "file",
+    );
+  }
+  await writeFile(
+    wrapper,
+    'require("node:fs").writeFileSync(process.env.PATCH_SSH_MARKER, process.env.HOME); process.exitCode = 1;\n',
+  );
+  git(
+    "config",
+    "--file",
+    global,
+    "core.sshCommand",
+    `node "${wrapper.replaceAll("\\", "/")}"`,
+  );
+  const branch = "codex-security/patch-scan-1";
+  const resume = source === ".tcshrc";
+  if (resume) createSavedPatchBranch(git, branch);
+  const { invoked, stderr } = await runSshPreflight(
+    directory,
+    global,
+    marker,
+    { HOME: home },
+    resume ? { resumeBranch: branch } : {},
+  );
+  if (source.endsWith("operator home")) {
+    expect(invoked, stderr).not.toBe("");
+    expect(await realpath(resolve(directory, invoked))).toBe(
+      await realpath(external),
+    );
+  } else {
+    expect(invoked, stderr).toBe("");
+    expect(stderr).toMatch(/publication.*(?:user|startup).*outside/iu);
+  }
+});
 
 test.each(["worktree", "operator", "linked directory"] as const)(
   "checks the enclosing worktree for SSH configuration on a subdirectory scan: %s",
@@ -838,6 +913,7 @@ test.each([
       BUNDLE_GEMFILE: join(directory, "Gemfile"),
       BUNDLE_PATH: directory,
       BUNDLE_USER_HOME: directory,
+      fish_user_paths: directory,
       GEMRC: join(directory, ".gemrc"),
       GEM_PATH: directory,
       GEM_VENDOR: directory,
@@ -1004,8 +1080,8 @@ test.each([
       marker,
       { ...shell, ...startup, GITLAB_HOST: "gitlab.example.invalid" },
       location === "changed-config"
-        ? () => writeFile(leaf, "# changed\n", { flag: "a" })
-        : undefined,
+        ? { afterHostname: () => writeFile(leaf, "# changed\n", { flag: "a" }) }
+        : {},
     );
     if (shell.SHELL) {
       expect(invoked, stderr).not.toContain(":-c");

@@ -3042,6 +3042,14 @@ When looking up Git and hosting clients on `PATH`, publication skips
 directories granted to patch turns for writing. Install those tools outside
 the patch's writable roots.
 
+Automatic publication checks the host's user home and configuration directories
+before contacting the remote, including on resume. Keep these directories, C
+shell startup files such as `.cshrc` and `.tcshrc`, and Fish user configuration
+and snippets outside the checkout and the patch's writable roots. The check
+follows symlinks. A relative home must also be safe from the volume root,
+where pinned Git helpers run. The check includes `fish_function_path`. Host
+commands clear inherited `fish_user_paths`.
+
 Patch commands clear interpreter startup overrides such as `PYTHONPATH`,
 `PYTHONHOME`, `NODE_OPTIONS`, and `BASH_ENV` before launching Git, hosting
 clients, and the sandbox runner on the host. They set `PYTHONNOUSERSITE=1`

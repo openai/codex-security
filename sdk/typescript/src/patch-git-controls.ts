@@ -725,6 +725,61 @@ function clientConfigRoots(
 
 const msysDrive = /^\/(?:cygdrive\/)?([a-z])(?:\/|$)/iu;
 
+// Clients can run in the caller or the Git root. Pinned transport programs
+// start in the volume root. Retain each native interpretation of relative homes.
+export function publicationStartupPaths(
+  environment: NodeJS.ProcessEnv,
+  caller: string,
+  directory: string,
+) {
+  const volume = parse(directory).root;
+  const contexts = [caller, directory, volume];
+  const windows = process.platform === "win32";
+  function add(paths: Set<string>, path: string, roots = contexts) {
+    for (const cwd of roots)
+      paths.add(windows ? resolve(cwd, path) : relativeFile(cwd, path));
+    if (windows && msysDrive.test(path))
+      paths.add(path.replace(msysDrive, "$1:/"));
+  }
+  const directories = new Set<string>();
+  const files = new Set<string>();
+  const snippets = new Set<string>();
+  const config = new Set([environmentEntry(environment, "XDG_CONFIG_HOME")]);
+  const data = new Set([
+    environmentEntry(environment, "XDG_DATA_HOME"),
+    ...goPathList(environmentEntry(environment, "XDG_DATA_DIRS") ?? ""),
+  ]);
+  const homes = credentialHomes(environment);
+  for (const home of homes) {
+    if (!home) continue;
+    add(directories, home);
+    config.add(relativeFile(home, ".config"));
+    data.add(relativeFile(home, ".local/share"));
+    // C shells source user code even for noninteractive scripts.
+    for (const file of [".cshrc", ".tcshrc", ".login", ".logout", ".cshdirs"])
+      add(files, relativeFile(home, file));
+  }
+  // Hosting clients handle home-expanded and relative XDG settings in their
+  // own config checks. Validate literal XDG selectors for the pinned helpers.
+  for (const dir of [...clientConfigRoots(environment, homes), ...data])
+    if (dir) add(directories, dir, [volume]);
+  function addSnippets(dir: string) {
+    add(directories, dir, [volume]);
+    add(snippets, dir);
+  }
+  const functions = environmentEntry(environment, "fish_function_path");
+  if (functions) addSnippets(functions);
+  for (const base of config)
+    if (base)
+      for (const dir of ["fish", "fish/conf.d", "fish/functions"])
+        addSnippets(relativeFile(base, dir));
+  for (const base of data)
+    if (base)
+      for (const dir of ["fish/vendor_conf.d", "fish/vendor_functions.d"])
+        addSnippets(relativeFile(base, dir));
+  return { directories, files, snippets };
+}
+
 export function defaultSshConfigs(
   executable: string | undefined,
   environment: NodeJS.ProcessEnv,
