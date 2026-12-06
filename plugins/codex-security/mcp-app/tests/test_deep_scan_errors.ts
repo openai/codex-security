@@ -60,7 +60,7 @@ test(function testNativeTurnFailureClassification() {
   }
 });
 
-test(function testContextLimitClassification() {
+test("context limits include token and character caps with complete error codes", () => {
   for (const error of [
     { code: "context_length_exceeded" },
     new Error("context_length_exceeded"),
@@ -70,12 +70,16 @@ test(function testContextLimitClassification() {
     "compaction service context window exceeded",
     "The request exceeded the model's context window.",
     "Context length exceeded",
+    "Input exceeds the maximum length of 128,000 characters.",
+    "Input exceeds the maximum length of 128000 characters.",
   ]) {
     assert.equal(exceedsContext(error), true, String(error));
   }
   for (const error of [
     { code: "rate_limit_exceeded" },
     new Error("Keep the context window small when writing prompts."),
+    "Input exceeds the maximum length of 128,00 characters.",
+    "Input exceeds the maximum length of 128000 bytes.",
     new Error("unknown_context_length_exceeded"),
     new Error("context_length_exceeded_status"),
   ]) {
