@@ -1,8 +1,5 @@
-import { createHash, randomUUID } from "node:crypto";
-import { createServer } from "node:http";
-import { once } from "node:events";
-import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
+import { createHash } from "node:crypto";
+import { startProviderTransport } from "./provider-transport.js";
 import { isRecord } from "./record.js";
 import { errorMessage } from "./errors.js";
 import {
@@ -14,6 +11,22 @@ interface ToolIdentity {
   name: string;
   namespace?: string;
   custom: boolean;
+}
+
+function isCollaborationMessage(tool: ToolIdentity) {
+  return (
+    tool.namespace === "collaboration" &&
+    ["spawn_agent", "send_message", "followup_task"].includes(tool.name)
+  );
+}
+
+function parameters(tool: ToolIdentity, value: unknown) {
+  if (!isCollaborationMessage(tool) || !isRecord(value)) return value;
+  const schema = structuredClone(value);
+  const fields = schema["properties"];
+  if (isRecord(fields) && isRecord(fields["message"]))
+    delete fields["message"]["encrypted"];
+  return schema;
 }
 
 /** HF chat accepts flat function tools; Codex uses namespaces and freeform tools. */
@@ -76,7 +89,7 @@ export function huggingFaceRequest(request: Record<string, unknown>) {
                 required: ["input"],
                 additionalProperties: false,
               }
-            : value["parameters"],
+            : parameters(tool, value["parameters"]),
           strict: tool.custom ? true : value["strict"],
         },
       ];
@@ -94,6 +107,17 @@ export function huggingFaceRequest(request: Record<string, unknown>) {
         value,
         typeof value["namespace"] === "string" ? value["namespace"] : undefined,
       );
+      if (isCollaborationMessage(tool)) {
+        const encrypted = value["encrypted_function_args"];
+        if (
+          encrypted != null &&
+          !(Array.isArray(encrypted) && encrypted.length === 0)
+        )
+          throw new Error(
+            "HF chat can replay only plaintext collaboration arguments.",
+          );
+        delete value["encrypted_function_args"];
+      }
       const { namespace: _namespace, input: freeform, ...rest } = value;
       return {
         ...rest,
@@ -144,6 +168,8 @@ export function huggingFaceRequest(request: Record<string, unknown>) {
     const { arguments: args, ...rest } = value;
     const restored = {
       ...rest,
+      // Codex treats collaboration messages as encrypted unless the list is explicit.
+      ...(isCollaborationMessage(tool) ? { encrypted_function_args: [] } : {}),
       name: tool.name,
       ...(tool.namespace === undefined ? {} : { namespace: tool.namespace }),
     };
@@ -158,190 +184,68 @@ export function huggingFaceRequest(request: Record<string, unknown>) {
   return { body, output };
 }
 
-/** Read complete SSE frames, including CR, LF, or CRLF split across chunks. */
-async function* chatFrames(body: ReadableStream<Uint8Array>) {
-  let buffer = "";
-  const decoder = new TextDecoder();
-  for await (const chunk of body) {
-    buffer += decoder.decode(chunk, { stream: true });
-    let boundary: RegExpExecArray | null;
-    // A CRLF is one line ending, even when its bytes arrive separately.
-    while ((boundary = /(?:\r\n|\r(?!\n)|\n){2}/.exec(buffer)) !== null) {
-      const frame = buffer.slice(0, boundary.index);
-      buffer = buffer.slice(boundary.index + boundary[0].length);
-      const data = frame
-        .split(/\r\n|\r|\n/)
-        .filter((line) => line === "data" || line.startsWith("data:"))
-        .map((line) => line.slice(5).replace(/^ /, ""))
-        .join("\n");
-      if (data) yield data;
+function translate(parsed: Record<string, unknown>) {
+  if (parsed["stream"] !== true)
+    throw new Error(
+      "The HF scan adapter requires a streaming Responses request.",
+    );
+  const translation = huggingFaceRequest(parsed);
+  const body = huggingFaceChatRequest(translation.body);
+  async function* events(frames: AsyncIterable<string>) {
+    try {
+      const completion = huggingFaceChatResponse();
+      for await (const data of frames) {
+        if (data === "[DONE]") break;
+        const chunk: unknown = JSON.parse(data);
+        if (!isRecord(chunk))
+          throw new Error("Invalid Hugging Face stream event.");
+        if (chunk["error"]) {
+          const error = isRecord(chunk["error"])
+            ? chunk["error"]
+            : { message: String(chunk["error"]) };
+          yield `data: ${JSON.stringify({ type: "response.failed", response: { status: "failed", error } })}\n\n`;
+          return;
+        }
+        completion.add(chunk);
+        yield ": upstream\n\n";
+      }
+      const generation = completion.finish();
+      // Validate the entire generation before emitting tool calls.
+      const completed = {
+        ...generation,
+        output: generation.output.map(translation.output),
+      };
+      yield `data: ${JSON.stringify({ type: "response.created", response: { ...completed, status: "in_progress", output: [] } })}\n\n`;
+      for (const [output_index, item] of completed.output.entries()) {
+        for (const type of [
+          "response.output_item.added",
+          "response.output_item.done",
+        ]) {
+          const eventItem =
+            type === "response.output_item.added" &&
+            item["type"] === "custom_tool_call"
+              ? { ...item, input: "" }
+              : item;
+          yield `data: ${JSON.stringify({ type, output_index, item: eventItem })}\n\n`;
+        }
+      }
+      yield `data: ${JSON.stringify({ type: "response.completed", response: completed })}\n\n`;
+    } catch (error) {
+      yield `data: ${JSON.stringify({ type: "response.failed", response: { status: "failed", error: { message: errorMessage(error) } } })}\n\n`;
     }
   }
-  if ((buffer + decoder.decode()).trim())
-    throw new Error("Incomplete Hugging Face response stream.");
+
+  return { body, events };
 }
 
-const connectionHeaders = new Set([
-  "connection",
-  "keep-alive",
-  "proxy-authenticate",
-  "proxy-authorization",
-  "te",
-  "trailer",
-  "transfer-encoding",
-  "upgrade",
-  // Fetch calculates these for the translated request or decoded response body.
-  "host",
-  "content-length",
-  "content-encoding",
-  "accept-encoding",
-]);
-
-function forwardedHeaders(source: Headers): Headers {
-  const result = new Headers(source);
-  for (const name of (source.get("connection") ?? "").split(","))
-    if (name.trim()) result.delete(name.trim());
-  for (const name of connectionHeaders) result.delete(name);
-  return result;
-}
-
-/** Scoped to a private native provider profile, shared by its discovery workers. */
-export async function startHuggingFaceResponsesAdapter(upstream: string) {
-  const route = `/${randomUUID()}/v1/responses`;
-  const server = createServer((request, response) => {
-    const controller = new AbortController();
-    response.on("close", () => controller.abort());
-    void (async () => {
-      const requestedUrl = new URL(request.url ?? "/", "http://localhost");
-      if (request.method !== "POST" || requestedUrl.pathname !== route) {
-        response.writeHead(404).end();
-        return;
-      }
-      const chunks: Buffer[] = [];
-      for await (const chunk of request) chunks.push(Buffer.from(chunk));
-      let translation: ReturnType<typeof huggingFaceRequest>;
-      let body: ReturnType<typeof huggingFaceChatRequest>;
-      try {
-        const parsed: unknown = JSON.parse(
-          Buffer.concat(chunks).toString("utf8"),
-        );
-        if (!isRecord(parsed) || parsed["stream"] !== true)
-          throw new Error(
-            "The HF scan adapter requires a streaming Responses request.",
-          );
-        translation = huggingFaceRequest(parsed);
-        body = huggingFaceChatRequest(translation.body);
-      } catch (error) {
-        response
-          .writeHead(400, { "content-type": "application/json" })
-          .end(JSON.stringify({ error: { message: errorMessage(error) } }));
-        return;
-      }
-      const headers = new Headers();
-      for (const [name, value] of Object.entries(request.headers))
-        if (value !== undefined)
-          headers.set(name, Array.isArray(value) ? value.join(", ") : value);
-      const upstreamUrl = new URL(upstream);
-      upstreamUrl.pathname = `${upstreamUrl.pathname.replace(/\/$/, "")}/chat/completions`;
-      for (const [name, value] of requestedUrl.searchParams)
-        upstreamUrl.searchParams.append(name, value);
-      const result = await fetch(upstreamUrl, {
-        method: "POST",
-        headers: forwardedHeaders(headers),
-        body: JSON.stringify(body),
-        signal: controller.signal,
-        // A redirect can otherwise replay scan prompts and custom provider credentials.
-        redirect: "error",
-      });
-      const contentType = result.headers.get("content-type") ?? "";
-      if (!result.ok) {
-        const responseHeaders = Object.fromEntries(
-          forwardedHeaders(result.headers),
-        );
-        response
-          .writeHead(result.status, responseHeaders)
-          .end(await result.text());
-      } else if (
-        contentType.split(";")[0]?.trim().toLowerCase() ===
-          "text/event-stream" &&
-        result.body
-      ) {
-        response.writeHead(result.status, { "content-type": contentType });
-        async function* events() {
-          try {
-            const completion = huggingFaceChatResponse();
-            for await (const data of chatFrames(result.body!)) {
-              if (data === "[DONE]") break;
-              const chunk: unknown = JSON.parse(data);
-              if (!isRecord(chunk))
-                throw new Error("Invalid Hugging Face stream event.");
-              if (chunk["error"]) {
-                const error = isRecord(chunk["error"])
-                  ? chunk["error"]
-                  : { message: String(chunk["error"]) };
-                yield `data: ${JSON.stringify({ type: "response.failed", response: { status: "failed", error } })}\n\n`;
-                return;
-              }
-              completion.add(chunk);
-              yield ": upstream\n\n";
-            }
-            const generation = completion.finish();
-            // Validate the entire generation before emitting tool calls.
-            const completed = {
-              ...generation,
-              output: generation.output.map(translation.output),
-            };
-            yield `data: ${JSON.stringify({ type: "response.created", response: { ...completed, status: "in_progress", output: [] } })}\n\n`;
-            for (const [output_index, item] of completed.output.entries()) {
-              for (const type of [
-                "response.output_item.added",
-                "response.output_item.done",
-              ]) {
-                const eventItem =
-                  type === "response.output_item.added" &&
-                  item["type"] === "custom_tool_call"
-                    ? { ...item, input: "" }
-                    : item;
-                yield `data: ${JSON.stringify({ type, output_index, item: eventItem })}\n\n`;
-              }
-            }
-            yield `data: ${JSON.stringify({ type: "response.completed", response: completed })}\n\n`;
-          } catch (error) {
-            yield `data: ${JSON.stringify({ type: "response.failed", response: { status: "failed", error: { message: errorMessage(error) } } })}\n\n`;
-          }
-        }
-        await pipeline(Readable.from(events()), response);
-      } else {
-        const diagnostic = await result.text();
-        throw new Error(
-          `Expected a streaming HF Chat Completions response.${diagnostic ? " " + diagnostic : ""}`,
-        );
-      }
-    })().catch((error: unknown) => {
-      if (response.destroyed) return;
-      if (response.headersSent)
-        response.destroy(
-          error instanceof Error ? error : new Error(String(error)),
-        );
-      else
-        response
-          .writeHead(502, { "content-type": "application/json" })
-          .end(JSON.stringify({ error: { message: errorMessage(error) } }));
-    });
-  });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  if (address === null || typeof address === "string")
-    throw new Error("HF adapter did not bind a TCP port.");
-  let closing: Promise<void> | undefined;
-  return {
-    baseUrl: `http://127.0.0.1:${address.port}${route.slice(0, -"/responses".length)}`,
-    close() {
-      return (closing ??= new Promise<void>((resolve, reject) => {
-        server.close((error) => (error ? reject(error) : resolve()));
-        server.closeAllConnections();
-      }));
-    },
-  };
+export function startHuggingFaceResponsesAdapter(
+  upstream: string,
+  environment: NodeJS.ProcessEnv = process.env,
+) {
+  return startProviderTransport(
+    upstream,
+    "/chat/completions",
+    translate,
+    environment,
+  );
 }

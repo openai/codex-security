@@ -61,6 +61,7 @@ import {
   createProviderProfile,
   privateReplayOverrides,
   providerPreflightCommand,
+  profileProxyExclusions,
   type ProviderProfile,
 } from "./provider-profile.js";
 
@@ -2539,6 +2540,7 @@ export class CodexSecurity {
           workerProviderEnvironment,
           selectedWorkerCredentials,
           alternateProviderEnvironment,
+          runtime.providerProfile,
         );
       const sqliteHome = workerRuntimeConfig["sqlite_home"];
       const sqliteEnvironment: Record<string, string> =
@@ -5096,7 +5098,10 @@ export class CodexSecurity {
         ? {}
         : { nativeProfile: runtime.providerProfile.name }),
       configOverrides: [...configOverrides, requestContext.configOverride],
-      env: sdkEnvironment,
+      env: {
+        ...sdkEnvironment,
+        ...profileProxyExclusions(runtime.providerProfile, sdkEnvironment),
+      },
       config: sdkCodexConfig as NonNullable<CodexOptions["config"]>,
     };
     const codex = await this.#dependencies.createCodex(codexOptions);
@@ -5295,6 +5300,7 @@ export class CodexSecurity {
         runtime.providerProfile = await createProviderProfile(
           runtimeHome,
           effectiveConfig,
+          { environment: runtime.environment },
         );
       } else {
         delete runtime.providerProfile;
@@ -7861,6 +7867,7 @@ function selectedWorkerRuntimeConfig(
   environment: ProcessEnvironment,
   selectedCredentials: Record<string, string>,
   alternateProviderEnvironment?: ProcessEnvironment,
+  profile?: ProviderProfile,
 ): JsonObject {
   const provider =
     typeof selectedProvider === "string" ? selectedProvider : undefined;
@@ -7882,6 +7889,7 @@ function selectedWorkerRuntimeConfig(
     ),
     ...declaredProviderEnvironment(providers, environment),
     ...declaredProviderEnvironment(providers, selectedCredentials),
+    ...profileProxyExclusions(profile, environment),
   };
   // Workers use separate directories; preserve the parent scan's native paths.
   for (const key of [...MODEL_FILE_SETTINGS, "sqlite_home"]) {

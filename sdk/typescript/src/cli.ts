@@ -14,6 +14,7 @@ import { investigationSkill } from "./exploitability/instructions.js";
 import {
   adaptHuggingFaceProviders,
   providerPreflightCommand,
+  profileProxyExclusions,
   restoreProviderProfile,
   withCodexPreflightLock,
 } from "./provider-profile.js";
@@ -2158,9 +2159,16 @@ async function runCodexSkillProcess(
           ...huggingFaceProviderDefaults(providerConfiguration),
           ...providerConfiguration,
         };
-        const adapted = await adaptHuggingFaceProviders({
-          huggingface: definition,
-        });
+        const adapted = await adaptHuggingFaceProviders(
+          {
+            huggingface: definition,
+          },
+          selected,
+        );
+        selected = {
+          ...selected,
+          ...profileProxyExclusions(adapted, selected),
+        };
         closeAdapter = adapted.cleanup;
         const config: JsonObject = {
           model_providers: adapted.providers,

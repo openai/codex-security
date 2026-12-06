@@ -229,6 +229,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       const credentials = runtimeSettings.providerCredentialNames;
       const selectedProvider = runtimeSettings.config.model_provider;
       const acceptsCredential = (name: string) =>
+        name.toUpperCase() === "NO_PROXY" ||
         (selectedProvider !== "huggingface" &&
           name.toUpperCase() !== "HF_TOKEN") ||
         credentials?.has(

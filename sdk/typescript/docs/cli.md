@@ -421,7 +421,10 @@ A custom gateway can authenticate through a static or environment-backed header.
 To send `HF_TOKEN` alongside supplemental headers on a custom gateway, set
 `env_key = "HF_TOKEN"` in its provider table.
 
-Standard scans and Deep Scan workers use a local adapter to send Codex
+The hosted HTTP router uses a private loopback adapter with the scan’s
+HTTP(S) proxy and bypass settings on the upstream connection. Custom
+gateways and explicit WebSocket profiles use their native Responses route.
+Standard scans and Deep Scan workers on the hosted router send Codex
 requests to HF's Chat Completions endpoint. The adapter translates namespaced
 functions and freeform tools and restores their identities in the response and
 conversation history. Saved scan recipes retain the upstream URL. Rerunning

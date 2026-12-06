@@ -4,10 +4,11 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Codex, CodexOptions } from "@openai/codex-sdk";
 import { parse } from "smol-toml";
-import { configuredCodexHome } from "./auth.js";
+import { configuredCodexHome, environmentEntry } from "./auth.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   resolveCodexProfile,
+  HUGGINGFACE_CODEX_PROVIDER,
   deepMerge,
   modelProviderConfigOverride,
   inlineToml,
@@ -32,7 +33,29 @@ import {
 export interface ProviderProfile {
   name: string;
   path: string;
+  loopback?: boolean;
   cleanup(): Promise<void>;
+}
+
+/** Keep the local adapter connection local, preserving existing proxy exclusions. */
+export function profileProxyExclusions(
+  profile: Pick<ProviderProfile, "loopback"> | undefined,
+  environment: ProcessEnvironment,
+): Record<string, string> {
+  if (!profile?.loopback) return {};
+  const upper = environmentEntry(environment, "NO_PROXY");
+  const lower = environmentEntry(environment, "no_proxy");
+  const exclude = (value?: string) => {
+    if (!value) return "127.0.0.1";
+    if (value === "*" || value.split(",").includes("127.0.0.1")) return value;
+    return `${value},127.0.0.1`;
+  };
+  return {
+    NO_PROXY: exclude(upper ?? lower),
+    ...(process.platform === "win32"
+      ? {}
+      : { no_proxy: exclude(lower ?? upper) }),
+  };
 }
 
 /** Keep provider metadata, analytics consent, and attribution on no-turn commands. */
@@ -92,16 +115,26 @@ export function privateReplayOverrides(
 }
 
 /** A worker can select the HF declaration even when its parent uses another provider. */
-export async function adaptHuggingFaceProviders(providers: JsonObject) {
+export async function adaptHuggingFaceProviders(
+  providers: JsonObject,
+  environment?: ProcessEnvironment,
+) {
   const hf = providers["huggingface"];
-  if (!isRecord(hf) || typeof hf["base_url"] !== "string")
-    return { providers, cleanup: async () => {} };
-  const adapter = await startHuggingFaceResponsesAdapter(hf["base_url"]);
+  const upstream = HUGGINGFACE_CODEX_PROVIDER.base_url;
+  if (
+    !isRecord(hf) ||
+    (hf["base_url"] !== upstream && hf["base_url"] !== upstream + "/") ||
+    (hf["wire_api"] ?? "responses") !== "responses" ||
+    hf["supports_websockets"] === true
+  )
+    return { providers, loopback: false, cleanup: async () => {} };
+  const adapter = await startHuggingFaceResponsesAdapter(upstream, environment);
   return {
     providers: {
       ...providers,
       huggingface: { ...hf, base_url: adapter.baseUrl },
     },
+    loopback: true,
     cleanup: adapter.close,
   };
 }
@@ -112,6 +145,7 @@ export async function createProviderProfile(
   config: JsonObject,
   options: {
     replay?: boolean;
+    environment?: ProcessEnvironment;
   } = {},
 ): Promise<ProviderProfile> {
   const name = `codex_security_${randomUUID()}`;
@@ -123,30 +157,31 @@ export async function createProviderProfile(
     await requireSecureCredentialHome(home, { metadata });
   }
   const path = join(home, `${name}.config.${options.replay ? "json" : "toml"}`);
-  let closeAdapter: (() => Promise<void>) | undefined;
   if (options.replay) {
     await writePrivateConfig(path, JSON.stringify(config));
-  } else {
-    const providers = resolveCodexProfile(config)["model_providers"];
-    const adapted = await adaptHuggingFaceProviders(
-      isRecord(providers) ? providers : {},
-    );
-    closeAdapter = adapted.cleanup;
-    try {
-      await writeCodexConfig(path, {
-        model_providers: adapted.providers,
-      });
-    } catch (error) {
-      await closeAdapter();
-      throw error;
-    }
+    return { name, path, cleanup: () => rm(path, { force: true }) };
+  }
+  const providers = resolveCodexProfile(config)["model_providers"];
+  const adapted = await adaptHuggingFaceProviders(
+    isRecord(providers) ? providers : {},
+    options.environment,
+  );
+  try {
+    await writeCodexConfig(path, { model_providers: adapted.providers });
+  } catch (error) {
+    await adapted.cleanup();
+    throw error;
   }
   return {
     name,
     path,
+    loopback: adapted.loopback,
     cleanup: async () => {
-      await closeAdapter?.();
-      await rm(path, { force: true });
+      try {
+        await adapted.cleanup();
+      } finally {
+        await rm(path, { force: true });
+      }
     },
   };
 }

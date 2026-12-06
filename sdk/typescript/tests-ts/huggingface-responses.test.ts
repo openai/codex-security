@@ -355,3 +355,40 @@ test("a provider redirect cannot replay scan inputs or custom credentials to ano
     await adapter.close();
   }
 });
+
+test("marked collaboration messages reach delegated Codex threads as plaintext", () => {
+  const spawn = {
+    type: "function",
+    name: "spawn_agent",
+    parameters: {
+      properties: { message: { type: "string", encrypted: true } },
+    },
+  };
+  const tools = [{ type: "namespace", name: "collaboration", tools: [spawn] }];
+  const request = huggingFaceRequest({ tools });
+  const tool = request.body.tools[0] as typeof spawn;
+  expect(tool.parameters.properties.message).not.toHaveProperty("encrypted");
+  expect(spawn.parameters.properties.message.encrypted).toBe(true);
+  const upstream = {
+    type: "function_call",
+    name: tool.name,
+    arguments: JSON.stringify({
+      task_name: "review",
+      message: "Check the fixture",
+    }),
+  };
+  const restored = request.output(upstream);
+  expect(restored).toMatchObject({
+    name: "spawn_agent",
+    namespace: "collaboration",
+    encrypted_function_args: [],
+  });
+  expect(huggingFaceRequest({ input: [restored] }).body.input).toEqual([
+    upstream,
+  ]);
+  expect(() =>
+    huggingFaceRequest({
+      input: [{ ...restored, encrypted_function_args: ["message"] }],
+    }),
+  ).toThrow(/plaintext/);
+});

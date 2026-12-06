@@ -957,16 +957,7 @@ for (const mode of ["standard", "deep"] as const) {
                         profileConfigOverrides(settings.config),
                         settings.nativeProfile,
                       ),
-                    ).toMatchObject(
-                      providerId === "huggingface"
-                        ? {
-                            ...provider,
-                            base_url: expect.stringMatching(
-                              /^http:\/\/127\.0\.0\.1:/,
-                            ),
-                          }
-                        : provider,
-                    );
+                    ).toMatchObject(provider);
                     const status = await nativeRequest(
                       environment,
                       repository,
@@ -1238,6 +1229,7 @@ test.each([
   ["profile", "openai"],
   ["root", "openrouter"],
   ["profile", "openrouter"],
+  ["gateway", "huggingface"],
   ["root", "huggingface"],
   ["profile", "huggingface"],
 ] as const)(
@@ -1248,7 +1240,10 @@ test.each([
     const scan = join(root, "scan");
     await mkdir(repository);
     await mkdir(scan, { mode: 0o700 });
-    const endpoint = "https://endpoint.example.test/v1";
+    const hosted = provider === "huggingface" && selection !== "gateway";
+    const endpoint = hosted
+      ? HUGGINGFACE_CODEX_PROVIDER.base_url
+      : "https://endpoint.example.test/v1";
     const routing: JsonObject =
       provider === "openai"
         ? {
@@ -1314,11 +1309,12 @@ test.each([
                   )
                 : {};
             const expected = structuredClone(routing);
-            if (provider === "huggingface") {
+            if (hosted) {
               const definitions = providerConfig[
                 "model_providers"
               ] as JsonObject;
               const hf = definitions["huggingface"] as JsonObject;
+              expect(options.env!["NO_PROXY"]).toContain("127.0.0.1");
               expect(hf["base_url"]).toMatch(/^http:\/\/127\.0\.0\.1:/);
               (
                 (expected["model_providers"] as JsonObject)[
@@ -1327,6 +1323,7 @@ test.each([
               )["base_url"] = hf["base_url"]!;
               const settings = await workerRuntimeSettings(options.env!);
               expect(profile).toBe(settings.nativeProfile);
+              expect(settings.environment?.["NO_PROXY"]).toContain("127.0.0.1");
               expect(settings.config["model_provider"]).toBe("huggingface");
               expect((await fetch(String(hf["base_url"]))).status).toBe(404);
             }
@@ -1342,7 +1339,9 @@ test.each([
       await expect(client.run(repository, { mode: "deep" })).rejects.toThrow(
         "synthetic endpoint inherited",
       );
-      expect(JSON.stringify(recipe!)).not.toContain(endpoint);
+      expect(JSON.stringify(recipe!)).not.toContain(
+        hosted ? "http://127.0.0.1:" : endpoint,
+      );
       for (const command of ["rerun", "resume"]) {
         const { runCli, stderr } = createCliTest(main);
         const status = await runCli(
