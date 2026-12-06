@@ -226,8 +226,10 @@ def test_bounded_json_text_matches_exhaustive_prefix_oracle(value: str) -> None:
             assert preview.bounded_json_value(value, budget) is None
 
 
-def test_bounded_json_text_sizes_an_exact_fit_once() -> None:
-    text = "Short summary"
+def test_bounded_json_text_skips_sizing_when_escaped_pairs_fit() -> None:
+    text = "🍊🍊"
+    budget = preview.json_size(text)
     with patch.object(preview, "json_size", wraps=preview.json_size) as size:
-        assert preview.bounded_json_text(text, len(text) + 2) == text
-        size.assert_called_once_with(text)
+        assert preview.bounded_json_text(text, budget) == text
+        size.assert_not_called()
+    assert preview.bounded_json_text(text, budget - 1) == text[:1]
