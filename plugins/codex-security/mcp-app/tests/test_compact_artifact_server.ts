@@ -37,7 +37,13 @@ type CompletedResult = {
       fingerprints: { primary: string };
     })[];
   };
-  review: { excludedPaths: string[] };
+  review: {
+    excludedPaths: string[];
+    unresolvedCandidates?: {
+      candidateId: string;
+      candidate: { evidence: string };
+    }[];
+  };
 };
 type ScanResult = {
   scan: {
@@ -708,9 +714,9 @@ test("standard checkpoints assign and retain task identities through phase chang
     extensions: { candidateId },
   };
   const adapter = { reason: "Check adapter.", paths: ["src/fixture.py"] };
-  const pending = { candidateId: "query", reason: "Trace query." };
+  const pending = { candidateId: "review/auth", reason: "Trace query." };
   const owned = {
-    id: "query",
+    id: "review/auth",
     candidateId: "caller",
     reason: "Check caller.",
   };
@@ -740,7 +746,7 @@ test("standard checkpoints assign and retain task identities through phase chang
       ...draft,
       reviewState: {
         ...reviewState,
-        deferred: [{ ...owned, candidateId: ".." }],
+        deferred: [{ ...owned, candidateId: 42 }],
       },
     },
     /Input validation error/,
@@ -763,10 +769,10 @@ test("standard checkpoints assign and retain task identities through phase chang
   }>(recordDraft, checkpoint);
   const generated = { ...adapter, id: initial.assignedDeferred[0].id };
   assert.equal(typeof generated.id, "string");
-  const remaining = [owned, { ...pending, id: "query-2" }];
+  const remaining = [owned, { ...pending, id: "review/auth-2" }];
   const assignments = [
     { index: 0, id: generated.id },
-    { index: 2, id: "query-2" },
+    { index: 2, id: "review/auth-2" },
   ];
   assert.deepEqual(initial.assignedDeferred, assignments);
   const resumed = await tools.call(recordDraft, {
@@ -829,7 +835,10 @@ test("standard checkpoints assign and retain task identities through phase chang
   assert.equal(manifest.mode, "repository");
   assert.deepEqual(manifest.scope.includePaths, ["."]);
   assert.deepEqual(manifest.scope.excludePaths, []);
-  assert.deepEqual(results.review, { excludedPaths: [] });
+  assert.deepEqual(results.review, {
+    excludedPaths: [],
+    unresolvedCandidates: remaining,
+  });
   const findings = results.findings.findings;
   assert.equal(findings.length, 1);
   const [saved] = findings;

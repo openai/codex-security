@@ -1,4 +1,4 @@
-import { importSource } from "./import-module.ts";
+import { createWorkbenchRunner } from "./deep_scan_coverage_fixture.ts";
 import {
   finding,
   type FixtureFinding,
@@ -8,6 +8,8 @@ import {
 import { apiSurface, reviewSurface } from "./scan-draft-fixture.ts";
 import { fixturePython } from "./support/python.ts";
 import { readJson, writeJson } from "./support/json.ts";
+import type { ScanDraftInput } from "../src/artifact-scan-draft.js";
+import { importSource } from "./import-module.ts";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { hash } from "node:crypto";
@@ -920,7 +922,11 @@ for (const payload of ["generic", "finding"] as const) {
       (row: Record<string, unknown>) => row.id !== named.id,
     );
     assert.ok(independent);
-    assert.deepEqual(independent, { ...raw, id: independent.id });
+    assert.deepEqual(independent, {
+      ...raw,
+      id: independent.id,
+      ...(payload === "generic" ? {} : { candidateId: independent.id }),
+    });
     const outcome =
       payload === "generic"
         ? { resolvedDeferred: [close(named.id)] }
@@ -1561,7 +1567,10 @@ for (const payload of ["generic", "candidate"] as const) {
     assert.ok(saved.deferred.length > 0);
     for (const { id, ...row } of saved.deferred) {
       assert.notEqual(id, named.id);
-      assert.deepEqual(row, raw);
+      assert.deepEqual(row, {
+        ...raw,
+        ...(payload === "candidate" ? { candidateId: id } : {}),
+      });
     }
   });
 }
@@ -1739,21 +1748,21 @@ test("standard: late progress survives an identical terminal retry", async (t) =
 });
 
 for (const reverse of [false, true]) {
-  test(`worker: reject cross-row candidate identity ownership, reverse=${reverse}`, async (t) => {
+  test(`worker: canonical task IDs stay distinct from candidate aliases, reverse=${reverse}`, async (t) => {
     const f = await fixture(t, "worker");
     const deferred = [
       { id: "candidate-a", ...generic },
       { id: "candidate-task", candidateId: "candidate-a", ...generic },
     ];
     if (reverse) deferred.reverse();
+    await f.writeReviewState({ deferred });
+    assert.deepEqual((await f.read()).deferred, deferred);
     await assert.rejects(
-      f.writeReviewState({ deferred }),
+      f.writeReviewState({
+        deferred: deferred.map((row) => ({ ...row, id: "candidate-a" })),
+      }),
       /reviewState\.deferred repeats candidate-a/,
     );
-    assert.deepEqual(await readdir(f.root), []);
-    await f.writeReviewState({
-      deferred: [{ id: "candidate-a", candidateId: "candidate-a", ...generic }],
-    });
     await f.writeReviewState(
       {
         surfaces: [
@@ -1765,6 +1774,13 @@ for (const reverse of [false, true]) {
           },
         ],
       },
+      true,
+    );
+    assert.deepEqual((await f.read()).deferred, [
+      { id: "candidate-a", ...generic },
+    ]);
+    await f.writeReviewState(
+      { resolvedDeferred: [close("candidate-a")] },
       true,
     );
     assert.deepEqual((await f.read()).deferred, []);
@@ -1855,10 +1871,21 @@ for (const [alias, outcome] of [
           outcome,
         );
     }
-    await assert.rejects(
-      f.writeReviewState({ resolvedDeferred: [close(task.id)] }, true),
-      /ambiguous saved deferred work/,
-    );
+    if (alias === "id") {
+      await assert.rejects(
+        f.writeReviewState({ resolvedDeferred: [close(task.id)] }, true),
+        /ambiguous saved deferred work/,
+      );
+    } else {
+      await f.writeReviewState({ resolvedDeferred: [close(task.id)] }, true);
+      await f.writeReviewState({}, true);
+      const saved = await f.read();
+      assert.deepEqual(saved.deferred, []);
+      assert.deepEqual(
+        saved.resolvedDeferred.map((row: { id: string }) => row.id).sort(),
+        [other.id, task.id].sort(),
+      );
+    }
   });
 }
 
@@ -1994,5 +2021,217 @@ for (const [what, surfaces, deferred, expected] of [
     const checkpoint = await readJson(f.findingsPath);
     assert.equal(checkpoint.findings.length, 1);
     assert.deepEqual(checkpoint.reviewState.surfaces, expected);
+  });
+}
+
+test("worker preserves independently named proof gaps until their candidate is resolved", async (t) => {
+  const f = await fixture(t, "worker");
+  const caller = {
+    id: "caller",
+    candidateId: "shared",
+    reason: "Trace the caller.",
+  };
+  const sink = { id: "sink", candidateId: "shared", reason: "Trace the sink." };
+  await f.write(f.draft({ deferred: [caller] }));
+  await f.write(f.draft({ deferred: [sink] }, true));
+  assert.deepEqual((await f.read()).deferred, [sink, caller]);
+  await f.write(
+    f.draft(
+      {
+        surfaces: [
+          {
+            id: "review",
+            label: "Reviewed",
+            candidateId: "shared",
+            disposition: "rejected",
+          },
+        ],
+      },
+      true,
+    ),
+  );
+  assert.deepEqual((await f.read()).deferred, []);
+});
+
+const { createScanArtifactContext } = await importSource(
+  "../src/artifact-context.ts",
+  { absWorkingDir: import.meta.dirname },
+);
+
+for (const layout of ["standard", "diff", "worker"] as const) {
+  for (const authoredId of [false, true]) {
+    for (const authoredReceipts of [false, true]) {
+      test(`${layout}: resumed surface keeps the base implicit identity, authoredId=${authoredId}, authoredReceipts=${authoredReceipts}`, async (t) => {
+        const f = await fixture(t, layout);
+        const surface = {
+          ...(authoredId ? { id: "authored-surface" } : {}),
+          label: "Synthetic saved API review",
+          disposition: "needs_follow_up",
+          notes: "The saved review remains pending.",
+          ...(authoredReceipts ? { receiptRefs: [] } : {}),
+        };
+        // The base draft writer hashes the authored row before defaulting receipts.
+        const authored = draftApi.scanDraftInputSchema.parse(
+          f.draft({ surfaces: [surface] }),
+        ).reviewState.surfaces[0];
+        const id = authoredId
+          ? "authored-surface"
+          : `surface-${hash("sha256", JSON.stringify(authored)).slice(0, 16)}`;
+        await f.write(
+          f.draft({ surfaces: [{ ...surface, id, receiptRefs: [] }] }),
+        );
+        const saved = await f.read();
+        const original = structuredClone(surface);
+        for (let replay = 0; replay < 2; replay++) {
+          const resumed = await f.write(f.draft({ surfaces: [surface] }));
+          assert.deepEqual(resumed.reviewState.surfaces, saved.surfaces);
+          assert.deepEqual((await f.read()).surfaces, saved.surfaces);
+        }
+        assert.deepEqual(surface, original);
+      });
+    }
+  }
+}
+
+for (const outcome of [
+  "pending",
+  "reported",
+  "rejected",
+  "not_applicable",
+] as const) {
+  test(`accepted pending Deep replacement survives cancellation: ${outcome}`, async (t) => {
+    const f = await fixture(t, "deep");
+    const parent = path.dirname(f.root);
+    const target = path.join(parent, "target");
+    const home = path.join(parent, "codex-home");
+    await mkdir(path.join(target, "src"), { recursive: true });
+    await writeFile(path.join(target, "src/example.py"), "synthetic source\n");
+    await mkdir(path.join(home, "codex-security"), {
+      recursive: true,
+      mode: 0o700,
+    });
+    await writeFile(
+      path.join(home, "codex-security/config.toml"),
+      "[deep_scan]\nworkers = 1\nmax_discovery_runs = 1\n",
+    );
+    const runWorkbench = createWorkbenchRunner(parent, false);
+    const begun = await runWorkbench([
+      "begin-deep-scan",
+      "--thread-id",
+      "synthetic-parent-thread",
+      "--target-path",
+      target,
+      "--scope",
+      ".",
+      "--scan-root",
+      path.join(parent, "scans"),
+      "--available-parallelism",
+      "16",
+    ]);
+    const scanId = begun.deepScan.scanId;
+    // Resolve context once, before publication: there is no recovery between the drafts.
+    const context = await createScanArtifactContext(scanId, runWorkbench);
+    const savedFinding = findingFor("candidate-reopened");
+    const pending = {
+      id: "pending-review",
+      candidateId: "candidate-reopened",
+      reason: "A newer accepted proof gap still needs review.",
+      paths: ["src/example.py"],
+      candidate: { evidence: "The new review evidence must remain available." },
+    };
+    const publish = (
+      findings: unknown[],
+      deferred: unknown[] = [],
+      surfaces: unknown[] = [],
+    ) =>
+      recordCodexSecurityScanDraftViaWorkbench(
+        context,
+        {
+          scanId,
+          handoffClaimToken: context.handoffClaimToken,
+          complete: true,
+          findings,
+          reviewState: {
+            completeness: deferred.length ? "partial" : "complete",
+            surfaces,
+            explicitExclusions: [],
+            deferred,
+          },
+        },
+        runWorkbench,
+      );
+    await publish([savedFinding]);
+    const firstHead = await readJson(context.root, "checkpoint-head.json");
+    await publish([], [pending]);
+    if (outcome === "reported") await publish([savedFinding]);
+    else if (outcome !== "pending") {
+      await mkdir(path.join(context.root, "artifacts"), { recursive: true });
+      await writeFile(
+        path.join(context.root, "artifacts/current-review.md"),
+        "Synthetic completed review.\n",
+      );
+      await publish(
+        [],
+        [],
+        [
+          {
+            id: "current-decision",
+            candidateId: pending.candidateId,
+            label: "Current candidate review",
+            disposition: outcome,
+            notes: "The current review resolved this candidate.",
+            receiptRefs: ["artifacts/current-review.md"],
+          },
+        ],
+      );
+    }
+    const checkpointRoot = path.join(context.root, "checkpoints");
+    const originals = await snapshotFiles(checkpointRoot);
+    await runWorkbench([
+      "cancel-scan",
+      "--scan-id",
+      scanId,
+      "--thread-id",
+      "synthetic-parent-thread",
+    ]);
+    for (let replay = 0; replay < 2; replay++) {
+      const { scan } = await runWorkbench(["get-scan", "--scan-id", scanId]);
+      assert.equal(scan.progress.status, "canceled");
+      assert.equal(
+        scan.progress.candidates.unresolved,
+        outcome === "pending" ? 1 : 0,
+      );
+      const manifest = await readJson(context.root, "scan-manifest.json");
+      const savedCandidates = manifest.scan.review.unresolvedCandidates ?? [];
+      const findings = await readJson(context.root, "findings.json");
+      const report = await readFile(
+        path.join(context.root, "report.md"),
+        "utf8",
+      );
+      if (outcome === "pending") {
+        assert.ok(
+          savedCandidates.some((row: unknown) =>
+            isDeepStrictEqual(row, pending),
+          ),
+        );
+        assert.deepEqual(findings.findings, []);
+        const prior = await readJson(checkpointRoot, firstHead.checkpoint);
+        assert.equal(prior.findings[0]?.summary, savedFinding.summary);
+        assert.ok(report.includes(pending.reason));
+      } else {
+        assert.deepEqual(
+          savedCandidates.filter(
+            (row: { candidateId?: string }) =>
+              row.candidateId === pending.candidateId,
+          ),
+          [],
+        );
+        assert.equal(manifest.scan.status, "canceled");
+        assert.ok(!report.includes(pending.reason));
+      }
+    }
+    for (const [name, bytes] of originals) {
+      assert.deepEqual(await readFile(name), bytes);
+    }
   });
 }

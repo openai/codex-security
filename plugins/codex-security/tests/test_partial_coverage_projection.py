@@ -571,16 +571,14 @@ def test_rejected_retry_preserves_original_finding_history(
         remove_parent(scan)
     coverage = stopped_coverage(scan)
     assert json.loads((scan.scan_dir / "findings.json").read_text())["findings"] == []
-    history = [row for row in coverage["surfaces"] if row.get("previousFindings") == [finding]]
-    assert history
+    history = []
     for item in coverage["surfaces"]:
-        provenance = item.get("provenance")
-        if provenance is None or (
-            provenance["workerId"] == worker_id and provenance["attempt"] == 2
-        ):
-            assert item in history
+        provenance = item.get("provenance", {})
+        if provenance.get("workerId") == worker_id and provenance.get("attempt") == 2:
+            history.extend(item["previousFindings"])
         else:
             assert "previousFindings" not in item
+    assert history == [finding]
 
 
 @pytest.mark.parametrize(

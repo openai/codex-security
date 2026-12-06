@@ -133,6 +133,15 @@ def test_stopped_deep_scan_ignores_late_worker_checkpoints_without_reducer(
     coverage = read_review_state(state_dir, scan_dir)
 
     assert any(item.get("candidateId") == "pending-query" for item in coverage["deferred"])
+    assert (
+        next(item for item in coverage["deferred"] if item.get("candidateId") == "pending-query")[
+            "sourceWorkerId"
+        ]
+        == worker_id
+    )
+    assert stopped["progress"]["candidates"]["unresolved"] == 1
+    history = run_workbench(state_dir, "list-scans")["scans"]
+    assert "unresolved" not in history[0]["progress"]["candidates"]
     assert result_path.read_text() == "{incomplete"
     assert manifest(scan_dir)["status"] == termination
     first_seal = (scan_dir / "scan-manifest.json").read_bytes()
@@ -507,7 +516,10 @@ def test_malformed_current_finding_does_not_override_worker_rejection(accepted_s
     assert failed["findingCount"] == 0
     coverage = read_review_state(state_dir, scan_dir)
     assert coverage["surfaces"][0]["disposition"] == "rejected"
-    assert len(coverage["surfaces"][0]["previousFindings"]) == 1
+    history = coverage["surfaces"][0]["previousFindings"]
+    assert len(history) == 2
+    assert checkpoint["findings"][0] in history
+    assert current["findings"][0] in history
 
 
 def test_stopped_recovery_accepts_trailing_slash_scope(accepted_scan) -> None:
@@ -1370,8 +1382,20 @@ def test_complete_partial_parent_supersedes_obsolete_checkpoint_questions(
     assert recovered.get("openQuestions", []) == []
 
 
-@pytest.mark.parametrize("archived", [False, True])
-def test_canceled_reducer_checkpoint_supersedes_discovery_result(accepted_scan, archived) -> None:
+@pytest.mark.parametrize(
+    ("archived", "saved_deferred"),
+    [
+        (False, Ellipsis),
+        (True, Ellipsis),
+        (False, None),
+        (False, 1),
+        (False, {"legacy": "annotation"}),
+        (False, []),
+    ],
+)
+def test_canceled_reducer_checkpoint_supersedes_discovery_result(
+    accepted_scan, archived, saved_deferred
+) -> None:
     state_dir, codex_home, _, scan_dir, scan_id, worker_id, worker_result = accepted_scan
     baseline = archive_finding("app.py")
     baseline["extensions"] = {"candidateId": "candidate-reducer"}
@@ -1401,6 +1425,16 @@ def test_canceled_reducer_checkpoint_supersedes_discovery_result(accepted_scan, 
     reduced = copy.deepcopy(discovery)
     reduced["findings"][0]["summary"] = "The reducer retained stronger merged evidence."
     reduced["coverage"]["surfaces"][0]["notes"] = "Reducer-validated merged evidence."
+    if saved_deferred is not Ellipsis:
+        reduced["unresolvedCandidates"] = [
+            {
+                "candidateId": "pending-reducer",
+                "sourceWorkerId": worker_id,
+                "candidate": {"title": "Review parser bounds"},
+                "reason": "The parser route still needs validation.",
+            }
+        ]
+        reduced["coverage"]["deferred"] = saved_deferred
     output = reducer_result.parent
     if archived:
         reducer_result.write_text("{incomplete current reducer")
@@ -1420,6 +1454,12 @@ def test_canceled_reducer_checkpoint_supersedes_discovery_result(accepted_scan, 
     coverage = read_review_state(state_dir, scan_dir)
     assert findings[0]["summary"] == reduced["findings"][0]["summary"]
     assert coverage["surfaces"][0]["notes"] == "Reducer-validated merged evidence."
+    if saved_deferred is not Ellipsis:
+        pending = [item for item in coverage["deferred"] if item.get("candidateId")]
+        assert len(pending) == 1
+        assert pending[0]["candidateId"] == "pending-reducer"
+        assert pending[0]["sourceWorkerId"] == worker_id
+        assert "| Unresolved candidates | 1 |" in (scan_dir / "report.md").read_text()
 
 
 def test_stopped_scan_recovers_latest_numbered_iteration_after_upgrade(tmp_path: Path) -> None:
@@ -2218,6 +2258,10 @@ def replayed_review(root, scan_id, workers=(), *, mode="repository", stopped=Tru
     return initial
 
 
+def worker_candidate(row):
+    return {**row, "sourceWorkerId": "worker"} if "candidateId" in row else row
+
+
 def candidate_review(identity):
     pending, closed = review_drafts(REVIEW_SCAN)
     candidate = pending["coverage"]["deferred"][0]
@@ -2293,6 +2337,7 @@ def test_recovery_applies_surface_update_with_generic_closure(tmp_path: Path, la
         remaining = {"id": "other-review", "reason": "Another caller needs review."}
         pending["coverage"]["deferred"].append(remaining)
         closed["coverage"]["deferred"].append(remaining)
+        closed["coverage"]["completeness"] = "partial"
 
     if layout in {"reopened_parent", "worker_idless_reopened"}:
         pending, closed = closed, pending
@@ -2584,7 +2629,7 @@ def test_worker_head_candidate_outcome_respects_newer_pending(
     write_selected_checkpoint(output, terminal, mtime_ns=150, head_mtime_ns=300)
     workers = [saved_discovery_worker(output, "worker", 1)]
     first = replayed_review(tmp_path, REVIEW_SCAN, workers)
-    assert (candidate in first[2]["deferred"]) is (pending_time >= 300)
+    assert (worker_candidate(candidate) in first[2]["deferred"]) is (pending_time >= 300)
 
 
 def test_frozen_parent_keeps_unrelated_candidate_outcome(tmp_path: Path) -> None:
@@ -2698,8 +2743,8 @@ def test_selected_candidate_outcome_keeps_its_evidence(
         parent["coverage"].pop("resolvedDeferred")
         write_saved_parent(tmp_path, parent, 100)
     _, findings, coverage = replayed_review(tmp_path, REVIEW_SCAN, workers, stopped=stopped)
-    assert candidate not in coverage["deferred"]
-    assert coverage["surfaces"] == [rejection, unrelated]
+    assert all(row.get("candidateId") != "review" for row in coverage["deferred"])
+    assert coverage["surfaces"] == [worker_candidate(rejection), unrelated]
     if outcome == "reported":
         assert {row["extensions"]["candidateId"] for row in findings["findings"]} == {
             "review",
@@ -2724,4 +2769,143 @@ def test_interrupted_worker_reopening_preserves_candidate_identity(
     select_checkpoint(output, checkpoint, mtime_ns=200)
     workers = [saved_discovery_worker(output, "worker", 1)]
     coverage = replayed_review(tmp_path, REVIEW_SCAN, workers)[2]
-    assert all(row in coverage["deferred"] for row in pending["coverage"]["deferred"])
+    assert all(
+        worker_candidate(row) in coverage["deferred"] for row in pending["coverage"]["deferred"]
+    )
+
+
+@pytest.mark.parametrize("valid_label", [False, True])
+def test_stopped_parent_validates_terminal_before_removing_saved_gap(
+    tmp_path: Path, valid_label: bool
+) -> None:
+    state, codex_home, target, scan_dir, scan_id = deep_scan_fixture(tmp_path)
+    contract = tmp_path / "contract"
+    contract.mkdir()
+    write_completed_contract(contract, scan_id, target, relative_path="app.py")
+    manifest = json.loads((contract / "scan-manifest.json").read_text())
+    manifest["scan"]["complete"] = False
+    coverage = json.loads((contract / "coverage.json").read_text())
+    coverage["completeness"] = "partial"
+    surface = {
+        "id": "saved-terminal",
+        "candidateId": "saved-candidate",
+        "disposition": "rejected",
+        "receiptRefs": [],
+    }
+    if valid_label:
+        surface["label"] = "Valid authored terminal review"
+    coverage["surfaces"] = [surface]
+    pending = {
+        "id": "saved-gap",
+        "candidateId": "saved-candidate",
+        "reason": "Original saved proof gap.",
+    }
+    coverage["deferred"] = [pending, {"id": "other-review", "reason": "Independent review."}]
+    (scan_dir / "scan-manifest.json").write_text(json.dumps(manifest))
+    (scan_dir / "findings.json").write_text(json.dumps({"scanId": scan_id, "findings": []}))
+    (scan_dir / "coverage.json").write_text(json.dumps(coverage))
+    fail_deep_scan(state, codex_home, scan_id, message="Synthetic interruption.")
+    saved = read_review_state(state, scan_dir)
+    assert (pending in saved["deferred"]) is not valid_label
+    assert any(row.get("id") == "other-review" for row in saved["deferred"])
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("reopened", [False, True])
+@pytest.mark.parametrize("decision", ["pending", "rejected"])
+def test_stopped_deep_preserves_published_candidate_state(
+    tmp_path: Path, reopened: bool, decision: str
+) -> None:
+    state_dir, codex_home, target, scan_dir, scan_id = deep_scan_fixture(tmp_path)
+    contract = tmp_path / "contract"
+    contract.mkdir()
+    write_completed_contract(contract, scan_id, target, relative_path="app.py")
+    finding = json.loads((contract / "findings.json").read_text())["findings"][0]
+    finding["provenance"].update(candidateId="review-candidate", candidateReopened=reopened)
+    candidate = {
+        "id": "review-candidate",
+        "candidateId": "review-candidate",
+        "reason": "New evidence requires further review.",
+    }
+    coverage = saved_coverage(deferred=[candidate])
+    if decision == "rejected":
+        coverage["surfaces"] = [
+            {
+                "id": "review-decision",
+                "candidateId": candidate["candidateId"],
+                "label": "Reviewed candidate",
+                "disposition": "rejected",
+                "receiptRefs": [],
+            }
+        ]
+    staged = scan_dir / "drafts" / f"{uuid.uuid4()}.json"
+    staged.parent.mkdir(exist_ok=True)
+    staged.write_text(
+        json.dumps(
+            {
+                "manifest": {"scan": {"complete": False}},
+                "findings": {"findings": [finding]},
+                "coverage": coverage,
+            }
+        )
+    )
+    run_workbench(state_dir, "write-scan-draft", "--scan-id", scan_id, "--draft-path", str(staged))
+    originals = {file: file.read_bytes() for file in (scan_dir / "checkpoints").glob("*.json")}
+    fail_deep_scan(state_dir, codex_home, scan_id)
+    expected_pending = reopened and decision == "pending"
+
+    def assert_candidate_state() -> None:
+        scan = get_scan(state_dir, scan_id)["scan"]
+        assert scan["progress"]["candidates"]["unresolved"] == int(expected_pending)
+        saved_coverage = read_review_state(state_dir, scan_dir)
+        assert (
+            any(
+                item.get("candidateId") == candidate["candidateId"]
+                for item in saved_coverage["deferred"]
+            )
+            is expected_pending
+        )
+        if expected_pending:
+            saved_findings = json.loads((scan_dir / "findings.json").read_text())["findings"]
+            assert len(saved_findings) == 1
+            assert saved_findings[0]["provenance"]["candidateReopened"] is True
+        assert all(file.read_bytes() == original for file, original in originals.items())
+
+    assert_candidate_state()
+    sealed = (scan_dir / "scan-manifest.json").read_bytes()
+    run_workbench(
+        state_dir,
+        "recover-scan-results",
+        "--scan-id",
+        scan_id,
+        environment={"CODEX_HOME": str(codex_home)},
+    )
+    assert_candidate_state()
+    assert (scan_dir / "scan-manifest.json").read_bytes() == sealed
+
+
+@pytest.fixture
+def generic_review_recovery():
+    pending = saved_draft(
+        "generic-review-recovery",
+        deferred=[{"id": "review", "reason": "Review remains."}],
+        complete=True,
+    )
+    closed = saved_draft(
+        "generic-review-recovery",
+        closures=[{"id": "review", "reason": "Review completed."}],
+        complete=True,
+    )
+    binding = {
+        "status": "interrupted",
+        "allowedTargetKinds": ["git_revision"],
+        "target": {
+            "kind": "git_revision",
+            "targetId": "target_sha256_test",
+            "displayName": "test",
+            "revision": "head",
+        },
+        "scope": {"includePaths": ["."], "excludePaths": []},
+        "coverageMode": "repository",
+    }
+    return workbench_saved_results, pending, closed, binding

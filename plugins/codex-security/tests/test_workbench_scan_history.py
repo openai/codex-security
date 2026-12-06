@@ -69,7 +69,7 @@ def test_renaming_preserves_scan_results_and_history_order_across_upgrade(tmp_pa
     assert failed["returncode"] and "Scan name cannot be empty" in failed["stderr"]
     assert get_scan(state, scan)["scan"] == {**before, "name": "Release audit"}
     assert get_scan(state, scan[:8], "--progress-only") == {
-        "scan": {"progress": before["progress"]}
+        "scan": {"progress": {**before["progress"], "candidates": {"reportable": 1}}}
     }
     assert run_workbench(state, "list-scans")["scans"] == [
         original[0],
@@ -464,6 +464,27 @@ def legacy_scan_coverage(state, scan, *options):
             "SELECT seal_manifest_digest FROM scans WHERE id=?", (scan["scanId"],)
         ).fetchone() == (None,)
     return read
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_get_scan_ignores_replaced_candidate_artifacts(tmp_path: Path, legacy: bool) -> None:
+    state, repository = empty_history_paths(tmp_path)
+    saved = create_cli_scan(state, tmp_path / "results", repository, finding=False)
+    if legacy:
+        with sqlite3.connect(state / "workbench.sqlite3") as connection:
+            connection.execute(
+                "UPDATE scans SET seal_manifest_digest = NULL WHERE id = ?", (saved["scanId"],)
+            )
+    scan_dir = Path(saved["scanDir"])
+    coverage_path = scan_dir / "coverage.json"
+    coverage = json.loads(coverage_path.read_bytes())
+    coverage["deferred"] = [{"candidateId": "pending", "reason": "Another scan's review"}]
+    coverage_path.write_text(json.dumps(coverage))
+    for remove_manifest in (False, True):
+        if remove_manifest:
+            (scan_dir / "scan-manifest.json").unlink()
+        detail = get_scan(state, saved["scanId"])["scan"]
+        assert detail["progress"]["candidates"]["unresolved"] == 0
 
 
 @pytest.mark.parametrize("finding", [False, True])

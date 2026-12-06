@@ -215,7 +215,7 @@ test("tracking validates canonical evidence and fingerprints admitted by the SDK
   await profiles(scan, "does not match derived fingerprint", "accept");
 });
 
-test("tracking requires distinct surfaces and resolved work with no active ID or candidate", async () => {
+test("tracking requires distinct surfaces and resolves tasks by task ID", async () => {
   const scan = await fixture();
   const { coverage } = scan;
   coverage.surfaces.push(coverage.surfaces[0]!);
@@ -229,11 +229,14 @@ test("tracking requires distinct surfaces and resolved work with no active ID or
   coverage.deferred = [
     { id: "task", candidateId: "candidate", reason: "Pending" },
   ];
-  for (const id of ["task", "candidate"]) {
-    coverage.resolvedDeferred = [{ ...resolved, id }];
-    await scan.save();
-    await profiles(scan, "deferred work is still active", "accept");
-  }
+  coverage.resolvedDeferred = [resolved];
+  await scan.save();
+  await profiles(scan, "deferred work is still active", "accept");
+  coverage.resolvedDeferred = [{ ...resolved, id: "candidate" }];
+  await scan.save();
+  expect(await validateTrackingSource(scan.scanDir)).toEqual(
+    scan.findings.findings,
+  );
   coverage.resolvedDeferred = [{ id: "finished", reason: " " }];
   await scan.save();
   await profiles(scan, ".reason: expected a non-empty string", "accept");

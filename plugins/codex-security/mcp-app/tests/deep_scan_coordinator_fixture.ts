@@ -274,6 +274,7 @@ export class FakeStore {
 }
 
 interface ExecutorOptions {
+  discoveryDeferred?: ScanDraftInput["reviewState"]["deferred"];
   failFirstDiscoveryAttempt?: boolean;
   blockDiscoveryAfterCalls?: number;
   missingResults?: number;
@@ -341,6 +342,10 @@ export class FakeExecutor {
           candidateId,
           context.workerLabel,
         );
+        if (this.options.discoveryDeferred?.length)
+          draft.reviewState.deferred = structuredClone(
+            this.options.discoveryDeferred,
+          );
         await writeJson(path.join(artifactContext.root, "result.json"), draft);
       }
       return {

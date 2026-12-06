@@ -109,11 +109,14 @@ def budget_scan_fixture(
     *,
     candidates: list[dict[str, Any]] | None = None,
     source_name: str = "app.py",
+    extra_files: dict[str, str] | None = None,
     scoped: bool = False,
     terminal: str | None = "saturated",
 ) -> tuple[Path, Path, Path, str, Path]:
     state_dir, target = empty_target_paths(tmp_path)
     (target / source_name).write_text("value = request.args['value']\n")
+    for name, content in (extra_files or {}).items():
+        (target / name).write_text(content)
     scan_dir = tmp_path / "scan"
     scan_dir.mkdir(mode=0o700)
     registered = register_scan(
@@ -135,7 +138,8 @@ def budget_scan_fixture(
     )
     discovery = scan_dir / "artifacts" / "02_discovery"
     discovery.mkdir(parents=True, exist_ok=True)
-    (discovery / "in_scope_files.txt").write_bytes(f"././{source_name}\r\n".encode())
+    inventory = [f"././{source_name}", *(extra_files or {})]
+    (discovery / "in_scope_files.txt").write_bytes(("\r\n".join(inventory) + "\r\n").encode())
     ledger = discovery / "candidate_ledger.jsonl"
     rows = [budget_candidate()] if candidates is None else candidates
     ledger.write_text("".join(f"{json.dumps(row)}\n" for row in rows))
@@ -247,7 +251,7 @@ def test_budget_exhaustion_preserves_reported_deferred_and_dismissed_candidates(
     assert "Unsafe archive extraction" in finding["title"]
     coverage = read_review_state(state, scan)
     existing, new = coverage["deferred"]
-    assert existing == waiting
+    assert existing == {**waiting, "candidate": candidates[2], "surfaceIds": ["candidate-waiting"]}
     assert new["id"] == "candidate-1"
     [saved] = [s for s in coverage["surfaces"] if s["id"] == "candidate-dismissed"]
     assert (saved["label"], saved["disposition"]) == ("Already dismissed", "rejected")
@@ -496,7 +500,7 @@ def test_workbench_persists_progress_and_indexes_completed_findings(tmp_path):
     )
     progress = get_scan(state, scan_id)["scan"]["progress"]
     assert progress["coverage"] == {"closedRows": 22, "filesTotal": None, "worklistRows": 31}
-    assert progress["candidates"] == {"reportable": 1}
+    assert progress["candidates"] == {"reportable": 1, "unresolved": 0}
     docs = write_completed_contract(directory, scan_id, target)
     (authored,) = docs["findings"]["findings"]
     scan_claim_command(state, "complete-scan", scan_id, token)
@@ -1892,3 +1896,27 @@ def test_large_patch_preview_preserves_digest_checks(
     captured = capfd.readouterr()
     assert captured.out.removeprefix("\ufeff").strip(" \t\r\n") == ""
     assert captured.err.removeprefix("\ufeff") == ""
+
+
+def test_budget_exhaustion_preserves_generic_terminal_surface_id_collision(tmp_path: Path) -> None:
+    candidate = budget_candidate(validation={"disposition": "suppressed"})
+    state_dir, target, scan_dir, scan_id, _ = budget_scan_fixture(tmp_path, candidates=[candidate])
+    write_deep_contract(scan_dir, scan_id, target, relative_path="app.py")
+    coverage_path = scan_dir / "coverage.json"
+    coverage = read_review_state(state_dir, scan_dir)
+    coverage["surfaces"].append(
+        review_surface("candidate-candidate-1", "Already dismissed candidate", "rejected")
+    )
+    coverage_path.write_text(json.dumps(coverage))
+
+    completed = complete_budget_scan(state_dir, scan_id)["scan"]
+
+    assert completed["findingCount"] == 1
+    preserved = read_review_state(state_dir, scan_dir)
+    assert sum(row["id"] == "candidate-candidate-1" for row in preserved["surfaces"]) == 1
+    assert preserved["surfaces"][1] == coverage["surfaces"][1]
+    decision = next(row for row in preserved["surfaces"] if row.get("candidateId"))
+    assert decision["id"] != "candidate-candidate-1"
+    assert decision["candidateId"] == "candidate-1"
+    assert decision["disposition"] == "rejected"
+    assert not any(row.get("candidateId") == "candidate-1" for row in preserved["deferred"])

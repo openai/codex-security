@@ -857,6 +857,7 @@ def test_review_counts_follow_worker_status_until_reducer_commits(tmp_path):
 
     def check(active, completed, consolidating):
         progress = deep.command("get-scan")["scan"]["progress"]
+        assert progress["candidates"].pop("unresolved") == 0
         assert deep.command("get-scan", "--progress-only") == {"scan": {"progress": progress}}
         assert progress["independentReviews"] == {
             "active": active,
