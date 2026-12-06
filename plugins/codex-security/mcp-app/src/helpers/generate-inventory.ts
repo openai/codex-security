@@ -6,10 +6,18 @@ import {
 } from "./helper-files";
 import { randomBytes } from "node:crypto";
 import { renameSync, unlinkSync } from "node:fs";
-import { basename, dirname, isAbsolute, parse, relative, sep } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  resolve,
+  parse,
+  relative,
+  sep,
+} from "node:path";
 import { parseArgs } from "node:util";
 import { mkdir, readFile, writeFile } from "./helper-files";
-import { expandHome, windowsFiles, windowsJoin } from "./resolve-security-md";
+import { expandHome } from "./resolve-security-md";
 import { decodePosixBytes, encodePosixPath } from "./posix-path";
 import { compareCodePoints, stringifyJson } from "./json";
 import { print, reportCommandError, ArgumentError } from "./rank-worklists";
@@ -60,6 +68,26 @@ export interface InventoryOptions {
   base?: string;
   head?: string;
   mode?: string;
+  excludePaths?: readonly string[];
+}
+
+function excluded(path: string, exclusions: readonly string[]): boolean {
+  const name = path.replace(/^\.\//u, "").replace(/\/$/u, "");
+  return exclusions.some(
+    (scope) => scope === "." || name === scope || name.startsWith(`${scope}/`),
+  );
+}
+
+function scanExclusions(): string[] {
+  const value = environmentValue("CODEX_SECURITY_EXCLUDE_PATHS");
+  if (value === undefined) return [];
+  const parsed: unknown = JSON.parse(value);
+  if (
+    !Array.isArray(parsed) ||
+    !parsed.every((path) => typeof path === "string" && path.length > 0)
+  )
+    throw new Error("Invalid host-supplied scan exclusions.");
+  return parsed;
 }
 
 function scopePath(
@@ -74,9 +102,7 @@ function scopePath(
   const requestedRoot = parse(requested).root;
   const path = windows
     ? append(
-        windowsFiles()
-          .absolute(Buffer.from(windowsJoin(repo, requestedRoot), "utf16le"))
-          .toString("utf16le"),
+        resolve(repo, requestedRoot),
         requested.slice(requestedRoot.length),
       )
     : isAbsolute(requested)
@@ -97,10 +123,7 @@ function scopePath(
       }
       ancestor = append(ancestor, part);
       const info = lstat(ancestor);
-      if (
-        info.isSymbolicLink() ||
-        ("isNameSurrogate" in info && info.isNameSurrogate())
-      )
+      if (info.isSymbolicLink())
         throw new Error(
           `Requested scope must not contain symbolic links: ${ancestor}`,
         );
@@ -219,16 +242,10 @@ function replaceInventory(output: string, rows: Buffer[]): void {
   );
   try {
     writeFile(temporary, rows, true);
-    if (windows)
-      windowsFiles().rename(
-        Buffer.from(temporary, "utf16le"),
-        Buffer.from(output, "utf16le"),
-      );
-    else renameSync(fsPath(temporary), fsPath(output));
+    renameSync(fsPath(temporary), fsPath(output));
   } finally {
     if (exists(temporary)) {
-      if (windows) windowsFiles().unlink(Buffer.from(temporary, "utf16le"));
-      else unlinkSync(fsPath(temporary));
+      unlinkSync(fsPath(temporary));
     }
   }
 }
@@ -274,6 +291,7 @@ export async function generateInventory(
   const outputPath = expandHome(options.out, home),
     inventory = command === "generate-in-scope-files";
   const output = inventory ? inventoryOutput(outputPath) : outputPath;
+  const exclusions = options.excludePaths ?? scanExclusions();
   const rankRows = new Map<
     string,
     { path: string; area?: string; preview?: string }
@@ -349,6 +367,7 @@ export async function generateInventory(
       ]);
     }
     for (const path of decodePosixBytes(bytes).split("\0").filter(Boolean)) {
+      if (excluded(path, exclusions)) continue;
       if (path.split("/").some((part) => sourceMetadata.has(part))) continue;
       if (/[\r\n]/u.test(path))
         throw new Error(
@@ -378,7 +397,10 @@ export async function generateInventory(
         throw error;
       },
     );
-    const refs = changes.filter(
+    const selectedChanges = changes.filter(
+      ({ path }) => !excluded(path, exclusions),
+    );
+    const refs = selectedChanges.filter(
       ({ status }) => mode === "revisions" || status === "D",
     );
     const samples = new Map(refs.map((change, index) => [change.path, index]));
@@ -386,7 +408,7 @@ export async function generateInventory(
       repo,
       refs.map(({ path, status }) => `${status === "D" ? base : head}:${path}`),
     );
-    for (const { path, status } of changes) {
+    for (const { path, status } of selectedChanges) {
       let preview = "";
       if (samples.has(path)) {
         const sample = blobs[samples.get(path)!];
@@ -439,6 +461,7 @@ export async function generateInventory(
           continue;
         }
         if (name.split("/").some((part) => sourceMetadata.has(part))) continue;
+        if (excluded(name, exclusions)) continue;
         rankRows.set(name, { path: name });
       }
     }
