@@ -3816,24 +3816,27 @@ command="synthetic-auth"`,
     expect(stderr.text()).toContain("FINDINGS  0\n");
   });
 
-  test("validates a dry run without starting a scan", async () => {
+  test.each(["standard", "deep"] as const)("dry run (%s)", async (mode) => {
     const { stdout, stderr, runCli } = createCliTest(main);
 
     const onRun = mock();
     expect(
       await runCli(
-        ["scan", "repo", "--dry-run"],
+        ["scan", "repo", "--mode", mode, "--dry-run"],
         dependencies({
           onRun,
+          preflight: { ...fakePreflight("repo"), mode },
         }),
       ),
     ).toBe(0);
     expect(onRun).not.toHaveBeenCalled();
     expect(stdout.text()).toContain("dryRun: true");
     expect(stdout.text()).toContain("repository: repo");
-    expect(stdout.text()).toContain("mode: standard");
+    expect(stdout.text()).toContain(`mode: ${mode}`);
     expect(stderr.text()).toContain("Validating scan inputs");
     expect(stderr.text()).toContain("Preflight complete");
+    const note = "Dry runs do not test the Deep Scan worker sandbox.";
+    expect(stderr.text().includes(note)).toBe(mode === "deep");
     expect(stderr.text()).not.toContain("Running scan");
   });
 

@@ -13255,7 +13255,11 @@ async function executeScan(
       model: effectiveModel,
       reasoningEffort: effectiveReasoningEffort,
     };
-    progress?.stage("Preflight complete");
+    progress?.stage(
+      effectivePreflight.mode === "deep"
+        ? "Preflight complete. Dry runs do not test the Deep Scan worker sandbox."
+        : "Preflight complete",
+    );
     diagnostic("scan.preflight.completed", {
       model: effectivePreflight.model,
       reasoning_effort: effectivePreflight.reasoningEffort,
