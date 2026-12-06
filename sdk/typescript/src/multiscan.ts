@@ -391,20 +391,11 @@ async function runCampaign(
       join(output, "artifacts", task.id),
     );
     const artifactOutput = join(artifactRoot, `attempt-${receipt.attempt}`);
-    const selectedArtifactOutput = join(
-      resolve(options.outputDir),
-      "artifacts",
-      task.id,
-      `attempt-${receipt.attempt}`,
-    );
     const completedReceipt =
       receipt.status === "completed" ||
       (receipt.status === "failed" &&
         receipt.error === "Multiscan repository coverage is incomplete.");
-    const selectedOutputMatches =
-      receipt.outputDir === artifactOutput ||
-      receipt.outputDir === selectedArtifactOutput;
-    if (!completedReceipt || !selectedOutputMatches) {
+    if (!completedReceipt) {
       pending.push(task);
       continue;
     }
@@ -1199,6 +1190,7 @@ async function prepareManifest(
 function recordReceipt(
   line: string,
   campaignIds: ReadonlyMap<string, string>,
+  requireCampaignRoot: (root: string) => void,
   receipts: Map<string, MultiscanHistory>,
 ): void {
   const saved = JSON.parse(line);
@@ -1225,7 +1217,6 @@ function recordReceipt(
     saved.status = "completed";
   if (saved.status !== "completed" && saved.status !== "failed")
     throw new Error("Expected a completed or failed receipt status");
-  // The campaign may have been opened through a different parent alias.
   const suffix = join("artifacts", taskId, `attempt-${saved.attempt}`);
   if (
     typeof saved.outputDir !== "string" ||
@@ -1234,6 +1225,7 @@ function recordReceipt(
     !saved.outputDir.endsWith(sep + suffix)
   )
     throw new Error("Expected outputDir to match the receipt task and attempt");
+  requireCampaignRoot(dirname(dirname(dirname(saved.outputDir))));
   if (
     saved.cleanupPending !== undefined &&
     saved.cleanupPending !== "checkout" &&
@@ -1283,6 +1275,18 @@ async function openCampaignLedger(
     options,
     knowledgeByMode,
   );
+  const root = dirname(path);
+  const aliases = new Set([root, resolve(options.outputDir)]);
+  function requireCampaignRoot(savedRoot: string): void {
+    if (aliases.has(savedRoot)) return;
+    // A previous run may have selected this campaign through a parent alias.
+    // Only resolve local paths supplied by the ledger.
+    const networkPath =
+      process.platform === "win32" && /^[\\/]{2}/u.test(savedRoot);
+    if (networkPath || realpathSync.native(savedRoot) !== root)
+      throw new Error("Expected outputDir to belong to the selected campaign");
+    aliases.add(savedRoot);
+  }
   const campaignIds = new Map(tasks.map(({ id }) => [id.toLowerCase(), id]));
   const contents =
     (await readFile(path).catch(undefinedIfMissingFile)) ?? Buffer.alloc(0);
@@ -1292,7 +1296,7 @@ async function openCampaignLedger(
   for (const [index, line] of lines.entries()) {
     if (!line) continue;
     try {
-      recordReceipt(line, campaignIds, receipts);
+      recordReceipt(line, campaignIds, requireCampaignRoot, receipts);
     } catch (cause) {
       throw new Error(
         `${path}:${index + 1}: ${errorMessage(cause)}. Restore a complete ledger backup that includes every committed attempt, or start a separate campaign in a new --output-dir.`,

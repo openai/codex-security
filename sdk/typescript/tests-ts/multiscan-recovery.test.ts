@@ -526,6 +526,12 @@ describe("multiscan", () => {
       expect(await readFile(report)).toEqual(originalReport);
       expect(await backupFiles(ledger)).toEqual([]);
     };
+    const foreign = JSON.stringify({
+      ...receipt,
+      outputDir: join(paths.root, "artifacts", "repo", "attempt-1"),
+    });
+    await verify(foreign, false);
+    await verify(foreign, true);
     await verify("{", false);
     for (const line of damaged) await verify(line, true);
     await writeFile(ledger, JSON.stringify({ ...receipt, id: "REPO" }) + "\n");
