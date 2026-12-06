@@ -8,6 +8,8 @@ import {
   resolvePythonCommand,
 } from "./python_command.js";
 import { WORKBENCH_PYTHON } from "./server/workbench-process.js";
+import { resolvedPathText } from "./helpers/helper-files.js";
+import { codexSecurityStateDirectory } from "./workbench/state-directory.js";
 
 const execFileAsync = promisify(execFile);
 const configuredScanRoot = process.env.CODEX_SECURITY_SCAN_ROOT;
@@ -21,6 +23,26 @@ export const PLUGIN_ROOT =
   process.env.CODEX_SECURITY_PLUGIN_ROOT || resolve(__dirname, "..");
 
 export async function scanRoot(): Promise<string> {
+  const windows = process.platform === "win32";
+  const override = CONFIGURED_SCAN_ROOT || process.env.CODEX_SECURITY_STATE_DIR;
+  const base =
+    override ||
+    process.env.CODEX_HOME ||
+    process.env[windows ? "USERPROFILE" : "HOME"];
+  // The workbench expands relative paths from PLUGIN_ROOT and follows links
+  // before '..'. Use the shared state selector for normalized absolute inputs.
+  if (base && resolve(base) === base && (!windows || /^[a-z]:\\/i.test(base))) {
+    try {
+      // Windows non-strict realpath cannot follow a dangling junction.
+      const directory = resolvedPathText(
+        override || codexSecurityStateDirectory(),
+        windows,
+      );
+      return CONFIGURED_SCAN_ROOT ? directory : join(directory, "scans");
+    } catch {
+      // Python allows blocked persistent roots when preparing temporary storage.
+    }
+  }
   const result = await runWorkbench([
     "resolve-scan-root",
     ...(CONFIGURED_SCAN_ROOT ? [`--scan-root=${CONFIGURED_SCAN_ROOT}`] : []),
