@@ -54,23 +54,21 @@ function mcpServerConfig(
   const value = (command ?? defaultCommand).trim();
   if (!value) throw new Error("--command requires a launcher.");
   if (/^https?:\/\//u.test(value)) return { url: value, type: "http" };
-  // Preserve an existing literal path with spaces. Otherwise a path starts
-  // a command line and can be followed by positional arguments or flags.
-  const isPath = /^(?:\/|~(?:\/|$)|\.{1,2}\/|[A-Za-z]:[\\/]|\\\\)/u.test(value);
-  const relativeWindowsPath =
-    process.platform === "win32" && /^\.{1,2}\\/u.test(value);
-  const argsAt = isPath ? value.search(/\s/u) : 0;
-  if (argsAt === -1 || ((isPath || relativeWindowsPath) && existsSync(value)))
-    return { command: value, args: [] };
-  if (isPath) {
-    // A path can contain a literal apostrophe. If the split landed inside a
-    // quoted segment, parse the complete command below.
-    const args = splitCommand(value.slice(argsAt).trim(), "literal");
-    if (args) return { command: value.slice(0, argsAt), args };
-  }
-  // Quotes group launcher words. Keep backslashes literal, including in
-  // unquoted Windows paths that occur alongside a quoted argument.
+  const isPath =
+    /^(?:\/|~(?:\/|$)|\.{1,2}\/|[A-Za-z]:[\\/]|\\\\)/u.test(value) ||
+    (process.platform === "win32" && /^\.{1,2}\\/u.test(value));
+  if (isPath && existsSync(value)) return { command: value, args: [] };
+
+  // Parse the entire command so quoted segments work inside the executable.
   const tokens = splitCommand(value, "literal");
+  if (isPath) {
+    // Quotes can be literal filename characters, e.g. an apostrophe in a path.
+    const first = value.split(/[ \t\r\n]/u, 1)[0]!;
+    if (!tokens || (first !== tokens[0] && existsSync(first))) {
+      const args = splitCommand(value.slice(first.length), "literal");
+      if (args) return { command: first, args };
+    }
+  }
   if (!tokens?.length)
     throw new Error(
       "Invalid --command quoting. Use --exec and --arg for literal values.",

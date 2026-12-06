@@ -318,6 +318,10 @@ describe("integration command dispatch", () => {
       ].map(
         (command) => [[`--command=${command}`], { command, args: [] }] as const,
       ),
+      [
+        [String.raw`--command=C:\"server.exe" --mcp`],
+        { command: String.raw`C:\server.exe`, args: ["--mcp"] },
+      ],
       ...[".\\", "C:\\"].map(
         (prefix) =>
           [
