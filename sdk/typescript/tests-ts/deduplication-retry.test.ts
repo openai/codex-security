@@ -1,5 +1,5 @@
-import { setTimeout } from "node:timers/promises";
-import { expect, mock, spyOn, test } from "bun:test";
+import * as timers from "node:timers/promises";
+import { expect, spyOn, test } from "bun:test";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 
 const name =
@@ -8,25 +8,22 @@ test(name, async () => {
   if (runTestInSubprocess(import.meta.path, name)) return;
   const maximum = 2_147_483_647;
   const now = Date.UTC(2030, 0, 1);
-  spyOn(Date, "now").mockReturnValue(now);
+  using _clock = spyOn(Date, "now").mockReturnValue(now);
   const controller = new AbortController();
   const reason = new Error("Canceled");
   const events: (number | string)[] = [];
-  const wait = setTimeout;
-  mock.module("node:timers/promises", () => ({
-    async setTimeout(
-      ms: number,
-      value: undefined,
-      { signal }: { signal: AbortSignal },
-    ) {
-      events.push(ms);
-      expect(signal).toBe(controller.signal);
-      const pending = wait(0, value, { signal });
+  const wait = timers.setTimeout;
+  using _delay = spyOn(timers, "setTimeout").mockImplementation(
+    async (ms, value, options) => {
+      events.push(ms!);
+      expect(options?.signal).toBe(controller.signal);
+      const pending = wait(0, value, options);
       if (ms === 353) controller.abort(reason);
-      await pending;
+      const result = await pending;
       events.push("elapsed");
+      return result;
     },
-  }));
+  );
   const { waitForRetry } = await import("../src/deduplication/retry.js");
   const { FindingsClient } = await import("../src/findings-client.js");
   await expect(waitForRetry(0, AbortSignal.abort(reason))).rejects.toBe(reason);

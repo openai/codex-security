@@ -172,7 +172,7 @@ def test_deep_prepare_and_complete_preserve_the_same_aggregate(
     def now():
         return clock.isoformat().replace("+00:00", "Z")
 
-    monkeypatch.setitem(scan.api["complete_scan_locked"].__globals__, "now", now)
+    monkeypatch.setitem(scan.api, "now", now)
     scan.api["set_scan_thread"](
         workbench_db, Namespace(scan_id=scan.scan_id, thread_id="thread-prepared-resume")
     )
@@ -282,8 +282,7 @@ def test_completion_captures_target_warnings_before_first_seal(
 ):
     scan = publication_scan(mode=mode)
     source = tmp_path / "target" / "subdir" / "extract.py"
-    completion_globals = workbench_api["complete_scan_locked"].__globals__
-    prepare = completion_globals["_prepare_scan_finalization"]
+    prepare = workbench_api["_prepare_scan_finalization"]
 
     def prepare_then_change_target(*args, **kwargs):
         prepared = prepare(*args, **kwargs)
@@ -292,7 +291,7 @@ def test_completion_captures_target_warnings_before_first_seal(
         return prepared
 
     with monkeypatch.context() as patch:
-        patch.setitem(completion_globals, "_prepare_scan_finalization", prepare_then_change_target)
+        patch.setitem(workbench_api, "_prepare_scan_finalization", prepare_then_change_target)
         scan.complete(prepare_only=True)
     manifest_path = scan.scan_dir / "scan-manifest.json"
     sealed_bytes = manifest_path.read_bytes()

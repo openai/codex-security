@@ -3,30 +3,19 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DatabaseSync } from "node:sqlite";
-import { after, test, type TestContext } from "node:test";
+import type { DatabaseSync } from "node:sqlite";
+import { after, test } from "node:test";
 import { bundledMcpUrl, importSource } from "./import-module.ts";
+import { open } from "./workbench-database-fixture.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import { stringifyJson } from "../src/helpers/json.ts";
 import type * as Duplicates from "../src/workbench/duplicates.ts";
-import type * as Migrations from "../src/workbench/migrations.ts";
 
 const { findPotentialDuplicates, storeDedupeGroups, listDedupeGroups } =
   (await importSource("src/workbench/duplicates.ts")) as typeof Duplicates;
-const { applyMigrations } = (await importSource(
-  "src/workbench/migrations.ts",
-)) as typeof Migrations;
 
 const temporary = createTemporaryDirectories(true);
 after(() => temporary.cleanup());
-
-function open(t: TestContext, path = ":memory:") {
-  const database = new DatabaseSync(path);
-  t.after(() => database.close());
-  database.exec("PRAGMA foreign_keys = ON");
-  applyMigrations(database);
-  return database;
-}
 
 function finding(
   database: DatabaseSync,

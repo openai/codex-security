@@ -350,6 +350,7 @@ describe("Continuum validation provider", () => {
       ...finding,
       taxonomy: { cwe: ["CWE-639"] },
       codeEvidence: [
+        { path: "src/init.ts", startLine: 3, role: "constructor" },
         { path: "src/route.ts", startLine: 10, role: "source" },
         { path: "src/store.ts", startLine: 40, endLine: 42, role: "sink" },
       ],
@@ -363,14 +364,20 @@ describe("Continuum validation provider", () => {
           cwe: { uid: "CWE-639" },
           affected_code: [
             { file: { path: "src/store.ts" }, start_line: 40, end_line: 42 },
+            { file: { path: "src/init.ts" }, start_line: 3, end_line: 3 },
             { file: { path: "src/route.ts" }, start_line: 10, end_line: 10 },
           ],
         },
       ],
     });
     expect(
-      findingToOcsf({ id: "supplied", location: "src/input.ts:7-9" }),
+      findingToOcsf({
+        id: "supplied",
+        location: "src/input.ts:7-9",
+        severity: "constructor",
+      }),
     ).toMatchObject({
+      severity_id: 0,
       vulnerabilities: [
         {
           advisory: { uid: "supplied" },

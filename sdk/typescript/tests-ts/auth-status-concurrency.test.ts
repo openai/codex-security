@@ -2,33 +2,38 @@ import * as childProcess from "node:child_process";
 import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import { join } from "node:path";
+import * as timers from "node:timers/promises";
 import { expect, mock, spyOn, test } from "bun:test";
 import type { JsonObject } from "../src/index.js";
-import * as runtime from "../src/runtime.js";
 import * as auth from "../src/auth.js";
-import * as targets from "../src/targets.js";
 import { main, runCodexSkillCommand } from "../src/cli.js";
+import * as runtime from "../src/runtime.js";
+import * as targets from "../src/targets.js";
 import { dependencies, fakeResult } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
-import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { TestClient } from "./support/api-client.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 
-function environmentAt(root: string) {
+function credentialEnvironment(root: string) {
   return {
     CODEX_HOME: join(root, "ambient"),
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
   };
 }
 
-function watchLock(onRequest: () => void) {
-  const lock = runtime.withCredentialHomeLock;
-  return spyOn(runtime, "withCredentialHomeLock").mockImplementation(
+// The credential lock sleeps on contention. Wait for that boundary before releasing its owner.
+async function expectLockWait(pending: Promise<unknown>) {
+  const waiting = Promise.withResolvers<string>();
+  const delay = timers.setTimeout;
+  using lockDelay = spyOn(timers, "setTimeout").mockImplementation(
     (...args) => {
-      onRequest();
-      return lock(...args);
+      waiting.resolve("waiting");
+      return delay(...args);
     },
   );
+  expect(await Promise.race([pending, waiting.promise])).toBe("waiting");
+  return lockDelay.mock.calls[0]![2]?.signal;
 }
 
 for (const surface of ["CLI", "SDK"] as const) {
@@ -36,7 +41,7 @@ for (const surface of ["CLI", "SDK"] as const) {
     `${surface} serializes status import and logout when %s starts first`,
     async (first) => {
       await using root = await scopedTemporaryDirectory("auth-race-");
-      const environment = environmentAt(root.path);
+      const environment = credentialEnvironment(root.path);
       const source = join(environment.CODEX_HOME, "auth.json");
       const content = '{"auth_mode":"chatgpt"}\n';
       await fs.mkdir(environment.CODEX_HOME, { mode: 0o700 });
@@ -46,16 +51,11 @@ for (const surface of ["CLI", "SDK"] as const) {
       const credentials = join(home, "auth.json");
       if (first === "logout") await fs.link(source, credentials);
 
-      const paused = Promise.withResolvers<void>();
+      const paused = Promise.withResolvers<string>();
       const resume = Promise.withResolvers<void>();
-      const contending = Promise.withResolvers<void>();
-      let calls = 0;
-      using _lock = watchLock(() => {
-        if (++calls === 2) contending.resolve();
-      });
       async function pause(at: typeof first) {
         if (at !== first) return;
-        paused.resolve();
+        paused.resolve("paused");
         await resume.promise;
       }
       const copy = fs.copyFile;
@@ -65,11 +65,7 @@ for (const surface of ["CLI", "SDK"] as const) {
           return copy(...args);
         },
       );
-      let checks = 0;
-      const authenticated = () => {
-        checks++;
-        return existsSync(credentials);
-      };
+      const authenticated = mock(() => existsSync(credentials));
       async function remove() {
         if (first === "logout") expect(existsSync(credentials)).toBe(false);
         await fs.rm(credentials, { force: true });
@@ -108,22 +104,20 @@ for (const surface of ["CLI", "SDK"] as const) {
             },
           },
         );
-        if (operation === "logout") expect(code, cli.stderr.text()).toBe(0);
+        expect(code, cli.stderr.text()).toBe(
+          operation === "status" && first === "logout" ? 1 : 0,
+        );
       }
 
       const waiting = [run(first)];
       try {
-        const reached = await Promise.race([
-          paused.promise.then(() => true),
-          waiting[0]!.then(() => false),
-        ]);
-        expect(reached).toBe(true);
+        expect(await Promise.race([paused.promise, waiting[0]])).toBe("paused");
         const second = run(first === "logout" ? "status" : "logout");
         waiting.push(second);
-        await Promise.race([second, contending.promise]);
+        await expectLockWait(second);
         resume.resolve();
         await Promise.all(waiting);
-        expect(checks).toBe(1);
+        expect(authenticated).toHaveBeenCalledTimes(1);
         expect(existsSync(credentials)).toBe(false);
         expect(await fs.readFile(source, "utf8")).toBe(content);
         expect(
@@ -137,28 +131,29 @@ for (const surface of ["CLI", "SDK"] as const) {
   );
 }
 
-test.each(["account", "logout"] as const)(
+test.each(["account", "logout", "loginChatGPT"] as const)(
   "SDK close cancels %s waiting for the credential-home lock",
   async (operation) => {
     await using root = await scopedTemporaryDirectory("auth-cancel-");
-    const environment = environmentAt(root.path);
+    const environment = credentialEnvironment(root.path);
     const home = await runtime.prepareCodexSecurityCredentialHome(environment);
-    const release = await runtime.acquireCodexSecurityCredentialHomeLock(home);
-    const waiting = Promise.withResolvers<void>();
-    using _lock = watchLock(waiting.resolve);
     const invoke = mock(() => ({ command: process.execPath }));
     await using client = TestClient.withDependencies({
       environment,
       resolveCodexCommand: invoke,
     });
+    const release = await runtime.acquireCodexSecurityCredentialHomeLock(home);
     const pending = client[operation]();
     try {
-      await Promise.race([waiting.promise, pending]);
-      await client.close();
+      const signal = await expectLockWait(pending);
+      const closing = client.close();
+      expect(signal?.aborted).toBe(true);
+      await closing;
       await expect(pending).rejects.toHaveProperty("name", "AbortError");
-      expect(invoke).not.toHaveBeenCalled();
+      if (operation !== "loginChatGPT") expect(invoke).not.toHaveBeenCalled();
     } finally {
       await release();
+      await Promise.allSettled([pending]);
     }
   },
 );
@@ -170,7 +165,7 @@ test(verificationAbort, async () => {
 
   await using root = await scopedTemporaryDirectory("verify-auth-");
   const directory = join(root.path, "repository");
-  const environment = environmentAt(root.path);
+  const environment = credentialEnvironment(root.path);
   using resolveRoots = spyOn(targets, "enclosingGitWorktreeRoots");
   using acquire = spyOn(runtime, "acquireCodexSecurityCredentialHomeLock");
   const probeSource =
@@ -241,11 +236,11 @@ test(verificationAbort, async () => {
     },
   );
   expect(exit, stdout.text() + stderr.text()).toBe(130);
+  expect(resolveRoots).toHaveBeenCalledTimes(1);
+  expect(acquire).toHaveBeenCalledTimes(1);
   const signal = acquire.mock.calls[0]![1];
+  expect(resolveRoots.mock.calls[0]![1]).toBe(signal);
   expect(signal?.reason).toBe("SIGINT");
-  expect(
-    resolveRoots.mock.calls.some(([, requested]) => requested === signal),
-  ).toBe(true);
   expect(runCodex).toHaveBeenCalledTimes(1);
   expect(probes).toHaveLength(1);
   expect(

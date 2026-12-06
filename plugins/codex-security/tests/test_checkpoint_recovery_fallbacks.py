@@ -18,6 +18,7 @@ from workbench_test_support import (
     select_checkpoint,
     write_checkpoint,
     write_result_draft,
+    write_selected_checkpoint,
 )
 
 
@@ -59,8 +60,7 @@ def select_modelless_parent(scan):
     saved = scan.api["saved_results"]
     _, canonical = saved._read_saved_parent_result(scan.scan_dir, scan.scan_id)
     payload = {k: v for k, v in canonical.items() if k != "threatModel"}
-    selected = write_checkpoint(scan.scan_dir / "checkpoints", payload, mtime_ns=50)
-    select_checkpoint(scan.scan_dir, selected, mtime_ns=200)
+    write_selected_checkpoint(scan.scan_dir, payload, mtime_ns=50, head_mtime_ns=200)
     return scan.scan_dir / "checkpoints" / f"{saved._digest(canonical)}.json"
 
 
@@ -102,8 +102,7 @@ def test_published_raw_head_compatibility_converts_before_later_selection(
     assert not any(
         Path(path).name == "checkpoint-head.json" for path in normalized["preservedSources"]
     )
-    later = write_checkpoint(directory / "checkpoints", {**initial, "findings": scan.findings})
-    select_checkpoint(directory, later, mtime_ns=200)
+    write_selected_checkpoint(directory, {**initial, "findings": scan.findings}, head_mtime_ns=200)
     recovered = scan.recover()
     assert recovered["findingCount"] == 1
     assert not recovered["resultsRecoveryNeeded"]
@@ -288,8 +287,7 @@ def test_early_head_failure_keeps_frozen_model_choice(
         ("Selected model" if model_choice == "selected" else None, 200),
     ]:
         payload = {**draft, **({"threatModel": {"summary": label}} if label else {})}
-        checkpoint = write_checkpoint(scan.scan_dir / "checkpoints", payload, mtime_ns=50)
-        select_checkpoint(scan.scan_dir, checkpoint, mtime_ns=observed)
+        write_selected_checkpoint(scan.scan_dir, payload, mtime_ns=50, head_mtime_ns=observed)
         if label == "Accepted model":
             saved._capture_saved_source(scan.scan_dir, "checkpoint-head.json", scan.scan_id)
     with monkeypatch.context() as patch:
@@ -351,8 +349,9 @@ def test_failed_head_fallback_rejects_changes_before_resume(
         fail_snapshot(patch, relative / "checkpoint-heads")
         scan.fail()
     if change == "head":
-        later = write_checkpoint(directory / "checkpoints", {**initial, "findings": scan.findings})
-        select_checkpoint(directory, later, mtime_ns=100)
+        later = write_selected_checkpoint(
+            directory, {**initial, "findings": scan.findings}, head_mtime_ns=100
+        )
     elif change == "timestamp":
         os.utime(head, ns=(200, 200))
     else:
@@ -384,10 +383,9 @@ def test_failed_head_fallback_rejects_changes_before_resume(
     }
     assert head.read_bytes() == original_head
 
-    later = write_checkpoint(
-        directory / "checkpoints", {**initial, "findings": scan.findings}, mtime_ns=50
+    write_selected_checkpoint(
+        directory, {**initial, "findings": scan.findings}, mtime_ns=50, head_mtime_ns=200
     )
-    select_checkpoint(directory, later, mtime_ns=200)
     recovered = scan.recover()
     assert recovered["findingCount"] == 1
     assert not recovered["resultsRecoveryNeeded"]
@@ -425,8 +423,7 @@ def test_rejected_historical_model_does_not_poison_recovery(
     draft.update(findings=scan.findings, coverage={**scan.coverage, **draft["coverage"]})
 
     def select(value, observed):
-        path = write_checkpoint(scan.scan_dir / "checkpoints", value, mtime_ns=50)
-        select_checkpoint(scan.scan_dir, path, mtime_ns=observed)
+        path = write_selected_checkpoint(scan.scan_dir, value, mtime_ns=50, head_mtime_ns=observed)
         return path.relative_to(scan.scan_dir).as_posix()
 
     _, canonical = saved._read_saved_parent_result(scan.scan_dir, scan.scan_id)
@@ -669,8 +666,7 @@ def test_restored_terminal_keeps_surfaces_for_surviving_deferred_work(
     ]
 
     def select(draft, observed):
-        checkpoint = write_checkpoint(directory / "checkpoints", draft, mtime_ns=50)
-        select_checkpoint(directory, checkpoint, mtime_ns=observed)
+        write_selected_checkpoint(directory, draft, mtime_ns=50, head_mtime_ns=observed)
 
     select(terminal, 100)
     scan.fail()

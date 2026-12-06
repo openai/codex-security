@@ -1,6 +1,13 @@
 import { sonarRepositoryForRemote } from "../src/external-findings-local.js";
 import { expect, spyOn, test } from "bun:test";
-import { copyFile, mkdir, symlink, stat, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  copyFile,
+  mkdir,
+  symlink,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import {
   collectSonarIssues,
@@ -361,6 +368,27 @@ test("automatic discovery rejects a forged Git pointer but accepts a registered 
     sonarSession(f, { branches: [{ name: "trunk", isMain: false }] }).collect(),
   ).rejects.toThrow("--sonar-branch");
 });
+
+test.skipIf(process.platform === "win32")(
+  "Sonar discovery distinguishes a UTF-8 replacement character from invalid Git URL bytes",
+  async () => {
+    await using f = await checkout();
+    f.git("config", "--unset", "remote.origin.url");
+    await appendFile(
+      join(f.repository, ".git", "config"),
+      Buffer.from(
+        '\n[remote "origin"]\nurl = ' + repositoryUrl + "\xff\n",
+        "latin1",
+      ),
+    );
+    const invalid = sonarSession(f);
+    await expect(invalid.collect()).rejects.toThrow("--sonar-project");
+    expect(invalid.commands).toEqual([]);
+    const valid = repositoryUrl + "\uFFFD";
+    f.git("config", "remote.origin.url", valid);
+    expect((await sonarSession(f).collect()).repositoryUrl).toBe(valid);
+  },
+);
 
 test("automatic discovery uses only the rewritten primary fetch URL of origin", async () => {
   await using f = await checkout();

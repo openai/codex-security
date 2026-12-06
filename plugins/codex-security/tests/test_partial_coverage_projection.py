@@ -17,6 +17,7 @@ from workbench_test_support import (
     select_checkpoint,
     write_checkpoint,
     write_result_draft,
+    write_selected_checkpoint,
 )
 
 
@@ -250,10 +251,8 @@ def test_missing_accepted_result_does_not_project_an_archived_attempt(
     workbench_db, publication_scan, parent_review
 ):
     scan = publication_scan()
-    result = scan.add_worker(canonical=True)
+    result = scan.add_worker(canonical=True, attempt=2)
     worker_id = result.parent.parent.name
-    with workbench_db:
-        workbench_db.execute("UPDATE deep_scan_workers SET attempt = 2 WHERE id = ?", (worker_id,))
     archive = result.parent.parent / "attempts" / "attempt-01"
     receipt = archive / "artifacts" / "prior.txt"
     receipt.parent.mkdir(parents=True)
@@ -446,18 +445,14 @@ def test_missing_projection_keeps_surface_links_and_independent_reviews(
 
 @pytest.mark.parametrize("attempt", [1, 2])
 def test_previous_attempt_resolution_does_not_clear_current_gap(
-    workbench_db, publication_scan, attempt, stopped_coverage
+    publication_scan, attempt, stopped_coverage
 ):
     scan = publication_scan()
-    result = scan.add_worker()
+    result = scan.add_worker(attempt=attempt)
     worker_id = result.parent.name
     deferred = {"candidateId": "candidate-1", "reason": "Validate the current attempt."}
     result.write_text(json.dumps(scan.worker_draft(completeness="partial", deferred=[deferred])))
     original = result.read_bytes()
-    with workbench_db:
-        workbench_db.execute(
-            "UPDATE deep_scan_workers SET attempt = ? WHERE id = ?", (attempt, worker_id)
-        )
     parent_path = scan.scan_dir / "coverage.json"
     parent_path.write_text(
         json.dumps(
@@ -530,10 +525,10 @@ def test_recovery_compares_open_questions_using_canonical_normalization(
 
 @pytest.mark.parametrize("parent_projection", ["raw", "projected", "missing"])
 def test_rejected_retry_preserves_original_finding_history(
-    workbench_db, publication_scan, stopped_coverage, parent_projection
+    publication_scan, stopped_coverage, parent_projection
 ):
     scan = publication_scan()
-    result = scan.add_worker()
+    result = scan.add_worker(attempt=2)
     worker_id = result.parent.name
     candidate_id = "candidate-1"
     finding = copy.deepcopy(scan.findings[0])
@@ -552,8 +547,6 @@ def test_rejected_retry_preserves_original_finding_history(
     )
     surface = review_surface("review", "Rejected candidate", "rejected", candidate_id=candidate_id)
     result.write_text(json.dumps(scan.worker_draft(surfaces=[surface])))
-    with workbench_db:
-        workbench_db.execute("UPDATE deep_scan_workers SET attempt = 2 WHERE id = ?", (worker_id,))
     other_result = scan.add_worker()
     other_result.write_text(
         json.dumps({"scanId": scan.scan_id, "findings": [], "coverage": scan.coverage})
@@ -853,10 +846,9 @@ def test_parent_candidate_provenance_cannot_override_accepted_worker_evidence(
     finding["summary"] = "Accepted independent source evidence."
     result.write_text(json.dumps(scan.worker_draft([finding])))
     if selected_checkpoint:
-        checkpoint = write_checkpoint(
-            result.parent / "checkpoints", scan.worker_draft([finding]), mtime_ns=300
+        write_selected_checkpoint(
+            result.parent, scan.worker_draft([finding]), mtime_ns=300, head_mtime_ns=300
         )
-        select_checkpoint(result.parent, checkpoint, mtime_ns=300)
         task = {
             "id": "source-review",
             "candidateId": "source-candidate",
@@ -1038,8 +1030,7 @@ def project_followup(scan, result, draft):
 
 def select_update(result, initial, updated):
     write_result_draft(result, initial, mtime_ns=100)
-    checkpoint = write_checkpoint(result.parent / "checkpoints", updated, mtime_ns=300)
-    select_checkpoint(result.parent, checkpoint, mtime_ns=300)
+    write_selected_checkpoint(result.parent, updated, mtime_ns=300, head_mtime_ns=300)
 
 
 @pytest.mark.parametrize(

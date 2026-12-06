@@ -1,3 +1,4 @@
+import { expectCliExit } from "./support/cli-expect.js";
 import { describe, expect, mock, test } from "bun:test";
 import { readdir } from "node:fs/promises";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -7,7 +8,7 @@ import { DEFAULT_CODEX_CONFIG, scanModelConfiguration } from "../src/config.js";
 import { DEFAULT_DEEP_SCAN_SETTINGS } from "../src/deep-scan-defaults.js";
 import { capture, dependencies } from "./cli-fixtures.js";
 import { throwing } from "./support/errors.js";
-import { createCliTest, captureCli } from "./support/cli-run.js";
+import { captureCli } from "./support/cli-run.js";
 
 async function help(args: readonly string[], columns?: number) {
   const stdout = capture(true);
@@ -45,23 +46,17 @@ describe("CLI help", () => {
       const deps = dependencies({
         environment: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: value },
       });
-      const root = createCliTest(main);
-      expect(await root.runCli(["--help"], deps)).toBe(0);
-      expect(/^  exploitability\s/mu.test(root.stdout.text())).toBe(
-        value === "1",
+      const enabled = value === "1";
+      const root = await expectCliExit(0, ["--help"], deps);
+      expect(/^  exploitability\s/mu.test(root.stdout)).toBe(enabled);
+      const group = await expectCliExit(
+        enabled ? 0 : 2,
+        ["exploitability", "--help"],
+        deps,
       );
-
-      const group = createCliTest(main);
-      const status = await group.runCli(["exploitability", "--help"], deps);
-      if (value === "1") {
-        expect(status).toBe(0);
-        expect(group.stdout.text()).toContain(
-          "Usage: codex-security exploitability",
-        );
-      } else {
-        expect(status).toBe(2);
-        expect(group.stderr.text()).toContain("Unknown command exploitability");
-      }
+      if (enabled)
+        expect(group.stdout).toContain("Usage: codex-security exploitability");
+      else expect(group.stderr).toContain("Unknown command exploitability");
     },
   );
 
@@ -317,12 +312,10 @@ describe("CLI help", () => {
   ])(
     "identifies an unresolved help path $args",
     async ({ args, missing, recovery }) => {
-      const out = capture();
-      const err = capture();
-      expect(await main(args, out.stream, err.stream, dependencies())).toBe(2);
-      expect(out.text()).toBe("");
-      expect(err.text()).toContain(missing);
-      expect(err.text()).toContain(recovery);
+      const { stdout, stderr } = await expectCliExit(2, args, dependencies());
+      expect(stdout).toBe("");
+      expect(stderr).toContain(missing);
+      expect(stderr).toContain(recovery);
     },
   );
 
@@ -363,10 +356,9 @@ describe("CLI help", () => {
   )(
     "rejects unknown discovery paths or surplus words (%j)",
     async ({ args }) => {
-      const { stdout, stderr, runCli } = createCliTest(main);
-      expect(await runCli(args, dependencies())).toBe(2);
-      expect(stdout.text()).toBe("");
-      expect(stderr.text()).toMatch(
+      const { stdout, stderr } = await expectCliExit(2, args, dependencies());
+      expect(stdout).toBe("");
+      expect(stderr).toMatch(
         /Unknown command|not a command|Unexpected positional/,
       );
     },
@@ -383,10 +375,9 @@ describe("CLI help", () => {
   });
 
   async function commandOutput(args: readonly string[]) {
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(await runCli(args, dependencies())).toBe(0);
-    expect(stderr.text()).toBe("");
-    return stdout.text();
+    const { stdout, stderr } = await expectCliExit(0, args, dependencies());
+    expect(stderr).toBe("");
+    return stdout;
   }
 
   test.each([
@@ -439,10 +430,9 @@ describe("CLI help", () => {
       ["scan", ".", "--dry-run", "--incur-update-check"],
     ].map((args) => ({ args })),
   )("rejects mixed or private actions (%j)", async ({ args }) => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(await runCli(args, dependencies())).toBe(2);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toMatch(/must be used alone|Unknown flag/);
+    const { stdout, stderr } = await expectCliExit(2, args, dependencies());
+    expect(stdout).toBe("");
+    expect(stderr).toMatch(/must be used alone|Unknown flag/);
   });
 
   test.each([
@@ -461,29 +451,29 @@ describe("CLI help", () => {
 
   test("the equals form keeps a dash-leading filter value literal", async () => {
     await using temp = await scopedTemporaryDirectory("cli-explicit-filter-");
-    expect(
-      await main(
-        ["--filter-output=-h", "init", "new.yaml"],
-        capture().stream,
-        capture().stream,
-        dependencies({ currentDirectory: temp.path }),
-      ),
-    ).toBe(0);
+    await expectCliExit(
+      0,
+      ["--filter-output=-h", "init", "new.yaml"],
+      dependencies({ currentDirectory: temp.path }),
+    );
     expect(await readdir(temp.path)).toEqual(["new.yaml"]);
   });
 
   test("passes option-shaped filenames after -- through positional validation", async () => {
     await using temp = await scopedTemporaryDirectory("cli-literal-args-");
     const deps = dependencies({ currentDirectory: temp.path });
-    const { stderr, runCli } = createCliTest(main);
-    expect(await runCli(["init", "--", "--version.yaml"], deps)).toBe(0);
-    expect(await runCli(["--", "init", "--mcp.json"], deps)).toBe(0);
+    await expectCliExit(0, ["init", "--", "--version.yaml"], deps);
+    await expectCliExit(0, ["--", "init", "--mcp.json"], deps);
     expect((await readdir(temp.path)).sort()).toEqual([
       "--mcp.json",
       "--version.yaml",
     ]);
-    expect(await runCli(["init", "--", "--version"], deps)).toBe(2);
-    expect(stderr.text()).toContain(".yaml");
+    const { stderr } = await expectCliExit(
+      2,
+      ["init", "--", "--version"],
+      deps,
+    );
+    expect(stderr).toContain(".yaml");
   });
 
   test("links both file import routes", async () => {
@@ -606,30 +596,26 @@ test("HTML is a file format only on commands that produce an exploitability repo
   const deps = dependencies({
     environment: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" },
   });
-  async function invoke(args: string[]) {
-    const { stdout, stderr, runCli } = createCliTest(main);
-    const code = await runCli(args, deps);
-    return { code, help: stdout.text(), error: stderr.text() };
-  }
+  const invoke = (code: number, args: string[]) =>
+    expectCliExit(code, args, deps);
   for (const path of [["check"], ["run", "finalize"]]) {
-    const result = await invoke(["exploitability", ...path, "--help"]);
-    expect(result.code).toBe(0);
-    expect(option(result.help, "--format")).toContain("html");
-    const invalid = await invoke([
+    const result = await invoke(0, ["exploitability", ...path, "--help"]);
+    expect(option(result.stdout, "--format")).toContain("html");
+    const invalid = await invoke(2, [
       "exploitability",
       ...path,
       "--format",
       "pdf",
     ]);
-    expect(invalid.error).toContain("html");
-    expect(option(result.help, "--report-file")).toContain(
+    expect(invalid.stderr).toContain("html");
+    expect(option(result.stdout, "--report-file")).toContain(
       "exploitability_report_<timestamp>.html",
     );
   }
   for (const path of [["info"], ["exploitability", "run", "init"]]) {
-    const result = await invoke([...path, "--help"]);
-    expect(option(result.help, "--format")).not.toContain("html");
-    expect((await invoke([...path, "--format=html"])).error).toContain(
+    const result = await invoke(0, [...path, "--help"]);
+    expect(option(result.stdout, "--format")).not.toContain("html");
+    expect((await invoke(2, [...path, "--format=html"])).stderr).toContain(
       "Invalid format",
     );
   }
@@ -638,14 +624,13 @@ test("HTML is a file format only on commands that produce an exploitability repo
     ["--format", "md"],
     ["--filter-output", "uses"],
   ]) {
-    const result = await invoke([
+    const result = await invoke(2, [
       "--format=html",
       "exploitability",
       "check",
       "CVE-2099-0001",
       ...flags,
     ]);
-    expect(result.code).toBe(2);
-    expect(result.error).toContain(flags[0]!);
+    expect(result.stderr).toContain(flags[0]!);
   }
 });

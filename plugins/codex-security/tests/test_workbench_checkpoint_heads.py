@@ -38,6 +38,7 @@ from workbench_test_support import (
     write_draft_checkpoint,
     write_frozen_source,
     write_result_draft,
+    write_selected_checkpoint,
 )
 from workbench_test_support import review_drafts as drafts
 
@@ -166,8 +167,7 @@ def test_recovery_keeps_one_surface_with_optional_empty_receipts(
     scan_id, _, _, binding = checkpoint_scan
     surface = {"id": "api", "label": "API", "disposition": "needs_follow_up"}
     draft = saved_draft(scan_id, surfaces=[surface])
-    checkpoint = write_checkpoint(tmp_path / "checkpoints", draft)
-    select_checkpoint(tmp_path, checkpoint, mtime_ns=50)
+    write_selected_checkpoint(tmp_path, draft, head_mtime_ns=50)
     if has_canonical:
         canonical = copy.deepcopy(draft)
         canonical["coverage"]["surfaces"][0]["receiptRefs"] = []
@@ -284,8 +284,7 @@ def test_recovery_preserves_accepted_generic_surface_closeout(
         closures=[{"id": "review", "reason": "Review completed."}],
         complete=True,
     )
-    completed = write_checkpoint(directory / "checkpoints", closed, mtime_ns=200)
-    select_checkpoint(directory, completed, mtime_ns=300)
+    write_selected_checkpoint(directory, closed, mtime_ns=200, head_mtime_ns=300)
     result = replayed(tmp_path, scan_id, binding, workers)
     assert result[2]["surfaces"] == [closed_surface]
     assert result[2]["deferred"] == [{"id": "scan-stopped", "reason": "interrupted"}]
@@ -344,8 +343,7 @@ def test_recovery_preserves_distinct_legacy_tasks_with_one_id(
     closed = saved_draft(
         scan_id, closures=[{"id": "review", "reason": "API reviewed."}], complete=True
     )
-    completed = write_checkpoint(directory / "checkpoints", closed, mtime_ns=200)
-    select_checkpoint(directory, completed, mtime_ns=300)
+    write_selected_checkpoint(directory, closed, mtime_ns=200, head_mtime_ns=300)
     result = replayed(tmp_path, scan_id, binding, workers)
     retained = [row for row in result[2]["deferred"] if row["id"] != "scan-stopped"]
     assert [{key: value for key, value in row.items() if key != "id"} for row in retained] == [
@@ -403,8 +401,7 @@ def test_recovery_keeps_generic_work_that_collides_with_candidate_aliases(
         finding = archive_finding("app.py")
         finding.setdefault("extensions", {})["candidateId"] = "candidate-a"
         terminal["findings"] = [finding]
-    completed = write_checkpoint(directory / "checkpoints", terminal, mtime_ns=200)
-    select_checkpoint(directory, completed, mtime_ns=300)
+    write_selected_checkpoint(directory, terminal, mtime_ns=200, head_mtime_ns=300)
     result = replayed(tmp_path, scan_id, binding, workers)
     pending_surfaces = [
         row
@@ -516,8 +513,7 @@ def test_completion_checks_selected_parent_checkpoint(
     artifacts = ("scan-manifest.json", "findings.json", "coverage.json")
     for name in artifacts:
         os.utime(scan_dir / name, ns=(100, 100))
-    checkpoint = write_checkpoint(scan_dir / "checkpoints", draft, mtime_ns=200)
-    select_checkpoint(scan_dir, checkpoint, mtime_ns=300)
+    write_selected_checkpoint(scan_dir, draft, mtime_ns=200, head_mtime_ns=300)
     original = {
         name: (scan_dir / name).read_bytes() for name in (*artifacts, "checkpoint-head.json")
     }
@@ -588,8 +584,7 @@ def test_selected_parent_retains_semantic_context_through_frozen_recovery(
     }
     for name in ("scan-manifest.json", "findings.json", "coverage.json"):
         os.utime(tmp_path / name, ns=(100, 100))
-    checkpoint = write_checkpoint(tmp_path / "checkpoints", selected, mtime_ns=200)
-    select_checkpoint(tmp_path, checkpoint, mtime_ns=300)
+    write_selected_checkpoint(tmp_path, selected, mtime_ns=200, head_mtime_ns=300)
     first = merge_interrupted(saved, tmp_path, scan_id, binding, stopped=stopped)
     replay = replay_saved_results(saved, first, tmp_path, scan_id, binding, stopped=stopped)
     repeated = replay_saved_results(saved, replay, tmp_path, scan_id, binding, stopped=stopped)
@@ -905,8 +900,7 @@ def test_terminal_selected_checkpoint_replaces_result_coverage(tmp_path, head_ti
     output = tmp_path / "worker"
     output.mkdir()
     write_result_draft(output / "result.json", result, mtime_ns=200)
-    checkpoint = write_checkpoint(output / "checkpoints", selected, mtime_ns=head_time)
-    select_checkpoint(output, checkpoint, mtime_ns=head_time)
+    write_selected_checkpoint(output, selected, mtime_ns=head_time, head_mtime_ns=head_time)
     write_draft_checkpoint(
         output,
         scan_id,
@@ -933,13 +927,11 @@ def test_multiple_selected_terminal_observations(tmp_path, complete):
     write_result_draft(output / "result.json", result, mtime_ns=200)
     intermediate = copy.deepcopy(result)
     intermediate["coverage"]["openQuestions"] = [{"question": "Review question."}]
-    intermediate_checkpoint = write_checkpoint(output / "checkpoints", intermediate, mtime_ns=250)
-    select_checkpoint(output, intermediate_checkpoint, mtime_ns=250)
+    write_selected_checkpoint(output, intermediate, mtime_ns=250, head_mtime_ns=250)
     workers = [saved_discovery_worker(output)]
     merge_interrupted(saved, tmp_path, scan_id, binding, workers)
     terminal = saved_draft(scan_id, surfaces=[after], complete=complete)
-    checkpoint = write_checkpoint(output / "checkpoints", terminal, mtime_ns=300)
-    select_checkpoint(output, checkpoint, mtime_ns=300)
+    write_selected_checkpoint(output, terminal, mtime_ns=300, head_mtime_ns=300)
     result = replayed(tmp_path, scan_id, binding, workers)
     if complete:
         assert result[2]["surfaces"] == [after]
@@ -1002,8 +994,7 @@ def test_generic_worker_closeout_preserves_receipt_owners(
         closures=[{"id": "review", "reason": "Review completed."}],
         complete=True,
     )
-    current_checkpoint = write_checkpoint(output / "checkpoints", closed, mtime_ns=200)
-    select_checkpoint(output, current_checkpoint, mtime_ns=300)
+    write_selected_checkpoint(output, closed, mtime_ns=200, head_mtime_ns=300)
     write_result_draft(output / "result.json", closed, mtime_ns=200)
     worker = {
         **saved_discovery_worker(output, "worker", 2),

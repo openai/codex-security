@@ -3,33 +3,21 @@ import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DatabaseSync } from "node:sqlite";
-import { after, test, type TestContext } from "node:test";
+import { after, test } from "node:test";
 import { bundledMcpUrl, importSource } from "./import-module.ts";
+import { open } from "./workbench-database-fixture.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import type * as Findings from "../src/workbench/findings.ts";
-import type * as Migrations from "../src/workbench/migrations.ts";
 
 const { storeFindings, listStoredFindings } = (await importSource(
   "src/workbench/findings.ts",
 )) as typeof Findings;
-const { applyMigrations } = (await importSource(
-  "src/workbench/migrations.ts",
-)) as typeof Migrations;
 const { parseJson, stringifyJson } = await importSource("src/helpers/json.ts");
 const { findPotentialDuplicates, listDedupeGroups } = (await importSource(
   "src/workbench/duplicates.ts",
 )) as typeof import("../src/workbench/duplicates.ts");
 const temporary = createTemporaryDirectories(true);
 after(() => temporary.cleanup());
-
-function open(t: TestContext, path = ":memory:") {
-  const database = new DatabaseSync(path);
-  t.after(() => database.close());
-  database.exec("PRAGMA foreign_keys = ON");
-  applyMigrations(database);
-  return database;
-}
 
 function entry(id: string): Findings.EmbeddedFinding {
   return {
