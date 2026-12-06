@@ -1114,7 +1114,7 @@ async function walkGitMarkers(
   return root;
 }
 
-function isolatedGitEnvironment(
+export function isolatedGitEnvironment(
   preserveGitConfiguration: boolean,
   source: Readonly<Record<string, string | undefined>> = process.env,
 ): NodeJS.ProcessEnv {

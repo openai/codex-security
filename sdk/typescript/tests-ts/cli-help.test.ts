@@ -35,7 +35,7 @@ async function help(args: readonly string[], columns?: number) {
 }
 
 function option(helpText: string, flag: string): string {
-  const row = new RegExp(`^  ${flag} .*(?:\\n {3,}.*)*`, "mu");
+  const row = new RegExp(`^  (?:-\\w, )?${flag} .*(?:\\n {3,}.*)*`, "mu");
   return (helpText.match(row)?.[0] ?? "").replace(/\s+/gu, " ");
 }
 
@@ -202,6 +202,7 @@ describe("CLI help", () => {
 
   test.each([
     { command: ["scan"] },
+    { command: ["scan", "dependencies"] },
     { command: ["scan", "import"] },
     { command: ["scans", "rerun"] },
     { command: ["scans", "resume"] },
@@ -284,11 +285,50 @@ describe("CLI help", () => {
     expect(option(text, "--format")).toContain("json");
   });
 
+  test("exposes dependency assessment help and schema without source scan options", async () => {
+    for (const args of [["--help"], ["scan", "--help"]])
+      expect(await help(args)).toContain("scan dependencies --help");
+    const text = await help(["scan", "dependencies", "--help"]);
+    expect(text).toContain(
+      "Usage: codex-security scan dependencies [repository]",
+    );
+    for (const flag of [
+      "--config",
+      "--auth",
+      "--model",
+      "--output-dir",
+      "--max-cost",
+      "--show-cost",
+    ])
+      expect(option(text, flag), flag).not.toBe("");
+    for (const flag of ["--path", "--mode", "--headless", "--fail-on-severity"])
+      expect(option(text, flag), flag).toBe("");
+    const schema = JSON.parse(
+      await help([
+        "scan",
+        "dependencies",
+        "--config",
+        "missing.yaml",
+        "--schema",
+        "--json",
+      ]),
+    );
+    expect(schema.options.properties).toMatchObject({
+      config: { type: "string" },
+      model: { type: "string" },
+      maxCost: { type: "number" },
+    });
+    for (const key of ["path", "mode", "headless", "failOnSeverity"])
+      expect(schema.options.properties).not.toHaveProperty(key);
+  });
+
   test.each([
     ["-h", "<command>"],
     ["--help scan", "scan [repository]"],
     ["scan --mode bogus --config missing.yaml --help", "scan [repository]"],
     ["--format json scan import --help", "scan import"],
+    ["--json scan dependencies --help", "scan dependencies [repository]"],
+    ["scan --json dependencies --help", "scan dependencies [repository]"],
     ["scans --help", "scans [command]"],
     ["findings --help", "findings [command]"],
     ["login status --help", "login"],
@@ -484,11 +524,14 @@ describe("CLI help", () => {
     expect(menu).toContain("publish a stored import");
   });
 
-  test("exposes the scan and its import child in both manifests", async () => {
+  test("exposes scan and both children in both manifests", async () => {
     for (const flag of ["--llms", "--llms-full"]) {
       const manifest = JSON.parse(await help([flag, "--format", "json"]));
       const names = manifest.commands.map(({ name }: { name: string }) => name);
       expect(names.filter((name: string) => name === "scan")).toHaveLength(1);
+      expect(
+        names.filter((name: string) => name === "scan dependencies"),
+      ).toHaveLength(1);
       expect(
         names.filter((name: string) => name === "scan import"),
       ).toHaveLength(1);
@@ -575,7 +618,11 @@ describe("CLI help", () => {
       const scan = await help(["scan", "--help"], columns);
       expect(scan).toMatch(/^  codex-security scan \.(?:\s+#.*)?$/mu);
       const root = await help(["--help"], columns);
-      for (const text of [root, login, scan]) {
+      const dependencies = await help(
+        ["scan", "dependencies", "--help"],
+        columns,
+      );
+      for (const text of [root, login, scan, dependencies]) {
         expect(text).not.toMatch(/\u001b\[/u);
         const overflow = text
           .split("\n")

@@ -1301,7 +1301,11 @@ function plainToml(text: string) {
   return JSON.parse(JSON.stringify(parseToml(text)));
 }
 
-async function configureScan(root: string, mode: "inherited" | "snapshot") {
+async function configureScan(
+  root: string,
+  mode: "inherited" | "snapshot",
+  executable = process.execPath,
+) {
   const explicit = mode === "snapshot";
   const dir = path.join(root, mode);
   const home = path.join(
@@ -1396,7 +1400,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     : undefined;
   const ambient = {
     ...git,
-    CODEX_CLI_PATH: process.execPath,
+    CODEX_CLI_PATH: executable,
     CODEX_HOME: home,
     CODEX_SECURITY_CONFIG_PATH: config,
     CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: explicit ? deep : undefined,
@@ -1631,8 +1635,8 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
         l.environment.CODEX_SECURITY_CONFIG_PATH === config,
     );
     assert.ok(launch, "missing worker for " + mode);
-    assert.equal(launch.command, path.toNamespacedPath(process.execPath));
-    assert.equal(launch.environment.CODEX_CLI_PATH, process.execPath);
+    assert.equal(launch.command, path.toNamespacedPath(executable));
+    assert.equal(launch.environment.CODEX_CLI_PATH, executable);
     if (model === undefined) assert.ok(!launch.args.includes("--model"));
     else assertFlagPair(launch.args, "--model", model);
     const check = launches.find(
@@ -1870,7 +1874,11 @@ async function testWorkerRuntimeSettings() {
   });
   const scans = [
     await configureScan(fixture.root, "inherited"),
-    await configureScan(fixture.root, "snapshot"),
+    await configureScan(
+      fixture.root,
+      "snapshot",
+      process.platform === "win32" ? process.execPath : fixture.executablePath,
+    ),
   ];
   const original = childProcess.spawn;
   const launches = captureWorkerLaunches(

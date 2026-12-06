@@ -940,6 +940,28 @@ test(emptyPaths, async () => {
   });
 });
 
+test.each([
+  ["HOME", ".ssh"],
+  ["USERPROFILE", ".ssh"],
+  ["XDG_CONFIG_HOME", "gh"],
+  ["GH_CONFIG_DIR", ""],
+])(
+  "denies the relative %s credential store from both working directories",
+  async (name, suffix) => {
+    const server = await reviewServer();
+    const configured = join("relative private stores", name);
+    server.env[name] = configured;
+    expect(await server.run()).toEqual(distinct);
+    const { args } = server.sessions[0]!;
+    expect(configArg(args, "permissions.codex_security_review")).toMatchObject({
+      filesystem: {
+        [join(process.cwd(), configured, suffix)]: "deny",
+        [join(server.root, configured, suffix)]: "deny",
+      },
+    });
+  },
+);
+
 test("environment lookups preserve platform case rules and exact-key precedence", () => {
   const aliases = { codex_home: "synthetic-alias" };
   expect(environmentEntry(aliases, "CODEX_HOME")).toBe(

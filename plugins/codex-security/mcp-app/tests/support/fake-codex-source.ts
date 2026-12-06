@@ -31,7 +31,7 @@ const launch = {
   temporaryEnvironment: pick('TEMP', 'TMP'),
   providerKey: env.SYNTHETIC_GATEWAY_KEY,
   providerHeaders: pick('SYNTHETIC_HEADER_VALUE', 'OPENROUTER_API_KEY', 'FIREWORKS_API_KEY'),
-  gitEnvironment: pick('PATH', 'HOME', 'NODE_OPTIONS', 'NODE_DEBUG', 'NODE_EXTRA_CA_CERTS',
+  gitEnvironment: pick('GH_CONFIG_DIR', 'XDG_CONFIG_HOME', 'PATH', 'HOME', 'NODE_OPTIONS', 'NODE_DEBUG', 'NODE_EXTRA_CA_CERTS',
     'CODEX_MCP_NODE_PATH', 'CODEX_SECURITY_GIT', 'GIT_SSH_COMMAND', 'GIT_CONFIG_GLOBAL',
     'GIT_DIFF_OPTS', 'GIT_GLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS'),
 };
@@ -162,6 +162,8 @@ export function workerGitEnvironment(root: string) {
     GIT_GLOB_PATHSPECS: "1",
     GIT_ICASE_PATHSPECS: "1",
     GIT_CONFIG_GLOBAL: path.join(root, "operator.gitconfig"),
+    GH_CONFIG_DIR: path.join(root, "configured github"),
+    XDG_CONFIG_HOME: path.join(root, "existing config"),
   };
 }
 
