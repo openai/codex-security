@@ -2042,7 +2042,7 @@ ${verify}`,
     },
   );
 
-  test("release jobs verify the npm archive from the Socket Firewall before offline installation", async () => {
+  test("release jobs unpack the verified npm archive from the Socket Firewall without running an installer", async () => {
     const action = "./.github/actions/setup-release-npm";
     for (const [workflow, job] of [
       [protectedReleaseWorkflow, "publish"],
@@ -2066,19 +2066,14 @@ ${verify}`,
     const root = directories.create("release npm ");
     const version = "11.12.1";
     const cli = `#!/usr/bin/env node\nconsole.log(process.env.TEST_NPM_VERSION ?? "${version}");\n`;
-    const archive = await new Bun.Archive(
-      {
-        "package/package.json": JSON.stringify({
-          name: "npm",
-          version,
-          bin: { npm: "cli.js" },
-          scripts: { install: "exit 1" },
-        }),
-        "package/cli.js": cli,
-      },
-      { compress: "gzip" },
-    ).bytes();
-    writeFileSync(join(root, "download.tgz"), archive);
+    writeSource(root, "package/bin/npm-cli.js", cli);
+    const packed = await runShell(
+      "chmod +x package/bin/npm-cli.js && tar -czf download.tgz package",
+      {},
+      { cwd: root },
+    );
+    expect(packed.status, packed.stderr).toBe(0);
+    const archive = readFileSync(join(root, "download.tgz"));
     const script = ".github/scripts/release-npm.sh";
     const installer = readFileSync(
       new URL(`../../../${script}`, import.meta.url),
@@ -2094,17 +2089,19 @@ curl() {
   [[ "\${!#}" == "https://openai.firewall.socket.dev/npm/npm/-/npm-${version}.tgz" ]] || return 1
   cat download.tgz
 }
+npm() { echo "Unexpected package manager invocation" >&2; return 1; }
 source ${script}
 release_npm_sha512=wrong
-if install_release_npm || [[ -e "$release_npm_prefix/node_modules" ]]; then exit 1; fi
-rm -r "$release_npm_prefix"
+if install_release_npm || [[ -e "$release_npm_bin/package" ]]; then exit 1; fi
+rm -r "$release_npm_bin"
 ${install!.run}
+unset -f npm
 export PATH="$(cat "$GITHUB_PATH"):$PATH"
 verify() {
 ${verifyPath!.run}
 }
 verify
-cp "$release_npm_prefix/node_modules/npm/cli.js" "$PWD/npm"
+cp "$release_npm_bin/npm" "$PWD/npm"
 chmod +x "$PWD/npm"
 if TEST_NPM_VERSION=0.0.0 verify || PATH="$PWD:$PATH" verify; then exit 1; fi`,
       {},
