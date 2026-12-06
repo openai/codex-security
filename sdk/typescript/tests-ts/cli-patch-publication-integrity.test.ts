@@ -64,6 +64,16 @@ const assessedPublication = [
 ];
 const fixtures = patchDirectories();
 
+const askpassScript = '#!/bin/sh\nprintf "%s\\n" "${0##*/}"\n';
+
+function expectAskpass(path: string | undefined, selected: string) {
+  const response = gitText(["-c", "credential.helper=", "credential", "fill"], {
+    env: { ...process.env, GIT_ASKPASS: path, GIT_TERMINAL_PROMPT: "0" },
+    input: "protocol=https\nhost=example.invalid\nusername=fixture\n\n",
+  });
+  expect(response.split(/\r?\n/u)).toContain("password=" + basename(selected));
+}
+
 describe("patch change tracking", () => {
   const publicationRepository = () => createPublicationRepository(fixtures);
 
@@ -1078,7 +1088,7 @@ describe("patch publication integrity", () => {
           process.platform === "win32" ? "junction" : "dir",
         );
       if (kind === "removed component with external askpass") {
-        await writeFile(askpass, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+        await writeFile(askpass, askpassScript, { mode: 0o700 });
         await writeFile(sshAskpass, "", { mode: 0o700 });
       }
       if (Object.keys(providerEnvironment).length > 0) {
@@ -1254,11 +1264,10 @@ describe("patch publication integrity", () => {
               expect(isAbsolute(selected!)).toBe(true);
             }
             if (args[0] === "push" && askpassEnvironment.GIT_ASKPASS) {
-              expect(options?.environment?.["GIT_ASKPASS"]).toBe(
-                kind === "removed component with external askpass"
-                  ? await realpath(askpass)
-                  : "",
-              );
+              const prompt = options?.environment?.["GIT_ASKPASS"];
+              if (kind === "removed component with external askpass")
+                expectAskpass(prompt, askpass);
+              else expect(prompt).toBe("");
               expect(options?.environment?.["SSH_ASKPASS"]).toBe(
                 kind === "removed component with external askpass"
                   ? await realpath(sshAskpass)
@@ -1452,7 +1461,7 @@ describe("patch publication integrity", () => {
       await mkdir(repository);
       await mkdir(worktree, { recursive: true });
       if (kind === "relative environment")
-        await writeFile(helper, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+        await writeFile(helper, askpassScript, { mode: 0o700 });
       repositoryGit(repository)("init", "--initial-branch=main");
       git("config", "user.name", "Synthetic User");
       git("config", "user.email", "synthetic@example.test");
@@ -1492,9 +1501,7 @@ describe("patch publication integrity", () => {
               command === "git" &&
               args[0] === "push"
             )
-              expect(options?.environment?.["GIT_ASKPASS"]).toBe(
-                await realpath(helper),
-              );
+              expectAskpass(options?.environment?.["GIT_ASKPASS"], helper);
             return command === "git"
               ? runGitRepositoryCommand(command, args, directory, {
                   ...options,
