@@ -1,6 +1,6 @@
 import type { ScanPricingContext } from "./cost-model.js";
-import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import { writePrivateFile } from "./private-file.js";
+import { mkdir, readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
 import { parse, stringify } from "smol-toml";
@@ -558,27 +558,10 @@ export async function writePrivateConfig(
   path: string,
   contents: string,
 ): Promise<void> {
-  const parent = dirname(path);
-  await mkdir(parent, { recursive: true, mode: 0o700 });
-  const temporary = join(parent, `.${randomUUID()}.config.toml.tmp`);
-  let created = false;
-  try {
-    const handle = await open(temporary, "wx", 0o600);
-    created = true;
-    try {
-      await handle.chmod(0o600);
-      await handle.writeFile(contents, "utf8");
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    await rename(temporary, path);
-    created = false;
-  } finally {
-    if (created) {
-      await unlink(temporary).catch(() => undefined);
-    }
-  }
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  await writePrivateFile(path, contents, "sync-and-replace", {
+    suffix: ".config.toml",
+  });
 }
 
 function validateOverrideKeys(value: JsonValue): void {

@@ -1,6 +1,7 @@
 import { workbenchArgs } from "./workbench-arguments.js";
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { writePrivateFile } from "./private-file.js";
+import { notify } from "./value.js";
 import { contractHelper, sha256Text as digest } from "./contract.js";
 import { constants } from "node:fs";
 import {
@@ -10,8 +11,6 @@ import {
   readFile,
   readlink,
   realpath,
-  rename,
-  rm,
   stat,
 } from "node:fs/promises";
 import {
@@ -31,7 +30,11 @@ import type { ScanModelConfiguration } from "./config.js";
 import type { ScanCost } from "./cost.js";
 import type { ThreatModel } from "./models.js";
 import { writeThreatModel } from "./artifact-export.js";
-import { CodexSecurityError, InvalidTargetError } from "./errors.js";
+import {
+  CodexSecurityError,
+  errorMessage,
+  InvalidTargetError,
+} from "./errors.js";
 import type { ProcessEnvironment } from "./runtime.js";
 import { securityPolicyUnifiedDiff } from "./security-policy-diff.js";
 import {
@@ -181,35 +184,6 @@ const MANIFEST_NAME = "policy-draft.json";
 const ORIGINAL_NAME = "previous-SECURITY.md";
 // The define-security-policy skill asks at most three questions at once.
 const OWNER_QUESTION_BATCH_SIZE = 3;
-
-async function writePolicyArtifact(
-  path: string,
-  content: string,
-  signal: AbortSignal,
-  options: { replace?: boolean; sync?: boolean } = {},
-): Promise<void> {
-  signal.throwIfAborted();
-  const temporary = options.replace
-    ? join(dirname(path), `.${randomUUID()}.tmp`)
-    : undefined;
-  const file = await open(temporary ?? path, "wx", 0o600);
-  try {
-    try {
-      await file.chmod(0o600);
-      await file.writeFile(content, { encoding: "utf8", signal });
-      if (options.sync) await file.sync();
-    } finally {
-      await file.close();
-    }
-    if (temporary) {
-      signal.throwIfAborted();
-      await rename(temporary, path);
-    }
-  } catch (error) {
-    if (temporary) await rm(temporary, { force: true }).catch(() => undefined);
-    throw error;
-  }
-}
 
 export async function resolveSecurityPolicyTarget(
   repository: string,
@@ -819,9 +793,11 @@ async function runStages(
   const { target, outputDir, signal } = options;
   const directory = pinned ?? outputDir;
   const { previousContent, inheritedPolicySha256 } = options.snapshot;
-  const write = (path: string, content: string) =>
-    writePolicyArtifact(join(directory, basename(path)), content, signal);
-  await write(ORIGINAL_NAME, previousContent ?? "");
+  const create = (path: string, content: string) =>
+    writePrivateFile(join(directory, basename(path)), content, "create", {
+      signal,
+    });
+  await create(ORIGINAL_NAME, previousContent ?? "");
   const specificationPath = join(outputDir, "project-spec.md");
   const threatModelPath = join(outputDir, "threatmodel.md");
   const draftPath = join(outputDir, "SECURITY.md");
@@ -883,7 +859,7 @@ async function runStages(
       "Use the provided policy guidance, listed policies, and relevant ownership or deployment documents. Follow supporting code only to explain an in-scope boundary. Distinguish production and privileged workflows from tests and examples. Do not enumerate final threats or assign severity yet.",
       `Return every owner question whose answer materially changes exposure, scope, or security policy. The host asks them in groups of at most ${OWNER_QUESTION_BATCH_SIZE}. Do not ask the user to restate facts available in source.`,
     ].join("\n"),
-    ({ markdown }) => write(specificationPath, markdown),
+    ({ markdown }) => create(specificationPath, markdown),
   );
   const answers: { questions: string[]; answer: string }[] = [];
   const answerQuestions = options.answerQuestions;
@@ -935,7 +911,8 @@ async function runStages(
     threatModel: retainedThreatModel,
     reviewNotes: [] as string[],
   };
-  const saveBundledModel = async () => {
+  const saveModelDocument = async () => {
+    if (!pinned) return writeThreatModel(outputDir, options);
     const { renderThreatModel } = await contractHelper();
     const content: string = renderThreatModel({
       threatModel: manifest.threatModel,
@@ -952,44 +929,23 @@ async function runStages(
     const entry = await lstat(path).catch(nullIfMissingFile);
     if (entry && !entry.isFile())
       throw new Error("threatmodel.md: expected a regular non-symlink file");
-    await writePolicyArtifact(path, content, signal, {
-      replace: true,
-      sync: true,
-    });
+    await writePrivateFile(path, content, "sync-and-replace", { signal });
   };
   const saveCheckpoint = async (): Promise<string | null> => {
     if (verify) await verify();
-    await writePolicyArtifact(
-      join(directory, MANIFEST_NAME),
-      `${JSON.stringify(manifest, null, 2)}\n`,
+    const json = `${JSON.stringify(manifest, null, 2)}\n`;
+    await writePrivateFile(join(directory, MANIFEST_NAME), json, "replace", {
       signal,
-      { replace: true },
-    );
+    });
     if (verify) await verify();
-    let warning: string | undefined;
-    try {
-      if (pinned) {
-        await saveBundledModel();
-      } else {
-        warning = await writeThreatModel(outputDir, {
-          pluginRoot: options.pluginRoot,
-          pythonPath: options.pythonPath,
-          protectedRoot: options.protectedRoot,
-          signal,
-        });
-      }
-    } catch (error) {
+    const warning = await saveModelDocument().catch((error) => {
       signal.throwIfAborted();
-      const reason = error instanceof Error ? error.message : String(error);
-      warning = pinned
+      const reason = errorMessage(error);
+      return pinned
         ? `Automatic threat model save failed: ${reason}. Saved canonical content can be exported with \`codex-security export <result-dir> --artifact threat-model\`.`
         : `Could not save threatmodel.md; the retained threat model remains exportable: ${reason}`;
-    }
-    if (warning) {
-      try {
-        options.onWarning?.(warning);
-      } catch {}
-    }
+    });
+    if (warning) notify(() => options.onWarning?.(warning));
     signal.throwIfAborted();
     return warning ? null : threatModelPath;
   };
@@ -1026,7 +982,7 @@ async function runStages(
       "Preserve useful existing guidance, private-reporting instructions, and confirmed owner decisions. Write concise, source-backed scope, trust boundaries, named security invariants, reportability and severity context, owner-confirmed exclusions, limitations, and open decisions. Do not copy the full threat model, exploit narratives, or private artifact paths into SECURITY.md.",
       "Mark new or changed policy decisions as requiring owner review. Never turn an assumption or missing evidence into permission to suppress findings. List new exclusions, accepted risks, severity changes, and material unanswered questions in reviewNotes.",
     ].join("\n"),
-    ({ markdown }) => write(draftPath, markdown),
+    ({ markdown }) => create(draftPath, markdown),
   );
   const reviewNotes = [
     ...new Set([

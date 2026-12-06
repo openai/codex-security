@@ -115,6 +115,7 @@ const distModules = [
   "external-findings-publish",
   "stored-finding-projection",
   "stored-findings-publication",
+  "private-file",
   "private-finding-import",
   "external-import-contract",
   "external-import-models",
