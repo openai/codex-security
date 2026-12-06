@@ -131,10 +131,16 @@ async function activityDatabase(
     if (write) await mkdir(directory, { mode: 0o700, recursive: true });
     if (!(await lstat(directory)).isDirectory()) return;
     const path = join(directory, "observations.sqlite3");
-    const metadata = await lstat(path).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-    });
-    if (metadata ? !metadata.isFile() || metadata.nlink !== 1 : !write) return;
+    // SQLite opens its journal and WAL neighbors by filename as well.
+    for (const suffix of ["", "-journal", "-wal", "-shm"]) {
+      const metadata = await lstat(path + suffix).catch(
+        (error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+        },
+      );
+      if (!metadata && !suffix && !write) return;
+      if (metadata && (!metadata.isFile() || metadata.nlink !== 1)) return;
+    }
     const db = sqliteDatabaseOpener(write ? "read-write" : "read-existing")(
       path,
     );
