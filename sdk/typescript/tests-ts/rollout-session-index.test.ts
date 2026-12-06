@@ -233,23 +233,23 @@ test("a delayed export cannot publish into a replacement scan directory", async 
   await writing.promise;
   try {
     await rename(scanDir, join(root, "archive"));
-    await mkdir(join(scanDir, "artifacts", "rollout-sessions"), {
-      recursive: true,
-      mode: 0o700,
+    await mkdir(scanDir, { mode: 0o700 });
+    await writeRolloutSessionIndex({
+      ...options,
+      scanId: "replacement",
+      sessions: [],
+      // Publish immediately if the replacement directory has its own lock.
+      signal: AbortSignal.abort(),
     });
-    await writeFile(
-      join(scanDir, "artifacts", "rollout-sessions", "index.json"),
-      "replacement",
-    );
   } finally {
     resume.resolve();
   }
   await expect(old).rejects.toThrow("changed before rollout publication");
   const directory = join(scanDir, "artifacts", "rollout-sessions");
   expect(await readdir(directory)).toEqual(["index.json"]);
-  expect(await readFile(join(directory, "index.json"), "utf8")).toBe(
-    "replacement",
-  );
+  expect(await readRolloutSessionIndex(scanDir, "replacement")).toMatchObject({
+    sessions: [],
+  });
 });
 
 test("metadata retries and failed refreshes preserve published events and unrelated files", async () => {

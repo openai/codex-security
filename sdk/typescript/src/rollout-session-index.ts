@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import {
   lstat,
@@ -10,7 +10,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 import { CodexSecurityError } from "./errors.js";
 import {
@@ -178,7 +178,7 @@ export async function writeRolloutSessionIndex(options: {
   });
   if (!directory.isDirectory() || directory.ino === 0n)
     throw new CodexSecurityError("Cannot identify the scan output directory.");
-  const identity = `${directory.dev}:${directory.ino}`;
+  const identity = `${directory.dev}-${directory.ino}`;
   const root = await validatePreparedOutputDir(
     resolve(scanDir),
     undefined,
@@ -188,10 +188,9 @@ export async function writeRolloutSessionIndex(options: {
   // Resume and terminal callbacks can overlap across SDK processes.
   // An archive can rename the scan directory while its exporter is paused.
   const stateRoot = options.stateDirectory ?? tmpdir();
-  const writerKey = createHash("sha256").update(dirname(path)).digest("hex");
   const writerState = join(
     stateRoot,
-    `codex-rollout-writer-${process.getuid?.() ?? "user"}-${writerKey}`,
+    `codex-rollout-writer-${process.getuid?.() ?? "user"}-${identity}`,
   );
   await mkdir(writerState, { recursive: true, mode: 0o700 });
   // A canceled scan can still publish diagnostics when the writer is available.

@@ -11,7 +11,7 @@ import {
 // to address that directory after an archive, even when its old name is reused.
 const [, , expected, stage] = process.argv;
 const root = await lstat(".", { bigint: true });
-if (`${root.dev}:${root.ino}` !== expected)
+if (`${root.dev}-${root.ino}` !== expected)
   throw new Error(
     "The scan output directory changed before rollout publication.",
   );
