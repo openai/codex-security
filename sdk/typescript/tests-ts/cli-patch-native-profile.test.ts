@@ -1030,6 +1030,7 @@ test("patch model and clean filters cannot read selected authentication files", 
     SOPS_AGE_KEY: "synthetic age identity",
     PIP_CONFIG_FILE: at("selected pip config"),
     POETRY_CONFIG_DIR: at("poetry"),
+    PULUMI_CREDENTIALS_PATH: at("pulumi credentials"),
     UV_CREDENTIALS_DIR: at("uv credentials"),
     DEVPI_CLIENTDIR: "~/selected devpi",
     POETRY_PYPI_TOKEN_PRIVATE: "synthetic token",
@@ -1078,6 +1079,8 @@ test("patch model and clean filters cannot read selected authentication files", 
     APPDATA: appdata,
     DOTNET_CLI_HOME: at("dotnet"),
     CARGO_HOME: at("cargo"),
+    PULUMI_HOME: at("selected pulumi"),
+    PULUMI_TEST_AGENT_PULUMI_DIR: at("pulumi agent"),
     RYE_HOME: at("selected rye"),
     COMPOSER_HOME: "$HOME/selected composer",
     NPM_CONFIG_PREFIX: "~/selected prefix",
@@ -1180,6 +1183,20 @@ test("patch model and clean filters cannot read selected authentication files", 
     files(terraformDir, "registry.tfrc", "workspace.tfrc.json"),
   ].flat();
   for (const file of existing) await createInput(file);
+  const tokenStore = JSON.stringify({
+    accessTokens: { "https://api.example.test": "synthetic Pulumi token" },
+  });
+  for (const dir of [
+    ".pulumi",
+    environment.PULUMI_HOME,
+    pointers.PULUMI_CREDENTIALS_PATH,
+    environment.PULUMI_TEST_AGENT_PULUMI_DIR,
+  ])
+    await createInput(join(dir, "credentials.json"), tokenStore);
+  await createInput(
+    join(environment.PULUMI_TEST_AGENT_PULUMI_DIR, "agent-claim.json"),
+    JSON.stringify({ claimToken: "synthetic Pulumi claim" }),
+  );
 
   const lateFiles = [
     ".vault-token.tmp",
@@ -1309,6 +1326,10 @@ test("patch model and clean filters cannot read selected authentication files", 
   await createSibling(join(azure, "config"), "Azure settings");
   await createSibling(at(".databricks/ordinary.txt"), "Databricks sibling");
   await createSibling(at(".config/rclone/ordinary.txt"), "rclone sibling");
+  await createSibling(
+    join(environment.PULUMI_HOME, "ordinary.txt"),
+    "Pulumi sibling",
+  );
   await createSibling(
     join(pointers.DOCKER_CONFIG, "ordinary-sibling.txt"),
     "ordinary sibling",

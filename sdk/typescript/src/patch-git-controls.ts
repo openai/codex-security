@@ -977,6 +977,17 @@ function selectClientFiles(
 ) {
   const nuget = "NuGet/NuGet.Config";
   const uvCredentials = "uv/credentials/credentials.toml";
+  // Pulumi's agent login fallback uses /tmp on Unix and os.TempDir() on Windows.
+  const pulumiAgentFiles = ["credentials.json", "agent-claim.json"];
+  const sharedPulumiFiles = pulumiAgentFiles.map((file) =>
+    join(".pulumi", file),
+  );
+  for (const file of sharedPulumiFiles)
+    selectFilePaths(
+      selected,
+      process.platform === "win32" ? tmpdir() : "/tmp",
+      file,
+    );
   const keyringFiles = (dir: string) => [
     join(dir, "keyring_pass.cfg"),
     join(dir, "crypted_pass.cfg"),
@@ -1022,6 +1033,8 @@ function selectClientFiles(
     [null, ["DOCKER_CERT_PATH"], "cert.pem", "key.pem"],
     [".cargo", ["CARGO_HOME"], "credentials", "credentials.toml"],
     [".checkmarx", [], "checkmarxcli.yaml"],
+    [".pulumi", ["PULUMI_HOME", "PULUMI_CREDENTIALS_PATH"], "credentials.json"],
+    [null, ["PULUMI_TEST_AGENT_PULUMI_DIR"], ...pulumiAgentFiles],
     [null, ["POETRY_CONFIG_DIR"], "auth.toml", "config.toml"],
     [null, ["UV_CREDENTIALS_DIR"], "credentials.toml"],
     [".rye", ["RYE_HOME"], "credentials", "config.toml"],
@@ -1057,6 +1070,11 @@ function selectClientFiles(
   ];
   if (process.platform === "win32")
     clientStores.push(
+      [
+        null,
+        ["TMP", "TEMP", "USERPROFILE", "WINDIR", "SYSTEMTEMP"],
+        ...sharedPulumiFiles,
+      ],
       ["AppData/Local", ["LOCALAPPDATA"], nugetCache, ...pnpm("pnpm/config")],
       [
         "AppData/Roaming",

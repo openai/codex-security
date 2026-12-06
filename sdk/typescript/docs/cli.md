@@ -3168,6 +3168,10 @@ Terraform protection covers `TF_CLI_CONFIG_FILE`, `TERRAFORM_CONFIG`, the
 standard CLI configuration and login files, and existing `*.tfrc` and
 `*.tfrc.json` fragments in the user's Terraform configuration directory.
 Git delegates also run with Terraform's `TF_TOKEN_*` variables removed.
+For Pulumi, the rules cover `credentials.json` in `~/.pulumi` and in the
+directories selected by `PULUMI_HOME` and `PULUMI_CREDENTIALS_PATH`. They
+also cover the shared agent's `credentials.json` and `agent-claim.json` files
+in `/tmp/.pulumi` on Unix or `.pulumi` in the Windows temporary directory.
 For rclone, the rules cover `~/.config/rclone/rclone.conf`, `~/.rclone.conf`,
 and `rclone/rclone.conf` under `XDG_CONFIG_HOME` or Windows `APPDATA`.
 Set `RCLONE_CONFIG` to protect a custom path, including a portable config
@@ -3192,8 +3196,10 @@ The native sandbox applies these rules when it launches a command. Keep these
 credential files stable until active patch commands finish. For a Windows
 credential file that does not yet exist, use a path the native sandbox can
 represent with ordinary drive or UNC syntax.
-Other helpers, including shell commands and OS credential managers, can use
-storage outside those files. An operator Git configuration file can also
+For unlisted credential files, the caller's filesystem permissions determine
+what the patch model, filters and hooks can read. Helpers such as shell
+commands and OS credential managers can use additional stores. An operator
+Git configuration file can also
 select a `core.askPass` program to supply credentials to the HTTPS transport.
 A nonregular credential source such as a named pipe is handled the same way.
 When an operator configuration names one of these sources, a patch stops
