@@ -168,6 +168,17 @@ after logout completes.
 Scans and status checks expand a home-relative `CODEX_HOME` using the caller's
 `HOME` or `USERPROFILE` environment setting.
 
+On Windows, if your sandbox can write to your profile, provision a state
+directory outside its writable tree and every Git worktree. Only you and
+trusted administrators should be able to access its contents or replace it.
+New entries should inherit those permissions. Protect any credentials and
+reports left in the previous directory. Set the new path in each PowerShell
+session before using the CLI or SDK.
+
+```powershell
+$env:CODEX_SECURITY_STATE_DIR = (Resolve-Path -LiteralPath 'D:\Private\MyAccount\codex-security' -ErrorAction Stop).ProviderPath
+```
+
 If you use file-based ChatGPT credentials with both Codex and Codex Security,
 run `codex-security login` before your first scan or status check to give Codex
 Security its own session. An imported sign-in shares a single-use refresh token.
@@ -1456,23 +1467,6 @@ On Windows, the CLI creates `codex-home` inside its state directory using
 normal filesystem permissions. The state directory controls who can access
 stored credentials. Staged plugin files inherit permissions from their
 containing directory.
-
-If a sandbox can write to your profile, provision a private directory outside
-its writable tree and the scanned repository. Only you and trusted
-administrators should be able to access its contents or replace the directory.
-New entries should inherit those permissions.
-
-Set the provisioned path in each PowerShell session before using the CLI or SDK.
-
-```powershell
-$env:CODEX_SECURITY_STATE_DIR = (Resolve-Path -LiteralPath 'D:\Private\MyAccount\codex-security' -ErrorAction Stop).ProviderPath
-```
-
-If you also use Codex with file-based ChatGPT credentials, run
-`codex-security login` before your first scan or status check in the new
-state directory to create a separate session. See [Authentication](#authentication).
-Check the effective sign-in with `codex-security login status`. Protect any
-credentials and reports retained in the previous directory.
 
 ### Progress and cost
 
