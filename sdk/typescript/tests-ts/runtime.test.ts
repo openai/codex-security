@@ -1164,6 +1164,14 @@ for await (const line of createInterface({ input: process.stdin })) {
       cwd: root,
       args: server.args,
     });
+
+    // Only the SDK launchers remain in scripts after the source drops that directory.
+    await rm(join(selected, "scripts"), { recursive: true });
+    await install();
+    const marker = join(installedRoot, "runtime-marker");
+    await writeFile(marker, "retained");
+    await install();
+    expect(await readFile(marker, "utf8")).toBe("retained");
   });
 
   test("does not preserve a different marketplace when numeric identities collide", async () => {
@@ -1208,6 +1216,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     await expect(install("not JSON")).rejects.toThrow("valid JSON");
     for (const result of [
       { version: "1.2.3" },
+      { installedPath: "", version: "1.2.3" },
+      { installedPath: installedPath + "\0", version: "1.2.3" },
       { installedPath, version: "1.2.4" },
     ]) {
       await expect(install(JSON.stringify(result))).rejects.toThrow(

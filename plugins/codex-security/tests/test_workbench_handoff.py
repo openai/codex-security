@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sqlite3
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -20,6 +19,7 @@ from workbench_test_support import (
     scan_command,
     start_pending_scan,
     update_progress,
+    workbench_transaction,
 )
 
 
@@ -74,7 +74,7 @@ def test_racing_claims_and_confirmations_begin_one_standard_review(tmp_path):
             assert progress["phaseProgress"] == {"completed": 0, "total": 0, "unit": "checks"}
             assert progress["preflightProgress"] == {"completed": 0, "total": 0}
         reject("owned by another continuation", deliver, other, "--thread-id", "owner")
-        with sqlite3.connect(state / "workbench.sqlite3") as db:
+        with workbench_transaction(state) as db:
             db.execute("UPDATE scans SET target_inode=NULL WHERE id=?", (scan_id,))
         assert get_scan(state, scan_id)["scan"]["progress"]["phase"] == "preflight"
         contexts = [
@@ -108,7 +108,7 @@ def test_deep_handoff_leaves_preflight_progress_to_coordinator(tmp_path: Path) -
         "total": 0,
     }
 
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as other_writer:
+    with workbench_transaction(state_dir) as other_writer:
         other_writer.execute("BEGIN IMMEDIATE")
         model_progress = update_progress(
             state_dir,
@@ -137,7 +137,7 @@ def test_legacy_cleanup_reopens_a_delivered_scan_without_releasing_a_pending_cla
     token = new_claim(state, delivered)
     mark_handoff_delivered(state, delivered, token)
     replacement = new_claim(state, pending)
-    with sqlite3.connect(state / "workbench.sqlite3") as db:
+    with workbench_transaction(state) as db:
         db.execute("DELETE FROM schema_migrations WHERE version=18")
     changed = update_progress(state, delivered, "--phase", "discovery")["scan"]
     assert changed["progress"]["phase"] == "discovery"
@@ -161,7 +161,7 @@ def test_only_the_replacement_continuation_can_deliver_after_transfer(tmp_path, 
     assert attach(token, "first")["results"]["continuationThreadId"] == "first"
     if transfer == "expired":
         assert claim("--take-over-stale")["results"]["handoffClaimToken"] == token
-        with sqlite3.connect(state / "workbench.sqlite3") as db:
+        with workbench_transaction(state) as db:
             db.execute("UPDATE scans SET handoff_claimed_at='2000-01-01T00:00:00Z'")
         assert claim()["results"]["handoffClaimToken"] == token
         claimed = claim("--take-over-stale")["results"]

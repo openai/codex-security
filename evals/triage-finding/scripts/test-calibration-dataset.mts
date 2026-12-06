@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { binaryVerdict } from "../assertions/triage-io.mts";
 
 const filename = new URL(
   "../datasets/triage-calibration-seed.json",
@@ -37,9 +38,9 @@ for (const {
   assert.equal(case_family, "oss-vuln-fix-pair", case_id);
   assert.equal(variants.length, 2, case_id);
   const refs = [];
-  for (const [id, label, verdict] of [
-    ["vulnerable", "positive", "confirmed"],
-    ["fixed", "negative", "not_actionable"],
+  for (const [id, label] of [
+    ["vulnerable", "positive"],
+    ["fixed", "negative"],
   ]) {
     const name = case_id + "/" + id;
     const variant = variants.find(
@@ -47,7 +48,7 @@ for (const {
     );
     assert.ok(variant, name);
     assert.equal(variant.expected_binary_label, label, name);
-    assert.equal(variant.expected_verdict, verdict, name);
+    assert.equal(variant.expected_verdict, binaryVerdict(label), name);
     assert.match(variant.checkout_ref, /^[a-f0-9]{40}$/, name);
     refs.push(variant.checkout_ref);
     for (const set of variant.required_evidence_set_ids ?? []) {

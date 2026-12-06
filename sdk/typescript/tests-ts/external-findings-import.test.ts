@@ -3,7 +3,7 @@ import { setImmediate } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { access, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { expect, mock, spyOn, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
 import { readVendorFindings } from "../src/wiz-findings.js";
@@ -116,18 +116,16 @@ test(rotatedRepository, async () => {
   const file = join(link, "wiz.json");
   await writeFile(file, JSON.stringify([packageRecord]));
 
-  const reader = { ...(await import("../src/external-findings-read.js")) };
-  mock.module("../src/external-findings-read.js", () => ({
-    ...reader,
-    async readExternalFindings(
-      ...args: Parameters<typeof reader.readExternalFindings>
-    ) {
-      const parsed = await reader.readExternalFindings(...args);
+  const reader = await import("../src/external-findings-read.js");
+  const read = reader.readExternalFindings;
+  using _read = spyOn(reader, "readExternalFindings").mockImplementation(
+    async (...args) => {
+      const parsed = await read(...args);
       await unlink(link);
       await symlink(other, link, linkType);
       return parsed;
     },
-  }));
+  );
   await expect(
     prepareLocalExternalImport(
       file,

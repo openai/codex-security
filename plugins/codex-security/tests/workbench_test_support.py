@@ -16,7 +16,8 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from contextlib import nullcontext, redirect_stdout
+from collections.abc import Iterator
+from contextlib import closing, contextmanager, nullcontext, redirect_stdout
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
@@ -46,9 +47,14 @@ def scan_cost(
 
 BUDGET_COST = scan_cost("gpt-5.6-sol", input_tokens=1250, cached=200, output_tokens=30, usd=0.00625)
 
+FIXTURE_REPORT = "# Fixture report\n"
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "workbench_db.py"
 SNAPSHOT_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "snapshot_sqlite.py"
 PLUGIN_MANIFEST = Path(__file__).resolve().parents[1] / ".codex-plugin" / "plugin.json"
+
+
+# Workbench helpers are also imported by standalone Python fixtures.
+sys.path.insert(0, str(SCRIPT.parent))
 
 
 def load_script(name: str, *, module_name: str | None = None) -> ModuleType:
@@ -62,6 +68,17 @@ def load_script(name: str, *, module_name: str | None = None) -> ModuleType:
     return module
 
 
+@contextmanager
+def sqlite_transaction(database: Path) -> Iterator[sqlite3.Connection]:
+    """Commit or roll back changes before closing the fixture's connection."""
+    with closing(sqlite3.connect(database)) as connection, connection:
+        yield connection
+
+
+def workbench_transaction(state_dir: Path):
+    return sqlite_transaction(state_dir / "workbench.sqlite3")
+
+
 def retained_source_json(connection: sqlite3.Connection, scan_id: str) -> str | None:
     return connection.execute(
         "SELECT retained_source_digests_json FROM scans WHERE id = ?", (scan_id,)
@@ -70,7 +87,7 @@ def retained_source_json(connection: sqlite3.Connection, scan_id: str) -> str | 
 
 def read_review_state(state_dir: Path | sqlite3.Connection, scan_dir: Path) -> dict[str, Any]:
     """Reconstruct internal review state from the retained publication inputs."""
-    review = load_script("review_state")
+    import review_state as review
 
     manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
     summary = manifest["scan"]
@@ -82,12 +99,14 @@ def read_review_state(state_dir: Path | sqlite3.Connection, scan_dir: Path) -> d
         head = json.loads((scan_dir / "checkpoint-head.json").read_text())
         checkpoint = json.loads((scan_dir / "checkpoints" / head["checkpoint"]).read_text())
         return review.review_state({**summary, "reviewState": checkpoint["reviewState"]})
-    db = load_script("workbench_db")
-    saved = load_script("workbench_saved_results")
+    import workbench_db as db
+    import workbench_saved_results as saved
+    from finalize_scan_contract import _prepare_scan_finalization
+
     with (
         nullcontext(state_dir)
         if isinstance(state_dir, sqlite3.Connection)
-        else sqlite3.connect(state_dir / "workbench.sqlite3")
+        else workbench_transaction(state_dir)
     ) as connection:
         connection.row_factory = sqlite3.Row
         scan = connection.execute("SELECT * FROM scans WHERE id = ?", (summary["id"],)).fetchone()
@@ -122,19 +141,15 @@ def read_review_state(state_dir: Path | sqlite3.Connection, scan_dir: Path) -> d
     )
     assert documents is not None
     binding["status"] = summary["status"]
-    return (
-        load_script("finalize_scan_contract")
-        ._prepare_scan_finalization(
-            scan_dir,
-            expected_coverage_mode=db.expected_coverage_mode(scan),
-            completion_binding=binding,
-            draft_documents=documents,
-            recover_unsealed=True,
-            allow_missing_writeups=summary["status"] == "completed",
-            finding_scope=db.requested_finding_scope(scan) if scan["mode"] == "deep" else None,
-        )
-        .coverage
-    )
+    return _prepare_scan_finalization(
+        scan_dir,
+        expected_coverage_mode=db.expected_coverage_mode(scan),
+        completion_binding=binding,
+        draft_documents=documents,
+        recover_unsealed=True,
+        allow_missing_writeups=summary["status"] == "completed",
+        finding_scope=db.requested_finding_scope(scan) if scan["mode"] == "deep" else None,
+    ).coverage
 
 
 def source_plugin_version() -> str:
@@ -173,6 +188,14 @@ def select_checkpoint(output: Path, checkpoint: Path, *, mtime_ns: int | None = 
     if mtime_ns is not None:
         os.utime(head, ns=(mtime_ns, mtime_ns))
     return head
+
+
+def write_selected_checkpoint(
+    output: Path, payload: Any, *, mtime_ns: int | None = None, head_mtime_ns: int | None = None
+) -> Path:
+    checkpoint = write_checkpoint(output / "checkpoints", payload, mtime_ns=mtime_ns)
+    select_checkpoint(output, checkpoint, mtime_ns=head_mtime_ns)
+    return checkpoint
 
 
 def write_result_draft(path: Path, draft: dict, *, mtime_ns: int) -> None:
@@ -519,7 +542,7 @@ def seed_legacy_reducer(
     *input_worker_ids: str,
 ) -> None:
     """Recreate a pre-loop database row for tests of archived scan recovery."""
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as db:
+    with workbench_transaction(state_dir) as db:
         db.execute(
             """INSERT INTO deep_scan_workers
                (id, scan_id, kind, status, prompt_path, artifact_dir, created_at, updated_at)
@@ -539,7 +562,7 @@ def seed_legacy_reducer(
 def seal_legacy_reducer(
     state_dir: Path, scan_id: str, worker_id: str, result: str, new_count: int
 ) -> None:
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as db:
+    with workbench_transaction(state_dir) as db:
         db.execute(
             """UPDATE deep_scan_workers SET status = 'succeeded', result_manifest_path = ?,
                completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?""",
@@ -712,7 +735,7 @@ class PendingGeneration:
         return self.api["set_finding_remediation"](self.connection, self.args)["scan"]
 
     def assert_pending(self):
-        with sqlite3.connect(self.database) as reader:
+        with sqlite_transaction(self.database) as reader:
             assert reader.execute(
                 "SELECT state, version, patch_path FROM finding_remediation_attempts WHERE request_id = ?",
                 (self.args.request_id,),
@@ -903,7 +926,7 @@ def start_delivered_scan(
 ) -> dict[str, object]:
     """Prepare an unclaimed, delivered scan for tests outside handoff ownership."""
     scan = start_scan_command(state_dir, workspace_id, *args, environment=environment)["results"]
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         connection.execute(
             "UPDATE scans SET handoff_status = 'delivered' WHERE id = ?", (scan["scanId"],)
         )
@@ -1011,7 +1034,7 @@ def mark_deep_coordinator_succeeded(state_dir: Path, scan_id: str, scan_dir: Pat
     manifest = scan_dir / "artifacts" / "deep_discovery" / "coordinator-manifest.json"
     manifest.parent.mkdir(parents=True)
     manifest.write_text('{"status":"succeeded"}\n')
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         connection.execute(
             """
             UPDATE deep_scan_runs
@@ -1092,11 +1115,45 @@ def archive_finding(relative_path: str, identity_anchor: str = ARCHIVE_ANCHOR) -
 
 
 def write_completed_contract(
+    scan_dir: Path, scan_id: str, target: Path, *, write_report: bool = True, **options
+) -> dict:
+    documents = make_draft_contract(scan_dir, target, **options)
+    for name in ("findings", "coverage"):
+        documents[name] = {
+            "documentType": f"codex-security.{name}",
+            "schemaVersion": "1.0",
+            "scanId": scan_id,
+            **documents[name],
+        }
+    documents["manifest"] = {
+        "documentType": "codex-security.scan-manifest",
+        "schemaVersion": "1.0",
+        "scan": {
+            "id": scan_id,
+            "producer": {
+                "name": "codex-security-plugin",
+                "version": source_plugin_version(),
+            },
+            "status": "completed",
+            "startedAt": "2026-06-02T18:00:00Z",
+            "completedAt": "2026-06-02T18:09:00Z",
+            **documents["manifest"]["scan"],
+            "coverageRef": "coverage.json",
+            "findingsRef": "findings.json",
+        },
+    }
+    (scan_dir / "findings.json").write_text(json.dumps(documents["findings"]))
+    (scan_dir / "coverage.json").write_text(json.dumps(documents["coverage"]))
+    (scan_dir / "scan-manifest.json").write_text(json.dumps(documents["manifest"]))
+    if write_report:
+        (scan_dir / "report.md").write_text(FIXTURE_REPORT)
+    return documents
+
+
+def make_draft_contract(
     scan_dir: Path,
-    scan_id: str,
     target: Path,
     *,
-    write_report: bool = True,
     identity_anchor: str = ARCHIVE_ANCHOR,
     include_paths: list[str] | None = None,
     relative_path: str = "src/extract.py",
@@ -1126,50 +1183,23 @@ def write_completed_contract(
         target_contract["baseRevision"] = diff_base_revision
     if diff_head_revision is not None:
         target_contract["headRevision"] = diff_head_revision
-    findings = {
-        "documentType": "codex-security.findings",
-        "schemaVersion": "1.0",
-        "scanId": scan_id,
-        "findings": [archive_finding(relative_path, identity_anchor)],
-    }
-    coverage = {
-        "documentType": "codex-security.coverage",
-        "schemaVersion": "1.0",
-        "scanId": scan_id,
-        "mode": coverage_mode,
-        "inventoryStrategy": inventory_strategy,
-        "includePaths": include_paths,
-        "excludePaths": [],
-        "surfaces": [
-            review_surface("surface_archive_extraction", "Archive extraction", "reported")
-        ],
-        "explicitExclusions": [],
-        "deferred": [],
-    }
-    manifest = {
-        "documentType": "codex-security.scan-manifest",
-        "schemaVersion": "1.0",
-        "scan": {
-            "id": scan_id,
-            "producer": {
-                "name": "codex-security-plugin",
-                "version": source_plugin_version(),
+    surface = review_surface("surface_archive_extraction", "Archive extraction", "reported")
+    return {
+        "manifest": {
+            "scan": {
+                "target": target_contract,
+                "scope": {"includePaths": include_paths.copy(), "excludePaths": []},
             },
-            "status": "completed",
-            "startedAt": "2026-06-02T18:00:00Z",
-            "completedAt": "2026-06-02T18:09:00Z",
-            "target": target_contract,
-            "scope": {"includePaths": include_paths.copy(), "excludePaths": []},
-            "coverageRef": "coverage.json",
-            "findingsRef": "findings.json",
+        },
+        "findings": {"findings": [archive_finding(relative_path, identity_anchor)]},
+        "coverage": {
+            "mode": coverage_mode,
+            "inventoryStrategy": inventory_strategy,
+            "includePaths": include_paths,
+            "excludePaths": [],
+            **saved_coverage(surfaces=[surface]),
         },
     }
-    (scan_dir / "findings.json").write_text(json.dumps(findings))
-    (scan_dir / "coverage.json").write_text(json.dumps(coverage))
-    (scan_dir / "scan-manifest.json").write_text(json.dumps(manifest))
-    if write_report:
-        (scan_dir / "report.md").write_text("# Fixture report\n")
-    return {"manifest": manifest, "findings": findings, "coverage": coverage}
 
 
 class ScanFixtureTestCase(TestCase):

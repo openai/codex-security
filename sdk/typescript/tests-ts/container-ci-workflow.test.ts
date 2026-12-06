@@ -20,7 +20,7 @@ test("shares one container matrix in automatic CI", () => {
   ).toEqual([ci.jobs["container-validate"]!]);
   expect(ci.jobs["container-validate"]).toMatchObject({
     needs: ["classify-changes", "static-checks"],
-    if: "needs.classify-changes.outputs.container-required == 'true'",
+    if: "fromJSON(needs.classify-changes.outputs.required).container-validate",
     uses: "./.github/workflows/container-validate.yml",
   });
   expect(container.jobs["container"]).toMatchObject({

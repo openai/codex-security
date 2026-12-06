@@ -89,7 +89,7 @@ def registration(workbench_api, tmp_path, monkeypatch):
         return start(db, args, headless_standard=headless)
 
     with closing(workbench_api["connect"]()) as db:
-        yield state, source, db, register, start.__globals__
+        yield state, source, db, register, workbench_api
 
 
 def test_headless_scan_delivers_one_claim_per_owning_thread(tmp_path):

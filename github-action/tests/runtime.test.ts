@@ -10,8 +10,8 @@ import { runProcess } from '../src/process.ts';
 import { testDirectory, preserveEnvironment } from './fixtures.ts';
 
 test('tool discovery preserves the selected PATH launcher spelling', async (t) => {
-  const root = await testDirectory(t);
   preserveEnvironment(t);
+  const root = await testDirectory(t);
   const bin = join(root, 'custom-tools');
   await mkdir(bin);
   const npm = join(root, 'npm-cli.js');
@@ -40,9 +40,9 @@ test('tool discovery preserves the selected PATH launcher spelling', async (t) =
 });
 
 test('runtime installation accepts npm shell shims and uses the Action Node executable', async (t) => {
+  preserveEnvironment(t);
   const root = await testDirectory(t);
   const python = await resolveTool('python3');
-  preserveEnvironment(t);
   const bin = join(root, 'tools');
   const repository = join(root, 'checkout');
   await mkdir(repository);

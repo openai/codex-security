@@ -107,6 +107,13 @@ const tagError = "tag must still point to the verified commit";
 const assetError = "asset must match the verified npm artifact";
 const existingError = "Unable to resolve the existing GitHub Release";
 const preload = new URL("./fixtures/gh-release-publisher.mjs", import.meta.url);
+const tagPreload = new URL("./fixtures/release-tag-api.mjs", import.meta.url);
+const resolverPath =
+  ".github/actions/revalidate-release-tag/resolve-release-tag.cjs";
+const resolver = readFileSync(
+  new URL("../../../" + resolverPath, import.meta.url),
+  "utf8",
+);
 const history = createTemporaryDirectoriesSync(true);
 afterAll(history.cleanup);
 function createHistory() {
@@ -119,6 +126,7 @@ function createHistory() {
     return git(checkout, "rev-parse", "HEAD");
   };
   const legacy = commit();
+  writeSource(checkout, resolverPath, resolver);
   writeSource(checkout, ".github/release.yml", "changelog: {}");
   const current = commit();
   const header = "<!-- release-version: 0.1.2 -->\n";
@@ -343,6 +351,8 @@ async function runTagStep(
   } = {},
 ) {
   const root = directories.create("release wait '-");
+  const { checkout, current } = (commits ??= createHistory());
+  if (script !== cut) writeSource(root, resolverPath, resolver);
   const base = "repos/" + releaseRepository;
   const run = { ...runFields, ...fields };
   const responses = (body: object) =>
@@ -367,18 +377,11 @@ ${jqSetup}
 sleep() { echo "$1" >> waits; RESPONSES=$AFTER; }
 gh() {
   local endpoint=$2
-  local base=repos/$GITHUB_REPOSITORY
   if [[ "$1 $2 $3" == "api --method POST" ]]; then
     echo "$4" >> writes
     shift 4
     for field do [[ "$field" == *=* ]] && echo "$field" >> writes; done
     return 0
-  fi
-  if [[ "$1 $2" == "api --include" && "$3" == "$base/git/ref/tags/$RELEASE_TAG" ]]; then
-    if [[ -n "$LOOKUP_FAILURE" ]]; then echo "$LOOKUP_FAILURE"; return 1; fi
-    printf 'HTTP/2.0 200 OK\\r\\n\\r\\n'
-    jq -r --arg key "$3" '.[$key]' <<< "$RESPONSES"
-    return
   fi
   if [[ "$1 $2" == "run list" ]]; then
     [[ " $* " == *" --commit $RELEASE_SHA "* && " $* " == *" --workflow node-release.yml "* ]] || return 64
@@ -394,6 +397,11 @@ ${script}`,
     {
       GITHUB_REPOSITORY: releaseRepository,
       GITHUB_SHA: trigger,
+      GIT_DIR: join(checkout, ".git"),
+      GITHUB_WORKFLOW_SHA: current,
+      GITHUB_ACTION_PATH: join(root, ".github/actions/revalidate-release-tag"),
+      RUNNER_TEMP: root,
+      NODE_OPTIONS: `--import=${tagPreload}`,
       RELEASE_SHA: releaseCommit,
       RELEASE_TAG: releaseTag,
       LOOKUP_FAILURE: lookupFailure,
@@ -1282,10 +1290,9 @@ ${script}`,
   });
 
   test("creates a missing tag at the successful CI commit", async () => {
-    const result = await runTagStep(cut, {
-      lookupFailure: 'HTTP/2.0 404 Not Found\r\n\r\n{"status":"404"}',
-    });
+    const result = await runTagStep(cut, { tag: null });
     expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).not.toContain("lookup refused");
     expect(result.writes.sort()).toEqual([
       "ref=refs/tags/npm-v0.1.2",
       "repos/openai/codex-security/git/refs",
@@ -1302,6 +1309,7 @@ ${script}`,
     const result = await runTagStep(cut, { lookupFailure });
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("Unable to query release tag");
+    expect(result.stderr).toContain("lookup refused");
     expect(result.writes).toEqual([]);
   });
 
@@ -1670,7 +1678,7 @@ node() {
     [{ tag: null }, "require an existing stable"],
     [
       { tag: annotated, peeled: { type: "blob", sha: releaseCommit } },
-      "tag pointing to a commit",
+      "does not identify a valid commit",
     ],
     [{ runId: "01" }, "No successful protected npm release"],
     [
@@ -1718,7 +1726,10 @@ node() {
     [{ existingStatus: 401 }, existingError],
     [{ existingStatus: "malformed" }, existingError],
     [{ existingStatus: "network" }, existingError],
-    [{ existingStatus: 404, tagType: "missing" }, tagError],
+    [
+      { existingStatus: 404, tagType: "missing" },
+      "Unable to query release tag",
+    ],
     [{ existingStatus: 404, moveTag: "generate" }, tagError],
     [
       {
@@ -1781,6 +1792,7 @@ node() {
     signingJob = combinedJob as ReturnType<typeof job> | null,
     signingCommit = releaseCommit,
     metadata = publishedMetadata,
+    audit = signedAudit as object,
     expired = false,
   } = {}) {
     const cwd = releaseWorkspace();
@@ -1815,6 +1827,7 @@ gh() {
     return
   fi
   [[ "$1" == api ]] || return 64
+  echo "$2" >> queries
   case "$2" in
     "$runs/${releaseRun}/attempts/3/jobs?per_page=100")
       [[ -n "$SIGNING_JOBS" ]] || return 68
@@ -1837,7 +1850,7 @@ ${verify}`,
         RELEASE_RUN_ID: resolvedRun,
         ARCHIVE: archive.toString(),
         EXPIRED: String(expired),
-        AUDIT: JSON.stringify(signedAudit),
+        AUDIT: JSON.stringify(audit),
         METADATA: JSON.stringify(metadata),
         SIGNING_JOBS: signingJob ? JSON.stringify({ jobs: [signingJob] }) : "",
         RESOLVED_JOBS: JSON.stringify({ jobs: [resolvedJob] }),
@@ -1851,8 +1864,25 @@ ${verify}`,
       },
       { cwd, timeout: releaseWorkflowTimeout },
     );
-    return { ...result, outputs: lines(join(cwd, "outputs")) };
+    return {
+      ...result,
+      outputs: lines(join(cwd, "outputs")),
+      queries: lines(join(cwd, "queries")),
+    };
   }
+
+  test("rejects an invalid npm audit before looking up recovery jobs", async () => {
+    const result = await verifyReleaseArtifact({
+      resolvedRun: recoveryRun,
+      audit: {},
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      "npm registry signatures and attestations must verify",
+    );
+    expect(result.queries).toEqual([]);
+    expect(result.outputs).toEqual([]);
+  });
 
   test.each([
     ["failed-jobs-only rerun of a successful signer", {}, true],

@@ -24,6 +24,7 @@ from workbench_test_support import (
     write_completed_contract,
     write_draft_checkpoint,
     write_result_draft,
+    write_selected_checkpoint,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -43,8 +44,7 @@ def worker(root: Path, name: str, draft: dict, *, accepted=False):
 
 
 def selected_checkpoint(output, draft):
-    checkpoint = write_checkpoint(output / "checkpoints", draft, mtime_ns=300)
-    select_checkpoint(output, checkpoint, mtime_ns=400)
+    write_selected_checkpoint(output, draft, mtime_ns=300, head_mtime_ns=400)
 
 
 def publication_binding(scan_id, *, status="interrupted"):
@@ -250,8 +250,7 @@ def test_finding_only_reducer_preserves_earlier_partial_root_coverage(tmp_path):
     earlier = saved_draft(scan_id, surfaces=[surface])
     earlier["coverage"]["openQuestions"] = [question]
     for observed, draft in [(100_000, earlier), (200_000, saved_draft(scan_id))]:
-        checkpoint = write_checkpoint(tmp_path / "checkpoints", draft)
-        select_checkpoint(tmp_path, checkpoint, mtime_ns=observed)
+        write_selected_checkpoint(tmp_path, draft, head_mtime_ns=observed)
         saved._capture_saved_source(tmp_path, "checkpoint-head.json", scan_id)
 
     finding = archive_finding("src/extract.py")
@@ -692,8 +691,7 @@ def test_parent_link_follows_replaced_anonymous_surface(tmp_path, repair_only):
         ],
         closures=[] if repair_only else [{"id": "review", "reason": "Worker review completed."}],
     )
-    checkpoint = write_checkpoint(output / "checkpoints", replacement, mtime_ns=300)
-    select_checkpoint(output, checkpoint, mtime_ns=400)
+    write_selected_checkpoint(output, replacement, mtime_ns=300, head_mtime_ns=400)
     originals = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
     frozen = None
     for _ in range(2):
@@ -1124,8 +1122,7 @@ def selected_worker(root, accepted, historical=None):
     output = Path(source["artifact_dir"])
     if historical is not None:
         write_checkpoint(output / "checkpoints", historical, mtime_ns=100)
-    selected = write_checkpoint(output / "checkpoints", accepted, mtime_ns=200)
-    select_checkpoint(output, selected, mtime_ns=250)
+    write_selected_checkpoint(output, accepted, mtime_ns=200, head_mtime_ns=250)
     os.utime(output / "result.json", ns=(300, 300))
     return source, output
 

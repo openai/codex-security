@@ -105,7 +105,6 @@ const {
     resolveDir: path.join(pluginRoot, "mcp-app"),
   },
   define: { "import.meta.url": JSON.stringify(bundledMcpServerUrl) },
-  loader: { ".md": "text" },
 })) as FixtureRuntime;
 export async function writeReceipt(
   root: string,
