@@ -1,164 +1,11 @@
-import {
-  CodexSecurity,
-  importGitHubCodeScanningAlerts,
-  importGitHubAdvisories,
-  normalizeGitHubAdvisories,
-  normalizeGitHubCodeScanningAlerts,
-  prepareExternalPublication,
-  prepareLocalExternalImport,
-  prepareNormalizedLocalImport,
-  listLocalExternalFindings,
-  type NormalizedLocalImportOptions,
-  type StoredExternalFinding,
-  normalizeSnykFindingsExport,
-  normalizeTrivyFindings,
-  prepareNormalizedExternalPublication,
-  type ExternalFindings,
-  type FindingImportRequest,
-  type ExternalPublicationOptions,
-  type NormalizedExternalPublicationOptions,
-  type ExternalPublicationResult,
-  DiffTarget,
-  classifySeverity,
-  classifyScanSeverity,
-  classifyScanDirectorySeverity,
-  deduplicateScan,
-  deduplicateRecords,
-  runHostedScan,
-  type HostedScanInput,
-  type HostedScanOptions,
-  type HostedScanResult,
-  type ScanExecutor,
-  type DeduplicateRecordsInput,
-  type DeduplicateRecordsResult,
-  type DeduplicationReviewRequest,
-  type DeduplicationReviewRunner,
-  estimateScanCost,
-  loadProjectConfig,
-  matchScanFindings,
-  planComponents,
-  publishScanToCustom,
-  publishScan,
-  runComponentScans,
-  resolveProjectConfig,
-  suggestOwners,
-  type OwnerFinding,
-  type OwnerSuggestion,
-  type ComponentScanOptions,
-  type DeduplicateScanResult,
-  type CustomPublicationResult,
-  type Finding,
-  type PatchOptions,
-  type PatchResult,
-  type ProjectConfigInput,
-  type SeverityClassification,
-  type ScanSeverityClassification,
-  type ScanCost,
-  type ScanComparisonInput,
-  type ScanComparisonOptions,
-  type ScanComparisonResult,
-  type ScanOptions,
-  type ScanProgress,
-  type ScanWorkerEvent,
-  type ScanResult,
-  type ScanSettings,
-  type ValidationOptions,
-  type ValidationResult,
-} from "@openai/codex-security";
-import {
-  OpenAiFindingEmbedder,
-  SqliteFindingsStore,
-} from "@openai/codex-security/server";
+import * as sdk from "@openai/codex-security";
+import * as server from "@openai/codex-security/server";
+export { sdk, server };
 
-export async function classify(
-  findings: Finding[],
-  scanId: string,
-  scanDirectory: string,
-  signal: AbortSignal,
-): Promise<SeverityClassification> {
-  const classification = await classifySeverity(findings, {
-    rubricPath: "policy.md",
-    knowledgeBasePaths: ["context.md"],
-    reasoningEffort: "high",
-    signal,
-  });
-  const saved: ScanSeverityClassification = await classifyScanSeverity(scanId, {
-    signal,
-  });
-  await classifyScanDirectorySeverity(scanDirectory, {
-    expectedScanId: saved.scanId,
-    reprocess: true,
-    findingIds: findings.map(({ findingId }) => findingId),
-    signal,
-  });
-  await publishScan(scanDirectory, {
-    destination: "linear",
-    teamId: "example-team",
-    classification,
-    findingIds: classification.assessments.map(({ findingId }) => findingId),
-    dryRun: true,
-    signal,
-  });
-  return classification;
-}
-
-export function findingsStorage(getApiKey: () => Promise<string>) {
-  return {
-    store: new SqliteFindingsStore(),
-    embeddings: new OpenAiFindingEmbedder(
-      getApiKey,
-      fetch,
-      process.env["CODEX_SECURITY_EMBEDDINGS_URL"] || undefined,
-    ),
-  };
-}
-
-export async function publishCustom(
-  scanDir: string,
-  signal: AbortSignal,
-): Promise<CustomPublicationResult> {
-  return await publishScanToCustom(scanDir, {
-    workflowId: "example-workflow",
-    findingsUrl: "http://127.0.0.1:3000",
-    signal,
-  });
-}
-
-export async function dedupe(
-  scanId: string,
-  signal: AbortSignal,
-): Promise<DeduplicateScanResult> {
-  return await deduplicateScan(scanId, {
-    workflowId: "example-workflow",
-    findingsUrl: "http://127.0.0.1:3000",
-    allRepositories: true,
-    signal,
-  });
-}
-
-const options: ScanOptions = {
-  workflowId: "example-workflow",
-  target: DiffTarget.refs({ base: "HEAD~1" }),
-  onProgress(progress: ScanProgress) {
-    progress.filesCompleted satisfies number;
-  },
-  onWorkerEvent(event: ScanWorkerEvent) {
-    event.kind satisfies "observed";
-    event.worker satisfies number;
-  },
-};
-
-export async function scan(repository: string): Promise<ScanResult> {
-  const client = new CodexSecurity();
-  try {
-    return await client.run(repository, options);
-  } finally {
-    await client.close();
-  }
-}
-
-export function configuredScanOptions(
-  input: ProjectConfigInput = {
+// The smoke runner imports this consumer after compiling it with NodeNext.
+// These examples check the installed declaration files.
+export async function scan(repository: string, file: string) {
+  const input: sdk.ProjectConfigInput = {
     scan: {
       mode: "deep",
       scope: { paths: ["src"] },
@@ -166,63 +13,61 @@ export function configuredScanOptions(
     },
     limits: { max_cost_usd_per_scan: 5 },
     policy: { fail_on_severity: "high" },
-  },
-): ScanSettings {
-  return resolveProjectConfig(input).options;
-}
-
-export async function scanFromFile(repository: string, file: string) {
-  const { config, options } = await loadProjectConfig(file);
-  await using client = new CodexSecurity(config);
-  const result = await client.run(repository, {
+  };
+  sdk.resolveProjectConfig(input).options satisfies sdk.ScanSettings;
+  const { config, options } = await sdk.loadProjectConfig(file);
+  await using client = new sdk.CodexSecurity(config);
+  const selected: sdk.ScanOptions = {
     ...options,
     postScanPromptFile: "follow-up.md",
-  });
-  return {
-    result,
-    failed:
-      options.failureSeverity !== undefined &&
-      result.hasFindingsAtOrAbove(options.failureSeverity),
+    workflowId: "workflow",
+    target: sdk.DiffTarget.refs({ base: "HEAD~1" }),
+    onProgress(progress: sdk.ScanProgress) {
+      progress.filesCompleted satisfies number;
+    },
+    onWorkerEvent(event: sdk.ScanWorkerEvent) {
+      event.kind satisfies "observed";
+      event.worker satisfies number;
+    },
   };
-}
-
-export const cost: ScanCost | null = estimateScanCost("gpt-5.6-sol", {
-  input_tokens: 10,
-  output_tokens: 2,
-});
-
-interface ImportedFinding {
-  id: string;
-  title: string;
-  location: { file: string; line: number };
-}
-
-export async function validate(
-  repositoryPath: string,
-  finding: Finding | ImportedFinding,
-): Promise<ValidationResult> {
-  await using client = new CodexSecurity();
-  const options: ValidationOptions = {
-    repositoryPath,
-    finding,
+  const result: sdk.ScanResult = await client.run(repository, selected);
+  if (options.failureSeverity)
+    result.hasFindingsAtOrAbove(options.failureSeverity) satisfies boolean;
+  sdk.estimateScanCost("gpt-5.6-sol", {
+    input_tokens: 10,
+    output_tokens: 2,
+  }) satisfies sdk.ScanCost | null;
+  const { components } = await sdk.planComponents(repository);
+  const plan: sdk.ComponentScanOptions = {
+    repository,
+    components,
+    outputDir: "results",
   };
-  return await client.validate(options);
+  await sdk.runComponentScans(plan);
+  // @ts-expect-error The model client is internal.
+  sdk.planComponents(repository, { codex: {} });
+  // @ts-expect-error The constructor accepting dependencies is internal.
+  new sdk.CodexSecurity({}, undefined as never, undefined as never);
 }
 
-export async function patch(
+export async function remediate(
   repositoryPath: string,
-  finding: Finding | ImportedFinding,
-): Promise<PatchResult> {
-  await using client = new CodexSecurity();
-  const options: PatchOptions = {
+  finding:
+    | sdk.Finding
+    | { id: string; title: string; location: { file: string; line: number } },
+) {
+  await using client = new sdk.CodexSecurity();
+  const options: sdk.ValidationOptions = { repositoryPath, finding };
+  client.validate(options) satisfies Promise<sdk.ValidationResult>;
+  const patch: sdk.PatchOptions = {
     repositoryPath,
     finding,
     model: "gpt-5.6-sol",
     reasoningEffort: "high",
   };
-  const result = await client.patch(options);
+  const result: sdk.PatchResult = await client.patch(patch);
   result.changedFiles satisfies readonly string[];
-  // @ts-expect-error Patch results expose changed files as immutable metadata.
+  // @ts-expect-error Published patch metadata is immutable.
   result.changedFiles.push("unexpected.ts");
   switch (result.status) {
     case "verified":
@@ -236,161 +81,181 @@ export async function patch(
     default:
       result satisfies never;
   }
-  return result;
 }
 
-// @ts-expect-error The dependency-injection constructor is internal.
-new CodexSecurity({}, undefined as never, undefined as never);
-
-const comparisonInput: ScanComparisonInput = {
-  before: [],
-  after: [],
-  knownFindingGroups: [["finding-a", "finding-b"]],
-};
-const comparisonOptions: ScanComparisonOptions = {
-  environment: { CODEX_SECURITY_STATE_DIR: "." },
-  model: "synthetic-model",
-  reasoningEffort: "max",
-  signal: new AbortController().signal,
-  workingDirectory: ".",
-  onProgress: ({ phase }) => {
-    void phase;
-  },
-};
-const comparisonResult: Promise<ScanComparisonResult> = matchScanFindings(
-  comparisonInput,
-  comparisonOptions,
-);
-void comparisonResult;
-
-// @ts-expect-error Historical matching policy is internal.
-matchScanFindings(comparisonInput, { allowHistoricalUncertainty: true });
-const codex = {
-  startThread: () => ({ run: async () => ({ finalResponse: "{}" }) }),
-};
-// @ts-expect-error Codex injection is internal.
-matchScanFindings(comparisonInput, { codex });
-
-export async function scanComponents(repository: string, outputDir: string) {
-  const plan = await planComponents(repository);
-  const options: ComponentScanOptions = {
-    repository,
-    outputDir,
-    components: plan.components,
-  };
-  return await runComponentScans(options);
-}
-
-// @ts-expect-error The model client is an internal test dependency.
-planComponents("synthetic-repository", { codex: {} });
-
-export async function dedupeRecords(
-  input: DeduplicateRecordsInput,
-  execute: (
-    request: DeduplicationReviewRequest,
-    signal?: AbortSignal,
-  ) => Promise<unknown>,
+export async function classify(
+  findings: sdk.Finding[],
+  dir: string,
+  scanId: string,
   signal: AbortSignal,
-): Promise<DeduplicateRecordsResult> {
-  const reviewRunner: DeduplicationReviewRunner = {
-    run(request, options) {
-      return execute(request, options?.signal);
-    },
-  };
-  return await deduplicateRecords(input, { reviewRunner, signal });
-}
-
-export async function externalPublication(
-  file: string,
-  input: ExternalFindings,
-  options: ExternalPublicationOptions,
-): Promise<ExternalPublicationResult> {
-  const fromFile = await prepareExternalPublication(file, options);
-  fromFile.preview.requests[0]?.source.provider satisfies
-    FindingImportRequest["source"]["provider"] | undefined;
-  const prepared = await prepareNormalizedExternalPublication(input, {
-    ...options,
-    provider: fromFile.preview.source.provider,
-  });
-  return prepared.publish();
-}
-
-export async function publishGitHubAlerts(): Promise<ExternalPublicationResult> {
-  const imported = await importGitHubCodeScanningAlerts({
-    repository: "example/project",
-  });
-  const prepared = await prepareNormalizedExternalPublication(
-    normalizeGitHubCodeScanningAlerts(imported),
+) {
+  const classification: sdk.SeverityClassification = await sdk.classifySeverity(
+    findings,
     {
-      provider: "github",
-      sourceKey: "github.com/example/project/code-scanning",
-      repository: "https://github.com/example/project",
+      rubricPath: "policy.md",
+      knowledgeBasePaths: ["context.md"],
+      reasoningEffort: "high",
+      signal,
     },
   );
-  return prepared.publish();
+  const saved: sdk.ScanSeverityClassification = await sdk.classifyScanSeverity(
+    scanId,
+    { signal },
+  );
+  await sdk.classifyScanDirectorySeverity(dir, {
+    expectedScanId: saved.scanId,
+    reprocess: true,
+    findingIds: findings.map((f) => f.findingId),
+    signal,
+  });
+  await sdk.publishScan(dir, {
+    destination: "linear",
+    teamId: "team",
+    classification,
+    findingIds: classification.assessments.map((a) => a.findingId),
+    dryRun: true,
+    signal,
+  });
+  const target = {
+    workflowId: "workflow",
+    findingsUrl: "http://127.0.0.1:3000",
+    signal,
+  };
+  sdk.publishScanToCustom(
+    dir,
+    target,
+  ) satisfies Promise<sdk.CustomPublicationResult>;
+  sdk.deduplicateScan(scanId, {
+    ...target,
+    allRepositories: true,
+  }) satisfies Promise<sdk.DeduplicateScanResult>;
 }
 
-export async function publishGitHubAdvisories(): Promise<ExternalPublicationResult> {
-  const imported = await importGitHubAdvisories({
-    repository: "example/project",
+export function compare(
+  input: sdk.DeduplicateRecordsInput,
+  signal: AbortSignal,
+) {
+  const pair: sdk.ScanComparisonInput = {
+    before: [],
+    after: [],
+    knownFindingGroups: [["a", "b"]],
+  };
+  const options: sdk.ScanComparisonOptions = {
+    environment: { CODEX_SECURITY_STATE_DIR: "." },
+    model: "test",
+    reasoningEffort: "max",
+    signal,
+    workingDirectory: ".",
+    onProgress: ({ phase }) => {
+      phase satisfies string;
+    },
+  };
+  sdk.matchScanFindings(
+    pair,
+    options,
+  ) satisfies Promise<sdk.ScanComparisonResult>;
+  // @ts-expect-error Historical matching policy is internal.
+  sdk.matchScanFindings(pair, { allowHistoricalUncertainty: true });
+  const codex = {
+    startThread: () => ({ run: async () => ({ finalResponse: "{}" }) }),
+  };
+  // @ts-expect-error Codex injection is internal.
+  sdk.matchScanFindings(pair, { codex });
+  const reviewRunner: sdk.DeduplicationReviewRunner = {
+    async run(request, options): Promise<unknown> {
+      request satisfies sdk.DeduplicationReviewRequest;
+      options?.signal satisfies AbortSignal | undefined;
+      return {};
+    },
+  };
+  sdk.deduplicateRecords(input, {
+    reviewRunner,
+    signal,
+  }) satisfies Promise<sdk.DeduplicateRecordsResult>;
+}
+
+export async function imported(
+  file: string,
+  options: sdk.ExternalPublicationOptions,
+  local: sdk.NormalizedLocalImportOptions,
+  input: sdk.ExternalFindings,
+  vendor: unknown,
+) {
+  const { preview } = await sdk.prepareExternalPublication(file, options);
+  preview.requests[0]?.source.provider satisfies
+    sdk.FindingImportRequest["source"]["provider"] | undefined;
+  const publish = async (
+    findings: sdk.ExternalFindings,
+    options: sdk.NormalizedExternalPublicationOptions,
+  ) => {
+    const prepared = await sdk.prepareNormalizedExternalPublication(
+      findings,
+      options,
+    );
+    prepared.publish() satisfies Promise<sdk.ExternalPublicationResult>;
+  };
+  await publish(input, { ...options, provider: preview.source.provider });
+  const repository = "example/project";
+  const destination = {
+    sourceKey: "github.com/example/project",
+    repository: "https://github.com/example/project",
+  };
+  const alerts = await sdk.importGitHubCodeScanningAlerts({ repository });
+  const advisories = await sdk.importGitHubAdvisories({
+    repository,
     source: "global",
     advisoryIds: ["GHSA-2345-6789-cfgh"],
   });
-  const prepared = await prepareNormalizedExternalPublication(
-    normalizeGitHubAdvisories(imported),
-    {
-      provider: "github",
-      sourceKey: "github.com/example/project/security-advisories",
-      repository: "https://github.com/example/project",
-    },
-  );
-  return prepared.publish();
+  await publish(sdk.normalizeGitHubCodeScanningAlerts(alerts), {
+    ...destination,
+    provider: "github",
+  });
+  await publish(sdk.normalizeGitHubAdvisories(advisories), {
+    ...destination,
+    provider: "github",
+  });
+  await publish(input, { ...destination, provider: "endor" });
+  await (await sdk.prepareNormalizedLocalImport(input, local)).import();
+  (await sdk.listLocalExternalFindings({
+    repository: local.repository,
+  })) satisfies sdk.StoredExternalFinding[];
+  const prepared = await sdk.prepareLocalExternalImport(file, options);
+  (await prepared.import()).findings satisfies sdk.StoredExternalFinding[];
+  sdk.normalizeSnykFindingsExport(vendor) satisfies sdk.ExternalFindings;
+  sdk.normalizeTrivyFindings(
+    vendor,
+    "local",
+    ".",
+  ) satisfies sdk.ExternalFindings;
 }
 
-export async function publishNormalizedVendorEvidence(
-  input: ExternalFindings,
-): Promise<ExternalPublicationResult> {
-  const options: NormalizedExternalPublicationOptions = {
-    provider: "endor",
-    sourceKey: "example-namespace/example-project/main",
-    repository: "https://github.com/example/project",
-  };
-  const prepared = await prepareNormalizedExternalPublication(input, options);
-  return prepared.publish();
+export async function owners(repository: string, findings: sdk.OwnerFinding[]) {
+  type Owner = sdk.OwnerSuggestion["owner"];
+  const email = "alex@example.test";
+  [
+    { name: "Alex", email },
+    { kind: "person", email },
+    { kind: "person", provider: "github", handle: "alex" },
+    { kind: "group", provider: "github", handle: "example/team" },
+    null,
+  ] satisfies Owner[];
+  const report = await sdk.suggestOwners(repository, findings);
+  report.schemaVersion satisfies 2;
+  for (const { owner } of report.results) {
+    owner satisfies Owner;
+    if (owner)
+      ("handle" in owner ? owner.handle : owner.email) satisfies string;
+  }
 }
 
-export const ownerVariants: OwnerSuggestion["owner"][] = [
-  { name: "Alex Example", email: "alex@example.test" },
-  { kind: "person", provider: "github", handle: "example-user" },
-  { kind: "group", provider: "github", handle: "example/maintainers" },
-  { kind: "person", email: "alex@example.test" },
-  null,
-];
-
-export function ownerIdentifier(owner: OwnerSuggestion["owner"]) {
-  if (owner === null) return null;
-  return "handle" in owner ? owner.handle : owner.email;
-}
-
-export async function suggestFindingOwners(
-  repository: string,
-  findings: OwnerFinding[],
-) {
-  const report = await suggestOwners(repository, findings);
-  const schemaVersion: 2 = report.schemaVersion;
-  return {
-    schemaVersion,
-    identifiers: report.results.map(({ owner }) => ownerIdentifier(owner)),
-  };
-}
-
-export async function hostedScan(
-  input: HostedScanInput,
-  executor: ScanExecutor,
+export function hosted(
+  input: sdk.HostedScanInput,
+  executor: sdk.ScanExecutor,
   signal: AbortSignal,
-): Promise<HostedScanResult> {
-  const options: HostedScanOptions = {
+) {
+  const options: sdk.HostedScanOptions = {
     executor,
+    signal,
     ownerCodex: {
       startThread(options) {
         options.model satisfies string | undefined;
@@ -404,41 +269,23 @@ export async function hostedScan(
         };
       },
     },
-    signal,
     onEvent(event) {
       event.type satisfies "progress" | "activity";
     },
   };
-  return await runHostedScan({ ...input, ownerSuggestions: true }, options);
+  sdk.runHostedScan(
+    { ...input, ownerSuggestions: true },
+    options,
+  ) satisfies Promise<sdk.HostedScanResult>;
+  // @ts-expect-error Hosted execution uses the standalone API.
+  ({ hosted: {} }) satisfies sdk.ScanOptions;
 }
 
-const localOptions: ScanOptions = {
-  // @ts-expect-error Hosted execution uses the standalone runHostedScan API.
-  hosted: {},
-};
-void localOptions;
-
-export async function importLocalEvidence(
-  input: ExternalFindings,
-  options: NormalizedLocalImportOptions,
-): Promise<StoredExternalFinding[]> {
-  const prepared = await prepareNormalizedLocalImport(input, options);
-  await prepared.import();
-  return listLocalExternalFindings({ repository: options.repository });
-}
-
-export async function importLocalFile(
-  file: string,
-  options: ExternalPublicationOptions,
-): Promise<StoredExternalFinding[]> {
-  const prepared = await prepareLocalExternalImport(file, options);
-  return (await prepared.import()).findings;
-}
-
-export function snykPluginFindings(bundle: unknown): ExternalFindings {
-  return normalizeSnykFindingsExport(bundle);
-}
-
-export function trivyFindings(report: unknown): ExternalFindings {
-  return normalizeTrivyFindings(report, "local", ".");
+export function storage(key: () => Promise<string>) {
+  new server.SqliteFindingsStore();
+  new server.OpenAiFindingEmbedder(
+    key,
+    fetch,
+    process.env["CODEX_SECURITY_EMBEDDINGS_URL"],
+  );
 }
