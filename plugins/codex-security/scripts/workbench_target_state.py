@@ -25,6 +25,7 @@ from filesystem_identity import (
     stored_filesystem_identity_matches,
 )
 from workbench_target import (
+    GitWorktreeContextError,
     _protected_repository_root,
     git_bytes,
     git_output,
@@ -48,7 +49,7 @@ def repository_relative_path(target: Path) -> str | None:
 def _repository_worktree(target: Path) -> tuple[Path, str] | None:
     try:
         return git_worktree_context(target)
-    except SystemExit:
+    except GitWorktreeContextError:
         return None
 
 
@@ -233,32 +234,21 @@ def _identity_digest(material: str, prefix: str = "repository_sha256_") -> str:
     return f"{prefix}{hashlib.sha256(material.encode(errors='surrogateescape')).hexdigest()}"
 
 
-def _repository_worktree_location(target: Path) -> tuple[Path, str] | None:
-    common_directory = _git_path(target, "rev-parse", "--path-format=absolute", "--git-common-dir")
+def _repository_worktree_location(target: Path) -> tuple[Path | None, str] | None:
     worktree = _repository_worktree(target)
-    if common_directory is None or worktree is None:
+    if worktree is None:
         return None
-    worktree_root, relative = worktree
-    if not _registered_worktree(target, worktree_root, common_directory):
-        return None
-    return common_directory, relative
-
-
-def same_repository_worktree(before: Path, after: Path) -> bool:
-    before_location = _repository_worktree_location(before)
-    after_location = _repository_worktree_location(after)
-    return (
-        before_location is not None
-        and after_location is not None
-        and before_location[1] == after_location[1]
-        and _same_existing_path(before_location[0], after_location[0])
-    )
+    root, relative = worktree
+    common = _git_path(target, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if common is not None and not _registered_worktree(target, root, common):
+        common = None
+    return common, relative
 
 
 def _repository_identity_details(target: Path | str) -> GitRepositoryIdentity | None:
     target = Path(target)
     location = _repository_worktree_location(target)
-    if location is None:
+    if location is None or location[0] is None:
         return None
     common_directory, relative = location
     object_directory = _git_path(
@@ -369,6 +359,11 @@ class RepositoryTargetState:
     has_historical_scans: bool = False
     missing: bool = False
     previous_generation: str | None = None
+
+    def worktree_location(self) -> tuple[Path | None, str] | None:
+        if self.repository is not None:
+            return Path(self.repository.common_directory), self.repository.relative_path
+        return _repository_worktree_location(Path(self.target_path))
 
     @property
     def live_identity(self) -> str | None:
@@ -749,6 +744,23 @@ class RepositoryIdentityCache:
             requested.target_id or None,
             exact_target=requested.missing,
         )
+
+    def matches_repository(
+        self, before: RepositoryTargetState, after: RepositoryTargetState
+    ) -> bool:
+        if before.live_identity is not None and before.live_identity == after.live_identity:
+            return True
+        first = before.worktree_location()
+        if first is None:
+            return False
+        second = after.worktree_location()
+        if second is None or first[1] != second[1]:
+            return False
+        if before.repository is None or after.repository is None:
+            if _same_existing_path(first[0], second[0]):
+                return True
+        origin = self.origin(after)
+        return origin is not None and self.origin(before) == origin
 
     def origin(self, state: RepositoryTargetState) -> tuple[str, str] | None:
         if state.target_path not in self._origins:

@@ -897,21 +897,25 @@ def _git_content_digest(
     return f"codex-security-snapshot/v1:sha256:{digest.hexdigest()}"
 
 
+class GitWorktreeContextError(SystemExit):
+    """Git could not establish the selected worktree root and scope."""
+
+
 def git_worktree_context(target: Path) -> tuple[Path, str]:
     root = git_output(target, "rev-parse", "--show-toplevel")
     if root is None:
-        raise SystemExit("Could not inspect the selected Git working tree.")
+        raise GitWorktreeContextError("Could not inspect the selected Git working tree.")
     repository = Path(root).resolve()
     prefix = git_bytes(target, "rev-parse", "--show-prefix")
     if prefix is None:
-        raise SystemExit("Could not inspect the selected Git working tree.")
+        raise GitWorktreeContextError("Could not inspect the selected Git working tree.")
     pathspec = os.fsdecode(prefix.removesuffix(b"\n")).removesuffix("/") or "."
     scoped = (repository / pathspec).resolve()
     try:
         if not scoped.is_relative_to(repository) or not scoped.samefile(target):
             raise ValueError("Git working tree does not contain the selected target")
     except (OSError, ValueError) as exc:
-        raise SystemExit("Scan target must stay inside its Git working tree.") from exc
+        raise GitWorktreeContextError("Scan target must stay inside its Git working tree.") from exc
     return repository, pathspec
 
 
