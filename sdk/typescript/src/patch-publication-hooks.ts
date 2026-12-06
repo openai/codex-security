@@ -21,13 +21,13 @@ export function patchCredentialKind(
     /^(?:(?:GIT_(?:PROXY_)?SSL|VAULT_CLIENT)_(?:KEY|CERT)|NETRC|MYSQL_TEST_LOGIN_FILE|PG(?:PASSFILE|SERVICEFILE|SSLCERT|SSLKEY))$/iu.test(
       name,
     ) ||
-    /^(?:RATTLER_AUTH_FILE|ANACONDA_CONFIG_TOML|ANACONDA_(?:AUTH|CLOUD)_KEYRING_PATH)$/iu.test(
+    /^(?:ANACONDA_CONFIG_TOML|ANACONDA_(?:AUTH|CLOUD)_KEYRING_PATH)$/iu.test(
       name,
     ) ||
     /^(?:BOTO_CONFIG|CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE|GOOGLE_APPLICATION_CREDENTIALS|AZURE_CLIENT_CERTIFICATE_PATH|DATABRICKS_(?:CONFIG_FILE|OIDC_TOKEN_FILEPATH)|TERRAFORM_CONFIG|TF_CLI_CONFIG_FILE|RCLONE_CONFIG)$/iu.test(
       name,
     ) ||
-    /^(?:(?:PIP|UV)_CONFIG_FILE|(?:PIP|SSL|BUNDLE_SSL)_CLIENT_CERT|P?NPM_CONFIG_(?:USER|GLOBAL)CONFIG|REGISTRY_AUTH_FILE|PNPM_CONFIG_NPMRC_AUTH_FILE)$/iu.test(
+    /^(?:(?:PIP|UV)_CONFIG_FILE|(?:PIP|SSL|BUNDLE_SSL)_CLIENT_CERT|P?NPM_CONFIG_(?:USER|GLOBAL)CONFIG)$/iu.test(
       name,
     ) ||
     /^_?RCLONE_(?:.+_(?:KEY|SERVICE_ACCOUNT)_FILE|CLIENT_KEY|RC_(?:KEY|HTPASSWD))$/iu.test(
@@ -42,11 +42,20 @@ export function patchCredentialKind(
     )
   )
     return "file";
-  const secret =
-    /(?:^|_)(?:TOKEN|PAT|PASSWORD|SECRET|CREDENTIALS?|AUTH(?:ORIZATION|_SOCK)?|(?:API|ACCESS|SECRET|PRIVATE|SOPS_AGE)_KEY|DOCKER_AUTH_CONFIG)(_FILE)?$/iu.exec(
-      name,
-    );
-  if (secret) return secret[1] ? "file" : "value";
+  const withoutFile = name.replace(/_FILE$/iu, "");
+  const base = withoutFile.replace(/_V\d+$/iu, "");
+  // Require an authentication qualifier for plural tokens (e.g. AUTH_TOKENS)
+  // so filters can still use settings such as MODEL_MAX_TOKENS.
+  if (
+    /(?:^|_)(?:TOKEN|(?:ACCESS|API|AUTH|BEARER|ID|OIDC|REFRESH)_?TOKENS?|JWT|PAT)$/iu.test(
+      base,
+    ) ||
+    /(?:^|_)(?:PASSWORDS?|SECRETS?|CREDENTIALS?|AUTH(?:ORIZATION|_SOCK)?|DOCKER_AUTH_CONFIG)$/iu.test(
+      base,
+    ) ||
+    /(?:^|_)(?:API|ACCESS|SECRET|PRIVATE|SSH|TLS|SOPS_AGE)_KEYS?$/iu.test(base)
+  )
+    return name === withoutFile ? "value" : "file";
   if (
     /^RCLONE_.+_(?:PASS|PASSWORD2|KEY|KEY_PEM|SAS_URL|BEARER_TOKEN_COMMAND|SSE_CUSTOMER_KEY_BASE64)$/iu.test(
       name,
@@ -54,7 +63,11 @@ export function patchCredentialKind(
     /^(?:AWS_BEARER_TOKEN_|POETRY_PYPI_TOKEN_|TF_TOKEN_|NuGetPackageSourceCredentials_)/iu.test(
       name,
     ) ||
-    /^(?:DENO_AUTH_TOKENS|YARN_NPM_AUTH_IDENT|(?:P?NPM_CONFIG|YARN)_(?:\/\/.*:)?(?:_AUTH(?:TOKEN)?|CERT|KEY))$/isu.test(
+    /^ENDPOINT_AUTH_(?!SCHEME_)/iu.test(name) ||
+    /^(?:ARTIFACTS_CREDENTIALPROVIDER|VSS_NUGET)_EXTERNAL_FEED_ENDPOINTS$/iu.test(
+      name,
+    ) ||
+    /^(?:YARN_NPM_AUTH_IDENT|(?:P?NPM_CONFIG|YARN)_(?:\/\/.*:)?(?:_AUTH(?:TOKEN)?|CERT|KEY))$/isu.test(
       name,
     ) ||
     /^(?:BINSTAR_CONFIG_DIR|ANACONDA_SITES(?:__.*)?|ANACONDA_(?:AUTH|CLOUD)_(?:KEYRING|EXTRA_HEADERS)(?:__.*)?)$/iu.test(

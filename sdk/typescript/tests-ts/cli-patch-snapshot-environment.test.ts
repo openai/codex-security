@@ -179,6 +179,13 @@ test("snapshot Git keeps credentials out of checkout-filtered blobs and preserve
     MYSQL_PWD: "synthetic-database-password",
     AWS_BEARER_TOKEN_BEDROCK: "synthetic-service-token",
     AZURE_DEVOPS_EXT_PAT: "synthetic-personal-access-token",
+    CIRCLE_OIDC_TOKEN_V3: "synthetic-oidc-token",
+    CI_JOB_JWT_V2: "synthetic-job-token",
+    SYSTEM_ACCESSTOKEN: "synthetic-system-token",
+    ENDPOINT_AUTH_SYSTEMVSSCONNECTION:
+      '{"parameters":{"AccessToken":"synthetic"}}',
+    VSS_NUGET_EXTERNAL_FEED_ENDPOINTS:
+      '{"endpointCredentials":[{"password":"synthetic"}]}',
     TF_TOKEN_registry_example_test: "synthetic-terraform-token",
     PIP_INDEX_URL: "https://fixture:synthetic@packages.example.test/simple",
     pip_extra_index_url:
@@ -195,6 +202,7 @@ test("snapshot Git keeps credentials out of checkout-filtered blobs and preserve
     ),
     ...credentials,
     TF_VAR_workspace: "example",
+    MODEL_MAX_TOKENS: "1000",
     SNAPSHOT_USER_SETTING:
       "ssh://git@repository.example.test/project sftp://user@files.example.test",
     PIP_FIND_LINKS: "https://packages.example.test/archives/user@release",
@@ -214,6 +222,7 @@ test("snapshot Git keeps credentials out of checkout-filtered blobs and preserve
 process.stdout.write(JSON.stringify({
   input, setting: process.env.SNAPSHOT_USER_SETTING, proxy: process.env.ALL_PROXY,
   workspace: process.env.TF_VAR_workspace, links: process.env.PIP_FIND_LINKS,
+  budget: process.env.MODEL_MAX_TOKENS,
   credentialKeys: ${JSON.stringify(Object.keys(credentials))}.filter(key => key in process.env),
 }));`,
   );
@@ -229,6 +238,7 @@ process.stdout.write(JSON.stringify({
     setting: env.SNAPSHOT_USER_SETTING,
     proxy: env.ALL_PROXY,
     workspace: env.TF_VAR_workspace,
+    budget: env.MODEL_MAX_TOKENS,
     links: env.PIP_FIND_LINKS,
   };
   git(...add);

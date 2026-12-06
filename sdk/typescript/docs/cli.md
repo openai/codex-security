@@ -3114,6 +3114,10 @@ system locations, `VIRTUAL_ENV`, or `CONDA_PREFIX`. Git delegates also strip
 `REDISCLI_AUTH` and `VALKEYCLI_AUTH`, and environment values containing
 URLs with embedded passwords. They treat a username alone as a credential for
 HTTP(S), FTP(S), Redis, and NATS transports (including TLS and WebSockets).
+They strip CI credentials such as `CIRCLE_OIDC_TOKEN_V3` and Azure Pipelines'
+`SYSTEM_ACCESSTOKEN`. These filters recognize credentials by variable name
+and URL format. Values under custom names can reach checkout-selected hooks
+and clean filters. Unset custom secrets before running `patch --create-pr`.
 For credential file selectors such as `GIT_SSL_KEY`, `REGISTRY_AUTH_FILE`, and
 `AWS_WEB_IDENTITY_TOKEN_FILE`, delegates lose the selector and filesystem
 access to the selected file. The rules protect
