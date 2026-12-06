@@ -162,3 +162,31 @@ test("trace counts alone fall back to the search identity without filtering othe
   expect(text.split(trace.details[0]!)).toHaveLength(2);
   expect(text).toContain("No reason recorded");
 });
+
+test("saved legacy traces group omissions once across search details and limitations", () => {
+  const aggregate = "2 source search omissions";
+  const gap = "Budget exhausted";
+  const raw = repositoryReport({
+    ...report([]),
+    limitations: [aggregate, gap],
+  });
+  raw.vulnerabilities[0]!.analyses[0]!.coverage!.searches.push(
+    partialSearch({
+      tool: "trace_codex_security_code",
+      details: [
+        ` ${gap} `,
+        "Not visited: path=src/caller.ts",
+        "Not visited: path=src/caller.ts ",
+        "Broad discovery omission: path=a.test.ts",
+        "Broad discovery omission: path=b.test.ts",
+        "2 structural trace entries and 1 text match groups.",
+      ],
+    }),
+  );
+  const summary = summarizeDependencyReport(prepareDependencyReport(raw));
+  expect(summary.split(aggregate)).toHaveLength(2);
+  expect(summary.split(gap)).toHaveLength(2);
+  expect(summary.split("src/caller.ts")).toHaveLength(2);
+  expect(summary).not.toContain("Broad discovery omission");
+  expect(summary).not.toContain("structural trace entries");
+});
