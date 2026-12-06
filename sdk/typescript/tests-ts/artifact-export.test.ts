@@ -66,11 +66,7 @@ describe("offline artifact export", () => {
     output.once("error", () => setImmediate(gate.resolve));
     try {
       const writing = writeArtifactOutput(output, Readable.from(produce()));
-      const outcome = await Promise.race([
-        writing.catch((err) => err),
-        gate.promise,
-      ]);
-      expect(outcome).toBe(error);
+      await expect(Promise.race([writing, gate.promise])).rejects.toBe(error);
     } finally {
       gate.resolve();
       output.destroy();

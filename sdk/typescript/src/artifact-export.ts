@@ -245,25 +245,26 @@ export async function readThreatModelPath(
 }
 
 export async function runArtifactExport(
-  arguments_: ArtifactExportArguments,
+  args: ArtifactExportArguments,
   output?: ArtifactOutput,
   diagnostics: ArtifactOutput = process.stderr,
 ): Promise<string | undefined> {
-  const artifact = arguments_.artifact ?? "findings";
-  resolveArtifactFormat(artifact, arguments_.format, arguments_.avitTemplate);
+  const { scanDir, format, avitTemplate, pythonPath, signal } = args;
+  const artifact = args.artifact ?? "findings";
+  const toStdout = args.output === "-";
+  resolveArtifactFormat(artifact, format, avitTemplate);
   if (
-    arguments_.scanId === undefined &&
+    args.scanId === undefined &&
     artifact === "findings" &&
-    arguments_.format === "json" &&
-    arguments_.output === "-" &&
-    arguments_.pythonPath === undefined
+    format === "json" &&
+    toStdout &&
+    pythonPath === undefined
   ) {
-    if (arguments_.sourceRoot !== undefined) {
+    if (args.sourceRoot !== undefined) {
       throw new CodexSecurityError(
         "source-root is only supported for SARIF exports",
       );
     }
-    const { scanDir, signal } = arguments_;
     const findingsBytes = await readSealedFindingsBytes(scanDir, signal);
     if (output === undefined) return findingsBytes.toString("utf8");
     // Let the writer handle its pending callback and any late stream error.
@@ -273,40 +274,35 @@ export async function runArtifactExport(
     );
     return;
   }
-  const source = await resolveArtifactSource(arguments_.sourceRoot);
+  const source = await resolveArtifactSource(args.sourceRoot);
   const result = await runArtifactHelper(
     [
       "--scan-dir",
-      arguments_.scanDir,
+      scanDir,
       ...(artifact === "findings" ? [] : ["--export-artifact", artifact]),
       "--export-format",
-      arguments_.format,
-      ...(arguments_.avitTemplate === undefined
-        ? []
-        : ["--avit-template", arguments_.avitTemplate]),
-      ...(arguments_.output === "-"
-        ? []
-        : ["--export-output", arguments_.output]),
+      format,
+      ...(avitTemplate === undefined ? [] : ["--avit-template", avitTemplate]),
+      ...(toStdout ? [] : ["--export-output", args.output]),
       ...(source === undefined ? [] : ["--source-root", source.path]),
-      ...(arguments_.includeMetadata ? ["--export-metadata"] : []),
-      ...(arguments_.noClobber ? ["--no-clobber"] : []),
+      ...(args.includeMetadata ? ["--export-metadata"] : []),
+      ...(args.noClobber ? ["--no-clobber"] : []),
     ],
     {
-      pythonPath: arguments_.pythonPath,
+      pythonPath,
       protectedRoot: source?.protectedRoots,
-      signal: arguments_.signal,
+      signal,
       failureMessage:
         artifact === "findings"
-          ? `Could not export Codex Security findings as ${arguments_.format.toUpperCase()}.`
+          ? `Could not export Codex Security findings as ${format.toUpperCase()}.`
           : "Could not export the saved threat model as Markdown.",
-      ...(arguments_.output === "-" && output !== undefined ? { output } : {}),
+      output: toStdout ? output : undefined,
     },
   );
-  if (arguments_.format === "servicenow-avit" && result.stderr) {
+  if (format === "servicenow-avit" && result.stderr) {
     diagnostics.write(result.stderr);
   }
-  return (arguments_.output === "-" && output === undefined) ||
-    arguments_.includeMetadata
+  return (toStdout && output === undefined) || args.includeMetadata
     ? result.stdout
     : undefined;
 }
@@ -533,16 +529,15 @@ export async function writeArtifactOutput(
   };
   if (output instanceof NodeWritable) output.once("error", forwardError);
   try {
+    const source =
+      typeof value === "string" || value instanceof Uint8Array
+        ? [value]
+        : value;
     // An exporter may wait for the destination before producing another chunk.
     // Observe write failures before pipeline waits for the source to close.
     await Promise.all([
       finished(destination, { cleanup: true }),
-      pipeline(
-        typeof value === "string" || value instanceof Uint8Array
-          ? [value]
-          : value,
-        destination,
-      ),
+      pipeline(source, destination),
     ]);
   } finally {
     if (output instanceof NodeWritable) {

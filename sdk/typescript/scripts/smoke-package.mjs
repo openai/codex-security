@@ -546,13 +546,12 @@ try {
     "utf8",
   );
   const cliArgs = ["export", ".", "--export-format", "json", "--output", "-"];
-  const sdkExport = `
-    import { exportArtifact } from "@openai/codex-security";
-    await exportArtifact({source: {directory: "."}, format: "json", output: "-"});
-  `;
   assert.equal(runWithoutPython(launcher, ...cliArgs), findings);
+  const probe = "export-findings-json.mjs";
+  const entry = join(consumer, probe);
+  await cp(join(packageRoot, "scripts", "fixtures", probe), entry);
   assert.equal(
-    runWithoutPython("--input-type=module", "-e", sdkExport),
+    runWithoutPython(entry, JSON.stringify({ directory: "." })),
     findings,
   );
   await assert.rejects(readFile(`${python}.called`), { code: "ENOENT" });
