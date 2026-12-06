@@ -2443,6 +2443,15 @@ async function pluginRuntimeProjection(
 export function resolveCodexCommand(
   environment: ProcessEnvironment = process.env,
 ): CodexCommand {
+  return {
+    command:
+      configuredCodexPath(environment) ?? resolveBundledCodexExecutable(),
+  };
+}
+
+export function configuredCodexPath(
+  environment: ProcessEnvironment,
+): string | undefined {
   const configured = configuredExecutableValue(
     environmentValue(environment, "CODEX_CLI_PATH", true),
     process.platform,
@@ -2456,17 +2465,11 @@ export function resolveCodexCommand(
     expanded &&
     (process.platform !== "win32" || /\.(?:exe|com)$/iu.test(expanded))
   ) {
-    return {
-      command:
-        process.platform === "win32"
-          ? resolve(expanded)
-          : isAbsolute(expanded)
-            ? expanded
-            : `${process.cwd()}${sep}${expanded}`,
-    };
+    if (process.platform === "win32") return resolve(expanded);
+    return isAbsolute(expanded)
+      ? expanded
+      : `${process.cwd()}${sep}${expanded}`;
   }
-
-  return { command: resolveBundledCodexExecutable() };
 }
 
 export async function codexExecutableReadPaths(

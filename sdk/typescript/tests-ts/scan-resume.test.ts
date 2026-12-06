@@ -121,7 +121,7 @@ async function workspace(bulk = false) {
   const codexHome = join(root, "state", "codex-home");
   await mkdir(repository, { recursive: true });
   await mkdir(scanDir, { recursive: true, mode: 0o700 });
-  await mkdir(join(codexHome, "sessions"), { recursive: true });
+  await mkdir(join(codexHome, "sessions"), { recursive: true, mode: 0o700 });
   await writeFile(join(repository, "source.py"), "# synthetic source\n");
   const input = join(root, "repositories.csv");
   const python = pythonOnPath();
@@ -1756,7 +1756,7 @@ test("bulk recovery passes saved executable source paths to SDK startup", async 
 });
 
 test.skipIf(process.platform === "win32")(
-  "resumed Deep Scan uses an external interpreter for the Codex sandbox preflight",
+  "Deep Scan sandbox preflight excludes interpreters from current and saved config checkouts",
   async () => {
     const { checkout, source } = await modelInputCheckout();
     const f = await interruptedScan({
@@ -1777,27 +1777,31 @@ test.skipIf(process.platform === "win32")(
     );
     const command = join(f.root, "codex.cjs");
     const mode = { mode: 0o700 };
-    await writeFile(
-      join(checkout, "node"),
-      "#!/bin/sh\necho 'unexpected checkout interpreter' >&2\nexit 23\n",
-      mode,
-    );
+    const current = await modelInputCheckout();
+    for (const dir of [checkout, current.checkout])
+      await writeFile(
+        join(dir, "node"),
+        "#!/bin/sh\necho 'unexpected checkout interpreter' >&2\nexit 23\n",
+        mode,
+      );
     await writeFile(
       command,
       "#!/usr/bin/env node\nconsole.error('external launcher', process.argv[2]); process.exit(24);\n",
       mode,
     );
+    const environment = {
+      ...f.environment,
+      codex_cli_path: command,
+      PATH: [current.checkout, f.environment["PATH"]].join(delimiter),
+    };
     await using client = new TestClient(
-      {},
-      {
-        environment: {
-          ...f.environment,
-          CODEX_CLI_PATH: command,
-          PATH: [checkout, f.environment["PATH"]].join(delimiter),
-        },
-        probeCodexSandbox,
-      },
+      { executableSourcePaths: [current.source] },
+      { environment, probeCodexSandbox },
     );
+    await expect(client.run(f.repository, { mode: "deep" })).rejects.toThrow(
+      "external launcher sandbox",
+    );
+    environment.PATH = [checkout, environment.PATH].join(delimiter);
     await expect(client.run(f.repository, f.resumeOptions)).rejects.toThrow(
       "external launcher sandbox",
     );

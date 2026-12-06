@@ -185,7 +185,6 @@ import {
   savedCheckoutBoundaries,
   savedDiscoveryRoots,
   savedScanWorkbench,
-  withSavedDeepScanLauncher,
 } from "./saved-scan-bootstrap.js";
 import { deduplicateScanInternal } from "./deduplication/scan.js";
 import {
@@ -361,6 +360,7 @@ import {
   resolveParentTraversal,
   prepareCodexSecurityCredentialHome,
   resolveCodexCommand,
+  configuredCodexPath,
   resolvePluginPython,
   pluginMetadata,
   runWorkbench,
@@ -444,6 +444,8 @@ import {
 import {
   inspectTrustedExecutable,
   resolveTrustedExecutable,
+  withProtectedScriptLauncher,
+  usesScriptLauncher,
 } from "./trusted-executable.js";
 import {
   BUNDLED_PLUGIN_VERSION,
@@ -12252,6 +12254,8 @@ async function chooseInteractiveAuthentication(
     dependencies.scanAuthenticationPrompt ?? createTerminalPrompt(errorOutput);
   const hasStoredSignIn = dependencies.hasStoredChatGPTSignIn;
   if (!prompt.isInteractive() || hasStoredSignIn === undefined) return auth;
+  const lookup = () => abortable(() => hasStoredSignIn(signal), signal);
+  let hasSignIn;
   if (options.deepScan) {
     const legacy = await resolveDeepScanConfig(
       deepScanOptions(options.deepScan),
@@ -12273,28 +12277,38 @@ async function chooseInteractiveAuthentication(
       ...model,
       ...nested,
     ];
-    if (paths.length)
-      await requireDeepScanExecutable(
-        resolveCodexCommand(dependencies.environment).command,
-        paths,
-        signal,
-      );
-  }
-  const status = () => hasStoredSignIn(signal);
-  const scan = options.deepScan;
-  const hasSignIn = await abortable(
-    () =>
-      scan?.resumeScanId && scan.repository
-        ? withSavedDeepScanLauncher(
-            dependencies.environment,
-            scan.repository,
-            scan.resumeScanId,
+    const { repository, resumeScanId } = options.deepScan;
+    hasSignIn = await withProtectedScriptLauncher(
+      configuredCodexPath(dependencies.environment),
+      async () => {
+        if (usesScriptLauncher()) {
+          const saved = resumeScanId
+            ? await savedCheckoutBoundaries(
+                dependencies.environment,
+                resumeScanId,
+                signal,
+              )
+            : undefined;
+          const target = resolveRepositoryPath(
+            repository ?? ".",
+            dependencies.currentDirectory(),
+          );
+          const checkout = saved?.byTarget.get(await realpath(target));
+          paths.push(target, ...(saved?.inputRoots ?? []));
+          if (checkout) paths.push(checkout);
+        }
+        if (paths.length)
+          await requireDeepScanExecutable(
+            resolveCodexCommand(dependencies.environment).command,
+            paths,
             signal,
-            status,
-          )
-        : status(),
-    signal,
-  );
+          );
+        return lookup();
+      },
+    );
+  } else {
+    hasSignIn = await lookup();
+  }
   if (!hasSignIn) return auth;
   const source = authentication.source;
   try {

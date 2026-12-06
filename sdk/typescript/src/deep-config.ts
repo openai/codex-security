@@ -10,7 +10,11 @@ import {
   type JsonObject,
 } from "./config.js";
 import { gitProtectionRoots } from "./targets.js";
-import { isWithin, trustedHostPathResolver } from "./trusted-executable.js";
+import {
+  includeScriptLauncherRoots,
+  isWithin,
+  trustedHostPathResolver,
+} from "./trusted-executable.js";
 import {
   canonicalConfigPath,
   expandHome,
@@ -91,6 +95,7 @@ export async function requireDeepScanExecutable(
     paths.map((path) => executableSourceRoots(path, signal)),
   );
   const roots = sources.flat();
+  includeScriptLauncherRoots(command, roots);
   const resolveHostPath = await trustedHostPathResolver(process.cwd(), roots);
   signal?.throwIfAborted();
   if (
