@@ -98,6 +98,17 @@ export function renderProgress(
   const actionVerifier = githubJobs.find(
     (job) => job.name === "verify matching Action",
   );
+  const actionPrerequisites = githubJobs.filter((job) =>
+    [
+      "verify matching Action",
+      "independently rebuild matching Action",
+    ].includes(job.name),
+  );
+  const actionPrerequisite =
+    actionPrerequisites.find(
+      (job) =>
+        job.conclusion && !["success", "skipped"].includes(job.conclusion),
+    ) ?? actionPrerequisites.find((job) => job.status !== "completed");
   const containerJobs = githubJobs.filter(
     (job) =>
       job.name === "publish matching container" ||
@@ -176,9 +187,8 @@ export function renderProgress(
     ),
     row(
       "GitHub Action",
-      actionVerifier?.conclusion &&
-        !["success", "skipped"].includes(actionVerifier.conclusion)
-        ? status(actionVerifier)
+      actionPrerequisite
+        ? status(actionPrerequisite)
         : actionPublisher
           ? status(actionPublisher)
           : actionVerifier?.conclusion === "success"
