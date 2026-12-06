@@ -157,7 +157,7 @@ export function pinRolloutDirectory(scanDir: string) {
   );
 }
 
-export async function writeRolloutSessionIndex(options: {
+interface WriteRolloutSessionOptions {
   scanDir: string;
   scanId: string;
   startedAt: string;
@@ -168,14 +168,27 @@ export async function writeRolloutSessionIndex(options: {
   retainEvents?: boolean;
   signal?: AbortSignal;
   onWarning?: (message: string) => void;
-}): Promise<string> {
+}
+
+export async function writeRolloutSessionIndex(
+  options: WriteRolloutSessionOptions,
+): Promise<string> {
+  if (options.expectedDirectory)
+    return writePinnedRolloutIndex(options, options.expectedDirectory);
+  const handle = await pinRolloutDirectory(options.scanDir);
+  try {
+    return await writePinnedRolloutIndex(options, handle);
+  } finally {
+    await handle.close();
+  }
+}
+
+async function writePinnedRolloutIndex(
+  options: WriteRolloutSessionOptions,
+  handle: FileHandle,
+): Promise<string> {
   const { scanDir, scanId, rootThreadIds, sessions } = options;
-  await using local = options.expectedDirectory
-    ? undefined
-    : await pinRolloutDirectory(scanDir);
-  const directory = await (options.expectedDirectory ?? local!).stat({
-    bigint: true,
-  });
+  const directory = await handle.stat({ bigint: true });
   if (!directory.isDirectory() || directory.ino === 0n)
     throw new CodexSecurityError("Cannot identify the scan output directory.");
   const identity = `${directory.dev}-${directory.ino}`;
