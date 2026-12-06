@@ -16,6 +16,7 @@ import {
   CodexSdkWorkerExecutor,
   coordinatorFixture,
   createCoordinator,
+  recordingClock,
   temporaryDirectories as coordinatorDirectories,
 } from "./deep_scan_coordinator_fixture.ts";
 import { trustedParentSandbox } from "./support/fake-codex-fixture.ts";
@@ -205,6 +206,8 @@ for (const outcome of ["succeeded", "failed", "canceled"] as const) {
     const { fixture: scan, store } = await coordinatorFixture(settings);
     const { drafts, onComplete } = captureDrafts();
     const resumes: (string | undefined)[] = [];
+    const sleeps: number[] = [];
+    let continuation: string | undefined;
     const coordinator = createCoordinator(
       scan,
       store,
@@ -212,6 +215,7 @@ for (const outcome of ["succeeded", "failed", "canceled"] as const) {
         async run(request) {
           const first = resumes.length === 0;
           resumes.push(request.resumeThreadId);
+          continuation = request.continuationPrompt;
           const submit = await writer(
             t,
             request.workingDirectory,
@@ -225,10 +229,19 @@ for (const outcome of ["succeeded", "failed", "canceled"] as const) {
           assert.equal(saved.item.status, "completed");
           // A complete draft survives even when malformed duplicates hit the limit.
           const failure = await submit({ threatModel: "{}" });
-          return f.run([saved, failure, failure], request);
+          const last =
+            outcome === "failed"
+              ? submission("failed", { error: { message: "transport closed" } })
+              : failure;
+          return f.run([saved, failure, last], request);
         },
       },
-      { retryDelaysMs: [0], onComplete },
+      {
+        clock: recordingClock(sleeps),
+        random: () => 0,
+        retryDelaysMs: [60_000],
+        onComplete,
+      },
     );
     coordinator.start();
     const terminal = await coordinator.wait(AbortSignal.timeout(120_000));
@@ -236,14 +249,18 @@ for (const outcome of ["succeeded", "failed", "canceled"] as const) {
     const retry = [undefined, "fixture-thread-id"];
     if (outcome === "failed") {
       assert.deepEqual(resumes, [undefined, ...retry, ...retry]);
+      assert.deepEqual(sleeps, [60_000, 60_000]);
       const aggregate = await readJson(store.iterations[0].resultPath);
       assert.equal(aggregate.findings.length, 1);
       assert.ok(aggregate.findings[0].provenance);
     } else {
       assert.deepEqual(resumes, outcome === "canceled" ? [undefined] : retry);
     }
-    if (outcome === "succeeded") assert.equal(drafts[0].findings.length, 1);
-    else assert.equal(store.finishCalls.length, 0);
+    if (outcome === "succeeded") {
+      assert.deepEqual(sleeps, [0]);
+      assert.match(continuation ?? "", /threatModel/);
+      assert.equal(drafts[0].findings.length, 1);
+    } else assert.equal(store.finishCalls.length, 0);
     for (const worker of store.workers.values()) {
       if (worker.kind !== "discovery") continue;
       const head = await readJson(worker.artifactDir, "checkpoint-head.json");

@@ -543,6 +543,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
                 if (failedSubmissions >= submissionErrorLimit) {
                   const error = new DraftSubmissionLimitError(
                     `Deep Scan worker stopped after ${failedSubmissions} consecutive failed draft submissions: ${artifactFailureMessages(item).join(" ")}`,
+                    isRecord(item.result),
                   );
                   // Stop this attempt even if turn.completed is already buffered.
                   controller.abort(error);

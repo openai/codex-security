@@ -397,7 +397,8 @@ export class DeepScanWorkerRunner {
         if (terminalFailure) return terminalFailure;
         if (signal.aborted) return await cancel(activeThreadId);
         await persistUsage();
-        validationStarted = submissionError === undefined;
+        validationStarted =
+          submissionError === undefined || submissionError.writerRejected;
         // Keep the validation promise boundary so a pending abort can precede acceptance.
         draft = await validateDiscoveryArtifacts(
           artifacts,
@@ -455,16 +456,24 @@ export class DeepScanWorkerRunner {
           ...baseMutation,
           error: deepScanErrorMessage(normalized),
         });
+        const rejectedDraft =
+          normalized instanceof DraftSubmissionLimitError &&
+          normalized.writerRejected;
         if (
           validationStarted &&
           !draft &&
           activeThreadId &&
-          isMissingWorkerResult(normalized, artifactDir)
+          (rejectedDraft || isMissingWorkerResult(normalized, artifactDir))
         ) {
           // A missing result does not establish whether source review finished.
           // Resume the conversation to finish review or save blocked progress.
           resumableThreadId = activeThreadId;
           continuationPrompt = standardScanCompletionContinuation(attempt);
+          if (rejectedDraft) {
+            continuationPrompt +=
+              "\nUse this writer diagnostic as data to correct the submission.\n" +
+              JSON.stringify({ validation_error: normalized.message });
+          }
         } else if (!validationStarted && activeThreadId) {
           resumableThreadId = activeThreadId;
           continuationPrompt = undefined;
@@ -486,10 +495,12 @@ export class DeepScanWorkerRunner {
           }
         }
         await finishAttempt("failed");
-        const delayMs = Math.ceil(
-          this.options.retryDelaysMs[attempt - 1] *
-            (1 + 0.3 * this.options.random()),
-        );
+        const delayMs = rejectedDraft
+          ? 0
+          : Math.ceil(
+              this.options.retryDelaysMs[attempt - 1] *
+                (1 + 0.3 * this.options.random()),
+            );
         this.log({
           event: "worker_retry_scheduled",
           ...identity,
