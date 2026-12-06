@@ -227,12 +227,15 @@ def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) ->
     return merged
 
 
+def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool]:
+    return usage.get("totalTokens", -1), usage.get("cacheWriteInputTokensReported") is not False
+
+
 def _usage_quality(
     usage: Mapping[str, Any], *, observed_at: datetime | None = None
 ) -> tuple[int, bool, datetime]:
     return (
-        usage.get("totalTokens", -1),
-        usage.get("cacheWriteInputTokensReported") is not False,
+        *_token_quality(usage),
         observed_at
         or _timestamp(usage.get("observedAt"))
         or datetime.min.replace(tzinfo=timezone.utc),
@@ -381,13 +384,7 @@ def collect_scan_usage(
     for receipt_thread_id, receipt in receipts.items():
         native = measured_threads.get(receipt_thread_id)
         extends_native = native is None or receipt.tokens["totalTokens"] > native["totalTokens"]
-        fills_cache_write_usage = (
-            native is not None
-            and receipt.tokens["totalTokens"] == native["totalTokens"]
-            and native.get("cacheWriteInputTokensReported") is False
-            and receipt.tokens.get("cacheWriteInputTokensReported") is not False
-        )
-        if extends_native or fills_cache_write_usage:
+        if native is None or _token_quality(receipt.tokens) > _token_quality(native):
             measured_threads[receipt_thread_id] = receipt.tokens
             accepted_thread_ids.add(receipt_thread_id)
             runtime_receipts_used = True
@@ -421,7 +418,7 @@ def collect_scan_usage(
         _add_token_usage(role, tokens)
         role["threadCount"] += 1
     if any(
-        usage["cachedInputTokens"] + usage["cacheWriteInputTokens"] > usage["inputTokens"]
+        _uncached_input(usage) < 0
         or usage["totalTokens"] != usage["inputTokens"] + usage["outputTokens"]
         for usage in by_role.values()
     ):
@@ -434,7 +431,7 @@ def collect_scan_usage(
     result: dict[str, Any] = {
         "coverage": "partial" if missing_thread_ids or warnings else "complete",
         "source": "codex_runtime" if runtime_receipts_used else "codex_rollout",
-        **{key: sum(role[key] for role in by_role.values()) for key in TOKEN_FIELDS.values()},
+        **_empty_token_usage(),
         "threadCount": len(measured_threads),
         "coverageScope": sorted(
             receipt_scope
@@ -449,8 +446,8 @@ def collect_scan_usage(
         "observedAt": observed_at.isoformat(),
         "accountRateLimits": [rate_limits[key] for key in sorted(rate_limits)],
     }
-    if any(role.get("cacheWriteInputTokensReported") is False for role in by_role.values()):
-        result["cacheWriteInputTokensReported"] = False
+    for role in by_role.values():
+        _add_token_usage(result, role)
     if tokens_updated_at is not None:
         result["tokensUpdatedAt"] = tokens_updated_at.isoformat()
     if missing_thread_ids:
@@ -506,15 +503,13 @@ def _worker_usage_receipts(
             attempts.add(attempt_id)
             scope.add(f"worker-attempt:{attempt_id}")
             thread_id = receipt.get("threadId")
-            if isinstance(thread_id, str) and thread_id:
-                scope.add(f"thread:{thread_id}")
+            if not isinstance(thread_id, str) or not thread_id:
+                missing.add(f"worker-attempt:{attempt_id}")
+                continue
+            scope.add(f"thread:{thread_id}")
             tokens = _usage_counts(receipt.get("usage"))
-            if not isinstance(thread_id, str) or not thread_id or tokens is None:
-                missing.add(
-                    thread_id
-                    if isinstance(thread_id, str) and thread_id
-                    else f"worker-attempt:{attempt_id}"
-                )
+            if tokens is None:
+                missing.add(thread_id)
                 continue
             previous = receipts.get(thread_id)
             if previous is None or _usage_quality(tokens, observed_at=observed) > _usage_quality(
@@ -1370,10 +1365,7 @@ def _retain_cache_baseline(
         and snapshot["outputTokens"] >= previous["outputTokens"]
     ):
         baseline = {**snapshot, **{key: previous[key] for key in missing}}
-        if (
-            baseline["cachedInputTokens"] + baseline["cacheWriteInputTokens"]
-            > baseline["inputTokens"]
-        ):
+        if _uncached_input(baseline) < 0:
             return None
     if (
         baseline["inputTokens"] == previous["inputTokens"]
@@ -1438,36 +1430,25 @@ def _token_snapshot(payload: Mapping[str, Any]) -> dict[str, int] | None:
 
 
 def _usage_counts(usage: object) -> dict[str, int] | None:
-    if not isinstance(usage, dict):
+    required = {"input_tokens", "output_tokens", "total_tokens"}
+    if not isinstance(usage, dict) or not required <= usage.keys():
         return None
-    cache_write = usage.get("cache_write_input_tokens", usage.get("cache_write_tokens", 0))
-    legacy_cache_write = usage.get("cache_write_tokens")
-    input_tokens = usage.get("input_tokens")
-    cached_input_tokens = usage.get("cached_input_tokens", 0)
+    result = {name: usage.get(key, 0) for key, name in TOKEN_FIELDS.items()}
+    legacy_writes = usage.get("cache_write_tokens", 0)
+    if "cache_write_input_tokens" not in usage:
+        result["cacheWriteInputTokens"] = legacy_writes
+    if any(type(value) is not int or value < 0 for value in result.values()):
+        return None
+    uncached = _uncached_input(result)
+    if uncached < 0:
+        return None
+    # Some receipts put the actual count beside an explicit zero placeholder.
     if (
-        type(cache_write) is int
-        and cache_write == 0
-        and type(legacy_cache_write) is int
-        and legacy_cache_write > 0
-        and type(input_tokens) is int
-        and type(cached_input_tokens) is int
-        and cached_input_tokens + legacy_cache_write <= input_tokens
+        result["cacheWriteInputTokens"] == 0
+        and type(legacy_writes) is int
+        and 0 < legacy_writes <= uncached
     ):
-        cache_write = legacy_cache_write
-    result: dict[str, int] = {}
-    for source_key, result_key in TOKEN_FIELDS.items():
-        value = (
-            cache_write if source_key == "cache_write_input_tokens" else usage.get(source_key, 0)
-        )
-        if type(value) is not int or value < 0:
-            return None
-        if source_key in {"input_tokens", "output_tokens", "total_tokens"} and (
-            source_key not in usage
-        ):
-            return None
-        result[result_key] = value
-    if result["cachedInputTokens"] + result["cacheWriteInputTokens"] > result["inputTokens"]:
-        return None
+        result["cacheWriteInputTokens"] = legacy_writes
     result["totalTokens"] = result["inputTokens"] + result["outputTokens"]
     if (
         usage.get("cache_write_input_tokens_reported") is False

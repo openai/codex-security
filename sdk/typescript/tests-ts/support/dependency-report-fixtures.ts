@@ -1,24 +1,24 @@
+import { Ajv2020 } from "ajv/dist/2020.js";
+import { main } from "../../src/cli.js";
+import { dependencies } from "../cli-fixtures.js";
+import { createCliTest } from "./cli-run.js";
+import type { OnCodex } from "../cli-fixtures.js";
+import { expect } from "bun:test";
 import {
   assembleExploitabilityReport,
-  repositoryVulnerability,
+  completedVulnerability,
   type AnalyzerBatch,
 } from "../../src/exploitability/check-output.js";
-import { repositoryIssueReportSchema } from "../../src/exploitability/reachability.js";
-import type { DependencyTarget } from "../../src/exploitability/source-identity.js";
+import type { ExploitabilityAnalysis } from "../../src/exploitability/report/schema.js";
 import type {
   DependencyReviewReference,
-  Finding,
-} from "../../src/exploitability/report/model.js";
-type DependencyCoverageDisposition = Extract<
-  Finding,
-  { kind: "coverage" }
->["item"];
-type ReviewedDependencyUse = Extract<Finding, { kind: "use" }>["item"];
+  ReviewedDependencyUse,
+} from "../../src/exploitability/reachability.js";
+type Coverage = NonNullable<ExploitabilityAnalysis["coverage"]>;
+type DependencyCoverageDisposition = Coverage["dispositions"][number];
+type SourceRef = Extract<DependencyReviewReference, { kind: "source" }>;
 
-export const sourceRef = (
-  path = "src/handler.ts",
-  line = 5,
-): Extract<DependencyReviewReference, { kind: "source" }> => ({
+export const sourceRef = (path = "src/handler.ts", line = 5): SourceRef => ({
   kind: "source",
   path,
   startLine: line,
@@ -49,6 +49,14 @@ export const service = (
   name: string,
   ref: DependencyReviewReference = sourceRef(),
 ) => ({ id, name, source: "synthetic service catalog", evidence: [ref] });
+function cited({ path, startLine, endLine }: SourceRef) {
+  return {
+    evidence: [{ path, startLine, endLine, supports: [] }],
+    observations: [],
+    trace: [],
+    services: [],
+  };
+}
 export function reviewed(
   n: number,
   override: Partial<ReviewedDependencyUse> = {},
@@ -61,22 +69,7 @@ export function reviewed(
     verdict: "unknown",
     deployment: "unknown",
     reason: `Handler ${n} reaches the codec; its selected runtime setting is unverified.`,
-    evidence: [
-      {
-        path: ref.path,
-        startLine: n + 1,
-        endLine: n + 1,
-        supports: [],
-      },
-    ],
-    observations: [],
-    trace: [],
-    inspections: [],
-    services: [],
-    openConditions: [],
-    inputSource: null,
-    runtimeContext: null,
-    tags: [],
+    ...cited(ref),
     place: place(),
     decidingEvidence: [ref],
     ...override,
@@ -91,56 +84,58 @@ export function unresolved(
     kind: "unresolved",
     location: `Parser ${n}`,
     reason: `The parser ${n} handoff to the affected decoder is unverified.`,
-    evidence: [
-      {
-        path: ref.path,
-        startLine: n + 1,
-        endLine: n + 1,
-        supports: [],
-      },
-    ],
-    observations: [],
-    trace: [],
-    inspections: [],
-    services: [],
-    openConditions: [],
-    inputSource: null,
-    runtimeContext: null,
-    tags: [],
+    ...cited(ref),
     decidingEvidence: [ref],
     ...override,
   };
 }
+type RepositoryFixture = Coverage & {
+  cve: string;
+  findings: ReviewedDependencyUse[];
+  target?: AnalyzerBatch["target"];
+  claims?: ExploitabilityAnalysis["claims"];
+  claimEvidence?: ExploitabilityAnalysis["evidence"];
+  advisoryDetails?: NonNullable<
+    ExploitabilityAnalysis["audit"]
+  >["advisoryDetails"];
+};
 export function report(
-  uses: ReviewedDependencyUse[],
-  coverage: DependencyCoverageDisposition[] = [],
-) {
+  findings: ReviewedDependencyUse[],
+  dispositions: DependencyCoverageDisposition[] = [],
+): RepositoryFixture {
   return {
     cve: "CVE-2099-44001",
-    advisories: ["https://example.invalid/advisories/CVE-2099-44001"],
-    usage: null,
-    uses,
-    coverage,
-    limitations: [] as string[],
-    assumptions: [] as string[],
+    findings,
+    dispositions,
+    limitations: [],
+    assumptions: [],
     searches: [],
   };
 }
-type RepositoryFixture = ReturnType<typeof report> & {
-  target?: DependencyTarget;
-  claims?: unknown;
-  claimEvidence?: unknown;
-  advisoryDetails?: unknown;
-};
-export function repositoryBatch(input: RepositoryFixture): AnalyzerBatch {
-  const { cve, target, ...issue } = input;
+export function repositoryBatch({
+  cve,
+  target,
+  findings,
+  claims,
+  claimEvidence,
+  advisoryDetails,
+  ...coverage
+}: RepositoryFixture): AnalyzerBatch {
   return {
     status: "complete",
     target,
     vulnerabilities: [
-      repositoryVulnerability(
+      completedVulnerability(
         { kind: "advisory", id: cve },
-        repositoryIssueReportSchema.parse(issue),
+        {
+          analyzer: "repository",
+          status: "complete",
+          claims,
+          evidence: claimEvidence,
+          coverage,
+          audit: { advisoryDetails, usage: null },
+        },
+        findings,
       ),
     ],
   };
@@ -184,23 +179,18 @@ export function synthesisAnswer(prompt: string) {
 
 // Attach each excerpt via the same claim and source references as saved reports.
 export function withExcerpts(
-  input: ReturnType<typeof report>,
+  input: RepositoryFixture,
   ...excerpts: string[][]
 ) {
-  const items = [...input.uses, ...input.coverage];
-  const sources: Record<
-    string,
-    {
-      path: string;
-      startLine: number;
-      endLine: number;
-      commit?: string;
-      excerpt: string;
-    }
-  > = {};
+  const findings = input.findings.map((item) => ({ ...item }));
+  const dispositions = input.dispositions.map((item) => ({ ...item }));
+  const items = [...findings, ...dispositions];
+  const sources: Record<string, Omit<SourceRef, "kind"> & { excerpt: string }> =
+    {};
   const claims = excerpts.map((texts, i) => {
     const item = items[i]!;
     const ref = { id: `evidence-${i}`, revision: 1, hash: "b".repeat(64) };
+    item.supportingClaims = [ref];
     const sourceIds = texts.map((excerpt, j) => {
       const id = `cite-${i}-${j}`;
       const cite = item.evidence[j];
@@ -210,30 +200,17 @@ export function withExcerpts(
     });
     return {
       ...ref,
-      state: "approved",
-      contextHash: "a".repeat(64),
+      state: "approved" as const,
       payload: { fact: "Source range reviewed." },
-      scope: { location: item.location ?? null },
       dependencies: [],
-      decision: { accepted: true, reason: "Source verified", evidenceKeys: [] },
+      decision: { reason: "Source verified", evidenceKeys: [] },
       evidence: { sourceIds, receiptIds: [] },
     };
   });
-  const bind = <
-    T extends ReviewedDependencyUse | DependencyCoverageDisposition,
-  >(
-    item: T,
-    i: number,
-  ) => {
-    const claim = claims[i];
-    if (!claim) return item;
-    const { id, revision, hash } = claim;
-    return { ...item, supportingClaims: [{ id, revision, hash }] };
-  };
   return {
     ...input,
-    uses: input.uses.map(bind),
-    coverage: input.coverage.map((c, i) => bind(c, input.uses.length + i)),
+    findings,
+    dispositions,
     claims,
     claimEvidence: { sources, receipts: {} },
   };
@@ -246,26 +223,11 @@ export function zeroReport() {
         verified: "Submitted bytes reach the parser entrypoint.",
         missing: "Dispatch to the affected decoder is not bound.",
       },
-      openConditions: [
-        {
-          question: "Which registered provider handles this field?",
-          target: variant,
-          decidingCheck: "Inspect the registered parser.",
-        },
-      ],
-      place: place({ kind: "job", variant }),
-      runtimeContext: {
-        launch: {
-          command: `parser-worker --variant=${variant}`,
-          basis: "configured",
-        },
-        mitigation: {
-          state: i === 0 ? "enabled" : "disabled",
-          basis: "configured",
-          detail: "Admitted worker configuration.",
-        },
-        evidence: [ref],
-      },
+      place: place({
+        kind: "job",
+        variant,
+        unresolvedQuestions: ["Which registered provider handles this field?"],
+      }),
     });
     lead.decidingEvidence!.push(ref);
     return lead;
@@ -273,8 +235,7 @@ export function zeroReport() {
   return report([], leads);
 }
 export function variantReport() {
-  const index = "sha256:" + "1".repeat(64),
-    amd = "sha256:" + "2".repeat(64),
+  const amd = "sha256:" + "2".repeat(64),
     arm = "sha256:" + "3".repeat(64);
   const stable = reviewed(1, {
     location: "POST /documents → decodeFrame",
@@ -285,8 +246,9 @@ export function variantReport() {
       environment: "prod",
       deploymentBasis: "observed",
       variant: "stable",
-      imageIndex: index,
-      platformManifest: amd,
+      unresolvedQuestions: [
+        "Read the admitted worker setting for this revision.",
+      ],
       platform: "linux/amd64",
       artifact: amd,
       observationWindow: "2026-01-01T00:00Z–01:00Z",
@@ -311,14 +273,6 @@ export function variantReport() {
         },
       ],
     },
-    openConditions: [
-      {
-        question: "Is the affected mode enabled for the stable worker?",
-        target: "Cedar prod stable linux/amd64",
-        decidingCheck: "Read the admitted worker setting for this revision.",
-        ruledOutIf: "The guard rejects the affected mode.",
-      },
-    ],
   });
   stable.services = [
     service("svc:cedar", "Cedar", stable.decidingEvidence[0]!),
@@ -334,8 +288,6 @@ export function variantReport() {
       environment: "prod",
       deploymentBasis: "configured",
       variant: "canary",
-      imageIndex: index,
-      platformManifest: arm,
       platform: "linux/arm64",
       artifact: arm,
       patch: "Vendor backport verified; upstream version label is unchanged.",
@@ -359,15 +311,39 @@ export function variantReport() {
       verified: "Document bytes reach the parser entrypoint.",
       missing: "The enabled implementation has not been linked to decodeFrame.",
     },
-    openConditions: [
-      {
-        question: "Does dispatch select the affected implementation?",
-        target: "Spruce parser",
-        decidingCheck:
-          "Inspect the registered implementation and selected JAR.",
-      },
-    ],
+    place: place({
+      unresolvedQuestions: [
+        "Inspect the registered implementation and selected JAR.",
+      ],
+    }),
   });
   lead.services = [service("svc:spruce", "Spruce", lead.decidingEvidence![0]!)];
   return report([stable, canary, shared], [lead]);
+}
+
+export async function submitDependencyAnswer(
+  output: Parameters<OnCodex>[1],
+  answer: string,
+) {
+  const correction = await output!.appServer?.onCoordinatorAnswer?.(answer);
+  expect(correction).toBeUndefined();
+  output!.stdout.write(answer);
+}
+
+export async function checkReportSchema(report: unknown) {
+  const { stdout, stderr, runCli } = createCliTest(main);
+  expect(
+    await runCli(
+      ["exploitability", "check", "--schema", "--json"],
+      dependencies({
+        environment: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" },
+      }),
+    ),
+    stderr.text(),
+  ).toBe(0);
+  const validate = new Ajv2020({
+    strict: false,
+    validateFormats: false,
+  }).compile(JSON.parse(stdout.text()).output);
+  expect(validate(report), JSON.stringify(validate.errors)).toBe(true);
 }

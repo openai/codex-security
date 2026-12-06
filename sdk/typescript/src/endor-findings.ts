@@ -14,11 +14,11 @@ import {
   reportableScannerSeverity,
   requiredText,
   sarifRunRepositories,
-  sarifRunResults,
   strings,
-  readSarifRuns,
+  directSarifLocation,
+  readSarifResults,
+  resolveSarifResult,
   text,
-  validateSarifRuleReference,
 } from "./scanner-import.js";
 
 /** @internal Repository claims retained in the adapter's original SARIF context. */
@@ -100,13 +100,6 @@ function endorListObjects(root: Record<string, unknown>): unknown[] {
   return values;
 }
 
-const reducedReports = new WeakSet<ExternalFindings>();
-
-/** A native upload would ask the worker to reconstruct fields that Cloud could not accept. */
-export function requiresStructuredEndorReport(findings: ExternalFindings) {
-  return reducedReports.has(findings);
-}
-
 /** Saved Endor Finding objects, an array, or an unmasked ListFindingsResponse. */
 export function normalizeEndorFindings(
   input: unknown,
@@ -121,8 +114,16 @@ export function normalizeEndorFindings(
       : Array.isArray(input)
         ? input
         : [input];
-  let reduced = false;
-  const result = normalizeRecords(
+  return normalizeEndorObjects(values, target);
+}
+
+export function normalizeEndorObjects(
+  values: unknown[],
+  mode: ExternalImportTarget | "native-upload",
+): ExternalFindings {
+  const nativeUpload = mode === "native-upload";
+  const target = nativeUpload ? "cloud" : mode;
+  return normalizeRecords(
     values,
     (value) => {
       const finding = record(value, "Endor finding");
@@ -205,12 +206,16 @@ export function normalizeEndorFindings(
         : [];
       const context = record(finding["context"] ?? {}, "Endor context");
       const updated = text(meta["update_time"]);
-      const malwareIds =
-        advisories.size > vulnerabilityIds.length
+      // Native uploads require all enrichment fields the worker will derive.
+      const requiredIds = nativeUpload ? [...advisories] : vulnerabilityIds;
+      const requiredPackages = nativeUpload || bareName ? packages : [];
+      const optionalIds =
+        advisories.size > requiredIds.length
           ? { advisory_ids: [...advisories] }
           : undefined;
-      const fallbackPackage = name !== bareName ? { packages } : undefined;
-      const evidence = validateEnrichedExternalEvidence(
+      const optionalPackages =
+        packages.length > requiredPackages.length ? { packages } : undefined;
+      return validateEnrichedExternalEvidence(
         {
           title: requiredText(meta["name"], "Endor finding title"),
           description:
@@ -234,21 +239,17 @@ export function normalizeEndorFindings(
           ),
           source_updated_at:
             updated === null ? null : Math.floor(Date.parse(updated) / 1000),
-          advisory_ids: vulnerabilityIds,
-          packages: bareName ? packages : [],
+          advisory_ids: requiredIds,
+          packages: requiredPackages,
           locations,
           source_data: structuredClone(finding),
         },
         target,
-        malwareIds && fallbackPackage && { ...malwareIds, ...fallbackPackage },
-        malwareIds,
-        fallbackPackage,
+        optionalIds &&
+          optionalPackages && { ...optionalIds, ...optionalPackages },
+        optionalIds,
+        optionalPackages,
       );
-      const acceptedIds = evidence.advisory_ids!.length;
-      const acceptedPackages = evidence.packages!.length;
-      reduced ||=
-        acceptedIds < advisories.size || acceptedPackages < packages.length;
-      return evidence;
     },
     (value) =>
       requiredText(
@@ -257,8 +258,6 @@ export function normalizeEndorFindings(
       ),
     target,
   );
-  if (target === "cloud" && reduced) reducedReports.add(result);
-  return result;
 }
 
 /** Endor's documented SARIF producer uses properties.finding-uuid, not its rule name. */
@@ -266,10 +265,9 @@ export function normalizeEndorSarif(
   input: unknown,
   target: ExternalImportTarget = "cloud",
 ): ExternalFindings {
-  const entries = readSarifRuns(input, "Endor", (context) => {
-    if (context.driver["name"] !== "endorctl")
+  const entries = readSarifResults(input, "Endor", (driver) => {
+    if (driver["name"] !== "endorctl")
       throw new Error("Expected the endorctl SARIF producer.");
-    return sarifRunResults(context, "Endor");
   });
   return normalizeRecords(
     entries,
@@ -280,24 +278,17 @@ export function normalizeEndorSarif(
         "Endor result properties",
       );
       requiredText(properties["project-uuid"], "Endor project-uuid");
-      const ruleId = requiredText(result["ruleId"], "Endor ruleId");
-      const selectedRule = context.rulesById.get(ruleId);
-      if (!selectedRule)
-        throw new Error(
-          "Endor result must reference exactly one rule in its run.",
-        );
-      const { rule } = selectedRule;
-      validateSarifRuleReference(result, ruleId, selectedRule, "Endor");
+      const { ruleId, rule, sourceData } = resolveSarifResult(context, result);
       const message = record(result["message"], "Endor message");
       const short = record(
-        rule["shortDescription"] ?? {},
+        rule?.["shortDescription"] ?? {},
         "Endor shortDescription",
       );
       const full = record(
-        rule["fullDescription"] ?? {},
+        rule?.["fullDescription"] ?? {},
         "Endor fullDescription",
       );
-      const help = record(rule["help"] ?? {}, "Endor help");
+      const help = record(rule?.["help"] ?? {}, "Endor help");
       const hasCodeLocations = strings(properties["categories"]).some(
         (category) => category === "SAST" || category === "SECRETS",
       );
@@ -305,20 +296,9 @@ export function normalizeEndorSarif(
         result["locations"] ?? [],
         "Endor locations",
       ).flatMap((v) => {
-        const physical = record(
-          record(v, "Endor location")["physicalLocation"] ?? {},
-          "Physical location",
-        );
-        const artifact = record(
-          physical["artifactLocation"] ?? {},
-          "Artifact location",
-        );
-        if (
-          artifact["index"] !== undefined ||
-          artifact["uriBaseId"] !== undefined
-        )
-          return [];
-        const uri = text(artifact["uri"]);
+        const direct = directSarifLocation(v, "Endor location");
+        if (!direct) return [];
+        const { physical, uri } = direct;
         if (uri === null || /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(uri)) return [];
         let path: string | null;
         try {
@@ -342,7 +322,7 @@ export function normalizeEndorSarif(
       });
       return validateExternalEvidence(
         {
-          title: text(short["text"]) ?? text(rule["name"]) ?? ruleId,
+          title: text(short["text"]) ?? text(rule?.["name"]) ?? ruleId,
           url: text(properties["finding-url"]),
           description: [
             text(message["markdown"]) ?? text(message["text"]),
@@ -358,7 +338,7 @@ export function normalizeEndorSarif(
               locations.map((location) => [JSON.stringify(location), location]),
             ).values(),
           ],
-          source_data: context.sourceData(result, rule),
+          source_data: sourceData(),
         },
         target,
       );

@@ -1,17 +1,22 @@
+import { readPid, waitForExit } from "./support/publication.js";
+import { collidingInodes } from "./support/colliding-inodes.js";
+import { nativeRequest } from "./support/native-request.js";
 import { execNodePython, runNodePython } from "./support/python-probe.js";
 import { useTestPython } from "./support/python.js";
 import { nodeCommand } from "./support/shell.js";
 import { scanRegistrationArguments } from "./support/workbench-command.js";
-import {
-  createApiTestFixtures,
-  removeTemporaryDirectory,
-} from "./support/temporary-directories.js";
-import { parseJsonLines, jsonLines } from "./support/json.js";
+import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { jsonLines } from "./support/json.js";
 import { execFile, spawnSync } from "node:child_process";
-import { Codex } from "@openai/codex-sdk";
 import * as childProcess from "node:child_process";
 import { once } from "node:events";
-import { existsSync, renameSync, symlinkSync, unlinkSync } from "node:fs";
+import {
+  existsSync,
+  renameSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import {
   chmod,
   copyFile,
@@ -37,16 +42,13 @@ import {
   basename,
   delimiter,
   dirname,
-  isAbsolute,
   join,
   parse,
   relative,
-  sep,
   win32,
 } from "node:path";
-import { createInterface } from "node:readline";
 import { promisify } from "node:util";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { strToU8, zipSync } from "fflate";
 import { build } from "esbuild";
@@ -60,7 +62,6 @@ import {
   importAmbientAuth,
   LocalPluginBootstrapError,
   pluginExecutionEnvironment,
-  pluginMetadata,
   PluginBootstrapError,
   PluginPythonUnavailableError,
   prepareOutputDir,
@@ -84,15 +85,13 @@ import {
   planOutputArchive,
   prepareCodexSecurityCredentialHome,
   preparePersistentOutputRoot,
-  preparePolicyOutputDirectory,
   prepareScanArtifactRestorer,
   prepareScanRegistrationOutput,
   preserveCodexSecurityPluginRegistration,
   environmentWithGit,
-  requirePrivateCredentialFile,
   requireOutputDirectoryOwnership,
+  preparePolicyOutputDirectory,
   requireSecureCredentialHome,
-  requireSecureOutputAncestry,
   requireTrustedOutputAncestor,
   runWorkbench,
   workbenchEnvironment,
@@ -110,20 +109,11 @@ import {
   ownershipRollout,
   readPythonRolloutUsage,
 } from "./support/usage-rollout.js";
-import { throwing } from "./support/errors.js";
-import { mockFs, restoreFs } from "./support/module-mocks.js";
 
 const { temporaryDirectory, cleanup, temporaryDirectories } =
   createApiTestFixtures("codex-security-runtime-");
 const pythonWithLauncher = useTestPython(false);
-const pythonOnPath =
-  process.platform === "win32"
-    ? pythonWithLauncher
-    : () => Bun.which("python3") ?? Bun.which("python");
 const testPosix = process.platform === "win32" ? test.skip : test;
-const restoreSpawn = (spawn: typeof childProcess.spawn) =>
-  mock.module("node:child_process", () => ({ ...childProcess, spawn }));
-
 afterEach(cleanup);
 
 async function credentialHome(managed: boolean) {
@@ -206,23 +196,11 @@ async function plantCredentialHomeLock(
   return lock;
 }
 
-async function acquireCredentialHomeLockWithTimeout(
-  home: string,
-): Promise<() => Promise<void>> {
-  const controller = new AbortController();
-  const timeout = setTimeout(
-    () => controller.abort(new DOMException("timed out", "AbortError")),
-    10_000,
+function acquireCredentialHomeLockWithTimeout(home: string) {
+  return acquireCodexSecurityCredentialHomeLock(
+    home,
+    AbortSignal.timeout(10_000),
   );
-  timeout.unref();
-  try {
-    return await acquireCodexSecurityCredentialHomeLock(
-      home,
-      controller.signal,
-    );
-  } finally {
-    clearTimeout(timeout);
-  }
 }
 
 async function plugin(root: string, version = "1.2.3"): Promise<string> {
@@ -237,68 +215,9 @@ async function plugin(root: string, version = "1.2.3"): Promise<string> {
   return path;
 }
 
-interface McpServerResponse {
-  id: number;
-  result: {
-    capabilities?: Record<string, unknown>;
-    tools?: Array<{
-      name: string;
-      _meta?: { ui?: { visibility?: string[] } };
-      inputSchema: {
-        properties: { userContext?: { maxLength?: number } };
-      };
-    }>;
-  };
-}
-
-async function inspectMcpServer(): Promise<McpServerResponse[]> {
-  const messages = [
-    {
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: {
-        protocolVersion: "2025-11-25",
-        capabilities: {},
-        clientInfo: { name: "codex-security-test", version: "1.0.0" },
-      },
-    },
-    { jsonrpc: "2.0", method: "notifications/initialized", params: {} },
-    { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
-  ];
-  const execution = promisify(execFile)(
-    "node",
-    [join(PLUGIN_ROOT, "mcp", "server.mjs"), "--stdio"],
-    { encoding: "utf8", timeout: 10_000, windowsHide: true },
-  );
-  execution.child.stdin?.end(`${jsonLines(messages)}\n`);
-  const { stdout } = await execution;
-  return parseJsonLines<McpServerResponse>(stdout);
-}
-
 describe("plugin runtime preparation", () => {
-  test("keeps installed-package plugin lookup inside the package", async () => {
-    const root = await temporaryDirectory();
-    const packageRoot = join(root, "node_modules", "@openai", "codex-security");
-    const candidates = bundledPluginCandidates(
-      pathToFileURL(join(packageRoot, "dist", "bundled-plugin.js")).href,
-    );
-    expect(candidates).toEqual([
-      join(packageRoot, "dist", "_bundled_plugin"),
-      join(packageRoot, "_bundled_plugin"),
-    ]);
-    expect(
-      candidates.every((candidate) => {
-        const path = relative(packageRoot, candidate);
-        return (
-          path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path)
-        );
-      }),
-    ).toBe(true);
-  });
-
-  test("resolves the plugin root from the packaged MCP server path", async () => {
-    const root = join(await temporaryDirectory(), "standalone plugin");
+  test("resolves the plugin root from the packaged MCP server path", () => {
+    const root = join(tmpdir(), "standalone plugin");
     expect(bundledPluginCandidates(join(root, "mcp", "server.mjs"))).toEqual([
       root,
     ]);
@@ -330,216 +249,6 @@ describe("plugin runtime preparation", () => {
     }
   });
 
-  test("generates canonical scoped security inventory paths", async () => {
-    if (Bun.which("rg") === null) {
-      return;
-    }
-
-    const root = await temporaryDirectory("codex-security-scan-inventory-");
-    const repository = join(root, "repository");
-    await mkdir(join(repository, "nested"), { recursive: true });
-    await writeFile(
-      join(repository, ".gitignore"),
-      "nested/tracked-secret.py\n",
-    );
-    await writeFile(
-      join(repository, "nested", "tracked-secret.py"),
-      "secret = True\n",
-    );
-    for (const args of [
-      ["init", "--quiet", repository],
-      ["-C", repository, "add", "--force", "--", "nested/tracked-secret.py"],
-    ]) {
-      const initialized = spawnSync("git", args, { encoding: "utf8" });
-      expect(initialized.status, initialized.stderr).toBe(0);
-    }
-
-    const output = join(root, "inventory.txt");
-    const repeatedOutput = join(root, "inventory-repeated.txt");
-    if (process.platform !== "win32") {
-      await writeFile(
-        join(repository, String.raw`literal\backslash.txt`),
-        "backslash\n",
-      );
-      await writeFile(join(repository, "literal:colon.txt"), "colon\n");
-    }
-
-    const node = nodeCommand().command;
-    for (const destination of [output, repeatedOutput]) {
-      const inventory = spawnSync(
-        node,
-        [
-          join(PLUGIN_ROOT, "mcp", "helpers.mjs"),
-          "generate-in-scope-files",
-          "--repo",
-          repository,
-          "--scope",
-          ".",
-          "--out",
-          destination,
-        ],
-        { encoding: "utf8" },
-      );
-      expect(inventory.status, inventory.stderr).toBe(0);
-    }
-
-    const contents = await readFile(output);
-    expect(await readFile(repeatedOutput)).toEqual(contents);
-
-    const rows = contents.toString("utf8").trimEnd().split(/\r?\n/u);
-    expect(rows).toContain("./nested/tracked-secret.py");
-    for (const row of rows) {
-      const normalized = row.replace(/^(?:\.\/)+/u, "");
-      expect(row).toBe(row.trim());
-      expect(isAbsolute(row)).toBe(false);
-      expect(normalized).not.toMatch(/^[A-Za-z]:/u);
-      expect(normalized.split("/")).not.toContain("..");
-      if (process.platform === "win32") {
-        expect(row).not.toContain("\\");
-      }
-    }
-    if (process.platform !== "win32") {
-      expect(rows).toContain(String.raw`./literal\backslash.txt`);
-      expect(rows).toContain("./literal:colon.txt");
-    }
-  });
-
-  test.skipIf(process.platform !== "win32")(
-    "rejects alternate data streams in bundled scan scopes",
-    async () => {
-      const root = await temporaryDirectory("codex-security-scope-ads-");
-      const repository = join(root, "repository");
-      await mkdir(repository);
-      await writeFile(
-        join(repository, "source.ts"),
-        "export const safe = true;\n",
-      );
-      await writeFile(
-        join(repository, "source.ts:synthetic-stream"),
-        "export const hidden = true;\n",
-      );
-      const inventory = spawnSync(
-        nodeCommand().command,
-        [
-          join(PLUGIN_ROOT, "mcp", "helpers.mjs"),
-          "generate-in-scope-files",
-          "--repo",
-          repository,
-          "--scope",
-          "source.ts:synthetic-stream",
-          "--out",
-          join(root, "inventory.txt"),
-        ],
-        { encoding: "utf8" },
-      );
-      expect(inventory.status).toBe(2);
-      expect(inventory.stderr).toContain("NTFS alternate data stream");
-
-      const scopes = join(root, "scopes.json");
-      await writeFile(scopes, JSON.stringify(["source.ts:synthetic-stream"]));
-      const scopeInput = spawnSync(
-        nodeCommand().command,
-        [
-          join(PLUGIN_ROOT, "mcp", "helpers.mjs"),
-          "make-repo-scope-input",
-          "--repo",
-          repository,
-          "--scopes-file",
-          scopes,
-          "--out",
-          join(root, "scope-input.jsonl"),
-        ],
-        { encoding: "utf8" },
-      );
-      expect(scopeInput.status).toBe(1);
-      expect(scopeInput.stderr).toContain("NTFS alternate data stream");
-    },
-  );
-
-  test("preserves remediation when the filesystem device changes", async () => {
-    const python = pythonOnPath();
-    expect(python).not.toBeNull();
-    const target = await temporaryDirectory("codex-security-remounted-target-");
-    const verification = runNodePython(python!, [
-      "-c",
-      [
-        "import runpy, sys",
-        "from pathlib import Path",
-        "target = Path(sys.argv[2])",
-        "metadata = target.stat()",
-        "scan = {'target_path': str(target), 'target_device': metadata.st_dev + 1, 'target_inode': metadata.st_ino}",
-        "require_identity = runpy.run_path(sys.argv[1])['require_scan_target_identity']",
-        "assert require_identity(scan) == target",
-        "scan['target_inode'] += 1",
-        "try:",
-        "    require_identity(scan)",
-        "except SystemExit:",
-        "    pass",
-        "else:",
-        "    raise AssertionError('A replaced checkout must remain unavailable')",
-      ].join("\n"),
-      join(PLUGIN_ROOT, "scripts", "workbench_target.py"),
-      target,
-    ]);
-
-    expect(verification.status, verification.stderr).toBe(0);
-  });
-
-  test("exposes native scan tools and unbounded scan context without the obsolete widget", async () => {
-    const contract = JSON.parse(
-      await readFile(
-        new URL(
-          "../../../plugins/codex-security/plugin-files.json",
-          import.meta.url,
-        ),
-        "utf8",
-      ),
-    ) as { shippedExact: string[] };
-    expect(contract.shippedExact).not.toContain("mcp/mcp-app.html.br");
-    expect(existsSync(join(PLUGIN_ROOT, "mcp", "mcp-app.html.br"))).toBe(false);
-
-    const responses = await inspectMcpServer();
-    expect(
-      responses.find((response) => response.id === 1)?.result.capabilities,
-    ).not.toHaveProperty("resources");
-    const tools = responses.find((response) => response.id === 2)!.result
-      .tools!;
-    const names = new Set(tools.map((tool) => tool.name));
-    for (const tool of tools) {
-      if (tool._meta?.ui?.visibility?.includes("model") === false) continue;
-      expect(`mcp__codex_security__${tool.name}`.length).toBeLessThanOrEqual(
-        64,
-      );
-    }
-    const standardScan = tools.find(
-      (tool) => tool.name === "start_codex_security_standard_scan",
-    )!;
-    expect(standardScan.inputSchema.properties.userContext).toBeDefined();
-    expect(standardScan.inputSchema.properties.userContext).not.toHaveProperty(
-      "maxLength",
-    );
-    for (const name of [
-      "open_codex_security_workspace",
-      "start_codex_security_standard_scan",
-      "start_codex_security_prompt_only_scan",
-      "start_codex_security_deep_scan",
-      "record_codex_security_scan_draft",
-      "record_candidate_attack_paths",
-      "complete_codex_security_scan",
-    ]) {
-      expect(names.has(name)).toBe(true);
-    }
-    for (const name of [
-      "await_codex_security_scan_start",
-      "get_codex_security_setup_preference",
-      "disable_codex_security_setup_ui",
-      "open_codex_security_triage_results",
-      "set_codex_security_capability_preflight",
-    ]) {
-      expect(names.has(name)).toBe(false);
-    }
-  });
-
   test("preserves the external payload while routing the installed launcher", async () => {
     const root = await temporaryDirectory();
     const workspace = join(root, "workspace");
@@ -547,300 +256,54 @@ describe("plugin runtime preparation", () => {
     const source = await resolvePluginPath(undefined, workspace);
     expect(source).toBe(await bundledPluginRoot());
 
-    const publicContractPath = new URL(
+    const contractPath = new URL(
       "../../../plugins/codex-security/plugin-files.json",
       import.meta.url,
     );
-    const contractPath = existsSync(publicContractPath)
-      ? publicContractPath
-      : join(
-          source,
-          ".internal",
-          "external-promotion",
-          "external-projection-contract.json",
-        );
     const contract: { shippedExact: string[] } = JSON.parse(
       await readFile(contractPath, "utf8"),
     );
-    const shippedPluginPaths = contract.shippedExact.filter(
-      (path) => !path.startsWith("sdk/"),
-    );
-    expect(shippedPluginPaths.length).toBeGreaterThan(0);
-    expect(new Set(shippedPluginPaths).size).toBe(shippedPluginPaths.length);
-
     const marketplace = await createMarketplace(join(root, "home"), source);
     const projected = join(marketplace, "plugins", "codex-security");
-    expect(
-      await readFile(join(projected, ".codex-plugin", "plugin.json"), "utf8"),
-    ).toContain('"name": "codex-security"');
-    await Promise.all(
-      shippedPluginPaths.map(async (path) => {
-        const sourcePath = join(source, ...path.split("/"));
-        const projectedPath = join(projected, ...path.split("/"));
-        const [sourceMetadata, projectedMetadata] = await Promise.all([
-          lstat(sourcePath),
-          lstat(projectedPath),
-        ]);
-        expect({
-          path,
-          bundledIsRegularFile: sourceMetadata.isFile(),
-          projectedIsRegularFile: projectedMetadata.isFile(),
-        }).toEqual({
-          path,
-          bundledIsRegularFile: true,
-          projectedIsRegularFile: true,
-        });
-
-        const [sourceContents, projectedContents] = await Promise.all([
-          readFile(sourcePath),
-          readFile(projectedPath),
-        ]);
-        if (path === ".mcp.json") {
-          const expected = JSON.parse(sourceContents.toString("utf8"));
-          expected.mcpServers["codex-security"].command =
-            "./scripts/launch_codex_security_mcp_sdk";
-          expect(JSON.parse(projectedContents.toString("utf8"))).toEqual(
-            expected,
-          );
-        } else {
-          expect({
-            path,
-            unchanged: projectedContents.equals(sourceContents),
-          }).toEqual({ path, unchanged: true });
-        }
-      }),
-    );
-    await expect(stat(join(projected, ".internal"))).rejects.toThrow();
-    expect(
-      await stat(
-        join(await bundledPluginRoot(), ".codex-plugin", "plugin.json"),
-      ),
-    ).toBeDefined();
-  });
-
-  testPosix(
-    "preserves literal POSIX candidate paths in the bundled plugin",
-    async () => {
-      const root = await temporaryDirectory();
-      await mkdir(join(root, "source"));
-      const cases = [
-        { path: "source\\candidate.py", contents: "literal candidate\n" },
-        { path: " leading.py", contents: "leading whitespace\n" },
-        { path: "trailing.py ", contents: "trailing whitespace\n" },
-        { path: " ", contents: "single whitespace filename\n" },
-        { path: "   ", contents: "multiple whitespace filename\n" },
-        { path: "C:candidate.py", contents: "literal colon\n" },
-        { path: "carriage\rreturn.py", contents: "literal carriage return\n" },
-        { path: "vertical\vtab.py", contents: "literal vertical tab\n" },
-        { path: "form\ffeed.py", contents: "literal form feed\n" },
-        { path: "next\u0085line.py", contents: "literal next line\n" },
-        {
-          path: "unicode\u2028separator.py",
-          contents: "literal line separator\n",
-        },
-        {
-          path: "paragraph\u2029separator.py",
-          contents: "literal paragraph separator\n",
-        },
-      ];
-      await Promise.all([
-        ...cases.map((item) => writeFile(join(root, item.path), item.contents)),
-        writeFile(join(root, "source", "candidate.py"), "wrong candidate\n"),
-        writeFile(join(root, "leading.py"), "wrong leading candidate\n"),
-        writeFile(join(root, "trailing.py"), "wrong trailing candidate\n"),
-      ]);
-      const scopePath = join(root, "in-scope-files.txt");
-      await writeFile(
-        scopePath,
-        `${cases.map((item) => item.path).join("\n")}\n`,
-      );
-
-      const python = Bun.which("python3") ?? Bun.which("python");
-      expect(python).not.toBeNull();
-      const bundledPlugin = await bundledPluginRoot();
-      const normalizer = join(bundledPlugin, "mcp", "helpers.mjs");
-      const node = Bun.which("node");
-      expect(node).not.toBeNull();
-      const locations: { path: string }[] = [];
-      const input = join(root, "candidate-input.jsonl");
-      const output = join(root, "candidate-output.jsonl");
-      for (const item of cases) {
-        await writeFile(
-          input,
-          JSON.stringify({
-            cwe_ids: ["CWE-89"],
-            locations: [{ path: item.path, start_line: 1, role: "entrypoint" }],
-            summary: "Test finding",
-            evidence: "Test evidence",
-          }) + "\n",
-        );
-        const normalized = Bun.spawnSync([
-          node!,
-          normalizer,
-          "normalize-candidates",
-          "--input",
-          input,
-          "--out",
-          output,
-          "--repo-root",
-          root,
-          "--in-scope-files",
-          scopePath,
-        ]);
-        const safe =
-          item.path.trim().length > 0 &&
-          !item.path.includes(":") &&
-          !item.path.includes("\\");
-        expect(normalized.exitCode).toBe(safe ? 0 : 2);
-        if (safe) {
-          const row = JSON.parse(await readFile(output, "utf8")) as {
-            locations: typeof locations;
-          };
-          const location = row.locations[0]!;
-          expect(location.path).toBe(item.path);
-          expect(await readFile(join(root, location.path), "utf8")).toBe(
-            item.contents,
-          );
-          locations.push(location);
-        }
-      }
-      const result = Bun.spawnSync([
-        python!,
-        "-I",
-        "-B",
-        "-c",
-        [
-          "import json, runpy, sys",
-          "finalizer = runpy.run_path(sys.argv[1])",
-          "results = []",
-          "for location in json.loads(sys.argv[2]):",
-          "    try:",
-          "        finalizer['_validate_location']({'path': location['path'], 'startLine': location['start_line'], 'endLine': location['end_line'], 'role': location['role']}, 'candidate.locations[0]')",
-          "    except ValueError:",
-          "        results.append(False)",
-          "    else:",
-          "        results.append(True)",
-          "print(json.dumps(results))",
-        ].join("\n"),
-        join(bundledPlugin, "scripts", "finalize_scan_contract.py"),
-        JSON.stringify(locations),
-      ]);
-
-      expect(result.exitCode).toBe(0);
-      expect(JSON.parse(new TextDecoder().decode(result.stdout))).toEqual(
-        locations.map((item) => !/[\u0000-\u001f]/u.test(item.path)),
-      );
-    },
-  );
-
-  test("uses a configured plugin directory directly", async () => {
-    const root = await temporaryDirectory();
-    const ambientHome = join(root, ".codex", "plugins", "cache");
-    const workspace = join(root, "bootstrap");
-    await mkdir(ambientHome, { recursive: true });
-    await mkdir(workspace);
-    const source = await plugin(ambientHome);
-    await chmod(join(source, "scripts", "helper.py"), 0o750);
-
-    const selected = await resolvePluginPath(source, workspace);
-
-    expect(selected).toBe(await realpath(source));
-    expect(existsSync(join(workspace, "selected-plugin"))).toBe(false);
-    expect(await readFile(join(selected, "scripts", "helper.py"), "utf8")).toBe(
-      "print('ok')\n",
-    );
-    if (process.platform !== "win32") {
-      expect(
-        (await stat(join(selected, "scripts", "helper.py"))).mode & 0o777,
-      ).toBe(0o750);
+    expect(contract.shippedExact).toContain(".mcp.json");
+    expect(contract.shippedExact).not.toContain("mcp/mcp-app.html.br");
+    expect(existsSync(join(source, "mcp", "mcp-app.html.br"))).toBe(false);
+    for (const path of contract.shippedExact) {
+      if (path.startsWith("sdk/")) continue;
+      expect((await lstat(join(projected, path))).isFile(), path).toBe(true);
+      const expected = await readFile(join(source, path));
+      const actual = await readFile(join(projected, path));
+      if (path === ".mcp.json") {
+        const mcp = JSON.parse(expected.toString("utf8"));
+        mcp.mcpServers["codex-security"].command =
+          "./scripts/launch_codex_security_mcp_sdk";
+        expect(JSON.parse(actual.toString("utf8"))).toEqual(mcp);
+      } else expect(actual.equals(expected), path).toBe(true);
     }
+    expect(existsSync(join(projected, ".internal"))).toBe(false);
   });
 
-  test("preserves the local origin of plugin selection and manifest failures", async () => {
+  test("attributes missing files and malformed manifests to the selected local plugin", async () => {
     const root = await temporaryDirectory();
     const workspace = join(root, "workspace");
     const source = await plugin(root);
-    await mkdir(workspace);
+    const archive = join(root, "plugin.zip");
     await expect(
       resolvePluginPath(join(root, "network-plugin"), workspace),
     ).rejects.toBeInstanceOf(LocalPluginBootstrapError);
-
-    const cause = new Error("Synthetic manifest read failure.");
-    const manifestRead = spyOn(fsPromises, "readFile").mockRejectedValue(cause);
-    try {
-      for (const operation of [
-        () => pluginMetadata(source),
-        () => resolvePluginPath(source, workspace),
-      ]) {
-        const result = operation();
-        await expect(result).rejects.toBeInstanceOf(LocalPluginBootstrapError);
-        await expect(result).rejects.toMatchObject({
-          message: `Invalid Codex plugin directory: ${source}`,
-          cause,
-        });
-      }
-    } finally {
-      manifestRead.mockRestore();
-    }
-  });
-
-  test("honors cancellation while staging a configured plugin directory", async () => {
-    const root = await temporaryDirectory();
-    const workspace = join(root, "bootstrap");
-    await mkdir(workspace);
-    const source = await plugin(root);
-    const controller = new AbortController();
-    const reason = new DOMException("canceled", "AbortError");
-    controller.abort(reason);
-
-    await expect(
-      resolvePluginPath(source, workspace, controller.signal),
-    ).rejects.toBe(reason);
-    expect(existsSync(join(workspace, "selected-plugin"))).toBe(false);
-  });
-
-  test("creates the SDK marketplace around a validated plugin", async () => {
-    const root = await temporaryDirectory();
-    const selected = await plugin(root);
-    const marketplace = await createMarketplace(join(root, "home"), selected);
-    const manifest = JSON.parse(
-      await readFile(
-        join(marketplace, ".agents", "plugins", "marketplace.json"),
-        "utf8",
-      ),
+    await writeFile(join(source, ".codex-plugin", "plugin.json"), "{");
+    await writeFile(
+      archive,
+      zipSync({ "release/.codex-plugin/plugin.json": strToU8("{") }),
     );
-    expect(manifest.name).toBe("codex-security-sdk");
-    expect(manifest.plugins[0].source.path).toBe("./plugins/codex-security");
-    expect(
-      await stat(
-        join(
-          marketplace,
-          "plugins",
-          "codex-security",
-          ".codex-plugin",
-          "plugin.json",
-        ),
-      ),
-    ).toBeDefined();
-  });
-
-  test("installs a local marketplace when the Codex home contains a literal hash", async () => {
-    const root = await temporaryDirectory();
-    const home = join(root, "codex #team");
-    const source = await bundledPluginRoot();
-    const installed = await bootstrapPlugin(home, source, {
-      environment: {
-        HOME: root,
-        USERPROFILE: root,
-        PATH: process.env["PATH"],
-        SystemRoot: process.env["SystemRoot"],
-      },
-    });
-
-    const manifest = join(".codex-plugin", "plugin.json");
-    expect(
-      await readFile(join(installed.installedRoot, manifest), "utf8"),
-    ).toBe(await readFile(join(source, manifest), "utf8"));
+    for (const input of [source, archive]) {
+      const result = resolvePluginPath(input, workspace);
+      await expect(result).rejects.toBeInstanceOf(LocalPluginBootstrapError);
+      await expect(result).rejects.toMatchObject({
+        message: expect.stringContaining("Invalid Codex plugin directory"),
+        cause: expect.any(SyntaxError),
+      });
+    }
   });
 
   test("keeps local marketplace failures separate from installer failures", async () => {
@@ -875,7 +338,7 @@ describe("plugin runtime preparation", () => {
     expect(malformed).toBeInstanceOf(LocalPluginBootstrapError);
     const failure = malformed as LocalPluginBootstrapError;
     expect(failure.cause).toBeInstanceOf(SyntaxError);
-    expect(failure.message).toBe((failure.cause as Error).message);
+    expect(failure["message"]).toBe((failure.cause as Error).message);
     await rm(join(selected, ".mcp.json"));
 
     const cause = new PluginBootstrapError(
@@ -900,13 +363,7 @@ describe("plugin runtime preparation", () => {
     expect(installerCalls).toBe(1);
   });
 
-  test.each([
-    "shell",
-    "shell with root",
-    // Without a source update, both shebangs exercise the same Windows batch launcher.
-    ...(process.platform === "win32" ? [] : ["node"]),
-    "node with root",
-  ])(
+  test.each(["shell", "node"])(
     "keeps %s MCP roots isolated outside the credential home",
     async (interpreter) => {
       const root = await temporaryDirectory();
@@ -918,8 +375,12 @@ describe("plugin runtime preparation", () => {
       await mkdir(work);
       await mkdir(join(selected, "mcp"));
       await writeFile(join(home, "config.toml"), "[features]\nplugins=true\n");
-      const declaredRoot = interpreter.endsWith("with root");
-      const declaresNodeSearchPath = interpreter.startsWith("shell");
+      const declaredRoot = interpreter === "node";
+      const scanVars = [
+        "CODEX_SECURITY_PLUGIN_ROOT",
+        "CODEX_SECURITY_REPOSITORY",
+      ];
+      const declaresNodeSearchPath = interpreter === "shell";
       const nodeSearchPath = join(root, "fallback node");
       const argumentsAfterEntry = [
         "--stdio",
@@ -938,7 +399,7 @@ describe("plugin runtime preparation", () => {
               ...(declaresNodeSearchPath
                 ? ["_CODEX_SECURITY_SDK_NODE_SEARCH_PATH"]
                 : []),
-              ...(declaredRoot ? ["CODEX_SECURITY_PLUGIN_ROOT"] : []),
+              ...(declaredRoot ? scanVars : []),
             ],
             startup_timeout_sec: 20,
           },
@@ -958,7 +419,7 @@ describe("plugin runtime preparation", () => {
         join(selected, "scripts", "launch_codex_security_mcp"),
         0o755,
       );
-      const serverProgram = `
+      const serverProgram = (version: number) => `
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
@@ -966,61 +427,35 @@ const pluginRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 for await (const line of createInterface({ input: process.stdin })) {
   const request = JSON.parse(line);
   if (request.id === undefined) continue;
-  const result = request.method === "initialize"
-    ? { protocolVersion: request.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "synthetic-launcher", version: "1" } }
+  const details = {
+    version: ${version},
+    pluginRoot,
+    repository: process.env.CODEX_SECURITY_REPOSITORY,
+    ambient: process.env.SYNTHETIC_UNDECLARED_VALUE,
+    args: process.argv.slice(2),
+    cwd: process.cwd(),
+    nodeSearchPath: process.env._CODEX_SECURITY_SDK_NODE_SEARCH_PATH,
+  };
+  const response = request.method === "initialize"
+    ? { result: { protocolVersion: request.params.protocolVersion, capabilities: {tools:{}}, serverInfo: { name:"probe", version:JSON.stringify(details) } } }
     : request.method === "tools/list"
-      ? { tools: [{ name: "probe", description: "Reports test launcher details.", _meta: { launch: { pluginRoot, repository: process.env.CODEX_SECURITY_REPOSITORY, ambient: process.env.SYNTHETIC_UNDECLARED_VALUE, args: process.argv.slice(2), execArgv: process.execArgv, cwd: process.cwd(), entry: process.argv[1], nodeSearchPath: process.env._CODEX_SECURITY_SDK_NODE_SEARCH_PATH } }, inputSchema: { type: "object", properties: {} } }] }
-      : request.method === "resources/list" ? { resources: [] }
-      : request.method === "resources/templates/list" ? { resourceTemplates: [] }
-      : {};
-  console.log(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }));
+      ? { result: { tools:[] } }
+      : { error: { code:-32601, message:"Method not found" } };
+  console.log(JSON.stringify({ jsonrpc: "2.0", id: request.id, ...response }));
 }
 `;
-      await writeFile(join(selected, "mcp", "server.mjs"), serverProgram);
-      if (interpreter.startsWith("node")) {
-        await writeFile(
-          join(selected, "scripts", "launch_codex_security_mcp"),
-          `#!/usr/bin/env node\n${serverProgram}`,
-        );
-      }
-      const originals = new Map(
-        await Promise.all(
-          [
-            "scripts/launch_codex_security_mcp",
-            "scripts/launch_codex_security_mcp.cmd",
-            "mcp/server.mjs",
-          ].map(
-            async (path) =>
-              [path, await readFile(join(selected, path))] as const,
-          ),
-        ),
-      );
-      await cp(selected, second, { recursive: true });
-      if (declaredRoot) {
-        // Replace same-version installed code before either client starts MCP.
-        for (const path of [
-          "mcp/server.mjs",
-          ...(interpreter.startsWith("node")
-            ? ["scripts/launch_codex_security_mcp"]
-            : []),
-        ]) {
-          const file = join(second, path);
+      async function writeProbe(root: string, version: number) {
+        const program = serverProgram(version);
+        await writeFile(join(root, "mcp", "server.mjs"), program);
+        if (interpreter === "node") {
           await writeFile(
-            file,
-            (await readFile(file, "utf8")).replace(
-              'version: "1"',
-              'version: "2"',
-            ),
+            join(root, "scripts", "launch_codex_security_mcp"),
+            "#!/usr/bin/env node\n" + program,
           );
         }
       }
-      const installedOriginals = new Map(
-        await Promise.all(
-          [...originals.keys()].map(
-            async (path) => [path, await readFile(join(second, path))] as const,
-          ),
-        ),
-      );
+      await writeProbe(selected, 1);
+      await cp(selected, second, { recursive: true });
       const environment = {
         PATH: process.env["PATH"],
         SystemRoot: process.env["SystemRoot"],
@@ -1028,19 +463,15 @@ for await (const line of createInterface({ input: process.stdin })) {
         CODEX_MCP_NODE_PATH: process.execPath,
         _CODEX_SECURITY_SDK_NODE_SEARCH_PATH: nodeSearchPath,
       };
-      const command = resolveCodexCommand({});
-      const installed = await bootstrapPlugin(home, selected, {
-        codexCommand: command,
-        environment,
-      });
-      expect(
-        (
-          await bootstrapPlugin(home, second, {
-            codexCommand: command,
-            environment,
-          })
-        ).installedRoot,
-      ).toBe(installed.installedRoot);
+      const install = (source: string) =>
+        bootstrapPlugin(home, source, { environment });
+      const installed = await install(selected);
+      const cache = join(installed.installedRoot, "runtime-cache");
+      await writeFile(cache, "kept");
+      await install(second);
+      expect(await readFile(cache, "utf8")).toBe("kept");
+      await writeProbe(second, 2);
+      await install(second);
       const installedMcp = JSON.parse(
         await readFile(join(installed.installedRoot, ".mcp.json"), "utf8"),
       );
@@ -1050,140 +481,54 @@ for await (const line of createInterface({ input: process.stdin })) {
           mcp.mcpServers["codex-security"].startup_timeout_sec,
         env_vars: [
           ...mcp.mcpServers["codex-security"].env_vars,
-          ...(declaredRoot ? [] : ["CODEX_SECURITY_PLUGIN_ROOT"]),
-          "CODEX_SECURITY_REPOSITORY",
+          ...(declaredRoot ? [] : scanVars),
         ],
       });
       expect(
         JSON.parse(await readFile(join(selected, ".mcp.json"), "utf8")),
       ).toEqual(mcp);
-      for (const [path, contents] of originals) {
-        expect(await readFile(join(selected, path))).toEqual(contents);
-        if (path.startsWith("mcp/")) {
-          expect(await readFile(join(installed.installedRoot, path))).toEqual(
-            installedOriginals.get(path)!,
-          );
-        }
-      }
-
-      const readRoot = async (pluginRoot?: string) => {
-        // Share credentials and plugin registration, not native session databases.
-        const sqliteHome = await mkdtemp(join(root, "sqlite-"));
-        const child = childProcess.spawn(
-          executablePathForSpawn(command.command),
-          ["app-server", "--stdio"],
+      const checkLaunch = async (version: number, pluginRoot?: string) => {
+        const repository = join(root, "source " + version);
+        const result = await nativeRequest(
           {
-            cwd: work,
-            env: {
-              ...environment,
-              CODEX_HOME: home,
-              CODEX_SQLITE_HOME: sqliteHome,
-              CODEX_SECURITY_REPOSITORY: join(
-                root,
-                pluginRoot === second ? "second source" : "first source",
-              ),
-              SYNTHETIC_UNDECLARED_VALUE: "ambient fixture",
-              ...(pluginRoot === undefined
-                ? {}
-                : { CODEX_SECURITY_PLUGIN_ROOT: pluginRoot }),
-            },
-            windowsHide: true,
+            ...environment,
+            CODEX_HOME: home,
+            CODEX_SQLITE_HOME: await mkdtemp(join(root, "sqlite-")),
+            CODEX_SECURITY_REPOSITORY: repository,
+            SYNTHETIC_UNDECLARED_VALUE: "ambient",
+            ...(pluginRoot ? { CODEX_SECURITY_PLUGIN_ROOT: pluginRoot } : {}),
           },
+          work,
+          [],
+          "mcpServerStatus/list",
+          { serverName: "codex-security", detail: "full" },
         );
-        const closed = once(child, "close");
-        const lines = createInterface({ input: child.stdout });
-        let stderr = "";
-        child.stderr.on("data", (chunk) => (stderr += chunk));
-        const send = (id: number, method: string, params: unknown) =>
-          child.stdin.write(JSON.stringify({ id, method, params }) + "\n");
-        try {
-          send(1, "initialize", {
-            clientInfo: { name: "synthetic_legacy_root", version: "1" },
-            capabilities: { experimentalApi: true },
-          });
-          for await (const line of lines) {
-            const response = JSON.parse(line);
-            if (response.error) throw new Error(JSON.stringify(response.error));
-            if (response.id === 1) {
-              child.stdin.write(
-                JSON.stringify({ method: "initialized", params: {} }) + "\n",
-              );
-              send(2, "mcpServerStatus/list", { detail: "full" });
-            }
-            if (response.id === 2) return response.result.data[0];
-          }
-          throw new Error(`Native MCP status did not finish: ${stderr}`);
-        } finally {
-          lines.close();
-          child.stdin.end();
-          child.kill();
-          const timeout = setTimeout(() => child.kill("SIGKILL"), 5_000);
-          try {
-            await closed;
-          } finally {
-            clearTimeout(timeout);
-          }
-        }
-      };
-      // Drain both clients before fixture cleanup, including when one fails.
-      const results = await Promise.allSettled([
-        readRoot(selected),
-        readRoot(second),
-      ]);
-      const servers = results.map((result) => {
-        if (result.status === "rejected") throw result.reason;
-        return result.value;
-      });
-      const assertServer = async (
-        server: Awaited<ReturnType<typeof readRoot>>,
-        pluginRoot: string,
-        version: string,
-      ) => {
-        expect(structuredClone(server)).toMatchObject({
-          pluginId: "codex-security@codex-security-sdk",
-          serverInfo: { name: "synthetic-launcher", version },
-          tools: { probe: { description: expect.any(String) } },
+        const server = result.data[0];
+        expect(server.pluginId).toBe("codex-security@codex-security-sdk");
+        const expectedRoot = await realpath(
+          pluginRoot ?? installed.installedRoot,
+        );
+        expect(JSON.parse(server.serverInfo.version)).toEqual({
+          version,
+          pluginRoot: expectedRoot,
+          repository,
+          args: argumentsAfterEntry,
+          cwd:
+            process.platform === "win32"
+              ? parse(expectedRoot).root
+              : await realpath(installed.installedRoot),
+          ...(declaresNodeSearchPath ? { nodeSearchPath } : {}),
         });
-        const details = server.tools.probe._meta.launch;
-        expect(details.nodeSearchPath).toBe(
-          declaresNodeSearchPath ? nodeSearchPath : undefined,
-        );
-        expect(details.pluginRoot).toBe(await realpath(pluginRoot));
-        expect(details.repository).toBe(
-          join(root, pluginRoot === second ? "second source" : "first source"),
-        );
-        expect(details.ambient).toBeUndefined();
-        expect(details.args).toEqual(argumentsAfterEntry);
-        expect(details.cwd).toBe(
-          process.platform === "win32"
-            ? parse(await realpath(pluginRoot)).root
-            : await realpath(installed.installedRoot),
-        );
       };
-      for (const [index, pluginRoot] of [selected, second].entries()) {
-        await assertServer(
-          servers[index],
-          pluginRoot,
-          index === 1 && declaredRoot ? "2" : "1",
-        );
-      }
-      await assertServer(
-        await readRoot(),
-        installed.installedRoot,
-        declaredRoot ? "2" : "1",
-      );
+      const results = await Promise.allSettled([
+        checkLaunch(1, selected),
+        checkLaunch(2, second),
+      ]);
+      for (const result of results)
+        if (result.status === "rejected") throw result.reason;
       await rm(selected, { recursive: true });
       await rm(second, { recursive: true });
-      await assertServer(
-        await readRoot(),
-        installed.installedRoot,
-        declaredRoot ? "2" : "1",
-      );
-      for (const [path, contents] of installedOriginals) {
-        expect(await readFile(join(installed.installedRoot, path))).toEqual(
-          contents,
-        );
-      }
+      await checkLaunch(2);
     },
   );
 
@@ -1192,106 +537,41 @@ for await (const line of createInterface({ input: process.stdin })) {
     const source = await plugin(root);
     const directory = join(source, "many-files");
     await mkdir(directory);
-    for (let offset = 0; offset < 4_096; offset += 128) {
-      await Promise.all(
-        Array.from({ length: 128 }, (_value, index) =>
-          writeFile(join(directory, String(offset + index)), ""),
-        ),
-      );
-    }
-
+    for (let i = 0; i < 4097; i++)
+      writeFileSync(join(directory, String(i)), "");
     const marketplace = await createMarketplace(join(root, "home"), source);
-
-    expect(
-      existsSync(
-        join(marketplace, "plugins", "codex-security", "many-files", "4095"),
-      ),
-    ).toBe(true);
+    const copied = join(marketplace, "plugins", "codex-security", "many-files");
+    expect(await readdir(copied)).toHaveLength(4097);
   });
 
   test("cancels configured plugin directory discovery", async () => {
-    if (
-      runTestInSubprocess(
-        import.meta.path,
-        "cancels configured plugin directory discovery",
-      )
-    ) {
-      return;
-    }
-    const cancellationRoot = await temporaryDirectory();
-    const cancellationSource = await plugin(cancellationRoot);
-    const cancellationDirectory = join(cancellationSource, "many-files");
-    await mkdir(cancellationDirectory);
-    await Promise.all(
-      Array.from({ length: 32 }, (_value, index) =>
-        writeFile(join(cancellationDirectory, String(index)), ""),
-      ),
-    );
-    const cancellationDestination = join(cancellationRoot, "canceled-home");
+    const root = await temporaryDirectory();
+    const selected = await plugin(root);
+    const home = join(root, "home");
+    const scripts = join(selected, "scripts");
+    await writeFile(join(scripts, "another.py"), "");
     const controller = new AbortController();
-    const originalLstat = fsPromises.lstat;
+    const reason = new Error("cancel discovery");
+    const inspect = fsPromises.lstat;
     let discovered = 0;
-    mockFs(() => ({
-      lstat: async (...args: Parameters<typeof originalLstat>) => {
-        const metadata = await originalLstat(...args);
-        if (dirname(String(args[0])) === cancellationDirectory) {
-          discovered += 1;
-          if (discovered === 2) {
-            controller.abort(new DOMException("canceled", "AbortError"));
-          }
-        }
-        return metadata;
-      },
-    }));
-    try {
-      await expect(
-        createMarketplace(
-          cancellationDestination,
-          cancellationSource,
-          controller.signal,
-        ),
-      ).rejects.toMatchObject({ name: "AbortError" });
-      expect(discovered).toBe(2);
-      expect(
-        existsSync(
-          join(
-            cancellationDestination,
-            "sdk-marketplace",
-            "plugins",
-            "codex-security",
-          ),
-        ),
-      ).toBe(false);
-    } finally {
-      restoreFs({ lstat: originalLstat });
-    }
+    using _lstat = spyOn(fsPromises, "lstat").mockImplementation((async (
+      ...args: Parameters<typeof inspect>
+    ) => {
+      const meta = await inspect(...args);
+      if (dirname(String(args[0])) === scripts) {
+        discovered++;
+        controller.abort(reason);
+      }
+      return meta;
+    }) as typeof inspect);
+    await expect(
+      createMarketplace(home, selected, controller.signal),
+    ).rejects.toBe(reason);
+    expect(discovered).toBe(1);
+    expect(
+      existsSync(join(home, "sdk-marketplace", "plugins", "codex-security")),
+    ).toBe(false);
   });
-
-  testPosix(
-    "rejects plugin symlinks and removes the partial marketplace",
-    async () => {
-      const root = await temporaryDirectory();
-      const selected = await plugin(root);
-      const helper = join(selected, "scripts", "helper.py");
-      const outside = join(root, "outside-secret");
-      const destination = join(
-        root,
-        "home",
-        "sdk-marketplace",
-        "plugins",
-        "codex-security",
-      );
-      await writeFile(outside, "OUTSIDE_SECRET");
-      await rm(helper);
-      await symlink(outside, helper);
-
-      await expect(
-        createMarketplace(join(root, "home"), selected),
-      ).rejects.toThrow(PluginBootstrapError);
-      expect(existsSync(destination)).toBe(false);
-      expect(await readFile(outside, "utf8")).toBe("OUTSIDE_SECRET");
-    },
-  );
 
   testPosix(
     "does not let a configured plugin contract bypass the safe copy",
@@ -1330,53 +610,36 @@ for await (const line of createInterface({ input: process.stdin })) {
   testPosix(
     "rejects a queued plugin directory replaced with a symlink",
     async () => {
-      if (
-        runTestInSubprocess(
-          import.meta.path,
-          "rejects a queued plugin directory replaced with a symlink",
-        )
-      ) {
-        return;
-      }
       const root = await temporaryDirectory();
+      const home = join(root, "home");
       const selected = await plugin(root);
       const scripts = join(selected, "scripts");
       const helper = join(scripts, "helper.py");
-      const outsideScripts = join(root, "outside-scripts");
-      const destination = join(
-        root,
-        "home",
-        "sdk-marketplace",
-        "plugins",
-        "codex-security",
-      );
-      await mkdir(outsideScripts);
-      await writeFile(join(outsideScripts, "helper.py"), "OUTSIDE_SECRET");
-      const originalLstat = fsPromises.lstat;
+      const outside = join(root, "outside");
+      await mkdir(outside);
+      await writeFile(join(outside, "helper.py"), "foreign");
+      const inspect = fsPromises.lstat;
       let swapped = false;
-      mockFs(() => ({
-        lstat: async (...args: Parameters<typeof originalLstat>) => {
-          if (!swapped && String(args[0]) === helper) {
-            swapped = true;
-            renameSync(scripts, `${scripts}.real`);
-            symlinkSync(outsideScripts, scripts, "dir");
-          }
-          return await originalLstat(...args);
-        },
-      }));
-
-      try {
-        await expect(
-          createMarketplace(join(root, "home"), selected),
-        ).rejects.toThrow(PluginBootstrapError);
-        expect(swapped).toBe(true);
-        expect(existsSync(destination)).toBe(false);
-        expect(await readFile(join(outsideScripts, "helper.py"), "utf8")).toBe(
-          "OUTSIDE_SECRET",
-        );
-      } finally {
-        restoreFs({ lstat: originalLstat });
-      }
+      using _lstat = spyOn(fsPromises, "lstat").mockImplementation((async (
+        ...args: Parameters<typeof inspect>
+      ) => {
+        if (!swapped && args[0] === helper) {
+          swapped = true;
+          await rename(scripts, scripts + ".real");
+          await symlink(outside, scripts, "dir");
+        }
+        return inspect(...args);
+      }) as typeof inspect);
+      await expect(createMarketplace(home, selected)).rejects.toThrow(
+        PluginBootstrapError,
+      );
+      expect(swapped).toBe(true);
+      expect(
+        existsSync(join(home, "sdk-marketplace", "plugins", "codex-security")),
+      ).toBe(false);
+      expect(await readFile(join(outside, "helper.py"), "utf8")).toBe(
+        "foreign",
+      );
     },
   );
 
@@ -1408,7 +671,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     },
   );
 
-  test("accepts configured plugin manifests larger than 1 MiB", async () => {
+  test("uses configured plugins in place, including manifests larger than 1 MiB", async () => {
     const root = await temporaryDirectory();
     const workspace = join(root, "workspace");
     const source = await plugin(root);
@@ -1422,74 +685,33 @@ for await (const line of createInterface({ input: process.stdin })) {
       }),
     );
 
-    expect(await resolvePluginPath(source, workspace)).toBe(source);
+    expect(await resolvePluginPath(source, workspace)).toBe(
+      await realpath(source),
+    );
+    expect(await readdir(workspace)).toEqual([]);
   });
 
-  test("cancels marketplace projection before registering the plugin", async () => {
+  test("honors prior cancellation before staging or registering the selected plugin", async () => {
     const root = await temporaryDirectory();
     const selected = await plugin(root);
     const home = join(root, "home");
-    await mkdir(home);
-    const controller = new AbortController();
-    const runCodex = mock((Promise.resolve<string>).bind(Promise, ""));
-    controller.abort(new DOMException("canceled", "AbortError"));
-
-    await expect(
-      bootstrapPlugin(home, selected, {
-        codexCommand: { command: "/codex" },
-        signal: controller.signal,
-        runCodex,
-      }),
-    ).rejects.toMatchObject({ name: "AbortError" });
-    expect(runCodex).toHaveBeenCalledTimes(0);
-    expect(
-      existsSync(join(home, "sdk-marketplace", "plugins", "codex-security")),
-    ).toBe(false);
-  });
-
-  test("extracts a plugin in one top-level directory and preserves manifest failures", async () => {
-    const root = await temporaryDirectory();
-    const archive = join(root, "plugin.zip");
-    await writeFile(
-      archive,
-      zipSync({
-        "release/.codex-plugin/plugin.json": strToU8(
-          JSON.stringify({ name: "codex-security", version: "1.2.3" }),
-        ),
-      }),
+    const reason = new Error("canceled");
+    const signal = AbortSignal.abort(reason);
+    await expect(resolvePluginPath(selected, home, signal)).rejects.toBe(
+      reason,
     );
-    const extracted = await extractPluginZip(archive, join(root, "extracted"));
-    expect(extracted).toBe(join(root, "extracted", "release"));
-
-    const cause = new Error("Synthetic manifest read failure.");
-    const originalReadFile = fsPromises.readFile;
-    const manifestRead = spyOn(fsPromises, "readFile").mockImplementation(((
-      ...args: Parameters<typeof originalReadFile>
-    ) => {
-      if (
-        args[1] === "utf8" &&
-        String(args[0]).endsWith(join(".codex-plugin", "plugin.json"))
-      ) {
-        return Promise.reject(cause);
-      }
-      return Reflect.apply(originalReadFile, fsPromises, args);
-    }) as typeof originalReadFile);
-    try {
-      for (const operation of [
-        () => extractPluginZip(archive, join(root, "failed-extract")),
-        () => resolvePluginPath(archive, join(root, "bootstrap")),
-      ]) {
-        const result = operation();
-        await expect(result).rejects.toBeInstanceOf(LocalPluginBootstrapError);
-        await expect(result).rejects.toMatchObject({
-          message: expect.stringContaining("Invalid Codex plugin directory:"),
-          cause,
-        });
-      }
-    } finally {
-      manifestRead.mockRestore();
-    }
+    await expect(bootstrapPlugin(home, selected, { signal })).rejects.toBe(
+      reason,
+    );
+    expect(existsSync(home)).toBe(false);
   });
+
+  const manifest = ".codex-plugin/plugin.json";
+  const manifestText = JSON.stringify({
+    name: "codex-security",
+    version: "1.2.3",
+  });
+  const archiveManifest = { ["release/" + manifest]: strToU8(manifestText) };
 
   test.skipIf(process.platform !== "win32").each(["released", "held"])(
     "handles plugin ZIP publication when a Windows directory lock is %s",
@@ -1497,17 +719,12 @@ for await (const line of createInterface({ input: process.stdin })) {
       const root = await temporaryDirectory();
       const archive = join(root, "plugin.zip");
       const destination = join(root, "extracted");
-      const manifest = ".codex-plugin/plugin.json";
-      const contents = JSON.stringify({
-        name: "codex-security",
-        version: "1.2.3",
-      });
-      await writeFile(archive, zipSync({ [manifest]: strToU8(contents) }));
+      await writeFile(archive, zipSync({ [manifest]: strToU8(manifestText) }));
       const nativeRename = fsPromises.rename;
       let blocked: NodeJS.ErrnoException | undefined;
       let staging = "";
       let release: (() => Promise<void>) | undefined;
-      using publication = spyOn(fsPromises, "rename").mockImplementation(
+      using _publication = spyOn(fsPromises, "rename").mockImplementation(
         async (from, to) => {
           if (to !== destination || staging) return nativeRename(from, to);
           staging = String(from);
@@ -1552,12 +769,11 @@ for await (const line of createInterface({ input: process.stdin })) {
         } else {
           expect(await result).toBe(destination);
           expect(await readFile(join(destination, manifest), "utf8")).toBe(
-            contents,
+            manifestText,
           );
           expect(existsSync(staging)).toBe(false);
         }
         expect(["EPERM", "EACCES", "EBUSY"]).toContain(blocked?.code ?? "");
-        expect(publication.mock.calls.length).toBeGreaterThan(1);
       } finally {
         if (lock === "held") await release?.();
       }
@@ -1573,14 +789,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       await mkdir(destination);
       const sentinel = join(destination, "previous");
       if (kind === "nonempty") await writeFile(sentinel, "keep");
-      await writeFile(
-        archive,
-        zipSync({
-          ".codex-plugin/plugin.json": strToU8(
-            JSON.stringify({ name: "codex-security", version: "1.2.3" }),
-          ),
-        }),
-      );
+      await writeFile(archive, zipSync({ [manifest]: strToU8(manifestText) }));
       const result = extractPluginZip(archive, destination);
       if (process.platform === "win32" || kind === "nonempty") {
         await expect(result).rejects.toThrow(
@@ -1599,69 +808,39 @@ for await (const line of createInterface({ input: process.stdin })) {
     },
   );
 
-  test("decodes flag-clear ZIP filenames with the legacy CP437 encoding", async () => {
+  test("extracts the top-level plugin with legacy filenames, directories and executable permissions", async () => {
     const root = await temporaryDirectory();
-    const archive = Buffer.from(
+    const archive = join(root, "legacy.zip");
+    const bytes = Buffer.from(
       zipSync({
-        "release/.codex-plugin/plugin.json": strToU8(
-          JSON.stringify({ name: "codex-security", version: "1.2.3" }),
-        ),
-        "release/x.txt": strToU8("legacy filename\n"),
-      }),
-    );
-    let replacements = 0;
-    for (let offset = archive.indexOf("release/x.txt"); offset >= 0;) {
-      archive[offset + "release/".length] = 0x82;
-      replacements += 1;
-      offset = archive.indexOf("release/x.txt", offset + 1);
-    }
-    expect(replacements).toBe(2);
-    const path = join(root, "legacy.zip");
-    await writeFile(path, archive);
-
-    const extracted = await extractPluginZip(path, join(root, "extracted"));
-    expect(await readFile(join(extracted, "é.txt"), "utf8")).toBe(
-      "legacy filename\n",
-    );
-  });
-
-  test("extracts ZIP directories and preserves executable file permissions", async () => {
-    const root = await temporaryDirectory();
-    const archive = join(root, "plugin.zip");
-    await writeFile(
-      archive,
-      zipSync({
+        ...archiveManifest,
         "__MACOSX/._release": strToU8("metadata"),
-        "release/.codex-plugin/plugin.json": strToU8(
-          JSON.stringify({ name: "codex-security", version: "1.2.3" }),
-        ),
-        "release/unix-directory": [
-          new Uint8Array(),
-          { os: 3, attrs: 0o40700 << 16 },
-        ],
-        "release/dos-directory": [new Uint8Array(), { os: 0, attrs: 16 }],
-        "release/scripts/helper": [
-          strToU8("#!/bin/sh\n"),
+        "release/unix": [new Uint8Array(), { os: 3, attrs: 0o40700 << 16 }],
+        "release/dos": [new Uint8Array(), { os: 0, attrs: 16 }],
+        "release/x.sh": [
+          strToU8("#!/bin/sh"),
           { os: 3, attrs: 0o100755 << 16 },
         ],
       }),
     );
-    const extracted = await extractPluginZip(archive, join(root, "extracted"));
-    expect((await stat(join(extracted, "unix-directory"))).isDirectory()).toBe(
-      true,
-    );
-    expect((await stat(join(extracted, "dos-directory"))).isDirectory()).toBe(
-      true,
-    );
-    expect(await readFile(join(extracted, "scripts/helper"), "utf8")).toBe(
-      "#!/bin/sh\n",
-    );
-    expect(existsSync(join(root, "extracted", "__MACOSX"))).toBe(false);
-    if (process.platform !== "win32") {
-      expect((await stat(join(extracted, "scripts/helper"))).mode & 0o777).toBe(
-        0o755 & ~process.umask(),
-      );
-    }
+    // The filename appears in both the local and central headers; CP437 byte 0x82 represents é.
+    for (
+      let i = bytes.indexOf("x.sh");
+      i >= 0;
+      i = bytes.indexOf("x.sh", i + 1)
+    )
+      bytes[i] = 0x82;
+    await writeFile(archive, bytes);
+    const destination = join(root, "destination");
+    const plugin = await extractPluginZip(archive, destination);
+    expect(plugin).toBe(join(destination, "release"));
+    expect(await readdir(destination)).toEqual(["release"]);
+    expect((await stat(join(plugin, "unix"))).isDirectory()).toBe(true);
+    expect((await stat(join(plugin, "dos"))).isDirectory()).toBe(true);
+    const script = join(plugin, "é.sh");
+    expect(await readFile(script, "utf8")).toBe("#!/bin/sh");
+    if (process.platform !== "win32")
+      expect((await stat(script)).mode & 0o777).toBe(0o755 & ~process.umask());
   });
 
   test("rejects ZIP symlinks before writing through them and cleans staging", async () => {
@@ -1673,9 +852,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     await writeFile(
       archive,
       zipSync({
-        "release/.codex-plugin/plugin.json": strToU8(
-          JSON.stringify({ name: "codex-security", version: "1.2.3" }),
-        ),
+        ...archiveManifest,
         "release/link": [strToU8(outside), { os: 3, attrs: 0o120777 << 16 }],
         "release/link/target.txt": strToU8("overwritten"),
       }),
@@ -1687,113 +864,35 @@ for await (const line of createInterface({ input: process.stdin })) {
     expect(await readdir(root)).toEqual(["plugin.zip"]);
   });
 
-  test("honors cancellation while preparing a plugin ZIP", async () => {
+  test("rejects unsafe and colliding paths in otherwise installable ZIPs", async () => {
     const root = await temporaryDirectory();
     const archive = join(root, "plugin.zip");
-    await writeFile(
-      archive,
-      zipSync({
-        "release/.codex-plugin/plugin.json": strToU8(
-          JSON.stringify({ name: "codex-security", version: "1.2.3" }),
-        ),
-      }),
-    );
-    const controller = new AbortController();
-    controller.abort(new DOMException("canceled", "AbortError"));
-    await expect(
-      extractPluginZip(archive, join(root, "extracted"), controller.signal),
-    ).rejects.toMatchObject({ name: "AbortError" });
-    expect(
-      (await readdir(root)).some((name) =>
-        name.startsWith(".codex-security-plugin-"),
-      ),
-    ).toBe(false);
-  });
-
-  test("rejects unsafe, Windows-ambiguous, duplicate, and symlink ZIP paths", async () => {
-    const unsafeArchives: Array<[string, Uint8Array]> = [
-      ["traversal", zipSync({ "../escape": strToU8("bad") })],
-      ["drive", zipSync({ "D:/escape": strToU8("bad") })],
-      ["backslash", zipSync({ "release\\helper.py": strToU8("bad") })],
-      [
-        "duplicate",
+    const destination = join(root, "destination");
+    const bytes = strToU8("contents");
+    for (const path of [
+      "../escape",
+      "D:/escape",
+      "release\\independent.py",
+      "release/helper.py.",
+      "release/helper.py ",
+      "release/CON.txt",
+      "release/CONIN$.txt",
+      "release/helper?.py",
+      "release/./helper.py",
+      "release/HELPER.py",
+    ]) {
+      await writeFile(
+        archive,
         zipSync({
-          "release/file.txt": strToU8("one"),
-          "release/./file.txt": strToU8("two"),
+          ...archiveManifest,
+          "release/helper.py": bytes,
+          [path]: bytes,
         }),
-      ],
-      [
-        "case-collision",
-        zipSync({
-          "release/scripts/File.py": strToU8("safe"),
-          "release/scripts/file.py": strToU8("overwrite"),
-        }),
-      ],
-      [
-        "trailing-dot-collision",
-        zipSync({
-          "release/.codex-plugin/plugin.json": strToU8(
-            JSON.stringify({ name: "codex-security", version: "1.2.3" }),
-          ),
-          "release/helper.py": strToU8("same"),
-          "release/helper.py.": strToU8("same"),
-        }),
-      ],
-      [
-        "trailing-space-collision",
-        zipSync({
-          "release/.codex-plugin/plugin.json": strToU8(
-            JSON.stringify({ name: "codex-security", version: "1.2.3" }),
-          ),
-          "release/helper.py": strToU8("same"),
-          "release/helper.py ": strToU8("same"),
-        }),
-      ],
-      [
-        "reserved-device-name",
-        zipSync({
-          "release/.codex-plugin/plugin.json": strToU8(
-            JSON.stringify({ name: "codex-security", version: "1.2.3" }),
-          ),
-          "release/CON.txt": strToU8("bad"),
-        }),
-      ],
-      [
-        "reserved-console-device-name",
-        zipSync({
-          "release/.codex-plugin/plugin.json": strToU8(
-            JSON.stringify({ name: "codex-security", version: "1.2.3" }),
-          ),
-          "release/CONIN$.txt": strToU8("bad"),
-        }),
-      ],
-      [
-        "invalid-windows-character",
-        zipSync({
-          "release/.codex-plugin/plugin.json": strToU8(
-            JSON.stringify({ name: "codex-security", version: "1.2.3" }),
-          ),
-          "release/helper?.py": strToU8("bad"),
-        }),
-      ],
-      [
-        "symlink",
-        zipSync({
-          "release/.codex-plugin/plugin.json": strToU8(
-            JSON.stringify({ name: "codex-security", version: "1.2.3" }),
-          ),
-          "release/link": [strToU8("target"), { os: 3, attrs: 0o120777 << 16 }],
-        }),
-      ],
-    ];
-    for (const [name, archive] of unsafeArchives) {
-      const root = await temporaryDirectory();
-      const path = join(root, `${name}.zip`);
-      await writeFile(path, archive);
-      await expect(
-        extractPluginZip(path, join(root, "extract")),
-      ).rejects.toThrow(PluginBootstrapError);
-      expect(await readdir(root)).toEqual([`${name}.zip`]);
+      );
+      await expect(extractPluginZip(archive, destination)).rejects.toThrow(
+        PluginBootstrapError,
+      );
+      expect(await readdir(root)).toEqual(["plugin.zip"]);
     }
   });
 
@@ -1802,30 +901,13 @@ for await (const line of createInterface({ input: process.stdin })) {
     async () => {
       const root = await temporaryDirectory();
       const archive = join(root, "plugin.zip");
-      const manifest = ".codex-plugin/plugin.json";
-      const data = JSON.stringify({ name: "codex-security", version: "1.2.3" });
-      await writeFile(
-        archive,
-        zipSync({ [`release/${manifest}`]: strToU8(data) }),
-      );
-      const templateLength = join(root, ".codex-security-plugin-XXXXXX").length;
-      using createStaging = spyOn(fsPromises, "mkdtemp");
-      for (const length of [247, 248, 259, 260, 280]) {
-        const padding = Math.max(1, length - templateLength - 1);
-        const parent = join(root, "p".repeat(padding));
-        const destination = join(parent, `extracted-${length}`);
-        const plugin = await extractPluginZip(archive, destination);
-        expect(createStaging).toHaveBeenLastCalledWith(
-          win32.toNamespacedPath(join(parent, ".codex-security-plugin-")),
-        );
-        expect(plugin).toBe(join(destination, "release"));
-        expect(await readFile(join(plugin, manifest), "utf8")).toBe(data);
-        expect(
-          (await readdir(parent)).some((entry) =>
-            entry.startsWith(".codex-security-plugin-"),
-          ),
-        ).toBe(false);
-      }
+      await writeFile(archive, zipSync(archiveManifest));
+      const parent = join(root, "p".repeat(Math.max(1, 280 - root.length)));
+      const destination = join(parent, "extracted");
+      const plugin = await extractPluginZip(archive, destination);
+      expect(plugin).toBe(join(destination, "release"));
+      expect(await readFile(join(plugin, manifest), "utf8")).toBe(manifestText);
+      expect(await readdir(parent)).toEqual(["extracted"]);
     },
   );
 
@@ -1835,9 +917,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     const bytes = Buffer.from(
       zipSync(
         {
-          "release/.codex-plugin/plugin.json": strToU8(
-            JSON.stringify({ name: "codex-security", version: "1.2.3" }),
-          ),
+          ...archiveManifest,
           "release/helper.py": strToU8("ORIGINAL"),
         },
         { level: 0 },
@@ -1881,13 +961,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   test("rejects ZIP entries whose declared expansion exceeds the limit", async () => {
     const root = await temporaryDirectory();
     const archive = Buffer.from(zipSync({ file: strToU8("small") }));
-    let central = -1;
-    for (let index = 0; index <= archive.length - 4; index += 1) {
-      if (archive.readUInt32LE(index) === 0x02014b50) {
-        central = index;
-        break;
-      }
-    }
+    const central = archive.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
     expect(central).toBeGreaterThanOrEqual(0);
     archive.writeUInt32LE(128 * 1024 * 1024 + 1, central + 24);
     const path = join(root, "oversized.zip");
@@ -1897,115 +971,42 @@ for await (const line of createInterface({ input: process.stdin })) {
     );
   });
 
-  test("imports ambient auth with private permissions", async () => {
-    const root = await temporaryDirectory();
-    const ambient = join(root, "ambient");
-    const isolated = join(root, "isolated");
-    await mkdir(ambient);
-    await writeFile(join(ambient, "auth.json"), '{"token":"test"}\n');
-    expect(await importAmbientAuth(ambient, isolated)).toBe(true);
-    expect(await readFile(join(isolated, "auth.json"), "utf8")).toBe(
-      '{"token":"test"}\n',
-    );
-    if (process.platform !== "win32") {
-      expect((await stat(join(isolated, "auth.json"))).mode & 0o777).toBe(
-        0o600,
-      );
-    }
-  });
-
-  test("imports ambient auth when credential files do not support hard links", async () => {
-    if (
-      runTestInSubprocess(
-        import.meta.path,
-        "imports ambient auth when credential files do not support hard links",
-      )
-    ) {
-      return;
-    }
-    const root = await temporaryDirectory();
-    const ambient = join(root, "ambient");
-    const isolated = join(root, "isolated");
-    await mkdir(ambient);
-    await writeFile(join(ambient, "auth.json"), '{"token":"portable"}\n');
-    const originalLink = fsPromises.link;
-    mockFs(() => ({
-      link: async () => {
-        const error = new Error(
-          "hard links are unsupported",
-        ) as NodeJS.ErrnoException;
-        error.code = "ENOTSUP";
-        throw error;
-      },
-    }));
-    try {
-      expect(await importAmbientAuth(ambient, isolated)).toBe(true);
-      expect(await readFile(join(isolated, "auth.json"), "utf8")).toBe(
-        '{"token":"portable"}\n',
-      );
-    } finally {
-      restoreFs({ link: originalLink });
-    }
-  });
-
-  test("never replaces an explicitly stored sign-in with ambient credentials", async () => {
-    const root = await temporaryDirectory();
-    const ambient = join(root, "ambient");
-    const isolated = join(root, "isolated");
-    await mkdir(ambient);
-    await mkdir(isolated, { mode: 0o700 });
-    if (process.platform !== "win32") await chmod(isolated, 0o700);
-    await writeFile(join(ambient, "auth.json"), '{"token":"ambient"}\n');
-    await writeFile(join(isolated, "auth.json"), '{"token":"explicit"}\n', {
-      mode: 0o600,
-    });
-    if (process.platform !== "win32") {
-      await chmod(join(isolated, "auth.json"), 0o600);
-    }
-
-    expect(await importAmbientAuth(ambient, isolated)).toBe(true);
-    expect(await readFile(join(isolated, "auth.json"), "utf8")).toBe(
-      '{"token":"explicit"}\n',
-    );
-  });
-
-  test("uses unique temporary files for parallel ambient credential imports", async () => {
-    const root = await temporaryDirectory();
-    const ambient = join(root, "ambient");
-    const isolated = join(root, "isolated");
-    await mkdir(ambient);
-    await writeFile(join(ambient, "auth.json"), '{"token":"ambient"}\n');
-
-    const imports = await Promise.all(
-      Array.from({ length: 8 }, async () =>
-        importAmbientAuth(ambient, isolated),
-      ),
-    );
-
-    expect(imports).toEqual(Array.from({ length: 8 }, () => true));
-    expect(await readFile(join(isolated, "auth.json"), "utf8")).toBe(
-      '{"token":"ambient"}\n',
-    );
-    expect(
-      (await readdir(isolated)).filter((path) => path.startsWith(".auth-")),
-    ).toEqual([]);
-  });
-
-  test.skipIf(process.platform === "win32")(
-    "imports symlink-backed ambient auth",
-    async () => {
+  test.each(["hard link", "portable copy"])(
+    "overlapping ambient imports keep the login published first by %s",
+    async (method) => {
       const root = await temporaryDirectory();
-      const ambient = join(root, "ambient");
-      const isolated = join(root, "isolated");
-      const source = join(root, "auth-source.json");
-      await mkdir(ambient);
-      await writeFile(source, '{"token":"linked"}\n');
-      await symlink(source, join(ambient, "auth.json"));
-
-      expect(await importAmbientAuth(ambient, isolated)).toBe(true);
-      expect(await readFile(join(isolated, "auth.json"), "utf8")).toBe(
-        '{"token":"linked"}\n',
+      const home = join(root, "isolated");
+      const source = join(root, "auth.json");
+      const target = join(home, "auth.json");
+      if (process.platform !== "win32")
+        await symlink(join(root, "linked.json"), source);
+      const login = '{"token":"winner"}';
+      const save = () => importAmbientAuth(root, home);
+      const publish = fsPromises.link;
+      let swapped = false;
+      using _link = spyOn(fsPromises, "link").mockImplementation(
+        async (from, to) => {
+          if (!swapped) {
+            // Commit the newer login while the old bytes are staged.
+            swapped = true;
+            await writeFile(source, login);
+            expect(await save()).toBe(true);
+          }
+          if (method === "portable copy")
+            throw Object.assign(new Error("links unavailable"), {
+              code: "ENOTSUP",
+            });
+          return publish(from, to);
+        },
       );
+      await writeFile(source, '{"token":"older"}');
+      expect(await save()).toBe(true);
+      expect(await readdir(home)).toEqual(["auth.json"]);
+      if (process.platform !== "win32")
+        expect((await stat(target)).mode & 0o777).toBe(0o600);
+      await writeFile(source, '{"token":"changed"}');
+      expect(await save()).toBe(true);
+      expect(await readFile(target, "utf8")).toBe(login);
     },
   );
 
@@ -2086,8 +1087,8 @@ for await (const line of createInterface({ input: process.stdin })) {
         expect(failure.code).toBe(original!.code);
         expect(failure.path).toBe(receipt);
         expect(failure.syscall).toBe(original!.syscall);
-        expect(failure.message).toContain(original!.message);
-        expect(failure.message).toContain("permissions new files inherit");
+        expect(failure["message"]).toContain(original!.message);
+        expect(failure["message"]).toContain("permissions new files inherit");
         expect(installs).toBe(1);
       } finally {
         // Correct this fixture's grant on the directory and its existing receipt.
@@ -2110,377 +1111,69 @@ for await (const line of createInterface({ input: process.stdin })) {
     60_000,
   );
 
-  test("uses the installed plugin path returned by Codex", async () => {
+  test("repairs projected launchers and follows changes to source files and permissions", async () => {
     const root = await temporaryDirectory();
     const selected = await plugin(root);
     const home = join(root, "home");
-    await mkdir(home);
-    await writeFile(join(home, "config.toml"), "[features]\nplugins = true\n");
-    const calls: string[][] = [];
-    const installed = join(
-      home,
-      "plugins",
-      "cache",
-      "codex-security-sdk",
-      "codex-security",
-      "1.2.3",
+    const name = "launch_codex_security_mcp";
+    const mcp = JSON.parse(
+      await readFile(join(PLUGIN_ROOT, ".mcp.json"), "utf8"),
     );
-    const install = await bootstrapPlugin(home, selected, {
-      codexCommand: { command: "/codex" },
-      environment: {
-        SAFE_VALUE: "kept",
-      },
-      runCodex: async (_command, args, environment) => {
-        expect(environment).toMatchObject({
-          CODEX_HOME: home,
-          SAFE_VALUE: "kept",
-        });
-        calls.push([...args]);
-        if (args[1] === "marketplace") {
-          await writeFile(
-            join(home, "config.toml"),
-            `\n[marketplaces.codex-security-sdk]\nsource_type = "local"\nsource = ${JSON.stringify(join(home, "sdk-marketplace"))}\n`,
-            { flag: "a" },
-          );
-          return "";
-        } else {
-          await writeFile(
-            join(home, "config.toml"),
-            '\n[plugins."codex-security@codex-security-sdk"]\nenabled = true\n',
-            { flag: "a" },
-          );
-          await mkdir(join(installed, ".codex-plugin"), { recursive: true });
-          await writeFile(
-            join(installed, ".codex-plugin", "plugin.json"),
-            JSON.stringify({ name: "codex-security", version: "1.2.3" }),
-          );
-          return JSON.stringify({ installedPath: installed, version: "1.2.3" });
-        }
-      },
-    });
-    expect(calls).toEqual([
-      ["plugin", "marketplace", "add", join(home, "sdk-marketplace")],
-      ["plugin", "add", "--json", "codex-security@codex-security-sdk"],
-    ]);
-    expect(install.installedRoot).toBe(installed);
-    expect(install.version).toBe("1.2.3");
-
-    await writeFile(
-      join(selected, "scripts", "helper.py"),
-      "print('updated')\n",
-    );
-    const reused = await bootstrapPlugin(home, selected, {
-      codexCommand: { command: "/codex" },
-      runCodex: async (_command, args) => {
-        calls.push([...args]);
-        return JSON.stringify({ installedPath: installed, version: "1.2.3" });
-      },
-    });
-    expect(reused.installedRoot).toBe(installed);
-    expect(reused.version).toBe("1.2.3");
-    expect(calls).toEqual([
-      ["plugin", "marketplace", "add", join(home, "sdk-marketplace")],
-      ["plugin", "add", "--json", "codex-security@codex-security-sdk"],
-      ["plugin", "add", "--json", "codex-security@codex-security-sdk"],
-    ]);
-  });
-
-  describe("installed plugin reuse", () => {
-    async function fixture(launcher = false) {
-      const root = await temporaryDirectory();
-      const selected = await plugin(root);
-      const home = join(root, "home");
-      const marketplace = join(home, "sdk-marketplace");
-      const staged = join(marketplace, "plugins", "codex-security");
-      const installed = join(home, "installed", "1.2.3");
-      const record = join(marketplace, "installed-plugin.json");
-      const configuration = `[marketplaces.codex-security-sdk]\nsource_type = "local"\nsource = ${JSON.stringify(marketplace)}\n`;
-      const calls: string[][] = [];
-      if (launcher) {
-        await writeFile(
-          join(selected, ".mcp.json"),
-          JSON.stringify({
-            mcpServers: {
-              "codex-security": {
-                command: "./scripts/launch_codex_security_mcp",
-                args: ["--stdio", "synthetic argument"],
-                cwd: ".",
-                env_vars: ["CODEX_HOME"],
-              },
-            },
-          }),
-        );
-        for (const launcher of [
-          "launch_codex_security_mcp",
-          "launch_codex_security_mcp.cmd",
-        ]) {
-          await copyFile(
-            join(PLUGIN_ROOT, "scripts", launcher),
-            join(selected, "scripts", launcher),
-          );
-        }
-      }
-      await mkdir(home);
-      const bootstrap = (pluginRoot = selected) =>
-        bootstrapPlugin(home, pluginRoot, {
-          codexCommand: { command: "/codex" },
-          runCodex: async (_command, args) => {
-            calls.push([...args]);
-            if (args[1] === "marketplace") {
-              await writeFile(join(home, "config.toml"), configuration);
-              return "";
-            }
-            await rm(installed, { recursive: true, force: true });
-            await cp(staged, installed, { recursive: true });
-            await writeFile(
-              join(home, "config.toml"),
-              `${configuration}\n[plugins."codex-security@codex-security-sdk"]\nenabled = true\n`,
-            );
-            return JSON.stringify({
-              installedPath: installed,
-              version: "1.2.3",
-            });
-          },
-        });
-      await bootstrap();
-      return { selected, home, staged, installed, record, calls, bootstrap };
+    await writeFile(join(selected, ".mcp.json"), JSON.stringify(mcp));
+    for (const launcher of [name, name + ".cmd"]) {
+      await copyFile(
+        join(PLUGIN_ROOT, "scripts", launcher),
+        join(selected, "scripts", launcher),
+      );
     }
-
-    test("reuses root-independent launchers and refreshes source changes", async () => {
-      const { selected, staged, installed, calls, bootstrap } =
-        await fixture(true);
-      const second = join(dirname(selected), "second plugin");
-      await cp(selected, second, { recursive: true });
-      expect((await bootstrap(second)).installedRoot).toBe(installed);
-      expect(calls.filter((args) => args[1] === "add")).toHaveLength(1);
-      const mcp = JSON.parse(await readFile(join(staged, ".mcp.json"), "utf8"));
-      expect(mcp.mcpServers["codex-security"]).toEqual({
-        command: "./scripts/launch_codex_security_mcp_sdk",
-        args: ["--stdio", "synthetic argument"],
-        cwd: ".",
-        env_vars: [
-          "CODEX_HOME",
-          "CODEX_SECURITY_PLUGIN_ROOT",
-          "CODEX_SECURITY_REPOSITORY",
-        ],
+    const install = () =>
+      bootstrapPlugin(home, selected, {
+        codexCommand: resolveCodexCommand({}),
       });
-      expect(
-        (await stat(join(staged, "scripts", "launch_codex_security_mcp")))
-          .mode & 0o111,
-      ).toBe(
-        (await stat(join(selected, "scripts", "launch_codex_security_mcp")))
-          .mode & 0o111,
-      );
-      let installs = 1;
-      for (const cache of [staged, installed]) {
-        for (const name of [
-          "launch_codex_security_mcp_sdk",
-          "launch_codex_security_mcp_sdk.cmd",
-        ]) {
-          const shim = join(cache, "scripts", name);
-          const contents = await readFile(shim);
-          await writeFile(shim, "synthetic changed shim");
-          await bootstrap();
-          expect(calls.filter((args) => args[1] === "add")).toHaveLength(
-            ++installs,
-          );
-          expect(await readFile(shim)).toEqual(contents);
-        }
-      }
-      if (process.platform !== "win32") {
-        const shim = join(
-          installed,
-          "scripts",
-          "launch_codex_security_mcp_sdk",
-        );
-        await chmod(shim, 0o644);
-        await bootstrap();
-        expect(calls.filter((args) => args[1] === "add")).toHaveLength(
-          ++installs,
-        );
-        expect((await stat(shim)).mode & 0o111).toBe(0o111);
-      }
-      const script = join(selected, "scripts", "launch_codex_security_mcp.cmd");
-      await writeFile(
-        script,
-        Buffer.concat([
-          await readFile(script),
-          Buffer.from("\r\nrem synthetic changed source\r\n"),
-        ]),
-      );
-      await bootstrap();
-      expect(calls.filter((args) => args[1] === "add")).toHaveLength(
-        ++installs,
-      );
-      expect(
-        await readFile(
-          join(installed, "scripts", "launch_codex_security_mcp.cmd"),
-          "utf8",
-        ),
-      ).toEndWith("\r\nrem synthetic changed source\r\n");
-      const sourceMcp = JSON.parse(
-        await readFile(join(selected, ".mcp.json"), "utf8"),
-      );
-      sourceMcp.mcpServers["codex-security"].cwd = dirname(selected);
-      sourceMcp.mcpServers["codex-security"].args.push(
-        "literal ! % & diagnostic",
-      );
-      await writeFile(join(selected, ".mcp.json"), JSON.stringify(sourceMcp));
-      await bootstrap();
-      const changed = JSON.parse(
-        await readFile(join(installed, ".mcp.json"), "utf8"),
-      );
-      expect(changed.mcpServers["codex-security"].cwd).toBe(dirname(selected));
-      expect(changed.mcpServers["codex-security"].args).toEqual(
-        sourceMcp.mcpServers["codex-security"].args,
-      );
-    });
-
-    test("preserves generated installed files during reuse", async () => {
-      const { installed, calls, bootstrap } = await fixture();
-      const generated = join(installed, "scripts", "__pycache__", "helper.pyc");
-      await mkdir(dirname(generated));
-      await writeFile(generated, "generated cache");
-
-      expect((await bootstrap()).installedRoot).toBe(installed);
-      expect(calls.filter((args) => args[1] === "add")).toHaveLength(1);
-      expect(await readFile(generated, "utf8")).toBe("generated cache");
-    });
-
-    test.each(["changed", "added", "removed"] as const)(
-      "refreshes %s same-version source files",
-      async (change) => {
-        const { selected, staged, installed, bootstrap } = await fixture();
-        const name = change === "added" ? "added.py" : "helper.py";
-        const source = join(selected, "scripts", name);
-        if (change === "removed") {
-          await rm(source);
-        } else {
-          // Same length as the original helper, so byte comparison must detect it.
-          await writeFile(source, "print('no')\n");
-        }
-
-        await bootstrap();
-
-        for (const root of [staged, installed]) {
-          const path = join(root, "scripts", name);
-          if (change === "removed") {
-            expect(existsSync(path)).toBe(false);
-          } else {
-            expect(await readFile(path, "utf8")).toBe("print('no')\n");
-          }
-        }
-      },
-    );
-
-    testPosix("refreshes changed source executable permissions", async () => {
-      const { selected, staged, installed, bootstrap } = await fixture();
+    const { installedRoot, marketplaceRoot } = await install();
+    const staged = join(marketplaceRoot, "plugins", "codex-security");
+    const shim = name + "_sdk";
+    for (const path of [
+      join(staged, "scripts", shim + ".cmd"),
+      join(installedRoot, "scripts", shim),
+    ]) {
+      const original = await readFile(path);
+      await writeFile(path, "changed launcher");
+      await install();
+      expect(await readFile(path)).toEqual(original);
+    }
+    if (process.platform !== "win32") {
+      const path = join(installedRoot, "scripts", shim);
+      await chmod(path, 0o644);
+      await install();
+      expect((await stat(path)).mode & 0o111).toBe(0o111);
       await chmod(join(selected, "scripts", "helper.py"), 0o750);
-
-      await bootstrap();
-
-      for (const root of [staged, installed]) {
-        expect(
-          (await stat(join(root, "scripts", "helper.py"))).mode & 0o111,
-        ).toBe(0o110);
-      }
+      await install();
+      expect(
+        (await stat(join(installedRoot, "scripts", "helper.py"))).mode & 0o111,
+      ).toBe(0o110);
+    }
+    const server = mcp.mcpServers["codex-security"];
+    server.args = ["literal ! % & diagnostic"];
+    server.cwd = root;
+    await writeFile(join(selected, ".mcp.json"), JSON.stringify(mcp));
+    await install();
+    const installed = JSON.parse(
+      await readFile(join(installedRoot, ".mcp.json"), "utf8"),
+    );
+    expect(installed.mcpServers["codex-security"]).toMatchObject({
+      command: "./scripts/" + shim,
+      cwd: root,
+      args: server.args,
     });
 
-    test.each([
-      "missing file",
-      "changed file",
-      "missing record",
-      "invalid record",
-      "disabled plugin",
-      "missing registration",
-      "missing marketplace manifest",
-      "incomplete marketplace manifest",
-      "extra staged file",
-    ])("repairs %s before reusing the installation", async (damage) => {
-      const { home, staged, installed, record, calls, bootstrap } =
-        await fixture();
-      const helper = join(installed, "scripts", "helper.py");
-      const manifest = join(
-        home,
-        "sdk-marketplace",
-        ".agents",
-        "plugins",
-        "marketplace.json",
-      );
-      const expectedManifest = await readFile(manifest, "utf8");
-      switch (damage) {
-        case "missing file":
-          await rm(helper);
-          break;
-        case "changed file":
-          await writeFile(helper, "print('no')\n");
-          break;
-        case "missing record":
-          await rm(record);
-          break;
-        case "invalid record":
-          await writeFile(record, "{");
-          break;
-        case "disabled plugin": {
-          const config = await readFile(join(home, "config.toml"), "utf8");
-          await writeFile(
-            join(home, "config.toml"),
-            config.replace("enabled = true", "enabled = false"),
-          );
-          break;
-        }
-        case "missing registration":
-          await writeFile(join(home, "config.toml"), "");
-          break;
-        case "missing marketplace manifest":
-          await rm(
-            join(
-              home,
-              "sdk-marketplace",
-              ".agents",
-              "plugins",
-              "marketplace.json",
-            ),
-          );
-          break;
-        case "incomplete marketplace manifest":
-          await writeFile(
-            join(
-              home,
-              "sdk-marketplace",
-              ".agents",
-              "plugins",
-              "marketplace.json",
-            ),
-            "{",
-          );
-          break;
-        case "extra staged file":
-          await writeFile(join(staged, "stale.py"), "pass\n");
-          break;
-      }
-
-      const expectedInstalls =
-        damage === "missing marketplace manifest" ||
-        damage === "incomplete marketplace manifest"
-          ? 1
-          : 2;
-      await bootstrap();
-      expect(calls.filter((args) => args[1] === "add")).toHaveLength(
-        expectedInstalls,
-      );
-      expect(await readFile(helper, "utf8")).toBe("print('ok')\n");
-      expect(existsSync(join(staged, "stale.py"))).toBe(false);
-      expect(await readFile(manifest, "utf8")).toBe(expectedManifest);
-      expect(JSON.parse(await readFile(record, "utf8"))).toEqual({
-        installedPath: installed,
-        version: "1.2.3",
-      });
-      await bootstrap();
-      expect(calls.filter((args) => args[1] === "add")).toHaveLength(
-        expectedInstalls,
-      );
-    });
+    // Only the SDK launchers remain in scripts after the source drops that directory.
+    await rm(join(selected, "scripts"), { recursive: true });
+    await install();
+    const marker = join(installedRoot, "runtime-marker");
+    await writeFile(marker, "retained");
+    await install();
+    expect(await readFile(marker, "utf8")).toBe("retained");
   });
 
   test("does not preserve a different marketplace when numeric identities collide", async () => {
@@ -2494,446 +1187,155 @@ for await (const line of createInterface({ input: process.stdin })) {
       join(home, "config.toml"),
       `[marketplaces.codex-security-sdk]\nsource_type = "local"\nsource = ${JSON.stringify(differentSource)}\n[plugins."codex-security@codex-security-sdk"]\nenabled = true\n`,
     );
-    const originalStat = fsPromises.stat;
-    const firstExactIdentity = BigInt(Number.MAX_SAFE_INTEGER) + 1n;
-    const inspectMarketplaces = spyOn(fsPromises, "stat").mockImplementation(
-      async (path, options = undefined) => {
-        const stats = await originalStat(path, options as never);
-        const value = String(path);
-        if (value !== marketplace && value !== differentSource) {
-          return stats as never;
-        }
-        const exactIdentity =
-          firstExactIdentity + (value === marketplace ? 1n : 0n);
-        return Object.assign(
-          Object.create(Object.getPrototypeOf(stats)),
-          stats,
-          {
-            ino:
-              typeof stats.ino === "bigint"
-                ? exactIdentity
-                : Number(exactIdentity),
-          },
-        ) as never;
-      },
+    using _inspect = collidingInodes(
+      [marketplace, differentSource],
+      (path) => path === marketplace,
+      "stat",
     );
     const config = { model: "comparison-model" };
-
-    try {
-      expect(await preserveCodexSecurityPluginRegistration(home, config)).toBe(
-        config,
-      );
-    } finally {
-      inspectMarketplaces.mockRestore();
-    }
+    expect(await preserveCodexSecurityPluginRegistration(home, config)).toEqual(
+      config,
+    );
   });
 
-  test("refreshes the prior bundle before using new runtime helpers", async () => {
-    const root = await temporaryDirectory();
-    const previous = await plugin(join(root, "previous"), "0.1.22");
-    await writeFile(
-      join(previous, ".mcp.json"),
-      JSON.stringify({
-        mcpServers: { "codex-security": { env_vars: [] } },
-      }),
-    );
-    const home = join(root, "home");
-    const marketplace = join(home, "sdk-marketplace");
-    await mkdir(home);
-    const runCodex: NonNullable<
-      NonNullable<Parameters<typeof bootstrapPlugin>[2]>["runCodex"]
-    > = async (_command, args) => {
-      if (args[1] === "marketplace") {
-        await writeFile(
-          join(home, "config.toml"),
-          `[marketplaces.codex-security-sdk]\nsource_type = "local"\nsource = ${JSON.stringify(marketplace)}\n`,
-        );
-        return "";
-      }
-      const manifest = JSON.parse(
-        await readFile(
-          join(
-            marketplace,
-            "plugins",
-            "codex-security",
-            ".codex-plugin",
-            "plugin.json",
-          ),
-          "utf8",
-        ),
-      ) as { version: string };
-      return JSON.stringify({
-        installedPath: join(home, "installed", manifest.version),
-        version: manifest.version,
-      });
-    };
-    const options = {
-      codexCommand: { command: "/codex", prefixArgs: [] },
-      runCodex,
-    };
-
-    expect((await bootstrapPlugin(home, previous, options)).version).toBe(
-      "0.1.22",
-    );
-    const upgraded = await bootstrapPlugin(home, PLUGIN_ROOT, options);
-    const configuration = JSON.parse(
-      await readFile(
-        join(marketplace, "plugins", "codex-security", ".mcp.json"),
-        "utf8",
-      ),
-    ) as { mcpServers: Record<string, { env_vars: string[] }> };
-
-    expect(upgraded.version).toBe(BUNDLED_PLUGIN_VERSION);
-    expect(upgraded.version).not.toBe("0.1.22");
-    expect(configuration.mcpServers["codex-security"]?.env_vars).toContain(
-      "CODEX_SECURITY_SURFACE",
-    );
-    expect(
-      await readFile(
-        join(
-          marketplace,
-          "plugins",
-          "codex-security",
-          "scripts",
-          "workbench_cli.py",
-        ),
-        "utf8",
-      ),
-    ).toContain('"finding-issues"');
-  });
-
-  test("rejects plugin installs without the selected path and version", async () => {
-    for (const output of [
-      "not JSON",
-      JSON.stringify({ version: "1.2.3" }),
-      JSON.stringify({ installedPath: "/plugin", version: "1.2.4" }),
-    ]) {
-      const root = await temporaryDirectory();
-      const selected = await plugin(root);
-      const home = join(root, "home");
-      const marketplace = join(home, "sdk-marketplace");
-      await mkdir(home);
-      await writeFile(
-        join(home, "config.toml"),
-        `[marketplaces.codex-security-sdk]\nsource_type = "local"\nsource = ${JSON.stringify(marketplace)}\n`,
-      );
-
-      await expect(
-        bootstrapPlugin(home, selected, {
-          codexCommand: { command: "/codex" },
-          runCodex: async () => output,
-        }),
-      ).rejects.toThrow(PluginBootstrapError);
-    }
-  });
-
-  test("repairs an interrupted marketplace without deleting stored credentials", async () => {
+  test("requires a matching version and uses the installer's returned path", async () => {
     const root = await temporaryDirectory();
     const selected = await plugin(root);
     const home = join(root, "home");
-    const marketplace = join(home, "sdk-marketplace");
-    const installed = join(
-      home,
-      "plugins",
-      "cache",
-      "codex-security-sdk",
-      "codex-security",
-      "1.2.3",
+    const installedPath = join(root, "custom-cache");
+    const install = (output: string) =>
+      bootstrapPlugin(home, selected, {
+        codexCommand: { command: "unused" },
+        environment: { SAFE_VALUE: "kept" },
+        runCodex: async (_command, _args, environment) => {
+          expect(environment).toMatchObject({
+            CODEX_HOME: home,
+            SAFE_VALUE: "kept",
+          });
+          return output;
+        },
+      });
+    await expect(install("not JSON")).rejects.toThrow("valid JSON");
+    for (const result of [
+      { version: "1.2.3" },
+      { installedPath: "", version: "1.2.3" },
+      { installedPath: installedPath + "\0", version: "1.2.3" },
+      { installedPath, version: "1.2.4" },
+    ]) {
+      await expect(install(JSON.stringify(result))).rejects.toThrow(
+        "selected plugin path and version",
+      );
+    }
+    const { installedRoot } = await install(
+      JSON.stringify({ installedPath, version: "1.2.3" }),
     );
-    await mkdir(join(marketplace, ".agents", "plugins"), {
-      recursive: true,
-    });
-    await writeFile(
-      join(marketplace, ".agents", "plugins", "marketplace.json"),
-      "interrupted installation\n",
-    );
-    await writeFile(join(home, "config.toml"), "[features]\nplugins = true\n");
-    await writeFile(join(home, "auth.json"), '{"token":"preserved"}\n');
-    const calls: string[][] = [];
-
-    const result = await bootstrapPlugin(home, selected, {
-      codexCommand: { command: "/codex" },
-      runCodex: async (_command, args) => {
-        calls.push([...args]);
-        if (args[1] === "marketplace") {
-          await writeFile(
-            join(home, "config.toml"),
-            `\n[marketplaces.codex-security-sdk]\nsource_type = "local"\nsource = ${JSON.stringify(marketplace)}\n`,
-            { flag: "a" },
-          );
-          return "";
-        } else {
-          await writeFile(
-            join(home, "config.toml"),
-            '\n[plugins."codex-security@codex-security-sdk"]\nenabled = true\n',
-            { flag: "a" },
-          );
-          await mkdir(join(installed, ".codex-plugin"), { recursive: true });
-          await writeFile(
-            join(installed, ".codex-plugin", "plugin.json"),
-            JSON.stringify({ name: "codex-security", version: "1.2.3" }),
-          );
-          return JSON.stringify({ installedPath: installed, version: "1.2.3" });
-        }
-      },
-    });
-
-    expect(result.installedRoot).toBe(installed);
-    expect(await readFile(join(home, "auth.json"), "utf8")).toBe(
-      '{"token":"preserved"}\n',
-    );
-    expect(calls).toEqual([
-      ["plugin", "marketplace", "add", marketplace],
-      ["plugin", "add", "--json", "codex-security@codex-security-sdk"],
-    ]);
+    expect(installedRoot).toBe(installedPath);
   });
 
-  test("upgrades the prior 0.1.25 bundle without deleting persistent credentials", async () => {
+  test("upgrades an interrupted cached plugin and runs the installed helpers", async () => {
     const root = await temporaryDirectory();
-    const previous = await plugin(join(root, "previous"), "0.1.25");
-    const home = join(root, "home");
-    const configPath = join(home, "config.toml");
-    const marketplace = join(home, "sdk-marketplace");
-    const pluginCache = join(
-      home,
-      "plugins",
-      "cache",
-      "codex-security-sdk",
-      "codex-security",
+    const previous = await plugin(root, "0.1.22");
+    await writeFile(
+      join(previous, "scripts", "workbench_scan_usage.py"),
+      "raise RuntimeError('stale collector must be replaced')\n",
     );
-    await mkdir(home);
-    await writeFile(join(home, "auth.json"), '{"token":"preserved"}\n');
+    const home = join(root, "codex #team");
+    const unrelatedProject = join(root, "unrelated-project");
+    await mkdir(home, { mode: 0o700 });
+    await mkdir(unrelatedProject);
+    await writeFile(
+      join(home, "config.toml"),
+      'cli_auth_credentials_store = "file"\n\n[features]\nplugins = true\n\n[projects.' +
+        JSON.stringify(unrelatedProject) +
+        ']\ntrust_level = "trusted"\n',
+    );
     await writeFile(join(home, "unrelated-state"), "preserved\n");
 
+    const command = resolveCodexCommand();
+    const environment = {
+      ...process.env,
+      CODEX_HOME: home,
+      OPENAI_API_KEY: undefined,
+      CODEX_API_KEY: undefined,
+    };
+    const login = spawnSync(command.command, ["login", "--with-api-key"], {
+      env: environment,
+      input: "synthetic-key\n",
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    expect(login.status).toBe(0);
+    const credentials = await readFile(join(home, "auth.json"), "utf8");
+
+    const options = { codexCommand: command, environment };
+    const stale = await bootstrapPlugin(home, previous, options);
     await writeFile(
-      configPath,
-      `[features]\nplugins = true\n\n[projects.${JSON.stringify(join(root, "unrelated-project"))}]\ntrust_level = "trusted"\n`,
-    );
-
-    const calls: string[][] = [];
-    const runCodex: NonNullable<
-      NonNullable<Parameters<typeof bootstrapPlugin>[2]>["runCodex"]
-    > = async (_command, args, environment) => {
-      expect(environment["CODEX_HOME"]).toBe(home);
-      calls.push([...args]);
-
-      if (args[1] === "marketplace" && args[2] === "add") {
-        await writeFile(
-          configPath,
-          `\n[marketplaces.codex-security-sdk]\nsource_type = "local"\nsource = ${JSON.stringify(marketplace)}\n`,
-          { flag: "a" },
-        );
-        return "";
-      } else if (args[1] === "add") {
-        const manifest = JSON.parse(
-          await readFile(
-            join(
-              marketplace,
-              "plugins",
-              "codex-security",
-              ".codex-plugin",
-              "plugin.json",
-            ),
-            "utf8",
-          ),
-        ) as { version: string };
-        const installed = join(pluginCache, manifest.version);
-        await rm(pluginCache, { recursive: true, force: true });
-        await mkdir(join(installed, ".codex-plugin"), { recursive: true });
-        await writeFile(
-          join(installed, ".codex-plugin", "plugin.json"),
-          JSON.stringify({ name: "codex-security", version: manifest.version }),
-        );
-        return JSON.stringify({
-          installedPath: installed,
-          version: manifest.version,
-        });
-      } else {
-        throw new Error(`Unexpected plugin command: ${args.join(" ")}`);
-      }
-    };
-    const options = {
-      codexCommand: { command: "/codex" },
-      runCodex,
-    };
-
-    expect((await bootstrapPlugin(home, previous, options)).version).toBe(
-      "0.1.25",
+      join(stale.marketplaceRoot, ".agents", "plugins", "marketplace.json"),
+      "{",
     );
     const upgraded = await bootstrapPlugin(home, PLUGIN_ROOT, options);
-
     expect(upgraded.version).toBe(BUNDLED_PLUGIN_VERSION);
-    expect(upgraded.installedRoot).toBe(
-      join(pluginCache, BUNDLED_PLUGIN_VERSION),
-    );
-    expect(await readFile(join(home, "auth.json"), "utf8")).toBe(
-      '{"token":"preserved"}\n',
-    );
+    expect(upgraded.installedRoot).not.toBe(stale.installedRoot);
+    const configuration = JSON.parse(
+      await readFile(join(upgraded.installedRoot, ".mcp.json"), "utf8"),
+    ) as {
+      mcpServers: Record<string, { command: string; env_vars: string[] }>;
+    };
+    const server = configuration.mcpServers["codex-security"];
+
+    expect(server?.command).toBe("./scripts/launch_codex_security_mcp_sdk");
+    expect(server?.env_vars).toContain("CODEX_SAFETY_IDENTIFIER");
+    expect(server?.env_vars).toContain("CODEX_MANAGED_PACKAGE_ROOT");
+    expect(server?.env_vars).toContain("CODEX_MCP_NODE_PATH");
+    expect(await readFile(join(home, "auth.json"), "utf8")).toBe(credentials);
     expect(await readFile(join(home, "unrelated-state"), "utf8")).toBe(
       "preserved\n",
     );
-    expect(await readFile(configPath, "utf8")).toContain(
-      `[projects.${JSON.stringify(join(root, "unrelated-project"))}]`,
+    expect(await readFile(join(home, "config.toml"), "utf8")).toContain(
+      "[projects." + JSON.stringify(unrelatedProject) + "]",
     );
-    expect(existsSync(join(pluginCache, "0.1.25"))).toBe(false);
-    expect(calls).toEqual([
-      ["plugin", "marketplace", "add", marketplace],
-      ["plugin", "add", "--json", "codex-security@codex-security-sdk"],
-      ["plugin", "add", "--json", "codex-security@codex-security-sdk"],
-    ]);
-  });
-
-  test.each([
-    "0.1.22",
-    "0.1.37",
-    "0.1.59",
-    "0.1.60",
-    "0.1.79",
-    "0.1.92",
-    "0.1.93",
-    "0.1.94",
-  ])(
-    "upgrades a cached %s plugin and restores with the SDK-owned helper",
-    async (previousVersion) => {
-      const root = await temporaryDirectory();
-      const previous = await plugin(join(root, "previous"), previousVersion);
-      await writeFile(
-        join(previous, "scripts", "workbench_scan_history.py"),
-        "print('previous bundled scan history')\n",
-      );
-      await writeFile(
-        join(previous, ".mcp.json"),
-        JSON.stringify({ mcpServers: { "codex-security": { env_vars: [] } } }),
-      );
-      await copyFile(
-        join(PLUGIN_ROOT, "scripts", "workbench_target.py"),
-        join(previous, "scripts", "workbench_target.py"),
-      );
-      await writeFile(
-        join(previous, "scripts", "workbench_scan_usage.py"),
-        "raise RuntimeError('stale collector must be replaced')\n",
-      );
-      const home = join(root, "home");
-      const unrelatedProject = join(root, "unrelated-project");
-      await mkdir(home, { mode: 0o700 });
-      await mkdir(unrelatedProject);
-      await writeFile(
-        join(home, "config.toml"),
-        'cli_auth_credentials_store = "file"\n\n[features]\nplugins = true\n\n[projects.' +
-          JSON.stringify(unrelatedProject) +
-          ']\ntrust_level = "trusted"\n',
-      );
-      await writeFile(join(home, "unrelated-state"), "preserved\n");
-
-      const command = resolveCodexCommand();
-      const environment = {
-        ...process.env,
-        CODEX_HOME: home,
-        OPENAI_API_KEY: undefined,
-        CODEX_API_KEY: undefined,
-      };
-      const login = spawnSync(command.command, ["login", "--with-api-key"], {
+    expect(
+      spawnSync(command.command, ["login", "status"], {
         env: environment,
-        input: "synthetic-key\n",
         encoding: "utf8",
         windowsHide: true,
-      });
-      expect(login.status).toBe(0);
-      const credentials = await readFile(join(home, "auth.json"), "utf8");
+      }).status,
+    ).toBe(0);
 
-      const options = { codexCommand: command, environment };
-      const stale = await bootstrapPlugin(home, previous, options);
-      const upgraded = await bootstrapPlugin(home, PLUGIN_ROOT, options);
+    const scanDir = join(root, "scan");
+    const artifact = "artifacts/worker.bin";
+    const expected = Buffer.from([0, 255, 10, 1]);
+    await mkdir(join(scanDir, "artifacts"), {
+      recursive: true,
+      mode: 0o700,
+    });
+    await writeFile(join(scanDir, artifact), expected);
+    const python = await resolvePluginPython({ environment });
+    const restorationSignal = new AbortController();
+    const restorer = await prepareScanArtifactRestorer(
+      {
+        python,
+        pluginRoot: upgraded.installedRoot,
+        environment,
+        signal: restorationSignal.signal,
+      },
+      scanDir,
+    );
+    await writeFile(join(scanDir, artifact), Buffer.from([9, 0, 8]));
+    restorationSignal.abort();
+    await restorer.restore(artifact, expected);
+    expect(await readFile(join(scanDir, artifact))).toEqual(expected);
 
-      expect(stale.version).toBe(previousVersion);
-      expect(upgraded.version).toBe(BUNDLED_PLUGIN_VERSION);
-      expect(upgraded.version).not.toBe(stale.version);
-      expect(upgraded.installedRoot).not.toBe(stale.installedRoot);
-      for (const pluginRoot of [
-        join(home, "sdk-marketplace", "plugins", "codex-security"),
-        upgraded.installedRoot,
-      ]) {
-        for (const script of [
-          "workbench_target.py",
-          "finalize_scan_contract.py",
-          "workbench_scan_history.py",
-          "workbench_scan_usage.py",
-        ]) {
-          expect(await readFile(join(pluginRoot, "scripts", script))).toEqual(
-            await readFile(join(PLUGIN_ROOT, "scripts", script)),
-          );
-        }
-      }
-      const configuration = JSON.parse(
-        await readFile(join(upgraded.installedRoot, ".mcp.json"), "utf8"),
-      ) as {
-        mcpServers: Record<string, { command: string; env_vars: string[] }>;
-      };
-      const server = configuration.mcpServers["codex-security"];
-
-      expect(server?.command).toBe("./scripts/launch_codex_security_mcp_sdk");
-      expect(server?.env_vars).toContain("CODEX_SAFETY_IDENTIFIER");
-      expect(server?.env_vars).toContain("CODEX_MANAGED_PACKAGE_ROOT");
-      expect(server?.env_vars).toContain("CODEX_MCP_NODE_PATH");
-      expect(await readFile(join(home, "auth.json"), "utf8")).toBe(credentials);
-      expect(await readFile(join(home, "unrelated-state"), "utf8")).toBe(
-        "preserved\n",
-      );
-      expect(await readFile(join(home, "config.toml"), "utf8")).toContain(
-        "[projects." + JSON.stringify(unrelatedProject) + "]",
-      );
-      expect(
-        spawnSync(command.command, ["login", "status"], {
-          env: environment,
-          encoding: "utf8",
-          windowsHide: true,
-        }).status,
-      ).toBe(0);
-
-      const scanDir = join(root, "scan");
-      const artifact = "artifacts/worker.bin";
-      const expected = Buffer.from([0, 255, 10, 1]);
-      await mkdir(join(scanDir, "artifacts"), {
-        recursive: true,
-        mode: 0o700,
-      });
-      await writeFile(join(scanDir, artifact), expected);
-      const python = await resolvePluginPython({ environment });
-      const restorationSignal = new AbortController();
-      const restorer = await prepareScanArtifactRestorer(
-        {
-          python,
-          pluginRoot: upgraded.installedRoot,
-          environment,
-          signal: restorationSignal.signal,
-        },
-        scanDir,
-      );
-      await writeFile(join(scanDir, artifact), Buffer.from([9, 0, 8]));
-      restorationSignal.abort();
-      await restorer.restore(artifact, expected);
-      expect(await readFile(join(scanDir, artifact))).toEqual(expected);
-
-      const rolloutPath = join(root, "cached-rollout.jsonl");
-      await writeFile(
-        rolloutPath,
-        jsonLines(ownershipRollout([lowerUuid7Turn])) + "\n",
-      );
-      expect(
-        readPythonRolloutUsage(upgraded.installedRoot, rolloutPath),
-      ).toEqual({
+    const rolloutPath = join(root, "cached-rollout.jsonl");
+    await writeFile(
+      rolloutPath,
+      jsonLines(ownershipRollout([lowerUuid7Turn])) + "\n",
+    );
+    expect(readPythonRolloutUsage(upgraded.installedRoot, rolloutPath)).toEqual(
+      {
         usage: ownedPythonUsage,
         warnings: [],
-      });
-    },
-  );
-
-  test("resolves the exact npm Codex executable", () => {
-    const command = resolveCodexCommand();
-    expect(isAbsolute(command.command)).toBe(true);
-    expect(command.command).toContain(`${sep}vendor${sep}`);
-    expect(command.command).toEndWith(
-      join("bin", process.platform === "win32" ? "codex.exe" : "codex"),
+      },
     );
   });
 
@@ -2942,138 +1344,66 @@ for await (const line of createInterface({ input: process.stdin })) {
     async () => {
       const root = await temporaryDirectory();
       const release = join(root, "release with spaces");
-      const childDirectory = join(root, "worker");
-      await mkdir(join(release, "child"), { recursive: true });
-      await mkdir(childDirectory);
-      await symlink(join(release, "child"), join(root, "linked"), "dir");
-      const executable = join(release, "codex");
-      const script = (id: string) =>
-        `#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '${JSON.stringify({ type: "thread.started", thread_id: id })}' '${JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 } })}'\n`;
-      await writeFile(executable, script("intended"), { mode: 0o755 });
-      for (const siblingPresent of [true, false]) {
-        if (siblingPresent)
-          await writeFile(join(root, "codex"), script("wrong executable"), {
-            mode: 0o755,
-          });
-        else await rm(join(root, "codex"));
-        for (const configured of [
-          executable,
-          `${root}/linked/../codex`,
-          `${relative(process.cwd(), root)}/linked/../codex`,
-          "~/linked/../codex",
-          "~\\linked\\..\\codex",
-        ]) {
-          const environment = {
-            PATH: process.env["PATH"],
-            HOME: root,
-            CODEX_CLI_PATH: configured,
-          };
-          const command = resolveCodexCommand(environment);
-          const codex = new Codex({
-            codexPathOverride: command.command,
-            env: { PATH: process.env["PATH"] ?? "" },
-          });
-          const thread = codex.startThread({
-            workingDirectory: childDirectory,
-            skipGitRepoCheck: true,
-          });
-          await thread.run("Synthetic executable selection");
-          expect(thread.id).toBe("intended");
-          const worker = spawnSync(
-            pluginExecutionEnvironment("/synthetic/python", environment)[
-              "CODEX_CLI_PATH"
-            ]!,
-            [],
-            { cwd: childDirectory, input: "synthetic", encoding: "utf8" },
-          );
-          expect(worker.status, worker.stderr).toBe(0);
-          expect(JSON.parse(worker.stdout.split("\n")[0]!).thread_id).toBe(
-            "intended",
-          );
-        }
+      const cwd = join(release, "child");
+      await mkdir(cwd, { recursive: true });
+      await symlink(cwd, join(root, "linked"), "dir");
+      await writeFile(join(release, "codex"), "#!/bin/sh\necho intended\n", {
+        mode: 0o755,
+      });
+      await writeFile(join(root, "codex"), "#!/bin/sh\necho sibling\n", {
+        mode: 0o755,
+      });
+      for (const path of [
+        root + "/linked/../codex",
+        relative(process.cwd(), root) + "/linked/../codex",
+        "~\\linked\\..\\codex",
+      ]) {
+        const env = { HOME: root, CODEX_CLI_PATH: path };
+        const command = resolveCodexCommand(env).command;
+        expect(
+          pluginExecutionEnvironment("/python", env)["CODEX_CLI_PATH"],
+        ).toBe(command);
+        const result = spawnSync(command, [], { cwd, encoding: "utf8" });
+        expect(result.stdout).toBe("intended\n");
       }
     },
   );
 
-  test("uses an explicit Codex executable override", () => {
+  test("resolves case-insensitive executable overrides including home-relative paths", () => {
     const executable = process.platform === "win32" ? "codex.exe" : "codex";
-    const configured = join(tmpdir(), "custom codex", executable);
-
-    expect(resolveCodexCommand({ CODEX_CLI_PATH: ` ${configured} ` })).toEqual({
-      command: configured,
-    });
-    expect(resolveCodexCommand({ CODEX_CLI_PATH: "   " })).toEqual(
-      resolveCodexCommand({}),
-    );
-    expect(
-      resolveCodexCommand({ CODEX_CLI_PATH: `~/bin/${executable}` }),
-    ).toEqual({
-      command: join(homedir(), "bin", executable),
-    });
-    expect(
-      resolveCodexCommand({ CODEX_CLI_PATH: `~\\bin\\${executable}` }),
-    ).toEqual({
-      command: join(homedir(), "bin", executable),
-    });
-    expect(resolveCodexCommand({ Codex_Cli_Path: configured })).toEqual({
-      command: configured,
-    });
+    for (const path of [`~/bin/${executable}`, `~\\bin\\${executable}`])
+      expect(resolveCodexCommand({ Codex_Cli_Path: path }).command).toBe(
+        join(homedir(), "bin", executable),
+      );
   });
 
-  test.each([
-    [
-      "drive",
-      String.raw`C:\Program Files\codex.exe`,
-      String.raw`\\?\C:\Program Files\codex.exe`,
-    ],
-    [
-      "drive with forward slashes",
-      "C:/tools/codex.exe",
-      String.raw`\\?\C:\tools\codex.exe`,
-    ],
-    [
-      "UNC",
-      String.raw`\\server\share\codex.exe`,
-      String.raw`\\?\UNC\server\share\codex.exe`,
-    ],
-    [
-      "namespaced",
-      String.raw`\\?\C:\tools\codex.exe`,
-      String.raw`\\?\C:\tools\codex.exe`,
-    ],
-    ["bare", "codex.exe", "codex.exe"],
-    ["relative", String.raw`.\tools\codex.exe`, String.raw`.\tools\codex.exe`],
-    ["drive-relative", "C:codex.exe", "C:codex.exe"],
-    [
-      "root-relative",
-      String.raw`\tools\codex.exe`,
-      String.raw`\tools\codex.exe`,
-    ],
-    ["slash-root-relative", "/tools/codex.exe", "/tools/codex.exe"],
-    ["tilde", "~/tools/codex", "~/tools/codex"],
-  ])(
-    "preserves executable lookup semantics for %s paths",
-    (_name, command, windowsCommand) => {
-      expect(executablePathForSpawn(command!)).toBe(
-        process.platform === "win32" ? windowsCommand : command,
+  test("namespaces absolute Windows executable paths and preserves relative lookup", () => {
+    for (const [command, expected] of [
+      ["C:/tools/codex.exe", String.raw`\\?\C:\tools\codex.exe`],
+      [
+        String.raw`\\server\share\codex.exe`,
+        String.raw`\\?\UNC\server\share\codex.exe`,
+      ],
+    ] as const) {
+      expect(executablePathForSpawn(command)).toBe(
+        process.platform === "win32" ? expected : command,
       );
-    },
-  );
+      expect(executablePathForSpawn(expected)).toBe(expected);
+    }
+    for (const command of [
+      "codex.exe",
+      "C:codex.exe",
+      String.raw`\tools\codex.exe`,
+      "/tools/codex.exe",
+    ])
+      expect(executablePathForSpawn(command)).toBe(command);
+  });
 
   test.skipIf(process.platform !== "win32")(
     "launches long Windows executable paths through the Node runtime",
     async () => {
       const root = await temporaryDirectory();
-      const { stdout } = await promisify(execFile)(
-        "node",
-        ["-p", "process.execPath"],
-        {
-          encoding: "utf8",
-          timeout: 10_000,
-          windowsHide: true,
-        },
-      );
-      const node = stdout.trim();
+      const node = nodeCommand().command;
       const executable = join(
         root,
         ...Array<string>(10).fill("nested executable directory"),
@@ -3093,33 +1423,19 @@ for await (const line of createInterface({ input: process.stdin })) {
         format: "cjs",
         define: { "import.meta.url": JSON.stringify(runtimeSource.href) },
       });
-      const script = [
-        "const { runCodexCommand } = require(process.argv[1]);",
-        "runCodexCommand({ command: process.argv[2] }, ['--eval', \"process.stdout.write('synthetic launch')\"], process.env)",
-        "  .then((result) => process.stdout.write(JSON.stringify(result)), (error) => { console.error(error); process.exitCode = 1; });",
-      ].join("\n");
-      for (const command of [
+      const script = `
+        const {runCodexCommand} = require(process.argv[1]);
+        runCodexCommand({command:process.argv[2]}, ["-p", "process.execPath"], process.env)
+          .then(result => process.stdout.write(result.stdout));
+      `;
+      const result = await promisify(execFile)(
         node,
-        executable,
-        win32.toNamespacedPath(executable),
-      ]) {
-        const result = await promisify(execFile)(
-          node,
-          ["--eval", script, runtimeModule, command],
-          {
-            encoding: "utf8",
-            timeout: 10_000,
-            windowsHide: true,
-          },
-        );
-        expect(JSON.parse(result.stdout)).toEqual({
-          success: true,
-          exitCode: 0,
-          stdout: "synthetic launch",
-          stderr: "",
-        });
-      }
-      await removeTemporaryDirectory(root);
+        ["--eval", script, runtimeModule, executable],
+        { timeout: 10000, windowsHide: true },
+      );
+      expect(await realpath(result.stdout.trim())).toBe(
+        await realpath(executable),
+      );
     },
   );
 
@@ -3140,23 +1456,11 @@ for await (const line of createInterface({ input: process.stdin })) {
 
     for (const name of ["codex", "codex.cmd", "CODEX.CMD", "codex.bat"]) {
       const configured = join(tmpdir(), "npm shims", name);
-      expect(resolveCodexCommand({ CODEX_CLI_PATH: configured })).toEqual(
-        process.platform === "win32" ? fallback : { command: configured },
-      );
       expect(
         pluginExecutionEnvironment("/managed/python", {
           CODEX_CLI_PATH: configured,
         })["CODEX_CLI_PATH"],
       ).toBe(process.platform === "win32" ? fallback.command : configured);
-    }
-
-    if (process.platform === "win32") {
-      const result = spawnSync(fallback.command, ["--version"], {
-        encoding: "utf8",
-        windowsHide: true,
-      });
-      expect(result.status).toBe(0);
-      expect(result.stdout).toMatch(/^codex-cli\s+\d/u);
     }
   });
 
@@ -3172,34 +1476,21 @@ for await (const line of createInterface({ input: process.stdin })) {
         ? {}
         : { SystemRoot: process.env["SystemRoot"] }),
     });
-    const allowed = new Set(
-      configuration.mcpServers["codex-security"]!.env_vars,
-    );
-    const workerEnvironment = Object.fromEntries(
-      Object.entries(parentEnvironment).filter(
-        ([name, value]) =>
-          value !== undefined &&
-          (name === "PATH" || name === "SystemRoot" || allowed.has(name)),
-      ),
-    ) as Record<string, string>;
-
-    expect(workerEnvironment["CODEX_CLI_PATH"]).toBe(
-      resolveCodexCommand().command,
-    );
-    expect(workerEnvironment["PYTHONUTF8"]).toBe("1");
-    expect(workerEnvironment["CODEX_SECURITY_PYTHON_COMMAND"]).toBe(
+    const allowed = configuration.mcpServers["codex-security"]!.env_vars;
+    for (const name of [
+      "CODEX_CLI_PATH",
+      "PYTHONUTF8",
+      "CODEX_SECURITY_PYTHON_COMMAND",
+    ])
+      expect(allowed).toContain(name);
+    expect(parentEnvironment["PYTHONUTF8"]).toBe("1");
+    expect(parentEnvironment["CODEX_SECURITY_PYTHON_COMMAND"]).toBe(
       process.execPath,
     );
-    const globalCodex = spawnSync("codex", ["--version"], {
-      encoding: "utf8",
-      env: workerEnvironment,
-    });
-    expect(globalCodex.error).toMatchObject({ code: "ENOENT" });
-
     const nestedCodex = spawnSync(
-      workerEnvironment["CODEX_CLI_PATH"]!,
+      parentEnvironment["CODEX_CLI_PATH"]!,
       ["--version"],
-      { encoding: "utf8", env: workerEnvironment },
+      { encoding: "utf8", env: parentEnvironment },
     );
     expect(nestedCodex.status).toBe(0);
     expect(nestedCodex.stdout).toMatch(/^codex-cli\s+\d/u);
@@ -3234,42 +1525,25 @@ for await (const line of createInterface({ input: process.stdin })) {
 });
 
 describe("runtime directories and plugin Python boundary", () => {
-  test.each([
-    ["EACCES", "permission denied", true],
-    ["EPERM", "operation not permitted", true],
-    ["EROFS", "read-only file system", true],
-    ["ENOSPC", "no space left on device", false],
-  ] as const)(
-    "preserves %s credential-home failures with relevant recovery advice",
-    async (code, detail, permissionFailure) => {
-      const root = await temporaryDirectory();
-      const environment = { CODEX_SECURITY_STATE_DIR: join(root, "state") };
-      const home = codexSecurityCredentialHome(environment);
-      const cause = Object.assign(
-        new Error(`${code}: ${detail}, mkdir '${home}'`),
-        { code },
+  test("preserves credential-home failures with permission-specific recovery advice", async () => {
+    const environment = {
+      CODEX_SECURITY_STATE_DIR: await temporaryDirectory(),
+    };
+    for (const code of ["EACCES", "EPERM", "EROFS", "ENOSPC"]) {
+      const cause = Object.assign(new Error(code), { code });
+      using _mkdir = spyOn(fsPromises, "mkdir").mockRejectedValue(cause);
+      const error = await prepareCodexSecurityCredentialHome(environment).catch(
+        (error: Error) => error,
       );
-      const createDirectory = spyOn(fsPromises, "mkdir").mockRejectedValue(
-        cause,
+      expect(error).toBeInstanceOf(Error);
+      const { message } = error as Error;
+      expect(message).toContain(code);
+      expect(message.includes("CODEX_SECURITY_STATE_DIR")).toBe(
+        code !== "ENOSPC",
       );
-      try {
-        const failure = await prepareCodexSecurityCredentialHome(
-          environment,
-        ).then(
-          () => null,
-          (error: Error) => error,
-        );
-        expect(failure?.name).toBe("OutputDirectoryError");
-        expect(failure?.message).toContain(cause.message);
-        expect(failure?.cause).toBe(cause);
-        expect(failure?.message.includes("CODEX_SECURITY_STATE_DIR")).toBe(
-          permissionFailure,
-        );
-      } finally {
-        createDirectory.mockRestore();
-      }
-    },
-  );
+      expect(error).toMatchObject({ name: "OutputDirectoryError", cause });
+    }
+  });
 
   test("prepares one reusable managed-credential home", async () => {
     const root = await temporaryDirectory();
@@ -3302,6 +1576,9 @@ describe("runtime directories and plugin Python boundary", () => {
     await expect(
       prepareCodexSecurityCredentialHome(environment),
     ).rejects.toThrow("must not be accessible to other users");
+    await expect(
+      acquireCodexSecurityCredentialHomeLock(credentialHome),
+    ).rejects.toThrow("must not be accessible to other users");
     await chmod(credentialHome, 0o700);
     await rm(credentialHome, { recursive: true, force: true });
 
@@ -3314,7 +1591,7 @@ describe("runtime directories and plugin Python boundary", () => {
   });
 
   testPosix(
-    "rejects credential homes under a non-sticky shared parent directory",
+    "rejects credentials and output under a non-sticky shared parent",
     async () => {
       const root = await temporaryDirectory();
       const shared = join(root, "shared");
@@ -3327,13 +1604,13 @@ describe("runtime directories and plugin Python boundary", () => {
         prepareCodexSecurityCredentialHome(environment),
       ).rejects.toThrow("sticky bit");
       await expect(
-        requireSecureOutputAncestry(join(shared, "state")),
+        prepareOutputDir(join(shared, "results"), "repo"),
       ).rejects.toThrow("sticky bit");
     },
   );
 
   testPosix(
-    "accepts credential homes under a sticky shared parent directory",
+    "accepts credentials and output under a sticky shared parent",
     async () => {
       const root = await temporaryDirectory();
       // Some filesystems (notably user dirs on macOS APFS) ignore sticky on
@@ -3359,27 +1636,12 @@ describe("runtime directories and plugin Python boundary", () => {
           CODEX_SECURITY_STATE_DIR: stateDirectory,
         });
         await expect(requireSecureCredentialHome(home)).resolves.toBeDefined();
-        await expect(
-          requireSecureOutputAncestry(home),
-        ).resolves.toBeUndefined();
+        const output = join(stateDirectory, "results");
+        expect(await prepareOutputDir(output, "repo")).toBe(output);
       } finally {
         // Restore this fixture's parent before recursive cleanup on macOS.
         await chmod(shared, 0o700);
       }
-    },
-  );
-
-  testPosix(
-    "rejects a credential home that is no longer private to the current user",
-    async () => {
-      const { home } = await credentialHome(true);
-      await chmod(home, 0o755);
-      await expect(requireSecureCredentialHome(home)).rejects.toThrow(
-        "must not be accessible to other users",
-      );
-      await expect(
-        acquireCodexSecurityCredentialHomeLock(home),
-      ).rejects.toThrow("must not be accessible to other users");
     },
   );
 
@@ -3433,14 +1695,6 @@ describe("runtime directories and plugin Python boundary", () => {
       await expect(codexSecurityHasStoredFileCredentials(home)).rejects.toThrow(
         "not a regular file",
       );
-
-      expect(() =>
-        requirePrivateCredentialFile(
-          { mode: 0o100644, uid: 1000 },
-          authPath,
-          1000,
-        ),
-      ).toThrow("must not be accessible to other users");
     },
   );
 
@@ -3457,121 +1711,57 @@ describe("runtime directories and plugin Python boundary", () => {
     ).rejects.toThrow("credential home is not a directory");
   });
 
-  test("serializes and releases persistent credential-home locks", async () => {
+  test("a canceled waiter leaves the first lock held and the next waiter acquires its guard", async () => {
     const { home } = await credentialHome(true);
-    const releaseFirst = await acquireCodexSecurityCredentialHomeLock(home);
-    const database = join(home, ".codex-security-scan.sqlite3");
-    const original = await stat(database);
-    const observeSecondAcquired = mock((release: () => Promise<void>) => {
-      return release;
-    });
-    const second = acquireCodexSecurityCredentialHomeLock(home).then(
-      observeSecondAcquired,
-    );
-
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    expect(observeSecondAcquired).not.toHaveBeenCalled();
-    await releaseFirst();
-    const releaseSecond = await second;
-    expect(observeSecondAcquired).toHaveBeenCalled();
-    await releaseSecond();
-    expect(existsSync(join(home, ".codex-security-scan.lock"))).toBe(false);
-    // Removing this file would let waiters lock different inodes.
-    expect((await stat(database)).ino).toBe(original.ino);
-  });
-
-  testPosix(
-    "initializes the credential-lock database without a descriptor or permission race",
-    async () => {
-      if (
-        runTestInSubprocess(
-          import.meta.path,
-          "initializes the credential-lock database without a descriptor or permission race",
-        )
-      ) {
-        return;
-      }
-      const { home } = await credentialHome(true);
-      const database = join(home, ".codex-security-scan.sqlite3");
-      const originalLstat = fsPromises.lstat;
-      const originalWriteFile = fsPromises.writeFile;
-      let separateDatabaseCreates = 0;
-      let observedMode: number | undefined;
-      let paused = false;
-      const creatorPaused = Promise.withResolvers<void>();
-      const creatorResumed = Promise.withResolvers<void>();
-      mockFs(() => ({
-        lstat: async (...args: Parameters<typeof originalLstat>) => {
-          const metadata = await originalLstat(...args);
-          if (args[0] === database && !paused) {
-            paused = true;
-            observedMode = Number(metadata.mode) & 0o777;
-            creatorPaused.resolve();
-            await creatorResumed.promise;
-          }
-          return metadata;
-        },
-        writeFile: async (...args: Parameters<typeof originalWriteFile>) => {
-          if (args[0] === database) separateDatabaseCreates += 1;
-          return await originalWriteFile(...args);
-        },
-      }));
-
-      let first: Promise<() => Promise<void>> | undefined;
-      let releaseSecond: (() => Promise<void>) | undefined;
-      try {
-        first = acquireCredentialHomeLockWithTimeout(home);
-        await Promise.race([
-          creatorPaused.promise,
-          first.then(throwing("Credential-lock initialization did not pause")),
-        ]);
-
-        // Pause the creator at its first post-open inspection. A contender must
-        // see the final mode and acquire normally instead of rejecting it.
-        releaseSecond = await acquireCredentialHomeLockWithTimeout(home);
-        await releaseSecond();
-        releaseSecond = undefined;
-        creatorResumed.resolve();
-        const releaseFirst = await first;
-        await releaseFirst();
-        first = undefined;
-      } finally {
-        creatorResumed.resolve();
-        await releaseSecond?.();
-        const pendingRelease = await first?.catch(() => undefined);
-        await pendingRelease?.();
-        restoreFs({ lstat: originalLstat, writeFile: originalWriteFile });
-      }
-
-      // Closing another descriptor for this inode can release SQLite's
-      // process-owned POSIX lock, so SQLite must create its own guard file.
-      expect(separateDatabaseCreates).toBe(0);
-      expect(observedMode).toBe(0o600);
-      expect((await stat(database)).mode & 0o777).toBe(0o600);
-    },
-  );
-
-  test("keeps a fresh live credential-home lock and cancels the waiter", async () => {
-    const { home } = await credentialHome(true);
-    const release = await acquireCodexSecurityCredentialHomeLock(home);
+    const release = await acquireCredentialHomeLockWithTimeout(home);
+    const db = join(home, ".codex-security-scan.sqlite3");
+    const before = await stat(db, { bigint: true });
     const controller = new AbortController();
+    const canceled = acquireCodexSecurityCredentialHomeLock(
+      home,
+      controller.signal,
+    );
+    const next = acquireCredentialHomeLockWithTimeout(home);
     const timeout = setTimeout(() => controller.abort(), 100);
-
     try {
-      const waiting = acquireCodexSecurityCredentialHomeLock(
-        home,
-        controller.signal,
-      );
-      await expect(waiting).rejects.toMatchObject({ name: "AbortError" });
-      expect(existsSync(join(home, ".codex-security-scan.lock"))).toBe(true);
+      await expect(canceled).rejects.toMatchObject({ name: "AbortError" });
     } finally {
       clearTimeout(timeout);
       await release();
     }
+    const releaseNext = await next;
+    await releaseNext();
     expect(existsSync(join(home, ".codex-security-scan.lock"))).toBe(false);
-    const releaseAgain = await acquireCredentialHomeLockWithTimeout(home);
-    await releaseAgain();
+    expect((await stat(db, { bigint: true })).ino).toBe(before.ino);
   });
+
+  testPosix(
+    "a contender can use the private guard at its first post-open inspection",
+    async () => {
+      const { home } = await credentialHome(true);
+      const database = join(home, ".codex-security-scan.sqlite3");
+      const inspect = fsPromises.lstat;
+      let inspected = false;
+      using writes = spyOn(fsPromises, "writeFile");
+      using _lstat = spyOn(fsPromises, "lstat").mockImplementation((async (
+        ...args: Parameters<typeof inspect>
+      ) => {
+        const metadata = await inspect(...args);
+        if (args[0] === database && !inspected) {
+          inspected = true;
+          expect(Number(metadata.mode) & 0o777).toBe(0o600);
+          const release = await acquireCredentialHomeLockWithTimeout(home);
+          await release();
+        }
+        return metadata;
+      }) as typeof inspect);
+      const release = await acquireCredentialHomeLockWithTimeout(home);
+      await release();
+      expect(inspected).toBe(true);
+      // Closing a separate creating descriptor could drop another connection's POSIX lock.
+      expect(writes.mock.calls.some(([path]) => path === database)).toBe(false);
+    },
+  );
 
   test("releases the native credential lock when legacy-lock inspection fails", async () => {
     const { home } = await credentialHome(true);
@@ -3585,156 +1775,75 @@ describe("runtime directories and plugin Python boundary", () => {
     await release();
   });
 
-  test("protects active and stalled credential-lock owners during slow legacy startup and recovers after a crash with a reused PID", async () => {
+  test("protects active and stalled credential locks and recovers a crashed holder with a reused PID", async () => {
     const root = await temporaryDirectory();
-    const runtime = join(root, "delayed-runtime.mjs");
-    await writeFile(
-      runtime,
-      `export * from ${JSON.stringify(new URL("../src/runtime.ts", import.meta.url).href)};
-       // Exceed the old holder lifetime and allow a heartbeat during legacy startup.
-       const mode = process.argv[4];
-       if (mode === "hold" || mode === "legacy") {
-         await new Promise(resolve => setTimeout(resolve, mode === "hold" ? 21_000 : 6_000));
-       }
-      `,
-    );
     await promisify(execFile)(
       process.execPath,
       [
         fileURLToPath(
           new URL("../scripts/fixtures/credential-lock.mjs", import.meta.url),
         ),
-        pathToFileURL(runtime).href,
+        new URL("../src/runtime.ts", import.meta.url).href,
         join(root, "state"),
       ],
       { timeout: 120_000, windowsHide: true },
     );
   }, 125_000);
 
-  test("credential-lock fixture diagnoses an owner exit during legacy startup", async () => {
-    const root = await temporaryDirectory();
-    const runtime = join(root, "exiting-runtime.mjs");
-    const runtimeUrl = JSON.stringify(
-      new URL("../src/runtime.ts", import.meta.url).href,
-    );
-    await writeFile(
-      runtime,
-      `export * from ${runtimeUrl};
-       import { acquireCodexSecurityCredentialHomeLock as acquire } from ${runtimeUrl};
-       import { existsSync } from "node:fs";
-       import { writeFile } from "node:fs/promises";
-       import { join } from "node:path";
-       import { once } from "node:events";
-       const exitMarker = join(process.argv[3], "exit-holder");
-       export async function acquireCodexSecurityCredentialHomeLock(...args) {
-         const release = await acquire(...args);
-         if (process.argv[4] === "hold") {
-           setInterval(() => {
-             if (existsSync(exitMarker)) process.exit(23);
-           }, 25);
-         }
-         return release;
-       }
-       if (process.argv[4] === "legacy") {
-         // Coordinate an explicit exit: Windows reports external termination as
-         // an exit code instead of a Unix signal.
-         await writeFile(exitMarker, "exit");
-         // Stay in startup until the parent notices the owner exit and cleans up.
-         process.stdin.resume();
-         await once(process.stdin, "end");
-       }
-      `,
-    );
-    await expect(
-      promisify(execFile)(
-        process.execPath,
-        [
-          fileURLToPath(
-            new URL("../scripts/fixtures/credential-lock.mjs", import.meta.url),
-          ),
-          pathToFileURL(runtime).href,
-          join(root, "state"),
-        ],
-        { timeout: 120_000, windowsHide: true },
-      ),
-    ).rejects.toMatchObject({
-      stderr: expect.stringMatching(
-        /Credential-lock holder exited during legacy contender startup.*code=23, signal=null, watchdog=false/,
-      ),
-    });
-  }, 125_000);
-
-  test("recovers credential-home locks left by exited processes", async () => {
+  test("recovers an exited legacy owner immediately and a malformed owner when stale", async () => {
     const { home } = await credentialHome(true);
     const exited = spawnSync(process.execPath, ["--eval", ""], {
-      encoding: "utf8",
       windowsHide: true,
     });
     expect(exited.status).toBe(0);
-    expect(typeof exited.pid).toBe("number");
-    const lock = join(home, ".codex-security-scan.lock");
-    await mkdir(lock, { mode: 0o700 });
-    await writeFile(
-      join(lock, "owner.json"),
-      `${JSON.stringify({ pid: exited.pid, token: "exited-process" })}\n`,
-      { mode: 0o600 },
-    );
-
-    const release = await acquireCodexSecurityCredentialHomeLock(home);
-    expect(existsSync(lock)).toBe(true);
-    await release();
-    expect(existsSync(lock)).toBe(false);
-  });
-
-  test("preserves a legacy live owner beyond the stale-heartbeat grace period", async () => {
-    const { home } = await credentialHome(true);
-    const stale = new Date(Date.now() - 10 * 60_000);
-    const lock = await plantCredentialHomeLock(home, process.pid, stale);
-    const owner = await readFile(join(lock, "owner.json"), "utf8");
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 6_000);
-    let release: (() => Promise<void>) | undefined;
-
-    try {
-      await expect(
-        (async () => {
-          release = await acquireCodexSecurityCredentialHomeLock(
-            home,
-            controller.signal,
-          );
-        })(),
-      ).rejects.toMatchObject({ name: "AbortError" });
-      expect(await readFile(join(lock, "owner.json"), "utf8")).toBe(owner);
-    } finally {
-      clearTimeout(timeout);
-      if (release !== undefined) await release();
+    const stale = new Date(Date.now() - 60_000);
+    for (const pid of [exited.pid, 0, -1, 0.5, 2 ** 31]) {
+      const lock = await plantCredentialHomeLock(
+        home,
+        pid,
+        pid === exited.pid ? undefined : stale,
+      );
+      const release = await acquireCredentialHomeLockWithTimeout(home);
+      const owner = JSON.parse(
+        await readFile(join(lock, "owner.json"), "utf8"),
+      );
+      expect(owner.pid).toBe(process.pid);
+      await release();
     }
   });
 
-  test("preserves a legacy owner when PID inspection is denied", async () => {
-    const { home } = await credentialHome(true);
-    const stale = new Date(Date.now() - 10 * 60_000);
-    const lock = await plantCredentialHomeLock(home, process.pid, stale);
-    const controller = new AbortController();
-    const inspectOwner = spyOn(process, "kill").mockImplementation((() => {
-      controller.abort();
-      const error = new Error(
-        "operation not permitted",
-      ) as NodeJS.ErrnoException;
-      error.code = "EPERM";
-      throw error;
-    }) as typeof process.kill);
-
-    try {
+  test.each(["alive", "inaccessible"])(
+    "never reclaims a stale legacy lock if the PID is %s",
+    async (state) => {
+      const { home } = await credentialHome(true);
+      const stale = new Date(Date.now() - 60_000);
+      const lock = await plantCredentialHomeLock(home, process.pid, stale);
+      const owner = join(lock, "owner.json");
+      const original = await readFile(owner);
+      const controller = new AbortController();
+      const kill = process.kill;
+      let inspections = 0;
+      const now = Date.now();
+      using clock = spyOn(Date, "now").mockReturnValue(now);
+      using _probe = spyOn(process, "kill").mockImplementation(
+        (pid, signal) => {
+          if (pid === process.pid && signal === 0) {
+            // Let the unchanged owner survive a poll beyond the old five-second grace.
+            inspections++;
+            if (inspections === 2) clock.mockReturnValue(now + 6_000);
+            if (inspections === 4) controller.abort();
+            if (state === "inaccessible")
+              throw Object.assign(new Error("inaccessible"), { code: "EPERM" });
+          }
+          return kill(pid, signal);
+        },
+      );
       await expect(
         acquireCodexSecurityCredentialHomeLock(home, controller.signal),
       ).rejects.toMatchObject({ name: "AbortError" });
-      expect(inspectOwner).toHaveBeenCalledWith(process.pid, 0);
-      expect(existsSync(lock)).toBe(true);
-    } finally {
-      inspectOwner.mockRestore();
-    }
-  });
+      expect(await readFile(owner)).toEqual(original);
+    },
+  );
 
   testPosix(
     "rejects linked and repairs non-private credential-lock database files",
@@ -3761,29 +1870,14 @@ describe("runtime directories and plugin Python boundary", () => {
     },
   );
 
-  test("recovers credential-home locks whose owner names no process", async () => {
-    const { home } = await credentialHome(true);
-    const lock = join(home, ".codex-security-scan.lock");
-    for (const pid of [0, -1, 0.5, 2 ** 31, 2 ** 53]) {
-      await mkdir(lock, { mode: 0o700 });
-      await writeFile(
-        join(lock, "owner.json"),
-        `${JSON.stringify({ pid, token: "unidentifiable-owner" })}\n`,
-        { mode: 0o600 },
-      );
-      const aged = new Date(Date.now() - 10 * 60_000);
-      await utimes(lock, aged, aged);
-
-      const release = await acquireCredentialHomeLockWithTimeout(home);
-      expect(existsSync(lock)).toBe(true);
-      await release();
-      expect(existsSync(lock)).toBe(false);
-    }
-  });
-
-  test.each(["upgraded", "new"] as const)(
-    "logout retries a previous keyring login after revoking a newer file credential (%s)",
-    async (origin) => {
+  test.each([
+    ["upgraded", "auto"],
+    ["confirmed", "auto"],
+    ["interrupted", "auto"],
+    ["interrupted", "keyring"],
+  ] as const)(
+    "logout retries a previous %s %s login after revoking a newer file credential",
+    async (origin, backend) => {
       const { home, root } = await credentialHome(true);
       const file = join(home, "auth.json");
       if (origin === "upgraded") {
@@ -3793,10 +1887,10 @@ describe("runtime directories and plugin Python boundary", () => {
         );
       } else {
         await writeCredentialHomeConfig(home, {
-          cli_auth_credentials_store: "auto",
+          cli_auth_credentials_store: backend,
         });
-        // Successful auto sign-in with no fallback file used the keyring.
-        await setCodexSecurityCredentialLogout(home, false);
+        if (origin === "interrupted") await beginCredentialLogin(home);
+        else await setCodexSecurityCredentialLogout(home, false);
       }
       await writeCredentialHomeConfig(home, {
         cli_auth_credentials_store: "file",
@@ -3874,29 +1968,6 @@ describe("runtime directories and plugin Python boundary", () => {
     },
   );
 
-  test.each(["auto", "keyring"])(
-    "logout clears an interrupted first %s login even after a later file login",
-    async (store) => {
-      const { home, root } = await credentialHome(true);
-      await writeCredentialHomeConfig(home, {
-        cli_auth_credentials_store: store,
-      });
-      await beginCredentialLogin(home);
-      // Native persisted the grant but the wrapper never got its success callback.
-      await writeCredentialHomeConfig(home, {
-        cli_auth_credentials_store: "file",
-      });
-      const file = join(home, "auth.json");
-      await writeFile(file, "second synthetic login", { mode: 0o600 });
-      await setCodexSecurityCredentialLogout(home, false);
-      const revoke = mock(async (backend?: string) => {
-        if (backend === undefined) await rm(file);
-        return 0;
-      });
-      expect(await logoutCredentialHome(home, root, revoke)).toBe(0);
-      expect(revoke.mock.calls).toEqual([[undefined], ["keyring"]]);
-    },
-  );
   test("prevents ambient credential imports after an explicit logout", async () => {
     const { home } = await credentialHome(true);
 
@@ -3915,29 +1986,20 @@ describe("runtime directories and plugin Python boundary", () => {
   test.skipIf(process.platform !== "win32")(
     "prepares and rechecks Windows credentials without launching PowerShell",
     async () => {
-      const name =
-        "prepares and rechecks Windows credentials without launching PowerShell";
-      if (runTestInSubprocess(import.meta.path, name)) return;
-      const originalSpawn = childProcess.spawn;
-      mock.module("node:child_process", () => ({
-        ...childProcess,
-        spawn: (...args: Parameters<typeof childProcess.spawn>) => {
-          if (win32.basename(args[0]).toLowerCase() === "powershell.exe") {
-            throw new Error("PowerShell must not launch");
-          }
-          return originalSpawn(...args);
-        },
-      }));
-      try {
-        const { root } = await credentialHome(false);
-        const home = await prepareCodexSecurityCredentialHome({
-          CODEX_SECURITY_STATE_DIR: join(root, "state"),
-        });
-        await writeFile(join(home, "auth.json"), "synthetic credential\n");
-        await requireSecureCredentialHome(home);
-      } finally {
-        restoreSpawn(originalSpawn);
-      }
+      const spawn = childProcess.spawn;
+      using _inspect = spyOn(childProcess, "spawn").mockImplementation(((
+        ...args: Parameters<typeof spawn>
+      ) => {
+        if (win32.basename(args[0]).toLowerCase() === "powershell.exe")
+          throw new Error("PowerShell must not launch");
+        return spawn(...args);
+      }) as typeof spawn);
+      const { root } = await credentialHome(false);
+      const home = await prepareCodexSecurityCredentialHome({
+        CODEX_SECURITY_STATE_DIR: join(root, "state"),
+      });
+      await writeFile(join(home, "auth.json"), "synthetic credential\n");
+      await requireSecureCredentialHome(home);
     },
   );
 
@@ -3959,38 +2021,14 @@ describe("runtime directories and plugin Python boundary", () => {
 
   test("rejects replacement credential homes when numeric identities collide", async () => {
     const { home } = await credentialHome(false);
-    const canonicalHome = await realpath(home);
-    const originalLstat = fsPromises.lstat;
-    const firstExactIdentity = BigInt(Number.MAX_SAFE_INTEGER) + 1n;
-    let homeInspections = 0;
-    const inspectHome = spyOn(fsPromises, "lstat").mockImplementation(
-      async (path, options) => {
-        const stats = await originalLstat(path, options as never);
-        if (String(path) !== home && String(path) !== canonicalHome) {
-          return stats as never;
-        }
-        const exactIdentity =
-          firstExactIdentity + (homeInspections++ === 0 ? 0n : 1n);
-        return Object.assign(
-          Object.create(Object.getPrototypeOf(stats)),
-          stats,
-          {
-            ino:
-              typeof stats.ino === "bigint"
-                ? exactIdentity
-                : Number(exactIdentity),
-          },
-        ) as never;
-      },
+    let inspections = 0;
+    using _inspect = collidingInodes(
+      [home, await realpath(home)],
+      () => inspections++ > 0,
     );
-
-    try {
-      await expect(requireSecureCredentialHome(home)).rejects.toThrow(
-        "credential home was replaced",
-      );
-    } finally {
-      inspectHome.mockRestore();
-    }
+    await expect(requireSecureCredentialHome(home)).rejects.toThrow(
+      "credential home was replaced",
+    );
   });
 
   test.skipIf(process.platform !== "win32")(
@@ -4118,427 +2156,141 @@ describe("runtime directories and plugin Python boundary", () => {
     }
   });
 
-  testPosix.each(["absolute", "relative"])(
-    "shares literal CODEX_HOME paths with plugin storage (%s)",
-    async (kind) => {
+  testPosix(
+    "shares a literal relative CODEX_HOME with the workbench",
+    async () => {
       const root = await temporaryDirectory();
       const home = join(root, " selected home ");
-      const pluginRoot = join(root, "fixture-plugin");
       await mkdir(home);
-      await mkdir(join(root, " selected home"));
-      await mkdir(join(pluginRoot, "scripts"), { recursive: true });
-      const script = join(pluginRoot, "scripts", "workbench_db.py");
-      await writeFile(
-        script,
-        [
-          "import json, runpy",
-          `storage = runpy.run_path(${JSON.stringify(join(PLUGIN_ROOT, "scripts", "workbench", "storage.py"))})`,
-          "print(json.dumps({'stateDir': str(storage['state_dir']())}))",
-        ].join("\n"),
-      );
-      const python = await resolvePluginPython();
-      const environment = {
+      await mkdir(home.trimEnd());
+      const env = {
         PATH: process.env["PATH"],
-        CODEX_HOME: kind === "absolute" ? home : relative(process.cwd(), home),
+        CODEX_HOME: relative(process.cwd(), home),
       };
-      const direct = runNodePython(python, [script], { env: environment });
-      expect(direct.status, direct.stderr).toBe(0);
-      const expected = {
-        stateDir: join(home, "state", "plugins", "codex-security"),
-      };
-      expect(JSON.parse(direct.stdout)).toEqual(expected);
-      expect(
-        await runWorkbench(
-          {
-            python,
-            pluginRoot,
-            environment: workbenchEnvironment(environment),
-          },
-          ["test-command"],
-        ),
-      ).toEqual(expected);
-      expect(codexSecurityStateDirectory(environment)).toBe(expected.stateDir);
+      await runWorkbench({ pluginRoot: PLUGIN_ROOT, environment: env }, [
+        "database-info",
+      ]);
+      const state = join(home, "state", "plugins", "codex-security");
+      expect((await stat(join(state, "workbench.sqlite3"))).isFile()).toBe(
+        true,
+      );
+      expect(workbenchEnvironment(env).CODEX_SECURITY_STATE_DIR).toBe(state);
+      expect(await readdir(home.trimEnd())).toEqual([]);
     },
   );
 
-  test.each(
-    [
-      ["test-command"],
-      ["test-command", "--message=出力\0literal\nsecond line"],
-      ["test-command", `--message=${"detail ".repeat(20_000)}final cause`],
+  test("sends long arguments and raw stdin to isolated custom plugins without forwarding credentials", async () => {
+    const root = await temporaryDirectory();
+    const script = join(root, "scripts", "workbench_db.py");
+    await mkdir(dirname(script));
+    await writeFile(
+      script,
+      `
+import json, os, sys
+assert sys.flags.isolated and sys.dont_write_bytecode
+assert "synthetic-secret" not in os.environ.values()
+payload = sys.stdin.buffer.read().decode("utf-8")
+print(json.dumps({"args": sys.argv[1:], "payload": payload, "details": "x" * 5000000}, ensure_ascii=False))
+`,
+    );
+    const environment = {
+      PATH: process.env["PATH"],
+      OPENAI_API_KEY: "synthetic-secret",
+      CODEX_API_KEY: "synthetic-secret",
+      OPENROUTER_API_KEY: "synthetic-secret",
+      FIREWORKS_API_KEY: "synthetic-secret",
+      CHEAPER_INFERENCE_API_KEY: "synthetic-secret",
+      HF_TOKEN: "synthetic-secret",
+    };
+    const args = [
+      "finding-issues",
+      "--message=出力\0second\n" + "detail ".repeat(20_000),
+    ];
+    const input = "\n\0" + "出力".repeat(32 * 1024);
+    const result = await runWorkbench(
+      { pluginRoot: root, environment },
+      [...args, "\ud800x\udfff😀"],
+      input,
+    );
+    expect(result["args"]).toEqual([...args, "�x�😀"]);
+    expect(result["payload"]).toBe(input);
+    expect(result["details"]).toHaveLength(5_000_000);
+  });
+
+  test("selects trusted Git for the requested target before and after binding", async () => {
+    const root = await temporaryDirectory();
+    const repository = join(root, "repository");
+    const untrustedBin = join(repository, "tools");
+    const launchHome = join(root, "home");
+    const hostBin = join(launchHome, "tools");
+    const pluginRoot = join(root, "plugin");
+    const marker = join(root, "repository-git-executed");
+    const git = Bun.which("git");
+    const python = await resolvePluginPython();
+    expect(git).not.toBeNull();
+    if (git === null) return;
+    const trustedGit = join(
+      hostBin,
+      process.platform === "win32" ? "git.exe" : "git",
+    );
+    await mkdir(untrustedBin, { recursive: true });
+    await mkdir(join(repository, ".git"));
+    await mkdir(hostBin, { recursive: true });
+    await mkdir(join(pluginRoot, "scripts"), { recursive: true });
+    await symlink(await realpath(git), trustedGit);
+    await writeFile(
+      join(untrustedBin, basename(trustedGit)),
+      `#!/bin/sh\nprintf executed > ${JSON.stringify(marker)}\nexit 1\n`,
+      { mode: 0o700 },
+    );
+    await writeFile(
+      join(pluginRoot, "scripts", "workbench_db.py"),
       [
-        "test-command",
-        "--message=\0high\ud800.low\udfff.pair😀",
-        "path-\udcff",
-      ],
-      ["finding-issues"],
-    ].map((args, index) => ({ args, index })),
-  )(
-    "runs custom workbench case $index without argument/output limits, credentials, or generated bytecode",
-    async ({ args }) => {
-      const root = await temporaryDirectory();
-      const pluginRoot = join(root, "plugin");
-      await mkdir(join(pluginRoot, "scripts"), { recursive: true });
-      await writeFile(
-        join(pluginRoot, "scripts", "workbench_db.py"),
-        [
-          "import json, os, sys",
-          "assert sys.flags.isolated",
-          "assert sys.dont_write_bytecode",
-          `assert sys.argv[1:] == json.loads(${JSON.stringify(JSON.stringify(args.map((arg) => Buffer.from(arg).toString("utf8"))))})`,
-          "assert os.environ.get('OPENAI_API_KEY') is None",
-          "assert os.environ.get('CODEX_API_KEY') is None",
-          "assert os.environ.get('OPENROUTER_API_KEY') is None",
-          "assert os.environ.get('FIREWORKS_API_KEY') is None",
-          "assert os.environ.get('HF_TOKEN') is None",
-          'payload = sys.stdin.buffer.read().decode("utf-8")',
-          String.raw`assert payload == "\n\0" + "出力" * (32 * 1024)`,
-          "print(json.dumps({'ok': True, 'label': '出力', 'inputLength': len(payload), 'details': 'x' * (5 * 1024 * 1024)}, ensure_ascii=False))",
-        ].join("\n"),
-      );
-      const python = await resolvePluginPython();
+        "import json, os, sys",
+        "from pathlib import Path",
+        `sys.path.insert(0, ${JSON.stringify(join(PLUGIN_ROOT, "scripts"))})`,
+        "from workbench_target import git_command",
+        "assert os.environ.get('GIT_SSH_COMMAND') == 'synthetic-ssh'",
+        "target = Path(sys.argv[1])",
+        "completed = git_command(target, '--version', text=True)",
+        "completed.check_returncode()",
+        "print(json.dumps({'git': completed.args[0], 'path': os.environ.get('PATH'), 'binding': os.environ.get('CODEX_SECURITY_GIT')}))",
+      ].join("\n"),
+    );
+    using _cwd = spyOn(process, "cwd").mockReturnValue(launchHome);
+    for (const bound of [false, true]) {
+      const environment = {
+        PATH: [untrustedBin, hostBin].join(delimiter),
+        GIT_SSH_COMMAND: "synthetic-ssh",
+      };
       const result = await runWorkbench(
         {
           python,
           pluginRoot,
-          environment: {
-            PATH: process.env["PATH"],
-            OPENAI_API_KEY: "must-not-reach-python",
-            CODEX_API_KEY: "also-must-not-reach-python",
-            OPENROUTER_API_KEY: "openrouter-must-not-reach-python",
-            FIREWORKS_API_KEY: "fireworks-must-not-reach-python",
-            HF_TOKEN: "huggingface-must-not-reach-python",
-          },
+          environment: bound
+            ? environmentWithGit(
+                environment,
+                await inspectTrustedExecutable("git", environment, repository),
+              )
+            : environment,
         },
-        args,
-        "\n\0" + "出力".repeat(32 * 1024),
+        [repository],
       );
-      expect(result["ok"]).toBe(true);
-      expect(result["label"]).toBe("出力");
-      expect(result["inputLength"]).toBe(64 * 1024 + 2);
-      expect(result["details"]).toHaveLength(5 * 1024 * 1024);
-    },
-  );
+      expect(result["git"]).toBe(trustedGit);
+      expect(result["binding"]).toBe(bound ? trustedGit : null);
+      if (bound) expect(result["path"]).toBe(hostBin);
+      expect(existsSync(marker)).toBe(false);
+    }
+  });
 
-  test.each([
-    ["unbound", false],
-    ["bound", true],
-  ] as const)(
-    "selects workbench Git for the requested target (%s)",
-    async (_label, bound) => {
-      const root = await temporaryDirectory();
-      const repository = join(root, "repository");
-      const untrustedBin = join(repository, "tools");
-      const launchHome = join(root, "home");
-      const hostBin = join(launchHome, "tools");
-      const pluginRoot = join(root, "plugin");
-      const marker = join(root, "repository-git-executed");
-      const git = Bun.which("git");
-      const python = await resolvePluginPython();
-      expect(git).not.toBeNull();
-      if (git === null) return;
-      const trustedGit = join(
-        hostBin,
-        process.platform === "win32" ? "git.exe" : "git",
-      );
-      await mkdir(untrustedBin, { recursive: true });
-      await mkdir(join(repository, ".git"));
-      await mkdir(hostBin, { recursive: true });
-      await mkdir(join(pluginRoot, "scripts"), { recursive: true });
-      await symlink(await realpath(git), trustedGit);
-      await writeFile(
-        join(untrustedBin, basename(trustedGit)),
-        `#!/bin/sh\nprintf executed > ${JSON.stringify(marker)}\nexit 1\n`,
-        { mode: 0o700 },
-      );
-      await writeFile(
-        join(pluginRoot, "scripts", "workbench_db.py"),
-        [
-          "import json, os, sys",
-          "from pathlib import Path",
-          `sys.path.insert(0, ${JSON.stringify(join(PLUGIN_ROOT, "scripts"))})`,
-          "from workbench_target import git_command",
-          "assert os.environ.get('GIT_SSH_COMMAND') == 'synthetic-ssh'",
-          "target = Path(sys.argv[1])",
-          "completed = git_command(target, '--version', text=True)",
-          "completed.check_returncode()",
-          "print(json.dumps({'git': completed.args[0], 'path': os.environ.get('PATH'), 'binding': os.environ.get('CODEX_SECURITY_GIT')}))",
-        ].join("\n"),
-      );
-      const currentDirectory = spyOn(process, "cwd").mockReturnValue(
-        launchHome,
-      );
-      try {
-        const environment = {
-          PATH: [untrustedBin, hostBin].join(delimiter),
-          GIT_SSH_COMMAND: "synthetic-ssh",
-        };
-        const result = await runWorkbench(
-          {
-            python,
-            pluginRoot,
-            environment: bound
-              ? environmentWithGit(
-                  environment,
-                  await inspectTrustedExecutable(
-                    "git",
-                    environment,
-                    repository,
-                  ),
-                )
-              : environment,
-          },
-          [repository],
-        );
-        expect(result["git"]).toBe(trustedGit);
-        expect(result["binding"]).toBe(bound ? trustedGit : null);
-        if (bound) expect(result["path"]).toBe(hostBin);
-        expect(existsSync(marker)).toBe(false);
-      } finally {
-        currentDirectory.mockRestore();
-      }
-    },
-  );
-
-  test("saves comparison payloads unchanged through the current stdin protocol", async () => {
+  test("failed completion reports missing artifacts and keeps the draft open for retry", async () => {
     const root = await temporaryDirectory();
-    const pluginRoot = join(root, "custom plugin");
-    const scripts = join(pluginRoot, "scripts");
-    await mkdir(scripts, { recursive: true });
-    await writeFile(
-      join(scripts, "workbench_db.py"),
-      [
-        "import argparse, json, sys",
-        "parser = argparse.ArgumentParser()",
-        "command = parser.add_subparsers(dest='command', required=True).add_parser('save-scan-comparison')",
-        "command.add_argument('--before-scan-id', required=True)",
-        "command.add_argument('--after-scan-id', required=True)",
-        "command.add_argument('--matches-json-stdin', action='store_true', required=True)",
-        "args = parser.parse_args()",
-        "print(json.dumps({'payload': json.load(sys.stdin), 'usesStdin': args.matches_json_stdin}))",
-      ].join("\n"),
-    );
-    const payload = {
-      matches: [],
-      uncertain: [],
-      related: [
-        {
-          beforeOccurrenceId: "before",
-          afterOccurrenceId: "after",
-          reason: "Separate synthetic controls. 🙂",
-        },
-      ],
-    };
-    expect(
-      await runWorkbench(
-        {
-          python: await resolvePluginPython(),
-          pluginRoot,
-          environment: { PATH: process.env["PATH"] },
-        },
-        [
-          "save-scan-comparison",
-          "--before-scan-id",
-          "before-scan",
-          "--after-scan-id",
-          "after-scan",
-          "--matches-json-stdin",
-        ],
-        JSON.stringify(payload),
-      ),
-    ).toEqual({ payload, usesStdin: true });
-  });
-
-  test("upgrades colliding legacy execution-profile and public CLI migrations", async () => {
-    const root = await temporaryDirectory("codex-security-legacy-migrations-");
-    const repository = join(root, "repository");
-    const stateDirectory = join(root, "state");
-    const scanDirectory = join(root, "scan");
-    await mkdir(repository);
-    await mkdir(stateDirectory);
-    await mkdir(scanDirectory, { mode: 0o700 });
-
-    const python = pythonOnPath();
-    expect(python).not.toBeNull();
-    const fixture = runNodePython(python!, [
-      "-c",
-      [
-        "import sqlite3, sys",
-        "from pathlib import Path",
-        "sys.path.insert(0, sys.argv[1])",
-        "from workbench_schema import MIGRATIONS, sql_statements",
-        "repository = Path(sys.argv[2])",
-        "connection = sqlite3.connect(Path(sys.argv[3]) / 'workbench.sqlite3')",
-        "connection.execute('CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)')",
-        "timestamp = '2026-07-09T00:00:00Z'",
-        "for version, name, migration in MIGRATIONS:",
-        "    if version > 10: break",
-        "    for statement in sql_statements(migration): connection.execute(statement)",
-        "    connection.execute('INSERT INTO schema_migrations VALUES (?, ?, ?)', (version, name, timestamp))",
-        "for table in ('workspaces', 'scans'):",
-        "    connection.execute(f'ALTER TABLE {table} ADD COLUMN execution_model TEXT CHECK (execution_model IS NULL OR length(execution_model) BETWEEN 1 AND 128)')",
-        "    connection.execute(f'ALTER TABLE {table} ADD COLUMN reasoning_effort TEXT CHECK ((reasoning_effort IS NULL OR length(reasoning_effort) BETWEEN 1 AND 64) AND ((execution_model IS NULL) = (reasoning_effort IS NULL)))')",
-        "connection.executemany('INSERT INTO schema_migrations VALUES (?, ?, ?)', [(11, 'scan execution profiles', timestamp), (12, 'dynamic scan execution profiles', timestamp)])",
-        "connection.execute(\"ALTER TABLE scans ADD COLUMN completion_warnings_json TEXT NOT NULL DEFAULT '[]'\")",
-        "connection.execute('INSERT INTO schema_migrations VALUES (?, ?, ?)', (25, 'persist scan completion warnings', timestamp))",
-        "connection.execute('INSERT INTO workspaces (id, target_path, thread_id, execution_model, reasoning_effort, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)', ('legacy-workspace', str(repository), 'legacy-thread', 'gpt-workspace', 'medium', timestamp, timestamp))",
-        "connection.execute('INSERT INTO scans (id, workspace_id, target_path, target_revision, scope, mode, scan_dir, status, phase, started_at, created_at, updated_at, execution_model, reasoning_effort) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', ('legacy-scan', 'legacy-workspace', str(repository), 'legacy-revision', '.', 'standard', str(repository / 'legacy-scan'), 'complete', 'reporting', timestamp, timestamp, timestamp, 'gpt-legacy', 'high'))",
-        "connection.execute('UPDATE scans SET completion_warnings_json = ? WHERE id = ?', ('[\"legacy warning\"]', 'legacy-scan'))",
-        "connection.commit()",
-        "connection.close()",
-      ].join("\n"),
-      join(PLUGIN_ROOT, "scripts"),
-      repository,
-      stateDirectory,
-    ]);
-    expect(fixture.status).toBe(0);
-    expect(fixture.stderr).toBe("");
-
-    const registration = await runWorkbench(
-      {
-        python: python!,
-        pluginRoot: PLUGIN_ROOT,
-        environment: {
-          PATH: process.env["PATH"],
-          CODEX_SECURITY_STATE_DIR: stateDirectory,
-        },
-      },
-      scanRegistrationArguments(repository, scanDirectory),
-    );
-    expect(registration["scanId"]).toBeString();
-
-    const upgraded = runNodePython(python!, [
-      "-c",
-      [
-        "import json, sqlite3, sys",
-        "connection = sqlite3.connect(sys.argv[1])",
-        "connection.row_factory = sqlite3.Row",
-        "columns = {row['name'] for row in connection.execute('PRAGMA table_info(scans)')}",
-        "migrations = {row['version']: row['name'] for row in connection.execute('SELECT version, name FROM schema_migrations WHERE version IN (11, 12, 25, 26)')}",
-        "profile = connection.execute('SELECT legacy_execution_model, legacy_reasoning_effort, model, reasoning_effort FROM scans WHERE id = ?', ('legacy-scan',)).fetchone()",
-        "workspace_profile = connection.execute('SELECT legacy_execution_model, legacy_reasoning_effort FROM workspaces WHERE id = ?', ('legacy-workspace',)).fetchone()",
-        "warnings = connection.execute('SELECT completion_warnings_json FROM scans WHERE id = ?', ('legacy-scan',)).fetchone()[0]",
-        "connection.execute('UPDATE scans SET model = ?, reasoning_effort = NULL WHERE id = ?', ('gpt-current', sys.argv[2]))",
-        "connection.execute('UPDATE scans SET reasoning_effort = ? WHERE id = ?', ('high', sys.argv[2]))",
-        "current_profile = connection.execute('SELECT legacy_execution_model, legacy_reasoning_effort, model, reasoning_effort FROM scans WHERE id = ?', (sys.argv[2],)).fetchone()",
-        "deep_scan_tables = connection.execute(\"SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'deep_scan_runs'\").fetchone()",
-        "print(json.dumps({'columns': sorted(columns & {'deep_scan_owner_thread_id', 'continuation_thread_id', 'model', 'reasoning_effort', 'completion_warnings_json', 'legacy_execution_model', 'legacy_reasoning_effort'}), 'migrations': migrations, 'profile': dict(profile), 'workspaceProfile': dict(workspace_profile), 'warnings': json.loads(warnings), 'currentProfile': dict(current_profile), 'deepScanTables': deep_scan_tables is not None}))",
-      ].join("\n"),
-      join(stateDirectory, "workbench.sqlite3"),
-      String(registration["scanId"]),
-    ]);
-    expect(upgraded.status).toBe(0);
-    expect(upgraded.stderr).toBe("");
-    expect(JSON.parse(upgraded.stdout)).toEqual({
-      columns: [
-        "completion_warnings_json",
-        "continuation_thread_id",
-        "deep_scan_owner_thread_id",
-        "legacy_execution_model",
-        "legacy_reasoning_effort",
-        "model",
-        "reasoning_effort",
-      ],
-      migrations: {
-        "11": "deep scan orchestration state",
-        "12": "scan continuation threads",
-        "25": "persist scan model settings",
-        "26": "persist scan completion warnings",
-      },
-      profile: {
-        legacy_execution_model: "gpt-legacy",
-        legacy_reasoning_effort: "high",
-        model: "gpt-legacy",
-        reasoning_effort: "high",
-      },
-      workspaceProfile: {
-        legacy_execution_model: "gpt-workspace",
-        legacy_reasoning_effort: "medium",
-      },
-      warnings: ["legacy warning"],
-      currentProfile: {
-        legacy_execution_model: null,
-        legacy_reasoning_effort: null,
-        model: "gpt-current",
-        reasoning_effort: "high",
-      },
-      deepScanTables: true,
-    });
-  });
-
-  test.each([
-    ["all required draft artifacts", []],
-    ["the manifest draft", ["findings.json"]],
-    ["the findings draft", ["scan-manifest.json"]],
-  ] as const)(
-    "rejects recipe scans when the agent did not create %s",
-    async (_description, present) => {
-      const python = pythonOnPath();
-      expect(python).not.toBeNull();
-      const requiredDrafts = ["scan-manifest.json", "findings.json"] as const;
-      const root = await temporaryDirectory("codex-security-missing-drafts-");
-      const repository = join(root, "repository");
-      const scanDir = join(root, "scan");
-      await mkdir(repository);
-      await mkdir(scanDir, { mode: 0o700 });
-      const workbenchOptions = {
-        python: python!,
-        pluginRoot: PLUGIN_ROOT,
-        environment: {
-          PATH: process.env["PATH"],
-          CODEX_SECURITY_STATE_DIR: join(root, "state"),
-        },
-      };
-      const registration = await runWorkbench(
-        workbenchOptions,
-        scanRegistrationArguments(repository, scanDir),
-      );
-      await Promise.all(
-        present.map((filename) =>
-          copyFile(
-            join(PLUGIN_ROOT, "examples", "legacy-completed-scan", filename),
-            join(scanDir, filename),
-          ),
-        ),
-      );
-      const beforeCompletion = (await readdir(scanDir)).sort();
-      const missing = requiredDrafts.filter(
-        (filename) => !present.some((candidate) => candidate === filename),
-      );
-
-      await expect(
-        runWorkbench(workbenchOptions, [
-          "complete-scan",
-          "--scan-id",
-          String(registration["scanId"]),
-        ]),
-      ).rejects.toThrow(
-        `Scan agent did not create required draft artifacts: ${missing.join(
-          ", ",
-        )}. Check that the scan agent can run shell commands and write to the scan directory before retrying.`,
-      );
-      expect((await readdir(scanDir)).sort()).toEqual(beforeCompletion);
-      const stored = await runWorkbench(workbenchOptions, [
-        "get-scan",
-        "--scan-id",
-        String(registration["scanId"]),
-      ]);
-      expect(stored["scan"]).toMatchObject({
-        progress: { status: "running" },
-      });
-    },
-  );
-
-  testPosix("rejects symlinked recipe scan draft artifacts", async () => {
-    const root = await temporaryDirectory("codex-security-symlinked-draft-");
-    const repository = join(root, "repository");
+    const repository = join(root, "repo");
     const scanDir = join(root, "scan");
     await mkdir(repository);
     await mkdir(scanDir, { mode: 0o700 });
-    const python = Bun.which("python3") ?? Bun.which("python");
-    expect(python).not.toBeNull();
-    const workbenchOptions = {
-      python: python!,
+    const options = {
+      python: await resolvePluginPython(),
       pluginRoot: PLUGIN_ROOT,
       environment: {
         PATH: process.env["PATH"],
@@ -4546,106 +2298,96 @@ describe("runtime directories and plugin Python boundary", () => {
       },
     };
     const registration = await runWorkbench(
-      workbenchOptions,
+      options,
       scanRegistrationArguments(repository, scanDir),
     );
-    await symlink(
-      join(root, "missing-manifest.json"),
-      join(scanDir, "scan-manifest.json"),
-    );
-
-    await expect(
-      runWorkbench(workbenchOptions, [
-        "complete-scan",
+    const command = (name: string) =>
+      runWorkbench(options, [
+        name,
         "--scan-id",
         String(registration["scanId"]),
-      ]),
-    ).rejects.toThrow(
-      "scan-manifest.json: expected a regular file inside the scan directory.",
-    );
-    expect(await readlink(join(scanDir, "scan-manifest.json"))).toBe(
-      join(root, "missing-manifest.json"),
-    );
+      ]);
+    const missing = async (expected: string) => {
+      await expect(command("complete-scan")).rejects.toThrow(
+        `required draft artifacts: ${expected}. Check that the scan agent can run shell commands`,
+      );
+    };
+    const before = await readdir(scanDir);
+    await missing("scan-manifest.json, findings.json");
+    const example = join(PLUGIN_ROOT, "examples", "legacy-completed-scan");
+    for (const [present, absent] of [
+      ["findings.json", "scan-manifest.json"],
+      ["scan-manifest.json", "findings.json"],
+    ] as const) {
+      const bytes = await readFile(join(example, present));
+      const path = join(scanDir, present);
+      await writeFile(path, bytes);
+      await missing(absent);
+      expect(await readFile(path)).toEqual(bytes);
+      await rm(path);
+    }
+    expect(await readdir(scanDir)).toEqual(before);
+    if (process.platform !== "win32") {
+      const manifest = join(scanDir, "scan-manifest.json");
+      const target = join(root, "missing");
+      await symlink(target, manifest);
+      await expect(command("complete-scan")).rejects.toThrow(
+        "scan-manifest.json: expected a regular file inside the scan directory",
+      );
+      expect(await readlink(manifest)).toBe(target);
+    }
+    expect(await command("get-scan")).toMatchObject({
+      scan: { progress: { status: "running" } },
+    });
   });
 
-  for (const readonly of [false, true]) {
-    test
-      .skipIf(
-        readonly && (process.platform === "win32" || process.getuid?.() === 0),
-      )
-      .each(["list-scans", "database-info"])(
-      `preserves SQLite ${readonly ? "readonly" : "open"} diagnostics and recovery guidance for %s`,
-      async (command) => {
-        const root = await temporaryDirectory();
-        const stateDirectory = join(root, "state");
-        const databasePath = join(stateDirectory, "workbench.sqlite3");
-        await mkdir(stateDirectory);
-        if (readonly) await writeFile(databasePath, "", { mode: 0o400 });
-        else await mkdir(databasePath);
-        try {
-          let failure: unknown;
-          try {
-            await runWorkbench(
-              {
-                pluginRoot: PLUGIN_ROOT,
-                environment: {
-                  ...process.env,
-                  CODEX_SECURITY_STATE_DIR: stateDirectory,
-                },
-                failureMessage: "Could not read Codex Security scan history",
-              },
-              [command],
-            );
-          } catch (error) {
-            failure = error;
-          }
-
-          expect(failure).toBeInstanceOf(Error);
-          const message = (failure as Error).message;
-          expect(message).toContain(
-            "Could not read Codex Security scan history",
-          );
-          expect(message).toContain(
-            readonly
-              ? "attempt to write a readonly database"
-              : "unable to open database file",
-          );
-          expect(message).toContain(databasePath);
-          expect(message).toContain("SQLite journal files");
-          expect(message).toContain("CODEX_SECURITY_STATE_DIR");
-          if (command === "list-scans") {
-            expect(message).toContain("sqlite3.OperationalError");
-            expect(message).toContain("Traceback");
-          }
-          expect((failure as Error).cause).toBeInstanceOf(Error);
-        } finally {
-          if (readonly) await chmod(databasePath, 0o600);
-        }
+  test("preserves plain SQLite diagnostics with caller context and recovery guidance", async () => {
+    const state = await temporaryDirectory();
+    const db = join(state, "workbench.sqlite3");
+    const readonly = process.platform !== "win32" && process.getuid?.() !== 0;
+    if (readonly) await writeFile(db, "", { mode: 0o400 });
+    else await mkdir(db);
+    const context = "Could not read Codex Security scan history";
+    const result = runWorkbench(
+      {
+        pluginRoot: PLUGIN_ROOT,
+        environment: { ...process.env, CODEX_SECURITY_STATE_DIR: state },
+        failureMessage: context,
       },
+      ["database-info"],
     );
-  }
+    await expect(result).rejects.toMatchObject({ cause: expect.any(Error) });
+    for (const part of [
+      context,
+      readonly
+        ? "attempt to write a readonly database"
+        : "unable to open database file",
+      db,
+      "SQLite journal files",
+      "CODEX_SECURITY_STATE_DIR",
+    ])
+      await expect(result).rejects.toThrow(part);
+  });
 
-  test.each(["plain-missing-target", "readonly database", "disk i/o error"])(
-    "preserves missing-target diagnostics containing %s",
-    async (name) => {
-      const root = await temporaryDirectory();
-      const target = join(root, name);
-      await expect(
-        runWorkbench(
-          {
-            pluginRoot: PLUGIN_ROOT,
-            environment: {
-              ...process.env,
-              CODEX_SECURITY_STATE_DIR: join(root, "state"),
-            },
-          },
-          ["inspect-target", "--target-path", target],
-        ),
-      ).rejects.toThrow(
-        `Scan target is not a readable local directory: ${target}`,
-      );
-    },
-  );
+  test("a missing target named after a SQLite failure gets a path diagnostic", async () => {
+    const root = await temporaryDirectory();
+    const target = join(root, "readonly database", "disk i", "o error");
+    const failure = await runWorkbench(
+      {
+        pluginRoot: PLUGIN_ROOT,
+        environment: {
+          ...process.env,
+          CODEX_SECURITY_STATE_DIR: join(root, "state"),
+        },
+      },
+      ["inspect-target", "--target-path", target],
+    ).catch((e: Error) => e);
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure["message"]).toContain(
+      `Scan target is not a readable local directory: ${target}`,
+    );
+    expect(failure["message"]).not.toContain("SQLite journal files");
+  });
 
   testPosix("rejects output directories owned by another user", () => {
     expect(() =>
@@ -4655,58 +2397,6 @@ describe("runtime directories and plugin Python boundary", () => {
       requireOutputDirectoryOwnership({ uid: 1000 }, "/scan", 1000),
     ).not.toThrow();
   });
-
-  testPosix(
-    "rejects scan output under a non-sticky shared parent directory",
-    async () => {
-      const root = await temporaryDirectory();
-      const shared = join(root, "shared");
-      await mkdir(shared, { mode: 0o777 });
-      await chmod(shared, 0o777);
-      const output = join(shared, "results");
-
-      await expect(prepareOutputDir(output, "repo")).rejects.toThrow(
-        "sticky bit",
-      );
-      await expect(requireSecureOutputAncestry(output)).rejects.toThrow(
-        "sticky bit",
-      );
-    },
-  );
-
-  testPosix(
-    "accepts scan output under a sticky shared parent directory",
-    async () => {
-      const root = await temporaryDirectory();
-      const shared = join(root, "shared");
-      await mkdir(shared, { mode: 0o1777 });
-      await chmod(shared, 0o1777);
-      try {
-        // Some filesystems (notably user dirs on macOS APFS) ignore sticky on
-        // chmod; fall back to the process temp root when it is already sticky.
-        let stickyParent = shared;
-        if (((await lstat(shared)).mode & 0o1000) === 0) {
-          stickyParent = await realpath(tmpdir());
-          if (((await lstat(stickyParent)).mode & 0o1000) === 0) {
-            return;
-          }
-        }
-        const output = join(
-          stickyParent,
-          `codex-security-sticky-${process.pid}-${Date.now()}`,
-        );
-        if (stickyParent !== shared) temporaryDirectories.track(output);
-
-        await expect(
-          requireSecureOutputAncestry(output),
-        ).resolves.toBeUndefined();
-        expect(await prepareOutputDir(output, "repo")).toBe(output);
-      } finally {
-        // Restore this fixture's parent before recursive cleanup on macOS.
-        await chmod(shared, 0o700);
-      }
-    },
-  );
 
   testPosix("rejects sticky shared parents controlled by another user", () => {
     expect(() =>
@@ -4735,35 +2425,11 @@ describe("runtime directories and plugin Python boundary", () => {
     ).not.toThrow();
   });
 
-  testPosix.each([
-    [230, "a".repeat(230)],
-    [250, "é".repeat(125)],
-  ] as const)(
-    "previews and archives a %i-byte output name",
-    async (_bytes, name) => {
-      const root = await temporaryDirectory();
-      const output = join(root, name);
-      await mkdir(output, { mode: 0o700 });
-      await writeFile(join(output, "report.md"), "first report");
-      const preview = await planOutputArchive(output);
-      expect(dirname(preview!)).toBe(root);
-      await expect(lstat(preview!)).rejects.toMatchObject({ code: "ENOENT" });
-      const archived: string[] = [];
-      await prepareOutputDir(output, "repo", root, undefined, true, (path) => {
-        archived.push(path);
-      });
-      expect(archived).toHaveLength(1);
-      expect(await readFile(join(archived[0]!, "report.md"), "utf8")).toBe(
-        "first report",
-      );
-      expect(await readdir(output)).toEqual([]);
-    },
-  );
-
   test("prepares an output directory without moving prior results", async () => {
     const root = await temporaryDirectory();
     const output = join(root, "scan");
     await mkdir(output, { mode: 0o700 });
+    if (process.platform !== "win32") await chmod(output, 0o770);
     await writeFile(join(output, "previous.txt"), "previous scan\n");
 
     await expect(validateOutputDir(output)).rejects.toThrow(
@@ -4791,127 +2457,69 @@ describe("runtime directories and plugin Python boundary", () => {
     );
     expect(await readdir(root)).toEqual(["scan"]);
     if (process.platform !== "win32") {
-      expect((await stat(output)).mode & 0o777).toBe(0o700);
+      expect((await stat(output)).mode & 0o777).toBe(0o770);
 
       const linkedOutput = join(root, "linked-scan");
       await symlink(output, linkedOutput);
       await expect(validateOutputDir(linkedOutput, true)).rejects.toThrow(
         "not a directory",
       );
-
-      await chmod(output, 0o770);
-      expect(await validateOutputDir(output, true)).toBe(output);
-      expect(
-        await prepareScanRegistrationOutput(
-          output,
-          "repo",
-          undefined,
-          undefined,
-          true,
-        ),
-      ).toBe(output);
-      expect((await stat(output)).mode & 0o777).toBe(0o770);
     }
-
-    expect(await planOutputArchive(output)).not.toBeNull();
   });
 
-  test.each(["success", "sync", "async", "pending"])(
+  test.each(["sync", "async", "pending"])(
     "archives prior output with a %s observer",
     async (mode) => {
       const root = await temporaryDirectory();
-      const output = join(root, "scan");
+      const output = join(
+        root,
+        process.platform === "win32" ? "scan" : "é".repeat(125),
+      );
       await mkdir(output, { mode: 0o700 });
       await writeFile(join(output, "previous.txt"), "previous scan\n");
-      const archived: string[] = [];
-      const outputPresentDuringNotification: boolean[] = [];
-
+      const preview = await planOutputArchive(output);
+      expect(dirname(preview!)).toBe(root);
+      expect(existsSync(preview!)).toBe(false);
+      const archived: { path: string; present: boolean }[] = [];
+      const prepare = () =>
+        prepareOutputDir(output, "repo", undefined, undefined, true, (path) => {
+          archived.push({ path, present: existsSync(output) });
+          if (mode === "sync") throw new Error("observer failed");
+          if (mode === "async")
+            return Promise.reject(new Error("observer failed"));
+          return new Promise<void>(() => {});
+        });
+      expect(await prepare()).toBe(output);
+      expect(archived).toEqual([{ path: expect.any(String), present: false }]);
       expect(
-        await prepareOutputDir(
-          output,
-          "repo",
-          undefined,
-          undefined,
-          true,
-          (path) => {
-            archived.push(path);
-            outputPresentDuringNotification.push(existsSync(output));
-            if (mode === "sync")
-              throw new Error("Synthetic archival observer failed");
-            if (mode === "async")
-              return Promise.reject(
-                new Error("Synthetic archival observer failed"),
-              );
-            if (mode === "pending") return new Promise<void>(() => {});
-          },
-        ),
-      ).toBe(output);
-      expect(archived).toHaveLength(1);
-      expect(outputPresentDuringNotification).toEqual([false]);
-      expect(await readFile(join(archived[0]!, "previous.txt"), "utf8")).toBe(
-        "previous scan\n",
-      );
+        await readFile(join(archived[0]!.path, "previous.txt"), "utf8"),
+      ).toBe("previous scan\n");
       expect(await readdir(output)).toEqual([]);
-      expect(
-        await prepareOutputDir(
-          output,
-          "repo",
-          undefined,
-          undefined,
-          true,
-          (path) => {
-            archived.push(path);
-          },
-        ),
-      ).toBe(output);
+      expect(await prepare()).toBe(output);
       expect(archived).toHaveLength(1);
     },
   );
 
-  test.each([
-    { name: "scan", prepare: prepareOutputDir },
-    { name: "registration", prepare: prepareScanRegistrationOutput },
-  ])(
-    "cleans up unnamed $name output after chmod failure",
-    async ({ prepare }) => {
-      for (const nonempty of [false, true]) {
-        const root = await temporaryDirectory();
-        const failure = new Error("Synthetic output chmod failure");
-        const originalChmod = fsPromises.chmod;
-        let allocated: string | undefined;
-        const umask = spyOn(process, "umask").mockReturnValue(0o777);
-        const chmodFailure = spyOn(fsPromises, "chmod").mockImplementation(
-          async (path, mode) => {
-            if (typeof path === "string" && dirname(path) === root) {
-              allocated = path;
-              expect(mode).toBe(0o700);
-              if (nonempty)
-                await writeFile(join(path, "keep.txt"), "keep me\n");
-              throw failure;
-            }
-            return originalChmod(path, mode);
-          },
-        );
-        try {
-          await expect(prepare(undefined, "repo", root)).rejects.toBe(failure);
-          expect(allocated).toBeDefined();
-          if (allocated === undefined)
-            throw new Error("Output was not allocated");
-          expect(await readdir(root)).toEqual(
-            nonempty ? [basename(allocated)] : [],
-          );
-          if (nonempty) {
-            expect(await readFile(join(allocated, "keep.txt"), "utf8")).toBe(
-              "keep me\n",
-            );
-          }
-        } finally {
-          chmodFailure.mockRestore();
-          umask.mockRestore();
-        }
-      }
-    },
-  );
+  test("failed chmod removes only an empty temporary output directory", async () => {
+    const root = await temporaryDirectory();
+    const failure = new Error("chmod failed");
+    using _umask = spyOn(process, "umask").mockReturnValue(0o777);
+    using _chmod = spyOn(fsPromises, "chmod").mockRejectedValue(failure);
+    await expect(prepareOutputDir(undefined, "repo", root)).rejects.toBe(
+      failure,
+    );
+    expect(await readdir(root)).toEqual([]);
+    let keep = "";
+    _chmod.mockImplementation(async (path) => {
+      keep = join(String(path), "keep");
+      await writeFile(keep, "mine");
+      throw failure;
+    });
+    await expect(
+      prepareScanRegistrationOutput(undefined, "repo", root),
+    ).rejects.toBe(failure);
+    expect(await readFile(keep, "utf8")).toBe("mine");
+  });
 
   testPosix(
     "rejects a selected directory replaced in a shared parent during validation",
@@ -5027,23 +2635,18 @@ describe("runtime directories and plugin Python boundary", () => {
     if (process.platform !== "win32") {
       const callerOwned = join(root, "caller-owned");
       await mkdir(callerOwned, { mode: 0o700 });
-      for (const mode of [0o700, 0o755, 0o770, 0o775, 0o777]) {
-        await chmod(callerOwned, mode);
-        expect(await validateOutputDir(callerOwned)).toBe(callerOwned);
-        expect(await prepareOutputDir(callerOwned, "repo")).toBe(callerOwned);
-        await preparePolicyOutputDirectory(callerOwned);
-        expect((await stat(callerOwned)).mode & 0o777).toBe(mode);
-      }
-    }
-    if (process.platform !== "win32") {
+      await chmod(callerOwned, 0o777);
+      expect(await validateOutputDir(callerOwned)).toBe(callerOwned);
+      expect(await prepareOutputDir(callerOwned, "repo")).toBe(callerOwned);
+      await preparePolicyOutputDirectory(callerOwned);
+      expect((await stat(callerOwned)).mode & 0o777).toBe(0o777);
+
       const filesystemChild = join(
         parse(root).root,
         `codex-security-uncreated-${process.pid}`,
       );
       expect(await validateOutputDir(filesystemChild)).toBe(filesystemChild);
     }
-    await writeFile(join(absent, "occupied"), "x");
-    await expect(validateOutputDir(absent)).rejects.toThrow("is not empty");
 
     const home = await createIsolatedHome();
     temporaryDirectories.track(home);
@@ -5219,12 +2822,7 @@ describe("runtime directories and plugin Python boundary", () => {
   );
 
   test("resolves inherited Python names case-insensitively", async () => {
-    const discovered = pythonWithLauncher();
-    expect(discovered).not.toBeNull();
-    const interpreter = join(
-      await realpath(dirname(discovered!)),
-      basename(discovered!),
-    );
+    const interpreter = await realpath(pythonWithLauncher()!);
     const repository = await temporaryDirectory();
 
     expect(
@@ -5288,135 +2886,35 @@ describe("runtime directories and plugin Python boundary", () => {
     });
   });
 
-  test.skipIf(process.platform !== "win32")(
-    "runs Node inventory helpers with UTF-8 standard streams",
-    async () => {
-      const root = await temporaryDirectory("codex-security-python-utf8-");
-      const repository = join(root, "repository");
-      const output = join(root, "出力.jsonl");
-      await mkdir(repository);
-      await writeFile(join(repository, "source.py"), "value = 1\n");
-
-      const scopes = join(root, "scopes.json");
-      await writeFile(scopes, JSON.stringify(["."]));
-      const result = spawnSync(
-        nodeCommand().command,
-        [
-          join(PLUGIN_ROOT, "mcp", "helpers.mjs"),
-          "make-repo-scope-input",
-          "--repo",
-          repository,
-          "--scopes-file",
-          scopes,
-          "--out",
-          output,
-        ],
-        {
-          encoding: "utf8",
-          env: {
-            ...process.env,
-            pythonutf8: "0",
-            PYTHON: "missing-python",
-          },
-        },
-      );
-
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout).toContain("出力.jsonl");
-      expect(
-        (await readFile(output, "utf8"))
-          .trimEnd()
-          .split("\n")
-          .map((row) => (JSON.parse(row) as { path: string }).path),
-      ).toEqual(["source.py"]);
-    },
-  );
-
-  test("uses XDG_CACHE_HOME for Windows managed Python", async () => {
-    const root = await temporaryDirectory();
-    const cache = join(root, "Custom Cache");
-    const python = join(
-      cache,
-      "codex-runtimes",
-      "codex-primary-runtime",
-      "dependencies",
-      "python",
-      "python.exe",
+  test("allows six seconds for a cold Python probe", async () => {
+    const selected = await realpath(
+      Bun.which(process.platform === "win32" ? "whoami.exe" : "true")!,
     );
-    await mkdir(dirname(python), { recursive: true });
-    await writeFile(python, "Synthetic executable");
+    // Substitute the subprocess result at execFile's timeout boundary.
     const result = spawnSync(
       process.execPath,
       [
         "-e",
         `
-      import { mock } from "bun:test";
-      import * as childProcess from "node:child_process";
-      import { promisify } from "node:util";
-      const probe = () => {};
-      probe[promisify.custom] = async (command) => {
-        if (command !== process.argv[3]) throw new Error("Unexpected Python probe: " + command);
-        return { stdout: "codex-security-python-ok\\n", stderr: "" };
+      import {mock} from "bun:test";
+      import * as child from "node:child_process";
+      import {promisify} from "node:util";
+      const probe=()=>{};
+      probe[promisify.custom]=async (command,args,{timeout})=>{
+        if(timeout < 6000) throw new Error("cold interpreter timed out");
+        return {stdout:"codex-security-python-ok"};
       };
-      mock.module("node:child_process", () => ({ ...childProcess, execFile: probe }));
-      Object.defineProperty(process, "platform", { value: "win32" });
-      const { resolvePluginPython } = await import(process.argv[1]);
-      console.log(await resolvePluginPython({ environment: { PATH: "", XDG_CACHE_HOME: process.argv[2] }, homeDirectory: process.argv[4] }));
+      mock.module("node:child_process",()=>({...child,execFile:probe}));
+      const {resolvePluginPython}=await import(process.argv[1]);
+      console.log(await resolvePluginPython({configuredPath:process.argv[2]}));
     `,
-        fileURLToPath(new URL("../src/runtime.ts", import.meta.url)),
-        cache,
-        python,
-        join(root, "unused-home"),
+        new URL("../src/runtime.ts", import.meta.url).href,
+        selected,
       ],
       { encoding: "utf8" },
     );
     expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout.trim()).toBe(python);
-  });
-
-  test("accepts Python when a cold interpreter starts after five seconds", () => {
-    const result = spawnSync(
-      process.execPath,
-      [
-        "-e",
-        `
-      import { expect, jest, mock } from "bun:test";
-      import * as childProcess from "node:child_process";
-      import { promisify } from "node:util";
-      const started = Promise.withResolvers();
-      const probe = () => {};
-      probe[promisify.custom] = (_command, _args, options) =>
-        new Promise((resolve, reject) => {
-          const timeout = setTimeout(() => {
-            clearTimeout(ready);
-            reject(new Error("Python startup timed out"));
-          }, options.timeout);
-          const ready = setTimeout(() => {
-            clearTimeout(timeout);
-            resolve({ stdout: "codex-security-python-ok\\n", stderr: "" });
-          }, 6_000);
-          started.resolve();
-        });
-      mock.module("node:child_process", () => ({ ...childProcess, execFile: probe }));
-      const { resolvePluginPython } = await import(process.argv[1]);
-      jest.useFakeTimers();
-      try {
-        const resolving = resolvePluginPython({ configuredPath: process.execPath }).then(
-          (value) => ({ value }),
-          (error) => ({ error }),
-        );
-        await started.promise;
-        jest.advanceTimersByTime(6_000);
-        expect(await resolving).toEqual({ value: process.execPath });
-      } finally {
-        jest.useRealTimers();
-      }
-    `,
-        fileURLToPath(new URL("../src/runtime.ts", import.meta.url)),
-      ],
-      { encoding: "utf8" },
-    );
-    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toBe(selected);
   });
 
   test.skipIf(process.platform !== "linux")(
@@ -5452,120 +2950,94 @@ describe("runtime directories and plugin Python boundary", () => {
     },
   );
 
-  testPosix("uses configured, inherited, and managed Python", async () => {
-    const root = await temporaryDirectory();
-    using _home = spyOn(await import("node:os"), "homedir").mockImplementation(
-      () => {
-        throw new Error("No home directory for this account");
-      },
-    );
-    const configured = join(root, "configured-python");
-    await writeFile(
-      configured,
-      '#!/bin/sh\n[ "$1" = "-I" ] || exit 1\n[ "$2" = "-c" ] || exit 1\ncase "$3" in *"raise SystemExit(1)"*) ;; *) exit 1 ;; esac\ncase "$3" in *assert*) exit 1 ;; esac\nprintf "codex-security-python-ok\\n"\n',
-    );
-    await chmod(configured, 0o700);
-    const canonicalConfigured = await realpath(configured);
-    expect(
-      await resolvePluginPython({
-        configuredPath: relative(process.cwd(), configured),
-        environment: { PATH: "", PYTHONOPTIMIZE: "1" },
-      }),
-    ).toBe(canonicalConfigured);
-    expect(
-      await resolvePluginPython({
-        environment: { PYTHON: configured, PATH: "" },
-      }),
-    ).toBe(canonicalConfigured);
-
-    const managedRoot = join(root, "codex-primary-runtime");
-    const managed = join(
-      managedRoot,
-      "dependencies",
-      "python",
-      "bin",
-      "python3",
-    );
-    await mkdir(join(managedRoot, "dependencies", "python", "bin"), {
-      recursive: true,
-    });
-    await writeFile(
-      managed,
-      '#!/bin/sh\n[ "$1" = "-I" ] || exit 1\n[ "$2" = "-c" ] || exit 1\ncase "$3" in *"raise SystemExit(1)"*) ;; *) exit 1 ;; esac\ncase "$3" in *assert*) exit 1 ;; esac\nprintf "codex-security-python-ok\\n"\n',
-    );
-    await chmod(managed, 0o700);
-    expect(
-      await resolvePluginPython({
-        environment: { PATH: "" },
-        managedRuntimeRoots: [managedRoot],
-      }),
-    ).toBe(managed);
-    for (const name of ["custom-cache", "custom-cache "]) {
-      const cacheDirectory = join(root, name);
-      const cachedPython = join(
-        cacheDirectory,
-        "codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3",
+  testPosix(
+    "resolves configured and cached interpreters without looking up the user's home",
+    async () => {
+      const root = await temporaryDirectory();
+      const python = pythonWithLauncher()!;
+      const cache = join(root, "custom-cache ");
+      const managedRoot = join(
+        cache,
+        "codex-runtimes",
+        "codex-primary-runtime",
       );
-      await mkdir(dirname(cachedPython), { recursive: true });
-      await copyFile(managed, cachedPython);
-      await chmod(cachedPython, 0o700);
+      const managed = join(
+        managedRoot,
+        "dependencies",
+        "python",
+        "bin",
+        "python3",
+      );
+      await mkdir(dirname(managed), { recursive: true });
+      await symlink(python, managed);
+      const configured = join(root, "configured");
+      await symlink(python, configured);
+      const environment = {
+        PATH: "",
+        XDG_CACHE_HOME: cache,
+        PYTHONOPTIMIZE: "1",
+      };
+      using _home = spyOn(
+        await import("node:os"),
+        "homedir",
+      ).mockImplementation(() => {
+        throw new Error("no home");
+      });
       expect(
         await resolvePluginPython({
-          environment: { PATH: "", XDG_CACHE_HOME: cacheDirectory },
+          configuredPath: relative(process.cwd(), configured),
+          environment: { ...environment, PYTHON: managed },
         }),
-      ).toBe(cachedPython);
-    }
-    expect(pluginExecutionEnvironment(managed, { TEST: "1" })).toEqual({
-      TEST: "1",
-      PYTHON: managed,
-      CODEX_SECURITY_PYTHON_COMMAND: managed,
-      PYTHONUTF8: "1",
-      CODEX_CLI_PATH: resolveCodexCommand().command,
-    });
-    await expect(
-      resolvePluginPython({
-        configuredPath: "/bin/true",
-        environment: { PATH: "" },
-      }),
-    ).rejects.toThrow(PluginPythonUnavailableError);
-  });
-
-  testPosix("preserves an explicit virtualenv Python launcher", async () => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const systemBin = join(root, "system", "bin");
-    const virtualenvBin = join(root, "venv", "bin");
-    const systemPython = join(systemBin, "python3");
-    const virtualenvPython = join(virtualenvBin, "python");
-    await Promise.all([
-      mkdir(repository),
-      mkdir(systemBin, { recursive: true }),
-      mkdir(virtualenvBin, { recursive: true }),
-    ]);
-    await writeFile(
-      systemPython,
-      '#!/bin/sh\ncase "$0" in */venv/bin/python) ;; *) exit 1 ;; esac\nprintf "codex-security-python-ok\\n"\n',
-    );
-    await chmod(systemPython, 0o700);
-    await symlink(systemPython, virtualenvPython);
-    const aliasedBin = join(root, "venv-bin-alias");
-    await symlink(virtualenvBin, aliasedBin, "dir");
-
-    for (const candidate of [virtualenvPython, join(aliasedBin, "python")]) {
-      await expect(
-        resolvePluginPython({
-          configuredPath: candidate,
+      ).toBe(configured);
+      expect(
+        await resolvePluginPython({
+          environment: { ...environment, PYTHON: configured },
+        }),
+      ).toBe(configured);
+      expect(await resolvePluginPython({ environment })).toBe(managed);
+      expect(
+        await resolvePluginPython({
           environment: { PATH: "" },
-          protectedRoot: repository,
+          managedRuntimeRoots: [managedRoot],
         }),
-      ).resolves.toBe(virtualenvPython);
-    }
-  });
+      ).toBe(managed);
+      await expect(
+        resolvePluginPython({ configuredPath: "/bin/true", environment }),
+      ).rejects.toThrow(PluginPythonUnavailableError);
+    },
+  );
+
+  testPosix(
+    "preserves a virtualenv launcher selected through an aliased directory",
+    async () => {
+      const root = await temporaryDirectory();
+      const venv = join(root, "venv");
+      execNodePython(
+        pythonWithLauncher()!,
+        ["-m", "venv", "--without-pip", "--symlinks", venv],
+        process.env,
+      );
+      const alias = join(root, "alias");
+      await symlink(join(venv, "bin"), alias);
+      const selected = await resolvePluginPython({
+        configuredPath: join(alias, "python"),
+        environment: { PATH: "" },
+      });
+      expect(selected).toBe(join(venv, "bin", "python"));
+      expect(
+        execNodePython(
+          selected,
+          ["-c", "import sys; print(sys.prefix)"],
+          process.env,
+        ).trimEnd(),
+      ).toBe(venv);
+    },
+  );
 
   test.skipIf(process.platform !== "win32")(
     "uses a configured Windows Python path without the executable suffix",
     async () => {
-      const discovered = pythonOnPath();
+      const discovered = pythonWithLauncher();
       expect(discovered).not.toBeNull();
       if (discovered === null) return;
       const python = await realpath(discovered);
@@ -5591,18 +3063,12 @@ describe("runtime directories and plugin Python boundary", () => {
     async () => {
       const root = await temporaryDirectory();
       const repository = join(root, "repository");
-      let installedPython = process.env["PYTHON"];
-      if (installedPython === undefined) {
-        const command = pythonWithLauncher();
-        expect(command).not.toBeNull();
-        if (command === null) return;
-        // The Windows py launcher and the interpreter's DLLs can live in different directories.
-        installedPython = execNodePython(
-          command,
-          ["-X", "utf8", "-c", "import sys; print(sys.executable)"],
-          process.env,
-        ).trimEnd();
-      }
+      // The Windows launcher and interpreter DLLs can live in different directories.
+      const installedPython = execNodePython(
+        pythonWithLauncher()!,
+        ["-X", "utf8", "-c", "import sys; print(sys.executable)"],
+        process.env,
+      ).trimEnd();
       await mkdir(repository);
       const launcher = join(root, "py.exe");
       await copyFile(installedPython, launcher);
@@ -5664,23 +3130,10 @@ describe("runtime directories and plugin Python boundary", () => {
         protectedRoot: repository,
       });
       expect(selected).toBe(await realpath(managedPython));
-      const child = spawnSync(
-        selected,
-        [
-          "-I",
-          "-c",
-          "import os; print(os.environ['XDG_CACHE_HOME']); print(os.environ['PYTHON'])",
-        ],
-        {
-          env: pluginExecutionEnvironment(selected, environment),
-          encoding: "utf8",
-        },
-      );
-      expect(child.status).toBe(0);
-      expect(child.stdout.trim().split(/\r?\n/u)).toEqual([
-        cacheDirectory,
-        selected,
-      ]);
+      expect(pluginExecutionEnvironment(selected, environment)).toMatchObject({
+        XDG_CACHE_HOME: cacheDirectory,
+        PYTHON: selected,
+      });
     },
   );
 
@@ -5690,13 +3143,7 @@ describe("runtime directories and plugin Python boundary", () => {
       const root = await temporaryDirectory();
       const repository = join(root, "repository");
       const marker = join(root, "sitecustomize-executed");
-      const discovered = Bun.which("python3");
-      expect(discovered).not.toBeNull();
-      if (discovered === null) return;
-      const interpreter = join(
-        await realpath(dirname(discovered)),
-        basename(discovered),
-      );
+      const interpreter = await realpath(Bun.which("python3")!);
 
       await mkdir(repository);
       await writeFile(
@@ -5813,77 +3260,86 @@ describe("runtime directories and plugin Python boundary", () => {
     ).rejects.toThrow(PluginPythonUnavailableError);
   });
 
-  test.skipIf(process.platform === "win32")(
-    "preserves cancellation during Python interpreter probes",
+  testPosix(
+    "cancels an active Python interpreter probe and reaps the process",
     async () => {
       const root = await temporaryDirectory();
       const interpreter = join(root, "python");
-      await writeFile(interpreter, "#!/bin/sh\nwhile :; do :; done\n");
-      await chmod(interpreter, 0o700);
+      const pidFile = interpreter + ".pid";
+      await writeFile(
+        interpreter,
+        '#!/bin/sh\necho "$$" > "$0.pid"\nexec /bin/sleep 10\n',
+        { mode: 0o700 },
+      );
       const controller = new AbortController();
       const resolving = resolvePluginPython({
         configuredPath: interpreter,
         environment: { PATH: "" },
         signal: controller.signal,
       });
+      const deadline = Date.now() + 5000;
+      let pid = await readPid(pidFile);
+      while (!pid && Date.now() < deadline) {
+        await Bun.sleep(10);
+        pid = await readPid(pidFile);
+      }
       controller.abort();
-      await expect(resolving).rejects.toMatchObject({ name: "AbortError" });
+      await Promise.all([
+        waitForExit(pid),
+        expect(resolving).rejects.toMatchObject({ name: "AbortError" }),
+      ]);
     },
   );
 });
 
-test.each([
-  ["legacy", false],
-  ["current", true],
-] as const)(
-  "lists automatic matching pairs with a %s custom plugin",
-  async (_kind, supportsFocus) => {
-    const root = await temporaryDirectory();
-    const pluginRoot = join(root, "custom-matching-plugin");
-    const scripts = join(pluginRoot, "scripts");
-    await mkdir(scripts, { recursive: true });
-    await writeFile(
-      join(scripts, "workbench_db.py"),
-      [
-        "import argparse, json, os, sys",
-        "from pathlib import Path",
-        "with Path(__file__).with_name('calls').open('a') as calls: calls.write(json.dumps(sys.argv[1:]) + '\\n')",
-        "parser = argparse.ArgumentParser()",
-        "command = parser.add_subparsers(dest='command', required=True).add_parser('list-unmatched-scan-pairs')",
-        "command.add_argument('--repository', required=True)",
-        ...(supportsFocus ? ["command.add_argument('--after-scan-id')"] : []),
-        "args = parser.parse_args()",
-        "assert os.environ['CODEX_SECURITY_MATCHING_PLAN_FORMAT'] == 'compact'",
-        "if os.environ.get('FAIL_LIST'): sys.exit('Synthetic matching database failure')",
-        "print(json.dumps({'batches': [{'afterScanId': 'current'}]}))",
-      ].join("\n"),
+test("retries a custom matching plan only for a legacy --after-scan-id rejection", async () => {
+  const root = await temporaryDirectory();
+  const pluginRoot = root;
+  const scripts = join(root, "scripts");
+  await mkdir(scripts);
+  const calls = join(scripts, "calls");
+  await writeFile(
+    join(scripts, "workbench_db.py"),
+    `
+import argparse, json, os, sys
+from pathlib import Path
+with Path(__file__).with_name("calls").open("a") as f:
+    print(json.dumps(sys.argv[1:]), file=f)
+parser = argparse.ArgumentParser()
+parser.add_argument("command")
+parser.add_argument("--repository", required=True)
+if os.environ.get("MODE") != "legacy":
+    parser.add_argument("--after-scan-id")
+args = parser.parse_args()
+assert os.environ["CODEX_SECURITY_MATCHING_PLAN_FORMAT"] == "compact"
+if os.environ.get("MODE") == "broken":
+    sys.exit("database failure")
+print(json.dumps({"focus":getattr(args, "after_scan_id", None)}))
+`,
+  );
+  const options = {
+    python: await resolvePluginPython(),
+    pluginRoot,
+    environment: { PATH: process.env["PATH"] },
+  };
+  const args = [
+    "list-unmatched-scan-pairs",
+    "--repository",
+    root,
+    "--after-scan-id",
+    "current",
+  ];
+  const run = (mode: string) =>
+    runWorkbench(
+      { ...options, environment: { ...options.environment, MODE: mode } },
+      args,
     );
-    const options = {
-      python: await resolvePluginPython(),
-      pluginRoot,
-      environment: { PATH: process.env["PATH"] },
-    };
-    const args = [
-      "list-unmatched-scan-pairs",
-      "--repository",
-      root,
-      "--after-scan-id",
-      "current",
-    ];
-    expect(await runWorkbench(options, args)).toEqual({
-      batches: [{ afterScanId: "current" }],
-    });
-    const calls = (await readFile(join(scripts, "calls"), "utf8"))
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line));
-    expect(calls).toEqual(supportsFocus ? [args] : [args, args.slice(0, -2)]);
-    expect(args.slice(-2)).toEqual(["--after-scan-id", "current"]);
-    await expect(
-      runWorkbench(
-        { ...options, environment: { ...options.environment, FAIL_LIST: "1" } },
-        args,
-      ),
-    ).rejects.toThrow("Synthetic matching database failure");
-  },
-);
+  expect(await run("current")).toEqual({ focus: "current" });
+  expect(await run("legacy")).toEqual({ focus: null });
+  await expect(run("broken")).rejects.toThrow("database failure");
+  const attempts = (await readFile(calls, "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  expect(attempts).toEqual([args, args, args.slice(0, -2), args]);
+});

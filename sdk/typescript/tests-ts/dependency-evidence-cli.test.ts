@@ -3,13 +3,21 @@ import { expect, test } from "bun:test";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Writable } from "node:stream";
-import { dependencyRecordHash } from "../src/exploitability/attempt-store.js";
 import { exploitabilityReportSchema } from "../src/exploitability/report/schema.js";
-import { synthesisAnswer } from "./support/dependency-report-fixtures.js";
-import type { PremiseRef } from "../src/exploitability/analyzers/repository/review-queue.js";
+import {
+  synthesisAnswer,
+  checkReportSchema,
+} from "./support/dependency-report-fixtures.js";
 import { main, readSkillCommandOutput } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
-import { git } from "./git-fixture.js";
+import {
+  answer,
+  enabled,
+  checkPackage,
+  preparePackage,
+  progressEvents,
+  promptPacket,
+} from "./support/dependency-cli-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -18,66 +26,32 @@ async function* commandOutput(...events: object[]) {
   for (const event of events) yield JSON.stringify(event) + "\n";
 }
 
-test("check advertises a single report schema for every analyzer", async () => {
-  const { stdout, stderr, runCli } = createCliTest(main);
-  expect(
-    await runCli(
-      ["exploitability", "check", "--schema", "--json"],
-      dependencies({
-        environment: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" },
-      }),
-    ),
-    stderr.text(),
-  ).toBe(0);
-  const schema = JSON.parse(stdout.text()).output.anyOf.find(
-    (variant: { type: string }) => variant.type === "object",
-  );
-  expect(schema.required).toEqual(
-    expect.arrayContaining([
-      "schemaVersion",
-      "subject",
-      "status",
-      "vulnerabilities",
-    ]),
-  );
-  expect(schema.properties.schemaVersion.const).toBe(3);
+test.each([
+  "exploitability run finalize --json --full-output",
+  "--json --full-output -- exploitability run finalize",
+])("names the missing option in the nested command for %s", async (command) => {
+  const { stdout, runCli } = createCliTest(main);
+  const argv = command.split(" ");
+  expect(await runCli(argv, dependencies({ environment: enabled }))).toBe(2);
+  expect(JSON.parse(stdout.text())).toMatchObject({
+    error: {
+      code: "VALIDATION_ERROR",
+      message: "Missing required option --state.",
+    },
+    meta: { command: "exploitability run finalize" },
+  });
 });
-
-function approve({ id, revision, hash }: PremiseRef) {
-  return {
-    id,
-    revision,
-    hash,
-    approved: true,
-    evidenceKeys: [],
-    reason: "Verified.",
-  };
-}
-
-async function commitFixture(path: string) {
-  git(path, "init", "-q");
-  await writeFile(
-    join(path, "caller.js"),
-    "export const decode = value => value;\n",
-  );
-  await writeFile(
-    join(path, "package.json"),
-    JSON.stringify({ name: "fixture", version: "1.0.0" }),
-  );
-  git(path, "add", "caller.js", "package.json");
-  git(path, "commit", "-qm", "fixture");
-}
 
 test("check rejects invalid analyzer options before launching an investigation", async () => {
   await using repo = await scopedTemporaryDirectory(
     "dependency-analyzer-options-",
   );
-  await commitFixture(repo.path);
+  preparePackage(repo.path);
   const config = join(repo.path, "project.json");
   let launches = 0;
   const deps = dependencies({
     currentDirectory: repo.path,
-    environment: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" },
+    environment: enabled,
     onCodex() {
       launches++;
       return 1;
@@ -151,7 +125,7 @@ test.each([
   "rejects invalid investigator settings from the %s",
   async (source, review, reason) => {
     await using repo = await scopedTemporaryDirectory("investigator-provider-");
-    await commitFixture(repo.path);
+    preparePackage(repo.path);
     const config = join(repo.path, "project.json");
     const codex =
       source === "project"
@@ -183,10 +157,7 @@ test.each([
         async onCodex() {
           throw new Error("Unexpected investigator launch");
         },
-        environment: {
-          CODEX_HOME: repo.path,
-          CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1",
-        },
+        environment: { CODEX_HOME: repo.path, ...enabled },
       }),
     );
     expect(status, stderr.text()).toBe(2);
@@ -198,17 +169,14 @@ test.each([
 );
 
 test.each(["inline", "native"] as const)(
-  "a reviewed check using the %s profile calls only selected evidence sources and reviews the original replies",
-  (source) => checkReviewed(source),
+  "loads the %s profile and selects settings for each role",
+  checkReviewed,
 );
 
-test("an explicit Cyber access program reaches investigator and reviewer turns", async () => {
-  await checkReviewed("inline", true);
-});
-
-async function checkReviewed(source: "inline" | "native", blue = false) {
+async function checkReviewed(source: "inline" | "native") {
+  const blue = source === "native";
   await using repo = await scopedTemporaryDirectory("dependency-evidence-cli-");
-  await commitFixture(repo.path);
+  preparePackage(repo.path);
   const server = { command: "fixture-server", enabled_tools: ["read_build"] };
   const config = join(repo.path, "investigation.json");
   await using home = await scopedTemporaryDirectory("investigator-home-");
@@ -239,9 +207,6 @@ async function checkReviewed(source: "inline" | "native", blue = false) {
       },
     }),
   );
-  const result = { content: [{ type: "text", text: "Build unavailable." }] };
-  const wireReceipts = new Map<string, Record<string, unknown>>();
-  let traceSearchedPaths: string[] | undefined;
   let reviewed = false;
   const { stdout, stderr, runCli } = createCliTest(main);
   const reportPath = join(repo.path, "report.json");
@@ -282,7 +247,7 @@ async function checkReviewed(source: "inline" | "native", blue = false) {
       currentDirectory: repo.path,
       environment: {
         CODEX_HOME: home.path,
-        CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1",
+        ...enabled,
       },
       async onCodex(args, output, _environment, prompt) {
         expect(args.join(" ")).not.toContain("synthetic-private-value");
@@ -309,6 +274,11 @@ async function checkReviewed(source: "inline" | "native", blue = false) {
           codex_security_surface: "cli",
           codex_security_command: "exploitability",
         });
+        const guidance = parseToml(
+          args.find((v) => v.startsWith("developer_instructions="))!,
+        )["developer_instructions"];
+        expect(guidance).toContain("Never run `git grep`");
+        expect(guidance).toContain("rg --no-config --threads 1");
         const text = (prompt ?? output?.appServer?.prompt)!;
         const synthesis = synthesisAnswer(text);
         if (synthesis) {
@@ -316,7 +286,7 @@ async function checkReviewed(source: "inline" | "native", blue = false) {
           output!.stdout.write(JSON.stringify(synthesis));
           return 0;
         }
-        const payload = JSON.parse(text.split("\n\n").at(-1)!);
+        const payload = promptPacket(text);
         if (source === "inline") {
           expect(payload.sources).toEqual([
             { function: "handle" },
@@ -335,31 +305,9 @@ async function checkReviewed(source: "inline" | "native", blue = false) {
             "model_reasoning_effort"
           ],
         ).toBe(payload.claims ? "low" : "high");
-        const endpoint = output!.investigationServers![
-          "dependency_investigation"
-        ] as { url: string };
-        const call = async (method: string, params: unknown = {}) => {
-          const response = await fetch(endpoint.url, {
-            method: "POST",
-            headers: {
-              Accept: "application/json, text/event-stream",
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-          });
-          expect(response.status).toBe(200);
-          return (
-            (await response.json()) as {
-              result: {
-                tools?: { name: string }[];
-                content?: { text: string }[];
-              };
-            }
-          ).result;
-        };
-        const listed = (await call("tools/list")).tools!.map((t) => t.name);
         if (payload.claims) {
-          expect(Object.keys(output?.investigationServers ?? {})).toEqual([
+          reviewed = true;
+          expect(Object.keys(output!.investigationServers!)).toEqual([
             "dependency_investigation",
           ]);
           expect(features).toMatchObject({
@@ -369,29 +317,13 @@ async function checkReviewed(source: "inline" | "native", blue = false) {
           expect(
             output!.investigationServers!["dependency_investigation"],
           ).toMatchObject({ default_tools_approval_mode: "approve" });
-          expect(listed).toContain("read_dependency_evidence");
-          for (const write of [
-            "submit_dependency_claims",
-            "submit_dependency_assessments",
-            "update_codex_security_graph",
-            "resolve_codex_security_services",
-          ])
-            expect(listed).not.toContain(write);
-          expect(payload.evidence).toMatchObject([
-            { server: "builds", tool: "read_build", arguments: {}, result },
-          ]);
-          output!.stdout.write(
-            JSON.stringify({ decisions: payload.claims.map(approve) }),
-          );
-          reviewed = true;
         } else {
-          expect(output?.appServer?.resumableCoordinator).toBe(true);
           const requests: { method?: string; params?: object }[] = [];
           await readSkillCommandOutput(
             commandOutput({
               id: 2,
               result: {
-                thread: { id: "investigator", ephemeral: true },
+                thread: { id: "investigator", ephemeral: false },
                 activePermissionProfile: { id: "dependency_investigation" },
                 model: "fixture",
                 modelProvider: "fixture",
@@ -431,98 +363,11 @@ async function checkReviewed(source: "inline" | "native", blue = false) {
             max_concurrent_threads_per_session: 49,
             default_subagent_reasoning_effort: "xhigh",
           });
-          expect(listed).toContain("trace_codex_security_code");
-          expect(listed).toContain("submit_dependency_assessments");
           expect(args.find((s) => s.startsWith("mcp_servers="))).toContain(
             "read_build",
           );
-          // A source trace with no structural rule returns incomplete coverage.
-          // The plugin's in-memory partial scope has optional undefined properties.
-          for (const [name, arguments_] of [
-            [
-              "trace_codex_security_code",
-              {
-                package: "sample",
-                paths: ["."],
-                source_terms: ["decode"],
-                symbol: "decode",
-                max_hops: 0,
-                time_budget_ms: 1000,
-              },
-            ],
-            [
-              "trace_codex_security_code",
-              {
-                package: "fixture",
-                files: ["package.json"],
-                max_hops: 0,
-                time_budget_ms: 1000,
-                rules: [
-                  {
-                    id: "fixture",
-                    metadata: JSON.parse(
-                      '{"__proto__":{"observed":true},"labels":[null,false,{"name":"fixture"}]}',
-                    ),
-                  },
-                ],
-              },
-            ],
-            ["query_codex_security_graph", { node: "caller.js" }],
-          ] as const) {
-            const reply = await call("tools/call", {
-              name,
-              arguments: arguments_,
-            });
-            const value = JSON.parse(reply.content![0]!.text);
-            if (
-              name === "trace_codex_security_code" &&
-              !("rules" in arguments_)
-            ) {
-              expect(value.coverage.complete).toBe(false);
-              expect(value.coverage.partial.length).toBeGreaterThan(0);
-              traceSearchedPaths = value.coverage.searched_paths;
-            }
-            const original = {
-              server: "dependency_investigation",
-              tool: name,
-              arguments: arguments_,
-              result: { structuredContent: value },
-            };
-            wireReceipts.set(dependencyRecordHash(original), original);
-          }
-          await readSkillCommandOutput(
-            commandOutput(
-              {
-                type: "turn.completed",
-                usage: {
-                  input_tokens: 12,
-                  cached_input_tokens: 2,
-                  output_tokens: 6,
-                },
-              },
-              {
-                type: "item.completed",
-                item: {
-                  type: "mcp_tool_call",
-                  status: "completed",
-                  server: "builds",
-                  tool: "read_build",
-                  arguments: {},
-                  result,
-                },
-              },
-            ),
-            undefined,
-            output?.onExecEvent,
-          );
-          output!.stdout.write(
-            JSON.stringify({
-              uses: [],
-              limitations: ["No running build was established."],
-            }),
-          );
         }
-        return 0;
+        return answer(args, output, _environment, prompt);
       },
     }),
   );
@@ -530,30 +375,14 @@ async function checkReviewed(source: "inline" | "native", blue = false) {
   expect(reviewed).toBe(true);
   const json = JSON.parse(stdout.text());
   expect(JSON.parse(await readFile(reportPath, "utf8"))).toEqual(json);
+  if (source === "inline") await checkReportSchema(json);
   const report = exploitabilityReportSchema.parse(json);
-  const events = (await readFile(eventsPath, "utf8"))
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
-  expect(events.filter((e) => e.type === "access_program")).toEqual([
-    expect.objectContaining({
-      schemaVersion: 1,
-      subject: "sample",
-      program: blue ? "daybreak_blue" : "standard",
-    }),
+  const events = await progressEvents(eventsPath);
+  expect([...new Set(events.map((event) => event.type))]).toEqual([
+    "stage",
+    "report_ready",
+    "finished",
   ]);
-  const trace = events.find(
-    (e) =>
-      e.type === "activity_finished" &&
-      e.activity === "trace" &&
-      e.scope?.symbol === "decode",
-  );
-  expect(trace).toMatchObject({
-    outcome: "partial",
-    scope: { directories: ["."] },
-  });
-  // The requested directory is only reported as searched if a search completed.
-  expect(trace.searchedPaths ?? []).toEqual(traceSearchedPaths);
   expect(events.find((e) => e.type === "report_ready")).toMatchObject({
     path: reportPath,
     verdicts: { unknown: 1 },
@@ -562,7 +391,6 @@ async function checkReviewed(source: "inline" | "native", blue = false) {
     type: "finished",
     outcome: "completed",
   });
-  expect(stderr.text()).toContain(blue ? "daybreak_blue" : "standard");
   expect(stderr.text()).toContain(reportPath);
   expect(stderr.text()).not.toContain("\u001b");
   expect(report.subject).toEqual({
@@ -580,16 +408,6 @@ async function checkReviewed(source: "inline" | "native", blue = false) {
       { analyzer: "stacks", status: "skipped" },
     ],
   });
-  const check = vulnerability.analyses.find(
-    (a) => a.analyzer === "repository",
-  )!;
-  const receipts = check.evidence!.receipts;
-  for (const [id, row] of wireReceipts)
-    expect(receipts[id]).toEqual({ ...row, sha256: id });
-  expect(check.audit?.usage).toMatchObject({
-    input_tokens: 12,
-    output_tokens: 6,
-  });
 }
 
 const outputFlags = {
@@ -604,66 +422,34 @@ test.each(Object.keys(outputFlags) as (keyof typeof outputFlags)[])(
 
 async function checkCoordinatorOutput(format: keyof typeof outputFlags) {
   await using repo = await scopedTemporaryDirectory("dependency-output-");
-  await commitFixture(repo.path);
-  const { stdout, stderr, runCli } = createCliTest(main, {
-    stdout: format === "summary",
-  });
+  preparePackage(repo.path);
   // The suffix alone must not turn a canonical JSON report into HTML.
   const requestedPath = join(
     repo.path,
     format === "summary" ? "report.html" : "report." + format,
   );
-  const status = await runCli(
+  const { status, stdout, stderr } = await checkPackage(
+    repo.path,
     [
-      "exploitability",
-      "check",
-      "npm:sample",
-      "--vuln-description",
-      "Supplied condition",
       ...(format === "html" ? [] : ["--report-file", requestedPath]),
       ...outputFlags[format],
     ],
-    dependencies({
-      currentDirectory: repo.path,
-      environment: {
-        CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1",
-        TERM: "dumb",
-      },
-      async onCodex(_args, output, _env, prompt) {
-        const text = (prompt ?? output?.appServer?.prompt)!;
-        const synthesis = synthesisAnswer(text);
-        if (synthesis) {
-          output!.stdout.write(JSON.stringify(synthesis));
-          return 0;
-        }
-        const packet = JSON.parse(text.split("\n\n").at(-1)!);
-        output!.stdout.write(
-          JSON.stringify(
-            packet.claims
-              ? { decisions: packet.claims.map(approve) }
-              : { uses: [], limitations: ["No applicable package was found."] },
-          ),
-        );
-        return 0;
-      },
-    }),
+    { tty: format === "summary" },
   );
-  expect(status, stderr.text() + stdout.text()).toBe(0);
+  expect(status, stderr + stdout).toBe(0);
   const reportPath =
-    format === "html"
-      ? stdout.text().trimEnd().split("\n").at(-1)!
-      : requestedPath;
+    format === "html" ? stdout.split("\n").at(-1)! : requestedPath;
   if (format === "html") {
     expect(reportPath.startsWith(repo.path)).toBe(true);
     expect(reportPath).toMatch(/exploitability_report_\d{8}T\d{9}Z\.html$/u);
     const contents = await readFile(reportPath, "utf8");
     expect(contents).toStartWith("<!doctype html>");
-    expect(contents).toContain("No applicable package was found.");
+    expect(contents).toContain("No candidate build.");
   } else if (format === "md") {
     const contents = await readFile(reportPath, "utf8");
     expect(contents).toStartWith("# ");
-    expect(contents).toContain("No applicable package was found.");
-    expect(stdout.text().trimEnd()).toEndWith(reportPath);
+    expect(contents).toContain("No candidate build.");
+    expect(stdout).toEndWith(reportPath);
   } else {
     const saved = JSON.parse(await readFile(reportPath, "utf8"));
     expect(saved.vulnerabilities[0]).toMatchObject({
@@ -672,7 +458,7 @@ async function checkCoordinatorOutput(format: keyof typeof outputFlags) {
       result: { review: { status: "approved" } },
     });
   }
-  const summary = stdout.text().trim();
+  const summary = stdout;
   expect(summary).not.toContain("<!doctype html>");
   expect(summary).toContain("Runtime reachability is unresolved.");
 }
