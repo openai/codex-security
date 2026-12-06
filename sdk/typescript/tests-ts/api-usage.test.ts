@@ -313,6 +313,7 @@ const validationResult = {
   report: "Synthetic assessment.",
 };
 const patchResult = {
+  credentialRevocationPending: false,
   status: "no_change",
   changedFiles: [],
   verificationReport: "Already safe.",
