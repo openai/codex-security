@@ -673,7 +673,11 @@ async function runSshPreflight(
   global: string,
   marker: string,
   hostnameEnvironment?: NodeJS.ProcessEnv,
-  options: { afterHostname?: () => Promise<void>; resumeBranch?: string } = {},
+  options: {
+    afterHostname?: () => Promise<void>;
+    resumeBranch?: string;
+    caller?: string;
+  } = {},
 ) {
   const { afterHostname, resumeBranch } = options;
   repositoryGit(selected)(
@@ -693,7 +697,7 @@ async function runSshPreflight(
   let gitInvoked = false;
   const model = mock(async () => 0);
   const outcome = await runSavedPublication(
-    selected,
+    options.caller ?? selected,
     {
       environment,
 
@@ -745,6 +749,10 @@ async function runSshPreflight(
 
 test.each([
   "checkout home",
+  "GIT_DIR",
+  "explicit metadata",
+  "implicit metadata",
+  ...(windows ? [] : ["GIT_WORK_TREE"]),
   "home via checkout",
   ".cshrc",
   ".tcshrc",
@@ -759,6 +767,27 @@ test.each([
   const wrapper = join(external, "transport.cjs");
   const marker = join(external, "invoked");
   let home = external;
+  const selectors: NodeJS.ProcessEnv = {};
+  let caller = source === "checkout home" ? join(directory, "src") : directory;
+  if (source === "GIT_DIR" || source === "GIT_WORK_TREE") {
+    caller = await fixtures.create("patch-ssh-caller-");
+    home = directory;
+    selectors["GIT_DIR"] = join(directory, ".git");
+    if (source === "GIT_WORK_TREE") {
+      await symlink(join(directory, "src"), join(caller, "alias"), "dir");
+      selectors["GIT_WORK_TREE"] = "alias/..";
+    } else git("config", "core.worktree", "..");
+  }
+  if (source === "explicit metadata" || source === "implicit metadata") {
+    const metadata = await publicationRepository(fixtures);
+    metadata.git("config", "core.worktree", directory);
+    home = directory;
+    caller = metadata.directory;
+    if (source === "explicit metadata") {
+      caller = await fixtures.create("patch-ssh-caller-");
+      selectors["GIT_DIR"] = join(metadata.directory, ".git");
+    }
+  }
   if (source === "checkout home") home = directory;
   if (source === "relative operator home") home = relative(directory, external);
   if (source === "home via checkout") {
@@ -800,11 +829,11 @@ test.each([
   const resume = source === ".tcshrc";
   if (resume) createSavedPatchBranch(git, branch);
   const { invoked, stderr, gitInvoked } = await runSshPreflight(
-    source === "checkout home" ? join(directory, "src") : directory,
+    directory,
     global,
     marker,
-    { HOME: home },
-    resume ? { resumeBranch: branch } : {},
+    { HOME: home, ...selectors },
+    resume ? { resumeBranch: branch } : { caller },
   );
   if (source.endsWith("operator home")) {
     expect(invoked, stderr).not.toBe("");
@@ -952,6 +981,7 @@ test.each([
     let config = join(external, "ssh_config");
     const marker = join(external, "invoked");
     const name = "transport.cjs";
+    const erlFlags = `-pa "${directory}"`;
     const startup = {
       PYTHONPATH: directory,
       PYTHONNOUSERSITE: "0",
@@ -961,6 +991,12 @@ test.each([
       BUNDLE_GEMFILE: join(directory, "Gemfile"),
       BUNDLE_PATH: directory,
       BUNDLE_USER_HOME: directory,
+      ERL_LIBS: directory,
+      ERL_AFLAGS: erlFlags,
+      ERL_FLAGS: erlFlags,
+      ERL_ZFLAGS: erlFlags,
+      ERL_OTP27_FLAGS: erlFlags,
+      ESCRIPT_EMULATOR: join(directory, "erl"),
       FPATH: directory,
       fish_user_paths: directory,
       GEMRC: join(directory, ".gemrc"),

@@ -477,7 +477,10 @@ import {
 import { installManagedHook } from "./cli-hook.js";
 import { cliShellLabel, quoteCliPath } from "./cli-argument.js";
 import { formatSecurityPolicyText as escapeTerminalText } from "./security-policy.js";
-import { commandGitProtectionRoots } from "./local-git-metadata.js";
+import {
+  commandGitProtectionRoots,
+  needsNativeWorktreeDiscovery,
+} from "./local-git-metadata.js";
 import type { PatchSelection } from "./patch-tui.js";
 import {
   scanPhaseLabel as scanPhase,
@@ -2046,6 +2049,7 @@ interface PatchTransportAccess extends PatchWriters {
   // A null target represents a known-hosts file that SSH may create.
   readonly invocations: Map<string, string | null>;
   readonly absentStartup: Set<string>;
+  readonly startupRoots: Set<string>;
   readonly implicitLaunchers: Map<string, string | null>;
   readonly afterHook: Set<string>;
   external: boolean;
@@ -2368,6 +2372,9 @@ function isPatchStartupOverride(name: string): boolean {
     // Bundler settings select Gemfiles and gem stores. BUNDLER_ORIG_* can
     // also restore interpreter overrides in a wrapper's children.
     /^BUNDLER?_/iu.test(name) ||
+    /^(?:ERL_(?:LIBS|[AZ]?FLAGS|OTP\d+_FLAGS)|ESCRIPT_EMULATOR)$/iu.test(
+      name,
+    ) ||
     /^fish_user_paths$/iu.test(name) ||
     /^(?:RHOME$|R_)/iu.test(name) ||
     /^(?:AWKPATH|AWKLIBPATH|GAWK_PERSIST_FILE)$/iu.test(name) ||
@@ -2384,7 +2391,9 @@ export async function runRepositoryCommand(
   command: Parameters<CliDependencies["runRepositoryCommand"]>[0],
   args: readonly string[],
   repository: string,
-  options?: Parameters<CliDependencies["runRepositoryCommand"]>[3],
+  options?: Parameters<CliDependencies["runRepositoryCommand"]>[3] & {
+    worktreeDiscovery?: NodeJS.ProcessEnv;
+  },
 ): Promise<string> {
   options?.signal?.throwIfAborted();
   const hooks = options?.publicationHooks;
@@ -2424,7 +2433,8 @@ export async function runRepositoryCommand(
     ...(options?.loaderAccess?.writable ?? []),
     ...processRelativePaths,
   ];
-  const toolEnvironment = sandbox?.environment ?? process.env;
+  const toolEnvironment =
+    sandbox?.environment ?? options?.worktreeDiscovery ?? process.env;
   const verifyExecutable = (name: string, path: string) =>
     options?.verifyHostExecutable?.(
       JSON.stringify([name, environmentEntry(toolEnvironment, "PATH")]),
@@ -2437,6 +2447,7 @@ export async function runRepositoryCommand(
       hostRoots,
       {
         hostDirectory: options?.directory ?? repository,
+        nativeOnly: !!options?.worktreeDiscovery,
       },
     );
     if (tool) await verifyExecutable(name, tool.executable);
@@ -2799,7 +2810,9 @@ export async function runRepositoryCommand(
             ...args,
           ],
       {
-        cwd: options?.directory ?? repository,
+        cwd: options?.worktreeDiscovery
+          ? dirname(executable.executable)
+          : (options?.directory ?? repository),
         env: environment,
         stdio: "pipe",
         windowsHide: true,
@@ -3997,6 +4010,7 @@ export async function main(
     writable: new Set(),
     invocations: new Map(),
     absentStartup: new Set(),
+    startupRoots: new Set(),
     implicitLaunchers: new Map(),
     afterHook: new Set(),
     external: false,
@@ -4080,6 +4094,10 @@ export async function main(
       options = {
         ...options,
         verifyHostExecutable,
+        protectedRoots: [
+          ...(options?.protectedRoots ?? []),
+          ...patchTransportAccess.startupRoots,
+        ],
         signal: options?.signal ?? patchPreparationSignal,
         loaderAccess: loaderWriters,
       };
@@ -12307,8 +12325,65 @@ async function patchPreflightRemotes(
   return { urls, settings };
 }
 
-// Git itself can be a shell script. Identify the checkout without invoking
-// it, then repeat the check with Git's authoritative roots during transport.
+// Git resolves core.worktree before an ordinary rev-parse can check the
+// caller's PATH launchers. Use a native installation for that first lookup.
+async function configuredPatchWorktree(
+  directory: string,
+  environment: NodeJS.ProcessEnv,
+  protectedRoots: string[],
+) {
+  const source = { ...process.env, ...environment };
+  for (const key of Object.keys(source))
+    if (
+      isGitLoaderOverride(key) ||
+      /^(?:PATH|GIT_EXEC_PATH|GIT_TRACE.*|DEVELOPER_DIR|SDKROOT|TOOLCHAINS)$/iu.test(
+        key,
+      )
+    )
+      delete source[key];
+  Object.assign(source, {
+    GIT_TRACE2: "0",
+    GIT_TRACE2_EVENT: "0",
+    GIT_TRACE2_PERF: "0",
+    GIT_OPTIONAL_LOCKS: "0",
+    GIT_ALLOW_PROTOCOL: "",
+  });
+  const volume = parse(
+    environmentEntry(process.env, "SystemRoot") ?? "C:\\Windows",
+  ).root;
+  source["PATH"] =
+    process.platform === "win32"
+      ? ["Program Files", "Program Files (x86)"]
+          .map((dir) => join(volume, dir, "Git", "cmd"))
+          .join(delimiter)
+      : process.platform === "darwin"
+        ? "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin"
+        : "/usr/bin:/bin:/usr/local/bin";
+  try {
+    // --show-cdup prints an absolute path when core.worktree selects an
+    // external directory, ../ segments within it, or nothing inside bare
+    // metadata. In the last case the metadata itself stays protected.
+    const output = await runRepositoryCommand(
+      "git",
+      ["--no-pager", "-C", directory, "rev-parse", "--show-cdup"],
+      directory,
+      { worktreeDiscovery: source, protectedRoots, encoding: "base64" },
+    );
+    const bytes = Buffer.from(output, "base64");
+    if (!isUtf8(bytes)) throw new Error("Invalid UTF-8 worktree path.");
+    const location = bytes
+      .toString()
+      .replace(process.platform === "win32" ? /\r?\n$/u : /\n$/u, "");
+    return await realpath(resolveGitControlPath(directory, location));
+  } catch (error) {
+    throw new CodexSecurityError(
+      `Cannot resolve the worktree with native system Git. Set GIT_WORK_TREE to the intended checkout before automatic publication. ${error}`,
+    );
+  }
+}
+
+// Identify the checkout before invoking a caller-selected Git launcher, then
+// repeat the check with Git's authoritative roots during transport.
 async function verifyPatchStartup(
   repository: string,
   dependencies: CliDependencies,
@@ -12318,9 +12393,28 @@ async function verifyPatchStartup(
     (await gitMarkerRoot(directory, undefined, "nearest")) ?? directory,
   ];
   const selected = environmentEntry(dependencies.environment, "GIT_WORK_TREE");
-  const root =
-    selected && (await realpath(resolveGitControlPath(directory, selected)));
+  let root: string | undefined;
+  if (selected)
+    root = await realpath(resolveGitControlPath(directory, selected));
+  else if (
+    await needsNativeWorktreeDiscovery(directory, dependencies.environment)
+  ) {
+    const gitDir = environmentEntry(dependencies.environment, "GIT_DIR");
+    if (gitDir) {
+      const metadata = await realpath(resolveGitControlPath(directory, gitDir));
+      protectedRoots.push(
+        (await gitMarkerRoot(metadata, undefined, "nearest")) ?? metadata,
+      );
+    }
+    root = await configuredPatchWorktree(
+      directory,
+      dependencies.environment,
+      protectedRoots,
+    );
+  }
   if (root) protectedRoots.push(root);
+  for (const path of protectedRoots)
+    dependencies.patchTransportAccess?.startupRoots.add(path);
   await bindPatchStartupPaths(
     repository,
     dependencies,
