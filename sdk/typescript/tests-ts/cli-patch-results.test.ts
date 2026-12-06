@@ -628,24 +628,29 @@ lines.on("line", (line) => {
     expect(outcome.stderr).toContain("No patch was applied; 0 files changed.");
   });
 
-  test("reports one changed file when a saved-finding patch fails", async () => {
-    await using fixture = await repositoryFixture();
-    const outcome = await fixture.patch(["--scan", "scan-1"], {
-      ...savedFinding(fixture.directory),
-      onCodex: async () => {
-        await writeFile(join(fixture.directory, "app.ts"), "fixed\n");
-        return 1;
-      },
-    });
-    expect(outcome.status).toBe(2);
-    expect(outcome.result).toMatchObject({
-      ok: false,
-      error: { code: "PATCH_FAILED" },
-    });
-    expect(outcome.stderr).toContain(
-      "Patch did not complete successfully; 1 file changed.",
-    );
-  });
+  test.each([
+    [["app.ts"], "1 file"],
+    [["app.ts", "other.ts"], "2 files"],
+  ] as const)(
+    "reports %j as %s changed when a saved-finding patch fails",
+    async (paths, count) => {
+      await using fixture = await repositoryFixture();
+      const outcome = await fixture.patch(["--scan", "scan-1"], {
+        ...savedFinding(fixture.directory),
+        onCodex: async () => {
+          for (const path of paths)
+            await writeFile(join(fixture.directory, path), "fixed\n");
+          return 1;
+        },
+      });
+      expect(outcome.status).toBe(2);
+      expect(outcome.result).toMatchObject({
+        ok: false,
+        error: { code: "PATCH_FAILED" },
+      });
+      expect(outcome.stderr).toContain(`${count} changed.`);
+    },
+  );
 
   test.each(["exit", "rpc", "stdout", "empty"])(
     "fails before starting a model turn when sandbox preflight returns %s failure",
