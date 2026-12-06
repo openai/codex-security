@@ -18,6 +18,7 @@ import {
 } from "../src/rollout-session-index.js";
 import { prepareScanRegistrationOutput } from "../src/runtime.js";
 import { readJsonLines } from "./support/json.js";
+import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
 const { temporaryDirectory, cleanup } = createApiTestFixtures("rollout-index-");
@@ -142,6 +143,48 @@ test("publishes only metadata when the first event export fails partway", async 
     { threadId: "child", parentThreadId: "parent" },
   ]);
   expect(await readdir(dirname(path))).toEqual(["index.json"]);
+});
+
+const abruptExit =
+  "an abrupt exporter exit leaves no private event data in state";
+test(abruptExit, async () => {
+  const root =
+    process.env["ROLLOUT_EXIT_FIXTURE"] ?? (await temporaryDirectory());
+  const stateDirectory = join(root, "state");
+  const scanDir = join(root, "scan");
+  const marker = "synthetic session transcript";
+  if (
+    runTestInSubprocess(import.meta.path, abruptExit, {
+      ROLLOUT_EXIT_FIXTURE: root,
+    })
+  ) {
+    for (const entry of await readdir(stateDirectory, { recursive: true })) {
+      const path = join(stateDirectory, entry);
+      if ((await stat(path)).isFile())
+        expect((await readFile(path)).includes(marker)).toBe(false);
+    }
+    return;
+  }
+  await mkdir(scanDir, { mode: 0o700 });
+  await writeRolloutSessionIndex({
+    scanDir,
+    stateDirectory,
+    scanId,
+    startedAt,
+    rootThreadIds,
+    retainEvents: true,
+    sessions: [
+      {
+        ...session("parent", null),
+        async *events() {
+          yield { text: marker };
+          // The first event has reached storage. Bypass all writer cleanup.
+          process.exit(0);
+        },
+      },
+    ],
+  });
+  throw new Error("Expected the exporter to exit after its first event");
 });
 
 test("a canceled exporter does not wait for a paused writer", async () => {

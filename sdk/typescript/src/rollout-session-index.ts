@@ -1,13 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import {
-  lstat,
-  mkdir,
-  open,
-  writeFile,
-  rm,
-  type FileHandle,
-} from "node:fs/promises";
+import { lstat, mkdir, open, unlink, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
@@ -15,7 +8,6 @@ import { z } from "zod";
 import { CodexSecurityError } from "./errors.js";
 import {
   acquireCodexSecurityCredentialHomeLock,
-  prepareOutputDir,
   runCodexCommand,
   requirePrivateOutputDirectory,
   requireTrustedRolloutArtifacts,
@@ -130,19 +122,17 @@ export async function readRolloutSessionIndex(
   return root === null ? null : readIndex(root, scanId);
 }
 
-async function writeSegment(
-  path: string,
-  session: ScanRolloutSession,
-): Promise<boolean> {
-  let file: FileHandle | undefined;
+// Unlink the empty spool before writing anything private. Only the open
+// descriptor passed to the publisher can access it, even if a writer exits.
+async function openEventSpool(directory: string) {
+  const path = join(directory, `events-${randomUUID()}.tmp`);
+  const file = await open(path, "wx+", 0o600);
   try {
-    for await (const event of session.events()) {
-      file ??= await open(path, "wx", 0o600);
-      await file.writeFile(JSON.stringify(event) + "\n");
-    }
-    return file !== undefined;
-  } finally {
-    await file?.close();
+    await unlink(path);
+    return file;
+  } catch (error) {
+    await file.close();
+    throw error;
   }
 }
 
@@ -239,13 +229,9 @@ async function writePinnedRolloutIndex(
       sessions: [...entries.values()],
     };
     indexSchema.parse(index);
-    const stage = await prepareOutputDir(
-      undefined,
-      "rollout-stage",
-      writerState,
-    );
+    let spool: FileHandle | undefined;
     let contents = JSON.stringify(index) + "\n";
-    const pending: string[] = [];
+    const pending: { filename: string; start: number; end: number }[] = [];
     try {
       if (options.retainEvents) {
         try {
@@ -261,10 +247,17 @@ async function writePinnedRolloutIndex(
               )
             )
               continue;
+            const start = pending.at(-1)?.end ?? 0;
+            let end = start;
+            for await (const event of source.events()) {
+              spool ??= await openEventSpool(writerState);
+              const row = Buffer.from(JSON.stringify(event) + "\n");
+              await spool.writeFile(row);
+              end += row.length;
+            }
+            if (end === start) continue;
             const filename = `events-${randomUUID()}.jsonl`;
-            const eventPath = join(stage, filename);
-            if (!(await writeSegment(eventPath, source))) continue;
-            pending.push(filename);
+            pending.push({ filename, start, end });
             entry.eventSegments = [
               ...segments,
               { startedAt, path: filename },
@@ -280,29 +273,27 @@ async function writePinnedRolloutIndex(
           );
         }
       }
-      await writeFile(join(stage, "index.json"), contents, {
-        mode: 0o600,
-        flag: "wx",
-      });
       const result = await runCodexCommand(
         { command: process.execPath },
         [
           fileURLToPath(new URL("./rollout-publish.js", import.meta.url)),
           identity,
-          stage,
           root,
         ],
         { SystemRoot: process.env["SystemRoot"] },
-        JSON.stringify(pending),
+        JSON.stringify({ pending, contents }),
         undefined,
-        { cwd: fileURLToPath(new URL(".", import.meta.url)) },
+        {
+          cwd: fileURLToPath(new URL(".", import.meta.url)),
+          extraInputFd: pending.length ? spool?.fd : undefined,
+        },
       );
       if (!result.success)
         throw new CodexSecurityError(
           result.stderr || "Could not publish the rollout index.",
         );
     } finally {
-      await rm(stage, { recursive: true, force: true });
+      await spool?.close();
     }
     return path;
   } finally {

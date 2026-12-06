@@ -3199,7 +3199,9 @@ export async function runCodexCommand(
     registrationHandshake = false,
     stdinPrefix,
     cwd,
+    extraInputFd,
   }: {
+    extraInputFd?: number;
     registrationHandshake?: boolean;
     stdinPrefix?: string;
     cwd?: string;
@@ -3224,11 +3226,13 @@ export async function runCodexCommand(
       env: selected?.environment ?? environment,
       stdio: registrationHandshake
         ? ["pipe", "pipe", "pipe", "pipe"]
-        : ["pipe", "pipe", "pipe"],
+        : extraInputFd === undefined
+          ? ["pipe", "pipe", "pipe"]
+          : ["pipe", "pipe", "pipe", extraInputFd],
       windowsHide: true,
       signal: commandSignal,
     },
-  );
+  ) as ChildProcessWithoutNullStreams;
   let stdout = "";
   let stderr = "";
   let processError: Error | undefined;

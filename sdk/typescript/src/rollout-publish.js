@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { copyFile, lstat, mkdir, open, rename, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { constants, readSync } from "node:fs";
+import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import {
   requirePrivateOutputDirectory,
   requireTrustedOutputAncestor,
@@ -10,7 +9,7 @@ import {
 
 // Load the runtime in the SDK directory before entering the scan output.
 // Relative writes stay rooted here even after an archive reuses the old path.
-const [, , expected, stage, output] = process.argv;
+const [, , expected, output] = process.argv;
 process.chdir(output);
 // Match the parent’s handle lookup. Windows path and handle lookups can
 // report different volume serial widths for the same directory.
@@ -42,17 +41,38 @@ for (const name of ["artifacts", "rollout-sessions"]) {
     requireTrustedRolloutArtifacts(scan, await lstat("."), name);
 }
 requirePrivateOutputDirectory(await lstat("."), ".");
+process.stdin.setEncoding("utf8");
 let input = "";
 for await (const chunk of process.stdin) input += chunk;
-const segments = JSON.parse(input);
+const { pending, contents } = JSON.parse(input);
 const created = [];
 const temporary = `.index-${randomUUID()}.tmp`;
 try {
-  for (const name of [...segments, "index.json"]) {
-    const destination = name === "index.json" ? temporary : name;
-    await copyFile(join(stage, name), destination, constants.COPYFILE_EXCL);
-    created.push(destination);
+  const buffer = Buffer.alloc(64 * 1024);
+  for (const { filename, start, end } of pending) {
+    const file = await open(filename, "wx", 0o600);
+    created.push(filename);
+    try {
+      let position = start;
+      while (position < end) {
+        const n = readSync(
+          3,
+          buffer,
+          0,
+          Math.min(buffer.length, end - position),
+          position,
+        );
+        if (!n) throw new Error("Incomplete rollout event input.");
+        await file.writeFile(buffer.subarray(0, n));
+        position += n;
+      }
+    } finally {
+      await file.close();
+    }
   }
+  const index = await open(temporary, "wx", 0o600);
+  created.push(temporary);
+  await index.writeFile(contents).finally(() => index.close());
   await rename(temporary, "index.json");
   created.length = 0;
 } finally {
