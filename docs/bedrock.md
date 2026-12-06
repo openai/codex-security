@@ -86,36 +86,43 @@ own Codex sandbox check and conditional setup on supported GitHub-hosted VMs.
 
 ## Daybreak Blue and Red
 
-Use the exact Bedrock identifier for the model your account can invoke:
+The `amazon-bedrock` provider selects the Mantle Responses API endpoint for
+your region. Set `--model` to the exact ID provisioned for your account and
+`AWS_REGION` to a region listed for that ID.
 
-| Access        | Bedrock model ID                   | AWS model card                                                                                                     |
-| ------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| Daybreak Blue | `openai.gpt-daybreak-blue-5.6-sol` | [Blue](https://docs.aws.amazon.com/en_en/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-56-sol.html) |
-| Daybreak Red  | `openai.gpt-5.6-cyber`             | [Red](https://docs.aws.amazon.com/en_en/bedrock/latest/userguide/model-card-openai-gpt-56-cyber.html)              |
+| Access        | Mantle model ID                    | Mantle region                | AWS model card                                                                                                      |
+| ------------- | ---------------------------------- | ---------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| Daybreak Blue | `openai.gpt-daybreak-blue-6-sol`   | `us-east-1`                  | [GPT-6 Sol](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-6-sol.html)    |
+| Daybreak Blue | `openai.gpt-daybreak-blue-6-luna`  | `us-east-1`                  | [GPT-6 Luna](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-6-luna.html)  |
+| Daybreak Red  | `openai.gpt-6-cyber`               | `us-east-1`                  | [GPT-6 Cyber](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-cyber.html)              |
+| Daybreak Blue | `openai.gpt-daybreak-blue-5.6-sol` | `us-east-2`                  | [GPT-5.6 Sol](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-56-sol.html) |
+| Daybreak Red  | `openai.gpt-5.6-cyber`             | `us-east-2`, `us-gov-east-1` | [GPT-5.6 Cyber](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-cyber.html)           |
 
-AWS lists the Bedrock Mantle Responses API in `us-east-2` for both models.
-Red is also available in `us-gov-east-1`.
-The native provider handles that endpoint; no custom base URL or connector is
-needed. Access requires OpenAI Trusted Access for Cyber enrollment and approval,
-followed by AWS provisioning through your account team. Red requires separate
-Red approval and the model-specific approval for GPT-5.6-Cyber; Blue access does
-not grant Red access. See
-[OpenAI's Daybreak overview](https://help.openai.com/en/articles/20001258-openai-daybreak-trusted-access-for-cyber-overview).
+Enroll in OpenAI Trusted Access for Cyber and obtain approval for the relevant
+program. Red approval makes your organization eligible for GPT-5.6 Cyber.
+GPT-6 Cyber requires additional model-specific approval. Then ask your AWS
+account team to provision the model. See [OpenAI's Daybreak access guide](https://help.openai.com/en/articles/20001258-openai-daybreak-trusted-access).
 
-After that AWS access is granted, use your AWS credentials:
+For GPT-6 Cyber on Mantle, use the `aws_review` data retention mode in
+`us-east-1`. This permits AWS to retain and review content in Amazon-managed
+storage. The Private Safety Processing preview applies only to requests sent
+to `bedrock-runtime`. See [AWS data retention](https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html)
+and [preview availability](https://docs.aws.amazon.com/bedrock/latest/userguide/openai-private-safety-processing.html).
+
+Once provisioned, you can scan with Daybreak Blue on GPT-6 Sol.
 
 ```bash
 export AWS_PROFILE="security-scan"
-export AWS_REGION="us-east-2"
+export AWS_REGION="us-east-1"
 npx @openai/codex-security scan /path/to/repository \
-  --provider amazon-bedrock --model openai.gpt-daybreak-blue-5.6-sol --effort high
+  --provider amazon-bedrock --model openai.gpt-daybreak-blue-6-sol --effort high
 ```
 
-For separately approved Red access, use:
+For Daybreak Red on GPT-6 Cyber, use the same region with the Red model ID.
 
 ```bash
 npx @openai/codex-security scan /path/to/repository \
-  --provider amazon-bedrock --model openai.gpt-5.6-cyber --effort high
+  --provider amazon-bedrock --model openai.gpt-6-cyber --effort high
 ```
 
 ## Scan cost estimates
@@ -126,14 +133,23 @@ Bedrock model ID and inference route. For example, `openai.gpt-6.1-sol` and
 `global.openai.gpt-6.1-sol` costs $2.00. All three prices already include any
 applicable AWS fee. See the [AWS model cards](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards-openai.html).
 
+For the three GPT-6 Daybreak IDs in `us-east-1`, estimates include input,
+cache reads, 30-minute cache writes, and output at the short- and long-context
+Standard rates in the [AWS price list](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261203074512/index.json).
+
+The [GPT-5.6 Sol promotion](https://aws.amazon.com/bedrock/pricing/#OpenAI)
+ended on November 30, 2026. Estimates for its regional, US, and global routes
+use the [AWS prices effective December 1](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261203074512/index.json).
+The separate Daybreak Blue model keeps its own rates.
+
 Live scans use the region in an explicit AWS Bedrock endpoint. Without an
 endpoint override, they use the selected provider's `aws.region`, then
 `AWS_REGION`, then `AWS_DEFAULT_REGION`. If the native provider obtains
 its region from an AWS profile or managed credentials, set one of those values
-to that same region for cost estimates and `--max-cost`. For a Red scan with
-`AWS_REGION=us-gov-east-1`, the short-context input rate is $16.875 per million
-tokens. The same model in Ohio costs $13.75. Open-weight GPT models can also
-have different prices between commercial regions. Each estimate records the
+to that same region for cost estimates and `--max-cost`. GPT-5.6 Cyber in
+`us-gov-east-1` costs $16.875 per million short-context input tokens. The same
+model in Ohio costs $13.75. Open-weight GPT models can also have different
+prices between commercial regions. Each estimate records the
 price source and the rates used. When estimating from token counts in the SDK,
 pass the region as the third argument, for example
 `estimateScanCost("openai.gpt-5.6-cyber", usage, "us-gov-east-1")`.
@@ -152,9 +168,9 @@ groups both regions at $0.71. AWS bills actual usage.
 
 Usage is reported across the scan, so the estimate gives a range where AWS
 publishes both short- and long-context rates. Spending limits use the
-short-context baseline. For Red, AWS publishes only short-context rates and
-the upper estimate stays unavailable. A model or route without published rates
-has no cost estimate and cannot be used with `--max-cost`. For example, AWS
+short-context baseline. For GPT-5.6 Cyber, AWS publishes only short-context
+rates and the upper estimate stays unavailable. A model or route without rates
+in the SDK has no cost estimate and cannot be used with `--max-cost`. For example, AWS
 lists global inference profiles for GPT-5.4 and GPT-5.5 but gives no exact
 Standard rate for either global profile. The GPT OSS and Safeguard cards also
 list Melbourne, Seoul, and Singapore. The regional price list has no Standard
