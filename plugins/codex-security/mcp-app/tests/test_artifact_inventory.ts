@@ -129,15 +129,15 @@ test(
       "--in-scope-files",
       scope,
     ];
-    assert.equal(normalizeCandidatesCommand(args), 2);
+    assert.equal(await normalizeCandidatesCommand(args), 2);
     args.push("--allow-missing-in-scope");
-    assert.equal(normalizeCandidatesCommand(args), 0);
+    assert.equal(await normalizeCandidatesCommand(args), 0);
     const retained = await readFile(output, "utf8");
     assert.equal(JSON.parse(retained).locations[0].path, paths[0]);
 
     // Candidate JSON is UTF-8 even when path bytes are not.
     await writeFile(input, Buffer.from([0xff]));
-    assert.equal(normalizeCandidatesCommand(args), 2);
+    assert.equal(await normalizeCandidatesCommand(args), 2);
     assert.equal(await readFile(output, "utf8"), retained);
   },
 );

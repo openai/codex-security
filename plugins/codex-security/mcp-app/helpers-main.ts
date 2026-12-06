@@ -55,7 +55,16 @@ if (
   realpathSync(invokedPath) === realpathSync(entryPath)
 ) {
   if (isMainThread) runHelper();
-  else parentPort!.postMessage(normalizeCandidateBatch(workerData));
+  else {
+    withInventoryToolPaths(() => normalizeCandidateBatch(workerData)).then(
+      (rows) => parentPort!.postMessage(rows),
+      (error) => {
+        queueMicrotask(() => {
+          throw error;
+        });
+      },
+    );
+  }
 }
 
 function runHelper(): void {
@@ -121,7 +130,9 @@ function runHelper(): void {
   } else if (command === "resolve-security-md") {
     process.exitCode = resolveSecurityMdCommand(args, posixHome);
   } else if (command === "normalize-candidates") {
-    process.exitCode = normalizeCandidatesCommand(args, posixHome);
+    void normalizeCandidatesCommand(args, posixHome).then((code) => {
+      process.exitCode = code;
+    });
   } else if (command === "validate-patch-risk-assessment") {
     void import("./src/helpers/validate-patch-risk-assessment").then(
       ({ validatePatchRiskAssessmentCommand }) => {

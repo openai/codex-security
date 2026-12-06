@@ -1,10 +1,37 @@
 import { workbenchArgs } from "./workbench-arguments.js";
+import type { DiffSelection } from "./helpers/inventory-git";
 import { asRecord } from "./record.js";
 import { promises as fs } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import type { ArtifactContext } from "./artifact-io.js";
 
 export type { ArtifactContext } from "./artifact-io.js";
+
+export function artifactDiffSelection(
+  context: ArtifactContext,
+  label: string,
+): DiffSelection | undefined {
+  if (context.mode !== "diff") return;
+  const target = asRecord(context.targetContract?.diffTarget);
+  if (!target)
+    throw new Error(`${label}: the diff scan has no authoritative change set.`);
+  const { kind, baseRevision: base, headRevision: head } = target;
+  if (
+    (kind !== "working_tree" && kind !== "commit" && kind !== "range") ||
+    typeof base !== "string" ||
+    !base ||
+    typeof head !== "string" ||
+    !head
+  )
+    throw new Error(
+      `${label}: the diff scan has an invalid authoritative change set.`,
+    );
+  return {
+    base,
+    head,
+    mode: kind === "working_tree" ? "local-patch" : "revisions",
+  };
+}
 
 export type RunArtifactWorkbench = (
   arguments_: string[],
