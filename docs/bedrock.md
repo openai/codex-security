@@ -126,6 +126,11 @@ Bedrock model ID and inference route. For example, `openai.gpt-6.1-sol` and
 `global.openai.gpt-6.1-sol` costs $2.00. All three prices already include any
 applicable AWS fee. See the [AWS model cards](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards-openai.html).
 
+The [GPT-5.6 Sol promotion](https://aws.amazon.com/bedrock/pricing/#OpenAI)
+ended on November 30, 2026. Estimates for its regional, US, and global routes
+use the [AWS prices effective December 1](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261203074512/index.json).
+The separate Daybreak Blue model keeps its own rates.
+
 Live scans use the region in an explicit AWS Bedrock endpoint. Without an
 endpoint override, they use the selected provider's `aws.region`, then
 `AWS_REGION`, then `AWS_DEFAULT_REGION`. If the native provider obtains
@@ -183,7 +188,7 @@ qa_root="$(mktemp -d)"
 mkdir "$qa_root/repository" "$qa_root/codex-home"
 export CODEX_HOME="$qa_root/codex-home"
 export CODEX_SECURITY_STATE_DIR="$qa_root/state"
-unset OPENAI_API_KEY CODEX_API_KEY OPENROUTER_API_KEY FIREWORKS_API_KEY CHEAPER_INFERENCE_API_KEY
+unset OPENAI_API_KEY CODEX_API_KEY OPENROUTER_API_KEY FIREWORKS_API_KEY
 unset CODEX_CLI_PATH CODEX_SECURITY_PROJECT_CONFIG
 unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_BEARER_TOKEN_BEDROCK
 export AWS_PROFILE="security-scan"

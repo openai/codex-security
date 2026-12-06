@@ -1,13 +1,13 @@
 // Opt-in real Chromium smoke test; see README.md for prerequisites and invocation.
 import assert from 'node:assert/strict';
-import {execFileSync, spawn} from 'node:child_process';
+import {spawn} from 'node:child_process';
 import {EventEmitter, once} from 'node:events';
-import {copyFile, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {copyFile, mkdir, mkdtemp, readFile, rm} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import test from 'node:test';
-import {fileURLToPath} from 'node:url';
+import {buildExplorer} from '../build-explorer.mjs';
 import {fixture} from './fixture.mjs';
 
 // Only the CDP requests needed by this workflow; Chrome's pipe avoids a debug port.
@@ -90,14 +90,9 @@ test('downloaded SVG preserves the selected route and unverified detection basis
     if (server?.listening) await new Promise(resolve => server.close(resolve));
     await rm(work, {recursive: true, force: true});
   });
-  const skill = process.env.BROWSER_SMOKE_SKILL_DIR || fileURLToPath(new URL('../../../skills/threat-model-visualize/', import.meta.url));
-  const {model, assessment} = fixture();
-  const htmlPath = join(work, 'explorer.html'), downloadPath = join(work, 'downloads');
+  const htmlPath = buildExplorer(work, fixture(), process.env.BROWSER_SMOKE_SKILL_DIR || undefined);
+  const downloadPath = join(work, 'downloads');
   await mkdir(downloadPath);
-  await writeFile(join(work, 'model.json'), JSON.stringify(model));
-  await writeFile(join(work, 'assessment.md'), assessment);
-  execFileSync(process.env.PYTHON || 'python3', [join(skill, 'scripts/build_explorer.py'),
-    join(work, 'model.json'), '--assessment', join(work, 'assessment.md'), '--output', htmlPath]);
   const html = await readFile(htmlPath);
   server = createServer((_request, response) => {
     response.writeHead(200, {'Content-Type': 'text/html; charset=utf-8'}).end(html);

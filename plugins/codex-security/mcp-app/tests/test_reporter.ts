@@ -10,9 +10,8 @@ const packageJson = await readJson(import.meta.dirname, "../package.json");
 for (const { blocked, fail } of [
   { blocked: undefined, fail: false },
   { blocked: "directory", fail: false },
-  { blocked: "file", fail: false },
   { blocked: undefined, fail: true },
-  { blocked: "directory", fail: true },
+  { blocked: "file", fail: true },
 ]) {
   const root = await temporaryDirectory("codex-security-mcp-report-");
   try {

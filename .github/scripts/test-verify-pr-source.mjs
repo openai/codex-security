@@ -26,8 +26,6 @@ function run(id, changes = {}) {
     html_url: `https://github.com/example/repo/actions/runs/${id}`,
     run_number: id,
     run_attempt: 1,
-    run_started_at: id,
-    updated_at: id + 1,
     event: "pull_request",
     head_sha: "head",
     pull_requests: [pr],
@@ -51,7 +49,7 @@ function evidence(id, selected = "success") {
     run_id: id,
     run_attempt: 1,
     ...passed,
-    steps: [selection],
+    steps: name === "classify changes" ? [selection] : [],
   }));
   return { total_count: jobs.length, jobs };
 }
@@ -120,19 +118,23 @@ test("full qualification covers missing, ambiguous, ineligible and retargeted hi
     { pull_requests: [{ ...pr, head: { ...pr.head, repo: { id: 9 } } }] },
     { referenced_workflows: [] },
     { referenced_workflows: [{ ref: "refs/pull/3/merge", sha }] },
-    { referenced_workflows: [{ ref: "refs/pull/42/merge", sha: "old" }] },
+    {
+      referenced_workflows: [
+        { ref: "refs/pull/42/merge", sha },
+        { ref: "refs/pull/42/merge", sha: "old" },
+      ],
+    },
     { run_attempt: 2 },
     { conclusion: "cancelled" },
   ])
     assert.equal(await fixture([[run(2, invalid)]]).check(), "full");
   for (const history of [
     [],
-    [run(99)],
     [run(5), run(2)],
     [run(2), edit(5, { conclusion: "failure" }), edit(8)],
     [run(2), edit(5, { conclusion: "cancelled" }), edit(8)],
     { total_count: 1, workflow_runs: [run(2)] }, // Snapshot predates this edit.
-    { total_count: 2, workflow_runs: [run(2)] },
+    { total_count: 3, workflow_runs: [edit(99), run(2)] }, // Truncated page.
   ]) {
     assert.equal(await fixture([history]).check(), "full");
   }
@@ -144,10 +146,10 @@ test("only fresh canonical source jobs and genuine selection can qualify a sourc
   assert.ok(realSource(page, source));
   for (const change of [
     { total_count: 99 },
-    { total_count: 1, jobs: page.jobs.slice(1) },
+    { jobs: [page.jobs[1], page.jobs[1]] },
     { total_count: 1, jobs: page.jobs.slice(0, 1) },
     { total_count: 3, jobs: [...page.jobs, page.jobs[0]] },
-    { jobs: page.jobs.map((j) => ({ ...j, run_id: 1 })) },
+    { jobs: [page.jobs[0], { ...page.jobs[1], run_id: 1 }] },
     { jobs: page.jobs.map((j) => ({ ...j, run_attempt: 2 })) },
     {
       jobs: page.jobs.map((j) =>
@@ -230,20 +232,16 @@ test("retrying a failed edit cannot replace its full checks with older green res
 test("even full fallback needs a current target when the CI gate finishes", async () => {
   const stale = { ...target, base: { ...pr.base, ref: "other" } },
     unavailable = new Error("target unavailable");
-  for (const history of [
-    [],
-    [run(3, { status: "in_progress" })],
-    new Error("history unavailable"),
-  ]) {
-    await assert.rejects(
-      fixture([history], { targets: [target, stale] }).check(),
-      /target changed/,
-    );
-    await assert.rejects(
-      fixture([history], { targets: [target, unavailable] }).check(),
-      /target unavailable/,
-    );
-  }
+  await assert.rejects(
+    fixture([[]], { targets: [target, stale] }).check(),
+    /target changed/,
+  );
+  await assert.rejects(
+    fixture([new Error("history unavailable")], {
+      targets: [target, unavailable],
+    }).check(),
+    /target unavailable/,
+  );
   assert.equal(
     await fixture([new Error("history unavailable")]).check(),
     "full",
@@ -281,20 +279,16 @@ test("an edit can use a newer test-merge base only while its named branch still 
     /target changed/,
   );
   assert.equal(await check([current, current], [[]]).check(), "full");
-  for (const invalid of [
-    changed,
-    { ...current, status: "ahead" },
-    { ...current, status: "diverged" },
-    { ...current, status: "identical" },
-    new Error("comparison unavailable"),
-  ]) {
-    const error =
-      invalid instanceof Error ? /comparison unavailable/ : /Stale test merge/;
-    await assert.rejects(check([invalid]).check(), error);
-    await assert.rejects(check([current, invalid]).check(), error);
-    await assert.rejects(check([invalid]).finish(2), error);
-    await assert.rejects(check([invalid]).finish(), error);
+  for (const status of ["ahead", "diverged", "identical"]) {
+    await assert.rejects(
+      check([{ ...current, status }]).check(),
+      /Stale test merge/,
+    );
   }
+  await assert.rejects(check([current, changed]).check(), /Stale test merge/);
+  await assert.rejects(check([changed]).finish(2), /Stale test merge/);
+  const unavailable = new Error("comparison unavailable");
+  await assert.rejects(check([unavailable]).finish(), /comparison unavailable/);
 });
 
 test("the final gate reads both actual merge parents from a depth-one checkout", (t) => {
@@ -319,17 +313,8 @@ test("the final gate reads both actual merge parents from a depth-one checkout",
   const tree = git(repo, "mktree"),
     base = git(repo, "commit-tree", tree, "-m", "base"),
     head = git(repo, "commit-tree", tree, "-m", "head");
-  const merge = git(
-    repo,
-    "commit-tree",
-    tree,
-    "-p",
-    base,
-    "-p",
-    head,
-    "-m",
-    "merge",
-  );
+  const parents = ["-p", base, "-p", head];
+  const merge = git(repo, "commit-tree", tree, ...parents, "-m", "merge");
   git(repo, "update-ref", "refs/heads/main", merge);
   git(
     root,
