@@ -21,7 +21,7 @@ import { writeThreatModel } from "../src/artifact-export.js";
 import { PYTHON } from "./support/security-policy.js";
 import { runMultiscan } from "../src/multiscan.js";
 import * as runtime from "../src/runtime.js";
-import { dependencies, fakeResult } from "./cli-fixtures.js";
+import { dependencies } from "./cli-fixtures.js";
 import { rejecting, throwing } from "./support/errors.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import {
@@ -837,14 +837,14 @@ describe("multiscan", () => {
     },
   );
 
-  test.each(["high", "critical"] as const)(
-    "recovery applies the campaign severity policy with a %s threshold even if the saved verdict is missing",
-    async (threshold) => {
+  test.each(["high", "low"] as const)(
+    "recovery applies the severity policy to sealed %s findings despite missing or stale receipt flags",
+    async (severity) => {
       const { paths } = await repositoryFixture("policy-recovery", "repo");
       const configured = options(paths, client(rejecting("Interrupted scan")), {
         maxAttempts: 1,
         scanPrompt: "Shared scan instructions.",
-        scanOptionsByMode: { standard: { failureSeverity: threshold } },
+        scanOptionsByMode: { standard: { failureSeverity: "high" } },
       });
       await runMultiscan(configured);
       await mkdir(join(paths.output, "artifacts", "repo", "attempt-1"), {
@@ -855,36 +855,39 @@ describe("multiscan", () => {
         recoverScan: async (scanDir, prompts) => {
           expect(prompts.scanPrompt).toBe("Shared scan instructions.");
           await completedScan(scanDir);
-          const recovered = fakeResult(["high"]);
-          return {
-            manifest: recovered.manifest,
-            review: recovered.review,
-            mode: recovered.mode,
-            cost: recovered.cost,
-            findings: recovered.findings,
-          };
+          const file = join(scanDir, "findings.json");
+          const findings = JSON.parse(await readFile(file, "utf8"));
+          findings.findings[0].severity.level = severity;
+          await writeFile(file, JSON.stringify(findings));
+          await reseal(scanDir);
+          const contract = await loadContract(scanDir, {
+            pluginRoot: PLUGIN_ROOT,
+          });
+          return { ...contract, cost: null };
         },
       });
       expect(result).toMatchObject({
         completed: 1,
         failed: 0,
-        policyFailed: threshold === "high",
+        policyFailed: severity === "high",
       });
       expect((await results(result.resultsPath)).at(-1)).toMatchObject({
         attempt: 1,
-        policyFailed: threshold === "high",
+        policyFailed: severity === "high",
       });
-      const rows = await results(result.resultsPath);
-      delete rows.at(-1)!["policyFailed"];
-      await writeFile(
-        result.resultsPath,
-        rows.map((row) => JSON.stringify(row) + "\n").join(""),
-      );
-      expect(await runMultiscan(configured)).toMatchObject({
-        completed: 1,
-        skipped: 1,
-        policyFailed: threshold === "high",
-      });
+      const records = await results(result.resultsPath);
+      for (const flag of [undefined, severity !== "high"]) {
+        records.at(-1)!["policyFailed"] = flag;
+        await writeFile(
+          result.resultsPath,
+          records.map((r) => JSON.stringify(r)).join("\n") + "\n",
+        );
+        expect(await runMultiscan(configured)).toMatchObject({
+          completed: 1,
+          skipped: 1,
+          policyFailed: severity === "high",
+        });
+      }
     },
   );
 

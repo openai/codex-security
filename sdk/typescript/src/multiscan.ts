@@ -413,7 +413,7 @@ async function runCampaign(
       pending.push(task);
       continue;
     }
-    const findings = await readCompletedFindings(
+    const findings = await loadCompletedFindings(
       artifactOutput,
       await resumePluginRoot(),
       options.signal,
@@ -457,11 +457,11 @@ async function runCampaign(
         });
       }
     }
-    const threshold = options.scanOptionsByMode?.[task.mode]?.failureSeverity;
-    if (threshold !== undefined)
-      policyFailed ||= findings.some((finding) =>
-        meetsSeverity(finding, threshold),
-      );
+    policyFailed ||=
+      failsSeverityPolicy(
+        findings,
+        options.scanOptionsByMode?.[task.mode]?.failureSeverity,
+      ) === true;
     completed += 1;
   }
   const skipped = completed + untouched;
@@ -720,12 +720,10 @@ async function runCampaign(
           cost = result.cost;
           if (!result.alreadyCompleted) reservation?.record(cost);
           savedUsage = result.usage;
-          const failureSeverity = scanSettings?.failureSeverity;
-          if (failureSeverity !== undefined) {
-            attemptPolicyFailed = result.findings.findings.some((finding) =>
-              meetsSeverity(finding, failureSeverity),
-            );
-          }
+          attemptPolicyFailed = failsSeverityPolicy(
+            result.findings,
+            scanSettings?.failureSeverity,
+          );
           if (result.manifest.scan.status !== "completed")
             throw new Error(`Multiscan scan ${result.manifest.scan.status}.`);
         } catch (error) {
@@ -1332,21 +1330,30 @@ async function hasArtifacts(path: string): Promise<boolean> {
   }
 }
 
-async function readCompletedFindings(
+function failsSeverityPolicy(
+  findings: ScanResult["findings"],
+  threshold: ScanSettings["failureSeverity"],
+) {
+  if (threshold === undefined) return;
+  return findings.findings.some((finding) => meetsSeverity(finding, threshold));
+}
+
+async function loadCompletedFindings(
   path: string,
   pluginRoot: string,
   signal?: AbortSignal,
 ) {
   try {
     signal?.throwIfAborted();
-    const contract = await loadContract(path, { pluginRoot, signal });
-    if (contract.manifest.scan.status === "completed")
-      return contract.findings.findings;
+    const { manifest, findings } = await loadContract(path, {
+      pluginRoot,
+      signal,
+    });
+    if (manifest.scan.status === "completed") return findings;
   } catch (error) {
     signal?.throwIfAborted();
     if (error instanceof ContractSchemaError) throw error;
   }
-  return undefined;
 }
 
 function isValidTaskId(id: unknown): id is string {
