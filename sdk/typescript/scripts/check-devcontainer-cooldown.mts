@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import JSON5 from "json5";
 import { parse } from "yaml";
+import { isRecord } from "../src/record.ts";
 import { isMain } from "./is-main.mjs";
 
 const configurationDirectories = [".devcontainer", ".ona"];
@@ -22,11 +23,16 @@ type Lockfile = { features: Record<string, Feature> };
 type PackageVersion = { name: string; created_at?: string };
 type Request = (url: string, init: RequestInit) => Promise<Response>;
 
+function featureMap(config: unknown) {
+  if (!isRecord(config))
+    throw new SyntaxError("expected a configuration object.");
+  const { features = {} } = config;
+  if (!isRecord(features)) throw new SyntaxError("features must be an object.");
+  return features;
+}
+
 export function configuredFeatures(source: string): string[] {
-  const manifest = JSON5.parse(source) as {
-    features?: Record<string, unknown>;
-  };
-  return Object.keys(manifest.features ?? {}).filter(
+  return Object.keys(featureMap(JSON5.parse(source))).filter(
     (name) =>
       !name.startsWith("./") &&
       !name.startsWith("../") &&
@@ -108,25 +114,28 @@ export async function configuredFeatureChanges(
     features: Array<[string, Feature]>;
   }> = [];
   if (days === 0) return changes;
+  async function readConfig<T>(path: string, decode: (source: string) => T) {
+    try {
+      return decode(await readFile(join(root, path), "utf8"));
+    } catch (cause) {
+      if (isRecord(cause) && cause["code"] === "ENOENT")
+        return decode('{"features":{}}');
+      if (cause instanceof SyntaxError)
+        throw new SyntaxError(`${path}: ${cause.message}`, { cause });
+      throw cause;
+    }
+  }
   for (const directory of configurationDirectories) {
     const manifestPath = `${directory}/devcontainer.json`;
     const lockPath = `${directory}/devcontainer-lock.json`;
-    const current: Lockfile = await readFile(join(root, lockPath), "utf8")
-      .then((source) => JSON.parse(source))
-      .catch((error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return { features: {} };
-        throw error;
-      });
-    const source = await readFile(join(root, manifestPath), "utf8").catch(
-      (error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return "{}";
-        throw error;
-      },
-    );
+    const configured = await readConfig(manifestPath, configuredFeatures);
+    const current = await readConfig(lockPath, (source) => ({
+      features: featureMap(JSON.parse(source)) as Lockfile["features"],
+    }));
     const features = featuresToCheck(
       previousLock(lockPath),
       current,
-      configuredFeatures(source),
+      configured,
       changedPaths,
     );
     if (features.length > 0) changes.push({ manifestPath, features });

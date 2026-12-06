@@ -30,6 +30,29 @@ const previous = {
 };
 const current = { features: { [name]: feature } };
 const published = new Date("2026-01-01T12:00:00.000Z");
+test("identifies malformed feature declarations before checking registry pins", async () => {
+  await using root = await scopedTemporaryDirectory("cooldown-");
+  await mkdir(join(root.path, ".devcontainer"));
+  const path = ".devcontainer/devcontainer.json";
+  const lock = ".devcontainer/devcontainer-lock.json";
+  await writeFile(join(root.path, lock), "{");
+  for (const [file, source, diagnostic] of [
+    [path, '{"features": { "feature": {}": {} }}', "JSON5:"],
+    [path, "[]", "expected a configuration object"],
+    [path, '{"features": []}', "features must be an object"],
+    [path, '{"features": null}', "features must be an object"],
+    [lock, "{", ""],
+    [lock, "null", "expected a configuration object"],
+    [lock, '{"features": []}', "features must be an object"],
+  ] as const) {
+    if (file === lock) await writeFile(join(root.path, path), "{}");
+    await writeFile(join(root.path, file), source);
+    await expect(
+      configuredFeatureChanges(root.path, 7, () => previous, [file]),
+    ).rejects.toThrow(`${file}: ${diagnostic}`);
+  }
+});
+
 test("selects a changed Ona pin against its own previous lock and enforces the cooldown boundary", async () => {
   await using root = await scopedTemporaryDirectory("cooldown-");
   for (const dir of [".devcontainer", ".ona"]) {
