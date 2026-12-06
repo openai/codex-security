@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import os
 import shutil
@@ -1882,15 +1881,14 @@ def test_patch_digest_accepts_file_becoming_read_only(tmp_path: Path, monkeypatc
         (b"\xffabc", "�ab", True),
     ],
 )
-def test_patch_preview_utf8_boundary(tmp_path, monkeypatch, patch, expected, truncated):
-    remediation = load_script("workbench_remediation")
-    monkeypatch.setattr(remediation, "PATCH_PREVIEW_BYTES", 3)
+def test_patch_preview_utf8_boundary(tmp_path, workbench_api, patch, expected, truncated):
+    prefix = "x" * (workbench_api["remediation_state"].PATCH_PREVIEW_BYTES - 3)
+    patch = prefix.encode() + patch
+    (tmp_path / "remediation.patch").write_bytes(patch)
     digest = f"sha256:{hashlib.sha256(patch).hexdigest()}"
-    preview, stats = remediation.patch_artifact_preview(
-        tmp_path, "remediation.patch", digest, lambda *_: io.BytesIO(patch)
-    )
+    preview, stats = workbench_api["patch_artifact_preview"](tmp_path, "remediation.patch", digest)
     assert stats["previewTruncated"] is truncated
-    assert preview == expected + ("\n... patch preview truncated ..." if truncated else "")
+    assert preview == prefix + expected + ("\n... patch preview truncated ..." if truncated else "")
 
 
 @pytest.mark.cross_platform
