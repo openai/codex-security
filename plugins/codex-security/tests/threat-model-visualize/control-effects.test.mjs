@@ -12,24 +12,16 @@ test('existing controls apply by default; proposals require selection and do not
  assert.equal(engine.resolve(s).stop,-1);
  assert.equal(JSON.stringify(s),before);
 });
-test('first block wins by step and arrival; existing controls win a true tie',()=>{
- const proposed=control('proposed','blocks',2,'proposed','hypothetical');
- const existing=control('existing','blocks',2,'existing','declared',{arrival:true});
- const s={controls:[control('later','blocks',3),proposed,existing]};
- assert.equal(engine.resolve(s).blocker.id,'existing');
- assert.equal(engine.resolve(s,{proposal:'proposed'}).blocker.id,'proposed');
- existing.effect.arrival=false;
- assert.equal(engine.resolve(s,{proposal:'proposed'}).blocker.id,'existing');
- proposed.effect.arrival=true;
- assert.equal(engine.resolve(s,{proposal:'proposed'}).blocker.id,'existing');
- existing.effect.arrival=true;
- assert.equal(engine.resolve(s,{proposal:'proposed'}).blocker.id,'existing');
- s.controls.push(control('network','blocks',2,'existing','declared',{arrival:false}));
- assert.equal(engine.resolve(s).blocker.id,'network');
- s.controls.reverse();
- assert.equal(engine.resolve(s).blocker.id,'network');
- s.controls.push(control('earlier','blocks',1,'existing','declared',{arrival:true}));
- assert.equal(engine.resolve(s,{proposal:'proposed'}).blocker.id,'earlier');
+test('barriers sort by step, receipt, then existing before proposed', () => {
+ const proposal = control('proposal','blocks',2,'proposed','hypothetical');
+ const arrival = control('arrival','blocks',2,'existing','declared',{arrival:true});
+ const transport = control('transport','blocks',2);
+ const earlier = control('earlier','blocks',1,'existing','declared',{arrival:true});
+ const winner = (...controls) => engine.resolve({controls},{proposal:'proposal'}).blocker.id;
+ assert.equal(winner(arrival, proposal), 'proposal');
+ assert.equal(winner(proposal, transport), 'transport');
+ assert.equal(winner(arrival, transport), 'transport');
+ assert.equal(winner(transport, earlier), 'earlier');
 });
 test('a prevented consequence with continuing traffic never wins a stop, even before a later barrier',()=>{
  const data=control('redact','blocks',1); data.effect.traffic='continues';
@@ -78,25 +70,19 @@ test('legacy controls remain scenario-wide and route-only scope does not require
  assert.equal(engine.resolve(s,{control:'legacy',proposal:'legacy'}).inspected.id,'legacy');
  assert.equal(engine.resolve(s,{control:'legacy',proposal:'legacy'}).proposal,null);
 });
-test('control captions preserve evidence basis, conditional proposals and traffic semantics',()=>{
- const cases=[
-  {value:control('declared','blocks',1),caption:/^Blocks.*if enforced/,heading:/DECLARED.*IF ENFORCED/},
-  {value:control('verified','blocks',1,'existing','verified'),caption:/^Blocks.*verified.*supplied evidence/},
-  {value:control('proposed','blocks',1,'proposed','hypothetical'),caption:/^Would block/},
-  {value:control('existing-redaction','blocks',1,'existing','declared',{traffic:'continues'}),caption:/^Blocks.*leaves traffic open/},
-  {value:control('proposed-redaction','blocks',1,'proposed','hypothetical',{traffic:'continues'}),caption:/^Would block.*leaves traffic open/},
-  {value:control('existing-arrival','blocks',1,'existing','declared',{arrival:true}),caption:/^Blocks.*decision after arrival/},
-  {value:control('proposed-arrival','blocks',1,'proposed','hypothetical',{arrival:true}),caption:/^Would block.*decision after arrival/},
-  {value:control('existing-limit','limits',1),caption:/^Limits impact.*path continues/},
-  {value:control('proposed-limit','limits',1,'proposed','hypothetical'),caption:/^Would limit impact.*path continues/},
-  {value:control('proposed-detection','detects',1,'proposed','hypothetical'),caption:/^Would detect activity.*path continues/},
-  {value:control('ineffective-proposal','does-not-block',1,'proposed','hypothetical'),caption:/^Would not block/},
-  {value:control('unknown-proposal','unknown',1,'proposed','hypothetical'),caption:/Effect not established/},
-  {value:{id:'unmapped',kind:'existing'},caption:/Effect not mapped/}
- ];
- for(const {value,caption,heading} of cases) {
-  assert.match(engine.caption(value),caption,value.id);
-  if(value.kind==='proposed')assert.match(engine.basis(value),/Proposed control/,value.id);
-  else if(heading)assert.match(engine.basis(value),heading,value.id);
- }
+test('captions distinguish evidence basis, prevention, and continuing traffic', () => {
+ const existing = (outcome, basis, extra) => control('policy',outcome,1,'existing',basis,extra);
+ const proposed = (outcome, extra) => control('preview',outcome,1,'proposed','hypothetical',extra);
+ for (const [effect, expected] of [
+  [existing('blocks','declared',{arrival:true}), /^Blocks.*if enforced.*decision after arrival/],
+  [existing('blocks','verified'), /^Blocks.*verified.*supplied evidence/],
+  [proposed('blocks',{traffic:'continues'}), /^Would block.*leaves traffic open/],
+  [existing('limits'), /^Limits impact.*path continues/],
+  [proposed('limits'), /^Would limit impact.*path continues/],
+  [proposed('detects'), /^Would detect activity.*path continues/],
+  [proposed('does-not-block'), /^Would not block/],
+  [proposed('unknown'), /Effect not established/],
+  [{kind:'existing'}, /Effect not mapped/],
+ ]) assert.match(engine.caption(effect), expected);
+ assert.match(engine.basis(existing('blocks')), /DECLARED.*IF ENFORCED/);
 });

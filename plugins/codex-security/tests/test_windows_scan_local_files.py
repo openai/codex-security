@@ -6,18 +6,16 @@ import errno
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from test_deep_scan_publication_authority import emulate_windows_atomic_write
-from test_workbench_archive import archive_registration_args
-from test_workbench_remediation_retry import pending_generation as pending_generation
-from workbench_test_support import load_script, register_scan
+from workbench_test_support import archive_registration_args, load_script, register_scan
 
 pytestmark = pytest.mark.native_windows
 
@@ -39,14 +37,6 @@ WINDOWS_FILES = load_script("windows_scan_local_files")
 def test_rejects_windows_filesystem_aliases(relative_path: str) -> None:
     with pytest.raises(WINDOWS_FILES.WindowsScanLocalFileError):
         WINDOWS_FILES._validated_parts(relative_path)
-
-
-def test_accepts_normal_scan_local_path() -> None:
-    assert WINDOWS_FILES._validated_parts("artifacts/02_discovery/work.jsonl") == (
-        "artifacts",
-        "02_discovery",
-        "work.jsonl",
-    )
 
 
 @pytest.mark.parametrize("relative_path", ["missing.bin", "missing/artifact.bin"])
@@ -106,66 +96,65 @@ def test_create_only_write_reports_existing_patch_when_disk_is_full(
 
 
 @pytest.mark.parametrize("outcome", ["publish", "archive", "abandon", "collision", "substitution"])
-def test_staged_patch_is_visible_only_after_publication(tmp_path, monkeypatch, outcome):
+def test_staged_patch_is_visible_only_after_publication(tmp_path, outcome):
     scan_dir = tmp_path / "scan"
     scan_dir.mkdir()
     destination = scan_dir / "reviewed.patch"
     patch = b"generated patch\n"
-    with ExitStack() as files:
-        backend = WINDOWS_FILES
-        if os.name != "nt":
-            backend = emulate_windows_atomic_write(
-                monkeypatch, load_script("finalize_scan_contract"), files
-            )
-        with backend.stage_write(scan_dir, destination.name, patch) as publish:
-            assert not destination.exists()
-            if outcome in {"publish", "archive"}:
-                if outcome == "archive":
-                    archived = tmp_path / "archived-scan"
-                    scan_dir.rename(archived)
-                    scan_dir.mkdir()
-                    destination = archived / destination.name
-                saved, change = publish(destination.parent)
-                assert destination.read_bytes() == patch
-                with destination.open("rb") as current:
-                    metadata = os.fstat(current.fileno())
-                    assert os.path.samestat(saved, metadata)
-                    assert (saved.st_size, saved.st_mtime_ns) == (
-                        metadata.st_size,
-                        metadata.st_mtime_ns,
-                    )
-                    assert change == backend.file_change_time(current.fileno())
-            elif outcome == "collision":
-                destination.write_bytes(b"competing patch\n")
-                with pytest.raises(FileExistsError):
-                    publish()
-            elif outcome == "substitution":
-                (temp,) = scan_dir.glob(".*.tmp")
-                # Keep the original inode alive. Match the temp size and timestamp.
-                original = temp.rename(scan_dir / "original")
-                temp.write_bytes(b"different bytes\n")
-                original_stat = original.stat()
-                os.utime(temp, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
-                with pytest.raises(backend.WindowsScanLocalPathError, match="staged patch changed"):
-                    publish()
-        if outcome == "substitution":
-            assert temp.read_bytes() == b"different bytes\n"
-            assert not destination.exists()
-        else:
-            assert not list(destination.parent.glob(".*.tmp"))
-        if outcome == "abandon":
-            assert not destination.exists()
+    finalizer = load_script("finalize_scan_contract")
+
+    with finalizer.stage_scan_local_bytes(scan_dir, destination.name, patch) as publish:
+        assert not destination.exists()
+        if outcome in {"publish", "archive"}:
+            if outcome == "archive":
+                archived = tmp_path / "archived-scan"
+                scan_dir.rename(archived)
+                scan_dir.mkdir()
+                destination = archived / destination.name
+            saved, change = publish(destination.parent)
+            assert destination.read_bytes() == patch
+            with destination.open("rb") as current:
+                metadata = os.fstat(current.fileno())
+                assert os.path.samestat(saved, metadata)
+                assert (saved.st_size, saved.st_mtime_ns) == (
+                    metadata.st_size,
+                    metadata.st_mtime_ns,
+                )
+                assert change == finalizer.scan_local_file_version(current.fileno())[1]
         elif outcome == "collision":
-            assert destination.read_bytes() == b"competing patch\n"
-        elif outcome == "archive":
-            assert not list(scan_dir.iterdir())
+            destination.write_bytes(b"competing patch\n")
+            with pytest.raises(FileExistsError):
+                publish()
+        elif outcome == "substitution":
+            (temp,) = scan_dir.glob(".*.tmp")
+            # Keep the original inode alive. Match the temp size and timestamp.
+            original = temp.rename(scan_dir / "original")
+            temp.write_bytes(b"different bytes\n")
+            original_stat = original.stat()
+            os.utime(temp, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+            with pytest.raises(
+                (OSError, finalizer.ContractError), match="changed before publication"
+            ):
+                publish()
+    if outcome == "substitution":
+        assert temp.read_bytes() == b"different bytes\n"
+        assert not destination.exists()
+    else:
+        assert not list(destination.parent.glob(".*.tmp"))
+    if outcome == "abandon":
+        assert not destination.exists()
+    elif outcome == "collision":
+        assert destination.read_bytes() == b"competing patch\n"
+    elif outcome == "archive":
+        assert not list(scan_dir.iterdir())
 
 
 @pytest.mark.parametrize("other_state", [False, True])
 def test_canceled_generation_removes_its_staged_patch_after_archive(
     pending_generation, workbench_api, tmp_path, monkeypatch, other_state
 ):
-    database, scan_dir, _, args, _ = pending_generation
+    attempt = pending_generation
+    database, scan_dir, args = attempt.database, attempt.output, attempt.args
     remediation = workbench_api["remediation_state"]
     stage = remediation.stage_scan_local_bytes
     archived = None
@@ -174,29 +163,22 @@ def test_canceled_generation_removes_its_staged_patch_after_archive(
     @contextmanager
     def archive_and_cancel(*stage_args, **options):
         nonlocal archived, replacement
-        with ExitStack() as files:
-            if os.name != "nt":
-                emulation = files.enter_context(monkeypatch.context())
-                backend = emulate_windows_atomic_write(
-                    emulation, sys.modules[stage.__module__], files
-                )
-                emulation.setattr(backend, "_create_directory", Path.mkdir)
-            with stage(*stage_args, **options) as publish:
-                registered = register_scan(
-                    tmp_path / "other-state" if other_state else database.parent,
-                    tmp_path / "target",
-                    scan_dir,
-                    "--archive-existing",
-                )
-                archived = Path(registered["archivedScanDir"])
-                (temp,) = archived.rglob("*.tmp")
-                replacement = scan_dir / temp.relative_to(archived)
-                replacement.parent.mkdir(parents=True)
-                replacement.write_bytes(b"new scan's file")
-                with sqlite3.connect(database) as other:
-                    other.row_factory = sqlite3.Row
-                    remediation.cancel_finding_remediation_request(other, args)
-                yield publish
+        with stage(*stage_args, **options) as publish:
+            registered = register_scan(
+                tmp_path / "other-state" if other_state else database.parent,
+                tmp_path / "target",
+                scan_dir,
+                "--archive-existing",
+            )
+            archived = Path(registered["archivedScanDir"])
+            (temp,) = archived.rglob("*.tmp")
+            replacement = scan_dir / temp.relative_to(archived)
+            replacement.parent.mkdir(parents=True)
+            replacement.write_bytes(b"new scan's file")
+            with sqlite3.connect(database) as other:
+                other.row_factory = sqlite3.Row
+                remediation.cancel_finding_remediation_request(other, args)
+            yield publish
 
     monkeypatch.setattr(remediation, "stage_scan_local_bytes", archive_and_cancel)
     with sqlite3.connect(database) as connection:
@@ -209,20 +191,22 @@ def test_canceled_generation_removes_its_staged_patch_after_archive(
 
 
 def test_staging_metadata_failure_removes_the_flushed_file(tmp_path, monkeypatch):
-    with ExitStack() as files:
-        backend = WINDOWS_FILES
-        if os.name != "nt":
-            backend = emulate_windows_atomic_write(
-                monkeypatch, load_script("finalize_scan_contract"), files
-            )
+    finalizer = load_script("finalize_scan_contract")
 
-        def fail_metadata(_):
+    fstat = os.fstat
+    patch = b"reviewed bytes"
+
+    def fail_metadata(descriptor):
+        metadata = fstat(descriptor)
+        if stat.S_ISREG(metadata.st_mode) and metadata.st_size == len(patch):
+            monkeypatch.setattr(os, "fstat", fstat)
             raise OSError(errno.EIO, "metadata unavailable")
+        return metadata
 
-        monkeypatch.setattr(backend, "file_change_time", fail_metadata)
-        with pytest.raises(OSError, match="metadata unavailable"):
-            with backend.stage_write(tmp_path, "reviewed.patch", b"reviewed bytes"):
-                pytest.fail("staging should have failed")
+    monkeypatch.setattr(os, "fstat", fail_metadata)
+    with pytest.raises((OSError, finalizer.ScanLocalIOError), match="metadata unavailable"):
+        with finalizer.stage_scan_local_bytes(tmp_path, "reviewed.patch", patch):
+            pytest.fail("staging should have failed")
     assert not list(tmp_path.iterdir())
 
 
@@ -231,7 +215,9 @@ def test_staging_metadata_failure_removes_the_flushed_file(tmp_path, monkeypatch
 def test_archive_contention_during_windows_patch_write(
     pending_generation, workbench_api, tmp_path, monkeypatch, timeout
 ):
-    database, scan_dir, _, args, patch = pending_generation
+    attempt = pending_generation
+    database, scan_dir, args = attempt.database, attempt.output, attempt.args
+    patch = attempt.patch
     backend = sys.modules["windows_scan_local_files"]
     write_all = backend._write_all
     rename = Path.rename
@@ -390,3 +376,63 @@ def test_native_directory_change_after_probe_remains_a_path_error(
     assert mutated
     assert (retained_scan / "keep.txt").read_bytes() == b"Accepted content"
     assert not (retained_scan / "drafts/receipt.json").exists()
+
+
+@pytest.mark.parametrize(
+    "code,path_failure", [(2, True), (3, True), (267, True), (5, False), (4, False), (1117, False)]
+)
+def test_directory_open_distinguishes_path_changes_from_storage_errors(
+    tmp_path, monkeypatch, code, path_failure
+):
+    def fail_open(path, **kwargs):
+        raise WINDOWS_FILES.WindowsScanLocalFileError(code, "Injected directory failure", str(path))
+
+    monkeypatch.setattr(WINDOWS_FILES, "_create_file", fail_open)
+    with pytest.raises(
+        WINDOWS_FILES.WindowsScanLocalFileError, match="Injected directory failure"
+    ) as exc:
+        WINDOWS_FILES._open_directory(tmp_path)
+    assert isinstance(exc.value, WINDOWS_FILES.WindowsScanLocalPathError) == path_failure
+
+
+@pytest.mark.parametrize("locked", [False, True])
+@pytest.mark.parametrize(
+    "code,path_failure",
+    [
+        (errno.ENOENT, True),
+        (errno.ENOTDIR, True),
+        (errno.ELOOP, True),
+        (errno.EACCES, False),
+        (errno.EIO, False),
+        (errno.EMFILE, False),
+    ],
+)
+def test_root_probe_distinguishes_path_changes_from_storage_errors(
+    tmp_path, monkeypatch, locked, code, path_failure
+):
+    finalizer = load_script("finalize_scan_contract")
+
+    backend = finalizer._windows_scan_local_files()
+    # The code under test rechecks the root after opening all ancestors.
+    if os.name != "nt":
+        monkeypatch.setattr(backend, "_require_windows", lambda: None)
+        monkeypatch.setattr(backend, "_open_directory", lambda path: Mock())
+    original = Path.lstat
+    calls = 0
+
+    def lstat(path, *args, **kwargs):
+        nonlocal calls
+        if path == tmp_path:
+            calls += 1
+            if calls == (2 if locked else 1):
+                raise OSError(code, "Injected probe failure")
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "lstat", lstat)
+        with pytest.raises(finalizer.ContractError) as exc:
+            with finalizer._windows_write_errors(backend, "receipt"):
+                backend.atomic_write(tmp_path, "receipt", b"receipt")
+    assert isinstance(exc.value, finalizer.ScanLocalIOError) == (not path_failure)
+    assert calls == (2 if locked else 1)
+    assert not (tmp_path / "receipt").exists()

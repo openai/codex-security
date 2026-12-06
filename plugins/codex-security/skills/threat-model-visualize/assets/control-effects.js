@@ -8,7 +8,6 @@ const ControlEffects = (() => {
     const applicable = (scenario?.controls || []).filter(c =>
       (!c.sourceIds || c.sourceIds.includes(source)) &&
       (!c.routeIds || c.routeIds.includes(route)));
-    if (!applicable.some(c => c.id === control)) control = null;
     if (!applicable.some(c => c.id === proposal && c.kind === 'proposed')) proposal = null;
     const inspected = applicable.find(c => c.id === control) || null;
     const controls = applicable.filter(c => c.effect && (c.kind === 'existing' || c.id === proposal));
