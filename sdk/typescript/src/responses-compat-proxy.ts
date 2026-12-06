@@ -1,8 +1,5 @@
-import { createHash, randomUUID } from "node:crypto";
-import { createServer } from "node:http";
-import { once } from "node:events";
-import { json } from "node:stream/consumers";
-import { pipeline } from "node:stream/promises";
+import { createHash } from "node:crypto";
+import { startProviderTransport } from "./provider-transport.js";
 import { asRecord, isRecord } from "./record.js";
 import { errorMessage } from "./errors.js";
 
@@ -181,29 +178,6 @@ export function responsesCompatRequest(request: Item) {
   return { body, output };
 }
 
-/** Read complete SSE frames, including CR, LF, or CRLF split across chunks. */
-async function* compatFrames(body: ReadableStream<Uint8Array>) {
-  let buffer = "";
-  const decoder = new TextDecoder();
-  for await (const chunk of body) {
-    buffer += decoder.decode(chunk, { stream: true });
-    let boundary: RegExpExecArray | null;
-    // A CRLF is one line ending, even when its bytes arrive separately.
-    while ((boundary = /(?:\r\n|\r(?!\n)|\n){2}/.exec(buffer)) !== null) {
-      const frame = buffer.slice(0, boundary.index);
-      buffer = buffer.slice(boundary.index + boundary[0].length);
-      const data = frame
-        .split(/\r\n|\r|\n/)
-        .filter((line) => line === "data" || line.startsWith("data:"))
-        .map((line) => line.slice(5).replace(/^ /, ""))
-        .join("\n");
-      if (data) yield data;
-    }
-  }
-  if ((buffer + decoder.decode()).trim())
-    throw new Error("Incomplete xAI stream.");
-}
-
 type RestoreTool = ReturnType<typeof responsesCompatRequest>["output"];
 
 function unfinished({ status }: Item) {
@@ -223,11 +197,11 @@ function restoreOutput(response: unknown, restore: RestoreTool) {
 }
 
 async function* translateEvents(
-  body: ReadableStream<Uint8Array>,
+  frames: AsyncIterable<string>,
   restore: RestoreTool,
 ) {
   try {
-    for await (const data of compatFrames(body)) {
+    for await (const data of frames) {
       if (data === "[DONE]") return;
       const event: unknown = JSON.parse(data);
       if (!isRecord(event)) throw new Error("Invalid xAI event.");
@@ -249,32 +223,11 @@ async function* translateEvents(
   }
 }
 
-const connectionHeaders = [
-  "connection",
-  "keep-alive",
-  "proxy-authenticate",
-  "proxy-authorization",
-  "te",
-  "trailer",
-  "transfer-encoding",
-  "upgrade",
-  // Fetch calculates these for the translated request or decoded response body.
-  "host",
-  "content-length",
-  "content-encoding",
-  "accept-encoding",
-];
-
-function forwardedHeaders(source: Headers): Headers {
-  const result = new Headers(source);
-  for (const name of (source.get("connection") ?? "").split(","))
-    if (name.trim()) result.delete(name.trim());
-  for (const name of connectionHeaders) result.delete(name);
-  return result;
-}
-
 /** Rewrite only the selected private provider for the lifetime of its profile. */
-export async function routeXaiProvider(definition: unknown) {
+export async function routeXaiProvider(
+  definition: unknown,
+  environment?: NodeJS.ProcessEnv,
+) {
   if (!isRecord(definition)) return;
   const { base_url, wire_api, supports_websockets } = definition;
   const upstream = "https://api.x.ai/v1";
@@ -284,82 +237,26 @@ export async function routeXaiProvider(definition: unknown) {
     supports_websockets === true
   )
     return;
-  const proxy = await startResponsesCompatProxy(upstream);
+  const proxy = await startResponsesCompatProxy(upstream, environment);
   definition["base_url"] = proxy.baseUrl;
   return proxy;
 }
 
-export async function startResponsesCompatProxy(upstream: string) {
-  const upstreamUrl = new URL(upstream);
-  upstreamUrl.pathname = upstreamUrl.pathname.replace(/\/$/, "") + "/responses";
-  const path = `/${randomUUID()}/v1`;
-  const server = createServer(async (request, response) => {
-    const controller = new AbortController();
-    response.on("close", () => controller.abort());
-    let errorStatus = 400;
-    try {
-      const url = new URL(request.url ?? "/", "http://localhost");
-      if (request.method !== "POST" || url.pathname !== path + "/responses") {
-        response.writeHead(404).end();
-        return;
-      }
-      const parsed = await json(request);
-      if (!isRecord(parsed))
-        throw new Error("Expected a JSON Responses request.");
-      const { body, output } = responsesCompatRequest(parsed);
-      const headers = new Headers();
-      for (const [name, value] of Object.entries(request.headers))
-        if (value !== undefined)
-          headers.set(name, Array.isArray(value) ? value.join(", ") : value);
-      const target = new URL(upstreamUrl.href);
-      for (const [name, value] of url.searchParams)
-        target.searchParams.append(name, value);
-      errorStatus = 502;
-      const result = await fetch(target, {
-        method: "POST",
-        headers: forwardedHeaders(headers),
-        body: JSON.stringify(body),
-        signal: controller.signal,
-        // A redirect can otherwise replay scan prompts and provider credentials.
-        redirect: "error",
-      });
-      const forwarded = Object.fromEntries(forwardedHeaders(result.headers));
-      if (!result.ok) {
-        response.writeHead(result.status, forwarded).end(await result.text());
-      } else if (
-        result.body &&
-        /^text\/event-stream(?:\s*;|$)/i.test(forwarded["content-type"] ?? "")
-      ) {
-        response.writeHead(result.status, forwarded);
-        await pipeline(translateEvents(result.body, output), response);
-      } else {
-        const payload = restoreOutput(await result.json(), output);
-        forwarded["content-type"] = "application/json";
-        response
-          .writeHead(result.status, forwarded)
-          .end(JSON.stringify(payload));
-      }
-    } catch (error) {
-      if (response.destroyed) return;
-      if (response.headersSent) response.destroy();
-      else
-        response
-          .writeHead(errorStatus, { "content-type": "application/json" })
-          .end(JSON.stringify({ error: { message: errorMessage(error) } }));
-    }
-  });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  if (address === null || typeof address === "string")
-    throw new Error("Responses compat proxy did not bind a TCP port.");
-  let closing: Promise<void> | undefined;
-  return {
-    baseUrl: `http://127.0.0.1:${address.port}${path}`,
-    close() {
-      closing ??= server[Symbol.asyncDispose]();
-      server.closeAllConnections();
-      return closing;
+export function startResponsesCompatProxy(
+  upstream: string,
+  environment: NodeJS.ProcessEnv = process.env,
+) {
+  return startProviderTransport(
+    upstream,
+    "/responses",
+    (request) => {
+      const { body, output } = responsesCompatRequest(request);
+      return {
+        body,
+        response: (value) => restoreOutput(value, output),
+        events: (frames) => translateEvents(frames, output),
+      };
     },
-  };
+    environment,
+  );
 }

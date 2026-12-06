@@ -351,6 +351,8 @@ accepts functions and web search. For direct HTTP requests to
 Codex and its discovery workers. It translates declarations to functions,
 restores tool calls, and replays plaintext subagent messages as assistant text
 with the sender and recipient. It rejects encrypted subagent messages.
+The adapter uses the scan’s HTTP(S) proxy and bypass settings for upstream
+requests and keeps the local connection on loopback.
 
 Set `XAI_API_KEY` in your environment. Try the command in a repository you
 can share with xAI. Standard and resumed Deep scans have been tested with

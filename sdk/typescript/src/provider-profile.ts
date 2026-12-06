@@ -46,7 +46,7 @@ export function profileProxyExclusions(
   const lower = environmentEntry(environment, "no_proxy");
   const exclude = (value?: string) => {
     if (!value) return "127.0.0.1";
-    if (value.split(",").includes("127.0.0.1")) return value;
+    if (value === "*" || value.split(",").includes("127.0.0.1")) return value;
     return `${value},127.0.0.1`;
   };
   return {
@@ -119,6 +119,7 @@ export async function createProviderProfile(
   config: JsonObject,
   options: {
     replay?: boolean;
+    environment?: ProcessEnvironment;
   } = {},
 ): Promise<ProviderProfile> {
   const name = `codex_security_${randomUUID()}`;
@@ -141,6 +142,7 @@ export async function createProviderProfile(
   const definitions = isRecord(model_providers) ? model_providers : {};
   const adapter = await routeXaiProvider(
     typeof selected === "string" ? definitions[selected] : undefined,
+    options.environment,
   );
   try {
     await writeCodexConfig(path, { model_providers: definitions });
