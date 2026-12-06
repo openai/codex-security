@@ -94,8 +94,9 @@ export async function loadSealedContract(
   scanDirectory: string;
   fileDigests: ReadonlyMap<string, string>;
 }> {
-  const purpose = options.profile ?? "sdk";
-  const profile = purpose === "sdk" ? "sdk" : "tracking";
+  const operation = options.profile ?? "sdk";
+  // Tracking and threat model lookup share the historical Python validation rules.
+  const profile = operation === "sdk" ? "sdk" : "tracking";
   const validators = await loadContractValidators(
     options.pluginRoot ??
       dirname(
@@ -240,12 +241,12 @@ export async function loadSealedContract(
       fileDigests,
       options.signal,
     );
+    if (operation === "tracking")
+      await checkScanFile(scanRoot, "report.md", "report.md", options.signal);
     const threatModelPath =
-      purpose === "threat-model"
+      operation === "threat-model"
         ? await currentThreatModelPath(scanRoot, manifest.scan, options.signal)
         : null;
-    if (purpose === "tracking")
-      await checkScanFile(scanRoot, "report.md", "report.md", options.signal);
     await verifyScanRoot(scanRoot, options.signal);
     return {
       contract: { mode, manifest, findings, review },
