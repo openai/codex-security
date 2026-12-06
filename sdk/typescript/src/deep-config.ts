@@ -67,10 +67,9 @@ export async function executableSourceRoots(
   path: string,
   signal?: AbortSignal,
 ): Promise<string[]> {
-  const directory = dirname(path);
   return [
-    directory,
-    await canonicalConfigPath(directory),
+    path,
+    await canonicalConfigPath(path),
     ...(await gitProtectionRoots(path, signal)),
   ];
 }

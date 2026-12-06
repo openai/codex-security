@@ -1409,7 +1409,7 @@ test.skipIf(process.platform !== "win32")(
     const savedScanDir = join(state, "RÉSUMÉ");
     const inputRoot = join(state, "model-inputs");
     await mkdir(scanDir);
-    await mkdir(inputRoot);
+    await mkdir(join(inputRoot, ".git"), { recursive: true });
     const database = new Database(join(state, "workbench.sqlite3"), {
       create: true,
     });
