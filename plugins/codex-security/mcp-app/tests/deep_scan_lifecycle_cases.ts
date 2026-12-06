@@ -1,7 +1,6 @@
 import type { TestContext } from "node:test";
 import {
   coordinatorFixture,
-  createCoordinator,
   startCoordinator,
   DeepScanCoordinatorRegistry,
   FakeExecutor,
@@ -54,10 +53,10 @@ export async function testDeepScanLifecycle(context: TestContext) {
     const { fixture, store } = await coordinatorFixture(config);
     const checkFreshTarget = t.mock.fn(async () => {});
     const executor = new FakeExecutor();
-    const coordinator = createCoordinator(fixture, store, executor, {
+    const coordinator = startCoordinator(fixture, store, executor, {
       checkFreshTarget,
+      initialRequest: AbortSignal.abort(refusal),
     });
-    coordinator.start(AbortSignal.abort(refusal));
     const result = await coordinator.settled();
     assert.equal(result.status, "failed");
     assert.equal(result.error, refusal);
@@ -84,8 +83,9 @@ export async function testDeepScanLifecycle(context: TestContext) {
         discoveryCandidateId: "saved-candidate",
       });
       const request = new AbortController();
-      const coordinator = createCoordinator(fixture, store, executor);
-      coordinator.start(parent ? request.signal : undefined);
+      const coordinator = startCoordinator(fixture, store, executor, {
+        initialRequest: parent ? request.signal : undefined,
+      });
       await store.iterationCommitted.promise;
       request.abort(reason);
       await assert.rejects(coordinator.wait(request.signal), {
@@ -112,18 +112,13 @@ export async function testDeepScanLifecycle(context: TestContext) {
         if (during === "lost-response") throw new Error("Finish response lost");
         return committed;
       };
-      const coordinator = createCoordinator(
-        fixture,
-        store,
-        new FakeExecutor(),
-        {
-          threadId: "fixture-owner",
-          onComplete: () =>
-            during === "publication" ? gate.pause() : Promise.resolve(),
-        },
-      );
       const caller = new AbortController();
-      coordinator.start(caller.signal);
+      const coordinator = startCoordinator(fixture, store, new FakeExecutor(), {
+        threadId: "fixture-owner",
+        initialRequest: caller.signal,
+        onComplete: () =>
+          during === "publication" ? gate.pause() : Promise.resolve(),
+      });
       const waiter = coordinator.wait(caller.signal);
       await gate.entered;
       // Queue publication's continuation, then cancel before it can start finish.

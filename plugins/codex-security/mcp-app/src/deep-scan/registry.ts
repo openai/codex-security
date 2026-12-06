@@ -22,10 +22,7 @@ export class DeepScanCoordinatorRegistry {
     return this.coordinators.get(scanId);
   }
 
-  start(
-    options: CoordinatorOptions,
-    initialRequest?: AbortSignal,
-  ): DeepScanCoordinator {
+  start(options: CoordinatorOptions): DeepScanCoordinator {
     const existing = this.coordinators.get(options.run.scanId);
     if (existing) return existing;
     if (this.closed) throw new Error("Deep Scan coordinator host has closed.");
@@ -56,7 +53,7 @@ export class DeepScanCoordinatorRegistry {
     };
     void coordinator.settled().then(removeCoordinator, removeCoordinator);
     options.onStart?.(coordinator);
-    coordinator.start(initialRequest);
+    coordinator.start();
     return coordinator;
   }
 
@@ -175,7 +172,12 @@ export class DeepScanRemoteCoordinator {
             }
           }
           if (claim?.acquired) {
-            const coordinator = registry.start({ ...options, run: claim.run });
+            // A lease takeover continues an existing scan on behalf of an observer.
+            const coordinator = registry.start({
+              ...options,
+              run: claim.run,
+              initialRequest: undefined,
+            });
             return deadline === undefined
               ? await coordinator.wait(signal)
               : await coordinator.wait(
@@ -198,9 +200,7 @@ export class DeepScanRemoteCoordinator {
 }
 
 export async function startOrJoinDeepScanCoordinator(
-  input: ConstructorParameters<typeof DeepScanRemoteCoordinator>[0] & {
-    initialRequest?: AbortSignal;
-  },
+  input: ConstructorParameters<typeof DeepScanRemoteCoordinator>[0],
 ): Promise<{
   coordinator: DeepScanCoordinator | DeepScanRemoteCoordinator;
   joined: boolean;
@@ -229,10 +229,7 @@ export async function startOrJoinDeepScanCoordinator(
     };
   }
   return {
-    coordinator: input.registry.start(
-      { ...input.options, run: claim.run },
-      input.initialRequest,
-    ),
+    coordinator: input.registry.start({ ...input.options, run: claim.run }),
     joined: false,
   };
 }

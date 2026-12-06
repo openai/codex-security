@@ -73,6 +73,7 @@ export interface ParentScanState {
 }
 
 export interface CoordinatorOptions {
+  initialRequest?: AbortSignal;
   run: DeepScanRunState;
   store: DeepScanStore;
   executor: CodexWorkerExecutor;
@@ -172,19 +173,17 @@ export class DeepScanCoordinator {
     this.terminalResult = Promise.withResolvers<DeepScanRunState>();
   }
 
-  start(initialRequest?: AbortSignal): void {
+  start(): void {
     if (this.started) return;
     this.started = true;
+    const { initialRequest } = this.options;
     const onAbort = () => {
       if (this.terminal) return;
       // The MCP SDK stringifies the reason, prefixing an Error with "Error: ".
-      const reason = initialRequest?.reason;
-      const message =
-        reason instanceof Error
-          ? reason.message
-          : typeof reason === "string"
-            ? reason.replace(/^Error: /, "")
-            : undefined;
+      let message: unknown = initialRequest?.reason;
+      if (message instanceof Error) message = message.message;
+      else if (typeof message === "string")
+        message = message.replace(/^Error: /, "");
       if (!isNativePolicyRefusal(message)) return;
       this.abortController.abort(new DeepScanNonRetryableError(message));
       this.publicationAbortController.abort(message);
