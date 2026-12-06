@@ -46,9 +46,11 @@ export const HUGGINGFACE_CODEX_PROVIDER = {
 
 /** A named native gateway owns its endpoint, credentials and wire protocol. */
 export function usesHuggingFaceRouter(definition: unknown): boolean {
-  if (!isObject(definition) || definition["base_url"] === undefined)
-    return true;
+  if (!isObject(definition)) return true;
   const url = definition["base_url"];
+  // A native provider requires a name, but its URL can be implicit. Preserve
+  // that destination. Unnamed overrides can extend the hosted preset.
+  if (url === undefined) return definition["name"] === undefined;
   return (
     typeof url === "string" &&
     URL.parse(url)?.href.replace(/\/$/u, "") ===

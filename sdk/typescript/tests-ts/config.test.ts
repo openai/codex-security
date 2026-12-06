@@ -1376,25 +1376,27 @@ test("HF defaults disable hosted search without overriding explicit settings", a
   });
 });
 
-test("native Hugging Face gateways keep their declared authentication", async () => {
-  const base_url = "https://custom.example.test/v1";
-  for (const key of [undefined, "HF_TOKEN", "CUSTOM_TOKEN"]) {
-    const provider: JsonObject = {
-      name: "Custom gateway",
-      base_url,
-      wire_api: "responses",
-    };
-    if (key) provider["env_key"] = key;
-    const config = await mergedCodexConfig({
-      codexOverrides: {
-        model_provider: "huggingface",
-        model_providers: { huggingface: provider },
-      },
-    });
-    expect(config["model_providers"]).toEqual({ huggingface: provider });
-    expect(scanProviderEnvKey(config)).toBe(key);
-  }
-});
+test.each(["https://custom.example.test/v1", undefined])(
+  "native Hugging Face gateways keep their declared authentication with endpoint %s",
+  async (url) => {
+    for (const key of [undefined, "HF_TOKEN", "CUSTOM_TOKEN"]) {
+      const provider: JsonObject = {
+        name: "Custom gateway",
+        wire_api: "responses",
+      };
+      if (url !== undefined) provider["base_url"] = url;
+      if (key !== undefined) provider["env_key"] = key;
+      const config = await mergedCodexConfig({
+        codexOverrides: {
+          model_provider: "huggingface",
+          model_providers: { huggingface: provider },
+        },
+      });
+      expect(config["model_providers"]).toEqual({ huggingface: provider });
+      expect(scanProviderEnvKey(config)).toBe(key);
+    }
+  },
+);
 
 test.each([
   "model_providers.huggingface.base_url",

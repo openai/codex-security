@@ -417,6 +417,9 @@ The SDK accepts `codexOverrides: { model_provider: "huggingface", model:
 "zai-org/GLM-5.3:novita" }`. Existing native provider overrides, including
 `env_key`, `base_url`, and `http_headers`, still apply. For organization
 billing, set `model_providers.huggingface.http_headers` with `X-HF-Bill-To`.
+A provider table with a `name` and no `base_url` uses Codex's native default
+endpoint. To name the hosted router, set `base_url = "https://router.huggingface.co/v1"`
+in that table.
 A custom gateway can authenticate through a static or environment-backed header.
 The implicit `HF_TOKEN` applies only to the hosted router. To send that token
 to a custom gateway, set `env_key = "HF_TOKEN"` in its provider table.
