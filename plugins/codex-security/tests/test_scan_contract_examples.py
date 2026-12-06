@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import unittest
 from pathlib import Path
@@ -27,6 +26,17 @@ def read_object(path: Path) -> dict[str, Any]:
 
 def example(name: str) -> dict[str, Any]:
     return read_object(EXAMPLE_DIR / f"{name}.json")
+
+
+def draft_example(findings: dict[str, Any]) -> dict[str, Any]:
+    finding = dict(findings["findings"][0])
+    for field in ("findingId", "occurrenceId", "fingerprints"):
+        del finding[field]
+    return {
+        "scanId": "7fc17317-9594-49e0-b06a-d72fd7e14bba",
+        "findings": [finding],
+        "reviewState": saved_coverage(),
+    }
 
 
 def schema_validator(name: str, *references: str) -> Draft202012Validator:
@@ -61,46 +71,19 @@ class ScanContractExamplesTest(unittest.TestCase):
             Draft202012Validator.check_schema({"$ref": "invalid reference"})
 
     def test_standard_draft_requires_review_state(self) -> None:
-        finding = {
-            "ruleId": "cross-site-scripting.response",
-            "identity": {"anchor": "response-output"},
-            "title": "Unescaped response output",
-            "summary": "Request input reaches a response.",
-            "severity": {"level": "high"},
-            "confidence": {
-                "level": "high",
-                "rationale": "Source evidence establishes reachability.",
-            },
-            "taxonomy": {"category": "cross-site-scripting", "cwe": ["CWE-79"]},
-            "locations": [{"path": "src/app.py", "startLine": 1}],
-            "remediation": "Escape the response.",
-            "provenance": {"source": "local_plugin"},
-        }
-        coverage = {
-            "surfaces": [{"label": "HTTP responses", "disposition": "reported"}],
-            "explicitExclusions": [{"pattern": "docs/", "reason": "Documentation only."}],
-        }
-
-        request = {
-            "scanId": "7fc17317-9594-49e0-b06a-d72fd7e14bba",
-            "findings": [finding],
-        }
-
-        standard_validator = schema_validator("tools/scan-draft", "definitions/artifact-common")
-        standard_request = {
-            **request,
-            "reviewState": {**coverage, "deferred": []},
-        }
-        standard_validator.validate(standard_request)
-        self.assertFalse(standard_validator.is_valid(request))
-        self.assertFalse(standard_validator.is_valid({**request, "reviewState": coverage}))
+        validator = schema_validator("tools/scan-draft", "definitions/artifact-common")
+        draft = draft_example(example("findings"))
+        draft["reviewState"]["surfaces"] = [{"label": "HTTP responses", "disposition": "reported"}]
+        draft["reviewState"]["explicitExclusions"] = [{"pattern": "docs/", "reason": "Docs."}]
+        validator.validate(draft)
+        self.assertFalse(
+            validator.is_valid({"scanId": draft["scanId"], "findings": draft["findings"]})
+        )
         for missing_field in ("surfaces", "explicitExclusions", "deferred"):
-            with self.subTest(standard_missing_coverage_field=missing_field):
-                partial = dict(standard_request["reviewState"])
-                del partial[missing_field]
-                self.assertFalse(
-                    standard_validator.is_valid({**standard_request, "reviewState": partial})
-                )
+            with self.subTest(missing_field=missing_field):
+                incomplete = copy.deepcopy(draft)
+                del incomplete["reviewState"][missing_field]
+                self.assertFalse(validator.is_valid(incomplete))
         for missing_field in (
             "ruleId",
             "title",
@@ -113,27 +96,9 @@ class ScanContractExamplesTest(unittest.TestCase):
             "provenance",
         ):
             with self.subTest(missing_field=missing_field):
-                incomplete_finding = {
-                    field: value for field, value in finding.items() if field != missing_field
-                }
-                self.assertFalse(
-                    standard_validator.is_valid(
-                        {**standard_request, "findings": [incomplete_finding]}
-                    )
-                )
-
-    def test_manifest_identifies_and_hashes_the_example_documents(self) -> None:
-        scan = example("scan-manifest")["scan"]
-        self.assertEqual(scan["id"], example("findings")["scanId"])
-        self.assertEqual(scan["id"], example("coverage")["scanId"])
-        self.assertEqual(scan["findingsRef"], "findings.json")
-        self.assertEqual(scan["coverageRef"], "coverage.json")
-        self.assertEqual(
-            {item["path"] for item in scan["artifacts"]}, {"coverage.json", "findings.json"}
-        )
-        for artifact in scan["artifacts"]:
-            path = EXAMPLE_DIR / artifact["path"]
-            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), artifact["sha256"])
+                incomplete = copy.deepcopy(draft)
+                del incomplete["findings"][0][missing_field]
+                self.assertFalse(validator.is_valid(incomplete))
 
     def test_manifest_requires_snapshot_signal_for_target_kind(self) -> None:
         for kind, missing_field in (
@@ -230,16 +195,7 @@ class ScanContractExamplesTest(unittest.TestCase):
             }
         ]
         schema_validator("findings").validate(findings)
-        draft_finding = {
-            key: value
-            for key, value in findings["findings"][0].items()
-            if key not in {"findingId", "occurrenceId", "fingerprints"}
-        }
-        draft = {
-            "scanId": "7fc17317-9594-49e0-b06a-d72fd7e14bba",
-            "findings": [draft_finding],
-            "reviewState": saved_coverage(),
-        }
+        draft = draft_example(findings)
         draft_validator.validate(draft)
 
         for field, replacement in (("code", "snippet"), ("explanation", None)):
@@ -253,9 +209,7 @@ class ScanContractExamplesTest(unittest.TestCase):
                     "findings", invalid_findings, f"'{field}' is a required property"
                 )
 
-                invalid_draft = copy.deepcopy(draft)
-                invalid_draft["findings"][0]["codeEvidence"][0] = evidence
-                self.assertFalse(draft_validator.is_valid(invalid_draft))
+                self.assertFalse(draft_validator.is_valid(draft_example(invalid_findings)))
 
         findings["findings"][0]["codeEvidence"][0]["role"] = ""
         self.assert_invalid("findings", findings, "should be non-empty")

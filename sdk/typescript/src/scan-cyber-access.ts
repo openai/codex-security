@@ -1,4 +1,3 @@
-import { rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
@@ -36,6 +35,7 @@ import {
 } from "./provider-profile.js";
 import { asRecord, isRecord } from "./record.js";
 import {
+  cleanupSdkDirectory,
   expandHome,
   prepareOutputDir,
   runCodexCommand,
@@ -286,6 +286,7 @@ export async function resolveScanCyberAccessProgram({
   )
     return undefined;
 
+  signal.throwIfAborted();
   const apiKey = environmentEntry(environment, "CODEX_API_KEY");
   const launch = await nativeCodexLaunch(
     resolveBundledCodexExecutable(),
@@ -425,6 +426,6 @@ export async function resolveScanCyberAccessProgram({
     signal.throwIfAborted();
     throw error;
   } finally {
-    await rm(scratch, { recursive: true, force: true });
+    await cleanupSdkDirectory(scratch);
   }
 }
