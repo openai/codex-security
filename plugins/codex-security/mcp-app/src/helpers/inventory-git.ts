@@ -1169,58 +1169,52 @@ export class GitTreeLookupError extends Error {}
 /** Include supporting files at the selected head, while retaining the base for deletions. */
 export async function diffSourceLookup(repo: string, selection: DiffSelection) {
   const local = selection.mode === "local-patch";
-  const entries = new Map(
-    (await changedPaths(repo, selection)).map(({ path, blob }) => [
-      path,
-      { path, blob },
-    ]),
+  const blobs = new Map(
+    (await changedPaths(repo, selection)).map(({ path, blob }) => [path, blob]),
   );
-  async function includeTree(path?: string) {
-    const args =
-      path === undefined
-        ? ["-r", "-t", selection.head]
-        : [selection.head, "--", path];
-    let tree: Buffer;
+  async function includeTree(args: string[]) {
     try {
-      tree = requireSuccess(await git(repo, ["ls-tree", "-z", ...args]));
+      const tree = requireSuccess(await git(repo, ["ls-tree", "-z", ...args]));
+      for (const row of paths(tree)) {
+        const name = row.slice(row.indexOf("\t") + 1);
+        if (!blobs.has(name))
+          blobs.set(
+            name,
+            row.startsWith("100") ? `${selection.head}:${name}` : undefined,
+          );
+      }
     } catch (error) {
       throw new GitTreeLookupError((error as Error).message, { cause: error });
-    }
-    for (const row of paths(tree)) {
-      const name = row.slice(row.indexOf("\t") + 1);
-      if (!entries.has(name))
-        entries.set(name, {
-          path: name,
-          blob: row.startsWith("100") ? `${selection.head}:${name}` : undefined,
-        });
     }
   }
 
   const aliases = new Map<string, string | null>();
   if (windows) {
-    if (!local) await includeTree();
-    for (const path of entries.keys()) {
+    if (!local) await includeTree(["-r", "-t", selection.head]);
+    for (const path of blobs.keys()) {
       const key = path.toLowerCase();
       aliases.set(key, aliases.has(key) ? null : path);
     }
   }
   return async (raw: string) => {
     const path = posix.normalize(raw).replace(/\/$/u, "");
-    if (!local && !windows && !entries.has(path)) await includeTree(path);
-    const name = entries.has(path) ? path : aliases.get(path.toLowerCase());
-    const entry = name == null ? undefined : entries.get(name);
-    if (local && name !== null && !entry?.blob) return;
-    if (!entry)
+    if (!local && !windows && !blobs.has(path))
+      await includeTree([selection.head, "--", path]);
+    const name = blobs.has(path) ? path : aliases.get(path.toLowerCase());
+    const blob = name && blobs.get(name);
+    if (local && name !== null && !blob) return;
+    if (!name)
       throw Object.assign(new Error(`path: no selected source for ${raw}`), {
         code: "ENOENT",
       });
-    if (!entry.blob) throw new Error("path: expected a regular file");
-    return { path: entry.path, blob: entry.blob };
+    if (!blob) throw new Error("path: expected a regular file");
+    return {
+      path: name,
+      key: blob,
+      read: async () =>
+        requireSuccess(await git(repo, ["cat-file", "blob", blob])),
+    };
   };
-}
-
-export async function readBlob(repo: string, blob: string) {
-  return requireSuccess(await git(repo, ["cat-file", "blob", blob]));
 }
 
 /** Consume each complete blob while retaining at most the preview prefix. */

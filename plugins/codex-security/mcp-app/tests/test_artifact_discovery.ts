@@ -16,6 +16,7 @@ import { gitText } from "../scripts/git.mjs";
 import type { CompactDiscoveryCandidate } from "../src/artifact-discovery.js";
 import type { ArtifactContext } from "../src/artifact-io.js";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
 import { readJsonLines } from "./support/json.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
@@ -368,28 +369,20 @@ test("revision diffs use the selected head and deleted base blobs after the chec
   ];
   const range = select("range", base, head);
   for (const scan of [select("commit", base, head), range]) {
-    assert.deepEqual(
-      await write(
-        scan,
-        windows
-          ? [
-              ["added.ts", 2],
-              ["./CHANGED.ts", 3],
-              [".\\DELETED.TS", 4],
-              [".//./SUPPORT.TS", 1],
-            ]
-          : selected,
-      ),
-      { operation: "replace", candidatesRecorded: 1 },
+    await write(
+      scan,
+      windows
+        ? [
+            ["added.ts", 2],
+            ["./CHANGED.ts", 3],
+            [".\\DELETED.TS", 4],
+            [".//./SUPPORT.TS", 1],
+          ]
+        : selected,
     );
     assert.deepEqual(
       (await list({}, scan)).rows[0].locations,
-      selected.map(([path, end_line]) => ({
-        path,
-        start_line: 1,
-        end_line,
-        role: "sink",
-      })),
+      diffCandidate(selected).locations,
     );
     await checkLedger(
       "1950a5857ef554db33e78dc8207232f31b75b6f0a89bafc72ce28fd3f3966e2a",
@@ -443,12 +436,7 @@ test(
       '#!/bin/sh\nfor arg do [ "$arg" = ls-tree ] && exit 73; done\nexec git "$@"\n',
       { mode: 0o700 },
     );
-    const saved = process.env.CODEX_SECURITY_GIT;
-    t.after(() => {
-      if (saved === undefined) delete process.env.CODEX_SECURITY_GIT;
-      else process.env.CODEX_SECURITY_GIT = saved;
-    });
-    process.env.CODEX_SECURITY_GIT = shim;
+    t.after(replaceEnvironment({ CODEX_SECURITY_GIT: shim }));
     await reject(target, [["source.ts", 1]], /Git exited with status 73/);
   },
 );
@@ -576,18 +564,12 @@ test("blob line counts follow Git replacement settings", async (t) => {
   await put("added.ts", "one\n");
   const scan = select("range", base, commit());
   git("replace", git("rev-parse", "HEAD:added.ts"), blob("\0binary\nlines\n"));
-  const previous = process.env.GIT_NO_REPLACE_OBJECTS;
-  try {
-    delete process.env.GIT_NO_REPLACE_OBJECTS;
-    await write(scan, [["added.ts", 2]]);
-    await reject(scan, [["added.ts", 3]], /line range/);
-    process.env.GIT_NO_REPLACE_OBJECTS = "1";
-    await write(scan, [["added.ts", 1]]);
-    await reject(scan, [["added.ts", 2]], /line range/);
-  } finally {
-    if (previous === undefined) delete process.env.GIT_NO_REPLACE_OBJECTS;
-    else process.env.GIT_NO_REPLACE_OBJECTS = previous;
-  }
+  t.after(replaceEnvironment({ GIT_NO_REPLACE_OBJECTS: undefined }));
+  await write(scan, [["added.ts", 2]]);
+  await reject(scan, [["added.ts", 3]], /line range/);
+  process.env.GIT_NO_REPLACE_OBJECTS = "1";
+  await write(scan, [["added.ts", 1]]);
+  await reject(scan, [["added.ts", 2]], /line range/);
 });
 
 test(

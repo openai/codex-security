@@ -1,10 +1,8 @@
 import {
   diffSourceLookup,
   GitTreeLookupError,
-  readBlob,
   type DiffSelection,
 } from "./inventory-git";
-import type { RawDiscoveryCandidate } from "../artifact-discovery.js";
 import type { z } from "zod";
 import type { candidateSchemaV1 } from "../deep-scan/artifact-contracts.js";
 import { artifactSchemaDocuments } from "../artifact-contracts.js";
@@ -110,7 +108,7 @@ function liveSource(root: string, raw: string) {
   const file = resolvedPath(join(root, raw));
   const path = inside(file, root);
   if (!stat(file).isFile()) throw new Error("path: expected a regular file");
-  return { path, file };
+  return { path, key: pathKey(file), read: () => readFile(file) };
 }
 
 async function sourceReader(root: string, diff?: DiffSelection) {
@@ -118,18 +116,11 @@ async function sourceReader(root: string, diff?: DiffSelection) {
   const counts = new Map<string, number>();
   return async (value: unknown) => {
     const raw = candidateRelativePath(value);
-    const source = (await lookup?.(raw)) ?? liveSource(root, raw);
+    const { path, key, read } = (await lookup?.(raw)) ?? liveSource(root, raw);
     return {
-      path: source.path,
+      path,
       async lineCount() {
-        const key = "blob" in source ? source.blob : pathKey(source.file);
-        if (!counts.has(key)) {
-          const bytes =
-            "blob" in source
-              ? await readBlob(root, source.blob)
-              : readFile(source.file);
-          counts.set(key, countSourceLines(bytes));
-        }
+        if (!counts.has(key)) counts.set(key, countSourceLines(await read()));
         return counts.get(key)!;
       },
     };
@@ -156,53 +147,40 @@ async function readScope(
       return false;
     }
   };
-  const carriageRows = new Map<string, [boolean, boolean]>();
+  const carriageRows = new Map<
+    string,
+    { literal: boolean; stripped: boolean }
+  >();
+  let crlfEvidence = false;
+  let literalEvidence = false;
   if (!windows) {
-    for (const line of lines) {
-      if (line.endsWith("\r") && line !== "\r") {
-        carriageRows.set(line, [
-          await isScopeFile(line),
-          await isScopeFile(line.slice(0, -1)),
-        ]);
-      }
+    for (const [index, row] of lines.entries()) {
+      if (!row.endsWith("\r")) continue;
+      const literal = row !== "\r" && (await isScopeFile(row));
+      const stripped = row === "\r" || (await isScopeFile(row.slice(0, -1)));
+      carriageRows.set(row, { literal, stripped });
+      if (literal && !stripped) literalEvidence = true;
+      if (stripped && !literal && index < lines.length - 1) crlfEvidence = true;
     }
   }
-  const crlfEvidence = lines.slice(0, -1).some((line) => {
-    if (line === "\r") return true;
-    const paths = carriageRows.get(line);
-    return paths !== undefined && paths[1] && !paths[0];
-  });
-  const literalEvidence = [...carriageRows.values()].some(
-    ([literal, stripped]) => literal && !stripped,
-  );
   const scope = new Set<string>();
   for (const [index, row] of lines.entries()) {
     let line = row;
-    const finalLiteral = index === lines.length - 1;
-    if (!finalLiteral && (windows || line === "\r")) {
-      if (line.endsWith("\r")) line = line.slice(0, -1);
-    } else if (!finalLiteral && line.endsWith("\r")) {
-      const [literal, stripped] = carriageRows.get(line)!;
-      const trimmed = line.slice(0, -1);
-      if (allowMissing && literal && !stripped && !listedRows.has(trimmed)) {
-        throw new Error(
-          `in-scope file row ${index + 1}: ambiguous carriage-return paths`,
-        );
-      }
-      if (stripped && !literal) {
-        line = trimmed;
-      } else if (stripped && literal) {
-        if (!listedRows.has(trimmed)) {
-          if (crlfEvidence && !literalEvidence) {
-            line = trimmed;
-          } else if (!literalEvidence || crlfEvidence) {
-            throw new Error(
-              `in-scope file row ${index + 1}: ambiguous carriage-return paths`,
-            );
-          }
-        }
-      } else if (!literal && crlfEvidence) {
-        line = trimmed;
+    if (index < lines.length - 1 && row.endsWith("\r")) {
+      const trimmed = row.slice(0, -1);
+      const { literal = false, stripped = true } = carriageRows.get(row) ?? {};
+      if (!literal) {
+        if (stripped || crlfEvidence) line = trimmed;
+      } else if (!listedRows.has(trimmed)) {
+        // When both files exist, other rows must identify one consistent spelling.
+        const ambiguous = stripped
+          ? crlfEvidence === literalEvidence
+          : allowMissing;
+        if (ambiguous)
+          throw new Error(
+            `in-scope file row ${index + 1}: ambiguous carriage-return paths`,
+          );
+        if (stripped && crlfEvidence) line = trimmed;
       }
     }
     if (line === "") continue;
@@ -364,12 +342,18 @@ function combine(groups: Map<string, Candidate[]>) {
     });
 }
 
-async function createCandidateNormalizer(
-  repoRoot: string,
-  scopePath: string,
-  allowMissing = false,
-  diff?: DiffSelection,
-) {
+interface NormalizationTarget {
+  repoRoot: string;
+  scopePath: string;
+  diff?: DiffSelection;
+}
+
+async function createCandidateNormalizer({
+  repoRoot,
+  scopePath,
+  diff,
+  allowMissing = !!diff,
+}: NormalizationTarget & { allowMissing?: boolean }) {
   const root = resolvedPath(repoRoot);
   if (!stat(root).isDirectory())
     throw new Error("--repo-root: expected a directory");
@@ -393,26 +377,15 @@ async function createCandidateNormalizer(
   };
 }
 
-export interface CandidateNormalizationInput {
-  repoRoot: string;
-  scopePath: string;
-  diff?: DiffSelection;
-  candidates: RawDiscoveryCandidate[];
+export interface CandidateNormalizationInput extends NormalizationTarget {
+  candidates: unknown[];
 }
 
-export async function normalizeCandidateBatch({
-  repoRoot,
-  scopePath,
-  candidates,
-  diff,
-}: CandidateNormalizationInput) {
-  const normalizer = await createCandidateNormalizer(
-    repoRoot,
-    scopePath,
-    !!diff,
-    diff,
-  );
-  for (const [index, candidate] of candidates.entries()) {
+export async function normalizeCandidateBatch(
+  input: CandidateNormalizationInput,
+) {
+  const normalizer = await createCandidateNormalizer(input);
+  for (const [index, candidate] of input.candidates.entries()) {
     try {
       await normalizer.add(candidate);
     } catch (error) {
@@ -489,11 +462,11 @@ export async function normalizeCandidatesCommand(
       throw new Error("--out: must not also be an input");
     if (pathKey(output) === pathKey(scopePath))
       throw new Error("--out: must not replace --in-scope-files");
-    const normalizer = await createCandidateNormalizer(
-      root,
+    const normalizer = await createCandidateNormalizer({
+      repoRoot: root,
       scopePath,
-      values["allow-missing-in-scope"] ?? false,
-    );
+      allowMissing: values["allow-missing-in-scope"],
+    });
     let rowCount = 0;
     for (const source of inputs) {
       const lines = decodeUtf8(readFile(source)).split(/\r?\n/u);
