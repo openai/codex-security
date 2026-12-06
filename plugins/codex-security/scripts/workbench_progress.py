@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from deep_scan_workbench import independent_review_progress, require_current_coordinator
+from deep_scan_workbench import require_current_coordinator
 from finalize_scan_contract import open_scan_local_file_descriptor
 from workbench.handoff import (
     RECOVERY_HANDOFF_TOKEN_PREFIX,
@@ -118,48 +118,9 @@ def update_context(
     return wb.scan_context(connection, scan_id, include_investigation_policy=True)
 
 
-def scan_progress_result(
-    connection: sqlite3.Connection, scan: sqlite3.Row
-) -> tuple[dict[str, Any], str]:
-    independent_reviews = (
-        independent_review_progress(
-            connection, scan["id"], parent_running=scan["status"] == "running"
-        )
-        if scan["mode"] == "deep"
-        else None
-    )
-    progress_result = {
-        "candidates": {"reportable": scan["reportable_findings_count"]},
-        "coverage": {
-            "closedRows": scan["review_items_completed"],
-            "filesTotal": scan["scope_file_count"],
-            "worklistRows": scan["review_items_total"],
-        },
-        "phase": scan["phase"],
-        "phaseProgress": {
-            "completed": scan["phase_items_completed"],
-            "total": scan["phase_items_total"],
-            "unit": scan["phase_progress_unit"],
-        },
-        "preflightProgress": {
-            "completed": scan["preflight_checks_completed"],
-            "total": scan["preflight_checks_total"],
-        },
-        "preflightIssues": json.loads(scan["preflight_issues_json"]),
-        "reviewPass": scan["deep_review_pass"],
-        "status": "canceled" if scan["canceled_at"] else scan["status"],
-        "updatedAt": scan["progress_updated_at"],
-    }
-    review_updated_at = ""
-    if independent_reviews is not None:
-        review_updated_at = str(independent_reviews.pop("updatedAt"))
-        progress_result["independentReviews"] = independent_reviews
-    return progress_result, review_updated_at
-
-
 def model_progress(wb: Any, connection: sqlite3.Connection, scan_id: str) -> dict[str, Any]:
     scan = wb.scan_history.scan_with_progress(connection, scan_id)
-    progress, _ = scan_progress_result(connection, scan)
+    progress = json.loads(scan["progress_json"])
     result = {"scanId": scan["id"], "progress": progress, "userContext": scan["user_context"]}
     if warnings := json.loads(scan["completion_warnings_json"]):
         result["warnings"] = warnings

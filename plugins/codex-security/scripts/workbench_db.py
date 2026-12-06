@@ -98,6 +98,7 @@ from workbench_scan_start import (
 )
 from workbench_schema import (
     MIGRATIONS,
+    PROGRESS_SNAPSHOT,
     migration_target_paths,
     recorded_git_checkout_roots,
 )
@@ -2560,18 +2561,11 @@ def scan_context(
 def get_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
     if getattr(args, "progress_only", False):
         scan = connection.execute(
-            """
-            SELECT scans.id, scans.mode, scans.phase, scans.status, scans.canceled_at,
-                   progress.*, progress.updated_at AS progress_updated_at
-            FROM scans JOIN scan_progress AS progress ON progress.scan_id = scans.id
-            WHERE scans.id = ?
-            """,
-            (resolve_scan_id(connection, args.scan_id),),
+            PROGRESS_SNAPSHOT, (resolve_scan_id(connection, args.scan_id),)
         ).fetchone()
         if scan is None:
             raise SystemExit("Codex Security scan not found.")
-        progress_result, _ = progress.scan_progress_result(connection, scan)
-        return {"scan": {"progress": progress_result}}
+        return {"scan": {"progress": json.loads(scan["progress_json"])}}
     request_id = getattr(args, "request_id", None)
     action_token = getattr(args, "action_token", None)
     if request_id is not None or action_token is not None:
@@ -2755,7 +2749,6 @@ def scan_result(
     }
     finding_count = sum(severity_counts.values())
     remediation_available, remediation_unavailable_reason = remediation_availability(scan)
-    progress_result, review_updated_at = progress.scan_progress_result(connection, scan)
     relations = scan_history.finding_relations(
         connection, scan["id"], (row["id"] for row in occurrence_rows)
     )
@@ -2785,7 +2778,7 @@ def scan_result(
         "model": scan["model"],
         "diffTarget": stored_diff_target(scan),
         "name": scan["name"],
-        "progress": progress_result,
+        "progress": json.loads(scan["progress_json"]),
         "reasoningEffort": scan["reasoning_effort"],
         "remediationAvailable": remediation_available,
         "remediationUnavailableReason": remediation_unavailable_reason,
@@ -2802,7 +2795,7 @@ def scan_result(
         "updatedAt": max(
             scan["updated_at"],
             scan["progress_updated_at"],
-            review_updated_at,
+            scan["review_updated_at"],
             finding_management_updated_at(connection, scan["id"]) or "",
         ),
         "userContext": scan["user_context"],
