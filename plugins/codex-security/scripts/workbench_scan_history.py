@@ -36,8 +36,6 @@ from workbench_target import (
 from workbench_target_state import (
     RepositoryIdentityCache,
     _timestamp_ns,
-    repository_relative_path,
-    same_repository_worktree,
     scan_repository_generation,
 )
 from workbench_validation import timestamp_key
@@ -369,24 +367,7 @@ def _same_repository(
         and before_state.resolved_path == after_state.resolved_path
     ):
         return before_stored is None or after_stored is None
-    if before_state.repository is None or after_state.repository is None:
-        first = Path(before_state.target_path)
-        second = Path(after_state.target_path)
-        # Probe the uncertain checkout first so a missing worktree skips its peer.
-        if before_state.repository is not None:
-            first, second = second, first
-        if same_repository_worktree(first, second):
-            return True
-        relative = repository_relative_path(first)
-        if relative is None or relative != repository_relative_path(second):
-            return False
-    elif before_state.live_identity == after_state.live_identity:
-        return True
-    elif before_state.repository.relative_path != after_state.repository.relative_path:
-        return False
-
-    after_origin = identities.origin(after_state)
-    return after_origin is not None and identities.origin(before_state) == after_origin
+    return identities.matches_repository(before_state, after_state)
 
 
 SCAN_SUMMARY_COLUMNS = """

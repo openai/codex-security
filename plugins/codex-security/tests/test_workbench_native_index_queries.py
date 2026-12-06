@@ -338,8 +338,10 @@ def test_non_git_list_and_worktree_comparison_stop_after_one_probe(
     assert len(probes) <= 1
     assert all(target == targets[0] for target, _ in probes)
 
+    identities = history.RepositoryIdentityCache(connection)
+    before, after = [identities.for_path(str(target)) for target in targets[:2]]
     probes.clear()
-    assert not history.same_repository_worktree(targets[0], targets[1])
+    assert not identities.matches_repository(before, after)
     assert len(probes) <= 1
     assert all(target == targets[0] for target, _ in probes)
 
