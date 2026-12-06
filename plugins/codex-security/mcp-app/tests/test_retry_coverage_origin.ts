@@ -22,6 +22,20 @@ import {
 const { parseScanDraft, readArchivedWorkerCheckpoints, readAcceptedDiscovery } =
   await workerHistoryRuntime();
 
+test("retry history ignores checkpoints copied before a snapshot was published", async (t) => {
+  const f = await workerHistoryFixture(t, 2);
+  const staging = path.join(
+    f.workerRoot,
+    "attempts/.snapshot-partial/checkpoints",
+  );
+  await mkdir(staging, { recursive: true });
+  await writeFile(
+    path.join(staging, "saved.json"),
+    JSON.stringify(reviewDraft(false, { surfaces: [] })),
+  );
+  assert.deepEqual(await readArchivedWorkerCheckpoints(f.workerContext), []);
+});
+
 test("three actual cumulative worker attempts retain original coverage ownership", async (t) => {
   const f = await workerHistoryFixture(t, 3);
 

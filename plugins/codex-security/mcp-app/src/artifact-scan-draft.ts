@@ -2791,11 +2791,12 @@ export async function readArchivedWorkerCheckpoints(
   const attempts = (
     await fs.readdir(canonicalAttemptsRoot, { withFileTypes: true })
   )
-    .filter((entry) => entry.isDirectory())
+    .filter(
+      (entry) => entry.isDirectory() && /^attempt-[0-9]+$/u.test(entry.name),
+    )
     .sort(
       (left, right) =>
-        Number(/^attempt-(\d+)$/.exec(right.name)?.[1] ?? -1) -
-          Number(/^attempt-(\d+)$/.exec(left.name)?.[1] ?? -1) ||
+        right.name.localeCompare(left.name, undefined, { numeric: true }) ||
         right.name.localeCompare(left.name),
     );
   for (const attempt of attempts) {
