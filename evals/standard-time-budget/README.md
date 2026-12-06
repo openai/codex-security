@@ -149,14 +149,14 @@ After the builds above, run deterministic checks without model calls:
 node --experimental-strip-types --test evals/standard-time-budget/test_*.mts evals/secret-discovery/test_*.mts
 ```
 
-The integration test uses the real SDK and canonical artifact helpers with
-mocked model/workbench boundaries, verifying isolated state, completion, prompt
-capture, and parent-plus-worker usage. CI builds the plugin with `build_mcp_app.mjs`
-and links it at `sdk/typescript/_bundled_plugin`.
+The integration tests run paired scans through the SDK, shipped draft tool,
+and workbench with synthetic model events. They verify state isolation and
+prompt capture. An incomplete draft and a client cleanup error exercise the
+failure paths, including archival and parent-plus-worker usage.
 
-A second integration test sends synthetic findings for every positive fixture case
-through the shipped draft tool and the real workbench. It checks that an empty
-terminal draft preserves previously accepted findings, source evidence, and
-validation details in the sealed scan. Each accepted finding must appear in
-the generated report. A control leaves one candidate in deferred work and
-verifies that discovery text earns no recall.
+The grading pair sends synthetic findings for every positive fixture case
+through the draft tool. It checks that an empty terminal draft preserves
+previously accepted findings, source evidence, and validation details in the
+sealed scan. Each accepted finding must appear in the generated report. A
+control leaves one candidate in deferred work and verifies that discovery
+text earns no recall.

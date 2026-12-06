@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
+import io
 import runpy
 import sqlite3
+import sys
+import uuid
 from contextlib import closing
 from pathlib import Path
 
@@ -43,3 +47,56 @@ def workbench_db(workbench_schema):
         connection.execute("PRAGMA foreign_keys = ON")
         workbench_schema.backup(connection)
         yield connection
+
+
+@pytest.fixture
+def pending_generation(workbench_api, tmp_path, monkeypatch):
+    """Prepare a sealed scan and a claimed initial patch generation in the real workbench."""
+    from workbench_test_support import (
+        PendingGeneration,
+        archive_registration_args,
+        write_completed_contract,
+    )
+
+    state, target, output = tmp_path / "state", tmp_path / "target", tmp_path / "scan"
+    target.mkdir()
+    (target / "source.txt").write_bytes(b"before\n")
+    output.mkdir(mode=0o700)
+    monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(state))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "home"))
+    with closing(workbench_api["connect"]()) as connection:
+        scan_id = workbench_api["register_cli_scan"](
+            connection, archive_registration_args(target, output)
+        )["scanId"]
+        write_completed_contract(output, scan_id, target, relative_path="source.txt")
+        completed = workbench_api["complete_scan"](
+            connection, argparse.Namespace(scan_id=scan_id, cost_json=None, claim_token=None)
+        )["scan"]
+        occurrence = completed["findings"][0]["occurrenceId"]
+        with monkeypatch.context() as arg_patch:
+            arg_patch.setattr(
+                sys,
+                "argv",
+                [
+                    "workbench",
+                    "set-finding-remediation",
+                    "--occurrence-id",
+                    occurrence,
+                    "--request-id",
+                    str(uuid.uuid4()),
+                    "--action-token",
+                    str(uuid.uuid4()),
+                    "--expected-version",
+                    "1",
+                    "--state",
+                    "generated",
+                    "--patch-stdin",
+                ],
+            )
+            args = workbench_api["parse_args"]("")
+        workbench_api["request_finding_remediation"](connection, args)
+        patch = b"--- a/source.txt\n+++ b/source.txt\n@@ -1 +1 @@\n-before\n+after\n"
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(patch)))
+        yield PendingGeneration(
+            connection, state, target, output, scan_id, args, patch, workbench_api
+        )
