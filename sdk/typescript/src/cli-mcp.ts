@@ -57,22 +57,24 @@ function mcpServerConfig(
   // Preserve an existing literal path with spaces. Otherwise a path starts
   // a command line and can be followed by positional arguments or flags.
   const isPath = /^(?:\/|~(?:\/|$)|\.{1,2}\/|[A-Za-z]:[\\/]|\\\\)/u.test(value);
-  const argsAt = isPath ? value.search(/\s/u) : 0;
   const firstWord = value.split(/\s/u, 1)[0]!;
-  const hasPath = isPath || basename(firstWord) !== firstWord;
-  if (argsAt === -1 || (hasPath && existsSync(value)))
+  if (isPath && firstWord === value) return { command: value, args: [] };
+  if ((isPath || basename(firstWord) !== firstWord) && existsSync(value))
     return { command: value, args: [] };
-  const words = value.slice(argsAt).trim();
+  if (isPath) {
+    // A path can contain a literal apostrophe. If the split landed inside a
+    // quoted segment, parse the complete command below.
+    const args = splitCommand(value.slice(firstWord.length).trim(), "literal");
+    if (args) return { command: firstWord, args };
+  }
   // Quotes group launcher words. Keep backslashes literal, including in
   // unquoted Windows paths that occur alongside a quoted argument.
-  const tokens = splitCommand(words, "literal");
+  const tokens = splitCommand(value, "literal");
   if (!tokens?.length)
     throw new Error(
       "Invalid --command quoting. Use --exec and --arg for literal values.",
     );
-  return isPath
-    ? { command: value.slice(0, argsAt), args: tokens }
-    : { command: tokens[0]!, args: tokens.slice(1) };
+  return { command: tokens[0]!, args: tokens.slice(1) };
 }
 
 async function ampSettings(

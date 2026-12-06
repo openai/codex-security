@@ -8,7 +8,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { join, sep } from "node:path";
+import { basename, join, sep } from "node:path";
 import { homedir } from "node:os";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { runCommand } from "./support/shell.js";
@@ -285,12 +285,11 @@ describe("integration command dispatch", () => {
     if (isolated.inSubprocess(launchers)) return;
     const home = homedir();
     const { expectCliExit } = await import("./support/cli-expect.js");
+    const project = process.cwd();
     const executable = String.raw`C:\Program Files\tool's "server".exe`;
-    const parentExecutable = join("..", "répertoire server.exe");
-    const existingExecutable = join(process.cwd(), parentExecutable);
-    const relativeExecutable = join("tools", "server with spaces.exe");
-    await mkdir("tools");
-    await writeFile(relativeExecutable, "");
+    const relativeExecutable = join("tools", "répertoire server.exe");
+    const existingExecutable = join(project, relativeExecutable);
+    await mkdir(join(project, "tools"));
     await writeFile(existingExecutable, "", { mode: 0o700 });
     const args = ["--mcp", "", "two words", "--json", "one=two"];
     for (const [launcher, expected] of [
@@ -313,19 +312,22 @@ describe("integration command dispatch", () => {
       ],
       ...[
         existingExecutable,
-        parentExecutable,
+        join("..", basename(project), relativeExecutable),
         "." + sep + relativeExecutable,
         relativeExecutable,
       ].map(
         (command) => [[`--command=${command}`], { command, args: [] }] as const,
       ),
-      [
-        [String.raw`--command=.\"server with spaces.exe" --label "two words"`],
-        {
-          command: String.raw`.\server with spaces.exe`,
-          args: ["--label", "two words"],
-        },
-      ],
+      ...[".\\", "C:\\"].map(
+        (prefix) =>
+          [
+            [`--command=${prefix}"server with spaces.exe" --label "two words"`],
+            {
+              command: prefix + "server with spaces.exe",
+              args: ["--label", "two words"],
+            },
+          ] as const,
+      ),
       [
         ['--command=/usr/bin/node "server entry.js" --mcp'],
         { command: "/usr/bin/node", args: ["server entry.js", "--mcp"] },
