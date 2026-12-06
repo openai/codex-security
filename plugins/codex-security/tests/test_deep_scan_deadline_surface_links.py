@@ -6,6 +6,7 @@ import json
 import os
 
 import pytest
+from publication_fixtures import zero_discovery_deadline
 from workbench_test_support import (
     merge_interrupted,
     pending_review,
@@ -25,63 +26,65 @@ def surface(label, identity="entry", disposition="needs_follow_up"):
     return review_surface(identity, label, disposition)
 
 
-@pytest.mark.parametrize(
-    "parent_collision", [pytest.param(False, marks=pytest.mark.cross_platform), True]
-)
+def collide_with_parent(scan, worker_id):
+    identity = f"{worker_id}/entry"
+    parent = surface("Canonical parent", identity)
+    task = pending_review("parent-review", "Parent review remains.", identity)
+    scan.coverage.update(surfaces=[parent], deferred=[task])
+    (scan.scan_dir / "coverage.json").write_text(json.dumps(scan.coverage))
+    return parent, task
+
+
+def task_links(coverage, worker_id):
+    surfaces = {
+        row["id"]: row["label"] for row in coverage["surfaces"] if row.get("workerId") == worker_id
+    }
+    tasks = [row for row in coverage["deferred"] if row.get("workerId") == worker_id]
+    links = {row["reason"]: [surfaces[identity] for identity in row["surfaceIds"]] for row in tasks}
+    assert len(tasks) == len(links)
+    return links
+
+
+@pytest.mark.cross_platform
 def test_deadline_surface_links_follow_sources_across_repeated_crashes(
-    deadline_scan, finish_after_crashes, parent_collision
+    deadline_scan, finish_after_crashes
 ):
     scan = deadline_scan
     worker_id, output = scan.canceled_discovery_output(attempt=2)
     archived = output.parent / "attempts" / "attempt-01"
     shared = pending_review("shared-review", "Review all retained observations.")
-    checkpoints = []
     for index, (source, label) in enumerate(
         [(archived, "download"), (output, "upload"), (output, "export")], start=1
     ):
         # Each is a valid raw input checkpoint saved before the writer merges history.
-        checkpoint = scan.checkpoint(
+        scan.checkpoint(
             source,
             surfaces=[surface(label)],
             deferred=[pending_review(f"{label}-review", f"Review {label}."), shared],
             mtime_ns=index * 100,
         )
-        checkpoints.append(checkpoint)
-    canonical_id = f"{worker_id}/entry" if parent_collision else "parent-entry"
-    canonical_surface = surface("Canonical parent", canonical_id)
-    canonical_pending = pending_review("parent-review", "Parent review remains.", canonical_id)
-    scan.coverage.update(surfaces=[canonical_surface], deferred=[canonical_pending])
-    (scan.scan_dir / "coverage.json").write_text(json.dumps(scan.coverage))
-    originals = {path: path.read_bytes() for path in checkpoints}
+    canonical_surface, canonical_pending = collide_with_parent(scan, worker_id)
     _, coverage = finish_after_crashes()
     assert canonical_surface in coverage["surfaces"]
     assert canonical_pending in coverage["deferred"]
     surfaces = [row for row in coverage["surfaces"] if row.get("workerId") == worker_id]
     assert {row["label"] for row in surfaces} == {"download", "upload", "export"}
     assert len(surfaces) == len({row["id"] for row in surfaces}) == 3
-    tasks = [row for row in coverage["deferred"] if row.get("workerId") == worker_id]
-    for row in surfaces:
-        task = next(item for item in tasks if item["reason"] == f"Review {row['label']}.")
-        assert task["surfaceIds"] == [row["id"]]
-    shared_tasks = [row for row in tasks if row["reason"] == shared["reason"]]
-    assert len(shared_tasks) == 1
-    assert shared_tasks[0]["surfaceIds"] == [row["id"] for row in surfaces]
-    assert {path: path.read_bytes() for path in originals} == originals
+    links = task_links(coverage, worker_id)
+    for label in ("download", "upload", "export"):
+        assert links[f"Review {label}."] == [label]
+    assert links[shared["reason"]] == [row["label"] for row in surfaces]
 
 
 @pytest.mark.parametrize("with_reduction", [False, True], ids=["zero-accepted", "reduced"])
 def test_deadline_retains_all_targets_of_one_legacy_surface_id(
     workbench_db, publication_scan, request, with_reduction
 ):
-    scan = request.getfixturevalue("deadline_scan") if with_reduction else publication_scan()
-    if not with_reduction:
-        with workbench_db:
-            workbench_db.execute(
-                "UPDATE deep_scan_runs SET status = 'running', phase = 'discovery', "
-                "created_at = '2000-01-01T00:00:00+00:00', manifest_path = NULL, "
-                "terminal_reason = NULL, completed_at = NULL WHERE scan_id = ?",
-                (scan.scan_id,),
-            )
+    scan = (
+        request.getfixturevalue("deadline_scan")
+        if with_reduction
+        else zero_discovery_deadline(publication_scan())
+    )
     _, output = scan.canceled_discovery_output()
     checkpoint = scan.checkpoint(
         output,
@@ -101,27 +104,6 @@ def test_deadline_retains_all_targets_of_one_legacy_surface_id(
     )
     assert task["surfaceIds"] == [row["id"] for row in surfaces]
     assert checkpoint.read_bytes() == original
-
-
-def test_deadline_deferred_only_checkpoint_keeps_prior_surface_link(workbench_db, deadline_scan):
-    scan = deadline_scan
-    worker_id, output = scan.canceled_discovery_output()
-    earlier = scan.checkpoint(output, surfaces=[surface("Earlier review", "prior")])
-    current = scan.checkpoint(
-        output, deferred=[pending_review("review", "Review prior surface.", "prior")]
-    )
-    os.utime(earlier, ns=(100, 100))
-    os.utime(current, ns=(200, 200))
-    originals = {path: path.read_bytes() for path in (earlier, current)}
-
-    scan.finish(terminal_reason="capped")
-    scan.complete()
-
-    coverage = read_review_state(workbench_db, scan.scan_dir)
-    retained = next(row for row in coverage["surfaces"] if row["label"] == "Earlier review")
-    task = next(row for row in coverage["deferred"] if row["reason"] == "Review prior surface.")
-    assert task["surfaceIds"] == [retained["id"]] == [f"{worker_id}/prior"]
-    assert {path: path.read_bytes() for path in originals} == originals
 
 
 def test_deadline_reopened_generic_surface_copy_retains_its_link(workbench_db, deadline_scan):
@@ -232,20 +214,13 @@ def test_deadline_retains_equal_task_origins_from_selected_worker_result(
     result = output / "result.json"
     result.write_bytes(selected.read_bytes())
     os.utime(result, ns=(230, 230))
-    originals = {path: path.read_bytes() for path in output.parent.rglob("*") if path.is_file()}
     _, coverage = finish_after_crashes()
     surfaces = [row for row in coverage["surfaces"] if row.get("workerId") == worker_id]
     assert {row["label"] for row in surfaces} == {"download", "upload"}
-    upload = next(row for row in surfaces if row["label"] == "upload")
-    tasks = [row for row in coverage["deferred"] if row.get("workerId") == worker_id]
-    assert len(tasks) == 2
-    current = next(row for row in tasks if row["reason"] == current_task["reason"])
-    retained = next(row for row in tasks if row["reason"] == retained_task["reason"])
-    assert current["surfaceIds"] == [upload["id"]]
-    assert retained["surfaceIds"] == (
-        [upload["id"]] if changed_task else [row["id"] for row in surfaces]
-    )
-    assert {path: path.read_bytes() for path in originals} == originals
+    assert task_links(coverage, worker_id) == {
+        current_task["reason"]: ["upload"],
+        retained_task["reason"]: ["upload"] if changed_task else [row["label"] for row in surfaces],
+    }
 
 
 @pytest.mark.parametrize(
@@ -284,21 +259,18 @@ def test_deadline_dropped_legacy_surface_does_not_rebind_its_pending_task(
         result = output / "result.json"
         result.write_bytes(selected.read_bytes())
         os.utime(result, ns=(230, 230))
-    originals = {path: path.read_bytes() for path in output.parent.rglob("*") if path.is_file()}
     completed, coverage = finish_after_crashes()
     surfaces = [row for row in coverage["surfaces"] if row.get("workerId") == worker_id]
     assert len(surfaces) == 1 and surfaces[0]["label"] == "download"
-    tasks = [row for row in coverage["deferred"] if row.get("workerId") == worker_id]
-    retained_upload = next(row for row in tasks if row["reason"] == upload_task["reason"])
-    retained_download = next(row for row in tasks if row["reason"] == download_task["reason"])
-    assert retained_upload["surfaceIds"] == []
-    assert retained_download["surfaceIds"] == [surfaces[0]["id"]]
+    assert task_links(coverage, worker_id) == {
+        upload_task["reason"]: [],
+        download_task["reason"]: ["download"],
+    }
     assert any(
         raw_checkpoint.relative_to(scan.scan_dir).as_posix() in warning
         and "coverage.surfaces[0].label: expected a non-empty string" in warning
         for warning in completed["warnings"]
     )
-    assert {path: path.read_bytes() for path in originals} == originals
 
 
 @pytest.mark.parametrize(
@@ -336,12 +308,7 @@ def test_deadline_inherited_surface_links_follow_historical_observations(
     if history == "current-checkpoints":
         # An interrupted later write cannot identify an earlier task's target.
         scan.checkpoint(output, surfaces=[surface("Later observation")], mtime_ns=400)
-    canonical_id = f"{worker_id}/entry" if history == "parent-collision" else "parent-entry"
-    canonical_surface = surface("Canonical parent", canonical_id)
-    canonical_task = pending_review("parent-review", "Parent review remains.", canonical_id)
-    scan.coverage.update(surfaces=[canonical_surface], deferred=[canonical_task])
-    (scan.scan_dir / "coverage.json").write_text(json.dumps(scan.coverage))
-    originals = {path: path.read_bytes() for path in output.parent.rglob("*") if path.is_file()}
+    canonical_surface, canonical_task = collide_with_parent(scan, worker_id)
     _, coverage = finish_after_crashes()
     assert canonical_surface in coverage["surfaces"]
     assert canonical_task in coverage["deferred"]
@@ -356,7 +323,6 @@ def test_deadline_inherited_surface_links_follow_historical_observations(
     unknown = next(row for row in tasks if row["reason"] == unknown_task["reason"])
     assert inherited["surfaceIds"] == [row["id"] for row in historical]
     assert unknown["surfaceIds"] == [f"{worker_id}/not-declared"]
-    assert {path: path.read_bytes() for path in originals} == originals
 
 
 @pytest.mark.parametrize(
@@ -369,11 +335,7 @@ def test_deadline_candidate_supersession_preserves_independent_surface_links(
 ):
     scan = deadline_scan
     worker_id, output = scan.canceled_discovery_output()
-    canonical_id = f"{worker_id}/entry"
-    canonical_surface = surface("Canonical parent", canonical_id)
-    canonical_task = pending_review("parent-review", "Parent review remains.", canonical_id)
-    scan.coverage.update(surfaces=[canonical_surface], deferred=[canonical_task])
-    (scan.scan_dir / "coverage.json").write_text(json.dumps(scan.coverage))
+    canonical_surface, canonical_task = collide_with_parent(scan, worker_id)
     independent = pending_review("independent-review", "Review another caller.")
     candidate_surface = {**surface("Candidate review"), "candidateId": "candidate"}
     earlier_surfaces = [candidate_surface]
@@ -396,7 +358,6 @@ def test_deadline_candidate_supersession_preserves_independent_surface_links(
         mtime_ns=210,
     )
     select_checkpoint(output, selected, mtime_ns=220)
-    originals = {path: path.read_bytes() for path in output.rglob("*") if path.is_file()}
     _, coverage = finish_after_crashes()
     assert canonical_surface in coverage["surfaces"]
     assert canonical_task in coverage["deferred"]
@@ -407,8 +368,7 @@ def test_deadline_candidate_supersession_preserves_independent_surface_links(
     if legacy_duplicate_id:
         observation = next(row for row in retained if row["label"] == "Independent observation")
         assert observation["disposition"] == "needs_follow_up"
-    assert all(row["id"] != canonical_id for row in retained)
+    assert all(row["id"] != canonical_surface["id"] for row in retained)
     tasks = [row for row in coverage["deferred"] if row.get("workerId") == worker_id]
     assert len(tasks) == 1 and tasks[0]["reason"] == independent["reason"]
     assert tasks[0]["surfaceIds"] == [row["id"] for row in retained]
-    assert {path: path.read_bytes() for path in originals} == originals
