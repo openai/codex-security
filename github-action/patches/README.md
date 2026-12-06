@@ -5,4 +5,4 @@
 
 The build applies these patches with `git apply` because CI installs dependencies with `npm ci --ignore-scripts`. The test pre-hook applies them before running dependency tests. The release build-input hashes include the patch contents.
 
-When updating either dependency, check whether upstream fixed the issue. Refresh or remove the patch, regenerate the distribution, and run `npm --prefix github-action run validate` from the repository root. The regression tests cover the patched behavior.
+When updating a patched dependency, review whether upstream has fixed the behavior, refresh or remove its patch, regenerate the distribution, and run `npm --prefix github-action run validate` from the repository root. The regression tests cover the affected runtime behavior.
