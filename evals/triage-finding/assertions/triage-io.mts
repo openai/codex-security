@@ -5,6 +5,11 @@ import {
   parseExpected,
 } from "./output.mts";
 
+export function binaryVerdict(label: unknown) {
+  if (label === "positive") return "confirmed";
+  if (label === "negative") return "not_actionable";
+}
+
 export default (output: unknown, context: AssertionContext) => {
   const result = extractTriageResult(
     output,
@@ -15,26 +20,15 @@ export default (output: unknown, context: AssertionContext) => {
   const expectedVerdicts = parseExpected(context.vars.expected_verdicts);
   const failures = [];
 
-  const binaryLabel = String(context.vars.expected_binary_label || "");
-  if (binaryLabel === "positive" || binaryLabel === "negative") {
-    const expectedVerdict =
-      binaryLabel === "positive" ? "confirmed" : "not_actionable";
-    if (
-      expectedVerdicts.length === 1 &&
-      expectedVerdicts[0] !== expectedVerdict
-    ) {
+  const label = context.vars.expected_binary_label;
+  if (label != null && label !== "") {
+    const verdict = binaryVerdict(label);
+    if (!verdict)
+      failures.push("expected_binary_label must be positive or negative");
+    else if (expectedVerdicts.length !== 1 || expectedVerdicts[0] !== verdict)
       failures.push(
-        `${binaryLabel} scanbench label: expected_verdicts must be ${expectedVerdict}, got ${expectedVerdicts[0]}`,
+        `${label} scanbench label: expected_verdicts must be ${verdict}, got ${expectedVerdicts.join(", ")}`,
       );
-    }
-    if (
-      context.vars.expected_binary_label &&
-      context.vars.expected_binary_label !== binaryLabel
-    ) {
-      failures.push(
-        `${binaryLabel} scanbench label: expected_binary_label must be ${binaryLabel}, got ${context.vars.expected_binary_label}`,
-      );
-    }
   }
 
   if (!Array.isArray(result.findings)) {

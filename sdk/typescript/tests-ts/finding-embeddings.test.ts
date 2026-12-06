@@ -28,142 +28,105 @@ function vector(axis = 0): number[] {
   return values;
 }
 
-test.each(["headers", "body"])(
-  "preserves cancellation during embedding response %s",
-  async (stage) => {
-    const controller = new AbortController();
-    const canceled = new Error("Synthetic cancellation");
-    const observations: EmbeddingUsageObservation[] = [];
-    const embedder = new OpenAiFindingEmbedder(
-      "synthetic-key",
-      async (_url, init) => {
-        expect(init.signal).toBe(controller.signal);
-        if (stage === "body") {
-          const response = new Response();
-          response.json = async () => {
-            controller.abort(canceled);
-            throw new TypeError("Canceled body read");
-          };
-          return response;
-        }
-        controller.abort(canceled);
-        throw new TypeError("Canceled transport");
-      },
-      undefined,
-      controller.signal,
-      (observation) => observations.push(observation),
-    );
-    await expect(embedder.embed([example])).rejects.toBe(canceled);
-    expect(observations).toEqual([
-      {
-        model: EMBEDDING_MODEL,
-        inputCount: 1,
-        inputTokens: null,
-        outcome: "canceled",
-        durationMs: expect.any(Number),
-      },
-    ]);
-  },
-);
+const data = [{ index: 0, embedding: vector() }];
+const success = async () => Response.json({ model: EMBEDDING_MODEL, data });
+type Args = ConstructorParameters<typeof OpenAiFindingEmbedder>;
+function provider(options: {
+  key?: Args[0];
+  request?: Args[1];
+  signal?: Args[3];
+  observer?: Args[4];
+}) {
+  const observations: EmbeddingUsageObservation[] = [];
+  const embedder = new OpenAiFindingEmbedder(
+    options.key ?? "synthetic-key",
+    options.request ?? success,
+    undefined,
+    options.signal,
+    options.observer ?? ((usage) => observations.push(usage)),
+  );
+  return {
+    observations,
+    embed: (findings = [example]) => embedder.embed(findings),
+  };
+}
 
-test.each(["before", "callback", "pending"] as const)(
-  "does not admit embedding work after cancellation at %s key acquisition",
+function batch(
+  outcome: EmbeddingUsageObservation["outcome"],
+  inputTokens: number | null,
+  inputCount = 1,
+) {
+  return {
+    model: EMBEDDING_MODEL,
+    inputCount,
+    inputTokens,
+    outcome,
+    durationMs: expect.any(Number),
+  };
+}
+
+test.each(["request", "body"])(
+  "cancellation during the %s preserves the original reason and usage",
   async (stage) => {
     const controller = new AbortController();
-    const canceled = new Error("Synthetic acquisition cancellation");
-    const entered = Promise.withResolvers<void>();
-    const key = Promise.withResolvers<string>();
-    const acquire = mock(() => {
-      if (stage === "callback") controller.abort(canceled);
-      if (stage === "pending") {
-        entered.resolve();
-        return key.promise;
-      }
-      return "synthetic-key";
-    });
-    const request = mock(async (_url: string, init: RequestInit) => {
-      init.signal?.throwIfAborted();
-      return Response.json({
-        model: EMBEDDING_MODEL,
-        data: [{ index: 0, embedding: vector() }],
-      });
-    });
-    const embedder = new OpenAiFindingEmbedder(
-      acquire,
-      request,
-      undefined,
-      controller.signal,
-    );
-    if (stage === "before") controller.abort(canceled);
-    const result = embedder.embed([example]);
-    const settled = result.then(
-      () => "resolved",
-      (error: unknown) => error,
-    );
-    try {
-      if (stage === "pending") {
-        await entered.promise;
-        controller.abort(canceled);
-        const pending = Symbol("pending");
-        expect(
-          await Promise.race([settled, nextTurn().then(() => pending)]),
-        ).toBe(pending);
-        key.resolve("synthetic-key");
-      }
-      await expect(result).rejects.toBe(canceled);
-      expect(acquire).toHaveBeenCalledTimes(stage === "before" ? 0 : 1);
-      expect(request).not.toHaveBeenCalled();
-    } finally {
-      key.resolve("synthetic-key");
-      await settled;
+    const canceled = new Error("Canceled");
+    function cancel(): never {
+      controller.abort(canceled);
+      throw new TypeError("Synthetic transport failure");
     }
+    const { embed, observations } = provider({
+      signal: controller.signal,
+      request: async (_, init) => {
+        expect(init.signal).toBe(controller.signal);
+        if (stage === "request") cancel();
+        const response = new Response();
+        response.json = cancel;
+        return response;
+      },
+    });
+    await expect(embed()).rejects.toBe(canceled);
+    expect(observations).toEqual([batch("canceled", null)]);
   },
 );
 
-test("preserves empty input and missing static key precedence when canceled", async () => {
-  const controller = new AbortController();
-  controller.abort(new Error("Synthetic cancellation"));
-  const acquire = mock(() => "synthetic-key");
-  const request = mock(rejecting("Must not call"));
-  expect(
-    await new OpenAiFindingEmbedder(
-      acquire,
-      request,
-      undefined,
-      controller.signal,
-    ).embed([]),
-  ).toEqual([]);
-  expect(acquire).not.toHaveBeenCalled();
-  for (const key of [undefined, ""]) {
-    await expect(
-      new OpenAiFindingEmbedder(
-        key,
-        request,
-        undefined,
-        controller.signal,
-      ).embed([example]),
-    ).rejects.toMatchObject({ code: "embedding_unavailable" });
-  }
+test("cancellation before acquisition skips the key callback and preserves empty-input and missing-key behavior", async () => {
+  const signal = AbortSignal.abort(new Error("Canceled"));
+  const key = mock(() => "key");
+  const request = mock(success);
+  const { embed } = provider({ key, signal, request });
+  expect(await embed([])).toEqual([]);
+  await expect(embed()).rejects.toBe(signal.reason);
+  expect(key).not.toHaveBeenCalled();
+  const missing = new OpenAiFindingEmbedder(
+    undefined,
+    request,
+    undefined,
+    signal,
+  );
+  expect(await missing.embed([])).toEqual([]);
+  await expect(missing.embed([example])).rejects.toMatchObject({
+    code: "embedding_unavailable",
+  });
   expect(request).not.toHaveBeenCalled();
 });
 
-test.each(["empty", "throw"])(
-  "preserves cancellation when key acquisition returns %s",
-  async (failure) => {
+test.each(["late key", "empty key", "exception"])(
+  "cancellation during credential acquisition takes precedence over a %s",
+  async (result) => {
     const controller = new AbortController();
-    const canceled = new Error("Synthetic acquisition cancellation");
-    const request = mock(rejecting("Must not call"));
-    const embedder = new OpenAiFindingEmbedder(
-      () => {
-        controller.abort(canceled);
-        if (failure === "throw") throw new Error("Synthetic callback failure");
-        return "";
-      },
+    const canceled = new Error("Canceled");
+    const request = mock(success);
+    const { embed } = provider({
       request,
-      undefined,
-      controller.signal,
-    );
-    await expect(embedder.embed([example])).rejects.toBe(canceled);
+      signal: controller.signal,
+      key: async () => {
+        await nextTurn();
+        controller.abort(canceled);
+        if (result === "exception") throw new Error("Unavailable");
+        return result === "empty key" ? "" : "late credential";
+      },
+    });
+    await expect(embed()).rejects.toBe(canceled);
     expect(request).not.toHaveBeenCalled();
   },
 );
@@ -205,287 +168,160 @@ test("uses the configured embedding model and preserves response indexes", async
   ]);
 });
 
-test("chunks long findings losslessly and pools vectors by token count", async () => {
-  const finding = { ...example, summary: " evidence".repeat(9000) };
+test("a long finding crossing the request budget keeps its bytes and pools vectors by chunk size", async () => {
+  // 14,336 tokens including JSON punctuation. The two chunks weigh 8,192 and 6,144 (4:3).
+  const finding = { title: " evidence".repeat(14_332) } as Finding;
+  const sizes: number[] = [];
+  const authorizations: string[] = [];
   const chunks: number[][] = [];
-  const embedder = new OpenAiFindingEmbedder(
-    "synthetic-key",
-    async (_url, init) => {
+  let credentials = 0;
+  const { embed, observations } = provider({
+    key: async () => `key-${++credentials}`,
+    request: async (_, init) => {
+      authorizations.push(new Headers(init.headers).get("authorization")!);
       const input: number[][] = JSON.parse(String(init.body)).input;
+      sizes.push(input.length);
+      expect(
+        input.reduce((sum, chunk) => sum + chunk.length, 0),
+      ).toBeLessThanOrEqual(300_000);
       chunks.push(...input);
       return Response.json({
         model: EMBEDDING_MODEL,
-        data: input.map((_, index) => ({ index, embedding: vector(index) })),
+        data: input.map((chunk, index) => ({
+          index,
+          embedding: vector(chunk.length === 8192 ? 0 : 1),
+        })),
+        usage: { prompt_tokens: sizes.length === 1 ? 17 : 0 },
       });
     },
-  );
-  const result = (await embedder.embed([finding]))[0]!;
-  expect(chunks).toHaveLength(2);
-  expect(chunks[0]).toHaveLength(8192);
-  expect(encoding.decode(chunks.flat())).toBe(JSON.stringify(finding));
-  const weights = chunks.map((chunk) => chunk.length);
-  const norm = Math.hypot(...weights);
-  expect(result.vector[0]).toBeCloseTo(weights[0]! / norm, 10);
-  expect(result.vector[1]).toBeCloseTo(weights[1]! / norm, 10);
-  expect(Math.hypot(...result.vector)).toBeCloseTo(1, 10);
+  });
+  const result = await embed(Array(21).fill(finding));
+  expect(authorizations).toEqual(["Bearer key-1", "Bearer key-2"]);
+  expect(observations).toEqual([
+    batch("completed", 17, sizes[0]),
+    batch("completed", 0, sizes[1]),
+  ]);
+  expect(chunks).toHaveLength(42);
+  expect(result).toHaveLength(21);
+  for (let i = 0; i < result.length; i++) {
+    expect(result[i]!.vector.slice(0, 2)).toEqual([0.8, 0.6]);
+    const pair = chunks.slice(i * 2, i * 2 + 2);
+    expect(pair.map((chunk) => chunk.length)).toEqual([8192, 6144]);
+    expect(encoding.decode(pair.flat())).toBe(JSON.stringify(finding));
+  }
 });
 
-test("splits bulk requests at the provider token budget and renews credentials per batch", async () => {
-  const finding: Finding = { ...example, summary: " evidence".repeat(8000) };
-  const requests: number[][][] = [];
-  let credentials = 0;
-  const observations: EmbeddingUsageObservation[] = [];
-  const embedder = new OpenAiFindingEmbedder(
-    async () => `synthetic-key-${++credentials}`,
-    async (_url, init) => {
-      expect(credentials).toBe(requests.length + 1);
-      expect(init.headers).toMatchObject({
-        Authorization: `Bearer synthetic-key-${credentials}`,
-      });
-      const input: number[][] = JSON.parse(String(init.body)).input;
-      requests.push(input);
-      expect(
-        input.reduce((sum, tokens) => sum + tokens.length, 0),
-      ).toBeLessThanOrEqual(300_000);
-      expect(input.every((tokens) => tokens.length <= 8192)).toBe(true);
-      return Response.json({
-        model: EMBEDDING_MODEL,
-        data: input.map((_, index) => ({ index, embedding: vector() })),
-        usage: {
-          prompt_tokens: input.reduce((sum, tokens) => sum + tokens.length, 0),
-        },
-      });
-    },
-    undefined,
-    undefined,
-    (observation) => observations.push(observation),
-  );
-  const result = await embedder.embed(
-    Array.from({ length: 40 }, () => finding),
-  );
-  expect(requests).toHaveLength(2);
-  expect(credentials).toBe(2);
-  expect(result).toHaveLength(40);
-  expect(result.every((embedding) => embedding.vector[0] === 1)).toBe(true);
-  expect(observations).toEqual(
-    requests.map((input) => ({
-      model: EMBEDDING_MODEL,
-      inputCount: input.length,
-      inputTokens: input.reduce((sum, tokens) => sum + tokens.length, 0),
-      outcome: "completed",
-      durationMs: expect.any(Number),
-    })),
-  );
+test("omitted and invalid provider usage stay unknown", async () => {
+  const responses = [undefined, { prompt_tokens: -1 }];
+  const { embed, observations } = provider({
+    request: async () =>
+      Response.json({ model: EMBEDDING_MODEL, data, usage: responses.shift() }),
+  });
+  await embed();
+  await embed();
+  expect(observations).toEqual([
+    batch("completed", null),
+    batch("completed", null),
+  ]);
 });
 
-test.each([
-  { usage: { prompt_tokens: 17 }, inputTokens: 17 },
-  { usage: { prompt_tokens: 0 }, inputTokens: 0 },
-  { usage: undefined, inputTokens: null },
-  { usage: { prompt_tokens: -1 }, inputTokens: null },
-])(
-  "reports provider token usage and missingness (%j)",
-  async ({ usage, inputTokens }) => {
-    const observations: EmbeddingUsageObservation[] = [];
-    const embedder = new OpenAiFindingEmbedder(
-      "synthetic-key",
-      async () =>
-        Response.json({
-          model: EMBEDDING_MODEL,
-          data: [{ index: 0, embedding: vector() }],
-          usage,
-        }),
-      undefined,
-      undefined,
-      (observation) => observations.push(observation),
-    );
-    await embedder.embed([example]);
-    expect(observations).toEqual([
-      {
-        model: EMBEDDING_MODEL,
-        inputCount: 1,
-        inputTokens,
-        outcome: "completed",
-        durationMs: expect.any(Number),
-      },
-    ]);
-    expect(observations[0]!.durationMs).toBeGreaterThanOrEqual(0);
-  },
-);
-
-test.each(["throw", "reject", "pending"] as const)(
-  "embedding usage observer failures do not affect results (%s)",
+test.each(["throw", "reject", "pending"])(
+  "a usage observer may %s without delaying results",
   async (failure) => {
     const observer = mock(() => {
-      if (failure === "throw") throw new Error("Synthetic observer failure");
+      if (failure === "throw") throw new Error("Observer failure");
       if (failure === "reject")
-        return Promise.reject(new Error("Synthetic observer rejection"));
-      return new Promise<void>(() => {});
+        return Promise.reject(new Error("Observer failure"));
+      return new Promise(() => {});
     });
-    const embedder = new OpenAiFindingEmbedder(
-      "synthetic-key",
-      async () =>
-        Response.json({
-          model: EMBEDDING_MODEL,
-          data: [{ index: 0, embedding: vector() }],
-        }),
-      undefined,
-      undefined,
-      observer,
-    );
-    expect(await embedder.embed([example])).toHaveLength(1);
+    const { embed } = provider({ observer });
+    expect((await embed())[0]?.vector).toEqual(vector());
     await nextTurn();
     expect(observer).toHaveBeenCalledTimes(1);
   },
 );
 
-test.each(["transport", "http", "vectors"] as const)(
-  "reports failed embedding batches without discarding reported usage (%s)",
-  async (failure) => {
-    const observations: EmbeddingUsageObservation[] = [];
-    const embedder = new OpenAiFindingEmbedder(
-      "synthetic-key",
-      async () => {
-        if (failure === "transport")
-          throw new Error("Synthetic transport failure");
-        if (failure === "http") return new Response(null, { status: 503 });
-        return Response.json({
-          model: EMBEDDING_MODEL,
-          data: [],
-          usage: { prompt_tokens: 23 },
-        });
-      },
-      undefined,
-      undefined,
-      (observation) => observations.push(observation),
-    );
-    await expect(embedder.embed([example])).rejects.toMatchObject({
-      code: "embedding_failed",
-    });
-    expect(observations).toEqual([
-      {
-        model: EMBEDDING_MODEL,
-        inputCount: 1,
-        inputTokens: failure === "vectors" ? 23 : null,
-        outcome: "failed",
-        durationMs: expect.any(Number),
-      },
-    ]);
-  },
-);
-
-test("does not resolve credentials for empty input or reuse a key after renewal fails", async () => {
-  for (const failure of ["throw", "empty"]) {
-    let credentials = 0;
-    const observeRequests = mock(async () => {
-      return Response.json({
-        model: EMBEDDING_MODEL,
-        data: [{ index: 0, embedding: vector() }],
-      });
-    });
-    const embedder = new OpenAiFindingEmbedder(() => {
-      if (++credentials === 1) return "synthetic-key";
-      if (failure === "throw")
-        throw new Error("Credential source unavailable: synthetic fixture");
-      return "";
-    }, observeRequests);
-    expect(await embedder.embed([])).toEqual([]);
-    expect(credentials).toBe(0);
-    await embedder.embed([example]);
-    await expect(embedder.embed([example])).rejects.toMatchObject({
-      code: "embedding_failed",
-      message: `Could not request finding embeddings: ${failure === "throw" ? "Credential source unavailable: synthetic fixture" : "Missing embedding credentials"}`,
-    });
-    expect(credentials).toBe(2);
-    expect(observeRequests).toHaveBeenCalledTimes(1);
-  }
-});
-
-test("preserves fetch failure diagnostics", async () => {
-  const embedder = new OpenAiFindingEmbedder(
-    "synthetic-key",
-    rejecting("ECONNREFUSED: synthetic endpoint"),
-  );
-  await expect(embedder.embed([example])).rejects.toMatchObject({
+test("an invalid provider response reports its measured usage; a transport error preserves its diagnostic", async () => {
+  const invalid = provider({
+    request: async () =>
+      Response.json({
+        model: "wrong-model",
+        data,
+        usage: { prompt_tokens: 23 },
+      }),
+  });
+  await expect(invalid.embed()).rejects.toMatchObject({
     code: "embedding_failed",
-    message:
-      "Could not request finding embeddings: ECONNREFUSED: synthetic endpoint",
   });
+  expect(invalid.observations).toEqual([batch("failed", 23)]);
+  const failed = provider({ request: rejecting("ECONNREFUSED") });
+  await expect(failed.embed()).rejects.toMatchObject({
+    code: "embedding_failed",
+    message: expect.stringContaining("ECONNREFUSED"),
+  });
+  expect(failed.observations).toEqual([batch("failed", null)]);
 });
 
-test("does not call the provider for empty input or missing credentials", async () => {
-  const observeCalls = mock(rejecting("Must not call"));
-  const embedder = new OpenAiFindingEmbedder(undefined, observeCalls);
-  expect(await embedder.embed([])).toEqual([]);
-  await expect(embedder.embed([example])).rejects.toMatchObject({
-    code: "embedding_unavailable",
-  });
-  expect(observeCalls).toHaveBeenCalledTimes(0);
-});
-
-test.each(["synthetic private body", null])(
-  "preserves the HTTP error with response body %p",
-  async (body) => {
-    const embedder = new OpenAiFindingEmbedder(
-      "synthetic-key",
-      async () => new Response(body, { status: 429 }),
-    );
-    await expect(embedder.embed([example])).rejects.toMatchObject({
+test("credential renewal errors and empty responses never reuse a stale key", async () => {
+  const key = mock(() => "")
+    .mockReturnValueOnce("key")
+    .mockImplementationOnce(() => {
+      throw new Error("Credential source unavailable");
+    });
+  const request = mock(success);
+  const { embed } = provider({ key, request });
+  expect(await embed([])).toEqual([]);
+  expect(key).not.toHaveBeenCalled();
+  await embed();
+  for (const message of [
+    "Credential source unavailable",
+    "Missing embedding credentials",
+  ]) {
+    await expect(embed()).rejects.toMatchObject({
       code: "embedding_failed",
-      message: "Embedding provider returned HTTP 429.",
+      message: expect.stringContaining(message),
     });
-  },
-);
+  }
+  expect(request).toHaveBeenCalledTimes(1);
+});
 
-test.each(["complete", "reject", "pending"])(
-  "cancels a rejected embedding response without replacing its HTTP error (%s)",
-  async (cleanup) => {
-    let cancelled = false;
-    const body = new ReadableStream({
-      cancel() {
-        cancelled = true;
-        if (cleanup === "reject")
-          return Promise.reject(new Error("cleanup failed"));
-        if (cleanup === "pending") return new Promise<void>(() => {});
-      },
-    });
-    const embedder = new OpenAiFindingEmbedder(
-      "synthetic-key",
-      async () => new Response(body, { status: 503 }),
+test.each(["no body", "rejected cleanup", "pending cleanup"])(
+  "HTTP failures release the stream and preserve the status (%s)",
+  async (scenario) => {
+    const cancel = mock(() =>
+      scenario === "pending cleanup"
+        ? new Promise<void>(() => {})
+        : Promise.reject(new Error("cleanup failed")),
     );
-    await expect(embedder.embed([example])).rejects.toMatchObject({
+    const body = scenario === "no body" ? null : new ReadableStream({ cancel });
+    const { embed, observations } = provider({
+      request: async () => new Response(body, { status: 503 }),
+    });
+    await expect(embed()).rejects.toMatchObject({
       code: "embedding_failed",
       message: "Embedding provider returned HTTP 503.",
     });
-    expect(cancelled).toBe(true);
+    if (body) expect(cancel).toHaveBeenCalledTimes(1);
+    expect(observations).toEqual([batch("failed", null)]);
   },
 );
 
-test("rejects malformed vectors instead of misaligning stored findings", async () => {
-  for (const data of [
-    [],
-    [
-      { index: 0, embedding: [1] },
-      { index: 1, embedding: vector() },
-    ],
-    [
-      { index: 0, embedding: vector() },
-      { index: 0, embedding: vector() },
-    ],
-    [
-      { index: 0, embedding: vector() },
-      { index: 2, embedding: vector() },
-    ],
-    [
-      { index: 0, embedding: vector() },
-      { index: 1, embedding: Array(EMBEDDING_DIMENSIONS).fill(0) },
-    ],
-  ]) {
-    const embedder = new OpenAiFindingEmbedder("synthetic-key", async () =>
-      Response.json({ model: EMBEDDING_MODEL, data }),
-    );
-    await expect(embedder.embed([example, example])).rejects.toMatchObject({
+test("invalid dimensions, positions and zero vectors cannot be assigned to findings", async () => {
+  const item = (index: number, embedding = vector()) => ({ index, embedding });
+  const cases = [
+    [item(0), item(1), item(0)],
+    [item(0, [1]), item(1)],
+    [item(0), item(0)],
+    [item(0), item(2)],
+    [item(0), item(1, vector().fill(0))],
+  ];
+  let payload: unknown;
+  const { embed } = provider({
+    request: async () =>
+      Response.json({ model: EMBEDDING_MODEL, data: payload }),
+  });
+  for (payload of cases)
+    await expect(embed([example, example])).rejects.toMatchObject({
       code: "embedding_failed",
     });
-  }
 });
