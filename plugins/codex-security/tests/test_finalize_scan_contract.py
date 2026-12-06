@@ -1350,6 +1350,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
             validation={
                 "summary": "Validation summary",
                 "method": "Source review",
+                "evidenceRefs": ["source"],
                 "assertions": ["Validation assertion"],
                 "limitations": ["Validation limitation"],
             },

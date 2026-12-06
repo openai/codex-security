@@ -70,7 +70,7 @@ export function completedFindingEvidence(repositoryPath: string) {
     validation: {
       method: "Static source inspection",
       summary: "The output path does not encode the request value.",
-      evidence: "The return statement uses the unencoded request value.",
+      evidence: ["The return statement uses the unencoded request value."],
     },
   };
 }

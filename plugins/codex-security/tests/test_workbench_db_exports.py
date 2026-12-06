@@ -708,8 +708,9 @@ def test_completed_findings_are_returned_in_bounded_pages(tmp_path: Path) -> Non
     state_dir, target, scan_id, scan_dir = empty_target_scan(tmp_path)
     document = write_completed_contract(scan_dir, scan_id, target)["findings"]
     findings_path = scan_dir / "findings.json"
-    scalars = {"impact": "high", "likelihood": "medium"}
-    normalized = {"impact": {"level": "high"}, "likelihood": {"level": "medium"}}
+    proof = document["findings"][0]["attackPath"]
+    scalars = {**proof, "impact": "high", "likelihood": "medium"}
+    normalized = {**proof, "impact": {"level": "high"}, "likelihood": {"level": "medium"}}
     template = {**document["findings"][0], "attackPath": scalars}
     document["findings"] = [
         {

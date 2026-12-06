@@ -11,7 +11,7 @@ import {
 import { runWorkbench } from "../src/runtime.js";
 import * as runtime from "../src/runtime.js";
 import * as ownerArtifacts from "../src/scan-owner-suggestions.js";
-import { copyCompletedScan } from "./plugin-root.js";
+import { copyCompletedScan, copyScanForResealing } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
 import { BUNDLED_PLUGIN_VERSION } from "../src/version.js";
 import { readJson, writeJson } from "./support/json.js";
@@ -118,7 +118,7 @@ test.each(["model interruption", "lost receipt"] as const)(
           modelCalls++;
           expect(prompt).toContain(scanPrompt);
           if (phase === "interrupt") throw modelFailure;
-          await copyCompletedScan(root);
+          await copyScanForResealing(scanDir);
           const path = join(scanDir, "scan-manifest.json");
           const { scan } = await readJson<{
             scan: { scope: unknown; coverageRef: string };
