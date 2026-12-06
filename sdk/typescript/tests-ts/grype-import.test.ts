@@ -1,46 +1,22 @@
-import { expect, mock, test } from "bun:test";
+import { expect, test } from "bun:test";
 import report from "../../../examples/normalized-import/grype-report.json";
-import { main } from "../src/cli.js";
 import { normalizeGrypeFindings } from "../src/grype-findings.js";
-import {
-  type NormalizedExternalPublicationOptions,
-  prepareExternalPublication,
-  prepareNormalizedExternalPublication,
-} from "../src/external-findings-publish.js";
-import { dependencies as cliDependencies } from "./cli-fixtures.js";
 import { localReportFixture } from "./external-findings-local-helpers.js";
-import { createCliTest } from "./support/cli-run.js";
+import { localOnlyPreview } from "./support/local-only-import.js";
 
 const source = {
   provider: "grype",
   sourceKey: "example/project/main",
 } as const;
 
-test("the CLI previews the saved report without a source URL or credentials", async () => {
+test("the CLI previews Grype findings exclusively locally without a source URL", async () => {
   await using fixture = await localReportFixture("grype-report.json", source);
   await fixture.writeJson(report);
-  const cli = createCliTest(main);
-  const code = await cli.runCli(
-    [
-      "publish",
-      "findings",
-      fixture.file,
-      "--provider=grype",
-      "--to=local",
-      `--repository=${fixture.repository}`,
-      `--source-key=${source.sourceKey}`,
-      "--dry-run",
-      "--format=json",
-    ],
-    cliDependencies({ environment: fixture.environment }),
+  const preview = await localOnlyPreview(
+    fixture,
+    source,
+    report.matches.length,
   );
-  expect(code, cli.stderr.text() || cli.stdout.text()).toBe(0);
-  const preview = JSON.parse(cli.stdout.text());
-  expect(preview.dryRun).toBe(true);
-  expect(preview.source).toEqual({
-    provider: "grype",
-    source_key: source.sourceKey,
-  });
   expect(preview.findings).toEqual(normalizeGrypeFindings(report).findings);
 });
 
@@ -116,39 +92,4 @@ test("normalized Grype findings retain validation and repository matching", asyn
   await expect(prepare("https://github.com/example/other.git")).rejects.toThrow(
     /does not match/,
   );
-});
-
-test("Cloud rejects grype findings before file access or credential lookup", async () => {
-  await using fixture = await localReportFixture("grype-report.json", source);
-  const unexpected = mock(async () => {
-    throw new Error("Unexpected Cloud call");
-  });
-  const deps = {
-    environment: fixture.environment,
-    fetch: unexpected,
-    credentials: unexpected,
-  };
-  const options = { ...source, repository: fixture.repository };
-  const cloudOptions =
-    options as unknown as NormalizedExternalPublicationOptions;
-  await expect(
-    prepareExternalPublication(fixture.file, cloudOptions, deps),
-  ).rejects.toThrow(/local/i);
-  await expect(
-    prepareNormalizedExternalPublication(
-      { read: 0, findings: [], excluded: [] },
-      cloudOptions,
-      deps,
-    ),
-  ).rejects.toThrow(/local/i);
-  const normalized = normalizeGrypeFindings(report);
-  for (const retained of [normalized, { ...normalized, report: undefined }])
-    await expect(
-      prepareNormalizedExternalPublication(
-        retained,
-        { ...options, provider: "wiz" },
-        deps,
-      ),
-    ).rejects.toThrow(/Grype findings require a local import/);
-  expect(unexpected).not.toHaveBeenCalled();
 });
