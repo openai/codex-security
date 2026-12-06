@@ -2386,9 +2386,11 @@ async function pluginRuntimeProjection(
   if (environment !== undefined && !Array.isArray(environment)) return files;
   server["env_vars"] = [
     ...(environment ?? []),
-    ...["CODEX_SECURITY_PLUGIN_ROOT", "CODEX_SECURITY_REPOSITORY"].filter(
-      (name) => !environment?.includes(name),
-    ),
+    ...[
+      "CODEX_SECURITY_PLUGIN_ROOT",
+      "CODEX_SECURITY_REPOSITORY",
+      "CODEX_SECURITY_POLICY_BASE",
+    ].filter((name) => !environment?.includes(name)),
   ];
   const extension = server["command"].endsWith(".cmd") ? ".cmd" : "";
   server["command"] = "./scripts/" + launcher + extension;

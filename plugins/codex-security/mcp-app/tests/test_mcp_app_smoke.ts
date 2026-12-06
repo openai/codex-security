@@ -288,6 +288,7 @@ test("the packaged stdio configuration forwards credentials, runtime paths and s
       "CODEX_SECURITY_CONFIG_PATH",
       "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
       "CODEX_SECURITY_SCAN_DIR",
+      "CODEX_SECURITY_POLICY_BASE",
       "CODEX_SECURITY_PLUGIN_ROOT",
       "CODEX_SECURITY_REPOSITORY",
       "CODEX_SECURITY_SCAN_ROOT",

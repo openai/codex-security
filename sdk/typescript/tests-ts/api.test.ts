@@ -2450,10 +2450,14 @@ if __name__ == "__main__":
       prepareRuntime: async () => ({
         ...preparedRuntime(codexHome),
         environment: {
+          CODEX_SECURITY_POLICY_BASE: "a".repeat(40),
           CODEX_SECURITY_TARGET_REVISION: "stale-revision",
           CODEX_SECURITY_TARGET_SNAPSHOT_DIGEST: "stale-digest",
           ...(process.platform === "win32"
-            ? { Codex_Security_Target_Snapshot_Digest: "stale-digest" }
+            ? {
+                Codex_Security_Target_Snapshot_Digest: "stale-digest",
+                Codex_Security_Policy_Base: "b".repeat(40),
+              }
             : {}),
         },
       }),
@@ -2481,6 +2485,8 @@ if __name__ == "__main__":
       "target contract captured",
     );
     const env = createCodex.mock.lastCall?.[0]?.env;
+    expect(env).not.toHaveProperty("CODEX_SECURITY_POLICY_BASE");
+    expect(env).not.toHaveProperty("Codex_Security_Policy_Base");
     expect(env?.["CODEX_SECURITY_TARGET_KIND"]).toBe(kind);
     expect(env?.["CODEX_SECURITY_TARGET_REVISION"]).toBe(
       revision === "unversioned" ? undefined : revision,
@@ -8503,7 +8509,10 @@ if __name__ == "__main__":
     const target = DiffTarget.refs({ base, head });
     const revision = git("rev-parse", base);
     await using start = captureScanStart(f);
-    const { prompt } = await start.run({ target });
+    const scanPrompt = "Include standalone token exposures for this review.";
+    const { prompt, codex } = await start.run({ target, scanPrompt });
+    expect(codex.env?.["CODEX_SECURITY_POLICY_BASE"]).toBe(revision);
+    expect(prompt).toContain(scanPrompt);
     expect(prompt).toContain(
       `Git diff from ${revision} to ${git("rev-parse", head)}`,
     );
@@ -8521,9 +8530,10 @@ if __name__ == "__main__":
     expect(budgeted).toContain("do not finalize or seal them");
     expect(budgeted).toMatch(/scan\.mode[^.]*"branch_diff"/u);
     expect(budgeted).not.toContain("complete_codex_security_scan");
-    const working = (
-      await start.run({ target: DiffTarget.workingTree({ base }) })
-    ).prompt;
+    const { prompt: working, codex: workingCodex } = await start.run({
+      target: DiffTarget.workingTree({ base }),
+    });
+    expect(workingCodex.env?.["CODEX_SECURITY_POLICY_BASE"]).toBe(revision);
     expect(working).toContain(`working-tree changes against ${revision}`);
     expect(working).not.toContain(base);
   });

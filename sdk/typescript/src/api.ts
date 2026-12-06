@@ -3570,6 +3570,7 @@ export class CodexSecurity {
         ...Object.fromEntries(
           targetBindings.map(([, name, value]) => [name, value]),
         ),
+        CODEX_SECURITY_POLICY_BASE: normalized.base,
         CODEX_SECURITY_EXCLUDE_PATHS: JSON.stringify(
           options.excludePaths ?? [],
         ),
@@ -4834,6 +4835,7 @@ export class CodexSecurity {
       providerFamily: requestContext.metadata["codex_security_provider"],
     });
     const pluginPaths = {
+      CODEX_SECURITY_POLICY_BASE: undefined,
       ...runtimePaths,
       [SDK_NODE_SEARCH_PATH]:
         process.platform === "win32"

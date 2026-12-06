@@ -1399,6 +1399,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     CODEX_CLI_PATH: process.execPath,
     CODEX_HOME: home,
     CODEX_SECURITY_CONFIG_PATH: config,
+    CODEX_SECURITY_POLICY_BASE: (explicit ? "b" : "a").repeat(40),
     CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: explicit ? deep : undefined,
     OPENAI_API_KEY: undefined,
     CODEX_API_KEY: undefined,
@@ -1633,6 +1634,10 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     assert.ok(launch, "missing worker for " + mode);
     assert.equal(launch.command, path.toNamespacedPath(process.execPath));
     assert.equal(launch.environment.CODEX_CLI_PATH, process.execPath);
+    assert.equal(
+      launch.environment.CODEX_SECURITY_POLICY_BASE,
+      ambient.CODEX_SECURITY_POLICY_BASE,
+    );
     if (model === undefined) assert.ok(!launch.args.includes("--model"));
     else assertFlagPair(launch.args, "--model", model);
     const check = launches.find(

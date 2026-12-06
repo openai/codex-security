@@ -367,7 +367,7 @@ test(
         { id: "dotenv-url", found: true },
       ],
     );
-    assert.equal(report.recall, 2 / 6);
+    assert.equal(report.recall, 2 / 8);
     assert.deepEqual(report.errors, ["missing retained secret findings"]);
     assert.partialDeepStrictEqual(report.usage, {
       input_tokens: 12,
