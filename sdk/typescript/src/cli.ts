@@ -2793,6 +2793,7 @@ export async function main(
         dependencies,
         format !== "json" && format !== "jsonl",
         includeFailureResults(format),
+        useDefaultOutput(format),
       ),
     );
   const runImport = (options: ImportScanOptions) =>
@@ -5824,20 +5825,9 @@ export async function main(
           outcome = { exitCode: 2, error: message };
         }
 
-        if (!options.dryRun)
-          return finishScanCommand(outcome, format, incurError);
-        const plan = finishScan(outcome, format, incurError);
-        if (
-          useDefaultOutput(format) &&
-          plan?.["mode"] === "standard" &&
-          plan["dryRun"] === true
-        )
-          return {
-            ...plan,
-            checkpointNote:
-              "A Standard scan can save its first incomplete draft once a usable threat model is available.",
-          };
-        return plan;
+        return options.dryRun
+          ? finishScan(outcome, format, incurError)
+          : finishScanCommand(outcome, format, incurError);
       },
     }).command("import", {
       usage: [{ suffix: "FILE [options]" }],
@@ -12238,6 +12228,7 @@ async function executeScan(
   dependencies: CliDependencies,
   interactive: boolean,
   retainFailureResults: boolean,
+  defaultOutput: boolean,
 ): Promise<ScanOutcome> {
   let registeredScan:
     Parameters<NonNullable<ScanOptions["onScanRegistered"]>>[0] | undefined;
@@ -13283,6 +13274,11 @@ async function executeScan(
       data: {
         dryRun: true,
         ...effectivePreflight,
+        ...(defaultOutput &&
+          effectivePreflight.mode === "standard" && {
+            checkpointNote:
+              "A Standard scan can save its first incomplete draft once a usable threat model is available.",
+          }),
         ...(effectivePreflight.maxCostUsd === undefined
           ? {}
           : {
