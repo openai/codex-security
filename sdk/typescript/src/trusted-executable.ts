@@ -1,4 +1,4 @@
-import { withoutTenzaiToken } from "./tenzai-environment.js";
+import { withoutTenzaiToken } from "./tenzai-environment.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { constants } from "node:fs";
 import { pathToFileURL } from "node:url";
