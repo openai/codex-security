@@ -2238,7 +2238,7 @@ function isPatchStartupOverride(name: string): boolean {
     /^BUNDLER?_/iu.test(name) ||
     /^(?:RHOME$|R_)/iu.test(name) ||
     /^(?:AWKPATH|AWKLIBPATH|GAWK_PERSIST_FILE)$/iu.test(name) ||
-    /^(?:PERL(?:5?LIB|5OPT)|GITPERLLIB|RUBY(?:LIB|OPT)|RUBYGEMS_GEMDEPS|GEM_(?:HOME|PATH)|BASH_ENV|ENV|ZDOTDIR|BASH_FUNC_.+%%)$/iu.test(
+    /^(?:PERL(?:5?LIB|5OPT)|GITPERLLIB|RUBY(?:LIB|OPT)|RUBYGEMS_GEMDEPS|GEMRC|GEM_(?:HOME|PATH|VENDOR)|BASH_ENV|ENV|ZDOTDIR|BASH_FUNC_.+%%)$/iu.test(
       name,
     ) ||
     /^(?:PHPRC|PHP_INI_SCAN_DIR|LUA_(?:INIT|C?PATH)(?:_\d+_\d+)?|DOTNET_STARTUP_HOOKS|(?:JAVA_TOOL|JDK_JAVA|_JAVA)_OPTIONS|CLASSPATH)$/iu.test(
@@ -2488,6 +2488,13 @@ export async function runRepositoryCommand(
     for (const name of Object.keys(environment))
       if (isPatchStartupOverride(name)) delete environment[name];
     environment["PYTHONNOUSERSITE"] = "1";
+    // Unsetting GEM_PATH restores RubyGems' user and vendor search directories.
+    // With an explicit path, RubyGems still adds the interpreter's own gem home.
+    environment["GEM_PATH"] = devNull;
+    // The gem CLI reads gempath from .gemrc. Older versions warn on empty YAML.
+    environment["GEMRC"] = join(devNull, "gemrc");
+    // A user Bundler config can redirect even an external Gemfile's store.
+    environment["BUNDLE_USER_HOME"] = devNull;
     // Zsh reads $HOME/.zshenv even for a script when ZDOTDIR is unset.
     environment["ZDOTDIR"] = devNull;
     // Unset user selectors make R search the checkout for .Renviron and .Rprofile.

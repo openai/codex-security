@@ -3047,8 +3047,14 @@ Patch commands clear interpreter startup overrides such as `PYTHONPATH`,
 clients, and the sandbox runner on the host. They set `PYTHONNOUSERSITE=1`
 to disable Python’s default user site-packages directory. If your wrapper uses
 `python -E` to ignore environment settings, add `-s` to skip that directory.
-They clear `BUNDLE_*` and `BUNDLER_*` so Ruby wrappers start outside the
-caller's bundle. Configure required Bundler settings in the trusted wrapper
+Ruby wrappers start with `GEM_HOME` and `GEM_VENDOR` cleared and `GEM_PATH`
+pointing to the null device. RubyGems searches the interpreter's gem home
+and skips the user and distribution vendor gem directories. The `gem` CLI
+skips the user’s `.gemrc` and its gem path overrides. Install wrapper
+dependencies in that interpreter's gem home. The CLI also clears inherited
+`BUNDLE_*` and `BUNDLER_*` settings and points `BUNDLE_USER_HOME` at the null
+device to skip `~/.bundle/config` and user plugins. Configure Bundler in the
+trusted wrapper or alongside its Gemfile,
 and set `BUNDLE_GEMFILE` to its absolute Gemfile path before loading
 `bundler/setup`. Bundler otherwise searches the working directory and its
 parents for a Gemfile, and hosting clients run in the checkout.
