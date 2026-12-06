@@ -54361,6 +54361,7 @@ function parseInputs(read, workspace) {
     failOnSeverity,
     verbose: bool("verbose", true),
     dryRun,
+    useRunnerNpmConfig: bool("use-runner-npm-config", false),
     summary: bool("summary", true),
     annotations: bool("annotations", true),
     uploadArtifacts: bool("upload-artifacts", false),
@@ -54776,6 +54777,17 @@ async function regularFile(path6) {
   if (!info2.isFile()) throw new Error("Runtime prerequisite must be a regular file.");
   return target;
 }
+async function runnerConfigurationFile(name) {
+  const path6 = process.env[name];
+  if (path6 === void 0) return void 0;
+  const invalid = `${name} must be an absolute path to a regular file.`;
+  if (!(0, import_node_path4.isAbsolute)(path6)) throw new Error(invalid);
+  try {
+    return await regularFile(path6);
+  } catch {
+    throw new Error(invalid);
+  }
+}
 function captureRunnerPath(value = process.env.PATH ?? "/usr/bin:/bin", cwd = process.cwd()) {
   return value.split(import_node_path4.delimiter).map((entry) => (0, import_node_path4.resolve)(cwd, entry)).join(import_node_path4.delimiter);
 }
@@ -54888,6 +54900,10 @@ async function setupRuntime(options) {
   const runnerLibraryPath = process.env.LD_LIBRARY_PATH;
   const tempRoot = await (0, import_promises3.realpath)(options.tempRoot);
   const actionRoot = await (0, import_promises3.realpath)(options.actionRoot);
+  const [runnerUserConfig, runnerCaCerts] = options.useRunnerNpmConfig ? await Promise.all([
+    runnerConfigurationFile("NPM_CONFIG_USERCONFIG"),
+    runnerConfigurationFile("NODE_EXTRA_CA_CERTS")
+  ]) : [];
   const npmPath = await resolveTool("npm", runnerPath);
   const pythonPath = await resolveTool("python3", runnerPath);
   const nodePath = process.execPath;
@@ -54913,11 +54929,27 @@ async function setupRuntime(options) {
     const destination = (0, import_node_path4.join)(root, "install");
     await (0, import_promises3.copyFile)(packagePath, (0, import_node_path4.join)(destination, "package.json"));
     await (0, import_promises3.writeFile)((0, import_node_path4.join)(destination, "package-lock.json"), lockBytes, { mode: 384, flag: "wx" });
-    const userConfig = (0, import_node_path4.join)(root, "npm-user.conf");
+    const userConfig = runnerUserConfig ?? (0, import_node_path4.join)(root, "npm-user.conf");
     const globalConfig = (0, import_node_path4.join)(root, "npm-global.conf");
-    await (0, import_promises3.writeFile)(userConfig, "", { mode: 384, flag: "wx" });
+    if (!runnerUserConfig) await (0, import_promises3.writeFile)(userConfig, "", { mode: 384, flag: "wx" });
     await (0, import_promises3.writeFile)(globalConfig, "", { mode: 384, flag: "wx" });
-    const install = await runProcess(npmPath, ["ci", "--ignore-scripts", "--include=optional", `--registry=${REGISTRY}`, `--userconfig=${userConfig}`, `--globalconfig=${globalConfig}`, `--cache=${(0, import_node_path4.join)(root, "npm-cache")}`, "--no-audit", "--no-fund", "--loglevel=error"], { cwd: destination, env, timeoutMs: 10 * 60 * 1e3, log: options.log });
+    const installEnv = { ...env, NODE_EXTRA_CA_CERTS: runnerCaCerts };
+    const install = await runProcess(
+      npmPath,
+      [
+        "ci",
+        "--ignore-scripts",
+        "--include=optional",
+        ...runnerUserConfig ? [] : [`--registry=${REGISTRY}`],
+        `--userconfig=${userConfig}`,
+        `--globalconfig=${globalConfig}`,
+        `--cache=${(0, import_node_path4.join)(root, "npm-cache")}`,
+        "--no-audit",
+        "--no-fund",
+        "--loglevel=error"
+      ],
+      { cwd: destination, env: installEnv, timeoutMs: 10 * 60 * 1e3, log: options.log }
+    );
     if (install.exitCode !== 0 || install.timedOut || install.interrupted) {
       const details = safeLogLines([install.stderr, install.stdout].join("\n")).join("\n");
       throw new Error(`Integrity-locked CLI installation failed (exit ${install.exitCode}${install.timedOut ? ", timed out" : ""}${install.interrupted ? ", interrupted" : ""}).
@@ -98310,7 +98342,15 @@ async function runAction(actionRoot, overrides = {}) {
       const preparationStarted = performance.now();
       let timer = heartbeat("CLI preparation", preparationStarted);
       try {
-        runtime = await deps.setupRuntime({ actionRoot, tempRoot, repository: target.repository, provider: inputs.provider, model: inputs.model, log: inputs.verbose ? info : void 0 });
+        runtime = await deps.setupRuntime({
+          actionRoot,
+          tempRoot,
+          repository: target.repository,
+          provider: inputs.provider,
+          model: inputs.model,
+          useRunnerNpmConfig: inputs.useRunnerNpmConfig,
+          log: inputs.verbose ? info : void 0
+        });
       } finally {
         clearInterval(timer);
       }

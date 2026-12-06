@@ -10,6 +10,7 @@ test('defaults request a verbose, report-only repository scan', () => {
   assert.equal(input.repository, '/checkout');
   assert.equal(input.scope, 'repository');
   assert.equal(input.summary, true);
+  assert.equal(input.useRunnerNpmConfig, false);
   assert.equal(input.annotations, true);
   assert.equal(input.uploadArtifacts, false);
   assert.equal(input.artifactName, 'codex-security');

@@ -80,6 +80,7 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
   });
   let capturedArgs: readonly string[] = [];
   let capturedEnvironment: NodeJS.ProcessEnv = {};
+  let useRunnerNpmConfig: boolean | undefined;
   async function reports(): Promise<void> {
     const scanSha = git('rev-parse', 'HEAD');
     const fixture = await copyCompletedScan(runtime.resultsDirectory, scanSha);
@@ -120,7 +121,7 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
       try {
         process.exitCode = 0;
         await runAction(root, {
-          setupRuntime: async (options) => { setups++; options.log?.('Synthetic provisioning output.'); await configuration.prepare?.(); await reports(); return runtime; },
+          setupRuntime: async (options) => { setups++; useRunnerNpmConfig = options.useRunnerNpmConfig; options.log?.('Synthetic provisioning output.'); await configuration.prepare?.(); await reports(); return runtime; },
           cleanupRuntime: async () => { cleanups++; if (configuration.cleanupFails) throw new Error('Synthetic cleanup failure'); },
           runProcess: async (_executable, args, options): Promise<ProcessResult> => {
             processes++; capturedArgs = args; capturedEnvironment = options.env;
@@ -134,10 +135,17 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
         exitCode = process.exitCode;
       } finally { process.stdout.write = originalWrite; process.exitCode = previousExitCode; }
       return { exitCode, setups, processes, cleanups, summary, args: capturedArgs, environment: capturedEnvironment,
+        useRunnerNpmConfig,
         outputs: outputValues(await readFile(outputPath, 'utf8')), logs: logs.join('') };
     },
   };
 }
+
+test('forwards the runner npm configuration opt-in to the installer', async t => {
+  const app = await harness(t);
+  app.setInput('use-runner-npm-config', 'true');
+  assert.equal((await app.run()).useRunnerNpmConfig, true);
+});
 
 test('enterprise PR severity failure retains SARIF and annotations despite unrelated scope notes', async (t) => {
   const app = await harness(t, 'pr', enterprise); app.setInput('fail-on-severity', 'high'); app.configure({ exitCode: 1, scanResult: value => {
