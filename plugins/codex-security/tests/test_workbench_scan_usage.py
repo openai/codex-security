@@ -2019,18 +2019,16 @@ def test_only_protected_receipts_for_this_scan_can_change_accounting(tmp_path, m
     assert ("worker_usage_receipt_unavailable" in foreign.get("warnings", [])) == (mode == "deep")
 
 
-def test_unreadable_worker_receipt_directory_is_not_reported_as_a_thread(
-    tmp_path: Path,
-) -> None:
-    fixture = _start_scan(tmp_path, mode="deep")
-    counted = fixture.started_at + timedelta(microseconds=1)
-    directory = fixture.receipts
+@pytest.mark.parametrize("kind", ["symlink", "file"])
+def test_inaccessible_worker_receipts_count_as_one_directory_gap(deep, kind) -> None:
+    directory = deep.receipts
     directory.parent.mkdir(parents=True)
-    linked = tmp_path / "linked-worker-usage"
-    linked.mkdir()
-    directory.symlink_to(linked, target_is_directory=True)
-    fixture.write_parent_rollout([_token_event(counted, 10, 2)])
-    measurement = fixture.fail()["scan"]["usage"]
+    if kind == "symlink":
+        directory.symlink_to(directory.parent, target_is_directory=True)
+    else:
+        directory.touch()
+    deep.write_parent_rollout([_token_event(deep.started_at, 10, 2)])
+    measurement = deep.fail()["scan"]["usage"]
     assert measurement["coverage"] == "partial"
     assert measurement["coverageScope"] == ["thread:scan-parent", "worker-receipts"]
     assert measurement["missingThreadCount"] == 1

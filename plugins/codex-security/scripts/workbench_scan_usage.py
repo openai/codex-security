@@ -465,6 +465,7 @@ def _worker_usage_receipts(
     try:
         if directory.resolve(strict=True) != directory:
             raise ValueError("Worker usage directory is not a canonical protected directory.")
+        paths = sorted(path for path in directory.iterdir() if path.match("*.json"))
     except FileNotFoundError:
         return {}, set(), set()
     except (OSError, RuntimeError, ValueError):
@@ -474,7 +475,7 @@ def _worker_usage_receipts(
     missing: set[str] = set()
     attempts: set[str] = set()
     scope: set[str] = set()
-    for path in sorted(directory.glob("*.json")):
+    for path in paths:
         try:
             if _rollout_path(str(path)) is None:
                 raise ValueError("Worker usage receipt path is unavailable.")
