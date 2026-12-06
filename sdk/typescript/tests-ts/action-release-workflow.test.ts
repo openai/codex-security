@@ -224,7 +224,7 @@ test("verifies and independently rebuilds read-only, then promotes exact identif
   ).toBe("${{ needs.action-rebuild.outputs.distribution-artifact }}");
   expect(
     step("action-rebuild", "Save independently rebuilt Action distribution")
-      .with?.archive,
+      .with?.["archive"],
   ).toBe(false);
   expect(
     step("action", "Download independently rebuilt Action distribution").with?.[
