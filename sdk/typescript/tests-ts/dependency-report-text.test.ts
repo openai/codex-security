@@ -5,11 +5,18 @@ import {
 } from "../src/exploitability/report/text.js";
 import { prepareDependencyReport } from "../src/exploitability/report/model.js";
 import {
+  partialSearch,
   variantReport,
   repositoryReport,
   report,
   unresolved,
 } from "./support/dependency-report-fixtures.js";
+
+const traceResponseUrl = new URL(
+  "../../../plugins/codex-security/mcp-app/src/dependency-trace/response.ts",
+  import.meta.url,
+).href;
+const { traceSearch } = await import(traceResponseUrl);
 
 test("Markdown attaches the missing check and scoped exclusion to their respective uses", () => {
   const report = prepareDependencyReport(repositoryReport(variantReport()));
@@ -47,4 +54,131 @@ test("a grouped handoff counts once and keeps both candidate locations in JSON",
     summarizeDependencyReport,
   ])
     expect(render(model)).toContain("1 unresolved coverage item");
+});
+
+function searchSummary(
+  searches: ReturnType<typeof partialSearch>[],
+  limitations: string[] = [],
+  status: "complete" | "blocked" = "complete",
+) {
+  const raw = repositoryReport({ ...report([]), searches, limitations });
+  if (status === "blocked") {
+    const issue = raw.vulnerabilities[0]!;
+    raw.status = issue.status = status;
+    raw.reason = "Synthesis unavailable";
+    issue.result = null;
+  }
+  return summarizeDependencyReport(prepareDependencyReport(raw));
+}
+
+test.each(["complete", "blocked"] as const)(
+  "the terminal shows distinct partial search reasons when synthesis is %s",
+  (status) => {
+    const gap = "Time budget reached.";
+    const detail = "The installed version is unreadable.";
+    const text = searchSummary(
+      [
+        partialSearch({ details: [gap, detail, detail] }),
+        partialSearch({ source: "Registry", details: [detail] }),
+        partialSearch({ completeness: "complete", details: ["Finished."] }),
+        partialSearch({ tool: "resolve-services", details: [" "] }),
+      ],
+      [gap, gap],
+      status,
+    );
+    expect(text.split(gap)).toHaveLength(2);
+    expect(text.split(detail)).toHaveLength(2);
+    expect(text).toContain("repository, Registry · " + detail);
+    expect(text).toContain("resolve-services");
+    expect(text).not.toContain("Finished.");
+    if (status === "blocked") expect(text).toContain("Synthesis unavailable");
+  },
+);
+
+test.each([1, 2])(
+  "the terminal summarizes %i trace scopes from the persisted search producer",
+  (size) => {
+    const gap = "Time budget reached.";
+    const search = partialSearch({
+      tool: "trace-code",
+      ...traceSearch(
+        {
+          coverage: {
+            complete: false,
+            limits: [gap],
+            searched_paths: [],
+            partial: [],
+            frontier: Array.from({ length: size }, (_, i) => ({
+              kind: "search",
+              package: "sample-codec",
+              path: `src/caller-${i}.ts`,
+            })),
+            discovery_omissions: Array.from({ length: size }, (_, i) => ({
+              path: `tests/caller-${i}.ts`,
+              excludedBy: "tests",
+            })),
+          },
+        },
+        {},
+      ),
+    });
+    const text = searchSummary([search, search], [gap, gap]);
+    expect(text.split(gap)).toHaveLength(2);
+    const reasons = text
+      .split("\n")
+      .filter((line) => line.includes("Partial repository search"));
+    expect(reasons).toHaveLength(2);
+    if (size === 1) {
+      expect(text).toContain("src/caller-0.ts");
+      expect(text).toContain("tests/caller-0.ts");
+    } else {
+      expect(text).toContain(`${size} unvisited trace scopes`);
+      expect(text).toContain(`${size} source search omissions`);
+      expect(text).not.toContain("caller-0.ts");
+    }
+    expect(text).not.toContain("structural trace entries");
+  },
+);
+
+test("trace counts alone fall back to the search identity without filtering other tools", () => {
+  const trace = partialSearch({ tool: "trace-code", ...traceSearch({}, {}) });
+  const text = searchSummary([
+    trace,
+    partialSearch({ details: trace.details }),
+    partialSearch({ source: "", tool: "" }),
+  ]);
+  expect(text).toContain("Checkout trace graph / trace-code");
+  expect(text.split(trace.details[0]!)).toHaveLength(2);
+  expect(text).toContain("No reason recorded");
+});
+
+test("saved legacy traces group omissions once across search details and limitations", () => {
+  const aggregate = "2 source search omissions";
+  const gap = "Budget exhausted";
+  const summary = searchSummary(
+    [
+      partialSearch({
+        tool: "trace_codex_security_code",
+        details: [
+          ` ${gap} `,
+          "Not visited: path=src/caller.ts",
+          "Not visited: path=src/caller.ts ",
+          "Broad discovery omission: path=a.test.ts",
+          "Broad discovery omission: path=b.test.ts",
+          "2 structural trace entries and 1 text match groups.",
+        ],
+      }),
+      partialSearch({
+        tool: "trace-code",
+        details: ["Source search omission: path=a.test.ts"],
+      }),
+    ],
+    [aggregate, gap],
+  );
+  expect(summary).not.toContain("3 source search omissions");
+  expect(summary.split(aggregate)).toHaveLength(2);
+  expect(summary.split(gap)).toHaveLength(2);
+  expect(summary.split("src/caller.ts")).toHaveLength(2);
+  expect(summary).not.toContain("Broad discovery omission");
+  expect(summary).not.toContain("structural trace entries");
 });
