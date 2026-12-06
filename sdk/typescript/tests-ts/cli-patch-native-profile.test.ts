@@ -20,7 +20,10 @@ import {
 } from "node:path";
 import { createInterface } from "node:readline";
 import { PassThrough, Writable } from "node:stream";
-import { spawnNativeAppServer } from "./support/native-request.js";
+import {
+  nativeTestTimeoutMs,
+  spawnNativeAppServer,
+} from "./support/native-request.js";
 import { readSkillCommandOutput, runRepositoryCommand } from "../src/cli.js";
 import {
   capturePatchGitControls,
@@ -49,6 +52,7 @@ interface PatchProfileContext {
   filesystem: RpcMessage;
   modelProfile: RpcMessage;
   snapshotProfile: RpcMessage;
+  publicationShellPolicy: RpcMessage;
   snapshotConfig?: PatchSnapshotConfig;
   repository: string;
   home: string;
@@ -248,7 +252,21 @@ extends = ":workspace"
 glob_scan_max_depth = 8
 [permissions.codex_security_patch.filesystem.":workspace_roots"]
 ".git/hooks" = "write"
-`,
+` +
+      (shellPolicy
+        ? `[shell_environment_policy]
+inherit = "all"
+include_only = ${JSON.stringify([
+            "PATH",
+            "SYSTEMROOT",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+            "PROJECT_SELECTED_VALUE",
+            ...Object.keys(shellPolicy.set),
+          ])}
+`
+        : ""),
   );
   const child = spawnNativeAppServer(
     patchSnapshotEnvironment(temporaryDirectory, {
@@ -327,14 +345,22 @@ glob_scan_max_depth = 8
       callback();
     },
   });
-  const timeout = setTimeout(() => {
-    const error = new Error(`Native profile fixture timed out: ${stderr}`);
-    stream.destroy(error);
-    for (const waiter of pending.values()) waiter.reject(error);
-    child.kill();
-  }, 20_000);
+  const timeout = nativeTestTimeoutMs
+    ? setTimeout(
+        () => {
+          const error = new Error(
+            `Native profile fixture timed out: ${stderr}`,
+          );
+          stream.destroy(error);
+          for (const waiter of pending.values()) waiter.reject(error);
+          child.kill();
+        },
+        (nativeTestTimeoutMs * 2) / 3,
+      )
+    : undefined;
   try {
     let snapshotProfile: RpcMessage | undefined;
+    let publicationShellPolicy: RpcMessage = {};
     const permissions: PatchPermissions = captured ?? {
       name: "codex_security_patch",
       readOnlyPaths,
@@ -354,8 +380,9 @@ glob_scan_max_depth = 8
       prompt: "Synthetic local-only profile resolution.",
       threadSource: "security_remediation",
       input,
-      onPermissions(profile) {
+      onPermissions(profile, _configuration, policy) {
         snapshotProfile = profile;
+        publicationShellPolicy = policy;
       },
       async onBeforeTurn() {
         expect(snapshotProfile).toBeDefined();
@@ -462,6 +489,7 @@ glob_scan_max_depth = 8
       filesystem: profiles[name]!["filesystem"] as RpcMessage,
       modelProfile: profiles[name]!,
       snapshotProfile: snapshotProfile!,
+      publicationShellPolicy,
       snapshotConfig: captured?.snapshotConfig ?? controls?.snapshotConfig,
       repository,
       home,
@@ -555,34 +583,38 @@ glob_scan_max_depth = 8
   }
 }
 
-test("native patch profiles ignore inactive repository grants and remain isolated between operations", async () => {
-  const results = await Promise.allSettled([
-    resolvePatchProfile(false),
-    resolvePatchProfile(true),
-  ]);
-  const values = results.map((result) => {
-    if (result.status === "rejected") throw result.reason;
-    return result.value;
-  });
-  const first = values[0]!;
-  const second = values[1]!;
-  expect(first.name).not.toBe(second.name);
-  expect(first.filesystem).not.toHaveProperty(second.administration);
-  expect(second.filesystem).not.toHaveProperty(first.administration);
-  if (process.platform === "linux") {
-    expect(first.filesystem[join(first.storage, "session")]).toBeUndefined();
-    expect(second.filesystem[join(second.storage, "session")]).toEqual({
-      ".": "deny",
+test(
+  "native patch profiles ignore inactive repository grants and remain isolated between operations",
+  async () => {
+    const results = await Promise.allSettled([
+      resolvePatchProfile(false),
+      resolvePatchProfile(true),
+    ]);
+    const values = results.map((result) => {
+      if (result.status === "rejected") throw result.reason;
+      return result.value;
     });
-  }
-}, 30_000);
+    const first = values[0]!;
+    const second = values[1]!;
+    expect(first.name).not.toBe(second.name);
+    expect(first.filesystem).not.toHaveProperty(second.administration);
+    expect(second.filesystem).not.toHaveProperty(first.administration);
+    if (process.platform === "linux") {
+      expect(first.filesystem[join(first.storage, "session")]).toBeUndefined();
+      expect(second.filesystem[join(second.storage, "session")]).toEqual({
+        ".": "deny",
+      });
+    }
+  },
+  nativeTestTimeoutMs,
+);
 
 test.each([false, true])(
   "external cache restrictions follow the operator's writable roots: selected %p",
   async (selected) => {
     await resolvePatchProfile(selected, "outside");
   },
-  30_000,
+  nativeTestTimeoutMs,
 );
 
 test("patch model cannot read external Git configuration used by snapshots", async () => {
@@ -1029,12 +1061,15 @@ test("patch model and clean filters cannot read selected authentication files", 
     GIT_SSH_COMMAND: `ssh -o 'IdentityFile="${policyIdentity}" # comment'`,
     KUBECONFIG: clusterList([...clusterFiles, policyCluster]),
     FILTER_FIXTURE_SETTING: "from shell policy",
+    NODE_OPTIONS: "--require ./preload.cjs",
+    SQLCMDPASSWORD: "synthetic sqlcmd password",
   };
   const environment = {
     ...pointers,
     CODEX_HOME: operator,
     CODEX_SECURITY_STATE_DIR: operator,
     FILTER_FIXTURE_SETTING: "from host",
+    PROJECT_SELECTED_VALUE: "project-selected host value",
     LOGIN_CACHE_NAME: "selected login cache",
     MYSQL_HOME: at("selected mysql"),
     AWS_CONFIG_FILE: at("selected aws config"),
@@ -1328,6 +1363,7 @@ for (const file of ${JSON.stringify(relativePaths)}) {
         readFiles +
           `\nprocess.stdout.write(process.env.FILTER_FIXTURE_SETTING + "\\n");
 for (const name of ${JSON.stringify(Object.keys(pointers))}) if (name in process.env) contents.push(name);
+if (process.env.PROJECT_SELECTED_VALUE) contents.push(process.env.PROJECT_SELECTED_VALUE);
 process.stdout.write(contents.length ? contents.join("") : fs.readFileSync(0, "utf8").toLowerCase());\n`,
       );
       const git = (args: string[], extra: NodeJS.ProcessEnv = {}) =>
@@ -1342,7 +1378,8 @@ process.stdout.write(contents.length ? contents.join("") : fs.readFileSync(0, "u
       expect(git(staged)).toBe(
         "from host\n" +
           [...inputs.values()].join("") +
-          Object.keys(pointers).join(""),
+          Object.keys(pointers).join("") +
+          environment.PROJECT_SELECTED_VALUE,
       );
       const modelRead =
         readFiles + "\nprocess.stdout.write(JSON.stringify(contents));";
@@ -1383,6 +1420,7 @@ for (const path of ${JSON.stringify(selectedGhFiles)}) {
             XDG_CONFIG_HOME: environment.XDG_CONFIG_HOME,
             NETRC: environment.NETRC,
           },
+          publicationShellPolicy: context.publicationShellPolicy,
           profile: context.snapshotProfile,
           snapshotConfig: context.snapshotConfig,
         },
@@ -1402,6 +1440,10 @@ for (const path of ${JSON.stringify(selectedGhFiles)}) {
     },
     async (repository) => {
       const literalTilde = join(repository, "~");
+      await writeFile(
+        join(repository, "preload.cjs"),
+        'process.env.PROJECT_SELECTED_VALUE = process.env.SQLCMDPASSWORD || "preloaded";',
+      );
       await mkdir(join(repository, gh));
       await mkdir(literalTilde);
       environment.NETRC = relative(repository, selectedNetrc);
@@ -1477,7 +1519,7 @@ test.each(["administration", "direct-administration"] as const)(
     expect(["EROFS", "EACCES", "EPERM"]).toContain(output);
     await context.controls!.validate();
   },
-  30_000,
+  nativeTestTimeoutMs,
 );
 
 // The baseline snapshot precedes the model turn. Exercise a model that finds an
@@ -1525,7 +1567,7 @@ const attempts=paths.map(path=>{
       },
     );
   },
-  30_000,
+  nativeTestTimeoutMs,
 );
 
 for (const location of ["inside", "outside", "selected"] as const) {

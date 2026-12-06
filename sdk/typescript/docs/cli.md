@@ -3078,8 +3078,21 @@ On Unix, Git target discovery and patch commands clear native loader overrides
 [library search directories](#create-or-resume-a-draft-pull-request).
 On Linux they also clear `GCONV_PATH` so glibc uses its default conversion modules.
 Install host wrapper dependencies alongside the trusted launcher or in its
-interpreter environment. Set overrides for snapshot filters in the sandbox’s
-shell environment policy.
+interpreter environment.
+
+During automatic PR creation and resumed publication, sandboxed Git filters
+and hooks use your Codex user configuration, with project configuration
+disabled. They inherit Codex's core shell environment by default. To supply
+a build setting, put it in `shell_environment_policy.set` in your user
+configuration. To inherit specific host values, use `inherit = "all"` with
+literal names in `include_only` or `filters`. Include platform settings such
+as `PATH` that your programs need. An inclusion pattern containing `*` or
+`?` limits inheritance to core values. `inherit = "none"` disables inheritance.
+Codex applies your exclusions and explicit values. Before launching the
+sandboxed runtime, the CLI masks recognized credentials and Node.js, OpenSSL
+and native loader startup overrides. It then restores the Git settings for
+the selected checkout. Use a trusted Codex launcher and keep shell settings
+that select programs or configuration files under your control.
 
 HTTPS publication runs named Git credential helpers and executable wrappers
 outside the checkout. Operator settings can also select `!gh auth git-credential`
@@ -3113,14 +3126,15 @@ and files selected by `GH_CONFIG_DIR`, `DOCKER_CONFIG`, `KUBECONFIG`,
 `NPM_CONFIG_USERCONFIG`, and `NPM_CONFIG_GLOBALCONFIG`. For pip, they cover
 `PIP_CONFIG_FILE`, `PIP_CLIENT_CERT`, and pip configuration in standard user and
 system locations, `VIRTUAL_ENV`, or `CONDA_PREFIX`. Git delegates also strip
-`MYSQL_PWD`, `PGPASSWORD`, `DATABASE_URL`, authentication values such as
+`MYSQL_PWD`, `PGPASSWORD`, `SQLCMDPASSWORD`, `OSQLPASSWORD`, `DATABASE_URL`, authentication values such as
 `REDISCLI_AUTH` and `VALKEYCLI_AUTH`, and environment values containing
 URLs with embedded passwords. They treat a username alone as a credential for
 HTTP(S), FTP(S), Redis, and NATS transports (including TLS and WebSockets).
 They strip CI credentials such as `CIRCLE_OIDC_TOKEN_V3` and Azure Pipelines'
 `SYSTEM_ACCESSTOKEN`. These filters recognize credentials by variable name
-and URL format. Values under custom names can reach checkout-selected hooks
-and clean filters. Unset custom secrets before running `patch --create-pr`.
+and URL format. Custom values selected by your shell policy can reach
+checkout-selected hooks and clean filters. Keep secrets out of `set` and
+`include_only` when running `patch --create-pr`.
 The CLI removes AWS container and Alibaba Cloud credential URIs, AWS and
 Google metadata endpoint overrides, and Azure managed identity endpoints and headers
 from Git delegates. With network access enabled, delegates can reach metadata

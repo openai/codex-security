@@ -177,6 +177,8 @@ test("snapshot Git keeps credentials out of checkout-filtered blobs and preserve
     REDISCLI_AUTH: "synthetic-cache-password",
     NATS_URL: "nats://synthetic@queue.example.test",
     MYSQL_PWD: "synthetic-database-password",
+    SQLCMDPASSWORD: "synthetic-sqlcmd-password",
+    OSQLPASSWORD: "synthetic-osql-password",
     AWS_BEARER_TOKEN_BEDROCK: "synthetic-service-token",
     AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: "/v2/credentials/synthetic-role",
     AWS_CONTAINER_CREDENTIALS_FULL_URI: "http://example.test/credentials",
