@@ -17,6 +17,8 @@ When a conclusion depends on a Git copy, cite evidence linking it to `gitReposit
 
 Keep the selected version when the input to a known sink is uncertain. If the path ends at another service whose copy is unknown, cite the handoff, end the trace with a gap, omit the sink and report version null.
 
+In Python requirements, `image[jpeg]==2.6.0` pins the `image` distribution to `2.6.0` and requests its `jpeg` extra. Cite the base package and pin, and evaluate any environment marker against the consuming build.
+
 ## Investigation evidence
 
 Cite the selected copy and each deciding condition. Disclose missing facts. Mark the citation disproving a necessary prerequisite, including a verified fixed copy, as exclusion. Submit that scoped result once established. Leave nondeciding framework details in coverage instead of claiming a complete path. If an exclusion depends on a finite configured input set, inspect every relevant member and cite its pinned contents. An uninspected required member leaves the exclusion unresolved. Mark `affected_copy`, `affected_use`, and `attacker_control` only on source lines proving them.
