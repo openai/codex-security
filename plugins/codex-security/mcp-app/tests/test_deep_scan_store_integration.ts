@@ -104,7 +104,10 @@ async function testJoiningCallerAdmission(
   const threadId = "admission-thread";
   const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
   execFileSync("git", ["init", "-q", targetPath]);
-  await writeFile(path.join(targetPath, ".git", "info", "exclude"), "*.ignored\n");
+  await writeFile(
+    path.join(targetPath, ".git", "info", "exclude"),
+    "*.ignored\n",
+  );
   await writeFile(path.join(targetPath, "cache.ignored"), "");
   const source = path.join(targetPath, "fixture.py");
   if (scenario !== "resumed-empty") await rm(source);
@@ -129,7 +132,8 @@ async function testJoiningCallerAdmission(
     const originalGit = process.env.CODEX_SECURITY_GIT;
     t.after(() => {
       process.env.PATH = originalPath;
-      if (originalGit !== undefined) process.env.CODEX_SECURITY_GIT = originalGit;
+      if (originalGit !== undefined)
+        process.env.CODEX_SECURITY_GIT = originalGit;
     });
     delete process.env.CODEX_SECURITY_GIT;
     process.env.PATH = historical + path.delimiter + originalPath;
