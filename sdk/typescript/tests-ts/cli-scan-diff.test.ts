@@ -84,24 +84,6 @@ describe("CLI scans diff", () => {
   test("matches rewritten descriptions when diffing saved scan IDs", async () => {
     const calls: Array<readonly string[]> = [];
     const stdout = captureCli(main, "stdout");
-    const beforeFindings = [
-      {
-        findingId: "csf_aaaaaaaaaaaaaaaaaaaaaaaa",
-        occurrenceId: "occ_before",
-        title: "Original title",
-        severity: { level: "high" },
-        locations: [{ path: "src/a.ts", startLine: 1 }],
-      },
-    ];
-    const afterFindings = [
-      {
-        findingId: "csf_aaaaaaaaaaaaaaaaaaaaaaaa",
-        occurrenceId: "occ_after",
-        title: "Completely rewritten title",
-        severity: { level: "high" },
-        locations: [{ path: "src/a.ts", startLine: 4 }],
-      },
-    ];
     expect(
       await stdout.run(
         ["scans", "diff", "scan-before", "scan-after", "--json"],
@@ -115,8 +97,15 @@ describe("CLI scans diff", () => {
                 progress: { status: "complete" },
                 // A reused output directory now belongs to a different saved scan.
                 scanDir: join(fixtureRoot, "scan-a"),
-                findings:
-                  scanId === "scan-before" ? beforeFindings : afterFindings,
+                findings: [
+                  {
+                    findingId: "csf_aaaaaaaaaaaaaaaaaaaaaaaa",
+                    title:
+                      scanId === "scan-before"
+                        ? "Original title"
+                        : "Completely rewritten title",
+                  },
+                ],
               },
             };
           },
@@ -240,40 +229,19 @@ describe("CLI scans diff", () => {
         dependencies({
           onWorkbench: (args): JsonObject => {
             calls.push(args);
-            if (args[0] === "list-findings") {
-              return {
-                findingsPage: {
-                  findings: [
-                    {
-                      findingId: "csf_paged",
-                      occurrenceId: "occ_after",
-                      title: "Paged finding",
-                    },
-                  ],
-                },
-              };
-            }
-            const scanId = args[2] ?? "";
+            const paged = { findingId: "csf_paged" };
+            if (args[0] === "list-findings")
+              return { findingsPage: { findings: [paged] } };
+            const scanId = args[2]!;
+            const findingsTruncated = scanId === "scan-after";
             return {
               scan: {
                 scanId,
                 progress: { status: "complete" },
-                findingsTruncated: scanId === "scan-after",
-                findings:
-                  scanId === "scan-before"
-                    ? [
-                        {
-                          findingId: "csf_paged",
-                          occurrenceId: "occ_before",
-                          title: "Paged finding",
-                        },
-                      ]
-                    : [
-                        {
-                          findingId: "csf_truncated",
-                          title: "Should be replaced by the paged list",
-                        },
-                      ],
+                findingsTruncated,
+                findings: [
+                  findingsTruncated ? { findingId: "csf_truncated" } : paged,
+                ],
               },
             };
           },

@@ -9,7 +9,7 @@ import {
   type ProcessEnvironment,
 } from "./runtime.js";
 import { CodexSecurityError } from "./errors.js";
-import { isRecord as isJsonObject } from "./record.js";
+import { asRecord, isRecord } from "./record.js";
 
 /** Canonical finding identity used to pair issues across saved scans. */
 export const SCAN_DIFF_IDENTITY_FIELD = "findingId" as const;
@@ -72,8 +72,7 @@ const STATUS_ORDER: readonly ScanDiffStatus[] = [
 export function findingIdentityKey(
   finding: ScanDiffFinding,
 ): string | undefined {
-  const id = finding.findingId;
-  return typeof id === "string" && id.trim().length > 0 ? id.trim() : undefined;
+  return nonblank(finding.findingId)?.trim();
 }
 
 export function diffScanFindings(
@@ -96,29 +95,24 @@ export function diffScanFindings(
     persisting: 0,
   };
   for (const identity of identities) {
-    const previous = beforeGroups.get(identity) ?? [];
-    const current = afterGroups.get(identity) ?? [];
-    const status: ScanDiffStatus =
-      previous.length > 0 && current.length > 0
-        ? "persisting"
-        : current.length > 0
-          ? "new"
-          : "not_observed";
-    const selected = (current[0] ?? previous[0])!;
+    const previous = beforeGroups.get(identity);
+    const current = afterGroups.get(identity);
+    const status = !previous ? "new" : !current ? "not_observed" : "persisting";
+    const selected = (current ?? previous)![0]!;
     const entry: ScanDiffEntry = {
       status,
       findingId:
-        findingIdentityKey(selected) ??
-        occurrenceId(selected) ??
-        "(unidentified)",
-      title: findingTitle(selected),
+        typeof identity === "string"
+          ? identity
+          : (nonblank(selected.occurrenceId) ?? "(unidentified)"),
+      title: nonblank(selected.title) ?? "Untitled finding",
     };
     const severity = findingSeverity(selected);
     const path = findingPath(selected);
     if (severity !== undefined) entry.severity = severity;
     if (path !== undefined) entry.path = path;
-    assignOccurrenceIds(entry, "before", previous);
-    assignOccurrenceIds(entry, "after", current);
+    if (previous) assignOccurrenceIds(entry, "before", previous);
+    if (current) assignOccurrenceIds(entry, "after", current);
     findings.push(entry);
     summary[status] += 1;
   }
@@ -209,7 +203,7 @@ function parseSavedScanFindings(text: string, source: string): ScanDiffInput {
       cause: error,
     });
   }
-  if (!isJsonObject(document) || !Array.isArray(document["findings"])) {
+  if (!isRecord(document) || !Array.isArray(document["findings"])) {
     throw new CodexSecurityError(
       `Saved scan ${source} does not contain a findings list.`,
     );
@@ -226,7 +220,7 @@ function parseSavedScanFindings(text: string, source: string): ScanDiffInput {
     );
   }
   for (const [index, finding] of findings.entries()) {
-    if (!isJsonObject(finding)) {
+    if (!isRecord(finding)) {
       throw new CodexSecurityError(
         `Saved scan ${source} has an invalid finding at index ${index}.`,
       );
@@ -260,10 +254,9 @@ function assignOccurrenceIds(
   side: "before" | "after",
   findings: readonly ScanDiffFinding[],
 ): void {
-  const ids = findings.flatMap((finding) => {
-    const id = occurrenceId(finding);
-    return id === undefined ? [] : [id];
-  });
+  const ids = findings
+    .map((finding) => nonblank(finding.occurrenceId))
+    .filter((id) => id !== undefined);
   if (ids.length === 1) {
     entry[`${side}OccurrenceId`] = ids[0];
   } else if (ids.length > 1) {
@@ -271,38 +264,25 @@ function assignOccurrenceIds(
   }
 }
 
-function occurrenceId(finding: ScanDiffFinding): string | undefined {
-  return typeof finding.occurrenceId === "string" &&
-    finding.occurrenceId.trim().length > 0
-    ? finding.occurrenceId
-    : undefined;
+function nonblank(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value : undefined;
 }
 
-function findingTitle(finding: ScanDiffFinding): string {
-  return typeof finding.title === "string" && finding.title.trim().length > 0
-    ? finding.title
-    : "Untitled finding";
-}
-
-function findingSeverity(finding: ScanDiffFinding): string | undefined {
-  const severity = finding.severity;
-  if (typeof severity === "string" && severity.trim().length > 0)
-    return severity;
-  if (isJsonObject(severity) && typeof severity["level"] === "string")
-    return severity["level"];
+function findingSeverity({ severity }: ScanDiffFinding): string | undefined {
+  return nonblank(asRecord(severity)?.["level"] ?? severity);
 }
 
 function findingPath(finding: ScanDiffFinding): string | undefined {
-  if (typeof finding.path === "string" && finding.path.trim().length > 0)
-    return finding.path;
+  const path = nonblank(finding.path);
+  if (path !== undefined) return path;
   const locations = finding.locations;
   if (!Array.isArray(locations)) return;
   // Saved catalogue rows put the root control first; exported artifacts preserve input order.
   const location =
     locations.find(
-      (entry) => isJsonObject(entry) && entry["role"] === "root_control",
-    ) ?? locations.find(isJsonObject);
-  return typeof location?.["path"] === "string" ? location["path"] : undefined;
+      (entry) => isRecord(entry) && entry["role"] === "root_control",
+    ) ?? locations.find(isRecord);
+  return nonblank(location?.["path"]);
 }
 
 function isPathReference(value: string): boolean {

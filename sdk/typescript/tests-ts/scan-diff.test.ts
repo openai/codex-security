@@ -1,13 +1,6 @@
 import { copyCompletedScanFixture } from "./plugin-root.js";
-import {
-  readFile,
-  mkdir,
-  mkdtemp,
-  rm,
-  symlink,
-  writeFile,
-} from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, mkdir, symlink, writeFile } from "node:fs/promises";
+import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import {
@@ -33,28 +26,25 @@ describe("scan finding identity", () => {
 
 describe("diffScanFindings", () => {
   test("does not treat a rewritten title as a new finding", () => {
+    const issue = {
+      findingId: "csf_aaaaaaaaaaaaaaaaaaaaaaaa",
+      severity: { level: "high" },
+      locations: [{ path: "src/a.ts", startLine: 1 }],
+    };
     const diff = diffScanFindings(
       {
         scanId: "before",
         findings: [
-          {
-            findingId: "csf_aaaaaaaaaaaaaaaaaaaaaaaa",
-            occurrenceId: "occ_before",
-            title: "Original title",
-            severity: { level: "high" },
-            locations: [{ path: "src/a.ts", startLine: 1 }],
-          },
+          { ...issue, occurrenceId: "occ_before", title: "Original title" },
         ],
       },
       {
         scanId: "after",
         findings: [
           {
-            findingId: "csf_aaaaaaaaaaaaaaaaaaaaaaaa",
+            ...issue,
             occurrenceId: "occ_after",
             title: "Completely rewritten title",
-            severity: { level: "high" },
-            locations: [{ path: "src/a.ts", startLine: 4 }],
           },
         ],
       },
@@ -122,16 +112,11 @@ describe("diffScanFindings", () => {
 });
 
 describe("saved scan fixtures", () => {
-  const tempDirs: string[] = [];
-  afterEach(async () => {
-    await Promise.all(
-      tempDirs.splice(0).map((directory) => rm(directory, { recursive: true })),
-    );
-  });
+  const { temporaryDirectory, cleanup } = createApiTestFixtures("scan-diff-");
+  afterEach(cleanup);
 
   test("loads findings.json from a scan directory or file", async () => {
-    const directory = await mkdtemp(join(tmpdir(), "scan-diff-"));
-    tempDirs.push(directory);
+    const directory = await temporaryDirectory();
     await copyCompletedScanFixture(directory);
     const fromDirectory = await tryLoadScanDiffFromPath(directory, fixtureRoot);
     const fromFile = await tryLoadScanDiffFromPath(
@@ -169,10 +154,7 @@ describe("saved scan fixtures", () => {
   });
 
   test("reads the selected scan directory when a parent follows a directory link", async () => {
-    const directory = await mkdtemp(
-      join(tmpdir(), "codex-security-scan-diff-"),
-    );
-    tempDirs.push(directory);
+    const directory = await temporaryDirectory();
     const physical = join(directory, "physical");
     const child = join(physical, "child");
     await mkdir(child, { recursive: true });
@@ -213,10 +195,7 @@ describe("saved scan fixtures", () => {
   });
 
   test("rejects invalid findings JSON", async () => {
-    const directory = await mkdtemp(
-      join(tmpdir(), "codex-security-scan-diff-"),
-    );
-    tempDirs.push(directory);
+    const directory = await temporaryDirectory();
     const path = join(directory, "findings.json");
     await writeFile(path, "{");
     await expect(tryLoadScanDiffFromPath(path, directory)).rejects.toThrow(
