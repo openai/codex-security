@@ -573,7 +573,7 @@ async function validateSeal(
     artifactCollisionKeys.add(collisionKey);
     const digest =
       fileDigests.get(normalized) ??
-      (await digestScanFile(root, normalized, context, signal)).sha256;
+      (await sha256ScanFile(root, normalized, context, signal)).sha256;
     if (digest !== artifact.sha256) {
       throw new ContractValidationError(
         `${context}: sealed artifact changed or is missing.`,
@@ -638,20 +638,31 @@ async function validateSeal(
   }
 }
 
+async function withVerifiedScanRoot<T>(
+  directory: string,
+  signal: AbortSignal | undefined,
+  read: (root: ScanRoot) => Promise<T>,
+): Promise<T> {
+  const root = await requireScanRoot(directory, signal);
+  try {
+    const result = await read(root);
+    await verifyScanRoot(root, signal);
+    return result;
+  } finally {
+    root.reader.close();
+  }
+}
+
 export async function requireSealedScanFile(
   scanDirectory: string,
   relativePath: string,
   context: string,
   signal?: AbortSignal,
 ): Promise<string> {
-  const root = await requireScanRoot(scanDirectory, signal);
-  try {
+  return withVerifiedScanRoot(scanDirectory, signal, async (root) => {
     await checkScanFile(root, relativePath, context, signal);
-    await verifyScanRoot(root, signal);
     return join(root.path, portableRelativePath(relativePath, context));
-  } finally {
-    root.reader.close();
-  }
+  });
 }
 
 export async function digestSealedScanFiles(
@@ -659,11 +670,10 @@ export async function digestSealedScanFiles(
   relativePaths: readonly string[],
   expected: ReadonlyMap<string, string>,
 ) {
-  const root = await requireScanRoot(scanDirectory);
-  try {
+  return withVerifiedScanRoot(scanDirectory, undefined, async (root) => {
     const digests = [];
     for (const path of relativePaths) {
-      const digest = await digestScanFile(root, path, path);
+      const digest = await sha256ScanFile(root, path, path);
       const seal = expected.get(path);
       if (seal !== undefined && seal !== digest.sha256) {
         throw new ContractValidationError(
@@ -672,11 +682,8 @@ export async function digestSealedScanFiles(
       }
       digests.push(digest);
     }
-    await verifyScanRoot(root);
     return digests;
-  } finally {
-    root.reader.close();
-  }
+  });
 }
 
 export async function readSealedScanFile(
@@ -685,14 +692,9 @@ export async function readSealedScanFile(
   context: string,
   signal?: AbortSignal,
 ): Promise<Buffer> {
-  const root = await requireScanRoot(scanDirectory, signal);
-  try {
-    const bytes = await readHeldFile(root, relativePath, context, signal);
-    await verifyScanRoot(root, signal);
-    return bytes;
-  } finally {
-    root.reader.close();
-  }
+  return withVerifiedScanRoot(scanDirectory, signal, (root) =>
+    readHeldFile(root, relativePath, context, signal),
+  );
 }
 
 async function requireScanRoot(
@@ -833,15 +835,6 @@ function openHeldFile(
   }
 }
 
-async function checkScanFile(
-  root: ScanRoot,
-  relativePath: string,
-  context: string,
-  signal?: AbortSignal,
-): Promise<void> {
-  openHeldFile(root, relativePath, context, signal).close();
-}
-
 async function* readHeldChunks(
   root: ScanRoot,
   relativePath: string,
@@ -864,9 +857,26 @@ async function* readHeldChunks(
   }
 }
 
-async function readHeldFile(...file: Parameters<typeof readHeldChunks>) {
+async function checkScanFile(
+  root: ScanRoot,
+  relativePath: string,
+  context: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  openHeldFile(root, relativePath, context, signal).close();
+}
+
+async function readHeldFile(
+  root: ScanRoot,
+  relativePath: string,
+  context: string,
+  signal?: AbortSignal,
+): Promise<Buffer> {
   const chunks: Buffer[] = [];
-  for await (const chunk of readHeldChunks(...file)) chunks.push(chunk);
+  const stream = readHeldChunks(root, relativePath, context, signal);
+  for await (const chunk of stream) {
+    chunks.push(chunk);
+  }
   return Buffer.concat(chunks);
 }
 
@@ -885,7 +895,7 @@ async function readScanJson(
   );
 }
 
-async function digestScanFile(
+async function sha256ScanFile(
   root: ScanRoot,
   relativePath: string,
   context: string,
@@ -893,8 +903,8 @@ async function digestScanFile(
 ) {
   const digest = createHash("sha256");
   let bytes = 0;
-  const chunks = readHeldChunks(root, relativePath, context, signal);
-  for await (const chunk of chunks) {
+  const stream = readHeldChunks(root, relativePath, context, signal);
+  for await (const chunk of stream) {
     digest.update(chunk);
     bytes += chunk.byteLength;
   }
