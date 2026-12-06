@@ -297,9 +297,9 @@ test("preserves PDF line breaks and separates words in a form", async () => {
 
 test.each([
   [
-    "paired and self-closing breaks, tabs, hyphens and paragraph tab stops",
-    '<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="1701"/></w:tabs></w:pPr><w:r><w:t>A</w:t><w:br note="x > y"/><w:t>B</w:t><w:br></w:br><w:t>C</w:t><w:cr/><w:t>D</w:t><w:tab/><w:t>E</w:t><w:tab></w:tab><w:t>X</w:t><w:noBreakHyphen/><w:t>Frame</w:t></w:r></w:p>',
-    "A\nB\nC\nD\tE\tX-Frame\n",
+    "ordinary and positional tabs, breaks, hyphens and paragraph tab stops",
+    '<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="1701"/></w:tabs></w:pPr><w:r><w:t>A</w:t><w:br note="x > y"/><w:t>B</w:t><w:br></w:br><w:t>C</w:t><w:cr/><w:t>D</w:t><w:tab/><w:t>E</w:t><w:tab></w:tab><w:t>F</w:t><w:ptab w:relativeTo="margin" w:alignment="right" w:leader="none"/><w:t>X</w:t><w:noBreakHyphen/><w:t>Frame</w:t></w:r></w:p>',
+    "A\nB\nC\nD\tE\tF\tX-Frame\n",
   ],
   [
     "deleted runs and tracked moves",
