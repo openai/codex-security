@@ -36,6 +36,7 @@ on:
       - sdk/typescript/scripts/is-main.mjs
       - sdk/typescript/scripts/package-provenance.mjs
       - sdk/typescript/scripts/release-automation.mjs
+      - sdk/typescript/src/record.ts
 
 permissions:
   contents: read
@@ -180,7 +181,12 @@ jobs:
               jq -e --arg sha "$BASE_PAYLOAD_SHA" '.payload_sha256 == $sha' "$out/build-inputs.json" >/dev/null
             fi
           fi
-          python3 docker/wolfi/release-sbom.py "$out/sbom/sbom-x86_64.spdx.json" "$out/public-components.json" "$candidate/sbom.spdx.json"
+          # Backfills use the helper from the checked-out release recipe.
+          sbom_helper=(node docker/wolfi/release-sbom.mts)
+          if [[ ! -f docker/wolfi/release-sbom.mts ]]; then
+            sbom_helper=(python3 docker/wolfi/release-sbom.py)
+          fi
+          "${sbom_helper[@]}" "$out/sbom/sbom-x86_64.spdx.json" "$out/public-components.json" "$candidate/sbom.spdx.json"
           pdfjs=$(jq -er '.installed_npm[] | select(.path == "node_modules/pdfjs-dist") | .version' "$out/public-components.json")
           jq -e --arg purl "pkg:npm/pdfjs-dist@$pdfjs" 'any(.packages[].externalRefs[]?; .referenceLocator == $purl)' "$candidate/sbom.spdx.json" >/dev/null
           printf 'digest=%s\nsbom-sha=%s\n' "$digest" "$(sha256sum "$candidate/sbom.spdx.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
