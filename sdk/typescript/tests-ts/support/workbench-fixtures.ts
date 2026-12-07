@@ -1,3 +1,4 @@
+import { importSource } from "../../../../plugins/codex-security/mcp-app/tests/import-module.ts";
 import { DatabaseSync } from "node:sqlite";
 import { mkdir } from "node:fs/promises";
 import { scanRegistrationArguments } from "./workbench-command.js";
@@ -20,35 +21,29 @@ export async function createLegacyWorkbench(
   copyScansFrom?: string,
 ) {
   const migrations = await workbenchMigrations(1, throughVersion);
-  const appliedAt =
-    copyScansFrom === undefined
-      ? "2026-08-01T00:00:00Z"
-      : "2026-01-01T00:00:00Z";
+  const { applyMigrations } = await importSource("src/workbench/migrations.ts");
   await mkdir(state, { mode: 0o700 });
   using db = new DatabaseSync(join(state, "workbench.sqlite3"));
-  db.exec("BEGIN; PRAGMA defer_foreign_keys = ON");
-  db.exec(
-    "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)",
+  applyMigrations(db, migrations);
+  db.prepare("UPDATE schema_migrations SET applied_at = ?").run(
+    copyScansFrom === undefined
+      ? "2026-08-01T00:00:00Z"
+      : "2026-01-01T00:00:00Z",
   );
-  const record = db.prepare("INSERT INTO schema_migrations VALUES (?, ?, ?)");
-  for (const { version, name, statements } of migrations) {
-    db.exec(statements.join("\n"));
-    record.run(version, name, appliedAt);
-  }
+  if (copyScansFrom === undefined) return;
 
-  if (copyScansFrom !== undefined) {
-    db.prepare("ATTACH DATABASE ? AS source").run(copyScansFrom);
-    const columns = db.prepare(
-      "SELECT group_concat(name) AS names FROM pragma_table_info(?, 'main')",
-    );
-    const tables = ["security_targets", "workspaces", "scans", "scan_progress"];
-    for (const table of tables) {
-      const names = columns.get(table)!["names"];
-      if (names)
-        db.exec(
-          `INSERT INTO main.${table} (${names}) SELECT ${names} FROM source.${table}`,
-        );
-    }
+  db.exec("BEGIN; PRAGMA defer_foreign_keys = ON");
+  db.prepare("ATTACH DATABASE ? AS source").run(copyScansFrom);
+  const columns = db.prepare(
+    "SELECT group_concat(name) AS names FROM pragma_table_info(?, 'main')",
+  );
+  const tables = ["security_targets", "workspaces", "scans", "scan_progress"];
+  for (const table of tables) {
+    const names = columns.get(table)!["names"];
+    if (names)
+      db.exec(
+        `INSERT INTO main.${table} (${names}) SELECT ${names} FROM source.${table}`,
+      );
   }
   db.exec("COMMIT");
 }
