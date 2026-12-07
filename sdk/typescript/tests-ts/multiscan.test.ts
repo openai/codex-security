@@ -162,6 +162,7 @@ second,${source.path},${source.revision}
     expect(await recover()).toMatchObject({ completed: 1, failed: 1 });
     const receipts = await results(initial.resultsPath);
     const denied = receipts.at(-1)!;
+    expect(denied["reservationDenied"]).toBe(true);
     expect(denied["error"]).toContain("invocation cost limit is exhausted");
     expect(denied["attempt"]).toBe(2);
 

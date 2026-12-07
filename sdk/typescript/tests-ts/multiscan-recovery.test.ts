@@ -1060,6 +1060,26 @@ describe("multiscan", () => {
     ]);
   });
 
+  test("recovers the last scan after a denied budget reservation", async () => {
+    const { paths } = await repositoryFixture("repo");
+    const { configured, run, ledger, receipt, scanDir } = await sealed(paths);
+    const interrupted = { ...receipt, status: "failed", error: "Interrupted" };
+    const denied = {
+      ...interrupted,
+      attempt: 2,
+      outputDir: join(dirname(scanDir), "attempt-2"),
+      reservationDenied: true,
+    };
+    await writeFile(
+      ledger,
+      JSON.stringify(interrupted) + "\n" + JSON.stringify(denied) + "\n",
+    );
+    const recoverScan = mock((directory: string) => completedScan(directory));
+    await runMultiscan({ ...configured, recoverScan });
+    expect(recoverScan.mock.calls[0]?.[0]).toBe(scanDir);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
   test("retries a failed attempt and records both durable receipts", async () => {
     const { paths } = await repositoryFixture("retry");
     const failure = "temporary failure: token=SYNTHETIC_MULTISCAN_TOKEN";

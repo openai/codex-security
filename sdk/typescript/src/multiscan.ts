@@ -90,6 +90,7 @@ interface MultiscanReceipt extends MultiscanTask {
   policyFailed?: boolean;
   knowledgeBaseFailure?: true;
   checkoutOccupied?: true;
+  reservationDenied?: true;
   cleanupPending?: "checkout" | "recovery-checkout";
 }
 
@@ -757,6 +758,9 @@ async function runCampaign(
               : {}),
           ...(knowledgeBaseFailure ? { knowledgeBaseFailure: true } : {}),
           ...(checkoutOccupied ? { checkoutOccupied: true } : {}),
+          ...(exhaustedBudget && !reservation
+            ? { reservationDenied: true }
+            : {}),
           ...(runWarnings.length === 0 ? {} : { warnings: runWarnings }),
           policyFailed: attemptPolicyFailed,
         };
@@ -1241,12 +1245,16 @@ function recordReceipt(
   for (const flag of [
     "knowledgeBaseFailure",
     "checkoutOccupied",
+    "reservationDenied",
     "policyFailed",
   ]) {
     if (saved[flag] !== undefined && typeof saved[flag] !== "boolean")
       throw new Error(`Expected a boolean ${flag}`);
   }
-  const preScanFailure = saved.knowledgeBaseFailure || saved.checkoutOccupied;
+  const preScanFailure =
+    saved.knowledgeBaseFailure ||
+    saved.checkoutOccupied ||
+    saved.reservationDenied;
   if (
     preScanFailure &&
     (saved.status !== "failed" || saved.policyFailed !== undefined)
