@@ -59,17 +59,17 @@ function translate(request: Item) {
     const pending: Item[] = [];
     for await (const event of frames) {
       const { type, item } = event;
-      if (isRecord(item)) {
-        event["item"] = restore(
-          item,
-          type === "response.output_item.done" ? streamed : undefined,
-        );
-        if (!event["item"]) continue;
-      }
       if (type === "response.completed") {
+        const validated = pending.filter((frame) => {
+          const item = frame["item"];
+          if (!isRecord(item)) return true;
+          const done = frame["type"] === "response.output_item.done";
+          frame["item"] = restore(item, done ? streamed : undefined);
+          return frame["item"] !== undefined;
+        });
         if (unfinished(response(event["response"])))
           throw new Error("Invalid xAI completion status.");
-        yield* pending;
+        yield* validated;
         yield event;
         return;
       }
@@ -81,7 +81,12 @@ function translate(request: Item) {
         yield event;
         return;
       }
-      if (streamed.size) {
+      if (
+        pending.length ||
+        (isRecord(item) &&
+          (item["type"] === "function_call" ||
+            item["type"] === "custom_tool_call"))
+      ) {
         pending.push(event);
         yield null;
       } else yield event;

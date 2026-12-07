@@ -135,24 +135,26 @@ export function prepareProviderTools(request: Item) {
       };
     });
   }
-  const { tool_choice: choice, input } = request;
-  let declared = request["tools"];
+  const { tools: declared, input, tool_choice: choice } = request;
+  let catalog = Array.isArray(declared) ? declared : [];
   const body = { ...request };
-  if (Array.isArray(input))
-    body["input"] = input.flatMap((item, index) => {
-      if (!isRecord(item) || item["type"] !== "additional_tools")
-        return [replayInput(item)];
-      // A top-level catalog supersedes retired declarations in the history.
-      if (!Array.isArray(request["tools"])) {
+  if (Array.isArray(input)) {
+    const history: unknown[] = [];
+    for (const [index, item] of input.entries()) {
+      if (!isRecord(item) || item["type"] !== "additional_tools") {
+        history.push(replayInput(item));
+      } else if (!Array.isArray(declared)) {
+        // Only a complete prefix can stand in for the top-level catalog.
         if (index !== 0 || !Array.isArray(item["tools"]))
           throw new Error(
             "The provider adapter requires a complete tool catalog. Start a new scan with features.incremental_tools=false.",
           );
-        declared = item["tools"];
+        catalog = item["tools"];
       }
-      return [];
-    });
-  const flattened = tools(Array.isArray(declared) ? declared : []);
+    }
+    body["input"] = history;
+  }
+  const flattened = tools(catalog);
   body["tools"] = flattened;
   if (
     isRecord(choice) &&

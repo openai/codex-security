@@ -142,7 +142,10 @@ test("unfinished calls cannot dispatch or mask the reason a response stopped", a
     const terminal = { type: `response.${response.status}`, response };
     await using proxy = await fixture(() =>
       stream([
-        { type: "response.output_item.done", item: flat[1] },
+        {
+          type: "response.output_item.done",
+          item: { ...flat[1], arguments: "{" },
+        },
         {
           type: "response.output_item.done",
           item: { ...flat[0], status: "incomplete" },
