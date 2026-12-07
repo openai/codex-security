@@ -66,7 +66,8 @@ async function readNativeConfig(home: string, command: CodexCommand) {
     codexPath: command.command,
     commandArgs: command.args,
     cwd: home,
-    configOverrides: [],
+    // Marketplace sync can leave a Git process in CODEX_HOME during cleanup.
+    configOverrides: ["features.plugins=false"],
     env: {
       PATH: process.env["PATH"] ?? "",
       ...(process.env["SystemRoot"] === undefined
