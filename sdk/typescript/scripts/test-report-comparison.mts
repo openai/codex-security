@@ -5,7 +5,7 @@ import { parseArgs } from "node:util";
 import { SaxesParser, type SaxesTagNS } from "saxes";
 
 type Output = Pick<Console, "log" | "error">;
-type TestStatus = "passed" | "skipped" | "failed";
+type TestStatus = "passed" | "skipped" | "todo" | "failed";
 type TestIdentity = [file: string, classname: string, name: string];
 type TestOutcome = [
   ...TestIdentity,
@@ -53,7 +53,8 @@ function collectReport(
     if (parent) {
       if (name === "failure" || name === "error") parent.status = "failed";
       else if (name === "skipped" && parent.status === "passed")
-        parent.status = "skipped";
+        parent.status =
+          node.attributes["message"]?.value === "TODO" ? "todo" : "skipped";
     }
     let record: TestRecord | undefined;
     if (name === "testcase") {
@@ -101,7 +102,9 @@ function collectReport(
     );
   if (failed) output.error(`${path}: test run failed`);
   const duration = seconds(root!.attributes["time"]?.value ?? "0");
-  const skipped = records.filter(({ status }) => status === "skipped").length;
+  const skipped = records.filter(
+    ({ status }) => status === "skipped" || status === "todo",
+  ).length;
   output.log(
     `| ${basename(path)} | ${records.length} | ${skipped} | ${duration.toFixed(2)} |`,
   );
