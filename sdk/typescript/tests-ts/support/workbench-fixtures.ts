@@ -32,7 +32,7 @@ export async function createLegacyWorkbench(
   );
   const record = db.prepare("INSERT INTO schema_migrations VALUES (?, ?, ?)");
   for (const { version, name, statements } of migrations) {
-    for (const statement of statements) db.exec(statement);
+    db.exec(statements.join("\n"));
     record.run(version, name, appliedAt);
   }
 

@@ -142,8 +142,7 @@ async function restoreLegacyWorkflow(
   db.exec(`DROP TABLE finding_workflow_reviews;
     DROP TABLE finding_workflows;
     DELETE FROM schema_migrations WHERE version IN (38, 39);`);
-  for (const { statements } of migrations)
-    for (const statement of statements) db.exec(statement);
+  for (const { statements } of migrations) db.exec(statements.join("\n"));
   db.query("INSERT INTO finding_workflows VALUES (?, ?, ?, ?)").run(
     state.id,
     JSON.stringify(state),
