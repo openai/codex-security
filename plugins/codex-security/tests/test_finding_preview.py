@@ -235,7 +235,7 @@ def test_bounded_json_text_skips_sizing_when_longest_escapes_fit(text: str) -> N
     assert preview.bounded_json_text(text, budget - 1) == text[:1]
 
 
-def test_preview_does_not_rename_a_long_key_to_another_key():
-    label = "a" * 510
-    result = bounded({"evidence": {label: "first", label + " suffix": "second", "other": "third"}})
-    assert result["evidence"] == {label: "first", "other": "third"}
+def test_preview_skips_oversized_keys_without_renaming_them():
+    key = "é" * 85  # 512 JSON bytes including quotes.
+    fields = {key: "first", key + "x": "second", "source": "scan"}
+    assert bounded({"provenance": fields})["provenance"] == {key: "first", "source": "scan"}

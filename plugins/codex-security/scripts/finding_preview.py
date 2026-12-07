@@ -304,12 +304,10 @@ def bounded_json_value(
         for key, item in islice(value.items(), 20):
             if remaining <= 0 or not isinstance(key, str):
                 break
-            if bounded_json_text(key, min(remaining, 512)) != key:
-                # Truncating a key can rename it or overwrite an earlier value.
+            key_size = json_size(key[:512])
+            if key_size > 512 or key_size + 1 >= remaining:
                 continue
-            remaining -= json_size(key) + 1
-            if remaining <= 0:
-                break
+            remaining -= key_size + 1
             item_budget = remaining
             if depth == 0 and key == "remediationTests":
                 controls = value.get("preventiveControls")
