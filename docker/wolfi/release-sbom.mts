@@ -1,7 +1,7 @@
 // Add the verified scanner payload to apko's single-platform SPDX document.
 import { hash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path/posix";
+import { basename, dirname, resolve } from "node:path/posix";
 import { parseArgs } from "node:util";
 import { asRecord, canonicalJson } from "../../sdk/typescript/src/record.ts";
 
@@ -89,18 +89,18 @@ function enrich(sbom: Sbom, components: Components) {
   // Use the manifest name for npm aliases and keep each installed path distinct.
   const npmIds = new Map<string, string>();
   for (const [i, item] of components.installed_npm.entries()) {
-    const path = stringField(item, "path");
+    const path = resolve(install, stringField(item, "path"));
     const id = add(apk.SPDXID, {
       SPDXID: `SPDXRef-npm-${i}`,
       ...library(item, stringField(item, "license")),
       downloadLocation: stringField(item, "source"),
-      sourceInfo: `Installed at ${join(install, path)}; SHA512 identifies the source archive.`,
+      sourceInfo: `Installed at ${path}; SHA512 identifies the source archive.`,
       checksums: [archiveChecksum(stringField(item, "integrity"))],
     });
     npmIds.set(path, id);
   }
 
-  const scanner = npmIds.get("node_modules/@openai/codex-security");
+  const scanner = npmIds.get(`${install}/node_modules/@openai/codex-security`);
   const { bundled_tokenizer: tokenizer = [] } = components;
   for (const [i, item] of tokenizer.entries()) {
     const purl = stringField(item, "purl");
@@ -114,7 +114,7 @@ function enrich(sbom: Sbom, components: Components) {
   }
 
   for (const [i, item] of components.bundled_native.entries()) {
-    const path = stringField(item, "path");
+    const path = resolve(install, stringField(item, "path"));
     const sha256 = stringField(item, "sha256");
     if (!/^[a-f0-9]{64}$/i.test(sha256))
       throw new Error("Missing or invalid sha256");
@@ -127,7 +127,7 @@ function enrich(sbom: Sbom, components: Components) {
       name: basename(path),
       downloadLocation: "NOASSERTION",
       primaryPackagePurpose: "FILE",
-      packageFileName: join(install, path),
+      packageFileName: path,
       sourceInfo: stringField(item, "source"),
       checksums: [{ algorithm: "SHA256", checksumValue: sha256 }],
     });
