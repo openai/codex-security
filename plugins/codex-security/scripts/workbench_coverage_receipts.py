@@ -60,11 +60,11 @@ def _worker_result_payload(draft: dict[str, Any]) -> dict[str, Any]:
 
 
 def _worker_checkpoint_payloads(
-    checkpoint: dict[str, Any], scope: Sequence[tuple[str, bool]]
+    checkpoint: dict[str, Any], scope: Sequence[tuple[str, bool]], exclusions: Sequence[str]
 ) -> Iterator[dict[str, Any]]:
     payload = _worker_result_payload(checkpoint)
     yield payload
-    if any(path == "." for path, _ in scope):
+    if not exclusions and any(path == "." for path, _ in scope):
         return
     # Legacy writers checkpointed all findings before filtering the final result.
     yield {
@@ -72,20 +72,23 @@ def _worker_checkpoint_payloads(
         "findings": [
             finding
             for finding in checkpoint["findings"]
-            if isinstance(finding, dict) and finding_within_scope(finding, scope)
+            if isinstance(finding, dict) and finding_within_scope(finding, scope, exclusions)
         ],
     }
 
 
 def matches_worker_checkpoint(
-    checkpoint: dict[str, Any], result: Any, scope: Sequence[tuple[str, bool]]
+    checkpoint: dict[str, Any],
+    result: Any,
+    scope: Sequence[tuple[str, bool]],
+    exclusions: Sequence[str],
 ) -> bool:
     if not isinstance(result, dict):
         return False
     result = _worker_result_payload(result)
     return any(
         _schema_values_equal(result, candidate)
-        for candidate in _worker_checkpoint_payloads(checkpoint, scope)
+        for candidate in _worker_checkpoint_payloads(checkpoint, scope, exclusions)
     )
 
 
@@ -93,6 +96,7 @@ def retain_recorded_receipt_ownership(
     sources: list[tuple[str, dict[str, Any], str | None]],
     digest: Callable[[Any], str],
     finding_scope: Sequence[tuple[str, bool]],
+    exclusions: Sequence[str],
 ) -> None:
     recorded: dict[Path, set[str]] = {}
     for relative, draft, worker_id in sources:
@@ -100,7 +104,8 @@ def retain_recorded_receipt_ownership(
         if worker_id is not None and directory.name == "checkpoints":
             payloads = recorded.setdefault(directory.parent, set())
             payloads.update(
-                digest(payload) for payload in _worker_checkpoint_payloads(draft, finding_scope)
+                digest(payload)
+                for payload in _worker_checkpoint_payloads(draft, finding_scope, exclusions)
             )
     for relative, draft, worker_id in sources:
         directory = Path(relative).parent

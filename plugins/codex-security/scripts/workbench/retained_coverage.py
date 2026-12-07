@@ -534,7 +534,8 @@ def merge_saved_results(
     include_paths = binding["scope"]["includePaths"]
     if finding_scope is None:
         finding_scope = [(path, False) for path in include_paths]
-    retain_recorded_receipt_ownership(sources, _digest, finding_scope)
+    exclusions = binding["scope"].get("excludePaths", [])
+    retain_recorded_receipt_ownership(sources, _digest, finding_scope, exclusions)
     drafts_by_path = {relative: draft for relative, draft, _ in sources}
     # A frozen model capture supplies context without replacing earlier findings.
     model_path = frozen_model_source or canonical_model_source
@@ -1925,7 +1926,7 @@ def merge_saved_results(
             and isinstance(sibling.get("identity"), dict)
             and (
                 (relative == "parent" and parent_is_canonical)
-                or finding_within_scope(sibling, finding_scope)
+                or finding_within_scope(sibling, finding_scope, exclusions)
             )
         )
         pending = []
@@ -1936,7 +1937,7 @@ def merge_saved_results(
                 or not valid_finding(value)
                 or (
                     not (relative == "parent" and parent_is_canonical)
-                    and not finding_within_scope(value, finding_scope)
+                    and not finding_within_scope(value, finding_scope, exclusions)
                 )
             ):
                 continue
@@ -2408,7 +2409,7 @@ def merge_saved_results(
                 continue
             for key in ("findingId", "occurrenceId", "fingerprints"):
                 finding.pop(key, None)
-            if not finding_within_scope(finding, finding_scope):
+            if not finding_within_scope(finding, finding_scope, exclusions):
                 warnings.append(f"Skipped out-of-scope finding from {relative}.")
                 continue
             provenance = finding.setdefault("provenance", {"source": "local_plugin"})

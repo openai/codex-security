@@ -1519,7 +1519,10 @@ def validate_accepted_checkpoint(scan: sqlite3.Row, worker: sqlite3.Row) -> None
     if head:
         checkpoint = _read_scan_local_json(scan_dir, head, "Accepted worker checkpoint")
         if not matches_worker_checkpoint(
-            checkpoint, semantic, dependencies().requested_finding_scope(scan)
+            checkpoint,
+            semantic,
+            dependencies().requested_finding_scope(scan),
+            dependencies().requested_exclude_paths(scan),
         ):
             raise SystemExit(
                 "The accepted worker result does not match its current checkpoint head."

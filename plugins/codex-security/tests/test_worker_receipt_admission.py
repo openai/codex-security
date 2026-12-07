@@ -197,11 +197,14 @@ def test_legacy_file_scope_preserves_shared_receipts_when_stopped(
     assert {path: path.read_bytes() for path in original} == original
 
 
-@pytest.mark.parametrize("scope", ["subdir", "subdir/extract.py"])
+@pytest.mark.parametrize(
+    ("scope", "excluded"),
+    [("subdir", None), ("subdir/extract.py", None), (".", "vendor"), ("subdir", "subdir/vendor")],
+)
 def test_scoped_worker_acceptance_matches_selected_legacy_checkpoint(
-    workbench_api, workbench_db, publication_scan, scope
+    workbench_api, workbench_db, publication_scan, scope, excluded
 ):
-    scan = publication_scan(paths=[scope])
+    scan = publication_scan(paths=[scope] if scope != "." else None)
     db = workbench_api["_WORKBENCH_DB_CONTEXT"]
     registered = db.require_scan(workbench_db, scan.scan_id)
     fixture = (
@@ -211,7 +214,12 @@ def test_scoped_worker_acceptance_matches_selected_legacy_checkpoint(
     for draft in legacy.values():
         draft["scanId"] = scan.scan_id
         draft["findings"][0]["locations"][0]["path"] = "subdir/extract.py"
-    if scope.endswith(".py"):
+    if excluded:
+        recipe = json.loads(registered["recipe_json"])
+        recipe["excludePaths"] = [excluded]
+        registered = {**dict(registered), "recipe_json": json.dumps(recipe)}
+        legacy["checkpoint"]["findings"][1]["locations"][0]["path"] = f"{excluded}/generated.py"
+    elif scope.endswith(".py"):
         legacy["checkpoint"]["findings"][1]["locations"][0]["path"] = f"{scope}/generated"
 
     result = scan.add_worker()

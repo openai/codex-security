@@ -84,6 +84,7 @@ from workbench_coverage_receipts import (
     matches_worker_checkpoint,
     resolve_coverage_receipts,
 )
+from workbench_source_scopes import requested_exclude_paths
 
 _PUBLICATION_FOLLOW_UP_WARNING = (
     "Saved scan evidence remains on disk; result publication needs follow-up:"
@@ -1104,8 +1105,12 @@ def retain_unmerged_budget_coverage(
     head = _worker_checkpoint_head(
         scan_dir, Path(worker["artifact_dir"]).relative_to(scan_dir).as_posix(), scan["id"]
     )
+    exclusions = requested_exclude_paths(scan)
     if head is not None and not matches_worker_checkpoint(
-        _read_saved_result(scan_dir, head, scan["id"], normalize_review=False)[0], draft, scope
+        _read_saved_result(scan_dir, head, scan["id"], normalize_review=False)[0],
+        draft,
+        scope,
+        exclusions,
     ):
         raise ContractError("The accepted discovery differs from its current checkpoint head.")
     # The old Workbench named direct snapshots after their raw file digest.
@@ -1114,7 +1119,7 @@ def retain_unmerged_budget_coverage(
     source = draft.get("reviewState", draft.get("coverage", {}))
     if (
         direct_result
-        and not any(path == "." for path, _ in scope)
+        and (exclusions or not any(path == "." for path, _ in scope))
         and any(
             isinstance(row, dict)
             and isinstance(row.get("provenance"), dict)
@@ -1135,7 +1140,7 @@ def retain_unmerged_budget_coverage(
             if (
                 Path(sibling).stem != hashlib.sha256(raw).hexdigest()
                 and isinstance(checkpoint.get("findings"), list)
-                and matches_worker_checkpoint(checkpoint, draft, scope)
+                and matches_worker_checkpoint(checkpoint, draft, scope, exclusions)
             ):
                 direct_result = False
                 break
