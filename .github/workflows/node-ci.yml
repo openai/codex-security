@@ -349,11 +349,11 @@ jobs:
       matrix: ${{ fromJSON(needs.classify-changes.outputs.python-matrix) }}
     steps:
       - *checkout-repository
-      - name: Set up plugin tests
+      - name: Install plugin dependencies and compile source checks
         if: matrix.os == 'ubuntu-latest'
         uses: ./.github/actions/setup-tools
         with:
-          install-plugin: true
+          compile: true
           cache-dependency-path: plugins/codex-security/mcp-app/pnpm-lock.yaml
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -371,15 +371,10 @@ jobs:
         run: |
           python -m ruff check --config plugins/codex-security/pyproject.toml plugins/codex-security
           python -m ruff format --check --config plugins/codex-security/pyproject.toml plugins/codex-security
-          pnpm --dir plugins/codex-security/mcp-app exec tsc -p ../../../sdk/typescript/tsconfig.ci.json --typeRoots ./node_modules/@types
           node .github/scripts/check_plugin_source_compatibility.mjs
       - name: Test source compatibility checker
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         run: node --test .github/scripts/test_check_plugin_source_compatibility.mjs
-      - name: Test threat model rendering across runtimes
-        if: matrix.os == 'ubuntu-latest'
-        working-directory: plugins/codex-security/mcp-app
-        run: node --experimental-strip-types --test tests/test_threat_model_render.ts
       - name: Test the native Python report gate
         if: matrix.python == '3.12'
         run: python -m pytest -q .github/scripts/test_require_native_python_report.py
@@ -398,6 +393,10 @@ jobs:
             export TEMP="$WINDOWS_TEST_ROOT" TMP="$WINDOWS_TEST_ROOT" TMPDIR="$WINDOWS_TEST_ROOT"
           fi
           python -m pytest plugins/codex-security/tests -m "$PYTEST_MARKERS" -q -n 4 --dist worksteal --max-worker-restart 0 --durations=30 --junitxml=reports/python.xml
+      - name: Test Python contracts from TypeScript
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: plugins/codex-security/mcp-app
+        run: PYTHON="$(command -v python)" node --experimental-strip-types --test "tests/test_*_python.ts"
       - name: Require native platform coverage
         if: runner.os != 'Linux'
         run: python .github/scripts/require_native_python_report.py

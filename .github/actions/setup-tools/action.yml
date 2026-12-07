@@ -9,8 +9,8 @@ inputs:
     default: "sdk/typescript/pnpm-lock.yaml"
   architecture:
     description: Node.js architecture; empty selects the runner architecture.
-  install-plugin:
-    description: Install the MCP app dependencies.
+  compile:
+    description: Install the plugin dependencies and compile the CI tools.
 runs:
   using: composite
   steps:
@@ -26,7 +26,11 @@ runs:
         architecture: ${{ inputs.architecture }}
         cache: pnpm
         cache-dependency-path: ${{ inputs.cache-dependency-path }}
-    - name: Install plugin dependencies
-      if: inputs.install-plugin == 'true'
-      shell: bash
-      run: pnpm --dir plugins/codex-security/mcp-app install --frozen-lockfile
+    - name: Compile TypeScript tools
+      if: inputs.compile == 'true'
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      working-directory: .
+      run: |
+        pnpm --dir plugins/codex-security/mcp-app install --frozen-lockfile
+        ${{ runner.os == 'Windows' && 'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }' || '' }}
+        pnpm --dir plugins/codex-security/mcp-app exec tsc -p ../../../sdk/typescript/tsconfig.ci.json --typeRoots ./node_modules/@types

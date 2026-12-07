@@ -164,7 +164,7 @@ describe("TypeScript package skeleton", () => {
       job.steps!.find(({ uses }) => uses === "./.github/actions/setup-tools"),
     ).toMatchObject({
       if: "matrix.os == 'ubuntu-latest'",
-      with: { "install-plugin": true },
+      with: { compile: true },
     });
   });
 
