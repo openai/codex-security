@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { renderProgress } from "../../../.github/scripts/release-progress.mjs";
+import { releaseStages } from "../../../.github/scripts/release-progress.mjs";
 import { workflow, expression, interpolate } from "./support/workflow.js";
 
 const progress = workflow("release-progress");
@@ -72,19 +72,10 @@ function completed(name: string, conclusion = "success") {
   return { name, status: "completed", conclusion };
 }
 
-function stageStatuses(comment: string) {
-  const statuses: Record<string, string> = {};
-  for (const line of comment.split("\n")) {
-    const [stage, status] = line.trim().replace(/^\|/, "").split("|");
-    if (stage && status) statuses[stage.trim()] = status.trim();
-  }
-  return statuses;
-}
-
 test("release verification reports a failed packaged macOS check when publication is skipped", () => {
   const release = workflow("node-release");
   const jobName = release.jobs["macos-review-items"]!.name!;
-  const progress = renderProgress(
+  const progress = releaseStages(
     { "node-release": { status: "completed", conclusion: "failure" } },
     {
       "node-release": [
@@ -95,10 +86,10 @@ test("release verification reports a failed packaged macOS check when publicatio
     },
     false,
   );
-  expect(stageStatuses(progress)["Release verification"]).toBe("Failed");
+  expect(progress.verification).toBe("Failed");
 });
 
-test("connects the coordinator's job names to their progress rows", () => {
+test("connects the coordinator's job names to their release stages", () => {
   const stage = "node-github-release";
   const jobs = workflow(stage).jobs;
   const verified = workflow("container-publish").jobs["complete"]!.name;
@@ -107,26 +98,26 @@ test("connects the coordinator's job names to their progress rows", () => {
     completed(`${jobs["installed"]!.name} / linux`),
     completed(jobs["action-verify"]!.name!),
   ];
-  const render = () =>
-    renderProgress(
+  const stages = () =>
+    releaseStages(
       { [stage]: { status: "in_progress" } },
       { [stage]: finished },
       false,
     );
-  expect(stageStatuses(render())).toMatchObject({
-    "Public npm package and provenance": "Passed",
-    "Published installation checks": "Passed",
-    "GitHub Action": "Waiting to publish",
+  expect(stages()).toMatchObject({
+    provenance: "Passed",
+    installation: "Passed",
+    action: "Waiting to publish",
   });
   finished.push(
     completed(jobs["action"]!.name!),
     completed(`${jobs["container"]!.name} / ${verified}`),
     completed(jobs["complete"]!.name!),
   );
-  expect(stageStatuses(render())).toMatchObject({
-    "GitHub Action": "Passed",
-    "Container image": "Passed",
-    "Final release status": "Passed",
+  expect(stages()).toMatchObject({
+    action: "Passed",
+    container: "Passed",
+    final: "Passed",
   });
 });
 
