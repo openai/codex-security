@@ -18,8 +18,6 @@ const DEPENDENCY_LOCK_NAMES = new Set([
   "yarn.lock",
 ]);
 const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s+/u;
-const HTML_BLOCK = /^\s*<\/?[A-Za-z][^>]*>\s*$/u;
-const NATURAL_LINE_ENDINGS = new Set("\\.?!:;。！？：；)]}'\"`>");
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function trackedFiles(pluginRoot: string): string[] {
@@ -37,26 +35,11 @@ function trackedFiles(pluginRoot: string): string[] {
   return utf8.decode(result.stdout).split("\0").filter(Boolean);
 }
 
-function isMarkdownStructure(line: string): boolean {
-  const stripped = line.trim();
+function isMarkdownBlock(line: string): boolean {
   return (
-    !stripped ||
-    ["#", ">", "|", "<!--", "::", "```", "~~~"].some((prefix) =>
-      stripped.startsWith(prefix),
-    ) ||
-    ["---", "***", "___"].includes(stripped) ||
-    HTML_BLOCK.test(stripped) ||
     line.startsWith("    ") ||
-    line.startsWith("\t")
-  );
-}
-
-function lineEndsNaturally(line: string): boolean {
-  const stripped = line.trimEnd();
-  return (
-    line.endsWith("  ") ||
-    NATURAL_LINE_ENDINGS.has(stripped.slice(-1)) ||
-    /https?:\/\/\S+$/u.test(stripped)
+    line.startsWith("\t") ||
+    /^(?:[#>|]|<!--|::|```|~~~)/u.test(line.trimStart())
   );
 }
 
@@ -79,11 +62,11 @@ function* hardWrappedLines(content: string): Generator<number> {
     }
     if (inFence || inFrontmatter) continue;
     const followingLine = lines[index + 1]!;
-    if (isMarkdownStructure(line) || isMarkdownStructure(followingLine))
-      continue;
-    if (LIST_ITEM.test(followingLine) || lineEndsNaturally(line)) continue;
-    if (!/[A-Za-z0-9`]$/u.test(stripped)) continue;
-    if (!/^[A-Za-z0-9`(]/u.test(followingLine.trim())) continue;
+    if (!/[A-Za-z0-9]$/u.test(stripped)) continue;
+    if (!/^[A-Za-z0-9`(]/u.test(followingLine.trimStart())) continue;
+    if (line.endsWith("  ") || /https?:\/\/\S+$/u.test(stripped)) continue;
+    if (isMarkdownBlock(line) || isMarkdownBlock(followingLine)) continue;
+    if (LIST_ITEM.test(followingLine)) continue;
     yield index + 1;
   }
 }
