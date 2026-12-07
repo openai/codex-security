@@ -46,13 +46,12 @@ const selected = { name: "Select required checks", ...passed };
 const ci = { name: "ci", ...passed, run_id: 2, run_attempt: 1, steps: [] };
 const classify = { ...ci, name: "classify changes", steps: [selected] };
 const page = (jobs) => ({ jobs, total_count: jobs.length });
-const jobsPath = "actions/runs/2/jobs?filter=latest&per_page=100";
-function source(changes = {}) {
+function source({ id = 2, ...changes } = {}) {
   return {
-    id: 2,
+    id,
     run_number: 5,
     run_attempt: 1,
-    html_url: "https://example.test/runs/2",
+    html_url: `https://example.test/runs/${id}`,
     event: "pull_request",
     head_sha: pr.head.sha,
     pull_requests: [pr],
@@ -70,15 +69,16 @@ function edit(id, conclusion = "success") {
     conclusion,
   });
 }
-function routes(
-  history,
-  { jobs = page([ci, classify]), targets = [target], comparisons = [] } = {},
-) {
+function routes(history, options = {}) {
+  const { id = 2, jobs, targets = [target], comparisons = [] } = options;
+  const selectedJobs = [ci, classify].map((job) => ({ ...job, run_id: id }));
   const runs = `actions/workflows/node-ci.yml/runs?event=pull_request&head_sha=${pr.head.sha}&per_page=100`;
   const compare = `compare/refs%2Fheads%2Fmain...${pr.base.sha}?per_page=1`;
   return {
     "pulls/42": targets,
-    [jobsPath]: [jobs],
+    [`actions/runs/${id}/jobs?filter=latest&per_page=100`]: [
+      jobs ?? page(selectedJobs),
+    ],
     [compare]: comparisons,
     [runs]: history.map((rows) =>
       Array.isArray(rows)
@@ -185,6 +185,7 @@ test("waiting and post-job rechecks preserve failures even across cancelled edit
     [[[source({ conclusion: "cancelled" }), stop]], "full"],
     [[[red, stop, edit(7)]], "full"],
     [[[green], [source({ run_attempt: 2 })]], "full"],
+    [[[green], [source({ id: 3 })]], "full"],
   ])
     assert.equal(await fixture(history, { wait: true }).check(), expected);
 });
@@ -266,9 +267,9 @@ test("a newer test-merge base requires confirmation from the named branch before
 });
 
 test("the classifier and gate qualify a depth-one merge, publish only verified IDs and link failed source checks", () => {
-  const gh = join(root, "gh.cjs"),
-    event = join(root, "event"),
-    out = join(root, "output");
+  const gh = join(root, "gh.cjs");
+  const event = join(root, "event");
+  const out = join(root, "output");
   const script = join(import.meta.dirname, "verify-pr-source.mjs");
   writeFileSync(
     gh,
@@ -289,7 +290,7 @@ test("the classifier and gate qualify a depth-one merge, publish only verified I
  `,
   );
   const other = source({ id: 8, pull_requests: [{ ...pr, number: 12 }] });
-  const good = [edit(5), edit(1), other, source()];
+  const good = [edit(5), edit(1), other, source({ id: 7 })];
   function run({ history = good, pull = pr, merge = sha, confirm } = {}) {
     writeFileSync(event, JSON.stringify({ pull_request: pull }));
     writeFileSync(out, "");
@@ -310,7 +311,7 @@ test("the classifier and gate qualify a depth-one merge, publish only verified I
           GITHUB_OUTPUT: out,
           CLASSIFIER_ATTEMPT: "1",
           VERIFIED_SOURCE_RUN: confirm,
-          PAGES: JSON.stringify(routes([history])),
+          PAGES: JSON.stringify(routes([history], { id: 7 })),
         },
       },
     );
@@ -323,13 +324,16 @@ test("the classifier and gate qualify a depth-one merge, publish only verified I
   );
   const success = run();
   assert.equal(success.status, 0, success.stderr);
-  assert.equal(success.output, "edit-attempt=1\nsource-run=2\n");
-  const confirmed = run({ confirm: 2 });
+  assert.equal(success.output, "edit-attempt=1\nsource-run=7\n");
+  const confirmed = run({ confirm: 7 });
   assert.equal(confirmed.status, 0, confirmed.stderr);
   assert.equal(confirmed.output, "");
   const changed = run({ confirm: 3 });
   assert.equal(changed.status, 1);
   assert.match(changed.stderr, /source qualification changed/);
+  const fallback = run({ history: [] });
+  assert.equal(fallback.status, 0, fallback.stderr);
+  assert.equal(fallback.output, "edit-attempt=1\n");
   const failed = run({
     history: [edit(8, "failure"), source({ conclusion: "failure" })],
   });
@@ -338,7 +342,7 @@ test("the classifier and gate qualify a depth-one merge, publish only verified I
   assert.ok(
     failed.stdout
       .split("\n")
-      .includes("Failed source CI: https://example.test/runs/2/attempts/1"),
+      .includes(`Failed source CI: ${source().html_url}/attempts/1`),
   );
   for (const bad of [
     { merge: pr.base.sha },

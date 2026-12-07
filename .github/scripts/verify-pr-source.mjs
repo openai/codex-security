@@ -61,23 +61,20 @@ async function confirmTarget({ pr, sha, base, api }) {
 }
 
 export function realSource(page, run) {
-  const required = ["ci", "classify changes"];
-  const jobs = page.jobs.filter((job) => required.includes(job.name));
-  if (
-    page.total_count !== page.jobs.length ||
-    jobs.length !== required.length ||
-    new Set(jobs.map((j) => j.name)).size !== required.length ||
-    !jobs.every(
-      (job) =>
-        job.run_id === run.id && job.run_attempt === 1 && successful(job),
-    )
-  )
-    return false;
-  return jobs
-    .find((job) => job.name === "classify changes")
-    .steps.some(
-      (step) => step.name === "Select required checks" && successful(step),
+  if (page.total_count !== page.jobs.length) return false;
+  return ["ci", "classify changes"].every((name) => {
+    const matches = page.jobs.filter((job) => job.name === name);
+    if (matches.length !== 1) return false;
+    const [job] = matches;
+    if (job.run_id !== run.id || job.run_attempt !== 1 || !successful(job))
+      return false;
+    return (
+      name === "ci" ||
+      job.steps.some(
+        (step) => step.name === "Select required checks" && successful(step),
+      )
     );
+  });
 }
 
 function sourceCandidate(runs, { pr, sha, base }) {
