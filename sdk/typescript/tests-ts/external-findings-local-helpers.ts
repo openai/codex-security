@@ -1,4 +1,6 @@
-import { expect } from "bun:test";
+import * as fs from "node:fs/promises";
+import { setImmediate } from "node:timers/promises";
+import { expect, spyOn } from "bun:test";
 import type {
   ExternalFindings,
   ExternalSourceRepository,
@@ -170,4 +172,44 @@ export async function updateStoredFinding(
   expect(updated.assessment).toEqual({ state: "not_assessed" });
   expect(updated.evidence).toEqual(prepared.preview.findings[0]!.evidence);
   return updated;
+}
+
+/** Hold a real filesystem result until the caller has received its abort reason. */
+export async function expectLookupCancellation(
+  method: "realpath" | "lstat" | "stat" | "readFile",
+  path: string,
+  controller: AbortController,
+  operation: () => Promise<unknown>,
+  lateFailure?: Error,
+) {
+  const reached = Promise.withResolvers<string>();
+  const released = Promise.withResolvers<void>();
+  const original = fs[method];
+  using _lookup = spyOn(fs, method).mockImplementation(((
+    ...args: unknown[]
+  ) => {
+    const lookup: Promise<unknown> = Reflect.apply(original, fs, args);
+    if (args[0] !== path) return lookup;
+    return lookup.finally(() => {
+      reached.resolve(path);
+      return released.promise;
+    });
+  }) as typeof original);
+  const pending = operation().then(
+    () => "completed",
+    (error: unknown) => error,
+  );
+  try {
+    expect(await Promise.race([reached.promise, pending])).toBe(path);
+    const reason = new Error(`Cancelled during ${method}(${path})`);
+    controller.abort(reason);
+    expect(await Promise.race([pending, setImmediate("still pending")])).toBe(
+      reason,
+    );
+  } finally {
+    if (lateFailure) released.reject(lateFailure);
+    else released.resolve();
+    await pending;
+    await setImmediate();
+  }
 }

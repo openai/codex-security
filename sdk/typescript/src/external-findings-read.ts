@@ -6,9 +6,15 @@ import type {
 import { readScannerJson, sarifRunRepositories } from "./scanner-import.js";
 import type { Provider } from "./external-import-models.js";
 import { CodexSecurityError } from "./errors.js";
-import { readTenableFindings } from "./tenable-findings.js";
-import { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
-import { readTenzaiFindings } from "./tenzai-findings.js";
+import {
+  readTenableFindings,
+  tenableReportFormat,
+} from "./tenable-findings.js";
+import {
+  readCrowdStrikeFindings,
+  crowdstrikeReportFormat,
+} from "./crowdstrike-findings.js";
+import { readTenzaiFindings, tenzaiReportFormat } from "./tenzai-findings.js";
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
 import {
@@ -45,6 +51,12 @@ export const LOCAL_ONLY_PROVIDERS = {
   crowdstrike: "CrowdStrike",
   tenzai: "Tenzai",
 } as const;
+export const LOCAL_REPORT_FORMATS = [
+  ["tenable", tenableReportFormat],
+  ["crowdstrike", crowdstrikeReportFormat],
+  ["tenzai", tenzaiReportFormat],
+] as const;
+
 type LocalOnlyProvider = keyof typeof LOCAL_ONLY_PROVIDERS;
 
 export type LocalFindingProvider = Provider | LocalOnlyProvider;
@@ -198,16 +210,12 @@ export async function readExternalFindings(
 ): Promise<ReadExternalFindings> {
   const { provider } = options;
   const url = options.sourceRepositoryUrl ?? "";
-  if (provider === "tenable") {
-    if (target === "cloud") requireCloudReader(options);
+  if (target === "cloud") requireCloudReader({ provider });
+  if (provider === "tenable")
     return { findings: await readTenableFindings(path, url) };
-  }
-  if (provider === "tenzai") {
-    if (target === "cloud") requireCloudReader(options);
+  if (provider === "tenzai")
     return { findings: await readTenzaiFindings(path, url) };
-  }
   if (provider === "crowdstrike") {
-    if (target === "cloud") requireCloudReader(options);
     return {
       findings: await readCrowdStrikeFindings(
         path,

@@ -52,19 +52,11 @@ import {
   localFindingRepositories,
   semgrepSarifRepositories,
   LOCAL_ONLY_PROVIDERS,
+  LOCAL_REPORT_FORMATS,
 } from "./external-findings-read.js";
-import {
-  tenableReportFormat,
-  tenableSourceRepository,
-} from "./tenable-findings.js";
-import {
-  crowdstrikeCheckout,
-  crowdstrikeReportFormat,
-} from "./crowdstrike-findings.js";
-import {
-  tenzaiReportFormat,
-  tenzaiSourceRepository,
-} from "./tenzai-findings.js";
+import { tenableSourceRepository } from "./tenable-findings.js";
+import { crowdstrikeCheckout } from "./crowdstrike-findings.js";
+import { tenzaiSourceRepository } from "./tenzai-findings.js";
 import {
   guardianFindingRepository,
   guardianSelectionFormat,
@@ -976,11 +968,7 @@ export async function prepareLocalImport(
     "local",
     options.provider,
   );
-  for (const [provider, format] of [
-    ["tenable", tenableReportFormat],
-    ["crowdstrike", crowdstrikeReportFormat],
-    ["tenzai", tenzaiReportFormat],
-  ] as const)
+  for (const [provider, format] of LOCAL_REPORT_FORMATS)
     if (
       options.provider !== provider &&
       (current.report?.["format"] === format ||

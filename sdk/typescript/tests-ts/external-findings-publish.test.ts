@@ -4513,34 +4513,37 @@ test("Cloud row failures produce partial results with or without local exclusion
 });
 
 test("a restarted CLI preserves ordered receipts and retries only the batch rejected by the rate limit", async () => {
-  const records = Array.from({ length: 201 }, (_, i) =>
+  const records = Array.from({ length: 1_001 }, (_, i) =>
     normalized(`vendor-${i}`),
   );
   const f = await fixture(records);
-  f.state.postBudget = 2;
+  f.state.postBudget = 10;
   const first = await startPublication(f).result;
   expect(first.status).toBe(2);
   expect(first.stderr).toContain("HTTP 429");
   const partial = JSON.parse(first.stdout);
   expect(partial).toMatchObject({
     status: "interrupted",
-    ready: 201,
-    counts: { created: 200 },
+    ready: 1_001,
+    counts: { created: 1_000 },
     unacknowledged: 1,
     verified: 0,
   });
   const batches = f.posts.map((body): FindingImportRequest => JSON.parse(body));
-  expect(batches.map((batch) => batch.items.length)).toEqual([100, 100, 1]);
+  expect(batches.map((batch) => batch.items.length)).toEqual([
+    ...Array<number>(10).fill(100),
+    1,
+  ]);
   expect(
     batches.flatMap((batch) =>
       batch.items.map((item) => item.source_finding_id),
     ),
   ).toEqual(records.map((row) => row.source_finding_id));
-  expect(batches[2]!.items[0]!.client_id).toBe("item-201");
-  expect(partial.receipts).toMatchObject([
-    { id: batches[0]!.request_id },
-    { id: batches[1]!.request_id },
-  ]);
+  expect(batches[10]!.items[0]!.client_id).toBe("item-1001");
+  expect(partial.receipts).toMatchObject(
+    batches.slice(0, 10).map((batch) => ({ id: batch.request_id })),
+  );
+  expect(f.reports.size).toBe(1_000);
   expect(partial.savedSubmission).toBe(await f.pendingPath());
   expect(partial.error).toContain("Repeat the same command");
 
@@ -4549,12 +4552,13 @@ test("a restarted CLI preserves ordered receipts and retries only the batch reje
   expect(retry.status, retry.stderr).toBe(0);
   expect(JSON.parse(retry.stdout)).toMatchObject({
     status: "complete",
-    counts: { created: 201 },
+    counts: { created: 1_001 },
     unacknowledged: 0,
-    verified: 201,
+    verified: 1_001,
   });
-  expect(f.posts).toHaveLength(4);
-  expect(f.posts[3]).toBe(f.posts[2]);
+  expect(f.reports.size).toBe(1_001);
+  expect(f.posts).toHaveLength(12);
+  expect(f.posts[11]).toBe(f.posts[10]);
 });
 
 test("readback retry preserves acknowledged findings and scanner diagnostics", async () => {
