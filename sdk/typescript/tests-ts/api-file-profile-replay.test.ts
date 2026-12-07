@@ -32,6 +32,7 @@ import {
 } from "./support/api-events.js";
 import { rejecting } from "./support/errors.js";
 import { useTestPython } from "./support/python.js";
+import { workbenchCommand } from "./support/workbench-command.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
 const pythonExecutable = useTestPython();
@@ -83,7 +84,7 @@ async function replayOverrides(
 const stopped = "synthetic stop after registration";
 
 test.each([
-  ["canceled before commit", false],
+  ["canceled before launch", false],
   ["rejected endpoint", false],
   ["lost reply", true],
   ["unavailable receipt", true],
@@ -126,12 +127,7 @@ test.each([
       OPENROUTER_API_KEY: "synthetic-api-key",
     };
     const python = pythonExecutable()!;
-    const workbench = (args: readonly string[], input?: string) =>
-      runWorkbench(
-        { python, pluginRoot: PLUGIN_ROOT, environment },
-        args,
-        input,
-      );
+    const workbench = workbenchCommand(python, () => environment);
     const controller = new AbortController();
     let submitted!: JsonObject;
     let privatePath!: string;
@@ -167,7 +163,7 @@ test.each([
               "--parent-scan-id",
               "00000000-0000-4000-8000-000000000001",
             ];
-          if (boundary === "canceled before commit") controller.abort();
+          if (boundary === "canceled before launch") controller.abort();
           const result = await runWorkbench(options, args, input);
           if (boundary === "lost reply" || boundary === "unavailable receipt") {
             controller.abort();
