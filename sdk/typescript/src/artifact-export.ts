@@ -1,7 +1,7 @@
 import { workbenchArgs } from "./workbench-arguments.js";
 import { spawn } from "node:child_process";
 import { realpath as callbackRealpath } from "node:fs";
-import { lstat, realpath } from "node:fs/promises";
+import { access, constants, lstat, realpath } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { Writable as NodeWritable } from "node:stream";
 import { finished, pipeline } from "node:stream/promises";
@@ -45,7 +45,6 @@ export type ExportArtifactKind = "findings" | "threat-model";
 
 export interface ArtifactExportArguments {
   scanDir: string;
-  scanId?: string;
   artifact?: ExportArtifactKind;
   format: ExportFormat;
   output: string;
@@ -244,6 +243,17 @@ export async function readThreatModelPath(
   }
 }
 
+async function supportsSealedFileLookup(): Promise<boolean> {
+  if (process.platform !== "linux") return true;
+  // On Linux the Node reader walks children through held parent descriptors.
+  try {
+    await access("/proc/self/fd", constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function runArtifactExport(
   args: ArtifactExportArguments,
   output?: ArtifactOutput,
@@ -254,11 +264,11 @@ export async function runArtifactExport(
   const toStdout = args.output === "-";
   resolveArtifactFormat(artifact, format, avitTemplate);
   if (
-    args.scanId === undefined &&
     artifact === "findings" &&
     format === "json" &&
     toStdout &&
-    pythonPath === undefined
+    pythonPath === undefined &&
+    (await supportsSealedFileLookup())
   ) {
     if (args.sourceRoot !== undefined) {
       throw new CodexSecurityError(
@@ -439,9 +449,8 @@ export async function exportArtifact(
     CODEX_SECURITY_STATE_DIR: codexSecurityStateDirectory(),
   };
   let directory: string;
-  const { directory: scanDir, scanId } = options.source;
-  if (scanDir !== undefined) {
-    directory = resolveInputPath(scanDir);
+  if (options.source.directory !== undefined) {
+    directory = resolveInputPath(options.source.directory);
   } else {
     const python = await resolvePluginPython({
       configuredPath: options.pythonPath,
@@ -450,23 +459,25 @@ export async function exportArtifact(
       signal: options.signal,
     });
     const pluginRoot = await bundledPluginRoot();
-    directory = await resolveSavedArtifactDirectory(scanId, artifact, (args) =>
-      runWorkbench(
-        {
-          python,
-          pluginRoot,
-          environment,
-          signal: options.signal,
-          failureMessage: "Could not export Codex Security scan artifacts",
-        },
-        args,
-      ),
+    directory = await resolveSavedArtifactDirectory(
+      options.source.scanId,
+      artifact,
+      (args) =>
+        runWorkbench(
+          {
+            python,
+            pluginRoot,
+            environment,
+            signal: options.signal,
+            failureMessage: "Could not export Codex Security scan artifacts",
+          },
+          args,
+        ),
     );
   }
   const arguments_ = await resolveArtifactExportOutput(
     {
       scanDir: directory,
-      scanId,
       artifact,
       format,
       output:

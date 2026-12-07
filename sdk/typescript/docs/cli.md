@@ -2655,8 +2655,9 @@ a filename or explicitly replace it. Use `--output -` to pipe the complete
 artifact. Response filters, token controls, and `--full-output` require a
 command that returns a formatted response.
 
-With Node.js alone, supply a sealed scan directory to verify and pipe its
-original `findings.json` bytes to stdout.
+Supply a sealed scan directory to verify and pipe its original `findings.json`
+bytes to stdout with Node.js. On Linux, this uses `/proc/self/fd` and falls
+back to Python if that directory is unavailable.
 
 ```bash
 codex-security export /path/to/scan-results --export-format json --output -

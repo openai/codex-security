@@ -654,8 +654,9 @@ cs export /path/to/scan-results --output results.sarif
 Replace `/path/to/scan-results` with the results directory printed by `scan`.
 Export reads saved results, so you don't need to rerun the scan or sign in.
 
-With Node.js alone, `exportArtifact()` can verify a sealed scan directory and
-write its original `findings.json` bytes to stdout.
+`exportArtifact()` can verify a sealed scan directory and write its original
+`findings.json` bytes to stdout with Node.js. On Linux, this uses
+`/proc/self/fd` and falls back to Python if that directory is unavailable.
 
 ```ts
 import { exportArtifact } from "@openai/codex-security";

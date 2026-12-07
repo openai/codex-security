@@ -19,6 +19,7 @@ import { PassThrough, Readable, Writable } from "node:stream";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { createCliTest } from "./support/cli-run.js";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import * as runtime from "../src/runtime.js";
 import { exportArtifact } from "../src/index.js";
 import {
   resolveArtifactExportOutput,
@@ -93,6 +94,25 @@ describe("offline artifact export", () => {
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(output.listenerCount("error")).toBe(0);
       output.destroy();
+    },
+  );
+
+  test.skipIf(process.platform !== "linux")(
+    "exports directory JSON through Python when procfs is unavailable",
+    async () => {
+      const access = filesystem.access;
+      using _lookup = spyOn(filesystem, "access").mockImplementation(
+        async (path, mode) => {
+          if (path === "/proc/self/fd")
+            throw Object.assign(new Error("No procfs"), { code: "ENOENT" });
+          return access(path, mode);
+        },
+      );
+      using python = spyOn(runtime, "resolvePluginPython");
+      expect(await runArtifactExport({ scanDir, ...json })).toBe(
+        await readFile(join(scanDir, "findings.json"), "utf8"),
+      );
+      expect(python).toHaveBeenCalled();
     },
   );
 
