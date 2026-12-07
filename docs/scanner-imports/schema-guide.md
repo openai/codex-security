@@ -78,7 +78,7 @@ readers also apply the Cloud size limit to the evidence they return.
 
 ## Operate the two destinations
 
-**Local.** Run `codex-security findings imported PATH` with the repository path
+**Local.** Run `cs findings imported PATH` with the repository path
 from the preview. In a terminal, the list shows the source key and finding ID,
 severity and title. It also shows the first reported package and location,
 the primary reference, and a distinct file link when available. Installed,
@@ -87,6 +87,12 @@ scanner differs from the stored provider, both appear (for example, OpenGrep
 and `semgrep`). A rule-ID title can include a short scanner message. Pass `--format json` for
 all locations and the complete saved evidence. Each record includes
 `sourceKey`, `sourceFindingId`, `version`, `evidence` and `assessment`.
+
+To find a saved batch, run `cs findings imports` in the original checkout.
+Match the source, timestamp and import ID. Preview the whole batch with
+`cs findings upload --import-id ID --repository CLOUD_REPO --dry-run --format json`.
+The batch already records its provider, source key and finding versions.
+Review the destination and exclusions before removing `--dry-run` and confirming.
 
 **Private Cloud inbox.** Check the format, size and digest under
 `privateImport` in the preview, then inspect the job receipt for errors and
@@ -113,7 +119,7 @@ these Cloud limits.
 
 Select only authorized scanner metadata when collecting a report. Exclude
 credential values before import. A reader can retain the entire selected record in
-`evidence.source_data`. Confirm the destination before publishing.
+`evidence.source_data`. Confirm the destination before uploading.
 
 Reports, output and saved requests can contain source snippets, private
 advisories and secret metadata. Keep the export, preview, import result and
@@ -149,7 +155,7 @@ export file. For `prepareNormalizedExternalPublication()`, supply the original
 For stored findings, reprepare the interrupted source group with its saved selection
 and review ID. Its checkpoint belongs to the selected checkout and finding versions.
 After a repository reset, the workbench records any acknowledged receipts before
-retiring the old request. Review the new destination before publishing again.
+retiring the old request. Review the new destination before uploading again.
 
 **Upgrading from an earlier import client.** Finish pending Cloud submissions with
 the CLI or SDK build that created their checkpoints. Keep the original input and

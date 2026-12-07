@@ -164,6 +164,9 @@ import {
 import { validateInspectorProjectMapping } from "./inspector-findings.js";
 import {
   listLocalExternalImports,
+  listLocalFindingPublications,
+  readLocalImportHistory,
+  selectLocalExternalFindings,
   readLocalExternalFindings,
   type StoredExternalFinding,
 } from "./external-findings-local.js";
@@ -3049,10 +3052,156 @@ export async function main(
       ]);
     },
   });
+  const localEvidence =
+    dependencies.readLocalExternalFindings ?? readLocalExternalFindings;
+  const evidenceEnvironment = { environment: dependencies.environment };
+  const checkout = (path?: string) =>
+    resolveInputPath(path ?? ".", dependencies.currentDirectory());
+  const historyRepository = z
+    .string()
+    .optional()
+    .describe("Local checkout (default: current directory).");
+  findingFeedback.command("imports", {
+    description:
+      "List saved scanner imports and the Cloud upload receipts recorded here.",
+    hint: "Preview a current batch with findings upload --import-id ID --repository REPO --dry-run.",
+    args: z.object({ repository: historyRepository }),
+    output: z.record(z.string(), z.unknown()).optional(),
+    async run({ args, format }) {
+      const repository = checkout(args.repository);
+      const imports = await readLocalImportHistory(
+        repository,
+        evidenceEnvironment,
+      );
+      if (useInteractiveHistory(format)) {
+        const lines = [formatItemCount(imports.length, "saved import")];
+        for (const entry of imports) {
+          const {
+            importId,
+            createdAt,
+            provider,
+            sourceKey,
+            count,
+            superseded,
+            uploads,
+          } = entry;
+          lines.push(
+            diagnosticValue(
+              `${importId}  ${createdAt}  ${provider} / ${sourceKey}  ${formatItemCount(count, "finding")}`,
+            ),
+          );
+          if (superseded)
+            lines.push(
+              `  ${superseded} superseded. Select a current import to upload.`,
+            );
+          if (!uploads.length) lines.push("  No Cloud receipts recorded.");
+          for (const upload of uploads)
+            lines.push(
+              diagnosticValue(
+                `  ${upload.acknowledged}/${count} acknowledged · ${upload.destination} ${upload.destinationId} · account ${upload.accountId} · ${upload.latestAt}`,
+              ),
+            );
+        }
+        renderedOutput = lines.join("\n") + "\n";
+      }
+      return { repository, imports };
+    },
+  });
+  findingFeedback.command("show", {
+    description: "Inspect a local scanner finding or scan occurrence by ID.",
+    args: z.object({
+      id: z
+        .string()
+        .min(1)
+        .describe("Local ID or occurrence ID from findings list."),
+    }),
+    options: z.object({ repository: historyRepository }),
+    output: z.record(z.string(), z.unknown()).optional(),
+    async run({ args, options, format }) {
+      const repository = checkout(options.repository);
+      const { id } = args;
+      if (id.startsWith("ext_")) {
+        const { findings } = await localEvidence(
+          { repository, id },
+          evidenceEnvironment,
+        );
+        const [finding] = findings;
+        if (finding) {
+          const uploads = await listLocalFindingPublications(
+            { repository, id },
+            evidenceEnvironment,
+          );
+          if (useInteractiveHistory(format)) {
+            renderedOutput =
+              renderImportedFindings(
+                repository,
+                findings,
+                output.columns || 96,
+              ) +
+              `Local version: ${finding.version}\n` +
+              uploads
+                .map(
+                  (receipt) =>
+                    diagnosticValue(
+                      `  v${receipt.version} · ${receipt.destinationId} · ${receipt.outcome} · ${receipt.receiptId}`,
+                    ) + "\n",
+                )
+                .join("");
+          }
+          return { kind: "imported", finding, uploads };
+        }
+      } else {
+        const rows = await listRepositoryFindings(
+          dependencies.runWorkbench,
+          { repository },
+          "all",
+        );
+        if (!rows)
+          throw new CodexSecurityError(
+            "Repository findings are unavailable for the requested checkout.",
+          );
+        const finding = rows.find((row) => row["occurrenceId"] === id);
+        if (finding) return { kind: "scan", finding };
+      }
+      throw new CodexSecurityError(
+        `No finding with ID ${diagnosticValue(id)} in this checkout. Use findings list to find its local ID.`,
+      );
+    },
+  });
+  findingFeedback.command("export", {
+    description:
+      "Write local scanner evidence to stdout as JSON, including saved vendor data.",
+    hint: "Use --import-id for one batch. Use the top-level export command for a completed scan.",
+    args: z.object({ repository: historyRepository }),
+    options: z.object({
+      importId: optionalValue("--import-id").describe(
+        "Export the exact saved versions from one import.",
+      ),
+    }),
+    output: z.record(z.string(), z.unknown()).optional(),
+    async run({ args, options, format }) {
+      const repository = checkout(args.repository);
+      const { importId } = options;
+      const result =
+        importId === undefined
+          ? await localEvidence({ repository }, evidenceEnvironment)
+          : {
+              repository,
+              importId,
+              ...(await selectLocalExternalFindings(
+                { repository, importId },
+                evidenceEnvironment,
+              )),
+            };
+      if (useDefaultOutput(format))
+        renderedOutput = JSON.stringify(result, null, 2) + "\n";
+      return result;
+    },
+  });
   findingFeedback.command("list", {
-    description: "List open findings for a repository across its scans.",
+    description: "List open scan findings and unassessed scanner evidence.",
     examples: [{ args: { repository: "." } }],
-    hint: "Use findings false-positive to record a triage decision for an occurrence.",
+    hint: "Use findings show ID to inspect a record. Use findings false-positive for a scan occurrence.",
     args: z.object({
       repository: z
         .string()
@@ -3076,7 +3225,7 @@ export async function main(
         canonicalPath === undefined
           ? (storedPath ?? requestedPath)
           : requestedPath;
-      return await history(async () => {
+      const scanned = await history(async () => {
         const findings = await listRepositoryFindings(
           dependencies.runWorkbench,
           {
@@ -3108,12 +3257,60 @@ export async function main(
           },
         );
       });
+      // Do not initialize a separate state database to check for imported evidence.
+      if (
+        !existsSync(
+          join(
+            codexSecurityStateDirectory(dependencies.environment),
+            "workbench.sqlite3",
+          ),
+        )
+      )
+        return scanned;
+      const imported = await localEvidence(
+        { repository: requestedRepository },
+        evidenceEnvironment,
+      );
+      if (!imported.findings.length) return scanned;
+      const importedFindings = imported.findings.map(
+        ({
+          id,
+          provider,
+          sourceKey,
+          sourceFindingId,
+          version,
+          assessment,
+          evidence,
+        }) => ({
+          id,
+          provider,
+          sourceKey,
+          sourceFindingId,
+          version,
+          assessment,
+          title: evidence.title,
+          severity: evidence.severity,
+        }),
+      );
+      if (useInteractiveHistory(format)) {
+        renderedOutput +=
+          "\n" +
+          [
+            formatItemCount(importedFindings.length, "imported finding") +
+              " · unassessed",
+            ...importedFindings.map(({ id, provider, title, severity }) =>
+              diagnosticValue(`  [${severity}] ${title} · ${provider} · ${id}`),
+            ),
+          ].join("\n") +
+          "\n";
+      }
+      return { ...scanned, importedFindings };
     },
   });
   findingFeedback.command("imported", {
     description: "List imported vendor evidence for a local repository.",
     examples: [{ args: { repository: "." } }],
-    hint: "Use --imports to find a saved import ID for findings upload --import-id. Omit --imports to see the latest findings.",
+    hint: "Use findings imports to see saved batches and local Cloud receipts. --imports retains the original batch listing.",
     args: z.object({
       repository: z
         .string()

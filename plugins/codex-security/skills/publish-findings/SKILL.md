@@ -50,7 +50,7 @@ For an unfamiliar format, inspect actual rows and write a parser in the language
 
 ## Upload to Cloud
 
-For one whole batch, run `codex-security findings imported --imports --format json` in the original checkout. Match the import ID, source and timestamp. Preview with `codex-security findings upload --import-id ID --repository CLOUD_REPO --dry-run --format json`. Review the account, destination, evidence and exclusions. After approval, repeat with `--yes` in place of `--dry-run`. If a selected version has changed, stop and review the new selection.
+For one whole batch, run `codex-security findings imports --format json` in the original checkout. Match the import ID, source and timestamp. Preview with `codex-security findings upload --import-id ID --repository CLOUD_REPO --dry-run --format json`. Review the account, destination, evidence and exclusions. After approval, repeat with `--yes` in place of `--dry-run`. If a selected version has changed, stop and review the new selection.
 
 For a subset or multiple sources, use `listLocalExternalImports({ repository })` to find an import by its timestamp, including imports of unchanged findings. Call `prepareStoredFindingsPublication(selection, { repository: cloudRepository })` with that import ID or the selected finding IDs and versions. Show the account, destination, evidence and exclusions. After the user confirms the preview, call `group.publish(group.reviewId)` for each approved group.
 

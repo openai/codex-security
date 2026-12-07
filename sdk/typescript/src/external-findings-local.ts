@@ -1843,6 +1843,27 @@ export async function listLocalExternalImports(
   return result["imports"] as unknown as StoredExternalImport[];
 }
 
+/** @internal Include upload receipts for the exact versions in each import. */
+export async function readLocalImportHistory(
+  repository: string,
+  dependencies: LocalExternalImportDependencies,
+) {
+  const { result } = await runLocalFindingWorkbench(
+    repository,
+    "list-external-imports",
+    { includeUploads: true },
+    dependencies,
+  );
+  return result["imports"] as unknown as (StoredExternalImport & {
+    superseded: number;
+    uploads: (CloudFindingDestination & {
+      destination: "inbox" | "repository";
+      acknowledged: number;
+      latestAt: string;
+    })[];
+  })[];
+}
+
 /** @internal Attach Cloud acknowledgements to the versions that were submitted. */
 export async function recordExternalFindingPublications(
   input: CloudFindingDestination & {

@@ -86,7 +86,7 @@ checkout. Replace `IMPORT_ID` with the ID for the source and timestamp you want,
 and use your connected Cloud repository URL or ID.
 
 ```sh
-cs findings imported --imports --format json
+cs findings imports --format json
 cs findings upload --import-id IMPORT_ID \
   --repository https://github.com/example/project --dry-run --format json
 ```

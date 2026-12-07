@@ -1843,6 +1843,30 @@ Preview the same file and source key again for the intended destination before
 publishing. Semgrep Guardian selections, Web API SAST selections and full
 project collections support both destinations. Choose the [Semgrep import method](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md) that matches your source.
 
+### Review saved scanner findings and uploads
+
+Run these commands in the original checkout. They work offline.
+
+```sh
+cs findings list
+cs findings show FINDING_ID --json
+cs findings imports
+cs findings export --import-id IMPORT_ID > saved-evidence.json
+```
+
+- **List** keeps open scan occurrences in `findings` and adds `importedFindings`
+  when this checkout has unassessed scanner evidence. Use the local ID from
+  that list with `show`, or pass a scan occurrence ID.
+- **Imports** lists saved batches and counts the exact finding versions
+  acknowledged by each Cloud destination. Repeated uploads of one version
+  count once per destination. Unchanged imports can share those receipts.
+  A superseded batch contains an older version and can no longer be uploaded.
+  This history only includes receipts recorded locally for saved evidence.
+  It does not contact Cloud to list other uploads or refresh jobs.
+- **Export** writes JSON to stdout. Choose a current batch with `--import-id`
+  or omit it for all current scanner records. Keep the output private because
+  it includes the original vendor evidence. Use `cs export` for a completed scan.
+
 ## Import Trivy dependency findings
 
 Use `--provider trivy` for language-package vulnerabilities in schema-v2
@@ -1935,7 +1959,7 @@ Run these commands from the checkout where you saved the report. Use the
 `importId` from the local import receipt or look it up by source and time.
 
 ```sh
-cs findings imported --imports --format json
+cs findings imports --format json
 cs findings upload --import-id IMPORT_ID \
   --repository https://github.com/example/project --dry-run --format json
 ```

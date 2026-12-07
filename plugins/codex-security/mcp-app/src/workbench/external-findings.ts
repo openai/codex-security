@@ -232,19 +232,48 @@ export function storeExternalFindings(
 
 export function listExternalImports(
   database: DatabaseSync,
-  selection: { repository: string },
+  selection: { repository: string; includeUploads?: boolean },
 ) {
   requireRepository(selection?.repository);
-  return {
-    imports: database
-      .prepare(
-        `SELECT i.id AS importId, i.created_at AS createdAt, i.provider, i.source_key AS sourceKey,
-       (SELECT count(*) FROM external_finding_import_members m WHERE m.import_id = i.id) AS count
-     FROM external_finding_imports i WHERE i.repository = ?
+  const { repository, includeUploads } = selection;
+  const imports = database.prepare(
+    `SELECT i.id AS importId, i.created_at AS createdAt, i.provider, i.source_key AS sourceKey,
+       count(*) AS count
+       ${includeUploads ? ", sum(f.version != m.version) AS superseded" : ""}
+     FROM external_finding_imports i
+     JOIN external_finding_import_members m ON m.import_id = i.id
+     ${includeUploads ? "JOIN external_source_reports f ON f.id = m.finding_id" : ""}
+     WHERE i.repository = ? GROUP BY i.id
      ORDER BY i.created_at DESC, i.rowid DESC`,
+  );
+  if (!includeUploads) return { imports: imports.all(repository) };
+  // A receipt acknowledges a finding version, not the whole batch. The same
+  // revision can appear in multiple imports and be uploaded more than once.
+  return transaction(database, "BEGIN", () => {
+    const receipts = database
+      .prepare(
+        `SELECT i.id AS importId, p.cloud_api_url AS cloudApiUrl, p.account_id AS accountId,
+          p.destination_id AS destinationId,
+          CASE p.outcome WHEN 'private_job' THEN 'inbox' ELSE 'repository' END AS destination,
+          count(DISTINCT p.finding_id) AS acknowledged, max(p.created_at) AS latestAt
+       FROM external_finding_imports i
+       JOIN external_finding_import_members m ON m.import_id = i.id
+       JOIN external_finding_publications p ON p.finding_id = m.finding_id AND p.version = m.version
+       WHERE i.repository = ?
+       GROUP BY i.id, p.cloud_api_url, p.account_id, p.destination_id, destination
+       ORDER BY latestAt DESC, p.account_id, p.destination_id`,
       )
-      .all(selection.repository),
-  };
+      .all(repository);
+    const uploads = Map.groupBy(receipts, (row) => row.importId);
+    return {
+      imports: imports.all(repository).map((row) => ({
+        ...row,
+        uploads: (uploads.get(row.importId) ?? []).map(
+          ({ importId: _, ...upload }) => upload,
+        ),
+      })),
+    };
+  });
 }
 
 export function listExternalFindings(
