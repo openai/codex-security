@@ -94,7 +94,13 @@ const task = (fraction: string, type: string, turnId?: string) => ({
 const user = (message: string, fraction: string) => ({
   type: "event_msg",
   timestamp: at(fraction),
-  payload: { type: "user_message", message },
+  payload: {
+    type: "user_message",
+    message,
+    local_images: [],
+    local_audio: [],
+    text_elements: [],
+  },
 });
 const nativeUser = (
   text: string,
@@ -221,7 +227,12 @@ describe("saved scan logs", () => {
   });
 
   const timelyInput = user("scan prompt", "002");
+  const attachedInput = {
+    ...timelyInput,
+    payload: { ...timelyInput.payload, images: ["data:image/png;base64,AA=="] },
+  };
   test.each([
+    ["matching legacy text with an image", false, [attachedInput], "003", []],
     ["late input", false, [], "004", []],
     ["late input after interruption", true, [], "004", []],
     ["same-text steer", false, [timelyInput], "003", [timelyInput]],

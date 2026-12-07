@@ -325,6 +325,14 @@ function userText(content: unknown, type: string): string | null {
     : null;
 }
 
+function legacyUserText(payload: Record<string, unknown>) {
+  // UserMessageEvent stores attachments and input annotations in separate
+  // lists. All are empty or absent for a plain-text SDK request.
+  if (Object.values(payload).some((v) => Array.isArray(v) && v.length))
+    return null;
+  return payload["message"] ?? null;
+}
+
 function taggedWorkerInput(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -455,7 +463,7 @@ async function* retainedTurnEvents(
     let input: unknown;
     if (item?.["type"] === "UserMessage")
       input = userText(item["content"], "text");
-    else if (task === "user_message") input = payload["message"] ?? null;
+    else if (task === "user_message") input = legacyUserText(payload);
     else if (type === "response_item" && payload["role"] === "user")
       input = userText(payload["content"], "input_text");
 
