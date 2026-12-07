@@ -30,6 +30,16 @@ test('truncation drops only the first half of a split surrogate pair', () => {
   assert.equal(plain(unpaired, 200), unpaired);
   assert.equal(plain(unpaired + 'x', 200), unpaired);
 });
+
+test('summary keeps complete UTF-8 characters at its byte limit', () => {
+  const limitations = Array<string>(14).fill('x'.repeat(4000));
+  const render = (last: string) => summarize({scopeLimitations: [...limitations, last]});
+  const prefix = render('boundary').split('boundary')[0]!;
+  const fill = 'x'.repeat(58_000 - Buffer.byteLength(prefix) - 3);
+  assert.equal(render(fill + '�tail'), prefix + fill + '�');
+  assert.equal(render(fill + '😀tail'), prefix + fill);
+});
+
 test('the summary counts findings past its display limit', () => {
   const finding = {severity:'low', title:'Finding', summary:'Summary'} as const;
   assert.match(summarize({findings:Array(31).fill(finding)}), /1 additional finding is/);

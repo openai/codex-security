@@ -19,12 +19,18 @@ type Scenario = 'schedule' | 'pr' | 'policy-pr' | 'empty-pr';
 const inputNames = Object.keys(parse(await readFile(new URL('../../action.yml', import.meta.url), 'utf8')).inputs);
 const inputKey = (name: string): string => `INPUT_${name.toUpperCase()}`;
 
-function assertAttribution(args: readonly string[], provider: string): void {
-  assert.deepEqual(args.flatMap((arg, index) => arg === '--codex' ? [args[index + 1]] : []), [
+function assertFlag(args: readonly string[], flag: string, ...values: string[]) {
+  assert.deepEqual(args.flatMap((arg, index) => arg === flag ? [args[index + 1]] : []), values, flag);
+}
+
+function assertProvider(args: readonly string[], provider: string, auth: string) {
+  assertFlag(args, '--provider', provider);
+  assertFlag(args, '--auth', auth);
+  assertFlag(args, '--codex',
     'analytics.enabled=false',
     'responses_api_metadata.codex_security_integration="github_action"',
     `responses_api_metadata.codex_security_provider="${provider}"`,
-  ]);
+  );
 }
 
 async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUrl = 'https://github.com') {
@@ -101,7 +107,7 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
     return JSON.stringify(value);
   }
   return {
-    repository, sha, git,
+    repository, base, sha, git,
     setInput: (name: string, value: string) => { process.env[inputKey(name)] = value; },
     configure: (options: typeof configuration) => Object.assign(configuration, options),
     run: async () => {
@@ -162,10 +168,10 @@ test('enterprise Bedrock PR forwards the captured session and threshold and reta
   assert.equal(result.outputs['scanned-sha'], app.sha); assert.equal(result.outputs['high-count'], '1');
   const sarif = JSON.parse(await readFile(result.outputs['sarif-path'], 'utf8'));
   assert.equal(sarif.runs[0].versionControlProvenance[0].repositoryUri, `${enterprise}/example/repo`);
-  assert.equal(result.args[result.args.indexOf('--head') + 1], app.sha);
-  assert.equal(result.args[result.args.indexOf('--fail-on-severity') + 1], 'high');
-  assertAttribution(result.args, 'amazon-bedrock');
-  assert.equal(result.args[result.args.indexOf('--auth') + 1], 'auto');
+  assertFlag(result.args, '--diff', app.base);
+  assertFlag(result.args, '--head', app.sha);
+  assertFlag(result.args, '--fail-on-severity', 'high');
+  assertProvider(result.args, 'amazon-bedrock', 'auto');
   assert.equal(result.environment.AWS_SESSION_TOKEN, 'synthetic-session-token');
   assert.ok(result.args.includes('--model=openai.synthetic-model'));
   assert.ok(result.args.includes('--effort=medium'));
@@ -214,7 +220,7 @@ test('scheduled complete report-only scan succeeds', async (t) => {
     value.turn = {usage: {input_tokens: 1200, output_tokens: 50}};
   }});
   const result = await app.run();
-  assertAttribution(result.args, 'openai');
+  assertProvider(result.args, 'openai', 'api-key');
   assert.ok(result.args.includes('--effort=medium'));
   assert.equal(result.exitCode, 0); assert.equal(result.outputs['scan-status'], 'completed');
   assert.equal(result.outputs['policy-status'], 'passed'); assert.equal(result.outputs['sarif-upload-ready'], 'true');
@@ -233,8 +239,10 @@ test('scheduled complete report-only scan succeeds', async (t) => {
   assert.match(result.summary, /\*\*Scan completed\. Findings are reported without failing the job\.\*\*/);
 });
 
-test('findings below the threshold pass with an explicit outcome', async (t) => {
+test('Bedrock findings below the threshold pass with an explicit outcome', async (t) => {
   const app = await harness(t); app.setInput('fail-on-severity', 'critical');
+  app.setInput('provider', 'amazon-bedrock'); app.setInput('model', 'openai.synthetic-model');
+  delete process.env.OPENAI_API_KEY;
   const result = await app.run();
   assert.equal(result.exitCode, 0);
   assert.equal(result.outputs['high-count'], '1');
@@ -252,9 +260,7 @@ for (const [provider, key, mode] of [['openrouter', 'OPENROUTER_API_KEY', 'stand
     app.configure({prepare: () => { process.env[key] = 'changed-during-setup'; }});
     const result = await app.run();
     assert.equal(result.exitCode, 0); assert.equal(result.outputs['scan-status'], 'completed');
-    assert.equal(result.args[result.args.indexOf('--provider') + 1], provider);
-    assertAttribution(result.args, provider);
-    assert.equal(result.args[result.args.indexOf('--auth') + 1], 'api-key');
+    assertProvider(result.args, provider, 'api-key');
     assert.equal(result.environment[key], expectedKey);
     for (const other of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENROUTER_API_KEY', 'FIREWORKS_API_KEY', 'AWS_SESSION_TOKEN', 'GITHUB_TOKEN'])
       if (other !== key) assert.equal(result.environment[other], undefined);
@@ -531,8 +537,8 @@ test('enterprise Deep scan forwards its budget and links all uploaded reports on
   const result = await app.run();
   assert.equal(result.exitCode, 0, result.logs);
   assert.equal(result.cleanups, 1);
-  assert.equal(result.args[result.args.indexOf('--mode') + 1], 'deep');
-  assert.equal(result.args[result.args.indexOf('--max-time') + 1], '90');
+  assertFlag(result.args, '--mode', 'deep');
+  assertFlag(result.args, '--max-time', '90');
   assert.equal(result.outputs['analysis-ref'], 'refs/heads/main');
   assert.equal(result.outputs['sarif-upload-ready'], 'true');
   assert.equal(upload.mock.callCount(), 1);

@@ -98209,7 +98209,9 @@ function resultSummary(result, inputs, target, artifactUrl) {
   const additional = result.findings.length - shown.length;
   if (additional > 0) parts.push(`${additional} additional ${additional === 1 ? "finding is" : "findings are"} available in the JSON/SARIF reports.`);
   parts.push("Use the action outputs for full JSON and SARIF. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.");
-  return Buffer.from(parts.join("\n\n")).subarray(0, 58e3).toString("utf8").replace(/\uFFFD$/, "");
+  const buffer2 = Buffer.alloc(58e3);
+  const length = buffer2.write(parts.join("\n\n"));
+  return buffer2.toString("utf8", 0, length);
 }
 function emitAnnotations(result) {
   for (const finding of result.findings.slice(0, 50)) {

@@ -56,8 +56,9 @@ export function resultSummary(result: ScanResults, inputs: Inputs, target: Targe
   const additional = result.findings.length - shown.length;
   if (additional > 0) parts.push(`${additional} additional ${additional === 1 ? 'finding is' : 'findings are'} available in the JSON/SARIF reports.`);
   parts.push('Use the action outputs for full JSON and SARIF. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.');
-  // GitHub check output is byte bounded. Truncate at UTF-8 boundaries.
-  return Buffer.from(parts.join('\n\n')).subarray(0, 58_000).toString('utf8').replace(/\uFFFD$/, '');
+  const buffer = Buffer.alloc(58_000);
+  const length = buffer.write(parts.join('\n\n')); // Buffer.write ends on a UTF-8 boundary.
+  return buffer.toString('utf8', 0, length);
 }
 
 export function emitAnnotations(result: ScanResults): void {
