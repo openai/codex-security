@@ -136,7 +136,9 @@ test("keeps worker tests assigned when Linux runs their MCP suite separately", a
     executor,
     `import { writeFileSync } from "node:fs";
 import { test } from "node:test";
-test("Deep worker lifecycle", () => writeFileSync(${JSON.stringify(executed)}, "ran"));`,
+test("Deep worker lifecycle", async (t) => {
+  await t.test("cancellation", () => writeFileSync(${JSON.stringify(executed)}, "ran"));
+});`,
   );
   for (const separate of [false, true]) {
     await rm(executed, { force: true });
