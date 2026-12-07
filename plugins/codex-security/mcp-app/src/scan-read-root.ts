@@ -43,32 +43,28 @@ async function* readChunks(fd: number, nextBuffer: () => Buffer) {
 function heldFile(descriptor: number) {
   let fd: number | undefined = descriptor;
   return {
+    async matchContents(contents: Uint8Array, signal?: AbortSignal) {
+      if (fd === undefined) throw new Error("Scan file is closed");
+      const before = identity(fd);
+      if (before.size !== BigInt(contents.length)) return null;
+      const buffer = Buffer.allocUnsafe(
+        Math.min(64 * 1024, contents.length + 1),
+      );
+      let offset = 0;
+      for await (const chunk of readChunks(fd, () =>
+        buffer.subarray(0, contents.length - offset + 1),
+      )) {
+        signal?.throwIfAborted();
+        const end = offset + chunk.length;
+        if (!chunk.equals(contents.subarray(offset, end))) return null;
+        offset = end;
+      }
+      return offset === contents.length ? before : null;
+    },
     read(size: number) {
       if (fd === undefined) throw new Error("Scan file is closed");
       const buffer = Buffer.allocUnsafe(size);
       return buffer.subarray(0, readSync(fd, buffer, 0, size, null));
-    },
-    async matchesPath(path: string, expected: Buffer, signal?: AbortSignal) {
-      if (fd === undefined) throw new Error("Scan file is closed");
-      const opened = identity(fd);
-      const buffer = Buffer.allocUnsafe(
-        Math.min(64 * 1024, expected.length + 1),
-      );
-      let offset = 0;
-      const nextBuffer = () => {
-        signal?.throwIfAborted();
-        // Read one extra byte to distinguish the complete document from a prefix.
-        return buffer.subarray(0, expected.length - offset + 1);
-      };
-      for await (const chunk of readChunks(fd, nextBuffer)) {
-        if (!chunk.equals(expected.subarray(offset, offset + chunk.length)))
-          return false;
-        offset += chunk.length;
-      }
-      signal?.throwIfAborted();
-      const current = metadata(path);
-      verifyIdentity(opened, current);
-      return offset === expected.length && opened.ctimeNs === current.ctimeNs;
     },
     close() {
       if (fd !== undefined) closeSync(fd);
@@ -167,6 +163,26 @@ export function openScanReadRoot(path: string) {
       }
     },
     verify,
+    async matches(
+      relativePath: string,
+      contents: Uint8Array,
+      signal?: AbortSignal,
+    ) {
+      signal?.throwIfAborted();
+      const file = this.openFile(relativePath);
+      if (!file) return false;
+      try {
+        const before = await file.matchContents(contents, signal);
+        signal?.throwIfAborted();
+        if (!before) return false;
+        const after = withLeaf(relativePath.split("/"), [], metadata);
+        verifyIdentity(before, after);
+        verify();
+        return before.ctimeNs === after.ctimeNs;
+      } finally {
+        file.close();
+      }
+    },
     close() {
       if (!closed && rootFd !== undefined) closeSync(rootFd);
       closed = true;

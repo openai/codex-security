@@ -75,16 +75,12 @@ async function currentThreatModelPath(
       status: scan.status,
     },
   });
-  const path = join(root.path, name);
-  const file = openHeldFile(root, name, name, signal);
-  try {
-    const matches = await file.matchesPath(path, Buffer.from(markdown), signal);
-    root.reader.verify();
-    throwIfAborted(signal);
-    return matches ? path : null;
-  } finally {
-    file.close();
-  }
+  const matches = await root.reader.matches(
+    name,
+    Buffer.from(markdown),
+    signal,
+  );
+  return matches ? join(root.path, name) : null;
 }
 
 export async function loadSealedContract(
