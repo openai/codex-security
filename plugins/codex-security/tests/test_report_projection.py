@@ -129,12 +129,14 @@ def test_projection_keeps_ordinary_text_that_starts_with_marker_characters(value
 def test_projection_limits_marker_protection_to_block_positions(marker: str) -> None:
     manifest, findings, coverage = canonical_documents()
     manifest["scan"]["target"]["revision"] = "1."
+    manifest["scan"]["scope"]["limitations"] = [marker]
     finding = findings["findings"][0]
     finding["confidence"]["rationale"] = marker
     finding["remediationTests"] = [marker, f"Text: {marker}", "-- input", "*", ">"]
     markdown = PROJECTION.generate_report_markdown(manifest, findings, coverage).decode()
 
     assert f"Tests:\n- Text: {marker}\n- -- input\n- \\*\n- \\>\n" in markdown
+    assert f"Limitations and exclusions:\n- Text: {marker}\n" in markdown
     assert f"| Confidence rationale | {marker} |" in markdown
     assert "- Revision: 1.\n" in markdown
 
