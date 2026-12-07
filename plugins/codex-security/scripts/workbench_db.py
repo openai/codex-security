@@ -2715,14 +2715,19 @@ def scan_result(
     scan = scan_history.scan_with_progress(connection, scan["id"])
     handoff.require_tokenless_scan_owner(connection, scan, model_thread_id)
     artifact_rows = connection.execute(
-        "SELECT kind, path FROM scan_artifacts WHERE scan_id = ?", (scan["id"],)
+        "SELECT kind, path FROM scan_artifacts WHERE scan_id = ? AND typeof(path) = 'text'",
+        (scan["id"],),
     )
     scan_dir = Path(scan["scan_dir"])
-    paths = {row["kind"]: Path(row["path"]) for row in artifact_rows if row["kind"] in ARTIFACTS}
+    paths = {row["kind"]: row["path"] for row in artifact_rows if row["kind"] in ARTIFACTS}
     paths["sarifReport"] = scan_dir / "exports" / "results.sarif"
     artifacts = {}
     for kind, candidate in paths.items():
-        path = available_artifact_path(scan_dir, candidate)
+        try:
+            relative = Path(candidate).relative_to(scan_dir)
+            path = artifact_path(scan_dir, str(relative), required=False)
+        except (OSError, RuntimeError, SystemExit, ValueError):
+            continue
         if path is not None:
             artifacts[kind] = str(path)
     model_fields = saved_results.threat_model_fields(_WORKBENCH_DB_CONTEXT, scan)
@@ -3124,13 +3129,6 @@ def patch_artifact_preview(
     return remediation_state.patch_artifact_preview(
         scan_dir, relative_path, expected_digest, open_scan_local_file
     )
-
-
-def available_artifact_path(scan_dir: Path, candidate: Path) -> Path | None:
-    try:
-        return artifact_path(scan_dir, str(candidate.relative_to(scan_dir)), required=False)
-    except (OSError, RuntimeError, SystemExit, ValueError):
-        return None
 
 
 def artifact_path(scan_dir: Path, file_name: str, *, required: bool) -> Path | None:

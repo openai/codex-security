@@ -17,7 +17,7 @@ def deny_probe(monkeypatch, probe, blocked):
 
 
 @pytest.mark.cross_platform
-@pytest.mark.parametrize("probe", ["resolve", "is_file", "regular_file"])
+@pytest.mark.parametrize("probe", ["resolve", "is_file", "regular_file", "malformed_path"])
 def test_scan_details_omit_only_the_unavailable_link(publication_scan, monkeypatch, probe):
     scan = publication_scan(mode="standard")
     scan.complete()
@@ -30,8 +30,15 @@ def test_scan_details_omit_only_the_unavailable_link(publication_scan, monkeypat
 
     before = details()
     available = before["artifacts"].copy()
-    blocked = available.pop("markdownReport" if probe == "is_file" else "sarifReport")
-    if probe == "regular_file":
+    blocked = available.pop(
+        "markdownReport" if probe in {"is_file", "malformed_path"} else "sarifReport"
+    )
+    if probe == "malformed_path":
+        update = "UPDATE scan_artifacts SET path = ? WHERE scan_id = ? AND kind = 'markdownReport'"
+        scan.connection.execute(update, (b"invalid", scan.scan_id))
+        after = details()
+        scan.connection.execute(update, (blocked, scan.scan_id))
+    elif probe == "regular_file":
         moved = exports.rename(scan.scan_dir / "moved")
         exports.touch()
         after = details()
