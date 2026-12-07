@@ -321,6 +321,26 @@ export FIREWORKS_API_KEY="<your-fireworks-api-key>"
 codex-security scan . --provider fireworks --model accounts/fireworks/models/qwen3-235b-a22b
 ```
 
+For Morse, save this profile in `$CODEX_HOME/morse.config.toml`
+(default `~/.codex/morse.config.toml`).
+
+```toml
+model_provider = "morse"
+model = "moonshotai/kimi-k3.1-pro"
+web_search = "disabled"
+
+[model_providers.morse]
+name = "Morse"
+base_url = "https://inference.trymorse.ai/v1"
+wire_api = "responses"
+env_key = "MORSE_API_KEY"
+```
+
+Set `MORSE_API_KEY` and run
+`codex-security scan . --codex 'profile="morse"' --dry-run --json`.
+This profile completed a Standard scan with a local Responses fixture.
+Live completion remains unverified. [Morse setup](https://trymorse.ai/inference/docs/tools/codex)
+
 When CLI or project settings select an external provider, supply its model
 with `--model` or native configuration. A provider selected only by a native
 Codex profile file can use the default model. An explicit
@@ -347,26 +367,6 @@ Set `OPPER_API_KEY` in your environment and run
 tool calling and streaming. Verification covered profile loading and a request to
 a local Responses endpoint.
 See [Opper's Codex setup guide](https://docs.opper.ai/integrations/coding-agents/codex).
-
-For Morse, save this profile in `$CODEX_HOME/morse.config.toml`
-(default `~/.codex/morse.config.toml`).
-
-```toml
-model_provider = "morse"
-model = "moonshotai/kimi-k3.1-pro"
-web_search = "disabled"
-
-[model_providers.morse]
-name = "Morse"
-base_url = "https://inference.trymorse.ai/v1"
-wire_api = "responses"
-env_key = "MORSE_API_KEY"
-```
-
-Set `MORSE_API_KEY` and run
-`codex-security scan . --codex 'profile="morse"' --dry-run --json`.
-This profile completed a Standard scan with a local Responses fixture.
-Live completion remains unverified. [Morse setup](https://trymorse.ai/inference/docs/tools/codex)
 
 ### xAI Responses API through a local gateway
 
