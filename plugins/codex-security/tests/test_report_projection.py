@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-from pathlib import Path
 
 import pytest
 from workbench_test_support import load_script
@@ -51,34 +50,28 @@ def canonical_documents() -> tuple[dict[str, object], dict[str, object], dict[st
     return manifest, findings, coverage
 
 
-def test_report_points_to_distinct_worker_models_in_the_manifest(monkeypatch) -> None:
-    monkeypatch.syspath_prepend(Path(PROJECTION.__file__).parent)
+@pytest.mark.parametrize("external", [False, True], ids=["inline", "coverage"])
+@pytest.mark.parametrize("distinct", [False, True], ids=["same-model", "additional-model"])
+def test_report_points_to_saved_distinct_worker_models(external, distinct):
     manifest, findings, coverage = canonical_documents()
-    manifest["scan"].update(
-        review={},
-        reviewState={"reviews": [{"workerId": "worker", "threatModel": {"summary": "Job state"}}]},
-    )
-    markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
-    assert "scan.reviewState.reviews" in markdown
-
-
-def test_report_omits_comparison_note_when_workers_retain_the_same_model(monkeypatch):
-    monkeypatch.syspath_prepend(Path(PROJECTION.__file__).parent)
-    manifest, findings, coverage = canonical_documents()
-    model = manifest["scan"]["threatModel"]
-    manifest["scan"].update(
-        review={},
-        reviewState={
-            "reviews": [
-                {"workerId": "reuse", "threatModel": copy.deepcopy(model)},
-                {"workerId": "unrecorded"},
-            ]
-        },
-    )
+    scan = manifest["scan"]
+    reviews = [
+        {"workerId": "same", "threatModel": copy.deepcopy(scan["threatModel"])},
+        {"workerId": "unrecorded"},
+    ]
+    if distinct:
+        reviews.append({"workerId": "other", "threatModel": {"summary": "Job state"}})
+    if external:
+        scan["coverageRef"] = "coverage.json"
+        coverage["reviews"] = reviews
+        reference = "`reviews` in the [coverage record](coverage.json)"
+    else:
+        scan["reviewState"] = {"reviews": reviews}
+        reference = "`scan.reviewState.reviews` in the [scan manifest](scan-manifest.json)"
 
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
 
-    assert "Other reviews recorded different threat models." not in markdown
+    assert (reference in markdown) == distinct
 
 
 def report_with_finding(**fields: object) -> str:

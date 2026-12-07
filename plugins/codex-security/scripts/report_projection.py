@@ -750,6 +750,15 @@ def _linked_finding_section(number: int, finding: dict[str, Any], report_path: s
     return lines
 
 
+def _has_distinct_model(reviews: object, canonical: dict[str, Any]) -> bool:
+    return isinstance(reviews, list) and any(
+        isinstance(review, dict)
+        and isinstance(model := review.get("threatModel"), dict)
+        and model != canonical
+        for review in reviews
+    )
+
+
 def build_report_markdown(
     manifest: dict[str, Any], findings_document: dict[str, Any], coverage: dict[str, Any]
 ) -> str:
@@ -879,21 +888,15 @@ def build_report_markdown(
             if values:
                 lines.extend(["", f"### {heading}", "", *(f"- {value}" for value in values)])
     reviews = scan.get("reviewState", {}).get("reviews")
-    if isinstance(reviews, list) and any(
-        isinstance(review, dict)
-        and isinstance(worker_model := review.get("threatModel"), dict)
-        and worker_model != threat_model
-        for review in reviews
+    source = None
+    if _has_distinct_model(reviews, threat_model):
+        source = "`scan.reviewState.reviews` in the [scan manifest](scan-manifest.json)"
+    elif scan.get("coverageRef") == "coverage.json" and _has_distinct_model(
+        coverage.get("reviews"), threat_model
     ):
-        lines.extend(
-            [
-                "",
-                (
-                    "Other reviews recorded different threat models. See the `threatModel` fields "
-                    "in `scan.reviewState.reviews` in the [scan manifest](scan-manifest.json)."
-                ),
-            ]
-        )
+        source = "`reviews` in the [coverage record](coverage.json)"
+    if source:
+        lines.extend(["", f"Additional worker threat models are recorded under {source}."])
     lines.extend(["", "## Findings", ""])
     informational_count = sum(
         finding["severity"]["level"] == "informational" for finding in findings_document["findings"]
