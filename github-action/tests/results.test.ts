@@ -224,6 +224,11 @@ test('SARIF preparation migrates legacy scan IDs and preserves current exports',
   assert.deepEqual(JSON.parse(bytes.toString()), expected);
   assert.deepEqual((await collectReports(result)).get('exports/results.sarif'), bytes);
   const current = JSON.stringify(expected, null, 2);
+  // Reprocessing a categorized export must preserve the original scan ID.
+  expected.runs[0].automationDetails = {id: 'workflow-category/'};
+  await writeFile(value.sarifPath, JSON.stringify(expected));
+  assert.equal((await analyze()).sarifUploadReady, true);
+  assert.deepEqual(await readFile(value.sarifPath), bytes);
   await writeFile(value.sarifPath, current);
   await chmod(value.sarifPath, 0o400);
   assert.equal((await analyze()).sarifUploadReady, true);

@@ -55005,8 +55005,8 @@ async function processReportFile(root, name, adapt) {
     const bytes = await file.readFile();
     const after = await file.stat();
     if (bytes.length !== opened.size || after.size !== opened.size || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs || await (0, import_promises4.realpath)(path6) !== path6) throw new Error("Report changed while reading.");
-    const prepared = adapt ? adapt(bytes) : bytes;
-    if (!prepared.equals(bytes)) {
+    const prepared = adapt?.(bytes);
+    if (prepared) {
       if (writeDenied) throw writeDenied;
       let offset = 0;
       while (offset < prepared.length) {
@@ -55016,7 +55016,7 @@ async function processReportFile(root, name, adapt) {
       }
       await file.truncate(prepared.length);
     }
-    return prepared;
+    return prepared ?? bytes;
   } finally {
     await file.close();
   }
@@ -55028,7 +55028,7 @@ async function prepareSarif(root) {
   await processReportFile(root, "exports/results.sarif", (bytes) => {
     const sarif = JSON.parse(bytes.toString("utf8"));
     assertSafeSarif(sarif);
-    if (!isRecord(sarif) || !Array.isArray(sarif.runs)) return bytes;
+    if (!isRecord(sarif) || !Array.isArray(sarif.runs)) return;
     let changed = false;
     for (const run of sarif.runs) {
       if (!isRecord(run) || run.automationDetails === void 0) continue;
@@ -55041,7 +55041,7 @@ async function prepareSarif(root) {
       delete run.automationDetails;
       changed = true;
     }
-    return changed ? Buffer.from(JSON.stringify(sarif)) : bytes;
+    if (changed) return Buffer.from(JSON.stringify(sarif));
   });
 }
 async function analyzeResults(options) {

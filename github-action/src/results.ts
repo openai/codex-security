@@ -48,7 +48,7 @@ export interface ScanResults {
 const REPORT_FILES = new Set(['scan-manifest.json', 'findings.json', 'coverage.json', 'exports/results.sarif']);
 
 /** Access only owned report files after the scanner exits; never follow links. */
-async function processReportFile(root: string, name: string, adapt?: (bytes: Buffer) => Buffer): Promise<Buffer> {
+async function processReportFile(root: string, name: string, adapt?: (bytes: Buffer) => Buffer | undefined): Promise<Buffer> {
   if (!REPORT_FILES.has(name)) throw new Error('Unsupported report filename.');
   const absoluteRoot = resolve(root);
   if (await realpath(absoluteRoot) !== absoluteRoot) throw new Error('Report root must be canonical and cannot contain symlinks.');
@@ -78,8 +78,8 @@ async function processReportFile(root: string, name: string, adapt?: (bytes: Buf
     const after = await file.stat();
     if (bytes.length !== opened.size || after.size !== opened.size || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs ||
         await realpath(path) !== path) throw new Error('Report changed while reading.');
-    const prepared = adapt ? adapt(bytes) : bytes;
-    if (!prepared.equals(bytes)) {
+    const prepared = adapt?.(bytes);
+    if (prepared) {
       if (writeDenied) throw writeDenied;
       let offset = 0;
       while (offset < prepared.length) {
@@ -89,7 +89,7 @@ async function processReportFile(root: string, name: string, adapt?: (bytes: Buf
       }
       await file.truncate(prepared.length);
     }
-    return prepared;
+    return prepared ?? bytes;
   } finally { await file.close(); }
 }
 
@@ -102,7 +102,7 @@ async function prepareSarif(root: string): Promise<void> {
     const sarif: unknown = JSON.parse(bytes.toString('utf8'));
     assertSafeSarif(sarif);
     // Migrate older CLI scan IDs so upload-sarif can assign the workflow category.
-    if (!isRecord(sarif) || !Array.isArray(sarif.runs)) return bytes;
+    if (!isRecord(sarif) || !Array.isArray(sarif.runs)) return;
     let changed = false;
     for (const run of sarif.runs) {
       if (!isRecord(run) || run.automationDetails === undefined) continue;
@@ -115,7 +115,7 @@ async function prepareSarif(root: string): Promise<void> {
       delete run.automationDetails;
       changed = true;
     }
-    return changed ? Buffer.from(JSON.stringify(sarif)) : bytes;
+    if (changed) return Buffer.from(JSON.stringify(sarif));
   });
 }
 
