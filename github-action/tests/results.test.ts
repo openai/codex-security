@@ -1,6 +1,6 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, writeFile, rm, symlink, link, rename } from 'node:fs/promises';
+import { chmod, readFile, writeFile, rm, symlink, link, rename } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { analyzeResults, readReportFile, type ResultOptions } from '../src/results.ts';
@@ -211,16 +211,28 @@ test('accepted relative path spellings preserve findings and SARIF', async t => 
   }
 });
 
-test('SARIF preparation removes only automationDetails and preserves the published bytes', async t => {
+test('SARIF preparation migrates legacy scan IDs and preserves current exports', async t => {
   const {value, analyze} = await fixture(t);
   const expected = JSON.parse(await readFile(value.sarifPath, 'utf8'));
   assert.ok(expected.runs[0].automationDetails.id);
-  for (const run of expected.runs) delete run.automationDetails;
+  for (const run of expected.runs) {
+    run.properties.codexSecurityScanId = run.automationDetails.id;
+    delete run.automationDetails;
+  }
   const result = await analyze();
   const bytes = await readFile(result.paths.sarifPath);
   assert.deepEqual(JSON.parse(bytes.toString()), expected);
   assert.deepEqual((await collectReports(result)).get('exports/results.sarif'), bytes);
-  assert.equal((await analyze()).sarifUploadReady, true, 'preparation is repeatable');
+  const current = JSON.stringify(expected, null, 2);
+  // Reprocessing a categorized export must preserve the original scan ID.
+  expected.runs[0].automationDetails = {id: 'workflow-category/'};
+  await writeFile(value.sarifPath, JSON.stringify(expected));
+  assert.equal((await analyze()).sarifUploadReady, true);
+  assert.deepEqual(await readFile(value.sarifPath), bytes);
+  await writeFile(value.sarifPath, current);
+  await chmod(value.sarifPath, 0o400);
+  assert.equal((await analyze()).sarifUploadReady, true);
+  assert.equal(await readFile(value.sarifPath, 'utf8'), current);
 });
 
 test('SARIF preparation never rewrites linked report files', async t => {
