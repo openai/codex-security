@@ -1,4 +1,7 @@
-import { cliOutputFormats } from "./cli-integrations.js";
+import {
+  cliOutputFormats,
+  integrationDescriptions,
+} from "./cli-integrations.js";
 import { DEEP_SCAN_SETTINGS, DeepScanSettingsSchema } from "./scan-settings.js";
 
 type Row = { label: string; description: string };
@@ -114,8 +117,7 @@ const OUTPUT_FLAGS = ["format", "json", "filter-output", "full-output"];
 
 const INTEGRATION_HELP: Record<string, string> = {
   completions: "Generate a shell completion script.",
-  mcp: "Register or check the read-only info MCP server.",
-  skills: "Install or list generated CLI guidance for agents.",
+  ...integrationDescriptions,
 };
 
 const OUTPUT_GROUPS: readonly Group[] = [

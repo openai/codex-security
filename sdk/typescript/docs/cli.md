@@ -1655,7 +1655,7 @@ sets the wizard's initial directory.
 Use `-c FILE` for shared settings; CSV mode/scope override file values.
 `--scan-prompt-file` adds shared instructions before each row's prompt.
 `--post-scan-prompt-file` attempts a model follow-up after each scan, including
-failed scans. It skips setup failures, cancellation, and cost-limit stops.
+failed scans. It skips early setup failures, cancellation, and cost-limit stops.
 
 By default, `bulk-scan` runs up to four repositories concurrently and tries each
 unfinished CSV row once per run. With `--max-attempts 2`, a row that fails

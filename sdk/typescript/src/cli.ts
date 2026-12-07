@@ -578,7 +578,7 @@ const VALIDATION_PROMPT_OPTION = optionalValue("--validation-prompt-file");
 const POST_SCAN_PROMPT_OPTION = optionalValue(
   "--post-scan-prompt-file",
 ).describe(
-  "Send the contents of FILE as model instructions after each scan, including failures; skip setup failures, cancellation, and cost-limit stops.",
+  "Attempt to send the contents of FILE as model instructions after each scan, including failed scans. Skip early setup failures, cancellation, and cost-limit stops.",
 );
 const EXPORT_DEFAULT_OUTPUTS = ARTIFACT_EXPORT_FILENAMES;
 const PROVIDER_OPTION = z
@@ -5634,9 +5634,7 @@ export async function main(
           validationPromptFile: VALIDATION_PROMPT_OPTION.describe(
             "Replace final validation with model instructions from FILE; standard mode only.",
           ),
-          postScanPromptFile: POST_SCAN_PROMPT_OPTION.describe(
-            "Send FILE as model instructions after scanning (best effort); skips setup failures, cancellation, and cost exhaustion.",
-          ),
+          postScanPromptFile: POST_SCAN_PROMPT_OPTION,
           diff: optionalValue("--diff").describe(
             "Scan committed changes from this ref to --head; requires a clean, nonsparse checkout, including no untracked files.",
           ),
