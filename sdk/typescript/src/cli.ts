@@ -3005,7 +3005,7 @@ export async function main(
     });
   };
   const findingFeedback = Cli.create("findings", {
-    description: "Review saved findings (default: list).",
+    description: "Import, review, or upload findings (default: list).",
   }).command("false-positive", {
     usage: [{ suffix: "OCCURRENCE_ID --reason TEXT" }],
     description: "Mark a finding as a false positive for future scans.",
@@ -4289,50 +4289,28 @@ export async function main(
       });
     },
   });
-  // Each verb fixes its destination. Only the original spelling accepts --to.
-  for (const verb of ["import", "upload", "findings"] as const) {
-    const legacy = verb === "findings";
+  for (const verb of ["import", "upload"] as const) {
     const local = verb === "import";
-    const group: Cli.Cli = legacy ? publication : findingFeedback;
-    const destination = legacy ? { to: true as const } : {};
     const exampleRepository = local
       ? "."
       : "https://github.com/example/project";
-    group.command(verb, {
+    findingFeedback.command(verb, {
       description: local
-        ? "Save scanner evidence in the local workbench without contacting Cloud."
-        : legacy
-          ? "Use findings import for local reports or findings upload for Cloud."
-          : "Upload a scanner report or a saved import to Cloud.",
-      usage: [
-        {
-          args: { file: true as const },
-          options: {
-            ...destination,
-            ...(!local && { repository: true as const }),
-            provider: true as const,
-            sourceKey: true as const,
-          },
-          suffix: "[options]",
-        },
-        ...(!local
-          ? [
-              {
-                options: {
-                  importId: true as const,
-                  ...destination,
-                  repository: true as const,
-                },
-                suffix: "[options]",
-              },
-            ]
-          : []),
-      ],
+        ? "Save scanner evidence locally without contacting Cloud."
+        : "Upload a scanner report or a saved import to Cloud.",
+      usage: local
+        ? [{ suffix: "FILE --provider PROVIDER --source-key KEY [options]" }]
+        : [
+            {
+              suffix:
+                "FILE --provider PROVIDER --source-key KEY --repository REPO [options]",
+            },
+            { suffix: "--import-id ID --repository REPO [options]" },
+          ],
       examples: [
         {
           args: { file: "selected-wiz.json" },
           options: {
-            ...(legacy && { to: "cloud" as const }),
             repository: exampleRepository,
             provider: "wiz",
             sourceKey: "tenant/vulnerability-finding",
@@ -4344,7 +4322,6 @@ export async function main(
               {
                 options: {
                   importId: "IMPORT_ID",
-                  ...(legacy && { to: "cloud" as const }),
                   repository: exampleRepository,
                   dryRun: true,
                 },
@@ -4370,19 +4347,12 @@ export async function main(
       }),
       options: z
         .object({
-          ...(legacy && {
-            to: z
-              .enum(["cloud", "local"])
-              .describe("Import destination (required)."),
-          }),
           repository: local
             ? optionValue("--repository")
                 .default(".")
                 .describe("Local checkout path.")
             : optionValue("--repository").describe(
-                legacy
-                  ? "Local path for --to local or connected repository ID or URL for --to cloud."
-                  : "Connected Cloud repository ID or URL.",
+                "Connected Cloud repository ID or URL.",
               ),
           ...(!local && {
             importId: optionalValue("--import-id").describe(
@@ -4429,19 +4399,7 @@ export async function main(
           when: () => true,
         }),
       output: z.record(z.string(), z.unknown()).optional(),
-      async run({
-        args,
-        options: input,
-        format,
-        formatExplicit,
-        error: incurError,
-      }) {
-        const options = {
-          ...input,
-          importId:
-            typeof input.importId === "string" ? input.importId : undefined,
-          to: legacy ? input.to : local ? "local" : "cloud",
-        };
+      async run({ args, options, format, formatExplicit, error: incurError }) {
         return await withTerminalErrorsHandled(errorOutput, async () => {
           const writeDiagnostic = (message: string): void =>
             notify(() => errorOutput.write(message));
@@ -4484,7 +4442,6 @@ export async function main(
             const prompt =
               dependencies.externalPublicationPrompt ??
               createTerminalPrompt(errorOutput);
-            const local = options.to === "local";
             if (!prompt.isInteractive())
               throw new CodexSecurityError(
                 `${local ? "Local import" : "Publication"} needs confirmation. Run --dry-run, review the results, then use --yes to approve this input.`,
@@ -4495,9 +4452,7 @@ export async function main(
               count === 1 ? "this finding" : `these ${count} findings`;
             let action = local
               ? `Store ${findings} locally`
-              : legacy
-                ? `Publish ${findings}`
-                : `Upload ${findings} to Cloud`;
+              : `Upload ${findings} to Cloud`;
             const excluded = preview.excluded.length;
             if (excluded)
               action += ` and skip ${formatItemCount(excluded, "excluded record")}`;
@@ -4550,11 +4505,7 @@ export async function main(
             let prepared: PreparedExternalPublication;
             let reviewKey: string;
             let evidenceLabel: string;
-            if (importId !== undefined) {
-              if (options.to !== "cloud")
-                throw new CodexSecurityError(
-                  "--import-id requires --to cloud.",
-                );
+            if (typeof importId === "string") {
               if (
                 args.file !== undefined ||
                 options.provider !== undefined ||
@@ -4622,10 +4573,9 @@ export async function main(
                 inspectorProjectMap = new Map([[inspectorProjectArn, url]]);
               }
               const report = resolveInputPath(args.file, directory);
-              const repository =
-                options.to === "local"
-                  ? resolveInputPath(options.repository, directory)
-                  : options.repository;
+              const repository = local
+                ? resolveInputPath(options.repository, directory)
+                : options.repository;
               const publicationOptions = {
                 ...readerOptions,
                 provider: options.provider,
@@ -4633,7 +4583,7 @@ export async function main(
                 repository,
                 inspectorProjectMap,
               };
-              if (options.to === "local") {
+              if (local) {
                 const prepared = await (
                   dependencies.prepareLocalExternalImport ??
                   prepareLocalExternalImport

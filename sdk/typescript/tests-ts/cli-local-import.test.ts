@@ -69,11 +69,9 @@ async function fixture(provider = "wiz", destination = "local") {
     cloudFetch: rejecting("Unexpected Cloud request"),
   };
   const command = [
-    "publish",
     "findings",
+    destination === "local" ? "import" : "upload",
     "selected.json",
-    "--to",
-    destination,
     "--repository",
     destination === "local" ? "example project" : "example/project",
     "--provider",

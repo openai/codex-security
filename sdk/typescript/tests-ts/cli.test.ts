@@ -710,7 +710,7 @@ describe("CLI", () => {
       ["scan", "--mock", "--dry-run=1"],
       ["scan", "--working-tree=1", "--schema"],
       ["scan", "import", "--csv", "unread.csv", "--dry-run=TRUE"],
-      ["publish", "findings", "unread.sarif", "--yes=maybe"],
+      ["findings", "upload", "unread.sarif", "--yes=maybe"],
     ]) {
       const stderr = captureCli(main, "stderr");
       expect(await stderr.run(args, deps)).toBe(2);

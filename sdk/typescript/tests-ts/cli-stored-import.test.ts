@@ -36,11 +36,9 @@ async function fixture(
   }
   const save = () =>
     run([
-      "publish",
       "findings",
+      "import",
       cloud.file,
-      "--to",
-      "local",
       "--repository",
       ".",
       "--provider",
@@ -54,12 +52,10 @@ async function fixture(
   const saved = await save();
   expect(saved.importId).toEqual(expect.any(String));
   const publish = [
-    "publish",
     "findings",
+    "upload",
     "--import-id",
     saved.importId,
-    "--to",
-    "cloud",
     "--repository",
     "repo-example",
   ];
@@ -131,7 +127,7 @@ test("stored CLI uploads reject a different checkout or superseded finding versi
   expect(cloud.posts).toHaveLength(0);
 });
 
-test("the CLI cannot mix an import ID with a file, reader options or a local destination", async () => {
+test("the CLI cannot mix an import ID with a file or reader options", async () => {
   await using local = await localFindingsFixture({ remote });
   const { cloud, run, publish } = await fixture(local);
   for (const extra of [
@@ -148,12 +144,6 @@ test("the CLI cannot mix an import ID with a file, reader options or a local des
       error: expect.stringContaining("--import-id"),
     });
   }
-  expect(
-    await run(
-      publish.map((arg) => (arg === "cloud" ? "local" : arg)),
-      2,
-    ),
-  ).toMatchObject({ error: expect.stringContaining("--import-id") });
   expect(cloud.state.catalogReads).toBe(0);
   expect(cloud.posts).toHaveLength(0);
 });
@@ -199,24 +189,33 @@ test("findings import stays offline and upload accepts either the report or its 
 test("a destination flag cannot change a findings verb", async () => {
   await using local = await localFindingsFixture({ remote });
   const { cloud, run, saved } = await fixture(local);
-  for (const [verb, destination] of [
-    ["import", "cloud"],
-    ["upload", "local"],
-  ] as const) {
-    await run(
-      [
-        "findings",
-        verb,
-        "--to",
-        destination,
-        "--repository",
-        "repo-example",
-        "--import-id",
-        saved.importId,
-        "--yes",
-      ],
-      2,
-    );
+  for (const args of [
+    [
+      "findings",
+      "import",
+      cloud.file,
+      "--provider",
+      "tenzai",
+      "--source-key",
+      sourceKey,
+      "--source-repository-url",
+      remote,
+      "--to",
+      "cloud",
+    ],
+    [
+      "findings",
+      "upload",
+      "--repository",
+      "repo-example",
+      "--import-id",
+      saved.importId,
+      "--to",
+      "local",
+    ],
+  ]) {
+    const result = await run([...args, "--yes"], 2);
+    expect(result.error ?? result.message).toContain("--to");
   }
   expect(cloud.state.catalogReads).toBe(0);
   expect(cloud.posts).toHaveLength(0);
