@@ -157,12 +157,10 @@ test.each([undefined, "settings/starter.json", "link/../starter.json"])(
       onConfig: throwing("No runtime for init"),
     });
     expect(await output.run(args, deps)).toBe(0);
-    const { path, input: starter } = await readProjectConfig(
-      file ?? "codex-security.yaml",
-      root,
-    );
-    expect(JSON.parse(output.text())).toEqual({ path });
-    expect(starter).toEqual({});
+    const path = `${root}/${file ?? "codex-security.yaml"}`;
+    const selected = await readProjectConfig(path);
+    expect(JSON.parse(output.text())).toEqual({ path: selected.path });
+    expect(selected.input).toEqual({});
     const contents = await readFile(path, "utf8");
     expect(await runCapturedCli(main, args, deps)).toBe(2);
     expect(await readFile(path, "utf8")).toBe(contents);
