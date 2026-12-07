@@ -7502,7 +7502,7 @@ if __name__ == "__main__":
           await expect(scan).rejects.toBeInstanceOf(ScanCostLimitExceededError);
         expect(f.events).toHaveBeenCalledTimes(1);
         expect(costReceipt(f.commands, recovery)).toMatchObject({
-          cost,
+          cost: missingWorker ? { ...cost, coverage: "partial" } : cost,
           usage: missingWorker
             ? { ...usage, coverage: "partial", missingThreadCount: 1 }
             : usage,

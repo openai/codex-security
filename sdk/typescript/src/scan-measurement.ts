@@ -65,6 +65,11 @@ export function measuredScanCost(
 ) {
   if (measurement?.usage == null) return null;
   const tokens = measurement.usage;
+  // The index can price every observed token while a worker is still missing.
+  const cost =
+    measurement.cost && measurement.coverage === "partial"
+      ? { ...measurement.cost, coverage: "partial" as const }
+      : measurement.cost;
   return {
     usage: {
       source: "codex_runtime",
@@ -92,6 +97,6 @@ export function measuredScanCost(
       reasoningOutputTokens: tokens.reasoning_output_tokens,
       totalTokens: tokens.total_tokens,
     },
-    ...(measurement.cost === null ? {} : { cost: measurement.cost }),
+    ...(cost === null ? {} : { cost }),
   };
 }
