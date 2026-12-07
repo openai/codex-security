@@ -1,4 +1,3 @@
-import { importSource } from "../../../../plugins/codex-security/mcp-app/tests/import-module.ts";
 import { DatabaseSync } from "node:sqlite";
 import { mkdir } from "node:fs/promises";
 import { scanRegistrationArguments } from "./workbench-command.js";
@@ -21,31 +20,34 @@ export async function createLegacyWorkbench(
   copyScansFrom?: string,
 ) {
   const migrations = await workbenchMigrations(1, throughVersion);
-  const { applyMigrations } = await importSource("src/workbench/migrations.ts");
+  const module =
+    "../../../../plugins/codex-security/mcp-app/src/workbench/migrations.ts";
+  const { applyMigrations } = await import(module);
   await mkdir(state, { mode: 0o700 });
-  using db = new DatabaseSync(join(state, "workbench.sqlite3"));
+  using db = new DatabaseSync(":memory:");
   applyMigrations(db, migrations);
   db.prepare("UPDATE schema_migrations SET applied_at = ?").run(
     copyScansFrom === undefined
       ? "2026-08-01T00:00:00Z"
       : "2026-01-01T00:00:00Z",
   );
-  if (copyScansFrom === undefined) return;
-
-  db.exec("BEGIN; PRAGMA defer_foreign_keys = ON");
-  db.prepare("ATTACH DATABASE ? AS source").run(copyScansFrom);
-  const columns = db.prepare(
-    "SELECT group_concat(name) AS names FROM pragma_table_info(?, 'main')",
-  );
-  const tables = ["security_targets", "workspaces", "scans", "scan_progress"];
-  for (const table of tables) {
-    const names = columns.get(table)!["names"];
-    if (names)
-      db.exec(
-        `INSERT INTO main.${table} (${names}) SELECT ${names} FROM source.${table}`,
-      );
+  if (copyScansFrom !== undefined) {
+    db.exec("BEGIN; PRAGMA defer_foreign_keys = ON");
+    db.prepare("ATTACH DATABASE ? AS source").run(copyScansFrom);
+    const columns = db.prepare(
+      "SELECT group_concat(name) AS names FROM pragma_table_info(?, 'main')",
+    );
+    const tables = ["security_targets", "workspaces", "scans", "scan_progress"];
+    for (const table of tables) {
+      const names = columns.get(table)!["names"];
+      if (names)
+        db.exec(
+          `INSERT INTO main.${table} (${names}) SELECT ${names} FROM source.${table}`,
+        );
+    }
+    db.exec("COMMIT");
   }
-  db.exec("COMMIT");
+  db.prepare("VACUUM main INTO ?").run(join(state, "workbench.sqlite3"));
 }
 
 const setupProgram = String.raw`
