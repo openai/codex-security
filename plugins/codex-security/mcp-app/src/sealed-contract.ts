@@ -83,12 +83,14 @@ export async function loadSealedContract(
     options.signal,
     profile,
   );
-  const scanRoot = await requireScanRoot(
+  return withVerifiedScanRoot(
     scanDirectory,
     options.signal,
+    readContract,
     profile,
   );
-  try {
+
+  async function readContract(scanRoot: ScanRoot) {
     const fileDigests = new Map<string, string>();
     const payloads: Record<string, unknown> = {};
     const manifestFile = "scan-manifest.json";
@@ -217,14 +219,11 @@ export async function loadSealedContract(
     );
     if (profile === "tracking")
       await checkScanFile(scanRoot, "report.md", "report.md", options.signal);
-    await verifyScanRoot(scanRoot, options.signal);
     return {
       contract: { mode, manifest, findings, review },
       scanDirectory: scanRoot.path,
       fileDigests,
     };
-  } finally {
-    scanRoot.reader.close();
   }
 }
 
@@ -642,8 +641,9 @@ async function withVerifiedScanRoot<T>(
   directory: string,
   signal: AbortSignal | undefined,
   read: (root: ScanRoot) => Promise<T>,
+  profile?: ContractProfile,
 ): Promise<T> {
-  const root = await requireScanRoot(directory, signal);
+  const root = await requireScanRoot(directory, signal, profile);
   try {
     const result = await read(root);
     await verifyScanRoot(root, signal);
