@@ -11,6 +11,7 @@ import {
   readExternalFindings,
   type ExternalFindingsReaderOptions,
 } from "./external-findings-read.js";
+import type { ExternalFinding } from "./external-findings.js";
 import { repositoryUrlKey } from "./external-import-contract.js";
 import { commandGitProtectionRoots } from "./local-git-metadata.js";
 import { writeAtomicJson } from "./publication-state.js";
@@ -27,7 +28,10 @@ import {
   normalizeSemgrepFindings,
   readSemgrepReport,
 } from "./semgrep-findings.js";
-import { semgrepPlatformReportScope } from "./semgrep-platform-findings.js";
+import {
+  isSemgrepPlatformFormat,
+  semgrepPlatformReportScope,
+} from "./semgrep-platform-findings.js";
 import { abortable, gitOutput, nullIfMissingFile } from "./targets.js";
 import { trivyRemoteKey, trivyRepositoryUrl } from "./trivy-findings.js";
 
@@ -102,61 +106,64 @@ async function semgrepDefaults(
 ) {
   const input = await readSemgrepReport(selection.file);
   let sourceRepositoryUrl = selection.sourceRepositoryUrl;
-  if (
-    isRecord(input) &&
-    input["version"] === "2.1.0" &&
-    Array.isArray(input["runs"])
-  ) {
-    const refs = input["runs"].map((run) =>
-      sarifRunRepositories(run, "Semgrep"),
+  if (!isRecord(input)) return { sourceRepositoryUrl };
+  if (isSemgrepPlatformFormat(input["format"])) {
+    const scope = semgrepPlatformReportScope(
+      normalizeSemgrepFindings(input, { sourceRepositoryUrl }, "local"),
     );
-    const first = refs[0]?.[0];
-    if (
-      first &&
-      refs.every(
-        (run) =>
-          run.length === 1 &&
-          repositoryUrlKey(run[0]!.url) === repositoryUrlKey(first.url),
-      )
-    ) {
-      if (!sourceRepositoryUrl) {
-        const origin = await resolveScannerRepository(
-          selection.checkout,
-          signal,
-          environment,
-        );
-        if (repositoryUrlKey(origin) !== repositoryUrlKey(first.url))
-          throw new CodexSecurityError(
-            "The Semgrep SARIF repository differs from the checkout. Verify --source-repository-url.",
-          );
-        sourceRepositoryUrl = origin;
-      }
-      const branch = first.branch;
-      if (branch?.trim() && refs.every((run) => run[0]?.branch === branch))
-        return {
-          sourceRepositoryUrl,
-          inferred: stableId("semgrep-sarif", [
-            repositoryUrlKey(first.url),
-            branch,
-          ]),
-        };
-    }
-    return { sourceRepositoryUrl };
+    return {
+      sourceRepositoryUrl,
+      inferred:
+        scope &&
+        stableId("semgrep-platform", [
+          scope.deployment,
+          scope.projectId,
+          scope.ref,
+          scope.product,
+        ]),
+    };
   }
-  const scope = semgrepPlatformReportScope(
-    normalizeSemgrepFindings(input, { sourceRepositoryUrl }, "local"),
-  );
-  return {
-    sourceRepositoryUrl,
-    inferred:
-      scope &&
-      stableId("semgrep-platform", [
-        scope.deployment,
-        scope.projectId,
-        scope.ref,
-        scope.product,
-      ]),
-  };
+  if (input["version"] !== "2.1.0" || !Array.isArray(input["runs"]))
+    return { sourceRepositoryUrl };
+
+  const refs = input["runs"].map((run) => sarifRunRepositories(run, "Semgrep"));
+  const first = refs[0]?.[0];
+  if (!first) return { sourceRepositoryUrl };
+  const repository = repositoryUrlKey(first.url);
+  if (
+    refs.some(
+      (run) => run.length !== 1 || repositoryUrlKey(run[0]!.url) !== repository,
+    )
+  )
+    return { sourceRepositoryUrl };
+  if (!sourceRepositoryUrl) {
+    sourceRepositoryUrl = await resolveScannerRepository(
+      selection.checkout,
+      signal,
+      environment,
+    );
+    if (repositoryUrlKey(sourceRepositoryUrl) !== repository)
+      throw new CodexSecurityError(
+        "The Semgrep SARIF repository differs from the checkout. Verify --source-repository-url.",
+      );
+  }
+  const { branch } = first;
+  const inferred =
+    branch?.trim() && refs.every(([ref]) => ref?.branch === branch)
+      ? stableId("semgrep-sarif", [repository, branch])
+      : undefined;
+  return { sourceRepositoryUrl, inferred };
+}
+
+/** A mixed or unidentified collection has no safe default namespace. */
+function singleScope(findings: ExternalFinding[], pattern: RegExp) {
+  let scope: string | undefined;
+  for (const { source_finding_id } of findings) {
+    const current = pattern.exec(source_finding_id)?.[1];
+    if (!current || (scope && scope !== current)) return;
+    scope = current;
+  }
+  return scope;
 }
 
 /** Reuse validated reader identities and preserve collection scope across replay and retries. */
@@ -171,18 +178,11 @@ async function reportKey(selection: Selection): Promise<string | undefined> {
   );
   const { report, findings } = parsed;
   switch (provider) {
-    case "github": {
-      const families = new Set(
-        findings.map(
-          ({ source_finding_id }) =>
-            /^([^/]+\/(?:[^/]+\/[^/]+|global)\/(?:code-scanning|dependabot|security-advisory))\//u.exec(
-              source_finding_id,
-            )?.[1],
-        ),
+    case "github":
+      return singleScope(
+        findings,
+        /^([^/]+\/(?:[^/]+\/[^/]+|global)\/(?:code-scanning|dependabot|security-advisory))\//u,
       );
-      if (families.size === 1) return families.values().next().value;
-      break;
-    }
     case "sonar": {
       if (report?.["server"] && report["organization"] && report["project"])
         return stableId("sonar", [
@@ -209,16 +209,11 @@ async function reportKey(selection: Selection): Promise<string | undefined> {
     case "continuum": {
       const url =
         text(report?.["sourceRepositoryUrl"]) ?? selection.sourceRepositoryUrl;
-      const scopes = new Set(
-        findings.map(
-          ({ source_finding_id }) =>
-            /^(.*:environments\/[a-z0-9]+)\/code-(?:findings|issues)\//u.exec(
-              source_finding_id,
-            )?.[1],
-        ),
+      const scope = singleScope(
+        findings,
+        /^(.*:environments\/[a-z0-9]+)\/code-(?:findings|issues)\//u,
       );
-      const scope = scopes.values().next().value;
-      if (url && scope && scopes.size === 1)
+      if (url && scope)
         return stableId("continuum", [scope, repositoryUrlKey(url)]);
       break;
     }
@@ -248,29 +243,27 @@ export async function resolveScannerDefaults(
 ): Promise<Defaults> {
   signal?.throwIfAborted();
   const { sourceKey, rememberSource, provider, trivyScanRoot } = selection;
-  let { sourceRepositoryUrl } = selection;
-  if (
-    sourceKey !== undefined &&
-    !rememberSource &&
-    (provider !== "semgrep" || sourceRepositoryUrl !== undefined)
-  )
-    return { sourceRepositoryUrl, trivyScanRoot, sourceKey };
   if (rememberSource && !sourceKey?.trim())
     throw new CodexSecurityError(
       "Use --remember-source with an explicit --source-key.",
     );
-  let inferred: string | undefined;
-  if (provider === "semgrep") {
-    ({ sourceRepositoryUrl, inferred } = await abortable(
-      () => semgrepDefaults(selection, environment, signal),
-      signal,
-    ));
-    if (sourceKey !== undefined && !rememberSource)
-      return { sourceRepositoryUrl, trivyScanRoot, sourceKey };
-  } else {
-    inferred = await abortable(() => reportKey(selection), signal);
-  }
+
+  // SARIF can supply a source binding even with an explicit key.
+  const explicit = sourceKey !== undefined && !rememberSource;
+  const semgrep =
+    provider === "semgrep" && (!explicit || !selection.sourceRepositoryUrl)
+      ? await abortable(
+          () => semgrepDefaults(selection, environment, signal),
+          signal,
+        )
+      : undefined;
+  const sourceRepositoryUrl =
+    semgrep?.sourceRepositoryUrl ?? selection.sourceRepositoryUrl;
   const options = { sourceRepositoryUrl, trivyScanRoot };
+  if (explicit) return { ...options, sourceKey };
+  const inferred = semgrep
+    ? semgrep.inferred
+    : await abortable(() => reportKey(selection), signal);
   const state = join(
     codexSecurityStateDirectory(environment),
     "scanner-sources",

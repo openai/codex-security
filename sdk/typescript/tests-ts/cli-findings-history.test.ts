@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import type { JsonObject } from "../src/index.js";
 import { main } from "../src/cli.js";
 import {
   prepareNormalizedLocalImport,
@@ -9,7 +10,7 @@ import { localFindingsFixture } from "./external-findings-local-helpers.js";
 import { createCliTest } from "./support/cli-run.js";
 import { rejecting } from "./support/errors.js";
 
-async function fixture() {
+async function fixture(withScan = true) {
   const local = await localFindingsFixture();
   const { repository, environment } = local;
   const scan = {
@@ -23,9 +24,10 @@ async function fixture() {
       environment,
       currentDirectory: repository,
       onConfig: mustNotInitializeCodex,
-      onWorkbench: (args) => {
+      onWorkbench: (args): JsonObject => {
+        if (args[0] === "list-scans") return { scans: [] };
         expect(args[0]).toBe("list-global-findings");
-        return { findings: [scan] };
+        return { findings: withScan ? [scan] : [] };
       },
     }),
     cloudFetch: rejecting("Unexpected network access"),
@@ -155,4 +157,17 @@ test("findings list separates unassessed imports from scan occurrences and expor
   expect(await f.json("imports", other.repository)).toMatchObject({
     imports: [],
   });
+});
+
+test("an import-only checkout shows the local ID needed by show", async () => {
+  await using f = await fixture(false);
+  const saved = await f.save();
+  const id = saved.findings[0]!.id;
+  const listed = await f.run(["list"], true);
+  expect(listed).toStartWith("2 imported findings");
+  expect(listed).toContain(id);
+  const shown = await f.run(["show", id], true);
+  expect(shown).toContain(`Local ID: ${id}`);
+  expect(shown).toContain("Vendor ID: vendor-1");
+  expect(await f.run(["imported"], true)).toContain(`Local ID: ${id}`);
 });
