@@ -34,8 +34,8 @@ export interface ThreatModelRenderInput {
     status?: string;
     provisional?: boolean;
     scanScope?: {
-      includePaths: string[];
-      excludePaths?: string[];
+      includePaths: readonly string[];
+      excludePaths?: readonly string[];
       summary?: string;
     };
   };
