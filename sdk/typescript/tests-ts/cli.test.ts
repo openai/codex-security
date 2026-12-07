@@ -245,6 +245,7 @@ describe("CLI", () => {
       expect(status, stderr.text()).toBe(1);
       expect(stderr.text()).not.toContain("synthetic-user");
       expect(validated).toEqual(result.findings.findings);
+      expect(stderr.text()).toMatch(/Validating 2 scan findings$/mu);
       expect(lifecycle).toEqual(["scan", "validate", "validate", "close"]);
       const { validation } = JSON.parse(stdout.text());
       expect(validation).toEqual({
@@ -292,6 +293,7 @@ describe("CLI", () => {
         }),
       );
       expect(status, cli.stderr.text()).toBe(0);
+      expect(cli.stderr.text()).toMatch(/Validating 1 scan finding$/mu);
       return JSON.parse(cli.stdout.text()).validation.reportPath;
     }
     const first = await assess("First assessment");
@@ -3030,12 +3032,13 @@ command="synthetic-auth"`,
     },
   );
 
-  test("keeps verbose dry-run authentication unverified without starting a scan", async () => {
+  test("explains unverified authentication and sandbox in a verbose Deep dry run", async () => {
     const { stdout, stderr, runCli } = createCliTest(main);
 
     const onRun = mock();
     const preflight = {
       ...fakePreflight("."),
+      mode: "deep" as const,
       authentication: {
         method: "api_key" as const,
         source: "OPENAI_API_KEY" as const,
@@ -3045,7 +3048,7 @@ command="synthetic-auth"`,
 
     expect(
       await runCli(
-        ["scan", ".", "--dry-run", "--verbose", "--json"],
+        ["scan", ".", "--mode=deep", "--dry-run", "--verbose", "--json"],
         dependencies({
           environment: {
             OPENAI_API_KEY: "sk-proj-SYNTHETIC_DRY_RUN_SECRET_123",
@@ -3056,6 +3059,9 @@ command="synthetic-auth"`,
       ),
     ).toBe(0);
     expect(JSON.parse(stdout.text())).toEqual({ dryRun: true, ...preflight });
+    expect(stderr.text()).toContain(
+      "Dry runs do not test the Deep Scan worker sandbox.",
+    );
     expect(stderr.text()).toContain(
       'codex-security: debug: scan.preflight.completed model="gpt-5.6-sol" reasoning_effort="xhigh" method="api_key" source="OPENAI_API_KEY" verified=false',
     );
@@ -3882,6 +3888,7 @@ command="synthetic-auth"`,
     expect(stdout.text()).toContain(
       "archiveDir: /tmp/results.previous-20260721T031422-1234abcd",
     );
+    expect(stderr.text()).not.toContain("worker sandbox");
     expect(stderr.text()).not.toContain("Running scan");
   });
 
