@@ -83,6 +83,32 @@ async function history(root: string, status = "failed") {
 }
 
 describe("scan navigation", () => {
+  test.each(["sync", "async"] as const)(
+    "saved scan errors remain in structured output after a %s stderr failure",
+    async (kind) => {
+      const stderr = failingOutput(kind);
+      const stdout = capture();
+      const deps = dependencies({
+        onWorkbench: () => {
+          throw new Error("Saved scan no longer exists.");
+        },
+      });
+      expect(
+        await main(
+          ["scans", "show", completedId, "--json", "--full-output"],
+          stdout.stream,
+          stderr.stream,
+          deps,
+        ),
+      ).toBe(2);
+      await stderr.check();
+      expect(JSON.parse(stdout.text())).toMatchObject({
+        ok: false,
+        error: { message: "Saved scan no longer exists." },
+      });
+    },
+  );
+
   test("a synchronous navigation failure still returns the requested result", async () => {
     const stderr = failingOutput("sync");
     const stdout = capture();

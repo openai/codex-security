@@ -2798,6 +2798,14 @@ export async function main(
     withTerminalErrorsHandled(errorOutput, () =>
       runScanImport(options, errorOutput, dependencies),
     );
+  const writeHistoryDiagnostic = (message: string) =>
+    withTerminalErrorsHandled(errorOutput, async () => {
+      try {
+        errorOutput.write(message);
+      } catch {
+        // Preserve the original history error for structured output.
+      }
+    });
   const history = async (
     args: readonly string[] | (() => Promise<JsonObject>),
     select: (value: JsonObject) => JsonObject | Promise<JsonObject> = (value) =>
@@ -2818,8 +2826,10 @@ export async function main(
             )),
       );
     } catch (error) {
-      errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`);
       exitCode = 2;
+      await writeHistoryDiagnostic(
+        `codex-security: ${diagnosticLines(error)}\n`,
+      );
       throw error;
     }
   };
@@ -3242,7 +3252,7 @@ export async function main(
           scanId = await resolveHistoryId(requestedId, "complete");
         } catch (error) {
           if (useDefaultOutput(format)) {
-            errorOutput.write(
+            await writeHistoryDiagnostic(
               "Use codex-security scans list to find failed or active scans, then pass a scan ID to scans show and scans logs.\n",
             );
           }
