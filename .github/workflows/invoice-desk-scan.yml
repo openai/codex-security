@@ -199,7 +199,7 @@ jobs:
           PREVIOUS_CACHE_HIT: ${{ needs.target.outputs.cache-hit }}
           SCAN_CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
           METRICS_SOURCE: ${{ fromJSON(steps.recheck.outputs.metrics-source) }}
-        run: node --experimental-strip-types <<< "${METRICS_SOURCE:?}"
+        run: node --experimental-strip-types --eval "${METRICS_SOURCE:?}"
 
       - name: Save reports and metrics
         if: ${{ !cancelled() && steps.scan.outputs.exit-code != '' }}
