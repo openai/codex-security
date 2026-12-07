@@ -2610,10 +2610,7 @@ async function skillStartupConfigOverrides(
   return overrides;
 }
 
-function writeOptionalVerificationDiagnostic(
-  stream: Writable,
-  message: string,
-): void {
+function writeOptionalDiagnostic(stream: Writable, message: string): void {
   try {
     if (!(stream instanceof NodeWritable)) {
       stream.write(message);
@@ -2798,14 +2795,6 @@ export async function main(
     withTerminalErrorsHandled(errorOutput, () =>
       runScanImport(options, errorOutput, dependencies),
     );
-  const writeHistoryDiagnostic = (message: string) =>
-    withTerminalErrorsHandled(errorOutput, async () => {
-      try {
-        errorOutput.write(message);
-      } catch {
-        // Preserve the original history error for structured output.
-      }
-    });
   const history = async (
     args: readonly string[] | (() => Promise<JsonObject>),
     select: (value: JsonObject) => JsonObject | Promise<JsonObject> = (value) =>
@@ -2827,7 +2816,8 @@ export async function main(
       );
     } catch (error) {
       exitCode = 2;
-      await writeHistoryDiagnostic(
+      writeOptionalDiagnostic(
+        errorOutput,
         `codex-security: ${diagnosticLines(error)}\n`,
       );
       throw error;
@@ -3252,7 +3242,8 @@ export async function main(
           scanId = await resolveHistoryId(requestedId, "complete");
         } catch (error) {
           if (useDefaultOutput(format)) {
-            await writeHistoryDiagnostic(
+            writeOptionalDiagnostic(
+              errorOutput,
               "Use codex-security scans list to find failed or active scans, then pass a scan ID to scans show and scans logs.\n",
             );
           }
@@ -9022,10 +9013,7 @@ export async function main(
           () => {},
         );
       } else {
-        writeOptionalVerificationDiagnostic(
-          errorOutput,
-          deferredVerificationDiagnostic,
-        );
+        writeOptionalDiagnostic(errorOutput, deferredVerificationDiagnostic);
       }
       writeUpdateNotice();
     }
