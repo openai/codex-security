@@ -596,6 +596,7 @@ def test_projection_preserves_emphasis_and_trailing_underscores_in_web_links() -
     ("prefix", "url", "suffix"),
     [
         ("(", "https://example.com/wiki/Help_(foo_(bar_baz))", ")."),
+        ("", "https://例子.example/__init__.py", "."),
         ("'", "https://example.com/O'Reilly/__init__.py", "',"),
         ("'", "www.example.com/_end_", "'."),
     ],

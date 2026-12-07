@@ -39,9 +39,7 @@ URL_TOKEN_RE = re.compile(
 )
 PUNCTUATION = r"[\\`*_\[\]<>]"
 # Match complete, plain web links without consuming Markdown syntax or parenthetical wrappers.
-WEB_LINK_RE = (
-    r'(?ai:(?<![a-z])https?://|(?<![^\s("\x27])www\.)[A-Za-z0-9.:-]+[/?#][^\s<>\\`*[\]|"]+'
-)
+WEB_LINK_RE = r'(?ai:(?<![a-z])https?://|(?<![^\s("\x27])www\.)[A-Za-z0-9.:\u0080-\U0010ffff-]+[/?#][^\s<>\\`*[\]|"]+'
 EMPHASIS_UNDERSCORE_RE = re.compile(r"(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])")
 LINK_LABEL_RE = re.compile(r":(?=//)|(?ai:(?<=www)\.)|[_~@]|" + ENTITY_AMP_RE)
 MARKDOWN_ESCAPE_RE = re.compile(f"{PUNCTUATION}|{ENTITY_AMP_RE}")
@@ -60,6 +58,19 @@ def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
     if model.get("format") == "markdown" and isinstance(content, str) and content.strip():
         return content
     return None
+
+
+def _split_link_suffix(token: str, *, quoted: bool) -> tuple[str, str]:
+    # Parentheses can occur in a URL or wrap it in prose.
+    extra = token.count(")") - token.count("(")
+    end = len(token)
+    while token[end - 1] in ".,:;!?" or (token[end - 1] == ")" and extra > 0):
+        if token[end - 1] == ")":
+            extra -= 1
+        end -= 1
+    if quoted and token[end - 1] == "'":
+        end -= 1
+    return token[:end], token[end:]
 
 
 def _escape_markdown(value: str, *, link_label: bool = False) -> str:
@@ -95,23 +106,15 @@ def _escape_markdown(value: str, *, link_label: bool = False) -> str:
                 return MARKDOWN_ESCAPE_RE.sub(lambda part: literal(part, match.start()), token)
             if not EMPHASIS_UNDERSCORE_RE.search(token):
                 return token
-            # Parentheses can occur in a URL or wrap it in prose.
-            extra = token.count(")") - token.count("(")
-            end = len(token)
-            while token[end - 1] in ".,:;!?" or (token[end - 1] == ")" and extra > 0):
-                if token[end - 1] == ")":
-                    extra -= 1
-                end -= 1
-            if match.start() and value[match.start() - 1] == "'" and token[end - 1] == "'":
-                end -= 1
-            url = token[:end]
+            quoted = match.start() > 0 and value[match.start() - 1] == "'"
+            url, suffix = _split_link_suffix(token, quoted=quoted)
             # Bare links can lose a final underscore or turn __names__ into emphasis.
             # Suppress nested autolinks throughout the visible label.
             label = LINK_LABEL_RE.sub(r"\\\g<0>", url)
             if link_label:
-                return label + token[end:]
+                return label + suffix
             target = "http://" + url if url.lower().startswith("www.") else url
-            return f"[{label}](<{target.replace('&', '&amp;')}>)" + token[end:]
+            return f"[{label}](<{target.replace('&', '&amp;')}>)" + suffix
         return literal(match)
 
     return MARKDOWN_SPAN_RE.sub(escape, value)

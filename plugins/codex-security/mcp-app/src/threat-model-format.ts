@@ -15,7 +15,7 @@ function collapse(value: string): string {
 const urlTokens =
   /(?<![^ <>])(?:[^ <>]*\/\/|[^./ <>]*\.[^ <>]*[/?#])[^ <>]*|(?<![^ *_~(])www\.[^ <>]+/giu;
 const webLink =
-  /(?:(?<![a-z])https?:\/\/|(?<![^ ("'])www\.)[a-z0-9.:-]+[/?#][^ <>\\`*\[\]|"]+/i;
+  /(?:(?<![a-z])https?:\/\/|(?<![^ ("'])www\.)[a-z0-9.:\u0080-\uffff-]+[/?#][^ <>\\`*\[\]|"]+/i;
 const emphasisUnderscore = /(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/gu;
 const inlineCode = /(?<!`)`[^`\n]+`(?!`)/u;
 const punctuation = /[\\`*_\[\]<>]/u;
@@ -32,6 +32,24 @@ const linkLabel = new RegExp(
   ":(?=//)|(?<=www)\\.|[_~@]|" + entityAmp.source,
   "gi",
 );
+
+function splitLinkSuffix(token: string, quoted: boolean) {
+  let extra = 0;
+  for (const char of token) {
+    if (char === ")") extra++;
+    if (char === "(") extra--;
+  }
+  let end = token.length;
+  while (
+    ".,:;!?".includes(token[end - 1]!) ||
+    (token[end - 1] === ")" && extra > 0)
+  ) {
+    if (token[end - 1] === ")") extra--;
+    end--;
+  }
+  if (quoted && token[end - 1] === "'") end--;
+  return [token.slice(0, end), token.slice(end)] as const;
+}
 
 /** Match report_projection._escape_markdown, including bare web link handling. */
 function escapeMarkdown(value: string): string {
@@ -55,24 +73,10 @@ function escapeMarkdown(value: string): string {
           literal(char, marker, offset + index),
         );
       if (match.search(emphasisUnderscore) === -1) return match;
-      let extra = 0;
-      for (const char of match) {
-        if (char === ")") extra++;
-        if (char === "(") extra--;
-      }
-      let end = match.length;
-      while (
-        ".,:;!?".includes(match[end - 1]!) ||
-        (match[end - 1] === ")" && extra > 0)
-      ) {
-        if (match[end - 1] === ")") extra--;
-        end--;
-      }
-      if (value[offset - 1] === "'" && match[end - 1] === "'") end--;
-      const url = match.slice(0, end);
+      const [url, suffix] = splitLinkSuffix(match, value[offset - 1] === "'");
       const label = url.replace(linkLabel, "\\$&");
       const target = /^www\./iu.test(url) ? "http://" + url : url;
-      return `[${label}](<${target.replaceAll("&", "&amp;")}>)${match.slice(end)}`;
+      return `[${label}](<${target.replaceAll("&", "&amp;")}>)${suffix}`;
     }
     return match.length > 1 ? match : literal(match, emphasis, offset);
   });
