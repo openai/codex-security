@@ -157,18 +157,21 @@ test('uses selected runner files only for npm installation', async t => {
 test('runner npm configuration rejects invalid paths', async t => {
   preserveEnvironment(t);
   const root = await testDirectory(t);
+  const unreadable = join(root, "unreadable.npmrc");
+  await writeFile(unreadable, "registry=https://registry.example.invalid/", {mode:0});
   delete process.env.NPM_CONFIG_USERCONFIG;
   delete process.env.NODE_EXTRA_CA_CERTS;
   for (const [name, value] of [
     ['NPM_CONFIG_USERCONFIG', join(root, 'missing.npmrc')],
     ['NODE_EXTRA_CA_CERTS', 'relative.pem'],
     ['NODE_EXTRA_CA_CERTS', root],
+    ...(process.getuid?.() === 0 ? [] : [['NPM_CONFIG_USERCONFIG', unreadable]]),
   ]) {
     process.env[name] = value;
     await assert.rejects(setupRuntime({
       actionRoot, tempRoot:root, repository:root,
       provider:'openai', model:'', useRunnerNpmConfig:true,
-    }), new RegExp(`${name} must be an absolute path to a regular file`));
+    }), new RegExp(`${name} must be an absolute path to a readable regular file`));
     delete process.env[name];
   }
 });

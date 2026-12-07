@@ -1,6 +1,6 @@
 import { which } from '@actions/io';
 import fs from 'node:fs';
-import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
+import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
 import { delimiter, isAbsolute, join, resolve, sep } from 'node:path';
 import { runProcess, safeLogLines } from './process.ts';
 import { cleanupRuntime, MARKER, ROOT_PREFIX } from './runtime-cleanup.ts';
@@ -102,10 +102,14 @@ async function regularFile(path: string): Promise<string> {
 async function runnerConfigurationFile(name: 'NPM_CONFIG_USERCONFIG' | 'NODE_EXTRA_CA_CERTS'): Promise<string | undefined> {
   const path = process.env[name];
   if (path === undefined) return undefined;
-  const invalid = `${name} must be an absolute path to a regular file.`;
+  const invalid = `${name} must be an absolute path to a readable regular file.`;
   if (!isAbsolute(path)) throw new Error(invalid);
-  try { return await regularFile(path); }
-  catch { throw new Error(invalid); }
+  try {
+    const file = await regularFile(path);
+    // npm silently uses its default registry if it cannot read the selected config.
+    await access(file, fs.constants.R_OK);
+    return file;
+  } catch { throw new Error(invalid); }
 }
 
 /** Anchor PATH lookup before installer, scanner, or worker cwd changes. */

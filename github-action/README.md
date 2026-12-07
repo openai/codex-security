@@ -675,7 +675,7 @@ Inputs are strings. Quote booleans and use newline-separated literal paths for l
 | `fail-on-severity` | `none` | none, low, medium, high, or critical. Fails on reported findings at or above the selected severity. Scanner and required reporting errors also fail. |
 | `verbose` | `true` | Stream CLI diagnostics to the job log. Set false for lifecycle and elapsed-time messages only. |
 | `dry-run` | `false` | Validate local configuration without a scan or API key. Does not verify authentication or model access. Requires fail-on-severity: none; use a separate non-required job. |
-| `use-runner-npm-config` | `false` | Use runner-provided NPM_CONFIG_USERCONFIG and NODE_EXTRA_CA_CERTS only while installing the pinned CLI. Supplied values must be absolute regular-file paths. |
+| `use-runner-npm-config` | `false` | Use runner-provided NPM_CONFIG_USERCONFIG and NODE_EXTRA_CA_CERTS only while installing the pinned CLI. Supplied values must be absolute paths to readable regular files. |
 | `summary` | `true` | Write a human-readable job summary. |
 | `annotations` | `true` | Emit up to 50 source finding annotations; complete findings remain in reports. |
 | `upload-artifacts` | `false` | Upload an allowlist of validated reports and link the artifact in the job summary. Reports may contain source and vulnerability details. |

@@ -54780,10 +54780,12 @@ async function regularFile(path6) {
 async function runnerConfigurationFile(name) {
   const path6 = process.env[name];
   if (path6 === void 0) return void 0;
-  const invalid = `${name} must be an absolute path to a regular file.`;
+  const invalid = `${name} must be an absolute path to a readable regular file.`;
   if (!(0, import_node_path4.isAbsolute)(path6)) throw new Error(invalid);
   try {
-    return await regularFile(path6);
+    const file = await regularFile(path6);
+    await (0, import_promises3.access)(file, import_node_fs.default.constants.R_OK);
+    return file;
   } catch {
     throw new Error(invalid);
   }
@@ -81143,7 +81145,7 @@ var metadata = {
     }
   }
 };
-var access2 = {
+var access3 = {
   parameterPath: ["options", "access"],
   mapper: {
     serializedName: "x-ms-blob-public-access",
@@ -83093,7 +83095,7 @@ var createOperationSpec = {
     requestId,
     accept1,
     metadata,
-    access2,
+    access3,
     defaultEncryptionScope,
     preventEncryptionScopeOverride
   ],
@@ -83240,7 +83242,7 @@ var setAccessPolicyOperationSpec = {
     accept,
     version2,
     requestId,
-    access2,
+    access3,
     leaseId,
     ifModifiedSince,
     ifUnmodifiedSince
