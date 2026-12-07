@@ -1,10 +1,9 @@
 import { promises as fs } from "node:fs";
 import { dirname, join } from "node:path";
 import { requireArtifactRoot } from "../artifact-io.js";
+import { normalizeTokenUsage, type ScanTokenUsage } from "../token-usage.js";
 import { writeJsonAtomic } from "./artifacts.js";
 import type { DeepScanWorkerKind } from "./types.js";
-
-import { normalizeTokenUsage, type ScanTokenUsage } from "../token-usage.js";
 
 export interface WorkerTokenUsage extends ScanTokenUsage {
   cache_write_input_tokens_reported?: false;

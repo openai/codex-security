@@ -8,17 +8,14 @@ const { workerTokenUsage } = await importSource(
 const usage = { input_tokens: 10, cached_input_tokens: 2, output_tokens: 3 };
 
 test("worker receipts distinguish defaulted, measured and legacy cache writes", () => {
+  const zero = { cache_write_input_tokens: 0 };
   for (const [writes, defaulted, expected, reported] of [
     [{}, false, 0, false],
-    [{ cache_write_input_tokens: 0 }, true, 0, false],
-    [{ cache_write_input_tokens: 0 }, false, 0, undefined],
+    [zero, true, 0, false],
+    [zero, false, 0, undefined],
     [{ cache_write_input_tokens: 4 }, true, 4, undefined],
-    [
-      { cache_write_input_tokens: 0, cache_write_tokens: 8 },
-      true,
-      8,
-      undefined,
-    ],
+    [{ ...zero, cache_write_tokens: 4 }, true, 4, undefined],
+    [{ ...zero, cache_write_tokens: 8 }, true, 8, undefined],
     [
       { cache_write_input_tokens: 4, cache_write_input_tokens_reported: false },
       true,
