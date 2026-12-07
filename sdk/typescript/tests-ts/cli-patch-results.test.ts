@@ -626,6 +626,8 @@ lines.on("line", (line) => {
     expect(outcome.status).toBe(2);
     expect(outcome.result).toMatchObject({
       ok: false,
+      files: [...paths],
+      filesChanged: paths.length,
       error: {
         code: "PATCH_FAILED",
         message: expect.stringContaining(message),
