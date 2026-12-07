@@ -1736,7 +1736,7 @@ def test_nested_source_excerpt_reads_the_scanned_git_revision_when_path_is_intac
     scan_id, directory = started["scanId"], Path(started["scanDir"])
     assert started["contract"]["target"]["allowedKinds"] == ["git_revision"]
     assert "requiredSnapshotDigest" not in started["contract"]["target"]
-    write_completed_contract(
+    documents = write_completed_contract(
         directory,
         scan_id,
         target,
@@ -1744,6 +1744,11 @@ def test_nested_source_excerpt_reads_the_scanned_git_revision_when_path_is_intac
         target_kind="git_revision",
         target_revision="wrong-revision",
     )
+    # The preferred citation resolves to the same file, beyond its last line.
+    documents["findings"]["findings"][0]["locations"].append(
+        {"path": relative_path, "startLine": 99, "role": "root_control"}
+    )
+    (directory / "findings.json").write_text(json.dumps(documents["findings"]))
     completed = scan_command(state, "complete-scan", scan_id)
     assert completed["scan"]["progress"]["status"] == "complete"
     scanned = json.loads((directory / "scan-manifest.json").read_text())["scan"]["target"]
