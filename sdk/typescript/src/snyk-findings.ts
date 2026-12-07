@@ -9,7 +9,6 @@ import { normalizeHostedGitRepositoryUrl } from "./hosted-git-repository.js";
 import { isRecord } from "./record.js";
 import {
   array,
-  indexSarifRules,
   normalizeRecords,
   optionalArray,
   readScannerJson,
@@ -17,13 +16,12 @@ import {
   reportableScannerSeverity,
   requiredText,
   sarifRunRepositories,
-  sarifRunContextSelector,
   stableId,
   strings,
-  readSarifRuns,
+  directSarifLocation,
+  readSarifResults,
+  resolveSarifResult,
   text,
-  validateSarifRun,
-  validateSarifRuleReference,
 } from "./scanner-import.js";
 
 function snykIdentity(value: unknown, project: string | null): string {
@@ -31,22 +29,12 @@ function snykIdentity(value: unknown, project: string | null): string {
   const id = requiredText(result["ruleId"], "Snyk advisory ruleId");
   const paths = array(result["locations"] ?? [], "Result locations")
     .map((value) => {
-      const physical = record(
-        record(value, "Location")["physicalLocation"] ?? {},
-        "Physical location",
-      );
-      const artifact = record(
-        physical["artifactLocation"] ?? {},
-        "Artifact location",
-      );
-      if (
-        artifact["index"] !== undefined ||
-        artifact["uriBaseId"] !== undefined
-      )
+      const location = directSarifLocation(value, "Location");
+      if (!location)
         throw new Error(
           "Snyk SARIF artifact references are unsupported; use direct manifest URIs from the Snyk Open Source formatter.",
         );
-      return text(artifact["uri"]);
+      return location.uri;
     })
     .filter((path): path is string => path !== null);
   const fields: unknown[] = [id, [...new Set(paths)].sort()];
@@ -285,57 +273,24 @@ export function normalizeSnykSarif(
   input: unknown,
   target: ExternalImportTarget = "cloud",
 ): ExternalFindings {
-  const entries = readSarifRuns(
+  const entries = readSarifResults(
     input,
     "Snyk",
-    ({ document, run, tool, driver }) => {
+    (driver) => {
       if (driver["name"] !== "Snyk Open Source")
         throw new Error(
           "Only Snyk Open Source SARIF is supported; Code, Container, and IaC need separate mappings.",
         );
-      validateSarifRun(run, "Snyk");
-      const rules = array(driver["rules"], "SARIF rules").map((rule) =>
-        record(rule, "SARIF rule"),
-      );
-      // SDK inputs can leave descriptor slots empty. Keep the original rule indexes.
-      const rulesById = indexSarifRules(
-        rules.entries().filter(([index]) => index in rules),
-      );
-      const project = snykSarifProject(run);
-      const { results: _results, tool: _tool, ...runContext } = run;
-      const { rules: _rules, ...driverContext } = driver;
-      const { driver: _driver, ...toolContext } = tool;
-      runContext["tool"] = toolContext;
-      const { runs: _runs, ...documentContext } = document;
-      const selectRunContext = sarifRunContextSelector(runContext);
-      return optionalArray(run["results"], "SARIF results").map((result) => ({
-        result,
-        rulesById,
-        project,
-        selectRunContext,
-        driverContext,
-        documentContext,
-      }));
     },
+    snykSarifProject,
   );
   return normalizeRecords(
     entries,
-    ({
-      result: value,
-      rulesById,
-      selectRunContext,
-      driverContext,
-      documentContext,
-    }) => {
+    ({ result: value, context }) => {
       const result = record(value, "SARIF result");
-      const id = requiredText(result["ruleId"], "Snyk advisory ruleId");
-      const match = rulesById.get(id);
-      if (!match)
-        throw new Error("Result must reference exactly one rule in its run.");
-      const { rule } = match;
-      validateSarifRuleReference(result, id, match, "Snyk");
+      const { ruleId, rule, sourceData } = resolveSarifResult(context, result);
       const help = requiredText(
-        record(rule["help"], "Rule help")["markdown"],
+        record(rule?.["help"], "Rule help")["markdown"],
         "Rule help markdown",
       );
       const manager = /^\* Package Manager: (.+)$/mu.exec(help)?.[1] ?? null;
@@ -344,7 +299,7 @@ export function normalizeSnykSarif(
           "Expected the Snyk Open Source vulnerability profile; license findings are unsupported.",
         );
       const title = requiredText(
-        record(rule["shortDescription"], "Rule shortDescription")["text"],
+        record(rule?.["shortDescription"], "Rule shortDescription")["text"],
         "Rule title",
       );
       const severity =
@@ -395,9 +350,9 @@ export function normalizeSnykSarif(
           severity,
           advisory_ids: [
             ...new Set([
-              id,
+              ruleId,
               ...(text(
-                record(rule["fullDescription"] ?? {}, "Full description")[
+                record(rule?.["fullDescription"] ?? {}, "Full description")[
                   "text"
                 ],
               )?.match(/\bCVE-\d{4}-\d+\b/gu) ?? []),
@@ -407,18 +362,12 @@ export function normalizeSnykSarif(
           // Snyk emits target-relative paths without a Git-root offset and may
           // synthesize startLine=1. Keep both only in the original evidence.
           locations: [],
-          source_data: structuredClone({
-            document: documentContext,
-            run: selectRunContext(result, rule, driverContext, documentContext),
-            driver: driverContext,
-            rule,
-            result,
-          }),
+          source_data: sourceData(),
         },
         target,
       );
     },
-    ({ result, project }) => snykIdentity(result, project),
+    ({ result, context }) => snykIdentity(result, context.project),
     target,
   );
 }

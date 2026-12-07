@@ -27,6 +27,7 @@ which changes can give an occurrence a different ID.
 | [ArmorCode](armorcode.md)                                                             | ArmorCode finding ID (`id`) within the source key.                                                                                                                                       |
 | [AWS Continuum](continuum.md)                                                         | Issue ARN for issue exports. For finding exports, a list summary and a detailed response share the finding ARN.                                                                          |
 | [Tenable One](tenable.md)                                                             | Exact Tenable `finding_id`. Keep the same source key for the tenant and Code Repository asset UUID.                                                                                      |
+| [Tenzai](tenzai.md)                                                                   | Native finding `id` UUID within the local checkout and an application/Test source key. Display IDs are not occurrence IDs.                                                               |
 | [Checkmarx SAST](checkmarx.md)                                                        | Checkmarx One uses the similarity ID and result hash. CxSAST scopes the similarity ID and ordered flow to the project and query.                                                         |
 | [CrowdStrike](crowdstrike.md)                                                         | FCS IaC rule UUID, file, line, resource type and name, reason and module path. A detection on a new line gets a new ID.                                                                  |
 | [Wiz](wiz.md)                                                                         | Package occurrence ID, or a SAST, repository-secret or IaC occurrence ID prefixed with its family. Normalized JSONL uses the supplied ID.                                                |
@@ -103,9 +104,9 @@ authorize that update.
 **Cloud repository publisher.** Each item includes a `source_finding_id` and an `expected_version`.
 Check the per-item result for conflicts. The receipt's source-report,
 observation and canonical-finding IDs identify Cloud records. Read the source
-report for the imported evidence. All scanner providers use the same import and
-source-report endpoints. The CLI reuses the approved request ID and evidence
-when it resumes a saved submission.
+report for the imported evidence. The CLI chooses the endpoints supported by
+your deployment and reuses the approved request ID and evidence when it
+resumes a saved submission.
 
 The repository publisher allows up to 256 KiB and 20 levels of nesting per finding. The publisher
 batches up to 100 items and 5 MiB per request. Local file imports do not apply

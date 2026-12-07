@@ -22,6 +22,8 @@ Repeat `--finding-id` for additional findings. The helper requests separate asse
 
 ### From existing CSV exports
 
+Set `reports`, `asset_id`, `repository_url`, and `checkout` as above, but skip `download.py`. Place the existing CSVs at the paths used below.
+
 Use uncompressed CSVs with machine headers (`use_readable_name=false`). The asset export needs `asset_id,asset_class,asset_name`. The findings export needs `asset_id,finding_id,finding_name,finding_severity,state` for the selected repository. The default title header `finding_detection_name` is also accepted. Include `finding_description` and `finding_solution` when available. [Asset properties](https://developer.tenable.com/reference/inventory-asset-properties-list) · [Finding properties](https://developer.tenable.com/reference/inventory-finding-properties-list)
 
 ```sh

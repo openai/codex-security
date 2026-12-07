@@ -1,7 +1,7 @@
 import { hash } from "node:crypto";
 import { defaultSeverityRubric } from "../src/default-severity-rubric.js";
 import { workflowDigest } from "../src/finding-workflow.js";
-import { modelResponseText } from "./support/model-response-text.js";
+import { modelResponseText } from "./support/codex.js";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ThreadOptions, TurnOptions } from "@openai/codex-sdk";
