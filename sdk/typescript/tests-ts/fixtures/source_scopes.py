@@ -33,9 +33,9 @@ if sys.argv[2] == "migrate":
         connection.row_factory = sqlite3.Row
         try:
             apply_migrations(connection, selected, lambda: timestamp, lambda _: None)
-        finally:
-            if connection.in_transaction:
-                raise AssertionError('migration left a transaction open') from None
+        except SystemExit as error:
+            print(error)
+        assert not connection.in_transaction
     sys.exit(0)
 
 import workbench_source_excerpt as excerpts
