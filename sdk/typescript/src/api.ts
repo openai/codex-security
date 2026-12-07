@@ -1,4 +1,3 @@
-import { withoutModelCredentials } from "./helper-environment.js";
 /// <reference lib="esnext.disposable" preserve="true" />
 import { workbenchArgs } from "./workbench-arguments.js";
 
@@ -268,6 +267,7 @@ import {
   bundledCodexSdkEnvironment,
   definedEnvironment,
 } from "./codex-sdk-environment.js";
+import { withoutModelCredentials } from "./helper-environment.js";
 import {
   canonicalConfigPath,
   acquireCodexSecurityCredentialHomeLock,
