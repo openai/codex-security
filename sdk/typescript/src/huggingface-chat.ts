@@ -140,7 +140,12 @@ export function huggingFaceChatResponse() {
         ? chunk["choices"]
         : []) {
         if (!isRecord(choice) || choice["index"] !== 0) continue;
-        finish ??= choice["finish_reason"];
+        const reason = choice["finish_reason"];
+        if (reason != null && finish != null && reason !== finish)
+          throw new Error(
+            `Conflicting HF finish reasons: ${String(finish)} and ${String(reason)}.`,
+          );
+        finish ??= reason;
         const delta = choice["delta"];
         if (!isRecord(delta)) continue;
         if (typeof delta["refusal"] === "string") refusal += delta["refusal"];

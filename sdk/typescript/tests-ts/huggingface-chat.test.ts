@@ -252,13 +252,13 @@ test("cannot splice fragments of different calls into one executable call", () =
   expect(() => add("second", "}")).toThrow("Conflicting HF tool-call IDs");
 });
 
-test("a later stop cannot turn a truncated generation into a completed response", () => {
+test.each([
+  ["length", "stop"],
+  ["stop", "length"],
+])("rejects conflicting finish reasons %s then %s", (first, last) => {
   const response = huggingFaceChatResponse();
-  response.add({
-    choices: [
-      { index: 0, delta: { content: "partial" }, finish_reason: "length" },
-    ],
-  });
-  response.add({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
-  expect(() => response.finish()).toThrow("finish_reason=length");
+  const add = (reason: string) =>
+    response.add({ choices: [{ index: 0, delta: {}, finish_reason: reason }] });
+  add(first);
+  expect(() => add(last)).toThrow("Conflicting HF finish reasons");
 });
