@@ -48,7 +48,7 @@ def receipt_for(validated: dict, **fields) -> dict:
 def issues(workbench_api, monkeypatch, tmp_path):
     monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(tmp_path / "state"))
 
-    def invoke(scan_dir, action, *, destination=LINEAR, **fields):
+    def invoke(scan_dir, action="record", *, destination=LINEAR, **fields):
         return workbench_api["publication"].finding_issues(
             workbench_api["_WORKBENCH_PUBLICATION_CONTEXT"],
             {
@@ -284,9 +284,8 @@ def test_invalid_request_is_rejected_before_creating_state(
     tmp_path, source, issues, request_fields, receipt_fields, message
 ) -> None:
     scan_dir, validated = source
-    request = {"action": "record", **request_fields}
     with pytest.raises(SystemExit, match=message):
-        issues(scan_dir, **request, receipts=[receipt_for(validated, **receipt_fields)])
+        issues(scan_dir, **request_fields, receipts=[receipt_for(validated, **receipt_fields)])
     assert not (tmp_path / "state").exists()
 
 
