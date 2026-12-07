@@ -74,6 +74,30 @@ class ReviewAttemptError extends Error {
   }
 }
 
+function refusalError(message: string): ReviewAttemptError {
+  return new ReviewAttemptError(
+    "refusal",
+    message,
+    "The model refused the deduplication review.",
+  );
+}
+
+function nativeReviewFailure(
+  category: "transport" | "model",
+  message: string,
+  info: unknown,
+): ReviewAttemptError {
+  if (isReviewRefusal(message, info)) return refusalError(message);
+  return new ReviewAttemptError(
+    category,
+    message,
+    category === "transport"
+      ? "Codex rejected the review request."
+      : "Codex review turn failed.",
+    transientCodexError(info),
+  );
+}
+
 interface Message {
   id?: string | number;
   method?: string;
@@ -556,14 +580,16 @@ export class CodexReviewRunner {
                   accepted: success && reportedFailure === undefined,
                 },
               });
-              if (reportedFailure !== undefined)
+              if (reportedFailure !== undefined) {
+                const detail = `Required review check could not be completed: ${reportedFailure}`;
+                if (isReviewRefusal(reportedFailure))
+                  throw refusalError(detail);
                 throw new ReviewAttemptError(
-                  isReviewRefusal(reportedFailure) ? "refusal" : "model",
-                  `Required review check could not be completed: ${reportedFailure}`,
-                  isReviewRefusal(reportedFailure)
-                    ? "The model refused the deduplication review."
-                    : "A required review check could not be completed.",
+                  "model",
+                  detail,
+                  "A required review check could not be completed.",
                 );
+              }
             } else {
               send({
                 id: message.id,
@@ -571,18 +597,10 @@ export class CodexReviewRunner {
               });
             }
           } else if (message.error !== undefined) {
-            const refused = isReviewRefusal(
-              message.error.message,
+            throw nativeReviewFailure(
+              "transport",
+              message.error.message ?? "Codex rejected the review request",
               message.error.data?.codexErrorInfo,
-            );
-            throw new ReviewAttemptError(
-              refused ? "refusal" : "transport",
-              message.error?.message ?? "Codex rejected the review request",
-              refused
-                ? "The model refused the deduplication review."
-                : "Codex rejected the review request.",
-              !refused &&
-                transientCodexError(message.error.data?.codexErrorInfo),
             );
           } else if (message.id === 1) {
             send({ method: "initialized" });
@@ -632,30 +650,16 @@ export class CodexReviewRunner {
             params.turn?.id === turnId
           ) {
             if (params.turn.status !== "completed") {
-              const reason =
+              throw nativeReviewFailure(
+                "model",
                 params.turn.error?.message ??
-                `Codex review turn ${params.turn.status}`;
-              const refused = isReviewRefusal(
-                reason,
+                  `Codex review turn ${params.turn.status}`,
                 params.turn.error?.codexErrorInfo,
-              );
-              throw new ReviewAttemptError(
-                refused ? "refusal" : "model",
-                reason,
-                refused
-                  ? "The model refused the deduplication review."
-                  : "Codex review turn failed.",
-                !refused &&
-                  transientCodexError(params.turn.error?.codexErrorInfo),
               );
             }
             if (accepted === undefined) {
               if (finalResponse && isReviewRefusal(finalResponse))
-                throw new ReviewAttemptError(
-                  "refusal",
-                  finalResponse,
-                  "The model refused the deduplication review.",
-                );
+                throw refusalError(finalResponse);
               if (turns === 1) {
                 state.attempts++;
                 startTurn(missingSubmissionPrompt(validationFailure));
