@@ -1,5 +1,7 @@
 const whitespace = /[\p{White_Space}\u001c-\u001f]+/gu;
-const entityAmp = /&(?=(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);)/u;
+const entity = /&(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);/u;
+const entityAmp = new RegExp(`(?=${entity.source})&`, "u");
+const entityEnd = new RegExp(entity.source + "$", "u");
 
 /** Match the retained artifact projection's Python whitespace semantics. */
 export function nonblank(value: string): boolean {
@@ -47,6 +49,7 @@ function splitLinkSuffix(token: string, quoted: boolean) {
     if (token[end - 1] === ")") extra--;
     end--;
   }
+  if (token[end] === ";" && entityEnd.test(token.slice(0, end + 1))) end++;
   if (quoted && token[end - 1] === "'") end--;
   return [token.slice(0, end), token.slice(end)] as const;
 }
@@ -68,11 +71,15 @@ function escapeMarkdown(value: string): string {
   return value.replace(markdown, (match, link, emphasis, offset: number) => {
     if (link !== undefined) {
       const next = value[offset + match.length];
-      if (next && next !== " " && next !== '"')
+      if (next && !' <>"'.includes(next))
         return match.replace(literals, (char, marker, index: number) =>
           literal(char, marker, offset + index),
         );
-      if (match.search(emphasisUnderscore) === -1) return match;
+      if (
+        match.search(emphasisUnderscore) === -1 &&
+        !(match.includes("_") && entity.test(match))
+      )
+        return match;
       const [url, suffix] = splitLinkSuffix(match, value[offset - 1] === "'");
       const label = url.replace(linkLabel, "\\$&");
       const target = /^www\./iu.test(url) ? "http://" + url : url;

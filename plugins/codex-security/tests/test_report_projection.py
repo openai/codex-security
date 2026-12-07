@@ -595,6 +595,7 @@ def test_projection_preserves_emphasis_and_trailing_underscores_in_web_links() -
 @pytest.mark.parametrize(
     ("prefix", "url", "suffix"),
     [
+        ("(", "https://example.com/a_b?literal=&copy;", ")."),
         ("(", "https://example.com/wiki/Help_(foo_(bar_baz))", ")."),
         ("", "https://例子.example/__init__.py", "."),
         ("'", "https://example.com/O'Reilly/__init__.py", "',"),
@@ -604,7 +605,7 @@ def test_projection_preserves_emphasis_and_trailing_underscores_in_web_links() -
 def test_projection_distinguishes_link_punctuation_from_prose(prefix, url, suffix) -> None:
     markdown = report_with_finding(summary=f"See {prefix}{url}{suffix}")
     target = "http://" + url if url.startswith("www.") else url
-    assert f"](<{target}>){suffix}" in markdown
+    assert f"](<{target.replace('&', '&amp;')}>){suffix}" in markdown
 
 
 @pytest.mark.parametrize("status", ["completed", "interrupted"])

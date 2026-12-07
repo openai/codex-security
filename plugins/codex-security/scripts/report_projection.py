@@ -30,7 +30,8 @@ DISPOSITION_LABELS = {
 }
 WRITEUP_REPORT_PATH_RE = re.compile(r"^findings/([a-z0-9][a-z0-9._-]*)/\1\.md$")
 INLINE_CODE_RE = r"(?<!`)`[^`\n]+`(?!`)"
-ENTITY_AMP_RE = r"&(?=(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);)"
+ENTITY_RE = r"&(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);"
+ENTITY_AMP_RE = rf"(?={ENTITY_RE})&"
 # Whole tokens with // or a dotted host and /, ? or #. A bare www link can also
 # start just inside Markdown punctuation.
 URL_TOKEN_RE = re.compile(
@@ -68,6 +69,9 @@ def _split_link_suffix(token: str, *, quoted: bool) -> tuple[str, str]:
         if token[end - 1] == ")":
             extra -= 1
         end -= 1
+    # Preserve the semicolon in an entity-shaped query value.
+    if token[end : end + 1] == ";" and re.search(ENTITY_RE + "$", token[: end + 1]):
+        end += 1
     if quoted and token[end - 1] == "'":
         end -= 1
     return token[:end], token[end:]
@@ -102,9 +106,11 @@ def _escape_markdown(value: str, *, link_label: bool = False) -> str:
             token = match[0]
             # Consume the whole prefix before testing the terminator. A lookahead
             # would rescan every embedded scheme on a malformed link.
-            if match.end() < len(value) and value[match.end()] not in ' "':
+            if match.end() < len(value) and value[match.end()] not in ' <>"':
                 return MARKDOWN_ESCAPE_RE.sub(lambda part: literal(part, match.start()), token)
-            if not EMPHASIS_UNDERSCORE_RE.search(token):
+            if not EMPHASIS_UNDERSCORE_RE.search(token) and not (
+                "_" in token and re.search(ENTITY_RE, token)
+            ):
                 return token
             quoted = match.start() > 0 and value[match.start() - 1] == "'"
             url, suffix = _split_link_suffix(token, quoted=quoted)

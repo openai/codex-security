@@ -150,7 +150,7 @@ equivalent("footer URL underscores", markdownModel, {
     'src/read("www.example.org/path?kind=&copy;[abc]") ' +
     "https://example.org/a_b/".repeat(8) +
     "_tail[tag] " +
-    "See https://例子.example/__init__.py. 'https://example.com/O'Reilly/__init__.py', 'www.example.com/_end_'. " +
+    "See <https://example.com/__init__.py> (https://example.com/a_b?literal=&copy;). https://例子.example/__init__.py. 'https://example.com/O'Reilly/__init__.py', 'www.example.com/_end_'. " +
     "(https://www.example.com/__init__.py?q=a&key=_private_), WWW.example.com/_end_. www.example.com/a_b_c snake_case (https://example.com/wiki/Help_(foo_(bar_baz))).",
 });
 for (const [paths, expected] of [
