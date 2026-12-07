@@ -5995,22 +5995,20 @@ export class CodexSecurity {
 
 export async function listRepositoryFindings(
   workbench: (args: readonly string[]) => Promise<JsonObject>,
-  target: string | { repository: string },
+  target: string | { repository: string; occurrenceId?: string },
   status: "open" | "all" = "open",
 ): Promise<JsonObject[] | undefined> {
   const findings: JsonObject[] = [];
-  const selector =
-    typeof target === "string"
-      ? ["--target-id", target]
-      : ["--repository", target.repository];
+  const selector = typeof target === "string" ? { targetId: target } : target;
   let offset: number | undefined;
   do {
-    const page = await workbench([
-      "list-global-findings",
-      ...selector,
-      ...(status === "open" ? ["--status", "open"] : []),
-      ...(offset === undefined ? [] : ["--offset", String(offset)]),
-    ]);
+    const page = await workbench(
+      workbenchArgs("list-global-findings", {
+        ...selector,
+        status: status === "open" ? status : undefined,
+        offset,
+      }),
+    );
     if (
       page["projectionAvailable"] === false ||
       !Array.isArray(page["findings"])

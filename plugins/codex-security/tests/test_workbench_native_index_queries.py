@@ -107,6 +107,14 @@ def test_latest_scan_confirmation_uses_group_membership(
     assert finding["scanId"] == SCAN_IDS[0]
     assert finding["knownScanIds"] == SCAN_IDS[:2]
     assert finding["confirmedInLatestScan"] is True
+    args.occurrence_id = "occurrence-1"
+    (prior,) = query(connection, args)["findings"]
+    assert prior["scanId"] == SCAN_IDS[1]
+    assert prior["occurrenceId"] == "occurrence-1"
+    assert prior["knownScanIds"] == SCAN_IDS[:2]
+    args.occurrence_id = "occurrence-2"  # A different checkout.
+    assert query(connection, args)["findings"] == []
+    args.occurrence_id = None
     connection.execute("DELETE FROM finding_occurrences WHERE id = 'occurrence-1'")
     (finding,) = query(connection, args)["findings"]
     assert finding["confirmedInLatestScan"] is False

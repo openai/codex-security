@@ -3159,7 +3159,7 @@ export async function main(
       } else {
         const rows = await listRepositoryFindings(
           dependencies.runWorkbench,
-          { repository },
+          { repository, occurrenceId: id },
           "all",
         );
         if (!rows)
