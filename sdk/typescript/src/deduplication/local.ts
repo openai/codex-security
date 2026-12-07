@@ -22,12 +22,7 @@ import {
   type FindingEmbedder,
   type EmbeddingUsageObserver,
 } from "../server/embeddings.js";
-import {
-  isRetryableHttpStatus,
-  retryDelay,
-  waitForRetry,
-  withRetryAfter,
-} from "./retry.js";
+import { isRetryableHttpStatus, retryDelay, waitForRetry } from "./retry.js";
 
 // Checkpoint bounded batches so a retry keeps completed work without one process per finding.
 const EMBEDDING_BATCH_SIZE = 64;
@@ -212,17 +207,18 @@ async function embeddingRequest(
 ): Promise<Response> {
   for (let attempt = 1; ; attempt++) {
     init.signal?.throwIfAborted();
-    let delay = retryDelay(attempt);
+    let retryAfter: string | null = null;
     try {
       const response = await fetch(url, init);
       if (attempt === 3 || !isRetryableHttpStatus(response.status))
         return response;
-      delay = withRetryAfter(delay, response.headers.get("Retry-After"));
-      await response.body?.cancel().catch(() => undefined);
+      retryAfter = response.headers.get("Retry-After");
+      void response.body?.cancel().catch(() => undefined);
     } catch (error) {
       init.signal?.throwIfAborted();
       if (attempt === 3 || !(error instanceof TypeError)) throw error;
     }
+    const delay = retryDelay(attempt, Math.random, retryAfter);
     await waitForRetry(delay, init.signal ?? undefined);
   }
 }

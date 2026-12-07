@@ -209,7 +209,7 @@ test("the primary key and custom endpoint survive a copied Windows environment",
 
 test("directory dedupe recovers from throttling and a lost connection, then reuses the measured embedding", async () => {
   const f = await fixture();
-  const cancel = mock(() => {});
+  const cancel = mock(() => new Promise<void>(() => {}));
   const request = mockEmbeddingApi()
     .mockResolvedValueOnce(
       new Response(new ReadableStream({ cancel }), {

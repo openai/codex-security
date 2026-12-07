@@ -227,12 +227,16 @@ test("a group write honors the structured service delay through exhaustion", asy
   expect(f.delays()).toEqual([12000, 12000]);
 });
 
-test("a group write replays the same payload after a lost acknowledgement", async () => {
-  const f = service(new TypeError("lost reply"), Response.json({ groups }));
+test("a group write replays the same payload after lost and truncated acknowledgements", async () => {
+  const f = service(
+    new TypeError("lost reply"),
+    new Response("{", { status: 201 }),
+    Response.json({ groups }),
+  );
   await f.store();
   expect(
     f.request.mock.calls.map(([, init]) => JSON.parse(String(init.body))),
-  ).toEqual([{ groups }, { groups }]);
+  ).toEqual([{ groups }, { groups }, { groups }]);
 });
 
 test("lookup recovers on its last attempt after a lost connection and truncated JSON", async () => {

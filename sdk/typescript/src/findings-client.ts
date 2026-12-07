@@ -7,7 +7,6 @@ import {
   isRetryableHttpStatus,
   retryDelay,
   waitForRetry,
-  withRetryAfter,
 } from "./deduplication/retry.js";
 import type { Finding } from "./models.js";
 import type {
@@ -149,8 +148,9 @@ export class FindingsClient {
       } catch (error) {
         this.signal?.throwIfAborted();
         if (attempt === 3 || !isRetryable(error)) throw error;
-        const delay = withRetryAfter(
-          retryDelay(attempt, this.retries.random),
+        const delay = retryDelay(
+          attempt,
+          this.retries.random,
           error instanceof FindingsHttpError ? error.retryAfter : null,
         );
         await (this.retries.wait ?? waitForRetry)(delay, this.signal);
