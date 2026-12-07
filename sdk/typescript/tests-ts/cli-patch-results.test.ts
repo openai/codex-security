@@ -580,7 +580,11 @@ lines.on("line", (line) => {
     expect(started).toBe(false);
   });
 
-  test("rejects a verified saved-finding result when no files change", async () => {
+  test.each([
+    [[], "0 files changed."],
+    [["app.ts"], "1 file changed."],
+    [["app.ts", "other.ts"], "2 files changed."],
+  ] as const)("reports saved patch failures for %j", async (paths, message) => {
     await using fixture = await repositoryFixture();
     const finding = {
       occurrenceId: "occ_1",
@@ -598,7 +602,12 @@ lines.on("line", (line) => {
           findings: [finding],
         },
       }),
-      onCodex: (_args, output) => {
+      onCodex: async (_args, output) => {
+        if (paths.length) {
+          for (const path of paths)
+            await writeFile(join(fixture.directory, path), "fixed\n");
+          return 1;
+        }
         output?.stdout.write(
           JSON.stringify({
             patches: [
@@ -617,9 +626,16 @@ lines.on("line", (line) => {
     expect(outcome.status).toBe(2);
     expect(outcome.result).toMatchObject({
       ok: false,
-      error: { code: "PATCH_FAILED" },
+      files: [...paths],
+      filesChanged: paths.length,
+      error: {
+        code: "PATCH_FAILED",
+        message: expect.stringContaining(message),
+      },
     });
-    expect(outcome.stderr).toContain("No patch was applied; 0 files changed.");
+    expect(outcome.stderr).toContain(
+      paths.length ? message : "No patch was applied; 0 files changed.",
+    );
   });
 
   test.each(["exit", "rpc", "stdout", "empty"])(
