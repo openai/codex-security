@@ -2493,18 +2493,15 @@ def _sarif_locations(finding: dict[str, Any]) -> list[dict[str, Any]]:
         primary,
         *(location for location in finding["locations"] if location is not primary),
     ]
+    evidence_rows = _merged_code_evidence(finding)
     _, root_cause = report_projection.merged_root_cause(finding)
-    nested_evidence = (
-        report_projection.embedded_code_evidence(root_cause) if isinstance(root_cause, dict) else ()
-    )
-    for evidence in chain(_merged_code_evidence(finding), nested_evidence):
-        evidence_id = evidence.get("id")
+    if isinstance(root_cause, dict):
+        evidence_rows.extend(report_projection.embedded_code_evidence(root_cause))
+    for evidence in evidence_rows:
         path = evidence.get("path")
         start_line = evidence.get("startLine")
         if (
-            not isinstance(evidence_id, str)
-            or not evidence_id
-            or not isinstance(path, str)
+            not isinstance(path, str)
             or not isinstance(start_line, int)
             or isinstance(start_line, bool)
             or start_line < 1
@@ -2514,6 +2511,8 @@ def _sarif_locations(finding: dict[str, Any]) -> list[dict[str, Any]]:
             path = _require_safe_relative_path(path, "SARIF evidence location")
         except ContractError:
             continue
+        identity = evidence.get("id")
+        role = f"evidence:{identity}" if isinstance(identity, str) and identity else "evidence"
         locations.append(
             {
                 "path": path,
@@ -2525,7 +2524,7 @@ def _sarif_locations(finding: dict[str, Any]) -> list[dict[str, Any]]:
                     and evidence["endLine"] >= start_line
                     else start_line
                 ),
-                "role": f"evidence:{evidence_id}",
+                "role": role,
             }
         )
     unique: dict[tuple[str, int, int], dict[str, Any]] = {}
