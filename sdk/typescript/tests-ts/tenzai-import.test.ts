@@ -111,27 +111,35 @@ test("Tenzai verifies the declared checkout even for empty reports and normalize
     fixture.prepare({ sourceRepositoryUrl: undefined }),
   ).rejects.toThrow(/source-repository-url/u);
   const { preview } = await fixture.prepare();
-  const wrongId = structuredClone(preview);
-  wrongId.findings[0]!.source_finding_id = "different-id";
-  await expect(fixture.prepareNormalized(wrongId)).rejects.toThrow(/identity/u);
-  for (const field of ["testId", "appId"]) {
-    const other = structuredClone(preview);
-    other.report![field] = "foreign";
-    await expect(fixture.prepareNormalized(other)).rejects.toThrow(
-      "Test and application",
-    );
-  }
-  const wrongRepository = structuredClone(preview);
-  wrongRepository.report!["repositoryUrl"] = "https://github.com/example/other";
-  await expect(fixture.prepareNormalized(wrongRepository)).rejects.toThrow(
-    /repository/u,
-  );
-  fixture.git(
-    "remote",
-    "set-url",
-    "origin",
-    "https://github.com/example/other",
-  );
+  const foreign = "https://github.com/example/other";
+  const row = preview.findings[0]!;
+  for (const [report, message] of [
+    [{ testId: "foreign" }, /Test and application/u],
+    [{ appId: "foreign" }, /Test and application/u],
+    [{ repositoryUrl: foreign }, /repository/u],
+  ] as const)
+    await expect(
+      fixture.prepareNormalized({
+        ...preview,
+        report: { ...preview.report, ...report },
+      }),
+    ).rejects.toThrow(message);
+  const prepareRow = (finding: typeof row) =>
+    fixture.prepareNormalized({ ...preview, findings: [finding] });
+  await expect(
+    prepareRow({ ...row, source_finding_id: "different-id" }),
+  ).rejects.toThrow(/identity/u);
+  for (const [claim, message] of [
+    [
+      { details: { kind: "sast", repository: { url: foreign } } },
+      /repository/u,
+    ],
+    [{ source_scan_id: "foreign" }, /Test and application/u],
+  ] as const)
+    await expect(
+      prepareRow({ ...row, evidence: { ...row.evidence, ...claim } }),
+    ).rejects.toThrow(message);
+  fixture.git("remote", "set-url", "origin", foreign);
   await fixture.writeJson([]);
   await expect(fixture.prepare()).rejects.toThrow(/fetch remote/u);
   fixture.git("remote", "set-url", "origin", repositoryUrl);

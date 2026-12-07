@@ -14,6 +14,7 @@ import {
 import {
   declaredScannerRepositoryUrl,
   requireMatchingLocalRepository,
+  validateLocalReportRepository,
   hostedSourceRepository,
 } from "./scanner-repository-url.js";
 
@@ -76,11 +77,8 @@ export function tenableSourceRepository(
     throw new CodexSecurityError(
       "Tenable imports require a report for one code repository asset.",
     );
-  requireMatchingLocalRepository(input.report["repositoryUrl"], url, "Tenable");
-  for (const ref of references)
-    requireMatchingLocalRepository(ref.url, url, "Tenable");
+  validateLocalReportRepository(input, references, url, "Tenable");
   for (const { source_finding_id, evidence } of input.findings) {
-    validateExternalEvidence(evidence, "local");
     const data = evidence.source_data;
     const rowAsset = asRecord(data?.["asset"]);
     const finding = asRecord(data?.["finding"]);
@@ -95,12 +93,6 @@ export function tenableSourceRepository(
         "Tenable findings must retain their native finding ID and one code repository asset.",
       );
     requireMatchingLocalRepository(data["repository_url"], url, "Tenable");
-    if (evidence.details?.repository?.url !== undefined)
-      requireMatchingLocalRepository(
-        evidence.details.repository.url,
-        url,
-        "Tenable",
-      );
   }
   return hostedSourceRepository(url);
 }

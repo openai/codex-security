@@ -16,7 +16,7 @@ import {
 } from "./scanner-import.js";
 import {
   declaredScannerRepositoryUrl,
-  requireMatchingLocalRepository,
+  validateLocalReportRepository,
 } from "./scanner-repository-url.js";
 
 export const tenzaiReportFormat = "tenzai-test-findings/v1";
@@ -130,24 +130,24 @@ export function tenzaiSourceRepository(
     throw new CodexSecurityError(
       "Tenzai imports require a report from the tenzai reader.",
     );
-  requireMatchingLocalRepository(input.report["repositoryUrl"], url, "Tenzai");
-  for (const ref of references)
-    requireMatchingLocalRepository(ref.url, url, "Tenzai");
-  const rows = input.findings.map(({ source_finding_id, evidence }) => {
-    validateExternalEvidence(evidence, "local");
+  validateLocalReportRepository(input, references, url, "Tenzai");
+  for (const { source_finding_id, evidence } of input.findings) {
     const data = evidence.source_data;
     const finding = record(data?.["finding"], "Tenzai retained finding");
     if (
       data?.["format"] !== tenzaiReportFormat ||
       finding["id"] !== source_finding_id ||
-      finding["testId"] !== input.report!["testId"] ||
-      (finding["appId"] != null && finding["appId"] !== input.report!["appId"])
+      requiredText(finding["testId"], "Tenzai Test ID") !==
+        input.report["testId"] ||
+      (evidence.source_scan_id != null &&
+        evidence.source_scan_id !== finding["testId"]) ||
+      (finding["appId"] != null &&
+        requiredText(finding["appId"], "Tenzai application ID") !==
+          input.report["appId"])
     )
       throw new CodexSecurityError(
         "Tenzai findings must retain their native identity, Test and application.",
       );
-    return finding;
-  });
-  testScope(rows);
+  }
   return { url };
 }

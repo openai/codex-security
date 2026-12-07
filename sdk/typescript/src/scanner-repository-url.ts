@@ -3,11 +3,13 @@ import { isGitHubCloudHost } from "./git-remote.js";
 import type { Provider } from "./external-import-models.js";
 import {
   type ExternalImportTarget,
+  validateExternalEvidence,
   cloudRepositoryUrlKey,
   repositoryUrlKey,
 } from "./external-import-contract.js";
 import type {
   ExternalFinding,
+  ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
 import { requiredText } from "./scanner-import.js";
@@ -79,6 +81,23 @@ export function requireMatchingLocalRepository(
       `${scanner} repository URL does not match --source-repository-url.`,
     );
   return url;
+}
+
+export function validateLocalReportRepository(
+  input: ExternalFindings,
+  references: readonly ExternalSourceRepository[],
+  url: string,
+  scanner: string,
+) {
+  const check = (claim: unknown) =>
+    requireMatchingLocalRepository(claim, url, scanner);
+  check(input.report?.["repositoryUrl"]);
+  for (const ref of references) check(ref.url);
+  for (const { evidence } of input.findings) {
+    validateExternalEvidence(evidence, "local");
+    const claim = evidence.details?.repository?.url;
+    if (claim !== undefined) check(claim);
+  }
 }
 
 export function hostedSourceRepository(url: string): ExternalSourceRepository {

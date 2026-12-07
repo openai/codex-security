@@ -205,24 +205,19 @@ test("binds literal candidate IDs independently of notes in a quoted and reorder
     ["'\u0085=formula", "\u0085=formula"],
     ["'\uFEFF=formula", "'\uFEFF=formula"],
   ] as const;
-  const entries = values.map(([note, expectedNote], i) => {
-    const [candidate_id, expectedCandidate] = values[(i + 1) % values.length]!;
-    const fields = {
-      note,
-      candidate_id,
-      status: "closed",
-      close_reason: expectedNote ? "false_positive" : "already_fixed",
-    };
-    return { fields, expectedNote, expectedCandidate };
-  });
-  const imported = await parseCsv(
-    csvSource(...entries.map(({ fields }) => fields)),
-  );
+  const candidates = [...values.slice(1), values[0]];
+  const fields = values.map(([note, expected], i) => ({
+    note,
+    candidate_id: candidates[i]![0],
+    status: "closed",
+    close_reason: expected ? "false_positive" : "already_fixed",
+  }));
+  const imported = await parseCsv(csvSource(...fields));
   const bound = bindImportedFindings(imported, "csv", "scan", "target");
-  expect(bound).toHaveLength(entries.length);
-  for (const [i, { expectedNote, expectedCandidate }] of entries.entries()) {
-    const row = bound[i]!;
-    expect(row.extensions?.["candidateId"]).toBe(expectedCandidate);
+  expect(bound).toHaveLength(values.length);
+  for (const [i, row] of bound.entries()) {
+    const expectedNote = values[i]![1];
+    expect(row.extensions?.["candidateId"]).toBe(candidates[i]![1]);
     const summary = row.validation!.summary;
     if (expectedNote === undefined)
       expect(summary).not.toContain("Source note:");
