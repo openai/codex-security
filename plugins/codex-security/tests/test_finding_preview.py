@@ -226,8 +226,8 @@ def test_bounded_json_text_matches_exhaustive_prefix_oracle(value: str) -> None:
             assert preview.bounded_json_value(value, budget) is None
 
 
-def test_bounded_json_text_skips_sizing_when_escaped_pairs_fit() -> None:
-    text = "🍊🍊"
+@pytest.mark.parametrize("text", ["🍊🍊", "\x00\x7f"])
+def test_bounded_json_text_skips_sizing_when_longest_escapes_fit(text: str) -> None:
     budget = preview.json_size(text)
     with patch.object(preview, "json_size", wraps=preview.json_size) as size:
         assert preview.bounded_json_text(text, budget) == text

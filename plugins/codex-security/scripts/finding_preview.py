@@ -342,20 +342,21 @@ def bounded_json_value(
 def bounded_json_text(value: str, maximum_bytes: int) -> str:
     """Find the longest prefix that fits, counting quotes and JSON escapes. Default to empty."""
     remaining = maximum_bytes - 2  # Exclude the surrounding quotes.
+    # ASCII controls use one Unicode escape, supplementary characters use two.
+    widest = 6 if value.isascii() else 12
     accepted = 0
     limit = min(len(value), remaining)
     end = limit
     while accepted < limit:
-        # An ASCII-escaped code point takes at most 12 bytes (a surrogate pair).
-        if 12 * (limit - accepted) <= remaining:
+        if widest * (limit - accepted) <= remaining:
             return value[:limit]
         size = json_size(value[accepted:end]) - 2
         if size <= remaining:
             accepted = end
             remaining -= size
         else:
-            # Discard at least ceil(excess / 12) code points before bisecting.
-            limit = end - (size - remaining + 11) // 12
+            # Discard at least ceil(excess / widest) characters before bisecting.
+            limit = end - (size - remaining + widest - 1) // widest
         end = (accepted + limit + 1) // 2
     return value[:accepted]
 
