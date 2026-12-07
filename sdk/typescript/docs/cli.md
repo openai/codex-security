@@ -169,7 +169,7 @@ Scans and status checks expand a home-relative `CODEX_HOME` using the caller's
 `HOME` or `USERPROFILE` environment setting.
 
 On Windows, if your sandbox can write to your profile, provision a state
-directory outside its writable tree and every Git worktree. Only you and
+directory outside its writable tree and the scanned repository. Only you and
 trusted administrators should be able to access its contents or replace it.
 New entries should inherit those permissions. Protect any credentials and
 reports left in the previous directory. Set the new path in each PowerShell
