@@ -717,6 +717,12 @@ test.each([
   },
 );
 
+function canonicalProviderKey(provider: string) {
+  return provider === "huggingface"
+    ? "HF_TOKEN"
+    : `${provider.toUpperCase()}_API_KEY`;
+}
+
 const fileProviderKeyCases = [
   ["gateway", "custom only", "SYNTHETIC_GATEWAY_TOKEN"],
   ["gateway", "account-named primary", "OPENAI_API_KEY"],
@@ -789,10 +795,7 @@ for (const mode of ["standard", "deep"] as const) {
       await mkdir(scan, { mode: 0o700 });
       await mkdir(sourceHome, { mode: 0o700 });
       const plugin = await createPluginProbe(root, report);
-      const canonicalKey =
-        providerId === "huggingface"
-          ? "HF_TOKEN"
-          : `${providerId.toUpperCase()}_API_KEY`;
+      const canonicalKey = canonicalProviderKey(providerId);
       const gatewayHeader = gatewayHeaders.get(_selection);
       const headerKey =
         gatewayHeader ??
@@ -807,14 +810,11 @@ for (const mode of ["standard", "deep"] as const) {
           : _selection === "alternate OpenRouter"
             ? "openrouter"
             : undefined;
-      const inactiveKey =
-        alternateProvider === "huggingface"
-          ? "HF_TOKEN"
-          : alternateProvider
-            ? `${alternateProvider.toUpperCase()}_API_KEY`
-            : gatewayHeader
-              ? "CHEAPER_INFERENCE_API_KEY"
-              : "INACTIVE_GATEWAY_TOKEN";
+      const inactiveKey = alternateProvider
+        ? canonicalProviderKey(alternateProvider)
+        : gatewayHeader
+          ? "CHEAPER_INFERENCE_API_KEY"
+          : "INACTIVE_GATEWAY_TOKEN";
       const alternateAccountEnvironment: Record<string, string> =
         providerId === "huggingface" && alternateProvider === "openrouter"
           ? {

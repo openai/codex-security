@@ -35,7 +35,7 @@ import {
   DEFAULT_CODEX_CONFIG,
   deepMerge,
   hasCommandAuth,
-  huggingFaceProviderDefaults,
+  externalProviderDefinition,
   huggingFaceCredentialSource,
   isExternalModelProvider,
   scanProviderEnvKey,
@@ -565,13 +565,12 @@ async function startReadOnlyCodexThread(
   if (scanModelProvider(providerConfig) === "huggingface") {
     const providers = providerConfig["model_providers"];
     const definitions = isRecord(providers) ? providers : {};
-    const hf = definitions["huggingface"];
     providerConfig["model_providers"] = {
       ...definitions,
-      huggingface: {
-        ...huggingFaceProviderDefaults(hf),
-        ...(isRecord(hf) ? hf : {}),
-      },
+      huggingface: externalProviderDefinition(
+        "huggingface",
+        definitions["huggingface"],
+      ),
     };
   }
   const suppliedConfig = resolveCodexProfile(

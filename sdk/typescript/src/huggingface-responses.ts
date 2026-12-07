@@ -1,7 +1,7 @@
 import { HUGGINGFACE_CODEX_PROVIDER, usesHuggingFaceRouter } from "./config.js";
 import { prepareProviderTools } from "./provider-tools.js";
 import { startProviderTransport } from "./provider-transport.js";
-import { isRecord } from "./record.js";
+import { asRecord, isRecord } from "./record.js";
 import {
   huggingFaceChatRequest,
   huggingFaceChatResponse,
@@ -18,9 +18,9 @@ function translate(parsed: Record<string, unknown>) {
     const completion = huggingFaceChatResponse();
     for await (const chunk of frames) {
       if (chunk["error"]) {
-        const error = isRecord(chunk["error"])
-          ? chunk["error"]
-          : { message: String(chunk["error"]) };
+        const error = asRecord(chunk["error"]) ?? {
+          message: String(chunk["error"]),
+        };
         yield {
           type: "response.failed",
           response: { status: "failed", error },
@@ -30,12 +30,9 @@ function translate(parsed: Record<string, unknown>) {
       completion.add(chunk);
       yield null; // Keep Codex connected while assembling the complete generation.
     }
-    const generation = completion.finish();
+    const completed = completion.finish();
     // Validate the entire generation before emitting tool calls.
-    const completed = {
-      ...generation,
-      output: generation.output.map((item) => translation.output(item)),
-    };
+    completed.output = completed.output.map((item) => translation.output(item));
     yield {
       type: "response.created",
       response: { ...completed, status: "in_progress", output: [] },

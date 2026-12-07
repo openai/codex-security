@@ -234,7 +234,9 @@ import {
   DEFAULT_CODEX_CONFIG,
   deepMerge,
   EXTERNAL_CODEX_PROVIDERS,
+  externalProviderDefinition,
   huggingFaceProviderDefaults,
+  selectedProviderTable,
   usesHuggingFaceRouter,
   huggingFaceCredentialSource,
   isExternalModelProvider,
@@ -2164,10 +2166,10 @@ async function runCodexSkillProcess(
         provider === "huggingface" &&
         usesHuggingFaceRouter(providerConfiguration)
       ) {
-        const definition = {
-          ...huggingFaceProviderDefaults(providerConfiguration),
-          ...providerConfiguration,
-        };
+        const definition = externalProviderDefinition(
+          provider,
+          providerConfiguration,
+        );
         adapter = await startHuggingFaceAdapter(definition, selected);
         if (adapter) {
           args = [...args, "--config", "features.incremental_tools=false"];
@@ -12512,18 +12514,9 @@ async function executeScan(
       )?.[provider];
       providerOptions = {
         provider,
-        providerConfiguration:
-          provider === "huggingface"
-            ? {
-                ...huggingFaceProviderDefaults(providerConfiguration),
-                ...providerConfiguration,
-              }
-            : isExternalModelProvider(provider)
-              ? {
-                  ...EXTERNAL_CODEX_PROVIDERS[provider],
-                  ...providerConfiguration,
-                }
-              : providerConfiguration,
+        providerConfiguration: isExternalModelProvider(provider)
+          ? externalProviderDefinition(provider, providerConfiguration)
+          : providerConfiguration,
       };
     }
     selectedAuthentication = arguments_.mock
@@ -14405,19 +14398,11 @@ export function parseCodexOverrides(
   const effective = defaults ? mergeCodexOverrides(defaults, result) : result;
   requireExternalProviderModel(effective, scanModelProvider(effective));
   if (provider === "huggingface") {
-    const declared = resolveCodexProfile(effective)["model_providers"];
-    const baseProviders = resolveCodexProfile(defaults ?? {})[
-      "model_providers"
-    ];
-    const base = isJsonObject(baseProviders)
-      ? baseProviders["huggingface"]
-      : undefined;
     const preset = huggingFaceProviderDefaults(
-      isJsonObject(declared) ? declared["huggingface"] : undefined,
+      selectedProviderTable(effective, provider),
     );
-    if (isJsonObject(base)) {
-      for (const key of Object.keys(base)) delete preset[key];
-    }
+    const base = defaults && selectedProviderTable(defaults, provider);
+    for (const key of Object.keys(base ?? {})) delete preset[key];
     const explicit = result["model_providers"];
     result["model_providers"] = mergeCodexOverrides(
       {

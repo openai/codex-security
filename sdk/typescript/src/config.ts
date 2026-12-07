@@ -125,6 +125,18 @@ export const EXTERNAL_CODEX_PROVIDERS = {
 
 export type ExternalModelProvider = keyof typeof EXTERNAL_CODEX_PROVIDERS;
 
+/** Fill preset fields while respecting the credentials and endpoint of a native gateway. */
+export function externalProviderDefinition(
+  provider: ExternalModelProvider,
+  native: unknown,
+): JsonObject {
+  const defaults =
+    provider === "huggingface"
+      ? huggingFaceProviderDefaults(native)
+      : EXTERNAL_CODEX_PROVIDERS[provider];
+  return { ...defaults, ...(isObject(native) ? native : {}) };
+}
+
 export function isExternalModelProvider(
   provider: unknown,
   config?: Readonly<JsonObject>,
