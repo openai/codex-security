@@ -149,7 +149,9 @@ test("rejects malformed PAX records before using their attributes", () => {
   ]) {
     expect(() => read(file(data, { type: 0x78 })), data).toThrow(invalid);
   }
-  expect(() => read(file("x", { type: 0x67 }))).toThrow(invalid);
+  const malformed = file("6 a=b\n", { type: 0x67 });
+  malformed[blockSize] = 0xb6; // High bit set on ASCII '6'.
+  expect(() => read(malformed)).toThrow(invalid);
 });
 
 test("rejects old GNU sparse files and hidden sparse fields in regular GNU members", () => {

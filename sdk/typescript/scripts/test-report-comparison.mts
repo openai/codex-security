@@ -44,7 +44,9 @@ function collectReport(
   const parser = new SaxesParser({ xmlns: true, fileName: path });
   let root: SaxesTagNS | undefined;
   const stack: Array<TestRecord | undefined> = [];
-  const records: TestRecord[] = [];
+  let count = 0;
+  let skipped = 0;
+  let failed = false;
   const suites: SaxesTagNS[] = [];
   parser.on("opentag", (node) => {
     root ??= node;
@@ -59,19 +61,17 @@ function collectReport(
     let record: TestRecord | undefined;
     if (name === "testcase") {
       record = { attributes: node.attributes, status: "passed" };
-      records.push(record);
     }
     if (name === "testsuite" || name === "testsuites") suites.push(node);
     stack.push(record);
   });
-  parser.on("closetag", () => stack.pop());
-  const content = new TextDecoder("utf-8", { fatal: true }).decode(
-    readFileSync(path),
-  );
-  parser.write(content).close();
-
-  if (!records.length) throw new Error(`${path}: no test cases`);
-  for (const { attributes, status } of records) {
+  parser.on("closetag", () => {
+    const record = stack.pop();
+    if (!record) return;
+    const { attributes, status } = record;
+    count++;
+    if (status === "skipped" || status === "todo") skipped++;
+    if (status === "failed") failed = true;
     const identity: TestIdentity = [
       (attributes["file"]?.value ?? "")
         .replaceAll("\\", "/")
@@ -86,27 +86,28 @@ function collectReport(
         : integer(reportedAssertions).toString();
     const key = JSON.stringify([...identity, status, assertions]);
     cases.set(key, (cases.get(key) ?? 0) + 1);
-  }
+  });
+  const content = new TextDecoder("utf-8", { fatal: true }).decode(
+    readFileSync(path),
+  );
+  parser.write(content).close();
+
+  if (!count) throw new Error(`${path}: no test cases`);
+
   if (
-    integer(root!.attributes["tests"]?.value ?? String(records.length)) !==
-    BigInt(records.length)
+    integer(root!.attributes["tests"]?.value ?? String(count)) !== BigInt(count)
   ) {
     throw new Error(`${path}: reported test count does not match test cases`);
   }
-  const failed =
-    records.some(({ status }) => status === "failed") ||
-    suites.some((node) =>
-      ["failures", "errors"].some(
-        (field) => integer(node.attributes[field]?.value ?? "0") !== 0n,
-      ),
-    );
+  failed ||= suites.some((node) =>
+    ["failures", "errors"].some(
+      (field) => integer(node.attributes[field]?.value ?? "0") !== 0n,
+    ),
+  );
   if (failed) output.error(`${path}: test run failed`);
   const duration = seconds(root!.attributes["time"]?.value ?? "0");
-  const skipped = records.filter(
-    ({ status }) => status === "skipped" || status === "todo",
-  ).length;
   output.log(
-    `| ${basename(path)} | ${records.length} | ${skipped} | ${duration.toFixed(2)} |`,
+    `| ${basename(path)} | ${count} | ${skipped} | ${duration.toFixed(2)} |`,
   );
   return { duration, failed };
 }

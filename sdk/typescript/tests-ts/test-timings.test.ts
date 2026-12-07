@@ -37,12 +37,9 @@ test("refreshes one platform from all supplied reports and preserves the snapsho
   await symlink(join(sdk, "node_modules"), path("node_modules"), "junction");
   const snapshot = path("test-timings.json");
   await writeFile(snapshot, JSON.stringify(windows));
-  const files: string[] = [];
-  for (const text of reports) {
-    const file = path(files.length + ".xml");
-    await writeFile(file, text);
-    files.push(file);
-  }
+  const files = reports.map((_, index) => path(`${index}.xml`));
+  for (const [index, text] of reports.entries())
+    await writeFile(files[index]!, text);
   const run = (...args: string[]) =>
     runCommand("node", ["--experimental-strip-types", path(script), ...args]);
   const { status, stderr } = await run("linux", ...files);

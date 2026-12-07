@@ -24,7 +24,7 @@ function paxAttributes(contents) {
   let offset = 0;
   while (offset < contents.byteLength) {
     const separator = contents.indexOf(0x20, offset);
-    const lengthField = contents.subarray(offset, separator).toString("ascii");
+    const lengthField = contents.subarray(offset, separator).toString("latin1");
     if (separator === -1 || !/^[0-9]+$/u.test(lengthField)) invalidTarEntry();
     const end = offset + Number(lengthField);
     const equals = contents.indexOf(0x3d, separator + 1);
