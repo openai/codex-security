@@ -9,6 +9,7 @@ import { CodexSecurityError } from "./errors.js";
 import { readTenableFindings } from "./tenable-findings.js";
 import { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
 import { readTenzaiFindings } from "./tenzai-findings.js";
+import { readModelScanFindings } from "./modelscan-findings.js";
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
 import {
@@ -44,6 +45,7 @@ export const LOCAL_ONLY_PROVIDERS = {
   tenable: "Tenable",
   crowdstrike: "CrowdStrike",
   tenzai: "Tenzai",
+  modelscan: "ModelScan",
 } as const;
 type LocalOnlyProvider = keyof typeof LOCAL_ONLY_PROVIDERS;
 
@@ -69,6 +71,7 @@ export const EXTERNAL_FINDINGS_PROVIDERS = {
   tenable: "tenable",
   crowdstrike: "crowdstrike",
   tenzai: "tenzai",
+  modelscan: "modelscan",
 } as const satisfies Record<string, LocalFindingProvider>;
 
 export type ExternalFindingsReader = keyof typeof EXTERNAL_FINDINGS_PROVIDERS;
@@ -205,6 +208,10 @@ export async function readExternalFindings(
   if (provider === "tenzai") {
     if (target === "cloud") requireCloudReader(options);
     return { findings: await readTenzaiFindings(path, url) };
+  }
+  if (provider === "modelscan") {
+    if (target === "cloud") requireCloudReader(options);
+    return { findings: await readModelScanFindings(path, url) };
   }
   if (provider === "crowdstrike") {
     if (target === "cloud") requireCloudReader(options);

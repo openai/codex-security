@@ -29,6 +29,7 @@ import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 import { tenableReportFormat } from "./tenable-findings.js";
 import { crowdstrikeReportFormat } from "./crowdstrike-findings.js";
 import { tenzaiReportFormat } from "./tenzai-findings.js";
+import { modelscanReportFormat } from "./modelscan-findings.js";
 import {
   guardianFindingId,
   guardianFindingRepository,
@@ -579,6 +580,8 @@ function checkFindingProvider(
       requireCloudReader({ provider: "crowdstrike" });
     if (format === tenzaiReportFormat)
       requireCloudReader({ provider: "tenzai" });
+    if (format === modelscanReportFormat)
+      requireCloudReader({ provider: "modelscan" });
     if (format === guardianSelectionFormat && provider !== "semgrep")
       throw new CodexSecurityError(
         "Use the semgrep provider for Guardian findings.",

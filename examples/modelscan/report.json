@@ -1,0 +1,42 @@
+{
+  "summary": {
+    "total_issues_by_severity": {
+      "LOW": 0,
+      "MEDIUM": 0,
+      "HIGH": 0,
+      "CRITICAL": 2
+    },
+    "total_issues": 2,
+    "input_path": ".",
+    "absolute_path": "/home/runner/work/project/project",
+    "modelscan_version": "0.8.8",
+    "timestamp": "2026-12-07T15:32:14.994512",
+    "scanned": {
+      "total_scanned": 3,
+      "scanned_files": [
+        "models/classifier.pkl",
+        "models/encoder.pt:archive/data.pkl",
+        "models/tokenizer.pkl"
+      ]
+    }
+  },
+  "issues": [
+    {
+      "description": "Use of unsafe operator 'system' from module 'posix'",
+      "operator": "system",
+      "module": "posix",
+      "source": "models/classifier.pkl",
+      "scanner": "modelscan.scanners.PickleUnsafeOpScan",
+      "severity": "CRITICAL"
+    },
+    {
+      "description": "Use of unsafe operator 'eval' from module 'builtins'",
+      "operator": "eval",
+      "module": "builtins",
+      "source": "models/encoder.pt:archive/data.pkl",
+      "scanner": "modelscan.scanners.PickleUnsafeOpScan",
+      "severity": "CRITICAL"
+    }
+  ],
+  "errors": []
+}

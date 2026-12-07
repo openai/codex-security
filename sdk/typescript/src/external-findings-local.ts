@@ -66,6 +66,10 @@ import {
   tenzaiSourceRepository,
 } from "./tenzai-findings.js";
 import {
+  modelscanReportFormat,
+  modelscanSourceRepository,
+} from "./modelscan-findings.js";
+import {
   guardianFindingRepository,
   guardianSelectionFormat,
 } from "./semgrep-guardian-findings.js";
@@ -949,6 +953,7 @@ export async function prepareLocalImport(
       | { provider: "tenable" }
       | { provider: "crowdstrike" }
       | { provider: "tenzai" }
+      | { provider: "modelscan" }
       | { provider: Provider }
     ),
   dependencies: LocalExternalImportDependencies,
@@ -980,6 +985,7 @@ export async function prepareLocalImport(
     ["tenable", tenableReportFormat],
     ["crowdstrike", crowdstrikeReportFormat],
     ["tenzai", tenzaiReportFormat],
+    ["modelscan", modelscanReportFormat],
   ] as const)
     if (
       options.provider !== provider &&
@@ -1048,6 +1054,18 @@ export async function prepareLocalImport(
       [...readerSources, ...parsedSources],
     );
     await requireFetchRemote(source, "tenzai");
+    return preparedLocalStorage(current, options, context, dependencies, true, {
+      sourceRepositories: [source],
+    });
+  }
+  if (options.provider === "modelscan") {
+    const source = await modelscanSourceRepository(
+      current,
+      options.sourceRepositoryUrl,
+      [...readerSources, ...parsedSources],
+      context.repository,
+    );
+    await requireFetchRemote(source, "modelscan");
     return preparedLocalStorage(current, options, context, dependencies, true, {
       sourceRepositories: [source],
     });
