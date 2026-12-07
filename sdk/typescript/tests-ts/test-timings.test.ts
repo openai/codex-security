@@ -40,6 +40,7 @@ test("updates executed Windows cases and retains estimates for skipped files", (
       <testcase file="tests-ts/names&amp;paths.test.ts" time="0.5" />
       <testcase file="tests-ts/names&amp;paths.test.ts" time="8"><skipped /></testcase>
       <testcase file="tests-ts/skipped.test.ts" time="0"><skipped /></testcase>
+      <testcase file="tests-ts/skipped.test.ts" time=""><skipped /></testcase>
       <testcase file="tests-ts/new-skipped.test.ts"><skipped /></testcase>
       <testcase file="tests-ts/quick.test.ts" time="0" />
     `),
@@ -62,6 +63,8 @@ test.each([
   ),
   report('<testcase file="tests-ts/example.test.ts" time="NaN" />'),
   report('<testcase file="tests-ts/example.test.ts" time="-1" />'),
+  report('<testcase file="tests-ts/example.test.ts" />'),
+  report('<testcase file="tests-ts/example.test.ts" time=" " />'),
   report('<testcase time="1" />'),
   report(""),
   "<testsuites>",
@@ -78,12 +81,3 @@ test.each([
     expect(previous).toEqual({ "example.test.ts": { darwin: 5 } });
   },
 );
-
-test("rejects an executed case without a timing sample", () => {
-  const previous = { "slow.test.ts": { linux: 30 } };
-  const sample = report('<testcase file="tests-ts/slow.test.ts" />');
-  expect(() => updateTestTimings(previous, "linux", [sample])).toThrow(
-    "JUnit testcase needs a file and a nonnegative duration",
-  );
-  expect(previous).toEqual({ "slow.test.ts": { linux: 30 } });
-});

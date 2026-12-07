@@ -30,27 +30,20 @@ export function updateTestTimings(
       if (name !== "testcase") return;
       sawTestcase = true;
       const file = attributes["file"]?.replaceAll("\\", "/").split("/").at(-1);
-      const time = attributes["time"];
-      const seconds = time === undefined ? undefined : Number(time);
-      if (
-        !file ||
-        (seconds !== undefined &&
-          (!time?.trim() || !Number.isFinite(seconds) || seconds < 0))
-      ) {
+      const time = attributes["time"]?.trim();
+      const seconds = Number(time ?? 0);
+      if (!file || !Number.isFinite(seconds) || seconds < 0) {
         throw new Error(
           "JUnit testcase needs a file and a nonnegative duration.",
         );
       }
-      current = { file, seconds };
+      current = { file, seconds: time ? seconds : undefined };
     });
     parser.on("closetag", ({ name }) => {
       if (name !== "testcase" || !current) return;
       const { file, seconds } = current;
-      if (seconds === undefined) {
-        throw new Error(
-          "JUnit testcase needs a file and a nonnegative duration.",
-        );
-      }
+      if (seconds === undefined)
+        throw new Error("Executed JUnit testcase needs a duration.");
       totals.set(file, (totals.get(file) ?? 0) + seconds);
       current = undefined;
     });
