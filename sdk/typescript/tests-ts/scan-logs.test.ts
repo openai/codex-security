@@ -489,22 +489,17 @@ describe("saved scan logs", () => {
     });
   });
 
-  test("an unreadable archived header does not prevent reading an identified scan", async () => {
+  test("skips damaged headers only when all requested logs are readable", async () => {
     const home = await temporaryHome();
-    await writeSession(home, "parent", [legacyMessage("scan complete")]);
-    const archive = join(home, "archived_sessions");
-    await mkdir(archive);
-    const frame = zstdCompressSync('{"type":"session_meta"}\n');
-    await writeFile(
-      join(archive, "interrupted.jsonl.zst"),
-      frame.subarray(0, 6),
-    );
-
-    const result = await readParentLogs(home);
-    expect(ids(result)).toEqual(["parent"]);
-    expect(result.events.at(-1)?.["event"]).toEqual(
-      legacyMessage("scan complete"),
-    );
+    const owner = await writeSession(home, "owner");
+    await writeSession(home, "worker");
+    const read = () => readSavedScanLogs(desktop, home, allowMissingRoot);
+    const complete = await read();
+    const frame = zstdCompressSync(await readFile(owner));
+    await writeFile(owner + ".zst", frame.subarray(0, 6));
+    expect(await read()).toEqual(complete);
+    unlinkSync(owner);
+    await expect(read()).rejects.toThrow(/EOF|unexpected end|truncated/i);
   });
 
   test("rejects a truncated final frame in the selected compressed rollout", async () => {

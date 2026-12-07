@@ -86,23 +86,23 @@ type SessionLog = NonNullable<Awaited<ReturnType<typeof findScanSession>>>;
 async function* scanSessions(
   codexHome: string,
   directory = "sessions",
-  onUnreadableHeader?: (error: Error) => void,
+  damage?: { error?: Error },
 ) {
   for await (const path of sessionFiles(join(codexHome, directory))) {
     let first;
     try {
       first = await firstSessionEvent(path);
     } catch (error) {
-      // The bundled decoder uses numeric codes. Filesystem and runtime errors
-      // still fail discovery.
+      // fzstd reports decoder failures with numeric error codes.
       if (
-        onUnreadableHeader === undefined ||
+        !damage ||
         !path.endsWith(".zst") ||
         !(error instanceof Error) ||
-        typeof (error as Error & { code?: unknown }).code !== "number"
+        !("code" in error) ||
+        typeof error.code !== "number"
       )
         throw error;
-      onUnreadableHeader(error);
+      damage.error ??= error;
       continue;
     }
     if (first?.["type"] !== "session_meta" || !isRecord(first["payload"]))
@@ -139,17 +139,10 @@ export async function readScanLogs(options: ScanLogOptions) {
       ? [options.codexHome]
       : options.codexHome,
   );
-  let unreadableHeader: Error | undefined;
-  const recordUnreadableHeader = (error: Error) => {
-    unreadableHeader ??= error;
-  };
+  const damage: { error?: Error } = {};
   for (const directory of ["sessions", "archived_sessions"]) {
     for (const home of homes) {
-      for await (const session of scanSessions(
-        home,
-        directory,
-        recordUnreadableHeader,
-      )) {
+      for await (const session of scanSessions(home, directory, damage)) {
         const copies = logs.get(session.threadId);
         if (copies === undefined) logs.set(session.threadId, [session]);
         else copies.push(session);
@@ -159,7 +152,7 @@ export async function readScanLogs(options: ScanLogOptions) {
 
   const root = options.threadId ? logs.get(options.threadId)?.[0] : undefined;
   if (root === undefined && !options.allowMissingRoot) {
-    if (unreadableHeader) throw unreadableHeader;
+    if (damage.error) throw damage.error;
     throw new CodexSecurityError(
       `No saved session logs are available for scan ${options.scanId}.`,
     );
@@ -250,6 +243,9 @@ export async function readScanLogs(options: ScanLogOptions) {
       traversed.add(session.threadId);
     }
   }
+  // A damaged header might belong to a missing owner or registered worker.
+  if (damage.error && (!included.size || !included.isSubsetOf(logs)))
+    throw damage.error;
   const sessions: SessionLog[] = [];
   for (const threadId of included) {
     const copies = logs.get(threadId);
@@ -260,7 +256,6 @@ export async function readScanLogs(options: ScanLogOptions) {
     }
     sessions.push(session);
   }
-  if (sessions.length === 0 && unreadableHeader) throw unreadableHeader;
   const events: Record<string, unknown>[] = [];
   // Recorded completion can precede the scan turn's final response. Keep that
   // turn's remaining events, then stop before a post-completion turn starts.
