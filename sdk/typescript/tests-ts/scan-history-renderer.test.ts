@@ -1,3 +1,4 @@
+import { join, sep } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { describe, expect, test } from "bun:test";
 import type { JsonObject } from "../src/config.js";
@@ -227,6 +228,37 @@ describe("scan history renderer", () => {
       );
     }
   });
+
+  test.each([
+    [60, "repository"],
+    [100, "scanRoot"],
+  ] as const)(
+    "distinguishes same-named checkouts at %i columns in %s history",
+    (columns, filter) => {
+      const root = join(sep, "demo");
+      const paths = [
+        join(root, "first", "service"),
+        join(root, "second", "service"),
+        join(root, "other", "utility"),
+      ];
+      const scans = paths.map((targetPath, i) => ({
+        ...scan,
+        scanId: String(i + 1).repeat(36),
+        targetPath,
+        findingCount: i,
+        startedAt: "2026-07-24",
+      }));
+      const output = renderScanHistory({ scans }, "list", {
+        ...plain,
+        columns,
+        [filter]: filter === "repository" ? paths[0] : join(root, "results"),
+      });
+
+      expect(output).toContain(join("demo", "first", "service"));
+      expect(output).toContain(join("demo", "second", "service"));
+      expect(output).not.toContain(join("demo", "other", "utility"));
+    },
+  );
 
   test("shows a single source file in scope and one finding", () => {
     const scans = [{ ...scan, findingCount: 1, startedAt: "2026-07-24" }];
