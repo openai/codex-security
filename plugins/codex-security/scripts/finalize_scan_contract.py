@@ -21,6 +21,7 @@ from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import cache
 from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple, TextIO
@@ -1968,6 +1969,12 @@ def _require_unique_artifact_path(artifact: Any, context: str, collision_keys: s
     return path
 
 
+def _require_terminal_status(scan: dict[str, Any], expected: str) -> None:
+    status = scan.get("status")
+    if status not in ("completed", "failed", "canceled", "interrupted"):
+        raise _required_field_error(status, "manifest.scan.status", expected)
+
+
 def _validate_manifest(manifest: dict[str, Any]) -> None:
     if manifest.get("documentType") != "codex-security.scan-manifest":
         raise ContractError("manifest.documentType: expected codex-security.scan-manifest")
@@ -1976,8 +1983,7 @@ def _validate_manifest(manifest: dict[str, Any]) -> None:
     scan = _require_dict(manifest, "scan", "manifest")
     for key in ("id", "startedAt", "completedAt"):
         _require_str(scan, key, "manifest.scan")
-    if scan.get("status") not in {"completed", "failed", "canceled", "interrupted"}:
-        raise ContractError("manifest.scan.status: expected a terminal scan outcome")
+    _require_terminal_status(scan, "a terminal scan outcome")
     if scan["status"] == "completed" and scan.get("complete") is False:
         raise ContractError("manifest.scan: cannot validate an incomplete scan as completed")
     producer = _require_dict(scan, "producer", "manifest.scan")
@@ -2097,6 +2103,14 @@ def _resolve_schema_reference(
     return target
 
 
+@cache
+def _schema_pattern(pattern: str) -> re.Pattern[str]:
+    # Match ECMAScript line terminators and end anchors outside escapes and character classes.
+    tokens = r"\\.|\[(?:\\.|[^\]\\])*\]|[.$]"
+    replacements = {".": r"[^\r\n\u2028\u2029]", "$": r"\Z"}
+    return re.compile(re.sub(tokens, lambda match: replacements.get(match[0], match[0]), pattern))
+
+
 def _matches_sealed_path_exclusion(value: str, one_of: Any) -> bool:
     # The empty alternative always matches, so a path must not match the second one.
     if not isinstance(one_of, list) or len(one_of) != 2 or one_of[0] != {}:
@@ -2108,7 +2122,7 @@ def _matches_sealed_path_exclusion(value: str, one_of: Any) -> bool:
         and excluded["$comment"] == "invalidSealedDeferredPath"
         and excluded["type"] == "string"
         and isinstance(excluded["pattern"], str)
-        and re.search(excluded["pattern"], value) is not None
+        and _schema_pattern(excluded["pattern"]).search(value) is not None
     )
 
 
@@ -2159,7 +2173,7 @@ def _validate_schema_node(
             raise ContractError(f"{context}: string is too short")
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             raise ContractError(f"{context}: string is too long")
-        if "pattern" in schema and not re.search(schema["pattern"], value):
+        if "pattern" in schema and not _schema_pattern(schema["pattern"]).search(value):
             raise ContractError(f"{context}: string does not match schema pattern")
         if _matches_sealed_path_exclusion(value, schema.get("oneOf")):
             raise ContractError(f"{context}: string matches excluded schema pattern")
@@ -2205,11 +2219,11 @@ def _validate_schema_node(
             try:
                 _validate_schema_node(value, condition, context, root_schema)
             except ContractError:
-                pass
+                branch = schema.get("else")
             else:
-                then_schema = schema.get("then")
-                if isinstance(then_schema, dict):
-                    _validate_schema_node(value, then_schema, context, root_schema)
+                branch = schema.get("then")
+            if isinstance(branch, dict):
+                _validate_schema_node(value, branch, context, root_schema)
         for key in schema.get("required", []):
             if key not in value:
                 raise ContractError(
@@ -2597,7 +2611,11 @@ def _sarif_result(
 
 
 def build_sarif(
-    manifest: dict[str, Any], findings: dict[str, Any], source_root: Path | None = None
+    manifest: dict[str, Any],
+    findings: dict[str, Any],
+    source_root: Path | None = None,
+    *,
+    coverage_mode: str | None = None,
 ) -> dict[str, Any]:
     scan = manifest["scan"]
     target = scan["target"]
@@ -2618,21 +2636,27 @@ def build_sarif(
                 ],
             }
         },
-        "automationDetails": {"id": scan["id"]},
         "results": [
             _sarif_result(finding, rule_index[finding["ruleId"]], line_hash_cache)
             for finding in ordered_findings
         ],
         "properties": {
             "codexSecuritySchemaVersion": manifest["schemaVersion"],
+            # upload-sarif sets the workflow category only when automationDetails is absent.
+            "codexSecurityScanId": scan["id"],
             "codexSecurityTargetKind": target["kind"],
         },
     }
-    if target["kind"] == "git_revision" and target.get("remote") and target.get("revision"):
+    revision = None
+    if target["kind"] == "git_revision":
+        revision = target.get("revision")
+    elif target["kind"] == "git_diff" and coverage_mode in ("commit", "branch_diff"):
+        revision = target.get("headRevision")
+    if target.get("remote") and isinstance(revision, str) and revision:
         run["versionControlProvenance"] = [
             {
                 "repositoryUri": target["remote"],
-                "revisionId": target["revision"],
+                "revisionId": revision,
             }
         ]
     return {
@@ -2779,7 +2803,7 @@ def build_sarif_projection(
         if not source_root_is_directory:
             raise ContractError("source root: expected an existing directory")
     manifest, findings, coverage, _ = _read_sealed_scan(scan_dir, schema_dir, "SARIF projection")
-    sarif = build_sarif(manifest, findings, source_root)
+    sarif = build_sarif(manifest, findings, source_root, coverage_mode=coverage["mode"])
     execution_successful = manifest["scan"]["status"] == "completed"
     messages = [item["reason"] for item in coverage["deferred"]]
     for warning in manifest["scan"].get("warnings", []):
@@ -3132,8 +3156,7 @@ def _prepare_scan_finalization(
 
     if manifest.get("schemaVersion") != SCHEMA_VERSION:
         raise ContractError(f"manifest.schemaVersion: expected {SCHEMA_VERSION}")
-    if scan.get("status") not in {"completed", "failed", "canceled", "interrupted"}:
-        raise ContractError("manifest.scan.status: expected a terminal scan outcome before sealing")
+    _require_terminal_status(scan, "a terminal scan outcome before sealing")
     if (
         expected_coverage_mode is not None
         and completion_binding is not None

@@ -27,6 +27,8 @@ test("checks the formatting of tracked Markdown across the repository, including
       "README.md",
       "CONTRIBUTING.md",
       "CODE_OF_CONDUCT.md",
+      "SECURITY.md",
+      "examples/README.md",
       "docs/nested/guide.md",
       "github-action/README.md",
       "docker/README.md",
