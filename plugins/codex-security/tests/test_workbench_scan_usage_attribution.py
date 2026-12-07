@@ -1098,6 +1098,70 @@ def test_legacy_counter_only_credits_usage_beyond_earlier_receipts(
     }
 
 
+@pytest.mark.parametrize("first_counter", [0, 70, 100])
+@pytest.mark.parametrize(
+    "third", ["none", "restart-before", "restart-after", "reconnect", "native"]
+)
+def test_late_receipt_reconciles_only_later_counters_before_a_restart(
+    tmp_path: Path, workbench_api, first_counter: int, third: str
+) -> None:
+    reader = sys.modules["workbench_scan_usage"]
+    start = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+    events = [_event(start, "turn_context", {"turn_id": "first", "model": "native"})]
+    if first_counter:
+        events.append(_token_event(start, first_counter, 0, cached_input_tokens=30))
+    events.extend(
+        [
+            _event(start, "turn_context", {"turn_id": "second", "model": "legacy"}),
+            _token_event(start, 150, 0, cached_input_tokens=45),
+        ]
+    )
+    if third == "reconnect":
+        events.append(_event(start, "session_meta", {"id": "parent"}))
+    elif third != "none":
+        events.append(_event(start, "turn_context", {"turn_id": "third", "model": "later"}))
+    if third == "native":
+        events.append(
+            _receipt(
+                start,
+                "later",
+                _tokens(20, cached_input_tokens=5, cache_write_input_tokens=0),
+                turn_id="third",
+                model="later",
+            )
+        )
+    restarted = _token_event(start, 20, 0, cached_input_tokens=5)
+    if third in ("restart-before", "reconnect"):
+        events.append(restarted)
+    events.append(
+        _receipt(
+            start,
+            "late",
+            _tokens(100, cached_input_tokens=30, cache_write_input_tokens=0),
+            turn_id="first",
+            model="native",
+        )
+    )
+    if third == "restart-after":
+        events.append(restarted)
+    models = {}
+    measurement = reader._read_rollout_usage(
+        reader.RolloutSession("parent", None, _rollout(tmp_path, "parent", events)),
+        started_at=start,
+        completed_at=None,
+        model_usage=models,
+    )
+    assert measurement.tokens == (_counts(170, 50, 0) if third != "none" else _counts(150, 45, 0))
+    assert measurement.warnings == (
+        {"token_counter_regressed"} if third not in ("none", "native") else set()
+    )
+    assert models == {
+        "native": _counts(100, 30, 0),
+        "legacy": _counts(70, 20, 0) if third == "reconnect" else _counts(50, 15, 0),
+        **({"later": _counts(20, 5, 0)} if third not in ("none", "reconnect") else {}),
+    }
+
+
 def test_exact_receipts_replace_overlapping_legacy_counter(tmp_path: Path, workbench_api) -> None:
     reader = sys.modules["workbench_scan_usage"]
     start = datetime.fromisoformat("2026-01-01T00:00:00+00:00")

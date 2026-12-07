@@ -1294,7 +1294,10 @@ def _read_rollout_usage(
     result = RolloutUsage(_empty_token_usage(), set(), None, {})
     total = result.tokens
     counter_total = _empty_token_usage()
-    counters_with_receipts = _empty_token_usage()
+    # Collect each turn's receipts minus counter deltas in turn order. Receipts
+    # can arrive after counters from later turns, even across a restart.
+    turn_balances: dict[str | None, dict[str, int]] = {}
+    before_restart: dict[str | None, dict[str | None, dict[str, int]]] = {}
     receipts_at_boundary = _empty_token_usage()
     warnings = result.warnings
     previous = _empty_token_usage()
@@ -1327,6 +1330,37 @@ def _read_rollout_usage(
     response_baseline_tokens = 0
     response_counter_baseline: tuple[int, datetime] | None = None
     response_counter_records: dict[str, _ResponseCounterRecord] = {}
+
+    def legacy_parts(*, final: bool):
+        # Settle receipts against later counters in turn order, regardless of arrival order.
+        unmatched = _empty_token_usage()
+        for turn, balance in turn_balances.items():
+            if turn in exact_turns:
+                if turn in before_restart:
+                    unmatched = _empty_token_usage()
+                for key in TOKEN_FIELDS.values():
+                    unmatched[key] = max(0, unmatched[key] + balance[key])
+                continue
+            parts = legacy_by_turn.get(turn, {})
+            for model, part in before_restart.get(turn, parts).items():
+                if unmatched["inputTokens"] or unmatched["outputTokens"]:
+                    part = part.copy()
+                    for key in TOKEN_FIELDS.values():
+                        overlap = min(part[key], unmatched[key])
+                        unmatched[key] -= overlap
+                        part[key] -= overlap
+                    part["totalTokens"] = part["inputTokens"] + part["outputTokens"]
+                    if _uncached_input(part) < 0:
+                        if final:
+                            warnings.add("token_breakdown_unavailable")
+                        part["cachedInputTokens"] = part["cacheWriteInputTokens"] = 0
+                    part["reasoningOutputTokens"] = min(
+                        part["reasoningOutputTokens"], part["outputTokens"]
+                    )
+                yield model, part
+            if turn in before_restart:
+                unmatched = _empty_token_usage()
+                yield from parts.items()
 
     def record_receipt_counter(
         response_id: str, tokens: int, cumulative: int, timestamp: datetime, kind: str
@@ -1457,6 +1491,7 @@ def _read_rollout_usage(
                     receipts_at_boundary = total.copy()
                 current_turn_id = turn_id if isinstance(turn_id, str) else None
                 turn_models[current_turn_id] = current_model
+                turn_balances.setdefault(current_turn_id, _empty_token_usage())
             if not boundary_reached:
                 if _is_owned_task_start(session.thread_id, event, payload):
                     task_started_at = _timestamp(event.get("timestamp"))
@@ -1502,6 +1537,7 @@ def _read_rollout_usage(
                     receipts_at_boundary = total.copy()
                 current_turn_id = turn_id if isinstance(turn_id, str) else None
                 turn_models[current_turn_id] = current_model
+                turn_balances.setdefault(current_turn_id, _empty_token_usage())
                 if owner_turn_id is not None and current_turn_id != owner_turn_id:
                     continue
                 if not isinstance(current_turn_id, str) or not current_turn_id or timestamp is None:
@@ -1612,6 +1648,9 @@ def _read_rollout_usage(
                         # This receipt identifies preceding counters with no turn context.
                         if None in legacy_by_turn:
                             legacy_by_turn[current_turn_id] = legacy_by_turn.pop(None)
+                            turn_balances[current_turn_id] = turn_balances.pop(None)
+                            if None in before_restart:
+                                before_restart[current_turn_id] = before_restart.pop(None)
                         if None in ambiguous_legacy_turns:
                             ambiguous_legacy_turns.remove(None)
                             ambiguous_legacy_turns.add(current_turn_id)
@@ -1624,9 +1663,12 @@ def _read_rollout_usage(
                 response_ids.add(response_id)
                 if accepted_response_ids is not None:
                     accepted_response_ids.add(response_id)
-                # A delayed receipt replaces only its own turn's provisional counters.
-                for provisional in legacy_by_turn.pop(receipt_turn_id, {}).values():
-                    _add_token_usage(counters_with_receipts, provisional)
+                legacy_by_turn.pop(receipt_turn_id, None)
+                _add_token_usage(
+                    turn_balances.setdefault(receipt_turn_id, _empty_token_usage()), usage
+                )
+                if receipt_turn_id != current_turn_id:
+                    _add_token_usage(receipts_at_boundary, usage)
                 exact_turns.add(receipt_turn_id)
                 if completed_turn_id is not None and receipt_turn_id == completed_turn_id:
                     completed_turn_measured = True
@@ -1651,9 +1693,8 @@ def _read_rollout_usage(
                     # Matching thread totals account for turns left open or failed before resume.
                     cumulative = _usage_counts(payload.get("thread_token_usage"))
                     measured = total.copy()
-                    for parts in legacy_by_turn.values():
-                        for part in parts.values():
-                            _add_token_usage(measured, part)
+                    for _, part in legacy_parts(final=False):
+                        _add_token_usage(measured, part)
                     if cumulative is not None and all(
                         cumulative[key] == measured[key] for key in TOKEN_FIELDS.values()
                     ):
@@ -1688,7 +1729,11 @@ def _read_rollout_usage(
             reset = snapshot["totalTokens"] < previous["totalTokens"]
             if reset and (after_compaction or previous_counter_turn != current_turn_id):
                 # The restarted counter can overlap only receipts since the boundary.
-                counters_with_receipts = receipts_at_boundary.copy()
+                if current_turn_id not in before_restart:
+                    before_restart[current_turn_id] = legacy_by_turn.pop(current_turn_id, {})
+                turn_balances[current_turn_id] = {
+                    key: total[key] - receipts_at_boundary[key] for key in TOKEN_FIELDS.values()
+                }
             if reset and after_compaction:
                 previous = _empty_token_usage()
                 previous_cache_writes_reported = True
@@ -1774,17 +1819,11 @@ def _read_rollout_usage(
                 if legacy
                 else None
             )
+            balance = turn_balances.setdefault(current_turn_id, _empty_token_usage())
             if delta["totalTokens"] <= 0 and not refines_classification:
                 continue
-            # A later cumulative counter can include exact receipts that never
-            # had a counter of their own. Only credit the rest to this turn.
-            if legacy and exact_turns:
-                for key in TOKEN_FIELDS.values():
-                    overlap = min(delta[key], max(0, total[key] - counters_with_receipts[key]))
-                    counters_with_receipts[key] += overlap
-                    counter_total[key] += overlap
-                    delta[key] -= overlap
-                delta["totalTokens"] = delta["inputTokens"] + delta["outputTokens"]
+            for key in TOKEN_FIELDS.values():
+                balance[key] -= delta[key]
             cache_write_capacity = delta["inputTokens"]
             previous_parts = []
             if refines_classification and part is not None:
@@ -1838,13 +1877,10 @@ def _read_rollout_usage(
             _add_token_usage(counter_total, delta)
             if part is not None:
                 _add_token_usage(part, delta)
-            else:
-                _add_token_usage(counters_with_receipts, delta)
 
-    for parts in legacy_by_turn.values():
-        for model, part in parts.items():
-            _add_token_usage(total, part)
-            _add_token_usage(local_models.setdefault(model, _empty_token_usage()), part)
+    for model, part in legacy_parts(final=True):
+        _add_token_usage(total, part)
+        _add_token_usage(local_models.setdefault(model, _empty_token_usage()), part)
     if ambiguous_legacy_turns - exact_turns:
         warnings.add("token_breakdown_unavailable")
     reconcile_receipt_counters()
