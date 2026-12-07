@@ -177,14 +177,19 @@ test("a throwing diagnostic sink leaves both quiet and reporting engines' outcom
   }
 });
 
-test("completion requires this scan ID and this scan's manifest path", async () => {
+test("rejects invalid engine output and identifies silent exit failures", async () => {
   const request = await fixture();
-  for (const mode of ["wrong-id", "wrong-path"]) {
+  const invalid = "Deep Scan engine returned an invalid completion.";
+  const foreign = "Deep Scan engine returned results for a different scan.";
+  for (const [mode, message] of [
+    ["wrong-id", foreign],
+    ["wrong-path", foreign],
+    ["invalid-json", invalid],
+    ["null-result", invalid],
+    ["silent-failure", "Deep Scan engine exited with code 7."],
+  ] as const) {
     const options = await request(mode, { ENGINE_MODE: mode });
-    await assert.rejects(
-      Array.fromAsync(runDeepScan(options)),
-      /different scan/,
-    );
+    await assert.rejects(Array.fromAsync(runDeepScan(options)), { message });
   }
 });
 
@@ -202,14 +207,6 @@ test("a child that rejects the pending request retains its startup diagnostic", 
     ),
     { message: "engine startup failure" },
   );
-});
-
-test("a silent child failure identifies its exit code", async () => {
-  const request = await fixture();
-  const options = await request("scan", { ENGINE_MODE: "silent-failure" });
-  await assert.rejects(Array.fromAsync(runDeepScan(options)), {
-    message: "Deep Scan engine exited with code 7.",
-  });
 });
 
 test("cancellation delivers EOF and waits for the child to finish cleanup", async () => {

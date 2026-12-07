@@ -15,6 +15,7 @@ import {
   type JsonValue,
 } from "./config.js";
 import { isRecord } from "./record.js";
+import { parseJson } from "./value.js";
 import {
   executablePathForSpawn,
   isDisconnectedChildStdin,
@@ -420,10 +421,14 @@ export async function* runDeepScan(
     options.signal,
     options.onDiagnostic,
   );
-  const completed = JSON.parse(output);
+  const completed = parseJson(() => output);
+  if (!isRecord(completed))
+    throw new CodexSecurityError(
+      "Deep Scan engine returned an invalid completion.",
+    );
   if (
-    completed.scanId !== options.scanId ||
-    completed.manifestPath !== join(options.scanDir, "scan-manifest.json")
+    completed["scanId"] !== options.scanId ||
+    completed["manifestPath"] !== join(options.scanDir, "scan-manifest.json")
   ) {
     throw new CodexSecurityError(
       "Deep Scan engine returned results for a different scan.",

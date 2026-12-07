@@ -64,11 +64,9 @@ export async function observeDeepRoute(
       capture({ route: "direct", codex, cwd, prompt, repository });
     },
   });
-  try {
-    await client.run(caller.repo, { mode: "deep", ...options });
-  } catch (error) {
-    if (error !== stop) throw error;
-  }
+  await expect(
+    client.run(caller.repo, { mode: "deep", ...options }),
+  ).rejects.toBe(stop);
   expect(invocations).toHaveLength(1);
   return invocations[0]!;
 }
