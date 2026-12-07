@@ -62,6 +62,10 @@ test.each([
     "https://www.example.org/?q=&copy;_end_",
     String.raw`[https\://www\.example.org/?q=&amp;copy;\_end\_](<https://www.example.org/?q=&amp;copy;_end_>)`,
   ],
+  [
+    "(https://example.org/a_b?literal=&copy;).",
+    String.raw`([https\://example.org/a\_b?literal=&amp;copy;](<https://example.org/a_b?literal=&amp;copy;>)).`,
+  ],
   ["sec__team@example.org", "<sec__team@example.org>"],
   [
     '"https://example.org/_tail_","_next_"',
