@@ -18,7 +18,9 @@ describe("scan approval policy", () => {
   ])("reports the fallback when a scan would ignore %p", (approval_policy) => {
     const warn = mock();
     expect(scanApprovalPolicy({ approval_policy }, warn)).toBe("on-request");
-    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining(JSON.stringify(approval_policy)),
+    );
   });
 
   test.each([undefined, null])(

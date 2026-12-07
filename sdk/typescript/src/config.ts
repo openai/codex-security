@@ -328,7 +328,7 @@ export function scanApprovalPolicy(
         ? "the effective configuration"
         : `the selected profile ${JSON.stringify(config["profile"])}`;
     onWarning(
-      `Ignoring approval_policy in ${location}. Scans use on-request unless you select never.`,
+      `Ignoring approval_policy=${JSON.stringify(configured)} in ${location}. Scans use on-request unless you select never.`,
     );
   }
   return "on-request";
