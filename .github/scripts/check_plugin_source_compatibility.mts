@@ -47,20 +47,24 @@ function* hardWrappedLines(content: string): Generator<number> {
   const lines = content.split(
     /\r\n|[\n\r\v\f\u001c-\u001e\u0085\u2028\u2029]/u,
   );
-  let inFence = false;
+  let fence: string | undefined;
   let inFrontmatter = content.startsWith("---\n");
   for (let index = 0; index < lines.length - 1; index++) {
     const line = lines[index]!;
     const stripped = line.trim();
-    if (stripped.startsWith("```") || stripped.startsWith("~~~")) {
-      inFence = !inFence;
+    if (inFrontmatter) {
+      if (index > 0 && line.trimEnd() === "---") inFrontmatter = false;
       continue;
     }
-    if (index > 0 && inFrontmatter && stripped === "---") {
-      inFrontmatter = false;
+    const marker = /^(?:`{3,}(?=[^`]*$)|~{3,})/u.exec(stripped)?.[0];
+    if (fence) {
+      if (marker?.startsWith(fence) && marker === stripped) fence = undefined;
       continue;
     }
-    if (inFence || inFrontmatter) continue;
+    if (marker) {
+      fence = marker;
+      continue;
+    }
     const followingLine = lines[index + 1]!;
     if (!/[A-Za-z0-9]$/u.test(stripped)) continue;
     if (!/^[A-Za-z0-9`(]/u.test(followingLine.trimStart())) continue;

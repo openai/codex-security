@@ -44,18 +44,21 @@ function runChecker(...args: string[]) {
 
 test("reports every tracked violation in order after closed CRLF front matter and fences", (t) => {
   const root = fixture(t, {
+    "inline.md":
+      "```inline span```\n- Example:\n\n    ```text\n  Wrapped\n  code\n  ```\n\nProse continues\nhere.",
     "plain.md": "Prose continues\nhere.",
     "oversized.py": "é".repeat(75_000) + "x",
     "nested/pnpm-lock.yaml": "x".repeat(2_000_001),
     "notes.MD":
-      "---\r\ntitle: Example\r\n---\r\n```md\r\ncode\r\n```\r\nProse continues\r\n`here`.\r\n",
+      "---\r\ntitle: |\r\n  ~~~\r\n---\r\n```md\r\ncode\r\n````\r\nProse continues\r\n`here`.\r\n",
   });
   const result = runChecker("--plugin-root", root);
   assert.equal(result.status, 1);
   assert.equal(result.stdout, "");
   assert.deepEqual(result.stderr.split("\n"), [
+    "inline.md:9: prose is hard-wrapped mid-sentence; use a natural Markdown line",
     "nested/pnpm-lock.yaml: file is 2000001 bytes; maximum is 2000000 bytes",
-    "notes.MD:7: prose is hard-wrapped mid-sentence; use a natural Markdown line",
+    "notes.MD:8: prose is hard-wrapped mid-sentence; use a natural Markdown line",
     "oversized.py: file is 150001 bytes; maximum is 150000 bytes",
     "plain.md:1: prose is hard-wrapped mid-sentence; use a natural Markdown line",
     "",
@@ -68,7 +71,7 @@ test("accepts tracked Markdown blocks and natural breaks, ignoring untracked pro
     "README.md": [
       "---\r\ntitle: Example\r\nsubtitle: Example\r\n---",
       "Prose\n```md\nWrapped\ncode\n```",
-      "~~~md\nWrapped\ncode\n~~~",
+      "~~~~md\n~~~\nWrapped\ncode\n```\nWrapped\ncode\n~~~~info\nWrapped\ncode\n~~~~",
       "# Heading\nText.\n> Quote\nText.\n| Table\nText.\n::directive\nText.",
       "List\n1. first\n2) second",
       "<!-- comment\ncontinues -->\n<div>\nContent.</div>",
