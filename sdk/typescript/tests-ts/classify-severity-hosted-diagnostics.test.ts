@@ -1,10 +1,9 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { PassThrough } from "node:stream";
+import { protocolHost } from "./support/protocol-host.js";
 import { runCommand } from "./support/shell.js";
 import { createSeverityDiagnostics } from "../src/classify-severity-diagnostics.js";
 import { runHostRecordsProtocol } from "../src/host-records-protocol.js";
-import type { HostDiagnosticBatch } from "../src/host-protocol.js";
 
 const timestamp = 1_700_000_000_000;
 const original = (code: string, ordinal?: number) =>
@@ -18,40 +17,21 @@ const original = (code: string, ordinal?: number) =>
 test.each([false, true])(
   "uses only existing review and terminal writes (diagnostics enabled: %s)",
   async (enabled) => {
-    const input = new PassThrough();
+    using host = protocolHost(({ id }, send) =>
+      send({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32000, message: "Review failed" },
+      }),
+    );
     const diagnostics = enabled
       ? createSeverityDiagnostics(() => timestamp)
       : undefined;
-    const frames: {
-      id: string;
-      method?: string;
-      result?: unknown;
-      cliDiagnostics?: HostDiagnosticBatch;
-    }[] = [];
+    const frames = host.messages;
     const run = runHostRecordsProtocol(
       "classify-severity",
-      input,
-      {
-        write(line) {
-          const frame = JSON.parse(
-            typeof line === "string"
-              ? line
-              : Buffer.from(line).toString("utf8"),
-          );
-          frames.push(frame);
-          if (frame.method === "review.run")
-            queueMicrotask(() =>
-              input.write(
-                JSON.stringify({
-                  jsonrpc: "2.0",
-                  id: frame.id,
-                  error: { code: -32000, message: "Review failed" },
-                }) + "\n",
-              ),
-            );
-          return true;
-        },
-      },
+      host.stream,
+      { write: (line) => host.output.write(line) },
       { diagnostics, classificationRuns: 1 },
     );
     const findingJson = JSON.stringify({
@@ -59,34 +39,40 @@ test.each([false, true])(
       title: "Example report",
       summary: "Example summary",
     });
-    input.write(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: "run-one",
-        method: "run",
-        params: {
-          version: 1,
-          model: "synthetic-model",
-          effort: "high",
-          records: [
-            {
-              id: "one",
-              revision: 1,
-              findingJson,
-              inputSha256: createHash("sha256")
-                .update(findingJson)
-                .digest("hex"),
-            },
-          ],
-        },
-      }) + "\n",
-    );
+    host.send({
+      jsonrpc: "2.0",
+      id: "run-one",
+      method: "run",
+      params: {
+        version: 1,
+        model: "synthetic-model",
+        effort: "high",
+        records: [
+          {
+            id: "one",
+            revision: 1,
+            findingJson,
+            inputSha256: createHash("sha256").update(findingJson).digest("hex"),
+          },
+        ],
+      },
+    });
     expect(await run).toBe(1);
     expect(frames.map((frame) => frame.method)).toEqual([
       "review.run",
       undefined,
     ]);
-    expect(frames[1]?.id).toBe("run-one");
+    expect(frames[1]).toMatchObject({
+      id: "run-one",
+      result: {
+        status: "unresolved",
+        error: {
+          code: "review_failed",
+          recordId: "one",
+          message: "Review failed",
+        },
+      },
+    });
     expect(frames.map((frame) => frame.cliDiagnostics)).toEqual(
       enabled
         ? [

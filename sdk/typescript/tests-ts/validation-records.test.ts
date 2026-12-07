@@ -1,5 +1,5 @@
 import { expect, mock, test } from "bun:test";
-import { PassThrough } from "node:stream";
+import { protocolHost } from "./support/protocol-host.js";
 import { standaloneValidationPrompt } from "../src/standalone-validation-prompt.js";
 import { bundledPluginRoot } from "../src/runtime.js";
 import { main } from "../src/cli.js";
@@ -83,39 +83,34 @@ test("aborts a stuck host review and passes cancellation to the host", async () 
 test.each([undefined, "", "\t", " synthetic-effort "])(
   "validate --records sends effort %p and source context to one host review",
   async (effort) => {
-    const stdin = new PassThrough();
-    const send = (message: unknown) =>
-      stdin.write(JSON.stringify(message) + "\n");
-    const reviews: ValidationReviewRequest[] = [];
-    const replies: unknown[] = [];
-    const stdout = new PassThrough();
-    stdout.on("data", (chunk: Buffer) => {
-      const message = JSON.parse(chunk.toString());
-      if (message.method === "review.run") {
-        expect(message.id).toBe(message.params.requestId);
-        reviews.push(message.params);
-        queueMicrotask(() => send({ jsonrpc: "2.0", id: message.id, result }));
-      } else replies.push(message);
-    });
+    using host = protocolHost<ValidationReviewRequest>(({ id }, send) =>
+      send({ jsonrpc: "2.0", id, result }),
+    );
     const deps = dependencies();
-    deps.recordsInput = stdin;
+    deps.recordsInput = host.stream;
     deps.runCodex = mock(throwing("Local execution is forbidden"));
     const stderr = capture(true);
     const completion = main(
       ["validate", "--records=true"],
-      stdout,
+      host.output,
       stderr.stream,
       deps,
     );
-    send({
+    host.send({
       jsonrpc: "2.0",
       id: "validation",
       method: "run",
       params: { ...input, model: "example-model", effort },
     });
     expect(await completion).toBe(0);
-    expect(reviews).toHaveLength(1);
-    const review = reviews[0]!;
+    const { messages } = host;
+    expect(messages).toHaveLength(2);
+    const review = host.requests[0]!.params;
+    expect(messages[0]).toMatchObject({
+      jsonrpc: "2.0",
+      method: "review.run",
+      id: review.requestId,
+    });
     expect(review).toMatchObject({
       model: "example-model",
       effort:
@@ -132,16 +127,13 @@ test.each([undefined, "", "\t", " synthetic-effort "])(
       input.knowledgeBasePath,
     ])
       expect(review.prompt).toContain(JSON.stringify(value));
-    expect(replies).toEqual([
-      {
-        jsonrpc: "2.0",
-        id: "validation",
-        result: { status: "completed", result },
-      },
-    ]);
+    expect(messages[1]).toEqual({
+      jsonrpc: "2.0",
+      id: "validation",
+      result: { status: "completed", result },
+    });
     expect(deps.runCodex).not.toHaveBeenCalled();
     expect(stderr.text()).toBe("");
-    stdin.destroy();
   },
 );
 
