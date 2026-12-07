@@ -335,6 +335,7 @@ test('cleanup failure fails the job and appears in the summary and final error',
   assert.equal(result.outputs['report-status'], 'failed');
   assert.equal(result.outputs['sarif-upload-ready'], 'false');
   assert.match(result.logs, /::error::Scan completed\..*Runtime cleanup failed\./);
+  assert.ok(result.summary.includes('**Report:** failed'));
   assert.match(result.summary, /Runtime cleanup failed\.\*\*/);
 });
 

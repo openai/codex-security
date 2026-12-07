@@ -56,7 +56,8 @@ export function resultSummary(result: ScanResults, inputs: Inputs, target: Targe
     'Applicable root and nested SECURITY.md policy is discovered by the scanner.',
   ];
   const statusNotes: string[] = [];
-  if (result.reportStatus === 'partial') statusNotes.push('SARIF report is unavailable; scan results and other reports are still available.');
+  if (result.reportStatus === 'partial' || (result.paths.jsonPath && !result.paths.sarifPath))
+    statusNotes.push('SARIF report is unavailable; scan results and other reports are still available.');
   if (result.scanStatus !== 'completed') statusNotes.push('**Scan execution failed. Retained findings are shown below; absence of findings is inconclusive.**');
   const ready = result.reportStatus === 'ready';
   const footer = (ready ? 'Use the action outputs for full JSON and SARIF.' : 'Check the action outputs for available reports.') +

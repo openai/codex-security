@@ -1,6 +1,6 @@
 import * as core from '@actions/core';
 import { readFile, realpath } from 'node:fs/promises';
-import { parseInputs, scanArguments, type Inputs } from './inputs.ts';
+import { parseInputs, scanArguments } from './inputs.ts';
 import { resolveTarget, type EventContext, type Target } from './targets.ts';
 import { SUPPORTED_CLI_VERSION, setupRuntime, cleanupRuntime, runtimeEnvironment, scanCredentials, API_KEY_ENVIRONMENT_VARIABLES, type Runtime } from './runtime.ts';
 import { runProcess, safeLogLines } from './process.ts';
@@ -53,12 +53,11 @@ function heartbeat(label: string, started: number): NodeJS.Timeout {
 
 export async function runAction(actionRoot: string, overrides: Partial<Dependencies> = {}): Promise<void> {
   const deps = {setupRuntime, runProcess, cleanupRuntime, ...overrides};
-  let inputs: Inputs | undefined;
-  let target: Target | undefined;
+  let summaryEnabled: boolean | undefined;
   let runtime: Runtime | undefined;
   let tempRoot = '';
   let success = false;
-  let finalSummary: string | ((budget: number) => string) = '';
+  let finalSummary: string | ((budget: number, cleanupFailed: boolean) => string) = '';
   let finalTitle = 'Scan could not complete.';
   for (const name of OUTPUT_NAMES) core.setOutput(name, '');
   core.setOutput('scan-status', 'failed');
@@ -66,10 +65,11 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
   core.setOutput('report-status', 'failed');
   core.setOutput('sarif-upload-ready', 'false');
   try {
-    inputs = parseInputs(name => core.getInput(name, {trimWhitespace: false}), process.env.GITHUB_WORKSPACE ?? '');
+    const inputs = parseInputs(name => core.getInput(name, {trimWhitespace: false}), process.env.GITHUB_WORKSPACE ?? '');
+    summaryEnabled = inputs.summary;
     const credentials = scanCredentials(inputs.provider, process.env);
     const event = await context();
-    target = await resolveTarget(inputs, event);
+    const target = await resolveTarget(inputs, event);
     core.setOutput('scanned-sha', target.scannedSha);
     core.setOutput('analysis-ref', target.analysisRef);
     if (target.emptyDiff && !inputs.dryRun) {
@@ -171,7 +171,9 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
           ...result,
           findings: [...result.findings].sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity]),
         };
-        finalSummary = budget => resultSummary(displayResult, inputs!, target!, artifactUrl, budget);
+        finalSummary = (budget, cleanupFailed) => resultSummary(
+          cleanupFailed ? {...displayResult, reportStatus: 'failed'} : displayResult, inputs, target, artifactUrl, budget,
+        );
         if (inputs.annotations) emitAnnotations(displayResult);
         success = result.reportStatus !== 'failed' && result.scanStatus === 'completed' && result.policyStatus === 'passed';
         finalTitle = resultTitle(result, inputs);
@@ -194,11 +196,11 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
         core.setOutput('sarif-upload-ready', 'false');
       }
     }
-    if (inputs?.summary ?? (core.getInput('summary') !== 'false')) {
+    if (summaryEnabled ?? (core.getInput('summary') !== 'false')) {
       try {
         const header = `## Codex Security\n\n**${finalTitle}**\n\n`;
         const budget = STEP_SUMMARY_BYTES - Buffer.byteLength(header + cleanupNote);
-        const body = typeof finalSummary === 'string' ? finalSummary : finalSummary(budget);
+        const body = typeof finalSummary === 'string' ? finalSummary : finalSummary(budget, !!cleanupNote);
         await core.summary.addRaw(header + body + cleanupNote).write();
       } catch { core.warning('Could not write the job summary.'); }
     }

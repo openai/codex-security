@@ -98188,7 +98188,8 @@ function resultSummary(result, inputs, target, artifactUrl, maxBytes = STEP_SUMM
     "Applicable root and nested SECURITY.md policy is discovered by the scanner."
   ];
   const statusNotes = [];
-  if (result.reportStatus === "partial") statusNotes.push("SARIF report is unavailable; scan results and other reports are still available.");
+  if (result.reportStatus === "partial" || result.paths.jsonPath && !result.paths.sarifPath)
+    statusNotes.push("SARIF report is unavailable; scan results and other reports are still available.");
   if (result.scanStatus !== "completed") statusNotes.push("**Scan execution failed. Retained findings are shown below; absence of findings is inconclusive.**");
   const ready = result.reportStatus === "ready";
   const footer = (ready ? "Use the action outputs for full JSON and SARIF." : "Check the action outputs for available reports.") + " Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.";
@@ -98315,8 +98316,7 @@ function heartbeat(label, started) {
 }
 async function runAction(actionRoot, overrides = {}) {
   const deps = { setupRuntime, runProcess, cleanupRuntime, ...overrides };
-  let inputs;
-  let target;
+  let summaryEnabled;
   let runtime;
   let tempRoot = "";
   let success = false;
@@ -98328,10 +98328,11 @@ async function runAction(actionRoot, overrides = {}) {
   setOutput("report-status", "failed");
   setOutput("sarif-upload-ready", "false");
   try {
-    inputs = parseInputs((name) => getInput(name, { trimWhitespace: false }), process.env.GITHUB_WORKSPACE ?? "");
+    const inputs = parseInputs((name) => getInput(name, { trimWhitespace: false }), process.env.GITHUB_WORKSPACE ?? "");
+    summaryEnabled = inputs.summary;
     const credentials = scanCredentials(inputs.provider, process.env);
     const event = await context5();
-    target = await resolveTarget(inputs, event);
+    const target = await resolveTarget(inputs, event);
     setOutput("scanned-sha", target.scannedSha);
     setOutput("analysis-ref", target.analysisRef);
     if (target.emptyDiff && !inputs.dryRun) {
@@ -98442,7 +98443,13 @@ async function runAction(actionRoot, overrides = {}) {
           ...result,
           findings: [...result.findings].sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity])
         };
-        finalSummary = (budget) => resultSummary(displayResult, inputs, target, artifactUrl, budget);
+        finalSummary = (budget, cleanupFailed) => resultSummary(
+          cleanupFailed ? { ...displayResult, reportStatus: "failed" } : displayResult,
+          inputs,
+          target,
+          artifactUrl,
+          budget
+        );
         if (inputs.annotations) emitAnnotations(displayResult);
         success = result.reportStatus !== "failed" && result.scanStatus === "completed" && result.policyStatus === "passed";
         finalTitle = resultTitle(result, inputs);
@@ -98466,7 +98473,7 @@ async function runAction(actionRoot, overrides = {}) {
         setOutput("sarif-upload-ready", "false");
       }
     }
-    if (inputs?.summary ?? getInput("summary") !== "false") {
+    if (summaryEnabled ?? getInput("summary") !== "false") {
       try {
         const header = `## Codex Security
 
@@ -98474,7 +98481,7 @@ async function runAction(actionRoot, overrides = {}) {
 
 `;
         const budget = STEP_SUMMARY_BYTES - Buffer.byteLength(header + cleanupNote);
-        const body2 = typeof finalSummary === "string" ? finalSummary : finalSummary(budget);
+        const body2 = typeof finalSummary === "string" ? finalSummary : finalSummary(budget, !!cleanupNote);
         await summary.addRaw(header + body2 + cleanupNote).write();
       } catch {
         warning("Could not write the job summary.");
