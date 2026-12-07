@@ -304,11 +304,14 @@ class SavedCoverageProjection:
 
     def retained_record(self, coverage, field, item, canonical_record):
         item = canonical_record(field, item)
+        worker_attempt = _coverage_worker_attempt(item.get("provenance"))
         if field == "surfaces":
             # Canonical IDs can change while source content and ownership stay the same.
             item = {key: value for key, value in item.items() if key != "id"}
         for record in _coverage_rows(coverage, field):
             if not isinstance(record, dict):
+                continue
+            if _coverage_worker_attempt(record.get("provenance")) != worker_attempt:
                 continue
             original = dict(canonical_record(field, record))
             if "id" not in item:

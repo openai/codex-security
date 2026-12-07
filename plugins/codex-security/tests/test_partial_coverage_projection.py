@@ -153,24 +153,24 @@ def test_parent_candidate_outcome_compares_headless_worker_chronology(
     assert ("needs_follow_up" in dispositions) is needs_follow_up
 
 
-@pytest.mark.parametrize(
-    ("provenance_attempt", "expected_surface"),
-    [(1, "saved-surface"), (True, "source-surface"), (1.0, "source-surface")],
-    ids=["integer", "boolean", "float"],
-)
+@pytest.mark.parametrize("has_source", [False, True])
+@pytest.mark.parametrize("provenance_attempt", [1, True, 1.0], ids=["integer", "boolean", "float"])
 def test_recovery_links_deferred_to_saved_surface_only_for_integer_attempt(
-    publication_scan, stopped_coverage, provenance_attempt, expected_surface
+    publication_scan, stopped_coverage, provenance_attempt, has_source
 ):
     scan = publication_scan()
     result = scan.add_worker()
     worker_id = result.parent.name
-    deferred = pending_review("pending", "Verify saved boundary.", "source-surface")
-    # The worker has no surface row of its own. Only the saved parent can link it.
-    draft = scan.worker_draft(completeness="partial", surfaces=[], deferred=[deferred])
-    write_result_draft(result, draft, mtime_ns=300)
-    surface = projected_row(
-        worker_id, review_surface("source-surface", "Saved boundary"), "surface-1"
+    source = review_surface("source-surface", "Saved boundary")
+    deferred = pending_review("pending", "Verify saved boundary.", source["id"])
+    draft = scan.worker_draft(
+        completeness="partial", surfaces=[source] if has_source else [], deferred=[deferred]
     )
+    write_result_draft(result, draft, mtime_ns=300)
+    surface = projected_row(worker_id, source, "surface-1")
+    expected_surface = surface["id"] if has_source else source["id"]
+    if type(provenance_attempt) is int:
+        expected_surface = "saved-surface"
     surface["provenance"]["attempt"] = provenance_attempt
     surface["id"] = "saved-surface"
     parent_coverage(
