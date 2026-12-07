@@ -8,6 +8,8 @@ for await (const line of createInterface({ input: process.stdin })) {
   const request = JSON.parse(line);
   requests.push(request);
   if (request.method === "initialize") {
+    // Ignore unsolicited replies before the upload is in flight.
+    send({ id: 2, result: { threadId: "unsolicited" } });
     send({ id: request.id, result: {} });
   } else if (request.method === "feedback/upload") {
     const attachments = await Promise.all(
@@ -23,6 +25,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     );
     // A server request can reuse an outstanding client request's ID.
     send({ method: "uploading", id: request.id, params: {} });
+    send({ id: 1, error: { message: "stale initialize reply" } });
     if (process.env.FEEDBACK_REPLY === "exit") process.exit(1);
     if (process.env.FEEDBACK_REPLY) console.log(process.env.FEEDBACK_REPLY);
   }

@@ -203,12 +203,15 @@ test.each([
     "Upload failed",
     diagnostic,
   ],
-  [
-    "missing ID",
-    '{"id":2,"result":{}}',
-    "Codex did not return a feedback ID.",
-    diagnostic,
-  ],
+  ...[undefined, 42, " "].map(
+    (threadId) =>
+      [
+        `invalid feedback ID ${JSON.stringify(threadId)}`,
+        JSON.stringify({ id: 2, result: { threadId } }),
+        "Codex did not return a feedback ID.",
+        diagnostic,
+      ] as const,
+  ),
   ["malformed JSON", "not-json", expect.stringContaining("JSON"), diagnostic],
   ["early exit", "exit", "Codex exited before feedback was uploaded.", ""],
   ["exit with diagnostic", "exit", diagnostic, diagnostic],

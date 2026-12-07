@@ -23,26 +23,22 @@ function classify(
   return classifySeverityRecords(input, { reviewRunner: { run } });
 }
 
+function canonicalRecord(id: "canonical-one" | "canonical-two", revision = 7) {
+  const findingJson = `{"findingId":"${id}","title":"Accès non autorisé","summary":"A missing authorization check exposes a private record.","severity":{"level":"low"},"evidence":{"number":9007199254740993}}`;
+  return { id, revision, findingJson, inputSha256: hash(findingJson) };
+}
+
 function input(effort = "high"): ClassifySeverityRecordsInput & {
   rubric: NonNullable<ClassifySeverityRecordsInput["rubric"]>;
 } {
   const markdown =
     "# Severity\nHigh: unauthorized access to private records.\n";
-  const findingJson =
-    '{"findingId":"canonical-one","title":"Accès non autorisé","summary":"A missing authorization check exposes a private record.","severity":{"level":"low"},"evidence":{"number":9007199254740993}}';
   return {
     version: 1,
     rubric: { revision: 4, markdown, sha256: hash(markdown) },
     model: "synthetic-model",
     effort,
-    records: [
-      {
-        id: "canonical-one",
-        revision: 7,
-        findingJson,
-        inputSha256: hash(findingJson),
-      },
-    ],
+    records: [canonicalRecord("canonical-one")],
   };
 }
 function answer(request: SeverityClassificationReviewRequest) {
@@ -144,15 +140,7 @@ test.each([
   "host-failure",
 ])("does not return persistable partial results after %s", async (scenario) => {
   const data = input();
-  const report = JSON.parse(data.records[0]!.findingJson);
-  report.findingId = "canonical-two";
-  const findingJson = JSON.stringify(report);
-  data.records.push({
-    id: report.findingId,
-    revision: 8,
-    findingJson,
-    inputSha256: hash(findingJson),
-  });
+  data.records.push(canonicalRecord("canonical-two", 8));
   let calls = 0;
   const result = await classify(data, async (request) => {
     calls++;
@@ -198,16 +186,8 @@ test("exclusion is distinct from low severity", async () => {
 test("a tenth review breaks the majority and returns the first matching rationale for each record", async () => {
   const data = input();
   const record = data.records[0]!;
-  const findingJson = record.findingJson.replace(
-    "canonical-one",
-    "canonical-two",
-  );
-  data.records.push({
-    ...record,
-    id: "canonical-two",
-    findingJson,
-    inputSha256: hash(findingJson),
-  });
+  const second = canonicalRecord("canonical-two");
+  data.records.push(second);
   let turn = 0;
   const result = await classifySeverityRecords(data, {
     classificationRuns: 10,
@@ -237,8 +217,8 @@ test("a tenth review breaks the majority and returns the first matching rational
         rationale: "Review 6",
       },
       {
-        id: "canonical-two",
-        inputSha256: hash(findingJson),
+        id: second.id,
+        inputSha256: second.inputSha256,
         level: "low",
         rationale: "Review 15",
       },
@@ -252,16 +232,8 @@ test("snapshots mutable caller input before the first host request", async () =>
   const digest = data.rubric.sha256;
   const { model, effort } = data;
   const markdown = data.rubric.markdown;
-  const findingJson = first.findingJson.replace(
-    "canonical-one",
-    "canonical-two",
-  );
-  const second = {
-    ...first,
-    id: "canonical-two",
-    findingJson,
-    inputSha256: hash(findingJson),
-  };
+  const second = canonicalRecord("canonical-two");
+  const { findingJson } = second;
   data.records.push(second);
   const result = await classify(data, async (request) => {
     const next = answer(request);
