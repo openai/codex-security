@@ -1,5 +1,5 @@
 import { isUtf8 } from "node:buffer";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, lstatSync, statSync } from "node:fs";
 import { readFile, realpath } from "node:fs/promises";
 import {
   basename,
@@ -36,7 +36,7 @@ import {
   type ResolvedScanSettings,
   type ScanSettings,
 } from "./scan-settings.js";
-import { DiffTarget, type ScanTarget } from "./targets.js";
+import { DiffTarget, pathAncestors, type ScanTarget } from "./targets.js";
 
 const validateProjectConfig = new Ajv({
   allErrors: true,
@@ -275,15 +275,18 @@ function outputPath(value: string, directory: string): AbsolutePath {
   if (parent < 0) return requested;
   const prefix = parts.slice(0, parent + 1).join(sep);
   try {
-    // Keep a redirected traversal intact for output validation.
-    const selected = statSync(prefix, { bigint: true, throwIfNoEntry: false });
-    if (selected !== undefined) {
-      const lexical = statSync(resolve(prefix), {
+    // Keep redirected traversals and blocking entries visible to output validation.
+    for (const ancestor of pathAncestors(prefix)) {
+      const selected = lstatSync(ancestor, {
         bigint: true,
         throwIfNoEntry: false,
       });
-      if (selected.dev !== lexical?.dev || selected.ino !== lexical.ino)
+      if (!selected) continue;
+      if (!selected.isDirectory()) return requested;
+      const lexical = statSync(resolve(ancestor), { bigint: true });
+      if (selected.dev !== lexical.dev || selected.ino !== lexical.ino)
         return requested;
+      break;
     }
   } catch {
     return requested;
