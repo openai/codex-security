@@ -44,7 +44,9 @@ def read_template(path: Path) -> tuple[list[str], dict[str, str]]:
     """
     try:
         with path.open(encoding="utf-8-sig", newline="") as source:
-            rows = (row for row in csv.reader(source, strict=True) if row)
+            rows = (
+                row for row in csv.reader(source, strict=True) if any(cell.strip() for cell in row)
+            )
             headers = next(rows, [])
             values = next(rows, [])
             if len(headers) != len(values) or next(rows, None) is not None:

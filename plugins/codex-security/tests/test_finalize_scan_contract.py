@@ -235,6 +235,8 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
             writer = csv.DictWriter(file, fieldnames=headers)
             writer.writeheader()
             writer.writerow(defaults)
+            writer.writerow({})
+            writer.writerow({"Application": "  "})
         first = self.findings["findings"][0]
         first["taxonomy"]["cwe"] = ["=bad", "CWE-" + "9" * 252, "cwe-22"]
         self.findings["findings"].append(
