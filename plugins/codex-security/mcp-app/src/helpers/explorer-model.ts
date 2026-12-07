@@ -2,7 +2,7 @@ import { isUtf8 } from "node:buffer";
 import { hash } from "node:crypto";
 import { hasRequiredFindingText } from "../contract-values";
 import { isRecord } from "../record";
-import { parseJsonNumbers, stringifyJson } from "./json";
+import { exactJsonValue, parseJsonNumbers } from "./json";
 
 type Item = Record<string, unknown>;
 type Named = Item & { id: string };
@@ -572,18 +572,15 @@ function strictText(bytes: Buffer) {
   throw new Error(`'utf-8' codec can't decode ${location}: ${reason}`);
 }
 
-function checkEncoding(value: unknown): void {
+function modelJsonValue(key: string, value: unknown): unknown {
+  if (
+    !key.isWellFormed() ||
+    (typeof value === "string" && !value.isWellFormed())
+  )
+    fail("UTF-8 cannot encode an unpaired surrogate");
   if (typeof value === "number" && !Number.isFinite(value))
     fail("Out of range float values are not JSON compliant");
-  if (typeof value === "string" && !value.isWellFormed())
-    fail("UTF-8 cannot encode an unpaired surrogate");
-  if (Array.isArray(value)) value.forEach(checkEncoding);
-  else if (isRecord(value)) {
-    for (const [key, item] of Object.entries(value)) {
-      checkEncoding(key);
-      checkEncoding(item);
-    }
-  }
+  return exactJsonValue(value);
 }
 
 export function prepareExplorer(modelBytes: Buffer, bytes: Buffer) {
@@ -614,9 +611,8 @@ export function prepareExplorer(modelBytes: Buffer, bytes: Buffer) {
     hash("sha256", bytes) !== model.assessmentSha256
   )
     fail("Assessment SHA256 mismatch");
-  checkEncoding(model);
   return {
-    modelJson: stringifyJson(model, 0),
+    modelJson: JSON.stringify(model, modelJsonValue),
     assessment,
     nodeCount: graph.nodes.size,
     scenarioCount: graph.scenarios.length,
