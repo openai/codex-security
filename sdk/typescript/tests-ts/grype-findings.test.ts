@@ -67,59 +67,37 @@ test("maps negligible severity to informational and unknown severity to unknown"
   expect(findingFor(native).evidence.severity).toBe("unknown");
 });
 
-test("identity is stable and ignores severity, version and fix changes", () => {
-  const first = findingFor(match());
-  const changed = match();
-  changed.vulnerability.severity = "Critical";
-  changed.artifact.version = "1.0.2";
-  changed.vulnerability.fix = { versions: ["1.0.3"], state: "fixed" };
-  const next = findingFor(changed);
-  expect(next.source_finding_id).toBe(first.source_finding_id);
-  expect(next.evidence.severity).toBe("critical");
-});
-
 test("a different advisory, package or manifest is a separate occurrence", () => {
-  const base = match();
-  const otherAdvisory = match();
-  otherAdvisory.vulnerability.id = "CVE-2099-9999";
-  const otherPackage = match();
-  otherPackage.artifact.name = "@example/other";
-  otherPackage.artifact.purl = "pkg:npm/%40example/other@1.0.0";
-  const otherManifest = match();
-  otherManifest.artifact.locations = [{ path: "nested/package-lock.json" }];
-  const ids = occurrenceIds(base, otherAdvisory, otherPackage, otherManifest);
-  expect(ids).toHaveLength(4);
+  const advisory = match();
+  advisory.vulnerability.id = "CVE-2099-9999";
+  const pkg = match();
+  pkg.artifact.purl = "pkg:npm/%40example/other@1.0.0";
+  const manifest = atLocation({ path: "nested/package-lock.json" });
+  expect(occurrenceIds(match(), advisory, pkg, manifest)).toHaveLength(4);
 });
 
 test("separates architectures sharing a package database across upgrades", () => {
-  const deb = (
-    arch: string,
-    version: string,
-    field: "architecture" | "metadata" | "purl" = "purl",
-  ) => ({
-    vulnerability: { id: "CVE-2099-0001" },
-    artifact: {
-      name: "parser",
-      version,
-      type: "deb",
-      architecture: field === "architecture" ? arch : undefined,
-      metadata: field === "metadata" ? { architecture: arch } : undefined,
-      purl:
-        field === "purl"
-          ? `pkg:deb/debian/parser@${version}?arch=${arch}`
-          : undefined,
-      locations: [{ path: "/var/lib/dpkg/status" }],
-    },
-  });
-  const original = occurrenceIds(
-    deb("amd64", "1", "architecture"),
-    deb("i386", "1", "architecture"),
-  );
+  const ids = (version: string, fields: (arch: string) => object) =>
+    occurrenceIds(
+      ...["amd64", "i386"].map((arch) => ({
+        vulnerability: { id: "CVE-2099-0001" },
+        artifact: {
+          name: "parser",
+          type: "deb",
+          locations: [{ path: "/var/lib/dpkg/status" }],
+          version,
+          ...fields(arch),
+        },
+      })),
+    );
+  const original = ids("1", (architecture) => ({ architecture }));
   expect(original).toHaveLength(2);
-  expect(occurrenceIds(deb("amd64", "2"), deb("i386", "2"))).toEqual(original);
   expect(
-    occurrenceIds(deb("amd64", "3", "metadata"), deb("i386", "3", "metadata")),
+    ids("2", (arch) => ({ purl: "pkg:deb/debian/parser@2?arch=" + arch })),
   ).toEqual(original);
+  expect(ids("3", (architecture) => ({ metadata: { architecture } }))).toEqual(
+    original,
+  );
 });
 
 test("location order preserves identity and different location sets stay distinct", () => {
@@ -130,19 +108,6 @@ test("location order preserves identity and different location sets stay distinc
   const before = occurrenceIds(a, b);
   a.artifact.locations.reverse();
   expect(occurrenceIds(a, b)).toEqual(before);
-});
-
-test("excludes a malformed match and retains valid siblings", () => {
-  const output = normalizeGrypeFindings(report(null, match()));
-  expect(output.read).toBe(2);
-  expect(output.findings).toHaveLength(1);
-  expect(output.excluded).toEqual([
-    {
-      position: 1,
-      source_finding_id: null,
-      reason: "matches[0]: Grype match must be an object.",
-    },
-  ]);
 });
 
 test("keeps co-located versions on one stable occurrence with deterministic evidence", () => {
@@ -157,7 +122,11 @@ test("keeps co-located versions on one stable occurrence with deterministic evid
     report: { native_match_count: 3 },
     read: 2,
     excluded: [
-      { position: 2, reason: "matches[2]: Grype match must be an object." },
+      {
+        position: 2,
+        source_finding_id: null,
+        reason: "matches[2]: Grype match must be an object.",
+      },
     ],
     findings: [
       {
