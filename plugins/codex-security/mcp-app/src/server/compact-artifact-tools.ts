@@ -1,4 +1,3 @@
-import { usesLoadedWorkbench } from "../workbench/loaded-plugin.js";
 import { readingAnnotations, writingAnnotations } from "./tool-annotations.js";
 import { readCompletedValidation } from "../validation-provider.js";
 import type {
@@ -217,7 +216,6 @@ export function registerCompactArtifactTools(
         await supplementalContext(input, options, true, requestContext),
         input,
         options.runWorkbench,
-        usesLoadedWorkbench,
       );
     },
   });

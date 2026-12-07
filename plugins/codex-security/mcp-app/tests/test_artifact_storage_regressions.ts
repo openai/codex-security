@@ -10,11 +10,20 @@ import { importSource } from "./import-module.ts";
 import { fixturePython } from "./support/python.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 
+function importStorage(pluginRoot = "") {
+  return importSource("src/artifact-storage.ts", {
+    define: {
+      __dirname: JSON.stringify(applicationRoot),
+      "process.env.CODEX_SECURITY_PLUGIN_ROOT": JSON.stringify(pluginRoot),
+    },
+  });
+}
+
 const {
   readCodexSecurityArtifact: read,
   saveCodexSecurityArtifact: save,
   standaloneArtifactContext,
-} = await importSource("src/artifact-storage.ts");
+} = await importStorage();
 
 const noWorkbench = () => assert.fail("unexpected workbench invocation");
 
@@ -134,6 +143,8 @@ test(
   },
 );
 
+// Exercise the external workbench's own file operations in the swap tests.
+const externalStorage = await importStorage(applicationRoot);
 const replaceOnOpen = `
 import os, runpy, sys
 from pathlib import Path
@@ -172,6 +183,10 @@ for (const [operation, storage, replacement] of [
     async (t) => {
       const dirs = createTemporaryDirectories(true);
       t.after(() => dirs.cleanup());
+      const {
+        readCodexSecurityArtifact: read,
+        saveCodexSecurityArtifact: save,
+      } = externalStorage;
       const root = await dirs.create("storage-swap-");
       const context = { root };
       const artifact = { storage, path: "artifacts/nested/proof.bin" };
@@ -263,7 +278,6 @@ for (const relativePath of ["report_validation.md", "artifacts/note"]) {
           { root },
           { storage: "persistent", path: relativePath, content: "published" },
           noWorkbench,
-          () => true,
         );
 
       const error = new Error("interrupted");

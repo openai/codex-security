@@ -177,7 +177,6 @@ export async function saveCodexSecurityArtifact(
   context: ArtifactContext,
   input: z.infer<typeof saveArtifactInputSchema>,
   runWorkbench: RunArtifactWorkbench,
-  useLocalReader?: () => boolean,
 ): Promise<Record<string, unknown>> {
   const hasContent = input.content !== undefined;
   const hasSource = input.sourcePath !== undefined;
@@ -234,7 +233,6 @@ export async function saveCodexSecurityArtifact(
       bytes,
     );
   } else if (
-    !useLocalReader?.() ||
     !(await tryWriteSupplementalFile(selected.root, artifactPath, bytes))
   ) {
     await runWorkbench(
