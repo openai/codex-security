@@ -148,6 +148,7 @@ import {
   prepareExternalPublication,
   reviewContinuumPublication,
   type PreparedExternalPublication,
+  type ExternalPublicationPreview,
   type ExternalPublicationProgress,
   type ExternalPublicationResult,
 } from "./external-findings-publish.js";
@@ -167,6 +168,7 @@ import {
   readLocalImportHistory,
   selectLocalExternalFindings,
   readLocalExternalFindings,
+  type LocalExternalImportPreview,
   type StoredExternalFinding,
 } from "./external-findings-local.js";
 import type { collectSonarIssues } from "./sonar-collector.js";
@@ -4614,7 +4616,10 @@ export async function main(
               action += ` and skip ${formatItemCount(excluded, "excluded record")}`;
             return prompt.confirm(`${action}?`, false, controller.signal);
           };
-          const showScannerReport = (preview: ExternalFindings) => {
+          const showScannerReport = (
+            preview: LocalExternalImportPreview | ExternalPublicationPreview,
+          ) => {
+            if (preview.source.provider !== "semgrep") return;
             const reader =
               options.provider ??
               preview.findings[0]?.evidence.details?.scanner_origin?.toLowerCase();
