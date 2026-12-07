@@ -1,7 +1,7 @@
 import { requestMetadata } from "./support/request-metadata.js";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync } from "node:fs";
 import {
   chmod,
   cp,
@@ -315,6 +315,24 @@ describe("CodexSecurity policy API", () => {
     expect(f.threads).toHaveLength(0);
     expect(await readdir(f.outputDir)).toEqual([]);
   });
+
+  test.skipIf(process.platform !== "linux")(
+    "binds the policy directory before announcing it to the caller",
+    async () => {
+      await using f = await setup();
+      const generation = f.generate({
+        onOutputDirReady: (directory) => {
+          renameSync(directory, join(f.root, "archived"));
+          mkdirSync(directory, { mode: 0o700 });
+        },
+      });
+      await expect(generation).rejects.toThrow(
+        "Policy output directory changed",
+      );
+      expect(f.threads).toHaveLength(0);
+      expect(await readdir(f.outputDir)).toEqual([]);
+    },
+  );
 
   test("keeps prompt data on one encoded line", async () => {
     const marker = "source\u0085line\u2028separator\u2029end";

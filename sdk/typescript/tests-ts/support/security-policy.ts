@@ -3,6 +3,7 @@ import { mkdir, mkdtemp } from "node:fs/promises";
 import { join } from "node:path";
 import {
   inspectSecurityPolicySources,
+  openPolicyOutputDirectory,
   readSecurityPolicySnapshot,
   resolveSecurityPolicyTarget,
   runSecurityPolicyStages,
@@ -140,6 +141,7 @@ export function createPolicyTestFixtures() {
             answerQuestions: options.answerQuestions,
             onWarning: options.onWarning,
             cost: () => null,
+            outputHandle: await openPolicyOutputDirectory(outputDir),
           });
         },
       };

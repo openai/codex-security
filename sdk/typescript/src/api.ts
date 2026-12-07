@@ -12,6 +12,7 @@ import {
   type ScanExecutionRequest,
 } from "./scan-executor.js";
 import {
+  type FileHandle,
   chmod,
   lstat,
   mkdir,
@@ -224,6 +225,7 @@ import {
   requireUnchangedSecurityPolicy,
   resolveSecurityPolicyGuidance,
   resolveSecurityPolicyTarget,
+  openPolicyOutputDirectory,
   runSecurityPolicyStages,
   parseSecurityPolicyStageResult,
   securityPolicyDiff,
@@ -1927,6 +1929,7 @@ export class CodexSecurity {
     ]);
     let outputDir = "";
     let knowledgeBase: PreparedKnowledgeBase | null = null;
+    let outputHandle: FileHandle | undefined;
     let accumulatedCost: ScanCost | null = null;
     let completeCost = true;
     const stageMeasurements = new Map<string, Readonly<ScanUsageMeasurement>>();
@@ -1991,6 +1994,10 @@ export class CodexSecurity {
       );
       requireOutputOutsideRepositories(inputs.protectedRoots, outputDir);
       requireModelSafeOutputDir(outputDir);
+      outputHandle = await openPolicyOutputDirectory(
+        outputDir,
+        this.config.pluginPath,
+      );
       await (
         this.#dependencies.preparePolicyOutputDirectory ??
         preparePolicyOutputDirectory
@@ -2203,7 +2210,8 @@ export class CodexSecurity {
               .catch((error: unknown) => warn(errorMessage(error)));
         }
       };
-      return await runSecurityPolicyStages({
+      const stages = runSecurityPolicyStages({
+        outputHandle,
         target,
         snapshot,
         policyPaths: inputs.policyPaths,
@@ -2231,6 +2239,8 @@ export class CodexSecurity {
         run,
         cost: () => (completeCost ? accumulatedCost : null),
       });
+      outputHandle = undefined;
+      return await stages;
     } catch (error) {
       if (budgetController.signal.aborted) throw budgetController.signal.reason;
       if (signal.aborted)
@@ -2245,6 +2255,7 @@ export class CodexSecurity {
       } catch (error) {
         warnCleanupFailed(options, error, "policy generation");
       }
+      await outputHandle?.close();
     }
   }
 

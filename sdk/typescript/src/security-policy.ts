@@ -5,6 +5,7 @@ import { notify } from "./value.js";
 import { contractHelper, sha256Text as digest } from "./contract.js";
 import { constants } from "node:fs";
 import {
+  type FileHandle,
   lstat,
   open,
   readdir,
@@ -724,6 +725,7 @@ export async function resolveSecurityPolicyGuidance(
 }
 
 interface PolicyStageOptions {
+  outputHandle: FileHandle | undefined;
   target: SecurityPolicyTarget;
   snapshot: SecurityPolicySnapshot;
   policyPaths: readonly string[];
@@ -750,14 +752,22 @@ interface PolicyStageOptions {
   cost(): Readonly<ScanCost> | null;
 }
 
+export async function openPolicyOutputDirectory(
+  path: string,
+  pluginPath?: string,
+): Promise<FileHandle | undefined> {
+  if (process.platform === "linux" && pluginPath === undefined)
+    return open(path, constants.O_DIRECTORY | constants.O_NOFOLLOW);
+}
+
+/** Takes ownership of the directory handle acquired during output preparation. */
 export async function runSecurityPolicyStages(
   options: PolicyStageOptions,
 ): Promise<SecurityPolicyDraft> {
-  if (process.platform !== "linux" || options.pluginPath !== undefined)
-    return runStages(options);
-  const path = resolve(options.outputDir);
-  const root = await open(path, constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  const root = options.outputHandle;
+  if (!root) return runStages(options);
   try {
+    const path = resolve(options.outputDir);
     const original = await root.stat({ bigint: true });
     const descriptor = `/proc/self/fd/${root.fd}`;
     // Without procfs, use the Python writer and still check the directory binding.
