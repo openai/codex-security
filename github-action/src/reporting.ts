@@ -66,22 +66,22 @@ export function resultSummary(result: ScanResults, inputs: Inputs, target: Targe
   const notes = result.scopeLimitations ?? [];
   const omitted = {metadata: parts.length, diagnostics: result.errors.length, findings: result.findings.length, notes: notes.length};
   type Kind = keyof typeof omitted;
-  const blocks: {kind: Kind, text: string}[] = [];
+  const blocks: {kind: Kind, text: string, size: number}[] = [];
   let bytes = Buffer.byteLength([...statusNotes, footer].join('\n\n'));
   function append(kind: Kind, text: string): boolean {
     const size = Buffer.byteLength(text) + 2;
     if (bytes + size > maxBytes) return false;
-    blocks.push({kind, text});
+    blocks.push({kind, text, size});
     omitted[kind]--;
     bytes += size;
     return true;
   }
   for (const part of parts) append('metadata', part);
   for (const error of result.errors.slice(0, 10)) {
-    if (!append('diagnostics', `<pre>${esc(error)}</pre>`)) break;
+    append('diagnostics', `<pre>${esc(error)}</pre>`);
   }
   for (const finding of result.findings.slice(0, 30)) {
-    if (!append('findings', `<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>\n\n<code>${esc(finding.path ?? 'No source location')}:${finding.startLine ?? '?'}</code>\n\n<pre>${esc(finding.summary, 1200)}</pre>`)) break;
+    append('findings', `<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>\n\n<code>${esc(finding.path ?? 'No source location')}:${finding.startLine ?? '?'}</code>\n\n<pre>${esc(finding.summary, 1200)}</pre>`);
   }
   for (const [index, note] of notes.entries()) {
     if (!append('notes', (index ? '' : '**Scope limitations**\n\n') + `- ${esc(note)}`)) break;
@@ -98,7 +98,7 @@ export function resultSummary(result: ScanResults, inputs: Inputs, target: Targe
   }
   while (blocks.length && bytes + Buffer.byteLength([...notices(), ''].join('\n\n')) > maxBytes) {
     const block = blocks.pop()!;
-    bytes -= Buffer.byteLength(block.text) + 2;
+    bytes -= block.size;
     omitted[block.kind]++;
   }
   return [...statusNotes, ...blocks.map(block => block.text), ...notices(), footer].join('\n\n');

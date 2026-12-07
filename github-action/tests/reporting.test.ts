@@ -85,6 +85,13 @@ test('the summary keeps the last finding when the complete report fits exactly',
   assert.ok(full.includes('<h3>LOW: Last finding</h3>'));
   assert.equal(summarize({findings}, {}, bytes), full);
 
+  const large = {...finding, title:'Large finding', summary:'&'.repeat(1200)};
+  const mixed = summarize({findings:[large, finding]}, {}, bytes + 100);
+  assert.ok(mixed.includes('<h3>LOW: Last finding</h3>'));
+  assert.ok(!mixed.includes('Large finding'));
+  assert.ok(mixed.includes('1 additional finding is available'));
+  assert.ok(Buffer.byteLength(mixed) <= bytes + 100);
+
   const short = summarize({findings}, {}, bytes - 1);
   assert.ok(Buffer.byteLength(short) < bytes);
   assert.ok(short.includes('1 additional finding is available in the JSON/SARIF reports.'));

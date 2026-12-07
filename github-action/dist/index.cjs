@@ -98200,21 +98200,21 @@ function resultSummary(result, inputs, target, artifactUrl, maxBytes = STEP_SUMM
   function append(kind, text) {
     const size = Buffer.byteLength(text) + 2;
     if (bytes + size > maxBytes) return false;
-    blocks2.push({ kind, text });
+    blocks2.push({ kind, text, size });
     omitted[kind]--;
     bytes += size;
     return true;
   }
   for (const part of parts) append("metadata", part);
   for (const error2 of result.errors.slice(0, 10)) {
-    if (!append("diagnostics", `<pre>${esc(error2)}</pre>`)) break;
+    append("diagnostics", `<pre>${esc(error2)}</pre>`);
   }
   for (const finding of result.findings.slice(0, 30)) {
-    if (!append("findings", `<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>
+    append("findings", `<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>
 
 <code>${esc(finding.path ?? "No source location")}:${finding.startLine ?? "?"}</code>
 
-<pre>${esc(finding.summary, 1200)}</pre>`)) break;
+<pre>${esc(finding.summary, 1200)}</pre>`);
   }
   for (const [index, note] of notes.entries()) {
     if (!append("notes", (index ? "" : "**Scope limitations**\n\n") + `- ${esc(note)}`)) break;
@@ -98229,7 +98229,7 @@ function resultSummary(result, inputs, target, artifactUrl, maxBytes = STEP_SUMM
   }
   while (blocks2.length && bytes + Buffer.byteLength([...notices(), ""].join("\n\n")) > maxBytes) {
     const block = blocks2.pop();
-    bytes -= Buffer.byteLength(block.text) + 2;
+    bytes -= block.size;
     omitted[block.kind]++;
   }
   return [...statusNotes, ...blocks2.map((block) => block.text), ...notices(), footer].join("\n\n");
