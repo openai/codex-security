@@ -110,7 +110,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
 
     merged: dict[str, Any] = {}
     latest_coverage: dict[str, Any] | None = None
-    rate_limits: dict[str, dict[str, Any]] = {}
+    rate_limits: dict[str, tuple[datetime, dict[str, Any]]] = {}
     for observation in observations:
         if isinstance(observation.get("cost"), dict):
             merged["cost"] = observation["cost"]
@@ -119,8 +119,11 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             continue
         for snapshot in usage.get("accountRateLimits", []):
             key = snapshot["limitId"]
-            if key not in rate_limits or snapshot["observedAt"] >= rate_limits[key]["observedAt"]:
-                rate_limits[key] = snapshot
+            observed_at = _timestamp(snapshot["observedAt"])
+            if observed_at is not None and (
+                key not in rate_limits or observed_at >= rate_limits[key][0]
+            ):
+                rate_limits[key] = (observed_at, snapshot)
         previous = merged.get("usage")
         if previous is None or _usage_quality(usage) >= _usage_quality(previous):
             merged["usage"] = usage
@@ -180,7 +183,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     if rate_limits:
         merged["usage"] = {
             **merged["usage"],
-            "accountRateLimits": list(rate_limits.values()),
+            "accountRateLimits": [snapshot for _, snapshot in rate_limits.values()],
         }
     return merged
 
