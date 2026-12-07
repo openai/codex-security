@@ -222,16 +222,30 @@ describe("saved scan logs", () => {
 
   const timelyInput = user("scan prompt", "002");
   test.each([
-    ["late input", false, [], "004"],
-    ["late input after interruption", true, [], "004"],
-    ["same-text steer", false, [timelyInput], "003"],
+    ["late input", false, [], "004", []],
+    ["late input after interruption", true, [], "004", []],
+    ["same-text steer", false, [timelyInput], "003", [timelyInput]],
+    [
+      "steer after another request",
+      false,
+      [user("another request", "002")],
+      "003",
+      [],
+    ],
+    [
+      "steer after a reply",
+      false,
+      [commandEvent("other work", "head", at("002"))],
+      "003",
+      [],
+    ],
   ] as const)(
     "stops coordinator capture at %s",
-    async (_case, cutoffUnfinishedTurns, expected, boundary) => {
+    async (_case, cutoffUnfinishedTurns, prior, boundary, expected) => {
       const home = await temporaryHome();
       await writeSession(home, "root", [
         task("001", "task_started"),
-        ...expected,
+        ...prior,
         user("scan prompt", boundary),
         commandEvent("later activity", "tail", at("005")),
       ]);

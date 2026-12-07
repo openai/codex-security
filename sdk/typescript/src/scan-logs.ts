@@ -464,11 +464,7 @@ async function* retainedTurnEvents(
       // item. Further input after that item (or a reply) is a steer.
       if (turn?.phase === "active" || turn?.phase === "receipt")
         finish(timestamp);
-      if (prompt !== undefined) {
-        if (input !== prompt) {
-          if (turn?.phase === "setup") finish(timestamp);
-          continue;
-        }
+      if (prompt !== undefined && input === prompt) {
         if (
           turn?.phase === "waiting" &&
           inRolloutWindow(timestamp, turn.window)
@@ -482,6 +478,8 @@ async function* retainedTurnEvents(
           yield event;
         }
         if (turn?.phase === "setup") yield event;
+      } else if (prompt !== undefined) {
+        if (turn?.phase === "setup") finish(timestamp);
       } else if (!worker && taggedWorkerInput(input)) {
         // A missing receipt must not permit fallback to a tagged request.
         match.windows.clear();
@@ -527,7 +525,7 @@ async function* retainedTurnEvents(
       task === "agent_message" ||
       task === "agent_reasoning" ||
       item?.["type"] === "AgentMessage";
-    if (output && worker && turn.phase === "waiting") {
+    if (output && turn.phase === "waiting") {
       finish(timestamp);
       continue;
     }
