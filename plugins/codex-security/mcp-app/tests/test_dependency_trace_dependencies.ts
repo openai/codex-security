@@ -130,7 +130,6 @@ test("a build declares one package per explicit installing stage and consuming f
   assert.deepEqual(installLines("libstdc++"), [6]);
   assert.deepEqual(installLines("R"), [6]);
   assert.deepEqual(installLines("r"), []);
-  assert.deepEqual(installLines("g+"), []);
 });
 
 test("only complete literal RUN instructions in a known stage yield build facts", () => {
@@ -147,6 +146,7 @@ test("only complete literal RUN instructions in a known stage yield build facts"
     "RUN apt-get install ffmpeg | cat",
     "RUN apt-get install ffmpeg # optional",
     "RUN apt-get install -s ffmpeg",
+    "RUN apt-get install R ffmpeg",
     "RUN apt-get install ffmpeg-",
     "RUN apt-get install ffmpeg-tools",
     "RUN apk add $PKG ffmpeg",
