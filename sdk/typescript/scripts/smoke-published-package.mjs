@@ -177,7 +177,7 @@ export async function verifyInstalledPlugin(
 
 async function smokePublishedPackage(version = "latest") {
   const consumer = await mkdtemp(join(tmpdir(), "codex-security-published-"));
-  let failure;
+  let passed = false;
   try {
     await writeFile(
       join(consumer, "package.json"),
@@ -225,9 +225,7 @@ async function smokePublishedPackage(version = "latest") {
       },
       version,
     );
-  } catch (error) {
-    failure = error;
-    throw error;
+    passed = true;
   } finally {
     await rm(consumer, {
       recursive: true,
@@ -235,11 +233,8 @@ async function smokePublishedPackage(version = "latest") {
       maxRetries: 10,
       retryDelay: 100,
     }).catch((cleanupError) => {
-      if (failure === undefined) throw cleanupError;
-      throw new AggregateError(
-        [failure, cleanupError],
-        "Published package smoke check and cleanup both failed.",
-      );
+      if (passed) throw cleanupError;
+      console.error("Failed to remove the smoke test directory.", cleanupError);
     });
   }
 }
