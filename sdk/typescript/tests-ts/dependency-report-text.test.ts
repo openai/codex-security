@@ -47,15 +47,35 @@ test("Markdown keeps underscores in saved report text literal", () => {
   );
 });
 
-test("a trailing URL underscore belongs to the link inside prose wrappers", () => {
-  const reason = `(https://example.org/~sample/?q=x&k=_next_), "www.example.org/a_b_". ftp://example.org/_a_ https://example.org/wiki/(_a_) https://www.example.org/?q=&copy;_end_ sec__team@example.org`;
-  const markdown = renderDependencyReportMarkdown(
-    repositoryReport(report([], [unresolved(1, { reason })])),
-  );
-  expect(markdown).toContain(
-    String.raw`(<https://example.org/~sample/?q=x&k=_next_>), "[www\.example.org/a\_b\_](<http://www.example.org/a_b_>)". <ftp://example.org/_a_> https://example.org/wiki/(_a_) [https\://www\.example.org/?q=&amp;copy;\_end\_](<https://www.example.org/?q=&amp;copy;_end_>) <sec__team@example.org>`,
-  );
-});
+test.each([
+  [
+    "(https://example.org/~sample/?q=x&k=_next_),",
+    "(<https://example.org/~sample/?q=x&k=_next_>),",
+  ],
+  [
+    '"www.example.org/a_b_".',
+    String.raw`"[www\.example.org/a\_b\_](<http://www.example.org/a_b_>)".`,
+  ],
+  ["ftp://example.org/_a_", "<ftp://example.org/_a_>"],
+  ["https://example.org/wiki/(_a_)", "https://example.org/wiki/(_a_)"],
+  [
+    "https://www.example.org/?q=&copy;_end_",
+    String.raw`[https\://www\.example.org/?q=&amp;copy;\_end\_](<https://www.example.org/?q=&amp;copy;_end_>)`,
+  ],
+  ["sec__team@example.org", "<sec__team@example.org>"],
+  [
+    '"https://example.org/_tail_","_next_"',
+    String.raw`"<https://example.org/_tail_>","\_next\_"`,
+  ],
+])(
+  "keeps links and their surrounding prose intact in %s",
+  (reason, expected) => {
+    const markdown = renderDependencyReportMarkdown(
+      repositoryReport(report([], [unresolved(1, { reason })])),
+    );
+    expect(markdown).toContain(expected);
+  },
+);
 
 test("a grouped handoff counts once and keeps both candidate locations in JSON", () => {
   const locations = [
