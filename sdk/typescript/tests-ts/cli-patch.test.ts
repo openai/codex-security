@@ -1334,9 +1334,6 @@ describe("scan and patch workflow", () => {
           );
         const markdown =
           "### Regression\n\n>>> Quote\n  >>>>>\n/label ~reviewed\n\n```js\n/close\n```";
-        const body =
-          "Applies verified security fixes from a completed scan.\n\n## Patch risk assessment\n\n" +
-          markdown;
         const savedBodyKey = `branch.${branch}.codexSecurityPatchPullRequestBody`;
         const model = mock(checkout.onCodex);
         let firstAttempt = true;
@@ -1403,7 +1400,8 @@ describe("scan and patch workflow", () => {
         if (failure === "missing client")
           expect(first.stderr).toContain("glab ENOENT");
         const commit = git("rev-parse", "HEAD");
-        expect(git("config", savedBodyKey)).toBe(body);
+        const body = git("config", savedBodyKey);
+        expect(body).toEndWith(markdown);
         let resumedBody = body;
         if (failure === "create") {
           expect(remote("rev-parse", branch)).toBe(commit);

@@ -2,6 +2,8 @@ import { expect, mock, test } from "bun:test";
 import { PassThrough } from "node:stream";
 import { main } from "../src/cli.js";
 import { DEFAULT_CODEX_CONFIG } from "../src/config.js";
+import { bundledPluginRoot } from "../src/runtime.js";
+import { standaloneValidationPrompt } from "../src/standalone-validation-prompt.js";
 import {
   validateRecords,
   type ValidateRecordsInput,
@@ -110,14 +112,11 @@ test.each([undefined, "", " synthetic-effort "])(
       model: "example-model",
       effort: effort ?? DEFAULT_CODEX_CONFIG["model_reasoning_effort"],
       schema: input.outputSchema,
+      trustedInstructions: await standaloneValidationPrompt(
+        await bundledPluginRoot(),
+        "json",
+      ),
     });
-    expect(review.trustedInstructions).toContain(
-      "# Standalone Finding Validation",
-    );
-    expect(review.trustedInstructions).toContain("# Static Finding Assessment");
-    expect(review.trustedInstructions).toContain(
-      "JSON matching the supplied output schema",
-    );
     for (const value of [
       input.findings,
       input.context,
