@@ -1,3 +1,4 @@
+import { projectPersistedFinding } from "./support/stored-finding.js";
 import { expect, test } from "bun:test";
 import { normalizeBlackDuckFindings } from "../src/blackduck-findings.js";
 import {
@@ -151,6 +152,18 @@ test("uses the full generic package path and keeps the origin fallback for an in
       installed_version: "2.0",
     },
   ]);
+  const oversized = {
+    ...row,
+    packageUrl: "pkg:github/example/" + "x".repeat(513) + "@1.2.3",
+  };
+  const local = normalizeBlackDuckFindings([oversized], repository, "local")
+    .findings[0]!;
+  expect(local.evidence.packages?.[0]?.ecosystem).toBe("github");
+  const cloud = normalize([oversized]).findings[0]!;
+  expect(cloud.evidence.packages).toMatchObject([
+    { name: "example:library", ecosystem: "maven", installed_version: "1.0" },
+  ]);
+  expect(projectPersistedFinding("blackduck", local).findings).toEqual([cloud]);
   for (const invalid of [
     "pkg:npm/unscoped/library@2.0",
     "pkg:maven/extra/group/library@2.0",

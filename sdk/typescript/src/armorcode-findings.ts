@@ -5,7 +5,9 @@ import type { ExternalFindingEvidence } from "./external-import-models.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 import { isRecord } from "./record.js";
 import {
+  locationLine,
   normalizeRecords,
+  scannerSeverity,
   record,
   requiredText,
   text,
@@ -22,7 +24,7 @@ function armorCodeId(value: unknown): string {
 }
 
 function stringValues(value: unknown): string[] {
-  const values = Array.isArray(value) ? value : value == null ? [] : [value];
+  const values = Array.isArray(value) ? value : [value];
   return values.flatMap((item) => {
     if (typeof item === "string" && item.trim()) return [item];
     if (typeof item === "number" && Number.isSafeInteger(item))
@@ -77,7 +79,6 @@ export function normalizeArmorCodeFindings(
   return normalizeRecords(
     raw as ArmorCodeFinding[],
     (finding) => {
-      const severity = (text(finding["severity"]) ?? "unknown").toLowerCase();
       const locations = Array.isArray(finding["locations"])
         ? finding["locations"]
         : finding["location"]
@@ -114,15 +115,7 @@ export function normalizeArmorCodeFindings(
           finding["title"] ?? finding["name"] ?? finding["findingName"],
           "ArmorCode finding title",
         ),
-        severity: ([
-          "critical",
-          "high",
-          "medium",
-          "low",
-          "informational",
-        ].includes(severity)
-          ? severity
-          : "unknown") as ExternalFindingEvidence["severity"],
+        severity: scannerSeverity(text(finding["severity"])?.toLowerCase()),
         description: isSast
           ? description
           : description && mitigation
@@ -144,15 +137,7 @@ export function normalizeArmorCodeFindings(
           if (!path) return [];
           const line =
             value["line"] ?? value["startLine"] ?? value["lineNumber"];
-          return [
-            {
-              path,
-              line:
-                Number.isSafeInteger(line) && Number(line) > 0
-                  ? Number(line)
-                  : null,
-            },
-          ];
+          return [{ path, line: locationLine(line) }];
         }),
         ...(typeof lastUpdated === "number" &&
           Number.isSafeInteger(lastUpdated) && {

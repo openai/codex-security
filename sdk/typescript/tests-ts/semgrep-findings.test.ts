@@ -545,19 +545,34 @@ test("large run inventories and explanations for other files stay outside the fi
   expect(JSON.stringify(source)).not.toContain(marker);
 });
 
-test.each(["json", "sarif"])(
-  "still excludes %s findings with missing or non-string messages",
-  (format) => {
-    for (const message of [undefined, null, 42]) {
-      const input: any = format === "json" ? semgrepJson() : semgrepSarif();
-      if (format === "json") input.results[0].extra.message = message;
-      else input.runs[0].results[0].message = { text: message };
-      const output = normalizeSemgrepFindings(input);
-      expect(output.findings).toEqual([]);
-      expect(output.excluded).toHaveLength(1);
-    }
-  },
-);
+test("native JSON and SARIF retain empty messages and identify malformed ones by position", () => {
+  const messages = ["", undefined, null, 42];
+  const { json, sarif } = semgrepPercentPathReports(
+    messages.map((_, index) => `item${index}.ts`),
+  );
+  const results = sarif.runs[0]!.results;
+  for (const [i, message] of messages.entries()) {
+    Object.assign(json.results[i]!, {
+      extra: { ...json.results[i]!.extra, message },
+    });
+    Object.assign(results[i]!.message, { text: message });
+  }
+  for (const [report, row] of [
+    [json, json.results[0]],
+    [sarif, results[0]],
+  ] as const) {
+    const { findings, excluded } = normalizeSemgrepFindings(report);
+    expect(excluded.map(({ position, reason }) => [position, reason])).toEqual(
+      [2, 3, 4].map((position) => [
+        position,
+        "Expected a Semgrep message string.",
+      ]),
+    );
+    expect(findings).toHaveLength(1);
+    expect(findings[0]!.evidence.description).toBeNull();
+    expect(findings[0]!.evidence.source_data?.["result"]).toEqual(row);
+  }
+});
 
 test("native scalar, list and SARIF tags normalize to distinct CWE IDs", () => {
   const json = semgrepJson();

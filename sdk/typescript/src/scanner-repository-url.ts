@@ -1,3 +1,5 @@
+import { CodexSecurityError } from "./errors.js";
+import { isGitHubCloudHost } from "./git-remote.js";
 import type { Provider } from "./external-import-models.js";
 import {
   type ExternalImportTarget,
@@ -64,6 +66,31 @@ export function declaredScannerRepositoryUrl(
       `${provider} --source-repository-url requires an HTTP(S) repository path without credentials, query, fragment, or ambiguous path segments.`,
     );
   return source;
+}
+
+export function requireMatchingLocalRepository(
+  claim: unknown,
+  expected: string,
+  scanner: string,
+) {
+  const url = declaredScannerRepositoryUrl(claim, scanner, "local");
+  if (repositoryUrlKey(url) !== repositoryUrlKey(expected))
+    throw new CodexSecurityError(
+      `${scanner} repository URL does not match --source-repository-url.`,
+    );
+  return url;
+}
+
+export function hostedSourceRepository(url: string): ExternalSourceRepository {
+  const { hostname } = new URL(url);
+  return {
+    url,
+    platform: isGitHubCloudHost(hostname)
+      ? "github"
+      : hostname === "gitlab.com"
+        ? "gitlab"
+        : undefined,
+  };
 }
 
 /** Check the repository declared for each retained native scope. */

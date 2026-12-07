@@ -5,7 +5,7 @@ import {
   type ExternalImportTarget,
 } from "./external-import-contract.js";
 import { asRecord, canonicalJson } from "./record.js";
-import { parseJsonOrJsonl, readScannerText, text } from "./scanner-import.js";
+import { parseJsonl, readScannerText, text } from "./scanner-import.js";
 import { isGitHubCloudHost } from "./git-remote.js";
 import { readWizCsv, wizCsvFinding, wizCsvRepositoryUrl } from "./wiz-csv.js";
 import type {
@@ -510,7 +510,7 @@ async function readFindingInput(path: string): Promise<FindingInput> {
           records: csv.map((value) => ({ value, kind: "sca_csv" })),
           repositories: new Map(),
         };
-      payload = parseJsonOrJsonl(contents);
+      payload = parseJsonl(contents);
     }
     return records(payload);
   } catch (cause) {

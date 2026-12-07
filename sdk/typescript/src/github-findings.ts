@@ -17,8 +17,10 @@ import {
 } from "./github-dependabot-findings.js";
 import { asRecord } from "./record.js";
 import {
+  array,
   parseJsonOrJsonl,
   readScannerText,
+  record,
   scannerSeverity,
   text,
 } from "./scanner-import.js";
@@ -155,15 +157,6 @@ function codeScanningFinding(record: Record<string, unknown>): {
   };
 }
 
-function advisorySourceId(
-  host: string,
-  selection: "global" | "repository",
-  repository: string,
-  id: string,
-): string {
-  return `${host}/${selection === "repository" ? repository.toLowerCase() : "global"}/security-advisory/${id.toUpperCase()}`;
-}
-
 function advisorySource(record: Record<string, unknown>) {
   const name = repositoryName(record["repository"]);
   const advisory = asRecord(record["advisory"]);
@@ -211,9 +204,9 @@ function advisoryFinding(record: Record<string, unknown>): {
   const { advisory, id, selection, url, host, repository } =
     advisorySource(record);
   const vulnerabilities =
-    advisory["vulnerabilities"] === null ? [] : advisory["vulnerabilities"];
-  if (!Array.isArray(vulnerabilities))
-    throw new Error("GitHub advisory vulnerabilities must be an array.");
+    advisory["vulnerabilities"] === null
+      ? []
+      : array(advisory["vulnerabilities"], "GitHub advisory vulnerabilities");
   const identifiers = Array.isArray(advisory["identifiers"])
     ? advisory["identifiers"]
     : [];
@@ -244,8 +237,10 @@ function advisoryFinding(record: Record<string, unknown>): {
     ];
   });
   const cwes = Array.isArray(advisory["cwes"]) ? advisory["cwes"] : [];
+  const scope =
+    selection === "repository" ? repository.name.toLowerCase() : "global";
   return {
-    source_finding_id: advisorySourceId(host, selection, repository.name, id),
+    source_finding_id: `${host}/${scope}/security-advisory/${id.toUpperCase()}`,
     evidence: {
       title: text(advisory["summary"]) ?? id,
       severity: scannerSeverity(text(advisory["severity"])),
@@ -312,12 +307,9 @@ export function retainedGitHubRepository(
 }
 
 function mapRecord(input: unknown) {
-  const record = asRecord(input);
-  if (!record) throw new Error("GitHub finding must be an object.");
-  if (record["source"] === "github-code-scanning")
-    return codeScanningFinding(record);
-  if (record["source"] === "github-security-advisory")
-    return advisoryFinding(record);
+  const row = record(input, "GitHub finding");
+  if (row["source"] === "github-code-scanning") return codeScanningFinding(row);
+  if (row["source"] === "github-security-advisory") return advisoryFinding(row);
   throw new Error(
     "Expected saved output from import github or import github-advisories; raw or incomplete API responses need an explicit mapping.",
   );

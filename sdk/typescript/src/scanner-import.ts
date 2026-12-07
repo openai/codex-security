@@ -242,6 +242,12 @@ export function strings(value: unknown): string[] {
     : [];
 }
 
+export function locationLine(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
+    ? value
+    : null;
+}
+
 /** Paths that cannot be attributed to a repository stay in original evidence. */
 export function relativePath(value: unknown): string | null {
   const path = text(value)?.replaceAll("\\", "/");
@@ -306,14 +312,19 @@ export async function readScannerText(path: string): Promise<string> {
   return contents;
 }
 
+export function parseJsonl(contents: string): unknown[] {
+  const records: unknown[] = [];
+  for (const line of contents.split(/\r?\n/u)) {
+    if (line.trim()) records.push(JSON.parse(line));
+  }
+  return records;
+}
+
 export function parseJsonOrJsonl(contents: string): unknown {
   try {
     return JSON.parse(contents);
   } catch {
-    return contents
-      .split(/\r?\n/u)
-      .filter((line) => line.trim())
-      .map((line) => JSON.parse(line));
+    return parseJsonl(contents);
   }
 }
 

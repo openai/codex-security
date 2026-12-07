@@ -83,13 +83,12 @@ export function sha256Text(value: string): string {
   return hash("sha256", value);
 }
 
-export function deriveFindingIdentity(
-  scanId: string,
+export function findingFingerprints(
   targetId: string,
   ruleId: string,
   identity: Finding["identity"],
 ) {
-  const fingerprint = `codex-security/v1:sha256:${sha256Text(
+  const primary = `codex-security/v1:sha256:${sha256Text(
     [
       "codex-security/v1",
       targetId,
@@ -98,14 +97,21 @@ export function deriveFindingIdentity(
       identity.instance ?? "",
     ].join("\0"),
   )}`;
+  return { algorithm: "codex-security/v1" as const, primary };
+}
+
+export function deriveFindingIdentity(
+  scanId: string,
+  targetId: string,
+  ruleId: string,
+  identity: Finding["identity"],
+) {
+  const fingerprints = findingFingerprints(targetId, ruleId, identity);
   return {
-    findingId: `csf_${sha256Text(fingerprint).slice(0, 24)}`,
-    occurrenceId: `occ_${sha256Text([scanId, fingerprint].join("\0")).slice(0, 24)}`,
+    findingId: `csf_${sha256Text(fingerprints.primary).slice(0, 24)}`,
+    occurrenceId: `occ_${sha256Text([scanId, fingerprints.primary].join("\0")).slice(0, 24)}`,
     ruleId,
     identity,
-    fingerprints: {
-      algorithm: "codex-security/v1" as const,
-      primary: fingerprint,
-    },
+    fingerprints,
   };
 }

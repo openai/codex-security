@@ -144,10 +144,10 @@ test("decodes the Python exporter's spreadsheet escapes without stripping litera
 });
 
 // External sources may quote and reorder columns.
-function csvSource(fields: Record<string, string> = {}): string {
-  const row = {
+function csvSource(...entries: Record<string, string>[]): string {
+  const rows = entries.map((fields, index) => ({
     finding_id: "csf_000000000000000000000001",
-    occurrence_id: occurrenceId(1),
+    occurrence_id: occurrenceId(index + 1),
     title: "Synthetic finding",
     summary: "Reported summary",
     severity: "high",
@@ -160,9 +160,9 @@ function csvSource(fields: Record<string, string> = {}): string {
     start_line: "1",
     end_line: "",
     ...fields,
-  };
+  }));
   return (
-    [Object.keys(row), Object.values(row)]
+    [Object.keys(rows[0]!), ...rows.map((row) => Object.values(row))]
       .map((cells) =>
         cells.map((cell) => `"${cell.replaceAll('"', '""')}"`).join(","),
       )
@@ -195,47 +195,62 @@ test.each([
   );
 });
 
-test.each([
-  [" \t\r\n\u00A0", undefined],
-  ["  ordinary λ  ", "  ordinary λ  "],
-  [" \t\uFEFF \t", " \t\uFEFF \t"],
-  ["\u0085", "\u0085"],
-  ["\u001c\u001d\u001e\u001f", "\u001c\u001d\u001e\u001f"],
-  ["'\u0085=formula", "\u0085=formula"],
-  ["'\uFEFF=formula", "'\uFEFF=formula"],
-] as const)(
-  "preserves literal candidate and note %j under quoted and reordered headers",
-  async (value, expected) => {
-    const imported = await parseCsv(
-      csvSource({
-        note: value,
-        candidate_id: value,
-        status: "closed",
-        close_reason: expected ? "false_positive" : "already_fixed",
-      }),
-    );
-    const [row] = bindImportedFindings(imported, "csv", "scan", "target");
-    expect(row!.extensions?.["candidateId"]).toBe(expected);
-    const summary = row!.validation!.summary;
-    if (expected === undefined) expect(summary).not.toContain("Source note:");
-    else expect(summary).toEndWith("Source note: " + expected);
-  },
-);
-
-test("binds a CSV candidate ID independently of its closure note", async () => {
-  const imported = await parseCsv(
-    csvSource({
-      candidate_id: "candidate-1",
-      note: "Covered by an existing guard.",
+test("binds literal candidate IDs independently of notes in a quoted and reordered report", async () => {
+  const values = [
+    [" \t\r\n\u00A0", undefined],
+    ["  ordinary λ  ", "  ordinary λ  "],
+    [" \t\uFEFF \t", " \t\uFEFF \t"],
+    ["\u0085", "\u0085"],
+    ["\u001c\u001d\u001e\u001f", "\u001c\u001d\u001e\u001f"],
+    ["'\u0085=formula", "\u0085=formula"],
+    ["'\uFEFF=formula", "'\uFEFF=formula"],
+  ] as const;
+  const entries = values.map(([note, expectedNote], i) => {
+    const [candidate_id, expectedCandidate] = values[(i + 1) % values.length]!;
+    const fields = {
+      note,
+      candidate_id,
       status: "closed",
-      close_reason: "false_positive",
-    }),
+      close_reason: expectedNote ? "false_positive" : "already_fixed",
+    };
+    return { fields, expectedNote, expectedCandidate };
+  });
+  const imported = await parseCsv(
+    csvSource(...entries.map(({ fields }) => fields)),
   );
-  const [row] = bindImportedFindings(imported, "csv", "scan", "target");
-  expect(row!.extensions?.["candidateId"]).toBe("candidate-1");
-  expect(row!.validation!.summary).toEndWith(
-    "Source note: Covered by an existing guard.",
-  );
+  const bound = bindImportedFindings(imported, "csv", "scan", "target");
+  expect(bound).toHaveLength(entries.length);
+  for (const [i, { expectedNote, expectedCandidate }] of entries.entries()) {
+    const row = bound[i]!;
+    expect(row.extensions?.["candidateId"]).toBe(expectedCandidate);
+    const summary = row.validation!.summary;
+    if (expectedNote === undefined)
+      expect(summary).not.toContain("Source note:");
+    else expect(summary).toEndWith("Source note: " + expectedNote);
+  }
+});
+
+test("source identifiers survive CSV parsing and bind to a separate scan and target", async () => {
+  const parsed = await parseCsv(csvSource({}, {}));
+  const original =
+    "codex-security/v1:sha256:51dc6153b189c647e96943cc0ad590f36781644aa662033e4f0058bf51187b48";
+  expect(parsed[0]).toMatchObject({
+    occurrenceId: "occ_000000000000000000000001",
+    findingId: "csf_000000000000000000000001",
+    fingerprints: { algorithm: "codex-security/v1", primary: original },
+  });
+  const bound = bindImportedFindings(parsed, "csv", "scan", "target");
+  expect(bound[0]).toMatchObject({
+    occurrenceId: "occ_69eec2df8af359c9f680a7a4",
+    findingId: "csf_f5358ba21b305b21a8808b58",
+    fingerprints: {
+      primary:
+        "codex-security/v1:sha256:e918c01bc9e39151949f8fdd0c0e181701fd78c144de4de2f64a94db1514a67f",
+    },
+    extensions: { import: { sourceFingerprints: { primary: original } } },
+  });
+  expect(bound[1]!.occurrenceId).not.toBe(bound[0]!.occurrenceId);
+  expect(bound[1]!.findingId).not.toBe(bound[0]!.findingId);
 });
 
 test.each(["false_positive", "wont_fix"])(
