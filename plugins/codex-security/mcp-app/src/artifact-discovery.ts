@@ -3,7 +3,6 @@ import { Worker } from "node:worker_threads";
 import {
   stableJson,
   type CandidateNormalizationInput,
-  type normalizeCandidateBatch,
 } from "./helpers/normalize-candidates.js";
 import type * as z from "zod/v4";
 import {
@@ -53,11 +52,9 @@ export async function recordCodexSecurityDiscoveryCandidates(
   input: DiscoveryCandidatesInput,
   context: ArtifactContext,
 ) {
-  const { candidates } = input;
-  const inventoryComponents = [...discoveryComponents, "in_scope_files.txt"];
   const inventory = await artifactSourcePath(
     context,
-    inventoryComponents,
+    [...discoveryComponents, "in_scope_files.txt"],
     "discovery review inventory",
   );
   const destination = await artifactDestination(
@@ -69,22 +66,22 @@ export async function recordCodexSecurityDiscoveryCandidates(
     repoRoot: context.repoRoot,
     scopePath: inventory,
     diff: artifactDiffSelection(context, discoveryLabel),
-    candidates,
+    candidates: input.candidates,
   };
   // Inventory traversal and source reads must not block other MCP requests.
-  const rows = await new Promise<
-    Awaited<ReturnType<typeof normalizeCandidateBatch>>
-  >((resolve, reject) => {
-    const worker = new Worker(
-      createRequire(import.meta.url).resolve("./helpers.mjs"),
-      { workerData },
-    );
-    worker.once("message", resolve);
-    worker.once("error", reject);
-    worker.once("exit", (code) =>
-      reject(new Error(`Candidate normalizer exited with code ${code}.`)),
-    );
-  });
+  const rows = await new Promise<CompactDiscoveryCandidate[]>(
+    (resolve, reject) => {
+      const worker = new Worker(
+        createRequire(import.meta.url).resolve("./helpers.mjs"),
+        { workerData },
+      );
+      worker.once("message", resolve);
+      worker.once("error", reject);
+      worker.once("exit", (code) =>
+        reject(new Error(`Candidate normalizer exited with code ${code}.`)),
+      );
+    },
+  );
   await replaceArtifactText(
     destination,
     rows.map((row) => `${stableJson(row)}\n`).join(""),
