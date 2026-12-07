@@ -941,14 +941,20 @@ def git_submodule_entries(target: Path) -> tuple[tuple[Path, str], ...]:
 
 
 def require_clean_submodule_worktrees(target: Path) -> None:
+    linked_prefixes: dict[str, bool] = {}
     for submodule, expected_revision in git_submodule_entries(target):
-        relative_path = str(submodule.relative_to(target))
-        if not submodule.exists():
-            continue
         try:
-            (submodule / ".git").lstat()
-        except FileNotFoundError:
+            if _directory_link_boundary(target, submodule, linked_prefixes) != submodule:
+                continue
+            if _is_directory_link(submodule.lstat()):
+                continue
+            with os.scandir(submodule) as children:
+                if next(children, None) is None:
+                    continue
+        except (FileNotFoundError, NotADirectoryError):
             continue
+        # The outer file listing omits everything under a populated gitlink.
+        relative_path = str(submodule.relative_to(target))
         root = git_output(submodule, "rev-parse", "--show-toplevel")
         try:
             is_initialized = root is not None and Path(root).samefile(submodule)
@@ -987,6 +993,12 @@ def clean_worktree_content_digest() -> str:
     return f"codex-security-snapshot/v1:sha256:{digest.hexdigest()}"
 
 
+def _is_directory_link(metadata: os.stat_result) -> bool:
+    return stat.S_ISLNK(metadata.st_mode) or bool(
+        getattr(metadata, "st_reparse_tag", 0) & 0x20000000
+    )
+
+
 def _directory_link_boundary(target: Path, path: Path, linked_prefixes: dict[str, bool]) -> Path:
     # The index can retain descendants of a directory replaced by a link.
     # Keep the link's identity in snapshots without following its contents.
@@ -995,11 +1007,7 @@ def _directory_link_boundary(target: Path, path: Path, linked_prefixes: dict[str
         prefix /= component
         key = str(prefix)
         if key not in linked_prefixes:
-            metadata = prefix.lstat()
-            linked_prefixes[key] = bool(
-                stat.S_ISLNK(metadata.st_mode)
-                or getattr(metadata, "st_reparse_tag", 0) & 0x20000000
-            )
+            linked_prefixes[key] = _is_directory_link(prefix.lstat())
         if linked_prefixes[key]:
             return prefix
     return path
@@ -1365,7 +1373,11 @@ def restore_directory_junctions(source: Path, destination: Path, junctions: list
 
 
 def copy_git_worktree_files(
-    source: Path, destination: Path, excluded: tuple[Path, ...]
+    source: Path,
+    destination: Path,
+    excluded: tuple[Path, ...],
+    *,
+    deinitialize_gitlinks: bool = False,
 ) -> tuple[Path, list[Path]]:
     repository, pathspec = git_worktree_context(source)
     listed = git_bytes(
@@ -1395,6 +1407,7 @@ def copy_git_worktree_files(
     nested_worktrees: list[Path] = []
     linked_prefixes: dict[str, bool] = {}
     copied: set[Path] = set()
+    indexed_gitlinks: set[Path] | None = None if deinitialize_gitlinks else set()
     for raw_path in sorted(path for path in listed.split(b"\0") if path):
         relative = Path(os.fsdecode(raw_path))
         if any(relative.is_relative_to(path) for path in excluded_relative):
@@ -1424,6 +1437,24 @@ def copy_git_worktree_files(
         elif stat.S_ISREG(metadata.st_mode):
             shutil.copy2(source_path, destination_path, follow_symlinks=False)
         elif stat.S_ISDIR(metadata.st_mode):
+            if indexed_gitlinks is None:
+                indexed_gitlinks = {
+                    path for path, _ in git_submodule_entries(repository / pathspec)
+                }
+            if source_path in indexed_gitlinks:
+                # Git treats an empty directory as a deinitialized submodule,
+                # and a missing directory as a deleted gitlink.
+                destination_path.mkdir()
+                nested_worktrees.append(relative)
+                continue
+            nested_root = git_output(source_path, "rev-parse", "--show-toplevel")
+            if nested_root is None:
+                raise SystemExit(f"Could not inspect nested Git working tree: {relative}")
+            if not Path(nested_root).samefile(source_path):
+                if raw_path.endswith(b"/") or os.path.lexists(source_path / ".git"):
+                    raise SystemExit(f"Unexpected root for nested Git working tree: {relative}")
+                # The outer listing already includes children of a replaced index path.
+                continue
             nested_git_dir = git_output(source_path, "rev-parse", "--absolute-git-dir")
             if nested_git_dir is None:
                 raise SystemExit(f"Could not inspect nested Git working tree: {relative}")
