@@ -1,0 +1,84 @@
+// Keep background marketplace and model discovery traffic local too.
+const loopbackEnvironment = {
+  GIT_ALLOW_PROTOCOL: "file",
+  HTTPS_PROXY: "http://127.0.0.1:1",
+  HTTP_PROXY: "http://127.0.0.1:1",
+  NO_PROXY: "127.0.0.1",
+};
+
+export function loopbackCodexEnvironment(home: string) {
+  const environment: Record<string, string> = {};
+  for (const name of [
+    "PATH",
+    "SystemRoot",
+    "ComSpec",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+  ]) {
+    const value = process.env[name];
+    if (value !== undefined) environment[name] = value;
+  }
+  return {
+    ...environment,
+    ...loopbackEnvironment,
+    HOME: home,
+    USERPROFILE: home,
+    CODEX_HOME: home,
+  };
+}
+
+export function responseStream(
+  index: number,
+  items: unknown[],
+  usage: Record<string, unknown> = {
+    input_tokens: 2,
+    output_tokens: 1,
+    total_tokens: 3,
+  },
+) {
+  const response = {
+    id: "response-" + index,
+    usage,
+  };
+  const events = [
+    { type: "response.created", response },
+    ...items.map((item) => ({ type: "response.output_item.done", item })),
+    { type: "response.completed", response },
+  ];
+  return new Response(
+    events.map((e) => "data: " + JSON.stringify(e) + "\n\n").join(""),
+    { headers: { "Content-Type": "text/event-stream" } },
+  );
+}
+
+export interface ModelRequest {
+  metadata: { thread_id: string; codex_security_worker_role?: string };
+  body: string;
+}
+
+export function loopbackModel(
+  reply: (request: ModelRequest) => Promise<Response>,
+) {
+  return Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path === "/v1/models") return Response.json({ models: [] });
+      if (path !== "/v1/responses") return new Response(null, { status: 404 });
+      // Native Codex immediately falls back to HTTP on 426.
+      if (request.headers.get("upgrade") === "websocket")
+        return new Response(null, { status: 426 });
+      if (request.method !== "POST") return new Response(null, { status: 405 });
+      const metadata = JSON.parse(
+        request.headers.get("x-codex-turn-metadata")!,
+      );
+      const body =
+        request.headers.get("content-encoding") === "zstd"
+          ? (await Bun.zstdDecompress(await request.arrayBuffer())).toString()
+          : await request.text();
+      return reply({ metadata, body });
+    },
+  });
+}

@@ -274,22 +274,16 @@ export async function withCodexPreflightLock<T>(
   }
 }
 
-export async function nativePermissionPreflight() {
-  return await import(
-    pathToFileURL(
-      join(
-        await bundledPluginRoot(),
-        "mcp",
-        "permission-profile-preflight.mjs",
-      ),
-    ).href
+async function pluginModule(path: string, root?: string) {
+  return import(
+    pathToFileURL(join(root ?? (await bundledPluginRoot()), path)).href
   );
 }
 
-export async function nativeProfileClient() {
-  return await import(
-    pathToFileURL(
-      join(await bundledPluginRoot(), "scripts", "codex_profile.mjs"),
-    ).href
-  );
+export function nativePermissionPreflight(root?: string) {
+  return pluginModule("mcp/permission-profile-preflight.mjs", root);
+}
+
+export function nativeProfileClient(root?: string) {
+  return pluginModule("scripts/codex_profile.mjs", root);
 }

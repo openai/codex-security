@@ -10,12 +10,8 @@ import {
 } from "../src/deep-scan.js";
 import { resolveCodexCommand } from "../src/runtime.js";
 import { withProtectedExecutableRoots } from "../src/trusted-executable.js";
-import { TestClient } from "./support/api-client.js";
-import {
-  codexWithStream,
-  preparedRuntime,
-  scanRuntimeDependencies,
-} from "./support/api-events.js";
+import { observeDeepRoute, prepareScanCaller } from "./support/scan-launch.js";
+import { preparedRuntime } from "./support/api-events.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
 const { temporaryDirectory, cleanup } = createApiTestFixtures();
@@ -127,11 +123,15 @@ test("a configured owner stays direct across native tool filtering without chang
   const expected = {
     mcp_servers: { [owner]: { omit_tools_from: ["code_mode", "deferred"] } },
   };
+  expect(overrides({ command: "coordinator" }, ["peer_ping"])).toEqual(
+    expected,
+  );
   expect(
-    overrides({ command: "coordinator", omit_tools_from: ["code_mode"] }, [
-      "peer_ping",
-    ]),
-  ).toEqual(expected);
+    overrides({ omit_tools_from: ["code_mode", "deferred"] }, ["peer_ping"]),
+  ).toEqual({});
+  expect(overrides({ omit_tools_from: ["code_mode"] }, ["peer_ping"])).toEqual(
+    expected,
+  );
   expect(
     overrides({ url: "https://coordinator.example/mcp" }, ["absent"]),
   ).toEqual(expected);
@@ -236,13 +236,8 @@ test.each([
   },
   { name: "invalid code mode", defaults: allowed, invalid: true, expected: {} },
 ])("Deep Scan routes coordinator tools with $name", async (scenario) => {
-  const root = await temporaryDirectory();
-  const repository = join(root, "repository");
-  const codexHome = join(root, "codex-home");
-  const scanDir = join(root, "scan");
-  await mkdir(repository);
-  await mkdir(codexHome);
-  await mkdir(scanDir, { mode: 0o700 });
+  const caller = await prepareScanCaller(await temporaryDirectory());
+  const { root, home: codexHome, scanDir } = caller;
   const installed = join(root, "installed-plugin");
   await mkdir(join(installed, ".codex-plugin"), { recursive: true });
   await writeFile(
@@ -274,8 +269,8 @@ test.each([
       : { direct_only_tool_namespaces: ["existing_tools"] },
   };
   const model = { model: "gpt-6.1-sol", model_reasoning_effort: "high" };
-  let selected!: CodexOptions;
-  await using client = new TestClient(
+  const { route, codex: selected } = await observeDeepRoute(
+    caller,
     {
       codexOverrides: {
         ...model,
@@ -284,27 +279,15 @@ test.each([
       },
     },
     {
-      ...scanRuntimeDependencies(codexHome, scanDir),
       environment: {
         CODEX_API_KEY: "synthetic-routing-key",
         CODEX_SECURITY_STATE_DIR: join(root, "state"),
         CODEX_MCP_NODE_PATH: join(root, "ambient runtime", "node"),
       },
       prepareRuntime: async () => ({ ...runtime, environment }),
-      canRunDirectDeepScan: () => true,
-      runDeepScan: async function* () {
-        throw new Error("unexpected direct route");
-      },
-      createCodex: (options) =>
-        codexWithStream(async () => {
-          selected = options;
-          throw new Error("parent route reached");
-        }),
     },
   );
-  await expect(client.run(repository, { mode: "deep" })).rejects.toThrow(
-    "parent route reached",
-  );
+  expect(route).toBe("parent");
   expect(selected.apiKey).toBe("synthetic-routing-key");
   expect(selected.env).toMatchObject({
     CODEX_MCP_NODE_PATH: node,

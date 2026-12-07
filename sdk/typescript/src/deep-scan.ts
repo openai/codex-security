@@ -1,7 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import type { CodexOptions } from "@openai/codex-sdk";
 import { parse } from "smol-toml";
 import {
@@ -201,14 +200,31 @@ function isBundledExecutable(command: string): boolean {
   }
 }
 
+const bareNamespace = "codex_security";
+const prefixedNamespace = "mcp__codex_security";
+
+function parentRegistrations(
+  config: JsonObject,
+  pluginServers?: Record<string, unknown>,
+) {
+  // Native registrations take precedence over the selected plugin's entries.
+  const configured = isRecord(config["mcp_servers"])
+    ? config["mcp_servers"]
+    : {};
+  const servers = { ...pluginServers, ...configured };
+  const ownerConfig = servers[PLUGIN_NAME];
+  if (!isRecord(ownerConfig) || ownerConfig["enabled"] === false) return;
+  return { configured, servers, ownerConfig };
+}
+
 async function inspectFilteredPeers(
   config: JsonObject,
   pluginServers: Record<string, unknown> | undefined,
   hasEmptyCatalog: (server: string) => Promise<boolean>,
 ): Promise<JsonObject> {
-  const configured = isRecord(config["mcp_servers"])
-    ? config["mcp_servers"]
-    : {};
+  const registrations = parentRegistrations(config, pluginServers);
+  if (!registrations) return config;
+  const { configured, servers } = registrations;
   const owner = configured[PLUGIN_NAME];
   if (
     isRecord(owner) &&
@@ -217,19 +233,13 @@ async function inspectFilteredPeers(
       Array.isArray(owner["omit_tools_from"]))
   )
     return config;
-  const servers = { ...pluginServers, ...configured };
-  const registration = servers[PLUGIN_NAME];
-  if (!isRecord(registration) || registration["enabled"] === false)
-    return config;
   const routing = { ...configured };
   for (const [name, settings] of Object.entries(servers)) {
     if (
       name === PLUGIN_NAME ||
       !isRecord(settings) ||
       settings["enabled"] === false ||
-      !["codex_security", "mcp__codex_security"].includes(
-        normalizedServerName(name),
-      )
+      ![bareNamespace, prefixedNamespace].includes(normalizedServerName(name))
     )
       continue;
     if (
@@ -265,24 +275,16 @@ export function deepScanParentToolOverrides(
   if (!Array.isArray(direct)) return [];
 
   const owner = PLUGIN_NAME;
-  const bare = "codex_security";
-  const prefixed = "mcp__codex_security";
-  let required = [prefixed, bare];
+  let required = [prefixedNamespace, bareNamespace];
   const overrides: string[] = [];
-  const configured = config["mcp_servers"];
-  // Native registrations take precedence over the selected plugin's entries.
-  const servers: Record<string, unknown> = {
-    ...pluginServers,
-    ...(isRecord(configured) ? configured : {}),
-  };
-  const ownerConfig = servers[owner];
-  if (!isRecord(ownerConfig) || ownerConfig["enabled"] === false) return [];
+  const registrations = parentRegistrations(config, pluginServers);
+  if (!registrations) return [];
+  const { configured, servers, ownerConfig } = registrations;
   const omitted = ownerConfig["omit_tools_from"];
   if (Array.isArray(omitted) && omitted.includes("direct")) return [];
   // A raw transport or an existing omission leaf can be updated in place.
   // Adding a new registration would shadow a plugin's transport and policy.
   if (
-    isRecord(configured) &&
     Object.hasOwn(configured, owner) &&
     (Array.isArray(omitted) ||
       typeof ownerConfig["command"] === "string" ||
@@ -325,8 +327,8 @@ export function deepScanParentToolOverrides(
     // Moving the owner also renames its peers. Keep names that the caller
     // explicitly routed or excluded from Code Mode.
     if (
-      current === bare ||
-      occupied.has(bare) ||
+      current === bareNamespace ||
+      occupied.has(bareNamespace) ||
       routed.some(
         (name) =>
           name === current ||
@@ -342,8 +344,8 @@ export function deepScanParentToolOverrides(
         server_names: [...(Array.isArray(selected) ? selected : []), owner],
       })}`,
     );
-    required = [bare];
-  } else if (occupied.has(prefixed) || occupied.has(bare)) {
+    required = [bareNamespace];
+  } else if (occupied.has(prefixedNamespace) || occupied.has(bareNamespace)) {
     required = [current];
   }
   if (!required.every((name) => direct.includes(name))) {
@@ -369,14 +371,8 @@ export async function* runDeepScan(
   type: string;
   [key: string]: unknown;
 }> {
-  const native = await import(
-    pathToFileURL(
-      join(options.pluginRoot, "mcp", "permission-profile-preflight.mjs"),
-    ).href
-  );
-  const profile = await import(
-    pathToFileURL(join(options.pluginRoot, "scripts", "codex_profile.mjs")).href
-  );
+  const native = await nativePermissionPreflight(options.pluginRoot);
+  const profile = await nativeProfileClient(options.pluginRoot);
   const configured = options.codexOptions;
   const { command, environment } = await deepScanLaunch(options);
   const session = (await withCodexPreflightLock(

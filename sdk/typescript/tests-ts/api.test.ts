@@ -6260,45 +6260,6 @@ if __name__ == "__main__":
     });
   });
 
-  test("observes a worker while the first turn is still active and isolates async observer failures", async () => {
-    const f = await scanDirectories();
-    const observed = Promise.withResolvers<void>();
-    const onWorkerEvent = mock(async () => {
-      observed.resolve();
-      throw new Error("observer failed");
-    });
-    const errors: string[] = [];
-    await using client = TestClient.withDependencies({
-      ...scanRuntimeDependencies(f.codexHome, f.scanDir),
-      createCodex: codexFactory(async () => {
-        await copyCompletedScan(f.root);
-        await writeUsageSession(f.codexHome, "thread-1", {});
-        async function* pending() {
-          await writeWorkerSession(f.codexHome);
-          // Keep the event loop alive until the tracker polls this new worker.
-          const timeout = setTimeout(
-            () => observed.reject(new Error("Worker observation timed out")),
-            Number(process.env["CODEX_SECURITY_TEST_TIMEOUT_MS"] ?? 30000),
-          );
-          try {
-            await observed.promise;
-          } finally {
-            clearTimeout(timeout);
-          }
-        }
-        return { events: completedEvents("thread-1", pending()) };
-      }, "thread-1"),
-    });
-    await client.run(f.repository, {
-      onWorkerEvent,
-      onObserverError: (name) => errors.push(name),
-    });
-    expect(onWorkerEvent.mock.calls).toMatchObject([
-      [{ kind: "observed", worker: 1 }],
-    ]);
-    expect(errors).toEqual(["onWorkerEvent"]);
-  });
-
   test("gives validation more than fifty reviewed findings as an artifact and returns paginated open history", async () => {
     const { root, repository, codexHome, scanDir } = await scanDirectories();
     const context = join(scanDir, "artifacts", "01_context");

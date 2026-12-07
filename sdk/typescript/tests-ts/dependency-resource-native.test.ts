@@ -10,6 +10,7 @@ import {
   agentAnswer,
 } from "./support/dependency-cli-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+import { responseStream } from "./support/loopback-model.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 
 const bytes = "private fixture frame\n".repeat(10_000);
@@ -145,22 +146,7 @@ async function checkNativeResource() {
       }
       if (path !== "/v1/responses") return new Response(null, { status: 404 });
       requests.push(body);
-      const response = {
-        id: "response-" + requests.length,
-        usage: { input_tokens: 2, output_tokens: 1, total_tokens: 3 },
-      };
-      const events = [
-        { type: "response.created", response },
-        ...modelReply(requests.length, body).map((item) => ({
-          type: "response.output_item.done",
-          item,
-        })),
-        { type: "response.completed", response },
-      ];
-      return new Response(
-        events.map((e) => "data: " + JSON.stringify(e) + "\n\n").join(""),
-        { headers: { "Content-Type": "text/event-stream" } },
-      );
+      return responseStream(requests.length, modelReply(requests.length, body));
     },
   });
   const config = join(home.path, "project.json");

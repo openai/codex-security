@@ -1,238 +1,144 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, expect, mock, test } from "bun:test";
-import { captureCodexTurn } from "./support/codex.js";
+import { expect, mock, test } from "bun:test";
 import { parse } from "smol-toml";
-import type { ScanAuthentication, ScanOptions } from "../src/api.js";
-import type { DirectDeepScanOptions } from "../src/deep-scan.js";
-import { TestClient } from "./support/api-client.js";
-import {
-  preparedRuntime,
-  scanRuntimeDependencies,
-} from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import type { ScanOptions, ScanAuthentication } from "../src/api.js";
+import { preparedRuntime } from "./support/api-events.js";
+import { observeDeepRoute, prepareScanCaller } from "./support/scan-launch.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
-
-interface RoutingCase {
-  name: string;
-  route: "parent" | "direct";
-  environment?: Record<string, string>;
-  storedAuthMode?: string;
+interface Credentials {
+  stored?: string;
+  env?: Record<string, string>;
   auth?: ScanOptions["auth"];
   provider?: string;
+  command?: boolean;
   runtimeNode?: string;
-  commandAuth?: boolean;
-  authentication: ScanAuthentication;
 }
-
-const chatgpt = {
-  method: "stored_credentials",
-  credentialType: "chatgpt",
+const stored = { method: "stored_credentials", verified: false } as const;
+const chatgpt = { ...stored, credentialType: "chatgpt" } as const;
+const storedKey = { ...stored, credentialType: "api_key" } as const;
+const command = { method: "command", verified: false } as const;
+const aws = {
+  method: "aws_credentials",
+  source: "default_credential_chain",
   verified: false,
 } as const;
+const env = { CODEX_API_KEY: "synthetic-key" };
 const key = {
   method: "api_key",
   source: "CODEX_API_KEY",
   verified: false,
 } as const;
-const cases: RoutingCase[] = [
-  {
-    name: "ChatGPT with unrelated AWS credentials",
-    route: "parent",
-    environment: { AWS_PROFILE: "synthetic-unrelated-profile" },
-    storedAuthMode: "chatgpt",
-    authentication: chatgpt,
-  },
-  {
-    name: "selected ChatGPT with an ambient API key",
-    route: "parent",
-    environment: { CODEX_API_KEY: "synthetic-unused-key" },
-    storedAuthMode: "chatgpt",
-    auth: "chatgpt",
-    authentication: chatgpt,
-  },
-  {
-    name: "stored credentials without auth.json",
-    route: "parent",
-    authentication: { method: "stored_credentials", verified: false },
-  },
-  {
-    name: "command authentication with an ambient API key",
-    route: "parent",
-    environment: { CODEX_API_KEY: "synthetic-unused-key" },
-    commandAuth: true,
-    authentication: { method: "command", verified: false },
-  },
-  {
-    name: "selected API key with stored ChatGPT credentials and an unselected Node override",
-    route: "direct",
-    environment: {
-      CODEX_API_KEY: "synthetic-selected-key",
-      CODEX_MCP_NODE_PATH: "ambient",
+const bedrock = "amazon-bedrock";
+
+const routes: ["parent" | "direct", Credentials, ScanAuthentication][] = [
+  ["parent", { stored: "chatgpt", env: { AWS_PROFILE: "unused" } }, chatgpt],
+  ["parent", { stored: "chatgpt", env, auth: "chatgpt" }, chatgpt],
+  ["parent", {}, stored],
+  ["parent", { stored: "unknown" }, stored],
+  ["parent", { command: true, env }, command],
+  [
+    "direct",
+    { stored: "chatgpt", env: { ...env, CODEX_MCP_NODE_PATH: "ambient" } },
+    key,
+  ],
+  ["parent", { env, runtimeNode: "selected" }, key],
+  ["direct", { stored: "apikey" }, storedKey],
+  ["direct", { stored: "api_key" }, storedKey],
+  ["direct", { provider: bedrock, stored: "chatgpt" }, aws],
+  ["direct", { provider: bedrock, command: true }, command],
+  [
+    "direct",
+    {
+      provider: "openrouter",
+      stored: "chatgpt",
+      env: { OPENROUTER_API_KEY: "provider-key" },
     },
-    storedAuthMode: "chatgpt",
-    authentication: key,
-  },
-  {
-    name: "API key with a Node override supplied by the prepared runtime",
-    route: "parent",
-    environment: { CODEX_API_KEY: "synthetic-selected-key" },
-    runtimeNode: "selected",
-    authentication: key,
-  },
-  {
-    name: "stored API key",
-    route: "direct",
-    storedAuthMode: "apikey",
-    authentication: {
-      method: "stored_credentials",
-      credentialType: "api_key",
-      verified: false,
-    },
-  },
-  {
-    name: "selected Bedrock with stored ChatGPT credentials",
-    route: "direct",
-    provider: "amazon-bedrock",
-    storedAuthMode: "chatgpt",
-    authentication: {
-      method: "aws_credentials",
-      source: "default_credential_chain",
-      verified: false,
-    },
-  },
-  {
-    name: "selected Bedrock with command authentication",
-    route: "direct",
-    provider: "amazon-bedrock",
-    commandAuth: true,
-    authentication: { method: "command", verified: false },
-  },
-  {
-    name: "selected external provider API key",
-    route: "direct",
-    provider: "openrouter",
-    environment: { OPENROUTER_API_KEY: "synthetic-provider-key" },
-    storedAuthMode: "chatgpt",
-    authentication: {
-      method: "api_key",
-      source: "OPENROUTER_API_KEY",
-      verified: false,
-    },
-  },
+    { ...key, source: "OPENROUTER_API_KEY" },
+  ],
 ];
 
-test.each(cases)(
-  "Deep Scan selects the $route route for $name",
-  async (scenario) => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const codexHome = join(root, "codex-home");
-    const scanDir = join(root, "scan");
-    await mkdir(repository);
-    await mkdir(codexHome);
-    await mkdir(scanDir, { mode: 0o700 });
-    if (scenario.storedAuthMode !== undefined) {
+test.each(routes)(
+  "Deep Scan takes the %s route for credentials %j",
+  async (route, credentials, identity) => {
+    await using directory = await scopedTemporaryDirectory("advisory-");
+    const caller = await prepareScanCaller(directory.path);
+    const { home } = caller;
+    if (credentials.stored)
       await writeFile(
-        join(codexHome, "auth.json"),
-        JSON.stringify({ auth_mode: scenario.storedAuthMode }),
+        join(home, "auth.json"),
+        JSON.stringify({ auth_mode: credentials.stored }),
       );
-    }
     const environment = {
-      ...scenario.environment,
-      CODEX_HOME: codexHome,
-      CODEX_SECURITY_STATE_DIR: join(root, "state"),
-      XDG_CACHE_HOME: join(root, "cache"),
+      ...caller.environment,
+      ...credentials.env,
+      CODEX_HOME: home,
+      XDG_CACHE_HOME: join(home, "cache"),
     };
-    const configPath = join(codexHome, "scan-runtime.toml");
-    const deepScanConfigPath = join(codexHome, "deep-scan.toml");
-    const modelProvider = scenario.provider ?? "openai";
-    const onAuthentication = mock();
-    const runtimeEnvironment: Record<string, string> = { ...environment };
-    delete runtimeEnvironment["CODEX_MCP_NODE_PATH"];
+    const preparedEnvironment: Record<string, string> = { ...environment };
     const nodePath =
-      scenario.runtimeNode && join(root, scenario.runtimeNode, "node");
-    if (nodePath) runtimeEnvironment["CODEX_MCP_NODE_PATH"] = nodePath;
-    const { captured, createCodex } = captureCodexTurn(async function* () {
-      throw new Error("parent route reached");
-    });
-    let direct: DirectDeepScanOptions | undefined;
-    await using client = new TestClient(
+      credentials.runtimeNode && join(home, credentials.runtimeNode, "node");
+    delete preparedEnvironment["CODEX_MCP_NODE_PATH"];
+    if (nodePath) preparedEnvironment["CODEX_MCP_NODE_PATH"] = nodePath;
+    const configPath = join(home, "scan-runtime.toml");
+    const deepScanConfigPath = join(home, "deep-scan.toml");
+    const provider = credentials.provider ?? "openai";
+    const worker = {
+      model_provider: provider,
+      features: { api_key_cyber_access_programs: false },
+    };
+    const model = {
+      ...worker,
+      model: "gpt-6.1-sol",
+      model_reasoning_effort: "high",
+    };
+    const overrides = credentials.command
+      ? {
+          ...model,
+          model_providers: { [provider]: { auth: { command: "fixture" } } },
+        }
+      : model;
+    const onAuthentication = mock();
+    const cyberAccessProgram = "daybreak_blue";
+    const invocation = await observeDeepRoute(
+      caller,
+      { codexOverrides: overrides },
       {
-        codexOverrides: {
-          model: "gpt-6.1-sol",
-          model_reasoning_effort: "high",
-          model_provider: modelProvider,
-          features: { api_key_cyber_access_programs: false },
-          ...(scenario.commandAuth
-            ? {
-                model_providers: {
-                  [modelProvider]: { auth: { command: "synthetic-auth" } },
-                },
-              }
-            : {}),
-        },
-      },
-      {
-        ...scanRuntimeDependencies(codexHome, scanDir),
         environment,
         prepareRuntime: async () => ({
-          ...preparedRuntime(codexHome),
-          environment: runtimeEnvironment,
+          ...preparedRuntime(home),
+          environment: preparedEnvironment,
           configPath,
           deepScanConfigPath,
         }),
-        // Exercise routing independently of the host's Bun capability fallback.
-        canRunDirectDeepScan: () => true,
-        createCodex,
-        runDeepScan: async function* (options) {
-          direct = options;
-          throw new Error("direct route reached");
+      },
+      { auth: credentials.auth, cyberAccessProgram, onAuthentication },
+    );
+    expect(invocation.codex.env?.["CODEX_MCP_NODE_PATH"]).toBe(nodePath);
+    expect(onAuthentication).toHaveBeenCalledWith(identity);
+    expect(invocation).toMatchObject({
+      route,
+      cwd: caller.scanDir,
+      codex: {
+        config: model,
+        env: {
+          XDG_CACHE_HOME: environment.XDG_CACHE_HOME,
+          CODEX_SECURITY_CONFIG_PATH: configPath,
+          CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: deepScanConfigPath,
         },
       },
-    );
-    await expect(
-      client.run(repository, {
-        mode: "deep",
-        auth: scenario.auth,
-        cyberAccessProgram: "daybreak_blue",
-        onAuthentication,
-      }),
-    ).rejects.toThrow(`${scenario.route} route reached`);
-    expect(onAuthentication).toHaveBeenCalledWith(scenario.authentication);
-    if (scenario.route === "parent") {
-      expect(captured.prompt).toContain("start_codex_security_deep_scan");
-      expect(captured.turn?.cyberAccessProgram).toBe("daybreak_blue");
-      expect(captured.thread?.workingDirectory).toBe(scanDir);
-      expect(direct).toBeUndefined();
-    } else {
-      expect(direct).toMatchObject({ scanDir, repository });
-      expect(captured.prompt).toBeUndefined();
-    }
-    const options = direct?.codexOptions ?? captured.codex!;
-    expect(options.env?.["CODEX_MCP_NODE_PATH"]).toBe(nodePath);
-    expect(options.env).toMatchObject({
-      XDG_CACHE_HOME: environment.XDG_CACHE_HOME,
-      CODEX_SECURITY_CONFIG_PATH: configPath,
-      CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: deepScanConfigPath,
     });
-    expect(options.config).toMatchObject({
-      model: "gpt-6.1-sol",
-      model_reasoning_effort: "high",
-      model_provider: modelProvider,
-      features: { api_key_cyber_access_programs: false },
-    });
+    if (route === "parent") {
+      expect(invocation.prompt).toContain("start_codex_security_deep_scan");
+      expect(invocation.turn?.cyberAccessProgram).toBe(cyberAccessProgram);
+    } else expect(invocation.repository).toBe(caller.repo);
     expect(parse(await readFile(configPath, "utf8"))).toMatchObject({
-      codex_security: { cyber_access_program: "daybreak_blue" },
-      features: { api_key_cyber_access_programs: false },
+      codex_security: { cyber_access_program: cyberAccessProgram },
+      features: worker.features,
     });
     expect(parse(await readFile(deepScanConfigPath, "utf8"))).toMatchObject({
-      worker_runtime: {
-        model_provider: modelProvider,
-        features: { api_key_cyber_access_programs: false },
-      },
+      worker_runtime: worker,
     });
   },
 );
