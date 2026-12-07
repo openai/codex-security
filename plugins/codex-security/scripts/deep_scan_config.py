@@ -129,6 +129,13 @@ def resolve_deep_scan_setup(
     }
 
 
+def normalize_saved_counts(settings: dict[str, Any]) -> None:
+    """Validate counts before starting or rejoining a run created by an older plugin."""
+    for name, value in settings.items():
+        if name in CONFIG_FIELDS and name != "maxTimeHours":
+            settings[name] = require_count(name, value)
+
+
 def require_count(name: str, value: object) -> int:
     """Accept integral floats and require a count within the SDK's safe integer range."""
     label = f"deep_scan.{CONFIG_FIELDS[name]}"

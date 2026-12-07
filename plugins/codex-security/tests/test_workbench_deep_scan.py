@@ -904,19 +904,25 @@ def test_discovery_count_must_fit_sdk_integer_range(tmp_path: Path, count: int |
 
 
 @pytest.mark.cross_platform
-def test_unsafe_saved_count_fails_before_orchestration(tmp_path: Path) -> None:
+@pytest.mark.parametrize("started", (False, True))
+def test_unsafe_saved_count_fails_before_orchestration(tmp_path: Path, started: bool) -> None:
     state, target = empty_target_paths(tmp_path)
     workspace = save_app_workspace(state, target, "owner")
     scan = start_delivered_scan(state, workspace, "--scan-root", str(tmp_path / "scans"))
-    with workbench_transaction(state) as db:
-        db.execute(
-            "UPDATE workspaces SET deep_scan_config_json = "
-            "json_set(deep_scan_config_json, '$.settings.maxDiscoveryRuns', 1e30)"
-        )
     resume = partial(resume_deep_scan, state, scan["scanId"], "owner")
+    if started:
+        resume()
+    with workbench_transaction(state) as db:
+        if started:
+            db.execute("UPDATE deep_scan_runs SET max_discovery_runs = ?", (2**53 + 1,))
+        else:
+            db.execute(
+                "UPDATE workspaces SET deep_scan_config_json = "
+                "json_set(deep_scan_config_json, '$.settings.maxDiscoveryRuns', 1e30)"
+            )
     reject(f"deep_scan.max_discovery_runs must be no greater than {2**53 - 1}", resume)
     with workbench_transaction(state) as db:
-        assert not db.execute("SELECT 1 FROM deep_scan_runs").fetchone()
+        assert db.execute("SELECT count(*) FROM deep_scan_runs").fetchone()[0] == int(started)
 
 
 def test_explicit_config_allows_retry_after_invalid_home_config(tmp_path, monkeypatch):
