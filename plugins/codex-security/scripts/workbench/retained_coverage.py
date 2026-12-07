@@ -24,7 +24,6 @@ from finalize_scan_contract import (
 )
 from review_state import uses_legacy_review
 from workbench.retained_records import (
-    FindingInstances,
     _append_previous_finding,
     _competing_rejection_receipts,
     _conflicting_outcome_receipts,
@@ -34,6 +33,7 @@ from workbench.retained_records import (
     _finding_identity,
     _finding_key,
     _identity_candidate,
+    _preserve_identity,
     _recover_preserved_worker_coverage,
     _recover_preserved_worker_source,
     _retained_findings,
@@ -3028,13 +3028,12 @@ def merge_saved_results(
         for finding in identity_order
         if valid_finding(finding) and ("identity" in finding or id(finding) in generated_worker_ids)
     ]
-    _ensure_finding_identities(identity_order)
+    instances = _ensure_finding_identities(identity_order)
 
     identities: dict[bytes, dict[str, list[tuple[dict[str, Any] | None, str | None]]]] = {}
     retained_groups = {
         position: group for position, group in finding_positions.values() if group is not None
     }
-    instances = FindingInstances(identity_order)
     for position, finding in enumerate(findings):
         if not valid_finding(finding):
             continue
@@ -3051,14 +3050,9 @@ def merge_saved_results(
         )
         if previous is not None and previous[1] is not None:
             if identity.get("instance") != previous[1]:
-                finding.setdefault("provenance", {}).setdefault(
-                    "preservedIdentity", copy.deepcopy(identity)
-                )
+                _preserve_identity(finding)
                 identity["instance"] = previous[1]
         elif previous is None and variants:
-            finding.setdefault("provenance", {}).setdefault(
-                "preservedIdentity", copy.deepcopy(identity)
-            )
             instances.assign_suffix(finding, key)
         variants.setdefault(variant, []).append((group, identity.get("instance")))
     coverage.pop("completeness", None)
