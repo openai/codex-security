@@ -22,6 +22,7 @@ import {
   tenzaiConsoleId,
   tenzaiOrigin,
   tenzaiTest,
+  tenzaiScope,
   tenzaiId,
   tenzaiUUID,
 } from "./tenzai-collector.js";
@@ -31,18 +32,6 @@ import {
   type ValidationProviderAssessment,
   type ValidationProviderContext,
 } from "./validation-provider.js";
-
-/** Tenzai caps these request fields; longer text is truncated before sending. */
-const LIMITS = {
-  alertId: 200,
-  title: 200,
-  category: 100,
-  severity: 100,
-  cwe: 50,
-  ruleId: 200,
-  description: 4000,
-  supportingEvidence: 10000,
-} as const;
 
 /** A Test in one of these states has not finished; unknown states must retain their receipt. */
 const RUNNING = new Set([
@@ -188,20 +177,18 @@ export function findingToTenzaiLead(finding: AnyFinding, targetUrl: string) {
   ].join("\n");
 
   return {
+    // Request field lengths are capped by the external lead API.
     profile: "EXTERNAL_LEAD",
-    alertId: clip(findingId, LIMITS.alertId),
-    title: clip(title, LIMITS.title),
-    category: clip(
-      text(taxonomy["category"]) ?? "code-finding",
-      LIMITS.category,
-    ),
+    alertId: clip(findingId, 200),
+    title: clip(title, 200),
+    category: clip(text(taxonomy["category"]) ?? "code-finding", 100),
     target: targetUrl,
-    ...(ruleId && { ruleId: clip(ruleId, LIMITS.ruleId) }),
-    ...(severity && { severity: clip(severity, LIMITS.severity) }),
-    ...(cwe && { cwe: clip(cwe, LIMITS.cwe) }),
-    ...(description && { description: clip(description, LIMITS.description) }),
+    ...(ruleId && { ruleId: clip(ruleId, 200) }),
+    ...(severity && { severity: clip(severity, 100) }),
+    ...(cwe && { cwe: clip(cwe, 50) }),
+    ...(description && { description: clip(description, 4000) }),
     ...(supportingEvidence && {
-      supportingEvidence: clip(supportingEvidence, LIMITS.supportingEvidence),
+      supportingEvidence: clip(supportingEvidence, 10000),
     }),
   };
 }
@@ -418,15 +405,16 @@ export class TenzaiValidationProvider implements ValidationProvider {
     const receiptPath = (key: string) => join(state, `${key}.receipt.json`);
     // Bind each explicit retry to the failed test observed before the batch
     // starts submitting. A concurrent caller can already have replaced it.
-    const replacements = new Map<string, string>();
+    const replacements = new Map<string, Receipt | undefined>();
     for (const claim of claims) {
       if (!claim.lead || !approvedRetries.has(claim.itemId)) continue;
       const key = keyFor(claim);
+      if (replacements.has(key)) continue;
       // A pending or unreadable receipt is checked again under the lock.
       const previous = await readReceipt(receiptPath(key)).catch(
         () => undefined,
       );
-      if (previous?.restartRequired) replacements.set(key, previous.testId);
+      replacements.set(key, previous?.restartRequired ? previous : undefined);
     }
     return async (
       claim: PreparedClaim,
@@ -440,7 +428,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
         if (previous) {
           if (
             !previous.restartRequired ||
-            replacements.get(key) !== previous.testId
+            replacements.get(key)?.testId !== previous.testId
           )
             return previous;
           // A delayed poll may have saved a failure after a newer result.
@@ -589,19 +577,17 @@ export class TenzaiValidationProvider implements ValidationProvider {
       )
         throw new Error("Tenzai returned a different submitted claim.");
     }
+    tenzaiScope([lead, found].filter(isRecord), {
+      testId,
+      appId: applicationId,
+    });
     const leadId = lead && id.parse(lead["id"]);
-    if (
-      lead &&
-      (id.parse(lead["testId"]) !== testId ||
-        (lead["alertId"] != null && lead["alertId"] !== alertId) ||
-        (lead["appId"] != null && id.parse(lead["appId"]) !== applicationId))
-    )
+    if (lead?.["alertId"] != null && lead["alertId"] !== alertId)
       throw new Error("Tenzai returned a different lead.");
     if (
       found &&
       (!id.safeParse(found["id"]).success ||
-        id.parse(found["testId"]) !== testId ||
-        id.parse(found["appId"]) !== applicationId ||
+        found["appId"] == null ||
         id.parse(found["leadId"]) !== leadId ||
         state !== "MATERIALIZED" ||
         failed)
