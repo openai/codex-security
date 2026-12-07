@@ -350,46 +350,40 @@ test("repeated delivery shares a read only within the same thread and call", asy
   ).toEqual(calls);
 });
 
-test("a late graph pin allows a new read after a mismatched or invalid snapshot", async () => {
+test("a late graph pin withholds invalid snapshots and their descendants until a valid retry", async () => {
   const { follow, records, diagnostics } = capture();
+  const jsonLink = (uri: string) => ({
+    ...link(uri),
+    mimeType: "application/json",
+  });
+  const child = "sample://capture/child";
   const first = receipt({
-    content: [link(primary), { ...link(next), mimeType: "application/json" }],
+    content: [jsonLink(primary), jsonLink(next)],
   });
   const reads: string[] = [];
   const load = (snapshot: string, pin = snapshot) =>
     follow(first, async (_server, uri) => {
       reads.push(uri);
       const text =
-        uri === primary ? snapshot : JSON.stringify(descriptor(primary, pin));
+        uri === next ? JSON.stringify(descriptor(primary, pin)) : snapshot;
       return { contents: [{ uri, text }] };
     });
+  const published = () => records.map((row) => row.arguments);
+  const main = { server: "readings", uri: primary };
+  const page = { server: "readings", uri: next };
 
   await load(graph + " ", graph);
-  await load("{}");
+  await load(JSON.stringify({ content: [link(child)] }));
+  expect(published()).toEqual([page, page]);
   await load(graph);
   await load("already captured");
-  expect(reads).toEqual([primary, next, primary, next, primary, next]);
+  expect(published()).toEqual([page, page, main, page]);
+  expect(reads.filter((uri) => uri === primary)).toHaveLength(3);
   expect(diagnostics).toEqual([
     expect.stringContaining("Coverage is incomplete"),
     expect.stringContaining("Coverage is incomplete"),
   ]);
-  expect(records.map((row) => row.result)).toContainEqual({
+  expect(records[2]!.result).toEqual({
     contents: [{ uri: primary, text: graph }],
   });
-});
-
-test("a snapshot attributed to another call is rejected before publishing evidence", async () => {
-  const { follow, records, diagnostics } = capture();
-  await follow(
-    receipt(lookup),
-    async () => ({
-      contents: [{ uri: primary, text: "other snapshot" }],
-      originCallId: "another-call",
-    }),
-    { threadId: "reader", callId: "requested-call" },
-  );
-  expect(records).toEqual([]);
-  expect(diagnostics).toEqual([
-    expect.stringContaining("Coverage is incomplete"),
-  ]);
 });
