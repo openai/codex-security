@@ -4459,7 +4459,10 @@ export async function main(
             return prompt.confirm(`${action}?`, false, controller.signal);
           };
           const showScannerReport = (preview: ExternalFindings) => {
-            if (options.provider !== "opengrep") return;
+            const reader =
+              options.provider ??
+              preview.findings[0]?.evidence.details?.scanner_origin?.toLowerCase();
+            if (reader !== "opengrep") return;
             writeDiagnostic("Reader: OpenGrep (stored provider: semgrep)\n");
             const diagnostics = preview.report?.["errors"];
             if (Array.isArray(diagnostics) && diagnostics.length) {

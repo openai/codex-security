@@ -7,6 +7,7 @@ import type {
   ExternalSourceRepository,
 } from "./external-findings.js";
 import {
+  cloudRepositoryUrlKey,
   repositoryUrlKey,
   type ExternalImportTarget,
   validateExternalEvidence,
@@ -69,7 +70,8 @@ function assertRepository(
   target: ExternalImportTarget,
 ) {
   const url = declaredScannerRepositoryUrl(claim, "Tenable", target);
-  if (repositoryUrlKey(url) !== repositoryUrlKey(expected))
+  const key = target === "cloud" ? cloudRepositoryUrlKey : repositoryUrlKey;
+  if (key(url) !== key(expected))
     throw new CodexSecurityError(
       "Tenable repository URL does not match --source-repository-url.",
     );
