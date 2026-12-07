@@ -16,19 +16,6 @@ const show = (fields: JsonObject) =>
   renderScanHistory({ ...scan, ...fields }, "show", plain);
 
 describe("scan history renderer", () => {
-  test("distinguishes the finish time from later workbench updates", () => {
-    const startedAt = "2026-01-01T10:00:00Z";
-    const finishedAt = "2026-01-01T11:00:00Z";
-    const updatedAt = "2026-01-01T12:00:00Z";
-    const lifecycle = { startedAt, finishedAt };
-    expect(show({ lifecycle, updatedAt })).toContain(
-      `STARTED  ${startedAt}\n  FINISHED  ${finishedAt}\n  UPDATED  ${updatedAt}`,
-    );
-    const fresh = show({ lifecycle, updatedAt: finishedAt });
-    expect(fresh).toContain(`FINISHED  ${finishedAt}`);
-    expect(fresh).not.toContain("UPDATED");
-  });
-
   test("distinguishes recorded coverage from the saved recipe", () => {
     const recipe = { target: { kind: "paths", paths: ["src"] } };
     const text = show({
@@ -284,15 +271,18 @@ describe("scan history renderer", () => {
     const details = show({
       ...scans[0],
       sourceFileCountEstimated: false,
+      lifecycle: { finishedAt: "2026-07-25" },
       updatedAt: "2026-07-25",
       progress: { status: "complete", coverage: { filesTotal: 1 } },
     });
-    expect(details).toContain("STARTED  2026-07-24\n");
+    expect(details).toContain("STARTED  2026-07-24\n  FINISHED  2026-07-25\n");
+    expect(details).not.toContain("UPDATED");
     expect(details).toContain("SOURCE FILES  1 in scope\n");
   });
 
   test("shows truncated findings and saved configuration with distinct input digests", () => {
     const output = show({
+      lifecycle: { finishedAt: "2026-01-01T11:00:00Z" },
       updatedAt: "2026-01-01T12:00:00Z",
       parentScanId: "87654321-abcd",
       progress: {
@@ -336,6 +326,7 @@ describe("scan history renderer", () => {
       },
     });
     for (const text of [
+      "FINISHED  2026-01-01T11:00:00Z",
       "UPDATED  2026-01-01T12:00:00Z",
       "PARENT SCAN  87654321\n",
       "FINDINGS  1 of 75",
