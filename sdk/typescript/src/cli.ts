@@ -397,6 +397,7 @@ import {
 import { sendFeedback } from "./feedback.js";
 import {
   renderScanHistory,
+  savedScanTimestamps,
   type HistoryCommand,
 } from "./scan-history-renderer.js";
 import { ScanDashboard } from "./scan-dashboard.js";
@@ -13830,11 +13831,9 @@ function printScanReference(
     ...(typeof progress?.["phase"] === "string"
       ? [diagnosticValue(progress["phase"])]
       : []),
-    ...(typeof scan["startedAt"] === "string"
-      ? [`started ${diagnosticValue(scan["startedAt"])}`]
-      : typeof scan["updatedAt"] === "string"
-        ? [`updated ${diagnosticValue(scan["updatedAt"])}`]
-        : []),
+    ...savedScanTimestamps(scan).map(
+      ([label, time]) => `${label} ${diagnosticValue(time)}`,
+    ),
   ];
   const argument = quoteCliPath(diagnosticValue(scanId));
   output.write(

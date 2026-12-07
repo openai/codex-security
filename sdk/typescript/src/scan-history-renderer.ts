@@ -2,6 +2,7 @@ import { basename, relative } from "node:path";
 import stringWidth from "string-width";
 import { cliShellLabel, quoteCliPath } from "./cli-argument.js";
 import { fitCell, graphemes } from "./terminal-columns.js";
+import { asRecord } from "./record.js";
 import type { JsonObject } from "./config.js";
 import {
   formatCoverageScopeParts,
@@ -58,6 +59,18 @@ function findingSeverity(finding: JsonObject): string {
   return clean(
     typeof severity === "string" ? severity : (severity as JsonObject)["level"],
   ).toUpperCase();
+}
+
+export function savedScanTimestamps(scan: JsonObject) {
+  const lifecycleStart = asRecord(scan["lifecycle"])?.["startedAt"];
+  const startedAt =
+    typeof lifecycleStart === "string" ? lifecycleStart : scan["startedAt"];
+  const updatedAt = scan["updatedAt"];
+  const times: [string, string][] = [];
+  if (typeof startedAt === "string") times.push(["started", startedAt]);
+  if (typeof updatedAt === "string" && updatedAt !== startedAt)
+    times.push(["updated", updatedAt]);
+  return times;
 }
 
 export function renderScanHistory(
@@ -301,11 +314,8 @@ export function renderScanHistory(
       `  ${strong(clean(basename(result["targetPath"] as string)))}  ${accent("·")}  ${clean(result["scanId"])}`,
       `  ${paint(`${status === "complete" ? "✓" : "●"} ${status.toUpperCase()}`, statusColor)}  ${accent("·")}  ${clean(result["mode"])}`,
     );
-    if (typeof result["startedAt"] === "string") {
-      lines.push(`  ${strong("STARTED")}  ${clean(result["startedAt"])}`);
-    } else if (typeof result["updatedAt"] === "string") {
-      lines.push(`  ${strong("UPDATED")}  ${clean(result["updatedAt"])}`);
-    }
+    for (const [label, time] of savedScanTimestamps(result))
+      lines.push(`  ${strong(label.toUpperCase())}  ${clean(time)}`);
     const canonicalCoverage = result["coverage"] as
       | (CoverageSummary & {
           deferredReview?: { reason: string; paths: string[] }[];
