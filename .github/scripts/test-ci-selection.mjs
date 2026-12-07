@@ -82,47 +82,6 @@ const fullQualification = {
 
 const docs = { ...regularSource, required: required() };
 
-test("classifies a changed-path inventory larger than Node's default buffer", (t) => {
-  const cwd = fs.mkdtempSync(resolve(tmpdir(), "ci-large-diff-"));
-  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
-  const output = join(cwd, "output");
-  const env = {
-    ...process.env,
-    EVENT_NAME: "pull_request",
-    BASE_CHANGED: "false",
-    GITHUB_OUTPUT: output,
-  };
-  for (const name of Object.keys(env))
-    if (/^GIT_/iu.test(name)) delete env[name];
-  env.GIT_CONFIG_GLOBAL = join(cwd, "empty.gitconfig");
-  env.GIT_CONFIG_NOSYSTEM = "1";
-  const git = (args, input) =>
-    execFileSync("git", args, { cwd, env, input, encoding: "utf8" }).trim();
-  git(["init", "-q"]);
-  git(["config", "user.name", "CI Fixture"]);
-  git(["config", "user.email", "fixture@example.invalid"]);
-  git(["commit", "-qm", "base", "--allow-empty"]);
-  const oid = git(["hash-object", "-w", "--stdin"], "# Guide\n");
-  const paths = Array.from(
-    { length: 6_000 },
-    (_, i) => `100644 ${oid}\tdocs/${"section-".repeat(24)}${i}.md\0`,
-  ).join("");
-  git(["update-index", "-z", "--index-info"], paths);
-  git(["commit", "-qm", "docs"]);
-  const result = spawnSync(
-    process.execPath,
-    [join(import.meta.dirname, "select-ci-checks.mjs")],
-    { cwd, env, encoding: "utf8" },
-  );
-  assert.equal(result.status, 0, result.stderr);
-  const outputLines = fs.readFileSync(output, "utf8").split("\n");
-  const requiredLine = outputLines.find((line) => line.startsWith("required="));
-  assert.deepEqual(
-    JSON.parse(requiredLine.slice("required=".length)),
-    required(),
-  );
-});
-
 test("the Docker context excludes the test modules skipped by container CI", () => {
   const ignore = ["Dockerfile.dockerignore", ".dockerignore"]
     .map((file) => new URL(`../../${file}`, import.meta.url))
@@ -133,10 +92,9 @@ test("the Docker context excludes the test modules skipped by container CI", () 
   assert.doesNotMatch(rules, /^\s*!/m);
 });
 
-test("only edits to existing direct pytest modules skip independent jobs", (t) => {
+test("only edits to existing direct pytest modules skip independent jobs, even in large diffs", (t) => {
   const cwd = fs.mkdtempSync(resolve(tmpdir(), "ci-pytest-"));
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
-  const files = join(cwd, "plugins/codex-security/tests");
   const output = join(cwd, "output");
   const script = join(import.meta.dirname, "select-ci-checks.mjs");
   const env = {
@@ -150,27 +108,37 @@ test("only edits to existing direct pytest modules skip independent jobs", (t) =
     if (/^GIT_/iu.test(name)) delete env[name];
   env.GIT_CONFIG_GLOBAL = join(cwd, "empty.gitconfig");
   env.GIT_CONFIG_NOSYSTEM = "1";
-  const git = (...args) => execFileSync("git", args, { cwd, env });
-  git("init", "-q");
-  git("config", "user.name", "CI Fixture");
-  git("config", "user.email", "fixture@example.com");
-  fs.mkdirSync(files, { recursive: true });
+  const git = (args, input) =>
+    execFileSync("git", args, { cwd, env, input, encoding: "utf8" });
+  git(["init", "-q"]);
+  git(["config", "user.name", "CI Fixture"]);
+  git(["config", "user.email", "fixture@example.com"]);
   let revision = 0;
   function commit(...names) {
-    for (const name of names)
-      fs.writeFileSync(join(files, name), String(revision++));
-    git("add", "--force", "plugins");
-    git("commit", "-qm", "fixture");
+    const blob = git(
+      ["hash-object", "-w", "--stdin"],
+      String(revision++),
+    ).trim();
+    const entries = names.map(
+      (name) => `100644 ${blob}\tplugins/codex-security/tests/${name}\n`,
+    );
+    git(["update-index", "--index-info"], entries.join(""));
+    git(["commit", "-qm", "fixture"]);
   }
-  commit("test_2fa.py", "conftest.py");
+  // More than 1 MiB of modified paths sort before test_added.py in the diff.
+  const modules = Array.from(
+    { length: 6_000 },
+    (_, i) => `test_${i}_${"module_".repeat(24)}.py`,
+  );
+  commit(...modules, "test_2fa.py", "conftest.py");
   const reduced = {
     ...fullQualification,
     "compatibility-matrix": matrix(...baselineNode, ubuntuNode("26"), macNode),
     required: required(...build, ...pluginJobs, "workflow-quality"),
   };
   for (const [names, expected] of [
-    [["test_2fa.py"], reduced],
-    [["test_2fa.py", "test_added.py"], fullQualification],
+    [[...modules, "test_2fa.py"], reduced],
+    [[...modules, "test_added.py"], fullQualification],
     [["test_2fa.py", "conftest.py"], fullQualification],
   ]) {
     commit(...names);
