@@ -1373,7 +1373,7 @@ def copy_git_worktree_files(
     destination: Path,
     excluded: tuple[Path, ...],
     *,
-    indexed_gitlinks: frozenset[Path] = frozenset(),
+    deinitialize_gitlinks: bool = False,
 ) -> tuple[Path, list[Path]]:
     repository, pathspec = git_worktree_context(source)
     listed = git_bytes(
@@ -1403,6 +1403,7 @@ def copy_git_worktree_files(
     nested_worktrees: list[Path] = []
     linked_prefixes: dict[str, bool] = {}
     copied: set[Path] = set()
+    indexed_gitlinks: set[Path] | None = None if deinitialize_gitlinks else set()
     for raw_path in sorted(path for path in listed.split(b"\0") if path):
         relative = Path(os.fsdecode(raw_path))
         if any(relative.is_relative_to(path) for path in excluded_relative):
@@ -1432,7 +1433,11 @@ def copy_git_worktree_files(
         elif stat.S_ISREG(metadata.st_mode):
             shutil.copy2(source_path, destination_path, follow_symlinks=False)
         elif stat.S_ISDIR(metadata.st_mode):
-            if relative in indexed_gitlinks:
+            if indexed_gitlinks is None:
+                indexed_gitlinks = {
+                    path for path, _ in git_submodule_entries(repository / pathspec)
+                }
+            if source_path in indexed_gitlinks:
                 # Git treats an empty directory as a deinitialized submodule,
                 # and a missing directory as a deleted gitlink.
                 destination_path.mkdir()
