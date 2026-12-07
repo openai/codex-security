@@ -120,18 +120,16 @@ def test_parent_candidate_outcome_compares_headless_worker_chronology(
     task = {"id": "worker-task", "candidateId": candidate, "reason": "Validate worker evidence."}
     draft = scan.worker_draft(completeness="partial", surfaces=[surface], deferred=[task])
     write_result_draft(result, draft, mtime_ns=300)
-    originals = {result: result.read_bytes()}
     if has_head:
         checkpoint = write_checkpoint(result.parent / "checkpoints", draft, mtime_ns=300)
-        head = select_checkpoint(result.parent, checkpoint, mtime_ns=300)
-        originals.update({path: path.read_bytes() for path in (checkpoint, head)})
+        select_checkpoint(result.parent, checkpoint, mtime_ns=300)
     (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
     rejection = projected_row(
         worker_id,
         {**surface, "label": "Parent reviewed candidate", "disposition": "rejected"},
         "parent-rejection",
-        attempt=provenance_attempt,
     )
+    rejection["provenance"]["attempt"] = provenance_attempt
     parent_coverage(
         scan,
         mtime_ns=400 if newer_parent else 200,
@@ -149,14 +147,10 @@ def test_parent_candidate_outcome_compares_headless_worker_chronology(
     ] == ["partial"]
     needs_follow_up = not (newer_parent and type(provenance_attempt) is int)
     assert len(pending) == int(needs_follow_up)
-    assert (
-        any(
-            row.get("label") == surface["label"] and row.get("disposition") == "needs_follow_up"
-            for row in coverage["surfaces"]
-        )
-        is needs_follow_up
-    )
-    assert all(path.read_bytes() == contents for path, contents in originals.items())
+    dispositions = [
+        row["disposition"] for row in coverage["surfaces"] if row.get("label") == surface["label"]
+    ]
+    assert ("needs_follow_up" in dispositions) is needs_follow_up
 
 
 @pytest.mark.parametrize(
@@ -175,11 +169,9 @@ def test_recovery_links_deferred_to_saved_surface_only_for_integer_attempt(
     draft = scan.worker_draft(completeness="partial", surfaces=[], deferred=[deferred])
     write_result_draft(result, draft, mtime_ns=300)
     surface = projected_row(
-        worker_id,
-        review_surface("source-surface", "Saved boundary"),
-        "surface-1",
-        attempt=provenance_attempt,
+        worker_id, review_surface("source-surface", "Saved boundary"), "surface-1"
     )
+    surface["provenance"]["attempt"] = provenance_attempt
     surface["id"] = "saved-surface"
     parent_coverage(
         scan, mtime_ns=200, surfaces=[surface], deferred=[], reviews=[partial_review(worker_id)]

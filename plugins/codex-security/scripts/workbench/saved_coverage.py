@@ -355,7 +355,7 @@ class SavedCoverageProjection:
         published = next(
             (
                 row
-                for row in canonical.get("surfaces", [])
+                for row in _coverage_rows(canonical, "surfaces")
                 if isinstance(row, dict)
                 and _coverage_worker_attempt(row.get("provenance")) == worker_attempt
                 and row["provenance"].get("sourceId") == surface.get("id")
