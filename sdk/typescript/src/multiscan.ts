@@ -529,7 +529,7 @@ async function runCampaign(
           },
         };
         let threatModelPath: string | null | undefined;
-        let exhaustedBudget = false;
+        let budgetFailure: "reservation" | "scan" | undefined;
         let requiresRecovery = false;
         let knowledgeBaseFailure = false;
         let checkoutOccupied = false;
@@ -708,11 +708,11 @@ async function runCampaign(
           // Recovery retains its resumable attempt and checkout; SDK telemetry records cancellation.
           if (options.signal?.aborted && options.recoverScan !== undefined)
             options.signal.throwIfAborted();
-          if (pool && !reservation) exhaustedBudget = true;
+          if (pool && !reservation) budgetFailure = "reservation";
           if (error instanceof ScanCostLimitExceededError) {
             cost = error.cost;
             reservation?.record(cost);
-            exhaustedBudget = true;
+            budgetFailure = "scan";
           }
           requiresRecovery = error instanceof OutputDirectoryNotEmptyError;
           failure = requiresRecovery
@@ -758,7 +758,7 @@ async function runCampaign(
               : {}),
           ...(knowledgeBaseFailure ? { knowledgeBaseFailure: true } : {}),
           ...(checkoutOccupied ? { checkoutOccupied: true } : {}),
-          ...(exhaustedBudget && !reservation
+          ...(budgetFailure === "reservation"
             ? { reservationDenied: true }
             : {}),
           ...(runWarnings.length === 0 ? {} : { warnings: runWarnings }),
@@ -788,7 +788,7 @@ async function runCampaign(
           break;
         }
         if (
-          exhaustedBudget ||
+          budgetFailure !== undefined ||
           attemptedResume ||
           requiresRecovery ||
           checkoutOccupied

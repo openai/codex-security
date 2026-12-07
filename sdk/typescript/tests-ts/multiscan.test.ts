@@ -606,9 +606,11 @@ second,${source.path},${source.revision}
 
     expect(attempts.mock.calls.length).toBe(1);
     expect(summary).toMatchObject({ completed: 0, failed: 1 });
-    expect(await results(summary.resultsPath)).toMatchObject([
+    const receipts = await results(summary.resultsPath);
+    expect(receipts).toMatchObject([
       { id: "over-budget", status: "failed", attempt: 1, cost },
     ]);
+    expect(receipts[0]).not.toHaveProperty("reservationDenied");
   });
 
   test("forwards a bulk CLI cost limit and rejects zero", async () => {
