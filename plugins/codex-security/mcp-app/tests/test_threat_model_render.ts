@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { test } from "node:test";
+import { suite, test } from "node:test";
 import { importSource } from "./import-module.ts";
 import type { ThreatModelRenderInput as Input } from "../src/threat-model-render.js";
 
@@ -291,7 +291,7 @@ invalid(
   { ...structured, assumptions: {} },
 );
 
-test("saved models have matching Markdown and field diagnostics in both renderers", async (t) => {
+suite("Python and TypeScript threat model renderers", () => {
   const projections: (string | { error: string })[] = pythonJson(
     [
       "-c",
@@ -312,9 +312,8 @@ print(json.dumps([project(row) for row in json.load(sys.stdin)]))
     ],
     examples.map(({ input }) => input),
   );
-  for (const [index, example] of examples.entries()) {
-    await t.test(example.name, () => {
-      const { input, expected } = example;
+  for (const [index, { name, input, expected }] of examples.entries()) {
+    test(name, () => {
       const projection = projections[index];
       if ("invalidField" in expected) {
         assert.ok(typeof projection === "object");
