@@ -887,12 +887,14 @@ export class DeepScanCoordinator {
           return await this.compareReports(prompt, schema);
         } catch (error) {
           // Prevent further comparison calls once the provider stops the run.
-          if (error instanceof DeepScanNonRetryableError) stop = error;
+          if (error instanceof DeepScanNonRetryableError) stop ??= error;
           throw error;
         }
       },
       (error) => {
         this.abortController.signal.throwIfAborted();
+        // Leave this batch buffered for resume before computing fallback groups.
+        if (stop instanceof DeepScanUsageLimitError) throw stop;
         this.log({
           event: "finding_comparison_failed",
           scanId: this.state.scanId,
@@ -900,8 +902,6 @@ export class DeepScanCoordinator {
         });
       },
     );
-    // Leave this batch buffered so the resumed run can finish its comparison.
-    if (stop instanceof DeepScanUsageLimitError) throw stop;
     return { counts, stop };
   }
 
