@@ -24,9 +24,11 @@ export function partitionTests(
   for (const file of [...files]
     .sort()
     .sort((left, right) => duration(right) - duration(left))) {
-    const shard = shards.reduce((least, candidate) =>
-      candidate.seconds < least.seconds ? candidate : least,
-    );
+    const shard = shards.reduce((least, candidate) => {
+      if (candidate.seconds !== least.seconds)
+        return candidate.seconds < least.seconds ? candidate : least;
+      return candidate.files.length < least.files.length ? candidate : least;
+    });
     shard.files.push(file);
     shard.seconds += duration(file);
   }

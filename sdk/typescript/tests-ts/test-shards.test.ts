@@ -78,6 +78,20 @@ test("balances by platform, estimating new files from discovered timings", () =>
   ]);
 });
 
+test("keeps zero-duration files distributed across the available shards", () => {
+  const files = ["c", "b", "a"];
+  const timings = {
+    a: { linux: 0 },
+    b: { linux: 0 },
+    c: { linux: 0 },
+  };
+  expect(partitionTests(files, 3, timings, "linux")).toEqual([
+    ["a"],
+    ["b"],
+    ["c"],
+  ]);
+});
+
 test("executes discovered files once across shards and records the selected timeout in JUnit", async () => {
   const { root, file, run } = await runner({
     "slow.test.ts": { [process.platform]: 100 },
