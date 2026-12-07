@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { symlink, writeFile } from "node:fs/promises";
+import { readFile, symlink, writeFile } from "node:fs/promises";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import { join } from "node:path";
@@ -142,4 +142,35 @@ test("imports the MCP build script under eval with a matching positional path", 
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toBe(stdout);
   }
+});
+
+test("runs the CI classifier and result gate through a symlinked checkout", async () => {
+  const output = join(root, "ci-classifier-output");
+  const classifier = await runCommand(
+    "node",
+    [linked(".github/scripts/select-ci-checks.mjs")],
+    { env: { ...environment, EVENT_NAME: "push", GITHUB_OUTPUT: output } },
+  );
+  expect(classifier.status, classifier.stderr).toBe(0);
+  const classification = await readFile(output, "utf8");
+  expect(classification).toContain('required={"static-checks":true');
+
+  const gate = await runCommand(
+    "node",
+    [linked(".github/scripts/check-ci-results.mjs")],
+    {
+      env: {
+        ...environment,
+        CI_RESULTS: JSON.stringify({
+          "classify-changes": {
+            result: "success",
+            outputs: { required: '{"static-checks":true}' },
+          },
+          "static-checks": { result: "success" },
+        }),
+      },
+    },
+  );
+  expect(gate.status, gate.stderr).toBe(0);
+  expect(gate.stdout).toContain("All selected required CI checks passed.");
 });
