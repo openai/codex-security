@@ -1,3 +1,4 @@
+import { setFindingIdentity, sha256 } from "./support/finding-identity.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
@@ -33,10 +34,25 @@ afterEach(cleanup);
 const caller = async () => prepareScanCaller(await temporaryDirectory());
 
 test(
-  "the native direct scan measures a live worker, seals its usage and resumes the owner",
+  "the native direct scan restores a worker finding, seals its usage and resumes the owner",
   async () => {
     const { repo, home, scanDir, environment } = await caller();
-    await writeFile(join(repo, "service.js"), "export const enabled = true;\n");
+    await writeFile(
+      join(repo, "service.js"),
+      'export const heading = text => "<h1>" + text + "</h1>";\n',
+    );
+    const identity = { anchor: "service-heading", instance: "preview" };
+    const finding = {
+      ruleId: "xss.unescaped-heading",
+      title: "Unescaped heading",
+      summary: "The heading renders its input as HTML.",
+      severity: { level: "medium" },
+      confidence: { level: "high", rationale: "Direct interpolation." },
+      taxonomy: { category: "xss", cwe: ["CWE-79"] },
+      locations: [{ path: "service.js", startLine: 1 }],
+      remediation: "Escape heading text.",
+      provenance: { source: "local_plugin" },
+    };
     let scanId: string;
     const running = Promise.withResolvers<number>();
     const observed = Promise.withResolvers<void>();
@@ -64,13 +80,22 @@ test(
             content: [{ type: "output_text", text: "done" }],
           },
         ]);
-      const draft = {
-        scanId,
-        findings: [],
-        reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
-        complete: true,
-      };
-      const call = "tools.mcp__cs_artifacts__record_codex_security_scan_draft";
+      function save(
+        item: typeof finding & { identity?: typeof identity },
+        complete: boolean,
+      ) {
+        const draft = {
+          scanId,
+          findings: [item],
+          reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+          complete,
+        };
+        const call =
+          "tools.mcp__cs_artifacts__record_codex_security_scan_draft";
+        return "text(await " + call + "(" + JSON.stringify(draft) + "));";
+      }
+      // The final worker revision drops the identity from its checkpoint.
+      const first = { ...finding, identity, summary: "Initial observation." };
       return responseStream(
         index,
         [
@@ -79,7 +104,7 @@ test(
             name: "exec",
             namespace: "functions",
             call_id: "draft",
-            input: "text(await " + call + "(" + JSON.stringify(draft) + "));",
+            input: save(first, false) + save(finding, true),
           },
         ],
         {
@@ -152,6 +177,19 @@ test(
         if (value.inputTokens > 0) running.resolve(value.inputTokens);
       },
     });
+    const bytes = await readFile(join(scanDir, "findings.json"));
+    const sealed = JSON.parse(bytes.toString()) as typeof result.findings;
+    expect(result.manifest.scan.artifacts).toContainEqual(
+      expect.objectContaining({ path: "findings.json", sha256: sha256(bytes) }),
+    );
+    expect(sealed.findings).toHaveLength(1);
+    const report = sealed.findings[0]!;
+    expect(report).toMatchObject({ ...finding, identity });
+    const expected = structuredClone(report);
+    setFindingIdentity(result.manifest.scan, expected);
+    expect(report).toEqual(expected);
+    expect(result.findings.findings).toEqual(sealed.findings);
+
     expect(commands).toEqual(lifecycle);
     expect(requests).toHaveLength(3);
     expect(liveTokens).toBe(100);
