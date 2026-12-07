@@ -81,17 +81,6 @@ export function failingOutput(kind: "sync" | "async") {
   };
 }
 
-export function createCliRunner(main: Main, dependencies: Parameters<Main>[3]) {
-  return async (
-    args: string[],
-    terminal?: Parameters<typeof createCliTest>[1],
-  ) => {
-    const { runCli, stdout, stderr } = createCliTest(main, terminal);
-    const status = await runCli(args, dependencies);
-    return { status, stdout: stdout.text(), stderr: stderr.text() };
-  };
-}
-
 export function delayedError(marker: string) {
   const error = new Error("Disconnected terminal.");
   const stream = new Writable({

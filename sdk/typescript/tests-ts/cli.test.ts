@@ -75,8 +75,21 @@ import {
   captureCli,
   runCapturedCli,
   delayedError,
-  createCliRunner,
 } from "./support/cli-run.js";
+
+async function historyOutput(
+  args: string[],
+  deps: ReturnType<typeof dependencies>,
+  tty = true,
+) {
+  const { stdout, stderr, runCli } = createCliTest(main, { stdout: tty });
+  const status = await runCli(["scans", ...args], {
+    ...deps,
+    createSecurity: throwing("history cannot start Codex"),
+  });
+  expect(status, stderr.text()).toBe(0);
+  return stdout.text();
+}
 
 function scanDependencies(run: Parameters<typeof fakeSecurity>[0]) {
   return { ...dependencies(), createSecurity: () => fakeSecurity(run) };
@@ -1258,11 +1271,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
       environment: { TERM: "dumb" },
     });
     deps.now = () => Date.parse("2026-07-24T12:00:00.000Z");
-    const { status, stdout, stderr } = await createCliRunner(main, deps)(
-      ["scans", "list", "/demo/local"],
-      { stdout: true },
-    );
-    expect(status, stderr).toBe(0);
+    const stdout = await historyOutput(["list", "/demo/local"], deps);
     expect(stdout).toContain("CODEX SECURITY");
     expect(stdout).toContain("SCAN HISTORY");
     expect(stdout).toMatch(/recent .*RUNNING/);
@@ -1376,33 +1385,21 @@ CodexSecurity.prototype.run = async (repository, options) => {
       excludePaths: [],
       deferredReview: [{ reason: "Review pending", paths: ["src/a.ts"] }],
     };
-    const run = createCliRunner(
-      main,
-      dependencies({
-        environment: { NO_COLOR: "" },
-        onWorkbench: (args): JsonObject => {
-          expect(args.slice(0, 3)).toEqual([
-            "get-scan",
-            "--scan-id",
-            "scan-123",
-          ]);
-          return {
-            scan: args.includes("--include-coverage-details")
-              ? { ...scan, coverage }
-              : scan,
-            ...metadata,
-          };
-        },
-      }),
-    );
-    async function show(...flags: string[]) {
-      const { stdout, stderr, status } = await run(
-        ["scans", "show", "scan-123", ...flags],
-        { stdout: true },
-      );
-      expect(status, stderr).toBe(0);
-      return stdout;
-    }
+    const deps = dependencies({
+      environment: { NO_COLOR: "" },
+      onWorkbench: (args): JsonObject => {
+        expect(args.slice(0, 3)).toEqual(["get-scan", "--scan-id", "scan-123"]);
+        return {
+          scan: args.includes("--include-coverage-details")
+            ? { ...scan, coverage }
+            : scan,
+          ...metadata,
+          workspace: { results: { duplicated: true } },
+        };
+      },
+    });
+    const show = (...flags: string[]) =>
+      historyOutput(["show", "scan-123", ...flags], deps);
     expect(JSON.parse(await show("--json", "--show-linked-findings"))).toEqual({
       ...scan,
       ...metadata,
@@ -1453,19 +1450,11 @@ CodexSecurity.prototype.run = async (repository, options) => {
         },
       ],
     };
-    const run = createCliRunner(
-      main,
-      dependencies({
-        onWorkbench: () => ({ ...comparison, matchingCached: true }),
-      }),
-    );
-    async function compare(tty: boolean, ...args: string[]) {
-      const result = await run(["scans", "compare", "a", "b", ...args], {
-        stdout: tty,
-      });
-      expect(result.status, result.stderr).toBe(0);
-      return result.stdout;
-    }
+    const deps = dependencies({
+      onWorkbench: () => ({ ...comparison, matchingCached: true }),
+    });
+    const compare = (tty: boolean, ...args: string[]) =>
+      historyOutput(["compare", "a", "b", ...args], deps, tty);
     const json = await compare(true, "--json");
     expect(json).not.toContain("SCAN COMPARISON");
     expect(JSON.parse(json)).toEqual(comparison);
@@ -3632,13 +3621,14 @@ command="synthetic-auth"`,
       raised = await answer;
       return result;
     });
-    const { status, stderr } = await createCliRunner(main, {
+    const stderr = captureCli(main, "stderr", true);
+    const status = await stderr.run(["scan", "--max-cost", "1"], {
       ...deps,
       scanInput,
-    })(["scan", "--max-cost", "1"], { stderr: true });
-    expect(status, stderr).toBe(0);
+    });
+    expect(status, stderr.text()).toBe(0);
     expect(raised).toBe(2.5);
-    expect(stripVTControlCharacters(stderr)).toContain(
+    expect(stripVTControlCharacters(stderr.text())).toContain(
       "Inspected the login handler.",
     );
     expect(scanInput.listenerCount("data")).toBe(0);
