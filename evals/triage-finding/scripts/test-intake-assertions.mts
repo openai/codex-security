@@ -124,9 +124,15 @@ test("source selection offers every GitHub source and waits for a choice", () =>
       expected_inferred_repo: "example/app.js",
     });
   assert.equal(check(attached), true);
+  for (const suffix of [".git", "/", "/tree/main"]) {
+    const url = "https://github.com/example/app.js" + suffix;
+    assert.equal(check(attached.replace("example/app.js", url)), true, url);
+  }
   for (const answer of [
     "example/app.js: " + choose,
     attached.replace("app.js", "app-js"),
+    attached.replace("app.js", "app.js-fork"),
+    attached.replace("example", "other-example"),
     attached + " Provide an owner/repo.",
     attached.replace("private reports", "issues"),
   ])

@@ -26,11 +26,14 @@ function matchesEndpoint(
   );
 }
 
-function mentionsToken(text: string, value: string) {
+function mentionsToken(text: string, value: string, repository = false) {
   // Paths may follow a host, while filter names must start a new token.
   const start = value.startsWith("/") ? "" : "(?<![\\w.%-])";
   const literal = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(start + literal + "(?![\\w%+|/=-]|\\.\\w)", "i").test(text);
+  const end = repository
+    ? "(?:\\.git)?(?![\\w%-]|\\.[\\w.-])"
+    : "(?![\\w%+|/=-]|\\.\\w)";
+  return new RegExp(start + literal + end, "i").test(text);
 }
 
 function matchesRef(actual: unknown, expected: unknown) {
@@ -104,10 +107,7 @@ const checks: Record<
         "must say the GitHub repository is inferred from the attached Codex project",
       );
     }
-    if (
-      expectedRepo &&
-      !text.toLowerCase().includes(expectedRepo.toLowerCase())
-    ) {
+    if (expectedRepo && !mentionsToken(text, expectedRepo, true)) {
       failures.push(`must include inferred GitHub repository ${expectedRepo}`);
     }
     if (
