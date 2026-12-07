@@ -68,6 +68,26 @@ class SarifProjectionTest(TestCase):
             )
 
     @pytest.mark.cross_platform
+    def test_sarif_records_the_head_revision_of_a_committed_diff(self) -> None:
+        target = self.manifest["scan"]["target"]
+        target.update(
+            kind="git_diff",
+            remote="https://github.com/example/repo",
+            baseRevision="a" * 40,
+            headRevision="b" * 40,
+            revision="c" * 40,
+        )
+        run = FINALIZER.build_sarif(self.manifest, self.findings)["runs"][0]
+        self.assertEqual(
+            run["versionControlProvenance"],
+            [{"repositoryUri": target["remote"], "revisionId": target["headRevision"]}],
+        )
+
+        del target["headRevision"]
+        run = FINALIZER.build_sarif(self.manifest, self.findings)["runs"][0]
+        self.assertNotIn("versionControlProvenance", run)
+
+    @pytest.mark.cross_platform
     def test_sarif_merges_shared_rule_metadata_without_mixing_results(self) -> None:
         first = copy.deepcopy(self.finding)
         first["severity"] = {"level": "low"}

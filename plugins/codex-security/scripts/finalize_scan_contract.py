@@ -2628,11 +2628,13 @@ def build_sarif(
             "codexSecurityTargetKind": target["kind"],
         },
     }
-    if target["kind"] == "git_revision" and target.get("remote") and target.get("revision"):
+    revision_field = {"git_revision": "revision", "git_diff": "headRevision"}.get(target["kind"])
+    revision = target.get(revision_field) if revision_field else None
+    if target.get("remote") and isinstance(revision, str) and revision:
         run["versionControlProvenance"] = [
             {
                 "repositoryUri": target["remote"],
-                "revisionId": target["revision"],
+                "revisionId": revision,
             }
         ]
     return {
