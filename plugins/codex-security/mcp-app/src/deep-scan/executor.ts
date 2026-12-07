@@ -521,7 +521,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           thread,
           events,
           stopOnCompletion: true,
-          onEvent: async (event) => {
+          onEvent: async (event: ThreadEvent & { usage?: unknown }) => {
             const reportedTurnId =
               (event.type === "turn.started" ||
                 event.type === "turn.completed" ||
@@ -533,13 +533,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             if (reportedTurnId) turnId = reportedTurnId;
             if (event.type === "turn.completed" || reportedTurnId) {
               try {
-                // Persist an available ID even if the attempt never reports usage.
-                await request.onUsage?.(
-                  event.type === "turn.completed"
-                    ? readUsage(event.usage)
-                    : null,
-                  turnId,
-                );
+                await request.onUsage?.(readUsage(event.usage), turnId);
               } catch {
                 // Retaining an optional receipt must not change turn acceptance.
               }

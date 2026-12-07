@@ -2659,30 +2659,36 @@ async function testWorkerTerminalEvents() {
         message: ipcFrameError.replace("76008279", "76008280"),
       },
     ]);
+    const turn_id = "fixture-turn";
+    const failed = { type: "turn.failed", error: { message: policy } };
+    for (const stream of [
+      [{ type: "turn.started", turn_id }, failed],
+      [{ ...failed, turn_id }],
+    ]) {
+      const onUsage = mock.fn();
+      await writeFile(prompt, "STREAM_EVENTS\n" + JSON.stringify(stream));
+      await assert.rejects(runWorker(prompt, output, { onUsage }), {
+        message: policy,
+      });
+      assert.deepEqual(
+        onUsage.mock.calls.map((call) => call.arguments),
+        [[null, turn_id]],
+      );
+    }
     for (const [message, permanent, resumeThreadId] of [
       [policy, true, undefined],
       ["Error running remote compact task: " + quota, true, "prior"],
       ["429 Too Many Requests: " + policy, false, "prior"],
     ] as const) {
-      const failed = { type: "turn.failed", error: { message } };
-      const turn_id = "fixture-turn";
-      const events = resumeThreadId
-        ? [{ type: "turn.started", turn_id }, failed]
-        : [{ ...failed, turn_id }];
-      const onUsage = mock.fn();
-      await writeFile(prompt, "STREAM_EVENTS\n" + JSON.stringify(events));
+      await writeFile(
+        prompt,
+        "STREAM_EVENTS\n" +
+          JSON.stringify([{ type: "turn.failed", error: { message } }]),
+      );
       onNonRetryableError.mock.resetCalls();
       await assert.rejects(
-        runWorker(prompt, output, {
-          onNonRetryableError,
-          resumeThreadId,
-          onUsage,
-        }),
+        runWorker(prompt, output, { onNonRetryableError, resumeThreadId }),
         { name: permanent ? "DeepScanNonRetryableError" : "Error", message },
-      );
-      assert.deepEqual(
-        onUsage.mock.calls.map((call) => call.arguments),
-        [[null, turn_id]],
       );
       assert.deepEqual(
         onNonRetryableError.mock.calls.map(
