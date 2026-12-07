@@ -541,10 +541,11 @@ def test_resume_cleanup_cannot_remove_an_existing_or_substituted_child(tmp_path:
     sentinel.write_bytes(b"owned by another operation")
     original.rename(retained)
     with (
-        pytest.raises(FileExistsError),
+        pytest.raises(FileExistsError) as conflict,
         windows_scan_local_files.create_deep_resume_output(output, lambda: False),
     ):
         pytest.fail("An existing child was adopted")
+    assert conflict.value.filename == str(retained)
     retained.rename(original)
     with (
         pytest.raises(PermissionError) as failure,
