@@ -45,11 +45,6 @@ import {
 import { decodeUtf8 } from "./src/helpers/utf8";
 
 const lazyCommands = new Map<string, (args: string[]) => Promise<number>>();
-lazyCommands.set("validate-patch-risk-assessment", async (args) => {
-  const { validatePatchRiskAssessmentCommand } =
-    await import("./src/helpers/validate-patch-risk-assessment");
-  return validatePatchRiskAssessmentCommand(args);
-});
 
 // Importing the bundled parser does not invoke its CLI adapter.
 const entryPath = import.meta.url.startsWith("file:")
@@ -92,6 +87,7 @@ function runHelper(): void {
     }
   }
   const [command, ...args] = commandLine;
+  const lazyCommand = lazyCommands.get(command);
   const workbenchUsage: Record<string, string> = {
     "database-info":
       "Usage: database-info (reads a JSON absolute state-directory string from stdin)",
@@ -137,8 +133,14 @@ function runHelper(): void {
     process.exitCode = resolveSecurityMdCommand(args, posixHome);
   } else if (command === "normalize-candidates") {
     process.exitCode = normalizeCandidatesCommand(args, posixHome);
-  } else if (lazyCommands.has(command)) {
-    void lazyCommands.get(command)!(args).then((status) => {
+  } else if (command === "validate-patch-risk-assessment") {
+    void import("./src/helpers/validate-patch-risk-assessment").then(
+      ({ validatePatchRiskAssessmentCommand }) => {
+        process.exitCode = validatePatchRiskAssessmentCommand(args);
+      },
+    );
+  } else if (lazyCommand) {
+    void lazyCommand(args).then((status) => {
       process.exitCode = status;
     });
   } else if (command === "validate-tracking-source") {
@@ -197,7 +199,7 @@ function runHelper(): void {
     });
   } else {
     console.error(
-      `Usage: launch_codex_security_mcp[.cmd] --helper <generate-in-scope-files | make-repo-scope-input | make-diff-rank-input | resolve-security-md | normalize-candidates | ${Array.from(lazyCommands.keys()).join(" | ")} | validate-tracking-source | copy-deep-review-input | bind-repo-scopes | ${Object.keys(workbenchUsage).join(" | ")}> [options]`,
+      `Usage: launch_codex_security_mcp[.cmd] --helper <generate-in-scope-files | make-repo-scope-input | make-diff-rank-input | resolve-security-md | normalize-candidates | validate-patch-risk-assessment | ${Array.from(lazyCommands.keys()).join(" | ")} | validate-tracking-source | copy-deep-review-input | bind-repo-scopes | ${Object.keys(workbenchUsage).join(" | ")}> [options]`,
     );
     process.exitCode = 2;
   }
