@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { promises as fs } from "node:fs";
+import syncFs, { promises as fs } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { test } from "node:test";
 
@@ -242,76 +243,64 @@ for (const [operation, storage, replacement] of [
   );
 }
 
-test(
-  "standalone publication cleans up on failure and follows a held parent on retry",
-  { skip: process.platform !== "linux" },
-  async (t) => {
-    const dirs = createTemporaryDirectories(true);
-    t.after(() => dirs.cleanup());
-    const root = await dirs.create("storage-parent-");
-    const parent = path.join(root, "artifacts");
-    const moved = path.join(root, "moved");
-    const note = path.join(parent, "note");
-    await fs.mkdir(parent);
-    await fs.writeFile(note, "previous");
-    const write = () =>
-      save(
-        { root },
-        { storage: "persistent", path: "artifacts/note", content: "published" },
-        noWorkbench,
-        () => true,
+for (const relativePath of ["report_validation.md", "artifacts/note"]) {
+  test(
+    `publication of ${relativePath} cleans up and follows its held directory on retry`,
+    { skip: process.platform !== "linux" },
+    async (t) => {
+      const dirs = createTemporaryDirectories(true);
+      t.after(() => dirs.cleanup());
+      const fixture = await dirs.create("storage-retry-");
+      const root = path.join(fixture, "root");
+      const note = path.join(root, relativePath);
+      const name = path.basename(note);
+      const parent = path.dirname(note);
+      const moved = path.join(fixture, "moved");
+      await fs.mkdir(parent, { recursive: true });
+      await fs.writeFile(note, "previous");
+      const write = () =>
+        save(
+          { root },
+          { storage: "persistent", path: relativePath, content: "published" },
+          noWorkbench,
+          () => true,
+        );
+
+      const error = new Error("interrupted");
+      const interrupted = t.mock.method(fs, "rename", async () => {
+        throw error;
+      });
+      await assert.rejects(write(), error);
+      assert.equal(await fs.readFile(note, "utf8"), "previous");
+      assert.deepEqual(await fs.readdir(parent), [name]);
+      interrupted.mock.restore();
+
+      const open = syncFs.openSync;
+      const mock = t.mock.method(
+        syncFs,
+        "openSync",
+        (...args: Parameters<typeof open>) => {
+          const fd = open(...args);
+          if (syncFs.realpathSync.native(args[0]) === parent) {
+            syncFs.renameSync(parent, moved);
+            syncFs.mkdirSync(parent);
+          }
+          return fd;
+        },
       );
-
-    const rename = fs.rename;
-    const error = new Error("interrupted");
-    const interrupted = t.mock.method(fs, "rename", async () => {
-      throw error;
-    });
-    await assert.rejects(write(), error);
-    assert.equal(await fs.readFile(note, "utf8"), "previous");
-    assert.deepEqual(await fs.readdir(parent), ["note"]);
-    interrupted.mock.restore();
-
-    t.mock.method(fs, "rename", async (from: string, to: string) => {
-      await rename(parent, moved);
-      await fs.mkdir(parent);
-      await rename(from, to);
-    });
-    await write();
-    assert.deepEqual(await fs.readdir(parent), []);
-    assert.deepEqual(await fs.readdir(moved), ["note"]);
-    assert.equal(
-      await fs.readFile(path.join(moved, "note"), "utf8"),
-      "published",
-    );
-  },
-);
-
-test(
-  "publication uses the opened root after its name is reused",
-  { skip: process.platform !== "linux" },
-  async (t) => {
-    const { openScanReadRoot } = await importSource("src/scan-read-root.ts");
-    const dirs = createTemporaryDirectories(true);
-    t.after(() => dirs.cleanup());
-    const fixture = await dirs.create("storage-swap-");
-    const directory = path.join(fixture, "selected");
-    const moved = path.join(fixture, "moved");
-    await fs.mkdir(directory);
-    const root = openScanReadRoot(directory, true);
-    try {
-      await fs.rename(directory, moved);
-      await fs.mkdir(directory);
-      const destination = root.prepareWrite("artifacts/note");
-      assert.ok(destination);
-      await fs.writeFile(destination.path, "saved").finally(destination.close);
-    } finally {
-      root.close();
-    }
-    assert.deepEqual(await fs.readdir(directory), []);
-    assert.equal(
-      await fs.readFile(path.join(moved, "artifacts/note"), "utf8"),
-      "saved",
-    );
-  },
-);
+      syncBuiltinESMExports();
+      try {
+        await write();
+      } finally {
+        mock.mock.restore();
+        syncBuiltinESMExports();
+      }
+      assert.deepEqual(await fs.readdir(parent), []);
+      assert.deepEqual(await fs.readdir(moved), [name]);
+      assert.equal(
+        await fs.readFile(path.join(moved, name), "utf8"),
+        "published",
+      );
+    },
+  );
+}

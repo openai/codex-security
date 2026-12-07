@@ -24,11 +24,6 @@ const searchDirectoryFlags =
 const metadata = (path: string) => lstatSync(fsPath(path), { bigint: true });
 const identity = (fd: number) => fstatSync(fd, { bigint: true });
 
-function verifyIdentity(before: BigIntStats, after: BigIntStats) {
-  if (before.dev !== after.dev || before.ino !== after.ino)
-    throw new Error("Scan path changed while opening");
-}
-
 function verifyDescriptorPath(fd: number, expected: BigIntStats) {
   verifyIdentity(expected, metadata("/proc/self/fd/" + fd + "/."));
 }
@@ -42,6 +37,11 @@ export function requireDescriptorPaths() {
   } finally {
     closeSync(fd);
   }
+}
+
+function verifyIdentity(before: BigIntStats, after: BigIntStats) {
+  if (before.dev !== after.dev || before.ino !== after.ino)
+    throw new Error("Scan path changed while opening");
 }
 
 function heldFile(descriptor: number) {
