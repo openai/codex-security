@@ -5,7 +5,6 @@ import { notify } from "./value.js";
 import { contractHelper, sha256Text as digest } from "./contract.js";
 import { constants } from "node:fs";
 import {
-  type FileHandle,
   lstat,
   open,
   readdir,
@@ -724,8 +723,12 @@ export async function resolveSecurityPolicyGuidance(
   return sections.join("\n\n");
 }
 
+export type PolicyOutputBinding = Awaited<
+  ReturnType<typeof openPolicyOutputDirectory>
+>;
+
 interface PolicyStageOptions {
-  outputHandle: FileHandle | undefined;
+  outputBinding: PolicyOutputBinding;
   target: SecurityPolicyTarget;
   snapshot: SecurityPolicySnapshot;
   policyPaths: readonly string[];
@@ -755,52 +758,39 @@ interface PolicyStageOptions {
 export async function openPolicyOutputDirectory(
   path: string,
   pluginPath?: string,
-): Promise<FileHandle | undefined> {
-  if (process.platform === "linux" && pluginPath === undefined)
-    return open(path, constants.O_DIRECTORY | constants.O_NOFOLLOW);
-}
-
-/** Takes ownership of the directory handle acquired during output preparation. */
-export async function runSecurityPolicyStages(
-  options: PolicyStageOptions,
-): Promise<SecurityPolicyDraft> {
-  const root = options.outputHandle;
-  if (!root) return runStages(options);
-  try {
-    const path = resolve(options.outputDir);
-    const original = await root.stat({ bigint: true });
-    const descriptor = `/proc/self/fd/${root.fd}`;
-    // Without procfs, use the Python writer and still check the directory binding.
-    const pinned = (await realpath(descriptor).catch(() => undefined))
-      ? descriptor
-      : undefined;
-    const verify = async () => {
-      const current = await lstat(path, { bigint: true });
+) {
+  if (process.platform !== "linux" || pluginPath !== undefined) return;
+  const directory = resolve(path);
+  const root = await open(path, constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  const descriptor = `/proc/self/fd/${root.fd}`;
+  // Without procfs, use the Python writer and still check the directory binding.
+  const pinned = (await realpath(descriptor).catch(() => undefined))
+    ? descriptor
+    : undefined;
+  return {
+    pinned,
+    close: () => root.close(),
+    async verify() {
+      const original = await root.stat({ bigint: true });
+      const current = await lstat(directory, { bigint: true });
       if (
         current.dev !== original.dev ||
         current.ino !== original.ino ||
-        (await realpath(pinned ?? path)) !== path
+        (await realpath(pinned ?? directory)) !== directory
       )
         throw new CodexSecurityError(
           "Policy output directory changed during generation.",
         );
-    };
-    await verify();
-    const draft = await runStages(options, pinned, verify);
-    await verify();
-    return draft;
-  } finally {
-    await root.close();
-    options.signal.throwIfAborted();
-  }
+    },
+  };
 }
 
-async function runStages(
+export async function runSecurityPolicyStages(
   options: PolicyStageOptions,
-  pinned?: string,
-  verify?: () => Promise<void>,
 ): Promise<SecurityPolicyDraft> {
-  const { target, outputDir, signal } = options;
+  const { target, outputDir, signal, outputBinding } = options;
+  const pinned = outputBinding?.pinned;
+  await outputBinding?.verify();
   const directory = pinned ?? outputDir;
   const { previousContent, inheritedPolicySha256 } = options.snapshot;
   const create = (path: string, content: string) =>
@@ -840,10 +830,10 @@ async function runStages(
   ) => {
     signal.throwIfAborted();
     options.onStage?.(stage);
-    if (verify) await verify();
+    await outputBinding?.verify();
     signal.throwIfAborted();
     const result = await options.run(stage, `${common}\n\n${instructions}`);
-    if (verify) await verify();
+    await outputBinding?.verify();
     signal.throwIfAborted();
     const hasDocument = result.markdown.trim().length > 0;
     if (hasDocument) {
@@ -942,12 +932,12 @@ async function runStages(
     await writePrivateFile(path, content, "sync-and-replace", { signal });
   };
   const saveCheckpoint = async (): Promise<string | null> => {
-    if (verify) await verify();
+    await outputBinding?.verify();
     const json = `${JSON.stringify(manifest, null, 2)}\n`;
     await writePrivateFile(join(directory, MANIFEST_NAME), json, "replace", {
       signal,
     });
-    if (verify) await verify();
+    await outputBinding?.verify();
     const warning = await saveModelDocument().catch((error) => {
       signal.throwIfAborted();
       const reason = errorMessage(error);
@@ -1014,6 +1004,8 @@ async function runStages(
   manifest.status = "completed";
   manifest.reviewNotes = reviewNotes;
   const savedThreatModelPath = await saveCheckpoint();
+  const cost = options.cost();
+  await outputBinding?.verify();
 
   return {
     ...target,
@@ -1030,7 +1022,7 @@ async function runStages(
       ? {}
       : { pluginPath: options.pluginPath }),
     reviewNotes,
-    cost: options.cost(),
+    cost,
   };
 }
 

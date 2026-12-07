@@ -120,13 +120,18 @@ export function createPolicyTestFixtures() {
             target,
             options.signal,
           );
+          const snapshot = await readSecurityPolicySnapshot(
+            target,
+            options.signal,
+            sources.gitMetadataPaths,
+          );
+          const outputBinding = await openPolicyOutputDirectory(
+            outputDir,
+            options.pluginRoot,
+          );
           return await runSecurityPolicyStages({
             target,
-            snapshot: await readSecurityPolicySnapshot(
-              target,
-              options.signal,
-              sources.gitMetadataPaths,
-            ),
+            snapshot,
             policyPaths: sources.policyPaths,
             gitMetadataPaths: sources.gitMetadataPaths,
             outputDir,
@@ -141,8 +146,8 @@ export function createPolicyTestFixtures() {
             answerQuestions: options.answerQuestions,
             onWarning: options.onWarning,
             cost: () => null,
-            outputHandle: await openPolicyOutputDirectory(outputDir),
-          });
+            outputBinding,
+          }).finally(() => outputBinding?.close());
         },
       };
     },

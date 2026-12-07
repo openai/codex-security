@@ -12,7 +12,6 @@ import {
   type ScanExecutionRequest,
 } from "./scan-executor.js";
 import {
-  type FileHandle,
   chmod,
   lstat,
   mkdir,
@@ -226,6 +225,7 @@ import {
   resolveSecurityPolicyGuidance,
   resolveSecurityPolicyTarget,
   openPolicyOutputDirectory,
+  type PolicyOutputBinding,
   runSecurityPolicyStages,
   parseSecurityPolicyStageResult,
   securityPolicyDiff,
@@ -1928,14 +1928,14 @@ export class CodexSecurity {
       budgetController.signal,
     ]);
     let outputDir = "";
-    let knowledgeBase: PreparedKnowledgeBase | null = null;
-    let outputHandle: FileHandle | undefined;
+    let knowledgeBase: PreparedKnowledgeBase | undefined;
+    let outputBinding: PolicyOutputBinding;
     let accumulatedCost: ScanCost | null = null;
     let completeCost = true;
     const stageMeasurements = new Map<string, Readonly<ScanUsageMeasurement>>();
     const warn = (message: string): void =>
       notifyObserver(options, "onWarning")(message);
-    try {
+    const generate = async () => {
       const target = await resolveSecurityPolicyTarget(
         repository,
         options.path,
@@ -1994,7 +1994,7 @@ export class CodexSecurity {
       );
       requireOutputOutsideRepositories(inputs.protectedRoots, outputDir);
       requireModelSafeOutputDir(outputDir);
-      outputHandle = await openPolicyOutputDirectory(
+      outputBinding = await openPolicyOutputDirectory(
         outputDir,
         this.config.pluginPath,
       );
@@ -2029,7 +2029,7 @@ export class CodexSecurity {
       const policyReadRoots = [
         dirname(target.targetPath),
         runtime.plugin.pluginRoot,
-        ...(knowledgeBase === null ? [] : [knowledgeBase.path]),
+        ...(knowledgeBase === undefined ? [] : [knowledgeBase.path]),
       ].filter((path, index, roots) => roots.indexOf(path) === index);
       const ambientHome =
         process.platform === "win32"
@@ -2075,7 +2075,7 @@ export class CodexSecurity {
           CODEX_SECURITY_PLUGIN_ROOT: runtime.plugin.pluginRoot,
           CODEX_SECURITY_STATE_DIR: inputs.stateDirectory,
           CODEX_SECURITY_SURFACE: this.#surface,
-          ...(knowledgeBase === null
+          ...(knowledgeBase === undefined
             ? {}
             : { CODEX_SECURITY_KNOWLEDGE_BASE: knowledgeBase.path }),
         },
@@ -2210,8 +2210,8 @@ export class CodexSecurity {
               .catch((error: unknown) => warn(errorMessage(error)));
         }
       };
-      const stages = runSecurityPolicyStages({
-        outputHandle,
+      return runSecurityPolicyStages({
+        outputBinding,
         target,
         snapshot,
         policyPaths: inputs.policyPaths,
@@ -2222,7 +2222,7 @@ export class CodexSecurity {
         ...(this.config.pluginPath === undefined
           ? {}
           : { pluginPath: resolve(expandHome(this.config.pluginPath)) }),
-        ...(knowledgeBase === null
+        ...(knowledgeBase === undefined
           ? {}
           : { knowledgeBasePath: knowledgeBase.path }),
         revision: await (
@@ -2239,8 +2239,11 @@ export class CodexSecurity {
         run,
         cost: () => (completeCost ? accumulatedCost : null),
       });
-      outputHandle = undefined;
-      return await stages;
+    };
+    try {
+      const draft = await generate().finally(() => outputBinding?.close());
+      signal.throwIfAborted();
+      return draft;
     } catch (error) {
       if (budgetController.signal.aborted) throw budgetController.signal.reason;
       if (signal.aborted)
@@ -2255,7 +2258,6 @@ export class CodexSecurity {
       } catch (error) {
         warnCleanupFailed(options, error, "policy generation");
       }
-      await outputHandle?.close();
     }
   }
 
