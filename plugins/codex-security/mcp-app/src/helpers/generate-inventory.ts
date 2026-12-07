@@ -1,3 +1,4 @@
+import { scanScopeMatcher } from "../path-containment";
 import {
   environmentValue,
   isMissingPathError,
@@ -71,11 +72,10 @@ export interface InventoryOptions {
   excludePaths?: readonly string[];
 }
 
-function excluded(path: string, exclusions: readonly string[]): boolean {
-  const name = path.replace(/^\.\//u, "").replace(/\/$/u, "");
-  return exclusions.some(
-    (scope) => scope === "." || name === scope || name.startsWith(`${scope}/`),
-  );
+function inventoryExclusionMatcher(exclusions: readonly string[]) {
+  const matches = scanScopeMatcher(exclusions);
+  return (path: string) =>
+    matches(path.replace(/^\.\//u, "").replace(/\/$/u, ""));
 }
 
 function scanExclusions(): string[] {
@@ -291,7 +291,9 @@ export async function generateInventory(
   const outputPath = expandHome(options.out, home),
     inventory = command === "generate-in-scope-files";
   const output = inventory ? inventoryOutput(outputPath) : outputPath;
-  const exclusions = options.excludePaths ?? scanExclusions();
+  const excluded = inventoryExclusionMatcher(
+    options.excludePaths ?? scanExclusions(),
+  );
   const rankRows = new Map<
     string,
     { path: string; area?: string; preview?: string }
@@ -367,7 +369,7 @@ export async function generateInventory(
       ]);
     }
     for (const path of decodePosixBytes(bytes).split("\0").filter(Boolean)) {
-      if (excluded(path, exclusions)) continue;
+      if (excluded(path)) continue;
       if (path.split("/").some((part) => sourceMetadata.has(part))) continue;
       if (/[\r\n]/u.test(path))
         throw new Error(
@@ -397,9 +399,7 @@ export async function generateInventory(
         throw error;
       },
     );
-    const selectedChanges = changes.filter(
-      ({ path }) => !excluded(path, exclusions),
-    );
+    const selectedChanges = changes.filter(({ path }) => !excluded(path));
     const refs = selectedChanges.filter(
       ({ status }) => mode === "revisions" || status === "D",
     );
@@ -461,7 +461,7 @@ export async function generateInventory(
           continue;
         }
         if (name.split("/").some((part) => sourceMetadata.has(part))) continue;
-        if (excluded(name, exclusions)) continue;
+        if (excluded(name)) continue;
         rankRows.set(name, { path: name });
       }
     }
