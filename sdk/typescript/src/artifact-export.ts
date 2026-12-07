@@ -178,13 +178,16 @@ export async function runArtifactHelper(
   invocation.stderr.on("data", (chunk: string) => {
     stderr = `${stderr}${chunk}`.slice(-64 * 1024);
   });
+  const stopHelper = () => {
+    if (!invocation.killed) invocation.kill();
+  };
   const forwarded =
     options.output === undefined
       ? (async () => {
           invocation.stdout.setEncoding("utf8");
           for await (const chunk of invocation.stdout) stdout += chunk;
         })()
-      : writeArtifactOutput(options.output, invocation.stdout);
+      : writeArtifactOutput(options.output, invocation.stdout, stopHelper);
   let status: number;
   try {
     [status] = await Promise.all([
@@ -198,7 +201,7 @@ export async function runArtifactHelper(
     ]);
   } catch (error) {
     invocation.stdout.destroy();
-    invocation.kill();
+    stopHelper();
     throw error;
   }
   if (status !== 0) {
@@ -476,6 +479,7 @@ export async function exportArtifact(
 export async function writeArtifactOutput(
   output: ArtifactOutput,
   value: string | Uint8Array | AsyncIterable<Uint8Array>,
+  stopProducer?: () => void,
 ): Promise<void> {
   const destination = new NodeWritable({
     write(chunk, _encoding, callback) {
@@ -499,6 +503,8 @@ export async function writeArtifactOutput(
   const forwardError = (error: Error): void => {
     destination.destroy(error);
   };
+  // Pipeline teardown can wait for the producer to close its stdout pipe.
+  if (stopProducer) destination.once("error", stopProducer);
   if (output instanceof NodeWritable) output.once("error", forwardError);
   try {
     await pipeline(

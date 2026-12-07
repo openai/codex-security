@@ -14,11 +14,12 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
-import { Writable } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { describe, expect, test, mock, afterEach } from "bun:test";
 import {
   runArtifactExport,
   runArtifactHelper,
+  writeArtifactOutput,
 } from "../src/artifact-export.js";
 import { exportEnvironment, main } from "../src/cli.js";
 import {
@@ -522,6 +523,27 @@ describe("CLI", () => {
     expect(stderr.text()).toBe(
       "codex-security: The export stdout stream cannot report backpressure safely.\n",
     );
+  });
+
+  test("stops the producer before closing its pipe after a failed write", async () => {
+    const events: string[] = [];
+    const pipe = new PassThrough({
+      destroy(error, done) {
+        events.push("close pipe");
+        done(error);
+      },
+    });
+    pipe.write("A");
+    const failure = new Error("destination closed");
+    const output = new Writable({
+      write(_chunk, _encoding, done) {
+        setImmediate(() => done(failure));
+      },
+    });
+    await expect(
+      writeArtifactOutput(output, pipe, () => events.push("stop producer")),
+    ).rejects.toBe(failure);
+    expect(events).toEqual(["stop producer", "close pipe"]);
   });
 
   test.each([
