@@ -16,6 +16,19 @@ const show = (fields: JsonObject) =>
   renderScanHistory({ ...scan, ...fields }, "show", plain);
 
 describe("scan history renderer", () => {
+  test("distinguishes the finish time from later workbench updates", () => {
+    const startedAt = "2026-01-01T10:00:00Z";
+    const finishedAt = "2026-01-01T11:00:00Z";
+    const updatedAt = "2026-01-01T12:00:00Z";
+    const lifecycle = { startedAt, finishedAt };
+    expect(show({ lifecycle, updatedAt })).toContain(
+      `STARTED  ${startedAt}\n  FINISHED  ${finishedAt}\n  UPDATED  ${updatedAt}`,
+    );
+    const fresh = show({ lifecycle, updatedAt: finishedAt });
+    expect(fresh).toContain(`FINISHED  ${finishedAt}`);
+    expect(fresh).not.toContain("UPDATED");
+  });
+
   test("distinguishes recorded coverage from the saved recipe", () => {
     const recipe = { target: { kind: "paths", paths: ["src"] } };
     const text = show({
