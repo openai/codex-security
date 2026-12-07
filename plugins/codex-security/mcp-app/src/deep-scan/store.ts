@@ -152,7 +152,7 @@ export class WorkbenchDeepScanStore {
     modelThreadId?: string;
     scanRoot: string;
   }): Promise<
-    DeepScanRunState & { created?: boolean; validationNotice?: string }
+    DeepScanRunState & { initiated?: boolean; validationNotice?: string }
   > {
     const userContext = input.userContext;
     const args = {
@@ -202,19 +202,24 @@ export class WorkbenchDeepScanStore {
       Array.isArray(result.otherRunningDeepScans)
     )
       throw new ConcurrentDeepScanConfirmation(result.otherRunningDeepScans);
-    const run = parseDeepScan(result);
     const startDisposition = result.startDisposition;
+    const run = {
+      ...parseDeepScan(result),
+      // A reactivation can claim a new coordinator generation for an existing scan.
+      initiated:
+        startDisposition === "created" ||
+        result.coordinatorDisposition === "claimed",
+    };
     if (startDisposition !== "created" && startDisposition !== "joined") {
       throw new Error(
         "Codex Security workbench returned an invalid Deep Scan start disposition.",
       );
     }
-    const created = startDisposition === "created";
     if (result.validationProviderConfiguration !== undefined) {
       const validationNotice = await bindValidationProviderConfiguration(
         run.scanId,
         result.validationProviderConfiguration as ValidationProviderConfiguration,
-        created,
+        startDisposition === "created",
         input.projectConfigPath === undefined
           ? undefined
           : {
@@ -223,9 +228,9 @@ export class WorkbenchDeepScanStore {
               mode: "deep",
             },
       );
-      if (validationNotice) return { ...run, created, validationNotice };
+      if (validationNotice) return { ...run, validationNotice };
     }
-    return { ...run, created };
+    return run;
   }
 
   async get(scanId: string, threadId: string): Promise<DeepScanRunState> {

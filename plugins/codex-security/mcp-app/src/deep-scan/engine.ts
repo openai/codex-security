@@ -16,7 +16,7 @@ import type { CoordinatorOptions } from "./coordinator.js";
 
 /** Shared execution behind the SDK engine and the plugin's MCP adapter. */
 export function startDeepScanEngine(options: {
-  run: DeepScanRunState & { created?: boolean };
+  run: DeepScanRunState & { initiated?: boolean };
   store: WorkbenchDeepScanStore;
   registry: DeepScanCoordinatorRegistry;
   runWorkbench: Parameters<typeof createScanArtifactContext>[1];
@@ -46,7 +46,7 @@ export function startDeepScanEngine(options: {
         parentSandbox: options.parentSandbox,
         parentTurn: options.parentTurn,
         watchParentTurn:
-          run.created && options.parentTurn?.threadId === threadId,
+          options.run.initiated && options.parentTurn?.threadId === threadId,
         artifactContext: {
           pluginRoot,
           repoRoot: run.targetPath,

@@ -128,6 +128,18 @@ test("worker updates select the requested ID and distinguish a missing legacy co
   );
 });
 
+test("a joined scan belongs to the calling turn only when begin claims the coordinator", async () => {
+  for (const coordinatorDisposition of [undefined, "claimed"]) {
+    const store = new WorkbenchDeepScanStore(async () => ({
+      ...state(),
+      startDisposition: "joined",
+      coordinatorDisposition,
+    }));
+    const run = await store.begin(begin);
+    assert.equal(run.initiated, coordinatorDisposition === "claimed");
+  }
+});
+
 test("a failed write releases queued progress and begin calls with the original claim", async () => {
   const gate = Promise.withResolvers<void>();
   const calls: string[][] = [];
