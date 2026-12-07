@@ -2223,9 +2223,9 @@ def disable_volume_identity(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.native_macos
 @pytest.mark.skipif(os.name == "nt", reason="POSIX checkout identity")
-@pytest.mark.parametrize("renumbered", [False, True])
+@pytest.mark.parametrize("device", ["reused", "renumbered", "separate"])
 def test_macos_offline_migration_recovers_resume_and_rejoin_before_registration(
-    tmp_path, monkeypatch, renumbered
+    tmp_path, monkeypatch, device
 ):
     import workbench_schema as schema
     import workbench_target_state as target_state
@@ -2235,6 +2235,11 @@ def test_macos_offline_migration_recovers_resume_and_rejoin_before_registration(
     monkeypatch.setattr(target_state, "_repository_birth_time_ns", lambda *_: 1)
     repository, state = tmp_path / "repository", tmp_path / "state"
     initialize_git_repository(repository)
+    if device == "separate":
+        linked = tmp_path / "linked"
+        add_detached_worktree(repository, linked)
+        change_repository_metadata(monkeypatch, linked, "device")
+        repository = linked
     run = partial(call_workbench, state)
     prompt = partial(
         run,
@@ -2261,17 +2266,23 @@ def test_macos_offline_migration_recovers_resume_and_rejoin_before_registration(
     offline = repository.rename(tmp_path / "offline")
     run("list-scans")
     offline.rename(repository)
-    if renumbered:
+    if device == "renumbered":
         change_repository_metadata(monkeypatch, repository, "device")
 
     resume = partial(run, "get-cli-scan-resume", "--scan-id", cli)
-    restored = ("ab" * 16, time_ns())
-    monkeypatch.setattr(filesystem_identity, "volume_identity", lambda _: restored)
+    checkout_volume = ("ab" * 16, time_ns())
+
+    def volume_identity(path):
+        if device == "separate" and not path.is_relative_to(repository):
+            return "cd" * 16, 1
+        return checkout_volume
+
+    monkeypatch.setattr(filesystem_identity, "volume_identity", volume_identity)
     with pytest.raises(SystemExit, match="checkout"):
         resume()
     assert prompt("--join-only") == {"newScanTarget": str(repository)}
 
-    monkeypatch.setattr(filesystem_identity, "volume_identity", lambda _: ("ab" * 16, 1))
+    checkout_volume = ("ab" * 16, 1)
     assert resume()["threadId"] == "original"
     assert prompt("--join-only")["scan"]["scanId"] == saved
     assert prompt()["scan"]["scanId"] == saved

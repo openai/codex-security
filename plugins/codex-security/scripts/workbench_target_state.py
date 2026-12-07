@@ -435,6 +435,11 @@ def _generation_bindings(fields: str, generation: str = "repository_generation")
     """
 
 
+def _volume_existed_at(volume_created_ns: int, date: str) -> bool:
+    timestamp = _timestamp_ns(date)
+    return timestamp is not None and volume_created_ns <= timestamp
+
+
 def _identity_for_history(
     connection: sqlite3.Connection, target: Path, stored: str | None, scan_columns: set[str]
 ) -> GitRepositoryIdentity | None:
@@ -467,11 +472,7 @@ def _identity_for_history(
         dates = connection.execute(
             f"SELECT created_at FROM ({bindings}) WHERE generation = ?", (identity.previous_value,)
         )
-        if all(
-            (timestamp := _timestamp_ns(date)) is not None
-            and identity.volume_creation_ns <= timestamp
-            for (date,) in dates
-        ):
+        if all(_volume_existed_at(identity.volume_creation_ns, date) for (date,) in dates):
             return identity
     return replace(identity, previous_value=None, previous_device=None)
 
@@ -507,7 +508,8 @@ def _inspect_repository_target(
     if scan_columns is None:
         scan_columns = {row["name"] for row in connection.execute("PRAGMA table_info(scans)")}
     repository = _identity_for_history(connection, target, stored_identity, scan_columns)
-    target_uuid = filesystem.volume_uuid(target)
+    target_volume = filesystem.volume_identity(target)
+    target_uuid = target_volume[0] if target_volume else None
     historical_scan = False
     recorded_owner = False
     malformed_owner = False
@@ -626,6 +628,13 @@ def _inspect_repository_target(
                 and not verified_repository
                 and not generation_predates_history
             )
+            # A linked checkout can be restored separately from its Git metadata.
+            if target_volume and repository and target_uuid != repository.common_volume_uuid:
+                ownership_matches = ownership_matches and all(
+                    _volume_existed_at(target_volume[1], scan["created_at"] if timestamps else "")
+                    for scan in git_scans
+                    if scan["volume"] is None
+                )
         ownership_matches = ownership_matches and not generation_conflict
     previous_generation = None
     if (
