@@ -34,8 +34,11 @@ if sys.argv[2] == "migrate":
         try:
             apply_migrations(connection, selected, lambda: timestamp, lambda _: None)
         except SystemExit as error:
-            print(error)
+            result = {"systemExit": str(error)}
+        else:
+            result = None
         assert not connection.in_transaction
+    print(json.dumps(result))
     sys.exit(0)
 
 import workbench_source_excerpt as excerpts
