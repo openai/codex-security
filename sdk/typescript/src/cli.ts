@@ -3,7 +3,12 @@ import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { severityRubricSchema } from "./severity-rubric.js";
 import { explicitlyCanceled } from "./scan-executor.js";
 import { workbenchArgs } from "./workbench-arguments.js";
-import { listenForAbort } from "./cli-signals.js";
+import {
+  DUPLICATE_SIGNAL_WINDOW_MS,
+  listenForAbort,
+  listenForSignals,
+  type SignalName,
+} from "./cli-signals.js";
 import { appServerCyberAccessProgram } from "./cli-daybreak.js";
 import type {
   DependencyCoordinatorRecovery,
@@ -507,7 +512,6 @@ const WINDOWS_LOCAL_DEVICE_ROOT =
 const HIDE_CURSOR = "\u001B[?25l";
 const SHOW_CURSOR = "\u001B[?25h";
 const CHILD_TERMINATION_GRACE_MS = 1_000;
-const DUPLICATE_SIGNAL_WINDOW_MS = 500;
 
 interface Writable extends TerminalStream {
   write: NodeJS.WriteStream["write"];
@@ -515,7 +519,6 @@ interface Writable extends TerminalStream {
   readonly fd?: number;
   readonly columns?: number;
 }
-type SignalName = "SIGINT" | "SIGTERM";
 
 const DEFAULT_SCAN_MODEL_CONFIGURATION =
   scanModelConfiguration(DEFAULT_CODEX_CONFIG);
@@ -1845,16 +1848,6 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
   matchFindings: (input, options) =>
     matchScanFindingsInternal(input, options, { surface: "cli" }),
 };
-
-function signalHandlers(
-  dependencies: CliDependencies,
-  operation: "add" | "remove",
-  interrupt: () => void,
-  terminate: () => void,
-): void {
-  dependencies[`${operation}SignalListener`]("SIGINT", interrupt);
-  dependencies[`${operation}SignalListener`]("SIGTERM", terminate);
-}
 
 // Login and status must not load configuration from the caller's checkout.
 const NEUTRAL_CODEX_CWD = parse(process.execPath).root;
@@ -3719,7 +3712,7 @@ export async function main(
             : errorMessage(error);
         let presentation: PublicationProgressPresenter | undefined;
         let firstSignalAt = 0;
-        let observingSignals = false;
+        let removeSignalListeners: (() => void) | undefined;
         let cloudBatch:
           | {
               results: (CloudPublicationResult & { scanDir: string })[];
@@ -3734,7 +3727,7 @@ export async function main(
               options.to !== "linear" ||
               options.dryRun ||
               (controller.signal.reason === signal &&
-                dependencies.now() - firstSignalAt < 500)
+                dependencies.now() - firstSignalAt < DUPLICATE_SIGNAL_WINDOW_MS)
             ) {
               return;
             }
@@ -3745,7 +3738,8 @@ export async function main(
               );
             } catch {}
             (dependencies.terminatePublishers ?? terminatePublishers)();
-            removeSignalListeners();
+            removeSignalListeners?.();
+            removeSignalListeners = undefined;
             dependencies.forceExit(signal);
             return;
           }
@@ -3768,13 +3762,6 @@ export async function main(
           );
           exitCode = signal === "SIGINT" ? 130 : 143;
           return true;
-        };
-        const onInterrupt = (): void => cancel("SIGINT");
-        const onTerminate = (): void => cancel("SIGTERM");
-        const removeSignalListeners = (): void => {
-          if (!observingSignals) return;
-          signalHandlers(dependencies, "remove", onInterrupt, onTerminate);
-          observingSignals = false;
         };
         try {
           const currentDirectory = dependencies.currentDirectory();
@@ -3866,8 +3853,7 @@ export async function main(
                   dependencies.environment,
                 )
               : undefined;
-          signalHandlers(dependencies, "add", onInterrupt, onTerminate);
-          observingSignals = true;
+          removeSignalListeners = listenForSignals(dependencies, cancel).remove;
           if (csvPath !== undefined) {
             const result = await (
               dependencies.publishFindingsCsvToCloud ??
@@ -4256,7 +4242,7 @@ export async function main(
           if (cloudBatch === undefined) throw error;
           return cloudBatch;
         } finally {
-          removeSignalListeners();
+          removeSignalListeners?.();
         }
       });
     },
@@ -6441,9 +6427,10 @@ export async function main(
             dashboard?.stop();
           } catch {}
         };
-        const onInterrupt = (): void => controller.abort("SIGINT");
-        const onTerminate = (): void => controller.abort("SIGTERM");
-        signalHandlers(dependencies, "add", onInterrupt, onTerminate);
+        const { onInterrupt, remove: removeSignalListeners } = listenForSignals(
+          dependencies,
+          (signal) => controller.abort(signal),
+        );
         try {
           const directory = dependencies.currentDirectory();
           const repository = resolveInputPath(
@@ -6669,7 +6656,7 @@ export async function main(
           throw error;
         } finally {
           stopDashboard();
-          signalHandlers(dependencies, "remove", onInterrupt, onTerminate);
+          removeSignalListeners();
         }
       },
     })
@@ -12296,7 +12283,7 @@ async function executeScan(
       progress?.stopTimer();
     } catch {}
   };
-  const signalListener = (signal: SignalName) => () => {
+  const handleSignal = (signal: SignalName, remove: () => void) => {
     if (requestedSignal !== null) {
       // Launchers and terminals can deliver the same initial signal twice.
       // A later repeated signal intentionally restores the conventional escape hatch.
@@ -12315,7 +12302,7 @@ async function executeScan(
           // Terminal restoration is best-effort; the escape signal must still win.
         }
       }
-      removeSignalListeners();
+      remove();
       dependencies.forceExit(signal);
       return;
     }
@@ -12323,12 +12310,10 @@ async function executeScan(
     firstSignalAt = dependencies.now();
     preparationAbortController.abort(signal);
   };
-  const onInterrupt = signalListener("SIGINT");
-  const onTerminate = signalListener("SIGTERM");
-  const removeSignalListeners = (): void => {
-    signalHandlers(dependencies, "remove", onInterrupt, onTerminate);
-  };
-  signalHandlers(dependencies, "add", onInterrupt, onTerminate);
+  const { onInterrupt, remove: removeSignalListeners } = listenForSignals(
+    dependencies,
+    handleSignal,
+  );
 
   let security: ReturnType<CliDependencies["createSecurity"]> | null = null;
   let result: ScanResult | null = null;
