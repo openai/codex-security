@@ -216,6 +216,20 @@ describe("saved scan fixtures", () => {
     ).rejects.toThrow(/was not found/);
   });
 
+  test("requires the native findings.json filename for a detached file", async () => {
+    const directory = await temporaryDirectory();
+    const names = ["findingſ.json"];
+    if (process.platform !== "win32")
+      names.push(String.raw`prefix\findings.json`);
+    for (const name of names) {
+      const path = join(directory, name);
+      await writeFile(path, JSON.stringify({ scanId: "other", findings: [] }));
+      await expect(tryLoadScanDiffFromPath(path, directory)).rejects.toThrow(
+        /Expected a scan directory or findings.json/,
+      );
+    }
+  });
+
   test("rejects invalid findings JSON", async () => {
     const directory = await temporaryDirectory();
     const path = join(directory, "findings.json");

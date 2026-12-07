@@ -10,6 +10,7 @@ import {
   type ProcessEnvironment,
 } from "./runtime.js";
 import { CodexSecurityError } from "./errors.js";
+import { nullIfMissingFile } from "./targets.js";
 import { asRecord, isRecord } from "./record.js";
 
 export const SCAN_DIFF_IDENTITY_FIELD = "findingId" as const;
@@ -134,15 +135,12 @@ export async function tryLoadScanDiffFromPath(
   const path = await resolveParentTraversal(
     resolveInputPath(reference, cwd, environment),
   );
-  const stats = await lstat(path, { bigint: true }).catch(
-    (error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-      throw new CodexSecurityError(
-        `Saved scan ${reference} was not found at ${path}.`,
-        { cause: error },
-      );
-    },
-  );
+  const stats = await lstat(path, { bigint: true }).catch(nullIfMissingFile);
+  if (!stats) {
+    throw new CodexSecurityError(
+      `Saved scan ${reference} was not found at ${path}.`,
+    );
+  }
   let directory = path;
   if (!stats.isDirectory()) {
     if (!stats.isFile() || !isFindingsFileName(path)) {
@@ -151,10 +149,10 @@ export async function tryLoadScanDiffFromPath(
       );
     }
     directory = dirname(path);
-    try {
-      await lstat(join(directory, "scan-manifest.json"));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    const manifest = await lstat(join(directory, "scan-manifest.json")).catch(
+      nullIfMissingFile,
+    );
+    if (!manifest) {
       const text = await readRegularInputFile(path, cwd, stats);
       return {
         ...parseSavedScanFindings(text, path),
@@ -283,5 +281,5 @@ function isPathReference(value: string): boolean {
 }
 
 function isFindingsFileName(value: string): boolean {
-  return /(^|[/\\])findings\.json$/iu.test(value);
+  return basename(value).toLowerCase() === "findings.json";
 }
