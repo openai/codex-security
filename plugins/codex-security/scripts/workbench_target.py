@@ -899,14 +899,19 @@ def _git_content_digest(
     return f"codex-security-snapshot/v1:sha256:{digest.hexdigest()}"
 
 
-def git_worktree_context(target: Path, *, root: str | None = None) -> tuple[Path, str]:
-    root = root or git_output(target, "rev-parse", "--show-toplevel")
+def git_worktree_context(target: Path) -> tuple[Path, str]:
+    root = git_output(target, "rev-parse", "--show-toplevel")
     if root is None:
         raise SystemExit("Could not inspect the selected Git working tree.")
+    return _worktree_scope(target, root, required=True)
+
+
+def _worktree_scope(target: Path, root: str, *, required: bool) -> tuple[Path, str]:
     repository = Path(root).resolve()
     prefix = git_bytes(target, "rev-parse", "--show-prefix")
     if prefix is None:
-        raise SystemExit("Could not inspect the selected Git working tree.")
+        error = SystemExit if required else OSError
+        raise error("Could not inspect the selected Git working tree.")
     pathspec = os.fsdecode(prefix.removesuffix(b"\n")).removesuffix("/") or "."
     scoped = (repository / pathspec).resolve()
     try:
@@ -1126,7 +1131,7 @@ def git_directory_paths(
                     if _has_checkout_metadata(parent / ".git"):
                         raise OSError(_git_diagnostic(probe.stderr).rstrip())
             return None
-        repository, pathspec = git_worktree_context(target, root=root)
+        repository, pathspec = _worktree_scope(target, root, required=onerror is None)
         if onerror is not None:
             # Git can skip a damaged checkout at the selection or between it and this root.
             directory = repository

@@ -201,6 +201,26 @@ def test_successful_git_trace_is_not_an_enumeration_error(tmp_path, monkeypatch)
 
 
 @pytest.mark.cross_platform
+def test_failed_git_prefix_probe_preserves_other_selections(tmp_path, monkeypatch):
+    import workbench_target
+
+    git(tmp_path, "init", "-q")
+    (tmp_path / "selected").mkdir()
+    (tmp_path / "sibling.py").touch()
+    original = workbench_target.git_bytes
+
+    def query(target, *args, **kwargs):
+        if "--show-prefix" in args:
+            return None
+        return original(target, *args, **kwargs)
+
+    monkeypatch.setattr(workbench_target, "git_bytes", query)
+    with pytest.raises(OSError, match="Git working tree"):
+        check_targets(tmp_path, ["selected"], [])
+    check_targets(tmp_path, ["selected", "sibling.py"], ["sibling.py"])
+
+
+@pytest.mark.cross_platform
 @pytest.mark.parametrize("failure", ["ls-files", "check-ignore"])
 def test_windows_directory_query_errors_preserve_usable_sources(tmp_path, monkeypatch, failure):
     import workbench_target
