@@ -208,10 +208,19 @@ export function renderScanHistory(
     const latest = scans.find(
       (scan) => (scan["progress"] as JsonObject)["status"] === "complete",
     )?.["findingCount"];
+    const repositoryPaths = new Set(
+      scans.map((scan) => String(scan["targetPath"])),
+    );
     const multipleRepositories =
-      options.repository === undefined &&
-      new Set(scans.map((scan) => scan["targetPath"])).size > 1;
+      options.repository === undefined && repositoryPaths.size > 1;
     const wide = width >= (multipleRepositories ? 97 : 80);
+    const repositoryLabel = (path: string): string => {
+      const name = basename(clean(path));
+      return wide ? fitCell(name, 18, "") : name;
+    };
+    const repositoriesByLabel = multipleRepositories
+      ? Map.groupBy(repositoryPaths, repositoryLabel)
+      : undefined;
     lines.push(
       `  ${strong(clean(repository))}  ${accent("·")}  ${scans.length} ${scans.length === 1 ? "scan" : "scans"}${latest === undefined ? "" : `  ${accent("·")}  latest: ${clean(latest)} finding${latest === 1 ? "" : "s"}`}`,
       "",
@@ -231,10 +240,11 @@ export function renderScanHistory(
       );
       const started = clean(scan["startedAt"]).slice(0, 10);
       const findings = clean(scan["findingCount"]);
-      const scanRepository = basename(clean(scan["targetPath"]));
+      const repositoryPath = String(scan["targetPath"]);
+      const scanRepository = repositoryLabel(repositoryPath);
       if (wide) {
         lines.push(
-          `  ${clean(scan["scanId"]).padEnd(36)} ${started.padEnd(10)} ${clean(scan["mode"]).padEnd(8)}${multipleRepositories ? ` ${fitCell(scanRepository, 18, "")}` : ""} ${findings.padEnd(8)} ${statusLabel}`,
+          `  ${clean(scan["scanId"]).padEnd(36)} ${started.padEnd(10)} ${clean(scan["mode"]).padEnd(8)}${multipleRepositories ? ` ${scanRepository}` : ""} ${findings.padEnd(8)} ${statusLabel}`,
         );
       } else {
         lines.push(`  ${clean(scan["scanId"])}`);
@@ -251,6 +261,8 @@ export function renderScanHistory(
           lines.push(line);
         }
       }
+      if ((repositoriesByLabel?.get(scanRepository)?.length ?? 0) > 1)
+        wrap([repositoryPath], 4);
       const updatedAt = scan["updatedAt"];
       if (
         status === "running" &&
