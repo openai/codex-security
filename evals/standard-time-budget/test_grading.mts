@@ -41,6 +41,22 @@ test("SSRF earns credit at the user-selected destination and flags the allowlist
   assert.equal(control.needsAdjudication, true);
 });
 
+test("redirect grading distinguishes a leading slash from an approved portal path", () => {
+  const path = "src/navigation.py";
+  const positive = grade(
+    findingAt(path, 'destination.startswith("/")', "CWE-601"),
+  );
+  assert.deepEqual(positive.matchedIds, ["portal-open-redirect"]);
+  assert.equal(positive.needsAdjudication, false);
+
+  const control = grade(findingAt(path, "if destination in", "CWE-601"));
+  assert.deepEqual(control.matchedIds, []);
+  assert.deepEqual(control.safeControlDetails[0]?.controlIds, [
+    "portal-redirect-allowlist",
+  ]);
+  assert.equal(control.needsAdjudication, true);
+});
+
 test("path containment and tenant selection are independent controls", () => {
   const path = "src/statements.py";
   const callerSelected = "send_file(statement_path(tenant_id, name)";
