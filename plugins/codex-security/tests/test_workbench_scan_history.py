@@ -2124,8 +2124,9 @@ def test_repository_identity_preserves_directory_aliases(
     monkeypatch.setattr(os.path, "realpath", preserve_alias)
     expected = target_state.repository_identity(repository / scope)
     assert expected is not None
-    assert target_state.repository_identity(selected) == expected
-    assert target_state.repository_relative_path(selected) == scope
+    identity = target_state._repository_identity_details(selected)
+    assert identity.value == expected
+    assert identity.relative_path == scope
 
 
 def change_repository_metadata(

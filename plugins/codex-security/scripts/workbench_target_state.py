@@ -40,19 +40,6 @@ def stable_target_id(target: Path) -> str:
     return f"target_sha256_{digest}"
 
 
-def repository_relative_path(target: Path) -> str | None:
-    """Return the target's normalized location within its own Git worktree."""
-    worktree = _repository_worktree(target)
-    return worktree[1] if worktree is not None else None
-
-
-def _repository_worktree(target: Path) -> tuple[Path, str] | None:
-    try:
-        return git_worktree_context(target)
-    except GitWorktreeContextError:
-        return None
-
-
 def _path_from_git_bytes(
     value: bytes, relative_to: Path, *, strip_line_feed: bool = True
 ) -> Path | None:
@@ -242,10 +229,10 @@ class WorktreeLocation:
 
 
 def _repository_worktree_location(target: Path) -> WorktreeLocation | None:
-    worktree = _repository_worktree(target)
-    if worktree is None:
+    try:
+        root, relative = git_worktree_context(target)
+    except GitWorktreeContextError:
         return None
-    root, relative = worktree
     common = _git_path(target, "rev-parse", "--path-format=absolute", "--git-common-dir")
     if common is not None and not _registered_worktree(target, root, common):
         common = None

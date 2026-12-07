@@ -120,7 +120,10 @@ def test_automatic_history_and_lineage_follow_scoped_generation_through_worktree
     root = register(repository)
     sibling = register(component(repository, "Other"))
     foreign = register(component(clone))
-    assert state.repository_relative_path(target) == "Service"
+    assert (
+        state.RepositoryIdentityCache(db).for_path(str(target)).worktree_location.relative
+        == "Service"
+    )
     assert listed(db, target) == sorted([current, prior])
     assert listed(db, repository) == [root]
     # A same-origin clone is eligible for an explicit comparison.
@@ -337,13 +340,13 @@ def test_persisted_reviews_remain_visible_to_a_fresh_worktree_after_replacement(
     add_detached_worktree(repository, clone)
     changes = db.total_changes
     probes = []
-    inspect_location = state._repository_worktree
+    inspect_location = state.git_worktree_context
 
     def probe(path):
         probes.append(Path(path))
         return inspect_location(path)
 
-    monkeypatch.setattr(state, "_repository_worktree", probe)
+    monkeypatch.setattr(state, "git_worktree_context", probe)
     child = repository / "unscanned"
     child.mkdir()
     assert state.RepositoryIdentityCache(db).history_path(str(child)) == str(repository)
