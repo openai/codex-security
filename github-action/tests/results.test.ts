@@ -1,6 +1,6 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, writeFile, rm, symlink, link, rename } from 'node:fs/promises';
+import { chmod, readFile, writeFile, rm, symlink, link, rename } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { analyzeResults, readReportFile, type ResultOptions } from '../src/results.ts';
@@ -225,6 +225,7 @@ test('SARIF preparation migrates legacy scan IDs and preserves current exports',
   assert.deepEqual((await collectReports(result)).get('exports/results.sarif'), bytes);
   const current = JSON.stringify(expected, null, 2);
   await writeFile(value.sarifPath, current);
+  await chmod(value.sarifPath, 0o400);
   assert.equal((await analyze()).sarifUploadReady, true);
   assert.equal(await readFile(value.sarifPath, 'utf8'), current);
 });

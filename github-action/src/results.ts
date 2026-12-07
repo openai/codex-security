@@ -64,7 +64,13 @@ async function processReportFile(root: string, name: string, adapt?: (bytes: Buf
   const path = join(absoluteRoot, name);
   const before = await lstat(path);
   if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) throw new Error('Report must be a regular file without links.');
-  const file = await open(path, (adapt ? constants.O_RDWR : constants.O_RDONLY) | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const flags = constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  let writeDenied: Error | undefined;
+  const file = await open(path, flags | (adapt ? constants.O_RDWR : constants.O_RDONLY)).catch(error => {
+    if (!adapt || !['EACCES', 'EPERM', 'EROFS'].includes(error.code)) throw error;
+    writeDenied = error;
+    return open(path, flags | constants.O_RDONLY);
+  });
   try {
     const opened = await file.stat();
     if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== before.dev || opened.ino !== before.ino) throw new Error('Report changed while opening.');
@@ -74,6 +80,7 @@ async function processReportFile(root: string, name: string, adapt?: (bytes: Buf
         await realpath(path) !== path) throw new Error('Report changed while reading.');
     const prepared = adapt ? adapt(bytes) : bytes;
     if (!prepared.equals(bytes)) {
+      if (writeDenied) throw writeDenied;
       let offset = 0;
       while (offset < prepared.length) {
         const { bytesWritten } = await file.write(prepared, offset, prepared.length - offset, offset);

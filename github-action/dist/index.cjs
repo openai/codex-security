@@ -54992,7 +54992,13 @@ async function processReportFile(root, name, adapt) {
   const path6 = (0, import_node_path5.join)(absoluteRoot, name);
   const before = await (0, import_promises4.lstat)(path6);
   if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) throw new Error("Report must be a regular file without links.");
-  const file = await (0, import_promises4.open)(path6, (adapt ? import_node_fs2.constants.O_RDWR : import_node_fs2.constants.O_RDONLY) | import_node_fs2.constants.O_NOFOLLOW | import_node_fs2.constants.O_NONBLOCK);
+  const flags = import_node_fs2.constants.O_NOFOLLOW | import_node_fs2.constants.O_NONBLOCK;
+  let writeDenied;
+  const file = await (0, import_promises4.open)(path6, flags | (adapt ? import_node_fs2.constants.O_RDWR : import_node_fs2.constants.O_RDONLY)).catch((error2) => {
+    if (!adapt || !["EACCES", "EPERM", "EROFS"].includes(error2.code)) throw error2;
+    writeDenied = error2;
+    return (0, import_promises4.open)(path6, flags | import_node_fs2.constants.O_RDONLY);
+  });
   try {
     const opened = await file.stat();
     if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== before.dev || opened.ino !== before.ino) throw new Error("Report changed while opening.");
@@ -55001,6 +55007,7 @@ async function processReportFile(root, name, adapt) {
     if (bytes.length !== opened.size || after.size !== opened.size || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs || await (0, import_promises4.realpath)(path6) !== path6) throw new Error("Report changed while reading.");
     const prepared = adapt ? adapt(bytes) : bytes;
     if (!prepared.equals(bytes)) {
+      if (writeDenied) throw writeDenied;
       let offset = 0;
       while (offset < prepared.length) {
         const { bytesWritten } = await file.write(prepared, offset, prepared.length - offset, offset);
