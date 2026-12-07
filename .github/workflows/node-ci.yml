@@ -398,7 +398,7 @@ jobs:
         run: python .github/scripts/require_native_python_report.py
       - name: Test Python embedding migrations
         if: matrix.os == 'ubuntu-latest'
-        run: PYTHON="$(command -v python)" node --experimental-strip-types --test plugins/codex-security/mcp-app/tests/test_workbench_embedding_migration.ts
+        run: PYTHON="$(command -v python)" node --experimental-strip-types --test --test-skip-pattern='^Node migrations' plugins/codex-security/mcp-app/tests/test_workbench_embedding_migration.ts
       - name: Upload Python test reports
         if: always()
         continue-on-error: true

@@ -13,10 +13,6 @@ import {
   migrationsThrough,
   openRaw,
 } from "./workbench-database-fixture.ts";
-import {
-  embeddingUpgrade,
-  pythonMigrations,
-} from "./workbench-upgrade-fixture.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import workbenchMigrations from "../../shared/workbench-migrations.json" with { type: "json" };
 import type * as Database from "../src/workbench/database.ts";
@@ -1160,18 +1156,31 @@ test("retries a blocked schema upgrade after the active WAL writer commits", asy
   }
 });
 
-test("Node migrations separate cached local vectors from legacy service vectors", (t) => {
-  const database = openRaw(t);
-  for (const [version, seed] of embeddingUpgrade.seeds) {
-    applyMigrations(database, migrationsThrough(version));
-    database.exec(seed);
-  }
-  applyMigrations(database);
-  for (const [sql, expected] of embeddingUpgrade.checks) {
-    const rows = database.prepare(sql).all(...expected);
-    assert.deepEqual(rows.map(Object.values), [[...expected, 1]]);
-  }
-});
+function pythonMigrations(paths: string[]) {
+  const result = spawnSync(
+    process.env.PYTHON?.trim() || "python3",
+    [
+      "-I",
+      "-B",
+      "-c",
+      `
+import sqlite3, sys
+sys.path.insert(0,sys.argv[1])
+import workbench_db
+for path in sys.argv[2:]:
+    with sqlite3.connect(path) as database:
+        database.row_factory=sqlite3.Row
+        database.execute("PRAGMA foreign_keys = ON")
+        workbench_db.apply_migrations(database)
+    database.close()
+`,
+      fileURLToPath(new URL("../../scripts", import.meta.url)),
+      ...paths,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr || String(result.error));
+}
 
 test("Node initialization leaves repository migration semantics to the Python consumer", async (t) => {
   const checks: { path: string; check: () => void }[] = [];

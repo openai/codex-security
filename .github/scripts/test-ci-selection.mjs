@@ -222,6 +222,13 @@ test("each supported eval family selects deterministic contracts", () => {
 });
 
 test("ordinary source and helper changes retain the reduced version matrices", () => {
+  const embeddingTest =
+    "plugins/codex-security/mcp-app/tests/test_workbench_embedding_migration.ts";
+  for (const paths of [[embeddingTest], ["README.md", embeddingTest]])
+    assert.deepEqual(select(paths, { modifiedOnly: true }), {
+      ...regularSource,
+      "python-matrix": fullQualification["python-matrix"],
+    });
   for (const path of [
     "sdk/typescript/src/index.ts",
     "sdk/typescript/tests-ts/support/test-subprocess.ts",
