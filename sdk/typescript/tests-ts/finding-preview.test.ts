@@ -66,7 +66,7 @@ test(
     const path = join(root.path, "workbench.sqlite3");
     const timestamp = "2026-08-01T00:00:00Z";
     const upgrade = () => runFixture("migrate", path, timestamp);
-    expect(runFixture("migrate", path, timestamp, "42")).toBe("");
+    runFixture("migrate", path, timestamp, "42");
     using db = new DatabaseSync(path, { enableForeignKeyConstraints: false });
     db.prepare(
       `INSERT INTO scans (id, workspace_id, target_path, target_revision, scope, mode, scan_dir,
@@ -89,12 +89,12 @@ test(
       "INSERT INTO schema_migrations VALUES (43, 'unrelated migration', ?)",
     ).run(timestamp);
     const conflicting = snapshot();
-    expect(upgrade()).toContain("unsupported source-scope migration history");
+    expect(upgrade).toThrow("unsupported source-scope migration history");
     expect(snapshot()).toEqual(conflicting);
     db.exec("DELETE FROM schema_migrations WHERE version = 43");
     expect(snapshot()).toEqual(original);
 
-    expect(upgrade()).toBe("");
+    upgrade();
     const upgraded = snapshot();
     expect(
       upgraded.history.filter((row) => Number(row["version"]) < 43),
@@ -108,7 +108,7 @@ test(
       ...original.scan,
       source_scopes_json: null,
     });
-    expect(upgrade()).toBe("");
+    upgrade();
     expect(snapshot()).toEqual(upgraded);
   },
   timeout,

@@ -27,17 +27,15 @@ if sys.argv[2] == "migrate":
     from workbench_schema import MIGRATIONS, apply_migrations
 
     path, timestamp, *limit = sys.argv[3:]
-    selected = MIGRATIONS
-    if limit:
-        through = int(limit[0])
-        selected = tuple(item for item in MIGRATIONS if item[0] <= through)
+    through = int(limit[0]) if limit else MIGRATIONS[-1][0]
+    selected = tuple(m for m in MIGRATIONS if m[0] <= through)
     with closing(sqlite3.connect(path)) as connection:
         connection.row_factory = sqlite3.Row
         try:
             apply_migrations(connection, selected, lambda: timestamp, lambda _: None)
-        except SystemExit as error:
-            print(error)
-        assert not connection.in_transaction
+        finally:
+            if connection.in_transaction:
+                raise AssertionError('migration left a transaction open') from None
     sys.exit(0)
 
 import workbench_source_excerpt as excerpts
