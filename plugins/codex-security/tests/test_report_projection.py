@@ -752,3 +752,15 @@ def test_projection_normalizes_invalid_legacy_code_evidence_bounds(
         ],
     )
     assert rendered_location in markdown
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "canceled", "interrupted"])
+def test_report_labels_retained_findings_as_partial_after_a_stop(status: str) -> None:
+    manifest, findings, coverage = canonical_documents()
+    manifest["scan"]["status"] = status
+
+    markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
+
+    _, findings_section = markdown.split("## Findings", 1)
+    assert "#finding-1" in findings_section
+    assert ("Review coverage is incomplete." in findings_section) == (status != "completed")
