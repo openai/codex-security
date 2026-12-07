@@ -46,7 +46,7 @@ function library(item: unknown, licenseDeclared: string, purl?: string) {
     referenceType: "purl",
     referenceLocator:
       purl ??
-      `pkg:npm/${quote(name).replaceAll("%2F", "/")}@${quote(versionInfo)}`,
+      `pkg:npm/${name.split("/").map(quote).join("/")}@${quote(versionInfo)}`,
   };
   return { name, versionInfo, licenseDeclared, externalRefs: [reference] };
 }
@@ -60,19 +60,18 @@ function archiveChecksum(integrity: string) {
 }
 
 function enrich(sbom: Sbom, components: Components) {
-  function onlyPackage(key: "name" | "SPDXID", values: string[]) {
-    const matches = sbom.packages.filter((pkg) =>
-      values.includes(stringField(pkg, key)),
-    );
-    return matches.length === 1 ? matches[0] : undefined;
-  }
-  const image = onlyPackage("SPDXID", sbom.documentDescribes);
-  const apk = onlyPackage("name", ["codex-security"]);
-  if (!image || image.name !== components.image_manifest)
+  const images = sbom.packages.filter((pkg) =>
+    sbom.documentDescribes.includes(stringField(pkg, "SPDXID")),
+  );
+  if (images.length !== 1 || images[0]!.name !== components.image_manifest)
     throw new Error(
       "apko SBOM and payload inventory describe different images",
     );
-  if (!apk) throw new Error("Expected one local scanner APK");
+  const apks = sbom.packages.filter(
+    (pkg) => stringField(pkg, "name") === "codex-security",
+  );
+  if (apks.length !== 1) throw new Error("Expected one local scanner APK");
+  const apkId = apks[0]!.SPDXID;
   const install = "/usr/lib/codex-security";
 
   function add(parentId: string | undefined, pkg: Package) {
@@ -90,7 +89,7 @@ function enrich(sbom: Sbom, components: Components) {
   const npmIds = new Map<string, string>();
   for (const [i, item] of components.installed_npm.entries()) {
     const path = resolve(install, stringField(item, "path"));
-    const id = add(apk.SPDXID, {
+    const id = add(apkId, {
       SPDXID: `SPDXRef-npm-${i}`,
       ...library(item, stringField(item, "license")),
       downloadLocation: stringField(item, "source"),

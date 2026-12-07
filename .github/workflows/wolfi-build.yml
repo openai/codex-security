@@ -195,22 +195,20 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           out=$RUNNER_TEMP/wolfi
-          inventory=$RUNNER_TEMP/edited-components.json
           sbom=$RUNNER_TEMP/edited.spdx.json
-          generate=(node docker/wolfi/release-sbom.mts "$out/sbom/sbom-x86_64.spdx.json" "$inventory" "$sbom")
-          jq '.installed_npm[].path |= "./" + .' "$out/public-components.json" >"$inventory"
-          "${generate[@]}"
+          generate() {
+            jq "$1" "$out/public-components.json" |
+              node docker/wolfi/release-sbom.mts "$out/sbom/sbom-x86_64.spdx.json" /dev/stdin "$sbom"
+          }
+          generate '.installed_npm[].path |= "./" + .'
           cmp "$sbom" "$RUNNER_TEMP/candidate/sbom.spdx.json"
           rm "$sbom"
           for edit in \
             'del(.bundled_native[0].sha256)' \
             '.bundled_native[0].sha256 |= .[:-1]' \
             '.installed_npm[0].integrity = "sha512-YQ=="'; do
-            jq "$edit" "$out/public-components.json" >"$inventory"
-            if "${generate[@]}" 2>"$RUNNER_TEMP/error.log"; then
-              exit 1
-            fi
-            grep -E 'Missing or invalid (sha256|integrity)' "$RUNNER_TEMP/error.log"
+            if error=$(generate "$edit" 2>&1); then exit 1; fi
+            grep -E 'Missing or invalid (sha256|integrity)' <<< "$error"
             test ! -e "$sbom"
           done
       - name: Retain the tested image and SBOM for the protected job
