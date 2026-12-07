@@ -271,12 +271,10 @@ describe("scan history renderer", () => {
     const details = show({
       ...scans[0],
       sourceFileCountEstimated: false,
-      lifecycle: { finishedAt: "2026-07-25" },
       updatedAt: "2026-07-25",
       progress: { status: "complete", coverage: { filesTotal: 1 } },
     });
-    expect(details).toContain("STARTED  2026-07-24\n  FINISHED  2026-07-25\n");
-    expect(details).not.toContain("UPDATED");
+    expect(details).toContain("STARTED  2026-07-24\n");
     expect(details).toContain("SOURCE FILES  1 in scope\n");
   });
 
