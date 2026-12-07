@@ -92,7 +92,7 @@ test("the Docker context excludes the test modules skipped by container CI", () 
   assert.doesNotMatch(rules, /^\s*!/m);
 });
 
-test("only edits to existing direct pytest modules skip independent jobs", (t) => {
+test("only edits to existing direct Python contract tests skip independent jobs", (t) => {
   const cwd = fs.mkdtempSync(resolve(tmpdir(), "ci-pytest-"));
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
   const files = join(cwd, "plugins/codex-security/tests");
@@ -121,7 +121,7 @@ test("only edits to existing direct pytest modules skip independent jobs", (t) =
     git("add", "--force", "plugins");
     git("commit", "-qm", "fixture");
   }
-  commit("test_2fa.py", "conftest.py");
+  commit("test_2fa.py", "test_upgrade.mts", "conftest.py");
   const reduced = {
     ...fullQualification,
     "compatibility-matrix": matrix(...baselineNode, ubuntuNode("26"), macNode),
@@ -129,6 +129,7 @@ test("only edits to existing direct pytest modules skip independent jobs", (t) =
   };
   for (const [names, expected] of [
     [["test_2fa.py"], reduced],
+    [["test_upgrade.mts"], reduced],
     [["test_2fa.py", "test_added.py"], fullQualification],
     [["test_2fa.py", "conftest.py"], fullQualification],
   ]) {
