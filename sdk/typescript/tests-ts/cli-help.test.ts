@@ -503,6 +503,7 @@ describe("CLI help", () => {
     for (const flag of ["--llms", "--llms-full"]) {
       const manifest = JSON.parse(await help([flag, "--format", "json"]));
       const names = manifest.commands.map(({ name }: { name: string }) => name);
+      expect(names).not.toContain("publish findings");
       expect(names.filter((name: string) => name === "scan")).toHaveLength(1);
       expect(
         names.filter((name: string) => name === "scan import"),
@@ -519,10 +520,6 @@ describe("CLI help", () => {
     for (const [name, flags] of [
       ["scan", ["--path src --path tests"]],
       ["scan-components", ["--auto --plan-only", "--output-dir"]],
-      [
-        "publish findings",
-        ["--provider", "--source-key", "--repository", "--to", "--dry-run"],
-      ],
       ["findings import", ["--provider", "--source-key", "--dry-run"]],
       ["findings upload", ["--import-id", "--repository", "--dry-run"]],
       ["publish scan", ["--dry-run"]],

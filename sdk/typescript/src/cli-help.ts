@@ -321,7 +321,8 @@ export function formatCliHelp(
             [
               {
                 label: "Live provider",
-                description: "Choose a collector below.",
+                description:
+                  "Use findings collect to save locally or choose a raw export below.",
               },
               {
                 label: "CLI, API, or MCP source",

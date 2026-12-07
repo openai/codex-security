@@ -169,7 +169,6 @@ import {
 } from "./continuum-collector.js";
 import { validateInspectorProjectMapping } from "./inspector-findings.js";
 import {
-  listLocalExternalImports,
   listLocalFindingPublications,
   readLocalImportHistory,
   selectLocalExternalFindings,
@@ -822,7 +821,13 @@ function renderImportedFindings(
   const lines = [
     `${formatItemCount(findings.length, "imported finding")} in ${diagnosticValue(repository)}`,
   ];
-  for (const { provider, sourceKey, sourceFindingId, evidence } of findings) {
+  for (const {
+    id,
+    provider,
+    sourceKey,
+    sourceFindingId,
+    evidence,
+  } of findings) {
     lines.push("", `[${evidence.severity}] ${diagnosticValue(evidence.title)}`);
     if (evidence.title === evidence.details?.rule?.id) {
       const message = evidence.description?.trim().split(/[\r\n]/u, 1)[0];
@@ -835,7 +840,8 @@ function renderImportedFindings(
     if (scanner && scanner.toLowerCase() !== provider.toLowerCase())
       lines.push(`  Scanner: ${diagnosticValue(scanner)}`);
     lines.push(
-      `  Source: ${diagnosticValue(provider)} (${diagnosticValue(sourceKey)})  Finding ID: ${diagnosticValue(sourceFindingId)}`,
+      `  Local ID: ${diagnosticValue(id)}`,
+      `  Source: ${diagnosticValue(provider)} (${diagnosticValue(sourceKey)})  Vendor ID: ${diagnosticValue(sourceFindingId)}`,
     );
 
     const pkg = evidence.packages?.[0];
@@ -3014,7 +3020,7 @@ export async function main(
     });
   };
   const findingFeedback = Cli.create("findings", {
-    description: "Review saved findings (default: list).",
+    description: "Import, review, or upload findings (default: list).",
   }).command("false-positive", {
     usage: [{ suffix: "OCCURRENCE_ID --reason TEXT" }],
     description: "Mark a finding as a false positive for future scans.",
@@ -3177,7 +3183,7 @@ export async function main(
   findingFeedback.command("export", {
     description:
       "Write local scanner evidence to stdout as JSON, including saved vendor data.",
-    hint: "Use --import-id for one batch. Use the top-level export command for a completed scan.",
+    hint: "Use --import-id for one batch. To upload it, run findings upload --import-id ID. The archive is not a scanner report.",
     args: z.object({ repository: historyRepository }),
     options: z.object({
       importId: optionalValue("--import-id").describe(
@@ -3208,18 +3214,10 @@ export async function main(
     description: "List open scan findings and unassessed scanner evidence.",
     examples: [{ args: { repository: "." } }],
     hint: "Use findings show ID to inspect a record. Use findings false-positive for a scan occurrence.",
-    args: z.object({
-      repository: z
-        .string()
-        .optional()
-        .describe("Repository to inspect (default: current directory)."),
-    }),
+    args: z.object({ repository: historyRepository }),
     output: z.record(z.string(), z.unknown()).optional(),
     async run({ args, format }) {
-      const requestedPath = resolveInputPath(
-        args.repository ?? ".",
-        dependencies.currentDirectory(),
-      );
+      const requestedPath = checkout(args.repository);
       const storedPath = await resolveParentTraversal(requestedPath).catch(
         () => undefined,
       );
@@ -3299,8 +3297,10 @@ export async function main(
         }),
       );
       if (useInteractiveHistory(format)) {
-        renderedOutput +=
-          "\n" +
+        renderedOutput =
+          (Array.isArray(scanned["findings"]) && scanned["findings"].length
+            ? renderedOutput + "\n"
+            : "") +
           [
             formatItemCount(importedFindings.length, "imported finding") +
               " · unassessed",
@@ -3314,59 +3314,18 @@ export async function main(
     },
   });
   findingFeedback.command("imported", {
-    description: "List imported vendor evidence for a local repository.",
-    examples: [{ args: { repository: "." } }],
-    hint: "Use findings imports to see saved batches and local Cloud receipts. --imports retains the original batch listing.",
-    args: z.object({
-      repository: z
-        .string()
-        .optional()
-        .describe("Local repository to inspect (default: current directory)."),
-    }),
-    options: z.object({
-      imports: optInFlag(
-        "List saved batches with their import IDs, newest first.",
-      ),
-    }),
+    description: "Read only the imported evidence for a local checkout.",
+    hint: "Use findings show ID for a single finding or findings imports for saved batches.",
+    args: z.object({ repository: historyRepository }),
     output: z.record(z.string(), z.unknown()).optional(),
-    async run({ args, options, format, error: incurError }) {
+    async run({ args, format, error: incurError }) {
       const controller = new AbortController();
       const removeSignals = listenForAbort(dependencies, controller);
       try {
-        const repository = resolveInputPath(
-          args.repository ?? ".",
-          dependencies.currentDirectory(),
-        );
         controller.signal.throwIfAborted();
-        if (options.imports) {
-          const imports = await listLocalExternalImports(
-            { repository },
-            {
-              environment: dependencies.environment,
-              signal: controller.signal,
-            },
-          );
-          if (useInteractiveHistory(format))
-            renderedOutput =
-              [
-                formatItemCount(imports.length, "saved import"),
-                ...imports.map(
-                  ({ importId, createdAt, provider, sourceKey, count }) =>
-                    diagnosticValue(
-                      `${importId}  ${createdAt}  ${provider} / ${sourceKey}  ${formatItemCount(count, "finding")}`,
-                    ),
-                ),
-              ].join("\n") + "\n";
-          return { imports };
-        }
-        const result = await (
-          dependencies.readLocalExternalFindings ?? readLocalExternalFindings
-        )(
-          { repository },
-          {
-            environment: dependencies.environment,
-            signal: controller.signal,
-          },
+        const result = await localEvidence(
+          { repository: checkout(args.repository) },
+          { ...evidenceEnvironment, signal: controller.signal },
         );
         if (useInteractiveHistory(format))
           renderedOutput = renderImportedFindings(
@@ -4492,75 +4451,40 @@ export async function main(
       });
     },
   });
-  // Each verb fixes its destination. Only the original spelling accepts --to.
-  function findingsCommand(
-    verb: "import" | "upload" | "findings",
-    collector?: string,
-  ) {
-    const legacy = verb === "findings";
+  function findingsCommand(verb: "import" | "upload", collector?: string) {
     const local = verb === "import";
-    const destination = legacy ? ({ to: true, repository: true } as const) : {};
-    const exampleRepository = local
-      ? "."
-      : "https://github.com/example/project";
     return Cli.command({
       description: local
-        ? "Save scanner evidence in the local workbench without contacting Cloud."
-        : legacy
-          ? "Use findings import for local reports or findings upload for Cloud."
-          : "Upload a scanner report or a saved import to Cloud.",
-      usage: [
-        {
-          args: { file: true as const },
-          options: legacy
-            ? { ...destination, provider: true, sourceKey: true }
-            : {},
-          suffix: "[options]",
-        },
-        ...(!local
-          ? [
-              {
-                options: {
-                  importId: true as const,
-                  ...destination,
-                },
-                suffix: "[options]",
-              },
-            ]
-          : []),
-      ],
+        ? "Save scanner evidence locally without contacting Cloud."
+        : "Upload a scanner report or a saved import to Cloud.",
+      usage: local
+        ? [{ suffix: "FILE [options]" }]
+        : [
+            { suffix: "FILE [options]" },
+            { suffix: "--import-id ID [options]" },
+          ],
       examples: [
-        ...(legacy
-          ? []
-          : [{ args: { file: "dependabot.json" }, options: { dryRun: true } }]),
-        {
-          args: { file: "selected-wiz.json" },
-          options: {
-            ...(legacy && { to: "cloud" as const }),
-            repository: exampleRepository,
-            provider: "wiz",
-            sourceKey: "tenant/vulnerability-finding",
-            dryRun: true,
-          },
-        },
-        ...(!local
-          ? [
-              {
-                options: {
-                  importId: "IMPORT_ID",
-                  ...(legacy && { to: "cloud" as const }),
-                  repository: exampleRepository,
-                  dryRun: true,
-                },
+        { args: { file: "dependabot.json" }, options: { dryRun: true } },
+        local
+          ? {
+              args: { file: "selected-wiz.json" },
+              options: {
+                provider: "wiz",
+                sourceKey: "tenant/vulnerability-finding",
+                dryRun: true,
               },
-            ]
-          : []),
+            }
+          : {
+              options: {
+                importId: "IMPORT_ID",
+                repository: "https://github.com/example/project",
+                dryRun: true,
+              },
+            },
       ],
-      hint:
-        (local
-          ? "Preview with --dry-run. Save the import ID to upload the same versions later with findings upload --import-id ID."
-          : "Use a file or pass --import-id from the original checkout. Preview the account, repository, visibility and exclusions with --dry-run before confirming.") +
-        " Reuse --source-key for the same scanner source. Gzip files are supported. See https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md.",
+      hint: local
+        ? "Preview with --dry-run. Use findings imports to find a saved batch for upload."
+        : "Preview the account, repository and visibility with --dry-run. Use --import-id from the original checkout to upload a saved batch.",
       destructive: true,
       args: z.object({
         file: z
@@ -4572,102 +4496,51 @@ export async function main(
               : "Saved scanner report. Omit when using --import-id.",
           ),
       }),
-      options: z
-        .object({
-          ...(legacy && {
-            to: z
-              .enum(["cloud", "local"])
-              .describe("Import destination (required)."),
-          }),
-          repository: local
-            ? optionValue("--repository")
-                .default(".")
-                .describe("Local checkout path.")
-            : legacy
-              ? optionValue("--repository").describe(
-                  "Local path for --to local or connected repository ID or URL for --to cloud.",
-                )
-              : optionalValue("--repository").describe(
-                  "Connected repository ID or URL. Defaults to the checkout's unambiguous Git origin for preview and interactive uploads.",
-                ),
-          ...(!local && {
-            importId: optionalValue("--import-id").describe(
-              "Upload a saved batch from the current checkout. Requires the original finding versions.",
+      options: z.object({
+        repository: local
+          ? optionValue("--repository")
+              .default(".")
+              .describe("Local checkout path.")
+          : optionalValue("--repository").describe(
+              "Connected repository ID or URL. Defaults to the checkout's unambiguous Git origin for preview and interactive uploads.",
             ),
-          }),
-          provider: z
-            .enum(EXTERNAL_FINDINGS_READERS)
-            .optional()
-            .describe(
-              legacy
-                ? "File reader (required for files)."
-                : "Override scanner detection. Choose semgrep or opengrep for indistinguishable native JSON.",
-            ),
-          sourceRepositoryUrl: optionalValue(
-            "--source-repository-url",
-          ).describe(
-            "Source repository URL when required by the selected reader. Checked against the Cloud destination or configured local Git remotes.",
+        ...(!local && {
+          importId: optionalValue("--import-id").describe(
+            "Upload a saved batch from the current checkout. Requires the original finding versions.",
           ),
-          inspectorProjectArn: optionalValue(
-            "--inspector-project-arn",
-          ).describe(
-            "Full Inspector project ARN independently verified for --source-repository-url. Required when the report does not identify its repository by URL.",
+        }),
+        provider: z
+          .enum(EXTERNAL_FINDINGS_READERS)
+          .optional()
+          .describe(
+            "Override scanner detection. Choose semgrep or opengrep for indistinguishable native JSON.",
           ),
-          trivyScanRoot: optionalValue("--trivy-scan-root").describe(
-            "Repository-relative directory scanned by Trivy. Use . for the repository root. Required unless Git metadata confirms a whole-checkout scan.",
-          ),
-          sourceKey: optionalValue("--source-key").describe(
-            legacy
-              ? "Stable vendor source (required for files)."
-              : "Stable vendor namespace. Supply it when the report lacks a unique source or to reuse an existing key.",
-          ),
-          ...(!legacy && {
-            rememberSource: optInFlag(
-              "Remember an explicit --source-key for the same checkout and file after a successful import or upload.",
-            ),
-          }),
-          dryRun: optInFlag(
-            "Read and preview the destination and findings without storing them.",
-          ),
-          yes: optInFlag(
-            local
-              ? "Save the selected evidence locally without prompting."
-              : "Confirm without a prompt. Cloud uploads require --repository with --yes. Continuum inbox updates require a matching --dry-run.",
-          ),
-        })
-        .refine(
-          (o) =>
-            !legacy || o.importId !== undefined || o.provider !== undefined,
-          {
-            path: ["provider"],
-            message: "Missing required option --provider.",
-            when: () => true,
-          },
-        )
-        .refine(
-          (o) =>
-            !legacy || o.importId !== undefined || o.sourceKey !== undefined,
-          {
-            path: ["sourceKey"],
-            message: "Missing required option --source-key.",
-            when: () => true,
-          },
+        sourceRepositoryUrl: optionalValue("--source-repository-url").describe(
+          "Source repository URL when required by the selected reader. Checked against the Cloud destination or configured local Git remotes.",
         ),
+        inspectorProjectArn: optionalValue("--inspector-project-arn").describe(
+          "Full Inspector project ARN independently verified for --source-repository-url. Required when the report does not identify its repository by URL.",
+        ),
+        trivyScanRoot: optionalValue("--trivy-scan-root").describe(
+          "Repository-relative directory scanned by Trivy. Use . for the repository root. Required unless Git metadata confirms a whole-checkout scan.",
+        ),
+        sourceKey: optionalValue("--source-key").describe(
+          "Stable vendor namespace. Supply it when the report lacks a unique source or to reuse an existing key.",
+        ),
+        rememberSource: optInFlag(
+          "Remember an explicit --source-key for the same checkout and file after a successful import or upload.",
+        ),
+        dryRun: optInFlag(
+          "Read and preview the destination and findings without storing them.",
+        ),
+        yes: optInFlag(
+          local
+            ? "Save the selected evidence locally without prompting."
+            : "Confirm without a prompt. Cloud uploads require --repository with --yes. Continuum inbox updates require a matching --dry-run.",
+        ),
+      }),
       output: z.record(z.string(), z.unknown()).optional(),
-      async run({
-        args,
-        options: input,
-        format,
-        formatExplicit,
-        error: incurError,
-      }) {
-        const options = {
-          ...input,
-          importId:
-            typeof input.importId === "string" ? input.importId : undefined,
-          to: legacy ? input.to : local ? "local" : "cloud",
-          rememberSource: input.rememberSource === true,
-        };
+      async run({ args, options, format, formatExplicit, error: incurError }) {
         return await withTerminalErrorsHandled(errorOutput, async () => {
           const writeDiagnostic = (message: string): void =>
             notify(() => errorOutput.write(message));
@@ -4710,7 +4583,6 @@ export async function main(
             const prompt =
               dependencies.externalPublicationPrompt ??
               createTerminalPrompt(errorOutput);
-            const local = options.to === "local";
             if (!prompt.isInteractive())
               throw new CodexSecurityError(
                 `${local ? "Local import" : "Publication"} needs confirmation. Run --dry-run, review the results, then use --yes to approve this input.`,
@@ -4721,9 +4593,7 @@ export async function main(
               count === 1 ? "this finding" : `these ${count} findings`;
             let action = local
               ? `Store ${findings} locally`
-              : legacy
-                ? `Publish ${findings}`
-                : `Upload ${findings} to Cloud`;
+              : `Upload ${findings} to Cloud`;
             const excluded = preview.excluded.length;
             if (excluded)
               action += ` and skip ${formatItemCount(excluded, "excluded record")}`;
@@ -4768,7 +4638,7 @@ export async function main(
             const directory = dependencies.currentDirectory();
             const { importId, inspectorProjectArn } = options;
             const resolveRepository = async () => {
-              if (options.to === "local")
+              if (local)
                 return resolveInputPath(options.repository ?? ".", directory);
               if (options.repository) return options.repository;
               if (options.yes && !options.dryRun)
@@ -4800,11 +4670,7 @@ export async function main(
             let prepared: PreparedExternalPublication;
             let reviewKey: string;
             let evidenceLabel: string;
-            if (importId !== undefined) {
-              if (options.to !== "cloud")
-                throw new CodexSecurityError(
-                  "--import-id requires --to cloud.",
-                );
+            if (typeof importId === "string") {
               if (
                 args.file !== undefined ||
                 options.provider !== undefined ||
@@ -4853,16 +4719,14 @@ export async function main(
             } else {
               if (args.file === undefined)
                 throw new CodexSecurityError(
-                  options.to === "local"
+                  local
                     ? "Provide a scanner report file."
                     : "Provide a report file or use --import-id.",
                 );
               const requestedFile = resolveInputPath(args.file, directory);
               // Resolve aliases before reading so a replacement symlink cannot
               // move a remembered source to another file during preparation.
-              const report = legacy
-                ? requestedFile
-                : await realpath(requestedFile);
+              const report = await realpath(requestedFile);
               const fileInput = await withScannerInput(report, async () => {
                 options.provider ??= await detectScannerProvider(
                   report,
@@ -4870,11 +4734,12 @@ export async function main(
                 );
                 const repository = await resolveRepository();
                 options.repository = repository;
-                if (!legacy) {
-                  const defaults = await resolveScannerDefaults(
+
+                const { remember: rememberKey, ...source } =
+                  await resolveScannerDefaults(
                     {
                       file: report,
-                      checkout: options.to === "local" ? repository : directory,
+                      checkout: local ? repository : directory,
                       provider: options.provider,
                       sourceKey: options.sourceKey,
                       sourceRepositoryUrl: options.sourceRepositoryUrl,
@@ -4886,15 +4751,8 @@ export async function main(
                       signal: controller.signal,
                     },
                   );
-                  options.sourceKey = defaults.sourceKey;
-                  options.sourceRepositoryUrl = defaults.sourceRepositoryUrl;
-                  options.trivyScanRoot = defaults.trivyScanRoot;
-                  remember = defaults.remember;
-                }
-                if (!options.sourceKey)
-                  throw new CodexSecurityError(
-                    "Pass --source-key for this report.",
-                  );
+                options.sourceKey = source.sourceKey;
+                remember = rememberKey;
 
                 let inspectorProjectMap: Map<string, string> | undefined;
                 if (inspectorProjectArn !== undefined) {
@@ -4904,19 +4762,17 @@ export async function main(
                     );
                   const url = validateInspectorProjectMapping(
                     inspectorProjectArn,
-                    options.sourceRepositoryUrl,
+                    source.sourceRepositoryUrl,
                   );
                   inspectorProjectMap = new Map([[inspectorProjectArn, url]]);
                 }
                 const publicationOptions = {
-                  sourceRepositoryUrl: options.sourceRepositoryUrl,
-                  trivyScanRoot: options.trivyScanRoot,
+                  ...source,
                   provider: options.provider,
-                  sourceKey: options.sourceKey,
                   repository,
                   inspectorProjectMap,
                 };
-                if (options.to === "local") {
+                if (local) {
                   return (
                     dependencies.prepareLocalExternalImport ??
                     prepareLocalExternalImport
@@ -4945,7 +4801,7 @@ export async function main(
                       `  ${diagnosticValue(finding.source_finding_id)} [${finding.evidence.severity}] ${diagnosticValue(finding.evidence.title)}\n`,
                     );
                   writeDiagnostic(
-                    `${collector ? `Collected from: ${collector}` : `Evidence file: ${diagnosticValue(report)}`}\nImported evidence remains not assessed by Codex.\nUse --dry-run --format json to inspect all normalized findings and complete evidence before storing them.\n`,
+                    `${collector ? `Collected from: ${collector}` : `Evidence file: ${diagnosticValue(report)}`}\nThese findings are not assessed by Codex. Use --dry-run --json for full evidence.\n`,
                   );
                 };
                 const disposition = externalImportDisposition(preview);
@@ -4971,7 +4827,7 @@ export async function main(
                 const summary =
                   disposition === "empty"
                     ? "The report contains no findings. Nothing was stored.\n"
-                    : `Local import complete.\nLocation: Local only\nRepository: ${diagnosticValue(preview.repository)}\nSource: ${preview.source.provider} / ${diagnosticValue(preview.source.source_key)}\n${result.importId ? `Import ID: ${diagnosticValue(result.importId)}\n` : ""}Created: ${result.counts.created}  Updated: ${result.counts.updated}  Unchanged: ${result.counts.unchanged}  Excluded: ${result.excluded.length}\nImported evidence remains not assessed by Codex.\n${importedFindingsCommand(preview.repository)}\n${result.importId ? `From this checkout, preview an upload: cs findings upload --import-id ${quoteCliPath(result.importId)} --dry-run\n` : ""}`;
+                    : `Saved locally in ${diagnosticValue(preview.repository)}\nSource: ${preview.source.provider} / ${diagnosticValue(preview.source.source_key)}\n${result.importId ? `Import ID: ${diagnosticValue(result.importId)}\n` : ""}Created: ${result.counts.created}  Updated: ${result.counts.updated}  Unchanged: ${result.counts.unchanged}  Excluded: ${result.excluded.length}\nThese findings are not assessed by Codex.\n${importedFindingsCommand(preview.repository)}\n${result.importId ? `From this checkout, preview an upload: cs findings upload --import-id ${quoteCliPath(result.importId)} --dry-run\n` : ""}`;
                 if (humanSummary) renderedOutput = summary;
                 else if (!structured) writeDiagnostic(summary);
                 return { ...result };
@@ -5115,9 +4971,9 @@ export async function main(
       },
     });
   }
-  findingFeedback.command("import", findingsCommand("import"));
+  const importFile = findingsCommand("import");
+  findingFeedback.command("import", importFile);
   findingFeedback.command("upload", findingsCommand("upload"));
-  publication.command("findings", findingsCommand("findings"));
   publication.command("check", {
     description:
       "Check saved scan history and Linear access without creating issues.",
@@ -5171,6 +5027,14 @@ export async function main(
     description: "Fetch findings from a scanner and save them locally.",
   });
   findingFeedback.command(collect);
+  // Expose only the local workbench flags, preserving the file command's defaults.
+  const fileOptions = importFile.options!.shape;
+  const localOptions = z.object({
+    repository: fileOptions.repository,
+    sourceKey: fileOptions.sourceKey,
+    dryRun: fileOptions.dryRun,
+    yes: fileOptions.yes.describe("Confirm local storage without prompting."),
+  });
   const collectors = {
     command<
       Args extends z.ZodObject,
@@ -5210,26 +5074,15 @@ export async function main(
       }
       // Keep credentials, selectors, validation and pagination on the same path
       // as the raw collector. Output filtering applies only to the receipt.
-      const localOptions = z.object({
-        repository: optionValue("--repository")
-          .default(".")
-          .describe("Local checkout path."),
-        sourceKey: optionalValue("--source-key").describe(
-          "Use an existing source identity instead of the one inferred from the capture.",
-        ),
-        dryRun: optInFlag("Fetch and preview findings without storing them."),
-        yes: optInFlag("Confirm storage of the collected findings locally."),
-      });
       const options = definition.options!.safeExtend({
         ...localOptions.shape,
         ...(name === "continuum" && {
-          sourceRepositoryUrl: optionalValue(
-            "--source-repository-url",
-          ).describe("Verified repository URL for a single Continuum finding."),
+          sourceRepositoryUrl: fileOptions.sourceRepositoryUrl.describe(
+            "Verified repository URL for a single Continuum finding.",
+          ),
         }),
       });
 
-      const local = findingsCommand("import", name);
       collect.command<typeof name, Args, undefined, typeof options>(name, {
         args: definition.args,
         description: definition.description + " Save the selection locally.",
@@ -5265,8 +5118,13 @@ export async function main(
               dryRun: selected.dryRun,
             };
           }
-          const { repository, sourceKey, dryRun, yes, sourceRepositoryUrl } =
-            selected;
+          const {
+            repository = ".",
+            sourceKey,
+            dryRun,
+            yes,
+            sourceRepositoryUrl,
+          } = selected;
           // Run the same file reader over a private capture, outside the checkout.
           const cwd = dependencies.currentDirectory();
           const checkout = await realpath(resolveInputPath(repository, cwd));
@@ -5288,7 +5146,7 @@ export async function main(
               mode: 0o600,
               flag: "wx",
             });
-            return await local.run({
+            return await findingsCommand("import", name).run({
               ...context,
               args: { file },
               options: {
@@ -5453,8 +5311,8 @@ export async function main(
         },
       ],
       description:
-        "Read all AWS Continuum issues or collect one finding with its matching validation evidence and patches.",
-      hint: "Requires AWS CLI v2.38.5 or later installed outside the checkout. Bulk collection requires exactly one Git repository and allows S3 sources. For one finding, pass --finding-id and --source-root. The CLI checks for one Git repository and no S3 sources when --repository-name is omitted. Save --format json output for findings import --provider continuum.",
+        "Read all AWS Continuum issues or collect one finding with its matching validation evidence and patches. Requires AWS CLI v2.38.5 or later installed outside the checkout.",
+      hint: "Bulk collection requires exactly one Git repository and allows S3 sources. For one finding, pass --finding-id and --source-root. The CLI checks for one Git repository and no S3 sources when --repository-name is omitted. Save --format json output for findings import --provider continuum.",
       destructive: false,
       args: z.object({ environmentId: continuumEnvironmentId }),
       options: z
@@ -5605,7 +5463,7 @@ export async function main(
         },
       ],
       description:
-        "Read Snyk Open Source or Code issues for one monitored project.",
+        "Read Snyk Open Source or Code issues for one monitored project. Requires SNYK_TOKEN.",
       examples: [
         {
           args: { project: "PROJECT_ID" },
@@ -5615,7 +5473,7 @@ export async function main(
           },
         },
       ],
-      hint: "Requires SNYK_TOKEN. Save the complete --format json output. Use findings import or findings upload with --provider snyk.",
+      hint: "Save the complete --format json output. Use findings import or findings upload with --provider snyk.",
       destructive: false,
       args: z.object({
         project: z.string().min(1).describe("Snyk project ID."),
@@ -5681,7 +5539,7 @@ export async function main(
         },
       ],
       description:
-        "Read a full Semgrep Platform project and ref through the Web API.",
+        "Read a full Semgrep Platform project and ref through the Web API. Requires SEMGREP_APP_TOKEN with Web API access.",
       examples: [
         {
           args: { project: "owner/project" },
@@ -5691,7 +5549,7 @@ export async function main(
           },
         },
       ],
-      hint: "Requires SEMGREP_APP_TOKEN with Web API access. Import the saved --format json output with findings import or findings upload and --provider semgrep. Selected Guardian MCP captures also support both destinations.",
+      hint: "Import the saved --format json output with findings import or findings upload and --provider semgrep. Selected Guardian MCP captures also support both destinations.",
       destructive: false,
       args: z.object({
         project: z
@@ -14716,9 +14574,9 @@ function suggestedOutputArgument(protectedRoot: string): string | undefined {
 
 function importedFindingsCommand(repository: string): string {
   if (diagnosticValue(repository) !== repository)
-    return "From the repository directory, run codex-security findings imported.";
+    return "From the repository directory, run codex-security findings list.";
   const path = quoteCliPath(repository);
-  return `Stored evidence${cliShellLabel(path)}: codex-security findings imported ${path}`;
+  return `Stored evidence${cliShellLabel(path)}: codex-security findings list ${path}`;
 }
 
 async function checkValidationTarget(

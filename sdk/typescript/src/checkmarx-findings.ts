@@ -5,7 +5,7 @@ import { readScannerBytes } from "./scanner-import.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 
 // XML can signal its byte order with a BOM or the opening '<' code unit.
-function reportEncoding(bytes: Buffer) {
+export function checkmarxReportEncoding(bytes: Buffer) {
   const [first, second] = bytes;
   if ((first === 0xff && second === 0xfe) || (first === 0x3c && second === 0))
     return "utf-16le";
@@ -26,7 +26,7 @@ export async function readCheckmarxFindings(
     target,
   );
   const bytes = await readScannerBytes(path);
-  const encoding = reportEncoding(bytes);
+  const encoding = checkmarxReportEncoding(bytes);
   const contents = new TextDecoder(encoding, { fatal: true }).decode(bytes);
   const first = contents.trimStart()[0];
   if (first === "<") return normalizeCheckmarxXml(contents, repository, target);

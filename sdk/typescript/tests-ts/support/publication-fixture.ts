@@ -346,11 +346,9 @@ async function fixture(
     cloudFetch: transport,
   };
   const commandFor = (provider: ExternalPublicationOptions["provider"]) => [
-    "publish",
     "findings",
+    "upload",
     file,
-    "--to",
-    "cloud",
     "--repository",
     options.repository,
     "--provider",

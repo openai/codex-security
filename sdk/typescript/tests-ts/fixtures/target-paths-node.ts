@@ -347,11 +347,9 @@ async function checkPublication() {
   await writeFile(join(repository, "vendor.json"), "[]");
   await writeFile(join(sibling, "vendor.json"), "invalid sibling report");
   const publish = (path: string) => [
-    "publish",
     "findings",
+    "import",
     requested + "/vendor.json",
-    "--to",
-    "local",
     "--repository",
     path,
     "--provider",
