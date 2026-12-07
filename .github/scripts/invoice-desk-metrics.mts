@@ -21,21 +21,20 @@ function record(value: unknown): Record<string, unknown> {
 }
 
 const root = env("RUNNER_TEMP");
+const scan = join(root, "invoice-desk-scan");
 const completed = env("SCAN_EXIT_CODE") === "0";
 
 function readJson(file: string) {
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   // A killed scanner can stop halfway through a character inside a JSON string.
-  // Parse the prefix first so readDocument handles that incomplete result.
+  // Parse the prefix first so readResult handles that incomplete result.
   const text = decoder.decode(readFileSync(file), { stream: true });
   const value = JSON.parse(text);
   decoder.decode();
   return record(value);
 }
 
-function readDocument(name: "result" | "findings" | "coverage") {
-  if (name !== "result")
-    return readJson(join(root, "invoice-desk-scan", `${name}.json`));
+function readResult() {
   const file = join(root, "invoice-desk-result.json");
   const stats = statSync(file, { throwIfNoEntry: false });
   if (!stats?.isFile() || !stats.size) return {};
@@ -68,14 +67,16 @@ function tokenUsage(value: unknown) {
   return Object.fromEntries(fields.map((key) => [key, usage[key] ?? null]));
 }
 
-const result = readDocument("result");
+const result = readResult();
 function resultSection(name: "turn" | "cost" | "coverage") {
   const value = result[name];
   if (!value || (Array.isArray(value) && value.length === 0)) return {};
   return record(value);
 }
 
-const findings = completed ? readDocument("findings")["findings"] : [];
+const findings = completed
+  ? readJson(join(scan, "findings.json"))["findings"]
+  : [];
 if (!Array.isArray(findings)) throw new Error("Expected a findings array");
 const counts: Record<string, number> = Object.create(null);
 for (const finding of findings) {
@@ -85,7 +86,7 @@ for (const finding of findings) {
   counts[level] = (counts[level] ?? 0) + 1;
 }
 const { includePaths = [], excludePaths = [] } = completed
-  ? readDocument("coverage")
+  ? readJson(join(scan, "coverage.json"))
   : resultSection("coverage");
 
 const metrics = {

@@ -147,12 +147,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           node trusted-workflow/.github/scripts/invoice-desk-target.mjs
-          # The runner retains the reporting script for the summary step after checkout cleanup.
-          {
-            echo 'metrics-source<<INVOICE_DESK_METRICS'
-            cat trusted-workflow/.github/scripts/invoice-desk-metrics.mts
-            echo INVOICE_DESK_METRICS
-          } >> "$GITHUB_OUTPUT"
+          # Keep the pinned reporter as one step output across checkout cleanup.
+          jq -Rrs '"metrics-source=" + tojson' trusted-workflow/.github/scripts/invoice-desk-metrics.mts >> "$GITHUB_OUTPUT"
           # The scanner can read outside its target; remove the guide and answer key.
           rm -rf -- "$GITHUB_WORKSPACE/source" "$GITHUB_WORKSPACE/trusted-workflow"
       - name: Scan with OpenAI inference
@@ -202,8 +198,8 @@ jobs:
           SCAN_ELAPSED_SECONDS: ${{ steps.scan.outputs.elapsed-seconds }}
           PREVIOUS_CACHE_HIT: ${{ needs.target.outputs.cache-hit }}
           SCAN_CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
-          METRICS_SOURCE: ${{ steps.recheck.outputs.metrics-source }}
-        run: node --experimental-strip-types --eval "${METRICS_SOURCE:?}"
+          METRICS_SOURCE: ${{ fromJSON(steps.recheck.outputs.metrics-source) }}
+        run: node --experimental-strip-types <<< "${METRICS_SOURCE:?}"
 
       - name: Save reports and metrics
         if: ${{ !cancelled() && steps.scan.outputs.exit-code != '' }}
