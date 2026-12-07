@@ -301,8 +301,10 @@ For a custom `pluginPath`, check [custom plugin compatibility](#custom-plugins).
 
 With bundled Codex, OpenAI scans automatically request Daybreak Blue when the
 selected model advertises it for the scan's credentials. Set `cyberAccessProgram`
-on the scan to choose a program explicitly. Custom launchers keep their native
-defaults. See [Cyber access programs](cli.md#select-a-cyber-access-program).
+on the scan to choose a program explicitly. When discovery cannot verify the
+model's programs, the scan reports the Standard fallback through `onWarning`.
+Resuming with a different program raises a configuration error. Custom
+launchers keep their native defaults. See [Cyber access programs](cli.md#select-a-cyber-access-program).
 
 Deep Scan workers, including resumed workers, inherit per-scan provider,
 authentication, environment, and executable settings with read-only permissions.

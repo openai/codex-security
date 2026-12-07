@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { scanPreflightCodexConfig } from "../src/api.js";
 import { resolveBundledCodexExecutable } from "../src/codex-sdk-environment.js";
+import * as configuration from "../src/config.js";
 import { planComponents } from "../src/component-plan.js";
 import {
   resolveCodexProfile,
@@ -75,7 +76,7 @@ function keyEnvironment() {
 
 type SelectorOptions = Pick<
   Parameters<typeof resolveScanCyberAccessProgram>[0],
-  "command" | "environment" | "nativeProfile"
+  "command" | "environment" | "nativeProfile" | "onWarning"
 >;
 function select(
   model: string,
@@ -87,6 +88,7 @@ function select(
     command: options.command ?? { command: resolveBundledCodexExecutable() },
     environment: { ...keyEnvironment(), ...options.environment },
     nativeProfile: options.nativeProfile,
+    onWarning: options.onWarning,
     model,
     config: resolveCodexProfile({
       model_catalog_json: catalog,
@@ -110,8 +112,16 @@ test("bundled scans use available model programs even with remote discovery disa
   await expect(select("red", offline)).rejects.toThrow(
     "--cyber-access-program daybreak_red",
   );
-  for (const model of ["chatgpt-only", "no-metadata", "absent"])
-    expect(await select(model, offline)).toBe("standard");
+  const warnings: string[] = [];
+  for (const model of ["chatgpt-only", "no-metadata", "absent"]) {
+    expect(
+      await select(model, offline, {
+        onWarning: (message) => warnings.push(message),
+      }),
+    ).toBe("standard");
+    expect(warnings.at(-1)).toContain(model);
+  }
+  expect(warnings).toHaveLength(3);
   await expect(select("chatgpt-only", offline, stored)).rejects.toThrow(
     "requires Daybreak Red",
   );
@@ -140,20 +150,16 @@ test("native catalog routing follows the scan's selected identity", async () => 
     model_catalog_json: null,
     "model_providers.openai.model_catalog_url": endpoint + "/private-catalog",
   };
-  await expect(select("gpt-test", route)).rejects.toThrow(
-    "must use an allowed ChatGPT host",
-  );
-  await expect(
-    select(
-      "red",
-      {
-        model_catalog_json: null,
-        "model_providers.openai.model_catalog_url":
-          "https://chatgpt.com/custom/models",
-      },
-      stored,
-    ),
-  ).rejects.toThrow("Supply model_catalog_json");
+  const warnings: string[] = [];
+  expect(
+    await select("red", route, {
+      ...stored,
+      onWarning: (message) => warnings.push(message),
+    }),
+  ).toBe("standard");
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toContain("Standard");
+  expect(warnings[0]).not.toContain("private-catalog");
 
   await writeFile(
     join(home, "config.toml"),
@@ -172,76 +178,49 @@ test("native catalog routing follows the scan's selected identity", async () => 
   );
 });
 
-test("the remote catalog subprocess uses only the project key and its private route", async () => {
-  const route = "https://chatgpt.com/custom/models";
-  using probe = spyOn(runtime, "runCodexCommand").mockImplementation(
-    async (command, args, env) => {
-      expect(env["CODEX_API_KEY"]).toBe("synthetic-scan-key");
-      expect(env["OPENAI_API_KEY"]).toBeUndefined();
-      const keyHome = env["CODEX_HOME"]!;
-      expect(keyHome).not.toBe(home);
-      expect(await Bun.file(join(keyHome, "auth.json")).exists()).toBe(false);
-      const config = Bun.TOML.parse(
-        await Bun.file(join(keyHome, "config.toml")).text(),
+test.each([false, true])(
+  "keeps the project catalog private (inherited: %p)",
+  async (inherited) => {
+    const route = "https://chatgpt.com/custom/models";
+    if (inherited)
+      await writeFile(
+        join(home, "config.toml"),
+        homeSettings +
+          `[model_providers.openai]\nmodel_catalog_url="${route}"\n`,
       );
-      expect(config).toMatchObject({
-        model_providers: { openai: { model_catalog_url: route } },
-      });
-      expect((command.args ?? []).join(" ")).not.toContain(route);
-      expect(args).toEqual(["debug", "models"]);
-      return {
-        success: true,
-        exitCode: 0,
-        stderr: "",
-        stdout: JSON.stringify(catalogFixture),
-      };
-    },
-  );
-  expect(
-    await select(
-      "gpt-test",
-      {
-        model_catalog_json: null,
-        model_providers: { openai: { model_catalog_url: route } },
+    // Substitute a local catalog at the file boundary. Native app-server still
+    // authenticates, filters API models and resolves duplicate priorities.
+    const write = configuration.writeCodexConfig;
+    using probe = spyOn(configuration, "writeCodexConfig").mockImplementation(
+      async (path, config) => {
+        expect(dirname(path)).not.toBe(home);
+        expect(config).toMatchObject({
+          cli_auth_credentials_store: "ephemeral",
+          model_providers: { openai: { model_catalog_url: route } },
+        });
+        expect(JSON.stringify(config)).not.toContain("synthetic-scan-key");
+        await write(path, { ...config, model_catalog_json: catalog });
       },
-      { environment: { OPENAI_API_KEY: "unused-ambient-key" } },
-    ),
-  ).toBe("daybreak_blue");
-  expect(probe).toHaveBeenCalledTimes(1);
-});
-
-test("provider table overrides retain an inherited OpenAI catalog URL", async () => {
-  const route = "https://chatgpt.com/inherited/models";
-  await writeFile(
-    join(home, "config.toml"),
-    homeSettings + `[model_providers.openai]\nmodel_catalog_url="${route}"\n`,
-  );
-  using probe = spyOn(runtime, "runCodexCommand").mockImplementation(
-    async (_command, _args, env) => {
-      const config = Bun.TOML.parse(
-        await Bun.file(join(env["CODEX_HOME"]!, "config.toml")).text(),
-      );
-      expect(config).toMatchObject({
-        model_providers: { openai: { model_catalog_url: route } },
-      });
-      return {
-        success: true,
-        exitCode: 0,
-        stderr: "",
-        stdout: JSON.stringify(catalogFixture),
-      };
-    },
-  );
-  for (const nativeProfile of [false, true])
+    );
     expect(
       await select(
         "gpt-test",
-        { model_catalog_json: null, "model_providers.openai": {} },
-        { nativeProfile },
+        {
+          model_catalog_json: null,
+          model_providers: {
+            openai: inherited ? {} : { model_catalog_url: route },
+          },
+        },
+        {
+          nativeProfile: inherited,
+          environment: { OPENAI_API_KEY: "unused-ambient-key" },
+        },
       ),
     ).toBe("daybreak_blue");
-  expect(probe).toHaveBeenCalledTimes(2);
-});
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(await Bun.file(join(home, "auth.json")).json()).toEqual(savedLogin);
+  },
+);
 
 test("catalog reads and component planning use the saved login for workspace policy", async () => {
   const account = "synthetic-workspace";
@@ -312,7 +291,7 @@ test("catalog reads and component planning use the saved login for workspace pol
     chatgpt_base_url: origin + "/project",
     openai_base_url: origin + "/project/v1",
   };
-  expect(await select("gpt-test", projectRoutes)).toBeUndefined();
+  expect(await select("gpt-test", projectRoutes)).toBe("standard");
   expect(servedPolicy).toBe(true);
   expect(paths.some((path) => path.startsWith("/project"))).toBe(false);
   expect(paths.filter((path) => path.includes("/plugins/"))).toEqual([]);
@@ -343,15 +322,28 @@ test("catalog reads and component planning use the saved login for workspace pol
   expect(await readFile(join(home, "auth.json"), "utf8")).toBe(login);
 });
 
-test("native preferences and non-OpenAI authentication bypass automatic selection", async () => {
-  const nativePreferences: JsonObject[] = [
+test("explicit opt-outs request Standard even for a Red-only model", async () => {
+  for (const config of [
     { daybreak: false },
-    { daybreak: true },
-    { model_provider: "custom" },
     { "features.cli_daybreak": false },
     scanPreflightCodexConfig({ "features.cli_daybreak": false }),
-  ];
-  for (const config of nativePreferences)
+  ] as JsonObject[]) {
+    for (const credentials of [stored, {}])
+      expect(await select("red", config, credentials)).toBe("standard");
+  }
+  await expect(
+    select("red", {
+      daybreak: false,
+      "features.api_key_cyber_access_programs": false,
+    }),
+  ).rejects.toThrow("Cannot request Standard");
+});
+
+test("native opt-in and non-OpenAI authentication bypass automatic selection", async () => {
+  for (const config of [
+    { daybreak: true },
+    { model_provider: "custom" },
+  ] as JsonObject[])
     expect(await select("red", config)).toBeUndefined();
   for (const name of [
     "OPENAI_FEDERATION_RULE_ID",
@@ -404,7 +396,7 @@ test.each(["leaf", "table"])(
           runWorkbench: async (_options, args, input) => {
             expect(args[0]).toBe("register-cli-scan");
             const recipe = JSON.parse(input!).recipe;
-            expect(recipe.requestedCyberAccessProgram).toBeUndefined();
+            expect(recipe.requestedCyberAccessProgram).toBe("standard");
             expect(JSON.stringify(recipe)).not.toContain(url);
             replay = await restoreProviderProfile(
               recipe.config,

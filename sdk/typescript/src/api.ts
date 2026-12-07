@@ -2931,9 +2931,18 @@ export class CodexSecurity {
         resumeRegistration !== undefined ||
         inputs.retryRecipe !== undefined
       ) {
-        cyberAccessProgram ??= savedCyberAccessProgram(
+        const savedProgram = savedCyberAccessProgram(
           resumeRegistration?.["recipe"] ?? inputs.retryRecipe,
         );
+        if (
+          cyberAccessProgram !== undefined &&
+          cyberAccessProgram !== savedProgram
+        ) {
+          throw new ConfigurationError(
+            "The Cyber access program cannot change when continuing a saved scan.",
+          );
+        }
+        cyberAccessProgram = savedProgram;
       } else if (
         cyberAccessProgram === undefined &&
         this.#dependencies.resolveScanCyberAccessProgram !== undefined &&
@@ -2957,6 +2966,7 @@ export class CodexSecurity {
               config: workerRuntimeConfig,
               model,
               signal,
+              onWarning: notifyObserver(options, "onWarning"),
             });
         } finally {
           if (archiveWorkspace !== undefined)

@@ -38,7 +38,6 @@ import {
   cleanupSdkDirectory,
   expandHome,
   prepareOutputDir,
-  runCodexCommand,
   type CodexCommand,
 } from "./runtime.js";
 
@@ -50,6 +49,7 @@ interface ScanCyberAccessOptions {
   model: string;
   nativeProfile?: boolean;
   signal: AbortSignal;
+  onWarning?: (message: string) => void;
 }
 
 const networkFeatures = [
@@ -139,8 +139,8 @@ function hasManagedRoute(policy: JsonObject, layers: ConfigLayer[]) {
     networkFeatures.some((name) => required?.[name] != null)
   )
     return true;
-  return layers.some(({ name, config }) => {
-    if (!managedLayers.has(name.type)) return false;
+  return layers.some(({ name, config, disabledReason }) => {
+    if (disabledReason || !managedLayers.has(name.type)) return false;
     const features = asRecord(config["features"]);
     return (
       [
@@ -155,49 +155,37 @@ function hasManagedRoute(policy: JsonObject, layers: ConfigLayer[]) {
   });
 }
 
-function selectedProgram(model: string, programs: unknown): CyberAccessProgram {
-  if (Array.isArray(programs)) {
-    if (programs.includes("daybreakBlue") || programs.includes("daybreak_blue"))
-      return "daybreak_blue";
-    if (
-      (programs.includes("daybreakRed") || programs.includes("daybreak_red")) &&
-      !programs.includes("standard")
-    ) {
-      throw new ConfigurationError(
-        `Model ${model} requires Daybreak Red. Choose a model that supports Standard or Daybreak Blue, or explicitly select --cyber-access-program daybreak_red.`,
-      );
-    }
-  }
-  // Omitting the program can select Red when catalog metadata is missing.
+// An omitted program can default to Red. Make a conservative fallback visible
+// because it also overrides server-side Blue defaults on some models.
+function fallbackProgram(
+  model: string,
+  warn: ScanCyberAccessOptions["onWarning"],
+): CyberAccessProgram {
+  warn?.(
+    `Could not verify Cyber access programs for ${model}. Requesting Standard. To require Daybreak Blue, select it explicitly.`,
+  );
   return "standard";
 }
 
-async function storedCatalogProgram(model: string, request: AppServerRequest) {
-  return selectedProgram(model, await modelCyberAccessPrograms(model, request));
-}
-
-type CatalogModel = {
-  slug: string;
-  priority: number;
-  supported_in_api: boolean;
-  available_access_programs?: { cyber: string[] };
-};
-
-// Native debug models validates the catalog but returns raw rows. Native
-// model/list filters for API support and chooses the lowest priority number first.
-function apiKeyCatalogProgram(raw: string, model: string) {
-  const models: CatalogModel[] = JSON.parse(raw).models;
-  const [selected] = models
-    .filter((entry) => entry.slug === model && entry.supported_in_api)
-    .sort((a, b) => a.priority - b.priority);
-  return selectedProgram(model, selected?.available_access_programs?.cyber);
+async function catalogProgram(
+  model: string,
+  request: AppServerRequest,
+  warn: ScanCyberAccessOptions["onWarning"],
+): Promise<CyberAccessProgram> {
+  const programs = await modelCyberAccessPrograms(model, request);
+  if (programs?.includes("daybreakBlue")) return "daybreak_blue";
+  if (programs?.includes("standard")) return "standard";
+  if (programs?.includes("daybreakRed"))
+    throw new ConfigurationError(
+      `Model ${model} requires Daybreak Red. Choose a model that supports Standard or Daybreak Blue, or explicitly select --cyber-access-program daybreak_red.`,
+    );
+  return fallbackProgram(model, warn);
 }
 
 /** Use the workspace catalog directly when it belongs to the scan's identity. */
 async function readWorkspaceCatalog(
   request: AppServerRequest,
-  cwd: string,
-  model: string,
+  { cwd, model, onWarning }: ScanCyberAccessOptions,
   projectKey: boolean,
   masked: boolean,
 ) {
@@ -205,7 +193,7 @@ async function readWorkspaceCatalog(
   const settings = response["config"];
   if (
     !isRecord(settings) ||
-    settings["daybreak"] != null ||
+    settings["daybreak"] === true ||
     (settings["model_provider"] ?? "openai") !== "openai"
   )
     return undefined;
@@ -216,26 +204,33 @@ async function readWorkspaceCatalog(
     ...pickSettings(settings["features"], catalogFeatures),
     ...pickSettings(policy["featureRequirements"], catalogFeatures),
   };
-  if (features["cli_daybreak"] === false) return undefined;
   const flags = await daybreakFeatures(request);
   const enabled = (name: string) => features[name] ?? flags.get(name);
-  if (enabled("cli_daybreak") !== true) return undefined;
+  const disabled =
+    settings["daybreak"] === false || enabled("cli_daybreak") === false;
   const accountType = projectKey
     ? "apiKey"
     : await daybreakAccountType(request);
   if (accountType === "apiKey") {
     if (
-      enabled("api_key_cyber_access_programs") !== true ||
-      (Array.isArray(policy["allowedLoginMethods"]) &&
-        !policy["allowedLoginMethods"].includes("api"))
+      Array.isArray(policy["allowedLoginMethods"]) &&
+      !policy["allowedLoginMethods"].includes("api")
     )
       return undefined;
+    if (enabled("api_key_cyber_access_programs") !== true) {
+      if (disabled)
+        throw new ConfigurationError(
+          "Cannot request Standard with API-key Cyber access program forwarding disabled.",
+        );
+      return undefined;
+    }
   } else if (accountType !== "chatgpt") return undefined;
 
+  if (disabled) return "standard" as const;
   const selectedModel =
     typeof settings["model"] === "string" ? settings["model"] : model;
   if (!projectKey && !masked)
-    return storedCatalogProgram(selectedModel, request);
+    return catalogProgram(selectedModel, request, onWarning);
 
   const layers = ((response["layers"] ?? []) as ConfigLayer[]).filter(
     ({ config }) => isRecord(config),
@@ -257,6 +252,9 @@ async function readWorkspaceCatalog(
     features,
     file,
     requiredProvider: openAiProvider(policy["modelProviders"]),
+    canLogin:
+      policy["cliAuthCredentialsStore"] == null ||
+      policy["cliAuthCredentialsStore"] === "ephemeral",
     canDiscover:
       enabled("api_key_model_discovery") !== false &&
       !hasManagedRoute(policy, layers),
@@ -264,21 +262,25 @@ async function readWorkspaceCatalog(
 }
 
 /** Discover the selected model's programs using the scan's identity before its first turn. */
-export async function resolveScanCyberAccessProgram({
-  command,
-  cwd,
-  environment,
-  config: resolved,
-  model,
-  nativeProfile,
-  signal,
-}: ScanCyberAccessOptions): Promise<CyberAccessProgram | undefined> {
-  if (command.args?.length || !isBundledExecutable(command.command))
-    return undefined;
+export async function resolveScanCyberAccessProgram(
+  options: ScanCyberAccessOptions,
+): Promise<CyberAccessProgram | undefined> {
+  const {
+    command,
+    cwd,
+    environment,
+    config: resolved,
+    model,
+    nativeProfile,
+    signal,
+    onWarning,
+  } = options;
   // The launcher has already resolved its profile. Re-serializing into TOML
   // here would move dotted overrides before the tables they override.
   if (
-    resolved["daybreak"] != null ||
+    command.args?.length ||
+    !isBundledExecutable(command.command) ||
+    resolved["daybreak"] === true ||
     (resolved["model_provider"] ?? "openai") !== "openai" ||
     hasCommandAuth(resolved) ||
     environmentEntry(environment, "OPENAI_FEDERATION_RULE_ID") !== undefined ||
@@ -292,7 +294,6 @@ export async function resolveScanCyberAccessProgram({
     resolveBundledCodexExecutable(),
     withoutOpenAiApiKeys(environment),
   );
-  command = { command: launch.command };
   const env = launch.environment!;
   if (!environmentEntry(env, "CODEX_INTERNAL_ORIGINATOR_OVERRIDE"))
     env["CODEX_INTERNAL_ORIGINATOR_OVERRIDE"] = "codex_sdk_ts";
@@ -320,10 +321,13 @@ export async function resolveScanCyberAccessProgram({
     // The policy preflight receives provider names only. Its saved login must never see a project key's route.
     const providers = { ...asRecord(resolved["model_providers"]) };
     delete providers["openai"];
-    const policyCommand = await providerPreflightCommand(command, {
-      ...pickSettings(resolved, ["model_provider", "responses_api_metadata"]),
-      model_providers: providers as JsonObject,
-    });
+    const policyCommand = await providerPreflightCommand(
+      { command: launch.command },
+      {
+        ...pickSettings(resolved, ["model_provider", "responses_api_metadata"]),
+        model_providers: providers as JsonObject,
+      },
+    );
     const policyOverrides = await preflightConfigOverrides(
       {
         ...workspacePolicyConfig(projected, apiKey),
@@ -338,13 +342,14 @@ export async function resolveScanCyberAccessProgram({
     const probe = <T>(
       overrides: string[],
       operation: (request: AppServerRequest) => Promise<T>,
+      projectEnv?: Record<string, string>,
     ): Promise<T> =>
       native.withPreflightClient(
         {
-          codexPath: command.command,
-          commandArgs: policyCommand.args,
-          cwd,
-          env,
+          codexPath: launch.command,
+          ...(projectEnv
+            ? { cwd: scratch, env: projectEnv }
+            : { cwd, env, commandArgs: policyCommand.args }),
           configOverrides: overrides,
           signal,
           context: "scan-catalog",
@@ -362,7 +367,7 @@ export async function resolveScanCyberAccessProgram({
       ? [...policyOverrides, `model_catalog_json=${inlineToml(policyCatalog)}`]
       : policyOverrides;
     const workspace = await probe(overrides, (request) =>
-      readWorkspaceCatalog(request, cwd, model, Boolean(apiKey), maskCatalog),
+      readWorkspaceCatalog(request, options, Boolean(apiKey), maskCatalog),
     );
     if (typeof workspace !== "object") return workspace;
     const { settings, features, file, requiredProvider } = workspace;
@@ -375,26 +380,26 @@ export async function resolveScanCyberAccessProgram({
     const catalogUrl = requiredProvider
       ? nativeUrl
       : (scanCatalogUrl ?? nativeUrl);
+    const readProgram = (request: AppServerRequest) =>
+      catalogProgram(workspace.model, request, onWarning);
     if (!apiKey) {
+      // A private provider URL cannot be passed through app-server argv.
+      if (!catalogFile && catalogUrl !== nativeUrl)
+        return fallbackProgram(workspace.model, onWarning);
       if (catalogFile)
         policyOverrides.push(`model_catalog_json=${inlineToml(catalogFile)}`);
-      else if (catalogUrl !== nativeUrl)
-        throw new ConfigurationError(
-          "Automatic Cyber access program selection cannot use a different per-scan catalog URL with a saved login. Supply model_catalog_json or select --cyber-access-program explicitly.",
-        );
-      return await probe(policyOverrides, (request) =>
-        storedCatalogProgram(workspace.model, request),
-      );
+      return await probe(policyOverrides, readProgram);
     }
-    if (!catalogFile && !workspace.canDiscover) return "standard";
+    if (!workspace.canLogin || (!catalogFile && !workspace.canDiscover))
+      return fallbackProgram(workspace.model, onWarning);
 
-    // Replay the effective native policy exactly once, in a private home without the saved login
-    // or a second set of project layers. Keep the scan key in the environment and its route in the file.
-    const keyConfig: JsonObject = {
+    // Keep the project route private and send the key only through app-server stdin.
+    await writeCodexConfig(join(scratch, "config.toml"), {
       ...catalogConfig(settings),
       ...pickSettings(settings, ["analytics", "responses_api_metadata"]),
       ...pickSettings(projected, endpoints),
-      features,
+      features: { ...features, plugins: false },
+      cli_auth_credentials_store: "ephemeral",
       model_provider: "openai",
       model_catalog_json: catalogFile ?? null,
       ...(catalogFile === undefined &&
@@ -402,26 +407,22 @@ export async function resolveScanCyberAccessProgram({
           model_providers: { openai: { model_catalog_url: catalogUrl } },
         }),
       project_root_markers: [],
-    };
-    await writeCodexConfig(join(scratch, "config.toml"), keyConfig);
-    // The project key uses a private home with no ambient login.
+    });
     const isolated = Object.fromEntries(
       Object.entries(env).filter(
         ([name]) =>
           !["CODEX_ACCESS_TOKEN", "CODEX_HOME"].includes(name.toUpperCase()),
       ),
     );
-    const result = await runCodexCommand(
-      command,
-      ["debug", "models"],
-      { ...isolated, CODEX_HOME: scratch, CODEX_API_KEY: apiKey },
-      undefined,
-      signal,
-      { cwd: scratch },
+    isolated["CODEX_HOME"] = scratch;
+    return await probe(
+      [],
+      async (request) => {
+        await request("account/login/start", { type: "apiKey", apiKey });
+        return readProgram(request);
+      },
+      isolated,
     );
-    if (!result.success)
-      throw new ConfigurationError(result.stderr || result.stdout);
-    return apiKeyCatalogProgram(result.stdout, workspace.model);
   } catch (error) {
     signal.throwIfAborted();
     throw error;

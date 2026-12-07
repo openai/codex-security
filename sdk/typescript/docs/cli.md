@@ -253,14 +253,20 @@ instead of passing it as a `--codex` configuration key.
 
 With bundled Codex and the built-in OpenAI provider, CLI and SDK scans check
 the selected model's catalog entry for the scan credentials. The scan requests
-Blue when advertised. If the model offers Standard without Blue or lacks
-program metadata, the scan requests Standard. A Red-only model stops the scan
-before inference. To use that model, pass `--cyber-access-program daybreak_red`.
-When workspace policy prevents a catalog lookup for a project API key, the scan
-requests Standard if the policy permits it. With a saved login, automatic
-selection cannot use a different per-scan catalog URL. Supply a local
-`model_catalog_json` or select the program explicitly. `init` and
-`scan --dry-run` stay offline.
+Blue when advertised. Otherwise it requests Standard if available.
+A Red-only entry stops automatic selection before inference.
+To use that model, pass `--cyber-access-program daybreak_red`.
+
+If the catalog lacks program metadata, workspace policy prevents discovery, or
+a saved login uses a different private per-scan catalog URL, the scan warns and
+requests Standard. This can override an API default of Blue. Supply a local
+`model_catalog_json` or select a program explicitly to avoid that fallback.
+`init` and `scan --dry-run` stay offline.
+
+Set `daybreak=false` to request Standard, even on a model that defaults to Red.
+Automatic selection also requests Standard when `features.cli_daybreak` is off.
+If API-key forwarding is also disabled, Codex cannot send Standard and the scan
+stops.
 
 With a custom Codex executable or launcher, an omitted program uses that
 launcher's native behavior, which can include Red. To request a specific

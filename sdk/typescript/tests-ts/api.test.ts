@@ -7025,13 +7025,18 @@ if __name__ == "__main__":
           resumeThread: () => ({ id: threadId, runStreamed }),
         }),
       });
+      const resume = {
+        mode: "deep",
+        resumeScanId: scanId,
+        outputDir: scanDir,
+      } as const;
       await expect(
-        client.run(repository, {
-          mode: "deep",
-          resumeScanId: scanId,
-          outputDir: scanDir,
-        }),
-      ).rejects.toThrow("resumed turn");
+        client.run(repository, { ...resume, cyberAccessProgram: "standard" }),
+      ).rejects.toThrow("Cyber access program cannot change");
+      expect(runStreamed).not.toHaveBeenCalled();
+      await expect(client.run(repository, resume)).rejects.toThrow(
+        "resumed turn",
+      );
       expect(runStreamed).toHaveBeenCalledWith(
         expect.any(String),
         expect.objectContaining({ cyberAccessProgram: expected }),
