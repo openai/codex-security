@@ -70,7 +70,7 @@ class ValidateScanContractTest(ScanFixtureTestCase):
         self.scan_dir = shutil.copytree(inline, self.scan_dir.with_name("inline"))
         for key in ("mode", "review"):
             with self.subTest(key=key):
-                manifest = VALIDATOR.validate_contract(inline)["manifest"]
+                manifest = json.loads((inline / "scan-manifest.json").read_bytes())
                 del manifest["scan"][key]
                 self.write_json("scan-manifest.json", manifest)
                 self.assert_rejection("missing_required_field", f"scan-manifest.schema.scan.{key}")
