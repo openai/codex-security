@@ -66,18 +66,15 @@ class ValidateScanContractTest(ScanFixtureTestCase):
 
     def test_completion_field_rejections(self) -> None:
         manifest = self.read_json("scan-manifest.json")
-        del manifest["scan"]["completedAt"]
-        self.write_json("scan-manifest.json", manifest)
-        self.assert_rejection("missing_required_field", "manifest.scan.completedAt")
-        manifest["scan"]["completedAt"] = []
-        self.write_json("scan-manifest.json", manifest)
-        self.assert_rejection("invalid_required_field", "manifest.scan.completedAt")
-
-    def test_non_string_status_rejection(self) -> None:
-        manifest = self.read_json("scan-manifest.json")
-        manifest["scan"]["status"] = ["completed"]
-        self.write_json("scan-manifest.json", manifest)
-        self.assert_rejection("invalid_required_field", "manifest.scan.status")
+        for field in ("completedAt", "status"):
+            location = f"manifest.scan.{field}"
+            original = manifest["scan"].pop(field)
+            self.write_json("scan-manifest.json", manifest)
+            self.assert_rejection("missing_required_field", location)
+            manifest["scan"][field] = []
+            self.write_json("scan-manifest.json", manifest)
+            self.assert_rejection("invalid_required_field", location)
+            manifest["scan"][field] = original
 
     def test_artifact_rejections(self) -> None:
         path = self.scan_dir / "findings.json"
