@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import io
 import json
+import struct
 import tarfile
 import unittest
 import zlib
@@ -101,6 +102,53 @@ class CapabilityReviewTests(unittest.TestCase):
                 review.manifest_capabilities(snapshot)["bin"],
                 {"example": "bin/example"},
             )
+
+    def test_normalizes_empty_bins_before_expanding_directory(self):
+        member = record("package/bin/tool")
+        fields = {"directories": {"bin": "bin"}}
+        absent = inspect(archive(manifest(), member))
+        implicit = inspect(archive(manifest(**fields), member))
+        for declaration in ({}, [], {"tool": ""}, ["."]):
+            with self.subTest(declaration=declaration):
+                conditional = inspect(
+                    archive(manifest(bin=declaration, **fields), member)
+                )
+                added = review.compare(absent, conditional)["manifest_changes"]
+                self.assertEqual(
+                    added["bin"], {"tool": {"old": None, "new": "bin/tool"}}
+                )
+                changed = review.compare(conditional, implicit)["manifest_changes"]
+                self.assertEqual(
+                    changed["binDirectory"]["requiresEmptyBinRemoval"],
+                    {"old": True, "new": False},
+                )
+
+    def test_universal_mach_o_headers(self):
+        old = inspect(archive(manifest()))
+        for order in (">", "<"):
+            for wide in (False, True):
+                with self.subTest(order=order, wide=wide):
+                    magic = 0xCAFEBABF if wide else 0xCAFEBABE
+                    table = struct.pack(order + "II", magic, 1)
+                    arch = order + ("IIQQI4x" if wide else "IIIII")
+                    table += struct.pack(arch, 0x1000007, 3, 64, 32, 4)
+                    content = table.ljust(64, b"\0") + b"\xcf\xfa\xed\xfe" + bytes(28)
+                    new = inspect(
+                        archive(
+                            manifest(),
+                            record("package/tool", content),
+                            record("package/partial", content[:-1]),
+                            record("package/truncated", table[:10]),
+                            record("package/wrong-slice", content[:64] + bytes(32)),
+                            record(
+                                "package/Example.class",
+                                b"\xca\xfe\xba\xbe\0\0\0\x3d" + bytes(2048),
+                            ),
+                        )
+                    )
+                    self.assertEqual(
+                        review.compare(old, new)["new_native_or_wasm"], ["tool"]
+                    )
 
     def test_extensionless_node_commands_and_native_headers(self):
         records = [

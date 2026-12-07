@@ -9,6 +9,7 @@ import hashlib
 import json
 import posixpath
 import re
+import struct
 import tarfile
 import unicodedata
 import urllib.request
@@ -27,13 +28,20 @@ MAX_CAPABILITY_ENTRIES = 1000
 MAX_CAPABILITY_TEXT = 4096
 SOURCE_SUFFIXES = {".js", ".cjs", ".mjs", ".ts", ".cts", ".mts", ".jsx", ".tsx"}
 EXEC_SUFFIXES = {".node", ".so", ".dll", ".dylib", ".exe", ".wasm"}
-NATIVE_HEADERS = {
-    b"\x7fELF",
-    b"\x00asm",
+MACH_O_HEADERS = {
     b"\xfe\xed\xfa\xce",
     b"\xce\xfa\xed\xfe",  # Mach-O 32-bit
     b"\xfe\xed\xfa\xcf",
     b"\xcf\xfa\xed\xfe",  # Mach-O 64-bit
+}
+NATIVE_HEADERS = MACH_O_HEADERS | {b"\x7fELF", b"\x00asm"}
+# Each fat_arch entry contains two CPU fields, the slice offset and size,
+# and an alignment field. fat_arch_64 also has a reserved word.
+FAT_ARCH_FORMATS = {
+    b"\xca\xfe\xba\xbe": ">8xII4x",
+    b"\xbe\xba\xfe\xca": "<8xII4x",
+    b"\xca\xfe\xba\xbf": ">8xQQ8x",
+    b"\xbf\xba\xfe\xca": "<8xQQ8x",
 }
 NODE_SHEBANG = re.compile(
     rb"^#![ \t]*(?:[^ \t\r\n]*/)?(?:env[ \t]+(?:-S[ \t]+)?)?node(?:js)?(?=[ \t\r\n]|$)"
@@ -222,8 +230,24 @@ def reject_constant(value: str):
 
 
 def native_header(contents: memoryview) -> bool:
-    if bytes(contents[:4]) in NATIVE_HEADERS:
+    magic = bytes(contents[:4])
+    if magic in NATIVE_HEADERS:
         return True
+    if magic in FAT_ARCH_FORMATS and len(contents) >= 8:
+        # Java class files share the fat magic. Require a complete architecture
+        # table and a Mach-O header at the offset of the first slice.
+        fmt = FAT_ARCH_FORMATS[magic]
+        count = struct.unpack_from(fmt[0] + "I", contents, 4)[0]
+        table_end = 8 + count * struct.calcsize(fmt)
+        if count == 0 or table_end > len(contents):
+            return False
+        offset, size = struct.unpack_from(fmt, contents, 8)
+        return (
+            offset >= table_end
+            and size >= 4
+            and offset + size <= len(contents)
+            and bytes(contents[offset : offset + 4]) in MACH_O_HEADERS
+        )
     if contents[:2] == b"MZ" and len(contents) >= 64:
         offset = int.from_bytes(contents[60:64], "little")
         return contents[offset : offset + 4] == b"PE\0\0"
@@ -281,7 +305,7 @@ def package(data: bytes, expected: str, expected_name: str, version: str) -> dic
     signals, categories = source_indicators(sources)
     return {
         "manifest": manifest,
-        "commands": command_map(manifest, names),
+        **command_capabilities(manifest, names),
         "signals": signals,
         "digests": digests,
         "native": native,
@@ -370,32 +394,41 @@ def directory_commands(directory: str, members: list[str]):
             parent += name + "/"
 
 
-def command_map(manifest: dict, members: list[str]) -> dict:
-    bins = manifest.get("bin", "")
-    directories = manifest.get("directories")
-    if bins == "":
-        if isinstance(directories, dict) and directories.get("bin"):
-            pairs = directory_commands(directories["bin"], members)
-        else:
-            return {}
-    elif isinstance(bins, str):
-        pairs = [(manifest["name"], bins)]
-    elif isinstance(bins, list) and len(bins) <= MAX_CAPABILITY_ENTRIES:
-        pairs = ((entry, entry) for entry in bins)
-    else:
-        pairs = capability_map(bins).items()
+def normalized_commands(pairs) -> dict:
     commands = {}
     for name, path in pairs:
         command = posixpath.basename(bin_path(name))
         target = bin_path(path)
         if not command or not target:
-            raise ValueError("Empty npm command or target")
+            continue
         if command in commands and commands[command] != target:
             raise ValueError(f"Ambiguous npm command: {command}")
         commands[command] = target
         if len(commands) > MAX_CAPABILITY_ENTRIES:
             raise ValueError("Oversized npm command map")
     return commands
+
+
+def command_capabilities(manifest: dict, members: list[str]) -> dict:
+    bins = manifest.get("bin", {})
+    if isinstance(bins, str):
+        pairs = [(manifest["name"], bins)]
+    elif isinstance(bins, list) and len(bins) <= MAX_CAPABILITY_ENTRIES:
+        pairs = ((entry, entry) for entry in bins)
+    else:
+        pairs = capability_map(bins).items()
+    commands = normalized_commands(pairs)
+    directories = manifest.get("directories")
+    fallback = {}
+    if not commands and isinstance(directories, dict) and directories.get("bin"):
+        commands = normalized_commands(directory_commands(directories["bin"], members))
+        # npm versions differ on whether binDir runs before or after bin.
+        # Surface declaration changes even if the expanded targets stay equal.
+        fallback = {
+            "directory": directories["bin"],
+            "requiresEmptyBinRemoval": "bin" in manifest and bins != "",
+        }
+    return {"commands": commands, "binDirectory": fallback}
 
 
 def manifest_capabilities(snapshot: dict) -> dict:
@@ -425,6 +458,7 @@ def manifest_capabilities(snapshot: dict) -> dict:
     return {
         "lifecycle": lifecycle,
         "bin": snapshot["commands"],
+        "binDirectory": snapshot["binDirectory"],
         "optionalDependencies": capability_map(
             manifest.get("optionalDependencies", {})
         ),
