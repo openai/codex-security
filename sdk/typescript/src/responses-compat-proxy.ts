@@ -1,65 +1,94 @@
+import { isDeepStrictEqual } from "node:util";
 import { startProviderTransport } from "./provider-transport.js";
 import { prepareProviderTools } from "./provider-tools.js";
 import { isRecord } from "./record.js";
 
 type Item = Record<string, unknown>;
-type RestoreTool = (item: Item, completedIds?: Set<string>) => Item | undefined;
 
 function unfinished({ status }: Item) {
   return status != null && status !== "completed";
 }
 
-function restoreOutput(response: unknown, restore: RestoreTool) {
-  if (!isRecord(response)) throw new Error("Invalid xAI response.");
-  // An unfinished response can contain truncated JSON in a tool's arguments.
-  // Keep that evidence and the provider's failure or interruption reason.
-  if (!unfinished(response) && Array.isArray(response["output"])) {
-    const completedIds = new Set<string>();
-    response["output"] = response["output"].flatMap((item: unknown) =>
-      isRecord(item) ? (restore(item, completedIds) ?? []) : [item],
-    );
+function translate(request: Item) {
+  const { body, output } = prepareProviderTools(request);
+  const streamed = new Map<string, Item>();
+  function restore(item: Item, calls?: Map<string, Item>) {
+    if (calls && item["type"] === "function_call") {
+      const id = item["call_id"];
+      if (unfinished(item)) return;
+      if (typeof id !== "string" || !id.trim() || calls.has(id))
+        throw new Error("Expected distinct xAI tool call IDs.");
+      calls.set(id, item);
+    }
+    return output(item, calls !== undefined);
   }
-  return response;
-}
 
-async function* translateEvents(
-  frames: AsyncIterable<Item>,
-  restore: RestoreTool,
-) {
-  // Codex launches a tool as soon as its done event arrives. After the
-  // first call, preserve event order while validating the full generation.
-  const pending: Item[] = [];
-  const completedIds = new Set<string>();
-  for await (const event of frames) {
-    const { type, item } = event;
-    if (isRecord(item)) {
-      event["item"] = restore(
-        item,
-        type === "response.output_item.done" ? completedIds : undefined,
+  function response(value: unknown) {
+    if (!isRecord(value)) throw new Error("Invalid xAI response.");
+    // Preserve truncated arguments and the provider's failure reason.
+    const items = value["output"];
+    if (!unfinished(value) && Array.isArray(items) && items.length) {
+      const calls = new Map<string, Item>();
+      value["output"] = items.flatMap((item: unknown) =>
+        isRecord(item) ? (restore(item, calls) ?? []) : [item],
       );
-      if (!event["item"]) continue;
+      // Some completion events carry only metadata. When the provider
+      // supplies output, every call about to dispatch must agree with it.
+      for (const [id, earlier] of streamed) {
+        const final = calls.get(id);
+        if (
+          !final ||
+          final["name"] !== earlier["name"] ||
+          (final["arguments"] !== earlier["arguments"] &&
+            !isDeepStrictEqual(
+              JSON.parse(String(earlier["arguments"])),
+              JSON.parse(String(final["arguments"])),
+            ))
+        )
+          throw new Error(
+            "Conflicting xAI tool call in the completed response.",
+          );
+      }
     }
-    if (type === "response.completed") {
-      if (unfinished(restoreOutput(event["response"], restore)))
-        throw new Error("Invalid xAI completion status.");
-      yield* pending;
-      yield event;
-      return;
-    }
-    if (
-      type === "response.failed" ||
-      type === "response.incomplete" ||
-      type === "error"
-    ) {
-      yield event;
-      return;
-    }
-    if (completedIds.size) {
-      pending.push(event);
-      yield null;
-    } else yield event;
+    return value;
   }
-  if (pending.length) throw new Error("Incomplete xAI response.");
+
+  async function* events(frames: AsyncIterable<Item>) {
+    // Codex dispatches tools on the done event. Validate the terminal
+    // output before releasing the first such event and everything after it.
+    const pending: Item[] = [];
+    for await (const event of frames) {
+      const { type, item } = event;
+      if (isRecord(item)) {
+        event["item"] = restore(
+          item,
+          type === "response.output_item.done" ? streamed : undefined,
+        );
+        if (!event["item"]) continue;
+      }
+      if (type === "response.completed") {
+        if (unfinished(response(event["response"])))
+          throw new Error("Invalid xAI completion status.");
+        yield* pending;
+        yield event;
+        return;
+      }
+      if (
+        type === "response.failed" ||
+        type === "response.incomplete" ||
+        type === "error"
+      ) {
+        yield event;
+        return;
+      }
+      if (streamed.size) {
+        pending.push(event);
+        yield null;
+      } else yield event;
+    }
+    throw new Error("Incomplete xAI response.");
+  }
+  return { body, response, events };
 }
 
 /** Gate the adapter on the selected endpoint and transport, regardless of provider ID. */
@@ -84,28 +113,5 @@ export function startResponsesCompatProxy(
   upstream: string,
   environment: NodeJS.ProcessEnv = process.env,
 ) {
-  return startProviderTransport(
-    upstream,
-    "/responses",
-    (request) => {
-      const { body, output } = prepareProviderTools(request);
-      // Codex dispatches done items even when the call is marked incomplete.
-      const restore: RestoreTool = (item, completedIds) => {
-        if (completedIds && item["type"] === "function_call") {
-          if (unfinished(item)) return;
-          const id = item["call_id"];
-          if (typeof id !== "string" || !id.trim() || completedIds.has(id))
-            throw new Error("Expected distinct xAI tool call IDs.");
-          completedIds.add(id);
-        }
-        return output(item, completedIds !== undefined);
-      };
-      return {
-        body,
-        response: (value) => restoreOutput(value, restore),
-        events: (frames) => translateEvents(frames, restore),
-      };
-    },
-    environment,
-  );
+  return startProviderTransport(upstream, "/responses", translate, environment);
 }

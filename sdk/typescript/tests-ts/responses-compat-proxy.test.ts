@@ -187,6 +187,13 @@ test("broken parallel calls cannot dispatch a valid call before cancellation", a
     [{ type, item: flat[1] }, completed],
     [{ type, item: { ...flat[0], call_id: "" } }, completed],
     [{ ...completed, response: { output: [flat[1], flat[1]] } }],
+    [
+      {
+        ...completed,
+        response: { output: [{ ...flat[1], status: "incomplete" }] },
+      },
+    ],
+    [{ ...completed, response: { output: [{ ...flat[0], call_id: "2" }] } }],
   ]) {
     await using proxy = await fixture(() =>
       stream([{ type, item: flat[1] }, ...tail]),
