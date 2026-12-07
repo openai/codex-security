@@ -130,23 +130,25 @@ def _deep_report_id(finding: dict[str, Any]) -> str:
     )
 
 
-def _deep_candidate_id(finding: dict[str, Any]) -> str:
-    extensions = finding.get("extensions")
-    if isinstance(extensions, dict):
-        candidate_id = extensions.get("candidateId")
+def _explicit_deep_candidate_id(finding: dict[str, Any]) -> str | None:
+    for key in ("provenance", "extensions"):
+        metadata = finding.get(key)
+        candidate_id = metadata.get("candidateId") if isinstance(metadata, dict) else None
         if isinstance(candidate_id, str) and candidate_id.strip():
             return candidate_id
-    return _deep_report_id(finding)
+    return None
+
+
+def _deep_candidate_id(finding: dict[str, Any]) -> str:
+    return _explicit_deep_candidate_id(finding) or _deep_report_id(finding)
 
 
 def _has_deep_child_metadata(finding: dict[str, Any]) -> bool:
+    if _explicit_deep_candidate_id(finding) is not None:
+        return True
     extensions = finding.get("extensions")
-    if not isinstance(extensions, dict):
-        return False
-    return any(
-        isinstance(extensions.get(field), str) and extensions[field].strip()
-        for field in ("candidateId", "reportId")
-    )
+    report_id = extensions.get("reportId") if isinstance(extensions, dict) else None
+    return isinstance(report_id, str) and bool(report_id.strip())
 
 
 def uses_deep_presentation(coverage: dict[str, Any], findings: list[dict[str, Any]]) -> bool:

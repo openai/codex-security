@@ -344,6 +344,32 @@ def test_projection_groups_deep_reports_by_candidate_id(mode):
         assert f'<a id="finding-{index}"></a>' in markdown
 
 
+@pytest.mark.parametrize("mode", ["deep_repository", "scoped_path"])
+@pytest.mark.parametrize("legacy_alias", [False, True])
+def test_projection_groups_deep_findings_from_canonical_candidate_provenance(mode, legacy_alias):
+    manifest, findings, coverage = canonical_documents()
+    coverage["mode"] = mode
+    original = findings["findings"][0]
+    findings["findings"] = [
+        {
+            **original,
+            "title": "Shared control",
+            "occurrenceId": f"occ-{instance}",
+            "provenance": {"candidateId": "DSS-079"},
+        }
+        for instance in ("one", "two")
+    ]
+    # A legacy alias may still be present after canonical provenance is written.
+    if legacy_alias:
+        findings["findings"][0]["extensions"] = {"candidateId": "DSS-legacy"}
+
+    markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
+
+    assert "| Reportable DSS findings | 1 |" in markdown
+    assert "| Report instances | 2 |" in markdown
+    assert "| Shared control | [occ-one](#finding-1)<br>[occ-two](#finding-2) |" in markdown
+
+
 def test_projection_uses_legacy_annotations_to_distinguish_reports_with_the_same_id():
     manifest, findings, coverage = canonical_documents()
     coverage["mode"] = "deep_repository"
