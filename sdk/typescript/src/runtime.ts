@@ -1377,6 +1377,7 @@ export async function validateDirectoryLinks(
 export async function prepareScanArtifactRestorer(
   options: WorkbenchCommandOptions,
   scanDirectory: string,
+  purpose: "rollback" | "publish" = "rollback",
 ): Promise<ScanArtifactRestorer> {
   let helperPath: string;
   let identity: [canonicalPath: string, dev: string, ino: string];
@@ -1405,12 +1406,14 @@ export async function prepareScanArtifactRestorer(
       "scripts",
       "finalize_scan_contract.py",
     );
-    const helper = await contractHelper().catch(() => null);
-    const nativeIdentity = options.signal?.aborted
-      ? null
-      : helper?.scanRestorationIdentity(scanDirectory);
+    // Preflight the Python writer before a follow-up can change sealed files.
+    // Publishing a new artifact only needs to bind the destination directory.
+    const helper =
+      purpose === "publish" ? await contractHelper().catch(() => null) : null;
+    throwIfSignalAborted(options.signal);
     const prepared: unknown =
-      nativeIdentity ?? JSON.parse(await run([scanDirectory]));
+      helper?.scanRestorationIdentity(scanDirectory) ??
+      JSON.parse(await run([scanDirectory]));
     const decimal = (part: unknown): part is string =>
       typeof part === "string" && /^(?:0|[1-9]\d*)$/u.test(part);
     if (

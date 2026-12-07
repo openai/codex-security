@@ -4108,6 +4108,7 @@ export class CodexSecurity {
           const writer = await prepareArtifactRestorer(
             workbenchOptions,
             scanDir,
+            "publish",
           );
           result.ownerSuggestionsPath = await writeScanOwnerSuggestions(
             repo,
