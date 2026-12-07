@@ -294,6 +294,9 @@ describe("integration command dispatch", () => {
     await writeFile(quotedCommand, "");
     const groupedCommand = join("tools", "'répertoire server.exe' --mcp");
     await writeFile(groupedCommand, "");
+    const server = join("tools", "server.exe");
+    await writeFile(server, "");
+    await writeFile(`${server} --mcp`, "");
     const args = ["--mcp", "", "two words", "--json", "one=two"];
     for (const [launcher, expected] of [
       [
@@ -343,6 +346,7 @@ describe("integration command dispatch", () => {
         [`--command=${groupedCommand}`],
         { command: relativeExecutable, args: ["--mcp"] },
       ],
+      [[`--command=${server} --mcp`], { command: server, args: ["--mcp"] }],
       [
         ['--command=/usr/bin/node "server entry.js" --mcp'],
         { command: "/usr/bin/node", args: ["server entry.js", "--mcp"] },

@@ -68,7 +68,8 @@ function mcpServerConfig(
     !/^["']/u.test(first) &&
     (!tokens || !/["']/u.test(value));
   if (explicitPath || literalRelativePath) {
-    if (existsSync(value)) return { command: value, args: [] };
+    if (existsSync(value) && (explicitPath || !existsSync(first)))
+      return { command: value, args: [] };
     // Quotes can be literal filename characters, e.g. an apostrophe in a path.
     if (
       (explicitPath && (!tokens || !/["']/u.test(first))) ||
