@@ -210,6 +210,20 @@ def test_global_finding_pages_follow_completion_order(
     assert [page["nextOffset"] for page in pages] == [1, 2, None]
 
 
+@pytest.mark.parametrize("latest", ["2025-12-31T19:00:01-05:00", "2026-01-01T00:00:00.1Z"])
+def test_scan_activity_includes_latest_triage(
+    workbench_api, indexed_collections, monkeypatch, latest
+):
+    db, _ = indexed_collections
+    with db:
+        add_occurrence(db, SCAN_IDS[0], "second")
+    monkeypatch.setitem(workbench_api, "now", iter([NOW, latest]).__next__)
+    for occurrence in ("occurrence-0", "second"):
+        args = Namespace(occurrence_id=occurrence, status="open", close_reason=None, note=None)
+        result = workbench_api["set_finding_triage"](db, args)
+    assert result["scan"]["updatedAt"] == latest
+
+
 def test_scan_findings_support_search_severity_and_triage_filters(
     workbench_api, indexed_collections
 ):

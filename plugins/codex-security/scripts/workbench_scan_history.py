@@ -435,6 +435,11 @@ def scan_with_progress(connection: sqlite3.Connection, scan_id: str) -> sqlite3.
     ).fetchone()
 
 
+def activity_timestamp_key(value: str) -> tuple[bool, int | Fraction | None, str]:
+    instant = _timestamp_ns(value)
+    return instant is not None, instant, value
+
+
 def scan_summary(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "completedAt": row["completed_at"],
@@ -469,11 +474,7 @@ def scan_summary(row: sqlite3.Row) -> dict[str, Any]:
         "targetPath": row["target_path"],
         "targetRevision": row["target_revision"],
         "targetSummary": row["target_summary"],
-        "updatedAt": max(
-            row["updated_at"],
-            row["progress_updated_at"],
-            key=lambda value: (timestamp_key(value), value),
-        ),
+        "updatedAt": max(row["updated_at"], row["progress_updated_at"], key=activity_timestamp_key),
         **(
             {"warnings": json.loads(row["completion_warnings_json"])}
             if row["completion_warnings_json"] != "[]"
@@ -1250,32 +1251,27 @@ def finding_relations(
     return result
 
 
-def latest_activity_timestamp(values: Iterable[str | None]) -> str | None:
-    """Pick the newest stored instant without changing its original timestamp text."""
-
-    def key(value: str) -> tuple[bool, int | Fraction, str]:
-        instant = _timestamp_ns(value)
-        return instant is not None, instant if instant is not None else 0, value
-
-    return max((value for value in values if value), key=key, default=None)
-
-
 def finding_management_updated_at(connection: sqlite3.Connection, scan_id: str) -> str | None:
-    rows = connection.execute(
+    timestamps = connection.execute(
         """
-        SELECT triage.updated_at
-        FROM finding_triage AS triage
-        JOIN finding_occurrences AS occurrences ON occurrences.id = triage.occurrence_id
-        WHERE occurrences.scan_id = ?
-        UNION ALL
-        SELECT remediation.updated_at
-        FROM finding_remediation_attempts AS remediation
-        JOIN finding_occurrences AS occurrences ON occurrences.id = remediation.occurrence_id
-        WHERE occurrences.scan_id = ?
+        SELECT MAX(updated_at)
+        FROM (
+            SELECT triage.updated_at
+            FROM finding_triage AS triage
+            JOIN finding_occurrences AS occurrences ON occurrences.id = triage.occurrence_id
+            WHERE occurrences.scan_id = ?
+            UNION ALL
+            SELECT remediation.updated_at
+            FROM finding_remediation_attempts AS remediation
+            JOIN finding_occurrences AS occurrences ON occurrences.id = remediation.occurrence_id
+            WHERE occurrences.scan_id = ?
+        )
+        -- At fixed precision, UTC timestamps sort chronologically as text.
+        GROUP BY CASE WHEN updated_at GLOB '*T*Z' THEN length(updated_at) ELSE updated_at END
         """,
         (scan_id, scan_id),
     )
-    return latest_activity_timestamp(row[0] for row in rows)
+    return max((row[0] for row in timestamps), key=activity_timestamp_key, default=None)
 
 
 def finding_triage_result(connection: sqlite3.Connection, occurrence_id: str) -> dict[str, Any]:
