@@ -58,6 +58,7 @@ for (const [schema, input, field] of [
 }
 
 const common = artifactSchemaDocuments["definitions/artifact-common"].$defs;
+assert.ok(common.candidateId.safeParse("\u2028a").success);
 assert.ok(!common.candidateId.safeParse("a\u2028\u0001").success);
 
 // Required text follows Python str.strip, including where it differs from JS \S.
