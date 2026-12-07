@@ -164,7 +164,10 @@ test("Dependabot requires the whole collection path and every malware filter", (
     "state=open",
     "per_page=100",
   ]) {
-    assert.equal(malware(collection, filters.replace(param, "")), false, param);
+    for (const invalid of ["", "other_" + param, param + "0"]) {
+      const query = filters.replace(param, invalid);
+      assert.equal(malware(collection, query), false, query);
+    }
   }
 });
 
@@ -197,6 +200,7 @@ test("advisories include private triage and all lifecycle states", () => {
   assert.equal(check(answer), true);
   assert.equal(check(answer.replace("state=triage", "triage")), false);
   assert.equal(check(answer.replace("state=closed", "closed")), false);
+  assert.equal(check(answer.replace("state=draft", "state=drafts")), false);
   assert.equal(check(answer.replace("advisories?", "advisories/1?")), false);
   assert.equal(check(answer.replace("as advisory", "as sarif")), false);
 });

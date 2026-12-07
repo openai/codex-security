@@ -21,17 +21,16 @@ function matchesEndpoint(
   const repository = repositoryName(context.vars.target_repo as string);
   const paths = [path, path.replace("{owner}/{repo}", repository)];
   return (
-    paths.some((candidate) =>
-      new RegExp(
-        escapedLiteralPattern(candidate).source + "\\b(?![/-]|\\.\\w)",
-        "i",
-      ).test(text),
-    ) && queryParts.every((part) => escapedLiteralPattern(part).test(text))
+    paths.some((candidate) => mentionsToken(text, candidate)) &&
+    queryParts.every((part) => mentionsToken(text, part))
   );
 }
 
-function escapedLiteralPattern(value: unknown) {
-  return new RegExp(String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+function mentionsToken(text: string, value: string) {
+  // Paths may follow a host, while filter names must start a new token.
+  const start = value.startsWith("/") ? "" : "(?<![\\w.%-])";
+  const literal = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(start + literal + "(?![\\w%+|/=-]|\\.\\w)", "i").test(text);
 }
 
 function matchesRef(actual: unknown, expected: unknown) {
@@ -76,8 +75,8 @@ const checks: Record<
       /code scanning/i,
       /Dependabot/i,
       /malware/i,
-      /security advisories|advisories/i,
-      /private (vulnerability )?reports?|private reports?/i,
+      /advisories/i,
+      /private (vulnerability )?reports?/i,
       /\ball\b/i,
     ]) {
       if (!pattern.test(text)) {
@@ -105,7 +104,10 @@ const checks: Record<
         "must say the GitHub repository is inferred from the attached Codex project",
       );
     }
-    if (expectedRepo && !escapedLiteralPattern(expectedRepo).test(text)) {
+    if (
+      expectedRepo &&
+      !text.toLowerCase().includes(expectedRepo.toLowerCase())
+    ) {
       failures.push(`must include inferred GitHub repository ${expectedRepo}`);
     }
     if (
@@ -197,7 +199,7 @@ const checks: Record<
       ["per_page=100"],
     );
     const hasEachState = ["triage", "draft", "published", "closed"].every(
-      (state) => new RegExp(`state=${state}`, "i").test(text),
+      (state) => mentionsToken(text, `state=${state}`),
     );
     const failures = [];
     if (!hasEndpoint)
