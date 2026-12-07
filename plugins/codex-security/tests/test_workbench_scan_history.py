@@ -1391,7 +1391,7 @@ def test_semantic_scan_comparison_caches_matches_and_exposes_related_findings(
 
 
 def test_explicit_comparison_uses_chronological_matching_cutoff(tmp_path, monkeypatch):
-    from workbench_target_state import RepositoryIdentityCache
+    import workbench_target_state as target_state
 
     state, _, scans = history_with_mixed_timestamps(tmp_path, ["a", "b", "c", "d"])
     early, middle, after, future = scans
@@ -1417,13 +1417,13 @@ def test_explicit_comparison_uses_chronological_matching_cutoff(tmp_path, monkey
             "UPDATE scans SET target_id=NULL, target_path=? WHERE id=?",
             (str(tmp_path / "future-repository"), future["scanId"]),
         )
-    for_row = RepositoryIdentityCache.for_row
+    for_row = target_state.RepositoryIdentityCache.for_row
 
     def lookup(cache, row):
         assert row["id"] != future["scanId"], "Future scans must not trigger repository discovery"
         return for_row(cache, row)
 
-    monkeypatch.setattr(RepositoryIdentityCache, "for_row", lookup)
+    monkeypatch.setattr(target_state.RepositoryIdentityCache, "for_row", lookup)
     compared = compare_scan_pair(state, middle, after, "--include-matching-inputs")
     assert compared["matchingInputs"]["knownFindingGroups"] == expected
 
@@ -2228,11 +2228,11 @@ def test_macos_offline_migration_recovers_resume_and_rejoin_before_registration(
     tmp_path, monkeypatch, renumbered
 ):
     import workbench_schema as schema
-    import workbench_target_state as targets
+    import workbench_target_state as target_state
 
     monkeypatch.setattr(schema, "sys", Namespace(platform="darwin"))
-    monkeypatch.setattr(targets, "sys", Namespace(platform="darwin"))
-    monkeypatch.setattr(targets, "_repository_birth_time_ns", lambda *_: 1)
+    monkeypatch.setattr(target_state, "sys", Namespace(platform="darwin"))
+    monkeypatch.setattr(target_state, "_repository_birth_time_ns", lambda *_: 1)
     repository, state = tmp_path / "repository", tmp_path / "state"
     initialize_git_repository(repository)
     run = partial(call_workbench, state)
