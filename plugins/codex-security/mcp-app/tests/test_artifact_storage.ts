@@ -16,6 +16,7 @@ import { test, type TestContext } from "node:test";
 import {
   artifactFixture,
   owner,
+  pluginRoot,
   type ScanClaim,
 } from "./artifact-server-fixture.ts";
 import { buildTemporaryServer } from "./build-server.ts";
@@ -363,9 +364,9 @@ test("temporary evidence survives a blocked persistent root and can be imported 
   assert.equal(await readFile(imported.path, "utf8"), content);
 });
 test("scan and standalone storage agree on named homes, relative settings and aliased roots", async (t) => {
-  const { repo, root, connect } = await artifactFixture(t, sourceServer);
+  const { repo, root, connect } = await artifactFixture(t);
   const relative = path.join(root, "relative-settings");
-  const name = path.relative(sourceServer.pluginRoot, relative);
+  const name = path.relative(pluginRoot, relative);
   const alias = path.join(root, "alias");
   await mkdir(relative);
   await symlink(relative, alias, linkType);
@@ -380,6 +381,16 @@ test("scan and standalone storage agree on named homes, relative settings and al
   const namedState = path.join(root, "named-state");
 
   for (const { env, state, scans } of [
+    {
+      env: {
+        CODEX_HOME: root,
+        CODEX_SECURITY_STATE_DIR: undefined,
+        ...(!windows && {
+          codex_security_state_dir: path.join(root, "ignored"),
+        }),
+      },
+      state: path.join(root, homeState),
+    },
     {
       env: {
         CODEX_HOME: named(namedHome),

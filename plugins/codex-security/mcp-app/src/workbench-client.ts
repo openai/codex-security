@@ -10,7 +10,8 @@ import {
 import { WORKBENCH_PYTHON } from "./server/workbench-process.js";
 import { resolvedPathText } from "./helpers/helper-files.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
-import { codexSecurityStateDirectory } from "#validation-runtime";
+// Use MCP's native environment lookup in both source and packaged builds.
+import { codexSecurityStateDirectory } from "./standalone-validation.js";
 
 const execFileAsync = promisify(execFile);
 const configuredScanRoot = process.env.CODEX_SECURITY_SCAN_ROOT;
