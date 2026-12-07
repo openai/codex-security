@@ -72,6 +72,15 @@ function completed(name: string, conclusion = "success") {
   return { name, status: "completed", conclusion };
 }
 
+function stageStatuses(comment: string) {
+  const statuses: Record<string, string> = {};
+  for (const line of comment.split("\n")) {
+    const [stage, status] = line.trim().replace(/^\|/, "").split("|");
+    if (stage && status) statuses[stage.trim()] = status.trim();
+  }
+  return statuses;
+}
+
 test("release verification reports a failed packaged macOS check when publication is skipped", () => {
   const release = workflow("node-release");
   const jobName = release.jobs["macos-review-items"]!.name!;
@@ -86,7 +95,7 @@ test("release verification reports a failed packaged macOS check when publicatio
     },
     false,
   );
-  expect(progress).toContain("| Release verification | Failed |");
+  expect(stageStatuses(progress)["Release verification"]).toBe("Failed");
 });
 
 test("connects the coordinator's job names to their progress rows", () => {
@@ -104,19 +113,21 @@ test("connects the coordinator's job names to their progress rows", () => {
       { [stage]: finished },
       false,
     );
-  const before = render();
-  expect(before).toContain("| Public npm package and provenance | Passed |");
-  expect(before).toContain("| Published installation checks | Passed |");
-  expect(before).toContain("| GitHub Action | Waiting to publish |");
+  expect(stageStatuses(render())).toMatchObject({
+    "Public npm package and provenance": "Passed",
+    "Published installation checks": "Passed",
+    "GitHub Action": "Waiting to publish",
+  });
   finished.push(
     completed(jobs["action"]!.name!),
     completed(`${jobs["container"]!.name} / ${verified}`),
     completed(jobs["complete"]!.name!),
   );
-  const after = render();
-  expect(after).toContain("| GitHub Action | Passed |");
-  expect(after).toContain("| Container image | Passed |");
-  expect(after).toContain("| Final release status | Passed |");
+  expect(stageStatuses(render())).toMatchObject({
+    "GitHub Action": "Passed",
+    "Container image": "Passed",
+    "Final release status": "Passed",
+  });
 });
 
 test("main CI completions report independently of cutting a release", () => {
