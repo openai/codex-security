@@ -726,3 +726,23 @@ test("a paid batch keeps its selected claims and their identities during upload"
     disposition: "reportable",
   });
 });
+
+test("a batch retry cannot replace a blocked test created by a concurrent retry", async () => {
+  const service = tenzai({
+    outcome: () => ({ status: "ERROR", lead: { status: "BLOCKED" } }),
+  });
+  const { provider, context, validate } = await fixture(service);
+  await validate();
+  const retry = { restartFailedOccurrences: new Set([finding().occurrenceId]) };
+  let replacement: string | undefined;
+  const results = await provider.validateBatch([finding(2), finding()], {
+    ...context,
+    ...retry,
+    async checkSubmissionTarget() {
+      if (!replacement)
+        replacement = (await validate(retry)).provenance.referenceId;
+    },
+  });
+  expect(results[1]?.provenance.referenceId).toBe(replacement);
+  expect(started(service)).toHaveLength(3);
+});

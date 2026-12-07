@@ -85,6 +85,17 @@ type Submission = Receipt & {
   setRestartRequired: (required?: true) => Promise<void>;
 };
 
+async function readReceipt(path: string) {
+  const saved = await readFile(path, "utf8").catch(nullIfMissingFile);
+  if (saved == null) return;
+  const data: unknown = JSON.parse(saved);
+  if (isRecord(data) && data["pending"] === true)
+    throw new Error(
+      `Tenzai may have accepted this test. Check the application before removing ${path} to authorize another paid test.`,
+    );
+  return receipt.parse(data);
+}
+
 function text(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
@@ -319,7 +330,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
     let submit;
     try {
       api = tenzaiConnection(this.#options, this.#options.token, signal);
-      submit = await this.#submitter(api, context, signal, now);
+      submit = await this.#submitter(api, context, signal, now, claims);
     } catch (error) {
       context.signal?.throwIfAborted();
       return claims.map((claim) => this.#pending(claim, error));
@@ -382,6 +393,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
     context: ValidationProviderContext,
     signal: AbortSignal,
     now: () => Date,
+    claims: Claim[],
   ) {
     const approvedRetries = new Set(context.restartFailedOccurrences);
     const repository = await realpath(context.repositoryPath);
@@ -398,37 +410,38 @@ export class TenzaiValidationProvider implements ValidationProvider {
       signal,
     );
     requireOutputOutsideRepositories([repository, ...roots], state, "state");
+    const keyFor = ({ itemId, lead }: PreparedClaim) =>
+      hash(
+        "sha256",
+        JSON.stringify([api.origin, applicationId, repository, itemId, lead]),
+      );
+    const receiptPath = (key: string) => join(state, `${key}.receipt.json`);
+    // Bind each explicit retry to the failed test observed before the batch
+    // starts submitting. A concurrent caller can already have replaced it.
+    const replacements = new Map<string, string>();
+    for (const claim of claims) {
+      if (!claim.lead || !approvedRetries.has(claim.itemId)) continue;
+      const key = keyFor(claim);
+      // A pending or unreadable receipt is checked again under the lock.
+      const previous = await readReceipt(receiptPath(key)).catch(
+        () => undefined,
+      );
+      if (previous?.restartRequired) replacements.set(key, previous.testId);
+    }
     return async (
       claim: PreparedClaim,
     ): Promise<Submission | ValidationProviderAssessment> => {
-      const { itemId: occurrenceId, lead } = claim;
-      const key = hash(
-        "sha256",
-        JSON.stringify([
-          api.origin,
-          applicationId,
-          repository,
-          occurrenceId,
-          lead,
-        ]),
-      );
-      const path = join(state, `${key}.receipt.json`);
+      const key = keyFor(claim);
+      const path = receiptPath(key);
       const locked = <T>(operation: () => Promise<T>) =>
         withPublicationLock(state, key, signal, operation);
-      const read = async () => {
-        const saved = await readFile(path, "utf8").catch(nullIfMissingFile);
-        if (saved == null) return;
-        const data: unknown = JSON.parse(saved);
-        if (isRecord(data) && data["pending"] === true)
-          throw new Error(
-            `Tenzai may have accepted this test. Check the application before removing ${path} to authorize another paid test.`,
-          );
-        return receipt.parse(data);
-      };
       const accepted = await locked(async () => {
-        const previous = await read();
+        const previous = await readReceipt(path);
         if (previous) {
-          if (!previous.restartRequired || !approvedRetries.has(occurrenceId))
+          if (
+            !previous.restartRequired ||
+            replacements.get(key) !== previous.testId
+          )
             return previous;
           // A delayed poll may have saved a failure after a newer result.
           // Verify the accepted test while holding the lock for its replacement.
@@ -451,7 +464,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
           sending = true;
           const created = await api.call(
             `/v1/applications/${applicationId}/tests`,
-            { profileConfig: lead },
+            { profileConfig: claim.lead },
           );
           const accepted = {
             testId: z.object({ id }).parse(created).id,
@@ -478,7 +491,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
         async setRestartRequired(restartRequired) {
           if (this.restartRequired === restartRequired) return;
           await locked(async () => {
-            const current = await read();
+            const current = await readReceipt(path);
             if (current?.testId === this.testId) {
               await writeAtomicJson(path, { ...current, restartRequired });
               this.restartRequired = restartRequired;
