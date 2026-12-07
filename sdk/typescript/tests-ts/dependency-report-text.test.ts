@@ -132,6 +132,7 @@ test.each([1, 2])(
       .split("\n")
       .filter((line) => line.includes("Partial repository search"));
     expect(reasons).toHaveLength(3);
+    for (const reason of reasons) expect(reason).toContain(search.source);
     expect(text.split("Lookup did not finish.")).toHaveLength(2);
     if (size === 1) {
       expect(text).toContain("src/caller-0.ts");
