@@ -1,5 +1,6 @@
 import { build } from "esbuild";
 import { valid } from "semver";
+import { execFileSync } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
@@ -46,6 +47,12 @@ if (required.size) {
   throw new Error(
     `Missing tokenizer bundle inputs: ${[...required].join(", ")}.`,
   );
+}
+// The SDK build cleans dist and tsc emits an unbundled tokenizer at the same path.
+if (process.argv.includes("--compile-sdk")) {
+  execFileSync(process.execPath, ["--run", "build:typescript"], {
+    stdio: "inherit",
+  });
 }
 await mkdir(dirname(output), { recursive: true });
 for (const file of bundle.outputFiles)

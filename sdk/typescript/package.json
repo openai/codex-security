@@ -72,7 +72,8 @@
   "scripts": {
     "audit:prod": "pnpm audit --prod --audit-level high",
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
-    "build": "node --run clean && node scripts/generate-plugin-defaults.mjs && tsc -p tsconfig.build.json && node scripts/build-embedding-tokenizer.mjs && node scripts/generate-exploitability-schemas.mjs",
+    "build": "node scripts/build-embedding-tokenizer.mjs --compile-sdk && node scripts/generate-exploitability-schemas.mjs",
+    "build:typescript": "node --run clean && node scripts/generate-plugin-defaults.mjs && tsc -p tsconfig.build.json",
     "build:ci": "tsc -p tsconfig.ci.json",
     "build:evals": "node --run build && tsc -p ../../evals/tsconfig.json",
     "build:examples": "tsc -p tsconfig.examples.json",

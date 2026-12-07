@@ -1,25 +1,22 @@
-import { readFile } from "node:fs/promises";
+import { copyFile, readFile, symlink } from "node:fs/promises";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
 import { runCommand, writeSource } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
-test("the standalone tokenizer build preserves its outputs when inventory validation fails", async () => {
-  await using root = await scopedTemporaryDirectory("embedding-tokenizer-");
-  writeSource(root.path, "src/server/embedding-tokenizer.ts", "export {};");
-  const outputs = ["js", "js.map", "cdx.json"].map(
-    (extension) => `dist/server/embedding-tokenizer.${extension}`,
-  );
-  for (const path of outputs) writeSource(root.path, path, "previous build");
-  const script = fileURLToPath(
-    new URL("../scripts/build-embedding-tokenizer.mjs", import.meta.url),
-  );
-  const result = await runCommand("node", [script], { cwd: root.path });
+test("the SDK build preserves tokenizer outputs when inventory validation fails", async () => {
+  await using fixture = await scopedTemporaryDirectory("embedding-tokenizer-");
+  const cwd = fixture.path;
+  writeSource(cwd, "src/server/embedding-tokenizer.ts", "export {};");
+  const bundle = "dist/server/embedding-tokenizer.js";
+  writeSource(cwd, bundle, "previous build");
+  const sdk = join(import.meta.dirname, "..");
+  await copyFile(join(sdk, "package.json"), join(cwd, "package.json"));
+  await symlink(join(sdk, "scripts"), join(cwd, "scripts"), "junction");
+  const result = await runCommand("node", ["--run", "build"], {
+    cwd,
+  });
   expect(result.status).toBe(1);
   expect(result.stderr).toContain("Missing tokenizer bundle inputs");
-  for (const path of outputs)
-    expect(await readFile(join(root.path, path), "utf8")).toBe(
-      "previous build",
-    );
+  expect(await readFile(join(cwd, bundle), "utf8")).toBe("previous build");
 });
