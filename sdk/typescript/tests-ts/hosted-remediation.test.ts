@@ -308,9 +308,13 @@ test.each([false, true])(
   },
 );
 
-test.each(["patch", "verify-fix"])(
-  "%s --host rejects a mismatched operation without execution",
-  async (command) => {
+test.each([
+  ["patch", "verify", {}, "requires operation"],
+  ["verify-fix", "patch", {}, "requires operation"],
+  ["patch", "patch", { model: "" }, "model"],
+] as const)(
+  "%s --host rejects an invalid %s request without execution",
+  async (command, operation, overrides, expected) => {
     const input = new PassThrough();
     const stdout = capture();
     const stderr = capture();
@@ -328,7 +332,7 @@ test.each(["patch", "verify-fix"])(
         jsonrpc: "2.0",
         id: "run",
         method: "run",
-        params: await fixture(command === "patch" ? "verify" : "patch"),
+        params: { ...(await fixture(operation)), ...overrides },
       }) + "\n",
     );
     expect(await completed).toBe(2);
@@ -336,7 +340,7 @@ test.each(["patch", "verify-fix"])(
     const messages = parseJsonLines(stdout.text());
     expect(messages).toHaveLength(1);
     expect(messages[0].error.code).toBe(-32602);
-    expect(messages[0].error.message).toContain("requires operation");
+    expect(messages[0].error.message).toContain(expected);
     input.destroy();
   },
 );
