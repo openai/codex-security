@@ -30,32 +30,31 @@ function stagePackage(pkg: LockedPackage, cache: string, output: string) {
   }
 
   const directory = join(cache, encodeURIComponent(repository), arch, stem);
+  const apk = join(output, `${stem}.apk`);
   let offset = 0;
-  for (const [part, suffix, algorithm] of [
-    ["signature", "sig", "sha1"],
-    ["control", "ctl", "sha1"],
-    ["data", "dat", "sha256"],
-  ] as const) {
-    const { range, checksum } = pkg[part];
-    if (part === "signature" && range === "" && checksum === "") continue;
-    // apko 1.4.13 names the cached signature by the control hash.
-    const key = part === "signature" ? pkg.control.checksum : checksum;
+  function append(
+    name: "signature" | "control" | "data",
+    suffix: string,
+    key = pkg[name].checksum,
+  ) {
+    const part = pkg[name];
+    const algorithm = name === "data" ? "sha256" : "sha1";
     const digest = Buffer.from(key.slice(algorithm.length + 1), "base64");
     const file = `${digest.toString("hex")}.${suffix}.tar.gz`;
     const bytes = fs.readFileSync(join(directory, file));
-    const next = offset + bytes.length;
-    if (
-      !bytes.length ||
-      range !== `bytes=${offset}-${next - 1}` ||
-      checksum !== `${algorithm}-${hash(algorithm, bytes, "base64")}`
-    ) {
-      throw new Error(`${stem}: ${part} differs from builder lock`);
-    }
-    fs.writeFileSync(join(output, `${stem}.apk`), bytes, {
-      flag: offset === 0 ? "wx" : "a",
-    });
-    offset = next;
+    const range = `bytes=${offset}-${offset + bytes.length - 1}`;
+    const checksum = `${algorithm}-${hash(algorithm, bytes, "base64")}`;
+    if (!bytes.length || part.range !== range || part.checksum !== checksum)
+      throw new Error(`${stem}: ${name} differs from builder lock`);
+    fs.writeFileSync(apk, bytes, { flag: offset === 0 ? "wx" : "a" });
+    offset += bytes.length;
   }
+
+  // apko 1.4.13 names both the signature and control by the control hash.
+  if (pkg.signature.range !== "" || pkg.signature.checksum !== "")
+    append("signature", "sig", pkg.control.checksum);
+  append("control", "ctl");
+  append("data", "dat");
 }
 
 const [lockFile, cache, destination] = process.argv.slice(2);
