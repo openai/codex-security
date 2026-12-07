@@ -12329,9 +12329,7 @@ async function executeScan(
   let security: ReturnType<CliDependencies["createSecurity"]> | null = null;
   let result: ScanResult | null = null;
   let preflight: ScanPreflight | null = null;
-  let effectiveModel = DEFAULT_SCAN_MODEL_CONFIGURATION.model;
-  let effectiveReasoningEffort =
-    DEFAULT_SCAN_MODEL_CONFIGURATION.reasoningEffort;
+  let effectiveModel = DEFAULT_SCAN_MODEL_CONFIGURATION;
   let providerOptions: SkillRunOptions = { provider: "openai" };
   let patchOtel: JsonObject | undefined;
   let auth: ScanAuthMode | undefined = arguments_.auth;
@@ -12381,8 +12379,7 @@ async function executeScan(
             scanCodexHome(dependencies.environment),
           )
         : { ...DEFAULT_CODEX_CONFIG, ...config.codexOverrides };
-    ({ model: effectiveModel, reasoningEffort: effectiveReasoningEffort } =
-      scanModelConfiguration(effectiveConfiguration));
+    effectiveModel = scanModelConfiguration(effectiveConfiguration);
     resolvedConfiguration = resolveCodexProfile(effectiveConfiguration);
     const {
       modelProvider: provider,
@@ -12451,8 +12448,8 @@ async function executeScan(
         typeof selectedProfileName === "string"
           ? selectedProfileName
           : undefined,
-      model: effectiveModel,
-      reasoning_effort: effectiveReasoningEffort,
+      model: effectiveModel.model,
+      reasoning_effort: effectiveModel.reasoningEffort,
     });
     progress = new Progress(
       errorOutput,
@@ -12467,7 +12464,7 @@ async function executeScan(
         repository: resolveCliPath(directory, repository),
         mode: arguments_.mode,
         showCost,
-        model: scanModelConfiguration(effectiveConfiguration),
+        model: effectiveModel,
         pricingContext: scanPricingContext(
           effectiveConfiguration,
           dependencies.environment,
@@ -13252,8 +13249,8 @@ async function executeScan(
   if (preflight !== null) {
     const effectivePreflight: ScanPreflight = {
       ...preflight,
-      model: effectiveModel,
-      reasoningEffort: effectiveReasoningEffort,
+      model: effectiveModel.model,
+      reasoningEffort: effectiveModel.reasoningEffort,
     };
     progress?.stage(
       effectivePreflight.mode === "deep"
@@ -13455,8 +13452,8 @@ async function executeScan(
         selected,
         {
           codex: [
-            `model=${quoteTomlString(effectiveModel)}`,
-            `model_reasoning_effort=${quoteTomlString(effectiveReasoningEffort)}`,
+            `model=${quoteTomlString(effectiveModel.model)}`,
+            `model_reasoning_effort=${quoteTomlString(effectiveModel.reasoningEffort)}`,
             `daybreak=${inlineToml(resolvedConfiguration["daybreak"] ?? false)}`,
             ...(isJsonObject(analytics) && analytics["enabled"] !== undefined
               ? [`analytics.enabled=${JSON.stringify(analytics["enabled"])}`]

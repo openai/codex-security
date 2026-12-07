@@ -755,18 +755,23 @@ ca-certificate = "~/certificates/ca.pem"
     ).toEqual({ provider: "gcp", managedEndpoint: false });
   });
 
-  test("still requires root model and effort when the profile omits them", async () => {
-    for (const field of ["model", "model_reasoning_effort"]) {
-      const config = await mergedCodexConfig({
-        codexOverrides: {
-          [field]: null,
-          profile: "review",
-          profiles: { review: { model: null, model_reasoning_effort: null } },
-        },
-      });
-      expect(() => scanModelConfiguration(config)).toThrow(ConfigurationError);
-    }
-  });
+  test.each([null, false, "", " "])(
+    "rejects model and effort when the effective profile value is %j",
+    async (value) => {
+      for (const field of ["model", "model_reasoning_effort"]) {
+        const config = await mergedCodexConfig({
+          codexOverrides: {
+            ...(value === null ? { [field]: null } : {}),
+            profile: "review",
+            profiles: { review: { [field]: value } },
+          },
+        });
+        expect(() => scanModelConfiguration(config)).toThrow(
+          ConfigurationError,
+        );
+      }
+    },
+  );
 
   test("deep-merges native multi-agent v2 defaults", async () => {
     const merged = await mergedCodexConfig({
