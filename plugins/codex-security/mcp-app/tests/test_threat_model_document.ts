@@ -39,6 +39,32 @@ const threatModel = {
   scope: { includePaths: ["services/api"] },
 };
 
+test("saved threat-model documents retain all requested paths and exclusions", async (t) => {
+  const root = await temporaryDirectory("threatmodel-multi-path-");
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { context, draft } = draftFixture(root, "standard");
+  context.pluginRoot = pluginRoot;
+  context.includePaths = ["services/api", "libs/shared"];
+  context.excludePaths = ["libs/shared/generated"];
+  context.targetContract = {
+    ...context.targetContract,
+    scope: {
+      requiredIncludePaths: context.includePaths,
+      requiredExcludePaths: context.excludePaths,
+    },
+  };
+  await recordCodexSecurityScanDraft(context, { ...draft(), threatModel });
+  const { scan } = await readJson(root, "scan-manifest.json");
+  assert.deepEqual(scan.scope.includePaths, context.includePaths);
+  assert.deepEqual(scan.scope.excludePaths, context.excludePaths);
+  const document = await readFile(join(root, "threatmodel.md"), "utf8");
+  assert.match(document, /^- Scan scope: services\/api, libs\/shared$/mu);
+  assert.match(
+    document,
+    /^- Scan scope exclusions: libs\/shared\/generated$/mu,
+  );
+});
+
 test("terminal Deep drafts inherit an omitted model and honor an explicit replacement", async () => {
   const root = await temporaryDirectory("threatmodel-deep-final-");
   try {
