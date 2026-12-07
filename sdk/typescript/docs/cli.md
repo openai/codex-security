@@ -2441,8 +2441,8 @@ With an omitted ID or the literal `latest`, `scans show` selects the latest comp
 selects the latest scan of any status. Both prefer a scan in the current
 worktree when one qualifies. After a successful scan followed by a
 failed or active scan, these defaults refer to different runs. Human output
-identifies the selected run, labels its saved update time, and gives matching
-commands with its full scan ID:
+identifies the selected run and its saved start time. For older records without
+a start time, it labels the last update. Use the full scan ID for both commands.
 
 ```bash
 codex-security scans show SCAN_ID

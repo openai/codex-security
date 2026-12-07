@@ -2,7 +2,7 @@ import { basename, relative } from "node:path";
 import stringWidth from "string-width";
 import { cliShellLabel, quoteCliPath } from "./cli-argument.js";
 import { fitCell, graphemes } from "./terminal-columns.js";
-import { isRecord } from "./record.js";
+import { asRecord } from "./record.js";
 import type { JsonObject } from "./config.js";
 import {
   formatCoverageScopeParts,
@@ -62,9 +62,8 @@ function findingSeverity(finding: JsonObject): string {
 }
 
 export function savedScanStartedAt(scan: JsonObject): string | undefined {
-  const lifecycle = scan["lifecycle"];
-  if (isRecord(lifecycle) && typeof lifecycle["startedAt"] === "string")
-    return lifecycle["startedAt"];
+  const start = asRecord(scan["lifecycle"])?.["startedAt"];
+  if (typeof start === "string") return start;
   if (typeof scan["startedAt"] === "string") return scan["startedAt"];
 }
 
