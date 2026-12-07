@@ -625,24 +625,21 @@ test("the reporter emits the PR number that enables the workflow observer", (t) 
   const f = fixture();
   f.setRun(17, "node-release", { conclusion: "success" });
   const dispatch = "actions/workflows/release-progress.yml/dispatches";
-  const responses = Object.fromEntries(
-    Object.entries(f.responses).map(([path, response]) => [
-      path.split("?")[0],
-      response,
-    ]),
-  );
-  responses[dispatch] = {};
   writeFileSync(
     preload,
     `
-const responses = ${JSON.stringify(responses)};
-globalThis.fetch = async (url, {method}) => {
+const responses = ${JSON.stringify(f.responses)};
+globalThis.fetch = async (url, { method, body }) => {
   const prefix = "https://api.github.com/repos/fixture/release/";
-  const path = url.split("?")[0].slice(prefix.length);
-  if (!url.startsWith(prefix) || !Object.hasOwn(responses, path))
-    throw new Error("Unexpected request: " + url);
-  if (method !== "GET") console.log(method + " " + path);
-  return Response.json(responses[path]);
+  if (!url.startsWith(prefix)) throw new Error("Unexpected URL: " + url);
+  const path = url.slice(prefix.length);
+  if (method === "POST") {
+    console.log(JSON.stringify({ path, body: JSON.parse(body) }));
+    return Response.json({});
+  }
+  const data = responses[path] ?? responses[path.replace(/&page=1$/, "")];
+  if (method !== "GET" || !data) throw new Error("Unexpected request: " + url);
+  return Response.json(data);
 };
 `,
   );
@@ -667,7 +664,16 @@ globalThis.fetch = async (url, {method}) => {
         },
       },
     );
-  assert.match(execute(false), /^POST issues\/42\/comments$/mu);
-  assert.equal(execute(true).trim(), `POST ${dispatch}`);
+  const [comment, result] = execute(false)
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(comment.path, commentPath);
+  assert.ok(comment.body.body.startsWith(marker));
+  assert.deepEqual(result, { action: "created", pull: 42 });
   assert.equal(readFileSync(output, "utf8"), "pull=42\n");
+  assert.deepEqual(JSON.parse(execute(true)), {
+    path: dispatch,
+    body: { ref: "main", inputs: { "run-id": "17" } },
+  });
 });

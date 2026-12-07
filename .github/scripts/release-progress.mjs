@@ -104,14 +104,19 @@ function containerStatus(jobs, run, awaitingApproval) {
   return "Not reached";
 }
 
-export function releaseStages(
+export function renderProgress(
   runs,
   jobs,
   awaitingApproval,
   awaitingContainerApproval = false,
 ) {
+  const ci = runs["node-ci"];
   const npm = runs["node-release"];
   const github = runs["node-github-release"];
+  const row = (name, state, run, unrecorded = false) =>
+    `| ${name} | ${unrecorded ? "Not recorded" : state} | ${run ? `[View run](${run.html_url})` : "—"} |`;
+  const npmRow = (name, state) =>
+    row(name, state, npm, !npm && Boolean(github));
   const npmJobs = jobs["node-release"] ?? [];
   const githubJobs = jobs["node-github-release"] ?? [];
   const verification = npmJobs.filter(
@@ -129,61 +134,9 @@ export function releaseStages(
       "Open the linked release run to see what the waiting job will do before approving the **npm** deployment.",
   };
   const verified = jobStatus(verification, npm);
-  return {
-    verification:
-      verified === "Passed" && !npmDeploymentJob && !awaitingApproval
-        ? status(npm)
-        : verified,
-    deployment: {
-      ...npmDeployment,
-      status: awaitingApproval
-        ? "Waiting for npm approval"
-        : status(npmDeploymentJob),
-    },
-    dispatch: status(
-      npmJobs.find((job) => job.name === "dispatch GitHub release"),
-    ),
-    provenance: jobStatus(
-      githubJobs.filter(
-        (job) => job.name === "publish verified GitHub release",
-      ),
-      github,
-    ),
-    installation: jobStatus(
-      githubJobs.filter((job) =>
-        job.name.startsWith("verify published installation /"),
-      ),
-      github,
-    ),
-    action: actionStatus(githubJobs, github),
-    container: containerStatus(githubJobs, github, awaitingContainerApproval),
-    final: status(
-      github?.status === "completed"
-        ? github
-        : (githubJobs.find((job) => job.name === "release status") ?? github),
-    ),
-  };
-}
-
-export function renderProgress(
-  runs,
-  jobs,
-  awaitingApproval,
-  awaitingContainerApproval = false,
-) {
-  const ci = runs["node-ci"];
-  const npm = runs["node-release"];
-  const github = runs["node-github-release"];
-  const row = (name, state, run, unrecorded = false) =>
-    `| ${name} | ${unrecorded ? "Not recorded" : state} | ${run ? `[View run](${run.html_url})` : "—"} |`;
-  const npmRow = (name, state) =>
-    row(name, state, npm, !npm && Boolean(github));
-  const stages = releaseStages(
-    runs,
-    jobs,
-    awaitingApproval,
-    awaitingContainerApproval,
-  );
+  const githubRow = (name, state) => row(name, state, github);
+  const githubStatus = (matches) =>
+    jobStatus(githubJobs.filter(matches), github);
   const complete = github?.conclusion === "success";
   return [
     marker,
@@ -198,17 +151,46 @@ export function renderProgress(
     "| --- | --- | --- |",
     row("Post-merge CI", status(ci), ci, !ci && Boolean(npm || github)),
     npmRow("npm release status", status(npm)),
-    npmRow("Release verification", stages.verification),
-    npmRow(stages.deployment.stage, stages.deployment.status),
-    npmRow("Start GitHub publication", stages.dispatch),
-    row("Public npm package and provenance", stages.provenance, github),
-    row("Published installation checks", stages.installation, github),
-    row("GitHub Action", stages.action, github),
-    row("Container image", stages.container, github),
-    row("Final release status", stages.final, github),
+    npmRow(
+      "Release verification",
+      verified === "Passed" && !npmDeploymentJob && !awaitingApproval
+        ? status(npm)
+        : verified,
+    ),
+    npmRow(
+      npmDeployment.stage,
+      awaitingApproval ? "Waiting for npm approval" : status(npmDeploymentJob),
+    ),
+    npmRow(
+      "Start GitHub publication",
+      status(npmJobs.find((job) => job.name === "dispatch GitHub release")),
+    ),
+    githubRow(
+      "Public npm package and provenance",
+      githubStatus((job) => job.name === "publish verified GitHub release"),
+    ),
+    githubRow(
+      "Published installation checks",
+      githubStatus((job) =>
+        job.name.startsWith("verify published installation /"),
+      ),
+    ),
+    githubRow("GitHub Action", actionStatus(githubJobs, github)),
+    githubRow(
+      "Container image",
+      containerStatus(githubJobs, github, awaitingContainerApproval),
+    ),
+    githubRow(
+      "Final release status",
+      status(
+        github?.status === "completed"
+          ? github
+          : (githubJobs.find((job) => job.name === "release status") ?? github),
+      ),
+    ),
     "",
     awaitingApproval
-      ? stages.deployment.prompt
+      ? npmDeployment.prompt
       : awaitingContainerApproval
         ? "Approve the protected **container** deployment in the linked release run."
         : "Progress updates do not change publication approvals or verification requirements.",

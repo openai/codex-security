@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { releaseStages } from "../../../.github/scripts/release-progress.mjs";
+import { renderProgress } from "../../../.github/scripts/release-progress.mjs";
 import { workflow, expression, interpolate } from "./support/workflow.js";
 
 const progress = workflow("release-progress");
@@ -75,7 +75,7 @@ function completed(name: string, conclusion = "success") {
 test("release verification reports a failed packaged macOS check when publication is skipped", () => {
   const release = workflow("node-release");
   const jobName = release.jobs["macos-review-items"]!.name!;
-  const progress = releaseStages(
+  const progress = renderProgress(
     { "node-release": { status: "completed", conclusion: "failure" } },
     {
       "node-release": [
@@ -86,7 +86,7 @@ test("release verification reports a failed packaged macOS check when publicatio
     },
     false,
   );
-  expect(progress.verification).toBe("Failed");
+  expect(progress).toContain("| Release verification | Failed |");
 });
 
 test("connects the coordinator's job names to their release stages", () => {
@@ -98,27 +98,27 @@ test("connects the coordinator's job names to their release stages", () => {
     completed(`${jobs["installed"]!.name} / linux`),
     completed(jobs["action-verify"]!.name!),
   ];
-  const stages = () =>
-    releaseStages(
+  const render = () =>
+    renderProgress(
       { [stage]: { status: "in_progress" } },
       { [stage]: finished },
       false,
     );
-  expect(stages()).toMatchObject({
-    provenance: "Passed",
-    installation: "Passed",
-    action: "Waiting to publish",
-  });
+  expect(render()).toContain("| GitHub Action | Waiting to publish |");
   finished.push(
     completed(jobs["action"]!.name!),
     completed(`${jobs["container"]!.name} / ${verified}`),
     completed(jobs["complete"]!.name!),
   );
-  expect(stages()).toMatchObject({
-    action: "Passed",
-    container: "Passed",
-    final: "Passed",
-  });
+  const body = render();
+  for (const row of [
+    "Public npm package and provenance",
+    "Published installation checks",
+    "GitHub Action",
+    "Container image",
+    "Final release status",
+  ])
+    expect(body).toContain(`| ${row} | Passed |`);
 });
 
 test("main CI completions report independently of cutting a release", () => {
