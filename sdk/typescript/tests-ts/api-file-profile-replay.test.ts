@@ -87,6 +87,7 @@ test.each([
   ["canceled before launch", false],
   ["rejected endpoint", false],
   ["lost reply", true],
+  ["canceled after commit", true],
   ["unavailable receipt", true],
   ["model failure", true],
 ] as const)(
@@ -165,9 +166,16 @@ test.each([
             ];
           if (boundary === "canceled before launch") controller.abort();
           const result = await runWorkbench(options, args, input);
-          if (boundary === "lost reply" || boundary === "unavailable receipt") {
+          if (boundary === "lost reply") {
             controller.abort();
             throw new Error("Synthetic reply lost after commit");
+          }
+          if (
+            boundary === "canceled after commit" ||
+            boundary === "unavailable receipt"
+          ) {
+            controller.abort();
+            controller.signal.throwIfAborted();
           }
           return result;
         },
