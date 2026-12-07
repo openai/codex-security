@@ -3,6 +3,7 @@ export function splitCommand(
   command: string,
   backslashes: "escape" | "literal" = "escape",
 ): string[] | null {
+  const separators = backslashes === "escape" ? " \t\n" : " \t\r\n";
   const words: string[] = [];
   let word = "";
   let started = false;
@@ -20,7 +21,7 @@ export function splitCommand(
       else word += character;
     } else if (character === "'" || character === '"') {
       quote = character;
-    } else if (" \t\r\n".includes(character)) {
+    } else if (separators.includes(character)) {
       if (started) words.push(word);
       word = "";
       started = false;

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { splitCommand } from "../src/command-words.js";
 
 test.each([
+  ["printf first\rsecond", ["printf", "first\rsecond"]],
   ["\\\n\\\n", []],
   ["printf \\\n\\\n ''", ["printf", ""]],
   ["printf \\\\\nvalue", ["printf", "\\", "value"]],
