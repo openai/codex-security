@@ -1,339 +1,335 @@
-import { responding } from "./support/responses.js";
-import { expect, test, mock } from "bun:test";
+import { join } from "node:path";
+import { readJson } from "./support/json.js";
+import { PLUGIN_ROOT } from "./plugin-root.js";
+import type { FindingsDocument } from "../src/models.js";
+import { expect, mock, test } from "bun:test";
 import { workflowDestination } from "../src/finding-workflow.js";
 import {
   FindingsClient,
   type FindingsRequest,
 } from "../src/findings-client.js";
-import { rejecting } from "./support/errors.js";
 
-const scope = { repositoryId: "synthetic-repository" };
+const example = (
+  await readJson<FindingsDocument>(
+    join(PLUGIN_ROOT, "examples/legacy-completed-scan/findings.json"),
+  )
+).findings[0]!;
+const findings = ["a", "b"].map((findingId) => ({ ...example, findingId }));
+const repositoryId = "repo+1";
+const groups = [["a", "b"]];
 const neighborhood = {
-  finding: { findingId: "synthetic" },
-  potentialDuplicates: [],
+  finding: findings[0]!,
+  potentialDuplicates: [findings[1]!],
 };
+const origin = "https://service.test";
 
-function syntheticClient(
-  request: FindingsRequest,
-  retries?: ConstructorParameters<typeof FindingsClient>[3],
-) {
-  return new FindingsClient(
-    "http://synthetic.test",
-    undefined,
-    request,
-    retries,
-  );
-}
-
-function clientRecordingDelays(request: FindingsRequest) {
-  const delays: number[] = [];
-  const client = syntheticClient(request, {
-    wait: async (delay) => {
-      delays.push(delay);
-    },
-    random: () => 0,
+function service(...responses: (Response | Error)[]) {
+  const controller = new AbortController();
+  const request = mock<FindingsRequest>(async () => {
+    const result = responses.shift();
+    if (!result) throw new Error("Unexpected findings request");
+    if (result instanceof Error) throw result;
+    return result;
   });
-  return { client, delays };
+  const wait = mock(async (_ms: number) => {});
+  const client = new FindingsClient(origin, controller.signal, request, {
+    wait,
+    random: () => 0.25,
+  });
+  return {
+    controller,
+    request,
+    wait,
+    delays: () => wait.mock.calls.map(([ms]) => ms),
+    lookup: () => client.potentialDuplicates("a", { repositoryId }),
+    publish: () => client.publish(findings, repositoryId),
+    store: () => client.storeDedupeGroups(groups),
+  };
+}
+const acknowledgement = () => Response.json(["b", "a"]);
+function redirect(status: number, location: string) {
+  return new Response(null, { status, headers: { Location: location } });
 }
 
-test.each([301, 302, 303, 307, 308])(
-  "follows a same-origin HTTP %i with Fetch's method and body",
-  async (status) => {
-    const controller = new AbortController();
-    const request = mock(async (url: URL, init: RequestInit) => {
-      expect(init.redirect).toBe("manual");
-      expect(init.signal).toBe(controller.signal);
-      if (url.pathname.endsWith("/bulk/findings")) {
-        return new Response(null, {
-          status,
-          headers: { Location: Buffer.from("../reçu").toString("latin1") },
-        });
-      }
-      expect(url.href).toBe("https://service.test/v1/re%C3%A7u");
-      expect(init.method ?? "GET").toBe(status >= 307 ? "POST" : "GET");
-      expect(init.body).toBe(
-        status >= 307
-          ? JSON.stringify({ findings: [], repositoryId: scope.repositoryId })
-          : undefined,
-      );
-      expect(new Headers(init.headers).get("content-type")).toBe(
-        status >= 307 ? "application/json" : null,
-      );
-      return Response.json([]);
-    });
-    const client = new FindingsClient(
-      "https://service.test",
-      controller.signal,
-      request,
+test.each([
+  [301, "GET"],
+  [302, "GET"],
+  [303, "GET"],
+  [307, "POST"],
+  [308, "POST"],
+] as const)(
+  "HTTP %d follows a relative UTF-8 Location with %s",
+  async (status, method) => {
+    const f = service(
+      redirect(status, Buffer.from("../reçu").toString("latin1")),
+      acknowledgement(),
     );
-    await expect(client.publish([], scope.repositoryId)).resolves.toEqual([]);
-    expect(request).toHaveBeenCalledTimes(2);
-  },
-);
-
-test.each(["lookup", "publish", "groups"] as const)(
-  "%s stops when a redirect chain leaves the findings service origin",
-  async (operation) => {
-    const request = mock(async (url: URL, init: RequestInit) => {
-      expect(url.origin).toBe("https://service.test");
-      expect(init.redirect).toBe("manual");
-      return new Response(new ReadableStream(), {
-        status: 308,
-        headers: {
-          "Content-Type": "application/json",
-          Location:
-            url.pathname === "/next" ? "//service.test:8443/result" : "/next",
-        },
-      });
-    });
-    const client = new FindingsClient(
-      "https://service.test",
-      undefined,
-      request,
-      { wait: rejecting("Unexpected retry") },
-    );
-    const result =
-      operation === "lookup"
-        ? client.potentialDuplicates("synthetic", scope)
-        : operation === "publish"
-          ? client.publish([], scope.repositoryId)
-          : client.storeDedupeGroups([["a", "b"]]);
-    await expect(result).rejects.toMatchObject({ status: 308 });
-    expect(request).toHaveBeenCalledTimes(2);
+    expect(await f.publish()).toEqual(["b", "a"]);
+    const [url, init] = f.request.mock.calls[1]!;
+    expect(url.href).toBe("https://service.test/v1/re%C3%A7u");
+    expect(init.method ?? "GET").toBe(method);
+    const type = new Headers(init.headers).get("content-type");
+    if (method === "POST") {
+      expect(type).toBe("application/json");
+      expect(JSON.parse(String(init.body))).toEqual({ findings, repositoryId });
+    } else {
+      expect(type).toBeNull();
+      expect(init.body).toBeUndefined();
+    }
+    for (const [, options] of f.request.mock.calls) {
+      expect(options.redirect).toBe("manual");
+      expect(options.signal).toBe(f.controller.signal);
+    }
   },
 );
 
 test.each([
-  "Application/JSON; charset=utf-8",
-  "Application/vnd.synthetic.findings+JSON; charset=utf-8",
-])("lookup retains %s errors", async (mediaType) => {
-  const message = "No current embedding exists in the requested repository. 🧪";
-  const client = syntheticClient(async () =>
-    Response.json(
-      { error: "finding_not_indexed", message },
+  ["lookup", "//service.test:8443/result"],
+  ["publish", "http://service.test/result"],
+  ["store", "https://other.test/result"],
+] as const)(
+  "%s stops before a second redirect to %s",
+  async (operation, location) => {
+    const cancel = mock(() => new Promise<void>(() => {}));
+    const f = service(
+      redirect(307, "/next"),
+      new Response(new ReadableStream({ cancel }), {
+        status: 308,
+        headers: { Location: location, "Content-Type": "application/json" },
+      }),
+    );
+    await expect(f[operation]()).rejects.toMatchObject({
+      status: 308,
+      message: expect.stringContaining("leaves the configured service origin"),
+    });
+    expect(f.request).toHaveBeenCalledTimes(2);
+    expect(f.request.mock.calls[1]![0].href).toBe(origin + "/next");
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(f.wait).not.toHaveBeenCalled();
+  },
+);
+
+test("publishing permits 20 redirects and refuses the 21st", async () => {
+  const chain = Array.from({ length: 20 }, () => redirect(308, "/next"));
+  expect(await service(...chain, acknowledgement()).publish()).toEqual([
+    "b",
+    "a",
+  ]);
+  const loop = service(...chain, redirect(308, "/loop"), acknowledgement());
+  await expect(loop.publish()).rejects.toThrow(
+    "Too many findings service redirects",
+  );
+  expect(loop.request).toHaveBeenCalledTimes(21);
+});
+
+test("an abort during redirect cleanup prevents forwarding the request", async () => {
+  const f = service();
+  f.request.mockResolvedValueOnce(
+    new Response(
+      new ReadableStream({
+        cancel() {
+          f.controller.abort("stopped");
+        },
+      }),
       {
-        status: 404,
-        headers: { "Content-Type": mediaType },
+        status: 307,
+        headers: { Location: "/next" },
       },
     ),
   );
-  await expect(
-    client.potentialDuplicates("synthetic", scope),
-  ).rejects.toMatchObject({
-    code: "finding_not_indexed",
-    status: 404,
-    message: expect.stringContaining(message),
-  });
-});
-
-test("publishing preserves conflict details without retrying", async () => {
-  const message = "The finding belongs to another repository.";
-  let requests = 0;
-  const client = syntheticClient(async () => {
-    requests++;
-    return Response.json(
-      { error: "finding_conflict", message },
-      { status: 409 },
-    );
-  });
-  await expect(client.publish([], scope.repositoryId)).rejects.toMatchObject({
-    code: "finding_conflict",
-    status: 409,
-    message: expect.stringContaining(message),
-  });
-  expect(requests).toBe(1);
-});
-
-test("publish preserves cancellation during a JSON error read", async () => {
-  const controller = new AbortController();
-  const reason = new Error("Synthetic caller cancellation");
-  const request = mock(async (_url: URL, init: RequestInit) => {
-    expect(init.signal).toBe(controller.signal);
-    const response = new Response(null, {
-      status: 409,
-      headers: { "Content-Type": "application/problem+json" },
-    });
-    response.json = async () => {
-      controller.abort(reason);
-      throw new DOMException("Synthetic aborted body read", "AbortError");
-    };
-    return response;
-  });
-  const client = new FindingsClient(
-    "http://synthetic.test",
-    controller.signal,
-    request,
-  );
-  await expect(client.publish([], scope.repositoryId)).rejects.toBe(reason);
-  expect(request).toHaveBeenCalledTimes(1);
+  await expect(f.publish()).rejects.toBe("stopped");
+  expect(f.request).toHaveBeenCalledTimes(1);
 });
 
 test.each([
-  '{"error":"unknown","message":"untrusted text"}',
-  '{"error":',
-  "null",
-  '{"error":"finding_conflict","message":123}',
-])(
-  "keeps the HTTP diagnostic for a non-contract response: %s",
-  async (body) => {
-    const client = syntheticClient(
-      async () =>
-        new Response(body, {
-          status: 409,
-          headers: { "Content-Type": "application/json" },
-        }),
+  ["lookup", 404, "finding_not_indexed", "Application/JSON ; charset=utf-8"],
+  [
+    "publish",
+    409,
+    "finding_conflict",
+    "Application/vnd.synthetic.findings+JSON; charset=utf-8",
+  ],
+  ["store", 400, "invalid_request", "application/problem+json"],
+] as const)(
+  "%s preserves a structured HTTP %d error in %s (%s)",
+  async (operation, status, code, media) => {
+    const message = "Evidence unavailable 🧪";
+    const f = service(
+      Response.json(
+        { error: code, message },
+        { status, headers: { "Content-Type": media } },
+      ),
     );
-    await expect(client.storeDedupeGroups([["a", "b"]])).rejects.toMatchObject({
+    await expect(f[operation]()).rejects.toMatchObject({
+      code,
+      status,
+      message:
+        operation === "lookup"
+          ? expect.stringMatching(
+              /HTTP 404.*Import the finding with its repositoryId.*Evidence unavailable 🧪/,
+            )
+          : expect.stringContaining(message),
+    });
+    expect(f.request).toHaveBeenCalledTimes(1);
+  },
+);
+
+test("publishing returns the caller's abort reason when a JSON error body is interrupted", async () => {
+  const body = Response.json(null, {
+    status: 409,
+    headers: { "Content-Type": "application/problem+json" },
+  });
+  const f = service(body);
+  const reason = new Error("stopped");
+  body.json = async () => {
+    f.controller.abort(reason);
+    throw new DOMException("body interrupted", "AbortError");
+  };
+  await expect(f.publish()).rejects.toBe(reason);
+});
+
+test.each([
+  ['{"error":', undefined],
+  ["null", undefined],
+  ['{"error":"constructor","message":"private"}', undefined],
+  ['{"error":"finding_conflict","message":123}', undefined],
+  ['{"error":"finding_conflict"}', "finding_conflict"],
+])(
+  "uses the HTTP diagnostic for JSON without a valid message (%s)",
+  async (body, code) => {
+    const f = service(
+      new Response(body, {
+        status: 409,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await expect(f.store()).rejects.toMatchObject({
       status: 409,
-      code: undefined,
+      code,
       message: "Findings API POST /v1/dedupe-groups failed (HTTP 409).",
     });
   },
 );
 
-test("preserves an error code when the service omits a message", async () => {
-  const client = syntheticClient(async () =>
-    Response.json({ error: "not_found" }, { status: 404 }),
-  );
-  await expect(client.publish([], scope.repositoryId)).rejects.toMatchObject({
-    code: "not_found",
-    status: 404,
-    message: "Findings API POST /v1/bulk/findings failed (HTTP 404).",
-  });
-});
-
-test("structured errors preserve retries and Retry-After", async () => {
-  let requests = 0;
-  const message = "Embedding credentials are unavailable.";
-  const { client, delays } = clientRecordingDelays(async () => {
-    requests++;
-    return Response.json(
-      { error: "embedding_unavailable", message },
+test("a group write honors the structured service delay through exhaustion", async () => {
+  const failure = () =>
+    Response.json(
+      { error: "embedding_unavailable", message: "No credentials" },
       { status: 503, headers: { "Retry-After": "12" } },
     );
-  });
-  await expect(client.storeDedupeGroups([["a", "b"]])).rejects.toMatchObject({
+  const f = service(failure(), failure(), failure());
+  await expect(f.store()).rejects.toMatchObject({
     code: "embedding_unavailable",
     status: 503,
     retryAfter: "12",
-    message: expect.stringContaining(message),
+    message: expect.stringContaining("No credentials"),
   });
-  expect(requests).toBe(3);
-  expect(delays).toEqual([12000, 12000]);
+  expect(f.delays()).toEqual([12000, 12000]);
 });
 
-test("lookup retries network and truncated JSON responses within the attempt budget", async () => {
-  let requests = 0;
-  const { client, delays } = clientRecordingDelays(async () => {
-    requests++;
-    if (requests === 1) throw new TypeError("fetch failed");
-    if (requests === 2) return new Response('{"finding":');
-    return Response.json(neighborhood);
-  });
+test("a group write replays the same payload after a lost acknowledgement", async () => {
+  const f = service(new TypeError("lost reply"), Response.json({ groups }));
+  await f.store();
   expect(
-    (await client.potentialDuplicates("synthetic", scope)).finding.findingId,
-  ).toBe("synthetic");
-  expect(requests).toBe(3);
-  expect(delays).toHaveLength(2);
-  expect(delays[1]!).toBeGreaterThan(delays[0]!);
+    f.request.mock.calls.map(([, init]) => JSON.parse(String(init.body))),
+  ).toEqual([{ groups }, { groups }]);
+});
+
+test("lookup recovers on its last attempt after a lost connection and truncated JSON", async () => {
+  const f = service(
+    new TypeError("network"),
+    new Response('{"finding":'),
+    Response.json(neighborhood),
+  );
+  expect(await f.lookup()).toEqual(neighborhood);
+  expect(f.delays()).toEqual([1250, 2500]);
+});
+
+test("invalid or shorter Retry-After values preserve the jittered backoff", async () => {
+  const busy = (value: string) =>
+    new Response(null, { status: 429, headers: { "Retry-After": value } });
+  const f = service(busy("later"), busy("0.5"), Response.json(neighborhood));
+  expect(await f.lookup()).toEqual(neighborhood);
+  expect(f.delays()).toEqual([1250, 2500]);
 });
 
 test.each([
-  [400, 1],
   [401, 1],
   [403, 1],
-  [404, 1],
-  [409, 1],
   [501, 1],
   [408, 3],
-  [429, 3],
   [500, 3],
   [502, 3],
-  [503, 3],
   [504, 3],
-])("lookup attempts HTTP %i %i times", async (status, attempts) => {
-  const request = mock(responding("unavailable", status));
-  const { client, delays } = clientRecordingDelays(request);
-  await expect(client.potentialDuplicates("synthetic", scope)).rejects.toThrow(
-    `HTTP ${status}`,
-  );
-  expect(request).toHaveBeenCalledTimes(attempts);
-  expect(delays).toHaveLength(attempts - 1);
+])("HTTP %d permits %d lookup attempts", async (status, count) => {
+  const f = service();
+  f.request.mockResolvedValue(new Response(null, { status }));
+  await expect(f.lookup()).rejects.toThrow("HTTP " + status);
+  expect(f.request).toHaveBeenCalledTimes(count);
+  expect(f.wait).toHaveBeenCalledTimes(count - 1);
 });
 
-test("group write retries the identical payload after a lost acknowledgement", async () => {
-  const bodies: unknown[] = [];
-  const groups = [["synthetic-a", "synthetic-b"]];
-  const client = syntheticClient(
-    async (_url, init) => {
-      bodies.push(init.body);
-      if (bodies.length === 1) throw new TypeError("fetch failed");
-      if (bodies.length === 2) return new Response("{", { status: 201 });
-      return Response.json({ groups });
-    },
-    { wait: async () => {} },
-  );
-  await client.storeDedupeGroups(groups);
-  expect(bodies).toEqual(Array(3).fill(JSON.stringify({ groups })));
+test("a retry delay that finishes after cancellation cannot start another lookup", async () => {
+  const f = service(new Response(null, { status: 429 }));
+  f.wait.mockImplementationOnce(async () => f.controller.abort("stopped"));
+  await expect(f.lookup()).rejects.toBe("stopped");
+  expect(f.request).toHaveBeenCalledTimes(1);
 });
 
-test("cancellation interrupts a pending retry and prevents another request", async () => {
-  const controller = new AbortController();
-  const observeRequests = mock(responding("busy", 429));
-  const client = new FindingsClient(
-    "http://synthetic.test",
-    controller.signal,
-    observeRequests,
-    {
-      wait: async () => {
-        controller.abort("synthetic cancellation");
-      },
-    },
-  );
-  await expect(client.potentialDuplicates("synthetic", scope)).rejects.toBe(
-    "synthetic cancellation",
-  );
-  expect(observeRequests).toHaveBeenCalledTimes(1);
-});
-
-test.each(["lookup", "publish", "groups"] as const)(
-  "%s delivers HTTP failures without waiting for response cleanup",
-  async (operation) => {
+test.each([
+  ["lookup", 3],
+  ["publish", 1],
+  ["store", 3],
+] as const)(
+  "%s releases all %d gateway bodies without waiting for cleanup",
+  async (operation, count) => {
     const cancel = mock(() => new Promise<void>(() => {}));
-    const client = syntheticClient(
+    const f = service();
+    f.request.mockImplementation(
       async () => new Response(new ReadableStream({ cancel }), { status: 503 }),
-      { wait: async () => {} },
     );
-    const result =
-      operation === "lookup"
-        ? client.potentialDuplicates("synthetic", scope)
-        : operation === "publish"
-          ? client.publish([], scope.repositoryId)
-          : client.storeDedupeGroups([["synthetic-a", "synthetic-b"]]);
-    await expect(result).rejects.toThrow("HTTP 503");
-    expect(cancel).toHaveBeenCalledTimes(operation === "publish" ? 1 : 3);
+    await expect(f[operation]()).rejects.toThrow("HTTP 503");
+    expect(cancel).toHaveBeenCalledTimes(count);
   },
 );
 
-test.each(["/service?source=example#fragment", "/service/"])(
-  "preserves base pathname %s across requests and workflow identity",
+test.each(
+  [{ ids: ["a", "b"] }, ["a"], ["a", "a"], ["a", "c"], ["a", "b", "a"]].map(
+    (receipt) => ({ receipt }),
+  ),
+)(
+  "rejects an incomplete or foreign publication receipt $receipt",
+  async ({ receipt }) => {
+    const f = service(Response.json(receipt));
+    await expect(f.publish()).rejects.toThrow(
+      "did not acknowledge all published finding IDs",
+    );
+    expect(f.request).toHaveBeenCalledTimes(1);
+  },
+);
+
+test.each(["/service?source=example#fragment", "/service/ "])(
+  "retains the base path %s on every endpoint and strips credentials from workflow state",
   async (path) => {
-    const urls: string[] = [];
-    const base = `http://synthetic:password@synthetic.test${path}`;
-    const client = new FindingsClient(base, undefined, async (url) => {
-      urls.push(url.href);
-      return Response.json(
-        url.pathname.endsWith("bulk/findings") ? [] : neighborhood,
-      );
-    });
-    await client.publish([], scope.repositoryId);
-    await client.potentialDuplicates("a/b", scope);
-    await client.storeDedupeGroups([["a", "b"]]);
-    expect(urls).toEqual([
-      "http://synthetic:password@synthetic.test/service/v1/bulk/findings",
-      "http://synthetic:password@synthetic.test/service/v1/finding/a%2Fb/potential-duplicates?repositoryId=synthetic-repository",
-      "http://synthetic:password@synthetic.test/service/v1/dedupe-groups",
+    const f = service(
+      acknowledgement(),
+      Response.json(neighborhood),
+      Response.json(neighborhood),
+      Response.json({}),
+    );
+    const base = "https://user:password@service.test" + path;
+    const client = new FindingsClient(base, undefined, f.request);
+    await client.publish(findings, repositoryId);
+    await client.potentialDuplicates("a/b", { repositoryId });
+    await client.potentialDuplicates("a/b", { allRepositories: true });
+    await client.storeDedupeGroups([]);
+    await client.storeDedupeGroups(groups);
+    expect(f.request.mock.calls.map(([url]) => url.href)).toEqual([
+      "https://user:password@service.test/service/v1/bulk/findings",
+      "https://user:password@service.test/service/v1/finding/a%2Fb/potential-duplicates?repositoryId=repo%2B1",
+      "https://user:password@service.test/service/v1/finding/a%2Fb/potential-duplicates?allRepositories=true",
+      "https://user:password@service.test/service/v1/dedupe-groups",
     ]);
-    expect(workflowDestination(base)).toBe("http://synthetic.test/service/");
+    expect(workflowDestination(base)).toBe("https://service.test/service/");
   },
 );
