@@ -13,6 +13,7 @@ import {
 import { join } from "node:path";
 import {
   addSecondStep,
+  rendererFiles,
   scopeFixture,
   explorerInputs,
 } from "../../../plugins/codex-security/tests/threat-model-visualize/build-explorer.mjs";
@@ -601,13 +602,7 @@ test("standalone HTML embeds assets in order and substitutes inputs exactly once
   expect(html).toContain("\\u0026 café");
   const asset = (file: string) =>
     readFileSync(join(PLUGIN_ROOT, assetPath, file), "utf8").trim();
-  const scripts = [
-    "control-effects.js",
-    "route-paths.js",
-    "source-roles.js",
-    "svg-layout.js",
-    "explorer.js",
-  ].map(asset);
+  const scripts = rendererFiles.map(asset);
   for (const space of ["", " \t\n"]) {
     const document = html.replace(/<\/(script|style)>/g, "</$1" + space + ">");
     expect(contents(document, 'script:not([type="application/json"])')).toEqual(

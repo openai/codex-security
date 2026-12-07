@@ -45,10 +45,21 @@ import {
 } from "./src/helpers/json";
 import { decodeUtf8 } from "./src/helpers/utf8";
 
+const lazyCommands = new Map<string, (args: string[]) => Promise<number>>();
+lazyCommands.set("validate-patch-risk-assessment", async (args) => {
+  const { validatePatchRiskAssessmentCommand } =
+    await import("./src/helpers/validate-patch-risk-assessment");
+  return validatePatchRiskAssessmentCommand(args);
+});
+
 // Importing the bundled parser does not invoke its CLI adapter.
 const entryPath = import.meta.url.startsWith("file:")
   ? fileURLToPath(import.meta.url)
   : import.meta.url;
+lazyCommands.set("build-explorer", async (args) => {
+  const { buildExplorerCommand } = await import("./src/helpers/build-explorer");
+  return buildExplorerCommand(args, dirname(dirname(entryPath)));
+});
 const invokedPath = process.argv[1];
 if (
   invokedPath &&
@@ -123,21 +134,10 @@ function runHelper(): void {
     process.exitCode = resolveSecurityMdCommand(args, posixHome);
   } else if (command === "normalize-candidates") {
     process.exitCode = normalizeCandidatesCommand(args, posixHome);
-  } else if (command === "validate-patch-risk-assessment") {
-    void import("./src/helpers/validate-patch-risk-assessment").then(
-      ({ validatePatchRiskAssessmentCommand }) => {
-        process.exitCode = validatePatchRiskAssessmentCommand(args);
-      },
-    );
-  } else if (command === "build-explorer") {
-    void import("./src/helpers/build-explorer").then(
-      ({ buildExplorerCommand }) => {
-        process.exitCode = buildExplorerCommand(
-          args,
-          dirname(dirname(entryPath)),
-        );
-      },
-    );
+  } else if (lazyCommands.has(command)) {
+    void lazyCommands.get(command)!(args).then((status) => {
+      process.exitCode = status;
+    });
   } else if (command === "validate-tracking-source") {
     void validateTrackingSourceCommand(args, posixHome).then((status) => {
       process.exitCode = status;
@@ -194,7 +194,7 @@ function runHelper(): void {
     });
   } else {
     console.error(
-      `Usage: launch_codex_security_mcp[.cmd] --helper <generate-in-scope-files | make-repo-scope-input | make-diff-rank-input | resolve-security-md | normalize-candidates | validate-patch-risk-assessment | build-explorer | validate-tracking-source | copy-deep-review-input | bind-repo-scopes | ${Object.keys(workbenchUsage).join(" | ")}> [options]`,
+      `Usage: launch_codex_security_mcp[.cmd] --helper <generate-in-scope-files | make-repo-scope-input | make-diff-rank-input | resolve-security-md | normalize-candidates | ${Array.from(lazyCommands.keys()).join(" | ")} | validate-tracking-source | copy-deep-review-input | bind-repo-scopes | ${Object.keys(workbenchUsage).join(" | ")}> [options]`,
     );
     process.exitCode = 2;
   }

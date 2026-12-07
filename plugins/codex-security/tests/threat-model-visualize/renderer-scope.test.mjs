@@ -1,22 +1,13 @@
 // Exercise actual renderer state/hash/export wiring without a browser layout engine.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync, rmSync} from 'node:fs';
-import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
-import {addSecondStep, buildExplorer, readExplorerScripts, scopeFixture} from './build-explorer.mjs';
+import {addSecondStep, rendererFiles, scopeFixture} from './build-explorer.mjs';
 
-function embeddedScripts() {
-  const work = mkdtempSync(join(tmpdir(), 'explorer-vm-'));
-  try {
-    return readExplorerScripts(buildExplorer(work, scopeFixture()));
-  } finally {
-    rmSync(work, {recursive:true, force:true});
-  }
-}
+const assets = new URL('../../skills/threat-model-visualize/assets/', import.meta.url);
+const scripts = rendererFiles.map(name => readFileSync(new URL(name, assets), 'utf8'));
 
-const scripts = embeddedScripts();
 function renderer() {
  const elements=new Map(), handlers={};
  let exported;
@@ -36,12 +27,12 @@ function renderer() {
   });
   return elements.get(id);
  }
- for (const [id, text] of Object.entries(scripts.data)) {
-  element(id).textContent=text;
- }
+ const {model, assessment} = scopeFixture();
+ element('model-data').textContent = JSON.stringify(model);
+ element('assessment-data').textContent = JSON.stringify(assessment);
  const location={hash:'#scenario=routed&route=r&source=one&control=scoped'};
  const context=vm.createContext({document:{getElementById:element,querySelector:element,addEventListener(type,handler){handlers[type]=handler;},activeElement:null},window:{addEventListener(){}},location,history:{replaceState(_a,_b,h){location.hash=h;}},URLSearchParams,XMLSerializer:class {serializeToString(e){exported=e;return e.innerHTML;}}});
- for (const code of scripts.code) vm.runInContext(code,context);
+ for (const code of scripts) vm.runInContext(code,context);
  const api = vm.runInContext(
   '({model:M, scenario:M.scenarios[0], state, render, svg:exportMapSvg, readHash, measureSvgText, transform, effectCard})',
   context,
