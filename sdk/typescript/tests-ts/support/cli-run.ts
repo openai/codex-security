@@ -80,3 +80,36 @@ export function failingOutput(kind: "sync" | "async") {
     },
   };
 }
+
+export function createCliRunner(main: Main, dependencies: Parameters<Main>[3]) {
+  return async (
+    args: string[],
+    terminal?: Parameters<typeof createCliTest>[1],
+  ) => {
+    const { runCli, stdout, stderr } = createCliTest(main, terminal);
+    const status = await runCli(args, dependencies);
+    return { status, stdout: stdout.text(), stderr: stderr.text() };
+  };
+}
+
+export function delayedError(marker: string) {
+  const error = new Error("Disconnected terminal.");
+  const stream = new Writable({
+    autoDestroy: false,
+    write(chunk, _, done) {
+      if (chunk.toString().includes(marker))
+        globalThis.setImmediate(() => done(error));
+      else done();
+    },
+  });
+  let protectedAtFailure = false;
+  stream.once("error", (failure) => {
+    protectedAtFailure = failure === error && stream.listenerCount("error") > 0;
+  });
+  async function check() {
+    await setImmediate();
+    assert.equal(protectedAtFailure, true, marker);
+    assert.equal(stream.listenerCount("error"), 0, marker);
+  }
+  return { stream, check };
+}
