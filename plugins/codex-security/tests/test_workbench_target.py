@@ -963,7 +963,8 @@ def set_default_subprocess_encoding(monkeypatch: pytest.MonkeyPatch, encoding: s
     run = subprocess.run
 
     def run_with_default_encoding(*args: Any, **kwargs: Any):
-        if kwargs.get("text") and kwargs.get("encoding") is None:
+        text_mode = kwargs.get("text") or kwargs.get("universal_newlines") or kwargs.get("errors")
+        if text_mode and kwargs.get("encoding") is None:
             kwargs["encoding"] = encoding
         return run(*args, **kwargs)
 
