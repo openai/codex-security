@@ -1,3 +1,4 @@
+import { cloudPublishUrl } from "../src/cloud-endpoint.js";
 import { sha256 } from "./support/finding-identity.js";
 import { VERSION } from "../src/version.js";
 import { responding } from "./support/responses.js";
@@ -388,39 +389,39 @@ describe("Cloud publication", () => {
     }
   });
 
-  test.each([
-    "CODEX_SECURITY_CLOUD_BASE_URL",
-    "CODEX_SECURITY_CLOUD_PUBLISH_URL",
-  ])(
-    "rejects unsafe %s before reading credentials or sending a scan",
-    async (variable) => {
-      const { scan, home, environment } = await fixture();
-      await rm(join(home, "auth.json"));
-      const fetch = mock(receiptResponse);
-      const invalid = [
-        "http://cloud.example.test/publish",
+  test("validates both API settings before reading credentials or sending a scan", async () => {
+    const { scan, home, environment } = await fixture();
+    await rm(join(home, "auth.json"));
+    const fetch = mock(receiptResponse);
+    const base = "CODEX_SECURITY_CLOUD_BASE_URL";
+    for (const variable of [base, "CODEX_SECURITY_CLOUD_PUBLISH_URL"]) {
+      for (const value of [
+        "http://localhost.example.test/publish",
+        "http://127.0.0.1.example.test/publish",
         "https://user:secret@cloud.example.test/publish",
         "https://cloud.example.test/publish#fragment",
         "https://cloud.example.test/publish#",
         "ftp://cloud.example.test/publish",
         "not a url",
-      ];
-      if (variable === "CODEX_SECURITY_CLOUD_BASE_URL")
-        invalid.push(
-          "https://cloud.example.test/?api-version=1",
-          "https://cloud.example.test/?",
-        );
-      for (const url of invalid) {
-        await expect(
-          publishScanToCloud(scan, {
-            environment: { ...environment, [variable]: url },
-            fetch,
-          }),
-        ).rejects.toThrow(variable);
+      ]) {
+        expect(() => cloudPublishUrl({ [variable]: value })).toThrow(variable);
       }
-      expect(fetch).not.toHaveBeenCalled();
-    },
-  );
+      await expect(
+        publishScanToCloud(scan, {
+          environment: {
+            ...environment,
+            [variable]: "http://cloud.example.test/publish",
+          },
+          fetch,
+        }),
+      ).rejects.toThrow(variable);
+    }
+    for (const query of ["?", "?api-version=1"])
+      expect(() =>
+        cloudPublishUrl({ [base]: "https://cloud.example.test/" + query }),
+      ).toThrow(base);
+    expect(fetch).not.toHaveBeenCalled();
+  });
 
   test("reuses the dedicated Codex Security login and honors an explicit logout", async () => {
     const { scan, environment } = await fixture();
