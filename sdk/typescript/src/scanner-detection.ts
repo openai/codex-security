@@ -1,3 +1,4 @@
+import { checkmarxReportEncoding } from "./checkmarx-findings.js";
 import { continuumIssueFormat } from "./continuum-findings.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import type { ExternalFindingsReader } from "./external-findings-read.js";
@@ -163,14 +164,7 @@ export async function detectScannerProvider(
   signal?.throwIfAborted();
   const bytes = await readScannerBytes(file);
   signal?.throwIfAborted();
-  // Checkmarx CxSAST also exports UTF-16 XML with a BOM or leading '<'.
-  const [a, b] = bytes;
-  const encoding =
-    (a === 0xff && b === 0xfe) || (a === 0x3c && b === 0)
-      ? "utf-16le"
-      : (a === 0xfe && b === 0xff) || (a === 0 && b === 0x3c)
-        ? "utf-16be"
-        : "utf-8";
+  const encoding = checkmarxReportEncoding(bytes);
   const contents = new TextDecoder(encoding, { fatal: true })
     .decode(bytes)
     .trimStart();

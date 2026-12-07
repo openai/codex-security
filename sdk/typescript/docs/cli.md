@@ -1789,8 +1789,8 @@ Use `cs findings import FILE` to save evidence offline in this checkout.
 Use `cs findings upload FILE` to send the file directly to Cloud, or
 `cs findings upload --import-id ID` to upload a previous local import.
 These commands replace `publish findings --to local` and
-`publish findings --to cloud` respectively. The original forms still require
-an explicit destination. The new commands reject `--to`.
+`publish findings --to cloud` respectively. Remove `--to` from existing scripts.
+The command now determines the destination.
 
 Choose the command by what you want to keep. [Scanner guides](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md) list the accepted vendor formats.
 
@@ -1859,7 +1859,7 @@ For Tenable One Code Repository findings, use `--provider tenable` and set `--so
 
 For Tenzai Test findings, export all pages with `tenzai --output json finding list --test-id UUID --paginate`, then use `--provider tenzai` and `--source-repository-url` for the verified source repository. The URL must match a Git fetch remote for local imports or the selected repository for Cloud imports. Native code references and runtime evidence are retained without guessing checkout locations. [Tenzai export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenzai.md)
 
-For CrowdStrike FCS CLI 4.x IaC reports, use `--provider crowdstrike` and select the directory where FCS ran with `--repository`. It does not need to be a Git checkout, but each scanned file must be unchanged since the scan. Add `--source-repository-url` to record the repository; it must match a fetch remote when the directory is a Git checkout. For Cloud, run from the scanned Git checkout, use `--to cloud --repository CONNECTED_REPOSITORY --source-repository-url CLONE_URL`, and preview with `--dry-run`. Each detection must still match the checked-out file, and the checkout and Cloud destination must identify the same repository. [CrowdStrike import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/crowdstrike.md)
+For CrowdStrike FCS CLI 4.x IaC reports, use `--provider crowdstrike` and select the directory where FCS ran with `--repository`. It does not need to be a Git checkout, but each scanned file must be unchanged since the scan. Add `--source-repository-url` to record the repository; it must match a fetch remote when the directory is a Git checkout. For Cloud, run from the scanned Git checkout, use `findings upload FILE --provider crowdstrike --source-key KEY --repository CONNECTED_REPOSITORY --source-repository-url CLONE_URL`, and preview with `--dry-run`. Each detection must still match the checked-out file, and the checkout and Cloud destination must identify the same repository. [CrowdStrike import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/crowdstrike.md)
 
 Local readback uses `findings imported [PATH]`. The path defaults to the current
 directory. Each imported record starts as `not_assessed`. Unknown revisions and
@@ -1920,7 +1920,9 @@ cs findings export --import-id IMPORT_ID > saved-evidence.json
   It does not contact Cloud to list other uploads or refresh jobs.
 - **Export** writes JSON to stdout. Choose a current batch with `--import-id`
   or omit it for all current scanner records. Keep the output private because
-  it includes the original vendor evidence. Use `cs export` for a completed scan.
+  it includes the original vendor evidence. This archive is for inspection.
+  To send the saved batch to Cloud, use `cs findings upload --import-id IMPORT_ID`.
+  Use `cs export` for a completed scan.
 
 ## Import Trivy dependency findings
 

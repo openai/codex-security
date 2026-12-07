@@ -3,6 +3,7 @@ import { main } from "../src/cli.js";
 import { listLocalExternalImports } from "../src/external-findings-local.js";
 import { dependencies } from "./cli-fixtures.js";
 import { localFindingsFixture } from "./external-findings-local-helpers.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest } from "./support/cli-run.js";
 import {
   importedAdvisory,
@@ -49,6 +50,28 @@ async function setup(url = remote) {
     listLocalExternalImports({ repository: local.repository }, { environment });
   return { ...local, collect, imports };
 }
+
+test.each([
+  ["github", "code scanning"],
+  ["github-advisories", "security advisories"],
+  ["snyk", "SNYK_TOKEN"],
+  ["semgrep", "SEMGREP_APP_TOKEN"],
+  ["continuum", "AWS CLI"],
+  ["sonar", "Sonar CLI login"],
+] as const)(
+  "%s collection help explains setup and exposes only local destinations",
+  async (provider, setupHint) => {
+    const { stdout } = await expectCliExit(
+      0,
+      ["findings", "collect", provider, "--help"],
+      dependencies(),
+    );
+    expect(stdout.replace(/\s+/gu, " ")).toContain(setupHint);
+    expect(stdout).toMatch(/^ +--dry-run\b/mu);
+    expect(stdout).toMatch(/^ +--yes\b/mu);
+    expect(stdout).not.toMatch(/^ +--(?:to|import-id|remember-source)\b/mu);
+  },
+);
 
 test("live GitHub collection previews, confirms and updates one local source without uploading", async () => {
   await using f = await setup();

@@ -211,7 +211,7 @@ codex-security import continuum ENVIRONMENT_ID --finding-id FINDING_ID --source-
 
 A bulk import stores one record per AWS issue. To match contributors, set
 `issue_arn` to its ARN, `import_json` to the output of
-`publish findings --to local --format json`, and `assessment` to the scan's
+`findings import --format json`, and `assessment` to the scan's
 `validation.json` or saved validation output.
 
 ```sh
