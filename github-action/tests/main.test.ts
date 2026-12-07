@@ -306,6 +306,15 @@ test('missing RUNNER_TEMP fails with setup guidance', async (t) => {
   assert.match(result.summary, /RUNNER_TEMP is required\./);
 });
 
+test('a setup failure keeps its entire diagnostic when the step summary fits exactly', async t => {
+  const app = await harness(t);
+  const frame = '## Codex Security\n\n**Scan could not complete.**\n\n<pre></pre>';
+  const message = 'x'.repeat(1024 * 1024 - Buffer.byteLength(frame));
+  app.configure({prepare: () => { throw new Error(message); }});
+  const result = await app.run();
+  assert.equal(Buffer.byteLength(result.summary), 1024 * 1024);
+});
+
 test('oversized setup failures keep a summary and the full diagnostic in logs', async (t) => {
   const app = await harness(t);
   const message = 'Setup failed: ' + '&'.repeat(220_000) + 'details';

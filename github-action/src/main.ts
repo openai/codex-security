@@ -8,12 +8,6 @@ import { analyzeResults, type ScanResults, type Severity } from './results.ts';
 import { collectReports, uploadReports } from './artifacts.ts';
 import { STEP_SUMMARY_BYTES, failureSummary, resultSummary, emitAnnotations, plain, resultTitle } from './reporting.ts';
 
-const cleanupTitle = ' Runtime cleanup failed.';
-const cleanupNote = '\n\nTemporary runtime cleanup failed; inspect this dedicated runner before reuse.';
-const summaryHeader = (title: string) => `## Codex Security\n\n**${title}**\n\n`;
-
-const summaryBudget = (title: string) => STEP_SUMMARY_BYTES - Buffer.byteLength(summaryHeader(title + cleanupTitle) + cleanupNote);
-
 const SEVERITY_RANK: Record<Severity, number> = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 };
 
 export const OUTPUT_NAMES = [
@@ -64,7 +58,7 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
   let runtime: Runtime | undefined;
   let tempRoot = '';
   let success = false;
-  let finalSummary = '';
+  let finalSummary: string | ((budget: number) => string) = '';
   let finalTitle = 'Scan could not complete.';
   for (const name of OUTPUT_NAMES) core.setOutput(name, '');
   core.setOutput('scan-status', 'failed');
@@ -177,33 +171,36 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
           ...result,
           findings: [...result.findings].sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity]),
         };
-        // GitHub allows 1 MiB per step, including the header and any cleanup failure.
-        const title = resultTitle(result, inputs);
-        finalSummary = resultSummary(displayResult, inputs, target, artifactUrl, summaryBudget(title));
+        finalSummary = budget => resultSummary(displayResult, inputs!, target!, artifactUrl, budget);
         if (inputs.annotations) emitAnnotations(displayResult);
         success = result.reportStatus !== 'failed' && result.scanStatus === 'completed' && result.policyStatus === 'passed';
-        finalTitle = title;
+        finalTitle = resultTitle(result, inputs);
       }
     }
   } catch (error) {
     const message = plain(error instanceof Error ? error.message : 'Unexpected action failure.');
-    finalSummary = failureSummary(message, summaryBudget(finalTitle));
+    finalSummary = budget => failureSummary(message, budget);
     core.setOutput('sarif-upload-ready', 'false');
     core.error(message);
   } finally {
+    let cleanupNote = '';
     if (runtime) {
       try { await deps.cleanupRuntime(runtime.root, tempRoot); }
       catch {
         success = false;
-        finalTitle += cleanupTitle;
-        finalSummary += cleanupNote;
+        finalTitle += ' Runtime cleanup failed.';
+        cleanupNote = '\n\nTemporary runtime cleanup failed; inspect this dedicated runner before reuse.';
         core.setOutput('report-status', 'failed');
         core.setOutput('sarif-upload-ready', 'false');
       }
     }
     if (inputs?.summary ?? (core.getInput('summary') !== 'false')) {
-      try { await core.summary.addRaw(summaryHeader(finalTitle) + finalSummary).write(); }
-      catch { core.warning('Could not write the job summary.'); }
+      try {
+        const header = `## Codex Security\n\n**${finalTitle}**\n\n`;
+        const budget = STEP_SUMMARY_BYTES - Buffer.byteLength(header + cleanupNote);
+        const body = typeof finalSummary === 'string' ? finalSummary : finalSummary(budget);
+        await core.summary.addRaw(header + body + cleanupNote).write();
+      } catch { core.warning('Could not write the job summary.'); }
     }
     if (success) core.info(finalTitle);
     else core.setFailed(`${finalTitle} See the job summary and logs for details.`);

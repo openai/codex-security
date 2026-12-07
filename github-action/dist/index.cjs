@@ -98249,14 +98249,6 @@ function emitAnnotations(result) {
 }
 
 // src/main.ts
-var cleanupTitle = " Runtime cleanup failed.";
-var cleanupNote = "\n\nTemporary runtime cleanup failed; inspect this dedicated runner before reuse.";
-var summaryHeader = (title) => `## Codex Security
-
-**${title}**
-
-`;
-var summaryBudget = (title) => STEP_SUMMARY_BYTES - Buffer.byteLength(summaryHeader(title + cleanupTitle) + cleanupNote);
 var SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 };
 var OUTPUT_NAMES = [
   "sarif-path",
@@ -98450,33 +98442,40 @@ async function runAction(actionRoot, overrides = {}) {
           ...result,
           findings: [...result.findings].sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity])
         };
-        const title = resultTitle(result, inputs);
-        finalSummary = resultSummary(displayResult, inputs, target, artifactUrl, summaryBudget(title));
+        finalSummary = (budget) => resultSummary(displayResult, inputs, target, artifactUrl, budget);
         if (inputs.annotations) emitAnnotations(displayResult);
         success = result.reportStatus !== "failed" && result.scanStatus === "completed" && result.policyStatus === "passed";
-        finalTitle = title;
+        finalTitle = resultTitle(result, inputs);
       }
     }
   } catch (error2) {
     const message = plain(error2 instanceof Error ? error2.message : "Unexpected action failure.");
-    finalSummary = failureSummary(message, summaryBudget(finalTitle));
+    finalSummary = (budget) => failureSummary(message, budget);
     setOutput("sarif-upload-ready", "false");
     error(message);
   } finally {
+    let cleanupNote = "";
     if (runtime) {
       try {
         await deps.cleanupRuntime(runtime.root, tempRoot);
       } catch {
         success = false;
-        finalTitle += cleanupTitle;
-        finalSummary += cleanupNote;
+        finalTitle += " Runtime cleanup failed.";
+        cleanupNote = "\n\nTemporary runtime cleanup failed; inspect this dedicated runner before reuse.";
         setOutput("report-status", "failed");
         setOutput("sarif-upload-ready", "false");
       }
     }
     if (inputs?.summary ?? getInput("summary") !== "false") {
       try {
-        await summary.addRaw(summaryHeader(finalTitle) + finalSummary).write();
+        const header = `## Codex Security
+
+**${finalTitle}**
+
+`;
+        const budget = STEP_SUMMARY_BYTES - Buffer.byteLength(header + cleanupNote);
+        const body2 = typeof finalSummary === "string" ? finalSummary : finalSummary(budget);
+        await summary.addRaw(header + body2 + cleanupNote).write();
       } catch {
         warning("Could not write the job summary.");
       }
