@@ -2,6 +2,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import Papa from "papaparse";
+import { asset, repositoryUrl, row, selection } from "./support/tenable.js";
 import { runNodePython } from "./support/python-probe.js";
 import { useTestPython } from "./support/python.js";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
@@ -11,26 +12,19 @@ const python = useTestPython();
 const temporary = createTemporaryDirectoriesSync(true);
 afterEach(temporary.cleanup);
 
-const url = "https://example.org/example/repo";
-const asset = {
-  asset_id: "6e51b7ca-7ca3-48d0-990f-65a86af6b9c8",
-  asset_name: "example/repo",
-  asset_class: "CODE_REPOSITORY",
-};
-const otherId = "3b1febad-1a8a-414a-8302-20cff925f4af";
+const otherId = "10000000-0000-4000-8000-000000000002";
 const device = { ...asset, asset_id: otherId, asset_class: "DEVICE" };
-const finding = {
-  asset_id: asset.asset_id,
-  finding_id: "Demo:0001",
-  finding_name: "Example finding",
-  severity: "HIGH",
-  state: "ACTIVE",
-};
+const finding = { ...row, finding_id: "Demo:0001", severity: "HIGH" };
 const chunk = csv(finding);
 const locations = ["--path-column", "src", "--line-column", "pos"];
 const output = "selection.json";
 const prefix = "tenable 測試 ";
-const selection = ["--asset-id", asset.asset_id, "--repository-url", url];
+const identity = [
+  "--asset-id",
+  asset.asset_id,
+  "--repository-url",
+  repositoryUrl,
+];
 
 function csv(...rows: Record<string, string>[]) {
   return Papa.unparse(rows) + "\r\n";
@@ -55,7 +49,7 @@ function capture(
   const path = join(directory, output);
   const bytes = () => (existsSync(path) ? readFileSync(path) : undefined);
   const previous = bytes();
-  const inputs = ["-X", "utf8", cli, "--assets", inventory, ...selection];
+  const inputs = ["-X", "utf8", cli, "--assets", inventory, ...identity];
   const args = [...inputs, "--output", path, "--findings", ...files, ...flags];
   const result = runNodePython(python()!, args);
   if (result.error) throw result.error;
@@ -68,9 +62,7 @@ function capture(
   }
   expect(result.status, result.stderr).toBe(0);
   expect(JSON.parse(readFileSync(path, "utf8"))).toStrictEqual({
-    format: "tenable-one-code-repository/v1",
-    asset,
-    repository_url: url,
+    ...selection,
     findings: expected,
   });
 }
@@ -145,13 +137,11 @@ test("requires exactly one matching code repository", () => {
   capture([chunk], "must have asset_class CODE_REPOSITORY", { assets });
 });
 
-test("rejects invalid locations before publishing", () => {
-  for (const [src, pos, message] of [
-    ["", "7", "requires a mapped repository path"],
-    ["a.py", "9007199254740992", "exceeds the maximum exact line number"],
-    ["a.py", "-1", "must be a nonnegative integer"],
-    ["a.py", "3.5", "must be a nonnegative integer"],
-  ] as const) {
-    capture([csv({ ...finding, src, pos })], message, { flags: locations });
-  }
+test.each([
+  ["", "7", "requires a mapped repository path"],
+  ["a.py", "9007199254740992", "exceeds the maximum exact line number"],
+  ["a.py", "-1", "must be a nonnegative integer"],
+  ["a.py", "3.5", "must be a nonnegative integer"],
+])("rejects location %s:%s before publishing", (src, pos, message) => {
+  capture([csv({ ...finding, src, pos })], message, { flags: locations });
 });
