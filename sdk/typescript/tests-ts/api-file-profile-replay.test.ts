@@ -82,18 +82,19 @@ async function replayOverrides(
 }
 
 const stopped = "synthetic stop after registration";
+const lostReply = "Synthetic reply lost after commit";
 
 test.each([
-  ["canceled before launch", "available", false],
-  ["rejected endpoint", "available", false],
-  ["lost reply", "available", true],
-  ["lost reply", "unavailable", true],
-  ["canceled after commit", "available", true],
-  ["canceled after commit", "unavailable", true],
-  ["model failure", "available", true],
+  ["canceled before launch", "available", false, "interrupted"],
+  ["rejected endpoint", "available", false, /scan not found/i],
+  ["lost reply", "available", true, lostReply],
+  ["lost reply", "unavailable", true, lostReply],
+  ["canceled after commit", "available", true, "interrupted"],
+  ["canceled after commit", "unavailable", true, "interrupted"],
+  ["model failure", "available", true, stopped],
 ] as const)(
   "private replay ownership after %s (receipt lookup %s)",
-  async (boundary, receiptLookup, committed) => {
+  async (boundary, receiptLookup, committed, expectedError) => {
     const { root, repository, home, runtimeHome, scanDir } =
       await scanDirectories();
     await writeFile(join(repository, "fixture.txt"), "Synthetic scan input.");
@@ -167,10 +168,7 @@ test.each([
             ];
           if (boundary === "canceled before launch") controller.abort();
           const result = await runWorkbench(options, args, input);
-          if (boundary === "lost reply") {
-            controller.abort();
-            throw new Error("Synthetic reply lost after commit");
-          }
+          if (boundary === "lost reply") throw new Error(lostReply);
           if (boundary === "canceled after commit") {
             controller.abort();
             controller.signal.throwIfAborted();
@@ -180,12 +178,6 @@ test.each([
         createCodex: codexFactory(rejecting(stopped)),
       },
     );
-    const expectedError =
-      boundary === "model failure"
-        ? stopped
-        : boundary === "rejected endpoint"
-          ? /scan not found/i
-          : "interrupted";
     await expect(
       client.run(repository, { signal: controller.signal }),
     ).rejects.toThrow(expectedError);
