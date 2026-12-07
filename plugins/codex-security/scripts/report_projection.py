@@ -707,6 +707,15 @@ def _linked_finding_section(number: int, finding: dict[str, Any], report_path: s
     return lines
 
 
+def _has_distinct_model(reviews: object, canonical: dict[str, Any]) -> bool:
+    return isinstance(reviews, list) and any(
+        isinstance(review, dict)
+        and isinstance(model := review.get("threatModel"), dict)
+        and model != canonical
+        for review in reviews
+    )
+
+
 def build_report_markdown(
     manifest: dict[str, Any], findings_document: dict[str, Any], coverage: dict[str, Any]
 ) -> str:
@@ -836,19 +845,15 @@ def build_report_markdown(
             if values:
                 lines.extend(["", f"### {heading}", "", *(f"- {value}" for value in values)])
     reviews = scan.get("reviewState", {}).get("reviews")
-    if isinstance(reviews, list) and any(
-        isinstance(review, dict) and isinstance(review.get("threatModel"), dict)
-        for review in reviews
+    source = None
+    if _has_distinct_model(reviews, threat_model):
+        source = "`scan.reviewState.reviews` in the [scan manifest](scan-manifest.json)"
+    elif scan.get("coverageRef") == "coverage.json" and _has_distinct_model(
+        coverage.get("reviews"), threat_model
     ):
-        lines.extend(
-            [
-                "",
-                (
-                    "Other reviews recorded different threat models. See the `threatModel` fields "
-                    "in `scan.reviewState.reviews` in the [scan manifest](scan-manifest.json)."
-                ),
-            ]
-        )
+        source = "`reviews` in the [coverage record](coverage.json)"
+    if source:
+        lines.extend(["", f"Additional worker threat models are recorded under {source}."])
     lines.extend(["", "## Findings", ""])
     informational_count = sum(
         finding["severity"]["level"] == "informational" for finding in findings_document["findings"]
@@ -860,7 +865,10 @@ def build_report_markdown(
             f"This report omits details for {informational_count} informational {noun}. "
             "See `findings.json` or export the findings as SARIF or CSV."
         )
+    stopped = scan.get("status") in ("failed", "canceled", "interrupted")
     if findings:
+        if stopped:
+            lines.extend(["The scan stopped early. These findings reflect a partial review.", ""])
         if informational_note:
             lines.extend([informational_note, ""])
         if deep_presentation:
@@ -904,11 +912,6 @@ def build_report_markdown(
             else:
                 lines.extend(["", *_finding_section(number, finding)])
     else:
-        stopped = manifest.get("scan", {}).get("status") in {
-            "failed",
-            "canceled",
-            "interrupted",
-        }
         heading = "### No reportable findings" if informational_note else "### No findings"
         message = informational_note or (
             "No findings were retained before the scan stopped."

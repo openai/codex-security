@@ -464,23 +464,50 @@ def test_sarif_execution_status_and_warnings(sealed_scan, status, warnings, succ
     assert {file: file.read_bytes() for file in before} == before
 
 
-def test_sarif_appends_unique_warnings_after_all_deferred_reasons(sealed_scan):
-    coverage_path = sealed_scan / "coverage.json"
+def project_with_coverage(scan_dir, scan_changes, **coverage_changes):
+    coverage_path = scan_dir / "coverage.json"
     coverage = json.loads(coverage_path.read_bytes())
-    coverage["deferred"] = [
-        {"id": "first", "reason": "deferred"},
-        {"id": "second", "reason": "deferred"},
-    ]
+    coverage.update(coverage_changes)
     coverage_path.write_text(json.dumps(coverage))
-    manifest_path = sealed_scan / "scan-manifest.json"
+    manifest_path = scan_dir / "scan-manifest.json"
     manifest = json.loads(manifest_path.read_bytes())
-    manifest["scan"]["warnings"] = ["warning", "deferred", "warning", "warning "]
+    manifest["scan"].update(scan_changes)
     for entry in manifest["scan"]["artifacts"]:
         if entry["path"] == "coverage.json":
             entry["sha256"] = hashlib.sha256(coverage_path.read_bytes()).hexdigest()
     manifest_path.write_text(json.dumps(manifest))
+    return FINALIZER.build_sarif_projection(scan_dir)["runs"][0]
 
-    run = FINALIZER.build_sarif_projection(sealed_scan)["runs"][0]
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize(
+    ("mode", "committed"),
+    [("commit", True), ("branch_diff", True), ("working_tree", False), ("diff", False)],
+)
+def test_sarif_records_only_committed_diff_heads(sealed_scan, mode, committed):
+    head = "b" * 40
+    target = json.loads((sealed_scan / "scan-manifest.json").read_bytes())["scan"]["target"]
+    target.update(kind="git_diff", baseRevision="a" * 40, headRevision=head)
+    run = project_with_coverage(
+        sealed_scan, {"target": target}, mode=mode, inventoryStrategy="diff"
+    )
+    if committed:
+        assert run["versionControlProvenance"] == [
+            {"repositoryUri": target["remote"], "revisionId": head}
+        ]
+    else:
+        assert "versionControlProvenance" not in run
+
+
+def test_sarif_appends_unique_warnings_after_all_deferred_reasons(sealed_scan):
+    run = project_with_coverage(
+        sealed_scan,
+        {"warnings": ["warning", "deferred", "warning", "warning "]},
+        deferred=[
+            {"id": "first", "reason": "deferred"},
+            {"id": "second", "reason": "deferred"},
+        ],
+    )
     (invocation,) = run["invocations"]
     assert invocation["executionSuccessful"] is True
     assert [n["message"]["text"] for n in invocation["toolExecutionNotifications"]] == [
@@ -496,7 +523,11 @@ def test_sealed_sarif_protected_from_replacement_but_exportable(sealed_scan, art
     sarif_path = sealed_scan / "exports/results.sarif"
     sarif_path.parent.mkdir()
     sarif = FINALIZER.build_sarif_projection(sealed_scan)
-    compact = json.dumps(sarif, separators=(",", ":")).encode()
+    # A previously sealed export carries the scan ID in GitHub's category field.
+    legacy = copy.deepcopy(sarif)
+    run = legacy["runs"][0]
+    run["automationDetails"] = {"id": run["properties"].pop("codexSecurityScanId")}
+    compact = json.dumps(legacy, separators=(",", ":")).encode()
     sarif_path.write_bytes(compact)
     artifact = sealed_scan / artifact_path
     if artifact != sarif_path:
@@ -522,4 +553,6 @@ def test_sealed_sarif_protected_from_replacement_but_exportable(sealed_scan, art
     assert stderr.getvalue() == ""
     assert sarif_path.read_bytes() == compact
     assert sarif_path.samefile(artifact)
+    assert sarif["runs"][0]["properties"]["codexSecurityScanId"] == manifest["scan"]["id"]
+    assert "automationDetails" not in sarif["runs"][0]
     assert json.loads(FINALIZER.build_findings_export(sealed_scan, "sarif")) == sarif

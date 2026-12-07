@@ -6,7 +6,6 @@ import argparse
 import json
 import re
 import sys
-from bisect import bisect_right
 from itertools import islice
 from pathlib import Path
 from typing import Any
@@ -24,6 +23,8 @@ from workbench_constants import (
     FINDING_SUMMARY_BYTES,
     FINDING_VALIDATION_PREVIEW_BYTES,
 )
+
+_COMPACT_JSON = json.JSONEncoder(separators=(",", ":"))
 
 
 def bounded_finding_details(value: Any) -> dict[str, Any]:
@@ -170,12 +171,7 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
     }
     projected_core = {}
     for selected_guidance in (complete_guidance, minimum_guidance):
-        # Keep raw guidance inline to preserve its JSON-encoding recursion boundary.
-        reserved = (
-            len(json.dumps(selected_guidance, separators=(",", ":"))) - 1
-            if selected_guidance
-            else 0
-        )
+        reserved = json_size(selected_guidance) - 1 if selected_guidance else 0
         if metadata:
             reserved += json_size(metadata) - 1
         if reserved >= FINDING_DETAILS_PREVIEW_BYTES:
@@ -261,8 +257,7 @@ def merged_bounded_code_evidence(value: dict[str, Any]) -> tuple[str | None, Any
 
 def json_size(value: Any) -> int:
     """Return the byte count of the compact, ASCII-escaped JSON representation."""
-    # ASCII output gives byte length; strings can use the cached default encoder.
-    return len(json.dumps(value, separators=None if isinstance(value, str) else (",", ":")))
+    return len(_COMPACT_JSON.encode(value))
 
 
 def bounded_json_value(
@@ -336,12 +331,24 @@ def bounded_json_value(
 
 def bounded_json_text(value: str, maximum_bytes: int) -> str:
     """Find the longest prefix that fits, counting quotes and JSON escapes. Default to empty."""
-    # Quotes cost two bytes. Usually the remaining characters all fit in one probe.
-    prefix = value[: max(0, maximum_bytes - 2)]
-    if json_size(prefix) <= maximum_bytes:
-        return prefix
-    length = bisect_right(range(len(prefix)), maximum_bytes, key=lambda n: json_size(prefix[:n]))
-    return prefix[: max(0, length - 1)]
+    remaining = maximum_bytes - 2  # Exclude the surrounding quotes.
+    # ASCII controls use one Unicode escape, supplementary characters use two.
+    widest = 6 if value.isascii() else 12
+    accepted = 0
+    limit = min(len(value), remaining)
+    end = limit
+    while accepted < limit:
+        if widest * (limit - accepted) <= remaining:
+            return value[:limit]
+        size = json_size(value[accepted:end]) - 2
+        if size <= remaining:
+            accepted = end
+            remaining -= size
+        else:
+            # Discard at least ceil(excess / widest) characters before bisecting.
+            limit = end - (size - remaining + widest - 1) // widest
+        end = (accepted + limit + 1) // 2
+    return value[:accepted]
 
 
 if __name__ == "__main__":

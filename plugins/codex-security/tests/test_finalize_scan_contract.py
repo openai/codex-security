@@ -101,6 +101,14 @@ class FinalizeScanContractTest(ScanFixtureTestCase):
         self.assertNotIn("\x9b", result.stderr)
         self.assertIn(r"missing\x1b[31m\x9b2J", result.stderr)
 
+    def test_cli_rejects_non_string_status_in_sealed_manifest(self) -> None:
+        manifest = self.seal_and_read_json("scan-manifest.json")
+        manifest["scan"]["status"] = {"outcome": "completed"}
+        self.write_json("scan-manifest.json", manifest)
+        result = self.run_finalizer()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("manifest.scan.status", result.stderr)
+
     def test_cli_resolves_noncanonical_scan_directory_arguments(self) -> None:
         self.write_scan()
         for spelling in (
@@ -1416,7 +1424,7 @@ class FinalizeScanContractTest(ScanFixtureTestCase):
             FINALIZER._json_bytes({"score": float("nan")})
 
     def test_failed_finalization_does_not_rewrite_semantic_artifacts(self) -> None:
-        self.manifest["scan"]["target"]["snapshotDigest"] = "invalid"
+        self.manifest["scan"]["target"]["snapshotDigest"] += "\n"
         self.write_scan()
         before = self.scan_file_bytes(*CANONICAL_FILES, "report.md")
         self.assert_finalization_fails("schema pattern")
