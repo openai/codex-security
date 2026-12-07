@@ -377,7 +377,7 @@ function captureChildClose() {
 
 test("native profile abort and abandoned streams close the actual child", async () => {
   for (const abort of [true, false]) {
-    const f = await fixture(abort ? "stubborn" : "wait");
+    const f = await fixture("stubborn");
     const childClose = captureChildClose();
     try {
       const controller = new AbortController();
@@ -393,10 +393,9 @@ test("native profile abort and abandoned streams close the actual child", async 
       } else {
         await events.return(undefined);
       }
-      const signal = await childClose.wait();
-      if (abort && process.platform !== "win32")
-        assert.equal(signal, "SIGKILL");
       assert.throws(() => process.kill(record.pid, 0), { code: "ESRCH" });
+      const signal = await childClose.wait();
+      if (process.platform !== "win32") assert.equal(signal, "SIGKILL");
     } finally {
       childClose.restore();
       await f.cleanup();

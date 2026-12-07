@@ -226,16 +226,16 @@ async function* execute(options, args, input, signal) {
   // spawn sends SIGTERM on abort. Start the grace period even while the
   // iterator is waiting for output from a worker that ignores that signal.
   let force;
-  function onAbort() {
-    force = setTimeout(() => {
+  function scheduleForceKill() {
+    force ??= setTimeout(() => {
       child.kill("SIGKILL");
       lines.close();
       child.stdout.destroy();
       child.stderr.destroy();
     }, 1_000);
   }
-  if (signal?.aborted) onAbort();
-  else signal?.addEventListener("abort", onAbort, { once: true });
+  if (signal?.aborted) scheduleForceKill();
+  else signal?.addEventListener("abort", scheduleForceKill, { once: true });
   child.stdin.end(input);
   try {
     for await (const line of lines) yield line;
@@ -252,8 +252,10 @@ async function* execute(options, args, input, signal) {
     lines.close();
     if (child.exitCode === null && child.signalCode === null && !child.killed)
       child.kill();
-    signal?.removeEventListener("abort", onAbort);
-    if (signal?.aborted) await closed;
+    signal?.removeEventListener("abort", scheduleForceKill);
+    // A consumer may abandon the iterator without aborting its signal.
+    scheduleForceKill();
+    await closed;
     clearTimeout(force);
   }
 }
