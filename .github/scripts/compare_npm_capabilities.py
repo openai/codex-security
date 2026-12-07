@@ -445,7 +445,11 @@ def command_capabilities(manifest: dict, members: Iterable[str]) -> dict:
             "directory": directories["bin"],
             "requiresEmptyBinRemoval": bins != "",
         }
-    return {"bin": commands, "binDirectory": fallback}
+    return {
+        "bin": commands,
+        "binDirectory": fallback,
+        "declarations": {"bin": manifest.get("bin")},
+    }
 
 
 def manifest_capabilities(manifest: dict, members: Iterable[str], files: dict) -> dict:

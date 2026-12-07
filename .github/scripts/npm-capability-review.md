@@ -12,6 +12,8 @@ In this example, six files changed and the new version adds a `prepare` hook tha
 
 The binary comparison normalizes npm’s string, array and object declarations to command names and targets. When the normalized map is empty, it expands `directories.bin` using visible archive paths. The `binDirectory` changes show whether expansion requires removing an empty declaration first. For an empty `bin` object or array, npm 11.4.2’s package preparation expands the directory and npm 11.12.1’s skips expansion. The installed links depend on the installer and its version. Ambiguous commands return `uninspected`.
 
+`manifest_changes.declarations.bin` shows changes to the original `bin` field. For example, npm 11.4.2 and 11.12.1 resolve both `bin:tool` and `bin/tool` to `bin/tool` during installation. pnpm 11.25.0 uses the literal target, so changing the colon to a slash can enable a command when the archive contains `bin/tool`.
+
 The executable member list tracks archive mode bits. Native and Wasm detection considers suffixes and the ELF, thin and universal Mach-O, PE and Wasm headers. Source inspection includes Node shebangs on extensionless commands.
 
 The lifecycle comparison includes npm’s implicit `node-gyp rebuild` install hook when the archive contains `binding.gyp` at the package root. A package can override this default with a `preinstall` or `install` script or disable it by setting `gypfile` to `false`.
