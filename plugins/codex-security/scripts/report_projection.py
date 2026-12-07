@@ -750,6 +750,17 @@ def _linked_finding_section(number: int, finding: dict[str, Any], report_path: s
     return lines
 
 
+def _deferred_note(item: dict[str, Any]) -> str:
+    reason = _text(item.get("reason"), "Deferred review requires follow-up.")
+    unit = _text(item.get("id"), "unknown")
+    prompt = f"Review deferred unit {unit} and close its stated proof gap."
+    if paths := item.get("paths"):
+        prompt += f" Paths: {', '.join(map(_path_text, paths))}."
+    if surfaces := item.get("surfaceIds"):
+        prompt += f" Surfaces: {', '.join(_strings(surfaces))}."
+    return f"{reason}\n  - Follow-up prompt: {prompt}"
+
+
 def _has_distinct_model(reviews: object, canonical: dict[str, Any]) -> bool:
     return isinstance(reviews, list) and any(
         isinstance(review, dict)
@@ -1005,21 +1016,10 @@ def build_report_markdown(
                 )
                 + " |"
             )
-    deferred = coverage.get("deferred", [])
-    if isinstance(deferred, list) and deferred:
-        lines.extend(["", "## Deferred Requested Work", ""])
-        for item in deferred:
-            if not isinstance(item, dict):
-                continue
-            reason = _text(item.get("reason"), "Deferred review requires follow-up.")
-            unit = _text(item.get("id"), "unknown")
-            prompt = [f"Review deferred unit {unit} and close its stated proof gap."]
-            if item.get("paths"):
-                prompt.append(f"Paths: {', '.join(_path_text(path) for path in item['paths'])}.")
-            if item.get("surfaceIds"):
-                surfaces = ", ".join(_strings(item["surfaceIds"]))
-                prompt.append(f"Surfaces: {surfaces}.")
-            lines.extend([f"- {reason}", "  - Follow-up prompt: " + " ".join(prompt)])
+    deferred = coverage.get("deferred")
+    if isinstance(deferred, list):
+        notes = [_deferred_note(item) for item in deferred if isinstance(item, dict)]
+        lines.extend(_bullet_section("## Deferred Requested Work", notes))
     open_questions = coverage.get("openQuestions", [])
     if isinstance(open_questions, list) and open_questions:
         lines.extend(["", "## Open Questions And Follow Up", ""])
