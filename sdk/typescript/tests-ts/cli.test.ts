@@ -3816,13 +3816,19 @@ command="synthetic-auth"`,
     expect(stderr.text()).toContain("FINDINGS  0\n");
   });
 
-  test.each(["standard", "deep"] as const)("dry run (%s)", async (mode) => {
+  const previews: [ScanPreflight["mode"], string[], boolean][] = [
+    ["standard", [], true],
+    ["standard", ["--mode=standard"], true],
+    ["standard", ["--format=toon"], false],
+    ["deep", ["--mode=deep"], false],
+  ];
+  test.each(previews)("dry run (%s %j)", async (mode, flags, expectNote) => {
     const { stdout, stderr, runCli } = createCliTest(main);
 
     const onRun = mock();
     expect(
       await runCli(
-        ["scan", "repo", "--dry-run"],
+        ["scan", "repo", "--dry-run", ...flags],
         dependencies({
           onRun,
           preflight: { ...fakePreflight("repo"), mode },
@@ -3830,7 +3836,7 @@ command="synthetic-auth"`,
       ),
     ).toBe(0);
     expect(onRun).not.toHaveBeenCalled();
-    if (mode === "standard")
+    if (expectNote)
       expect(stdout.text()).toMatch(
         /checkpointNote: .*first incomplete draft.*usable threat model.*zero validated findings/u,
       );
@@ -3841,14 +3847,6 @@ command="synthetic-auth"`,
     expect(stderr.text()).toContain("Validating scan inputs");
     expect(stderr.text()).toContain("Preflight complete");
     expect(stderr.text()).not.toContain("Running scan");
-  });
-
-  test("an explicit TOON dry run uses the structured Standard plan", async () => {
-    const stdout = captureCli(main, "stdout");
-    const args = ["scan", "repo", "--dry-run", "--format=toon"];
-    expect(await stdout.run(args, dependencies())).toBe(0);
-    expect(stdout.text()).toContain("mode: standard");
-    expect(stdout.text()).not.toContain("checkpointNote");
   });
 
   test("explains the resolved cost limit in a dry-run plan", async () => {
