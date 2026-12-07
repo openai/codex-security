@@ -18,6 +18,7 @@ import { ContractValidationError, loadContract } from "../src/index.js";
 import {
   loadContractWithScanDirectory,
   readScanFile,
+  readSealedFindingsBytes,
   sameCheckedFileDevice,
   validatedFileDigests,
 } from "../src/contract.js";
@@ -492,6 +493,9 @@ describe("canonical scan contract", () => {
       await writeFile(path, bytes);
       saved.set(path, bytes);
     }
+    expect(await readSealedFindingsBytes(scanDir)).toEqual(
+      saved.get(findingsPath)!,
+    );
     const exported = pythonExport(scanDir);
     const result = await runEvents(scanDir, completedEvents());
     expect(result.manifest.scan.id).toBe("scan_example_001");

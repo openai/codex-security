@@ -104,7 +104,7 @@ export async function loadSealedContract(
         bytes,
         profile,
       );
-      return exporting && name === "findings.json" ? bytes : undefined;
+      return exporting ? bytes : undefined;
     };
     await readDocument(manifestFile);
     if (
@@ -116,16 +116,13 @@ export async function loadSealedContract(
         "The sealed scan manifest changed after completion.",
       );
     }
-    const scan = (payloads[manifestFile] as ScanManifest).scan;
-    if (
-      exporting &&
-      isRecord(scan) &&
-      (!Array.isArray(scan.artifacts) || scan.artifacts.length === 0)
-    )
+    const manifest = payloads[manifestFile] as ScanManifest;
+    const { scan } = manifest;
+    if (exporting && isRecord(scan) && !scan.artifacts?.length)
       throw new ContractValidationError(
         "manifest.scan: JSON export requires a sealed scan",
       );
-    const hasCoverage = isRecord(scan) && scan["coverageRef"] !== undefined;
+    const hasCoverage = scan?.coverageRef !== undefined;
     const findingsBytes = await readDocument("findings.json");
     if (hasCoverage) await readDocument("coverage.json");
     throwIfAborted(options.signal);
@@ -134,9 +131,7 @@ export async function loadSealedContract(
       if (filename === "coverage.json" && !hasCoverage) {
         if (profile === "sdk") continue;
         // Inline coverage shares nested data with the returned manifest.
-        payloads[filename] = structuredClone(
-          trackingReviewState((payloads[manifestFile] as ScanManifest).scan),
-        );
+        payloads[filename] = structuredClone(trackingReviewState(scan));
       }
       const payload = payloads[filename];
       if (profile === "tracking" && filename === "findings.json") {
@@ -169,7 +164,6 @@ export async function loadSealedContract(
       }
       throwIfAborted(options.signal);
     }
-    const manifest = payloads["scan-manifest.json"] as ScanManifest;
     const findings = payloads["findings.json"] as FindingsDocument;
     const coverage = payloads["coverage.json"] as CoverageDocument | undefined;
     const mode = coverage?.mode ?? manifest.scan.mode!;

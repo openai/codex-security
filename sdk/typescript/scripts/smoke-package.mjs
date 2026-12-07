@@ -524,10 +524,6 @@ try {
   );
   if (process.platform !== "win32") await chmod(publicationScan, 0o700);
   const python = join(consumer, "unavailable-python");
-  if (process.platform !== "win32")
-    await writeFile(python, '#!/bin/sh\n: > "$0.called"\nexit 1\n', {
-      mode: 0o700,
-    });
   function runWithoutPython(...args) {
     return run(process.execPath, args, {
       cwd: publicationScan,
@@ -547,14 +543,14 @@ try {
   );
   const cliArgs = ["export", ".", "--export-format", "json", "--output", "-"];
   assert.equal(runWithoutPython(launcher, ...cliArgs), findings);
-  const probe = "export-findings-json.mjs";
-  const entry = join(consumer, probe);
-  await cp(join(packageRoot, "scripts", "fixtures", probe), entry);
+  const sdkExport = `
+    import { exportArtifact } from "@openai/codex-security";
+    await exportArtifact({ source: { directory: "." }, format: "json", output: "-" });
+  `;
   assert.equal(
-    runWithoutPython(entry, JSON.stringify({ directory: "." })),
+    runWithoutPython("--input-type=module", "--eval", sdkExport),
     findings,
   );
-  await assert.rejects(readFile(`${python}.called`), { code: "ENOENT" });
   assert.match(runLauncher(["publish", "scan", "--help"]), /--skip-existing/u);
   const missingHistory = spawnSync(
     process.execPath,

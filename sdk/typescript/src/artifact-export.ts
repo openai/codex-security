@@ -255,26 +255,25 @@ async function supportsSealedFileLookup(): Promise<boolean> {
 }
 
 export async function runArtifactExport(
-  args: ArtifactExportArguments,
+  arguments_: ArtifactExportArguments,
   output?: ArtifactOutput,
   diagnostics: ArtifactOutput = process.stderr,
 ): Promise<string | undefined> {
-  const { scanDir, format, avitTemplate, pythonPath, signal } = args;
-  const artifact = args.artifact ?? "findings";
-  const toStdout = args.output === "-";
-  resolveArtifactFormat(artifact, format, avitTemplate);
+  const artifact = arguments_.artifact ?? "findings";
+  resolveArtifactFormat(artifact, arguments_.format, arguments_.avitTemplate);
   if (
     artifact === "findings" &&
-    format === "json" &&
-    toStdout &&
-    pythonPath === undefined &&
+    arguments_.format === "json" &&
+    arguments_.output === "-" &&
+    arguments_.pythonPath === undefined &&
     (await supportsSealedFileLookup())
   ) {
-    if (args.sourceRoot !== undefined) {
+    if (arguments_.sourceRoot !== undefined) {
       throw new CodexSecurityError(
         "source-root is only supported for SARIF exports",
       );
     }
+    const { scanDir, signal } = arguments_;
     const findingsBytes = await readSealedFindingsBytes(scanDir, signal);
     if (output === undefined) return findingsBytes.toString("utf8");
     // Let the writer handle its pending callback and any late stream error.
@@ -284,35 +283,40 @@ export async function runArtifactExport(
     );
     return;
   }
-  const source = await resolveArtifactSource(args.sourceRoot);
+  const source = await resolveArtifactSource(arguments_.sourceRoot);
   const result = await runArtifactHelper(
     [
       "--scan-dir",
-      scanDir,
+      arguments_.scanDir,
       ...(artifact === "findings" ? [] : ["--export-artifact", artifact]),
       "--export-format",
-      format,
-      ...(avitTemplate === undefined ? [] : ["--avit-template", avitTemplate]),
-      ...(toStdout ? [] : ["--export-output", args.output]),
+      arguments_.format,
+      ...(arguments_.avitTemplate === undefined
+        ? []
+        : ["--avit-template", arguments_.avitTemplate]),
+      ...(arguments_.output === "-"
+        ? []
+        : ["--export-output", arguments_.output]),
       ...(source === undefined ? [] : ["--source-root", source.path]),
-      ...(args.includeMetadata ? ["--export-metadata"] : []),
-      ...(args.noClobber ? ["--no-clobber"] : []),
+      ...(arguments_.includeMetadata ? ["--export-metadata"] : []),
+      ...(arguments_.noClobber ? ["--no-clobber"] : []),
     ],
     {
-      pythonPath,
+      pythonPath: arguments_.pythonPath,
       protectedRoot: source?.protectedRoots,
-      signal,
+      signal: arguments_.signal,
       failureMessage:
         artifact === "findings"
-          ? `Could not export Codex Security findings as ${format.toUpperCase()}.`
+          ? `Could not export Codex Security findings as ${arguments_.format.toUpperCase()}.`
           : "Could not export the saved threat model as Markdown.",
-      output: toStdout ? output : undefined,
+      ...(arguments_.output === "-" && output !== undefined ? { output } : {}),
     },
   );
-  if (format === "servicenow-avit" && result.stderr) {
+  if (arguments_.format === "servicenow-avit" && result.stderr) {
     diagnostics.write(result.stderr);
   }
-  return (toStdout && output === undefined) || args.includeMetadata
+  return (arguments_.output === "-" && output === undefined) ||
+    arguments_.includeMetadata
     ? result.stdout
     : undefined;
 }
