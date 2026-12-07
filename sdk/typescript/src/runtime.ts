@@ -1099,10 +1099,9 @@ else:
     runpy.run_path(sys.argv[0], run_name="__main__")
 `;
 
-export async function bundledWorkbenchStateDirectory(
+async function bundledWorkbenchStateDirectory(
   options: Omit<WorkbenchCommandOptions, "python">,
 ): Promise<string | undefined> {
-  if (process.versions["bun"]) return undefined;
   if (!(await sameFile(options.pluginRoot, await bundledPluginRoot())))
     return undefined;
   const state =
@@ -1120,8 +1119,21 @@ export async function runWorkbench(
   args: readonly string[],
   input?: string,
 ): Promise<JsonObject> {
+  let bundledStateDirectory: string | undefined;
   const script = join(options.pluginRoot, "scripts", "workbench_db.py");
   const signal = options.signal;
+  if (
+    args[0] === "finding-workflow" &&
+    input !== undefined &&
+    !process.versions["bun"]
+  ) {
+    const action = JSON.parse(input)?.action;
+    if (action === "get-review" || action === "save-review") {
+      bundledStateDirectory = await bundledWorkbenchStateDirectory(options);
+      if (bundledStateDirectory !== undefined)
+        args = ["finding-workflow-review"];
+    }
+  }
   // Explicitly selected external plugins retain their own workbench protocol.
   const nativeLocalDedupe =
     args[0] === "local-dedupe" &&
@@ -1172,7 +1184,8 @@ export async function runWorkbench(
           signal: options.signal,
         }));
     const stateDirectory = native
-      ? (options.stateDirectory ??
+      ? (bundledStateDirectory ??
+        options.stateDirectory ??
         codexSecurityStateDirectory(options.environment))
       : undefined;
     // Validate one JSON document before framing its unchanged source as payload.
