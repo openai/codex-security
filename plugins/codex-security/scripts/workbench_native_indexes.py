@@ -6,9 +6,8 @@ import sqlite3
 import sys
 from collections.abc import Iterator
 from functools import cache
-from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 # Some plugin hosts launch Python with safe-path isolation enabled.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -32,121 +31,87 @@ def list_global_findings(
     query = args.query.strip().casefold() if args.query else ""
     identities = RepositoryIdentityCache(connection)
     repository = getattr(args, "repository", None)
-    requested = None
+    scan_scope = None
+    projection_available = True
     if repository is not None:
         repository = identities.history_path(str(Path(repository).expanduser().absolute()))
-        requested = identities.for_path(repository)
         scan_scope = identities.scope_for_path(repository)
-    else:
-        scan_scope = None if args.target_id is None else identities.scope(args.target_id)
-        target = identities.targets.get(args.target_id)
-        if identities.supports_identity and target is not None:
-            requested = identities.for_row(target)
-    findings = (
-        row
-        for row in _indexed_findings(connection, identities=identities, scan_scope=scan_scope)
-        if (args.severity is None or row["severity"] == args.severity)
-        and (args.status is None or row["status"] == args.status)
+        projection_available = scan_scope.available
+    elif args.target_id is not None:
+        scan_scope = identities.scope(args.target_id)
+        projection_available = scan_scope.available or not identities.supports_identity
+
+    findings = [
+        group
+        for group in finding_states(identities, scan_scope, details=True)
+        if (args.severity is None or group.latest["severity"] == args.severity)
+        and (args.status is None or group.status == args.status)
         and (
             not query
             or any(
                 query in value.casefold()
-                for value in (
-                    row["title"],
-                    row["summary"],
-                    row["target_path"],
-                    row["location_path"],
-                )
-                if value is not None
+                for field in ("title", "summary", "target_path", "location_path")
+                if (value := group.latest[field]) is not None
             )
         )
+    ]
+    findings.sort(key=lambda group: group.latest["occurrence_id"])
+    findings.sort(
+        key=lambda group: (
+            group.status == "open",
+            -scan_history.SEVERITY_ORDER.get(group.latest["severity"], 5),
+            timestamp_key(group.latest["created_at"]),
+        ),
+        reverse=True,
     )
-    rows = list(islice(findings, args.offset, args.offset + limit + 1))
-    has_more = len(rows) > limit
+    end = args.offset + limit
+    page = findings[args.offset : end]
+    latest = _latest_scans(identities, scan_scope) if page else {}
+    selected = max(latest.values(), default=None) if scan_scope is not None else None
     return {
-        "findings": [
-            {
-                "confirmedInLatestScan": row["confirmed_in_latest_scan"],
-                "createdAt": row["created_at"],
-                "findingId": row["finding_id"],
-                "knownSince": row["known_since"],
-                "knownScanIds": row["known_scan_ids"],
-                "locationPath": row["location_path"],
-                "matchedFindingIds": row["matched_finding_ids"],
-                "occurrenceCount": row["occurrence_count"],
-                "occurrenceId": row["occurrence_id"],
-                "scanId": row["scan_id"],
-                "scope": row["scope"],
-                "severity": {"level": row["severity"]},
-                "status": row["status"],
-                "summary": bounded_output_text(row["summary"], FINDING_SUMMARY_BYTES),
-                "targetId": row["target_id"],
-                "targetPath": row["target_path"],
-                "title": bounded_output_text(row["title"], FINDING_TITLE_BYTES),
-                "updatedAt": row["updated_at"],
-            }
-            for row in rows[:limit]
-        ],
+        "findings": [_finding_preview(group, identities, latest, selected) for group in page],
         "limit": limit,
-        "nextOffset": args.offset + limit if has_more else None,
+        "nextOffset": end if end < len(findings) else None,
         "offset": args.offset,
-        "projectionAvailable": requested is None or requested.ownership_matches,
+        "projectionAvailable": projection_available,
     }
 
 
-def _legacy_generations(
-    connection: sqlite3.Connection, identities: RepositoryIdentityCache
-) -> dict[str, str]:
-    return (
-        {
-            row["target_id"]: row["generation"]
-            for row in connection.execute(
-                "SELECT target_id, MIN(repository_generation) AS generation FROM scans "
-                "WHERE repository_generation IS NOT NULL GROUP BY target_id "
-                "HAVING COUNT(DISTINCT repository_generation) = 1"
-            )
-        }
-        if identities.supports_generation
-        else {}
-    )
+class _FindingState(NamedTuple):
+    occurrences: list[sqlite3.Row]
+    latest: sqlite3.Row
+    decision: sqlite3.Row | None
+    status: str
 
 
-def _indexed_findings(
-    connection: sqlite3.Connection,
+_PREVIEW_COLUMNS = f"""
+    occurrences.severity,
+    scans.id AS scan_id,
+    scans.started_at AS scan_started_at,
+    targets.current_path AS target_path,
+    scans.scope,
+    scans.updated_at,
+    occurrences.title,
+    occurrences.summary,
+    (SELECT relative_path {PRIMARY_FINDING_LOCATION_SQL}) AS location_path,
+"""
+
+
+def finding_states(
+    identities: RepositoryIdentityCache,
+    scan_scope: RepositoryScanScope | None,
     *,
-    identities: RepositoryIdentityCache | None = None,
-    scan_scope: RepositoryScanScope | None = None,
-    legacy_generations: dict[str, str] | None = None,
-) -> Iterator[dict[str, Any]]:
-    identities = identities or RepositoryIdentityCache(connection)
-
-    def scope_sql(alias: str) -> tuple[str, tuple[str, ...]]:
-        return (
-            scan_scope.sql(alias, supports_generation=identities.supports_generation)
-            if scan_scope is not None
-            else ("1", ())
-        )
-
-    def generation_sql(alias: str) -> str:
-        return f"{alias}.repository_generation" if identities.supports_generation else "NULL"
-
-    if legacy_generations is None:
-        legacy_generations = _legacy_generations(connection, identities)
-
-    def repository_group(
-        row: sqlite3.Row, prefix: str = "", *, infer_legacy: bool = True
-    ) -> tuple[str, str]:
-        target_id = row[prefix + "target_id"]
-        generation = row[prefix + "repository_generation"]
-        if generation is None and infer_legacy:
-            generation = legacy_generations.get(target_id)
-        return ("repository", generation) if generation is not None else ("target", target_id)
-
-    target_filter, target_values = scope_sql("scans")
-    before_filter, before_values = scope_sql("before_scans")
-    after_filter, after_values = scope_sql("after_scans")
-    before_generation = generation_sql("before_scans")
-    after_generation = generation_sql("after_scans")
+    details: bool = False,
+    triaged_only: bool = False,
+) -> Iterator[_FindingState]:
+    """Group matched occurrences and select their effective state after triage and rediscovery."""
+    connection = identities.connection
+    repository_group = identities.repository_group
+    target_filter, target_values = identities.scope_sql(scan_scope, "scans")
+    before_filter, before_values = identities.scope_sql(scan_scope, "before_scans")
+    after_filter, after_values = identities.scope_sql(scan_scope, "after_scans")
+    before_generation = identities.generation_sql("before_scans")
+    after_generation = identities.generation_sql("after_scans")
     # Check the saved generations before inferring groups for legacy scans.
     # If either generation is missing, only the same target can share a match.
     matches = connection.execute(
@@ -178,55 +143,23 @@ def _indexed_findings(
         )
         for match in matches
     )
-    completion_column = (
-        "scans.completion_sequence" if "completion_sequence" in identities.scan_columns else "NULL"
-    )
-    completed_at_column = (
-        "scans.completed_at" if "completed_at" in identities.scan_columns else "NULL"
-    )
-    completed_scans = sorted(
-        connection.execute(
-            f"""
-            SELECT scans.target_id, scans.id, scans.started_at,
-                {generation_sql("scans")} AS repository_generation,
-                {completed_at_column} AS completed_at,
-                {completion_column} AS completion_sequence
-            FROM scans
-            JOIN security_targets AS targets ON targets.id = scans.target_id
-            WHERE scans.status = 'complete' AND {target_filter}
-            """,
-            target_values,
-        ),
-        key=scan_history._scan_completion_order,
-    )
-    latest_scan_by_repository = {repository_group(row): row for row in completed_scans}
-    selected_latest_scan_id = completed_scans[-1]["id"] if completed_scans else None
-
     grouped: dict[tuple[tuple[str, str], str], list[sqlite3.Row]] = {}
     for row in connection.execute(
         f"""
         SELECT
+            {_PREVIEW_COLUMNS if details else ""}
             occurrences.id AS occurrence_id,
             occurrences.finding_id,
-            occurrences.severity,
             occurrences.created_at,
-            scans.id AS scan_id,
-            scans.started_at AS scan_started_at,
             scans.target_id,
-            {generation_sql("scans")} AS repository_generation,
-            targets.current_path AS target_path,
-            scans.scope,
-            scans.updated_at,
+            {identities.generation_sql("scans")} AS repository_generation,
             triage.status AS decision_status,
             triage.close_reason,
-            triage.updated_at AS decision_updated_at,
-            occurrences.title,
-            occurrences.summary,
-            (SELECT relative_path {PRIMARY_FINDING_LOCATION_SQL}) AS location_path
+            triage.updated_at AS decision_updated_at
         FROM finding_occurrences AS occurrences
         JOIN scans ON scans.id = occurrences.scan_id
         JOIN security_targets AS targets ON targets.id = scans.target_id
-        LEFT JOIN finding_triage AS triage ON triage.occurrence_id = occurrences.id
+        {"JOIN" if triaged_only else "LEFT JOIN"} finding_triage AS triage ON triage.occurrence_id = occurrences.id
         WHERE {target_filter}
         """,
         target_values,
@@ -238,10 +171,17 @@ def _indexed_findings(
     # generation or legacy target in that group. Scoped queries already select their history.
     finding_groups = []
     for occurrences in grouped.values():
-        current_targets = {
-            row["target_id"] for row in occurrences if row["repository_generation"] is not None
-        }
-        if len(current_targets) <= 1 or scan_scope is not None:
+        if (
+            scan_scope is not None
+            or len(
+                {
+                    row["target_id"]
+                    for row in occurrences
+                    if row["repository_generation"] is not None
+                }
+            )
+            <= 1
+        ):
             finding_groups.append(occurrences)
             continue
         partitions: dict[tuple[str, str], list[sqlite3.Row]] = {}
@@ -249,7 +189,6 @@ def _indexed_findings(
             partitions.setdefault(repository_group(row, infer_legacy=False), []).append(row)
         finding_groups.extend(partitions.values())
 
-    findings = []
     for occurrences in finding_groups:
         latest = max(
             occurrences,
@@ -267,61 +206,79 @@ def _indexed_findings(
             and timestamp_key(latest["created_at"]) > timestamp_key(decision["decision_updated_at"])
         ):
             status = "open"
-        scans = sorted(
-            {(row["scan_started_at"], row["scan_id"]) for row in occurrences},
-            key=lambda scan: (timestamp_key(scan[0]), scan[1]),
-        )
-        component_latest_scan = max(
-            (
-                latest_scan_by_repository[repository]
-                for repository in {repository_group(row) for row in occurrences}
-                if repository in latest_scan_by_repository
-            ),
-            key=scan_history._scan_completion_order,
+        yield _FindingState(occurrences, latest, decision, status)
+
+
+def _latest_scans(identities, scan_scope):
+    connection = identities.connection
+    repository_group = identities.repository_group
+    target_filter, target_values = identities.scope_sql(scan_scope, "scans")
+    completion_column = (
+        "scans.completion_sequence" if "completion_sequence" in identities.scan_columns else "NULL"
+    )
+    completed_at_column = (
+        "scans.completed_at" if "completed_at" in identities.scan_columns else "NULL"
+    )
+    latest_by_repository = {}
+    for row in connection.execute(
+        f"""
+        SELECT scans.target_id, scans.id, scans.started_at,
+            {identities.generation_sql("scans")} AS repository_generation,
+            {completed_at_column} AS completed_at,
+            {completion_column} AS completion_sequence
+        FROM scans
+        JOIN security_targets AS targets ON targets.id = scans.target_id
+        WHERE scans.status = 'complete' AND {target_filter}
+        """,
+        target_values,
+    ):
+        repository = repository_group(row)
+        order = scan_history._scan_completion_order(row)
+        latest_by_repository[repository] = max(order, latest_by_repository.get(repository, order))
+    return latest_by_repository
+
+
+def _finding_preview(group, identities, latest_by_repository, selected):
+    occurrences, latest, decision, status = group
+    if selected is None:
+        repositories = {identities.repository_group(row) for row in occurrences}
+        selected = max(
+            (latest_by_repository[key] for key in repositories if key in latest_by_repository),
             default=None,
         )
-        latest_scan_id = (
-            selected_latest_scan_id
-            if scan_scope is not None
-            else component_latest_scan["id"]
-            if component_latest_scan is not None
-            else None
-        )
-        findings.append(
-            {
-                **dict(latest),
-                "close_reason": decision["close_reason"] if decision is not None else None,
-                "confirmed_in_latest_scan": any(
-                    row["scan_id"] == latest_scan_id for row in occurrences
-                ),
-                "known_since": scans[0][0],
-                "known_scan_ids": [scan_id for _, scan_id in scans],
-                "matched_finding_ids": sorted({row["finding_id"] for row in occurrences}),
-                "matched_occurrence_ids": sorted({row["occurrence_id"] for row in occurrences}),
-                "occurrence_count": len(occurrences),
-                "status": status,
-                "updated_at": (
-                    max(
-                        latest["updated_at"],
-                        decision["decision_updated_at"],
-                        key=lambda value: (timestamp_key(value), value),
-                    )
-                    if decision is not None
-                    else latest["updated_at"]
-                ),
-            }
-        )
-
-    findings.sort(key=lambda finding: finding["occurrence_id"])
-    findings.sort(
-        key=lambda finding: (
-            finding["status"] == "open",
-            -scan_history.SEVERITY_ORDER.get(finding["severity"], 5),
-            timestamp_key(finding["created_at"]),
-        ),
-        reverse=True,
+    latest_scan_id = selected[-1] if selected is not None else None
+    starts = sorted(
+        {(row["scan_started_at"], row["scan_id"]) for row in occurrences},
+        key=lambda scan: (timestamp_key(scan[0]), scan[1]),
     )
-    yield from findings
+    scan_ids = [scan_id for _, scan_id in starts]
+    updated = latest["updated_at"]
+    if decision is not None:
+        updated = max(
+            updated,
+            decision["decision_updated_at"],
+            key=lambda value: (timestamp_key(value), value),
+        )
+    return {
+        "confirmedInLatestScan": latest_scan_id in scan_ids,
+        "createdAt": latest["created_at"],
+        "findingId": latest["finding_id"],
+        "knownSince": starts[0][0],
+        "knownScanIds": scan_ids,
+        "locationPath": latest["location_path"],
+        "matchedFindingIds": sorted({row["finding_id"] for row in occurrences}),
+        "occurrenceCount": len(occurrences),
+        "occurrenceId": latest["occurrence_id"],
+        "scanId": latest["scan_id"],
+        "scope": latest["scope"],
+        "severity": {"level": latest["severity"]},
+        "status": status,
+        "summary": bounded_output_text(latest["summary"], FINDING_SUMMARY_BYTES),
+        "targetId": latest["target_id"],
+        "targetPath": latest["target_path"],
+        "title": bounded_output_text(latest["title"], FINDING_TITLE_BYTES),
+        "updatedAt": updated,
+    }
 
 
 def list_repositories(
@@ -368,7 +325,6 @@ def list_repositories(
             repository["latestScan"] = scan
 
     identities = RepositoryIdentityCache(connection)
-    legacy_generations = _legacy_generations(connection, identities)
 
     @cache
     def open_findings_count(target_id: str) -> int:
@@ -377,15 +333,7 @@ def list_repositories(
         scope = identities.scope(target_id)
         if not scope.available:
             return 0
-        return sum(
-            row["status"] == "open"
-            for row in _indexed_findings(
-                connection,
-                identities=identities,
-                scan_scope=scope,
-                legacy_generations=legacy_generations,
-            )
-        )
+        return sum(state.status == "open" for state in finding_states(identities, scope))
 
     repositories = list(by_target.values())
     pagination = {}
