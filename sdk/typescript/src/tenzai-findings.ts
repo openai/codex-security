@@ -18,26 +18,13 @@ import {
   text,
 } from "./scanner-import.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
+import {
+  sameTenzaiId,
+  tenzaiCollectionFormat,
+  tenzaiScope,
+} from "./tenzai-collector.js";
 
 export const tenzaiReportFormat = "tenzai-test-findings/v1";
-
-function testScope(rows: Record<string, unknown>[]) {
-  const tests = new Set(
-    rows.map((row) => requiredText(row["testId"], "Tenzai Test ID")),
-  );
-  const apps = new Set(
-    rows.flatMap((row) =>
-      row["appId"] == null
-        ? []
-        : [requiredText(row["appId"], "Tenzai application ID")],
-    ),
-  );
-  if (tests.size > 1 || apps.size > 1)
-    throw new CodexSecurityError(
-      "Select Tenzai findings from one Test and application.",
-    );
-  return { testId: [...tests][0] ?? null, appId: [...apps][0] ?? null };
-}
 
 function reportRows(input: unknown) {
   if (Array.isArray(input)) return input;
@@ -70,10 +57,16 @@ export async function readTenzaiFindings(
     "Tenzai",
     "local",
   );
-  const rows = reportRows(await readScannerJson(path)).map((row) =>
-    record(row, "Tenzai finding"),
-  );
-  const scope = testScope(rows);
+  const input = await readScannerJson(path);
+  const rows = reportRows(input).map((row) => record(row, "Tenzai finding"));
+  const doc = asRecord(input);
+  const collection =
+    doc?.["format"] === tenzaiCollectionFormat ? doc : undefined;
+  if (collection && collection["findingCount"] !== rows.length)
+    throw new CodexSecurityError(
+      "Tenzai collection finding count does not match its items.",
+    );
+  const scope = tenzaiScope(rows, collection && tenzaiScope([collection]));
   return normalizeRecords(
     rows,
     (finding) => {
@@ -150,14 +143,15 @@ export function tenzaiSourceRepository(
     if (
       data?.["format"] !== tenzaiReportFormat ||
       finding["id"] !== source_finding_id ||
-      finding["testId"] !== input.report!["testId"] ||
-      (finding["appId"] != null && finding["appId"] !== input.report!["appId"])
+      !sameTenzaiId(finding["testId"], input.report!["testId"]) ||
+      (finding["appId"] != null &&
+        !sameTenzaiId(finding["appId"], input.report!["appId"]))
     )
       throw new CodexSecurityError(
         "Tenzai findings must retain their native identity, Test and application.",
       );
     return finding;
   });
-  testScope(rows);
+  tenzaiScope(rows);
   return { url };
 }

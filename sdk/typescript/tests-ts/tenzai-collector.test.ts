@@ -3,7 +3,10 @@ import { writeFile } from "node:fs/promises";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { join } from "node:path";
 import { collectTenzaiFindings } from "../src/tenzai-collector.js";
-import { readTenzaiFindings } from "../src/tenzai-findings.js";
+import {
+  readTenzaiFindings,
+  tenzaiSourceRepository,
+} from "../src/tenzai-findings.js";
 
 const testId = "11111111-2222-4333-8444-555555555555";
 const appId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
@@ -24,7 +27,10 @@ function finding(index: number, overrides: Record<string, unknown> = {}) {
 }
 
 /** Serve the Test lookup, then findings pages of `size` rows from `rows`. */
-function tenzai(rows: unknown[], options: { total?: number[] } = {}) {
+function tenzai(
+  rows: unknown[],
+  options: { total?: number[]; omitApp?: boolean } = {},
+) {
   const requests: { url: URL; authorization: string | null }[] = [];
   let pageRequests = 0;
   return {
@@ -36,7 +42,10 @@ function tenzai(rows: unknown[], options: { total?: number[] } = {}) {
         authorization: new Headers(init.headers).get("authorization"),
       });
       if (!url.pathname.endsWith("/findings"))
-        return Response.json({ id: testId, applicationId: appId });
+        return Response.json({
+          id: testId,
+          applicationId: options.omitApp ? undefined : appId,
+        });
       const page = Number(url.searchParams.get("page"));
       const size = Number(url.searchParams.get("size"));
       const total = options.total?.[pageRequests++] ?? rows.length;
@@ -84,10 +93,10 @@ test("collects every page of one Test with the access token", async () => {
 test("selects findings by display ID or UUID in the requested order", async () => {
   const rows = [finding(1), finding(2), finding(3)];
 
-  const report = await collectTenzaiFindings(
-    { testId, findingIds: ["FIND-3", rows[0]!.id] },
-    tenzai(rows),
-  );
+  const findingIds = ["FIND-3", rows[0]!.id];
+  const pending = collectTenzaiFindings({ testId, findingIds }, tenzai(rows));
+  findingIds.length = 0;
+  const report = await pending;
 
   expect(report.items.map((item) => item["displayId"])).toEqual([
     "FIND-3",
@@ -202,7 +211,7 @@ test("uses a selected API origin and rejects one with a path", async () => {
 test("the saved collection is a report the Tenzai reader imports", async () => {
   const report = await collectTenzaiFindings(
     { testId },
-    tenzai([finding(1), finding(2)]),
+    tenzai([finding(1, { appId: appId.toUpperCase() }), finding(2)]),
   );
   await using directory = await scopedTemporaryDirectory("tenzai-collection-");
   const path = join(directory.path, "tenzai.json");
@@ -217,7 +226,34 @@ test("the saved collection is a report the Tenzai reader imports", async () => {
     report.items.map((item) => item["id"] as string),
   );
   expect(imported.report).toMatchObject({ testId, appId });
+  tenzaiSourceRepository(imported, "https://github.com/example/service", []);
   expect(imported.findings[0]!.evidence.source_data?.["finding"]).toMatchObject(
     { displayId: "FIND-1", cvssV4Score: 6.9 },
   );
+});
+
+test("enforces one application when the Test omits its application ID", async () => {
+  const rows = [finding(1), finding(2, { appId: testId })];
+  await expect(
+    collectTenzaiFindings({ testId }, tenzai(rows, { omitApp: true })),
+  ).rejects.toThrow("different Test or application");
+});
+
+test("retains the collection scope even when no findings identify it", async () => {
+  const report = await collectTenzaiFindings({ testId }, tenzai([]));
+  await using directory = await scopedTemporaryDirectory("tenzai-collection-");
+  const path = join(directory.path, "tenzai.json");
+  await writeFile(path, JSON.stringify(report));
+  const read = () =>
+    readTenzaiFindings(path, "https://github.com/example/service");
+  expect((await read()).report).toMatchObject({ testId, appId });
+
+  report.findingCount = 1;
+  await writeFile(path, JSON.stringify(report));
+  await expect(read()).rejects.toThrow("finding count");
+
+  report.total = 1;
+  report.items.push(finding(1, { testId: appId }));
+  await writeFile(path, JSON.stringify(report));
+  await expect(read()).rejects.toThrow("different Test or application");
 });

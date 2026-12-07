@@ -7,7 +7,7 @@ import {
   type HostedScannerHttpOptions,
 } from "./hosted-scanner-http.js";
 import { isRecord } from "./record.js";
-import { array, requiredText, text } from "./scanner-import.js";
+import { array, record, requiredText, text } from "./scanner-import.js";
 
 export const TENZAI_API_ORIGIN = "https://api.tenzai.io";
 export const tenzaiCollectionFormat = "tenzai-test-findings-collection/v1";
@@ -146,6 +146,40 @@ export function tenzaiTest(
   return test;
 }
 
+function normalizedId(id: string) {
+  return tenzaiUUID.test(id) ? id.toLowerCase() : id;
+}
+
+export function sameTenzaiId(a: unknown, b: unknown) {
+  return (
+    typeof a === "string" &&
+    typeof b === "string" &&
+    normalizedId(a) === normalizedId(b)
+  );
+}
+
+export function tenzaiScope(
+  rows: Record<string, unknown>[],
+  initial?: { testId: string | null; appId: string | null },
+) {
+  let testId = initial?.testId ?? null;
+  let appId = initial?.appId ?? null;
+  for (const row of rows) {
+    const test = requiredText(row["testId"], "Tenzai Test ID");
+    const app =
+      row["appId"] == null
+        ? null
+        : requiredText(row["appId"], "Tenzai application ID");
+    testId ??= test;
+    appId ??= app;
+    if (!sameTenzaiId(test, testId) || (app && !sameTenzaiId(app, appId)))
+      throw new CodexSecurityError(
+        "Tenzai finding belongs to a different Test or application.",
+      );
+  }
+  return { testId, appId };
+}
+
 /** Collect one Tenzai Test's findings through the Tenzai API without changing Tenzai. */
 export async function collectTenzaiFindings(
   options: TenzaiCollectionOptions,
@@ -157,9 +191,10 @@ export async function collectTenzaiFindings(
     options.signal,
   );
   const testId = tenzaiId(options.testId, "Tenzai Test ID");
+  const wanted = [...new Set(options.findingIds)];
   const base = `/v1/tests/${testId}`;
   const test = tenzaiTest(await call(base), testId);
-  const appId = text(test["applicationId"])?.toLowerCase();
+  let scope = tenzaiScope([{ testId, appId: test["applicationId"] }]);
 
   const collected: Record<string, unknown>[] = [];
   const seen = new Set<string>();
@@ -180,23 +215,15 @@ export async function collectTenzaiFindings(
         "Tenzai findings changed across pages; retry the collection.",
       );
     expected = total;
-    const rows = array(document["items"], "Tenzai findings");
+    const rows = array(document["items"], "Tenzai findings").map((row) =>
+      record(row, "Tenzai finding"),
+    );
+    scope = tenzaiScope(rows, scope);
     for (const row of rows) {
-      if (!isRecord(row))
-        throw new CodexSecurityError("Tenzai returned an invalid finding.");
       const id = requiredText(row["id"], "Tenzai finding ID").toLowerCase();
       if (seen.has(id))
         throw new CodexSecurityError(
           "Tenzai repeated findings across pages; retry the collection.",
-        );
-      if (
-        text(row["testId"])?.toLowerCase() !== testId ||
-        (appId &&
-          row["appId"] != null &&
-          text(row["appId"])?.toLowerCase() !== appId)
-      )
-        throw new CodexSecurityError(
-          "Tenzai returned a finding from a different Test or application than requested.",
         );
       seen.add(id);
       collected.push(row);
@@ -210,8 +237,7 @@ export async function collectTenzaiFindings(
   signal?.throwIfAborted();
 
   let items = collected;
-  if (options.findingIds?.length) {
-    const wanted = [...new Set(options.findingIds)];
+  if (wanted.length) {
     items = wanted.map((selected) => {
       const matches = collected.filter(
         (row) =>
@@ -233,7 +259,7 @@ export async function collectTenzaiFindings(
     format: tenzaiCollectionFormat,
     apiOrigin: origin,
     testId,
-    ...(appId ? { appId } : {}),
+    ...(scope.appId ? { appId: normalizedId(scope.appId) } : {}),
     findingCount: items.length,
     items,
     total: items.length,
