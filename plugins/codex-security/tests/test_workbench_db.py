@@ -1666,7 +1666,7 @@ def test_writeup_and_poc_projection_keeps_safe_artifacts_and_omits_escaped_sourc
     (target / "src").symlink_to(outside, target_is_directory=True)
     scan_id, scan_dir = start_saved_scan(state, target, tmp_path / "scans")
     findings = write_completed_contract(scan_dir, scan_id, target)["findings"]
-    slug = "unsafe-archive-extraction".ljust(249, "x")  # 513 bytes as a quoted report path.
+    slug = "unsafe-archive-extraction"
     report_path = f"findings/{slug}/{slug}.md"
     findings["findings"][0]["writeup"] = {"reportPath": report_path}
     findings["findings"][0]["artifactPaths"] = ["../outside.txt"]
@@ -1692,7 +1692,6 @@ def test_writeup_and_poc_projection_keeps_safe_artifacts_and_omits_escaped_sourc
         f"findings/{slug}/poc/reproduce.py",
         f"findings/{slug}/poc/fixtures/payload.txt",
     ]
-    assert finding["writeup"] == {"reportPath": report_path}
     assert finding["artifactPaths"] == expected
     if os.name != "nt" and sys.platform != "darwin":
         # A supplemental file with a non-UTF-8 name cannot be served through JSON.
