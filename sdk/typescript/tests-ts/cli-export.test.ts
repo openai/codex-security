@@ -50,32 +50,67 @@ const { temporaryDirectory, cleanup } = createApiTestFixtures(
 afterEach(cleanup);
 
 describe("CLI", () => {
-  test("directory JSON stdout validates the report only when it was sealed", async () => {
-    const scan = await copyCompletedScan(await temporaryDirectory());
-    const report = join(scan, "report.md");
-    const bytes = await readFile(join(scan, "findings.json"), "utf8");
-    const args = ["export", scan, "--export-format=json", "--output=-"];
-    const manifest = JSON.parse(
-      await readFile(join(scan, "scan-manifest.json"), "utf8"),
-    );
-    delete manifest.scan.sealedAt;
-    await rm(report);
-    await reseal(scan, manifest);
-    const accepted = createCliTest(main);
-    expect(await accepted.runCli(args, undefined)).toBe(0);
-    expect(accepted.stdout.text()).toBe(bytes);
+  test.each([
+    ["unlisted, absent report", 0],
+    ["sealed report", 0],
+    ["historical sealedAt", 0],
+    ["incomplete scan marked completed", 2],
+    ["missing sealed report", 2],
+    ["modified sealed report", 2],
+    ["missing coverage", 2],
+    ["modified findings", 2],
+    ["unindexed findings", 2],
+    ["invalid UTF-8 with a matching seal", 2],
+    ["invalid identity", 2],
+    ["unsealed manifest", 2],
+  ] as const)(
+    "CLI directory JSON stdout matches Python with %s",
+    async (scenario, status) => {
+      const directory = await copyCompletedScan(await temporaryDirectory());
+      const findingsPath = join(directory, "findings.json");
+      const reportPath = join(directory, "report.md");
+      const manifestPath = join(directory, "scan-manifest.json");
+      const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+      const { scan } = manifest;
+      const findings = JSON.parse(await readFile(findingsPath, "utf8"));
+      const finding = findings.findings[0];
+      finding.validation = { evidence_refs: [null, "historical 雪"] };
+      if (scenario === "invalid identity") finding.identity.anchor = "changed";
+      const bytes = Buffer.from(`\ufeff ${JSON.stringify(findings)}\r\n \t`);
+      if (scenario === "invalid UTF-8 with a matching seal")
+        bytes[bytes.indexOf("雪")] = 0xff;
+      await writeFile(findingsPath, bytes);
+      if (scenario !== "historical sealedAt") delete scan.sealedAt;
+      if (scenario === "unlisted, absent report") await rm(reportPath);
+      else
+        scan.artifacts.push({ path: "report.md", mediaType: "text/markdown" });
+      if (scenario === "unindexed findings")
+        scan.artifacts = scan.artifacts.filter(
+          (item: { path: string }) => item.path !== "findings.json",
+        );
+      if (scenario === "unsealed manifest") scan.artifacts = [];
+      if (scenario === "incomplete scan marked completed")
+        scan.complete = false;
+      await reseal(directory, manifest);
+      if (scenario === "missing sealed report") await rm(reportPath);
+      if (scenario === "modified sealed report")
+        await writeFile(reportPath, "Changed");
+      if (scenario === "missing coverage")
+        await rm(join(directory, "coverage.json"));
+      if (scenario === "modified findings")
+        await writeJson(findingsPath, findings);
 
-    await writeFile(report, "Report");
-    manifest.scan.artifacts.push({
-      path: "report.md",
-      mediaType: "text/markdown",
-    });
-    await reseal(scan, manifest);
-    await rm(report);
-    const rejected = createCliTest(main);
-    expect(await rejected.runCli(args, undefined)).toBe(2);
-    expect(rejected.stdout.text()).toBe("");
-  });
+      const expected = status === 0 ? bytes : Buffer.alloc(0);
+      const args = ["export", directory, "--export-format=json", "--output=-"];
+      const python = await resolvePluginPython();
+      for (const extra of [[], ["--python", python]]) {
+        const cli = createCliTest(main);
+        const code = await cli.runCli([...args, ...extra], undefined);
+        expect(code, cli.stderr.text()).toBe(status);
+        expect(Buffer.from(cli.stdout.text())).toEqual(expected);
+      }
+    },
+  );
 
   test("does not pass credentials or Python startup paths to the exporter", () => {
     expect(

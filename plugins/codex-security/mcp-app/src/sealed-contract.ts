@@ -118,11 +118,15 @@ export async function loadSealedContract(
     }
     const manifest = payloads[manifestFile] as ScanManifest;
     const { scan } = manifest;
-    if (exporting && isRecord(scan) && !scan.artifacts?.length)
+    if (
+      exporting &&
+      isRecord(scan) &&
+      (!Array.isArray(scan.artifacts) || scan.artifacts.length === 0)
+    )
       throw new ContractValidationError(
         "manifest.scan: JSON export requires a sealed scan",
       );
-    const hasCoverage = scan?.coverageRef !== undefined;
+    const hasCoverage = isRecord(scan) && scan["coverageRef"] !== undefined;
     const findingsBytes = await readDocument("findings.json");
     if (hasCoverage) await readDocument("coverage.json");
     throwIfAborted(options.signal);
