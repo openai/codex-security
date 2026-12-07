@@ -32,7 +32,7 @@ const search = partialSearch({
   tool: "trace_codex_security_code",
   scope: ["searched=lib/__init__.py", "C:\\sample\\trace`copy.ts"],
   startedAt,
-  details: [searchDetail],
+  details: [searchDetail, " quoted path "],
   evidenceReferences: ["receipt:lookup", "", "<span>`ref"],
 });
 
@@ -67,6 +67,7 @@ test("Markdown retains repository and stack searches separately from report limi
     .split(/^#{1,6} /mu)
     .find((s) => s.includes(stackDetail));
   expect(searches).toContain("`" + searchDetail + "`");
+  expect(searches).toContain("`  quoted path  `");
   expect(searches).toContain("`trace_codex_security_code`");
   expect(searches).toContain("`searched=lib/__init__.py`");
   expect(searches).toContain("``C:\\sample\\trace`copy.ts``");
