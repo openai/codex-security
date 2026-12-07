@@ -1,7 +1,7 @@
 import { build } from "esbuild";
 import { valid } from "semver";
-import { readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 
 const output = "dist/server/embedding-tokenizer";
 const bundle = await build({
@@ -13,6 +13,7 @@ const bundle = await build({
   sourcemap: true,
   sourcesContent: false,
   metafile: true,
+  write: false,
 });
 
 // Inventory the modules actually included. pnpm can nest multiple node_modules
@@ -46,6 +47,9 @@ if (required.size) {
     `Missing tokenizer bundle inputs: ${[...required].join(", ")}.`,
   );
 }
+await mkdir(dirname(output), { recursive: true });
+for (const file of bundle.outputFiles)
+  await writeFile(file.path, file.contents);
 await writeFile(
   output + ".cdx.json",
   JSON.stringify(
