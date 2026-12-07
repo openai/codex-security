@@ -235,6 +235,11 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     list_scans.add_argument(
         "--prefer-worktree", action="store_true", help="List scans from this checkout first."
     )
+    list_scans.add_argument(
+        "--newest-start-first",
+        action="store_true",
+        help="List the most recently started scans first.",
+    )
     list_scans.add_argument("--scan-root")
     list_scans.add_argument("--offset", type=non_negative_int, default=0)
     list_scans.add_argument("--limit", type=positive_int)

@@ -553,13 +553,19 @@ def list_scans(
     pagination = "LIMIT ? OFFSET ?" if paginated else ""
     if limit is not None:
         values.extend((limit + 1, args.offset))
+    activity_order = (
+        ""
+        if getattr(args, "newest_start_first", False)
+        else """
+            CASE WHEN scans.status = 'running' AND scans.canceled_at IS NULL THEN 0 ELSE 1 END,
+            MAX(julianday(upper(scans.updated_at)), julianday(upper(progress.updated_at))) DESC,
+        """
+    )
     rows = connection.execute(
         f"""
         {SCAN_SUMMARY_QUERY}
         {where}
-        ORDER BY {worktree_order}
-            CASE WHEN scans.status = 'running' AND scans.canceled_at IS NULL THEN 0 ELSE 1 END,
-            MAX(julianday(upper(scans.updated_at)), julianday(upper(progress.updated_at))) DESC,
+        ORDER BY {worktree_order} {activity_order}
             julianday(upper(scans.started_at)) DESC,
             scans.id
         {pagination}
