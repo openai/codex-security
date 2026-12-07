@@ -1,10 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-  historicalTime,
-  pythonUpgradeSnapshots,
-} from "./support/python-upgrade-snapshots.ts";
+import { historicalTime, pythonUpgrade } from "./support/python-upgrade.ts";
 import { applyMigrations, migrations } from "../src/workbench/migrations.ts";
 
 const legacy = `
@@ -34,17 +31,16 @@ test("Node migrations separate cached local vectors from legacy service vectors"
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
   for (const [version, seed] of seeds) {
-    applyMigrations(
-      db,
-      migrations.filter((m) => m.version <= version),
-    );
+    const selected = migrations.filter((item) => item.version <= version);
+    applyMigrations(db, selected);
     db.exec(seed);
   }
-  applyMigrations(db);
-  assert.deepEqual(db.prepare(query).all().map(Object.values), expected);
+  for (let pass = 0; pass < 2; pass++) {
+    applyMigrations(db);
+    assert.deepEqual(db.prepare(query).all().map(Object.values), expected);
+  }
 });
 
 test("Python migrations separate cached local vectors from legacy service vectors", () => {
-  const [rows] = pythonUpgradeSnapshots(seeds, query, 1);
-  assert.deepEqual(rows.map(Object.values), expected);
+  assert.deepEqual(pythonUpgrade(seeds, query).map(Object.values), expected);
 });
