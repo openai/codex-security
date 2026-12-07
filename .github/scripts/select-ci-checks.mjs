@@ -121,6 +121,7 @@ export function selectChecks(paths, options) {
       "container-validate": sourceBeyondSdkTests,
       mcp: plugin,
       "plugin-host": plugin,
+      "python-lock": plugin,
       "plugin-source": plugin,
       "workflow-quality": full || pythonTestsOnly,
       "action-ci": action,

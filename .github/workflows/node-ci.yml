@@ -339,7 +339,7 @@ jobs:
         run: node --experimental-strip-types --test plugins/codex-security/mcp-app/scripts/test_host_build.mts
 
   python-lock:
-    if: fromJSON(needs.classify-changes.outputs.required).plugin-source
+    if: fromJSON(needs.classify-changes.outputs.required).python-lock
     needs: classify-changes
     name: verify universal Python test lock
     runs-on: ubuntu-latest
@@ -485,6 +485,7 @@ jobs:
         compatibility,
         mcp,
         plugin-host,
+        python-lock,
         plugin-source,
         container-validate,
         workflow-quality,

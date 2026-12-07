@@ -12,7 +12,7 @@ const select = (paths, options = {}) =>
 
 const build = ["package", "compatibility"];
 const sdkJobs = [...build, "test", "windows-test"];
-const pluginJobs = ["mcp", "plugin-host", "plugin-source"];
+const pluginJobs = ["mcp", "plugin-host", "python-lock", "plugin-source"];
 const sourceJobs = [...sdkJobs, "container-validate", ...pluginJobs];
 const optionalJobs = [
   ...sourceJobs,
