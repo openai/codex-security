@@ -50,144 +50,109 @@ def archive(*entries):
     return gzip.compress(b"".join(entries) + bytes(1024))
 
 
-def inspect(data, version="1.0.0"):
-    return review.package(data, sri(data), "example", version)
+def inspect(data, version="1.0.0", name="example"):
+    return review.package(data, sri(data), name, version)
+
+
+def snapshot(files, **fields):
+    members = [record("package/" + path, data) for path, data in files.items()]
+    data = archive(manifest(**fields), *members)
+    return inspect(data, name=fields.get("name", "example"))
 
 
 class CapabilityReviewTests(unittest.TestCase):
     def test_directory_bin_adds_commands_for_existing_archive_members(self):
-        members = [
-            record("package/bin/runner"),
-            record("package/bin/tools/nested"),
-            record("package/bin/.hidden"),
-            record("package/bin/tools/.hidden/private"),
-            record("package/bin-other/unrelated"),
-        ]
-        old = inspect(archive(manifest(), *members))
-        new = inspect(archive(manifest(directories={"bin": "./bin"}), *members))
-        report = review.compare(old, new)
+        files = {
+            "bin/tool": b"",
+            "bin/tools/nested": b"",
+            "bin/.hidden": b"",
+            "bin/tools/.hidden/private": b"",
+            "bin-other/outside": b"",
+        }
+        dirs = {"bin": "./bin"}
+        report = review.compare(snapshot(files), snapshot(files, directories=dirs))
+        self.assertEqual(report["new_executable_members"], [])
         self.assertEqual(
             report["manifest_changes"]["bin"],
             {
-                "runner": {"old": None, "new": "bin/runner"},
+                "tool": {"old": None, "new": "bin/tool"},
                 "tools": {"old": None, "new": "bin/tools"},
                 "nested": {"old": None, "new": "bin/tools/nested"},
             },
         )
-        self.assertEqual(report["new_executable_members"], [])
         with self.assertRaisesRegex(ValueError, "Ambiguous npm command"):
-            inspect(
-                archive(
-                    manifest(directories={"bin": "bin"}),
-                    *members,
-                    record("package/bin/nested"),
-                )
-            )
+            snapshot({**files, "bin/nested": b""}, directories=dirs)
 
     def test_normalizes_scoped_string_array_and_map_bins(self):
+        fields = {"name": "@scope/example", "directories": {"bin": "other"}}
+        files = {"bin/example": b"", "other/fallback": b""}
+        explicit = {"example": "bin/example"}
         for declaration in (
             "./bin/example",
             ["bin/example"],
             [r"bin\example"],
-            {"example": "bin/example"},
+            explicit,
         ):
-            data = archive(
-                manifest(
-                    name="@scope/example", bin=declaration, directories={"bin": "other"}
-                ),
-                record("package/other/fallback"),
-                record("package/bin/example"),
-            )
-            snapshot = review.package(data, sri(data), "@scope/example", "1.0.0")
-            self.assertEqual(
-                review.manifest_capabilities(snapshot)["bin"],
-                {"example": "bin/example"},
-            )
+            result = snapshot(files, bin=declaration, **fields)["capabilities"]
+            self.assertEqual(result["bin"], explicit)
+            self.assertEqual(result["binDirectory"], {})
 
     def test_normalizes_empty_bins_before_expanding_directory(self):
-        member = record("package/bin/tool")
-        fields = {"directories": {"bin": "bin"}}
-        absent = inspect(archive(manifest(), member))
-        implicit = inspect(archive(manifest(**fields), member))
+        files = {"bin/tool": b""}
+        dirs = {"bin": "bin"}
+        implicit = snapshot(files, directories=dirs)
         for declaration in ({}, [], {"tool": ""}, ["."], ["tools/."], ["tools/sub/.."]):
-            with self.subTest(declaration=declaration):
-                conditional = inspect(
-                    archive(manifest(bin=declaration, **fields), member)
-                )
-                added = review.compare(absent, conditional)["manifest_changes"]
-                self.assertEqual(
-                    added["bin"], {"tool": {"old": None, "new": "bin/tool"}}
-                )
-                changed = review.compare(conditional, implicit)["manifest_changes"]
-                self.assertEqual(
-                    changed["binDirectory"]["requiresEmptyBinRemoval"],
-                    {"old": True, "new": False},
-                )
+            conditional = snapshot(files, bin=declaration, directories=dirs)
+            self.assertEqual(conditional["capabilities"]["bin"], {"tool": "bin/tool"})
+            changed = review.compare(conditional, implicit)["manifest_changes"]
+            self.assertEqual(
+                changed["binDirectory"]["requiresEmptyBinRemoval"],
+                {"old": True, "new": False},
+            )
 
     def test_universal_mach_o_headers(self):
-        old = inspect(archive(manifest()))
-        for order in (">", "<"):
-            for wide in (False, True):
-                with self.subTest(order=order, wide=wide):
-                    magic = 0xCAFEBABF if wide else 0xCAFEBABE
-                    table = struct.pack(order + "II", magic, 2)
-                    arch = order + ("IIQQI4x" if wide else "IIIII")
-                    # A PowerPC archive precedes the x86_64 Mach-O slice.
-                    table += struct.pack(arch, 18, 0, 80, 8, 3)
-                    table += struct.pack(arch, 0x1000007, 3, 88, 32, 3)
-                    prefix = table.ljust(80, b"\0") + b"!<arch>\n"
-                    content = prefix + b"\xcf\xfa\xed\xfe" + bytes(28)
-                    new = inspect(
-                        archive(
-                            manifest(),
-                            record("package/tool", content),
-                            record("package/partial", content[:-1]),
-                            record("package/truncated", table[:10]),
-                            record("package/wrong-slice", prefix + bytes(32)),
-                            record(
-                                "package/Example.class",
-                                b"\xca\xfe\xba\xbe\0\0\0\x3d" + bytes(2048),
-                            ),
-                        )
-                    )
-                    self.assertEqual(
-                        review.compare(old, new)["new_native_or_wasm"], ["tool"]
-                    )
+        for magic, arch in ((0xCAFEBABE, "IIIII"), (0xCAFEBABF, "IIQQI4x")):
+            for order in (">", "<"):
+                table = struct.pack(order + "II", magic, 2)
+                # A PowerPC archive precedes the x86_64 Mach-O slice.
+                table += struct.pack(order + arch, 18, 0, 80, 8, 3)
+                table += struct.pack(order + arch, 0x1000007, 3, 88, 32, 3)
+                prefix = table.ljust(80, b"\0") + b"!<arch>\n"
+                binary = prefix + b"\xcf\xfa\xed\xfe" + bytes(28)
+                files = {
+                    "tool": binary,
+                    "partial": binary[:-1],
+                    "truncated": table[:10],
+                    "wrong-slice": prefix + bytes(32),
+                    "Example.class": b"\xca\xfe\xba\xbe\0\0\0\x3d" + bytes(2048),
+                }
+                self.assertEqual(snapshot(files)["native"], {"tool"})
 
     def test_extensionless_node_commands_and_native_headers(self):
-        records = [
-            record("package/bin/js", b"#!/usr/bin/env node\r\nprocess.env.SETTING"),
-            record(
-                "package/bin/js-args", b"#!/usr/bin/env -S node --debug\nfetch(url)"
-            ),
-            record("package/bin/js-path", b"#!/usr/bin/node\nrequire('fs')"),
-            record("package/bin/bash", b"#!/bin/sh\n# process.env.EXAMPLE"),
-            record("package/bin/elf", b"\x7fELF"),
-            record("package/bin/macho", b"\xcf\xfa\xed\xfe"),
-            record("package/bin/wasm", b"\0asm"),
-            record("package/bin/pe", b"MZ" + bytes(58) + b"\x40\0\0\0PE\0\0"),
-            record("package/readme", b"MZ" + bytes(70)),
+        native = {
+            "elf": b"\x7fELF",
+            "macho": b"\xcf\xfa\xed\xfe",
+            "wasm": b"\0asm",
+            "pe": b"MZ" + bytes(58) + b"\x40\0\0\0PE\0\0",
+        }
+        scripts = {
+            "environment": b"#!/usr/bin/env node\r\nprocess.env.SETTING",
+            "network": b"#!/usr/bin/env -S node --debug\nfetch(url)",
+            "filesystem": b"#!/usr/bin/node\nrequire('fs')",
+        }
+        other = {
+            "shell": b"#!/bin/sh\n# process.env.EXAMPLE",
+            "text": b"MZ" + bytes(70),
+        }
+        report = review.compare(snapshot({}), snapshot(native | scripts | other))
+        self.assertEqual(report["new_native_or_wasm"], sorted(native))
+        signals = [
+            (s["file"], s["category"], s["line"]) for s in report["new_static_signals"]
         ]
-        report = review.compare(
-            inspect(archive(manifest())), inspect(archive(manifest(), *records))
-        )
-        self.assertEqual(
-            report["new_native_or_wasm"], ["bin/elf", "bin/macho", "bin/pe", "bin/wasm"]
-        )
-        self.assertEqual(
-            {
-                (item["file"], item["category"], item["line"])
-                for item in report["new_static_signals"]
-            },
-            {
-                ("bin/js", "environment", 2),
-                ("bin/js-args", "network", 2),
-                ("bin/js-path", "filesystem", 2),
-            },
-        )
+        self.assertEqual(signals, [(name, name, 2) for name in sorted(scripts)])
 
     def test_reports_effective_native_install_hook(self):
-        old = inspect(archive(manifest()))
+        old = snapshot({})
         for filename, fields, expected in (
             ("binding.gyp", {}, "node-gyp rebuild"),
             ("nested/binding.gyp", {}, None),
@@ -196,9 +161,7 @@ class CapabilityReviewTests(unittest.TestCase):
             ("binding.gyp", {"scripts": {"install": "custom"}}, "custom"),
         ):
             with self.subTest(filename=filename, fields=fields):
-                new = inspect(
-                    archive(manifest(**fields), record(f"package/{filename}"))
-                )
+                new = snapshot({filename: b""}, **fields)
                 hooks = review.compare(old, new)["manifest_changes"].get(
                     "lifecycle", {}
                 )

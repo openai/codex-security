@@ -15,6 +15,7 @@ import tarfile
 import unicodedata
 import urllib.request
 import zlib
+from collections.abc import Iterable
 from http.client import HTTPException
 from pathlib import PurePosixPath
 from urllib.parse import quote
@@ -261,8 +262,7 @@ def package(data: bytes, expected: str, expected_name: str, version: str) -> dic
     manifest = None
     executable: set[str] = set()
     native: set[str] = set()
-    paths: dict[str, bool] = {}
-    names: list[str] = []
+    paths: dict[str, str] = {}
     digests: dict[str, str] = {}
     root = None
     for member, contents in archive_members(data):
@@ -274,8 +274,7 @@ def package(data: bytes, expected: str, expected_name: str, version: str) -> dic
         alias = unicodedata.normalize("NFD", relative).casefold()
         if alias in paths:
             raise ValueError("Archive contains duplicate or aliased member paths")
-        paths[alias] = member.isdir()
-        names.append(relative)
+        paths[alias] = relative
         if member.isdir():
             continue
         if member.mode & 0o111:
@@ -295,7 +294,7 @@ def package(data: bytes, expected: str, expected_name: str, version: str) -> dic
     for path in paths:
         while "/" in path:
             path = path.rsplit("/", 1)[0]
-            if paths.get(path) is False:
+            if paths.get(path) in digests:
                 raise ValueError("Archive uses a file as a directory")
     if (
         not isinstance(manifest, dict)
@@ -305,8 +304,9 @@ def package(data: bytes, expected: str, expected_name: str, version: str) -> dic
         raise ValueError("Archive manifest does not match requested package identity")
     signals, categories = source_indicators(sources)
     return {
-        "manifest": manifest,
-        **command_capabilities(manifest, names),
+        "name": expected_name,
+        "version": version,
+        "capabilities": manifest_capabilities(manifest, paths.values(), digests),
         "signals": signals,
         "digests": digests,
         "native": native,
@@ -379,10 +379,8 @@ def bin_path(path: str) -> str:
     return posixpath.normpath("/" + path).lstrip("/")
 
 
-def directory_commands(directory: str, members: list[str]):
-    prefix = bin_path(directory)
-    if prefix:
-        prefix += "/"
+def directory_commands(directory: str, members: Iterable[str]):
+    prefix = posixpath.join(bin_path(directory), "")
     # npm expands directories.bin with glob("**"), including implicit folders.
     for path in members:
         if not path.startswith(prefix):
@@ -429,8 +427,8 @@ def array_commands(entries: list[str]) -> dict:
     return posix
 
 
-def command_capabilities(manifest: dict, members: list[str]) -> dict:
-    bins = manifest.get("bin", {})
+def command_capabilities(manifest: dict, members: Iterable[str]) -> dict:
+    bins = manifest.get("bin", "")
     if isinstance(bins, str):
         commands = normalized_commands([(manifest["name"], bins)])
     elif isinstance(bins, list) and len(bins) <= MAX_CAPABILITY_ENTRIES:
@@ -445,13 +443,12 @@ def command_capabilities(manifest: dict, members: list[str]) -> dict:
         # Surface declaration changes even if the expanded targets stay equal.
         fallback = {
             "directory": directories["bin"],
-            "requiresEmptyBinRemoval": "bin" in manifest and bins != "",
+            "requiresEmptyBinRemoval": bins != "",
         }
-    return {"commands": commands, "binDirectory": fallback}
+    return {"bin": commands, "binDirectory": fallback}
 
 
-def manifest_capabilities(snapshot: dict) -> dict:
-    manifest = snapshot["manifest"]
+def manifest_capabilities(manifest: dict, members: Iterable[str], files: dict) -> dict:
     scripts = manifest.get("scripts", {})
     if not isinstance(scripts, dict) or len(scripts) > MAX_CAPABILITY_ENTRIES:
         raise ValueError("Malformed or oversized manifest scripts")
@@ -459,7 +456,7 @@ def manifest_capabilities(snapshot: dict) -> dict:
         {key: scripts[key] for key in LIFECYCLE if key in scripts}
     )
     if (
-        "binding.gyp" in snapshot["digests"]
+        "binding.gyp" in files
         and manifest.get("gypfile") is not False
         and not scripts.get("preinstall")
         and not scripts.get("install")
@@ -476,8 +473,7 @@ def manifest_capabilities(snapshot: dict) -> dict:
             raise ValueError("Malformed or oversized platform constraint")
     return {
         "lifecycle": lifecycle,
-        "bin": snapshot["commands"],
-        "binDirectory": snapshot["binDirectory"],
+        **command_capabilities(manifest, members),
         "optionalDependencies": capability_map(
             manifest.get("optionalDependencies", {})
         ),
@@ -486,10 +482,9 @@ def manifest_capabilities(snapshot: dict) -> dict:
 
 
 def compare(old: dict, new: dict) -> dict:
-    a, b = old["manifest"], new["manifest"]
-    if a["name"] != b["name"]:
+    if old["name"] != new["name"]:
         raise ValueError("Package identity changed")
-    old_caps, new_caps = manifest_capabilities(old), manifest_capabilities(new)
+    old_caps, new_caps = old["capabilities"], new["capabilities"]
 
     def added_signals(before, after):
         return [after[k] for k in sorted(after.keys() - before.keys())]
@@ -510,9 +505,9 @@ def compare(old: dict, new: dict) -> dict:
         if old["digests"].get(name) != new["digests"].get(name)
     ]
     return {
-        "package": a["name"],
-        "old_version": a.get("version"),
-        "new_version": b.get("version"),
+        "package": old["name"],
+        "old_version": old["version"],
+        "new_version": new["version"],
         "manifest_changes": {
             key: changed_map(old_caps[key], new_caps[key])
             for key in old_caps
