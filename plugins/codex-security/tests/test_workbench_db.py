@@ -1944,19 +1944,22 @@ def test_patch_preview_keeps_displaying_malformed_hunk_counts(tmp_path, workbenc
 
 
 @pytest.mark.cross_platform
-def test_patch_preview_counts_each_commit_in_a_format_patch_series(tmp_path, workbench_api):
+@pytest.mark.parametrize("binary", ["--binary", "--no-binary"])
+def test_patch_preview_counts_each_commit_in_a_format_patch_series(tmp_path, workbench_api, binary):
     repo = tmp_path / "repo"
     initialize_git_repository(repo)
     for name in ("one", "two"):
         (repo / name).write_text("added\n")
-        git_in(repo, "add", name)
+        (repo / "image").write_bytes(b"\0" + name.encode())
+        git_in(repo, "add", name, "image")
         git_in(repo, "commit", "-qm", name)
     patch = subprocess.check_output(
-        ["git", "format-patch", "--stdout", "--no-signature", "-2"], cwd=repo
+        ["git", "format-patch", "--stdout", "--no-signature", binary, "-2"], cwd=repo
     )
-    workbench_api["remediation_state"].require_valid_patch(repo, patch)
+    if binary == "--binary":
+        workbench_api["remediation_state"].require_valid_patch(repo, patch)
     _, stats = saved_patch_preview(workbench_api, tmp_path, patch)
-    assert stats == {"fileCount": 2, "additions": 2, "deletions": 0, "previewTruncated": False}
+    assert stats == {"fileCount": 4, "additions": 2, "deletions": 0, "previewTruncated": False}
 
 
 @pytest.mark.cross_platform

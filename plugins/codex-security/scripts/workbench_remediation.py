@@ -285,6 +285,7 @@ _GIT_FILE_METADATA = (
 # These metadata changes count as files even without a text hunk.
 _STANDALONE_GIT_CHANGE = re.compile(
     rb"new mode |new file mode |deleted file mode |rename to |copy to |GIT binary patch"
+    rb"|(?:Binary files|Files) .* differ$"
 )
 _HUNK_HEADER = re.compile(rb"@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@")
 _QUOTED_GIT_PATH = rb'"((?:[^"\\]|\\(?:[abfnrtv"\\]|[0-3][0-7]{2}))*)"'
