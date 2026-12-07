@@ -3,6 +3,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ContinuumValidationProvider } from "../src/continuum-validation-provider.js";
 import { ScanResult } from "../src/index.js";
+import { resolveProjectConfig } from "../src/project-config.js";
 import type {
   ValidationItemRecord,
   ValidationProviderAssessment,
@@ -61,6 +62,16 @@ function scanResult(scanDir: string) {
   }
   return result;
 }
+
+test("project settings preserve the configured Continuum AWS profile", () => {
+  const profile = "synthetic-profile";
+  const validation = {
+    provider: "continuum",
+    continuum: { environment_id: "environment-1", aws_profile: profile },
+  };
+  const { options } = resolveProjectConfig({ scan: { validation } });
+  expect(options.validationProvider?.continuum?.aws_profile).toBe(profile);
+});
 
 test("saved validation rejects a stopped scan and limits retry guidance to the pending occurrence", async () => {
   await using dir = await scopedTemporaryDirectory("saved-validation-");

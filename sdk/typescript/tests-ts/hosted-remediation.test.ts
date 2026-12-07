@@ -173,10 +173,13 @@ test("static verification keeps the CLI verdict and rejects contradictory well-f
   expect((await verify("fixed", [{ status: "not_run" }])).verification).toEqual(
     verificationResult,
   );
-  for (const status of ["failed", "not_run"]) {
+  for (const contradictoryCheck of [
+    { ...check, command: "bun test tests/authorization.test.ts" },
+    { ...check, status: "not_run" },
+  ]) {
     const result = await verify("fixed", [
       { ...check, status: "passed" },
-      { ...check, status },
+      contradictoryCheck,
     ]);
     expect(result).toMatchObject({
       status: "failed",
