@@ -28,14 +28,14 @@ for (const path of await readdir(schemas, { recursive: true })) {
   if (!path.endsWith(".schema.json")) continue;
   const schema = await readJson(schemas, path);
   assert.ok(schema && typeof schema === "object", path);
-  assert.equal(
-    validateSchema(schema),
-    true,
-    `${path}: ${ajv.errorsText(validateSchema.errors)}`,
-  );
+  accepts(validateSchema, schema, path);
   ajv.addSchema(schema, path);
   if (schema.$schema && schema.$schema !== draft2020)
     ajv.validateSchema(schema, true);
+}
+
+function accepts(validate: ValidateFunction, data: unknown, path?: string) {
+  assert.ok(validate(data), ajv.errorsText(validate.errors, { dataVar: path }));
 }
 
 function rejects(validate: ValidateFunction, data: unknown, reason: string) {
@@ -51,7 +51,7 @@ async function contract(name: string, directory = current) {
   const validate = ajv.getSchema(`${name}.schema.json`)!;
   const { schema } = validate;
   assert.ok(typeof schema === "object");
-  assert.equal(validate(example), true, JSON.stringify(validate.errors));
+  accepts(validate, example, join(directory, path));
   return { schema, example, validate, path, sha256: hash("sha256", contents) };
 }
 
@@ -70,30 +70,25 @@ const findingSchema = {
 const validateFinding = ajv.compile(findingSchema);
 const finding = findings.example.findings[0];
 const refs = { evidence_refs: ["legacy evidence"] };
-assert.ok(
-  validateFinding({
-    ...finding,
-    title: " ",
-    locations: [
-      { path: "../legacy.ts", startLine: Number.MAX_SAFE_INTEGER + 1 },
-    ],
-    rootCause: "",
-    root_cause: null,
-    validation: { status: null, evidence: [" "], ...refs },
-    code_evidence: [{ id: "legacy", code: "example()" }],
-    attackPath: {
-      dataFlow: refs,
-      data_flow: refs,
-      dataflow: { ...refs, extra: true },
-      reachability: refs,
-      impact: { why: " " },
-      ...refs,
-    },
-    provenance: { source: " ", sourceFindingIds: [1, 1] },
-  }),
-  JSON.stringify(validateFinding.errors),
-);
-assert.ok(validateFinding({ ...finding, code_evidence: null }));
+accepts(validateFinding, {
+  ...finding,
+  title: " ",
+  locations: [{ path: "../legacy.ts", startLine: Number.MAX_SAFE_INTEGER + 1 }],
+  rootCause: "",
+  root_cause: null,
+  validation: { status: null, evidence: [" "], ...refs },
+  code_evidence: [{ id: "legacy", code: "example()" }],
+  attackPath: {
+    dataFlow: refs,
+    data_flow: refs,
+    dataflow: { ...refs, extra: true },
+    reachability: refs,
+    impact: { why: " " },
+    ...refs,
+  },
+  provenance: { source: " ", sourceFindingIds: [1, 1] },
+});
+accepts(validateFinding, { ...finding, code_evidence: null });
 
 // Reused nested union branches must keep their constraints and error paths.
 assert.equal(
@@ -123,7 +118,7 @@ for (const [field, valid, invalid] of [
     ...findingSchema.properties[field],
     $defs: findingSchema.$defs,
   });
-  assert.ok(validate(valid));
+  accepts(validate, valid);
   assert.equal(validate(invalid), false);
 }
 
@@ -147,7 +142,7 @@ for (const [example, reports] of [
     if (kind === "git_revision") document.scan.target.revision = "";
     else
       document.scan.target.snapshotDigest = `codex-security-snapshot/v1:sha256:${"a".repeat(64)}`;
-    assert.equal(manifest.validate(document), true);
+    accepts(manifest.validate, document);
   }
 
   assert.equal(example.scan.findingsRef, reports[0].path);
@@ -178,7 +173,7 @@ const coverageInZod = z.fromJSONSchema(
 const deferred = [{ id: "task", reason: "Review remains." }];
 const surfaces = [reviewSurface("surface", "Source", "needs_follow_up")];
 for (const fields of [{ deferred }, { surfaces }, { deferred, surfaces }]) {
-  assert.equal(coverage.validate({ ...coverage.example, ...fields }), true);
+  accepts(coverage.validate, { ...coverage.example, ...fields });
 }
 
 for (const [path, valid] of [
@@ -243,14 +238,14 @@ test("manifest checks the timestamp, snapshot version, remote and artifact paths
 test("portfolio and writeup paths stay in the corresponding artifact folders", () => {
   const document = structuredClone(legacyManifest);
   document.scan.hardening = { portfolioPath: "hardening/hardening.md" };
-  assert.equal(manifest.validate(document), true);
+  accepts(manifest.validate, document);
   document.scan.hardening.portfolioPath = "../hardening.md";
   rejects(manifest.validate, document, "const");
 
   const writeup = { reportPath: "findings/example/example.md" };
   const report = structuredClone(legacyFindings.example);
   report.findings[0].writeup = writeup;
-  assert.equal(findings.validate(report), true);
+  accepts(findings.validate, report);
   writeup.reportPath = "../outside.md";
   rejects(findings.validate, report, "pattern");
 });
@@ -279,7 +274,7 @@ test("drafts require the review state and all core finding fields", () => {
       deferred: [],
     },
   });
-  assert.ok(validateDraft(draft), ajv.errorsText(validateDraft.errors));
+  accepts(validateDraft, draft);
   const { reviewState, ...withoutReview } = draft;
   rejects(validateDraft, withoutReview, "reviewState");
   for (const field of ["surfaces", "explicitExclusions", "deferred"] as const) {
@@ -313,7 +308,7 @@ test("draft and persisted code evidence require code, explanation and a nonempty
   ] as const) {
     const document = structuredClone(original);
     document.findings[0].codeEvidence = [entry];
-    assert.equal(validate(document), true, ajv.errorsText(validate.errors));
+    accepts(validate, document);
     document.findings[0].codeEvidence = [{ ...withoutCode, snippet: code }];
     rejects(validate, document, "code");
     document.findings[0].codeEvidence = [withoutExplanation];
