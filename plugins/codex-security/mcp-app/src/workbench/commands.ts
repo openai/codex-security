@@ -1,7 +1,6 @@
 import { parseJson } from "../helpers/json";
 import { openWorkbenchDatabase, workbenchDatabasePath } from "./database";
 import { localDedupe, type LocalDedupeRequest } from "./local-dedupe";
-import { readScanProgress } from "./scan-progress";
 import {
   listStoredFindings,
   storeFindings,
@@ -41,10 +40,6 @@ export async function workbenchCommand(
     payload: unknown;
   };
   const { stateDirectory, payload } = request;
-  if (command === "get-scan") {
-    if (!scanId) throw new Error("get-scan requires --scan-id.");
-    return readScanProgress(workbenchDatabasePath(stateDirectory), scanId);
-  }
   if (command === "read-severity-classification") {
     const selectedScanId = scanId ?? (payload as { scanId?: unknown })?.scanId;
     if (typeof selectedScanId !== "string")

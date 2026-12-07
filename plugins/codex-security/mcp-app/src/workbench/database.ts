@@ -10,8 +10,11 @@ import { dirname, isAbsolute, join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { sqliteFilename } from "../windows-path";
 import { setTimeout } from "node:timers/promises";
+import { workbenchDatabasePath } from "./database-reader";
 import { applyMigrations } from "./migrations";
 import { decodePosixBytes, encodePosixPath } from "../helpers/posix-path";
+
+export { workbenchDatabasePath } from "./database-reader";
 
 export function requireSqliteText(
   values: readonly (string | null | undefined)[],
@@ -48,21 +51,6 @@ function createStateDirectory(path: string): void {
   }
 }
 
-export function withReadOnlyDatabase<T>(
-  databasePath: string,
-  read: (database: DatabaseSync) => T,
-): T {
-  const database = new DatabaseSync(sqliteFilename(databasePath), {
-    readOnly: true,
-  });
-  try {
-    database.exec("PRAGMA busy_timeout = 5000");
-    return read(database);
-  } finally {
-    database.close();
-  }
-}
-
 export async function openWorkbenchDatabase(
   databasePath: string,
   { deferred = false }: { deferred?: boolean } = {},
@@ -92,19 +80,6 @@ export async function openWorkbenchDatabase(
       error.message += `\nWorkbench database: ${databasePath}. Ensure the state directory and SQLite journal files are writable, or set CODEX_SECURITY_STATE_DIR to a writable directory outside the scanned repository.`;
     throw error;
   }
-}
-
-export function workbenchDatabasePath(state: string): string {
-  if (
-    typeof state !== "string" ||
-    !isAbsolute(state) ||
-    !state.isWellFormed()
-  ) {
-    throw new Error(
-      "database-info requires an absolute Unicode state-directory string.",
-    );
-  }
-  return `${state}${sep}workbench.sqlite3`;
 }
 
 export async function databaseInfo(

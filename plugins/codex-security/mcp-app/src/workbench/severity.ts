@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { parseJson, stringifyJson } from "../helpers/json";
-import { requireSqliteText, withReadOnlyDatabase } from "./database";
+import { requireSqliteText } from "./database";
+import { withReadOnlyDatabase } from "./database-reader";
 import { findingTable, type Finding } from "./findings";
 import { transaction } from "./transaction";
 

@@ -16,6 +16,7 @@
     "mcp/helpers.mjs.br",
     "mcp/package.json",
     "mcp/permission-profile-preflight.mjs",
+    "mcp/scan-progress.mjs",
     "mcp/server.mjs",
     "mcp/server.mjs.br",
     "mcp/session-decompression.mjs",

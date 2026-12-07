@@ -1166,10 +1166,13 @@ export async function runWorkbench(
       : undefined;
     // Validate one JSON document before framing its unchanged source as payload.
     if (bundledHelper && input !== undefined) JSON.parse(input);
+    const nodeArgs = progressPoll
+      ? [join(options.pluginRoot, "mcp", "scan-progress.mjs"), args[2]!]
+      : [join(options.pluginRoot, "mcp", "helpers.mjs"), ...arguments_];
     const result = await runCodexCommand(
       { command },
       native
-        ? [join(options.pluginRoot, "mcp", "helpers.mjs"), ...arguments_]
+        ? nodeArgs
         : [
             "-I",
             "-X",

@@ -69,9 +69,15 @@ export async function buildMcpApp({ output }) {
   await writeRuntime("helpers", "helpers-main.ts");
   await build({
     bundle: true,
-    entryPoints: [join(root, "src/session-decompression.ts")],
+    entryPoints: [
+      join(root, "src/session-decompression.ts"),
+      join(root, "src/deep-scan/permission-profile-preflight.ts"),
+      join(root, "src/workbench/scan-progress.ts"),
+    ],
+    entryNames: "[name]",
     format: "esm",
-    outfile: join(mcpDir, "session-decompression.mjs"),
+    outdir: mcpDir,
+    outExtension: { ".js": ".mjs" },
     platform: "node",
     target: "node20",
   });
@@ -79,14 +85,6 @@ export async function buildMcpApp({ output }) {
     join(root, "node_modules/fzstd/LICENSE"),
     join(mcpDir, "fzstd-LICENSE.txt"),
   );
-  await build({
-    bundle: true,
-    entryPoints: [join(root, "src/deep-scan/permission-profile-preflight.ts")],
-    format: "esm",
-    outfile: join(mcpDir, "permission-profile-preflight.mjs"),
-    platform: "node",
-    target: "node20",
-  });
 
   async function writeRuntime(name, entryPoint) {
     const bundle = join(mcpDir, name + ".bundle.cjs");
