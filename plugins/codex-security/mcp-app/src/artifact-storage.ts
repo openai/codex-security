@@ -15,6 +15,7 @@ import reservedArtifactPaths from "../../scripts/reserved_artifact_paths.json";
 import { requireArtifactRoot, type ArtifactContext } from "./artifact-io.js";
 import type { RunArtifactWorkbench } from "./artifact-context.js";
 import { handoffClaimTokenSchema } from "./server/handoff-tools.js";
+import { normalizePath } from "./helpers/helper-files.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 
@@ -48,13 +49,14 @@ export async function standaloneArtifactContext(
   scanRoot: string,
   storage: ArtifactLocation["storage"],
 ): Promise<ArtifactContext> {
-  let repoRoot = usesLoadedWorkbench()
-    ? await requireArtifactRoot(targetPath, "Standalone target").catch(
-        () => undefined,
-      )
-    : undefined;
-  // Only skip workbench path expansion and resolution for an already canonical directory.
-  if (repoRoot !== targetPath) {
+  // Drop "." and empty segments while keeping link-sensitive ".." for the workbench.
+  let repoRoot = normalizePath(targetPath);
+  if (
+    !usesLoadedWorkbench() ||
+    (await requireArtifactRoot(repoRoot, "Standalone target").catch(
+      () => null,
+    )) !== repoRoot
+  ) {
     const target = await runWorkbench(
       workbenchArgs("inspect-target", { targetPath }),
     );

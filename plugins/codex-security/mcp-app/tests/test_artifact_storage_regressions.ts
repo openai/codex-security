@@ -73,6 +73,22 @@ test("a separately selected workbench resolves canonical standalone targets", as
     const context = await selected(root, redirect, false, root, "temporary");
     assert.equal(context.repoRoot, alternate);
   }
+  const alias = path.join(alternate, "selected");
+  await fs.symlink(path.dirname(root), alias, "junction");
+  const { standaloneArtifactContext: selected } = await importStorage(alias);
+  const inspect = () => selected(root, redirect, false, root, "temporary");
+  assert.equal((await inspect()).repoRoot, root);
+  await fs.unlink(alias);
+  await fs.symlink(root, alias, "junction");
+  assert.equal((await inspect()).repoRoot, alternate);
+  const throughParent = await standaloneArtifactContext(
+    child + path.sep + "..",
+    async () => ({ targetPath: path.dirname(root) }),
+    false,
+    root,
+    "temporary",
+  );
+  assert.equal(throughParent.repoRoot, path.dirname(root));
 });
 
 test("a repository can store persistent artifacts in a sibling, including one sharing its name prefix", async (t) => {
@@ -85,6 +101,8 @@ test("a repository can store persistent artifacts in a sibling, including one sh
     standaloneArtifactContext(target, noWorkbench, true, scanRoot, storage);
   const sibling = repo + "-scans";
   const result = await context(repo, sibling);
+  for (const spelling of [repo + path.sep, repo + path.sep + "." + path.sep])
+    assert.deepEqual(await context(spelling, sibling), result);
   assert.equal(path.dirname(path.dirname(result.root)), sibling);
   const filesystemRoot = path.parse(repo).root;
   const nested = path.join(repo, "scans");
