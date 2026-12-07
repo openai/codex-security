@@ -163,7 +163,7 @@ describe("TypeScript package skeleton", () => {
     expect(
       job.steps!.find(({ uses }) => uses === "./.github/actions/setup-tools"),
     ).toMatchObject({
-      if: "matrix.os == 'ubuntu-latest' && matrix.python == '3.12'",
+      if: "matrix.os == 'ubuntu-latest'",
       with: { compile: true },
     });
   });

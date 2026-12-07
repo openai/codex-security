@@ -350,7 +350,7 @@ jobs:
     steps:
       - *checkout-repository
       - name: Install plugin dependencies and compile source checks
-        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        if: matrix.os == 'ubuntu-latest'
         uses: ./.github/actions/setup-tools
         with:
           compile: true
