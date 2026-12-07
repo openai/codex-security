@@ -123,11 +123,15 @@ const tooLarge = new Error(
   "Codex ran out of room in the model's context window.",
 );
 const unavailable = new Error("comparison unavailable");
+function rejectUnexpected(error: unknown) {
+  if (error !== tooLarge && error !== unavailable) throw error;
+}
 
 async function merge(
   result: ScanUnion,
   workers: Record<string, Finding[]>,
   model: Model = {},
+  onError = rejectUnexpected,
 ): Promise<number[]> {
   const inputs = Object.entries(workers).map(([id, findings]) => ({
     id,
@@ -142,15 +146,7 @@ async function merge(
       },
     },
   }));
-  return mergeBatch(
-    result,
-    inputs,
-    "/tmp",
-    compare(model),
-    (error: unknown) => {
-      if (error !== tooLarge && error !== unavailable) throw error;
-    },
-  );
+  return mergeBatch(result, inputs, "/tmp", compare(model), onError);
 }
 
 test("the next batch sees committed root locations, and reordered copies of a merged source saturate without another model call", async () => {
@@ -680,6 +676,139 @@ test("a report too large for even pairwise comparison cannot block later merges"
     [read.title, alias.title],
   ]);
   assert.match(result.scope?.limitations?.join(" ") ?? "", /context window/);
+});
+
+test("pairwise grades must agree on every member before forming a repair group", async () => {
+  const result = empty();
+  const errors: unknown[] = [];
+  const limit = Object.assign(new Error("Input too large"), {
+    code: "context_length_exceeded",
+  });
+  await merge(
+    result,
+    { worker: [read, alias, broad] },
+    {
+      grade(rows) {
+        if (rows.length > 2) throw limit;
+        return rows.some((row) => row.title === read.title)
+          ? all(rows)
+          : assignments([0], [1])(rows);
+      },
+      review: () => [],
+    },
+    (error) => errors.push(error),
+  );
+  assert.deepEqual(errors, [limit]);
+  assert.deepEqual(sourceTitles(result), [
+    [read.title, alias.title],
+    [broad.title],
+  ]);
+});
+
+const separateSite = (row: Finding, index: number) => ({
+  ...row,
+  ruleId: `fixture.rule-${index}`,
+  identity: { anchor: `site-${index}` },
+});
+for (const [caseName, gradePair, findings] of [
+  ["overlapping", assignments([0, 1], [0]), [read, alias, broad]],
+  ["uncertain", uncertain, [read, alias, broad]],
+  ["equal at distinct sites", all, [read, alias, broad].map(separateSite)],
+] as const) {
+  test(`${caseName} repair assignments still reach disputed review after splitting`, async () => {
+    const limit = new Error(
+      "Input exceeds the maximum length of 1048576 characters (actual 5,047,254)",
+    );
+    const errors: unknown[] = [];
+    const reviewed: Pair[][] = [];
+    const result = empty();
+    await merge(
+      result,
+      { worker: [...findings] },
+      {
+        grade(rows) {
+          if (rows.length > 2) throw limit;
+          return rows.some((r) => r.title === broad.title)
+            ? assignments([0], [1])(rows)
+            : gradePair(rows);
+        },
+        review(pairs) {
+          reviewed.push(pairs);
+          return pairs.map(same);
+        },
+      },
+      (error) => errors.push(error),
+    );
+    assert.deepEqual(errors, [limit]);
+    assert.deepEqual(reviewed, [[{ id: 0, left: 0, right: 1 }]]);
+    assert.deepEqual(
+      sourceTitles(result),
+      caseName === "equal at distinct sites"
+        ? [[read.title], [alias.title], [broad.title]]
+        : [[read.title, alias.title], [broad.title]],
+    );
+  });
+}
+
+for (const step of ["review", "confirmation"]) {
+  test(`an oversized ${step} leaves the independently graded pair intact`, async () => {
+    const errors: unknown[] = [];
+    const result = empty();
+    await merge(
+      result,
+      { prior: [broad, read] },
+      { grade: assignments([0], [1]) },
+    );
+    const counts = await merge(
+      result,
+      { worker: [alias] },
+      {
+        grade: uncertain,
+        review(pairs) {
+          if (step === "review" && pairs.some(({ left }) => left === 0))
+            throw tooLarge;
+          return pairs.map(same);
+        },
+        confirm(a, b) {
+          if (step === "confirmation" && [a, b].includes(broad.title))
+            throw tooLarge;
+          return true;
+        },
+      },
+      (error) => errors.push(error),
+    );
+    assert.deepEqual(counts, [0]);
+    assert.deepEqual(errors, [tooLarge]);
+    assert.match(result.scope?.limitations?.join(" ") ?? "", /context window/);
+    assert.deepEqual(sourceTitles(result), [
+      [broad.title],
+      [read.title, alias.title],
+    ]);
+  });
+}
+
+test("a failed smaller assignment keeps earlier matches and explains the interrupted retry", async () => {
+  const result = empty();
+  await merge(
+    result,
+    { worker: [read, alias, broad] },
+    {
+      grade(rows) {
+        if (rows.length === 3 && rows[0].title === read.title) throw tooLarge;
+        if (rows[0].title === broad.title) throw unavailable;
+        return all(rows);
+      },
+      review: () => [],
+    },
+  );
+  assert.deepEqual(sourceTitles(result), [
+    [read.title, alias.title],
+    [broad.title],
+  ]);
+  assert.match(
+    result.scope?.limitations?.join(" ") ?? "",
+    /Smaller comparisons stopped: comparison unavailable/,
+  );
 });
 
 async function mergedCheckpoint() {

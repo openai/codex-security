@@ -8,7 +8,7 @@ import { asRecord, canonicalJson } from "../record.js";
 import { addScanCoverage, type ScanUnion } from "./artifact-validation.js";
 import type { AcceptedDiscovery } from "./worker-runner.js";
 import { errorMessage, exceedsContext } from "./errors.js";
-import { checkSameFix, sharesSource } from "./same-fix.js";
+import { checkSameFix, gradeInContext, repairsOverlap } from "./same-fix.js";
 
 type Finding = ScanDraftInput["findings"][number];
 export type ComparisonReport = ReturnType<typeof report>;
@@ -174,35 +174,21 @@ async function compareWithinContext(
       const candidates = [
         ...new Set([...files].flatMap((path) => byFile.get(path) ?? [])),
       ];
-      async function check(ids: number[]): Promise<void> {
-        try {
-          const keys = await compareRecords(
-            [record, ...ids.map((i) => records[i]!)],
-            compare,
-          );
-          for (const [i, other] of ids.entries()) {
-            const current = keys.get(0);
-            const prior = keys.get(i + 1);
-            const table = equalRepairs(current, prior) ? matches : overlaps;
-            if (
-              current && prior
-                ? current.some((key) => prior.includes(key))
-                : sharesSource(record, records[other]!)
-            ) {
-              const earlier = table.get(id) ?? new Set<number>();
-              earlier.add(other);
-              table.set(id, earlier);
-            }
-          }
-        } catch (error) {
-          if (!exceedsContext(error)) throw error;
-          if (ids.length === 1) return; // Even this pair cannot fit. Retain both reports.
-          const mid = Math.ceil(ids.length / 2);
-          await check(ids.slice(0, mid));
-          await check(ids.slice(mid));
+      const grades = gradeInContext(candidates, (ids) =>
+        compareRecords([record, ...ids.map((i) => records[i]!)], compare),
+      );
+      for await (const [ids, keys] of grades) {
+        const current = keys.get(0);
+        for (const [i, other] of ids.entries()) {
+          const prior = keys.get(i + 1);
+          if (!repairsOverlap(record, records[other]!, current, prior))
+            continue;
+          const table = equalRepairs(current, prior) ? matches : overlaps;
+          const earlier = table.get(id) ?? new Set<number>();
+          earlier.add(other);
+          table.set(id, earlier);
         }
       }
-      if (candidates.length) await check(candidates);
     }
     for (const path of files) {
       const ids = byFile.get(path) ?? [];

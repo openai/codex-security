@@ -22,24 +22,40 @@ for (const [pass, reviews, sources] of [
     [confirmation, { ...confirmation, same: false }],
   ],
   ["non-boolean confirmation", [review], [{ ...confirmation, same: "false" }]],
-]) {
-  test(`contradictory ${pass} preserves the two findings`, async () => {
+] as const) {
+  test(`contradictory ${pass} leaves the independent confirmed pair intact`, async () => {
     const matches = await checkSameFix(
-      groups,
+      [
+        { id: 0, worker: -1 },
+        { id: 1, worker: -1 },
+        { id: 2, worker: 0 },
+      ],
       [],
-      records,
+      [...records, records[0]],
       new Map(),
       new Map([
-        [0, [{ title: "Left" }]],
-        [1, [{ title: "Right" }]],
+        [0, [{ title: "Disputed" }]],
+        [1, [{ title: "Confirmed" }]],
+        [2, [{ title: "Alias" }]],
       ]),
-      async (_prompt: string, schema: { properties: object }) =>
-        JSON.stringify(
-          "reviews" in schema.properties ? { reviews } : { sources },
-        ),
+      async (prompt: string, schema: { properties: object }) => {
+        if ("reviews" in schema.properties)
+          return JSON.stringify({
+            reviews: [...reviews, { ...review, pair: 1 }],
+          });
+        const claims: { id: number; B: { title: string } }[] = JSON.parse(
+          prompt.split("\n").at(-1)!,
+        );
+        return JSON.stringify({
+          sources: claims.flatMap(({ id, B }) => {
+            const answers = B.title === "Disputed" ? sources : [confirmation];
+            return answers.map((answer) => ({ ...answer, id }));
+          }),
+        });
+      },
       assert.fail,
     );
-    assert.equal(matches.size, 0);
+    assert.deepEqual(matches, new Map([[2, new Set([1])]]));
   });
 }
 
