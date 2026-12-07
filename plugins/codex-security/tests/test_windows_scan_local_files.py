@@ -445,9 +445,15 @@ def test_root_probe_distinguishes_path_changes_from_storage_errors(
     ids=["long-unicode-name", "exact-collision", "case-insensitive-collision", "short-name"],
 )
 def test_stage_and_replace_valid_artifact_names(tmp_path, monkeypatch, name):
-    monkeypatch.setattr(WINDOWS_FILES.secrets, "token_hex", lambda _: "0123456789abcdef")
+    token = "0123456789abcdef"
+    tokens = iter([token, token, "fedcba9876543210", token])
+    monkeypatch.setattr(WINDOWS_FILES.secrets, "token_hex", lambda _: next(tokens))
     destination = Path(WINDOWS_FILES._extended_path(tmp_path / name))
-    with WINDOWS_FILES.stage_write(tmp_path, name, b"first") as publish:
+    # Two writers pick the same staging name. Abandoning the first must leave the second intact.
+    with (
+        WINDOWS_FILES.stage_write(tmp_path, f"other{destination.suffix}", b"abandoned"),
+        WINDOWS_FILES.stage_write(tmp_path, name, b"first") as publish,
+    ):
         assert not destination.exists()
         publish()
     assert destination.read_bytes() == b"first"
