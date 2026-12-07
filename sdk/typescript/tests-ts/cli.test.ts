@@ -3030,12 +3030,13 @@ command="synthetic-auth"`,
     },
   );
 
-  test("keeps verbose dry-run authentication unverified without starting a scan", async () => {
+  test("explains unverified authentication and sandbox in a verbose Deep dry run", async () => {
     const { stdout, stderr, runCli } = createCliTest(main);
 
     const onRun = mock();
     const preflight = {
       ...fakePreflight("."),
+      mode: "deep" as const,
       authentication: {
         method: "api_key" as const,
         source: "OPENAI_API_KEY" as const,
@@ -3045,7 +3046,7 @@ command="synthetic-auth"`,
 
     expect(
       await runCli(
-        ["scan", ".", "--dry-run", "--verbose", "--json"],
+        ["scan", ".", "--mode=deep", "--dry-run", "--verbose", "--json"],
         dependencies({
           environment: {
             OPENAI_API_KEY: "sk-proj-SYNTHETIC_DRY_RUN_SECRET_123",
@@ -3056,6 +3057,9 @@ command="synthetic-auth"`,
       ),
     ).toBe(0);
     expect(JSON.parse(stdout.text())).toEqual({ dryRun: true, ...preflight });
+    expect(stderr.text()).toContain(
+      "Dry runs do not test the Deep Scan worker sandbox.",
+    );
     expect(stderr.text()).toContain(
       'codex-security: debug: scan.preflight.completed model="gpt-5.6-sol" reasoning_effort="xhigh" method="api_key" source="OPENAI_API_KEY" verified=false',
     );
@@ -3816,27 +3820,25 @@ command="synthetic-auth"`,
     expect(stderr.text()).toContain("FINDINGS  0\n");
   });
 
-  test.each(["standard", "deep"] as const)("dry run (%s)", async (mode) => {
+  test("validates a dry run without starting a scan", async () => {
     const { stdout, stderr, runCli } = createCliTest(main);
 
     const onRun = mock();
     expect(
       await runCli(
-        ["scan", "repo", "--mode", mode, "--dry-run"],
+        ["scan", "repo", "--dry-run"],
         dependencies({
           onRun,
-          preflight: { ...fakePreflight("repo"), mode },
         }),
       ),
     ).toBe(0);
     expect(onRun).not.toHaveBeenCalled();
     expect(stdout.text()).toContain("dryRun: true");
     expect(stdout.text()).toContain("repository: repo");
-    expect(stdout.text()).toContain(`mode: ${mode}`);
+    expect(stdout.text()).toContain("mode: standard");
     expect(stderr.text()).toContain("Validating scan inputs");
     expect(stderr.text()).toContain("Preflight complete");
-    const note = "Dry runs do not test the Deep Scan worker sandbox.";
-    expect(stderr.text().includes(note)).toBe(mode === "deep");
+    expect(stderr.text()).not.toContain("worker sandbox");
     expect(stderr.text()).not.toContain("Running scan");
   });
 
