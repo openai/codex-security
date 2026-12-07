@@ -157,6 +157,12 @@ test("checks new and changed digests, including rollback pins, and skips unchang
     [name, previous.features[name]],
   ]);
   expect(featuresToCheck(previous, current, [], [])).toEqual([]);
+  const mismatched = {
+    features: { [name]: { ...feature, resolved: "other" } },
+  };
+  expect(featuresToCheck(mismatched, current, [name], [])).toEqual([
+    [name, feature],
+  ]);
 });
 
 test.each([

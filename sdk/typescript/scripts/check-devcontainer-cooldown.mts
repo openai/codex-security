@@ -95,7 +95,12 @@ export function featuresToCheck(
         `${name}: the configured feature needs a matching lockfile entry before its cooldown can be verified.`,
       );
     featurePackage(name, feature);
-    if (all || previous.features[name]?.integrity !== feature.integrity)
+    const prior = previous.features[name];
+    if (
+      all ||
+      prior?.integrity !== feature.integrity ||
+      prior.resolved !== feature.resolved
+    )
       selected.push([name, feature]);
   }
   return selected;
