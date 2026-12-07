@@ -1182,7 +1182,7 @@ async function prepareManifest(
 
 function recordReceipt(
   line: string,
-  campaignIds: ReadonlyMap<string, string>,
+  campaignTasks: ReadonlyMap<string, MultiscanTask>,
   requireCampaignRoot: (root: string) => void,
   receipts: Map<string, MultiscanHistory>,
 ): void {
@@ -1190,9 +1190,20 @@ function recordReceipt(
   if (!isValidTaskId(saved?.id))
     throw new Error("Expected a receipt with a valid task id");
   const id = saved.id.toLowerCase();
-  const taskId = campaignIds.get(id);
-  if (taskId === undefined)
+  const task = campaignTasks.get(id);
+  if (task === undefined)
     throw new Error("Receipt task id is absent from the campaign manifest");
+  // Older ledgers can omit task metadata. Any recorded value must match.
+  for (const key of [
+    "repository",
+    "revision",
+    "mode",
+    "scope",
+    "prompt",
+  ] as const) {
+    if (saved[key] !== undefined && saved[key] !== task[key])
+      throw new Error(`Receipt ${key} differs from the campaign manifest`);
+  }
   const previous = receipts.get(id);
   // Older recovery used the prior scan number, or zero before the first scan.
   const legacyPreflightFailure =
@@ -1210,7 +1221,7 @@ function recordReceipt(
     saved.status = "completed";
   if (saved.status !== "completed" && saved.status !== "failed")
     throw new Error("Expected a completed or failed receipt status");
-  const suffix = join("artifacts", taskId, `attempt-${saved.attempt}`);
+  const suffix = join("artifacts", task.id, `attempt-${saved.attempt}`);
   if (
     typeof saved.outputDir !== "string" ||
     !isAbsolute(saved.outputDir) ||
@@ -1278,16 +1289,18 @@ async function openCampaignLedger(
       throw new Error("Expected outputDir to belong to the selected campaign");
     aliases.add(savedRoot);
   }
-  const campaignIds = new Map(tasks.map(({ id }) => [id.toLowerCase(), id]));
+  const campaignTasks = new Map(
+    tasks.map((task) => [task.id.toLowerCase(), task]),
+  );
   const contents =
     (await readFile(path).catch(undefinedIfMissingFile)) ?? Buffer.alloc(0);
   const end = contents.lastIndexOf(10) + 1;
-  const lines = contents.subarray(0, end).toString("utf8").split("\n");
+  const lines = contents.subarray(0, end).toString("utf8").split(/\r?\n/u);
   const receipts = new Map<string, MultiscanHistory>();
   for (const [index, line] of lines.entries()) {
     if (!line) continue;
     try {
-      recordReceipt(line, campaignIds, requireCampaignRoot, receipts);
+      recordReceipt(line, campaignTasks, requireCampaignRoot, receipts);
     } catch (cause) {
       throw new Error(
         `${path}:${index + 1}: ${errorMessage(cause)}. Restore a complete ledger backup that includes every committed attempt, or start a separate campaign in a new --output-dir.`,

@@ -496,6 +496,11 @@ describe("multiscan", () => {
         },
         { id: " " },
         { id: " repo " },
+        { revision: "f".repeat(40) },
+        { repository: paths.root },
+        { mode: receipt.mode === "deep" ? "standard" : "deep" },
+        { scope: "other/component" },
+        { prompt: "different task" },
         { id: "repo." },
         { id: "CON" },
         { status: "pending" },
@@ -533,7 +538,10 @@ describe("multiscan", () => {
     await verify(foreign, true);
     await verify("{", false);
     for (const line of damaged) await verify(line, true);
-    await writeFile(ledger, JSON.stringify({ ...receipt, id: "REPO" }) + "\n");
+    await writeFile(
+      ledger,
+      JSON.stringify({ ...receipt, id: "REPO" }) + "\r\n\r\n",
+    );
     expect((await bulk()).summary.skipped).toBe(1);
     expect(run).toHaveBeenCalledTimes(1);
   });
