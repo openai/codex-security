@@ -92,22 +92,34 @@ test("a different advisory, package or manifest is a separate occurrence", () =>
 });
 
 test("separates architectures sharing a package database across upgrades", () => {
-  const deb = (arch: string, version: string, architecture?: string) => ({
+  const deb = (
+    arch: string,
+    version: string,
+    field: "architecture" | "metadata" | "purl" = "purl",
+  ) => ({
     vulnerability: { id: "CVE-2099-0001" },
     artifact: {
       name: "parser",
       version,
-      architecture,
-      purl: `pkg:deb/debian/parser@${version}?arch=${arch}`,
+      type: "deb",
+      architecture: field === "architecture" ? arch : undefined,
+      metadata: field === "metadata" ? { architecture: arch } : undefined,
+      purl:
+        field === "purl"
+          ? `pkg:deb/debian/parser@${version}?arch=${arch}`
+          : undefined,
       locations: [{ path: "/var/lib/dpkg/status" }],
     },
   });
   const original = occurrenceIds(
-    deb("amd64", "1", "amd64"),
-    deb("i386", "1", "i386"),
+    deb("amd64", "1", "architecture"),
+    deb("i386", "1", "architecture"),
   );
   expect(original).toHaveLength(2);
   expect(occurrenceIds(deb("amd64", "2"), deb("i386", "2"))).toEqual(original);
+  expect(
+    occurrenceIds(deb("amd64", "3", "metadata"), deb("i386", "3", "metadata")),
+  ).toEqual(original);
 });
 
 test("location order preserves identity and different location sets stay distinct", () => {

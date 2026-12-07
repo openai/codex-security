@@ -49,7 +49,8 @@ function parseMatch(value: unknown, directory: boolean, index: number) {
   );
   const architecture =
     text(artifact["architecture"]) ??
-    URL.parse(purl ?? "")?.searchParams.get("arch");
+    URL.parse(purl ?? "")?.searchParams.get("arch") ??
+    text(metadata?.["architecture"]);
   const id = stableId("grype", [
     ecosystem,
     advisory,
