@@ -1377,10 +1377,9 @@ export async function validateDirectoryLinks(
 export async function prepareScanArtifactRestorer(
   options: WorkbenchCommandOptions,
   scanDirectory: string,
+  purpose: "rollback" | "publish" = "rollback",
 ): Promise<ScanArtifactRestorer> {
   let helperPath: string;
-  let matches:
-    ((name: string, bytes: Uint8Array) => Promise<boolean>) | undefined;
   let identity: [canonicalPath: string, dev: string, ino: string];
   async function run(args: string[], contents?: Uint8Array) {
     const setup = contents === undefined;
@@ -1407,13 +1406,14 @@ export async function prepareScanArtifactRestorer(
       "scripts",
       "finalize_scan_contract.py",
     );
-    const helper = await contractHelper().catch(() => null);
-    const native = options.signal?.aborted
-      ? null
-      : helper?.prepareScanRestoration(scanDirectory);
-    matches = native?.matches;
+    // Preflight the Python writer before a follow-up can change sealed files.
+    // Publishing a new artifact only needs to bind the destination directory.
+    const helper =
+      purpose === "publish" ? await contractHelper().catch(() => null) : null;
+    throwIfSignalAborted(options.signal);
     const prepared: unknown =
-      native?.identity ?? JSON.parse(await run([scanDirectory]));
+      helper?.scanRestorationIdentity(scanDirectory) ??
+      JSON.parse(await run([scanDirectory]));
     const decimal = (part: unknown): part is string =>
       typeof part === "string" && /^(?:0|[1-9]\d*)$/u.test(part);
     if (
@@ -1437,7 +1437,12 @@ export async function prepareScanArtifactRestorer(
   return {
     async restore(relativePath, contents) {
       try {
-        if (await matches?.(relativePath, contents).catch(() => false)) return;
+        const matches = await contractHelper()
+          .then((helper) =>
+            helper.matchesSavedArtifact(identity, relativePath, contents),
+          )
+          .catch(() => false);
+        if (matches) return;
         await run([...identity, relativePath], contents);
       } catch (error) {
         throw new OutputDirectoryError(

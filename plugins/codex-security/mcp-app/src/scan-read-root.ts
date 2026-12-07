@@ -1,17 +1,18 @@
+import { promisify } from "node:util";
 import {
   closeSync,
   constants,
   fstatSync,
   lstatSync,
   openSync,
+  read,
   readSync,
   realpathSync,
   type BigIntStats,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import { scheduler } from "node:timers/promises";
-import { trackingPortableRelativePath } from "./tracking-contract-compat.js";
 import { fsPath } from "./helpers/helper-files.js";
+import { trackingPortableRelativePath } from "./tracking-contract-compat.js";
 
 const linux = process.platform === "linux";
 const windows = process.platform === "win32";
@@ -30,10 +31,36 @@ function verifyIdentity(before: BigIntStats, after: BigIntStats) {
     throw new Error("Scan path changed while opening");
 }
 
+async function* readChunks(fd: number, nextBuffer: () => Buffer) {
+  const readChunk = promisify(read);
+  while (true) {
+    const buffer = nextBuffer();
+    const { bytesRead } = await readChunk(fd, { buffer });
+    if (!bytesRead) return;
+    yield buffer.subarray(0, bytesRead);
+  }
+}
+
 function heldFile(descriptor: number) {
   let fd: number | undefined = descriptor;
   return {
-    stat: () => identity(fd!),
+    async matchContents(contents: Uint8Array) {
+      if (fd === undefined) throw new Error("Scan file is closed");
+      const before = identity(fd);
+      if (before.size !== BigInt(contents.length)) return null;
+      const buffer = Buffer.allocUnsafe(
+        Math.min(64 * 1024, contents.length + 1),
+      );
+      let offset = 0;
+      for await (const chunk of readChunks(fd, () =>
+        buffer.subarray(0, contents.length - offset + 1),
+      )) {
+        const end = offset + chunk.length;
+        if (!chunk.equals(contents.subarray(offset, end))) return null;
+        offset = end;
+      }
+      return offset === contents.length ? before : null;
+    },
     read(size: number) {
       if (fd === undefined) throw new Error("Scan file is closed");
       const buffer = Buffer.allocUnsafe(size);
@@ -106,37 +133,6 @@ export function openScanReadRoot(path: string, readable = false) {
   }
 
   return {
-    async matches(
-      expected: BigIntStats,
-      relativePath: string,
-      contents: Uint8Array,
-    ) {
-      verifyIdentity(expected, root);
-      const file = this.openFile(relativePath);
-      if (!file) return false;
-      try {
-        const before = file.stat();
-        if (before.size !== BigInt(contents.byteLength)) return false;
-        let offset = 0;
-        while (offset < contents.byteLength) {
-          const chunk = file.read(
-            Math.min(64 * 1024, contents.byteLength - offset),
-          );
-          const end = offset + chunk.length;
-          if (!chunk.length || !chunk.equals(contents.subarray(offset, end)))
-            return false;
-          offset = end;
-          if (offset < contents.byteLength) await scheduler.yield();
-        }
-        if (file.read(1).length) return false;
-        const after = withLeaf(relativePath.split("/"), [], metadata);
-        verifyIdentity(before, after);
-        verify();
-        return before.ctimeNs === after.ctimeNs;
-      } finally {
-        file.close();
-      }
-    },
     // The caller validates the portable relative path before opening it.
     openFile(relativePath: string) {
       const parents = [verify()];
@@ -170,6 +166,20 @@ export function openScanReadRoot(path: string, readable = false) {
       }
     },
     verify,
+    async matches(relativePath: string, contents: Uint8Array) {
+      const file = this.openFile(relativePath);
+      if (!file) return false;
+      try {
+        const before = await file.matchContents(contents);
+        if (!before) return false;
+        const after = withLeaf(relativePath.split("/"), [], metadata);
+        verifyIdentity(before, after);
+        verify();
+        return before.ctimeNs === after.ctimeNs;
+      } finally {
+        file.close();
+      }
+    },
     close() {
       if (!closed && rootFd !== undefined) closeSync(rootFd);
       closed = true;
@@ -177,7 +187,10 @@ export function openScanReadRoot(path: string, readable = false) {
   };
 }
 
-export function prepareScanRestoration(path: string) {
+// Node's bigint stats can represent unsigned inode numbers as negative.
+const unsignedId = (n: bigint) => String(BigInt.asUintN(64, n));
+
+export function scanRestorationIdentity(path: string) {
   if (
     (!linux && process.platform !== "darwin") ||
     !path.isWellFormed() ||
@@ -186,28 +199,26 @@ export function prepareScanRestoration(path: string) {
     return null;
   const root = openScanReadRoot(path, true);
   try {
-    const expected = root.verify();
-    return {
-      // Node's bigint stats can represent unsigned inode numbers as negative.
-      identity: [
-        path,
-        String(BigInt.asUintN(64, expected.dev)),
-        String(BigInt.asUintN(64, expected.ino)),
-      ],
-      async matches(relativePath: string, contents: Uint8Array) {
-        if (!linux) return false;
-        const name = trackingPortableRelativePath(
-          relativePath,
-          "Saved artifact",
-        );
-        const current = openScanReadRoot(path, true);
-        try {
-          return await current.matches(expected, name, contents);
-        } finally {
-          current.close();
-        }
-      },
-    };
+    const { dev, ino } = root.verify();
+    return [path, unsignedId(dev), unsignedId(ino)];
+  } finally {
+    root.close();
+  }
+}
+
+export async function matchesSavedArtifact(
+  [path, dev, ino]: [string, string, string],
+  relativePath: string,
+  contents: Uint8Array,
+) {
+  if (!linux) return false;
+  const name = trackingPortableRelativePath(relativePath, "Saved artifact");
+  const root = openScanReadRoot(path, true);
+  try {
+    const current = root.verify();
+    if (unsignedId(current.dev) !== dev || unsignedId(current.ino) !== ino)
+      return false;
+    return await root.matches(name, contents);
   } finally {
     root.close();
   }

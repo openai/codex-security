@@ -281,17 +281,16 @@ describe("completed scan follow-up instructions", () => {
 });
 
 test.skipIf(process.platform !== "linux")(
-  "recovery needs its Python writer only when the saved bytes differ",
+  "after writer preflight, recovery skips Python when the saved bytes match",
   async () => {
     const root = await temporaryDirectory();
+    const python = join(root, "python");
+    await symlink(PYTHON, python);
     const restorer = await runtime.prepareScanArtifactRestorer(
-      {
-        python: join(root, "missing-python"),
-        pluginRoot: PLUGIN_ROOT,
-        environment: {},
-      },
+      { python, pluginRoot: PLUGIN_ROOT, environment: {} },
       root,
     );
+    await rm(python);
     const bytes = Buffer.alloc(128 * 1024 + 1, 0xff);
     await writeFile(join(root, "notes.bin"), bytes);
     await restorer.restore("notes.bin", bytes);
