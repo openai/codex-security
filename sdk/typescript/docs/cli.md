@@ -284,6 +284,7 @@ comparisons, and deduplication preserve that selection. Relative helper paths an
 `auth.cwd` resolve from `CODEX_HOME` (default `~/.codex`). Comparisons and reviews
 also honor the selected command provider in that home's `config.toml`.
 
+SDK callers select a file with `codexOverrides: { profile: "NAME" }`.
 `--dry-run --json` shows the selected `modelProvider`, `model` and
 `authentication.source`. To test streaming and namespaced tools on a small
 repository you can share, replace `--dry-run` with `--full-output`. Check for
@@ -327,7 +328,6 @@ env_key = "STANDARD_COMPUTE_API_KEY"
 
 Set `STANDARD_COMPUTE_API_KEY` and run
 `codex-security scan . --codex 'profile="standardcompute"' --dry-run --json`.
-In the SDK, select the same file with `codexOverrides: { profile: "standardcompute" }`.
 This profile completed a Standard scan with a local Responses fixture.
 Live completion remains unverified. [Standard Compute setup](https://docs.standardcompute.com/agents/codex)
 
