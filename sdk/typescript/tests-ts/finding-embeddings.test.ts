@@ -216,7 +216,7 @@ test("splits bulk requests at the provider input count limit", async () => {
   const { embed, observations } = provider({
     request: async (_, init) => {
       const input: number[][] = JSON.parse(String(init.body)).input;
-      const embedding = vector(input.length === 1 ? 1 : 0);
+      const embedding = vector(input[0]!.length === 6144 ? 1 : 0);
       const response = new Response();
       response.json = async () => ({
         model: EMBEDDING_MODEL,
