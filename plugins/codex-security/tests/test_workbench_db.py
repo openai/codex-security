@@ -1792,31 +1792,16 @@ def commit_source_fixture(target: Path, source: bytes) -> str:
         ),
         ("first\r\r\n", "1  first\n2  ", 2),
         ("\r\n", "1  ", 1),
+        pytest.param("é" * 8_000 + "\nnearby\ncited", "2  nearby\n3  cited", 3, id="large-context"),
     ],
 )
-def test_source_excerpt_counts_only_cr_lf_and_crlf_as_lines(
-    tmp_path, workbench_api, source, expected, last
-):
+def test_source_excerpt_at_last_source_line(tmp_path, workbench_api, source, expected, last):
     target = tmp_path / "target"
     revision = commit_source_fixture(target, source.encode())
     scan = {"target_revision": revision, "target_snapshot_digest": None, "diff_target_kind": None}
     excerpt = partial(workbench_api["finding_source_excerpt"], scan, target, scopes=["."])
     assert excerpt([{"path": "README.md", "startLine": last}]) == expected
     assert excerpt([{"path": "README.md", "startLine": last + 1}]) is None
-
-
-def test_source_excerpt_keeps_the_cited_line_after_oversized_context(tmp_path, workbench_api):
-    target = tmp_path / "target"
-    revision = commit_source_fixture(
-        target, ("prior context\n" + "é" * 9_000 + "\ncited line\n").encode()
-    )
-    scan = {"target_revision": revision, "target_snapshot_digest": None, "diff_target_kind": None}
-
-    excerpt = workbench_api["finding_source_excerpt"](
-        scan, target, [{"path": "README.md", "startLine": 3}], scopes=["."]
-    )
-
-    assert excerpt == "3  cited line"
 
 
 def test_workbench_preserves_dirty_git_scan_after_worktree_changes(tmp_path: Path) -> None:

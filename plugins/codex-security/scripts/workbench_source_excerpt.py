@@ -126,29 +126,16 @@ def _numbered_excerpt(lines: list[str], start_line: int, end_line: object) -> st
         excerpt_start + MAX_LINES - 1,
     )
     width = len(str(excerpt_end))
-
-    def format_line(line_number: int) -> bytes:
-        return f"{line_number:>{width}}  {lines[line_number - 1]}".encode("utf-8")
-
-    # Give the cited line room before including any leading context.
-    cited = format_line(start_line)
-    remaining = MAX_BYTES - len(cited)
-    prefix = []
-    for line_number in range(start_line - 1, excerpt_start - 1, -1):
-        context = format_line(line_number)
-        remaining -= len(context) + 1
-        if remaining < 0:
-            break
-        prefix.append(context)
-
-    excerpt = b"\n".join(
-        (
-            *reversed(prefix),
-            cited,
-            *(format_line(n) for n in range(start_line + 1, excerpt_end + 1)),
-        )
-    )
-    return excerpt[:MAX_BYTES].decode("utf-8", errors="ignore")
+    numbered = [
+        f"{line_number:>{width}}  {lines[line_number - 1][:MAX_BYTES]}".encode()
+        for line_number in range(excerpt_start, excerpt_end + 1)
+    ]
+    first = start_line - excerpt_start
+    remaining = MAX_BYTES - len(numbered[first])
+    while first and len(numbered[first - 1]) + 1 <= remaining:
+        first -= 1
+        remaining -= len(numbered[first]) + 1
+    return b"\n".join(numbered[first:])[:MAX_BYTES].decode("utf-8", errors="ignore")
 
 
 def scanned_source_text(repository: Path, object_id: str) -> str | None:
