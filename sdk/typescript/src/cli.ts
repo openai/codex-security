@@ -136,7 +136,9 @@ import {
 import { loadContract, sha256Text } from "./contract.js";
 import type { DeepScanDiagnostic } from "./deep-scan.js";
 import {
+  formatComponentSummary,
   formatDeepScanReviews,
+  formatItemCount,
   type DeepScanProgress,
 } from "./scan-progress.js";
 import { asRecord, isRecord as isJsonObject } from "./record.js";
@@ -397,6 +399,7 @@ import {
 import { sendFeedback } from "./feedback.js";
 import {
   renderScanHistory,
+  savedScanTimestamps,
   type HistoryCommand,
 } from "./scan-history-renderer.js";
 import { ScanDashboard } from "./scan-dashboard.js";
@@ -729,10 +732,6 @@ function publicationDestination(
     ...(linearApiKey === undefined ? {} : { linearApiKey }),
     ...(assigneeId === undefined ? {} : { assigneeId }),
   };
-}
-
-function formatItemCount(count: number, singular: string): string {
-  return count === 1 ? `1 ${singular}` : `${count} ${singular}s`;
 }
 
 function publicationScanAge(timestamp: string, now: number): string {
@@ -6599,7 +6598,7 @@ export async function main(
               dashboard?.finishComponents(result);
               stopDashboard();
               errorOutput.write(
-                `Component scans: ${result.completed} complete, ${result.failed} failed.\n${result.sourceFindingCount} findings → ${result.findingCount} groups${result.deduplication?.status === "failed" ? " (matching failed)" : result.deduplication?.status === "skipped" ? " (matching skipped under total cost limit)" : ""}.\nReport: ${errorMessage(result.reportPath)}\n`,
+                `Component scans: ${result.completed} complete, ${result.failed} failed.\n${formatComponentSummary(result)}.\nReport: ${errorMessage(result.reportPath)}\n`,
               );
               if (result.retryPlanPath !== undefined)
                 errorOutput.write(
@@ -13255,7 +13254,11 @@ async function executeScan(
       model: effectiveModel,
       reasoningEffort: effectiveReasoningEffort,
     };
-    progress?.stage("Preflight complete");
+    progress?.stage(
+      effectivePreflight.mode === "deep"
+        ? "Preflight complete. Dry runs do not test the Deep Scan worker sandbox."
+        : "Preflight complete",
+    );
     diagnostic("scan.preflight.completed", {
       model: effectivePreflight.model,
       reasoning_effort: effectivePreflight.reasoningEffort,
@@ -13826,11 +13829,9 @@ function printScanReference(
     ...(typeof progress?.["phase"] === "string"
       ? [diagnosticValue(progress["phase"])]
       : []),
-    ...(typeof scan["startedAt"] === "string"
-      ? [`started ${diagnosticValue(scan["startedAt"])}`]
-      : typeof scan["updatedAt"] === "string"
-        ? [`updated ${diagnosticValue(scan["updatedAt"])}`]
-        : []),
+    ...savedScanTimestamps(scan).map(
+      ([label, time]) => `${label} ${diagnosticValue(time)}`,
+    ),
   ];
   const argument = quoteCliPath(diagnosticValue(scanId));
   output.write(
