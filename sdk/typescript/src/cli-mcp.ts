@@ -54,20 +54,25 @@ function mcpServerConfig(
   const value = (command ?? defaultCommand).trim();
   if (!value) throw new Error("--command requires a launcher.");
   if (/^https?:\/\//u.test(value)) return { url: value, type: "http" };
-  // Preserve an existing literal path with spaces. Otherwise a path starts
-  // a command line and can be followed by positional arguments or flags.
-  const first = value.split(/[ \t\r\n]/u, 1)[0]!;
-  const isPath =
-    !/^["']/u.test(first) &&
-    (basename(first) !== first || /^(?:~$|[A-Za-z]:[\\/]|\\\\)/u.test(first));
-  if (isPath && existsSync(value)) return { command: value, args: [] };
-
-  // Parse the entire command so quoted segments work inside the executable.
   const tokens = splitCommand(value, "literal");
-  if (isPath) {
+  const explicitPath = /^(?:\/|~(?:\/|$)|\.{1,2}\/|[A-Za-z]:[\\/]|\\\\)/u.test(
+    value,
+  );
+  const first = value.split(explicitPath ? /\s/u : /[ \t\r\n]/u, 1)[0]!;
+  // A project filename matching a quoted relative command line must not
+  // override its parsed executable or arguments.
+  const literalRelativePath =
+    basename(first) !== first &&
+    !/^["']/u.test(first) &&
+    (!tokens || !/["']/u.test(value));
+  if (explicitPath || literalRelativePath) {
+    if (existsSync(value)) return { command: value, args: [] };
     // Quotes can be literal filename characters, e.g. an apostrophe in a path.
-    if (!tokens || (first !== tokens[0] && existsSync(first))) {
-      const args = splitCommand(value.slice(first.length), "literal");
+    if (
+      (explicitPath && (!tokens || !/["']/u.test(first))) ||
+      (first !== tokens?.[0] && existsSync(first))
+    ) {
+      const args = splitCommand(value.slice(first.length).trim(), "literal");
       if (args) return { command: first, args };
     }
   }
