@@ -1374,6 +1374,32 @@ async function bundledScanOptions() {
   };
 }
 
+test.each(["throws", "rejects"])(
+  "planning still requests Standard when the fallback warning observer %s",
+  async (failure) => {
+    const repository = await temporaryDirectory();
+    await writeFile(join(repository, "index.ts"), "export {};");
+    const options = await bundledScanOptions();
+    options.config.codexOverrides.model = "absent-from-catalog";
+    const onWarning = mock(
+      failure === "throws"
+        ? throwing("logger failed")
+        : rejecting("logger failed"),
+    );
+    const plan = { components: [{ name: "App", paths: ["index.ts"] }] };
+    using turn = spyOn(Thread.prototype, "run").mockResolvedValue({
+      finalResponse: JSON.stringify(plan),
+      items: [],
+      usage: null,
+    });
+    expect(await planComponents(repository, { ...options, onWarning })).toEqual(
+      plan,
+    );
+    expect(onWarning).toHaveBeenCalledTimes(1);
+    expect(turn.mock.lastCall?.[1]?.cyberAccessProgram).toBe("standard");
+  },
+);
+
 test("component matching requests Blue with the bundled model catalog", async () => {
   const paths = await fixture();
   using turn = spyOn(Thread.prototype, "run").mockResolvedValue({

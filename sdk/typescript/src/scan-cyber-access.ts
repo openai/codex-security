@@ -40,6 +40,7 @@ import {
   prepareOutputDir,
   type CodexCommand,
 } from "./runtime.js";
+import { notify } from "./value.js";
 
 interface ScanCyberAccessOptions {
   command: CodexCommand;
@@ -161,9 +162,8 @@ function fallbackProgram(
   model: string,
   warn: ScanCyberAccessOptions["onWarning"],
 ): CyberAccessProgram {
-  warn?.(
-    `Could not verify Cyber access programs for ${model}. Requesting Standard. To require Daybreak Blue, select it explicitly.`,
-  );
+  const message = `Could not verify Cyber access programs for ${model}. Requesting Standard. To require Daybreak Blue, select it explicitly.`;
+  notify(() => warn?.(message));
   return "standard";
 }
 
