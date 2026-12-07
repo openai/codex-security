@@ -255,6 +255,10 @@ async function runJobs(github, id) {
     );
     jobs.push(...result.jobs);
     if (jobs.length >= result.total_count) return jobs;
+    if (result.jobs.length === 0)
+      throw new Error(
+        `Incomplete GitHub job listing for run ${id} at page ${page}.`,
+      );
   }
 }
 
