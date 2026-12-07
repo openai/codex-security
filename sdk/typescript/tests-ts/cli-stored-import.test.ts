@@ -6,6 +6,7 @@ import { listLocalFindingPublications } from "../src/external-findings-local.js"
 import { SCANNER_IMPORT_MEDIA_TYPE } from "../src/external-import-contract.js";
 import { localFindingsFixture } from "./external-findings-local-helpers.js";
 import { createCliTest } from "./support/cli-run.js";
+import { opengrepJson } from "./support/opengrep-import-fixtures.js";
 import { createPublicationFixture } from "./support/publication-fixture.js";
 
 const publication = createPublicationFixture();
@@ -15,8 +16,12 @@ const sourceKey = "example/application/test";
 
 async function fixture(
   local: Awaited<ReturnType<typeof localFindingsFixture>>,
+  provider: "tenzai" | "opengrep" = "tenzai",
 ) {
-  const cloud = await publication([finding], remote);
+  const cloud = await publication(
+    provider === "opengrep" ? opengrepJson() : [finding],
+    remote,
+  );
   cloud.state.mediaType = SCANNER_IMPORT_MEDIA_TYPE;
   cloud.state.catalogHeaders["Codex-Security-Import-Scope"] = "personal";
   const environment = {
@@ -43,7 +48,7 @@ async function fixture(
       "--repository",
       ".",
       "--provider",
-      "tenzai",
+      provider,
       "--source-key",
       sourceKey,
       "--source-repository-url",
@@ -108,6 +113,22 @@ test("the CLI publishes an import after the scanner export is removed and record
       destinationId: "repo-example",
     },
   ]);
+});
+
+test("saved OpenGrep previews retain the scanner's incomplete coverage warning", async () => {
+  await using local = await localFindingsFixture({ remote });
+  const { cloud, environment, publish } = await fixture(local, "opengrep");
+  const cli = createCliTest(main);
+  const code = await cli.runCli([...publish, "--dry-run"], {
+    ...cloud.cliDeps,
+    currentDirectory: () => local.repository,
+    environment,
+  });
+  expect(code, cli.stderr.text()).toBe(0);
+  expect(cli.stderr.text()).toContain("Reader: OpenGrep");
+  expect(cli.stderr.text()).toContain("Scan coverage may be incomplete");
+  expect(cli.stderr.text()).toContain(opengrepJson().errors[0]!.message);
+  expect(cloud.posts).toHaveLength(0);
 });
 
 test("stored CLI uploads reject a different checkout or superseded finding version before contacting Cloud", async () => {
