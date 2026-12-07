@@ -349,11 +349,11 @@ jobs:
       matrix: ${{ fromJSON(needs.classify-changes.outputs.python-matrix) }}
     steps:
       - *checkout-repository
-      - name: Install plugin dependencies and compile source checks
+      - name: Set up plugin tests
         if: matrix.os == 'ubuntu-latest'
         uses: ./.github/actions/setup-tools
         with:
-          compile: true
+          install-plugin: true
           cache-dependency-path: plugins/codex-security/mcp-app/pnpm-lock.yaml
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -375,6 +375,7 @@ jobs:
         run: |
           python -m ruff check --config plugins/codex-security/pyproject.toml plugins/codex-security
           python -m ruff format --check --config plugins/codex-security/pyproject.toml plugins/codex-security
+          pnpm --dir plugins/codex-security/mcp-app exec tsc -p ../../../sdk/typescript/tsconfig.ci.json --typeRoots ./node_modules/@types
           node .github/scripts/check_plugin_source_compatibility.mjs
       - name: Test source compatibility checker
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
