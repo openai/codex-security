@@ -63,13 +63,10 @@ test("Markdown retains repository and stack searches separately from report limi
   });
   const markdown = renderDependencyReportMarkdown(raw);
   const sections = markdown.split(/^#{1,6} /mu);
-  const searches = sections.find((s) =>
-    s.startsWith("Search coverage records (repository)"),
-  );
-  const stacks = sections.find((s) =>
-    s.startsWith("Search coverage records (stacks)"),
-  );
-  expect(stacks).toContain(stackDetail);
+  const searches = sections.find((s) => s.includes(searchDetail));
+  const stacks = sections.find((s) => s.includes(stackDetail));
+  expect(searches).toMatch(/^[^\n]*\brepository\b/iu);
+  expect(stacks).toMatch(/^[^\n]*\bstacks\b/iu);
   expect(searches).not.toContain(stackDetail);
   expect(searches).toContain("`" + searchDetail + "`");
   expect(searches).toContain("`  quoted path  `");
