@@ -443,10 +443,7 @@ test.each([
     failedTurn("Rate limit exceeded", "usageLimitExceeded"),
   ],
   ["rateLimitExceeded", failedTurn("Rate limit reached", "rateLimitExceeded")],
-  [
-    "serverOverloaded",
-    failedTurn("Selected model is at capacity.", "serverOverloaded"),
-  ],
+  ["serverOverloaded", failedTurn(contentMessage, "serverOverloaded")],
   [
     "internalServerError",
     failedTurn("Internal server error", "internalServerError"),

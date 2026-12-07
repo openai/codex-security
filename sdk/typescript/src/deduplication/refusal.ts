@@ -22,15 +22,15 @@ export function isReviewRefusal(
   )
     return false;
   const text = message.trim();
-  const nativeReason = text.replace(
-    /^Error running remote compact task: /u,
-    "",
-  );
-  if (
-    nativeReason === "This content was flagged for possible biological risk." ||
-    nativeReason === "The input was rejected by the content policy."
-  )
-    return true;
+  // Older hosts report these native refusals without a specific code.
+  if (codexErrorInfo == null || codexErrorInfo === "other") {
+    const reason = text.replace(/^Error running remote compact task: /u, "");
+    if (
+      reason === "This content was flagged for possible biological risk." ||
+      reason === "The input was rejected by the content policy."
+    )
+      return true;
+  }
   const policyRefusal =
     /\b(?:cybersecurity|cyber|content|safety)[ _-]*policy\s*:\s*(?:(?:this|the|your)\s+)?(?:request|review)\s+(?:(?:is|was|has been)\s+)?(?:refused|blocked)\b([\s\S]*)$/iu.exec(
       text,
