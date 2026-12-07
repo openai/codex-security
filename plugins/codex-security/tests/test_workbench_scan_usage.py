@@ -2019,10 +2019,10 @@ def test_only_protected_receipts_for_this_scan_can_change_accounting(tmp_path, m
     assert ("worker_usage_receipt_unavailable" in foreign.get("warnings", [])) == (mode == "deep")
 
 
-@pytest.mark.parametrize("kind", ["symlink", "dangling", "file"])
+@pytest.mark.parametrize("kind", ["symlink", "dangling", "dangling-parent", "file"])
 def test_inaccessible_worker_receipts_count_as_one_directory_gap(deep, kind) -> None:
-    directory = deep.receipts
-    directory.parent.mkdir(parents=True)
+    directory = deep.receipts.parent if kind == "dangling-parent" else deep.receipts
+    directory.parent.mkdir(parents=True, exist_ok=True)
     if kind == "file":
         directory.touch()
     else:
