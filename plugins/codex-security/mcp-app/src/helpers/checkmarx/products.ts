@@ -18,7 +18,13 @@ import {
 import { append, windows } from "../inventory-paths";
 import { encodePosixPath } from "../posix-path";
 import { decodeUtf8 } from "../utf8";
-import { absolute, installedFile, launcher, sourceBoundary } from "./paths";
+import {
+  absolute,
+  installedFile,
+  launcher,
+  windowsEnvironment,
+  type Boundary,
+} from "./paths";
 
 interface CxSast {
   scanId: string;
@@ -30,18 +36,22 @@ interface CxSast {
   credentials?: boolean;
 }
 
-type Boundary = ReturnType<typeof sourceBoundary>;
-type Environment = Record<string, string>;
-
-function inherit(env: Environment, names: string[]) {
+function vendorEnvironment(work: string, names: string[]) {
+  const env: Record<string, string> = {
+    ...windowsEnvironment,
+    TMP: work,
+    TEMP: work,
+    TMPDIR: work,
+  };
   for (const name of names) {
     const value = environmentValue(name);
     if (value !== undefined) env[name] = value;
   }
+  return env;
 }
 
-function oneProfile(work: string, blocked: Boundary, env: Environment) {
-  inherit(env, [
+function oneEnvironment(work: string, blocked: Boundary) {
+  const account = [
     "HOME",
     "USER",
     "LOGNAME",
@@ -52,7 +62,7 @@ function oneProfile(work: string, blocked: Boundary, env: Environment) {
     "LANG",
     "LC_ALL",
     "LC_CTYPE",
-  ]);
+  ];
   const configured = environmentValue("CX_CONFIG_FILE_PATH");
   const oauth = [
     "CX_CLIENT_ID",
@@ -65,14 +75,14 @@ function oneProfile(work: string, blocked: Boundary, env: Environment) {
     // Isolate the vendor's path-keyed credential store from a saved login.
     const path = join(work, "env-auth.yaml");
     writeFileSync(fsPath(path), "{}\n");
-    env.CX_KEYRING_MODE = "disabled";
     const credentials = apiKey ? ["CX_APIKEY"] : [...oauth, "CX_BASE_AUTH_URI"];
-    inherit(
-      env,
-      credentials.filter((name) => process.env[name]),
-    );
-    return path;
+    const env = vendorEnvironment(work, [
+      ...account,
+      ...credentials.filter((name) => process.env[name]),
+    ]);
+    return { ...env, CX_CONFIG_FILE_PATH: path, CX_KEYRING_MODE: "disabled" };
   }
+  const env = vendorEnvironment(work, [...account, "CX_KEYRING_MODE"]);
   const home = env[windows ? "USERPROFILE" : "HOME"] ?? homedir();
   const profile =
     configured || append(home, join(".checkmarx", "checkmarxcli.yaml"));
@@ -80,8 +90,7 @@ function oneProfile(work: string, blocked: Boundary, env: Environment) {
     throw new Error(
       "Set CX_CONFIG_FILE_PATH to a trusted absolute path outside the source checkout. The collector runs Checkmarx One from a private directory.",
     );
-  inherit(env, ["CX_KEYRING_MODE"]);
-  return profile;
+  return { ...env, CX_CONFIG_FILE_PATH: profile };
 }
 
 function one(cx: string, scanId: string, blocked: Boundary) {
@@ -89,9 +98,9 @@ function one(cx: string, scanId: string, blocked: Boundary) {
   return {
     command,
     name: "cx_result.json",
-    args(work: string, env: Environment) {
-      env.CX_CONFIG_FILE_PATH = oneProfile(work, blocked, env);
-      return [
+    invocation(work: string) {
+      const env = oneEnvironment(work, blocked);
+      const args = [
         "results",
         "show",
         "--config-file-path",
@@ -105,6 +114,7 @@ function one(cx: string, scanId: string, blocked: Boundary) {
         "--output-name",
         "cx_result",
       ];
+      return { args, env };
     },
     verify(path: string) {
       const id = JSON.parse(
@@ -234,16 +244,19 @@ async function cxSast(options: CxSast, blocked: Boundary) {
   return {
     command,
     name,
-    args(work: string, env: Environment) {
-      if (options.credentials)
-        inherit(env, [
-          "CHECKMARX_USERNAME",
-          "CHECKMARX_PASSWORD",
-          "CHECKMARX_CLIENT_SECRET",
-        ]);
-      if (windows) inherit(env, ["SystemRoot"]);
-      else env.LC_CTYPE = process.platform === "darwin" ? "UTF-8" : "C.UTF-8";
-      return [
+    invocation(work: string) {
+      const names = options.credentials
+        ? [
+            "CHECKMARX_USERNAME",
+            "CHECKMARX_PASSWORD",
+            "CHECKMARX_CLIENT_SECRET",
+          ]
+        : [];
+      if (windows) names.push("SystemRoot");
+      const env = vendorEnvironment(work, names);
+      if (!windows)
+        env.LC_CTYPE = process.platform === "darwin" ? "UTF-8" : "C.UTF-8";
+      const args = [
         "-Djava.io.tmpdir=" + work,
         "-DLOG_PATH=" + work,
         "-Dfile.encoding=UTF-8",
@@ -272,6 +285,7 @@ async function cxSast(options: CxSast, blocked: Boundary) {
         "--cx-xml.data-folder=" + work,
         "--cx-xml.file-name-format=" + name,
       ];
+      return { args, env };
     },
     verify: (path: string) => verifyReport(path, options),
   };

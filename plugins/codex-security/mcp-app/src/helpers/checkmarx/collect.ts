@@ -7,7 +7,7 @@ import { filesystemErrorMessage, fsPath } from "../helper-files";
 import { spawnTool } from "../inventory-git";
 import { regular, windows } from "../inventory-paths";
 import {
-  windowsEnvironment,
+  type Boundary,
   createCapture,
   installedFile,
   sourceBoundary,
@@ -18,7 +18,7 @@ function start(
   command: string,
   args: string[],
   env: Record<string, string>,
-  blocked: ReturnType<typeof sourceBoundary>,
+  blocked: Boundary,
 ) {
   const { TEMP, TMP, TMPDIR, HOME = "", CX_CONFIG_FILE_PATH = "" } = env;
   const stdio: ["ignore", 2, 2] = ["ignore", 2, 2];
@@ -103,13 +103,7 @@ export async function collectCheckmarxCommand(args: string[]) {
     capture = createCapture(blocked);
     const work = join(capture, "work");
     fs.mkdirSync(fsPath(work), { mode: 0o700 });
-    const env: Record<string, string> = {
-      ...windowsEnvironment,
-      TMP: work,
-      TEMP: work,
-      TMPDIR: work,
-    };
-    const args = tool.args(work, env);
+    const { args, env } = tool.invocation(work);
     child = start(tool.command, args, env, blocked);
     await once(child, "close");
     const { exitCode: code, signalCode: signal } = child;

@@ -48,7 +48,7 @@ export function sourceBoundary(target?: string) {
   return (path: string) =>
     campaignPathResolver(isSource, process.cwd(), true)(path) === null;
 }
-type Boundary = ReturnType<typeof sourceBoundary>;
+export type Boundary = ReturnType<typeof sourceBoundary>;
 
 export function installedFile(value: string, blocked: Boundary) {
   const path = normalizePath(value);
