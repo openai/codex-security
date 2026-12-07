@@ -1,5 +1,5 @@
-import { chmod, mkdir, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { chmod, mkdir, stat, symlink, writeFile } from "node:fs/promises";
+import { join, sep } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { CodexSecurity } from "../src/api.js";
 import { main } from "../src/cli.js";
@@ -32,6 +32,31 @@ async function scanFixture() {
 }
 
 describe("CLI output directory permissions", () => {
+  test.each([
+    ["file", "team/scan"],
+    ["file", "team/../scan"],
+    ["dangling link", "team/scan"],
+    // Windows normalizes ".." lexically before checking filesystem entries.
+    ...(process.platform === "win32"
+      ? []
+      : [["dangling link", "../scan"] as const]),
+  ] as const)("identifies the %s blocking %s", async (kind, suffix) => {
+    const { root, repository, output, deps } = await scanFixture();
+    if (kind === "file") await writeFile(output, "existing file");
+    else await symlink(join(root, "missing"), output, "junction");
+    const requested = [output, ...suffix.split("/")].join(sep);
+    const cli = createCliTest(main);
+    expect(
+      await cli.runCli(
+        ["scan", repository, "--dry-run", "--output-dir", requested],
+        deps,
+      ),
+    ).toBe(2);
+    expect(cli.stderr.text()).toContain(
+      `Scan output parent is not a directory: ${output}\n`,
+    );
+  });
+
   test.skipIf(process.platform === "win32")(
     "preflights a caller-owned output directory without changing its permissions",
     async () => {
