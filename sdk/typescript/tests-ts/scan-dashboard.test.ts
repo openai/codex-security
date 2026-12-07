@@ -843,7 +843,9 @@ test("component navigation pages through the viewport and opens the selected wor
     ["\u001B[H", 0],
   ] as const) {
     t.send(key, "\r");
-    expect(t.frame()).toContain("juice-shop  ·  Component " + index);
+    expect(t.frame().match(/juice-shop  ·  Component (\d+)/u)?.[1]).toBe(
+      String(index),
+    );
     t.send("b");
   }
   t.send("\u001B[F");

@@ -106,6 +106,16 @@ async function setup(owner: string, kind?: "discovery" | "dedup") {
     cwd: kind === "dedup" ? artifacts : workerDir,
   };
 }
+const counts = (
+  inputTokens: number,
+  outputTokens: number,
+  threadCount = 1,
+) => ({
+  inputTokens,
+  outputTokens,
+  totalTokens: inputTokens + outputTokens,
+  threadCount,
+});
 const complete = {
   coverage: "complete",
   source: "codex_rollout",
@@ -181,32 +191,23 @@ console.log(JSON.stringify(usage));`;
 }
 
 test("reads complete compressed frames without PATH using the current or configured Node", async () => {
-  const f = await setup("compressed");
-  const path = join(f.root, "compressed.jsonl.zst");
-  indexRollouts(f.native, [["compressed", path]]);
-  const readInNode = await nodeReader(f);
+  const scan = await setup("compressed");
+  const path = join(scan.root, "compressed.jsonl.zst");
+  indexRollouts(scan.native, [["compressed", path]]);
+  const readInNode = await nodeReader(scan);
   for (const [mode, bytes, expected] of [
     ["automatic", firstFrame.subarray(0, -3), null],
-    [
-      "automatic",
-      firstFrame,
-      { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
-    ],
+    ["automatic", firstFrame, counts(10, 2)],
     [
       "configured",
       Buffer.concat([firstFrame, laterFrame.subarray(0, -3)]),
       null,
     ],
-    [
-      "configured",
-      Buffer.concat([firstFrame, laterFrame]),
-      { inputTokens: 30, outputTokens: 4, totalTokens: 34 },
-    ],
+    ["configured", Buffer.concat([firstFrame, laterFrame]), counts(30, 4)],
   ] as const) {
     await writeFile(path, bytes);
     const usage = await readInNode(mode);
-    if (expected)
-      expect(usage).toMatchObject({ ...complete, ...expected, threadCount: 1 });
+    if (expected) expect(usage).toMatchObject({ ...complete, ...expected });
     else {
       expect(usage).toMatchObject({
         coverage: "unavailable",
@@ -234,8 +235,7 @@ function token(input_tokens: number, output_tokens: number) {
 test.each(["discovery", "dedup"] as const)(
   "includes replaced %s workers and children from compressed sessions inside the scan window",
   async (kind) => {
-    const f = await setup("scan-parent", kind);
-    const { root, cwd } = f;
+    const { root, cwd, native, read } = await setup("scan-parent", kind);
     const threads: Thread[] = [];
     for (const [id, frame] of [
       ["first-worker", workerFrames.first],
@@ -273,16 +273,13 @@ test.each(["discovery", "dedup"] as const)(
       ["archived-missing", join(root, "archived-missing.jsonl"), cwd, earlier],
       ["later-missing", join(root, "later-missing.jsonl"), cwd, later],
     );
-    indexRollouts(f.native, threads, [
+    indexRollouts(native, threads, [
       ["first-worker", "worker-child"],
       ["boundary-worker", "boundary-child"],
     ]);
-    expect(await f.read()).toMatchObject({
+    expect(await read()).toMatchObject({
       ...complete,
-      inputTokens: 67,
-      outputTokens: 18,
-      totalTokens: 85,
-      threadCount: 4,
+      ...counts(67, 18, 4),
       coverageScope: [
         "thread:current-worker",
         "thread:first-worker",
@@ -290,8 +287,8 @@ test.each(["discovery", "dedup"] as const)(
         "thread:worker-child",
       ],
       byRole: {
-        parent: { totalTokens: 13, threadCount: 1 },
-        workers: { totalTokens: 72, threadCount: 3 },
+        parent: counts(10, 3),
+        workers: counts(57, 15, 3),
       },
     });
   },
