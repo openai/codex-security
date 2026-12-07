@@ -242,16 +242,11 @@ test.each(["throw", "reject", "pending"])(
 );
 
 test.each([
-  [undefined, 23],
-  ["text-embedding-3-small", null],
-] as const)("rejects model %s and records usage %s", async (model, tokens) => {
+  [{ usage: { prompt_tokens: 23 } }, 23],
+  [{ model: "text-embedding-3-small" }, null],
+] as const)("rejects invalid model metadata %j", async (metadata, tokens) => {
   const { embed, observations } = provider({
-    request: async () =>
-      Response.json({
-        model,
-        data,
-        usage: tokens === null ? undefined : { prompt_tokens: tokens },
-      }),
+    request: async () => Response.json({ data, ...metadata }),
   });
   await expect(embed()).rejects.toMatchObject({ code: "embedding_failed" });
   expect(observations).toEqual([batch("failed", tokens)]);
