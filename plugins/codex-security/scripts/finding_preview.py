@@ -304,8 +304,10 @@ def bounded_json_value(
         for key, item in islice(value.items(), 20):
             if remaining <= 0 or not isinstance(key, str):
                 break
-            bounded_key = bounded_json_text(key, min(remaining, 512))
-            remaining -= json_size(bounded_key) + 1
+            if bounded_json_text(key, min(remaining, 512)) != key:
+                # Truncating a key can rename it or overwrite an earlier value.
+                continue
+            remaining -= json_size(key) + 1
             if remaining <= 0:
                 break
             item_budget = remaining
@@ -334,7 +336,7 @@ def bounded_json_value(
             if size > remaining or (isinstance(item, str) and item and bounded_item == ""):
                 break
             remaining -= size + 1
-            result[bounded_key] = bounded_item
+            result[key] = bounded_item
         return result
     return None
 
