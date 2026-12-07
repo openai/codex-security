@@ -221,3 +221,27 @@ test("a destination flag cannot change a findings verb", async () => {
   expect(cloud.state.catalogReads).toBe(0);
   expect(cloud.posts).toHaveLength(0);
 });
+
+test("implicit scanner and repository still require a reviewed source and explicit automation target", async () => {
+  await using local = await localFindingsFixture({ remote });
+  const { cloud, run } = await fixture(local);
+  const file = [cloud.file, "--source-repository-url", remote];
+  const save = ["findings", "import", ...file];
+  const mapping = ["--source-key", sourceKey, "--remember-source"];
+  expect(await run([...save, ...mapping, "--dry-run"])).toMatchObject({
+    source: { provider: "tenzai", source_key: sourceKey },
+  });
+  expect((await run([...save, "--dry-run"], 2)).error).toContain(
+    "--source-key",
+  );
+  const saved = await run([...save, ...mapping, "--yes"]);
+  expect((await run([...save, "--dry-run"])).source.source_key).toBe(sourceKey);
+  expect(cloud.state.catalogReads).toBe(0);
+  const upload = ["findings", "upload", "--import-id", saved.importId];
+  expect((await run([...upload, "--yes"], 2)).error).toContain("--repository");
+  expect(cloud.state.catalogReads).toBe(0);
+  expect((await run([...upload, "--dry-run"])).destination.id).toBe(
+    "repo-example",
+  );
+  expect(cloud.posts).toHaveLength(0);
+});

@@ -1802,7 +1802,43 @@ Choose the command by what you want to keep. [Scanner guides](https://github.com
 | Collect live Sonar issues                                    | [`import sonar --dry-run`](#import-sonarqube-cloud-issues)                                         | SonarQube Cloud during collection | The `capture` field gives a private file path. Replay it to save locally or save locally and publish to Cloud. |
 | Save Codex Security findings CSV or JSON as a completed scan | [`scan import`](#import-findings-as-a-saved-scan)                                                  | None                              | `scans list --scan-root DIR --json` shows imports under the artifact root.                                     |
 
-For `findings import`, `--repository` defaults to the current directory. Select the reader with `--provider` and give the source a stable `--source-key`.
+### Let the CLI identify a report
+
+For example, preview a GitHub Dependabot export from the matching checkout.
+
+```sh
+cs findings import dependabot.json --dry-run
+cs findings upload dependabot.json --dry-run
+```
+
+The CLI checks report structure, including compressed reports. Use `--provider`
+to override detection. Native OpenGrep and Semgrep JSON look alike, so choose
+the reader explicitly. The selected reader still validates the entire report.
+
+The CLI derives a source key for supported GitHub, Sonar, Snyk, Semgrep,
+Continuum and Trivy reports with a single identifiable source. If you already
+use a key, keep it to update the same findings. For other sources, choose a
+stable key once and reuse it for exports from the same project and finding family.
+
+```sh
+cs findings import wiz.json --source-key TENANT/vulnerability-finding --remember-source
+cs findings import wiz.json --dry-run
+```
+
+Only a successful, confirmed operation without exclusions remembers the key.
+The mapping lives in local state and is scoped to the checkout, remotes, scanner,
+report path and available source information. Keep separate report paths for
+different sources. An explicit key always wins. No Cloud destination or
+permission to upload is remembered.
+
+Local imports default to the current checkout. For an interactive upload or
+preview, the CLI can resolve a single Git origin against authorized Cloud
+repositories. If remotes disagree or multiple connections match, pass the
+repository ID. Unattended uploads with `--yes` require an explicit
+`--repository` so checkout contents cannot direct the transfer.
+
+### Select a scanner explicitly
+
 The reader detects the file format. `--format json` selects the output format. A local preview checks the file offline without
 saving findings or calling a model. For example, preview a complete Endor
 Finding export from the matching checkout, replacing the namespace, project
