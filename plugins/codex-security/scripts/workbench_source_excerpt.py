@@ -98,14 +98,19 @@ def finding_source_excerpt(
     )
     for location in locations:
         object_id = source_object(location["path"])
-        if object_id is not None:
-            break
-    else:
-        return None
-    start_line, end_line = location["startLine"], location.get("endLine")
-    source = scanned_source_text(repository, object_id)
-    if not source or "\0" in source:
-        return None
+        if object_id is None:
+            continue
+        source = scanned_source_text(repository, object_id)
+        if not source or "\0" in source:
+            continue
+        excerpt = numbered_excerpt(source, location["startLine"], location.get("endLine"))
+        if excerpt is not None:
+            return excerpt
+    return None
+
+
+def numbered_excerpt(source: str, start_line: int, end_line: object) -> str | None:
+    """Return bounded context when the cited line exists in the source."""
     # Match location validation and SARIF hashing: CR, LF, and CRLF are line breaks.
     # Keep form feeds and Unicode separators within their original source lines.
     normalized = source.replace("\r\n", "\n").replace("\r", "\n")
