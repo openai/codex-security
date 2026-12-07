@@ -540,7 +540,7 @@ describe("saved scan logs", () => {
     const lines = await readFile(path, "utf8");
     await writeFile(
       path,
-      invalid + lines.replace("\n", "\n" + invalid) + "\n" + invalid,
+      invalid + lines.replaceAll("\n", "\n" + invalid) + "\n" + invalid,
     );
     const logs = await readParentLogs(home);
     expect(logs.events.map(({ event }) => event)).toEqual([
