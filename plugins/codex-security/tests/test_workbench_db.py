@@ -1666,7 +1666,7 @@ def test_writeup_and_poc_projection_keeps_safe_artifacts_and_omits_escaped_sourc
     (target / "src").symlink_to(outside, target_is_directory=True)
     scan_id, scan_dir = start_saved_scan(state, target, tmp_path / "scans")
     findings = write_completed_contract(scan_dir, scan_id, target)["findings"]
-    slug = "unsafe-archive-extraction"
+    slug = "unsafe-archive-extraction".ljust(249, "x")  # 513 bytes as a quoted report path.
     report_path = f"findings/{slug}/{slug}.md"
     findings["findings"][0]["writeup"] = {"reportPath": report_path}
     findings["findings"][0]["artifactPaths"] = ["../outside.txt"]
@@ -1692,29 +1692,12 @@ def test_writeup_and_poc_projection_keeps_safe_artifacts_and_omits_escaped_sourc
         f"findings/{slug}/poc/reproduce.py",
         f"findings/{slug}/poc/fixtures/payload.txt",
     ]
+    assert finding["writeup"] == {"reportPath": report_path}
     assert finding["artifactPaths"] == expected
     if os.name != "nt" and sys.platform != "darwin":
         # A supplemental file with a non-UTF-8 name cannot be served through JSON.
         (poc / os.fsdecode(b"caf\xe9.txt")).write_text("Supplemental fixture.\n")
         assert get_scan(state, scan_id)["scan"]["findings"][0]["artifactPaths"] == expected
-
-
-def test_workbench_lists_writeups_with_long_valid_names(tmp_path):
-    state, target = empty_target_paths(tmp_path)
-    scan_id, scan_dir = start_saved_scan(state, target, tmp_path / "scans")
-    findings = write_completed_contract(scan_dir, scan_id, target)["findings"]
-    slug = "a" * 251
-    report_path = f"findings/{slug}/{slug}.md"
-    findings["findings"][0]["writeup"] = {"reportPath": report_path}
-    (scan_dir / "findings.json").write_text(json.dumps(findings))
-    report = scan_dir / report_path
-    report.parent.mkdir(parents=True)
-    report.write_text("# Example report\n")
-
-    [finding] = scan_command(state, "complete-scan", scan_id)["scan"]["findings"]
-
-    assert finding["writeup"] == {"reportPath": report_path}
-    assert finding["artifactPaths"] == [report_path]
 
 
 # The 2048-byte display limit cuts through the first multibyte character,
