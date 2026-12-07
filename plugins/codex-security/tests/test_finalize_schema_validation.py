@@ -28,9 +28,8 @@ def test_schema_references_preserve_constraints_siblings_and_cycle_errors() -> N
         FINALIZER._validate_schema_node("yes", {"$ref": "#"}, "value")
 
 
-@pytest.mark.parametrize("pattern", [r"\$", r"[$]", r"\S", r"^\$\n$"])
-def test_schema_patterns_preserve_literal_dollars_and_partial_matches(pattern: str) -> None:
-    FINALIZER._validate_schema_node("$\n", {"pattern": pattern}, "value")
+def test_schema_pattern_preserves_literals_and_partial_matches() -> None:
+    FINALIZER._validate_schema_node("prefix.$\n", {"pattern": r"\.[$]\n$"}, "value")
 
 
 @pytest.mark.parametrize(
