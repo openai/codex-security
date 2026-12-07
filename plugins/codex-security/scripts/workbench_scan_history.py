@@ -482,6 +482,14 @@ def scan_summary(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _compare_scan_starts(left: str, right: str) -> int:
+    first = _timestamp_ns(left)
+    second = _timestamp_ns(right)
+    if first is None or second is None:
+        return (first is not None) - (second is not None)
+    return (first > second) - (first < second)
+
+
 def list_scans(
     connection: sqlite3.Connection, args: argparse.Namespace | None = None
 ) -> dict[str, Any]:
@@ -553,21 +561,21 @@ def list_scans(
     pagination = "LIMIT ? OFFSET ?" if paginated else ""
     if limit is not None:
         values.extend((limit + 1, args.offset))
-    activity_order = (
-        ""
-        if getattr(args, "newest_start_first", False)
-        else """
+    if getattr(args, "newest_start_first", False):
+        # SQLite's julianday rounds starts within the same millisecond.
+        connection.create_collation("scan_start", _compare_scan_starts)
+        order = "scans.started_at COLLATE scan_start DESC"
+    else:
+        order = """
             CASE WHEN scans.status = 'running' AND scans.canceled_at IS NULL THEN 0 ELSE 1 END,
             MAX(julianday(upper(scans.updated_at)), julianday(upper(progress.updated_at))) DESC,
+            julianday(upper(scans.started_at)) DESC
         """
-    )
     rows = connection.execute(
         f"""
         {SCAN_SUMMARY_QUERY}
         {where}
-        ORDER BY {worktree_order} {activity_order}
-            julianday(upper(scans.started_at)) DESC,
-            scans.id
+        ORDER BY {worktree_order} {order}, scans.id
         {pagination}
         """,
         values,

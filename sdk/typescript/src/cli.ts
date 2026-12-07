@@ -3219,7 +3219,7 @@ export async function main(
     })
     .command("show", {
       description: "Show the results and saved configuration for a scan.",
-      hint: "Without an ID, show selects the latest completed scan; logs selects the latest scan of any status. Pass the same ID to inspect one run.",
+      hint: "Without an ID, show selects the latest completed scan and logs selects the most recently started scan. Pass the same ID to inspect one run.",
       args: z.object({
         scanId: optionalArgument.describe(
           "Scan ID, unique prefix, or latest (default: latest completed).",
@@ -3276,7 +3276,7 @@ export async function main(
     })
     .command("logs", {
       description: "Show saved activity for a scan and its workers.",
-      hint: "Without an ID, logs selects the latest scan, including failed and active runs; show selects the latest completed scan. Pass the same ID to inspect one run.",
+      hint: "Without an ID, logs selects the most recently started scan, including failed and active runs. Show selects the latest completed scan. Pass the same ID to inspect one run.",
       args: z.object({
         scanId: optionalArgument.describe(
           "Scan ID, unique prefix, or latest (default: latest, any status).",
@@ -3301,7 +3301,7 @@ export async function main(
               scan,
               format,
               requestedId === "latest"
-                ? "latest scan, including failed and active runs"
+                ? "most recently started scan, including failed and active runs"
                 : undefined,
             );
             const logs = await readSavedScanLogs(

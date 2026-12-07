@@ -300,12 +300,18 @@ def test_newest_started_scan_can_be_selected_ahead_of_an_older_running_scan(
     target_id = stable_target_id(targets[0])
     connection.execute(
         "UPDATE scans SET status = 'running', started_at = ?, updated_at = ? WHERE id = ?",
-        ("2026-08-10T10:00:00Z", "2026-08-10T14:00:00Z", SCAN_IDS[0]),
+        ("2026-08-10T12:00:00.000001+02:00", "2026-08-10T14:00:00Z", SCAN_IDS[0]),
     )
     connection.execute(
         "UPDATE scans SET target_id = ?, target_path = ?, status = 'failed', "
         "started_at = ?, updated_at = ? WHERE id = ?",
-        (target_id, str(targets[0]), "2026-08-10T12:00:00Z", "2026-08-10T12:01:00Z", SCAN_IDS[1]),
+        (
+            target_id,
+            str(targets[0]),
+            "2026-08-10T10:00:00.000002Z",
+            "2026-08-10T12:01:00Z",
+            SCAN_IDS[1],
+        ),
     )
     filters = {"repository": str(targets[0]), "prefer_worktree": True, "limit": 1}
     catalog = history.list_scans(connection, query_args(**filters))
