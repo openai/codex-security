@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sqlite3
 import sys
+from itertools import groupby
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -96,27 +97,27 @@ def finding_source_excerpt(
             "root_control" not in str(location.get("role") or "").lower(),
         )
     )
-    for location in locations:
-        object_id = source_object(location["path"])
+    # Adjacent citations often refer to the same blob. Read it once while
+    # preserving the location preference order.
+    for path, citations in groupby(locations, key=lambda location: location["path"]):
+        object_id = source_object(path)
         if object_id is None:
             continue
         source = scanned_source_text(repository, object_id)
         if not source or "\0" in source:
             continue
-        excerpt = numbered_excerpt(source, location["startLine"], location.get("endLine"))
-        if excerpt is not None:
-            return excerpt
+        # Match location validation and SARIF hashing: CR, LF, and CRLF are line breaks.
+        # Keep form feeds and Unicode separators within their original source lines.
+        normalized = source.replace("\r\n", "\n").replace("\r", "\n")
+        lines = normalized.removesuffix("\n").split("\n")
+        for citation in citations:
+            start_line = citation["startLine"]
+            if 1 <= start_line <= len(lines):
+                return _numbered_excerpt(lines, start_line, citation.get("endLine"))
     return None
 
 
-def numbered_excerpt(source: str, start_line: int, end_line: object) -> str | None:
-    """Return bounded context when the cited line exists in the source."""
-    # Match location validation and SARIF hashing: CR, LF, and CRLF are line breaks.
-    # Keep form feeds and Unicode separators within their original source lines.
-    normalized = source.replace("\r\n", "\n").replace("\r", "\n")
-    lines = normalized.removesuffix("\n").split("\n")
-    if start_line < 1 or start_line > len(lines):
-        return None
+def _numbered_excerpt(lines: list[str], start_line: int, end_line: object) -> str:
     last_affected_line = end_line if isinstance(end_line, int) else start_line
     excerpt_start = max(1, start_line - CONTEXT_LINES)
     excerpt_end = min(

@@ -1736,7 +1736,7 @@ def test_nested_source_excerpt_reads_the_scanned_git_revision_when_path_is_intac
     scan_id, directory = started["scanId"], Path(started["scanDir"])
     assert started["contract"]["target"]["allowedKinds"] == ["git_revision"]
     assert "requiredSnapshotDigest" not in started["contract"]["target"]
-    write_completed_contract(
+    documents = write_completed_contract(
         directory,
         scan_id,
         target,
@@ -1744,6 +1744,11 @@ def test_nested_source_excerpt_reads_the_scanned_git_revision_when_path_is_intac
         target_kind="git_revision",
         target_revision="wrong-revision",
     )
+    # The preferred citation resolves to the same file, beyond its last line.
+    documents["findings"]["findings"][0]["locations"].append(
+        {"path": relative_path, "startLine": 99, "role": "root_control"}
+    )
+    (directory / "findings.json").write_text(json.dumps(documents["findings"]))
     completed = scan_command(state, "complete-scan", scan_id)
     assert completed["scan"]["progress"]["status"] == "complete"
     scanned = json.loads((directory / "scan-manifest.json").read_text())["scan"]["target"]
@@ -1798,24 +1803,6 @@ def test_source_excerpt_counts_only_cr_lf_and_crlf_as_lines(
     excerpt = partial(workbench_api["finding_source_excerpt"], scan, target, scopes=["."])
     assert excerpt([{"path": "README.md", "startLine": last}]) == expected
     assert excerpt([{"path": "README.md", "startLine": last + 1}]) is None
-
-
-def test_source_excerpt_tries_the_next_location_when_the_first_has_no_lines(
-    tmp_path, workbench_api
-):
-    target = tmp_path / "target"
-    revision = commit_source_fixture(target, b"one\ntwo\n")
-    scan = {"target_revision": revision, "target_snapshot_digest": None, "diff_target_kind": None}
-    excerpt = workbench_api["finding_source_excerpt"](
-        scan,
-        target,
-        [
-            {"path": "README.md", "startLine": 1},
-            {"path": "README.md", "startLine": 99, "role": "root_control"},
-        ],
-        ["."],
-    )
-    assert excerpt == "1  one\n2  two"
 
 
 def test_workbench_preserves_dirty_git_scan_after_worktree_changes(tmp_path: Path) -> None:
