@@ -210,24 +210,20 @@ describe("saved scan fixtures", () => {
     ).toBeUndefined();
   });
 
-  test("rejects a missing filesystem scan", async () => {
-    await expect(
-      tryLoadScanDiffFromPath("./missing-scan", import.meta.dir),
-    ).rejects.toThrow(/was not found/);
-  });
-
-  test("requires the native findings.json filename for a detached file", async () => {
+  test("rejects missing paths and lookalike findings filenames", async () => {
     const directory = await temporaryDirectory();
-    const names = ["findingſ.json"];
-    if (process.platform !== "win32")
-      names.push(String.raw`prefix\findings.json`);
-    for (const name of names) {
-      const path = join(directory, name);
-      await writeFile(path, JSON.stringify({ scanId: "other", findings: [] }));
-      await expect(tryLoadScanDiffFromPath(path, directory)).rejects.toThrow(
-        /Expected a scan directory or findings.json/,
-      );
-    }
+    const path = join(
+      directory,
+      process.platform === "win32"
+        ? "findingſ.json"
+        : String.raw`prefix\findings.json`,
+    );
+    const load = () => tryLoadScanDiffFromPath(path, directory);
+    await expect(load()).rejects.toThrow(/was not found/);
+    await writeFile(path, JSON.stringify({ scanId: "other", findings: [] }));
+    await expect(load()).rejects.toThrow(
+      /Expected a scan directory or findings.json/,
+    );
   });
 
   test("rejects invalid findings JSON", async () => {

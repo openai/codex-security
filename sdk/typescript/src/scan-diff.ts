@@ -135,12 +135,15 @@ export async function tryLoadScanDiffFromPath(
   const path = await resolveParentTraversal(
     resolveInputPath(reference, cwd, environment),
   );
-  const stats = await lstat(path, { bigint: true }).catch(nullIfMissingFile);
-  if (!stats) {
-    throw new CodexSecurityError(
-      `Saved scan ${reference} was not found at ${path}.`,
-    );
-  }
+  const stats = await lstat(path, { bigint: true }).catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      throw new CodexSecurityError(
+        `Saved scan ${reference} was not found at ${path}.`,
+        { cause: error },
+      );
+    },
+  );
   let directory = path;
   if (!stats.isDirectory()) {
     if (!stats.isFile() || !isFindingsFileName(path)) {
