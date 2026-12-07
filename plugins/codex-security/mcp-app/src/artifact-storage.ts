@@ -234,7 +234,6 @@ export async function saveCodexSecurityArtifact(
       bytes,
     );
   } else if (
-    context.scanId ||
     !useLocalReader?.() ||
     !(await tryWriteSupplementalFile(selected.root, artifactPath, bytes))
   ) {
