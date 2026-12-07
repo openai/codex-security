@@ -554,14 +554,14 @@ describe("CodexSecurity orchestration", () => {
         model: "unpriced",
         model_reasoning_effort: "high",
         profiles: {
-          review: { model: "gpt-6.2-sol", model_reasoning_effort: "low" },
+          review: { model: "gpt-5.6-terra", model_reasoning_effort: "low" },
         },
       },
     }).client;
     await expect(
       client.preflight(repository, { maxCostUsd: 5 }),
     ).resolves.toMatchObject({
-      model: "gpt-6.2-sol",
+      model: "gpt-5.6-terra",
       reasoningEffort: "low",
       maxCostUsd: 5,
     });
@@ -6801,6 +6801,11 @@ if __name__ == "__main__":
   });
 
   const prices = [
+    {
+      model: "gpt-6.2-sol",
+      provider: "openai",
+      range: { min: 0.0000462, max: 0.0000854 },
+    },
     {
       model: "gpt-6-cyber",
       provider: "openai",
