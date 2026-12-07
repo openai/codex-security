@@ -2597,7 +2597,11 @@ def _sarif_result(
 
 
 def build_sarif(
-    manifest: dict[str, Any], findings: dict[str, Any], source_root: Path | None = None
+    manifest: dict[str, Any],
+    findings: dict[str, Any],
+    source_root: Path | None = None,
+    *,
+    coverage_mode: str | None = None,
 ) -> dict[str, Any]:
     scan = manifest["scan"]
     target = scan["target"]
@@ -2628,8 +2632,11 @@ def build_sarif(
             "codexSecurityTargetKind": target["kind"],
         },
     }
-    revision_field = {"git_revision": "revision", "git_diff": "headRevision"}.get(target["kind"])
-    revision = target.get(revision_field) if revision_field else None
+    revision = None
+    if target["kind"] == "git_revision":
+        revision = target.get("revision")
+    elif target["kind"] == "git_diff" and coverage_mode in ("commit", "branch_diff"):
+        revision = target.get("headRevision")
     if target.get("remote") and isinstance(revision, str) and revision:
         run["versionControlProvenance"] = [
             {
@@ -2781,7 +2788,7 @@ def build_sarif_projection(
         if not source_root_is_directory:
             raise ContractError("source root: expected an existing directory")
     manifest, findings, coverage, _ = _read_sealed_scan(scan_dir, schema_dir, "SARIF projection")
-    sarif = build_sarif(manifest, findings, source_root)
+    sarif = build_sarif(manifest, findings, source_root, coverage_mode=coverage["mode"])
     execution_successful = manifest["scan"]["status"] == "completed"
     messages = [item["reason"] for item in coverage["deferred"]]
     for warning in manifest["scan"].get("warnings", []):
