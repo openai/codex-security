@@ -82,6 +82,47 @@ const fullQualification = {
 
 const docs = { ...regularSource, required: required() };
 
+test("classifies a changed-path inventory larger than Node's default buffer", (t) => {
+  const cwd = fs.mkdtempSync(resolve(tmpdir(), "ci-large-diff-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const output = join(cwd, "output");
+  const env = {
+    ...process.env,
+    EVENT_NAME: "pull_request",
+    BASE_CHANGED: "false",
+    GITHUB_OUTPUT: output,
+  };
+  for (const name of Object.keys(env))
+    if (/^GIT_/iu.test(name)) delete env[name];
+  env.GIT_CONFIG_GLOBAL = join(cwd, "empty.gitconfig");
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  const git = (args, input) =>
+    execFileSync("git", args, { cwd, env, input, encoding: "utf8" }).trim();
+  git(["init", "-q"]);
+  git(["config", "user.name", "CI Fixture"]);
+  git(["config", "user.email", "fixture@example.invalid"]);
+  git(["commit", "-qm", "base", "--allow-empty"]);
+  const oid = git(["hash-object", "-w", "--stdin"], "# Guide\n");
+  const paths = Array.from(
+    { length: 6_000 },
+    (_, i) => `100644 ${oid}\tdocs/${"section-".repeat(24)}${i}.md\0`,
+  ).join("");
+  git(["update-index", "-z", "--index-info"], paths);
+  git(["commit", "-qm", "docs"]);
+  const result = spawnSync(
+    process.execPath,
+    [join(import.meta.dirname, "select-ci-checks.mjs")],
+    { cwd, env, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const outputLines = fs.readFileSync(output, "utf8").split("\n");
+  const requiredLine = outputLines.find((line) => line.startsWith("required="));
+  assert.deepEqual(
+    JSON.parse(requiredLine.slice("required=".length)),
+    required(),
+  );
+});
+
 test("the Docker context excludes the test modules skipped by container CI", () => {
   const ignore = ["Dockerfile.dockerignore", ".dockerignore"]
     .map((file) => new URL(`../../${file}`, import.meta.url))
