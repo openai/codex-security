@@ -108,6 +108,38 @@ def _cell(value: Any) -> str:
     return _text(value, "none").replace("|", "\\|").replace("\n", "<br>")
 
 
+def _has_identity_text(value: Any) -> bool:
+    # Match JavaScript String.trim when selecting optional identity metadata.
+    return isinstance(value, str) and bool(
+        value.strip(
+            "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680"
+            "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+            "\u2028\u2029\u202f\u205f\u3000\ufeff"
+        )
+    )
+
+
+def _candidate_id_values(finding: dict[str, Any], include_report_ids: bool = True) -> Iterator[Any]:
+    if isinstance(provenance := finding.get("provenance"), dict):
+        yield provenance.get("candidateId")
+    if isinstance(extensions := finding.get("extensions"), dict):
+        yield extensions.get("candidateId")
+        if include_report_ids:
+            yield extensions.get("reportId")
+            yield extensions.get("ledgerRowId")
+
+
+def finding_candidate_id(finding: dict[str, Any], *, include_report_ids: bool = True) -> str | None:
+    return next(
+        (
+            value
+            for value in _candidate_id_values(finding, include_report_ids)
+            if _has_identity_text(value)
+        ),
+        None,
+    )
+
+
 def _deep_report_id(finding: dict[str, Any]) -> str:
     extensions = finding.get("extensions")
     if isinstance(extensions, dict):

@@ -112,18 +112,6 @@ class SarifProjectionTest(TestCase):
             self.assertEqual(result["ruleIndex"], 0)
 
     @pytest.mark.cross_platform
-    def test_sarif_preserves_canonical_candidate_id_over_the_legacy_alias(self) -> None:
-        self.finding["provenance"]["candidateId"] = "candidate-canonical"
-        self.finding["extensions"] = {"candidateId": "candidate-legacy", "reportId": "report-only"}
-        result = FINALIZER.build_sarif(self.manifest, self.findings)["runs"][0]["results"][0]
-        self.assertEqual(result["properties"]["candidateId"], "candidate-canonical")
-
-        del self.finding["provenance"]["candidateId"]
-        del self.finding["extensions"]["candidateId"]
-        result = FINALIZER.build_sarif(self.manifest, self.findings)["runs"][0]["results"][0]
-        self.assertNotIn("candidateId", result["properties"])
-
-    @pytest.mark.cross_platform
     def test_sarif_security_severity_mapping(self) -> None:
         for level, score, expected in (
             ("critical", None, "9.5"),

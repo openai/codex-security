@@ -35,6 +35,23 @@ def source_locations(result):
 
 class FinalizerSarifCases:
     @pytest.mark.cross_platform
+    def test_sarif_projects_the_explicit_candidate_identity(self) -> None:
+        finding = self.findings["findings"][0]
+        extensions = finding["extensions"] = {"candidateId": "legacy", "reportId": "report"}
+        finding["provenance"]["candidateId"] = "canonical"
+
+        def properties():
+            self.write_sealed_scan()
+            run = FINALIZER.build_sarif_projection(self.scan_dir)["runs"][0]
+            return run["results"][0]["properties"]
+
+        self.assertEqual(properties()["candidateId"], "canonical")
+        finding["provenance"]["candidateId"] = "\ufeff"
+        self.assertEqual(properties()["candidateId"], "legacy")
+        del extensions["candidateId"]
+        self.assertNotIn("candidateId", properties())
+
+    @pytest.mark.cross_platform
     def test_sarif_puts_root_first_and_merges_distinct_evidence_locations(self) -> None:
         finding = self.sarif_finding("fingerprint")
         finding["locations"] = [
