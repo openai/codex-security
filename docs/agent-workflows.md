@@ -26,29 +26,21 @@ The terminal package includes the plugin used by its own scans. You can follow
 [the CLI quick start](../README.md#quick-start) without setting up an interactive
 Codex plugin session.
 
-### Check which plugin version you are running
+### Check the marketplace plugin version
 
-Manage the marketplace installation in **Plugins** in the desktop app or
-`/plugins` in Codex CLI. After updating, start a new chat to load the updated
-skills and tools.
+Manage updates in **Plugins** in the desktop app or `/plugins` in Codex CLI.
+After updating, start a new chat to load the updated skills and tools. See the
+[version and update guide](https://learn.chatgpt.com/docs/security/plugin#check-versions-and-updates).
 
-In a terminal, check the host and installed plugin versions separately:
+In `codex plugin list --json --available`, find `codex-security` under
+`installed` and read its `version` and `marketplaceName`. The `available`
+array lists plugins you have yet to install. Each installed entry shows a single
+version, even when its marketplace has a newer release.
 
-```bash
-codex --version
-codex plugin list --json --available
-```
-
-Find Codex Security in the `installed` list and check which marketplace returned
-it. With `--available`, the same command also lists catalog entries returned to
-the host. If reinstalling returns the same version, record the host version,
-installed version, and marketplace name when reporting the update problem. A
-newer version in the public source manifest identifies that checkout. The host
-plugin browser shows what is available to install.
-
-The standalone npm package bundles a separate copy of the plugin for its own
-scans. Updating that package leaves the marketplace installation at the same
-version. See the [version and update guide](https://learn.chatgpt.com/docs/security/plugin#check-versions-and-updates).
+If reinstalling returns the same version, report the marketplace name, the
+returned plugin version, and the affected desktop app version or the output of
+`codex --version`. The source manifest identifies the version in its checkout.
+An npm upgrade updates the copy bundled with the standalone CLI.
 
 ## Choose a task
 
