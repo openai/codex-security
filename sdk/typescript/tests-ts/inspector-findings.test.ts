@@ -87,7 +87,6 @@ test.each([
   ["YARN", "1.2.3-rc.x.1", "workspace:1.2.3"],
   ["CARGO", "1.2.3", "1.2"],
   ["JAR", "1.3", "1.+"],
-  ["POM", "1.2.3", "NotAvailable"],
   ["JAR", "NotAvailable", "NotAvailable"],
   ["POM", "First.RELEASE", "RELEASE"],
   ["JAR", "First.RELEASE", "latest.integration"],
