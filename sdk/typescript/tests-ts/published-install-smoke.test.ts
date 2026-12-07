@@ -8,6 +8,7 @@ import {
   verifyInstalledPackage,
   verifyInstalledPlugin,
 } from "../scripts/smoke-published-package.mjs";
+import { runCommand } from "./support/shell.js";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
 
 const directories = createTemporaryDirectories();
@@ -83,6 +84,41 @@ test.each([
     );
   },
 );
+
+test("retains the npm failure when removing the consumer also fails", async () => {
+  const directory = await directories.create("published smoke cleanup ");
+  const npm = join(directory, "npm-cli.js");
+  const preload = join(directory, "cleanup-failure.mjs");
+  await writeFile(npm, "process.exit(7);");
+  await writeFile(
+    preload,
+    `import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+const rm = fs.rm;
+fs.rm = async (path, options) => {
+  await rm(path, options);
+  throw new Error("Synthetic cleanup failure");
+};
+syncBuiltinESMExports();
+`,
+  );
+
+  const result = await runCommand(
+    "node",
+    [
+      "--import",
+      preload,
+      fileURLToPath(
+        new URL("../scripts/smoke-published-package.mjs", import.meta.url),
+      ),
+      "99.1.2",
+    ],
+    { env: { ...process.env, npm_execpath: npm } },
+  );
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain("Command failed:");
+  expect(result.stderr).toContain("Synthetic cleanup failure");
+});
 
 test("fails when the installed package differs from the requested release", async () => {
   const { consumer } = await installedFixture("99.1.2");

@@ -177,6 +177,7 @@ export async function verifyInstalledPlugin(
 
 async function smokePublishedPackage(version = "latest") {
   const consumer = await mkdtemp(join(tmpdir(), "codex-security-published-"));
+  let failure;
   try {
     await writeFile(
       join(consumer, "package.json"),
@@ -224,12 +225,21 @@ async function smokePublishedPackage(version = "latest") {
       },
       version,
     );
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
     await rm(consumer, {
       recursive: true,
       force: true,
       maxRetries: 10,
       retryDelay: 100,
+    }).catch((cleanupError) => {
+      if (failure === undefined) throw cleanupError;
+      throw new AggregateError(
+        [failure, cleanupError],
+        "Published package smoke check and cleanup both failed.",
+      );
     });
   }
 }
