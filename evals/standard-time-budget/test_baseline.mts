@@ -290,6 +290,9 @@ test("rejects contradictory scores in saved runs and exported baselines", () => 
   assert.ok(attempt.status === "completed");
   attempt.report.passed = true;
   assert.throws(() => validateReleaseBaseline(snapshot), /passing/i);
+  const malformed = saved(fixture);
+  Object.assign(malformed.runs[0]!.report!, { evidenceErrors: { length: 0 } });
+  assert.throws(() => createReleaseBaseline(malformed), /grading observations/);
 });
 
 test("literal expected CWE changes follow the grader when comparing saved scores", () => {

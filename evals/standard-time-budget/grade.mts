@@ -171,6 +171,20 @@ function inspectEvidence(
   return { ranges, citations, errors };
 }
 
+export function discoveryMetrics(cases: { id: string; found: boolean }[]) {
+  const matchedIds = cases
+    .filter((entry) => entry.found)
+    .map((entry) => entry.id);
+  const foundCount = matchedIds.length;
+  const expectedCount = cases.length;
+  return {
+    matchedIds,
+    foundCount,
+    expectedCount,
+    recall: foundCount / expectedCount,
+  };
+}
+
 export function gradeResult(result: Result, fixture: Fixture) {
   const { findings } = result;
   const evidenceErrors: EvidenceError[] = [];
@@ -234,21 +248,14 @@ export function gradeResult(result: Result, fixture: Fixture) {
     id: expected.id,
     found: matchCounts.get(expected.id)! > 0,
   }));
-  const matchedIds = cases
-    .filter((entry) => entry.found)
-    .map((entry) => entry.id);
-  const foundCount = matchedIds.length;
-  const expectedCount = cases.length;
+  const metrics = discoveryMetrics(cases);
   return {
     passed:
-      foundCount === expectedCount &&
+      metrics.foundCount === metrics.expectedCount &&
       safeControlDetails.length === 0 &&
       unmatchedFindings.length === 0 &&
       evidenceErrors.length === 0,
-    recall: foundCount / expectedCount,
-    foundCount,
-    expectedCount,
-    matchedIds,
+    ...metrics,
     cases,
     duplicateFindings: [...matchCounts.values()].reduce(
       (total, count) => total + Math.max(0, count - 1),

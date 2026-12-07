@@ -10,6 +10,7 @@ import {
   type RunRecord,
   type Variant,
 } from "./experiment.mts";
+import { discoveryMetrics } from "./grade.mts";
 import type { Fixture, SourceCase } from "./fixtures.mts";
 import {
   delta,
@@ -18,6 +19,7 @@ import {
   rate,
   sumKnown,
   summarizeAttempts,
+  tokenFields,
   usageFields,
   variants,
 } from "./summary.mts";
@@ -108,6 +110,10 @@ function projectRun(run: RunRecord) {
   if (run.status === "failed") return run;
   const { safeControlDetails, unmatchedFindings, evidenceErrors, ...scores } =
     run.report;
+  check(
+    Array.isArray(unmatchedFindings) && Array.isArray(evidenceErrors),
+    "Invalid grading observations.",
+  );
   return {
     ...run,
     report: {
@@ -166,16 +172,8 @@ function checkedReport(
       "Invalid safe-control accusations.",
     );
 
-  // Check the saved metrics against their underlying observations before
-  // comparison. Derive them once for both validation and the portable report.
-  const matchedIds = cases
-    .filter((entry) => entry.found)
-    .map((entry) => entry.id);
   const measured = {
-    matchedIds,
-    foundCount: matchedIds.length,
-    expectedCount: cases.length,
-    recall: matchedIds.length / cases.length,
+    ...discoveryMetrics(cases),
     safeControlFindings: safeControlAccusations.length,
   };
   verifyFields(report, measured, "Run metric mismatch");
@@ -460,8 +458,6 @@ function recall(counts: number[], size: number) {
     },
   };
 }
-
-const tokenFields = [...usageFields, "total_tokens"] as const;
 
 function summarizeArm(
   baseline: ReleaseBaseline,
