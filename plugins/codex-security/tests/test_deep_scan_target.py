@@ -15,6 +15,20 @@ check_targets = load_script("check_deep_scan_target").check_selected_targets
 
 
 @pytest.mark.cross_platform
+def test_filesystem_discovery_skips_metadata_but_keeps_explicit_files(tmp_path):
+    root = tmp_path / "target"
+    metadata = root / "nested" / ".svn"
+    metadata.mkdir(parents=True)
+    (metadata / "entries").touch()
+    with pytest.raises(ValueError, match="target is empty"):
+        check_targets(root, ["."], [])
+    selected = "nested/.svn/entries"
+    check_targets(root, [selected], [selected])
+    (metadata.parent / "source.py").touch()
+    check_targets(root, ["."], [])
+
+
+@pytest.mark.cross_platform
 def test_nested_read_failure_is_preserved_unless_another_selection_has_content(
     tmp_path, monkeypatch
 ):

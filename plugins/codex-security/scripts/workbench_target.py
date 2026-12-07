@@ -1225,7 +1225,9 @@ def _iter_git_directory_paths(
             entry_error(exc)
             return None
 
-    for entry in (entry for entry in listing.stdout.split(b"\0") if entry):
+    # Admission can stop at the first file. Avoid a second copy of the entire listing.
+    for record in re.finditer(rb"[^\x00]+", listing.stdout):
+        entry = record[0]
         relative = Path(os.fsdecode(entry[2:]))
         if not SOURCE_METADATA_DIRECTORIES.isdisjoint(relative.parts):
             continue
@@ -1274,7 +1276,7 @@ def _iter_git_directory_paths(
                     continue
             if onerror is not None:
                 _check_nested_worktree(path)
-            yield from _source_directory_paths(path, onerror=onerror)
+            yield from source_directory_paths(path, onerror=onerror)
         except OSError as exc:
             entry_error(exc)
             nested_worktrees.add(identity)
@@ -1378,13 +1380,13 @@ def source_directory_snapshot_paths(
     onerror: Callable[[OSError], None] | None = None,
 ) -> list[Path]:
     return sorted(
-        _source_directory_paths(
+        source_directory_paths(
             target, excluded, include_git_metadata=include_git_metadata, onerror=onerror
         )
     )
 
 
-def _source_directory_paths(
+def source_directory_paths(
     target: Path,
     excluded: tuple[Path, ...] = (),
     *,

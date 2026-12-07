@@ -14,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from snapshot_sqlite import readonly_sqlite_uri
 from workbench_schema import migration_target_paths, recorded_git_checkout_roots
-from workbench_target import git_directory_paths, scoped_git_discovery
+from workbench_target import git_directory_paths, scoped_git_discovery, source_directory_paths
 
 
 def check_selected_targets(root: Path, selections: list[str], file_paths: list[str]) -> None:
@@ -64,42 +64,19 @@ def check_selected_targets(root: Path, selections: list[str], file_paths: list[s
         if regular:
             return True
         paths = git_directory_paths(target, onerror=record_error)
-        if paths is not None:
-            for path in paths:
-                try:
-                    info = path.lstat()
-                except (FileNotFoundError, NotADirectoryError):
-                    continue
-                except OSError as exc:
-                    record_error(exc)
-                    continue
-                if (
-                    not stat.S_ISDIR(info.st_mode)
-                    or getattr(info, "st_reparse_tag", 0) & 0x20000000
-                ):
-                    return True
-            return False
-
-        pending = [selection]
-        while pending:
-            current = pending.pop()
+        if paths is None:
+            paths = source_directory_paths(target, onerror=record_error)
+        for path in paths:
             try:
-                target, regular = check_path(current)
-                if regular:
-                    return True
-                with os.scandir(target) as entries:
-                    for entry in entries:
-                        if not entry.is_dir(follow_symlinks=False):
-                            return True
-                        # Preserve link entries as content without traversing their targets.
-                        if (
-                            getattr(entry.stat(follow_symlinks=False), "st_reparse_tag", 0)
-                            & 0x20000000
-                        ):
-                            return True
-                        pending.append(str(Path(entry.path).relative_to(root)))
+                info = path.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
             except OSError as exc:
                 record_error(exc)
+                continue
+            # Count links as entries without following directory junctions.
+            if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_reparse_tag", 0) & 0x20000000:
+                return True
         return False
 
     for selection in selections:
