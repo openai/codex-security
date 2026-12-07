@@ -21,6 +21,7 @@ import { resolveBundledCodexExecutable } from "./codex-sdk-environment.js";
 import {
   abortable,
   gitProtectionRoots,
+  nullIfMissingPath,
   pathAncestors,
   resolveTargetPath,
 } from "./targets.js";
@@ -1278,6 +1279,9 @@ export async function resolveScanOutputPath(
 ): Promise<string> {
   try {
     const requested = resolveInputPath(outputDirectory);
+    // Inspect links before collapsing a missing parent followed by "..".
+    if (requested.split(sep).includes(".."))
+      await nearestOutputParent(requested);
     const path = await resolveParentTraversal(requested, {
       allowMissing: true,
     });
@@ -1304,7 +1308,7 @@ export async function validateOutputDir(
       outputDirectory,
       validateTraversalLink,
     );
-    const metadata = await lstat(path).catch(nullIfMissingFileError);
+    const metadata = await lstat(path).catch(nullIfMissingPath);
     if (metadata !== null) {
       if (!metadata.isDirectory()) {
         throw new OutputDirectoryError(
@@ -1320,28 +1324,33 @@ export async function validateOutputDir(
       return canonical;
     }
 
-    for (const parent of pathAncestors(dirname(path))) {
-      try {
-        if ((await stat(parent)).isDirectory()) {
-          const canonical = resolve(
-            await realpath(parent),
-            relative(parent, path),
-          );
-          requireModelSafeOutputDir(canonical);
-          await requireSecureOutputAncestry(canonical);
-          return canonical;
-        }
-        break;
-      } catch (error) {
-        if (nodeErrorCode(error) !== "ENOENT") throw error;
-      }
-    }
-    throw new OutputDirectoryError(
-      `Unable to create scan output directory: ${path}`,
-    );
+    const parent = await nearestOutputParent(path);
+    const canonical = resolve(await realpath(parent), relative(parent, path));
+    requireModelSafeOutputDir(canonical);
+    await requireSecureOutputAncestry(canonical);
+    return canonical;
   } catch (error) {
     throw outputInspectionError(outputDirectory, error);
   }
+}
+
+async function nearestOutputParent(path: string) {
+  for (const parent of pathAncestors(dirname(path))) {
+    const entry = await lstat(parent).catch(nullIfMissingPath);
+    if (entry === null) continue;
+    const ancestor = entry.isSymbolicLink()
+      ? await stat(parent).catch(nullIfMissingPath)
+      : entry;
+    if (!ancestor?.isDirectory()) {
+      throw new OutputDirectoryError(
+        `Scan output parent is not a directory: ${parent}`,
+      );
+    }
+    return parent;
+  }
+  throw new OutputDirectoryError(
+    `Unable to create scan output directory: ${path}`,
+  );
 }
 
 function outputInspectionError(
