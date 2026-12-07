@@ -723,7 +723,15 @@ describe("saved scan logs", () => {
             scenario === "wrong thread" && id === "first" ? "other" : "worker",
             id,
           ),
+          {
+            type: "compacted",
+            timestamp: at(start),
+            payload: { message: "private input from earlier history" },
+          },
           commandEvent("result", id, at(start)),
+          ...(id === "retry"
+            ? [commandEvent("outside receipt", "late", at(end))]
+            : []),
           task(end, "task_complete"),
         );
       }

@@ -457,8 +457,7 @@ async function* retainedTurnEvents(
       metadata?.["compaction_output"] === true ||
       metadata?.["inherited_user_message"] === true
     ) {
-      if (worker && (turn?.phase === "waiting" || turn?.phase === "receipt"))
-        finish(timestamp);
+      if (worker && turn?.phase === "waiting") finish(timestamp);
       continue;
     }
     // Host replay metadata can retain original images and other senders' input.
