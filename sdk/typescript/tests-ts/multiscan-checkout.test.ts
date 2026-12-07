@@ -334,15 +334,15 @@ describe("multiscan", () => {
     expect(receipts[0]).not.toHaveProperty("cleanupPending");
   });
 
+  const identity = {
+    pid: process.pid,
+    hostname: hostname(),
+    processStartedAt: performance.timeOrigin,
+  };
   test("keeps a live supervisor exclusive even with a stale heartbeat and releases only its own lock", async () => {
     const { paths } = await repositoryFixture("exclusive");
     const lock = join(paths.output, ".lock");
     const ownerPath = join(lock, "owner.json");
-    const identity = {
-      pid: process.pid,
-      hostname: hostname(),
-      processStartedAt: performance.timeOrigin,
-    };
     const replacement = { ...identity, ownerId: "another supervisor" };
     const progress = mock<NonNullable<MultiscanOptions["onProgress"]>>(
       ({ warning }) => {
@@ -590,12 +590,7 @@ describe("multiscan", () => {
     },
   );
 
-  const oldOwner = {
-    pid: process.pid,
-    hostname: hostname(),
-    processStartedAt: performance.timeOrigin,
-    ownerId: "previous",
-  };
+  const oldOwner = { ...identity, ownerId: "previous" };
   test.each([
     ["incomplete", undefined],
     ["null", null],

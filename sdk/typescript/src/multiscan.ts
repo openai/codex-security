@@ -1051,9 +1051,7 @@ async function acquireLock(
     processStartedAt: performance.timeOrigin,
   })}\n`;
   // A contender for a live lease must not block the owner's next write.
-  const current = await lstat(path).catch(undefinedIfMissingFile);
-  if (current && (!current.isDirectory() || !(await inspectLock(path)).stale))
-    throw new Error(LOCK_BUSY_MESSAGE);
+  if (!(await inspectLock(path)).stale) throw new Error(LOCK_BUSY_MESSAGE);
   const guard = await mutationGuard(output);
   try {
     guard.exec("PRAGMA busy_timeout = 0");
@@ -1164,11 +1162,14 @@ function readLockOwner(path: string) {
 async function inspectLock(
   path: string,
 ): Promise<{ owner: string | undefined; stale: boolean }> {
+  const directory = await lstat(path).catch(undefinedIfMissingFile);
+  if (!directory) return { owner: undefined, stale: true };
+  if (!directory.isDirectory()) throw new Error(LOCK_BUSY_MESSAGE);
   const current = readLockOwner(join(path, "owner.json"));
   if (!current) {
     return {
       owner: undefined,
-      stale: Date.now() - (await lstat(path)).mtimeMs > LOCK_LEASE_MS,
+      stale: Date.now() - directory.mtimeMs > LOCK_LEASE_MS,
     };
   }
   const { owner, modifiedAt } = current;
