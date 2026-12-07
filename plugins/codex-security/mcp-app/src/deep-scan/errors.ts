@@ -38,14 +38,13 @@ const USAGE_LIMIT_MESSAGES = new Set([
 // Codex exec exposes a message on turn.failed. A streamed denial uses the
 // default message, HTTP 400 surfaces the API body, and HTTP 403 adds metadata.
 function isPermanentAccessDenial(reason: string): boolean {
-  if (reason === "Your workspace inference hook blocked this request.")
-    return true;
   const forbidden =
-    /^unexpected status 403 Forbidden: (\{.*\}|.*?)(?:, url: https?:\/\/\S|, (?:cf-ray|request id|auth error(?: code)?): \S|$)/s.exec(
+    /^unexpected status 403 Forbidden: (\s*\{.*\}\s*|.*?)(?:, url: https?:\/\/\S|, (?:cf-ray|request id|auth error(?: code)?): \S|$)/s.exec(
       reason,
     );
   const body = forbidden?.[1] ?? reason;
   if (
+    body === "Your workspace inference hook blocked this request." ||
     body === "The requested access program is not enabled." ||
     body === "The requested access program cannot be used with this model."
   )
