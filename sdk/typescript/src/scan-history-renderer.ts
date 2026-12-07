@@ -2,6 +2,7 @@ import { basename, relative } from "node:path";
 import stringWidth from "string-width";
 import { cliShellLabel, quoteCliPath } from "./cli-argument.js";
 import { fitCell, graphemes } from "./terminal-columns.js";
+import { isRecord } from "./record.js";
 import type { JsonObject } from "./config.js";
 import {
   formatCoverageScopeParts,
@@ -58,6 +59,13 @@ function findingSeverity(finding: JsonObject): string {
   return clean(
     typeof severity === "string" ? severity : (severity as JsonObject)["level"],
   ).toUpperCase();
+}
+
+export function savedScanStartedAt(scan: JsonObject): string | undefined {
+  const lifecycle = scan["lifecycle"];
+  if (isRecord(lifecycle) && typeof lifecycle["startedAt"] === "string")
+    return lifecycle["startedAt"];
+  if (typeof scan["startedAt"] === "string") return scan["startedAt"];
 }
 
 export function renderScanHistory(
@@ -301,8 +309,9 @@ export function renderScanHistory(
       `  ${strong(clean(basename(result["targetPath"] as string)))}  ${accent("·")}  ${clean(result["scanId"])}`,
       `  ${paint(`${status === "complete" ? "✓" : "●"} ${status.toUpperCase()}`, statusColor)}  ${accent("·")}  ${clean(result["mode"])}`,
     );
-    if (typeof result["startedAt"] === "string") {
-      lines.push(`  ${strong("STARTED")}  ${clean(result["startedAt"])}`);
+    const startedAt = savedScanStartedAt(result);
+    if (startedAt !== undefined) {
+      lines.push(`  ${strong("STARTED")}  ${clean(startedAt)}`);
     } else if (typeof result["updatedAt"] === "string") {
       lines.push(`  ${strong("UPDATED")}  ${clean(result["updatedAt"])}`);
     }
