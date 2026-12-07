@@ -105,6 +105,9 @@ test("saved validation rejects a stopped scan and limits retry guidance to the p
   });
   expect(retry.stderr.text()).toContain("including any secrets");
   expect(retry.stderr.text()).toContain("environment-1");
+  expect(retry.stderr.text()).toContain(
+    "Submitting or polling 1 selected finding.",
+  );
   expect(retry.stderr.text()).toMatch(/validate --scan scan -c .*occ_1/);
   expect(retry.stderr.text()).not.toContain("occ_0");
   provider.mockResolvedValue([
@@ -112,7 +115,7 @@ test("saved validation rejects a stopped scan and limits retry guidance to the p
   ]);
   const partial = createCliTest(main);
   expect(await partial.runCli(args, deps)).toBe(0);
-  expect(partial.stdout.text()).toContain("incomplete");
+  expect(partial.stdout.text()).toContain("incomplete (1 finding)");
   expect(partial.stdout.text()).toContain("occ_1 — deferred");
   expect(partial.stderr.text()).not.toContain("To retry");
 });

@@ -368,14 +368,22 @@ describe("patch outcomes", () => {
     expect(started).toBe(false);
   });
 
-  test("rejects a verified saved-finding result when no files change", async () => {
+  test.each([
+    [[], "0 files changed."],
+    [["app.ts"], "1 file changed."],
+    [["app.ts", "other.ts"], "2 files changed."],
+  ] as const)("reports saved patch failures for %j", async (paths, message) => {
     await using fixture = await repositoryFixture();
     const result = resultWithFindings(["high"]);
     result.findings.findings[0]!.locations[0]!.path = "app.ts";
     const outcome = await fixture.patch(["--scan", "scan-1"], {
       result,
       onWorkbench: () => savedScan(result, "scan-1", fixture.directory),
-      onCodex: (_args, output) => {
+      onCodex: async (_args, output) => {
+        if (paths.length) {
+          for (const path of paths) await fixture.write(path);
+          return 1;
+        }
         completePatch(output);
         return 0;
       },
@@ -383,8 +391,15 @@ describe("patch outcomes", () => {
     expect(outcome.status).toBe(2);
     expect(outcome.result).toMatchObject({
       ok: false,
-      error: { code: "PATCH_FAILED" },
+      files: [...paths],
+      filesChanged: paths.length,
+      error: {
+        code: "PATCH_FAILED",
+        message: expect.stringContaining(message),
+      },
     });
-    expect(outcome.stderr).toContain("No patch was applied; 0 files changed.");
+    expect(outcome.stderr).toContain(
+      paths.length ? message : "No patch was applied; 0 files changed.",
+    );
   });
 });

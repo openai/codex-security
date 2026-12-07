@@ -245,6 +245,7 @@ describe("CLI", () => {
       expect(status, stderr.text()).toBe(1);
       expect(stderr.text()).not.toContain("synthetic-user");
       expect(validated).toEqual(result.findings.findings);
+      expect(stderr.text()).toMatch(/Validating 2 scan findings$/mu);
       expect(lifecycle).toEqual(["scan", "validate", "validate", "close"]);
       const { validation } = JSON.parse(stdout.text());
       expect(validation).toEqual({
@@ -292,6 +293,7 @@ describe("CLI", () => {
         }),
       );
       expect(status, cli.stderr.text()).toBe(0);
+      expect(cli.stderr.text()).toMatch(/Validating 1 scan finding$/mu);
       return JSON.parse(cli.stdout.text()).validation.reportPath;
     }
     const first = await assess("First assessment");

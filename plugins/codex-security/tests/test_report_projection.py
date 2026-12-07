@@ -620,6 +620,19 @@ def test_deep_projection_counts_omitted_informational_findings() -> None:
     assert "Informational detail" not in markdown
 
 
+@pytest.mark.parametrize("status", ["completed", "failed", "canceled", "interrupted"])
+def test_report_labels_retained_findings_as_partial_after_a_stop(status: str) -> None:
+    manifest, findings, coverage = canonical_documents()
+    manifest["scan"]["status"] = status
+
+    markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
+
+    _, findings_section = markdown.split("## Findings", 1)
+    assert "#finding-1" in findings_section
+    intro = findings_section.split("| Finding", 1)[0]
+    assert ("partial review" in intro) == (status != "completed")
+
+
 def test_projection_does_not_claim_completed_gates_for_stopped_scan() -> None:
     manifest, findings, coverage = canonical_documents()
     manifest["scan"]["status"] = "failed"

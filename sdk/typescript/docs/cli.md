@@ -168,6 +168,17 @@ after logout completes.
 Scans and status checks expand a home-relative `CODEX_HOME` using the caller's
 `HOME` or `USERPROFILE` environment setting.
 
+On Windows, if your sandbox can write to your profile, provision a state
+directory outside its writable tree and the scanned repository. Only you and
+trusted administrators should be able to access its contents or replace it.
+New entries should inherit those permissions. Protect any credentials and
+reports left in the previous directory. Set the new path in each PowerShell
+session before using the CLI or SDK.
+
+```powershell
+$env:CODEX_SECURITY_STATE_DIR = (Resolve-Path -LiteralPath 'D:\Private\MyAccount\codex-security' -ErrorAction Stop).ProviderPath
+```
+
 If you use file-based ChatGPT credentials with both Codex and Codex Security,
 run `codex-security login` before your first scan or status check to give Codex
 Security its own session. An imported sign-in shares a single-use refresh token.
@@ -1453,9 +1464,16 @@ Sandbox startup errors include the native diagnostic followed by a command to
 reproduce it. Linux namespace and AppArmor guidance appears only on Linux.
 
 On Windows, the CLI creates `codex-home` inside its state directory using
-normal filesystem permissions. The state directory controls who can access
-stored credentials. Staged plugin files inherit permissions from their
-containing directory.
+normal filesystem permissions. Staged plugin files inherit permissions from
+their containing directory.
+
+Check who can access credential files or replace the state directory and its
+ancestors. For each path, inspect explicit and inherited permissions with
+`(Get-Acl -LiteralPath $path).Sddl` in PowerShell. In an allow entry applying
+to a directory, `DC` (`0x2`, `FILE_ADD_FILE`) grants file creation and
+`DT` (`0x40`, `FILE_DELETE_CHILD`) grants deletion even of protected children.
+Entries flagged `IO` (inherit only) apply to descendants. Restrict deletion
+rights on credential paths to trusted accounts.
 
 ### Progress and cost
 
