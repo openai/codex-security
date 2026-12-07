@@ -1005,36 +1005,25 @@ def build_report_markdown(
                 )
                 + " |"
             )
-    open_questions = coverage.get("openQuestions", [])
-    deferred_questions = []
     deferred = coverage.get("deferred", [])
-    if isinstance(deferred, list):
-        deferred_questions = [
-            {
-                "question": item.get("reason", "Deferred review requires follow-up."),
-                "followUpPrompt": " ".join(
-                    (
-                        f"Review deferred unit {item.get('id', 'unknown')} and close its stated proof gap.",
-                        f"Paths: {', '.join(item.get('paths', []))}." if item.get("paths") else "",
-                        (
-                            f"Surfaces: {', '.join(item.get('surfaceIds', []))}."
-                            if item.get("surfaceIds")
-                            else ""
-                        ),
-                    )
-                ).strip(),
-            }
-            for item in deferred
-            if isinstance(item, dict)
-        ]
-    for heading, questions in (
-        ("Deferred Requested Work", deferred_questions),
-        ("Open Questions And Follow Up", open_questions),
-    ):
-        if not isinstance(questions, list) or not questions:
-            continue
-        lines.extend(["", f"## {heading}", ""])
-        for question in questions:
+    if isinstance(deferred, list) and deferred:
+        lines.extend(["", "## Deferred Requested Work", ""])
+        for item in deferred:
+            if not isinstance(item, dict):
+                continue
+            reason = _text(item.get("reason"), "Deferred review requires follow-up.")
+            unit = _text(item.get("id"), "unknown")
+            prompt = [f"Review deferred unit {unit} and close its stated proof gap."]
+            if item.get("paths"):
+                prompt.append(f"Paths: {', '.join(_path_text(path) for path in item['paths'])}.")
+            if item.get("surfaceIds"):
+                surfaces = ", ".join(_strings(item["surfaceIds"]))
+                prompt.append(f"Surfaces: {surfaces}.")
+            lines.extend([f"- {reason}", "  - Follow-up prompt: " + " ".join(prompt)])
+    open_questions = coverage.get("openQuestions", [])
+    if isinstance(open_questions, list) and open_questions:
+        lines.extend(["", "## Open Questions And Follow Up", ""])
+        for question in open_questions:
             if not isinstance(question, dict):
                 continue
             lines.append(f"- {_text(question.get('question'), 'Unspecified open question.')}")
