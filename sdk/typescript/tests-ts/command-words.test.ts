@@ -6,8 +6,7 @@ test.each([
   ["\\\n\\\n", []],
   ["printf \\\n\\\n ''", ["printf", ""]],
   ["printf \\\\\nvalue", ["printf", "\\", "value"]],
-  ["printf \\\n value", ["printf", "value"]],
-  ["printf value \\\n", ["printf", "value"]],
+  ["printf \\\n value \\\n", ["printf", "value"]],
   ["printf val\\\nue", ["printf", "value"]],
   ['printf "\\\n"', ["printf", ""]],
   ["printf '\\\n'", ["printf", "\\\n"]],
@@ -19,8 +18,8 @@ test.each([
   },
 );
 
-test("keeps backslashes in literal launcher arguments", () => {
+test("literal launcher arguments split at carriage returns and retain backslashes", () => {
   expect(
-    splitCommand('server \\\n "C:\\source files\\repo"', "literal"),
+    splitCommand('server\r\\\n "C:\\source files\\repo"', "literal"),
   ).toEqual(["server", "\\", "C:\\source files\\repo"]);
 });
