@@ -1,6 +1,5 @@
 """Launch the Node verification fixture with a real, unusable stderr."""
 
-import json
 import os
 import signal
 import subprocess
@@ -24,14 +23,7 @@ if mode == "full":
     os.set_blocking(writer, True)
 
 with subprocess.Popen(
-    [
-        "node",
-        "--input-type=module",
-        "--eval",
-        f"import {json.dumps(module)}",
-        mode,
-        str(reader),
-    ],
+    ["node", "--import", module, "--eval", "", mode],
     stdin=subprocess.PIPE,
     stderr=writer,
     pass_fds=(reader,),
@@ -40,9 +32,9 @@ with subprocess.Popen(
     try:
         os.close(writer)
         os.close(reader)
-        # EOF tells Node it owns the only reader. Closing it now causes a real hangup.
-        process.stdin.close()
-        sys.exit(process.wait(timeout=30))
+        # Send the descriptor number once Node owns the only reader.
+        process.communicate(str(reader).encode(), timeout=30)
+        sys.exit(process.returncode)
     finally:
         with suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)

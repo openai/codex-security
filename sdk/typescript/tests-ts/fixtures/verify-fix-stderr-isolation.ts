@@ -3,12 +3,15 @@ import { once } from "node:events";
 import { closeSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { main, runCodexSkillCommand } from "../../src/cli.js";
-import { dependencies, fakeResult, type OnCodex } from "../cli-fixtures.js";
-import type { JsonObject } from "../../src/index.js";
+import {
+  dependencies,
+  fakeResult,
+  savedScan,
+  type OnCodex,
+} from "../cli-fixtures.js";
 
 const mode = process.argv[1];
-const reader = Number(process.argv[2]);
-readFileSync(0); // Parent closed its own reader.
+const reader = Number(readFileSync(0, "utf8"));
 assert.equal(!!process.stderr.isTTY, mode !== "pipe");
 const result = fakeResult(["high", "high"]);
 for (const [i, finding] of result.findings.findings.entries()) {
@@ -16,12 +19,7 @@ for (const [i, finding] of result.findings.findings.entries()) {
   finding.findingId = `csf_${i}`;
   finding.title = "x".repeat(i === 0 ? 1 << 20 : 30);
 }
-const scan = {
-  scanId: "scan",
-  targetPath: process.cwd(),
-  findings: result.findings.findings as unknown as JsonObject[],
-};
-let firstSelection = true;
+let disconnect = mode !== "full";
 let checkedUpdate = false;
 
 async function resize() {
@@ -52,8 +50,8 @@ async function verify(second: OnCodex, flags: string[] = []) {
       };
     },
     onWorkbench: async () => {
-      if (firstSelection && mode !== "full") {
-        firstSelection = false;
+      if (disconnect) {
+        disconnect = false;
         closeSync(reader);
         if (mode === "resize") {
           // Older Node versions can abort restoring a disconnected terminal.
@@ -61,7 +59,7 @@ async function verify(second: OnCodex, flags: string[] = []) {
           await resize();
         }
       }
-      return { scan };
+      return savedScan(result, "scan", process.cwd());
     },
     onCodex: (...args) => {
       args[1]?.appServer?.onEvent?.({
@@ -83,12 +81,8 @@ async function verify(second: OnCodex, flags: string[] = []) {
     process.stderr,
     {
       ...deps,
-      addSignalListener: (signal, listener) => {
-        process.on(signal, listener);
-      },
-      removeSignalListener: (signal, listener) => {
-        process.off(signal, listener);
-      },
+      addSignalListener: process.on.bind(process),
+      removeSignalListener: process.off.bind(process),
     },
   );
   assert.equal(workers.length, 0);
