@@ -11,6 +11,7 @@ import re
 import sqlite3
 import stat
 import sys
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -256,7 +257,7 @@ def same_repository_worktree(before: Path, after: Path) -> bool:
 
 
 def _repository_identity_details(
-    target: Path | str, legacy_scans: list[sqlite3.Row] | None = None
+    target: Path | str, legacy_scans: Iterable[sqlite3.Row] = ()
 ) -> GitRepositoryIdentity | None:
     target = Path(target)
     location = _repository_worktree_location(target)
@@ -313,7 +314,7 @@ def _repository_identity_details(
             volume_creation_ns = max(common[1], objects[1])
             previous_device = device
             previous_value, value = value, digest(3, common_uuid, objects[0])
-            if common == objects and legacy_scans:
+            if common == objects:
                 digests = {device: previous_value}
                 for generation, saved_device in legacy_scans:
                     if saved_device not in digests:
@@ -423,36 +424,48 @@ class RepositoryTargetState:
             )
 
 
+def _generation_bindings(fields: str, generation: str = "repository_generation") -> str:
+    # Each scan's binding takes precedence over the older target-level binding.
+    return f"""
+        SELECT {fields}, {generation} AS generation FROM scans WHERE {generation} IS NOT NULL
+        UNION ALL
+        SELECT {fields}, repository_identity AS generation FROM scans
+        JOIN security_targets ON security_targets.id = scans.target_id
+        WHERE {generation} IS NULL
+    """
+
+
 def _identity_for_history(
     connection: sqlite3.Connection, target: Path, stored: str | None, scan_columns: set[str]
 ) -> GitRepositoryIdentity | None:
     if sys.platform != "darwin":
         return _repository_identity_details(target)
-    scans = []
-    if {"repository_generation", "target_device"} <= scan_columns and (
-        stored is None or str(stored).startswith("repository_sha256_")
-    ):
-        # A new linked worktree can discover the shared generation through a peer.
-        scans = connection.execute(
-            "SELECT DISTINCT repository_generation, target_device FROM scans "
-            "WHERE repository_generation GLOB ? AND typeof(target_device) = 'integer'",
-            (stored or "repository_sha256_*",),
-        ).fetchall()
-    identity = (
-        _repository_identity_details(target, scans)
-        if scans
-        else _repository_identity_details(target)
-    )
+    generation = "repository_generation" if "repository_generation" in scan_columns else "NULL"
+    has_targets = "target_id" in scan_columns and supports_repository_identity(connection)
+
+    def legacy_scans() -> Iterator[sqlite3.Row]:
+        if (
+            has_targets
+            and "target_device" in scan_columns
+            and (stored is None or str(stored).startswith("repository_sha256_"))
+        ):
+            # A new linked worktree can discover the shared generation through a peer.
+            bindings = _generation_bindings("target_device", generation)
+            yield from connection.execute(
+                f"SELECT DISTINCT generation, target_device FROM ({bindings}) "
+                "WHERE generation GLOB ? AND typeof(target_device) = 'integer'",
+                (stored or "repository_sha256_*",),
+            )
+
+    identity = _repository_identity_details(target, legacy_scans())
     if identity is None or identity.volume_creation_ns is None:
         return identity
     # APFS restores copy directory birth times and may reuse the device number.
     # Both Git volumes must already have existed for every scan of the matched generation.
-    if {"target_id", "created_at"} <= scan_columns and supports_repository_identity(connection):
-        generation = "repository_generation" if "repository_generation" in scan_columns else "NULL"
+    if has_targets and "created_at" in scan_columns:
+        bindings = _generation_bindings("scans.created_at", generation)
         dates = connection.execute(
-            f"SELECT created_at FROM scans WHERE {generation} = ?1 OR ({generation} IS NULL "
-            "AND target_id IN (SELECT id FROM security_targets WHERE repository_identity = ?1))",
-            (identity.previous_value,),
+            f"SELECT created_at FROM ({bindings}) WHERE generation = ?", (identity.previous_value,)
         )
         if all(
             (timestamp := _timestamp_ns(date)) is not None
@@ -567,7 +580,7 @@ def _inspect_repository_target(
                     expected_uuid is None
                     and repository
                     and device == repository.previous_device
-                    and recorded_generations == {repository.previous_value}
+                    and (recorded_generations or {stored_identity}) == {repository.previous_value}
                 ):
                     expected_uuid = repository.common_volume_uuid
                 device_matches = (
@@ -842,6 +855,34 @@ def require_scan_checkout_owner(connection: sqlite3.Connection, scan: sqlite3.Ro
         raise SystemExit("The saved scan no longer matches the selected repository checkout.")
 
 
+def scan_volume_keys(
+    connection: sqlite3.Connection, target: Path, device: int | str
+) -> tuple[str | None, int | str | None, int | str | None]:
+    """Return the volume UUID and device numbers that can match a legacy scan."""
+    volume = filesystem.volume_uuid(target)
+    # Migration can miss an offline checkout. Recover its old device for resume
+    # and rejoin without requiring a new registration to persist the UUID first.
+    if (
+        volume is not None
+        and connection.execute(
+            "SELECT 1 FROM scans WHERE target_path = ? AND target_volume_uuid IS NULL LIMIT 1",
+            (str(target),),
+        ).fetchone()
+    ):
+        state = RepositoryIdentityCache(connection).for_path(str(target))
+        # A restored volume may have the same numeric device and checkout inode.
+        if not state.ownership_matches:
+            return volume, None, None
+        if (
+            state.previous_generation
+            and state.strict_owner_matches
+            and state.repository
+            and state.repository.common_volume_uuid == volume
+        ):
+            return volume, device, state.repository.previous_device
+    return volume, device, None
+
+
 def upgrade_repository_generations(connection: sqlite3.Connection) -> None:
     """Convert old digests authenticated against an existing checkout."""
     targets = connection.execute(
@@ -883,13 +924,14 @@ def _upgrade_repository_generation(
         if state.previous_generation:
             # Peers on the device authenticated by the old digest shared the
             # Git volume. Include earlier unbound scans of the same checkout.
+            bindings = _generation_bindings("target_path, target_device, target_inode")
             connection.execute(
-                """
+                f"""
                 UPDATE scans SET target_volume_uuid = ?1 WHERE target_volume_uuid IS NULL
                   AND (repository_generation = ?2 OR repository_generation IS NULL)
                   AND (target_path, target_device, target_inode) IN (
-                    SELECT target_path, target_device, target_inode FROM scans
-                    WHERE repository_generation = ?2 AND target_device = ?3
+                    SELECT target_path, target_device, target_inode FROM ({bindings})
+                    WHERE generation = ?2 AND target_device = ?3
                   )
                 """,
                 (identity.common_volume_uuid, state.previous_generation, identity.previous_device),

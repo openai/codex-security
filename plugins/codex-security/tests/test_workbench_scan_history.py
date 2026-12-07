@@ -2222,6 +2222,62 @@ def disable_volume_identity(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.native_macos
+@pytest.mark.skipif(os.name == "nt", reason="POSIX checkout identity")
+@pytest.mark.parametrize("renumbered", [False, True])
+def test_macos_offline_migration_recovers_resume_and_rejoin_before_registration(
+    tmp_path, monkeypatch, renumbered
+):
+    import workbench_schema as schema
+    import workbench_target_state as targets
+
+    monkeypatch.setattr(schema, "sys", Namespace(platform="darwin"))
+    monkeypatch.setattr(targets, "sys", Namespace(platform="darwin"))
+    monkeypatch.setattr(targets, "_repository_birth_time_ns", lambda *_: 1)
+    repository, state = tmp_path / "repository", tmp_path / "state"
+    initialize_git_repository(repository)
+    run = partial(call_workbench, state)
+    prompt = partial(
+        run,
+        "start-prompt-only-scan",
+        "--thread-id",
+        "prompt",
+        "--target-path",
+        str(repository),
+        "--scope",
+        ".",
+        "--mode",
+        "standard",
+    )
+    with monkeypatch.context() as legacy:
+        disable_volume_identity(legacy)
+        cli = create_cli_scan(state, tmp_path / "results", repository, complete=False)["scanId"]
+        run("set-scan-thread", "--scan-id", cli, "--thread-id", "original")
+        saved = prompt()["scan"]["scanId"]
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        db.execute("ALTER TABLE scans DROP COLUMN target_volume_uuid")
+        db.execute(
+            "DELETE FROM schema_migrations WHERE name='stabilize macOS repository generations'"
+        )
+    offline = repository.rename(tmp_path / "offline")
+    run("list-scans")
+    offline.rename(repository)
+    if renumbered:
+        change_repository_metadata(monkeypatch, repository, "device")
+
+    resume = partial(run, "get-cli-scan-resume", "--scan-id", cli)
+    restored = ("ab" * 16, time_ns())
+    monkeypatch.setattr(filesystem_identity, "volume_identity", lambda _: restored)
+    with pytest.raises(SystemExit, match="checkout"):
+        resume()
+    assert prompt("--join-only") == {"newScanTarget": str(repository)}
+
+    monkeypatch.setattr(filesystem_identity, "volume_identity", lambda _: ("ab" * 16, 1))
+    assert resume()["threadId"] == "original"
+    assert prompt("--join-only")["scan"]["scanId"] == saved
+    assert prompt()["scan"]["scanId"] == saved
+
+
+@pytest.mark.native_macos
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS volume identity")
 def test_macos_recognizes_linked_diff_checkout_after_remount(tmp_path, monkeypatch):
     repository, linked, state = tmp_path / "repository", tmp_path / "linked", tmp_path / "state"

@@ -339,9 +339,9 @@ def test_persisted_reviews_remain_visible_to_a_fresh_worktree_after_replacement(
     probes = []
     identity = state._repository_identity_details
 
-    def probe(path):
+    def probe(path, *args):
         probes.append(Path(path))
-        return identity(path)
+        return identity(path, *args)
 
     monkeypatch.setattr(state, "_repository_identity_details", probe)
     assert listed(db, repository) == sorted([local, current, peer])
@@ -476,9 +476,9 @@ def test_late_workspace_binding_only_probes_the_selected_unscanned_target(
     inspect = state._repository_identity_details
     probes = []
 
-    def probe(target):
+    def probe(target, *args):
         probes.append(Path(target))
-        return inspect(target)
+        return inspect(target, *args)
 
     monkeypatch.setattr(state, "_repository_identity_details", probe)
     workbench_api["apply_migrations"](db)
@@ -793,3 +793,31 @@ def test_apfs_restore_cannot_inherit_a_generation_older_than_the_volume(
     assert listed(workbench_db, repository) == []
     with pytest.raises(SystemExit, match=FOREIGN):
         register(repository)
+
+
+@pytest.mark.native_macos
+@pytest.mark.parametrize("target_bound", ["first", "peer", "both"])
+def test_legacy_volume_upgrade_includes_target_bound_peers(
+    target_bound, tmp_path, workbench_db, register, repository, linked, monkeypatch
+):
+    import workbench_target_state as state
+    from test_workbench_scan_history import change_repository_metadata
+
+    monkeypatch.setattr(state, "sys", Namespace(platform="darwin"))
+    monkeypatch.setattr(state, "_repository_birth_time_ns", lambda *_: 1)
+    monkeypatch.setattr(state.filesystem, "volume_identity", lambda _: None)
+    first, peer = register(repository), register(linked)
+    for name, scan in [("first", first), ("peer", peer)]:
+        if target_bound in (name, "both"):
+            workbench_db.execute("UPDATE scans SET repository_generation=NULL WHERE id=?", (scan,))
+    workbench_db.commit()
+
+    change_repository_metadata(monkeypatch, tmp_path, "device")
+    monkeypatch.setattr(state.filesystem, "volume_identity", lambda _: ("ab" * 16, 1))
+    offline = linked.rename(tmp_path / "offline")
+    assert first in listed(workbench_db, repository)
+    register(repository)
+    offline.rename(linked)
+    change_repository_metadata(monkeypatch, tmp_path, "device")
+    assert peer in listed(workbench_db, linked)
+    register(linked)
