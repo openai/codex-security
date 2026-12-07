@@ -906,12 +906,7 @@ def build_report_markdown(
     stopped = scan.get("status") in ("failed", "canceled", "interrupted")
     if findings:
         if stopped:
-            lines.extend(
-                [
-                    "This report contains findings retained before the scan stopped. Review coverage is incomplete.",
-                    "",
-                ]
-            )
+            lines.extend(["The scan stopped early. These findings reflect a partial review.", ""])
         if informational_note:
             lines.extend([informational_note, ""])
         if deep_presentation:
