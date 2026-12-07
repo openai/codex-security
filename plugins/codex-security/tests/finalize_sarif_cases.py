@@ -101,6 +101,24 @@ class FinalizerSarifCases:
         )
 
     @pytest.mark.cross_platform
+    def test_sarif_records_only_committed_diff_heads(self) -> None:
+        target = self.manifest["scan"]["target"]
+        head = "b" * 40
+        target.update(kind="git_diff", baseRevision="a" * 40, headRevision=head)
+        provenance = [{"repositoryUri": target["remote"], "revisionId": head}]
+        for mode, expected in (
+            ("commit", provenance),
+            ("branch_diff", provenance),
+            ("working_tree", None),
+            ("diff", None),
+        ):
+            with self.subTest(mode=mode):
+                self.coverage.update(mode=mode, inventoryStrategy="diff")
+                self.write_sealed_scan()
+                run = FINALIZER.build_sarif_projection(self.scan_dir)["runs"][0]
+                self.assertEqual(run.get("versionControlProvenance"), expected)
+
+    @pytest.mark.cross_platform
     def test_sarif_line_hash_uses_root_control_location(self) -> None:
         source_root = self.scan_dir / "source"
         entrypoint_path = source_root / "src" / "route.py"

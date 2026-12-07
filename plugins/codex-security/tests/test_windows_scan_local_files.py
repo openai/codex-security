@@ -436,3 +436,27 @@ def test_root_probe_distinguishes_path_changes_from_storage_errors(
     assert isinstance(exc.value, finalizer.ScanLocalIOError) == (not path_failure)
     assert calls == (2 if locked else 1)
     assert not (tmp_path / "receipt").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires native Win32 file APIs")
+@pytest.mark.parametrize(
+    "name",
+    ["界" * 255, ".0123456789abcdef.tmp", ".0123456789ABCDEF.TMP", "012345~1.TMP"],
+    ids=["long-unicode-name", "exact-collision", "case-insensitive-collision", "short-name"],
+)
+def test_stage_and_replace_valid_artifact_names(tmp_path, monkeypatch, name):
+    token = "0123456789abcdef"
+    tokens = iter([token, token, "fedcba9876543210", token])
+    monkeypatch.setattr(WINDOWS_FILES.secrets, "token_hex", lambda _: next(tokens))
+    destination = Path(WINDOWS_FILES._extended_path(tmp_path / name))
+    # Two writers pick the same staging name. Abandoning the first must leave the second intact.
+    with (
+        WINDOWS_FILES.stage_write(tmp_path, f"other{destination.suffix}", b"abandoned"),
+        WINDOWS_FILES.stage_write(tmp_path, name, b"first") as publish,
+    ):
+        assert not destination.exists()
+        publish()
+    assert destination.read_bytes() == b"first"
+    WINDOWS_FILES.atomic_write(tmp_path, name, b"updated")
+    assert destination.read_bytes() == b"updated"
+    assert list(destination.parent.iterdir()) == [destination]
