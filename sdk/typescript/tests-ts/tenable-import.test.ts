@@ -189,6 +189,20 @@ async function destination() {
   return cloud;
 }
 
+test("only Cloud folds repository path case on custom GitHub Enterprise hosts", async () => {
+  await using fixture = await checkout();
+  const original = "https://git.example.com/Org/Repo";
+  const declared = original.toLowerCase();
+  await fixture.writeJson({ ...report, repository_url: original });
+  await expect(readTenableFindings(fixture.file, declared)).rejects.toThrow(
+    /does not match/,
+  );
+  const result = await readTenableFindings(fixture.file, declared, "cloud");
+  expect(result.findings[0]!.evidence.source_data).toMatchObject({
+    repository_url: original,
+  });
+});
+
 test("Cloud excludes oversized Tenable fields and IDs while retaining eligible findings", async () => {
   await using fixture = await checkout();
   await fixture.writeJson({
