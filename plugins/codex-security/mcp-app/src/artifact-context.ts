@@ -45,7 +45,6 @@ export interface ScanArtifactContextOptions {
   modelThreadId?: string;
   handoffClaimToken?: string;
   pluginRoot?: string;
-  pythonCommand?: string;
 }
 
 /**
@@ -125,7 +124,6 @@ export async function createScanArtifactContext(
     ...defined("scope", optionalString(scan.scope)),
     ...defined("pluginRoot", options.pluginRoot),
     ...defined("modelThreadId", options.modelThreadId),
-    ...defined("pythonCommand", options.pythonCommand),
     ...defined("targetContract", targetContract),
     ...defined("targetRevision", optionalString(scan.targetRevision)),
     ...defined("handoffClaimToken", suppliedClaim ?? expectedClaim),

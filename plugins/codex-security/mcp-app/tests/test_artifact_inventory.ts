@@ -94,10 +94,7 @@ test(
     await unlink(deleted);
     await writeFile(present, "changed\n");
     const headRevision = f.commit();
-    const context = {
-      ...diff(f.scan, "range", baseRevision, headRevision),
-      pythonCommand: undefined,
-    };
+    const context = diff(f.scan, "range", baseRevision, headRevision);
     await prepare(context);
     assert.deepEqual(
       await readFile(scope),
@@ -540,7 +537,6 @@ async function createFixture(versioned = false) {
         import.meta.dirname,
         "../../../../sdk/typescript/_bundled_plugin",
       ),
-      pythonCommand: path.join(root, "missing-python"),
     },
   };
 }

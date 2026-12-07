@@ -6,7 +6,6 @@ import {
   readSync,
   writeFileSync,
 } from "node:fs";
-import { isMainThread } from "node:worker_threads";
 import { decodePosixBytes, encodePosixPath } from "./posix-path";
 import { escapeControls } from "./json";
 import {
@@ -83,16 +82,19 @@ function inheritedLinuxValue(name: string): Buffer | undefined {
     return Buffer.from(entry.slice(prefix.length), "latin1");
 }
 
-export function windowsEnvironmentKey(keys: string[], name: string): string {
-  const upper = name.toUpperCase();
-  return keys.find((key) => key.toUpperCase() === upper) ?? name;
-}
-
-export function environmentValue(name: string): string | undefined {
+export function environmentValue(
+  name: string,
+  keys?: string[],
+): string | undefined {
   const value = process.env[name];
   // Node gives Windows workers a case-sensitive copy of the host environment.
-  if (value === undefined && process.platform === "win32" && !isMainThread)
-    return process.env[windowsEnvironmentKey(Object.keys(process.env), name)];
+  if (value === undefined && process.platform === "win32") {
+    const upper = name.toUpperCase();
+    const key = (keys ?? Object.keys(process.env)).find(
+      (key) => key.toUpperCase() === upper,
+    );
+    return key === undefined ? undefined : process.env[key];
+  }
   if (!value?.includes("\ufffd")) return value;
   // A replacement character can also be literal. Only recover bytes
   // that decode to the value observed by this caller.

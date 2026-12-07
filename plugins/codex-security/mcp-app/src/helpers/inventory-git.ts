@@ -1,6 +1,5 @@
 import {
   environmentValue,
-  windowsEnvironmentKey,
   isMissingPathError,
   readChunks,
   resolvedPathText as canonical,
@@ -785,8 +784,7 @@ function inheritedToolPaths(additional: string[] = []): Record<string, string> {
       ...additional,
       ...toolConfiguration,
     ].flatMap((name) => {
-      const key = windows ? windowsEnvironmentKey(keys, name) : name;
-      const value = environmentValue(key);
+      const value = environmentValue(name, keys);
       return value === undefined ? [] : [[name, value]];
     }),
   );

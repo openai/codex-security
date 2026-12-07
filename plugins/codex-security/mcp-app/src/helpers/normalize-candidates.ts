@@ -114,16 +114,16 @@ function liveSource(root: string, raw: string) {
 async function sourceReader(root: string, diff?: DiffSelection) {
   const lookup = diff && (await diffSourceLookup(root, diff));
   const counts = new Map<string, number>();
-  return async (value: unknown) => {
+  async function resolve(value: unknown) {
     const raw = candidateRelativePath(value);
-    const { path, key, read } = (await lookup?.(raw)) ?? liveSource(root, raw);
-    return {
-      path,
-      async lineCount() {
-        if (!counts.has(key)) counts.set(key, countSourceLines(await read()));
-        return counts.get(key)!;
-      },
-    };
+    return (await lookup?.(raw)) ?? liveSource(root, raw);
+  }
+  return {
+    resolve,
+    async lineCount({ key, read }: Awaited<ReturnType<typeof resolve>>) {
+      if (!counts.has(key)) counts.set(key, countSourceLines(await read()));
+      return counts.get(key)!;
+    },
   };
 }
 type SourceReader = Awaited<ReturnType<typeof sourceReader>>;
@@ -140,7 +140,7 @@ async function readScope(
   const listedRows = new Set(lines);
   const isScopeFile = async (value: string) => {
     try {
-      await source(value);
+      await source.resolve(value);
       return true;
     } catch (error) {
       if (error instanceof GitTreeLookupError) throw error;
@@ -185,7 +185,7 @@ async function readScope(
     }
     if (line === "") continue;
     try {
-      scope.add((await source(line)).path);
+      scope.add((await source.resolve(line)).path);
     } catch (error) {
       if (allowMissing && (error as NodeJS.ErrnoException).code === "ENOENT") {
         try {
@@ -257,7 +257,8 @@ async function normalizeLocations(
       .sort();
     if (unknown.length)
       throw new Error(`locations: unsupported fields ${unknown.join(", ")}`);
-    const { path: name, lineCount } = await source(item.path);
+    const file = await source.resolve(item.path);
+    const name = file.path;
     if (name.trim() === "" || name.includes("\\") || name.includes(":"))
       throw new Error("path: expected a safe repository-relative POSIX path");
     const start = positiveLine(item.start_line, "start_line");
@@ -267,7 +268,7 @@ async function normalizeLocations(
     );
     if (end < start)
       throw new Error("end_line: must be greater than or equal to start_line");
-    const count = await lineCount();
+    const count = await source.lineCount(file);
     if (end > count)
       throw new Error(`line range ${start}-${end} exceeds ${name}:${count}`);
     if (typeof item.role !== "string" || !roles.includes(item.role))

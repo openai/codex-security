@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { canonicalJson } from "../src/record.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import {
@@ -28,7 +28,6 @@ const {
   define: bundledMcpDefine("server"),
 });
 const windows = process.platform === "win32";
-const pluginRoot = path.resolve(import.meta.dirname, "../..");
 
 async function fixture(
   t: TestContext,
@@ -36,6 +35,11 @@ async function fixture(
 ) {
   const root = await temporaryDirectory("candidate-discovery-", true);
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 10 }));
+  t.after(
+    replaceEnvironment({
+      CODEX_SECURITY_PYTHON_COMMAND: path.join(root, "missing-python"),
+    }),
+  );
   const repo = path.join(root, "repository");
   const scan = path.join(root, "scan");
   const dir = path.join(scan, "artifacts", "02_discovery");
@@ -247,13 +251,10 @@ test(
     );
     syncBuiltinESMExports();
     try {
-      assert.deepEqual(
-        await record(
-          { candidates: [candidate] },
-          { ...context, pythonCommand: path.join(repo, "missing-python") },
-        ),
-        { operation: "replace", candidatesRecorded: 1 },
-      );
+      assert.deepEqual(await record({ candidates: [candidate] }, context), {
+        operation: "replace",
+        candidatesRecorded: 1,
+      });
     } finally {
       t.mock.restoreAll();
       syncBuiltinESMExports();
@@ -304,19 +305,19 @@ async function gitFixture(t: TestContext, paths: string[]) {
   ) {
     return {
       ...f.context,
-      pluginRoot,
       mode: "diff",
-      pythonCommand: path.join(f.repo, "missing-python"),
       targetContract: { diffTarget: { kind, baseRevision, headRevision } },
     };
   }
   const write = (context: ArtifactContext, locations: Source[]) =>
     record({ candidates: [diffCandidate(locations)] }, context);
 
-  async function checkLedger(digest: string) {
-    // Digests captured from the Python-backed writer for these synthetic fixtures.
-    const accepted = await readFile(f.ledger);
-    assert.equal(createHash("sha256").update(accepted).digest("hex"), digest);
+  async function checkLedger(locations: Source[], candidate_id: string) {
+    const expected = { ...diffCandidate(locations), candidate_id };
+    assert.equal(
+      await readFile(f.ledger, "utf8"),
+      canonicalJson(expected) + "\n",
+    );
   }
   async function reject(
     context: ArtifactContext,
@@ -335,8 +336,8 @@ async function gitFixture(t: TestContext, paths: string[]) {
     remove,
     write,
     reject,
-    blob,
     checkLedger,
+    blob,
   };
 }
 
@@ -380,13 +381,7 @@ test("revision diffs use the selected head and deleted base blobs after the chec
           ]
         : selected,
     );
-    assert.deepEqual(
-      (await list({}, scan)).rows[0].locations,
-      diffCandidate(selected).locations,
-    );
-    await checkLedger(
-      "1950a5857ef554db33e78dc8207232f31b75b6f0a89bafc72ce28fd3f3966e2a",
-    );
+    await checkLedger(selected, "candidate-7f48d589ba481306");
   }
   const changed: Source = ["changed.ts", 1];
   // Each invalid location has an eligible companion so scope rejection cannot mask it.
@@ -477,12 +472,13 @@ test("working diffs distinguish live sources from deleted, ignored and metadata 
   ];
   await write(scan, sources);
   await checkLedger(
-    "16310cfd1e75b2df7efc0b5d4da7435e54ef564fceb5f94bad2970530193093d",
-  );
-  const saved = (await list({}, scan)).rows[0].locations;
-  assert.deepEqual(
-    saved.map(({ path }: { path: string }) => path),
-    [support, ...files],
+    [
+      [support, 2],
+      ["changed.ts", 1],
+      ["directory.ts", 2],
+      ["ignored.ts", 2],
+    ],
+    "candidate-b302a2ab33d86b81",
   );
   for (const file of metadata)
     await reject(
