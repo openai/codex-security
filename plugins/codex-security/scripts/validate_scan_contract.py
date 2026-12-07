@@ -18,6 +18,8 @@ _PUBLIC_LOCATIONS = {
     "findings.json",
     "report.md",
     "scan-manifest.json",
+    "scan-manifest.schema.scan.mode",
+    "scan-manifest.schema.scan.review",
     "manifest.scan.completedAt",
 }
 

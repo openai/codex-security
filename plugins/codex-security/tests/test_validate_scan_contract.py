@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 import unittest
@@ -63,6 +64,16 @@ class ValidateScanContractTest(ScanFixtureTestCase):
             json.loads(structured.stdout),
             {"status": "invalid", "reason": "missing_artifact", "location": "report.md"},
         )
+
+    def test_inline_manifest_requires_mode_and_review(self) -> None:
+        inline = PLUGIN_ROOT / "examples" / "completed-scan"
+        self.scan_dir = shutil.copytree(inline, self.scan_dir.with_name("inline"))
+        for key in ("mode", "review"):
+            with self.subTest(key=key):
+                manifest = json.loads((inline / "scan-manifest.json").read_bytes())
+                del manifest["scan"][key]
+                self.write_json("scan-manifest.json", manifest)
+                self.assert_rejection("missing_required_field", f"scan-manifest.schema.scan.{key}")
 
     def test_completion_field_rejections(self) -> None:
         manifest = self.read_json("scan-manifest.json")
