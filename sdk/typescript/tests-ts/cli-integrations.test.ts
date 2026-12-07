@@ -313,6 +313,7 @@ describe("integration command dispatch", () => {
       ],
       ...[
         resolve(relativeExecutable),
+        relativeExecutable,
         join("..", basename(process.cwd()), relativeExecutable),
         "." + sep + relativeExecutable,
       ].map(

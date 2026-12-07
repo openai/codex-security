@@ -9,7 +9,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { splitCommand } from "./command-words.js";
 import { isRecord } from "./record.js";
 import { isWithin } from "./trusted-executable.js";
@@ -54,16 +54,18 @@ function mcpServerConfig(
   const value = (command ?? defaultCommand).trim();
   if (!value) throw new Error("--command requires a launcher.");
   if (/^https?:\/\//u.test(value)) return { url: value, type: "http" };
+  // Preserve an existing literal path with spaces. Otherwise a path starts
+  // a command line and can be followed by positional arguments or flags.
+  const first = value.split(/[ \t\r\n]/u, 1)[0]!;
   const isPath =
-    /^(?:\/|~(?:\/|$)|\.{1,2}\/|[A-Za-z]:[\\/]|\\\\)/u.test(value) ||
-    (process.platform === "win32" && /^\.{1,2}\\/u.test(value));
+    !/^["']/u.test(first) &&
+    (basename(first) !== first || /^(?:~$|[A-Za-z]:[\\/]|\\\\)/u.test(first));
   if (isPath && existsSync(value)) return { command: value, args: [] };
 
   // Parse the entire command so quoted segments work inside the executable.
   const tokens = splitCommand(value, "literal");
   if (isPath) {
     // Quotes can be literal filename characters, e.g. an apostrophe in a path.
-    const first = value.split(/[ \t\r\n]/u, 1)[0]!;
     if (!tokens || (first !== tokens[0] && existsSync(first))) {
       const args = splitCommand(value.slice(first.length), "literal");
       if (args) return { command: first, args };
