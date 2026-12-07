@@ -121,23 +121,6 @@ export async function loadContractWithScanDirectory(
   }, options.signal);
 }
 
-export async function readCompletedThreatModelPath(
-  directory: string,
-  manifest: ScanManifest,
-  signal?: AbortSignal,
-): Promise<string | null> {
-  // The saved-model reader applies the Python-compatible admission rules to the SDK's manifest.
-  const digest = validatedFileDigests.get(manifest)?.get("scan-manifest.json");
-  if (!digest) return null;
-  const helper = await contractHelper();
-  const { threatModelPath } = await helper.loadSealedContract(directory, {
-    profile: "threat-model",
-    expectedManifestDigest: `sha256:${digest}`,
-    signal,
-  });
-  return threatModelPath;
-}
-
 export async function requireScanFile(
   scanDirectory: string,
   relativePath: string,
@@ -183,6 +166,23 @@ export function safeScopePath(value: string): string {
       { cause: error },
     );
   }
+}
+
+export async function readCompletedThreatModelPath(
+  directory: string,
+  manifest: ScanManifest,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  // The saved-model reader applies the Python-compatible admission rules to the SDK's manifest.
+  const digest = validatedFileDigests.get(manifest)?.get("scan-manifest.json");
+  if (!digest) return null;
+  const helper = await contractHelper();
+  const { threatModelPath } = await helper.loadSealedContract(directory, {
+    profile: "threat-model",
+    expectedManifestDigest: `sha256:${digest}`,
+    signal,
+  });
+  return threatModelPath;
 }
 
 function validateExpectation(

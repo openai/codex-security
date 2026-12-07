@@ -1,9 +1,11 @@
+import { promisify } from "node:util";
 import {
   closeSync,
   constants,
   fstatSync,
   lstatSync,
   openSync,
+  read,
   readSync,
   realpathSync,
   type BigIntStats,
@@ -28,6 +30,16 @@ function verifyIdentity(before: BigIntStats, after: BigIntStats) {
     throw new Error("Scan path changed while opening");
 }
 
+async function* readChunks(fd: number, nextBuffer: () => Buffer) {
+  const readChunk = promisify(read);
+  while (true) {
+    const buffer = nextBuffer();
+    const { bytesRead } = await readChunk(fd, { buffer });
+    if (!bytesRead) return;
+    yield buffer.subarray(0, bytesRead);
+  }
+}
+
 function heldFile(descriptor: number) {
   let fd: number | undefined = descriptor;
   return {
@@ -35,6 +47,28 @@ function heldFile(descriptor: number) {
       if (fd === undefined) throw new Error("Scan file is closed");
       const buffer = Buffer.allocUnsafe(size);
       return buffer.subarray(0, readSync(fd, buffer, 0, size, null));
+    },
+    async matchesPath(path: string, expected: Buffer, signal?: AbortSignal) {
+      if (fd === undefined) throw new Error("Scan file is closed");
+      const opened = identity(fd);
+      const buffer = Buffer.allocUnsafe(
+        Math.min(64 * 1024, expected.length + 1),
+      );
+      let offset = 0;
+      const nextBuffer = () => {
+        signal?.throwIfAborted();
+        // Read one extra byte to distinguish the complete document from a prefix.
+        return buffer.subarray(0, expected.length - offset + 1);
+      };
+      for await (const chunk of readChunks(fd, nextBuffer)) {
+        if (!chunk.equals(expected.subarray(offset, offset + chunk.length)))
+          return false;
+        offset += chunk.length;
+      }
+      signal?.throwIfAborted();
+      const current = metadata(path);
+      verifyIdentity(opened, current);
+      return offset === expected.length && opened.ctimeNs === current.ctimeNs;
     },
     close() {
       if (fd !== undefined) closeSync(fd);
@@ -120,20 +154,11 @@ export function openScanReadRoot(path: string) {
         // Compare full path identities again below on every platform.
         if (leaf.ino !== opened.ino || (!windows && leaf.dev !== opened.dev))
           throw new Error("Scan file changed while opening");
-        const checkIdentity = () => {
-          const current = withLeaf(parts, parents, metadata);
-          verifyIdentity(leaf, current);
-          return current;
-        };
-        checkIdentity();
+        withLeaf(parts, parents, (current) =>
+          verifyIdentity(leaf, metadata(current)),
+        );
         verify();
-        return {
-          ...heldFile(fd!),
-          verifyUnchanged() {
-            if (checkIdentity().ctimeNs !== leaf.ctimeNs)
-              throw new Error("Scan file changed while reading");
-          },
-        };
+        return heldFile(fd!);
       } catch (error) {
         if (fd !== undefined) closeSync(fd);
         else if ((error as NodeJS.ErrnoException).code === "ENOENT")
