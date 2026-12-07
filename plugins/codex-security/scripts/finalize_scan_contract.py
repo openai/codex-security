@@ -2574,10 +2574,12 @@ def _sarif_result(
         "occurrenceId": finding["occurrenceId"],
         "severity": finding["severity"]["level"],
     }
-    extensions = finding.get("extensions")
-    candidate_id = extensions.get("candidateId") if isinstance(extensions, dict) else None
-    if isinstance(candidate_id, str) and candidate_id:
-        properties["candidateId"] = candidate_id
+    for key in ("provenance", "extensions"):
+        metadata = finding.get(key)
+        candidate_id = metadata.get("candidateId") if isinstance(metadata, dict) else None
+        if _has_identity_text(candidate_id):
+            properties["candidateId"] = candidate_id
+            break
     partial_fingerprints = {
         "codexSecurity/v1": finding["fingerprints"]["primary"],
     }
