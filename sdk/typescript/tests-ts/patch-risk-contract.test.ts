@@ -102,11 +102,11 @@ const step = {
   action: "Inspect the deployment mapping",
   outcomes: { owned: "merge", unowned: "no_op" },
 };
-function hold() {
+function hold(outcomes: Record<string, string> = step.outcomes) {
   const value = assessment();
   value.recommendation = value.workflowLabel = "hold_for_evidence";
   value.unknowns = [unknown];
-  value.evidencePlan = [step];
+  value.evidencePlan = [{ ...step, outcomes }];
   return value;
 }
 
@@ -185,9 +185,7 @@ test("each auto-merge gate reports its own failed requirement", () => {
 });
 
 test("an evidence hold requires a critical unknown with actionable outcomes", () => {
-  const value = hold();
-  const outcomes = { ["__proto__"]: "merge", unowned: "no_op" };
-  value.evidencePlan = [{ ...step, outcomes }];
+  const value = hold({ ["__proto__"]: "merge", unowned: "no_op" });
   expect(errors(value)).toEqual([]);
   expect(errors({ ...value, unknowns: [] })).toContain(
     "hold_for_evidence requires a decision-critical unknown",
@@ -195,8 +193,8 @@ test("an evidence hold requires a critical unknown with actionable outcomes", ()
   expect(errors({ ...value, evidencePlan: [] })).toContain(
     "hold_for_evidence requires a bounded evidence plan",
   );
-  outcomes["__proto__"] = "unsupported";
-  expect(errors(value)[0]).toContain("outcomes/__proto__");
+  const invalid = hold({ ["__proto__"]: "unsupported", unowned: "no_op" });
+  expect(errors(invalid)[0]).toContain("outcomes/__proto__");
 });
 
 test("a settled disposition supports no_op with a matching workflow", () => {
