@@ -1,5 +1,5 @@
 import { splitCommand } from "./command-words.js";
-import { isSafeNonNegativeInteger, parseJson } from "./value.js";
+import { isSafeNonNegativeInteger } from "./value.js";
 import type { JsonObject } from "./config.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { createHash } from "node:crypto";
@@ -17,7 +17,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { isRecord } from "./record.js";
 import { errorMessage } from "./errors.js";
-import { sessionLines } from "./session-lines.js";
+import { parseSessionLine, sessionLines } from "./session-lines.js";
 import {
   estimateScanCost,
   tokenUsage,
@@ -289,6 +289,14 @@ function compareProgressOrder(
   return observedOrder(left) - observedOrder(right);
 }
 
+function comparePosition(
+  position: number,
+  markerIndex: number,
+  other: { position: number; markerIndex: number },
+): number {
+  return position - other.position || markerIndex - other.markerIndex;
+}
+
 function compareSourceOrder(
   left: ProgressOrder,
   right: ProgressOrder,
@@ -305,6 +313,22 @@ function compareSourceOrder(
   if (rightPosition !== undefined && left.live?.after !== undefined)
     return rightPosition >= left.live.after ? -1 : undefined;
   return undefined;
+}
+
+// A resolved projection or bounded omitted review preserves live order,
+// including marker order within one command. It gives neither completion
+// an otherwise unknown saved position.
+function atOrAfterReview(
+  inventory: ProgressOrder,
+  review: ProgressOrder,
+): boolean {
+  const relation = compareSourceOrder(inventory, review);
+  if (relation !== undefined) return relation >= 0;
+  return (
+    inventory.live !== undefined &&
+    review.live !== undefined &&
+    inventory.order >= review.order
+  );
 }
 
 interface StreamedProgressItem {
@@ -465,7 +489,8 @@ export class ScanCostTracker {
     position: number;
     markerIndex: number;
     reviewed: boolean;
-    projection?: ProgressOrder & { live: StreamedProgressItem };
+    live?: StreamedProgressItem;
+    order: number;
   } | null = null;
   // A bound excludes inventories at or after it without locating the review.
   #parentReviewBefore: (ProgressOrder & { live: StreamedProgressItem }) | null =
@@ -808,7 +833,7 @@ export class ScanCostTracker {
           markerIndex: marker.index,
           order: marker.order,
         };
-        if ((this.#inventoryReviewOrder(candidate) ?? -1) >= 0) continue;
+        if (this.#inventoryExcludedByReview(candidate)) continue;
         if (
           accepted === undefined ||
           compareProgressOrder(candidate, accepted) > 0
@@ -968,41 +993,25 @@ export class ScanCostTracker {
     }
     if (isInventoryProgress(progress)) return;
     const boundary = this.#parentInventoryBoundary;
-    const order =
-      boundary === null
-        ? 0
-        : position - boundary.position || markerIndex - boundary.markerIndex;
-    // Before review starts, each later phase can establish its preceding
-    // inventory. Once coverage starts, preserve the first reviewed boundary.
+    const relation =
+      boundary === null ? 0 : comparePosition(position, markerIndex, boundary);
+    // Keep the latest phase until review starts, then the first reviewed marker.
+    // A matching projection can supply live order for that same marker.
     if (
       boundary === null ||
       (reviewed
-        ? !boundary.reviewed || order < 0
-        : !boundary.reviewed && order > 0)
-    )
+        ? !boundary.reviewed || relation < 0
+        : !boundary.reviewed && relation > 0) ||
+      (relation === 0 && projection !== undefined)
+    ) {
       this.#parentInventoryBoundary = {
         position,
         markerIndex,
-        reviewed,
-        projection:
-          projection === undefined
-            ? reviewed
-              ? undefined
-              : boundary?.projection
-            : {
-                position,
-                markerIndex,
-                order: projection.markers[markerIndex]!.order,
-                live: projection,
-              },
-      };
-    else if (order === 0 && projection !== undefined)
-      boundary.projection = {
-        position,
-        markerIndex,
-        order: projection.markers[markerIndex]!.order,
+        reviewed: reviewed || boundary?.reviewed === true,
         live: projection,
+        order: projection?.markers[markerIndex]!.order ?? 0,
       };
+    }
   }
 
   #recordParentSourceBoundaries(
@@ -1106,7 +1115,7 @@ export class ScanCostTracker {
           if (
             // An upper bound does not place this inventory at the anchor.
             // Unknown relative order cannot revoke already admitted scope.
-            (this.#inventoryReviewOrder(bounded) ?? -1) < 0 &&
+            !this.#inventoryExcludedByReview(bounded) &&
             (inventory === undefined ||
               ("marker" in inventory
                 ? compareProgressOrder(inventory, bounded) < 0
@@ -1260,11 +1269,7 @@ export class ScanCostTracker {
 
   #precedesParentBoundary(position: number, markerIndex: number): boolean {
     const first = this.#parentInventoryBoundary;
-    return (
-      first !== null &&
-      (position < first.position ||
-        (position === first.position && markerIndex < first.markerIndex))
-    );
+    return first !== null && comparePosition(position, markerIndex, first) < 0;
   }
 
   #inventoryAllowedInCompletion(
@@ -1293,7 +1298,7 @@ export class ScanCostTracker {
     );
   }
 
-  #inventoryReviewOrder(inventory: ProgressOrder): number | undefined {
+  #inventoryExcludedByReview(inventory: ProgressOrder): boolean {
     const projection =
       inventory.live?.markers[inventory.markerIndex ?? 0]?.projection;
     if (
@@ -1309,40 +1314,17 @@ export class ScanCostTracker {
         inventory.markerIndex ?? 0,
       )
     )
-      return 1;
+      return true;
     const boundary = this.#parentInventoryBoundary;
-    const reviews: ProgressOrder[] = [];
-    if (boundary?.reviewed === true)
-      reviews.push({
-        position: boundary.position,
-        markerIndex: boundary.markerIndex,
-        live: boundary.projection?.live,
-        order: boundary.projection?.order ?? 0,
-      });
-    if (this.#parentReviewBefore !== null)
-      reviews.push(this.#parentReviewBefore);
-    let order: number | undefined = -1;
-    for (const review of reviews) {
-      const relation =
-        compareSourceOrder(inventory, review) ??
-        // A resolved projection or bounded omitted review preserves the live
-        // sequence, including marker order within one command. It does not
-        // assign either completion an otherwise unknown saved occurrence.
-        (inventory.live !== undefined && review.live !== undefined
-          ? inventory.order - review.order
-          : undefined);
-      if (relation !== undefined && relation >= 0) return relation;
-      if (relation === undefined) order = undefined;
-    }
-    return order;
+    return (
+      (boundary?.reviewed === true && atOrAfterReview(inventory, boundary)) ||
+      (this.#parentReviewBefore !== null &&
+        atOrAfterReview(inventory, this.#parentReviewBefore))
+    );
   }
 
   #afterParentFrontier(position: number, index: number): boolean {
-    return (
-      position > this.#parentFrontier.position ||
-      (position === this.#parentFrontier.position &&
-        index > this.#parentFrontier.markerIndex)
-    );
+    return comparePosition(position, index, this.#parentFrontier) > 0;
   }
 
   #advanceParentFrontier(position: number, markerIndex: number): void {
@@ -1693,9 +1675,7 @@ export class ScanCostTracker {
           (pending.position !== null &&
             saved.position === position &&
             saved.markerIndex > inventory.index)) &&
-        (saved.position < live.position! ||
-          (saved.position === live.position &&
-            saved.markerIndex < marker.index)) &&
+        comparePosition(live.position!, marker.index, saved) > 0 &&
         this.#parentInventoryAdmission(
           saved,
           undefined,
@@ -1819,9 +1799,7 @@ export class ScanCostTracker {
         (corroborated !== undefined ||
           this.#inventoryPrecedesReview(position, marker.index, live)) &&
         isInventoryProgress(progress) &&
-        (position > this.#inventoryFrontier.position ||
-          (position === this.#inventoryFrontier.position &&
-            marker.index >= this.#inventoryFrontier.markerIndex))
+        comparePosition(position, marker.index, this.#inventoryFrontier) >= 0
       ) {
         // A saved occurrence remains authoritative when its live copy arrives
         // after polling consumed it, even if provisional coverage rejects it.
@@ -1863,9 +1841,9 @@ export class ScanCostTracker {
     // Recover eligible retained source authority before a baseline rollback
     // could temporarily revive an out-of-scope parent or worker phase.
     if (
-      this.#retainedInventory() === undefined &&
-      this.#acceptedInventory() === undefined &&
-      sourceInventory?.source !== undefined
+      sourceInventory?.source !== undefined &&
+      this.#inventoryFrontier.progress === undefined &&
+      this.#acceptedInventory() === undefined
     ) {
       const admission = this.#parentInventoryAdmission(
         sourceInventory.source,
@@ -2109,6 +2087,17 @@ export class ScanCostTracker {
     }
     if (witnessParent !== this.#acceptedParent)
       inventoryWitness = this.#parentInventoryWitness();
+    // Saved rows are in source order, including markers within a command.
+    // Apply the first pending inventory before promoting any later parent fact.
+    const pendingInventory = this.#parentSession?.progress.find((saved) => {
+      const admission = this.#parentInventoryAdmission(
+        saved,
+        unresolvedCommand,
+        undefined,
+        inventoryWitness,
+      );
+      return admission === "current" || admission === "proven";
+    });
     // Parent facts outlive display admission and queue draining. Preserve the
     // greatest eligible coverage for each original inventory, then source order.
     let eligible = this.#parentIsEligible(this.#parentProgress)
@@ -2118,23 +2107,13 @@ export class ScanCostTracker {
       ...this.#parentFacts.values(),
       ...(inventory === undefined ? [] : [inventory]),
     ]) {
-      // Apply eligible preceding inventories before promoting a retained phase.
-      // Retained copies and unresolved alternatives are not unapplied work.
       if (
-        this.#parentSession?.progress.some((saved) => {
-          const admission = this.#parentInventoryAdmission(
-            saved,
-            unresolvedCommand,
-            undefined,
-            inventoryWitness,
-          );
-          return (
-            (admission === "current" || admission === "proven") &&
-            (saved.position < candidate.position! ||
-              (saved.position === candidate.position &&
-                saved.markerIndex < candidate.markerIndex!))
-          );
-        })
+        pendingInventory !== undefined &&
+        comparePosition(
+          candidate.position!,
+          candidate.markerIndex!,
+          pendingInventory,
+        ) > 0
       )
         continue;
       if (
@@ -2153,10 +2132,11 @@ export class ScanCostTracker {
     }
     if (eligible !== null) {
       this.#parentProgress = eligible;
-      this.#advanceParentFrontier(eligible.position!, eligible.markerIndex!);
+      if (eligible.position !== undefined)
+        this.#advanceParentFrontier(eligible.position, eligible.markerIndex!);
       this.#recordParentBoundary(
         eligible.progress,
-        eligible.position!,
+        eligible.position,
         eligible.markerIndex!,
         false,
         eligible.source?.scopeFilesTotal ??
@@ -2877,9 +2857,11 @@ export class ScanCostTracker {
   ): "current" | "proven" | "retained" | undefined {
     if (!isInventoryProgress(saved.update)) return undefined;
     const newer =
-      saved.position > this.#inventoryFrontier.position ||
-      (saved.position === this.#inventoryFrontier.position &&
-        saved.markerIndex > this.#inventoryFrontier.markerIndex);
+      comparePosition(
+        saved.position,
+        saved.markerIndex,
+        this.#inventoryFrontier,
+      ) > 0;
     if (saved.kind === "duplicate" || !newer) return "retained";
     if (
       !this.#inventoryPrecedesReview(
@@ -3339,9 +3321,8 @@ function readSessionEvent(
   repository?: string,
   progressThread?: string,
 ): void {
-  if (line.length === 0) return;
-  const event = parseJson(() => line);
-  if (!isRecord(event) || !isRecord(event["payload"])) return;
+  const event = parseSessionLine(line);
+  if (!event || !isRecord(event["payload"])) return;
   session.eventPosition += 1;
   const payload = event["payload"];
   if (event["type"] === "session_meta") {
@@ -3409,7 +3390,7 @@ function readSessionEvent(
     return;
   }
   if (event["type"] === "response_item") {
-    readResponseProgress(session, payload);
+    if (progressThread !== undefined) readResponseProgress(session, payload);
     if (repository === undefined) return;
     if (
       payload["type"] === "reasoning" &&
@@ -3531,7 +3512,10 @@ function readSessionEvent(
     return;
   }
   if (payload["type"] === "agent_message") {
-    if (typeof payload["message"] === "string") {
+    if (
+      progressThread !== undefined &&
+      typeof payload["message"] === "string"
+    ) {
       const signature = progressSignature("message", payload["message"]);
       const updates = scanProgressUpdatesFromText(payload["message"]);
       const duplicate = repeatedMessageProjection(
@@ -3803,15 +3787,7 @@ function nativeProgressItem(value: unknown) {
   let command: string[] | undefined;
   if (value["type"] === "AgentMessage" && Array.isArray(value["content"])) {
     kind = "message";
-    text = value["content"]
-      .filter(
-        (part): part is { text: string } =>
-          isRecord(part) &&
-          part["type"] === "Text" &&
-          typeof part["text"] === "string",
-      )
-      .map((part) => part.text)
-      .join("");
+    text = sessionContentText(value["content"], ["Text"], "");
   } else if (
     value["type"] === "CommandExecution" &&
     typeof value["aggregated_output"] === "string" &&
@@ -3912,11 +3888,12 @@ function readResponseProgress(
   if (payload["type"] === "message" && payload["role"] === "assistant") {
     const content = payload["content"];
     if (!Array.isArray(content)) return;
+    const updates = scanProgressUpdatesFromText(sessionContentText(content));
+    if (updates.length === 0) return;
     const message = content
       .filter(isRecord)
       .map((part) => (typeof part["text"] === "string" ? part["text"] : ""))
       .join("");
-    const updates = scanProgressUpdatesFromText(sessionContentText(content));
     if (
       !repeatedMessageProjection(session, digest(message), "response", updates)
     )

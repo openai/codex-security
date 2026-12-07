@@ -1,96 +1,169 @@
 import { expect, mock, test } from "bun:test";
 import {
   ScanProgressTracker,
+  deepScanProgressFromWorkbench,
   scanProgressFromWorkbench,
+  type DeepScanProgress,
   type SavedScanProgress,
 } from "../src/scan-progress.js";
 
-function savedProgress(
-  phase: string,
-  completed: number,
-  total: number,
-  filesTotal: number | null = 8,
-) {
-  return {
-    scan: {
-      progress: {
-        phase,
-        coverage: { filesTotal, closedRows: completed, worklistRows: total },
-      },
-    },
-  };
-}
+const reviews = { completed: 0, active: 2, maximum: 40 };
+const coverage = { filesTotal: 8, closedRows: 11, worklistRows: 13 };
+const state = { phase: "discovery", coverage, independentReviews: reviews };
+const response = (progress: unknown) => ({ scan: { progress } });
 
-test("saved progress keeps review items distinct from files", () => {
-  expect(
-    scanProgressFromWorkbench(savedProgress("validation", 11, 13)),
-  ).toEqual({
-    phase: "validation",
-    filesTotal: 8,
-    reviewItems: { completed: 11, total: 13 },
+test("each observer receives changes to its own workbench projection", async () => {
+  let progress = {};
+  const saved: SavedScanProgress[] = [];
+  const deep: DeepScanProgress[] = [];
+  const tracker = new ScanProgressTracker({
+    read: async () => response(progress),
+    onProgress: (value) => saved.push(value),
+    onDeepProgress: (value) => deep.push(value),
   });
-  expect(
-    scanProgressFromWorkbench(savedProgress("preflight", 0, 0, null)),
-  ).toEqual({
+  async function poll(update = {}) {
+    progress = { ...progress, ...update };
+    await tracker.refresh();
+  }
+  await poll();
+  await poll({
     phase: "preflight",
-    filesTotal: null,
-    reviewItems: { completed: 0, total: 0 },
+    coverage: { filesTotal: null, closedRows: 0, worklistRows: 0 },
   });
-  expect(scanProgressFromWorkbench({})).toBeNull();
+  await poll(state);
+  await poll();
+  await poll({ coverage: { ...coverage, closedRows: 12 } });
+  await poll({ phase: "validation" });
+  const changes = [
+    { ...reviews, active: 0 },
+    { ...reviews, active: 0, completed: 2 },
+    { completed: 2, active: 0, maximum: 5 },
+  ];
+  for (const update of changes) await poll({ independentReviews: update });
+  const final = { completed: 2, active: 0, maximum: 5 };
+  const reducing = { ...final, consolidating: true };
+  const reviewing = { ...final, consolidating: false };
+  for (const update of [reviewing, reducing, reducing, reviewing])
+    await poll({ independentReviews: update });
+  expect(saved).toEqual([
+    {
+      phase: "preflight",
+      filesTotal: null,
+      reviewItems: { completed: 0, total: 0 },
+    },
+    {
+      phase: "discovery",
+      filesTotal: 8,
+      reviewItems: { completed: 11, total: 13 },
+    },
+    {
+      phase: "discovery",
+      filesTotal: 8,
+      reviewItems: { completed: 12, total: 13 },
+    },
+    {
+      phase: "validation",
+      filesTotal: 8,
+      reviewItems: { completed: 12, total: 13 },
+    },
+  ]);
+  expect(deep).toEqual([reviews, ...changes, reviewing, reducing, reviewing]);
 });
 
 test.each([
-  ["unknown", 0, 13],
-  ["discovery", -1, 13],
-  ["discovery", 14, 13],
-] as const)(
-  "rejects invalid saved progress (%s, %p/%p)",
-  (phase, completed, total) => {
-    expect(() =>
-      scanProgressFromWorkbench(savedProgress(phase, completed, total)),
-    ).toThrow("invalid scan progress");
+  { ...state, phase: "unknown" },
+  { ...state, coverage: { ...coverage, closedRows: -1 } },
+  { ...state, coverage: { ...coverage, closedRows: 14 } },
+])("rejects invalid review items or phase %p", (progress) => {
+  expect(() => scanProgressFromWorkbench(response(progress))).toThrow(
+    "invalid scan progress",
+  );
+});
+
+test.each([
+  { completed: -1 },
+  { active: "two" },
+  { maximum: 0 },
+  { consolidating: "false" },
+  { consolidating: null },
+])("rejects invalid Deep review counts or flag %p", (values) => {
+  expect(() =>
+    deepScanProgressFromWorkbench(
+      response({ independentReviews: { ...reviews, ...values } }),
+    ),
+  ).toThrow("invalid Deep Scan progress");
+});
+
+test("an absent workbench scan has neither progress projection", () => {
+  expect(scanProgressFromWorkbench({})).toBeNull();
+  expect(deepScanProgressFromWorkbench({ scan: {} })).toBeNull();
+});
+
+test.each(["receipt", "error"])(
+  "stop aborts the shared poll before a late %s",
+  async (late) => {
+    const pending = Promise.withResolvers<unknown>();
+    const read = mock((_signal: AbortSignal) => pending.promise);
+    const notify = mock();
+    const tracker = new ScanProgressTracker({
+      read,
+      onProgress: notify,
+      onDeepProgress: notify,
+      onError: notify,
+    });
+    tracker.start();
+    const joined = tracker.refresh();
+    tracker.stop();
+    expect(read.mock.calls[0]![0].aborted).toBe(true);
+    if (late === "receipt") pending.resolve(response(state));
+    else pending.reject(new Error("poll aborted"));
+    await joined;
+    tracker.start();
+    await tracker.refresh();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(notify).not.toHaveBeenCalled();
   },
 );
 
-test("publishes saved phase and count changes without model progress markers", async () => {
-  const snapshots = [
-    {},
-    savedProgress("discovery", 1, 13),
-    savedProgress("discovery", 1, 13),
-    savedProgress("discovery", 2, 13),
-    savedProgress("validation", 2, 13),
-  ];
-  const updates: SavedScanProgress[] = [];
-  const read = mock(async () => snapshots.shift());
+test("stopping from the saved progress observer prevents a subsequent Deep notification", async () => {
+  const notified: string[] = [];
   const tracker = new ScanProgressTracker({
-    read,
-    onProgress: (update) => updates.push(update),
+    read: async () => response(state),
+    onProgress: () => {
+      notified.push("saved");
+      tracker.stop();
+    },
+    onDeepProgress: () => notified.push("deep"),
   });
-  for (let index = 0; index < 5; index++) await tracker.refresh();
-  expect(
-    updates.map(({ phase, reviewItems }) => [phase, reviewItems.completed]),
-  ).toEqual([
-    ["discovery", 1],
-    ["discovery", 2],
-    ["validation", 2],
-  ]);
-  tracker.stop();
   await tracker.refresh();
-  expect(read).toHaveBeenCalledTimes(5);
+  expect(notified).toEqual(["saved"]);
 });
 
-test("recovers on the next refresh after a progress read fails", async () => {
-  const updates: SavedScanProgress[] = [];
-  let reads = 0;
-  const tracker = new ScanProgressTracker({
-    read: async () => {
-      if (reads++ === 0) throw new Error("workbench unavailable");
-      return savedProgress("validation", 13, 13);
-    },
-    onProgress: (update) => updates.push(update),
-  });
-  await expect(tracker.refresh()).rejects.toThrow("workbench unavailable");
-  await tracker.refresh();
-  expect(updates).toHaveLength(1);
-  expect(updates[0]?.phase).toBe("validation");
-});
+test.each(["throws", "rejects"])(
+  "retries after the first progress read %s",
+  async (failure) => {
+    const reason = new Error("workbench unavailable");
+    const errors: unknown[] = [];
+    const seen: string[] = [];
+    let first = true;
+    const tracker = new ScanProgressTracker({
+      read() {
+        if (!first) return Promise.resolve(response(state));
+        first = false;
+        if (failure === "throws") throw reason;
+        return Promise.reject(reason);
+      },
+      onError: (error) => errors.push(error),
+      onProgress: (update) => seen.push(update.phase),
+    });
+    tracker.start();
+    try {
+      await expect(tracker.refresh()).rejects.toBe(reason);
+      await tracker.refresh();
+      expect(errors).toEqual([reason]);
+      expect(seen).toEqual(["discovery"]);
+    } finally {
+      tracker.stop();
+    }
+  },
+);

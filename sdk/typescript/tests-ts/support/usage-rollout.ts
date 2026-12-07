@@ -2,7 +2,10 @@ import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import type { ScanProgress } from "../../src/worker-progress.js";
 import { jsonLines } from "./json.js";
 import { runNodePython } from "./python-probe.js";
-import { join } from "node:path";
+import * as filesystem from "node:fs/promises";
+import type { ScanCostTracker } from "../../src/cost.js";
+import { spyOn } from "bun:test";
+import { basename, dirname, join } from "node:path";
 import type { ThreadEvent } from "@openai/codex-sdk";
 import assert from "node:assert/strict";
 
@@ -119,9 +122,19 @@ export function progressMarker(
 // Exact ASCII fixture for the pinned native 64 KiB persistence representation.
 export const commandHead = "h".repeat(32_743);
 export const commandTail = "t".repeat(32_743);
-export const persistedCommandOutput = `${commandHead}\n... command output truncated for persistence ...\n${commandTail}`;
+export function commandWithPreview(middle: string, visiblePrefix?: string) {
+  const head =
+    visiblePrefix === undefined
+      ? commandHead
+      : (visiblePrefix + "\n").padEnd(commandHead.length, "h");
+  return {
+    full: `${head}\n${middle}\n${commandTail}`,
+    saved: `${head}\n... command output truncated for persistence ...\n${commandTail}`,
+  };
+}
+export const persistedCommandOutput = commandWithPreview("").saved;
 export const commandOutput = (middle: string) =>
-  `${commandHead}\n${middle}\n${commandTail}`;
+  commandWithPreview(middle).full;
 
 export function nativeCommand(
   command: string | readonly string[],
@@ -316,4 +329,75 @@ export function writeSession(
     },
     legacyUsageRecord(usage),
   ]);
+}
+
+export async function startManualTracking(
+  tracker: ScanCostTracker,
+  threadId = scanThreadId,
+) {
+  tracker.start(threadId);
+  await tracker.stop();
+}
+
+export function preferRollout(file: string) {
+  const original = filesystem.readdir;
+  return spyOn(filesystem, "readdir").mockImplementation((async (
+    ...args: Parameters<typeof original>
+  ) => {
+    const entries = await original(...args);
+    if (String(args[0]) !== dirname(file)) return entries;
+    const first = basename(file);
+    return entries.toSorted(
+      (left, right) =>
+        Number(String(right.name) === first) -
+        Number(String(left.name) === first),
+    );
+  }) as typeof original);
+}
+
+export function beforeNextClose(
+  path: string,
+  callback: () => void | Promise<void>,
+  skipReads = 0,
+) {
+  const original = filesystem.open;
+  let reads = 0;
+  return spyOn(filesystem, "open").mockImplementation(
+    async (...args: Parameters<typeof original>) => {
+      const handle = await original(...args);
+      if (String(args[0]) === path && reads++ === skipReads) {
+        const close = handle.close.bind(handle);
+        handle.close = async () => {
+          try {
+            await callback();
+          } finally {
+            await close();
+          }
+        };
+      }
+      return handle;
+    },
+  );
+}
+
+export const inventory = (total: number) => scanProgress("discovery", 0, total);
+export type ProgressOutput = string | ScanProgress | readonly ScanProgress[];
+export const progressText = (value: ProgressOutput) =>
+  typeof value === "string"
+    ? value
+    : [value]
+        .flat()
+        .map((p) => progressMarker(p.phase, p.filesCompleted, p.filesTotal))
+        .join("\n");
+
+export function progressReceipt(value: ScanProgress | string, id?: string) {
+  return customToolOutput(progressText(value), id);
+}
+
+export const nativeArgv = ["printf", "saved-argument"];
+export const commandDisplay = (changed: boolean) =>
+  changed ? "printf [omitted]" : nativeArgv.join(" ");
+
+export function writeWorkerSession(codexHome: string, id = "worker-thread") {
+  return writeSession(codexHome, id, {}, { parent: "thread-1" });
 }

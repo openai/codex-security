@@ -117,7 +117,11 @@ import {
 } from "./cost.js";
 import type { ScanPricingContext, ScanTokenUsage } from "./cost-model.js";
 import { measuredScanCost, combineMeasurements } from "./scan-measurement.js";
-import { ScanProgressTracker, type DeepScanProgress } from "./scan-progress.js";
+import {
+  createScanProgressReporter,
+  ScanProgressTracker,
+  type DeepScanProgress,
+} from "./scan-progress.js";
 import { findScanSession } from "./scan-logs.js";
 import {
   DIRECT_DEEP_SCAN_CONTROL_USAGE,
@@ -245,7 +249,6 @@ import {
 } from "./scan-comparison.js";
 import {
   scanProgressUpdatesFromEvent,
-  scanPhaseSchema,
   workerStatusFromEvent,
   type ScanProgress,
   type ScanWorkerStatus,
@@ -2665,83 +2668,6 @@ export class CodexSecurity {
         normalized.kind === "paths" &&
         standard &&
         standardCapabilities?.["scopedInventoryReceipt"] === 1;
-      let scopeFileCount: number | null = null;
-      let reviewedFileCount = 0;
-      let latestPhase: ScanProgress["phase"] = "preflight";
-      let reviewItems: ScanProgress["reviewItems"];
-      let lastProgress: string | null = null;
-      const progressKey = (progress: ScanProgress): string =>
-        `${progress.phase}:${progress.filesCompleted}:${progress.filesTotal}:${progress.reviewItems?.completed}:${progress.reviewItems?.total}`;
-      const reportProgress = (
-        progress: ScanProgress,
-        source?: ParentProgressSource,
-      ): void => {
-        const liveEvent =
-          source?.reconciled === true ? undefined : source?.event;
-        if (
-          liveEvent !== undefined &&
-          !tracker.recordParentProgress(progress, liveEvent)
-        )
-          return;
-        const inventory =
-          source?.inventory === true ||
-          (progress.phase === "discovery" &&
-            reviewedFileCount === 0 &&
-            progress.filesCompleted === 0);
-        const filesTotal = inventory ? progress.filesTotal : scopeFileCount;
-        if (
-          filesTotal === null ||
-          progress.filesTotal > filesTotal ||
-          (source?.inventory !== true &&
-            progress.filesCompleted < reviewedFileCount)
-        ) {
-          if (liveEvent !== undefined) tracker.deferParentInventory(liveEvent);
-          return;
-        }
-        if (inventory) {
-          scopeFileCount = filesTotal;
-          tracker.setExpectedFilesTotal(filesTotal);
-        }
-        reviewedFileCount = progress.filesCompleted;
-        if (liveEvent !== undefined)
-          tracker.acceptParentProgress(progress, liveEvent);
-        if (
-          source !== undefined ||
-          mode === "deep" ||
-          scanPhaseSchema.options.indexOf(progress.phase) >
-            scanPhaseSchema.options.indexOf(latestPhase)
-        ) {
-          latestPhase = progress.phase;
-        }
-        const update = {
-          ...progress,
-          phase:
-            customValidation.status === "running"
-              ? ("validation" as const)
-              : latestPhase,
-          filesTotal,
-          ...(reviewItems === undefined ? {} : { reviewItems }),
-        };
-        const key = progressKey(update);
-        if (lastProgress === key) return;
-        lastProgress = key;
-        notifyObserver(options, "onProgress")(update);
-      };
-      const reportWorkerStatus = (status: ScanWorkerStatus): void => {
-        if (mode !== "deep") {
-          const phase =
-            status.phase === "ranking" || status.phase === "file_review"
-              ? "discovery"
-              : status.phase;
-          if (
-            scanPhaseSchema.options.indexOf(phase) <
-            scanPhaseSchema.options.indexOf(latestPhase)
-          )
-            return;
-          latestPhase = phase;
-        }
-        notifyObserver(options, "onWorkerStatus")(status);
-      };
       const reportedInaccessibleSessionLogs = new Set<string>();
       const warnTrackingError = (error: unknown): void => {
         if (error instanceof AggregateError) {
@@ -3143,19 +3069,7 @@ export class CodexSecurity {
           options.onProgress === undefined
             ? undefined
             : (progress, source) =>
-                reportProgress(
-                  {
-                    ...progress,
-                    // Only worker counts use the last accepted parent phase.
-                    phase:
-                      mode === "deep" ||
-                      (source !== undefined &&
-                        (source.reconciled !== true || !source.worker))
-                        ? progress.phase
-                        : latestPhase,
-                  },
-                  source,
-                ),
+                progressReporter.onSessionProgress(progress, source),
         onCost:
           options.onCost === undefined && options.maxCostUsd === undefined
             ? undefined
@@ -3235,6 +3149,14 @@ export class CodexSecurity {
         onError: reportTrackingError,
       });
       costTracker = tracker;
+      const progressReporter = createScanProgressReporter(tracker, {
+        mode,
+        isValidating: () => customValidation.status === "running",
+        onProgress: (progress) =>
+          notifyObserver(options, "onProgress")(progress),
+        onWorkerStatus: (status) =>
+          notifyObserver(options, "onWorkerStatus")(status),
+      });
       const targetRevision =
         registeredRevision === "unversioned" ? null : registeredRevision;
       const targetBindings = [
@@ -3307,23 +3229,7 @@ export class CodexSecurity {
         await chmod(targetPathsFile, 0o400);
       }
       const localStandard = standard && !hosted;
-      latestPhase =
-        scanPhaseSchema.safeParse(registration["phase"]).data ?? latestPhase;
-      const registeredFileCount = registration["scopeFileCount"];
-      scopeFileCount =
-        typeof registeredFileCount === "number" &&
-        Number.isSafeInteger(registeredFileCount) &&
-        registeredFileCount >= 0
-          ? registeredFileCount
-          : null;
-      if (scopeFileCount !== null) {
-        tracker.setExpectedFilesTotal(scopeFileCount);
-        reportProgress({
-          phase: latestPhase,
-          filesCompleted: 0,
-          filesTotal: scopeFileCount,
-        });
-      }
+      progressReporter.register(registration);
       throwIfAborted(signal, scanDir);
       if (
         options.onWarning !== undefined &&
@@ -3389,21 +3295,7 @@ export class CodexSecurity {
             );
           },
           onProgress:
-            mode === "deep"
-              ? undefined
-              : (progress) => {
-                  reviewItems = progress.reviewItems;
-                  if (scopeFileCount === null && progress.filesTotal !== null) {
-                    scopeFileCount = progress.filesTotal;
-                    tracker.setExpectedFilesTotal(scopeFileCount);
-                  }
-                  if (scopeFileCount === null) return;
-                  reportProgress({
-                    phase: progress.phase,
-                    filesCompleted: reviewedFileCount,
-                    filesTotal: scopeFileCount,
-                  });
-                },
+            mode === "deep" ? undefined : progressReporter.onWorkbenchProgress,
           onDeepProgress:
             mode === "deep"
               ? (progress) =>
@@ -3478,9 +3370,9 @@ export class CodexSecurity {
       }
       checkOpen();
       let prompt =
-        scopeFileCount === null
+        progressReporter.scopeFileCount === null
           ? basePrompt
-          : `${basePrompt}\nThe SDK's current in-scope file-count estimate is ${scopeFileCount}; use it for scan progress unless exact scoped-source enumeration establishes a different total before review begins.`;
+          : `${basePrompt}\nThe SDK's current in-scope file-count estimate is ${progressReporter.scopeFileCount}; use it for scan progress unless exact scoped-source enumeration establishes a different total before review begins.`;
       if (options.excludePaths?.length)
         prompt += `\nExclude these literal repository-relative paths and all their descendants from review: ${jsonForPrompt(options.excludePaths)}. Exclusions take precedence over requested paths. Pass the same exclusions to every reviewer and worker. You may read excluded files as supporting context, but the affected operation must be in scope. Do not report findings located only in excluded paths. Inventory helpers apply the host-supplied exclusions automatically.`;
       if (
@@ -3810,14 +3702,8 @@ export class CodexSecurity {
               run: async (validationPrompt, outputSchema) => {
                 // This turn follows the primary scan's reporting phase.
                 scanProgressTracker?.stop();
-                latestPhase = "validation";
                 customValidation.status = "running";
-                if (scopeFileCount !== null)
-                  reportProgress({
-                    phase: "validation",
-                    filesCompleted: reviewedFileCount,
-                    filesTotal: scopeFileCount,
-                  });
+                progressReporter.startValidation();
                 const validationThread = codex.startThread({
                   threadSource: CODEX_SECURITY_THREAD_SOURCES.scan,
                   workingDirectory: join(scanDir, "artifacts"),
@@ -3932,8 +3818,8 @@ export class CodexSecurity {
           options.onProgress === undefined
             ? undefined
             : (event) => tracker.recordParentItem(event),
-        onProgress: reportProgress,
-        onWorkerStatus: reportWorkerStatus,
+        onProgress: progressReporter.reportProgress,
+        onWorkerStatus: progressReporter.reportWorkerStatus,
         onWarning: options.onWarning,
         onObserverError: options.onObserverError,
       });
