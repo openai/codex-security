@@ -343,6 +343,34 @@ describe("saved scan logs", () => {
     ).toEqual({ completedAt: null, logCompletedAt: null });
   });
 
+  test("uses fractional timestamps when inferring parentless workers in a reused output directory", async () => {
+    const home = await temporaryHome();
+    const cwd = join(home, "artifacts");
+    const startedAt = "2026-08-11T12:03:00.123400Z";
+    const finishedAt = "2026-08-11T12:03:00.123800Z";
+    await writeSession(home, "parent", [], { timestamp: startedAt });
+    await writeSession(home, "previous", [], {
+      cwd,
+      timestamp: "2026-08-11T12:03:00.123000Z",
+    });
+    await writeSession(home, "current", [], {
+      cwd,
+      timestamp: "2026-08-11T12:03:00.123600Z",
+    });
+    await writeSession(home, "next", [], { cwd, timestamp: finishedAt });
+    const logs = await readSavedScanLogs(
+      {
+        ...parentScan(),
+        mode: "deep",
+        scanDir: home,
+        lifecycle: { startedAt, finishedAt },
+        progress: completion,
+      },
+      home,
+    );
+    expect(ids(logs)).toEqual(["current", "parent"]);
+  });
+
   test("a persisted boundary keeps the finishing turn through its reply, then excludes new turns and workers", async () => {
     const home = await temporaryHome();
     const cwd = join(home, "artifacts");

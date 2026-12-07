@@ -157,12 +157,13 @@ export async function readScanLogs(options: ScanLogOptions) {
   // Comparisons have no spawn edge. The saved scan window also works for a
   // shared Desktop owner, whose unrelated child threads must stay excluded.
   const startedAt =
-    options.startedAt === undefined
-      ? root && traversed.has(root.threadId)
-        ? root.startedAt
-        : null
-      : sessionStartedAt(options.startedAt);
-  if (options.scanDirectory && startedAt !== null) {
+    options.startedAt ??
+    (root && traversed.has(root.threadId) ? root.timestamp : null);
+  if (
+    options.scanDirectory &&
+    startedAt !== null &&
+    sessionStartedAt(startedAt) !== null
+  ) {
     const directories = [options.scanDirectory];
     const name = basename(options.scanDirectory);
     const parent = dirname(options.scanDirectory);
@@ -270,22 +271,23 @@ export async function readScanLogs(options: ScanLogOptions) {
 function belongsToScan(
   session: SessionLog,
   directories: string[],
-  startedAt: number,
+  startedAt: string,
   options: ScanLogOptions,
 ): boolean {
   if (
     session.workingDirectory === null ||
+    session.timestamp === null ||
     session.startedAt === null ||
-    session.startedAt < startedAt
+    compareTimestamps(session.timestamp, startedAt) < 0
   ) {
     return false;
   }
-  const beforeCompletion =
-    typeof options.logCompletedAt === "string" && session.timestamp !== null
-      ? compareTimestamps(session.timestamp, options.logCompletedAt) < 0
-      : options.completedAt == null ||
-        session.startedAt < Date.parse(options.completedAt);
-  if (!beforeCompletion) return false;
+  const completedAt = options.logCompletedAt ?? options.completedAt;
+  if (
+    completedAt != null &&
+    !(compareTimestamps(session.timestamp, completedAt) < 0)
+  )
+    return false;
 
   for (const directoryRoot of directories) {
     if (isScanArtifactDirectory(directoryRoot, session.workingDirectory)) {
