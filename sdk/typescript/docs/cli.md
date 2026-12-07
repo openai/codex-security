@@ -1916,11 +1916,32 @@ cs findings export --import-id IMPORT_ID > saved-evidence.json
   acknowledged by each Cloud destination. Repeated uploads of one version
   count once per destination. Unchanged imports can share those receipts.
   A superseded batch contains an older version and can no longer be uploaded.
-  This history only includes receipts recorded locally for saved evidence.
-  It does not contact Cloud to list other uploads or refresh jobs.
+  By default, history only includes locally recorded receipts for saved evidence.
 - **Export** writes JSON to stdout. Choose a current batch with `--import-id`
   or omit it for all current scanner records. Keep the output private because
   it includes the original vendor evidence. Use `cs export` for a completed scan.
+
+### Include Cloud activity
+
+`cs findings imports` stays offline by default. Add `--cloud` to see the
+signed-in account’s activity alongside saved batches from this checkout.
+Cloud reads work without a local import or a Git checkout.
+
+```sh
+cs findings imports --cloud
+cs findings imports --cloud --repository https://github.com/example/project --json
+```
+
+- In a workspace, `cloud.jobs` lists your private inbox jobs across machines,
+  including direct file uploads. Use `--repository` to show only jobs whose
+  default targets include that connected repository and connector.
+- In a personal account, supply `--repository` to see `cloud.records`. These
+  are the current source records and their versions. The repository API does
+  not expose a history of individual upload attempts.
+- `imports` still describes the selected local checkout. With `--cloud`,
+  its receipt counts are limited to the selected account and deployment and,
+  if supplied, the destination repository ID. A Cloud job ID identifies a
+  remote attempt. Use a local import ID with `findings upload --import-id`.
 
 ## Import Trivy dependency findings
 

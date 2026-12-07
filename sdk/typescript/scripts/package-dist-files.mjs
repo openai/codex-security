@@ -73,6 +73,7 @@ const distModules = [
   "default-severity-rubric",
   "severity-rubric",
   "cloud-endpoint",
+  "cloud-import-history",
   "cloud-publish",
   "external-findings",
   "external-findings-local",

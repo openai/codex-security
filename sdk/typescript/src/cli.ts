@@ -157,6 +157,7 @@ import {
   resolveScannerDefaults,
   resolveScannerRepository,
 } from "./scanner-defaults.js";
+import { readCloudImportHistory } from "./cloud-import-history.js";
 import { prepareStoredFindingsPublication } from "./stored-findings-publication.js";
 import { prepareLocalExternalImport } from "./external-findings-import.js";
 import { continuumRowErrors } from "./private-finding-import.js";
@@ -3069,48 +3070,118 @@ export async function main(
     .describe("Local checkout (default: current directory).");
   findingFeedback.command("imports", {
     description:
-      "List saved scanner imports and the Cloud upload receipts recorded here.",
-    hint: "Preview a current batch with findings upload --import-id ID --dry-run.",
-    args: z.object({ repository: historyRepository }),
+      "List local scanner imports and optionally include the signed-in account's Cloud activity.",
+    hint: "Use --cloud for private inbox jobs. For a personal account, use --cloud --repository URL_OR_ID for current source records.",
+    args: z.object({ path: historyRepository }),
+    options: z.object({
+      cloud: optInFlag("Read Cloud activity in addition to local history."),
+      repository: optionalValue("--repository").describe(
+        "With --cloud, select a connected repository by URL or ID.",
+      ),
+    }),
     output: z.record(z.string(), z.unknown()).optional(),
-    async run({ args, format }) {
-      const repository = checkout(args.repository);
-      const imports = await readLocalImportHistory(
-        repository,
-        evidenceEnvironment,
-      );
-      if (useInteractiveHistory(format)) {
-        const lines = [formatItemCount(imports.length, "saved import")];
-        for (const entry of imports) {
-          const {
-            importId,
-            createdAt,
-            provider,
-            sourceKey,
-            count,
-            superseded,
-            uploads,
-          } = entry;
-          lines.push(
-            diagnosticValue(
-              `${importId}  ${createdAt}  ${provider} / ${sourceKey}  ${formatItemCount(count, "finding")}`,
-            ),
-          );
-          if (superseded)
-            lines.push(
-              `  ${superseded} superseded. Select a current import to upload.`,
-            );
-          if (!uploads.length) lines.push("  No Cloud receipts recorded.");
-          for (const upload of uploads)
-            lines.push(
-              diagnosticValue(
-                `  ${upload.acknowledged}/${count} acknowledged · ${upload.destination} ${upload.destinationId} · account ${upload.accountId} · ${upload.latestAt}`,
-              ),
+    async run({ args, options, format }) {
+      if (options.repository !== undefined && !options.cloud)
+        throw new CodexSecurityError(
+          "--repository requires --cloud. Pass a local checkout as a positional path.",
+        );
+      const repository = checkout(args.path);
+      const controller = new AbortController();
+      const removeSignals = listenForAbort(dependencies, controller);
+      try {
+        const cloud = options.cloud
+          ? await readCloudImportHistory(
+              options.repository,
+              dependencies.environment,
+              dependencies.cloudFetch,
+              controller.signal,
+            )
+          : undefined;
+        const imports = !existsSync(
+          join(
+            codexSecurityStateDirectory(dependencies.environment),
+            "workbench.sqlite3",
+          ),
+        )
+          ? []
+          : await readLocalImportHistory(repository, {
+              ...evidenceEnvironment,
+              signal: controller.signal,
+            });
+        if (cloud) {
+          for (const entry of imports)
+            entry.uploads = entry.uploads.filter(
+              (upload) =>
+                upload.accountId === cloud.accountId &&
+                upload.cloudApiUrl === cloud.cloudApiUrl &&
+                (!cloud.repository ||
+                  upload.destinationId === cloud.repository.id),
             );
         }
-        renderedOutput = lines.join("\n") + "\n";
+        if (useInteractiveHistory(format)) {
+          const lines = [formatItemCount(imports.length, "saved import")];
+          for (const entry of imports) {
+            const {
+              importId,
+              createdAt,
+              provider,
+              sourceKey,
+              count,
+              superseded,
+              uploads,
+            } = entry;
+            lines.push(
+              diagnosticValue(
+                `${importId}  ${createdAt}  ${provider} / ${sourceKey}  ${formatItemCount(count, "finding")}`,
+              ),
+            );
+            if (superseded)
+              lines.push(
+                `  ${superseded} superseded. Select a current import to upload.`,
+              );
+            if (!uploads.length) lines.push("  No Cloud receipts recorded.");
+            for (const upload of uploads)
+              lines.push(
+                diagnosticValue(
+                  `  ${upload.acknowledged}/${count} acknowledged · ${upload.destination} ${upload.destinationId} · account ${upload.accountId} · ${upload.latestAt}`,
+                ),
+              );
+          }
+          if (cloud) {
+            lines.push(
+              "",
+              diagnosticValue(
+                `Cloud account ${cloud.accountId}${cloud.repository ? " · " + cloud.repository.url : ""}`,
+              ),
+            );
+            if (cloud.kind === "inbox") {
+              lines.push(
+                formatItemCount(cloud.jobs.length, "private inbox job"),
+              );
+              for (const job of cloud.jobs)
+                lines.push(
+                  diagnosticValue(
+                    `${job.id}  ${new Date(job.createdAt * 1000).toISOString()}  ${job.source.provider} / ${job.source.source_key}  ${job.status}  ${job.counts.discovered} discovered · ${job.counts.error} errors · ${job.counts.unprocessed} unprocessed`,
+                  ),
+                );
+            } else {
+              lines.push(
+                formatItemCount(cloud.records.length, "current source record"),
+              );
+              for (const row of cloud.records)
+                lines.push(
+                  diagnosticValue(
+                    `${row.id}  ${new Date(row.updatedAt * 1000).toISOString()}  ${row.source.provider} / ${row.source.source_key}  ${row.sourceFindingId}  v${row.version}`,
+                  ),
+                );
+            }
+          }
+          renderedOutput = lines.join("\n") + "\n";
+        }
+        return { repository, imports, ...(cloud && { cloud }) };
+      } finally {
+        removeSignals();
       }
-      return { repository, imports };
     },
   });
   findingFeedback.command("show", {

@@ -49,7 +49,7 @@ const fileSchema = z.object({
   sha256: z.string(),
   bytes: z.int().positive(),
 });
-const jobSchema = z.object({
+export const jobSchema = z.object({
   object: z.literal("security.finding_import_job"),
   id: z.string().regex(/^import_[0-9a-f]{32}$/u),
   request_id: z.uuid(),
