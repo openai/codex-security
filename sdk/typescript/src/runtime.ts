@@ -24,6 +24,7 @@ import {
   resolveTargetPath,
 } from "./targets.js";
 import type { AbsolutePath } from "./config-path.js";
+import { workbenchArgs } from "./workbench-arguments.js";
 import { isNonEmptyString, notify } from "./value.js";
 import {
   execFile as execFileCallback,
@@ -1099,10 +1100,9 @@ else:
     runpy.run_path(sys.argv[0], run_name="__main__")
 `;
 
-export async function bundledWorkbenchStateDirectory(
+async function bundledWorkbenchStateDirectory(
   options: Omit<WorkbenchCommandOptions, "python">,
 ): Promise<string | undefined> {
-  if (process.versions["bun"]) return undefined;
   if (!(await sameFile(options.pluginRoot, await bundledPluginRoot())))
     return undefined;
   const state =
@@ -1120,18 +1120,32 @@ export async function runWorkbench(
   args: readonly string[],
   input?: string,
 ): Promise<JsonObject> {
+  let bundledStateDirectory: string | undefined;
   const script = join(options.pluginRoot, "scripts", "workbench_db.py");
   const signal = options.signal;
   // Explicitly selected external plugins retain their own workbench protocol.
   const nativeLocalDedupe =
     args[0] === "local-dedupe" &&
     (await sameFile(options.pluginRoot, await bundledPluginRoot()));
+  if (
+    args[0] === "set-scan-thread" &&
+    args.length === 1 &&
+    input !== undefined
+  ) {
+    if (!process.versions["bun"])
+      bundledStateDirectory = await bundledWorkbenchStateDirectory(options);
+    if (bundledStateDirectory === undefined) {
+      args = workbenchArgs("set-scan-thread", JSON.parse(input));
+      input = undefined;
+    }
+  }
   const run = async (
     arguments_: readonly string[],
     input?: string,
     registrationHandshake = false,
   ): Promise<string> => {
     const native =
+      bundledStateDirectory !== undefined ||
       nativeLocalDedupe ||
       [
         "database-info",
@@ -1145,7 +1159,6 @@ export async function runWorkbench(
         "find-potential-duplicates",
         "store-dedupe-groups",
         "list-dedupe-groups",
-        "bind-scan-thread",
         "dashboard",
         "severity-classification",
         "read-severity-classification",
@@ -1172,7 +1185,8 @@ export async function runWorkbench(
           signal: options.signal,
         }));
     const stateDirectory = native
-      ? (options.stateDirectory ??
+      ? (bundledStateDirectory ??
+        options.stateDirectory ??
         codexSecurityStateDirectory(options.environment))
       : undefined;
     // Validate one JSON document before framing its unchanged source as payload.

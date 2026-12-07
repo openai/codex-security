@@ -275,7 +275,6 @@ import {
   writeCredentialHomeConfig,
   bootstrapPlugin,
   bundledPluginRoot,
-  bundledWorkbenchStateDirectory,
   cleanupSdkDirectory,
   codexSecurityCredentialAllowsAmbientImport,
   credentialHomeUsesFileStorage,
@@ -3776,27 +3775,17 @@ export class CodexSecurity {
             tracker.recordUsage(DIRECT_DEEP_SCAN_CONTROL_USAGE, threadId);
           tracker.start(threadId);
           try {
-            const binding = {
-              scanId,
-              threadId,
-              ...(registration["canSaveTimeBudgetStart"] === true && {
-                timeBudgetStartedAt,
+            await workbench(
+              workbenchOptions,
+              ["set-scan-thread"],
+              JSON.stringify({
+                scanId,
+                threadId,
+                ...(registration["canSaveTimeBudgetStart"] === true && {
+                  timeBudgetStartedAt,
+                }),
               }),
-            };
-            const stateDirectory =
-              await bundledWorkbenchStateDirectory(workbenchOptions);
-            if (stateDirectory === undefined) {
-              await workbench(
-                workbenchOptions,
-                workbenchArgs("set-scan-thread", binding),
-              );
-            } else {
-              await workbench(
-                { ...workbenchOptions, stateDirectory },
-                ["bind-scan-thread"],
-                JSON.stringify(binding),
-              );
-            }
+            );
           } catch (error) {
             notifyObserver(
               options,
