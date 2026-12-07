@@ -316,21 +316,25 @@ async function* ownSessionEvents(session: SessionLog, verify = false) {
     throw new CodexSecurityError("The selected rollout is unavailable.");
 }
 
-// null identifies user input that cannot be matched to a submitted text.
+// A plain-text SDK request carries no media or text annotations.
+// Both native text parts and legacy user messages store these in lists.
+function plainUserText(
+  record: Record<string, unknown>,
+  field: "text" | "message",
+) {
+  const text = record[field];
+  if (
+    typeof text !== "string" ||
+    Object.values(record).some((v) => Array.isArray(v) && v.length)
+  )
+    return null;
+  return text;
+}
+
 function userText(content: unknown, type: string): string | null {
   if (!Array.isArray(content) || content.length !== 1) return null;
   const part = asRecord(content[0]);
-  return part?.["type"] === type && typeof part["text"] === "string"
-    ? part["text"]
-    : null;
-}
-
-function legacyUserText(payload: Record<string, unknown>) {
-  // UserMessageEvent stores attachments and input annotations in separate
-  // lists. All are empty or absent for a plain-text SDK request.
-  if (Object.values(payload).some((v) => Array.isArray(v) && v.length))
-    return null;
-  return payload["message"] ?? null;
+  return part?.["type"] === type ? plainUserText(part, "text") : null;
 }
 
 function taggedWorkerInput(value: unknown): value is string {
@@ -463,7 +467,7 @@ async function* retainedTurnEvents(
     let input: unknown;
     if (item?.["type"] === "UserMessage")
       input = userText(item["content"], "text");
-    else if (task === "user_message") input = legacyUserText(payload);
+    else if (task === "user_message") input = plainUserText(payload, "message");
     else if (type === "response_item" && payload["role"] === "user")
       input = userText(payload["content"], "input_text");
 

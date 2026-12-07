@@ -107,6 +107,7 @@ const nativeUser = (
   start: string,
   thread: string,
   turn: string,
+  textElements: unknown[] = [],
 ) => ({
   type: "event_msg",
   timestamp: at(start),
@@ -116,7 +117,7 @@ const nativeUser = (
     turn_id: turn,
     item: {
       type: "UserMessage",
-      content: [{ type: "text", text, text_elements: [] }],
+      content: [{ type: "text", text, text_elements: textElements }],
     },
   },
 });
@@ -227,11 +228,21 @@ describe("saved scan logs", () => {
   });
 
   const timelyInput = user("scan prompt", "002");
+  const annotatedInput = nativeUser("scan prompt", "002", "root", "turn", [
+    { byteRange: { start: 0, end: 4 }, placeholder: "private context" },
+  ]);
   const attachedInput = {
     ...timelyInput,
     payload: { ...timelyInput.payload, images: ["data:image/png;base64,AA=="] },
   };
   test.each([
+    [
+      "matching native text with annotations",
+      false,
+      [annotatedInput],
+      "003",
+      [],
+    ],
     ["matching legacy text with an image", false, [attachedInput], "003", []],
     ["late input", false, [], "004", []],
     ["late input after interruption", true, [], "004", []],
