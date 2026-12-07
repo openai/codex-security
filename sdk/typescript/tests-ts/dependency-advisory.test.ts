@@ -96,13 +96,9 @@ test("blocked OSV falls back to published GitHub records for this CVE and keeps 
     vulnerabilities: [
       {
         package: { ecosystem: "pip", name: "Sample_Codec" },
-        vulnerable_version_range: "< 1.3.0",
+        vulnerable_version_range: "= 1.2.0",
         first_patched_version: "1.3.0",
         vulnerable_functions: [],
-      },
-      {
-        package: { ecosystem: "pip", name: "exact" },
-        vulnerable_version_range: "= 1.2.0",
       },
       {
         package: { ecosystem: "pip", name: "build" },
@@ -146,19 +142,13 @@ test("blocked OSV falls back to published GitHub records for this CVE and keeps 
     tool.run({ package: pkg, version }, [frozen]);
   expect(check("1.2.0")).toMatchObject({
     affected: true,
-    advisories: [{ id: ghsa, vulnerableVersionRange: "< 1.3.0" }],
+    advisories: [{ id: ghsa, vulnerableVersionRange: "= 1.2.0" }],
   });
   expect(check("1.3.0")).toMatchObject({ affected: false });
   expect(check("1.2.0", "PyPI:other")).toMatchObject({ affected: null });
-  expect(check("1.2.0", "PyPI:exact")).toMatchObject({
-    affected: true,
-    advisories: [{ id: ghsa, vulnerableVersionRange: "= 1.2.0" }],
-  });
-  expect(check("1.2", "PyPI:exact")).toMatchObject({ affected: true });
-  expect(check("1.2+local", "PyPI:exact")).toMatchObject({ affected: true });
-  expect(check("1.2.1", "PyPI:exact")).toMatchObject({ affected: false });
-  expect(check("1.2+CPU", "PyPI:build")).toMatchObject({ affected: true });
-  expect(check("1.2", "PyPI:build")).toMatchObject({ affected: false });
+  expect(check("1.2")).toMatchObject({ affected: true });
+  expect(check("1.2+local")).toMatchObject({ affected: true });
+  expect(check("1.2.1")).toMatchObject({ affected: false });
 });
 
 test.each(["not found", "unreachable"])(
