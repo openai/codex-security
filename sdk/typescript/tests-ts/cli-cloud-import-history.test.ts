@@ -124,6 +124,9 @@ test("history stays offline by default and reads the signed-in inbox across empt
   expect(result).not.toContain("private-file");
   expect(result).not.toContain("private-actor");
   expect(requests).toHaveLength(3);
+  const rendered = await run(["--cloud"], 0, undefined, true);
+  expect(rendered).toContain("1 private inbox job");
+  expect(rendered).toContain(job("a").id);
 });
 test("Cloud receipts are scoped to the approved account, host and exact repository connector", async () => {
   const { f, run, serve } = await setup();
@@ -235,4 +238,17 @@ test("cloud activity fails closed when disabled or pagination loops", async () =
     "invalid import history pagination",
   );
   expect(requests).toHaveLength(4);
+});
+
+test("a scope change between catalog pages stops before loading activity", async () => {
+  const { f, run, serve, requests } = await setup();
+  serve((url) =>
+    url.searchParams.has("page")
+      ? response(page([f.destination()]), "personal")
+      : response(page([], "next"), "workspace"),
+  );
+  expect(await run(["--cloud", "--repository", repository], 2)).toContain(
+    "invalid import scope",
+  );
+  expect(requests).toHaveLength(2);
 });

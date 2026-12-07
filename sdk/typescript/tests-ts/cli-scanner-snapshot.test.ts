@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { open, writeFile } from "node:fs/promises";
+import { open, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { main } from "../src/cli.js";
+import { resolveScannerDefaults } from "../src/scanner-defaults.js";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
 import {
   readScannerBytes,
@@ -78,4 +79,34 @@ test("a report snapshot is isolated from other preparations and released on fail
   ).rejects.toThrow("cancelled");
   ready.resolve();
   expect(await later).toBe("replacement");
+});
+
+test("a remembered source remains bound to the selected path when the export is moved", async () => {
+  await using local = await localFindingsFixture();
+  const file = join(local.root, "export.json");
+  const moved = join(local.root, "moved.json");
+  await writeFile(file, JSON.stringify([importedAlert()]));
+  const settings = { environment: local.environment };
+  const input = {
+    file,
+    checkout: local.repository,
+    provider: "github" as const,
+  };
+  await withScannerInput(file, async () => {
+    await readScannerBytes(file);
+    await rename(file, moved);
+    const saved = await resolveScannerDefaults(
+      { ...input, sourceKey: "chosen", rememberSource: true },
+      settings,
+    );
+    await saved.remember!();
+  });
+  expect(
+    (await resolveScannerDefaults({ ...input, file: moved }, settings))
+      .sourceKey,
+  ).toBe("github.com/example/project/code-scanning");
+  await rename(moved, file);
+  expect((await resolveScannerDefaults(input, settings)).sourceKey).toBe(
+    "chosen",
+  );
 });

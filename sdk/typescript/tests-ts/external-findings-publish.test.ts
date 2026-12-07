@@ -903,7 +903,7 @@ test("an entirely excluded report fails with all positions intact and a short di
   ];
   const failure = await runJson(flags, f.cliDeps, 2);
   expect(failure.data.excluded).toEqual(output.data.excluded);
-  expect(failure.meta.command).toBe("publish findings");
+  expect(failure.meta.command).toBe("findings upload");
   expect(
     await runJson([...flags, "--token-limit=5"], f.cliDeps, 2),
   ).toMatchObject({
@@ -3567,7 +3567,9 @@ test("interactive publication summarizes the input and confirms exclusions befor
   const f = await fixture([normalized("unsupported", "unsupported"), selected]);
   const cli = createCliTest(main);
   const confirm = mock(async (question: string, defaultValue: boolean) => {
-    expect(question).toBe("Publish this finding and skip 1 excluded record?");
+    expect(question).toBe(
+      "Upload this finding to Cloud and skip 1 excluded record?",
+    );
     expect(defaultValue).toBe(false);
     const preview = cli.stderr.text();
     for (const field of [

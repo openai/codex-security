@@ -490,6 +490,20 @@ describe("CLI help", () => {
     }
   });
 
+  test("findings help separates importing reports, reading evidence and reviewing batches", async () => {
+    const menu = await help(["findings", "--help"]);
+    const groups = menu.split(/\n(?=[A-Z][^\n]+:\n)/u);
+    const groupFor = (verb: string) =>
+      groups.findIndex((group) =>
+        new RegExp(`^  ${verb} {2,}`, "mu").test(group),
+      );
+    expect(groupFor("import")).toBeGreaterThanOrEqual(0);
+    expect(groupFor("collect")).toBe(groupFor("import"));
+    expect(groupFor("imported")).toBe(groupFor("list"));
+    expect(groupFor("list")).toBeGreaterThan(groupFor("import"));
+    expect(groupFor("imports")).toBeGreaterThan(groupFor("list"));
+  });
+
   test("links both file import routes", async () => {
     const menu = (await help(["import", "--help"])).replace(/\s+/gu, " ");
     expect(menu).toContain("findings import --help");
@@ -503,6 +517,7 @@ describe("CLI help", () => {
     for (const flag of ["--llms", "--llms-full"]) {
       const manifest = JSON.parse(await help([flag, "--format", "json"]));
       const names = manifest.commands.map(({ name }: { name: string }) => name);
+      expect(names).not.toContain("publish findings");
       expect(names.filter((name: string) => name === "scan")).toHaveLength(1);
       expect(
         names.filter((name: string) => name === "scan import"),
@@ -519,10 +534,6 @@ describe("CLI help", () => {
     for (const [name, flags] of [
       ["scan", ["--path src --path tests"]],
       ["scan-components", ["--auto --plan-only", "--output-dir"]],
-      [
-        "publish findings",
-        ["--provider", "--source-key", "--repository", "--to", "--dry-run"],
-      ],
       ["findings import", ["--provider", "--source-key", "--dry-run"]],
       ["findings upload", ["--import-id", "--repository", "--dry-run"]],
       ["publish scan", ["--dry-run"]],

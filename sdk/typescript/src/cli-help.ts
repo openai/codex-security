@@ -21,6 +21,13 @@ const COMMAND_GROUPS: readonly Group[] = [
   ],
 ];
 
+const FINDINGS_GROUPS: readonly Group[] = [
+  ["Bring in findings", ["import", "collect"]],
+  ["Review findings", ["list", "show", "imported", "false-positive"]],
+  ["Upload and export", ["upload", "export"]],
+  ["Import history", ["imports"]],
+];
+
 const SCAN_GROUPS: readonly Group[] = [
   [
     "Scope (at most one: --path, --diff, --working-tree)",
@@ -321,7 +328,8 @@ export function formatCliHelp(
             [
               {
                 label: "Live provider",
-                description: "Choose a collector below.",
+                description:
+                  "Use findings collect to save locally or choose a raw export below.",
               },
               {
                 label: "CLI, API, or MCP source",
@@ -354,11 +362,15 @@ export function formatCliHelp(
       continue;
     } else if (title === "Commands:") {
       const rows = parseRows(lines);
-      sections.push(
-        ...(command === ""
-          ? groupedRows(rows, COMMAND_GROUPS, "Other commands", width)
-          : [renderRows("Commands", rows, width)]),
-      );
+      const groups =
+        command === ""
+          ? COMMAND_GROUPS
+          : command === "findings"
+            ? FINDINGS_GROUPS
+            : undefined;
+      if (groups)
+        sections.push(...groupedRows(rows, groups, "Other commands", width));
+      else sections.push(renderRows("Commands", rows, width));
     } else if (title === "Options:") {
       const options = parseRows(lines)
         .filter(

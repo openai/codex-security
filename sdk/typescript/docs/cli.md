@@ -1789,16 +1789,16 @@ Use `cs findings import FILE` to save evidence offline in this checkout.
 Use `cs findings upload FILE` to send the file directly to Cloud, or
 `cs findings upload --import-id ID` to upload a previous local import.
 These commands replace `publish findings --to local` and
-`publish findings --to cloud` respectively. The original forms still require
-an explicit destination. The new commands reject `--to`.
+`publish findings --to cloud` respectively. Remove `--to` from existing scripts.
+The command now determines the destination.
 
 Choose the command by what you want to keep. [Scanner guides](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md) list the accepted vendor formats.
 
 | Input and goal                                               | Command                                                                                            | Service contacted                 | Where to find the result                                                                                       |
 | ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| Save vendor evidence for a checkout                          | `findings import FILE`                                                                             | None                              | `findings list` includes the saved evidence.                                                                 |
+| Save vendor evidence for a checkout                          | `findings import FILE`                                                                             | None                              | `findings list` includes the saved evidence.                                                                   |
 | Upload a supported vendor report                             | [`findings upload FILE`](#publish-findings-to-cloud)                                               | Codex Security Cloud              | The receipt identifies the private inbox job or repository records.                                            |
-| Save live scanner findings                                   | [`findings collect PROVIDER`](#collect-live-findings-into-the-workbench)                             | Selected vendor                   | Review the batch with `findings imports` before uploading it.                                                 |
+| Save live scanner findings                                   | [`findings collect PROVIDER`](#collect-live-findings-into-the-workbench)                           | Selected vendor                   | Review the batch with `findings imports` before uploading it.                                                  |
 | Collect upstream records to a file                           | `import continuum`, `import github`, `import github-advisories`, `import semgrep` or `import snyk` | Selected vendor                   | Redirect the complete `--format json` output to a private file, then preview it with `findings import`.        |
 | Collect live Sonar issues                                    | [`import sonar --dry-run`](#import-sonarqube-cloud-issues)                                         | SonarQube Cloud during collection | The `capture` field gives a private file path. Replay it to save locally or save locally and publish to Cloud. |
 | Save Codex Security findings CSV or JSON as a completed scan | [`scan import`](#import-findings-as-a-saved-scan)                                                  | None                              | `scans list --scan-root DIR --json` shows imports under the artifact root.                                     |
@@ -1921,7 +1921,9 @@ cs findings export --import-id IMPORT_ID > saved-evidence.json
   By default, history only includes locally recorded receipts for saved evidence.
 - **Export** writes JSON to stdout. Choose a current batch with `--import-id`
   or omit it for all current scanner records. Keep the output private because
-  it includes the original vendor evidence. Use `cs export` for a completed scan.
+  it includes the original vendor evidence. This archive is for inspection.
+  To send the saved batch to Cloud, use `cs findings upload --import-id IMPORT_ID`.
+  Use `cs export` for a completed scan.
 
 ### Include Cloud activity
 
@@ -2555,7 +2557,7 @@ in the workbench, without changing sealed report timestamps.
 | `scans rerun [SCAN_ID]`                               | Rerun a saved recipe in its checkout.                                            |
 | `scans match --all`                                   | Match completed scans in this repository generation, including linked worktrees. |
 | `scans compare [BEFORE] [AFTER]`                      | Compare scans; defaults to latest two completed.                                 |
-| `findings list [REPOSITORY]`                          | List open scan findings and imported vendor evidence.                           |
+| `findings list [REPOSITORY]`                          | List open scan findings and imported vendor evidence.                            |
 | `findings show ID`                                    | Inspect one imported finding or scan occurrence.                                 |
 | `findings imports [--cloud]`                          | Review local batches and optionally include Cloud activity.                      |
 | `findings export [--import-id ID]`                    | Write current scanner evidence to stdout as JSON.                                |

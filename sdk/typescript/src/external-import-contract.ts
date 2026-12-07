@@ -8,6 +8,7 @@ import type {
   FindingImportRequest,
   FindingImportReceipt,
   ImportRepositoryPage,
+  ImportRepository,
   SourceReportPage,
   SourceReport,
 } from "./external-import-models.js";
@@ -250,6 +251,70 @@ export const validateRepositories = validator<ImportRepositoryPage>(
 export const validateSourceReports =
   validator<SourceReportPage>("SourceReportPage");
 export const validateSourceReport = validator<SourceReport>("SourceReport");
+
+export function sourcePath(repository: ImportRepository): string {
+  return `/repository_connectors/${encodeURIComponent(repository.repo_connector_id)}/repositories/${encodeURIComponent(repository.id)}/source_reports`;
+}
+
+type Page<T> = { data: T[]; has_more: boolean; next: string | null };
+
+export async function importPages<T>(
+  load: (cursor?: string) => Promise<Page<T>>,
+  label = "import history",
+) {
+  const seen = new Set<string>();
+  const rows: T[] = [];
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await load(cursor);
+    if (
+      page.has_more !== (page.next !== null) ||
+      (page.next !== null && (!page.next || seen.has(page.next)))
+    )
+      throw new CodexSecurityError(
+        `Cloud returned invalid ${label} pagination.`,
+      );
+    rows.push(...page.data);
+    if (page.next === null) return rows;
+    cursor = page.next;
+    seen.add(cursor);
+  }
+}
+
+export function scannerImportScope(response: Response, previous?: string) {
+  const scope = response.headers.get("Codex-Security-Import-Scope");
+  if (
+    (scope !== "personal" && scope !== "workspace") ||
+    (previous && scope !== previous)
+  )
+    throw new CodexSecurityError(
+      "Cloud returned an invalid import scope for this account.",
+    );
+  return scope;
+}
+
+export async function selectImportRepository(
+  repository: string,
+  request: (path: string) => Promise<unknown>,
+  catalogKey = cloudRepositoryUrlKey,
+) {
+  const path = `/repositories?limit=20&repository=${encodeURIComponent(repository)}`;
+  const catalog = await importPages(async (page) => {
+    const suffix = page ? `&page=${encodeURIComponent(page)}` : "";
+    return validateRepositories(await request(path + suffix));
+  }, "repository");
+  const matches = catalog.filter(
+    (item) =>
+      item.id === repository || catalogKey(item.url) === catalogKey(repository),
+  );
+  if (matches.length !== 1)
+    throw new CodexSecurityError(
+      matches.length
+        ? "The repository matches multiple connectors. Select an unambiguous Cloud repository."
+        : "The destination repository is not available to this Cloud account. Copy its repository URL or ID from Codex Security Cloud and check that you are signed into the intended account.",
+    );
+  return matches[0]!;
+}
 
 // Normalize equivalent JSON numbers exactly. Keep very large exponents compact.
 export function canonicalNumber(token: string, fixedDigits = 21): string {

@@ -1,3 +1,4 @@
+import { type cloudImportTransport } from "./cloud-endpoint.js";
 import { checkScannerImportMedia } from "./external-import-contract.js";
 import { hash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -49,7 +50,7 @@ const fileSchema = z.object({
   sha256: z.string(),
   bytes: z.int().positive(),
 });
-export const jobSchema = z.object({
+const jobSchema = z.object({
   object: z.literal("security.finding_import_job"),
   id: z.string().regex(/^import_[0-9a-f]{32}$/u),
   request_id: z.uuid(),
@@ -87,6 +88,41 @@ export const jobSchema = z.object({
   poll_after_seconds: z.int().positive().nullable(),
   error: z.object({ message: z.string() }).nullable(),
 });
+
+// Jobs can originate outside the CLI. Do not require a file input, extract
+// vendor evidence, or return private target details from the history page.
+export const jobPage = z.object({
+  object: z.literal("page"),
+  data: z.array(
+    jobSchema
+      .pick({
+        object: true,
+        id: true,
+        source: true,
+        status: true,
+        counts: true,
+      })
+      .extend({
+        created_at: z.int().nonnegative(),
+        default_targets: z.array(
+          z.object({
+            type: z.string(),
+            repo_id: z.string().optional(),
+            repo_connector_id: z.string().optional(),
+          }),
+        ),
+      }),
+  ),
+  has_more: z.boolean(),
+  next: z.string().min(1).nullable(),
+});
+export const activityContext = contextSchema
+  .pick({
+    object: true,
+    context_version: true,
+    can_read: true,
+  })
+  .extend({ native_activity_version: z.literal(1).optional() });
 
 export type PrivateImportContext = z.infer<typeof contextSchema>;
 export type PrivateImportJob = z.infer<typeof jobSchema>;
@@ -333,9 +369,7 @@ export function rejectedSourceRevision(error: unknown) {
 }
 
 export function privateImportClient(
-  base: string,
-  credentials: { access_token: string; account_id: string },
-  fetch: (url: string, options: RequestInit) => Promise<Response>,
+  transport: ReturnType<typeof cloudImportTransport>,
   signal?: AbortSignal,
 ) {
   async function request(
@@ -343,19 +377,7 @@ export function privateImportClient(
     body?: FormData | string,
     mediaType = "application/json",
   ) {
-    const timeout = AbortSignal.timeout(body === undefined ? 30_000 : 60_000);
-    const response = await fetch(`${base}${path}`, {
-      method: body === undefined ? "GET" : "POST",
-      body,
-      redirect: "error",
-      headers: {
-        Authorization: `Bearer ${credentials.access_token}`,
-        "ChatGPT-Account-ID": credentials.account_id,
-        Accept: mediaType,
-        ...(typeof body === "string" ? { "Content-Type": mediaType } : {}),
-      },
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-    });
+    const response = await transport(path, mediaType, body);
     if (!response.ok) {
       const payload = await response.json().catch(() => undefined);
       const error = z
