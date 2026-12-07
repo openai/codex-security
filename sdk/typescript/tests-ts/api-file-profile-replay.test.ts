@@ -84,15 +84,16 @@ async function replayOverrides(
 const stopped = "synthetic stop after registration";
 
 test.each([
-  ["canceled before launch", false],
-  ["rejected endpoint", false],
-  ["lost reply", true],
-  ["canceled after commit", true],
-  ["unavailable receipt", true],
-  ["model failure", true],
+  ["canceled before launch", "available", false],
+  ["rejected endpoint", "available", false],
+  ["lost reply", "available", true],
+  ["lost reply", "unavailable", true],
+  ["canceled after commit", "available", true],
+  ["canceled after commit", "unavailable", true],
+  ["model failure", "available", true],
 ] as const)(
-  "private replay ownership after %s",
-  async (boundary, committed) => {
+  "private replay ownership after %s (receipt lookup %s)",
+  async (boundary, receiptLookup, committed) => {
     const { root, repository, home, runtimeHome, scanDir } =
       await scanDirectories();
     await writeFile(join(repository, "fixture.txt"), "Synthetic scan input.");
@@ -147,7 +148,7 @@ test.each([
         prepareRuntime: async () => preparedRuntime(runtimeHome),
         prepareOutputDir: async () => scanDir,
         runWorkbench: async (options, args, input) => {
-          if (boundary === "unavailable receipt" && args[0] === "list-scans")
+          if (receiptLookup === "unavailable" && args[0] === "list-scans")
             throw new Error("Synthetic unavailable registration receipt");
           if (args[0] !== "register-cli-scan")
             return runWorkbench(options, args, input);
@@ -170,10 +171,7 @@ test.each([
             controller.abort();
             throw new Error("Synthetic reply lost after commit");
           }
-          if (
-            boundary === "canceled after commit" ||
-            boundary === "unavailable receipt"
-          ) {
+          if (boundary === "canceled after commit") {
             controller.abort();
             controller.signal.throwIfAborted();
           }
@@ -208,25 +206,20 @@ test.each([
       scanId,
     ]);
     expect(recipe).toEqual(submitted);
-    if (boundary === "lost reply") {
-      await setProfile(7);
-      const overrides = await replayOverrides(
-        "rerun",
-        environment,
-        repository,
-        workbench,
-        scanId,
-      );
-      const replay = await mergedCodexConfig(
-        { codexOverrides: overrides },
-        home,
-      );
-      expect(resolveCodexProfile(replay)).toMatchObject({
-        model_providers: {
-          openrouter: { ...explicit, request_max_retries: 7 },
-        },
-      });
-    }
+    await setProfile(7);
+    const overrides = await replayOverrides(
+      "rerun",
+      environment,
+      repository,
+      workbench,
+      scanId,
+    );
+    const replay = await mergedCodexConfig({ codexOverrides: overrides }, home);
+    expect(resolveCodexProfile(replay)).toMatchObject({
+      model_providers: {
+        openrouter: { ...explicit, request_max_retries: 7 },
+      },
+    });
   },
 );
 
