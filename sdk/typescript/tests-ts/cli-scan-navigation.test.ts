@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Writable } from "node:stream";
+import { stripVTControlCharacters } from "node:util";
 import { describe, expect, test } from "bun:test";
 import { main } from "../src/cli.js";
 import { ScanResult } from "../src/result.js";
@@ -174,6 +175,24 @@ describe("scan navigation", () => {
     expect(await json.runCli(["scans", "show", "--json"], deps)).toBe(0);
     expect(JSON.parse(json.stdout.text())).toEqual(completed);
     expect(json.stderr.text()).toBe("");
+  });
+
+  test("uses the lifecycle start in navigation and interactive saved details", async () => {
+    const startedAt = "2026-01-01T10:00:00Z";
+    const scan = { ...completed, lifecycle: { startedAt } };
+    const deps = dependencies({ onWorkbench: () => ({ scan }) });
+    const cli = createCliTest(main, { stdout: true });
+    expect(await cli.runCli(["scans", "show", completedId], deps)).toBe(0);
+    expect(cli.stderr.text()).toContain(`started ${startedAt}`);
+    expect(stripVTControlCharacters(cli.stdout.text())).toContain(
+      `STARTED  ${startedAt}`,
+    );
+
+    const json = createCliTest(main);
+    expect(
+      await json.runCli(["scans", "show", completedId, "--json"], deps),
+    ).toBe(0);
+    expect(JSON.parse(json.stdout.text())).toEqual(scan);
   });
 
   test("points to saved history when there are no completed scans", async () => {
