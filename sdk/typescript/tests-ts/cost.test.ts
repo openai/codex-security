@@ -757,6 +757,61 @@ test("an overflowed inherited baseline makes the child usage unknown", async () 
   });
 });
 
+test.each([maximum, inexact])(
+  "native child totals survive inexact legacy snapshots with parent %p",
+  async (baseline) => {
+    const home = await codexHome();
+    await writeSession(home, scanThreadId, inexact);
+    const rollout = ownershipRollout([lowerUuid7Turn]);
+    rollout[3] = legacyUsageRecord(baseline);
+    rollout[5] = legacyUsageRecord(inexact);
+    const path = await writeRollout(
+      home,
+      childUuid7Thread,
+      rollout.slice(0, 6),
+    );
+    const archive = join(home, "archived_sessions");
+    await filesystem.mkdir(archive);
+    await filesystem.copyFile(path, join(archive, "rollout-old.jsonl"));
+    const tracker = costTracker(home);
+    tracker.start(scanThreadId);
+    expect((await tracker.refresh()).measurement.missingThreadCount).toBe(2);
+
+    const first = basicUsage(40, 3);
+    await appendRecords(path, [
+      nativeUsageRecord(childUuid7Thread, "first", first),
+      legacyUsageRecord(inexact),
+    ]);
+    expect((await tracker.refresh()).measurement).toMatchObject({
+      coverage: "partial",
+      usage: first,
+      missingThreadCount: 1,
+      warnings: ["token_usage_overflow"],
+    });
+
+    await appendRecords(path, [
+      {
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "second" },
+      },
+      legacyUsageRecord(inexact),
+    ]);
+    expect((await tracker.refresh()).measurement).toMatchObject({
+      usage: first,
+      missingThreadCount: 2,
+    });
+    const total = basicUsage(60, 4);
+    await appendRecord(
+      path,
+      nativeUsageRecord(childUuid7Thread, "second", basicUsage(20, 1), total),
+    );
+    expect((await tracker.stop()).measurement).toMatchObject({
+      usage: total,
+      missingThreadCount: 1,
+    });
+  },
+);
+
 test("an overflowed thread sum stays unavailable with later workers", async () => {
   const home = await codexHome();
   await writeSession(home, scanThreadId, maximum);

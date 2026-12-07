@@ -410,7 +410,8 @@ function createSessionUsage(observeUsage: boolean) {
     parentThreadId: null as string | null,
     workingDirectory: null as string | null,
     startedAt: null as number | null,
-    inheritedUsage: null as ScanTokenUsage | null,
+    inheritedUsage: null as ScanTokenUsage | "overflow" | null,
+    legacyCoverage: null as "missing" | "native" | "prior-native" | null,
     replaying: false,
     usage: null as ScanTokenUsage | null,
     tokensUpdatedAt: null as string | null,
@@ -2567,6 +2568,7 @@ export class ScanCostTracker {
     // SDK totals retain measured usage when a rollout is unavailable.
     // Native rollouts also establish descendant coverage.
     const incomplete = new Set(workerReceipts.usages.keys());
+    const legacyCoverage = new Map<string, SessionUsage>();
     for (const [path, tracked] of this.#sessions) {
       const threadId = tracked.threadId;
       if (threadId === null || !usages.has(threadId)) continue;
@@ -2624,6 +2626,19 @@ export class ScanCostTracker {
         }
       }
       if (session.responses.overflowed) this.#overflowedThreads.add(threadId);
+      // Prefer the latest evidence of coverage across resumed and archived copies.
+      if (session.legacyCoverage !== null) {
+        const previous = legacyCoverage.get(threadId);
+        const started = session.startedAt ?? 0;
+        const priorStart = previous?.startedAt ?? 0;
+        if (
+          !previous ||
+          started > priorStart ||
+          (started === priorStart &&
+            session.eventPosition > previous.eventPosition)
+        )
+          legacyCoverage.set(threadId, session);
+      }
       const receipt = usages.get(threadId);
       if (
         session.usage !== null &&
@@ -2760,6 +2775,13 @@ export class ScanCostTracker {
     // A cumulative total from an earlier receipt or archive cannot cover a
     // later, inexact total for the same thread.
     for (const thread of this.#overflowedThreads) usages.set(thread, null);
+    let overflowed = this.#overflowedThreads.size > 0;
+    for (const [threadId, session] of legacyCoverage) {
+      if (session.legacyCoverage === "missing") {
+        incomplete.add(threadId);
+        overflowed = true;
+      }
+    }
     const sum = new TokenUsageSum();
     let missingThreadCount = workerReceipts.unknownAttempts;
     let threadCount = 0;
@@ -2784,7 +2806,7 @@ export class ScanCostTracker {
           complete,
           threadCount,
           missingThreadCount,
-          ...((sum.overflowed || this.#overflowedThreads.size > 0) && {
+          ...((sum.overflowed || overflowed) && {
             warnings: ["token_usage_overflow"],
           }),
           coverageScope:
@@ -3375,6 +3397,12 @@ async function readSessionUsage(
   }
 }
 
+function readInheritedSnapshot(session: SessionUsage, value: unknown) {
+  return tokenUsage(value, () => {
+    session.inheritedUsage = "overflow";
+  });
+}
+
 function readSessionEvent(
   line: string,
   session: SessionUsage,
@@ -3407,10 +3435,12 @@ function readSessionEvent(
   if (session.replaying) {
     if (event["type"] !== "event_msg") return;
     if (payload["type"] === "token_count" && isRecord(payload["info"])) {
-      const usage = session.responses.read(
+      const usage = readInheritedSnapshot(
+        session,
         payload["info"]["total_token_usage"],
       );
-      if (usage !== null) session.inheritedUsage = usage;
+      if (usage !== null && session.inheritedUsage !== "overflow")
+        session.inheritedUsage = usage;
     }
     if (
       payload["type"] === "task_started" &&
@@ -3423,6 +3453,12 @@ function readSessionEvent(
   }
   session.events?.push(sessionObservation(session, event));
   const position = ++session.position;
+  if (
+    event["type"] === "event_msg" &&
+    payload["type"] === "task_started" &&
+    session.legacyCoverage === "native"
+  )
+    session.legacyCoverage = "prior-native";
   if (event["type"] === "token_usage_record") {
     const responseId = payload["response_id"];
     if (
@@ -3446,6 +3482,7 @@ function readSessionEvent(
       session.usage === null ||
       recorded.total_tokens >= session.usage.total_tokens
     ) {
+      if (recorded === total) session.legacyCoverage = "native";
       observeUsageEvent(session, event["timestamp"], recorded);
       session.usage = recorded;
     }
@@ -3611,13 +3648,24 @@ function readSessionEvent(
     if (repository !== undefined) readSessionReasoning(session, payload);
     return;
   }
-  const usage = isRecord(payload["info"])
-    ? session.responses.read(payload["info"]["total_token_usage"])
+  const snapshot = isRecord(payload["info"])
+    ? payload["info"]["total_token_usage"]
     : null;
-  const ownUsage =
-    session.inheritedUsage === null || usage === null
-      ? usage
-      : subtractTokenUsage(usage, session.inheritedUsage);
+  let ownUsage: ScanTokenUsage | null;
+  if (session.inheritedUsage === null) {
+    ownUsage = session.responses.read(snapshot);
+  } else {
+    // An inexact inherited snapshot prevents legacy subtraction. Native
+    // thread totals independently cover the current turn and all earlier turns.
+    const usage = readInheritedSnapshot(session, snapshot);
+    if (session.inheritedUsage === "overflow") {
+      if (isRecord(snapshot) && session.legacyCoverage !== "native")
+        session.legacyCoverage = "missing";
+      ownUsage = null;
+    } else {
+      ownUsage = usage && subtractTokenUsage(usage, session.inheritedUsage);
+    }
+  }
   // Older runtimes only emit token_count. In newer rollouts these snapshots can
   // lag compaction receipts, so do not replace a more complete native total.
   const measured =
