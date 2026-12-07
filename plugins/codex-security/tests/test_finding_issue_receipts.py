@@ -322,15 +322,14 @@ def test_inspection_reads_a_long_windows_store_without_modifying_it(
     scan_dir, validated = source
     seed = tmp_path / "seed" / "workbench.sqlite3"
     legacy_database(seed, validated, LINEAR)
-    directory = tmp_path / ("state #% " + "x" * (234 - len(str(tmp_path))))
-    assert len(str(directory / seed.name)) >= 260
+    # Keep the directory below MAX_PATH while the database name reaches it.
+    directory = tmp_path / "state #%".ljust(260 - len(str(tmp_path / seed.name)) - 1, "x")
     if spelling == "multibyte":
         directory = directory / ("界" * 150) / ("界" * 150)
-        assert len(str(directory).encode("utf-8")) > 260 * 4
     native = Path(load_script("windows_scan_local_files")._extended_path(directory / seed.name))
     native.parent.mkdir(parents=True)
-    original = seed.read_bytes()
-    native.write_bytes(original)
+    seed.rename(native)
+    original = native.read_bytes()
     if spelling == "extended":
         directory = native.parent
     monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(directory))
