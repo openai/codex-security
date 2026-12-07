@@ -316,6 +316,7 @@ test("the terminal clears a missed MCP source after a successful lookup", async 
       searches: [
         {
           ...lookup,
+          finishedAt: "2099-02-01T01:00:00.000001Z",
           result,
           completeness: "unknown",
           evidenceReferences: ["reply"],
@@ -343,5 +344,7 @@ test("the terminal clears a missed MCP source after a successful lookup", async 
     expect(raw.vulnerabilities[0]!.analyses[0]!.coverage!.searches).toEqual(
       original,
     );
+    raw.vulnerabilities[0]!.analyses.reverse();
+    expect(terminalSummary(raw)).toEqual(blocked);
   }
 });
