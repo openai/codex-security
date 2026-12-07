@@ -1,4 +1,3 @@
-import { workbenchArgs } from "../src/workbench-arguments.ts";
 import type { CoordinatorOptions } from "../src/deep-scan/coordinator.js";
 import { fixturePython } from "./support/python.ts";
 import { readJson, writeJsonLine } from "./support/json.ts";
@@ -10,12 +9,15 @@ import {
   type DiscoveryAttempt,
 } from "./deep_scan_coverage_fixture.ts";
 import { apiSurface, finding, reviewSurface } from "./scan-draft-fixture.ts";
-import { temporaryDirectory } from "./support/temporary-directories.ts";
+import {
+  createWorkbenchFixture,
+  createWorkerFixture,
+  writePrivateFile,
+} from "./workbench-command-fixture.ts";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { importModule } from "./import-module.ts";
 import {
@@ -272,45 +274,6 @@ async function testCoordinatorCommitResponseRecovery(
       "lost finish replies must not overwrite the published manifest",
     );
   }
-}
-
-async function createWorkbenchFixture(t: TestContext) {
-  const fixtureRoot = await temporaryDirectory("deep-store-");
-  let database: DatabaseSync | undefined;
-  t.after(async () => {
-    database?.close();
-    await rm(fixtureRoot, { recursive: true, force: true, maxRetries: 10 });
-  });
-  const targetPath = path.join(fixtureRoot, "target");
-  await mkdir(targetPath, { recursive: true });
-  await writeFile(path.join(targetPath, "fixture.py"), "print('fixture')\n");
-  const scanRoot = path.join(fixtureRoot, "scans");
-  return {
-    targetPath,
-    scanRoot,
-    openDatabase() {
-      return (database ??= new DatabaseSync(
-        path.join(fixtureRoot, "state", "workbench.sqlite3"),
-      ));
-    },
-    runWorkbench: createWorkbenchRunner(fixtureRoot, false),
-    async writeConfig(text: string) {
-      const directory = path.join(fixtureRoot, "codex-home", "codex-security");
-      await mkdir(directory, { recursive: true });
-      await writeFile(path.join(directory, "config.toml"), text);
-    },
-    async beginAndClaim(
-      store: InstanceType<typeof WorkbenchDeepScanStore>,
-      options: { threadId: string; scope?: string },
-    ) {
-      const run = await store.begin({ targetPath, ...options, scanRoot });
-      const claim = await store.claimCoordinator({
-        scanId: run.scanId,
-        threadId: options.threadId,
-      });
-      return { run, claim };
-    },
-  };
 }
 
 async function testFailedRetryRetainsBothThreadsAndProviderError(
@@ -956,32 +919,6 @@ async function createDiscovery(
   return started;
 }
 
-async function createWorkerFixture(
-  run: import("../src/deep-scan/types.js").DeepScanRunState,
-  label: string,
-  kind: "discovery" | "dedup",
-) {
-  const root = path.join(run.scanDir, "artifacts", "deep_discovery", label);
-  const artifactDir = path.join(root, "output");
-  const promptPath = path.join(root, "prompt.md");
-  await mkdir(artifactDir, { recursive: true });
-  await writeFile(promptPath, "fixture prompt\n");
-  return {
-    id: randomUUID(),
-    scanId: run.scanId,
-    kind,
-    artifactDir,
-    promptPath,
-    resultPath: path.join(artifactDir, "result.json"),
-    attempt: 1,
-  };
-}
-
-async function writePrivateFile(filePath: string, content: string) {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, content, { mode: 0o600 });
-}
-
 async function testReceiptRepairSurvivesStoppedRecovery(
   t: TestContext,
   invalid: "invalid paths" | "case collision",
@@ -1184,6 +1121,7 @@ async function testReplacementFailureDuringCancellation(t: TestContext) {
       threadId,
     });
     assert.equal(adopted.acquired, true);
+    assert.ok(claim.run.coordinatorGeneration !== undefined);
     assert.equal(
       adopted.run.coordinatorGeneration,
       claim.run.coordinatorGeneration + 1,
@@ -1205,106 +1143,4 @@ async function testReplacementFailureDuringCancellation(t: TestContext) {
     coordinator?.cancel("fixture_cleanup");
     await Promise.allSettled([cancellation, coordinator?.settled()]);
   }
-}
-
-const longMessage =
-  "Synthetic diagnostic detail.\n".repeat(200) + "Final diagnostic cause.";
-const legacyMessage = `${"Saved diagnostic. ".repeat(100)}\n...[truncated; sha256:${"0".repeat(64)}]`;
-const threadId = "diagnostic-parent";
-
-test("standard failure replay retains a saved legacy diagnostic", async (t) => {
-  const { runWorkbench, targetPath, scanRoot, openDatabase } =
-    await createWorkbenchFixture(t);
-  const workspaceId = randomUUID();
-  const setup = { workspaceId, targetPath, scope: ".", mode: "standard" };
-  await runWorkbench(workbenchArgs("create-workspace", setup));
-  await runWorkbench(workbenchArgs("save-workspace", setup));
-  const { results } = await runWorkbench(
-    workbenchArgs("start-scan", { workspaceId, scanRoot }),
-  );
-  const { scanId } = results;
-  openDatabase()
-    .prepare("UPDATE scans SET handoff_status = 'delivered' WHERE id = ?")
-    .run(scanId);
-  const fail = (message: string) =>
-    runWorkbench(workbenchArgs("fail-scan", { scanId, message }));
-  await fail(legacyMessage);
-  const replayed = await fail("Different later error");
-  assert.equal(replayed.scan.failureMessage, legacyMessage);
-});
-
-async function diagnosticRun(t: TestContext) {
-  const fixture = await createWorkbenchFixture(t);
-  const { runWorkbench, targetPath, scanRoot } = fixture;
-  const command = t.mock.fn(runWorkbench);
-  const store = new WorkbenchDeepScanStore(command);
-  const run = await store.begin({ threadId, targetPath, scanRoot });
-  const { scanId } = run;
-  const resume = () => store.begin({ threadId, scanId, scanRoot });
-  async function replay() {
-    const { arguments: args, result } = command.mock.calls.at(-1)!;
-    const repeated = await runWorkbench(...args);
-    assert.deepEqual(repeated.deepScan, (await result).deepScan);
-  }
-  return { ...fixture, run, scanId, store, replay, resume };
-}
-
-for (const [label, status, message] of [
-  ["full", "failed", longMessage],
-  ["legacy", "canceled", legacyMessage],
-] as const) {
-  test(`a ${status} worker retains its ${label} diagnostic on replay and resume`, async (t) => {
-    const { run, store, replay, resume } = await diagnosticRun(t);
-    const worker = await createWorkerFixture(run, "diagnostic", "discovery");
-    await store.updateWorker({ ...worker, status: "running" });
-    const failed = await store.updateWorker({
-      ...worker,
-      status,
-      error: message,
-      replaceableFailureKind:
-        status === "canceled" ? "transient_error" : undefined,
-    });
-    assert.equal(failed.error, message);
-    await replay();
-    assert.equal((await resume()).persistedWorkers[0].error, message);
-    const changed = { ...worker, status, error: message + " Extra detail." };
-    await assert.rejects(
-      store.updateWorker(changed),
-      /terminal state is immutable/,
-    );
-  });
-  test(`a failed run retains its ${label} diagnostic on replay and resume`, async (t) => {
-    const { scanId, runWorkbench, replay, store, resume, openDatabase } =
-      await diagnosticRun(t);
-    const failed = await store.fail(scanId, message);
-    assert.equal(failed.status, "failed");
-    assert.equal(failed.error, message);
-    const { scan } = await runWorkbench(["get-scan", "--scan-id", scanId]);
-    assert.equal(scan.failureMessage, message);
-    await replay();
-    assert.equal((await resume()).error, message);
-    await assert.rejects(
-      store.fail(scanId, message + " Extra detail."),
-      /terminal failure state is immutable/,
-    );
-    if (message !== longMessage) return;
-
-    const publication =
-      "Synthetic publication detail.\n".repeat(200) +
-      "Final publication cause.";
-    const expected = publication + "\nOriginal Deep Scan failure:\n" + message;
-    const recorded = await store.recordStoppedPublicationFailure(
-      scanId,
-      publication,
-    );
-    assert.equal(recorded.error, expected);
-    assert.equal((await store.get(scanId, threadId)).error, expected);
-    const stored = openDatabase()
-      .prepare(
-        "SELECT error_message, publication_error_message FROM deep_scan_runs WHERE scan_id = ?",
-      )
-      .get(scanId);
-    assert.equal(stored?.error_message, message);
-    assert.equal(stored?.publication_error_message, publication);
-  });
 }
