@@ -38,6 +38,19 @@ function sumKnown(values: (number | null)[]) {
     : null;
 }
 
+function tokenMetrics(
+  aggregate: (value: (record: RunRecord) => number | null) => number | null,
+) {
+  return {
+    input_tokens: aggregate((record) => usageValue(record, "input_tokens")),
+    cached_input_tokens: aggregate((record) =>
+      usageValue(record, "cached_input_tokens"),
+    ),
+    output_tokens: aggregate((record) => usageValue(record, "output_tokens")),
+    total_tokens: aggregate(totalTokens),
+  };
+}
+
 function summarizeArm(records: RunRecord[]) {
   const completed = records.filter(
     (record): record is CompletedRunRecord => record.status === "completed",
@@ -61,13 +74,7 @@ function summarizeArm(records: RunRecord[]) {
     ),
     evidenceErrors: qualityCount((report) => report.evidenceErrors.length),
     usage: {
-      ...(Object.fromEntries(
-        usageFields.map((field) => [
-          field,
-          sumKnown(records.map((record) => usageValue(record, field))),
-        ]),
-      ) as Record<UsageField, number | null>),
-      total_tokens: sumKnown(records.map(totalTokens)),
+      ...tokenMetrics((value) => sumKnown(records.map(value))),
       missingUsageRuns: records.filter((record) =>
         usageFields.some((field) => usageValue(record, field) === null),
       ).length,
@@ -130,13 +137,7 @@ export function summarizeRuns(records: RunRecord[]) {
         evidenceErrors: meanDelta(
           (record) => record.report.evidenceErrors.length,
         ),
-        ...(Object.fromEntries(
-          usageFields.map((field) => [
-            field,
-            meanDelta((record) => usageValue(record, field)),
-          ]),
-        ) as Record<UsageField, number | null>),
-        total_tokens: meanDelta(totalTokens),
+        ...tokenMetrics(meanDelta),
       },
     },
   };

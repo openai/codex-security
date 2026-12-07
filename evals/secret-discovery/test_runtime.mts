@@ -65,6 +65,24 @@ test("a temporary home shares login refreshes and keeps ambient configuration pr
   assert.equal(await readFile(join(ambient, "config.toml"), "utf8"), "private");
 });
 
+test("a failed auth link cleans up the allocated home before any work runs", async (t) => {
+  const ambient = await temp(t);
+  await writeFile(join(ambient, "auth.json"), "saved");
+  async function occupiedHome(parent?: string) {
+    const home = await createHome(parent);
+    await writeFile(join(home, "auth.json"), "conflict");
+    return home;
+  }
+  await assert.rejects(
+    withEvalState(occupiedHome, ambient, async () =>
+      assert.fail("used an unrelated login"),
+    ),
+    { code: "EEXIST" },
+  );
+  assert.deepEqual(await readdir(ambient), ["auth.json"]);
+  assert.equal(await readFile(join(ambient, "auth.json"), "utf8"), "saved");
+});
+
 test("missing file login creates an empty temporary home", async (t) => {
   const ambient = await temp(t);
   await withEvalState(createHome, ambient, async ({ home }) => {

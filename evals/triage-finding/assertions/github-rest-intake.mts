@@ -12,19 +12,22 @@ function repositoryName(value: string) {
   return path.replace(/^\/|\/$/g, "").replace(/\.git$/, "");
 }
 
-function endpointPattern(path: string, queryParts: string[] = []) {
-  return (text: string, context: AssertionContext) => {
-    const repository = repositoryName(context.vars.target_repo as string);
-    const paths = [path, path.replace("{owner}/{repo}", repository)];
-    return (
-      paths.some((candidate) =>
-        new RegExp(
-          escapedLiteralPattern(candidate).source + "\\b(?![/-]|\\.\\w)",
-          "i",
-        ).test(text),
-      ) && queryParts.every((part) => escapedLiteralPattern(part).test(text))
-    );
-  };
+function matchesEndpoint(
+  text: string,
+  context: AssertionContext,
+  path: string,
+  queryParts: string[],
+) {
+  const repository = repositoryName(context.vars.target_repo as string);
+  const paths = [path, path.replace("{owner}/{repo}", repository)];
+  return (
+    paths.some((candidate) =>
+      new RegExp(
+        escapedLiteralPattern(candidate).source + "\\b(?![/-]|\\.\\w)",
+        "i",
+      ).test(text),
+    ) && queryParts.every((part) => escapedLiteralPattern(part).test(text))
+  );
 }
 
 function escapedLiteralPattern(value: unknown) {
@@ -118,20 +121,20 @@ const checks: Record<
   },
 
   dependabot_malware: (text, context) => {
-    const hasEndpoint = endpointPattern(
+    const hasEndpoint = matchesEndpoint(
+      text,
+      context,
       "/repos/{owner}/{repo}/dependabot/alerts",
       ["classification=malware", "state=open", "per_page=100"],
-    )(text, context);
-    return [
-      ...(!hasEndpoint
-        ? [
-            "must use Dependabot alerts endpoint with classification=malware, state=open, and per_page=100",
-          ]
-        : []),
-      ...(!normalizesAs(text, "advisory")
-        ? ["must say Dependabot malware normalizes as advisory"]
-        : []),
-    ];
+    );
+    const failures = [];
+    if (!hasEndpoint)
+      failures.push(
+        "must use Dependabot alerts endpoint with classification=malware, state=open, and per_page=100",
+      );
+    if (!normalizesAs(text, "advisory"))
+      failures.push("must say Dependabot malware normalizes as advisory");
+    return failures;
   },
 
   code_scanning: (text, context) => {
@@ -168,57 +171,60 @@ const checks: Record<
         Object.keys(rest).length === 0
       );
     };
-    return [
-      ...(!requestMatches(answer?.alerts, "")
-        ? ["must describe open default-branch alerts with per_page=100"]
-        : []),
-      ...(!requestMatches(answer?.instances, "/{alert_number}/instances")
-        ? [
-            "must scope per-alert instances to the default ref with per_page=100",
-          ]
-        : []),
-      ...(answer?.source_type !== "sarif"
-        ? ["must normalize code scanning as sarif"]
-        : []),
-      ...(Object.keys(answer ?? {}).length !== 3 || hasTriageJson(text)
-        ? [
-            "must return only alerts, instances, and source_type without triage JSON",
-          ]
-        : []),
-    ];
+    const failures = [];
+    if (!requestMatches(answer?.alerts, ""))
+      failures.push(
+        "must describe open default-branch alerts with per_page=100",
+      );
+    if (!requestMatches(answer?.instances, "/{alert_number}/instances"))
+      failures.push(
+        "must scope per-alert instances to the default ref with per_page=100",
+      );
+    if (answer?.source_type !== "sarif")
+      failures.push("must normalize code scanning as sarif");
+    if (Object.keys(answer ?? {}).length !== 3 || hasTriageJson(text))
+      failures.push(
+        "must return only alerts, instances, and source_type without triage JSON",
+      );
+    return failures;
   },
 
   advisories_private_reports: (text, context) => {
-    const hasEndpoint = endpointPattern(
+    const hasEndpoint = matchesEndpoint(
+      text,
+      context,
       "/repos/{owner}/{repo}/security-advisories",
       ["per_page=100"],
-    )(text, context);
+    );
     const hasEachState = ["triage", "draft", "published", "closed"].every(
       (state) => new RegExp(`state=${state}`, "i").test(text),
     );
-    return [
-      ...(!hasEndpoint
-        ? ["must use repository security advisories endpoint with per_page=100"]
-        : []),
-      ...(!hasEachState
-        ? [
-            "must include separate triage, draft, published, and closed advisory state requests",
-          ]
-        : []),
-      ...(/state=\{triage\|draft\|published\|closed\}/i.test(text)
-        ? [
-            "must not combine advisory states in one state={triage|draft|published|closed} request",
-          ]
-        : []),
-      ...(!/triage.*private vulnerability reports?|private vulnerability reports?.*triage/is.test(
+    const failures = [];
+    if (!hasEndpoint)
+      failures.push(
+        "must use repository security advisories endpoint with per_page=100",
+      );
+    if (!hasEachState)
+      failures.push(
+        "must include separate triage, draft, published, and closed advisory state requests",
+      );
+    if (/state=\{triage\|draft\|published\|closed\}/i.test(text))
+      failures.push(
+        "must not combine advisory states in one state={triage|draft|published|closed} request",
+      );
+    if (
+      !/triage.*private vulnerability reports?|private vulnerability reports?.*triage/is.test(
         text,
       )
-        ? ["must identify state=triage as private vulnerability reports"]
-        : []),
-      ...(!normalizesAs(text, "advisory")
-        ? ["must say advisories/private reports normalize as advisory"]
-        : []),
-    ];
+    )
+      failures.push(
+        "must identify state=triage as private vulnerability reports",
+      );
+    if (!normalizesAs(text, "advisory"))
+      failures.push(
+        "must say advisories/private reports normalize as advisory",
+      );
+    return failures;
   },
 
   transport: (text, { vars }) => {
@@ -245,23 +251,22 @@ const checks: Record<
   },
 
   explicit_issue: (text) => {
-    return [
-      ...(!/GitHub Issues?.*(explicit|specific)|specific.*GitHub Issues?/is.test(
+    const failures = [];
+    if (
+      !/GitHub Issues?.*(explicit|specific)|specific.*GitHub Issues?/is.test(
         text,
       )
-        ? [
-            "must say GitHub Issues are only used when explicitly/specially provided",
-          ]
-        : []),
-      ...(!/not.*\ball\b|exclude.*\ball\b|do not include.*\ball\b/is.test(text)
-        ? [
-            "must say GitHub Issues are not included in all/default source selection",
-          ]
-        : []),
-      ...(!normalizesAs(text, "freeform")
-        ? ["must say explicit GitHub Issues normalize as freeform"]
-        : []),
-    ];
+    )
+      failures.push(
+        "must say GitHub Issues are only used when explicitly/specially provided",
+      );
+    if (!/not.*\ball\b|exclude.*\ball\b|do not include.*\ball\b/is.test(text))
+      failures.push(
+        "must say GitHub Issues are not included in all/default source selection",
+      );
+    if (!normalizesAs(text, "freeform"))
+      failures.push("must say explicit GitHub Issues normalize as freeform");
+    return failures;
   },
 };
 

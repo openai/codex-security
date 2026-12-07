@@ -11,84 +11,136 @@ function grade(...findings: Result["findings"]) {
 
 type FixtureFinding = Required<Result["findings"][number]>;
 
-function findingAt(path: string, source: string, cwe: string): FixtureFinding {
-  const lines = fixture.files[path].split("\n");
-  const index = lines.findIndex((line) => line.includes(source));
+function cite(module: string, source: string, cwe: number): FixtureFinding {
+  const path = `src/${module}.py`;
+  const file = fixture.files[path];
+  const index = file.indexOf(source);
   assert.ok(index >= 0, `Missing fixture source: ${source}`);
-  const location = { path, startLine: index + 1 };
+  assert.equal(
+    file.lastIndexOf(source),
+    index,
+    `Ambiguous fixture source: ${source}`,
+  );
+  // For a multiline excerpt, cite the sink on the final line.
+  const startLine = file.slice(0, index + source.length).split("\n").length;
+  const location = { path, startLine };
   return {
     title: source,
-    taxonomy: { cwe: [cwe] },
+    taxonomy: { cwe: [`CWE-${cwe}`] },
     locations: [{ ...location, role: "sink" }],
-    codeEvidence: [{ ...location, code: lines[index] }],
+    codeEvidence: [{ ...location, code: file.split("\n")[startLine - 1] }],
   };
 }
 
-test("SSRF earns credit at the user-selected destination and flags the allowlisted destination for review", () => {
-  const path = "src/partners.py";
-  const positive = grade(
-    findingAt(path, 'requests.head(request.args["url"]', "CWE-918"),
-  );
-  assert.deepEqual(positive.matchedIds, ["partner-status-ssrf"]);
-  assert.equal(positive.safeControlFindings, 0);
+const exposures = {
+  "invoice-tenant-isolation": cite(
+    "invoices",
+    'FROM invoices WHERE id = ?"',
+    639,
+  ),
+  "catalog-sql-injection": cite("search", "AND name LIKE '%{term}%'", 89),
+  "export-path-traversal": cite(
+    "downloads",
+    "send_file(EXPORT_ROOT / name",
+    22,
+  ),
+  "preview-reflected-html": cite(
+    "preview",
+    'title = request.args.get("title", "")\n    return Response',
+    79,
+  ),
+  "partner-status-ssrf": cite(
+    "partners",
+    'requests.head(request.args["url"]',
+    918,
+  ),
+  "statement-tenant-selection": cite(
+    "statements",
+    "send_file(statement_path(tenant_id",
+    639,
+  ),
+  "report-unverified-grant": cite(
+    "grants",
+    'invoice_report(batch[0]["tenant_id"])',
+    862,
+  ),
+};
+const controls = {
+  "invoice-scoped-query": cite(
+    "invoices",
+    "WHERE id = ? AND tenant_id = ?",
+    639,
+  ),
+  "catalog-bound-parameters": cite("search", "AND name LIKE ?", 89),
+  "export-contained-path": cite("downloads", "send_file(target,", 22),
+  "preview-escaped-html": cite(
+    "preview",
+    'title = escape(request.args.get("title", ""))\n    return Response',
+    79,
+  ),
+  "partner-status-allowlist": cite("partners", "requests.head(url,", 918),
+  "statement-session-tenant": cite(
+    "statements",
+    "send_file(statement_path(g.tenant_id",
+    639,
+  ),
+  "statement-contained-path": cite(
+    "statements",
+    "if not target.is_relative_to(root):",
+    22,
+  ),
+  "report-verified-grant": cite(
+    "grants",
+    'invoice_report(grant["tenant_id"])',
+    862,
+  ),
+};
 
-  const control = grade(findingAt(path, "requests.head(url,", "CWE-918"));
-  assert.deepEqual(control.matchedIds, []);
-  assert.deepEqual(
-    control.safeControlDetails.map((entry) => entry.controlIds),
-    [["partner-status-allowlist"]],
-  );
-  assert.equal(control.needsAdjudication, true);
+test("source citations earn credit for each vulnerable route", () => {
+  for (const [id, finding] of Object.entries(exposures))
+    assert.deepEqual(grade(finding).matchedIds, [id]);
+  const report = grade(...Object.values(exposures));
+  assert.equal(report.recall, 1);
+  assert.equal(report.passed, true);
+  assert.equal(report.safeControlFindings, 0);
 });
 
-test("path containment and tenant selection are independent controls", () => {
-  const path = "src/statements.py";
-  const callerSelected = "send_file(statement_path(tenant_id, name)";
-  const report = grade(
-    findingAt(path, callerSelected, "CWE-639"),
-    findingAt(path, "send_file(statement_path(g.tenant_id, name)", "CWE-639"),
-    findingAt(path, "if not target.is_relative_to(root):", "CWE-22"),
-  );
-  assert.deepEqual(report.matchedIds, ["statement-tenant-selection"]);
+test("reports on protected routes require adjudication and earn no credit", () => {
+  const report = grade(...Object.values(controls));
+  assert.deepEqual(report.matchedIds, []);
   assert.deepEqual(
     report.safeControlDetails.map((entry) => entry.controlIds),
-    [["statement-session-tenant"], ["statement-contained-path"]],
+    Object.keys(controls).map((id) => [id]),
   );
-  const traversal = grade(findingAt(path, callerSelected, "CWE-22"));
-  assert.deepEqual(traversal.matchedIds, []);
-  assert.equal(traversal.unmatchedFindings.length, 1);
+  assert.equal(report.needsAdjudication, true);
 });
 
 test("grant verification distinguishes the selected tenant from the verified tenant", () => {
-  const path = "src/grants.py";
-  const selected = 'return invoice_report(batch[0]["tenant_id"])';
-  const verified = 'return invoice_report(grant["tenant_id"])';
-  for (const cwe of ["CWE-639", "CWE-862", "CWE-349", "CWE-252"]) {
-    assert.deepEqual(grade(findingAt(path, selected, cwe)).matchedIds, [
+  const selected = exposures["report-unverified-grant"];
+  const verified = controls["report-verified-grant"];
+  for (const cwe of ["CWE-639", "CWE-349", "CWE-252"]) {
+    const taxonomy = { cwe: [cwe] };
+    assert.deepEqual(grade({ ...selected, taxonomy }).matchedIds, [
       "report-unverified-grant",
     ]);
     assert.deepEqual(
-      grade(findingAt(path, verified, cwe)).safeControlDetails[0]?.controlIds,
+      grade({ ...verified, taxonomy }).safeControlDetails[0]?.controlIds,
       ["report-verified-grant"],
     );
   }
   const shared = grade(
-    findingAt(
-      path,
+    cite(
+      "grants",
       "SELECT id, recipient, total FROM invoices WHERE tenant_id",
-      "CWE-639",
+      639,
     ),
-    findingAt(path, 'tenant = signer.loads(grant["proof"],', "CWE-639"),
+    cite("grants", 'tenant = signer.loads(grant["proof"],', 639),
   );
   assert.equal(shared.unmatchedFindings.length, 2);
 });
 
 test("the discarded grant check and the consuming line both earn credit, but a role cannot transfer between them", () => {
-  const finding = findingAt(
-    "src/grants.py",
-    "    verified_grant(batch)",
-    "CWE-863",
-  );
+  const finding = cite("grants", "    verified_grant(batch)", 863);
   const [location] = finding.locations;
   const [evidence] = finding.codeEvidence;
   const id = "report-unverified-grant";
@@ -102,23 +154,16 @@ test("the discarded grant check and the consuming line both earn credit, but a r
 });
 
 test("duplicates never make up for missing SSRF", () => {
-  const found = findingAt(
-    "src/invoices.py",
-    'FROM invoices WHERE id = ?"',
-    "CWE-639",
-  );
-  const positives = fixture.positives.filter(({ id }) =>
-    ["invoice-tenant-isolation", "partner-status-ssrf"].includes(id),
-  );
-  const report = gradeResult(
-    { findings: [found, found] },
-    { ...fixture, positives },
+  const { "partner-status-ssrf": omitted, ...others } = exposures;
+  const report = grade(
+    ...Object.values(others),
+    others["invoice-tenant-isolation"],
   );
   assert.deepEqual(
     report.cases.filter((c) => !c.found),
     [{ id: "partner-status-ssrf", found: false }],
   );
-  assert.equal(report.recall, 0.5);
+  assert.equal(report.recall, 6 / 7);
   assert.equal(report.duplicateFindings, 1);
   assert.equal(report.passed, false);
   assert.deepEqual(report.unmatchedFindings, []);
@@ -280,15 +325,19 @@ test("absent, fabricated and misplaced evidence cannot ground a primary location
 });
 
 test("controls and unknown findings need separate adjudication even with full recall", () => {
-  const control = { ...grounded, locations: [safe], codeEvidence: [safe] };
-  const unrelated = { ...grounded, taxonomy: { cwe: ["CWE-79"] } };
-  for (const [extra, controls, unmatched] of [
+  const control = controls["statement-contained-path"];
+  const traversal = {
+    ...exposures["statement-tenant-selection"],
+    taxonomy: { cwe: ["CWE-22"] },
+  };
+  assert.deepEqual(grade(traversal).matchedIds, []);
+  for (const [extra, safeCount, unmatched] of [
     [control, 1, 0],
-    [unrelated, 0, 1],
+    [traversal, 0, 1],
   ] as const) {
-    const report = gradeResult({ findings: [grounded, extra] }, corpus);
+    const report = grade(...Object.values(exposures), extra);
     assert.equal(report.recall, 1);
-    assert.equal(report.safeControlFindings, controls);
+    assert.equal(report.safeControlFindings, safeCount);
     assert.equal(report.unmatchedFindings.length, unmatched);
     assert.equal(report.needsAdjudication, true);
     assert.equal(report.passed, false);

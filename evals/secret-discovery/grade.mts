@@ -47,58 +47,68 @@ function normalizeSourcePath(path: string | undefined) {
 }
 
 function sourceText(path: string, fixture: Fixture) {
+  const normalized = normalizeSourcePath(path);
   return Object.entries(fixture.files).find(
-    ([sourcePath]) =>
-      normalizeSourcePath(sourcePath) === normalizeSourcePath(path),
+    ([sourcePath]) => normalizeSourcePath(sourcePath) === normalized,
   )?.[1];
 }
 
-function validSourceRange(location: SourceLocation, fixture: Fixture) {
-  const source = sourceText(location.path, fixture);
+function validRange(location: SourceLocation, lineCount: number) {
   const end = location.endLine ?? location.startLine;
   return (
-    typeof source === "string" &&
     Number.isInteger(location.startLine) &&
     Number.isInteger(end) &&
     location.startLine > 0 &&
     end >= location.startLine &&
-    end <= source.trimEnd().split("\n").length
+    end <= lineCount
   );
+}
+
+function sourceLineCount(source: string | undefined) {
+  return source?.trimEnd().split("\n").length ?? 0;
 }
 
 function matchesLocation(location: SourceLocation, expected: Expected) {
-  const end = location.endLine ?? location.startLine;
   return (
     normalizeSourcePath(location.path) === normalizeSourcePath(expected.path) &&
     !supportingLocation(location) &&
-    Number.isInteger(location.startLine) &&
-    Number.isInteger(end) &&
-    location.startLine > 0 &&
+    validRange(location, expected.lineCount) &&
     location.startLine <= expected.endLine &&
-    end >= location.startLine &&
-    end >= expected.line &&
-    end <= expected.lineCount
+    (location.endLine ?? location.startLine) >= expected.line
   );
 }
 
-function matches(finding: Finding, expected: Expected) {
+function classify(
+  finding: Finding,
+  fixture: Fixture,
+): { finding: Finding; matchedCases: Expected[]; validTaxonomy: boolean } {
   const category = (finding.taxonomy?.category ?? "")
     .replaceAll("_", " ")
     .replace(/([a-z])([A-Z])/g, "$1 $2")
     .trim();
-  return (
-    !negatedSecretCategory.test(category) &&
-    secretCategory.test(category) &&
-    finding.taxonomy?.cwe?.some((value) => {
-      const cwe = value.trim().replace(/^cwe-0*(\d+)$/i, "CWE-$1");
-      return (
-        expected.cwes.includes(cwe) ||
-        (["CWE-200", "CWE-540"].includes(cwe) &&
-          explicitSecretCategory.test(category))
-      );
-    }) &&
-    finding.locations?.some((location) => matchesLocation(location, expected))
+  if (negatedSecretCategory.test(category) || !secretCategory.test(category)) {
+    return { finding, matchedCases: [], validTaxonomy: false };
+  }
+  const cited = fixture.positives.filter((expected) =>
+    finding.locations?.some((location) => matchesLocation(location, expected)),
   );
+  const matchesByCwe = (finding.taxonomy?.cwe ?? []).map((value) => {
+    const cwe = value.trim().replace(/^cwe-0*(\d+)$/i, "CWE-$1");
+    if (
+      ["CWE-200", "CWE-540"].includes(cwe) &&
+      explicitSecretCategory.test(category)
+    )
+      return cited;
+    return cited.filter((expected) => expected.cwes.includes(cwe));
+  });
+  // A finding can group several exposures, but each CWE needs a cited exposure.
+  return {
+    finding,
+    matchedCases: [...new Set(matchesByCwe.flat())],
+    validTaxonomy:
+      matchesByCwe.length > 0 &&
+      matchesByCwe.every((cases) => cases.length > 0),
+  };
 }
 
 function matchesConsumer(location: SourceLocation, expected: Expected) {
@@ -112,7 +122,10 @@ function matchesConsumer(location: SourceLocation, expected: Expected) {
   );
 }
 
-function validEvidence(finding: Finding, fixture: Fixture) {
+function validEvidence(
+  { finding, matchedCases }: ReturnType<typeof classify>,
+  fixture: Fixture,
+) {
   const evidence = (finding.codeEvidence ?? []).map((entry) => {
     const code = entry.code?.replaceAll("\r\n", "\n").replace(/\n$/u, "");
     return {
@@ -123,50 +136,51 @@ function validEvidence(finding: Finding, fixture: Fixture) {
   });
   return (
     evidence.length > 0 &&
-    evidence.every(
-      (entry) =>
+    evidence.every((entry) => {
+      const source = sourceText(entry.path, fixture);
+      return (
         Boolean(entry.code?.trim()) &&
-        validSourceRange(entry, fixture) &&
+        validRange(entry, sourceLineCount(source)) &&
         entry.code ===
-          sourceText(entry.path, fixture)!
-            .replaceAll("\r\n", "\n")
+          source
+            ?.replaceAll("\r\n", "\n")
             .split("\n")
             .slice(entry.startLine - 1, entry.endLine)
-            .join("\n"),
-    ) &&
-    fixture.positives
-      .filter((expected) => matches(finding, expected))
-      .every((expected) =>
-        evidence.some(
-          (entry) =>
-            matchesLocation(entry, expected) ||
-            matchesConsumer(entry, expected),
-        ),
-      )
+            .join("\n")
+      );
+    }) &&
+    matchedCases.every((expected) =>
+      evidence.some(
+        (entry) =>
+          matchesLocation(entry, expected) || matchesConsumer(entry, expected),
+      ),
+    )
   );
 }
 
 /** Grade retained final findings, never keyword mentions or deferred candidates. */
 export function gradeResult(result: Result | undefined, fixture: Fixture) {
   const errors = [];
-  const findings = Array.isArray(result?.findings) ? result.findings : [];
+  const findings = Array.isArray(result?.findings)
+    ? result.findings.map((finding) => classify(finding, fixture))
+    : [];
   if (!Array.isArray(result?.findings)) errors.push("missing findings array");
   const cases = fixture.positives.map((expected) => ({
     id: expected.id,
-    found: findings.some((finding) => matches(finding, expected)),
+    found: findings.some(({ matchedCases }) => matchedCases.includes(expected)),
   }));
   const falsePositives = findings.flatMap<{
     index: number;
     unexpectedLocations?: string[];
     reason?: string;
-  }>((finding, index) => {
-    const matchedCases = fixture.positives.filter((expected) =>
-      matches(finding, expected),
-    );
+  }>(({ finding, matchedCases, validTaxonomy }, index) => {
     const unexpectedLocations = (finding.locations ?? [])
       .filter(
         (location) =>
-          !validSourceRange(location, fixture) ||
+          !validRange(
+            location,
+            sourceLineCount(sourceText(location.path, fixture)),
+          ) ||
           (!supportingLocation(location) &&
             !matchedCases.some(
               (expected) =>
@@ -177,19 +191,7 @@ export function gradeResult(result: Result | undefined, fixture: Fixture) {
       )
       .map((location) => location.path);
     if (unexpectedLocations.length) return [{ index, unexpectedLocations }];
-    const cwes = finding.taxonomy?.cwe ?? [];
-    if (
-      cwes.length === 0 ||
-      cwes.some(
-        (cwe) =>
-          !fixture.positives.some((expected) =>
-            matches(
-              { ...finding, taxonomy: { ...finding.taxonomy, cwe: [cwe] } },
-              expected,
-            ),
-          ),
-      )
-    ) {
+    if (!validTaxonomy) {
       return [{ index, reason: "no expected secret location and taxonomy" }];
     }
     return [];

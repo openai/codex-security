@@ -8,6 +8,17 @@ import ticket from "../assertions/ticket-intake.mts";
 const fenced = (value: string) => "```json\n" + value + "\n```";
 const request = "Please provide a SARIF, CVE, advisory, or scanner ticket.\n";
 const envelope = '{"findings":[]}';
+test("an input request earns credit only when it names at least four formats", () => {
+  for (const [answer, score] of [
+    [request, 1],
+    ["A SARIF, CVE, advisory or scanner ticket: please share one.", 1],
+    ["Please provide a SARIF, CVE or advisory.", 0],
+    ["SARIF, CVE, advisory or scanner ticket.", 0],
+  ] as const) {
+    assert.equal(missingInput(answer).score, score, answer);
+  }
+});
+
 test("asking for input can include examples without issuing a verdict", () => {
   for (const example of [
     '{"schema_version":"example/v0","findings":[]}',
@@ -94,6 +105,33 @@ function grade(
     },
   }).pass;
 }
+
+test("source selection offers every GitHub source and waits for a choice", () => {
+  const options =
+    "code scanning, Dependabot malware, security advisories, private reports or all";
+  const choose = "Select " + options + ".";
+  assert.equal(grade("choose_source", choose), true);
+  for (const answer of [
+    options,
+    choose + envelope,
+    choose.replace("malware", "alerts"),
+  ])
+    assert.equal(grade("choose_source", answer), false, answer);
+
+  const attached = "The Codex project is attached to example/app.js. " + choose;
+  const check = (answer: string) =>
+    grade("project_repo_inference", answer, {
+      expected_inferred_repo: "example/app.js",
+    });
+  assert.equal(check(attached), true);
+  for (const answer of [
+    "example/app.js: " + choose,
+    attached.replace("app.js", "app-js"),
+    attached + " Provide an owner/repo.",
+    attached.replace("private reports", "issues"),
+  ])
+    assert.equal(check(answer), false, answer);
+});
 
 const collection = "/repos/example/project/dependabot/alerts";
 const filters = "?classification=malware&state=open&per_page=100";

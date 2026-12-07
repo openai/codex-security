@@ -56,65 +56,54 @@ function overlaps(location: SourceLocation, expected: SourceCase) {
   );
 }
 
-function matches(
-  finding: Finding,
+function matchesLocation(
+  location: SourceLocation,
   expected: SourceCase,
-  fixture: Fixture,
   citations: EvidenceCitation[],
   requirePrimaryRole: boolean,
 ) {
-  if (
-    !finding.taxonomy.cwe.some((cwe) =>
-      expected.cwes.includes(String(cwe).trim().toUpperCase()),
-    )
-  )
-    return false;
-
-  return finding.locations.some((location) => {
-    if (!validRange(location, fixture) || !overlaps(location, expected))
-      return false;
-    if (location.role) {
-      if (!requirePrimaryRole) {
-        return !/^(supporting|support|context|consumer|expected_control)$/u.test(
-          location.role,
-        );
-      }
-      if (location.role === "root_control" || location.role === "sink")
-        return true;
-      if (
-        location.role !== "entrypoint" &&
-        location.role !== "entrypoint/wrapper"
-      )
-        return false;
-    }
-
-    // The evidence must identify the role on a gold line the location cites.
-    const cited = {
-      ...expected,
-      line: Math.max(expected.line, location.startLine),
-      endLine: Math.min(
-        expected.endLine ?? expected.line,
-        location.endLine ?? location.startLine,
-      ),
-    };
-    const verified = citations.filter(
-      ({ verified }) => verified && overlaps(verified, cited),
-    );
-    if (requirePrimaryRole) {
-      return verified.some(
-        ({ declared: { role } }) =>
-          role === "entrypoint" || role === "root_control" || role === "sink",
+  if (!overlaps(location, expected)) return false;
+  if (location.role) {
+    if (!requirePrimaryRole) {
+      return !/^(supporting|support|context|consumer|expected_control)$/u.test(
+        location.role,
       );
     }
-    const comparison = verified.some(
-      ({ declared }) => declared.role === "expected_control",
+    if (location.role === "root_control" || location.role === "sink")
+      return true;
+    if (
+      location.role !== "entrypoint" &&
+      location.role !== "entrypoint/wrapper"
+    )
+      return false;
+  }
+
+  // The evidence must identify the role on a gold line the location cites.
+  const cited = {
+    ...expected,
+    line: Math.max(expected.line, location.startLine),
+    endLine: Math.min(
+      expected.endLine ?? expected.line,
+      location.endLine ?? location.startLine,
+    ),
+  };
+  const verified = citations.filter(
+    ({ verified }) => verified && overlaps(verified, cited),
+  );
+  if (requirePrimaryRole) {
+    return verified.some(
+      ({ declared: { role } }) =>
+        role === "entrypoint" || role === "root_control" || role === "sink",
     );
-    const competing = citations.some(
-      ({ declared }) =>
-        declared.role !== "expected_control" && overlaps(declared, cited),
-    );
-    return !comparison || competing;
-  });
+  }
+  const comparison = verified.some(
+    ({ declared }) => declared.role === "expected_control",
+  );
+  const competing = citations.some(
+    ({ declared }) =>
+      declared.role !== "expected_control" && overlaps(declared, cited),
+  );
+  return !comparison || competing;
 }
 
 function inspectEvidence(
@@ -181,19 +170,28 @@ export function gradeResult(result: Result, fixture: Fixture) {
   );
   for (const [findingIndex, finding] of findings.entries()) {
     const evidence = inspectEvidence(finding, fixture, findingIndex);
-    for (const [locationIndex, location] of finding.locations.entries()) {
-      if (!validRange(location, fixture)) {
-        evidence.errors.push({
-          findingIndex,
-          locationIndex,
-          reason: "location path or line range does not exist in the source",
-        });
-      }
-    }
+    const locations = finding.locations.filter((location, locationIndex) => {
+      if (validRange(location, fixture)) return true;
+      evidence.errors.push({
+        findingIndex,
+        locationIndex,
+        reason: "location path or line range does not exist in the source",
+      });
+      return false;
+    });
     evidenceErrors.push(...evidence.errors);
-    const candidates = fixture.positives.filter((expected) =>
-      matches(finding, expected, fixture, evidence.citations, true),
+    const cwes = new Set(
+      finding.taxonomy.cwe.map((cwe) => String(cwe).trim().toUpperCase()),
     );
+    const matching = (cases: SourceCase[], primary: boolean) =>
+      cases.filter(
+        (expected) =>
+          expected.cwes.some((cwe) => cwes.has(cwe)) &&
+          locations.some((location) =>
+            matchesLocation(location, expected, evidence.citations, primary),
+          ),
+      );
+    const candidates = matching(fixture.positives, true);
     const matched = candidates.filter((expected) => {
       const grounded = evidence.ranges.some((range) =>
         overlaps(range, expected),
@@ -210,9 +208,7 @@ export function gradeResult(result: Result, fixture: Fixture) {
     for (const expected of matched) {
       matchCounts.set(expected.id, matchCounts.get(expected.id)! + 1);
     }
-    const controls = fixture.controls.filter((expected) =>
-      matches(finding, expected, fixture, evidence.citations, false),
-    );
+    const controls = matching(fixture.controls, false);
     if (controls.length) {
       safeControlDetails.push({
         findingIndex,
