@@ -1294,6 +1294,7 @@ def _read_rollout_usage(
     result = RolloutUsage(_empty_token_usage(), set(), None, {})
     total = result.tokens
     counter_total = _empty_token_usage()
+    counters_with_receipts = _empty_token_usage()
     warnings = result.warnings
     previous = _empty_token_usage()
     previous_counter_turn: str | None = None
@@ -1617,7 +1618,8 @@ def _read_rollout_usage(
                 if accepted_response_ids is not None:
                     accepted_response_ids.add(response_id)
                 # A delayed receipt replaces only its own turn's provisional counters.
-                legacy_by_turn.pop(receipt_turn_id, None)
+                for provisional in legacy_by_turn.pop(receipt_turn_id, {}).values():
+                    _add_token_usage(counters_with_receipts, provisional)
                 exact_turns.add(receipt_turn_id)
                 if completed_turn_id is not None and receipt_turn_id == completed_turn_id:
                     completed_turn_measured = True
@@ -1764,6 +1766,15 @@ def _read_rollout_usage(
             )
             if delta["totalTokens"] <= 0 and not refines_classification:
                 continue
+            # A later cumulative counter can include exact receipts that never
+            # had a counter of their own. Only credit the rest to this turn.
+            if legacy and exact_turns:
+                for key in TOKEN_FIELDS.values():
+                    overlap = min(delta[key], max(0, total[key] - counters_with_receipts[key]))
+                    counters_with_receipts[key] += overlap
+                    counter_total[key] += overlap
+                    delta[key] -= overlap
+                delta["totalTokens"] = delta["inputTokens"] + delta["outputTokens"]
             cache_write_capacity = delta["inputTokens"]
             previous_parts = []
             if refines_classification and part is not None:
@@ -1817,6 +1828,8 @@ def _read_rollout_usage(
             _add_token_usage(counter_total, delta)
             if part is not None:
                 _add_token_usage(part, delta)
+            else:
+                _add_token_usage(counters_with_receipts, delta)
 
     for parts in legacy_by_turn.values():
         for model, part in parts.items():

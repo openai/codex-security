@@ -1056,6 +1056,48 @@ def test_delayed_response_receipt_resolves_missing_cumulative_usage(
     assert measurement.warnings == set()
 
 
+@pytest.mark.parametrize("matched", [False, True])
+def test_legacy_counter_only_credits_usage_beyond_earlier_receipts(
+    tmp_path: Path, workbench_api, matched: bool
+) -> None:
+    reader = sys.modules["workbench_scan_usage"]
+    start = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+    rollout = _rollout(
+        tmp_path,
+        "parent",
+        [
+            _event(start, "turn_context", {"turn_id": "first", "model": "legacy"}),
+            _token_event(start, 20, 2),
+            _event(start, "turn_context", {"turn_id": "second", "model": "native"}),
+            _receipt(
+                start,
+                "response",
+                _tokens(100, 10, cached_input_tokens=40, cache_write_input_tokens=0),
+                turn_id="second",
+                model="native",
+            ),
+            *([_token_event(start, 120, 12, cached_input_tokens=40)] if matched else []),
+            _event(start, "turn_context", {"turn_id": "third", "model": "later"}),
+            _token_event(start, 170, 17, cached_input_tokens=50),
+            _token_event(start, 180, 18, cached_input_tokens=55),
+        ],
+    )
+    models = {}
+    measurement = reader._read_rollout_usage(
+        reader.RolloutSession("parent", None, rollout),
+        started_at=start,
+        completed_at=None,
+        model_usage=models,
+    )
+    assert measurement.tokens == _counts(180, 55, 18)
+    assert measurement.warnings == set()
+    assert models == {
+        "legacy": _counts(20, 0, 2),
+        "native": _counts(100, 40, 10),
+        "later": _counts(60, 15, 6),
+    }
+
+
 def test_exact_receipts_replace_overlapping_legacy_counter(tmp_path: Path, workbench_api) -> None:
     reader = sys.modules["workbench_scan_usage"]
     start = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
