@@ -641,7 +641,7 @@ async function withVerifiedScanRoot<T>(
   directory: string,
   signal: AbortSignal | undefined,
   read: (root: ScanRoot) => Promise<T>,
-  profile?: ContractProfile,
+  profile?: ScanRoot["profile"],
 ): Promise<T> {
   const root = await requireScanRoot(directory, signal, profile);
   try {
