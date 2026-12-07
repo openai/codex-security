@@ -1,3 +1,4 @@
+import { normalizePath } from "./helpers/helper-files.js";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,7 +16,6 @@ import reservedArtifactPaths from "../../scripts/reserved_artifact_paths.json";
 import { requireArtifactRoot, type ArtifactContext } from "./artifact-io.js";
 import type { RunArtifactWorkbench } from "./artifact-context.js";
 import { handoffClaimTokenSchema } from "./server/handoff-tools.js";
-import { normalizePath } from "./helpers/helper-files.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 
@@ -41,6 +41,26 @@ export const readArtifactInputSchema = z.strictObject({
 
 export type ArtifactLocation = z.infer<typeof saveArtifactInputSchema>;
 
+async function standaloneTarget(
+  targetPath: string,
+  runWorkbench: RunArtifactWorkbench,
+) {
+  if (usesLoadedWorkbench()) {
+    const canonical = await requireArtifactRoot(
+      targetPath,
+      "Standalone target",
+    ).catch(() => null);
+    // Compare without collapsing link-sensitive ".." segments.
+    if (canonical === normalizePath(targetPath)) return canonical;
+  }
+  const target = await runWorkbench(
+    workbenchArgs("inspect-target", { targetPath }),
+  );
+  if (typeof target.targetPath !== "string")
+    throw new Error("Missing artifact target.");
+  return fs.realpath(target.targetPath);
+}
+
 /** Standalone phase documents share a target-bound collection, not a running scan. */
 export async function standaloneArtifactContext(
   targetPath: string,
@@ -49,21 +69,7 @@ export async function standaloneArtifactContext(
   scanRoot: string,
   storage: ArtifactLocation["storage"],
 ): Promise<ArtifactContext> {
-  // Drop "." and empty segments while keeping link-sensitive ".." for the workbench.
-  let repoRoot = normalizePath(targetPath);
-  if (
-    !usesLoadedWorkbench() ||
-    (await requireArtifactRoot(repoRoot, "Standalone target").catch(
-      () => null,
-    )) !== repoRoot
-  ) {
-    const target = await runWorkbench(
-      workbenchArgs("inspect-target", { targetPath }),
-    );
-    if (typeof target.targetPath !== "string")
-      throw new Error("Missing artifact target.");
-    repoRoot = await fs.realpath(target.targetPath);
-  }
+  const repoRoot = await standaloneTarget(targetPath, runWorkbench);
   const name =
     basename(repoRoot).replace(/[^a-zA-Z0-9._-]+/g, "-") || "repository";
   const identity = createHash("sha256").update(repoRoot).digest("hex");
