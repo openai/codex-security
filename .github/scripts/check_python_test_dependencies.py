@@ -1,210 +1,104 @@
 #!/usr/bin/env python3
-"""Maintain the universal, hash-pinned plugin test dependency lock."""
-
-from __future__ import annotations
+"""Reproduce the universal plugin test lock with its recorded artifact cutoff."""
 
 import argparse
-import concurrent.futures
 import datetime as dt
-import json
 import re
 import shlex
 import subprocess
 import sys
 import tempfile
-import urllib.error
-import urllib.parse
-import urllib.request
-from dataclasses import dataclass, field
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = Path(__file__).resolve()
+ROOT = SCRIPT.parents[2]
 SOURCE = ROOT / "plugins/codex-security/requirements-test.txt"
-LOCK = ROOT / "plugins/codex-security/requirements-test.lock.txt"
+LOCK = SOURCE.with_name("requirements-test.lock.txt")
+COMPILER = SCRIPT.with_name("requirements-lock-compiler.txt")
 COOLDOWN = dt.timedelta(days=7)
-REQUIREMENT = re.compile(r"^([A-Za-z0-9_.-]+)==([A-Za-z0-9_.+!-]+)(?:\s*;\s*(.+))?$")
-HASH = re.compile(r"^--hash=sha256:([0-9a-f]{64})$")
+TIMESTAMP = "%Y-%m-%dT%H:%M:%SZ"
+REQUIREMENT = re.compile(r"[A-Za-z0-9_.-]+==[A-Za-z0-9_.+!-]+(?:\s*;\s*.+)?")
+UPDATE = f"python {SCRIPT.relative_to(ROOT).as_posix()} update"
+HEADER = f"# Regenerate: {UPDATE} --cutoff "
 
 
-def canonical(name: str) -> str:
-    return re.sub(r"[-_.]+", "-", name).lower()
-
-
-def read_requirements(path: Path) -> str:
-    # pip uses coding declarations in the first two LF-delimited lines. An
-    # alternate codec can turn a comment into a requirement after verification.
-    data = path.read_bytes()
+def source_pins() -> str:
+    data = SOURCE.read_bytes()
+    # pip also reads the source as a constraints file. Exclude directives that
+    # change how pip interprets it relative to the resolver's input.
     for line in data.split(b"\n", 2)[:2]:
         if line.startswith(b"#") and re.search(rb"coding[:=]\s*[-\w.]+", line):
-            raise ValueError(f"{path} must use UTF-8 without a coding declaration")
-    return data.decode("utf-8")
-
-
-@dataclass
-class Entry:
-    name: str
-    version: str
-    marker: str | None
-    hashes: set[str] = field(default_factory=set)
-
-    @property
-    def key(self) -> tuple[str, str]:
-        return canonical(self.name), self.version
-
-
-def requirement(line: str) -> Entry:
-    # pip accepts options such as --hash or -f on requirement lines. Every
-    # permitted hash must instead appear alone on a checked continuation line.
-    # pip substitutes ${NAME} before parsing options, including inside markers.
-    if re.search(r"\$\{[A-Z0-9_]+\}", line):
-        raise ValueError("Dependency pins and markers must be independent of the environment")
-    if any(token.startswith("-") for token in shlex.split(line)):
-        raise ValueError("Pip options are not permitted on dependency pin or marker lines")
-    match = REQUIREMENT.fullmatch(line.strip())
-    if not match:
-        raise ValueError(f"Expected an exact dependency pin, got: {line}")
-    return Entry(*match.groups())
-
-
-def source_entries(text: str) -> list[Entry]:
-    return [
-        requirement(line)
-        for line in text.splitlines()
-        if line.strip() and not line.lstrip().startswith("#")
-    ]
-
-
-def lock_entries(text: str) -> list[Entry]:
-    entries: list[Entry] = []
-    current: Entry | None = None
-    for raw in text.splitlines():
-        if raw != raw.rstrip():
-            raise ValueError("Trailing whitespace makes pip continuation ambiguous")
-        physical = raw.strip()
-        continued = physical.endswith("\\")
-        line = physical[:-1].strip() if continued else physical
-        if current is not None:
-            match = HASH.fullmatch(line)
-            if not match:
-                raise ValueError("A continued dependency must be followed only by hash lines")
-            current.hashes.add(match.group(1))
-            if not continued:
-                current = None
-            continue
+            raise ValueError(f"{SOURCE} must use UTF-8 without a coding declaration")
+    pins = []
+    for raw in data.decode("utf-8").splitlines():
+        line = raw.strip()
         if not line or line.startswith("#"):
-            if continued:
-                raise ValueError("A blank or comment line cannot be continued")
             continue
-        if HASH.fullmatch(line):
-            raise ValueError("Hash without a continued dependency pin")
-        entry = requirement(line)
-        if not continued:
-            raise ValueError(f"Missing hashes for {entry.name}=={entry.version}")
-        entries.append(entry)
-        current = entry
-    if current is not None:
-        raise ValueError("Dependency hash continuation reaches end of file")
-    return entries
+        if (
+            not REQUIREMENT.fullmatch(line)
+            or re.search(r"\$\{[A-Z0-9_]+\}", line)
+            or any(token.startswith("-") for token in shlex.split(line))
+        ):
+            raise ValueError(f"Expected an exact source pin and optional marker, got: {line}")
+        pins.append(line)
+    return "\n".join(pins) + "\n"
 
 
-def check_source(source: list[Entry], locked: list[Entry]) -> None:
-    pins = {(item.key, item.marker) for item in locked}
-    for direct in source:
-        if (direct.key, direct.marker) not in pins:
-            raise ValueError(
-                f"Lock is missing source pin or marker: {direct.name}=={direct.version}. "
-                "Regenerate it with: python .github/scripts/check_python_test_dependencies.py update"
-            )
-
-
-def registry_release(name: str, version: str) -> dict:
-    url = "https://pypi.org/pypi/{}/{}/json".format(
-        urllib.parse.quote(name, safe=""), urllib.parse.quote(version, safe="")
-    )
-    with urllib.request.urlopen(url, timeout=30) as response:
-        return json.load(response)
-
-
-def check_release(entry: Entry, now: dt.datetime, fetch=registry_release) -> None:
-    release = fetch(canonical(entry.name), entry.version)
-    artifacts = {item["digests"]["sha256"]: item for item in release["urls"]}
-    unknown = entry.hashes - artifacts.keys()
-    if unknown:
-        raise ValueError(
-            f"{entry.name}=={entry.version} contains {len(unknown)} hash(es) absent from PyPI"
-        )
-    # Dependabot excludes first-party openai releases from its pip cooldown.
-    if canonical(entry.name) == "openai":
-        return
-    for digest in entry.hashes:
-        uploaded = dt.datetime.fromisoformat(
-            artifacts[digest]["upload_time_iso_8601"].replace("Z", "+00:00")
-        )
-        if uploaded > now - COOLDOWN:
-            eligible = (uploaded + COOLDOWN).isoformat()
-            raise ValueError(
-                f"{entry.name}=={entry.version} has an artifact younger than seven days (eligible {eligible})"
-            )
+def compile_lock(cutoff: str, offline: bool = False) -> bytes:
+    date = dt.datetime.strptime(cutoff, TIMESTAMP).replace(tzinfo=dt.timezone.utc)
+    if date + COOLDOWN > dt.datetime.now(dt.timezone.utc):
+        raise ValueError("Artifact cutoff must be at least seven days old")
+    expected = re.search(r"^uv==(\S+)", COMPILER.read_text(), re.MULTILINE)
+    version = subprocess.check_output(["uv", "--version"], text=True).split()[1]
+    if not expected or version != expected[1]:
+        raise ValueError(f"Install the uv version pinned in {COMPILER.relative_to(ROOT)}")
+    # The first-party exemption covers releases available at generation time.
+    generated = (date + COOLDOWN).strftime(TIMESTAMP)
+    command = [
+        "uv",
+        "--no-config",
+        "--no-python-downloads",
+        "pip",
+        "compile",
+        "--universal",
+        "--python-version",
+        "3.10",
+        "--no-build",
+        "--generate-hashes",
+        "--no-header",
+        "--no-annotate",
+        "--exclude-newer",
+        cutoff,
+        "--exclude-newer-package",
+        f"openai={generated}",
+    ]
+    if offline:
+        command.append("--offline")
+    pins = source_pins()
+    resolved = subprocess.check_output([*command, "-"], input=pins.encode())
+    return f"{HEADER}{cutoff}\n\n".encode() + resolved
 
 
 def check(offline: bool = False) -> None:
-    locked = lock_entries(read_requirements(LOCK))
-    check_source(source_entries(read_requirements(SOURCE)), locked)
-    if not offline:
-        now = dt.datetime.now(dt.timezone.utc)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            futures = [pool.submit(check_release, entry, now) for entry in locked]
-            for future in futures:
-                future.result()
-    print(
-        f"Verified {len(locked)} hash-pinned Python test dependencies"
-        + (" (offline)" if offline else " and their seven-day cooldown")
-    )
+    current = LOCK.read_bytes()
+    header = current.partition(b"\n")[0].decode("utf-8")
+    if not header.startswith(HEADER):
+        raise ValueError(f"Missing artifact cutoff. Regenerate with {UPDATE}")
+    if current != compile_lock(header.removeprefix(HEADER), offline):
+        raise ValueError(
+            f"Dependency lock differs from the resolved graph. Regenerate with {UPDATE}"
+        )
+    print("Verified the universal Python test dependency lock")
 
 
 def update(cutoff: str | None) -> None:
-    cutoff = cutoff or (dt.datetime.now(dt.timezone.utc) - COOLDOWN).strftime("%Y-%m-%dT%H:%M:%SZ")
-    source = source_entries(read_requirements(SOURCE))
-    direct = {item.key: item.marker for item in source}
-    with tempfile.TemporaryDirectory(dir=LOCK.parent) as temp:
-        output = Path(temp) / "requirements.txt"
-        subprocess.run(
-            [
-                "uv",
-                "pip",
-                "compile",
-                "--universal",
-                "--generate-hashes",
-                "--no-header",
-                "--no-annotate",
-                "--no-build",
-                "--exclude-newer",
-                cutoff,
-                "--python-version",
-                "3.10",
-                "--output-file",
-                str(output),
-                str(SOURCE),
-            ],
-            check=True,
-            stdout=subprocess.DEVNULL,
-        )
-        lines = read_requirements(output).splitlines()
-        for i, raw in enumerate(lines):
-            line = raw.strip().removesuffix("\\").strip()
-            match = REQUIREMENT.fullmatch(line)
-            if match and (marker := direct.get((canonical(match[1]), match[2]))):
-                lines[i] = f"{match.group(1)}=={match.group(2)} ; {marker} " + "\\"
-        header = [
-            "# Universal plugin test dependency lock; do not edit hashes by hand.",
-            "# Regeneration requires an installed uv.",
-            f"# Regenerate: python .github/scripts/check_python_test_dependencies.py update --cutoff {cutoff}",
-            "",
-        ]
-        candidate = "\n".join(header + lines) + "\n"
-        check_source(source, lock_entries(candidate))
-        output.write_bytes(candidate.encode())
-        output.replace(LOCK)
+    if cutoff is None:
+        cutoff = (dt.datetime.now(dt.timezone.utc) - COOLDOWN).strftime(TIMESTAMP)
+    resolved = compile_lock(cutoff)
+    with tempfile.TemporaryDirectory(dir=LOCK.parent) as directory:
+        candidate = Path(directory) / LOCK.name
+        candidate.write_bytes(resolved)
+        candidate.replace(LOCK)
     print(f"Updated {LOCK}")
 
 
@@ -213,22 +107,17 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     verify = commands.add_parser("check")
     verify.add_argument(
-        "--offline", action="store_true", help="check source/lock consistency without PyPI"
+        "--offline", action="store_true", help="resolve from the populated uv cache"
     )
-    regenerate = commands.add_parser(
-        "update", help="regenerate using an installed uv (not needed in CI)"
-    )
-    regenerate.add_argument(
-        "--cutoff",
-        help="fixed UTC cutoff for deterministic regeneration; defaults to seven days ago",
-    )
+    regenerate = commands.add_parser("update")
+    regenerate.add_argument("--cutoff", help="fixed UTC cutoff, defaults to seven days ago")
     args = parser.parse_args()
     try:
         if args.command == "update":
             update(args.cutoff)
         else:
             check(args.offline)
-    except (ValueError, OSError, urllib.error.URLError, subprocess.CalledProcessError) as error:
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
         print(f"Python dependency lock check failed: {error}", file=sys.stderr)
         return 1
     return 0

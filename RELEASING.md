@@ -58,8 +58,11 @@ title category.
 
 Dependabot checks npm packages, Python test dependencies, and GitHub Actions
 daily, including weekends. OpenAI dependencies have no release cooldown; other
-releases must be at least seven days old. Security updates do not wait for the
-version-update cooldown.
+releases must be at least seven days old. Dependabot opens security update PRs immediately.
+For plugin Python tests, CI requires a universal hash lock with a seven-day
+artifact cutoff, including for security update PRs. The first-party exemption
+applies to `openai`. Regenerate the lock after its required wheels become
+eligible using the command in `plugins/codex-security/requirements-test.txt`.
 Updates still require review and passing CI; nothing is merged automatically.
 
 Keep `@openai/codex` and `@openai/codex-sdk` on the same exact version across the

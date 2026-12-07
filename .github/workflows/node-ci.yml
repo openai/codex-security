@@ -338,10 +338,25 @@ jobs:
       - name: Build and test the standalone host runtime
         run: node --experimental-strip-types --test plugins/codex-security/mcp-app/scripts/test_host_build.mts
 
+  python-lock:
+    if: fromJSON(needs.classify-changes.outputs.required).plugin-source
+    needs: classify-changes
+    name: verify universal Python test lock
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout-repository
+      - name: Verify the resolved graph and artifact cutoff
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
+            --no-deps --target "$RUNNER_TEMP/lock-compiler" -r .github/scripts/requirements-lock-compiler.txt
+          export PATH="$RUNNER_TEMP/lock-compiler/bin:$PATH"
+          python .github/scripts/test_check_python_test_dependencies.py
+          python .github/scripts/check_python_test_dependencies.py check
+
   plugin-source:
     if: fromJSON(needs.classify-changes.outputs.required).plugin-source
     name: plugin source contracts / ${{ matrix.os }} / python-${{ matrix.python }}
-    needs: classify-changes
+    needs: [classify-changes, python-lock]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -361,11 +376,6 @@ jobs:
           python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: plugins/codex-security/requirements-test.lock.txt
-      - name: Verify Python test dependency lock and cooldown
-        run: python .github/scripts/check_python_test_dependencies.py check
-      - name: Test Python dependency lock checker
-        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
-        run: python .github/scripts/test_check_python_test_dependencies.py
       - name: Install Python test dependencies
         run: >-
           python -m pip install --disable-pip-version-check --no-input

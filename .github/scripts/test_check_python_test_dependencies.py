@@ -1,108 +1,126 @@
-#!/usr/bin/env python3
-"""Offline contract tests for the plugin test dependency lock checker."""
+"""Exercise universal resolution against a private, timestamped wheel index."""
 
 import datetime as dt
+import hashlib
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+from zipfile import ZipFile
 
 import check_python_test_dependencies as deps
 
+CUTOFF = "2025-01-08T00:00:00Z"
+
 
 class DependencyLockTests(unittest.TestCase):
-    digest = "a" * 64
-    now = dt.datetime(2026, 12, 6, tzinfo=dt.timezone.utc)
-
-    def release(self, uploaded, digest=None):
-        return lambda name, version: {
-            "urls": [
-                {"digests": {"sha256": digest or self.digest}, "upload_time_iso_8601": uploaded}
-            ]
-        }
-
-    def test_source_update_requires_actionable_regeneration(self):
-        source = deps.source_entries('backports.zstd==1.8.1; python_version < "3.14"\n')
-        locked = deps.lock_entries(
-            f"backports-zstd==1.8.0 ; python_version < '3.14' \\\n    --hash=sha256:{self.digest}\n"
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        directory = Path(temp.name)
+        self.index = directory / "index"
+        self.index.mkdir()
+        fixtures = patch.multiple(deps, SOURCE=directory / "pins.txt", LOCK=directory / "lock.txt")
+        fixtures.start()
+        self.addCleanup(fixtures.stop)
+        env = patch.dict(
+            os.environ,
+            {
+                "PATH": os.environ["PATH"],
+                "UV_DEFAULT_INDEX": self.index.as_uri(),
+                "UV_OFFLINE": "1",
+                "UV_CACHE_DIR": str(directory / "cache"),
+            },
+            clear=True,
         )
-        with self.assertRaisesRegex(ValueError, "Regenerate it with: python"):
-            deps.check_source(source, locked)
+        env.start()
+        self.addCleanup(env.stop)
 
-    def test_source_marker_is_preserved(self):
-        source = deps.source_entries('backports.zstd==1.8.1; python_version < "3.14"\n')
-        locked = deps.lock_entries(
-            f'backports-zstd==1.8.1 ; python_version < "3.14" \\\n    --hash=sha256:{self.digest}\n'
-        )
-        deps.check_source(source, locked)
-        locked[0].marker = "python_version < '3. 14'"
-        with self.assertRaisesRegex(ValueError, "Lock is missing source pin or marker"):
-            deps.check_source(source, locked)
-        locked[0].marker = '"python_version" < "3.14"'
-        with self.assertRaisesRegex(ValueError, "Lock is missing source pin or marker"):
-            deps.check_source(source, locked)
+    def wheel(self, name, *, uploaded="2025-01-01T00:00:00Z", build=1, dependency=None):
+        directory = self.index / name
+        directory.mkdir(exist_ok=True)
+        path = directory / f"{name}-1.0-{build}-py3-none-any.whl"
+        metadata = f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n"
+        if dependency:
+            metadata += f"Requires-Dist: {dependency}\n"
+        with ZipFile(path, "w") as wheel:
+            wheel.writestr(f"{name}-1.0.dist-info/METADATA", metadata)
+            wheel.writestr("build", str(build))
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        time = f'data-upload-time="{uploaded}"' if uploaded else ""
+        with (directory / "index.html").open("a") as index:
+            index.write(f'<a href="{path.name}#sha256={digest}" {time}>{path.name}</a>\n')
+        return digest
 
-    def test_unhashed_dependency_fails(self):
-        with self.assertRaisesRegex(ValueError, "Missing hashes"):
-            deps.lock_entries("pytest==9.2.0\n")
+    def test_keeps_transitive_marker_when_direct_pin_is_conditional(self):
+        self.wheel("leaf")
+        self.wheel("root", dependency="leaf>=1")
+        deps.SOURCE.write_text('root==1.0\nleaf==1.0; python_version < "3.12"\n')
+        deps.update(CUTOFF)
+        self.assertIn("\nleaf==1.0 \\\n", deps.LOCK.read_text())
+        deps.check()
+        deps.SOURCE.write_text('root==1.0; python_version < "3.12"\n')
+        with self.assertRaisesRegex(ValueError, "Regenerate"):
+            deps.check()
+        deps.update(CUTOFF)
+        self.assertIn("leaf==1.0 ; python_full_version < '3.12'", deps.LOCK.read_text())
 
-    def test_inline_pip_options_cannot_bypass_checked_hashes(self):
-        for option in (
-            f"--hash=sha256:{'b' * 64}",
-            "--index-url=https://example.invalid",
-            "-f=https://example.invalid",
-        ):
-            with self.subTest(option=option), self.assertRaisesRegex(ValueError, "Pip options"):
-                deps.lock_entries(
-                    f"attrs==26.1.0 ; python_version >= '3.10' {option} \\\n    --hash=sha256:{self.digest}\n"
-                )
+    def test_removing_direct_pin_removes_its_transitive_dependencies(self):
+        self.wheel("tool")
+        self.wheel("leaf")
+        self.wheel("root", dependency="leaf>=1")
+        deps.SOURCE.write_text("tool==1.0\nroot==1.0\n")
+        deps.update(CUTOFF)
+        deps.SOURCE.write_text("tool==1.0\n")
+        with self.assertRaisesRegex(ValueError, "Regenerate"):
+            deps.check()
+        deps.update(CUTOFF)
+        self.assertNotIn("root==", deps.LOCK.read_text())
+        self.assertNotIn("leaf==", deps.LOCK.read_text())
+        deps.check()
 
-    def test_pip_cannot_expand_an_unchecked_hash_in_a_marker(self):
-        pin = "attrs==26.1.0 ; python_version >= '3.10' ${EXTRA_HASH}"
-        with self.assertRaisesRegex(ValueError, "environment"):
-            deps.source_entries(pin)
-        with self.assertRaisesRegex(ValueError, "environment"):
-            deps.lock_entries(f"{pin} \\\n    --hash=sha256:{self.digest}")
+    def test_checks_each_artifact_and_first_party_exemption(self):
+        eligible = self.wheel("tool")
+        recent = self.wheel("tool", uploaded="2025-01-09T00:00:00Z", build=2)
+        undated = self.wheel("tool", uploaded=None, build=3)
+        exempt = self.wheel("openai", uploaded="2025-01-09T00:00:00Z")
+        deps.SOURCE.write_text("tool==1.0\nopenai==1.0\n")
+        deps.update(CUTOFF)
+        lock = deps.LOCK.read_text()
+        self.assertIn(eligible, lock)
+        self.assertIn(exempt, lock)
+        self.assertNotIn(recent, lock)
+        self.assertNotIn(undated, lock)
+        deps.LOCK.write_text(lock.replace(exempt, eligible))
+        with self.assertRaisesRegex(ValueError, "Regenerate"):
+            deps.check()
 
-    def test_pip_cannot_decode_a_requirement_hidden_in_a_comment(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "requirements.txt"
-            path.write_bytes(b"# coding: unicode_escape\n# notes\\nattrs==26.1.0\n")
-            with self.assertRaisesRegex(ValueError, "coding declaration"):
-                deps.read_requirements(path)
+    def test_rejects_a_new_cutoff_before_resolution(self):
+        cutoff = dt.datetime.now(dt.timezone.utc).strftime(deps.TIMESTAMP)
+        deps.LOCK.write_text(deps.HEADER + cutoff + "\n")
+        with self.assertRaisesRegex(ValueError, "seven days"):
+            deps.check()
 
-    def test_continuation_cannot_swallow_another_dependency(self):
-        bypass = (
-            f"attrs==26.1.0 \\\n    --hash=sha256:{self.digest} \\\n"
-            f"backports-zstd==1.8.1 \\\n    --hash=sha256:{'b' * 64}\n"
-        )
-        with self.assertRaisesRegex(ValueError, "followed only by hash lines"):
-            deps.lock_entries(bypass)
+    def test_failed_resolution_preserves_the_previous_lock(self):
+        self.wheel("tool", uploaded="2025-01-09T00:00:00Z")
+        deps.SOURCE.write_text("tool==1.0\n")
+        deps.LOCK.write_text("existing")
+        with self.assertRaises(subprocess.CalledProcessError):
+            deps.update(CUTOFF)
+        self.assertEqual(deps.LOCK.read_text(), "existing")
 
-    def test_ambiguous_continuation_boundaries_fail(self):
-        for middle in ("", "# comment", "pytest==9.2.0"):
-            with (
-                self.subTest(middle=middle),
-                self.assertRaisesRegex(ValueError, "followed only by hash lines"),
-            ):
-                deps.lock_entries(f"attrs==26.1.0 \\\n{middle}\n")
-        with self.assertRaisesRegex(ValueError, "end of file"):
-            deps.lock_entries(f"attrs==26.1.0 \\\n    --hash=sha256:{self.digest} \\\n")
-        with self.assertRaisesRegex(ValueError, "Hash without"):
-            deps.lock_entries(f"--hash=sha256:{self.digest}\n")
-
-    def test_age_boundary_and_hash_are_checked(self):
-        entry = deps.Entry("pytest", "9.2.0", None, {self.digest})
-        deps.check_release(entry, self.now, self.release("2026-11-29T00:00:00Z"))
-        with self.assertRaisesRegex(ValueError, "younger than seven days"):
-            deps.check_release(entry, self.now, self.release("2026-11-29T00:00:01Z"))
-        with self.assertRaisesRegex(ValueError, "absent from PyPI"):
-            deps.check_release(entry, self.now, self.release("2026-11-20T00:00:00Z", "b" * 64))
-
-    def test_existing_first_party_exclusion_skips_age_but_not_hash(self):
-        entry = deps.Entry("openai", "1.0.0", None, {self.digest})
-        deps.check_release(entry, self.now, self.release("2026-12-06T00:00:00Z"))
-        with self.assertRaisesRegex(ValueError, "absent from PyPI"):
-            deps.check_release(entry, self.now, self.release("2026-12-06T00:00:00Z", "b" * 64))
+    def test_rejects_pip_options_and_alternate_decoding_in_source(self):
+        for source in [
+            "tool==1.0 ; python_version > '3' --hash=sha256:abc",
+            "tool==1.0 ; python_version > '3' " + "$" + "{EXTRA}",
+            "# coding: unicode_escape\n# notes\\ntool==1.0",
+            "-r other.txt",
+        ]:
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                deps.SOURCE.write_text(source)
+                deps.source_pins()
 
 
 if __name__ == "__main__":
