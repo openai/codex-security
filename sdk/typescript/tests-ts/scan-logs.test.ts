@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
-import { writeJsonLines } from "./support/json.js";
+import { writeJson, writeJsonLines } from "./support/json.js";
 import { cp, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
+  type ScanRolloutSession,
   scanRolloutSessions,
   savedScanLogBoundaries,
   findScanSession,
@@ -67,6 +68,40 @@ async function writeSession(
   return path;
 }
 
+function writeReceipt(
+  directory: string,
+  attemptId: string,
+  fields: Record<string, unknown>,
+) {
+  return writeJson(join(directory, attemptId + ".json"), {
+    schemaVersion: 1,
+    source: "codex_sdk",
+    usageScope: "thread_cumulative",
+    kind: "discovery",
+    scanId: "scan",
+    threadId: "worker",
+    attemptId,
+    ...fields,
+  });
+}
+
+async function retainedEvents(...sessions: ScanRolloutSession[]) {
+  const events = await Promise.all(
+    sessions.map((session) => Array.fromAsync(session.events())),
+  );
+  return events.flat();
+}
+
+function responses(events: Record<string, unknown>[]) {
+  return events.flatMap(({ type, payload }) =>
+    type === "response_item" ? [payload as Record<string, unknown>] : [],
+  );
+}
+
+function callIds(events: Record<string, unknown>[]) {
+  return responses(events).map((payload) => payload["call_id"]);
+}
+
 function commandEvent(command: string, id: string, timestamp?: string) {
   return {
     type: "response_item",
@@ -81,6 +116,22 @@ function commandEvent(command: string, id: string, timestamp?: string) {
 }
 
 const at = (fraction: string) => "2026-08-11T12:00:00." + fraction + "Z";
+
+function readRollouts(
+  codexHome: string,
+  start: string,
+  end: string,
+  options: Partial<Parameters<typeof scanRolloutSessions>[0]>,
+) {
+  return scanRolloutSessions({
+    rootThreadId: "root",
+    ...options,
+    codexHome,
+    startedAt: at(start),
+    completedAt: at(end),
+  });
+}
+
 const task = (fraction: string, type: string, turnId?: string) => ({
   timestamp: at(fraction),
   type: "event_msg",
@@ -212,14 +263,10 @@ describe("saved scan logs", () => {
       command,
       complete,
     ]);
-    const [root] = await scanRolloutSessions({
-      codexHome: home,
-      rootThreadId: "root",
+    const [root] = await readRollouts(home, "003", "008", {
       rootPrompt: "scan prompt",
-      startedAt: at("003"),
-      completedAt: at("008"),
     });
-    expect(await Array.fromAsync(root!.events())).toEqual([
+    expect(await retainedEvents(root!)).toEqual([
       prompt,
       delivery,
       command,
@@ -229,7 +276,7 @@ describe("saved scan logs", () => {
 
   const timelyInput = user("scan prompt", "002");
   const annotatedInput = nativeUser("scan prompt", "002", "root", "turn", [
-    { byteRange: { start: 0, end: 4 }, placeholder: "private context" },
+    { byte_range: { start: 0, end: 4 }, placeholder: "private context" },
   ]);
   const attachedInput = {
     ...timelyInput,
@@ -271,15 +318,11 @@ describe("saved scan logs", () => {
         user("scan prompt", boundary),
         commandEvent("later activity", "tail", at("005")),
       ]);
-      const [root] = await scanRolloutSessions({
-        codexHome: home,
-        rootThreadId: "root",
+      const [root] = await readRollouts(home, "000", "004", {
         rootPrompt: "scan prompt",
-        startedAt: at("000"),
-        completedAt: at("004"),
         cutoffUnfinishedTurns,
       });
-      expect(await Array.fromAsync(root!.events())).toEqual([...expected]);
+      expect(await retainedEvents(root!)).toEqual([...expected]);
     },
   );
 
@@ -306,12 +349,8 @@ describe("saved scan logs", () => {
       ],
       { parent: "root", timestamp: at("006") },
     );
-    const sessions = await scanRolloutSessions({
-      codexHome: home,
-      rootThreadId: "root",
+    const sessions = await readRollouts(home, "001", "010", {
       rootPrompt: "scan request",
-      startedAt: at("001"),
-      completedAt: at("010"),
     });
     expect(
       sessions.map(({ threadId, attribution }) => [threadId, attribution]),
@@ -402,12 +441,8 @@ describe("saved scan logs", () => {
         timestamp: at("003"),
       },
     );
-    const sessions = await scanRolloutSessions({
-      rootThreadId: "root",
+    const sessions = await readRollouts(home, "001", "0035", {
       rootPrompt: " SDK request ",
-      codexHome: home,
-      startedAt: at("001"),
-      completedAt: at("0035"),
     });
     expect(sessions.map((s) => [s.threadId, s.parentThreadId])).toEqual([
       ["root", null],
@@ -415,13 +450,7 @@ describe("saved scan logs", () => {
       ["grandchild", "worker"],
     ]);
     const outputs = await Promise.all(
-      sessions.map(async (session) => {
-        const calls = [];
-        for await (const event of session.events()) {
-          if (event["type"] === "response_item") calls.push(event["payload"]);
-        }
-        return calls.map((payload) => (payload as { call_id: string }).call_id);
-      }),
+      sessions.map(async (session) => callIds(await retainedEvents(session))),
     );
     expect(outputs).toEqual([["main", "final"], ["work"], []]);
   });
@@ -471,20 +500,14 @@ describe("saved scan logs", () => {
         [task("0025", "task_started"), commandEvent("child event", id)],
         { parent: "root", timestamp: at(created) },
       );
-    const sessions = await scanRolloutSessions({
-      codexHome: home,
-      rootThreadId: "root",
+    const sessions = await readRollouts(home, "001", "004", {
       rootPrompt: "scan",
-      startedAt: at("001"),
-      completedAt: at("004"),
     });
-    const calls = [];
-    for (const session of sessions)
-      for await (const event of session.events()) {
-        const id = (event["payload"] as Record<string, unknown>)["call_id"];
-        if (id) calls.push(id);
-      }
-    expect(calls).toEqual(["inside", "good"]);
+    expect(responses(await retainedEvents(...sessions))).toEqual([
+      injected("scan", "001").payload,
+      commandEvent("inside", "inside").payload,
+      commandEvent("child event", "good").payload,
+    ]);
   });
 
   test("retains only the exact injected context without turn markers and withholds ambiguous inputs", async () => {
@@ -514,16 +537,11 @@ describe("saved scan logs", () => {
       { timestamp: at("000") },
     );
     for (const rootThreadId of ["injected", "ambiguous"]) {
-      const [session] = await scanRolloutSessions({
-        codexHome: home,
+      const [session] = await readRollouts(home, "001", "004", {
         rootThreadId,
         rootPrompt: "scan",
-        startedAt: at("001"),
-        completedAt: at("004"),
       });
-      const output = [];
-      for await (const event of session!.events()) output.push(event);
-      expect(output).toEqual(
+      expect(await retainedEvents(session!)).toEqual(
         rootThreadId === "injected" ? [injected("scan", "002")] : [],
       );
     }
@@ -540,19 +558,12 @@ describe("saved scan logs", () => {
       ["previous", "scan", at("000")],
       ["post-scan", "scan", at("009")],
     ] as const) {
-      await writeFile(
-        join(directory, id + ".json"),
-        JSON.stringify({
-          schemaVersion: 1,
-          source: "codex_sdk",
-          usageScope: "thread_cumulative",
-          kind: "compare",
-          scanId,
-          attemptId: id,
-          threadId: id,
-          startedAt,
-        }),
-      );
+      await writeReceipt(directory, id, {
+        kind: "compare",
+        scanId,
+        threadId: id,
+        startedAt,
+      });
     }
     for (const id of [
       "comparison",
@@ -577,19 +588,11 @@ describe("saved scan logs", () => {
         },
       );
     }
-    const sessions = await scanRolloutSessions({
-      codexHome: home,
-      rootThreadId: "coordinator",
+    const sessions = await readRollouts(home, "001", "009", {
       workerReceipts: { directory, scanId: "scan" },
-      startedAt: at("001"),
-      completedAt: at("009"),
     });
     expect(sessions.map(({ threadId }) => threadId)).toEqual(["comparison"]);
-    const calls = [];
-    for await (const event of sessions[0]!.events()) {
-      if (event["type"] === "response_item") calls.push(event["payload"]);
-    }
-    expect(calls).toEqual([
+    expect(responses(await retainedEvents(...sessions))).toEqual([
       commandEvent("native result", "comparison")["payload"],
     ]);
   });
@@ -605,43 +608,29 @@ describe("saved scan logs", () => {
       const home = await temporaryHome();
       const directory = join(home, "worker-usage", "scan");
       await mkdir(directory, { recursive: true });
-      for (const [turnId, startedAt, scanId] of [
-        ["failed-attempt", at("001"), "scan"],
-        ["retry", at("005"), "scan"],
-        ["manual", at("003"), "other-scan"],
-      ] as const) {
-        await writeFile(
-          join(directory, turnId + ".json"),
-          JSON.stringify({
-            schemaVersion: 1,
-            source: "codex_sdk",
-            usageScope: "thread_cumulative",
-            kind: "discovery",
-            scanId,
-            attemptId: turnId,
-            threadId: "worker",
-            ...((receiptIds === "both" ||
-              (receiptIds === "retry only" && turnId === "retry")) && {
-              turnId,
-            }),
-            ...(receiptIds === "both" &&
-              turnId === "failed-attempt" && {
-                observedAt: at("003"),
-                inputSha256: createHash("sha256")
-                  .update("submitted " + turnId)
-                  .digest("hex"),
-              }),
-            outcome: turnId === "failed-attempt" ? "failed" : "succeeded",
-            startedAt,
-          }),
-        );
-      }
       const events = [];
       for (const [turnId, start, end] of [
         ["failed-attempt", "001", "003"],
         ["manual", "003", "005"],
         ["retry", "005", "009"],
       ] as const) {
+        const failed = turnId === "failed-attempt";
+        const hasId =
+          receiptIds === "both" ||
+          (receiptIds === "retry only" && turnId === "retry");
+        await writeReceipt(directory, turnId, {
+          scanId: turnId === "manual" ? "other-scan" : "scan",
+          turnId: hasId ? turnId : undefined,
+          ...(hasId &&
+            failed && {
+              observedAt: at(end),
+              inputSha256: createHash("sha256")
+                .update("submitted " + turnId)
+                .digest("hex"),
+            }),
+          outcome: failed ? "failed" : "succeeded",
+          startedAt: at(start),
+        });
         if (
           receiptIds === "neither with only the manual turn retained" &&
           turnId !== "manual"
@@ -662,10 +651,7 @@ describe("saved scan logs", () => {
             },
           },
           commandEvent("unrelated response", "unrelated", at(end)),
-          task(
-            end,
-            turnId === "failed-attempt" ? "turn_aborted" : "task_complete",
-          ),
+          task(end, failed ? "turn_aborted" : "task_complete"),
         );
       }
       await writeSession(home, "worker", events, { timestamp: at("001") });
@@ -681,24 +667,14 @@ describe("saved scan logs", () => {
           { parent: "worker", timestamp: at(start) },
         );
       }
-      const sessions = await scanRolloutSessions({
-        codexHome: home,
-        rootThreadId: "coordinator",
+      const sessions = await readRollouts(home, "001", "010", {
         executionThreadIds: ["worker"],
         workerReceipts: { directory, scanId: "scan" },
-        startedAt: at("001"),
-        completedAt: at("010"),
       });
       expect(sessions.map(({ threadId }) => threadId)).toContain("worker");
-      const ids = [];
-      for (const session of sessions) {
-        for await (const event of session.events()) {
-          expect(JSON.stringify(event)).not.toMatch(/submitted |unrelated/u);
-          if (event["type"] === "response_item")
-            ids.push((event["payload"] as Record<string, unknown>)["call_id"]);
-        }
-      }
-      expect(ids.sort()).toEqual([...expected]);
+      const retained = await retainedEvents(...sessions);
+      expect(JSON.stringify(retained)).not.toMatch(/submitted |unrelated/u);
+      expect(callIds(retained).sort()).toEqual([...expected]);
     },
   );
 
@@ -726,27 +702,17 @@ describe("saved scan logs", () => {
         const text = `private input\n\nWorker attempt ID: ${attempt}`;
         const started = taskStarted(id, at(start));
         if (id !== "manual")
-          await writeFile(
-            join(directory, id + ".json"),
-            JSON.stringify({
-              schemaVersion: 1,
-              source: "codex_sdk",
-              usageScope: "thread_cumulative",
-              kind: "discovery",
-              scanId: "scan",
-              attemptId: id,
-              threadId: "worker",
-              ...(scenario === "mixed native and digest" &&
-                id === "first" && { turnId: id }),
-              resumed: id === "retry",
-              outcome: "failed",
-              startedAt: at(start),
-              observedAt: at(
-                scenario === "outside receipt" && id === "first" ? start : end,
-              ),
-              inputSha256: createHash("sha256").update(text).digest("hex"),
-            }),
-          );
+          await writeReceipt(directory, id, {
+            ...(scenario === "mixed native and digest" &&
+              id === "first" && { turnId: id }),
+            resumed: id === "retry",
+            outcome: "failed",
+            startedAt: at(start),
+            observedAt: at(
+              scenario === "outside receipt" && id === "first" ? start : end,
+            ),
+            inputSha256: createHash("sha256").update(text).digest("hex"),
+          });
         events.push(started, injected(text, start));
         if (scenario === "late" && id === "first")
           events.push(commandEvent("other work", "earlier", at(start)));
@@ -762,24 +728,15 @@ describe("saved scan logs", () => {
         );
       }
       await writeSession(home, "worker", events, { timestamp: at("001") });
-      const sessions = await scanRolloutSessions({
-        codexHome: home,
-        rootThreadId: "root",
+      const sessions = await readRollouts(home, "001", "011", {
         // Failed registration can leave the host receipts as the only thread binding.
         workerReceipts: { directory, scanId: "scan" },
-        startedAt: at("001"),
-        completedAt: at("011"),
       });
       expect(
         sessions.map(({ threadId, attribution }) => [threadId, attribution]),
       ).toEqual([["worker", "recorded"]]);
-      const retained = await Array.fromAsync(sessions[0]!.events());
-      const ids = retained.flatMap(({ payload }) =>
-        typeof payload === "object" && payload && "call_id" in payload
-          ? [payload.call_id]
-          : [],
-      );
-      expect(ids).toEqual(
+      const retained = await retainedEvents(...sessions);
+      expect(callIds(retained)).toEqual(
         scenario === "distinct" || scenario === "mixed native and digest"
           ? ["first", "retry"]
           : scenario === "replayed"

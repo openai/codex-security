@@ -337,15 +337,10 @@ function userText(content: unknown, type: string): string | null {
   return part?.["type"] === type ? plainUserText(part, "text") : null;
 }
 
-function taggedWorkerInput(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    /\n\nWorker attempt ID: [0-9a-f-]{36}$/u.test(value)
-  );
-}
+const workerTag = /\n\nWorker attempt ID: [0-9a-f-]{36}$/u;
 
-function workerInputProof(text: unknown, worker?: WorkerTurns) {
-  if (typeof text !== "string" || !worker?.inputs.size) return;
+function workerInputProof(text: string | null, worker?: WorkerTurns) {
+  if (!text || !worker?.inputs.size) return;
   const proof = worker.inputs.get(
     createHash("sha256").update(text).digest("hex"),
   );
@@ -464,7 +459,7 @@ async function* retainedTurnEvents(
       task === "item_started" || task === "item_completed"
         ? asRecord(payload["item"])
         : undefined;
-    let input: unknown;
+    let input: string | null | undefined;
     if (item?.["type"] === "UserMessage")
       input = userText(item["content"], "text");
     else if (task === "user_message") input = plainUserText(payload, "message");
@@ -476,7 +471,7 @@ async function* retainedTurnEvents(
       // item. Further input after that item (or a reply) is a steer.
       if (turn?.phase === "active" || turn?.phase === "receipt")
         finish(timestamp);
-      if (prompt !== undefined && input === prompt) {
+      if (input === prompt) {
         if (
           turn?.phase === "waiting" &&
           inRolloutWindow(timestamp, turn.window)
@@ -492,7 +487,7 @@ async function* retainedTurnEvents(
         if (turn?.phase === "setup") yield event;
       } else if (prompt !== undefined) {
         if (turn?.phase === "setup") finish(timestamp);
-      } else if (!worker && taggedWorkerInput(input)) {
+      } else if (!worker && input && workerTag.test(input)) {
         // A missing receipt must not permit fallback to a tagged request.
         match.windows.clear();
         return;
