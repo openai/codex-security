@@ -24,6 +24,7 @@ from finalize_scan_contract import (
 )
 from review_state import uses_legacy_review
 from workbench.retained_records import (
+    FindingInstances,
     _append_previous_finding,
     _competing_rejection_receipts,
     _conflicting_outcome_receipts,
@@ -3029,11 +3030,11 @@ def merge_saved_results(
     ]
     _ensure_finding_identities(identity_order)
 
-    identities: dict[bytes, list[tuple[str, dict[str, Any] | None, str | None]]] = {}
+    identities: dict[bytes, dict[str, list[tuple[dict[str, Any] | None, str | None]]]] = {}
     retained_groups = {
         position: group for position, group in finding_positions.values() if group is not None
     }
-    reserved_identities = {_semantic_identity_key(finding) for finding in identity_order}
+    instances = FindingInstances(identity_order)
     for position, finding in enumerate(findings):
         if not valid_finding(finding):
             continue
@@ -3043,34 +3044,23 @@ def merge_saved_results(
         key = _semantic_identity_key(finding)
         variant = _finding_key(finding)
         group = retained_groups.get(position)
+        variants = identities.setdefault(key, {})
         previous = next(
-            (
-                entry
-                for entry in identities.get(key, [])
-                if entry[0] == variant and not distinct_reports(group, entry[1])
-            ),
+            (entry for entry in variants.get(variant, ()) if not distinct_reports(group, entry[0])),
             None,
         )
-        if previous is not None and previous[2] is not None:
-            if identity.get("instance") != previous[2]:
+        if previous is not None and previous[1] is not None:
+            if identity.get("instance") != previous[1]:
                 finding.setdefault("provenance", {}).setdefault(
                     "preservedIdentity", copy.deepcopy(identity)
                 )
-                identity["instance"] = previous[2]
-        elif previous is None and key in identities:
+                identity["instance"] = previous[1]
+        elif previous is None and variants:
             finding.setdefault("provenance", {}).setdefault(
                 "preservedIdentity", copy.deepcopy(identity)
             )
-            base_instance = identity.get("instance", "saved")
-            suffix = 2
-            while True:
-                identity["instance"] = f"{base_instance}-{suffix}"
-                distinct = _semantic_identity_key(finding)
-                if distinct not in reserved_identities:
-                    reserved_identities.add(distinct)
-                    break
-                suffix += 1
-        identities.setdefault(key, []).append((variant, group, identity.get("instance")))
+            instances.assign_suffix(finding, key)
+        variants.setdefault(variant, []).append((group, identity.get("instance")))
     coverage.pop("completeness", None)
     if stopped:
         if not isinstance(coverage.get("deferred"), list):

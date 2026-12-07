@@ -128,6 +128,30 @@ def _semantic_identity_key(finding: dict[str, Any], identity: Any = None) -> byt
     return _encoded([finding.get("ruleId"), identity])
 
 
+class FindingInstances:
+    """Allocate sibling instances while reserving every identity already in the batch."""
+
+    def __init__(self, findings: list[Any]):
+        self.reserved = {
+            _semantic_identity_key(finding) for finding in findings if isinstance(finding, dict)
+        }
+        self.next_suffix: dict[tuple[bytes, str], int] = {}
+
+    def assign_suffix(self, finding: dict, key: bytes) -> bytes:
+        identity = finding["identity"]
+        prefix = str(identity.get("instance", "saved"))
+        base = key, prefix
+        suffix = self.next_suffix.get(base, 2)
+        while True:
+            identity["instance"] = f"{prefix}-{suffix}"
+            assigned = _semantic_identity_key(finding)
+            if assigned not in self.reserved:
+                self.reserved.add(assigned)
+                self.next_suffix[base] = suffix + 1
+                return assigned
+            suffix += 1
+
+
 def _ensure_finding_identities(findings: list[Any], *, deep: bool = False) -> None:
     """Use the same candidate, anchor and sibling rules as draft publication."""
     anchors: dict[int, Any] = {}
@@ -174,9 +198,7 @@ def _ensure_finding_identities(findings: list[Any], *, deep: bool = False) -> No
         finding["identity"] = identity
         generated.append(finding)
 
-    reserved = {
-        _semantic_identity_key(finding) for finding in findings if isinstance(finding, dict)
-    }
+    instances = FindingInstances(findings)
     used = set() if deep else authored.copy()
     generated_ids = {id(finding) for finding in generated}
     for finding in findings if deep else generated:
@@ -187,15 +209,7 @@ def _ensure_finding_identities(findings: list[Any], *, deep: bool = False) -> No
                 finding.setdefault("provenance", {}).setdefault(
                     "preservedIdentity", copy.deepcopy(identity)
                 )
-            base_instance = identity.get("instance", "saved")
-            suffix = 2
-            while True:
-                identity["instance"] = f"{base_instance}-{suffix}"
-                key = _semantic_identity_key(finding)
-                if key not in reserved:
-                    reserved.add(key)
-                    break
-                suffix += 1
+            key = instances.assign_suffix(finding, key)
         used.add(key)
 
 

@@ -1870,7 +1870,7 @@ def test_merge_saved_results_deduplicates_open_questions(tmp_path):
     linux = {"question": "Which tests remain?", "followUpPrompt": "Run Linux tests"}
     windows = {**linux, "followUpPrompt": "Run Windows tests"}
     draft = saved_draft("questions")
-    draft["coverage"]["openQuestions"] = ["Who owns the API?", linux]
+    draft["coverage"]["openQuestions"] = ["Who owns the API?", "Which tests remain?", linux]
     write_saved_parent(tmp_path, draft, 100)
     draft["coverage"]["openQuestions"] = [linux, windows]
     write_checkpoint(tmp_path / "checkpoints", draft, mtime_ns=200)
@@ -1881,7 +1881,12 @@ def test_merge_saved_results_deduplicates_open_questions(tmp_path):
         saved_binding(status="in_progress"),
         stopped=False,
     )
-    assert coverage["openQuestions"] == [{"question": "Who owns the API?"}, linux, windows]
+    assert coverage["openQuestions"] == [
+        {"question": "Who owns the API?"},
+        {"question": "Which tests remain?"},
+        linux,
+        windows,
+    ]
 
 
 @pytest.mark.parametrize(
@@ -2218,15 +2223,35 @@ def replayed_review(root, scan_id, workers=(), *, mode="repository", stopped=Tru
     return initial
 
 
-def candidate_review(identity):
+@pytest.fixture
+def candidate_history():
     pending, closed = review_drafts(REVIEW_SCAN)
-    candidate = pending["coverage"]["deferred"][0]
-    candidate["candidate"] = {"title": "Caller needs validation."}
-    if identity != "id_only":
-        candidate["candidateId"] = "review"
-    if identity == "alias":
-        candidate["id"] = "pending-review"
-    return pending, closed, candidate
+    tasks = {
+        "api": {"id": "api", "candidateId": "api"},
+        "jobs": {"id": "jobs"},
+        "session": {"id": "retry-session", "candidateId": "session"},
+        "export": {"id": "export", "candidateId": "export"},
+    }
+    for name, task in tasks.items():
+        task.update(reason="Review remains.", candidate={"title": f"Validate {name}."})
+    pending["coverage"]["deferred"] = list(tasks.values())
+    closed["coverage"]["resolvedDeferred"] = [
+        {"id": name, "reason": "Previously reviewed."} for name in ("api", "jobs", "session")
+    ]
+    return pending, closed, tasks
+
+
+def reported_candidate(name: str):
+    finding = archive_finding(f"{name}.py", name)
+    finding.setdefault("extensions", {})["candidateId"] = name
+    return finding
+
+
+def assert_pending_tasks(coverage, expected):
+    pending = [task for task in coverage["deferred"] if task.get("id") != "scan-stopped"]
+    assert sorted(pending, key=lambda task: task["id"]) == sorted(
+        expected, key=lambda task: task["id"]
+    )
 
 
 def write_saved_parent(scan_dir: Path, draft: dict, modified: int) -> None:
@@ -2261,140 +2286,114 @@ def test_frozen_parent_retains_identical_latest_observation(tmp_path: Path, reop
     assert original.stat().st_mtime_ns == 100
 
 
-@pytest.mark.parametrize(
-    "layout",
-    [
-        "incomplete_parent",
-        "terminal_parent",
-        "worker",
-        "worker_idless_terminal",
-        "worker_idless_progress",
-        "worker_idless_reopened",
-        "worker_idless_shared_pending",
-        "worker_idless_other_surface",
-        "reopened_parent",
-        "mixed_manifest",
-    ],
-)
-def test_recovery_applies_surface_update_with_generic_closure(tmp_path: Path, layout: str) -> None:
+@pytest.mark.parametrize("worker", [False, True], ids=["parent", "worker"])
+@pytest.mark.parametrize("complete", [False, True], ids=["partial", "terminal"])
+def test_generic_closeout_and_reopening_update_identified_surfaces(
+    tmp_path: Path, worker, complete
+) -> None:
+    pending, closed = review_drafts(REVIEW_SCAN)
+    pending["complete"] = complete
+    # The original and final reviews share labels. Only the API surface has
+    # a persistent identity that makes replacement unambiguous.
+    for draft, disposition in [(pending, "needs_follow_up"), (closed, "no_issue_found")]:
+        draft["coverage"]["surfaces"] = [
+            review_surface("api", "API", disposition),
+            {"label": "Jobs", "disposition": disposition},
+        ]
+    pending["coverage"]["deferred"][0]["surfaceIds"] = ["api"]
+    remaining = {"id": "other-review", "reason": "Independent review remains."}
+    pending["coverage"]["deferred"].append(remaining)
+    closed["coverage"]["deferred"].append(remaining)
+    output = tmp_path / "worker" if worker else tmp_path
+    workers = [saved_discovery_worker(output)] if worker else []
+    write_checkpoint(output / "checkpoints", pending, mtime_ns=100)
+    for previous, draft, observed in [(pending, closed, 200), (closed, pending, 300)]:
+        if worker:
+            write_result_draft(output / "result.json", previous, mtime_ns=observed - 100)
+        else:
+            write_saved_parent(output, previous, observed - 100)
+        write_checkpoint(output / "checkpoints", draft, mtime_ns=observed)
+        _, _, coverage = replayed_review(tmp_path, draft["scanId"], workers)
+        api = [row for row in coverage["surfaces"] if row["label"] == "API"]
+        assert api == draft["coverage"]["surfaces"][:1]
+        prior_disposition = previous["coverage"]["surfaces"][1]["disposition"]
+        assert ("Jobs", prior_disposition) in {
+            (row["label"], row["disposition"]) for row in coverage["surfaces"]
+        }
+        assert_pending_tasks(coverage, draft["coverage"]["deferred"])
+
+
+def test_incomplete_parent_keeps_closeout_from_checkpoint_without_receipts(tmp_path: Path) -> None:
     pending, closed = review_drafts(REVIEW_SCAN)
     pending["coverage"]["deferred"][0]["surfaceIds"] = ["api"]
     pending["coverage"]["surfaces"] = [review_surface("api", "API")]
-    closed["coverage"]["surfaces"] = [review_surface("api", "API", "no_issue_found")]
-    idless = layout.startswith("worker_idless")
-    if idless:
-        pending["coverage"]["deferred"][0].pop("surfaceIds")
-        for draft in (pending, closed):
-            draft["coverage"]["surfaces"][0].pop("id")
-            draft["coverage"]["surfaces"][0].pop("receiptRefs")
-    if layout in {"worker_idless_progress", "worker_idless_other_surface"}:
-        pending["complete"] = False
-    if layout == "worker_idless_shared_pending":
-        remaining = {"id": "other-review", "reason": "Another caller needs review."}
-        pending["coverage"]["deferred"].append(remaining)
-        closed["coverage"]["deferred"].append(remaining)
+    write_checkpoint(tmp_path / "checkpoints", pending, mtime_ns=100)
+    terminal = review_surface("api", "API", "no_issue_found")
+    terminal.pop("receiptRefs")
+    closed["coverage"]["surfaces"] = [terminal]
+    write_checkpoint(tmp_path / "checkpoints", closed, mtime_ns=200)
+    terminal["receiptRefs"] = []
+    write_saved_parent(tmp_path, {**closed, "complete": False}, 300)
 
-    if layout in {"reopened_parent", "worker_idless_reopened"}:
-        pending, closed = closed, pending
-    output = tmp_path / "worker" if layout.startswith("worker") else tmp_path
-    output.mkdir(exist_ok=True)
-    workers = []
-    if layout.startswith("worker"):
-        write_result_draft(output / "result.json", pending, mtime_ns=100)
-        workers = [saved_discovery_worker(output, "worker", 1)]
-    else:
-        pending["complete"] = layout in {"terminal_parent", "reopened_parent"}
-        write_saved_parent(tmp_path, pending, 100)
-    write_checkpoint(output / "checkpoints", pending, mtime_ns=100)
-    terminal_draft = copy.deepcopy(closed)
-    if layout == "mixed_manifest":
-        terminal_draft["coverage"]["surfaces"][0].pop("receiptRefs")
-    write_checkpoint(output / "checkpoints", terminal_draft, mtime_ns=200)
-    if layout == "worker_idless_other_surface":
-        other = copy.deepcopy(pending)
-        other["coverage"]["surfaces"] = [
-            {"label": "Other surface", "disposition": "needs_follow_up"}
-        ]
-        remaining = {"id": "other-review", "reason": "Independent review remains."}
-        other["coverage"]["deferred"] = [remaining]
-        write_checkpoint(output / "checkpoints", other, mtime_ns=300)
-    if layout == "mixed_manifest":
-        canonical = {**closed, "complete": False}
-        write_saved_parent(tmp_path, canonical, 300)
-    first = replayed_review(tmp_path, REVIEW_SCAN, workers)
-    if layout == "worker_idless_shared_pending":
-        assert any(row["disposition"] == "needs_follow_up" for row in first[2]["surfaces"])
-        assert remaining in first[2]["deferred"]
-    elif idless:
-        # Labels alone cannot replace saved surface evidence.
-        old_surface = pending["coverage"]["surfaces"][0]
-        assert any(
-            {key: value for key, value in row.items() if key not in {"id", "receiptRefs"}}
-            == old_surface
-            for row in first[2]["surfaces"]
-        )
-        if layout == "worker_idless_other_surface":
-            assert remaining in first[2]["deferred"]
-    else:
-        assert first[2]["surfaces"] == closed["coverage"]["surfaces"]
+    _, _, coverage = replayed_review(
+        tmp_path,
+        pending["scanId"],
+    )
+    assert coverage["surfaces"] == [terminal]
+    assert_pending_tasks(coverage, [])
 
 
-@pytest.mark.parametrize(
-    ("outcome", "candidate_identity"),
-    [
-        ("rejected", "id_only"),
-        ("rejected", "alias"),
-        ("reported", "alias"),
-        ("reported", "explicit"),
-        ("other_worker", "alias"),
-        ("other_worker", "id_only"),
-    ],
-)
+@pytest.mark.parametrize("outcome", ["rejected", "reported", "other_worker"])
 def test_reopened_candidate_respects_current_outcome(
-    tmp_path: Path,
-    outcome: str,
-    candidate_identity: str,
+    tmp_path: Path, candidate_history, outcome: str
 ) -> None:
-    pending, closed, candidate = candidate_review(candidate_identity)
-    for draft, modified in ((closed, 100), (pending, 200)):
-        write_checkpoint(tmp_path / "checkpoints", draft, mtime_ns=modified)
-    terminal = copy.deepcopy(closed)
-    terminal["coverage"].pop("resolvedDeferred")
-    terminal["coverage"]["surfaces"] = [
-        review_surface("candidate-outcome", "API", "rejected", candidate_id="review")
-    ]
+    pending, closed, tasks = candidate_history
+    scan_id = pending["scanId"]
+    closed["coverage"]["resolvedDeferred"].append(
+        {"id": "export", "reason": "Previously reviewed."}
+    )
+    write_checkpoint(tmp_path / "checkpoints", closed, mtime_ns=100)
+    write_checkpoint(tmp_path / "checkpoints", pending, mtime_ns=200)
     workers = []
+    terminal = saved_draft(scan_id, complete=True)
+    expected_pending = []
     if outcome == "reported":
-        finding = archive_finding("app.py")
-        finding.setdefault("extensions", {})["candidateId"] = "review"
-        terminal["findings"] = [finding]
-        terminal["coverage"]["surfaces"] = []
+        terminal["findings"] = [reported_candidate(name) for name in tasks]
+    else:
+        terminal["coverage"]["surfaces"] = [
+            review_surface(f"{name}-outcome", name, "rejected", candidate_id=name)
+            for name in ("api", "session")
+        ]
+        terminal["coverage"]["explicitExclusions"] = [
+            {
+                "candidateId": "jobs",
+                "disposition": "not_applicable",
+                "pattern": "jobs",
+                "reason": "Generated.",
+            },
+            {"candidateId": "export", "disposition": "not_applicable", "pattern": "export"},
+        ]
+        expected_pending = [tasks["export"]]
     if outcome == "other_worker":
+        expected_pending = list(tasks.values())
         output = tmp_path / "worker"
         output.mkdir()
-        (output / "result.json").write_text(json.dumps(terminal))
-        workers = [saved_discovery_worker(output, "worker", 1)]
-        parent = copy.deepcopy(terminal)
-        parent["coverage"]["surfaces"] = []
-        write_saved_parent(tmp_path, parent, 300)
-    else:
-        write_saved_parent(tmp_path, terminal, 300)
+        write_result_draft(output / "result.json", terminal, mtime_ns=400)
+        workers = [saved_discovery_worker(output)]
+        terminal = saved_draft(scan_id, complete=True)
+    write_saved_parent(tmp_path, terminal, 300)
+
+    binding = review_binding()
     first = workbench_saved_results.merge_saved_results(
-        tmp_path, REVIEW_SCAN, review_binding(), workers, [], stopped=False, reason=""
+        tmp_path, scan_id, binding, workers, [], stopped=False, reason=""
     )
-    assert first is not None
-    assert (candidate in first[2]["deferred"]) is (outcome == "other_worker")
     replay = replay_saved_results(
-        workbench_saved_results,
-        first,
-        tmp_path,
-        REVIEW_SCAN,
-        review_binding(),
-        workers,
-        stopped=True,
+        workbench_saved_results, first, tmp_path, scan_id, binding, workers, stopped=True
     )
-    assert replay is not None
-    assert (candidate in replay[2]["deferred"]) is (outcome == "other_worker")
+    for _, findings, coverage in (first, replay):
+        assert_pending_tasks(coverage, expected_pending)
+        if outcome == "reported":
+            assert {row["extensions"]["candidateId"] for row in findings["findings"]} == set(tasks)
 
 
 @pytest.mark.parametrize(
@@ -2502,92 +2501,116 @@ def test_parent_head_preserves_newer_and_frozen_observations(tmp_path: Path, lay
         assert head.stat().st_mtime_ns == head_time
 
 
-@pytest.mark.parametrize("later", ["shared_pending", "candidate", "ambiguous", "other_worker"])
 @pytest.mark.parametrize("idless", [False, True])
-def test_generic_surface_recovery_preserves_unresolved_evidence(
-    tmp_path: Path, later: str, idless: bool
-) -> None:
-    pending, closed = review_drafts(REVIEW_SCAN)
-    old_surface = review_surface("api", "API")
-    pending["coverage"]["surfaces"] = [old_surface]
-    pending["coverage"]["deferred"][0]["surfaceIds"] = ["api"]
+def test_generic_closeout_preserves_other_pending_surfaces(tmp_path: Path, idless) -> None:
+    scan_id = "independent-surface-evidence"
+    surfaces = [review_surface(name, name) for name in ("api", "jobs", "session", "export")]
     if idless:
-        old_surface.pop("id")
-        old_surface.pop("receiptRefs")
-        pending["coverage"]["deferred"][0].pop("surfaceIds")
-    closed["coverage"]["surfaces"] = [{**old_surface, "disposition": "no_issue_found"}]
-    for draft, modified in ((pending, 100), (closed, 200)):
-        write_checkpoint(tmp_path / "checkpoints", draft, mtime_ns=modified)
-    latest = copy.deepcopy(closed)
-    latest["coverage"]["surfaces"] = [old_surface]
-    workers = []
-    if later == "shared_pending":
-        latest["coverage"]["deferred"] = [
-            pending_review("other-review", "New review remains.", "api")
-        ]
-    elif later == "candidate":
-        old_surface["candidateId"] = "other-candidate"
-        latest["coverage"]["deferred"] = [
-            {
-                "id": "other-candidate",
-                "candidateId": "other-candidate",
-                "reason": "Validation remains.",
-            }
-        ]
-    elif later == "ambiguous":
-        latest["coverage"]["surfaces"].append({**old_surface, "id": "other-api"})
-    else:
-        output = tmp_path / "worker"
-        output.mkdir()
-        latest["coverage"].pop("resolvedDeferred")
-        latest["coverage"]["deferred"] = pending["coverage"]["deferred"]
-        (output / "result.json").write_text(json.dumps(latest))
-        workers = [saved_discovery_worker(output, "worker", 1)]
-    if later != "other_worker":
-        write_checkpoint(tmp_path / "checkpoints", latest, mtime_ns=300)
-    coverage = replayed_review(tmp_path, REVIEW_SCAN, workers)[2]
-    assert any(
-        row["label"] == "API" and row["disposition"] == "needs_follow_up"
-        for row in coverage["surfaces"]
+        for row in surfaces:
+            del row["id"], row["receiptRefs"]
+    pending = {"id": "review", "reason": "Review remains."}
+    if not idless:
+        pending["surfaceIds"] = ["api", "jobs", "session", "export"]
+    closure = {"id": "review", "reason": "Completed."}
+    write_draft_checkpoint(
+        tmp_path, scan_id, complete=True, surfaces=surfaces, deferred=[pending], mtime_ns=100
+    )
+    write_draft_checkpoint(
+        tmp_path,
+        scan_id,
+        mtime_ns=200,
+        complete=True,
+        closures=[closure],
+        surfaces=[{**row, "disposition": "no_issue_found"} for row in surfaces],
     )
 
+    api, jobs, session, export = surfaces
+    linked = pending_review("other-review", "Review API again.", "api")
+    candidate = {"id": "job", "candidateId": "job", "reason": "Validate job."}
+    write_draft_checkpoint(
+        tmp_path,
+        scan_id,
+        mtime_ns=300,
+        complete=True,
+        closures=[closure],
+        surfaces=[api, {**jobs, "candidateId": "job"}, session, {**session, "id": "session-2"}],
+        deferred=[linked, candidate],
+    )
+    worker = tmp_path / "worker"
+    worker.mkdir()
+    independent = {"id": "review", "reason": "Worker review."}
+    if not idless:
+        independent["surfaceIds"] = ["export"]
+    write_result_draft(
+        worker / "result.json",
+        saved_draft(scan_id, complete=True, surfaces=[export], deferred=[independent]),
+        mtime_ns=400,
+    )
 
-@pytest.mark.parametrize(
-    ("pending_time", "candidate_identity", "prior_closure"),
-    [
-        (300, "id_only", True),
-        (300, "alias", True),
-        (300, "explicit", False),
-        (400, "explicit", True),
-        (400, "alias", True),
-        (200, "alias", True),
-    ],
-)
+    _, _, coverage = replayed_review(tmp_path, scan_id, [saved_discovery_worker(worker)])
+    assert_pending_tasks(coverage, [linked, candidate, independent])
+    assert coverage["resolvedDeferred"] == [closure]
+    for label in ("api", "jobs", "session", "export"):
+        assert {row["disposition"] for row in coverage["surfaces"] if row["label"] == label} == {
+            "needs_follow_up",
+            "no_issue_found",
+        }
+
+
+@pytest.mark.parametrize("pending_time", [200, 300, 400])
 def test_worker_head_candidate_outcome_respects_newer_pending(
-    tmp_path: Path,
-    pending_time: int,
-    candidate_identity: str,
-    prior_closure: bool,
+    tmp_path: Path, candidate_history, pending_time: int
 ) -> None:
-    pending, closed, candidate = candidate_review(candidate_identity)
+    pending, closed, tasks = candidate_history
     output = tmp_path / "worker"
-    output.mkdir()
-    observations = [(closed, 100)] if prior_closure else []
-    for draft, modified in [*observations, (pending, pending_time)]:
-        write_checkpoint(output / "checkpoints", draft, mtime_ns=modified)
+    write_checkpoint(output / "checkpoints", closed, mtime_ns=100)
+    write_checkpoint(output / "checkpoints", pending, mtime_ns=pending_time)
     write_result_draft(output / "result.json", pending, mtime_ns=200)
-    terminal = copy.deepcopy(closed)
-    terminal["coverage"].pop("resolvedDeferred")
-    terminal["coverage"]["surfaces"] = [
-        review_surface("outcome", "API", "rejected", candidate_id="review")
+    selected = write_draft_checkpoint(
+        output,
+        pending["scanId"],
+        mtime_ns=150,
+        complete=True,
+        surfaces=[
+            review_surface(f"{name}-outcome", name, "rejected", candidate_id=name) for name in tasks
+        ],
+    )
+    select_checkpoint(output, selected, mtime_ns=300)
+
+    _, _, coverage = replayed_review(tmp_path, pending["scanId"], [saved_discovery_worker(output)])
+    assert_pending_tasks(coverage, tasks.values() if pending_time >= 300 else [])
+
+
+def test_worker_head_tie_keeps_candidates_with_the_same_local_task_id(tmp_path: Path) -> None:
+    scan_id = "tied-worker-outcomes"
+    output = tmp_path / "worker"
+    candidates = ("session", "jobs")
+    pending = [
+        {"id": "review", "candidateId": name, "reason": f"Validate {name}."} for name in candidates
     ]
-    write_selected_checkpoint(output, terminal, mtime_ns=150, head_mtime_ns=300)
-    workers = [saved_discovery_worker(output, "worker", 1)]
-    first = replayed_review(tmp_path, REVIEW_SCAN, workers)
-    assert (candidate in first[2]["deferred"]) is (pending_time >= 300)
+    selected = write_draft_checkpoint(
+        output,
+        scan_id,
+        mtime_ns=100,
+        complete=True,
+        surfaces=[review_surface(name, name, "rejected", candidate_id=name) for name in candidates],
+    )
+    select_checkpoint(output, selected, mtime_ns=200)
+    write_result_draft(output / "result.json", saved_draft(scan_id, deferred=pending), mtime_ns=200)
+
+    _, _, coverage = replayed_review(
+        tmp_path,
+        scan_id,
+        [saved_discovery_worker(output)],
+    )
+    tasks = [row for row in coverage["deferred"] if "candidateId" in row]
+    assert sorted(row["candidateId"] for row in tasks) == ["jobs", "session"]
+    assert len({row["id"] for row in tasks}) == 2
 
 
-def test_frozen_parent_keeps_unrelated_candidate_outcome(tmp_path: Path) -> None:
+def test_frozen_parent_keeps_explicit_pending_with_a_finding_and_closes_a_rejection(
+    tmp_path: Path,
+) -> None:
     pending, closed = review_drafts(REVIEW_SCAN)
     candidate = {
         "id": "candidate-review",
@@ -2596,15 +2619,26 @@ def test_frozen_parent_keeps_unrelated_candidate_outcome(tmp_path: Path) -> None
     }
     pending["coverage"]["deferred"].append(candidate)
     write_checkpoint(tmp_path / "checkpoints", pending, mtime_ns=100)
+    followup = {
+        "id": "session-review",
+        "candidateId": "session",
+        "reason": "Verify another caller.",
+    }
+    closed["coverage"]["deferred"] = [followup]
+    closed["findings"] = [reported_candidate("session")]
     closed["coverage"]["surfaces"] = [
         review_surface(
             "candidate-outcome", "Other review", "rejected", candidate_id="candidate-review"
         )
     ]
     write_saved_parent(tmp_path, closed, 300)
-    coverage = replayed_review(tmp_path, REVIEW_SCAN)[2]
-    assert candidate not in coverage["deferred"]
+    _, findings, coverage = replayed_review(
+        tmp_path,
+        pending["scanId"],
+    )
+    assert_pending_tasks(coverage, [followup])
     assert coverage["surfaces"] == closed["coverage"]["surfaces"]
+    assert [row["extensions"]["candidateId"] for row in findings["findings"]] == ["session"]
 
 
 @pytest.mark.parametrize("canonical_pending", [False, True])
@@ -2643,85 +2677,71 @@ def test_equal_time_parent_and_head_preserve_pending_on_replay(
     assert replay[0]["scan"]["preservedSources"] == first[0]["scan"]["preservedSources"]
 
 
-@pytest.mark.parametrize(
-    ("outcome", "stopped", "candidate_identity", "prior_closure"),
-    [
-        ("rejected", True, "alias", True),
-        ("rejected", False, "id_only", True),
-        ("rejected", False, "explicit", False),
-        ("reported", False, "alias", True),
-        ("reported", True, "id_only", True),
-        ("reported", True, "explicit", False),
-    ],
-)
+@pytest.mark.parametrize("stopped", [False, True])
+@pytest.mark.parametrize("outcome", ["rejected", "reported"])
 def test_selected_candidate_outcome_keeps_its_evidence(
-    tmp_path: Path,
-    stopped: bool,
-    outcome: str,
-    candidate_identity: str,
-    prior_closure: bool,
+    tmp_path: Path, candidate_history, stopped: bool, outcome: str
 ) -> None:
-    pending, closed, candidate = candidate_review(candidate_identity)
+    pending, closed, tasks = candidate_history
+    scan_id = pending["scanId"]
     output = tmp_path / "worker"
-    output.mkdir()
     pending["coverage"]["surfaces"] = [
-        {"id": "api", "label": "API", "disposition": "needs_follow_up", "candidateId": "review"}
+        {"id": name, "label": name, "disposition": "needs_follow_up", "candidateId": name}
+        for name in tasks
     ]
-    observations = [(closed, 100)] if prior_closure else []
-    for draft, modified in [*observations, (pending, 200)]:
-        write_checkpoint(output / "checkpoints", draft, mtime_ns=modified)
+    write_checkpoint(output / "checkpoints", closed, mtime_ns=100)
+    write_checkpoint(output / "checkpoints", pending, mtime_ns=200)
     write_result_draft(output / "result.json", pending, mtime_ns=200)
-    terminal = copy.deepcopy(closed)
-    terminal["coverage"].pop("resolvedDeferred")
-    rejection = {
-        "id": "api",
-        "label": "API",
-        "disposition": outcome,
-        "candidateId": "review",
-        "notes": "The reviewed caller has a recorded outcome.",
-        "candidate": candidate["candidate"],
-        "receiptRefs": [],
-    }
-    unrelated = review_surface("other", "Other", "no_issue_found")
-    terminal["coverage"]["surfaces"] = [rejection, unrelated]
-    if outcome == "reported":
-        finding = archive_finding("app.py")
-        finding.setdefault("extensions", {})["candidateId"] = "review"
-        other_finding = copy.deepcopy(finding)
-        other_finding["extensions"]["candidateId"] = "other-candidate"
-        other_finding["identity"]["anchor"] = "another-entry-point"
-        terminal["findings"] = [finding, other_finding]
-    write_selected_checkpoint(output, terminal, mtime_ns=300, head_mtime_ns=300)
-    workers = [saved_discovery_worker(output, "worker", 1)]
-    if not stopped:
-        parent = copy.deepcopy(closed)
-        parent["coverage"].pop("resolvedDeferred")
-        write_saved_parent(tmp_path, parent, 100)
-    _, findings, coverage = replayed_review(tmp_path, REVIEW_SCAN, workers, stopped=stopped)
-    assert candidate not in coverage["deferred"]
-    assert coverage["surfaces"] == [rejection, unrelated]
-    if outcome == "reported":
-        assert {row["extensions"]["candidateId"] for row in findings["findings"]} == {
-            "review",
-            "other-candidate",
+    surfaces = [
+        {
+            **review_surface(name, name, outcome, candidate_id=name),
+            "notes": "The reviewed caller has a recorded outcome.",
+            "candidate": task["candidate"],
         }
+        for name, task in tasks.items()
+    ]
+    surfaces.append(review_surface("other", "Other", "no_issue_found"))
+    names = [*tasks, "other-candidate"] if outcome == "reported" else []
+    selected = write_draft_checkpoint(
+        output,
+        scan_id,
+        mtime_ns=300,
+        complete=True,
+        surfaces=surfaces,
+        findings=[reported_candidate(name) for name in names],
+    )
+    select_checkpoint(output, selected, mtime_ns=300)
+    if not stopped:
+        write_saved_parent(tmp_path, saved_draft(scan_id, complete=True), 100)
 
-
-@pytest.mark.parametrize("candidate_identity", ["explicit", "id_only", "alias"])
-def test_interrupted_worker_reopening_preserves_candidate_identity(
-    tmp_path: Path, candidate_identity: str
-) -> None:
-    pending, closed, candidate = candidate_review(candidate_identity)
-    output = tmp_path / "worker"
-    output.mkdir()
-    if candidate_identity == "alias":
-        pending["coverage"]["deferred"].append(
-            {**candidate, "id": "other-pending-review", "reason": "Another caller remains."}
+    for later_result in (False, True):
+        if later_result:
+            # An empty terminal result supersedes ordinary surfaces. The selected
+            # candidate outcome still owns its independent evidence.
+            write_result_draft(
+                output / "result.json", saved_draft(scan_id, complete=True), mtime_ns=400
+            )
+        _, findings, coverage = replayed_review(
+            tmp_path, scan_id, [saved_discovery_worker(output)], stopped=stopped
         )
+        assert_pending_tasks(coverage, [])
+        assert coverage["surfaces"] == (surfaces[:-1] if later_result else surfaces)
+        assert sorted(row["extensions"]["candidateId"] for row in findings["findings"]) == sorted(
+            names
+        )
+
+
+def test_interrupted_worker_reopening_preserves_candidate_identity(
+    tmp_path: Path, candidate_history
+) -> None:
+    pending, closed, tasks = candidate_history
+    output = tmp_path / "worker"
+    another = {**tasks["session"], "id": "recheck-session", "reason": "Another caller remains."}
+    pending["coverage"]["deferred"].append(another)
+    write_checkpoint(output / "checkpoints", closed, mtime_ns=100)
     write_result_draft(output / "result.json", closed, mtime_ns=100)
-    for draft, modified in ((closed, 100), (pending, 200)):
-        checkpoint = write_checkpoint(output / "checkpoints", draft, mtime_ns=modified)
-    select_checkpoint(output, checkpoint, mtime_ns=200)
-    workers = [saved_discovery_worker(output, "worker", 1)]
-    coverage = replayed_review(tmp_path, REVIEW_SCAN, workers)[2]
-    assert all(row in coverage["deferred"] for row in pending["coverage"]["deferred"])
+    selected = write_checkpoint(output / "checkpoints", pending, mtime_ns=200)
+    select_checkpoint(output, selected, mtime_ns=200)
+
+    _, _, coverage = replayed_review(tmp_path, pending["scanId"], [saved_discovery_worker(output)])
+    assert_pending_tasks(coverage, [*tasks.values(), another])
