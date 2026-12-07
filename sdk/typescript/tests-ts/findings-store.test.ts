@@ -8,7 +8,7 @@ import { resolvePluginPython } from "../src/runtime.js";
 import { SqliteFindingsStore } from "../src/server/sqlite-store.js";
 import type { EmbeddedFinding } from "../src/server/storage.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { runNodePython } from "./support/python-probe.js";
+import { execNodePython } from "./support/python-probe.js";
 
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
@@ -64,26 +64,19 @@ async function seedLegacyFinding(
   const python = await resolvePluginPython({ environment });
   const databasePath = databaseFile(environment);
   await mkdir(dirname(databasePath));
-  function apply(script: string, finding: Finding) {
-    const result = runNodePython(
-      python,
-      [
-        "-X",
-        "utf8",
-        "-c",
-        `import json, sqlite3, sys
+  function apply(body: string, finding: Finding) {
+    const script = `import json, sqlite3, sys
 sys.path.insert(0, sys.argv[2])
 db = sqlite3.connect(sys.argv[1])
 db.row_factory = sqlite3.Row
 finding = json.load(sys.stdin)
-${script}
-`,
-        databasePath,
-        join(PLUGIN_ROOT, "scripts"),
-      ],
-      { env: environment, input: JSON.stringify(finding) },
+${body}`;
+    execNodePython(
+      python,
+      ["-X", "utf8", "-c", script, databasePath, join(PLUGIN_ROOT, "scripts")],
+      environment,
+      JSON.stringify(finding),
     );
-    expect(result.status, result.error?.message ?? result.stderr).toBe(0);
   }
 
   apply(
