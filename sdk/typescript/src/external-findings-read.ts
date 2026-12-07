@@ -47,17 +47,20 @@ import { normalizeArmorCodeFindings } from "./armorcode-findings.js";
 
 /** Readers whose findings Cloud does not accept, with their display names. */
 export const LOCAL_ONLY_PROVIDERS = {
-  tenable: "Tenable",
-  crowdstrike: "CrowdStrike",
-  tenzai: "Tenzai",
+  tenable: { name: "Tenable", format: tenableReportFormat },
+  crowdstrike: { name: "CrowdStrike", format: crowdstrikeReportFormat },
+  tenzai: { name: "Tenzai", format: tenzaiReportFormat },
 } as const;
-export const LOCAL_REPORT_FORMATS = [
-  ["tenable", tenableReportFormat],
-  ["crowdstrike", crowdstrikeReportFormat],
-  ["tenzai", tenzaiReportFormat],
-] as const;
 
 type LocalOnlyProvider = keyof typeof LOCAL_ONLY_PROVIDERS;
+
+export const LOCAL_REPORT_FORMATS = Object.entries(LOCAL_ONLY_PROVIDERS).map(
+  ([provider, { name, format }]) => ({
+    provider: provider as LocalOnlyProvider,
+    name,
+    format,
+  }),
+);
 
 export type LocalFindingProvider = Provider | LocalOnlyProvider;
 
@@ -96,7 +99,7 @@ export function requireCloudReader(
 } {
   if (Object.hasOwn(LOCAL_ONLY_PROVIDERS, options.provider))
     throw new CodexSecurityError(
-      `${LOCAL_ONLY_PROVIDERS[options.provider as LocalOnlyProvider]} findings require a local import (--to local).`,
+      `${LOCAL_ONLY_PROVIDERS[options.provider as LocalOnlyProvider].name} findings require a local import (--to local).`,
     );
 }
 

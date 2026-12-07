@@ -190,9 +190,10 @@ export async function expectLookupCancellation(
   ) => {
     const lookup: Promise<unknown> = Reflect.apply(original, fs, args);
     if (args[0] !== path) return lookup;
-    return lookup.finally(() => {
+    return lookup.finally(async () => {
       reached.resolve(path);
-      return released.promise;
+      await released.promise;
+      if (lateFailure) throw lateFailure;
     });
   }) as typeof original);
   const pending = operation().then(
@@ -207,8 +208,7 @@ export async function expectLookupCancellation(
       reason,
     );
   } finally {
-    if (lateFailure) released.reject(lateFailure);
-    else released.resolve();
+    released.resolve();
     await pending;
     await setImmediate();
   }

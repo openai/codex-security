@@ -493,6 +493,8 @@ describe("local normalized scanner findings", () => {
     ["caller-roots", "import", "lstat"],
     ["plugin-manifest", "prepare", "lstat"],
     ["git-executable", "prepare", "stat"],
+    ["workbench-path", "read", "realpath"],
+    ["workbench-path", "import", "realpath"],
   ] as const) {
     test(`cancels ${operation} before a pending ${site} lookup settles`, async () => {
       const { repository, stateDirectory, environment } = await fixture({
@@ -504,18 +506,31 @@ describe("local normalized scanner findings", () => {
       const runWorkbench = mock(async () => {
         throw new Error("Unexpected workbench call");
       });
-      const dependencies = {
-        environment,
-        signal: controller.signal,
-        sourceRepositories: [{ url: githubUrl }],
-        runWorkbench,
-      };
+      const executable = async (name: "git" | "node") =>
+        (await resolveTrustedExecutable(name, environment, [repository]))!
+          .executable;
+      const directory =
+        site === "workbench-path"
+          ? dirname(await executable("node"))
+          : undefined;
+      const dependencies = directory
+        ? {
+            environment: withPath(environment, [directory], false),
+            signal: controller.signal,
+          }
+        : {
+            environment,
+            signal: controller.signal,
+            sourceRepositories: [{ url: githubUrl }],
+            runWorkbench,
+          };
       const paths = {
         repository,
         state: stateDirectory,
         metadata: join(repository, "HEAD"),
         "snyk-remotes": join(repository, ".git", "remotes"),
         "selected-roots": join(repository, ".git"),
+        "workbench-path": directory!,
         "caller-roots": join(await fs.realpath(process.cwd()), ".git"),
         "plugin-manifest": fileURLToPath(
           new URL(
@@ -526,28 +541,21 @@ describe("local normalized scanner findings", () => {
       };
       const path =
         site === "git-executable"
-          ? await fs.realpath(
-              (await resolveTrustedExecutable("git", environment, [
-                repository,
-              ]))!.executable,
-            )
+          ? await fs.realpath(await executable("git"))
           : paths[site];
+      const snyk = site === "snyk-remotes";
       const prepare = () =>
-        site === "snyk-remotes"
-          ? prepareNormalizedLocalImport(
-              normalizeSnykIssues(
+        prepareNormalizedLocalImport(
+          snyk
+            ? normalizeSnykIssues(
                 snykRestFixture("open-source", {
                   sourceRepositoryUrl: githubUrl,
                 }),
-              ),
-              { repository, ...source, provider: "snyk" },
-              dependencies,
-            )
-          : prepareNormalizedLocalImport(
-              input(),
-              { repository, ...source },
-              dependencies,
-            );
+              )
+            : input(),
+          { repository, ...source, provider: snyk ? "snyk" : source.provider },
+          dependencies,
+        );
       const prepared = operation === "import" ? await prepare() : undefined;
       await expectLookupCancellation(
         method,
@@ -558,45 +566,11 @@ describe("local normalized scanner findings", () => {
           if (operation === "prepare") return prepare();
           return listLocalExternalFindings({ repository }, dependencies);
         },
-        site === "state" ? new Error("Late lookup failure") : undefined,
+        site === "state" || directory
+          ? new Error("Late lookup failure")
+          : undefined,
       );
       expect(runWorkbench).not.toHaveBeenCalled();
-      expect(existsSync(stateDirectory)).toBe(false);
-    });
-  }
-
-  for (const operation of ["read", "import"]) {
-    test(`cancels ${operation} before a pending workbench-path lookup settles`, async () => {
-      const { repository, stateDirectory, environment } = await fixture({
-        remote: githubUrl,
-      });
-      const node = await resolveTrustedExecutable("node", environment, [
-        repository,
-      ]);
-      const directory = dirname(node!.executable);
-      const controller = new AbortController();
-      const dependencies = {
-        environment: withPath(environment, [directory], false),
-        signal: controller.signal,
-      };
-      const prepared =
-        operation === "import"
-          ? await prepareNormalizedLocalImport(
-              input(),
-              { repository, ...source },
-              dependencies,
-            )
-          : undefined;
-      await expectLookupCancellation(
-        "realpath",
-        directory,
-        controller,
-        () =>
-          prepared
-            ? prepared.import()
-            : listLocalExternalFindings({ repository }, dependencies),
-        new Error("Late lookup failure"),
-      );
       expect(existsSync(stateDirectory)).toBe(false);
     });
   }

@@ -968,7 +968,7 @@ export async function prepareLocalImport(
     "local",
     options.provider,
   );
-  for (const [provider, format] of LOCAL_REPORT_FORMATS)
+  for (const { provider, name, format } of LOCAL_REPORT_FORMATS)
     if (
       options.provider !== provider &&
       (current.report?.["format"] === format ||
@@ -977,7 +977,7 @@ export async function prepareLocalImport(
         ))
     )
       throw new CodexSecurityError(
-        `Retained ${LOCAL_ONLY_PROVIDERS[provider]} evidence requires the ${provider} provider.`,
+        `Retained ${name} evidence requires the ${provider} provider.`,
       );
   checkTrivyReportProvider(options.provider, current.report);
   let dependabotSource: string | undefined;
@@ -1015,27 +1015,19 @@ export async function prepareLocalImport(
     );
     if (!remotes?.some((remote) => hostedRepositoryMatches(source, remote)))
       throw new CodexSecurityError(
-        `${LOCAL_ONLY_PROVIDERS[provider]}'s source repository must match a configured Git fetch remote of the selected checkout.`,
+        `${LOCAL_ONLY_PROVIDERS[provider].name}'s source repository must match a configured Git fetch remote of the selected checkout.`,
       );
   };
-  if (options.provider === "tenable") {
-    const source = tenableSourceRepository(
-      current,
-      options.sourceRepositoryUrl,
-      [...readerSources, ...parsedSources],
-    );
-    await requireFetchRemote(source, "tenable");
-    return preparedLocalStorage(current, options, context, dependencies, true, {
-      sourceRepositories: [source],
-    });
-  }
-  if (options.provider === "tenzai") {
-    const source = tenzaiSourceRepository(
-      current,
-      options.sourceRepositoryUrl,
-      [...readerSources, ...parsedSources],
-    );
-    await requireFetchRemote(source, "tenzai");
+  if (options.provider === "tenable" || options.provider === "tenzai") {
+    const sourceRepository =
+      options.provider === "tenable"
+        ? tenableSourceRepository
+        : tenzaiSourceRepository;
+    const source = sourceRepository(current, options.sourceRepositoryUrl, [
+      ...readerSources,
+      ...parsedSources,
+    ]);
+    await requireFetchRemote(source, options.provider);
     return preparedLocalStorage(current, options, context, dependencies, true, {
       sourceRepositories: [source],
     });

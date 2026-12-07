@@ -571,8 +571,9 @@ function checkFindingProvider(
   provider: Provider,
 ): void {
   function checkFormat(format: unknown) {
-    for (const [reader, localFormat] of LOCAL_REPORT_FORMATS)
-      if (format === localFormat) requireCloudReader({ provider: reader });
+    for (const local of LOCAL_REPORT_FORMATS)
+      if (format === local.format)
+        requireCloudReader({ provider: local.provider });
     if (format === guardianSelectionFormat && provider !== "semgrep")
       throw new CodexSecurityError(
         "Use the semgrep provider for Guardian findings.",
