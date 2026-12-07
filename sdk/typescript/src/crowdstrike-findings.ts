@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { CodexSecurityError } from "./errors.js";
 import type {
@@ -11,6 +11,7 @@ import {
   validateExternalEvidence,
 } from "./external-import-contract.js";
 import { isGitHubCloudHost } from "./git-remote.js";
+import { isWithin } from "./trusted-executable.js";
 import {
   array,
   normalizeRecords,
@@ -239,12 +240,22 @@ export async function crowdstrikeCheckout(
   // FCS follows file symlinks and records each file's SHA-256; another version gives stale lines.
   for (const [file, hashes] of files) {
     const path = join(repository, ...file.split("/"));
-    if (!(await stat(path).catch(() => null))?.isFile())
+    const target =
+      cloudPrefix === undefined ? path : await realpath(path).catch(() => null);
+    if (
+      target !== null &&
+      cloudPrefix !== undefined &&
+      !isWithin(repository, target)
+    )
+      throw new CodexSecurityError(
+        `${JSON.stringify(file)} resolves outside the scanned checkout.`,
+      );
+    if (target === null || !(await stat(target).catch(() => null))?.isFile())
       throw new CodexSecurityError(
         `${JSON.stringify(file)} is not in ${JSON.stringify(repository)}. Select the checkout that FCS scanned, and run the FCS CLI from its root.`,
       );
     const hash = createHash("sha256")
-      .update(await readFile(path))
+      .update(await readFile(target))
       .digest("hex");
     if ([...hashes].some((expected) => expected !== hash))
       throw new CodexSecurityError(
