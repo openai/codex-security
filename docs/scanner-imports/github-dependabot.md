@@ -48,7 +48,7 @@ filters. [Dependabot alerts endpoint](https://docs.github.com/en/rest/dependabot
 ### Preview the report
 
 ```sh
-codex-security publish findings "$report" --to local --repository . \
+cs findings import "$report" \
   --provider github --source-key "$source_key" --dry-run --format json
 ```
 
@@ -57,7 +57,7 @@ codex-security publish findings "$report" --to local --repository . \
 Check the alert numbers, packages and manifest paths. The repository must
 match a configured network remote when available. If the checkout has only
 filesystem remotes or no remote, verify the export belongs to it. Then
-[save locally or publish to Cloud and verify the result](README.md#save-or-publish-and-verify).
+[save locally or upload to Cloud and verify the result](README.md#save-or-publish-and-verify).
 
 ## Identity and evidence
 

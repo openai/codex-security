@@ -25,8 +25,8 @@ Codex checks for the executable, runs the scanner in the selected directory, and
 ```sh
 reports=$(mktemp -d)
 trivy fs --scanners vuln --format json --output "$reports/trivy.json" .
-cs publish findings "$reports/trivy.json" --provider trivy --source-key acme/payments/fs \
-  --repository . --trivy-scan-root . --to local --dry-run --format json
+cs findings import "$reports/trivy.json" --provider trivy --source-key acme/payments/fs \
+  --repository . --trivy-scan-root . --dry-run --format json
 ```
 
 > Run Semgrep with `./rules.yml` and import the matches.
@@ -39,7 +39,7 @@ The following commands show what Codex can run for each built-in collector. You 
 
 | What you ask Codex                                                                       | Collector and what happens                                                                                                                                                                                                                                                                              |
 | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| “Import Continuum issues from environment E for this checkout.”                          | `cs import continuum E --format json` requires exactly one Git repository and records it in the report. S3 sources may also be present. Verify scope with `cs publish findings --dry-run`. [Continuum](continuum.md)                                                                                    |
+| “Import Continuum issues from environment E for this checkout.”                          | `cs import continuum E --format json` requires exactly one Git repository and records it in the report. S3 sources may also be present. Verify scope with `cs findings import --dry-run`. [Continuum](continuum.md)                                                                                     |
 | “Import GitHub code-scanning alert 17 from acme/payments.”                               | `cs import github acme/payments --github-alert 17 --format json` uses the signed-in `gh` CLI to fetch the alert and its instance.                                                                                                                                                                       |
 | “Import published repository advisories for acme/payments.”                              | `cs import github-advisories acme/payments --format json` uses `gh` to fetch published advisories. For a global advisory, give its exact GHSA ID and use `--github-advisory-source global --github-advisory ID`.                                                                                        |
 | “Import monitored Snyk Code issues for project P in organization O into this checkout.”  | `cs import snyk P --org O --snyk-product code --source-repository-url https://github.com/acme/payments --format json` uses `SNYK_TOKEN` to page through the Snyk API.                                                                                                                                   |
@@ -87,12 +87,12 @@ and use your connected Cloud repository URL or ID.
 
 ```sh
 cs findings imported --imports --format json
-cs publish findings --import-id IMPORT_ID --to cloud \
+cs findings upload --import-id IMPORT_ID \
   --repository https://github.com/example/project --dry-run --format json
 ```
 
 Review the account, repository, evidence and exclusions. Remove `--dry-run`
-and confirm to publish. You can delete the vendor export after saving it
+and confirm to upload. You can delete the vendor export after saving it
 locally. If a later import changes a selected finding, the old batch stops
 before uploading. Select a current batch and review it again.
 
@@ -116,7 +116,7 @@ flowchart LR
 
 You can confirm the displayed groups together. Codex retains each approved group’s `.selection` and `.reviewId` and calls `group.publish(savedReviewId)`. If a later group is interrupted, it reopens that group and resumes the existing submission. Completed groups keep their receipts. A changed selection or destination requires reviewing the new preview.
 
-To preview an existing report for upload from the terminal, run `cs publish findings FILE --provider PROVIDER --source-key KEY --repository CLOUD_REPO --to cloud --dry-run` with the report's scanner options. Remove `--dry-run` and confirm to publish. For a Codex Security CSV or JSON export of a completed scan, `cs scan import FILE` saves it in scan history. [CLI input choices](README.md#choose-your-input)
+To preview an existing report for upload from the terminal, run `cs findings upload FILE --provider PROVIDER --source-key KEY --repository CLOUD_REPO --dry-run` with the report's scanner options. Remove `--dry-run` and confirm to publish. For a Codex Security CSV or JSON export of a completed scan, `cs scan import FILE` saves it in scan history. [CLI input choices](README.md#choose-your-input)
 
 ## Test each part
 

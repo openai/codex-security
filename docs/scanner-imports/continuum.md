@@ -41,7 +41,7 @@ The command collects all issue pages, issue details, linked findings, and
 It also collects `PATCH` artifacts when Git is the only source. If the environment includes S3 sources,
 use the [selected-finding collector](#collect-a-finding-with-patches) and the
 exact AWS source name to capture patches for the Git repository. Before
-publishing, verify that the issues belong to the recorded repository.
+uploading, verify that the issues belong to the recorded repository.
 
 Use `--aws-profile PROFILE` to select AWS credentials, including a profile
 that assumes a role in the environment's account. Use `--aws-region REGION`
@@ -66,7 +66,7 @@ report without a repository URL, add
 `--source-repository-url URL` with the verified Git URL.
 
 ```sh
-codex-security publish findings "$report" --to local --repository . \
+cs findings import "$report" \
   --provider continuum \
   --source-key "continuum/$ENVIRONMENT_ID/example/project" \
   --dry-run --format json
@@ -77,13 +77,15 @@ remove `--dry-run` and confirm.
 
 <a id="publish-to-your-cloud-inbox"></a>
 
-### Publish to Cloud
+<a id="publish-to-cloud"></a>
+
+### Upload to Cloud
 
 Preview the file and source key using your connected repository URL.
 
 ```sh
 repo=https://github.com/example/project
-codex-security publish findings "$report" --to cloud --repository "$repo" \
+cs findings upload "$report" --repository "$repo" \
   --provider continuum \
   --source-key "continuum/$ENVIRONMENT_ID/example/project" \
   --dry-run --format json
@@ -156,7 +158,7 @@ the AWS status and validation results. [AWS detail fields](https://docs.aws.amaz
 
 Use these AWS CLI exports when you want finding records identified by their
 finding ARN. Pass the saved report to the same
-[preview and publish commands](#preview-and-import) with the verified
+[preview and upload commands](#preview-and-import) with the verified
 `--source-repository-url URL`.
 
 Use detail exports to keep locations, mitigation, and validation evidence.
@@ -178,7 +180,7 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/continuum.XXXXXX") &&
 ```
 
 **Selected findings.** Fetch one detail response per finding ID. Verify each
-belongs to the same environment and Git repository. To publish them together,
+belongs to the same environment and Git repository. To upload them together,
 combine the saved objects into a JSON array with `jq`.
 
 ```sh
@@ -245,10 +247,10 @@ linked by that finding. If AWS merged the finding into another issue, both
 the collector and the saved import use the destination issue. When a finding
 lists different issue IDs, each collected patch records the destination
 `issueArn`. Import excludes the finding if a patch has a different ARN or
-lacks one in such a capture. Publishing a locally stored finding to Cloud
-applies the same check. For normalized SDK input, a fresh Cloud publication
+lacks one in such a capture. Uploading a locally stored finding to Cloud
+applies the same check. For normalized SDK input, a fresh Cloud upload
 rejects the selection if a retained patch fails this check. Recollect the
-finding using the command above before publishing. An interrupted normalized
+finding using the command above before uploading. An interrupted normalized
 submission keeps its previously approved bytes when resumed.
 
 When AWS supplies `perFindingResults`, the collector looks for
@@ -268,15 +270,15 @@ verdict and evidence for the group, [export the issue](#export-issues-for-one-re
 Without a per-finding breakdown, the collector can retain the issue artifact
 when the selected finding is the issue’s sole contributor. Its verdict describes
 the AWS issue. Historical issue evidence may include content from other findings
-that previously shared it. Review the evidence before publishing.
+that previously shared it. Review the evidence before uploading.
 The capture records the issue ARN, issue ID and `findingIds` in
 `validationIssue` so a saved import can verify the association. The imported
 record keeps this identity in `evidence.source_data.validation_issue`. If no
 artifacts match, the collector saves the native finding detail. If an AWS read
 fails, retry the export before import.
 
-Publish this report with `publish findings --provider continuum` and the verified
-`--source-repository-url`. The record is identified by the finding ARN.
+To upload this report, use the [Cloud preview command](#upload-to-cloud)
+with the verified `--source-repository-url`. The record is identified by the finding ARN.
 
 Attack-path scoring reads the imported validation artifacts from
 `evidence.source_data.evidence_artifacts`. Matching patches are in

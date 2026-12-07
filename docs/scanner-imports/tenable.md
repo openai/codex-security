@@ -37,8 +37,8 @@ Pass additional finding chunks after `--findings`. To retain file locations, add
 Use the [installed CLI](../../README.md#quick-start) to preview the selection for the local checkout. Choose a stable tenant alias and keep it with the asset UUID in `--source-key` on repeat imports.
 
 ```sh
-codex-security publish findings "$reports/selection.json" --provider tenable \
-  --to local --repository "$checkout" --source-repository-url "$repository_url" \
+cs findings import "$reports/selection.json" --provider tenable \
+  --repository "$checkout" --source-repository-url "$repository_url" \
   --source-key "TENANT_ALIAS/$asset_id" --dry-run --format json
 ```
 
@@ -48,7 +48,7 @@ repository mapped to the Tenable asset. For a reported code location, check
 The original state and optional solution are in `evidence.source_data.finding`.
 
 Remove `--dry-run` and confirm to save. Run
-`codex-security findings imported "$checkout" --format json` to read back
+`cs findings imported "$checkout" --format json` to read back
 the exact Tenable finding ID and its initial `not_assessed` Codex assessment.
 Reusing the source key updates changed evidence and preserves the version of
 an identical finding.
@@ -59,8 +59,8 @@ Use the same asset, verified clone URL and source key. Cloud checks that the
 asset's repository matches the connected destination.
 
 ```sh
-codex-security publish findings "$reports/selection.json" --provider tenable \
-  --to cloud --repository "$repository_url" --source-repository-url "$repository_url" \
+cs findings upload "$reports/selection.json" --provider tenable \
+  --repository "$repository_url" --source-repository-url "$repository_url" \
   --source-key "TENANT_ALIAS/$asset_id" --dry-run --format json
 ```
 

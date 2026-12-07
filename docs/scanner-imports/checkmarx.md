@@ -13,7 +13,7 @@ Reuse it for later exports from that stream.
 
 ```sh
 report=/private/path/checkmarx-results.json
-codex-security publish findings "$report" --to local --repository . \
+cs findings import "$report" \
   --provider checkmarx --source-repository-url https://github.com/example/project \
   --source-key checkmarx-one/example-tenant/example-project/main/sast \
   --dry-run --format json
@@ -23,7 +23,7 @@ For CxSAST, use the XML path and a key such as `cxsast/example-instance/example-
 Check `report.scanId`, the SAST findings and any exclusions. If the preview
 contains both findings and exclusions, a confirmed local import saves the
 accepted findings and exits with status 1. Use the same file for confirmation
-and retries. [Save or publish and verify](README.md#save-or-publish-and-verify).
+and retries. [Save or upload and verify](README.md#save-or-publish-and-verify).
 
 ## Collect an existing scan with Codex
 

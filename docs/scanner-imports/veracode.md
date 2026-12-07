@@ -28,7 +28,7 @@ region, application and scan context. The URL must match a comparable local
 remote when available, or the selected Cloud repository.
 
 ```sh
-codex-security publish findings "$report" --to local --repository . \
+cs findings import "$report" \
   --provider veracode --source-repository-url https://github.com/example/project \
   --source-key veracode/region/application-guid/static \
   --dry-run --format json
@@ -37,7 +37,7 @@ codex-security publish findings "$report" --to local --repository . \
 In each finding's `evidence.source_data`, check `applicationUrl` and the
 native `row.issue_id`. Review any excluded flaws. Reuse this key for exports
 from the same application and context.
-[Save locally or publish to Cloud and verify the result](README.md#save-or-publish-and-verify).
+[Save locally or upload to Cloud and verify the result](README.md#save-or-publish-and-verify).
 
 ## Identity and evidence
 

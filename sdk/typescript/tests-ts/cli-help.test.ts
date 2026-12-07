@@ -478,10 +478,11 @@ describe("CLI help", () => {
 
   test("links both file import routes", async () => {
     const menu = (await help(["import", "--help"])).replace(/\s+/gu, " ");
-    expect(menu).toContain("publish findings --help");
+    expect(menu).toContain("findings import --help");
+    expect(menu).toContain("findings upload --help");
     expect(menu).toContain("scan import --help");
     expect(menu).toContain("publish-findings skill");
-    expect(menu).toContain("publish a stored import");
+    expect(menu).toContain("upload a stored import");
   });
 
   test("exposes the scan and its import child in both manifests", async () => {
@@ -508,6 +509,8 @@ describe("CLI help", () => {
         "publish findings",
         ["--provider", "--source-key", "--repository", "--to", "--dry-run"],
       ],
+      ["findings import", ["--provider", "--source-key", "--dry-run"]],
+      ["findings upload", ["--import-id", "--repository", "--dry-run"]],
       ["publish scan", ["--dry-run"]],
     ] as const) {
       const example = manifest.commands

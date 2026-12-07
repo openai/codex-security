@@ -12,15 +12,15 @@ the local workbench in a later session using their stored IDs and versions.
 
 | Starting point                 | Command                                                                                                                                                                |
 | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Saved vendor report            | `codex-security publish findings FILE --provider PROVIDER --source-key KEY --repository . --to local --dry-run` previews the evidence. Remove `--dry-run` to save it.  |
-| Saved workbench import         | From the original checkout, run `cs findings imported --imports`, then `cs publish findings --import-id ID --to cloud --repository REPO --dry-run`.                    |
+| Saved vendor report            | `codex-security findings import FILE --provider PROVIDER --source-key KEY --repository . --dry-run` previews the evidence. Remove `--dry-run` to save it.              |
+| Saved workbench import         | From the original checkout, run `cs findings imported --imports`, then `cs findings upload --import-id ID --repository REPO --dry-run`.                                |
 | Codex Security findings export | `codex-security scan import FILE` saves findings from a .csv or .json file as a completed scan. Use `--input-format` for other filenames and `--json` for JSON output. |
 | Live provider                  | `codex-security import --help` lists the Continuum, GitHub, Semgrep, Snyk and Sonar collectors. The Sonar collector can also replay its saved capture.                 |
 
 ## Choose your scanner
 
 The `--provider` value selects the reader for a saved report. To see which
-readers your installed CLI supports, run `codex-security publish findings --help`.
+readers your installed CLI supports, run `codex-security findings import --help`.
 The guides cover local and Cloud imports unless a row limits its scope.
 
 | Guide                                                       | `--provider`  | Supported input                                                                 |
@@ -55,8 +55,8 @@ template, as in `mktemp -d "${TMPDIR:-/tmp}/report.XXXXXX"`. This works on
 both macOS and Linux. In CI, redirect stdout and stderr to private files.
 
 **In the terminal**, follow your scanner's guide. Run examples that use
-`--repository .` from the checkout root. For a saved report, `publish findings`
-with `--to local --dry-run` works offline without a Cloud login or model call.
+`--repository .` from the checkout root. For a saved report, `findings import`
+with `--dry-run` works offline without a Cloud login or model call.
 Add `--format json` to see every finding and exclusion.
 For repeat local file imports, reuse the preview's exact `repository` and
 `source.source_key` to update matching findings.
@@ -73,15 +73,14 @@ Check for missing, duplicate or unexpected occurrences. For OpenGrep, check
 
 ## Save or publish and verify
 
-These steps cover `publish findings FILE`. For `import sonar`, [use the capture
+These steps cover `findings import` and `findings upload`. For `import sonar`, [use the capture
 from the preview for your destination](sonar.md#import-and-verify).
 
 **Save locally.** Remove `--dry-run` and confirm. In automation, use `--yes`
 after reviewing the preview.
 
 **Send to Cloud.** Keep the file, provider,
-source key, and scanner options from your local preview. Change the destination
-to `--to cloud`, and pass the connected repository URL or Cloud ID to
+source key, and scanner options from your local preview. Run `cs findings upload` and pass the connected repository URL or Cloud ID to
 `--repository`. Preview again with `--dry-run --format json`. [Cloud setup](../../sdk/typescript/docs/cli.md#preview-and-publish)
 
 Check the account, endpoint, repository, selected findings, and exclusions.
@@ -115,7 +114,7 @@ If the repository publisher requires a reported severity, the preview excludes
 findings whose severity the scanner left unknown. You can keep those findings
 in a local import or a private inbox when available.
 
-If `publish findings` stops and returns `savedSubmission`, [resume from that checkpoint](schema-guide.md#retry-a-cloud-submission).
+If `findings upload` stops and returns `savedSubmission`, [resume from that checkpoint](schema-guide.md#retry-a-cloud-submission).
 
 ## Troubleshoot Semgrep and Snyk collection
 

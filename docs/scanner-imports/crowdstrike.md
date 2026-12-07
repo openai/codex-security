@@ -42,7 +42,7 @@ A report of a `git::https://` URL names its repository. The import records that 
 The project does not need to be a Git checkout.
 
 ```sh
-codex-security publish findings "$report" --provider crowdstrike --to local \
+cs findings import "$report" --provider crowdstrike \
   --repository /path/to/project --source-key example/project/main \
   --dry-run --format json
 ```
@@ -51,9 +51,11 @@ Every detection's file must exist in `--repository` with the content that FCS sc
 
 Add `--source-repository-url https://github.com/example/project` to record the repository of a local scan. With a repository URL, findings get typed `iac` or `secret` details. If you pass the URL and `--repository` is a Git checkout, the URL must match one of its fetch remotes. Without a URL, each finding has a title, severity, description and location, and `evidence.source_data` keeps the native FCS rule and detection.
 
-Remove `--dry-run` and confirm to save. Run `codex-security findings imported /path/to/project --format json` to read back the findings and their initial `not_assessed` Codex assessment. To check a finding against the code, see [Work with imported findings](README.md#work-with-imported-findings).
+Remove `--dry-run` and confirm to save. Run `cs findings imported /path/to/project --format json` to read back the findings and their initial `not_assessed` Codex assessment. To check a finding against the code, see [Work with imported findings](README.md#work-with-imported-findings).
 
-## Publish to Cloud
+<a id="publish-to-cloud"></a>
+
+## Upload to Cloud
 
 Keep the absolute path to the saved JSON report in `report`. Run from the
 directory where you ran FCS. For a remote scan, use the matching
@@ -62,7 +64,7 @@ Set `repository_url` to the connected repository’s verified HTTPS clone URL.
 
 ```sh
 repository_url=https://github.com/example/project
-codex-security publish findings "$report" --to cloud --provider crowdstrike \
+cs findings upload "$report" --provider crowdstrike \
   --repository "$repository_url" --source-repository-url "$repository_url" \
   --source-key example/project/main --dry-run --format json
 ```
@@ -71,7 +73,7 @@ The preview checks the Git fetch remote and the file hashes recorded by FCS.
 For `main.tf` scanned from `infra`, Cloud uses `infra/main.tf` for the location
 and finding ID. With the same source key, scanning from the root gives that
 detection the same ID. Sibling directories have distinct IDs. Local findings
-and retained FCS evidence keep the scanned path. [Publish and verify the reviewed selection](README.md#save-or-publish-and-verify).
+and retained FCS evidence keep the scanned path. [Upload and verify the reviewed selection](README.md#save-or-publish-and-verify).
 
 ## Read the evidence
 

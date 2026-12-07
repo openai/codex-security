@@ -66,14 +66,14 @@ Keep `--list-all` to fetch every page. Omit `--field-mask` to keep every field.
 **Preview the report.**
 
 ```sh
-codex-security publish findings "$report" --to local --repository . \
+cs findings import "$report" \
   --provider endor --source-key "$source_key" --dry-run --format json
 ```
 
 Check the repository, source key, findings and exclusions. For selected UUIDs,
 verify that `findings[].source_finding_id` lists each requested UUID once and
 no others, and that `excluded` is empty. If the preview matches,
-[save locally or publish to Cloud and verify the result](README.md#save-or-publish-and-verify).
+[save locally or upload to Cloud and verify the result](README.md#save-or-publish-and-verify).
 New findings start as `not_assessed`. Upgrade recommendations, reachability
 and dismissals come from Endor.
 

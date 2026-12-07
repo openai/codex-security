@@ -3113,7 +3113,7 @@ export async function main(
   findingFeedback.command("imported", {
     description: "List imported vendor evidence for a local repository.",
     examples: [{ args: { repository: "." } }],
-    hint: "Use --imports to find a saved import ID for publish findings --import-id. Omit --imports to see the latest findings.",
+    hint: "Use --imports to find a saved import ID for findings upload --import-id. Omit --imports to see the latest findings.",
     args: z.object({
       repository: z
         .string()
@@ -4289,65 +4289,106 @@ export async function main(
       });
     },
   });
-  publication
-    .command("findings", {
-      description:
-        "Import a scanner file locally or to Cloud, or publish a saved workbench import to Cloud.",
+  // Each verb fixes its destination. Only the original spelling accepts --to.
+  for (const verb of ["import", "upload", "findings"] as const) {
+    const legacy = verb === "findings";
+    const local = verb === "import";
+    const group: Cli.Cli = legacy ? publication : findingFeedback;
+    const destination = legacy ? { to: true as const } : {};
+    const exampleRepository = local
+      ? "."
+      : "https://github.com/example/project";
+    group.command(verb, {
+      description: local
+        ? "Save scanner evidence in the local workbench without contacting Cloud."
+        : legacy
+          ? "Use findings import for local reports or findings upload for Cloud."
+          : "Upload a scanner report or a saved import to Cloud.",
       usage: [
         {
-          args: { file: true },
+          args: { file: true as const },
           options: {
-            to: true,
-            repository: true,
-            provider: true,
-            sourceKey: true,
+            ...destination,
+            ...(!local && { repository: true as const }),
+            provider: true as const,
+            sourceKey: true as const,
           },
           suffix: "[options]",
         },
-        {
-          options: { importId: true, to: true, repository: true },
-          suffix: "[options]",
-        },
+        ...(!local
+          ? [
+              {
+                options: {
+                  importId: true as const,
+                  ...destination,
+                  repository: true as const,
+                },
+                suffix: "[options]",
+              },
+            ]
+          : []),
       ],
       examples: [
         {
           args: { file: "selected-wiz.json" },
           options: {
-            to: "local",
-            repository: "./project",
+            ...(legacy && { to: "cloud" as const }),
+            repository: exampleRepository,
             provider: "wiz",
             sourceKey: "tenant/vulnerability-finding",
             dryRun: true,
           },
         },
-        {
-          options: {
-            importId: "IMPORT_ID",
-            to: "cloud",
-            repository: "https://github.com/example/project",
-            dryRun: true,
-          },
-        },
+        ...(!local
+          ? [
+              {
+                options: {
+                  importId: "IMPORT_ID",
+                  ...(legacy && { to: "cloud" as const }),
+                  repository: exampleRepository,
+                  dryRun: true,
+                },
+              },
+            ]
+          : []),
       ],
-      hint: "Choose your scanner with --provider. Reuse --source-key for later imports from the same source. From the original checkout, use findings imported --imports to find an import ID. Pass --import-id instead of the file, --provider, --source-key and reader options to publish those saved versions to Cloud. See the scanner import guide for supported formats, repository setup, and export examples: https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md. Gzip files are supported. Use --to local to save unassessed findings without a Cloud login. Use --full-output with --format json or --format jsonl.",
+      hint:
+        (local
+          ? "Preview with --dry-run. Save the import ID to upload the same versions later with findings upload --import-id ID."
+          : "Use a file or pass --import-id from the original checkout. Preview the account, repository, visibility and exclusions with --dry-run before confirming.") +
+        " Reuse --source-key for the same scanner source. Gzip files are supported. See https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md.",
       destructive: true,
       args: z.object({
         file: z
           .string()
           .optional()
-          .describe("Saved scanner report. Omit when using --import-id."),
+          .describe(
+            local
+              ? "Saved scanner report."
+              : "Saved scanner report. Omit when using --import-id.",
+          ),
       }),
       options: z
         .object({
-          to: z
-            .enum(["cloud", "local"])
-            .describe("Import destination (required)."),
-          repository: optionValue("--repository").describe(
-            "Local repository path for --to local; authorized repository ID or URL for --to cloud.",
-          ),
-          importId: optionalValue("--import-id").describe(
-            "Publish a saved batch from the current checkout with --to cloud. Requires the original finding versions.",
-          ),
+          ...(legacy && {
+            to: z
+              .enum(["cloud", "local"])
+              .describe("Import destination (required)."),
+          }),
+          repository: local
+            ? optionValue("--repository")
+                .default(".")
+                .describe("Local checkout path.")
+            : optionValue("--repository").describe(
+                legacy
+                  ? "Local path for --to local or connected repository ID or URL for --to cloud."
+                  : "Connected Cloud repository ID or URL.",
+              ),
+          ...(!local && {
+            importId: optionalValue("--import-id").describe(
+              "Upload a saved batch from the current checkout. Requires the original finding versions.",
+            ),
+          }),
           provider: z
             .enum(EXTERNAL_FINDINGS_READERS)
             .optional()
@@ -4388,7 +4429,19 @@ export async function main(
           when: () => true,
         }),
       output: z.record(z.string(), z.unknown()).optional(),
-      async run({ args, options, format, formatExplicit, error: incurError }) {
+      async run({
+        args,
+        options: input,
+        format,
+        formatExplicit,
+        error: incurError,
+      }) {
+        const options = {
+          ...input,
+          importId:
+            typeof input.importId === "string" ? input.importId : undefined,
+          to: legacy ? input.to : local ? "local" : "cloud",
+        };
         return await withTerminalErrorsHandled(errorOutput, async () => {
           const writeDiagnostic = (message: string): void =>
             notify(() => errorOutput.write(message));
@@ -4442,7 +4495,9 @@ export async function main(
               count === 1 ? "this finding" : `these ${count} findings`;
             let action = local
               ? `Store ${findings} locally`
-              : `Publish ${findings}`;
+              : legacy
+                ? `Publish ${findings}`
+                : `Upload ${findings} to Cloud`;
             const excluded = preview.excluded.length;
             if (excluded)
               action += ` and skip ${formatItemCount(excluded, "excluded record")}`;
@@ -4622,7 +4677,7 @@ export async function main(
                 const summary =
                   disposition === "empty"
                     ? "The report contains no findings. Nothing was stored.\n"
-                    : `Local import complete.\n${result.importId ? `Import ID: ${diagnosticValue(result.importId)}\n` : ""}Created: ${result.counts.created}  Updated: ${result.counts.updated}  Unchanged: ${result.counts.unchanged}  Excluded: ${result.excluded.length}\nImported evidence remains not assessed by Codex.\n${importedFindingsCommand(preview.repository)}\n`;
+                    : `Local import complete.\nLocation: Local only\nRepository: ${diagnosticValue(preview.repository)}\nSource: ${preview.source.provider} / ${diagnosticValue(preview.source.source_key)}\n${result.importId ? `Import ID: ${diagnosticValue(result.importId)}\n` : ""}Created: ${result.counts.created}  Updated: ${result.counts.updated}  Unchanged: ${result.counts.unchanged}  Excluded: ${result.excluded.length}\nImported evidence remains not assessed by Codex.\n${importedFindingsCommand(preview.repository)}\n${result.importId ? `From this checkout, preview an upload: cs findings upload --import-id ${quoteCliPath(result.importId)} --repository REPO --dry-run\n` : ""}`;
                 if (humanSummary) renderedOutput = summary;
                 else if (!structured) writeDiagnostic(summary);
                 return { ...result };
@@ -4643,7 +4698,7 @@ export async function main(
             const showPreview = () => {
               showScannerReport(preview);
               writeDiagnostic(
-                `Cloud API: ${diagnosticValue(preview.cloudApiUrl)}\nAccount: ${diagnosticValue(preview.accountId)}\nDestination: ${diagnosticValue(preview.destination.url)} (${diagnosticValue(preview.destination.id)})\n${preview.privateImport ? `Visibility: Private inbox\nReport: ${preview.privateImport.format} (${preview.privateImport.bytes} bytes)\nReport SHA-256: ${preview.privateImport.sha256}${preview.privateImport.retryOfJobId ? `\nPrior private job: ${diagnosticValue(preview.privateImport.retryOfJobId)}` : ""}` : `Environment: ${[...new Set(preview.requests.map((request) => request.repository.environment_id))].map(diagnosticValue).join(", ")}`}\nSource: ${preview.source.provider} / ${diagnosticValue(preview.source.source_key)}\nRead: ${preview.read}  Ready: ${preview.findings.length}  Excluded: ${preview.excluded.length}${preview.resumed ? "\nResuming the saved submission." : ""}\n`,
+                `Cloud API: ${diagnosticValue(preview.cloudApiUrl)}\nAccount: ${diagnosticValue(preview.accountId)}\nDestination: ${diagnosticValue(preview.destination.url)} (${diagnosticValue(preview.destination.id)})\n${preview.privateImport ? `Visibility: Private inbox\nReport: ${preview.privateImport.format} (${preview.privateImport.bytes} bytes)\nReport SHA-256: ${preview.privateImport.sha256}${preview.privateImport.retryOfJobId ? `\nPrior private job: ${diagnosticValue(preview.privateImport.retryOfJobId)}` : ""}` : `Visibility: Connected repository\nEnvironment: ${[...new Set(preview.requests.map((request) => request.repository.environment_id))].map(diagnosticValue).join(", ")}`}\nSource: ${preview.source.provider} / ${diagnosticValue(preview.source.source_key)}\nRead: ${preview.read}  Ready: ${preview.findings.length}  Excluded: ${preview.excluded.length}${preview.resumed ? "\nResuming the saved submission." : ""}\n`,
               );
               if (preview.privateImport?.sourceCheckpoint)
                 writeDiagnostic(
@@ -4693,7 +4748,7 @@ export async function main(
               return { ...preview, importId, dryRun: true };
             }
             if (!(await confirmImport(preview, showPreview))) {
-              if (humanSummary) renderedOutput = "No findings published.\n";
+              if (humanSummary) renderedOutput = "No findings uploaded.\n";
               return { published: false, preview };
             }
             const result = await prepared.publish();
@@ -4770,59 +4825,60 @@ export async function main(
           }
         });
       },
-    })
-    .command("check", {
-      description:
-        "Check saved scan history and Linear access without creating issues.",
-      examples: [
-        {
-          args: { scanDir: "../scan-results" },
-          options: { linearTeam: "TEAM_ID" },
-        },
-      ],
-      hint: "Use publish scan --dry-run to preview a publication offline.",
-      args: z.object({
-        scanDir: z.string().describe("Completed scan directory."),
-      }),
-      options: PUBLICATION_DESTINATION_OPTIONS,
-      output: z.record(z.string(), z.unknown()).optional(),
-      async run({ args, options }) {
-        return await withTerminalErrorsHandled(errorOutput, async () => {
-          const controller = new AbortController();
-          const removeSignals = listenForAbort(dependencies, controller);
-          try {
-            const input = resolveInputPath(
-              args.scanDir,
-              dependencies.currentDirectory(),
-            );
-            const destination = publicationDestination(
-              options,
-              dependencies.environment,
-            );
-            const directory = await resolveParentTraversal(input, {
-              allowMissing: true,
-            });
-            const result = await (
-              dependencies.checkScanPublication ?? checkScanPublication
-            )(directory, { ...destination, signal: controller.signal });
-            controller.signal.throwIfAborted();
-            return { ...result };
-          } catch (error) {
-            reportPublicationError(error, controller.signal.reason);
-            throw error;
-          } finally {
-            removeSignals();
-          }
-        });
-      },
     });
+  }
+  publication.command("check", {
+    description:
+      "Check saved scan history and Linear access without creating issues.",
+    examples: [
+      {
+        args: { scanDir: "../scan-results" },
+        options: { linearTeam: "TEAM_ID" },
+      },
+    ],
+    hint: "Use publish scan --dry-run to preview a publication offline.",
+    args: z.object({
+      scanDir: z.string().describe("Completed scan directory."),
+    }),
+    options: PUBLICATION_DESTINATION_OPTIONS,
+    output: z.record(z.string(), z.unknown()).optional(),
+    async run({ args, options }) {
+      return await withTerminalErrorsHandled(errorOutput, async () => {
+        const controller = new AbortController();
+        const removeSignals = listenForAbort(dependencies, controller);
+        try {
+          const input = resolveInputPath(
+            args.scanDir,
+            dependencies.currentDirectory(),
+          );
+          const destination = publicationDestination(
+            options,
+            dependencies.environment,
+          );
+          const directory = await resolveParentTraversal(input, {
+            allowMissing: true,
+          });
+          const result = await (
+            dependencies.checkScanPublication ?? checkScanPublication
+          )(directory, { ...destination, signal: controller.signal });
+          controller.signal.throwIfAborted();
+          return { ...result };
+        } catch (error) {
+          reportPublicationError(error, controller.signal.reason);
+          throw error;
+        } finally {
+          removeSignals();
+        }
+      });
+    },
+  });
   const imports = Cli.create("import", {
     description:
       "Collect findings from Continuum, GitHub, Semgrep, Snyk or Sonar.",
   }).command("github", {
     examples: [{ args: { repository: "owner/repo" } }],
     description: "Read GitHub code scanning alerts without changing GitHub.",
-    hint: "Save complete --format json output for publish findings --provider github. This command reads code-scanning alerts; Dependabot and secret-scanning alerts are not supported. To save CSV or JSON findings as a local scan, use codex-security scan import --help.",
+    hint: "Save complete --format json output for findings import --provider github. This command reads code-scanning alerts; Dependabot and secret-scanning alerts are not supported. To save CSV or JSON findings as a local scan, use codex-security scan import --help.",
     destructive: false,
     args: z.object({
       repository: z
@@ -4964,7 +5020,7 @@ export async function main(
       ],
       description:
         "Read all AWS Continuum issues or collect one finding with its matching validation evidence and patches.",
-      hint: "Requires AWS CLI v2.38.5 or later installed outside the checkout. Bulk collection requires exactly one Git repository and allows S3 sources. For one finding, pass --finding-id and --source-root. The CLI checks for one Git repository and no S3 sources when --repository-name is omitted. Save --format json output for publish findings --provider continuum.",
+      hint: "Requires AWS CLI v2.38.5 or later installed outside the checkout. Bulk collection requires exactly one Git repository and allows S3 sources. For one finding, pass --finding-id and --source-root. The CLI checks for one Git repository and no S3 sources when --repository-name is omitted. Save --format json output for findings import --provider continuum.",
       destructive: false,
       args: z.object({ environmentId: continuumEnvironmentId }),
       options: z
@@ -5125,7 +5181,7 @@ export async function main(
           },
         },
       ],
-      hint: "Requires SNYK_TOKEN. Save the complete --format json output. Use publish findings --provider snyk with --to local or --to cloud.",
+      hint: "Requires SNYK_TOKEN. Save the complete --format json output. Use findings import or findings upload with --provider snyk.",
       destructive: false,
       args: z.object({
         project: z.string().min(1).describe("Snyk project ID."),
@@ -5201,7 +5257,7 @@ export async function main(
           },
         },
       ],
-      hint: "Requires SEMGREP_APP_TOKEN with Web API access. Import the saved --format json output with publish findings --provider semgrep and --to local or --to cloud. Selected Guardian MCP captures also support both destinations.",
+      hint: "Requires SEMGREP_APP_TOKEN with Web API access. Import the saved --format json output with findings import or findings upload and --provider semgrep. Selected Guardian MCP captures also support both destinations.",
       destructive: false,
       args: z.object({
         project: z

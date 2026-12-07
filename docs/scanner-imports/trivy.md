@@ -12,11 +12,11 @@ Set `--trivy-scan-root` to the directory Trivy scanned, relative to the checkout
 Use `.` for the whole checkout or, for example, `apps/web` for a subtree.
 
 ```sh
-codex-security publish findings /private/path/trivy.json --to local --repository /path/to/checkout \
+cs findings import /private/path/trivy.json --repository /path/to/checkout \
   --provider trivy --trivy-scan-root . --source-key example/project/main --dry-run --format json
 ```
 
-Check the repository, manifest paths, versions and exclusions in the preview. Keep the same source key across scans of the same project and branch. Cloud requires a deployment that accepts the `trivy` provider. [Save or publish and verify](README.md#save-or-publish-and-verify).
+Check the repository, manifest paths, versions and exclusions in the preview. Keep the same source key across scans of the same project and branch. Cloud requires a deployment that accepts the `trivy` provider. [Save or upload and verify](README.md#save-or-publish-and-verify).
 
 ## Match the report to its checkout
 

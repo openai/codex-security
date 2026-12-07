@@ -31,6 +31,7 @@ async function fixture(
       environment,
     });
     expect(code, cli.stderr.text()).toBe(exit);
+    if (exit !== 0 && !cli.stdout.text()) return { error: cli.stderr.text() };
     return JSON.parse(cli.stdout.text());
   }
   const save = () =>
@@ -153,6 +154,70 @@ test("the CLI cannot mix an import ID with a file, reader options or a local des
       2,
     ),
   ).toMatchObject({ error: expect.stringContaining("--import-id") });
+  expect(cloud.state.catalogReads).toBe(0);
+  expect(cloud.posts).toHaveLength(0);
+});
+
+test("findings import stays offline and upload accepts either the report or its saved batch", async () => {
+  await using local = await localFindingsFixture({ remote });
+  const { cloud, run, saved } = await fixture(local);
+  const file = [
+    cloud.file,
+    "--provider",
+    "tenzai",
+    "--source-key",
+    sourceKey,
+    "--source-repository-url",
+    remote,
+  ];
+  const save = ["findings", "import", ...file];
+  expect(await run([...save, "--dry-run"])).toMatchObject({
+    dryRun: true,
+    repository: local.repository,
+  });
+  const batch = await run([...save, "--yes"]);
+  expect(batch.importId).toEqual(expect.any(String));
+  expect(batch.importId).not.toEqual(saved.importId);
+  expect(cloud.state.catalogReads).toBe(0);
+  const upload = ["findings", "upload", "--repository", "repo-example"];
+  const preview = await run([...upload, ...file, "--dry-run"]);
+  expect(preview.dryRun).toBe(true);
+  await rm(cloud.file);
+  const selected = [...upload, "--import-id", batch.importId];
+  expect((await run([...selected, "--dry-run"])).findings).toEqual(
+    preview.findings,
+  );
+  expect(cloud.posts).toHaveLength(0);
+  expect(await run([...selected, "--yes"])).toMatchObject({
+    status: "complete",
+    verified: 1,
+    importId: batch.importId,
+  });
+  expect(cloud.posts).toHaveLength(1);
+});
+
+test("a destination flag cannot change a findings verb", async () => {
+  await using local = await localFindingsFixture({ remote });
+  const { cloud, run, saved } = await fixture(local);
+  for (const [verb, destination] of [
+    ["import", "cloud"],
+    ["upload", "local"],
+  ] as const) {
+    await run(
+      [
+        "findings",
+        verb,
+        "--to",
+        destination,
+        "--repository",
+        "repo-example",
+        "--import-id",
+        saved.importId,
+        "--yes",
+      ],
+      2,
+    );
+  }
   expect(cloud.state.catalogReads).toBe(0);
   expect(cloud.posts).toHaveLength(0);
 });

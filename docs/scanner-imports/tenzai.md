@@ -32,14 +32,14 @@ URL. For a local import, it must match a Git fetch remote of the checkout.
 The native export does not independently identify that repository.
 
 ```sh
-codex-security publish findings "$report_dir/tenzai-findings.json" \
-  --provider tenzai --to local --repository . \
+cs findings import "$report_dir/tenzai-findings.json" \
+  --provider tenzai \
   --source-repository-url "$SOURCE_REPOSITORY_URL" \
   --source-key "$TENZAI_APP_ID/$TENZAI_TEST_ID" --dry-run --format json
 ```
 
 Review the repository, source key, findings and exclusions. Remove `--dry-run`
-to save, then run `codex-security findings imported . --format json` to read
+to save, then run `cs findings imported . --format json` to read
 back the stored evidence. No Tenzai credentials are needed to import a saved
 file. See the [synthetic export](../../examples/tenzai/findings.json) for an
 example of the accepted JSON.
@@ -51,8 +51,8 @@ must refer to that repository. Review the native evidence, including runtime
 details and reproduction steps, before uploading it.
 
 ```sh
-codex-security publish findings "$report_dir/tenzai-findings.json" \
-  --provider tenzai --to cloud --repository "$SOURCE_REPOSITORY_URL" \
+cs findings upload "$report_dir/tenzai-findings.json" \
+  --provider tenzai --repository "$SOURCE_REPOSITORY_URL" \
   --source-repository-url "$SOURCE_REPOSITORY_URL" \
   --source-key "$TENZAI_APP_ID/$TENZAI_TEST_ID" --dry-run --format json
 ```
