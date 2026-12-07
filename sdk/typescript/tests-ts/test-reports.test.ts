@@ -204,6 +204,21 @@ describe("JUnit inventory comparison", () => {
     }
   });
 
+  test("distinguishes Bun TODO results from skipped tests", () => {
+    const todo = report("base", [
+      testcase("partial", '<skipped message="TODO"/>', "0"),
+    ]);
+    const skipped = report("part", [testcase("partial", "<skipped/>", "0")]);
+
+    expect(compare(todo, todo).summary).toContain("| base | 1 | 1 | 1.25 |");
+    const result = compare(todo, skipped);
+    expect(result.status).toBe(1);
+    expect(result.errors).toEqual([
+      "Missing (1): tests-ts/example.test.ts > example > partial > todo > assertions=0",
+      "Extra (1): tests-ts/example.test.ts > example > partial > skipped > assertions=0",
+    ]);
+  });
+
   test("distinguishes absent assertions from an explicit zero", () => {
     const result = compare(
       report("base", [testcase("case", "", "0")]),

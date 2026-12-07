@@ -119,6 +119,23 @@ function fixture(repo) {
   };
 }
 
+test("an incomplete job page stops polling and leaves the progress comment intact", async () => {
+  const f = fixture();
+  f.setRun(1, "node-release");
+  await f.update(1);
+  const previous = f.body();
+  const writes = f.writes.length;
+  f.responses[jobsPath(1)] = { total_count: 2, jobs: [job("verify")] };
+  f.responses[jobsPath(1, 2)] = { total_count: 2, jobs: [] };
+
+  await assert.rejects(
+    () => f.update(1),
+    /Incomplete GitHub job listing for run 1/,
+  );
+  assert.equal(f.body(), previous);
+  assert.equal(f.writes.length, writes);
+});
+
 test("ignores CI with no associated merged version bump on main", async () => {
   const f = fixture();
   f.responses[pullsPath(sha)] = [
