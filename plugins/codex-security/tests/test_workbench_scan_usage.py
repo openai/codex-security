@@ -2620,6 +2620,19 @@ def test_lower_counter_after_new_turn_or_reconnect(scan_usage, tmp_path, kind, p
     assert usage.warnings == {"token_counter_regressed"}
 
 
+def test_restarted_counter_does_not_include_receipts_from_the_previous_turn(measure):
+    usage = measure(
+        _event(START, "turn_context", {"turn_id": "first"}),
+        _token_event(START, 100, 10),
+        _response_event(START, "scan-parent", "first", 140, 14, turn_id="first"),
+        _event(START, "turn_context", {"turn_id": "second"}),
+        _token_event(START, 30, 3),
+        _token_event(START, 60, 6),
+    )
+    assert usage.tokens == _counts(200, 0, 20)
+    assert usage.warnings == {"token_counter_regressed"}
+
+
 def test_receipt_does_not_resolve_another_turns_counter_regression(scan_usage, tmp_path):
     at = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
     events = [
