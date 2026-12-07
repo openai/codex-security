@@ -44,7 +44,7 @@ async function* readChunks(fd: number, nextBuffer: () => Buffer) {
 function heldFile(descriptor: number) {
   let fd: number | undefined = descriptor;
   return {
-    async matchContents(contents: Uint8Array) {
+    async matchContents(contents: Uint8Array, signal?: AbortSignal) {
       if (fd === undefined) throw new Error("Scan file is closed");
       const before = identity(fd);
       if (before.size !== BigInt(contents.length)) return null;
@@ -55,6 +55,7 @@ function heldFile(descriptor: number) {
       for await (const chunk of readChunks(fd, () =>
         buffer.subarray(0, contents.length - offset + 1),
       )) {
+        signal?.throwIfAborted();
         const end = offset + chunk.length;
         if (!chunk.equals(contents.subarray(offset, end))) return null;
         offset = end;
@@ -166,11 +167,17 @@ export function openScanReadRoot(path: string, readable = false) {
       }
     },
     verify,
-    async matches(relativePath: string, contents: Uint8Array) {
+    async matches(
+      relativePath: string,
+      contents: Uint8Array,
+      signal?: AbortSignal,
+    ) {
+      signal?.throwIfAborted();
       const file = this.openFile(relativePath);
       if (!file) return false;
       try {
-        const before = await file.matchContents(contents);
+        const before = await file.matchContents(contents, signal);
+        signal?.throwIfAborted();
         if (!before) return false;
         const after = withLeaf(relativePath.split("/"), [], metadata);
         verifyIdentity(before, after);
