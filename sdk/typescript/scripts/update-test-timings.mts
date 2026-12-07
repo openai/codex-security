@@ -13,7 +13,7 @@ export function updateTestTimings(
   for (const report of reports) {
     const totals = new Map<string, number>();
     let sawTestcase = false;
-    let current: { file: string; seconds: number } | undefined;
+    let current: { file: string; seconds: number | undefined } | undefined;
     const parser = new SaxesParser({ xmlns: false });
     parser.on("opentag", ({ name, attributes }) => {
       if (
@@ -30,8 +30,13 @@ export function updateTestTimings(
       if (name !== "testcase") return;
       sawTestcase = true;
       const file = attributes["file"]?.replaceAll("\\", "/").split("/").at(-1);
-      const seconds = Number(attributes["time"] ?? 0);
-      if (!file || !Number.isFinite(seconds) || seconds < 0) {
+      const time = attributes["time"];
+      const seconds = time === undefined ? undefined : Number(time);
+      if (
+        !file ||
+        (seconds !== undefined &&
+          (!time?.trim() || !Number.isFinite(seconds) || seconds < 0))
+      ) {
         throw new Error(
           "JUnit testcase needs a file and a nonnegative duration.",
         );
@@ -41,6 +46,11 @@ export function updateTestTimings(
     parser.on("closetag", ({ name }) => {
       if (name !== "testcase" || !current) return;
       const { file, seconds } = current;
+      if (seconds === undefined) {
+        throw new Error(
+          "JUnit testcase needs a file and a nonnegative duration.",
+        );
+      }
       totals.set(file, (totals.get(file) ?? 0) + seconds);
       current = undefined;
     });

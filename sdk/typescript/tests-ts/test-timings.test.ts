@@ -78,3 +78,12 @@ test.each([
     expect(previous).toEqual({ "example.test.ts": { darwin: 5 } });
   },
 );
+
+test("rejects an executed case without a timing sample", () => {
+  const previous = { "slow.test.ts": { linux: 30 } };
+  const sample = report('<testcase file="tests-ts/slow.test.ts" />');
+  expect(() => updateTestTimings(previous, "linux", [sample])).toThrow(
+    "JUnit testcase needs a file and a nonnegative duration",
+  );
+  expect(previous).toEqual({ "slow.test.ts": { linux: 30 } });
+});
