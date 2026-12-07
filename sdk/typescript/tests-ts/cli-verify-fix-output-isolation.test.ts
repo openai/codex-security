@@ -24,15 +24,16 @@ describe.skipIf(process.platform === "win32")("verification output", () => {
   });
 
   test.each([
-    ["an undrained terminal", "full"],
-    ["a hung-up terminal", "resize"],
-    ["a broken pipe", "pipe"],
-  ])(
+    ["an undrained terminal", "full", []],
+    ["a hung-up terminal", "resize", []],
+    ["--json and a hung-up terminal", "resize", ["--json"]],
+    ["a broken pipe", "pipe", []],
+  ] as const)(
     "delivers verdicts with %s on stderr",
-    async (_, mode) => {
+    async (_, mode, flags) => {
       const result = await runCommand(
         "python3",
-        ["-I", harness, module, mode],
+        ["-I", harness, module, mode, ...flags],
         {
           cwd: sdkRoot,
           timeout: 35_000,
@@ -45,6 +46,13 @@ describe.skipIf(process.platform === "win32")("verification output", () => {
         code: "VERIFICATION_FAILED",
         message: "Second worker original diagnostic.",
       });
+      if (flags[0] === "--json") {
+        expect(JSON.parse(lines.join("\n")).results).toEqual([
+          { id: "occ_0", status: "fixed", evidence: "Verified first." },
+          { id: "occ_1", status: "fixed", evidence: "Verified second." },
+        ]);
+        return;
+      }
       expect(lines).toEqual([
         "FIXED occ_0: Verified first.",
         "FIXED occ_1: Verified second.",

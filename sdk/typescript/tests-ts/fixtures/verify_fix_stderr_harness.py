@@ -6,7 +6,7 @@ import subprocess
 import sys
 from contextlib import suppress
 
-module, mode = sys.argv[1:]
+module, mode, *flags = sys.argv[1:]
 
 
 def interrupt(signum, _frame):
@@ -23,7 +23,7 @@ if mode == "full":
     os.set_blocking(writer, True)
 
 with subprocess.Popen(
-    ["node", "--import", module, "--eval", "", mode],
+    ["node", "--import", module, "--eval", "", mode, *flags],
     stdin=subprocess.PIPE,
     stderr=writer,
     pass_fds=(reader,),

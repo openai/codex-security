@@ -10,7 +10,7 @@ import {
   type OnCodex,
 } from "../cli-fixtures.js";
 
-const mode = process.argv[1];
+const [, mode, ...flags] = process.argv;
 const reader = Number(readFileSync(0, "utf8"));
 assert.equal(!!process.stderr.isTTY, mode !== "pipe");
 const result = fakeResult(["high", "high"]);
@@ -37,7 +37,7 @@ function answer(id: string, evidence: string): OnCodex {
   };
 }
 
-async function verify(second: OnCodex, flags: string[] = []) {
+async function verify(second: OnCodex, flags: string[]) {
   const workers = [answer("occ_0", "Verified first."), second];
   const deps = dependencies({
     result,
@@ -120,7 +120,7 @@ setInterval(() => {}, 1000);
 // Keep Node alive while awaiting a resize notification, which is an unref'ed signal.
 const pending = setInterval(() => {}, 30_000);
 try {
-  assert.equal(await verify(answer("occ_1", "Verified second.")), 0);
+  assert.equal(await verify(answer("occ_1", "Verified second."), flags), 0);
   if (mode !== "pipe") assert(checkedUpdate);
   assert.equal(
     await verify(
