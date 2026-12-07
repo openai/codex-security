@@ -747,6 +747,32 @@ describe("saved scan logs", () => {
     },
   );
 
+  test("rejects annotated worker input without a receipt", async () => {
+    const home = await temporaryHome();
+    const directory = join(home, "worker-usage", "scan");
+    await mkdir(directory, { recursive: true });
+    const tagged =
+      "submitted\n\nWorker attempt ID: 00000000-0000-0000-0000-000000000000";
+    await writeSession(
+      home,
+      "worker",
+      [
+        task("001", "task_started", "attempt"),
+        nativeUser(tagged, "002", "worker", "attempt", [
+          { byte_range: { start: 0, end: 5 } },
+        ]),
+        commandEvent("result", "unproven", at("003")),
+        task("005", "task_complete"),
+      ],
+      { timestamp: at("001") },
+    );
+    const sessions = await readRollouts(home, "001", "010", {
+      executionThreadIds: ["worker"],
+      workerReceipts: { directory, scanId: "scan" },
+    });
+    expect(callIds(await retainedEvents(...sessions))).toEqual([]);
+  });
+
   test("keeps registered worker lineages when the execution root rollout is missing", async () => {
     const home = await temporaryHome();
     const startedAt = "2026-08-11T12:00:00Z",

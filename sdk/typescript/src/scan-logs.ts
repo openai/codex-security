@@ -339,6 +339,19 @@ function userText(content: unknown, type: string): string | null {
 
 const workerTag = /\n\nWorker attempt ID: [0-9a-f-]{36}$/u;
 
+function hasWorkerTag(message: Record<string, unknown>) {
+  const text = message["message"];
+  if (typeof text === "string" && workerTag.test(text)) return true;
+  const parts = message["content"];
+  return (
+    Array.isArray(parts) &&
+    parts.some((part: unknown) => {
+      const text = asRecord(part)?.["text"];
+      return typeof text === "string" && workerTag.test(text);
+    })
+  );
+}
+
 function workerInputProof(text: string | null, worker?: WorkerTurns) {
   if (!text || !worker?.inputs.size) return;
   const proof = worker.inputs.get(
@@ -487,7 +500,7 @@ async function* retainedTurnEvents(
         if (turn?.phase === "setup") yield event;
       } else if (prompt !== undefined) {
         if (turn?.phase === "setup") finish(timestamp);
-      } else if (!worker && input && workerTag.test(input)) {
+      } else if (!worker && hasWorkerTag(item ?? payload)) {
         // A missing receipt must not permit fallback to a tagged request.
         match.windows.clear();
         return;
