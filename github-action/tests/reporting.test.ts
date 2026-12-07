@@ -36,29 +36,20 @@ test('the summary counts findings past its display limit', () => {
   assert.match(summarize({findings:Array(32).fill(finding)}), /2 additional findings are/);
 });
 
-test('multiline finding text cannot introduce Markdown, raw HTML or mentions', () => {
-  const title = 'Title\n\n![preview](url)\r\n\r\n<img> @someone';
-  const summary = summarize({findings:[{severity:'high', title, summary:'</pre>\n\n<script>'}]});
-  assert.ok(summary.includes('Title&#10;&#10;!&#91;preview&#93;(url)&#13;&#10;&#13;&#10;&lt;img&gt; &#64;someone'));
-  assert.ok(summary.includes('&lt;/pre&gt;&#10;&#10;&lt;script&gt;'));
-  const lower = summary.toLowerCase();
-  for (const fragment of ['<img', '<script', '@someone']) {
-    assert.ok(!lower.includes(fragment), fragment);
-  }
-});
-
-test('model, scope, source locations and diagnostics keep Markdown punctuation literal', () => {
-  const text = '_name_ *bold* [link](url) `code` ~~text~~';
-  const summary = summarize({
-    errors:['error: ' + text],
-    findings:[{severity:'high', title:'finding: ' + text, summary:'detail: ' + text, path:'pkg/__init__.py', startLine:12}],
-  }, {model:'model: ' + text, paths:'src/__main__.py'});
-  const escaped = '&#95;name&#95; &#42;bold&#42; &#91;link&#93;(url) &#96;code&#96; &#126;&#126;text&#126;&#126;';
-  for (const prefix of ['error', 'finding', 'detail', 'model']) {
-    assert.ok(summary.includes(prefix + ': ' + escaped), prefix);
-  }
-  assert.ok(summary.includes('src/&#95;&#95;main&#95;&#95;.py'));
-  assert.ok(summary.includes('pkg/&#95;&#95;init&#95;&#95;.py:12'));
+test('HTML and multiline Markdown stay literal in each report field', () => {
+  const title = '<img src="x"> @me\n\n![image](https://example.invalid)\r\n\r\n[link](url)';
+  const summary = "line one\n\n</pre><script>_a_ *b* `c` ~~d~~ & 'x' \\";
+  const report = summarize({
+    findings: [{severity: 'high', title, summary, path: 'pkg/__init__.py', startLine: 1}],
+    errors: ['*error*'], scopeLimitations: ['<limit>'],
+  }, {paths: 'pkg/_entry_.py', model: 'model_name'});
+  for (const literal of [
+    '<h3>HIGH: &lt;img src=&quot;x&quot;&gt; &#64;me&#10;&#10;!&#91;image&#93;(https://example.invalid)&#13;&#10;&#13;&#10;&#91;link&#93;(url)</h3>',
+    '<pre>line one&#10;&#10;&lt;/pre&gt;&lt;script&gt;&#95;a&#95; &#42;b&#42; &#96;c&#96; &#126;&#126;d&#126;&#126; &amp; &#39;x&#39; &#92;</pre>',
+    '<code>pkg/&#95;&#95;init&#95;&#95;.py:1</code>',
+    '<code>pkg/&#95;entry&#95;.py</code>', '<code>model&#95;name</code>', '<pre>&#42;error&#42;</pre>', '- &lt;limit&gt;',
+  ]) assert.ok(report.includes(literal), literal);
+  assert.doesNotMatch(report, /<img|<script/);
 });
 
 test('summary shows configured provider, measured tokens and available cost estimates', () => {

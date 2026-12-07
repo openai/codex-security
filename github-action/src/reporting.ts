@@ -10,10 +10,10 @@ export function plain(value: string, limit?: number): string {
   const codePoint = text.codePointAt(prefix.length - 1);
   return codePoint !== undefined && codePoint > 0xffff ? prefix.slice(0, -1) : prefix;
 }
+const entities: Record<string, string> = {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'};
 function html(value: string): string {
   // Inline HTML still parses Markdown; entities keep report fields literal.
-  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/@/g, '&#64;').replace(/\r/g, '&#13;').replace(/\n/g, '&#10;')
-    .replace(/[\\`*_\[\]~]/g, character => `&#${character.charCodeAt(0)};`);
+  return value.replace(/[&<>"'@\r\n\\`*_\[\]~]/g, character => entities[character] ?? `&#${character.charCodeAt(0)};`);
 }
 export function resultTitle(result: ScanResults, inputs: Inputs): string {
   if (result.scanStatus !== 'completed') return 'Scan could not complete.';
@@ -49,10 +49,11 @@ export function resultSummary(result: ScanResults, inputs: Inputs, target: Targe
   if (result.reportStatus === 'partial') parts.push('SARIF report is unavailable; scan results and other reports are still available.');
   if (result.scanStatus !== 'completed') parts.push('**Scan execution failed. Retained findings are shown below; absence of findings is inconclusive.**');
   for (const error of result.errors.slice(0, 10)) parts.push(`<pre>${esc(error)}</pre>`);
-  for (const finding of result.findings.slice(0, 30)) {
+  const shown = result.findings.slice(0, 30);
+  for (const finding of shown) {
     parts.push(`<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>\n\n<code>${esc(finding.path ?? 'No source location')}:${finding.startLine ?? '?'}</code>\n\n<pre>${esc(finding.summary, 1200)}</pre>`);
   }
-  const additional = result.findings.length - 30;
+  const additional = result.findings.length - shown.length;
   if (additional > 0) parts.push(`${additional} additional ${additional === 1 ? 'finding is' : 'findings are'} available in the JSON/SARIF reports.`);
   parts.push('Use the action outputs for full JSON and SARIF. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.');
   // GitHub check output is byte bounded. Truncate at UTF-8 boundaries.

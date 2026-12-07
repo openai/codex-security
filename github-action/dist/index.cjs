@@ -54936,7 +54936,7 @@ ${details}`);
     }
     const resultsDirectory = await (0, import_promises3.mkdtemp)((0, import_node_path4.join)(tempRoot, "codex-security-reports-"));
     await (0, import_promises3.chmod)(resultsDirectory, 448);
-    return { ...paths, nodePath, cliPath, resultsDirectory, env: (credentials) => runtimeEnvironment(paths, credentials) };
+    return { ...paths, nodePath, cliPath, resultsDirectory };
   } catch (error2) {
     await cleanupRuntime(root, tempRoot);
     throw error2;
@@ -63270,7 +63270,7 @@ var DocTypeReader = class {
     this.xmlVersion = xmlVersion;
   }
   readDocType(xmlData, i) {
-    const entities = /* @__PURE__ */ Object.create(null);
+    const entities2 = /* @__PURE__ */ Object.create(null);
     let entityCount = 0;
     if (xmlData[i + 3] === "O" && xmlData[i + 4] === "C" && xmlData[i + 5] === "T" && xmlData[i + 6] === "Y" && xmlData[i + 7] === "P" && xmlData[i + 8] === "E") {
       i = i + 9;
@@ -63300,7 +63300,7 @@ var DocTypeReader = class {
                   `Entity count (${entityCount + 1}) exceeds maximum allowed (${this.options.maxEntityCount})`
                 );
               }
-              entities[entityName] = val;
+              entities2[entityName] = val;
               entityCount++;
             }
           } else if (hasBody && hasSeq(xmlData, "!ELEMENT", i)) {
@@ -63341,7 +63341,7 @@ var DocTypeReader = class {
     } else {
       throw new Error(`Invalid Tag instead of DOCTYPE`);
     }
-    return { entities, i };
+    return { entities: entities2, i };
   }
   readEntityExp(xmlData, i) {
     i = skipWhitespace(xmlData, i);
@@ -98145,8 +98145,9 @@ function plain(value, limit) {
   const codePoint = text.codePointAt(prefix2.length - 1);
   return codePoint !== void 0 && codePoint > 65535 ? prefix2.slice(0, -1) : prefix2;
 }
+var entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
 function html(value) {
-  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;").replace(/@/g, "&#64;").replace(/\r/g, "&#13;").replace(/\n/g, "&#10;").replace(/[\\`*_\[\]~]/g, (character) => `&#${character.charCodeAt(0)};`);
+  return value.replace(/[&<>"'@\r\n\\`*_\[\]~]/g, (character) => entities[character] ?? `&#${character.charCodeAt(0)};`);
 }
 function resultTitle(result, inputs) {
   if (result.scanStatus !== "completed") return "Scan could not complete.";
@@ -98180,14 +98181,15 @@ function resultSummary(result, inputs, target, artifactUrl) {
   if (result.reportStatus === "partial") parts.push("SARIF report is unavailable; scan results and other reports are still available.");
   if (result.scanStatus !== "completed") parts.push("**Scan execution failed. Retained findings are shown below; absence of findings is inconclusive.**");
   for (const error2 of result.errors.slice(0, 10)) parts.push(`<pre>${esc(error2)}</pre>`);
-  for (const finding of result.findings.slice(0, 30)) {
+  const shown = result.findings.slice(0, 30);
+  for (const finding of shown) {
     parts.push(`<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>
 
 <code>${esc(finding.path ?? "No source location")}:${finding.startLine ?? "?"}</code>
 
 <pre>${esc(finding.summary, 1200)}</pre>`);
   }
-  const additional = result.findings.length - 30;
+  const additional = result.findings.length - shown.length;
   if (additional > 0) parts.push(`${additional} additional ${additional === 1 ? "finding is" : "findings are"} available in the JSON/SARIF reports.`);
   parts.push("Use the action outputs for full JSON and SARIF. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.");
   return Buffer.from(parts.join("\n\n")).subarray(0, 58e3).toString("utf8").replace(/\uFFFD$/, "");
@@ -98333,7 +98335,7 @@ async function runAction(actionRoot, overrides = {}) {
       try {
         execution = await deps.runProcess(runtime.nodePath, [runtime.cliPath, ...args], {
           cwd: target.repository,
-          env: inputs.dryRun ? runtimeEnvironment(runtime) : runtime.env(credentials),
+          env: runtimeEnvironment(runtime, inputs.dryRun ? void 0 : credentials),
           // Stream stderr with terminal controls escaped; structured stdout is consumed below.
           log: inputs.verbose ? info : void 0
         });
