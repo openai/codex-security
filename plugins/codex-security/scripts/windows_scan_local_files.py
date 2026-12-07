@@ -624,7 +624,9 @@ class _ObjectAttributes(ctypes.Structure):
 
 
 def _output_directory_error(path: Path, code: int) -> OSError:
-    return OSError(None, ctypes.FormatError(code).strip(), str(path), code)
+    error = ctypes.WinError(code)
+    error.filename = str(path)
+    return error
 
 
 def _relative_output_directory(
