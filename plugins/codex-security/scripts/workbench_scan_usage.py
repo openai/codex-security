@@ -110,7 +110,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
 
     merged: dict[str, Any] = {}
     latest_coverage: dict[str, Any] | None = None
-    rate_limits: dict[str, tuple[datetime, dict[str, Any]]] = {}
+    rate_limits: dict[str, dict[str, Any]] = {}
     for observation in observations:
         if isinstance(observation.get("cost"), dict):
             merged["cost"] = observation["cost"]
@@ -119,11 +119,8 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             continue
         for snapshot in usage.get("accountRateLimits", []):
             key = snapshot["limitId"]
-            observed_at = _timestamp(snapshot["observedAt"])
-            if observed_at is not None and (
-                key not in rate_limits or observed_at >= rate_limits[key][0]
-            ):
-                rate_limits[key] = (observed_at, snapshot)
+            if key not in rate_limits or _observed_at(snapshot) >= _observed_at(rate_limits[key]):
+                rate_limits[key] = snapshot
         previous = merged.get("usage")
         if previous is None or _usage_quality(usage) >= _usage_quality(previous):
             merged["usage"] = usage
@@ -183,7 +180,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     if rate_limits:
         merged["usage"] = {
             **merged["usage"],
-            "accountRateLimits": [snapshot for _, snapshot in rate_limits.values()],
+            "accountRateLimits": list(rate_limits.values()),
         }
     return merged
 
@@ -234,15 +231,14 @@ def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool]:
     return usage.get("totalTokens", -1), usage.get("cacheWriteInputTokensReported") is not False
 
 
+def _observed_at(observation: Mapping[str, Any]) -> datetime:
+    return _timestamp(observation.get("observedAt")) or datetime.min.replace(tzinfo=timezone.utc)
+
+
 def _usage_quality(
     usage: Mapping[str, Any], *, observed_at: datetime | None = None
 ) -> tuple[int, bool, datetime]:
-    return (
-        *_token_quality(usage),
-        observed_at
-        or _timestamp(usage.get("observedAt"))
-        or datetime.min.replace(tzinfo=timezone.utc),
-    )
+    return (*_token_quality(usage), observed_at or _observed_at(usage))
 
 
 def collect_scan_usage_safely(

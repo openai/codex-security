@@ -12,7 +12,7 @@ import tempfile
 import uuid
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -1502,12 +1502,14 @@ def test_cli_completion_refresh_preserves_native_detail_and_sdk_subtotal(tmp_pat
     scan.index_thread(thread, path)
     args = ("--thread-id", thread, "--turn-id", turn)
     initial = scan.complete(*args)["scan"]["usage"]
+    older = (at - timedelta(seconds=1)).astimezone(timezone(timedelta(hours=1)))
     runtime = {
         "source": "codex_runtime",
         "coverage": "complete",
         "observedAt": datetime.now().astimezone().isoformat(),
         "threadCount": 1,
         "coverageScope": [f"thread:{thread}"],
+        "accountRateLimits": [{**initial["accountRateLimits"][0], "observedAt": older.isoformat()}],
         **_counts(input_tokens, 0, 6),
     }
     refreshed = scan.command("complete-scan", "--cost-json", json.dumps({"usage": runtime}))[

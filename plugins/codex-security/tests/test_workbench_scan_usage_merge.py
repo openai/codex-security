@@ -158,33 +158,3 @@ def test_unscoped_complete_observation_keeps_known_gap_identity(workbench_api) -
     )
     assert resolved["usage"]["coverage"] == "complete"
     assert not resolved["usage"].get("missingThreadCount")
-
-
-def test_saved_allowance_merge_keeps_the_latest_instant(workbench_api) -> None:
-    merge = workbench_api["_WORKBENCH_DB_CONTEXT"].scan_usage.merge_scan_usage_fields
-    baseline = {
-        "limitId": "codex",
-        "observedAt": "2026-01-01T01:00:00+01:00",
-        "primary": {"usedPercent": 10, "windowMinutes": 300, "resetsAt": None},
-        "secondary": None,
-    }
-    latest = {
-        **baseline,
-        "observedAt": "2026-01-01T00:00:01Z",
-        "primary": {**baseline["primary"], "usedPercent": 15},
-    }
-
-    def observation(reading: dict) -> dict:
-        return {
-            "usage": {
-                **scoped_usage("codex_runtime", ["parent"], 1, 1),
-                "accountRateLimits": [reading],
-            }
-        }
-
-    assert merge(observation(baseline), observation(latest))["usage"]["accountRateLimits"] == [
-        latest
-    ]
-    assert merge(observation(latest), observation(baseline))["usage"]["accountRateLimits"] == [
-        latest
-    ]
