@@ -1805,6 +1805,20 @@ def test_source_excerpt_counts_only_cr_lf_and_crlf_as_lines(
     assert excerpt([{"path": "README.md", "startLine": last + 1}]) is None
 
 
+def test_source_excerpt_keeps_the_cited_line_after_oversized_context(tmp_path, workbench_api):
+    target = tmp_path / "target"
+    revision = commit_source_fixture(
+        target, ("prior context\n" + "é" * 9_000 + "\ncited line\n").encode()
+    )
+    scan = {"target_revision": revision, "target_snapshot_digest": None, "diff_target_kind": None}
+
+    excerpt = workbench_api["finding_source_excerpt"](
+        scan, target, [{"path": "README.md", "startLine": 3}], scopes=["."]
+    )
+
+    assert excerpt == "3  cited line"
+
+
 def test_workbench_preserves_dirty_git_scan_after_worktree_changes(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     target = tmp_path / "target"
