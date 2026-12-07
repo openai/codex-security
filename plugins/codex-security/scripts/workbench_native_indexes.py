@@ -167,29 +167,10 @@ def finding_states(
         key = (repository_group(row), row["finding_id"])
         grouped.setdefault(aliases.get(key, key), []).append(row)
 
-    # When a match group spans current targets, keep decisions within each verified
-    # generation or legacy target in that group. Scoped queries already select their history.
-    finding_groups = []
-    for occurrences in grouped.values():
-        if (
-            scan_scope is not None
-            or len(
-                {
-                    row["target_id"]
-                    for row in occurrences
-                    if row["repository_generation"] is not None
-                }
-            )
-            <= 1
-        ):
-            finding_groups.append(occurrences)
-            continue
-        partitions: dict[tuple[str, str], list[sqlite3.Row]] = {}
-        for row in occurrences:
-            partitions.setdefault(repository_group(row, infer_legacy=False), []).append(row)
-        finding_groups.extend(partitions.values())
-
-    for occurrences in finding_groups:
+    groups = grouped.values()
+    if scan_scope is None:
+        groups = _global_groups(identities, groups)
+    for occurrences in groups:
         latest = max(
             occurrences,
             key=lambda row: (timestamp_key(row["created_at"]), row["occurrence_id"]),
@@ -207,6 +188,22 @@ def finding_states(
         ):
             status = "open"
         yield _FindingState(occurrences, latest, decision, status)
+
+
+def _global_groups(identities, groups):
+    """Keep decisions within their verified generation when a group spans current targets."""
+    for occurrences in groups:
+        targets = {
+            row["target_id"] for row in occurrences if row["repository_generation"] is not None
+        }
+        if len(targets) <= 1:
+            yield occurrences
+            continue
+        partitions = {}
+        for row in occurrences:
+            key = identities.repository_group(row, infer_legacy=False)
+            partitions.setdefault(key, []).append(row)
+        yield from partitions.values()
 
 
 def _latest_scans(identities, scan_scope):

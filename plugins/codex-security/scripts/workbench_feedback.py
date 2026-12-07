@@ -50,12 +50,8 @@ def get_scan_feedback(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict
         return result
     source_filter, source_values = identities.scope_sql(scope, "source_scans")
     generation = identities.generation_sql("source_scans")
+    # A scan scope admits legacy rows from only its own target.
     legacy = identities.legacy_generations.get(scope.target_id)
-    if legacy is not None:
-        partition = f"COALESCE({generation}, ?)"
-        source_values = (legacy, *source_values)
-    else:
-        partition = f"{generation}, CASE WHEN {generation} IS NULL THEN source_scans.target_id END"
     rows = connection.execute(
         f"""
         WITH ranked_decisions AS (
@@ -68,7 +64,7 @@ def get_scan_feedback(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict
                 source_scans.completed_at AS source_completed_at,
                 locations.relative_path, locations.start_line, locations.end_line, locations.role,
                 ROW_NUMBER() OVER (
-                    PARTITION BY findings.id, {partition}
+                    PARTITION BY findings.id, COALESCE({generation}, ?)
                     ORDER BY
                         julianday(upper(COALESCE(triage.updated_at, source_scans.completed_at))) DESC,
                         julianday(upper(source_scans.completed_at)) DESC,
@@ -97,7 +93,7 @@ def get_scan_feedback(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict
             julianday(upper(source_completed_at)) DESC,
             source_scan_id DESC, finding_id DESC
         """,
-        (*source_values, json.dumps(list(finding_ids)), scan["id"]),
+        (legacy, *source_values, json.dumps(list(finding_ids)), scan["id"]),
     )
     included: set[str] = set()
     for row in rows:
