@@ -1009,6 +1009,11 @@
     "darwin": 0.1,
     "win32": 0.2
   },
+  "severity-review.test.ts": {
+    "linux": 0.1,
+    "darwin": 0.1,
+    "win32": 0.1
+  },
   "shell.test.ts": {
     "linux": 0.1,
     "darwin": 0.1,

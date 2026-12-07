@@ -1,254 +1,231 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { join, toNamespacedPath } from "node:path";
-import { fileURLToPath } from "node:url";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { afterEach, expect, test } from "bun:test";
 import { sendFeedback } from "../src/feedback.js";
-import { codexSecurityCredentialHome } from "../src/runtime.js";
-import { VERSION, BUNDLED_PLUGIN_VERSION } from "../src/version.js";
+import {
+  VERSION,
+  BUNDLED_PLUGIN_VERSION,
+  CODEX_EXECUTABLE_VERSION,
+  CODEX_SDK_VERSION,
+} from "../src/version.js";
 import { throwing } from "./support/errors.js";
-import { writeJsonLines } from "./support/json.js";
+import { feedbackServer } from "./support/feedback-server.js";
+import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { writeSessionEvents } from "./support/usage-rollout.js";
 
-const fixture = fileURLToPath(
-  new URL("fixtures/feedback.mjs", import.meta.url),
-);
 const { temporaryDirectory, cleanup } = createApiTestFixtures("feedback-");
-const diagnostic = "Synthetic configuration failure: café 日本語";
 afterEach(cleanup);
 
+const cutoff = "2026-08-21T12:02:00Z";
+const scan = {
+  scanId: "scan-1",
+  continuationThreadId: "owner",
+  progress: { status: "complete" },
+  logCompletedAt: cutoff,
+  executionThreadIds: ["owner"],
+};
 async function setup() {
-  const directory = await temporaryDirectory();
-  const environment = {
-    CODEX_HOME: join(directory, "ambient"),
-    CODEX_SECURITY_STATE_DIR: join(directory, "state"),
-    CODEX_CLI_PATH: process.execPath,
-    FEEDBACK_REQUEST_FILE: join(directory, "requests.json"),
-    FEEDBACK_SCENARIO: "success",
-    FEEDBACK_STDERR: `${diagnostic}\n`,
-  };
-  const home = codexSecurityCredentialHome(environment);
-  await mkdir(join(home, "sessions"), { recursive: true });
-  const root = { type: "session_meta", payload: { id: "thread-1" } };
-  await writeJsonLines(join(home, "sessions", "rollout-root.jsonl"), [
-    root,
-    {
-      type: "event_msg",
-      timestamp: "2026-08-21T12:01:59Z",
-      payload: { type: "task_started", turn_id: "scan-turn" },
-    },
-    {
-      type: "event_msg",
-      timestamp: "2026-08-21T12:02:01Z",
-      payload: { type: "agent_message", message: "The scan is complete." },
-    },
-    {
-      type: "event_msg",
-      timestamp: "2026-08-21T12:03:00Z",
-      payload: { type: "task_started", turn_id: "configured-followup" },
-    },
-    {
-      type: "event_msg",
-      timestamp: "2026-08-21T12:03:01Z",
-      payload: {
-        type: "user_message",
-        message: "Configured follow-up prompt.",
-      },
-    },
-  ]);
-  await writeJsonLines(join(home, "sessions", "rollout-worker.jsonl"), [
-    {
-      type: "session_meta",
-      payload: { id: "worker-1", parent_thread_id: "thread-1" },
-    },
-  ]);
-  let child: ChildProcessWithoutNullStreams | undefined;
-  const startCodex: NonNullable<Parameters<typeof sendFeedback>[1]> = (
-    command,
-    args,
-    options,
-  ) => {
-    expect(command).toBe(toNamespacedPath(process.execPath));
-    expect(args).toEqual(["app-server", "--stdio"]);
-    expect(options.env?.["CODEX_HOME"]).toBe(home);
-    child = spawn(process.execPath, [fixture], options);
-    return child;
-  };
-  return {
-    directory,
-    environment,
-    home,
-    startCodex,
-    options: {
-      reason: "Scan stopped",
-      includeLogs: true,
-      scan: {
-        scanId: "scan-1",
-        progress: { status: "complete" },
-        logCompletedAt: "2026-08-21T12:02:00Z",
-        continuationThreadId: "thread-1",
-        threadIds: ["thread-1"],
-        executionThreadIds: ["thread-1"],
-      },
-      environment,
-      workingDirectory: directory,
-    },
-    transcript: async () => {
-      const { requests, attachments } = JSON.parse(
-        await readFile(environment.FEEDBACK_REQUEST_FILE, "utf8"),
-      );
-      return { requests, params: requests[2].params, attachments };
-    },
-    expectClosed: () =>
-      expect(child!.exitCode !== null || child!.signalCode !== null).toBe(true),
-  };
-}
-
-function threads(attachment: { content: string }): string[] {
-  return JSON.parse(attachment.content).sessions.map(
-    (s: { threadId: string }) => s.threadId,
-  );
-}
-
-test("uploads selected scan and worker logs through Codex and removes temporary files", async () => {
-  const context = await setup();
-  expect(await sendFeedback(context.options, context.startCodex)).toEqual({
-    feedbackId: "feedback-1",
-    scanId: "scan-1",
-    includedLogs: true,
-  });
-  const { requests, attachments } = await context.transcript();
-  expect(requests.map((request: { method: string }) => request.method)).toEqual(
-    ["initialize", "initialized", "feedback/upload"],
-  );
-  expect(requests[2].params).toMatchObject({
-    classification: "bug",
+  const workingDirectory = await temporaryDirectory();
+  const server = feedbackServer(workingDirectory);
+  const options = {
     reason: "Scan stopped",
     includeLogs: true,
-    tags: {
-      codex_security_version: VERSION,
-      codex_security_plugin_version: BUNDLED_PLUGIN_VERSION,
-      codex_security_scan_id: "scan-1",
-    },
-  });
-  expect(requests[2].params).not.toHaveProperty("threadId");
-  expect(attachments).toHaveLength(1);
-  expect(threads(attachments[0])).toEqual(["thread-1", "worker-1"]);
-  expect(attachments[0].content).toContain("The scan is complete.");
-  expect(attachments[0].content).not.toContain("Configured follow-up prompt.");
-  expect(existsSync(attachments[0].path)).toBe(false);
-  context.expectClosed();
-});
+    scan,
+    workingDirectory,
+    environment: server.environment,
+  };
+  return { ...server, options };
+}
+
+function event(time: string, payload: Record<string, string>) {
+  return {
+    type: "event_msg",
+    timestamp: "2026-08-21T12:" + time + "Z",
+    payload,
+  };
+}
+const finishingTurn = [
+  event("01:59", { type: "task_started", turn_id: "scan-turn" }),
+  event("02:01", { type: "agent_message", message: "The scan is complete." }),
+];
+const nextTurn = [
+  event("03:00", { type: "task_started", turn_id: "configured-followup" }),
+  event("03:01", {
+    type: "user_message",
+    message: "Configured follow-up prompt.",
+  }),
+];
 
 test.each([
-  ["complete", null],
-  ["running", "2026-08-21T12:02:00Z"],
+  ["complete", cutoff, false],
+  ["complete", null, true],
+  ["running", cutoff, true],
 ] as const)(
-  "uploads the full execution thread for a %s scan without an active log cutoff",
-  async (status, logCompletedAt) => {
-    const context = await setup();
-    await sendFeedback(
-      {
-        ...context.options,
-        scan: {
-          ...context.options.scan,
-          progress: { status },
-          logCompletedAt,
-        },
+  "scopes the uploaded conversation for a %s scan with completion time %s",
+  async (status, logCompletedAt, full) => {
+    const { send, home, options, receipt } = await setup();
+    await writeSessionEvents(home, "owner", [...finishingTurn, ...nextTurn]);
+    await writeSessionEvents(home, "worker", [], { parent: "owner" });
+    await writeSessionEvents(home, "unrelated");
+    expect(
+      await send({
+        ...options,
+        scan: { ...scan, progress: { status }, logCompletedAt },
+      }),
+    ).toEqual({
+      feedbackId: "feedback-1",
+      scanId: "scan-1",
+      includedLogs: true,
+    });
+    const { params, logs } = await receipt();
+    expect(params).toMatchObject({
+      classification: "bug",
+      reason: "Scan stopped",
+      includeLogs: true,
+      tags: {
+        codex_security_version: VERSION,
+        codex_security_plugin_version: BUNDLED_PLUGIN_VERSION,
+        codex_security_codex_version: CODEX_EXECUTABLE_VERSION,
+        codex_security_sdk_version: CODEX_SDK_VERSION,
+        codex_security_scan_id: "scan-1",
       },
-      context.startCodex,
+    });
+    expect(params["threadId"]).toBe(full ? "owner" : undefined);
+    expect(logs).toHaveLength(1);
+    const attachment = logs[0]!;
+    expect(attachment.sessions.map((row) => row.threadId)).toEqual([
+      "owner",
+      "worker",
+    ]);
+    const events = attachment.events
+      .filter((row) => row["threadId"] === "owner")
+      .slice(1)
+      .map((row) => row["event"]);
+    expect(events).toEqual(
+      full ? [...finishingTurn, ...nextTurn] : finishingTurn,
     );
-    const { requests, attachments } = await context.transcript();
-    expect(requests[2].params.threadId).toBe("thread-1");
-    expect(attachments[0].content).toContain("Configured follow-up prompt.");
   },
 );
 
-test("feedback finds archived workers when the shared Desktop owner is missing", async () => {
-  const context = await setup();
-  const archived = join(context.environment.CODEX_HOME, "archived_sessions");
-  await mkdir(archived, { recursive: true });
-  await writeJsonLines(join(archived, "rollout-archived.jsonl"), [
-    { type: "session_meta", payload: { id: "archived-worker" } },
-  ]);
-  await sendFeedback(
-    {
-      ...context.options,
+test.each([
+  ["deep", true, ["worker"], ["owner", "worker", "child"]],
+  ["deep", false, ["worker"], ["worker", "child"]],
+  ["standard", true, undefined, ["owner"]],
+  ["standard", true, [], ["owner"]],
+] as const)(
+  "uploads only registered Desktop sessions for %s with owner available %s and roots %p",
+  async (mode, hasOwner, roots, expected) => {
+    const { send, home, environment, options, receipt } = await setup();
+    const ambient = environment.CODEX_HOME;
+    const archived = { archived: true };
+    if (hasOwner) await writeSessionEvents(ambient, "owner", [], archived);
+    await writeSessionEvents(ambient, "worker", [], archived);
+    await writeSessionEvents(home, "child", [], {
+      parent: "worker",
+      parentField: "parent_thread_id",
+    });
+    await writeSessionEvents(ambient, "foreign", [], {
+      ...archived,
+      parent: "owner",
+      timestamp: "2026-09-10T11:30:00Z",
+      cwd: join(options.workingDirectory, "other-repo"),
+    });
+    await writeSessionEvents(home, "fork", [], {
+      parent: "owner",
+      parentField: "forked_from_id",
+    });
+    await writeSessionEvents(home, "grandchild", [], { parent: "fork" });
+    await send({
+      ...options,
       scan: {
         scanId: "desktop",
-        continuationThreadId: "missing",
-        threadIds: ["missing", "archived-worker"],
-        executionThreadIds: ["archived-worker"],
+        mode,
+        scanDir: join(options.workingDirectory, "scan"),
+        progress: { status: "complete", updatedAt: "2026-09-10T12:00:00Z" },
+        continuationThreadId: "owner",
+        threadIds: ["owner", ...(roots ?? [])],
+        ...(roots && { executionThreadIds: [...roots] }),
       },
-    },
-    context.startCodex,
+    });
+    const { params, logs } = await receipt();
+    expect(params["threadId"]).toBeUndefined();
+    expect(logs.map((log) => log.sessions.map((row) => row.threadId))).toEqual([
+      [...expected],
+    ]);
+  },
+);
+
+test("keeps existing saved logs out of a report without opt-in", async () => {
+  const { send, home, options, receipt } = await setup();
+  await writeSessionEvents(home, "owner", finishingTurn);
+  expect((await send({ ...options, includeLogs: false })).includedLogs).toBe(
+    false,
   );
-  const { params, attachments } = await context.transcript();
-  expect(params.threadId).toBeUndefined();
-  expect(threads(attachments[0])).toEqual(["archived-worker"]);
-});
-
-test("feedback on legacy Desktop scans omits the full continuation thread and its unrelated descendants", async () => {
-  const context = await setup();
-  await sendFeedback(
-    {
-      ...context.options,
-      scan: {
-        scanId: "desktop-standard",
-        mode: "standard",
-        continuationThreadId: "thread-1",
-        threadIds: ["thread-1"],
-      },
-    },
-    context.startCodex,
-  );
-  const { params, attachments } = await context.transcript();
-  expect(params.threadId).toBeUndefined();
-  expect(threads(attachments[0])).toEqual(["thread-1"]);
-});
-
-test("without log opt-in, leaves available sessions out of the upload", async () => {
-  const context = await setup();
-  expect(
-    (
-      await sendFeedback(
-        { ...context.options, includeLogs: false },
-        context.startCodex,
-      )
-    ).includedLogs,
-  ).toBe(false);
-  const { requests, attachments } = await context.transcript();
-  expect(requests[2].params.includeLogs).toBe(false);
-  expect(requests[2].params.threadId).toBe("thread-1");
-  expect(requests[2].params.extraLogFiles).toEqual([]);
-  expect(attachments).toEqual([]);
-});
-
-for (const [index, [scenario, message, stderr]] of [
-  ["error", "Upload failed"],
-  ["exit", "Codex exited before feedback was uploaded", ""],
-  ["exit-diagnostic", `  ${diagnostic}\n  `, `  ${diagnostic}\n  `],
-  ["exit-diagnostic", " \n\t", " \n\t"],
-  ["missing-id", "Codex did not return a feedback ID"],
-  ["malformed", "JSON"],
-].entries()) {
-  test(`upload ${scenario} case ${index + 1} leaves no temporary logs or running child`, async () => {
-    const context = await setup();
-    context.environment.FEEDBACK_SCENARIO = scenario!;
-    if (stderr !== undefined) context.environment.FEEDBACK_STDERR = stderr;
-    await expect(
-      sendFeedback(context.options, context.startCodex),
-    ).rejects.toThrow(message);
-    const { attachments } = await context.transcript();
-    expect(existsSync(attachments[0].path)).toBe(false);
-    context.expectClosed();
+  const { params, logs } = await receipt();
+  expect(params).toMatchObject({
+    includeLogs: false,
+    threadId: "owner",
+    extraLogFiles: [],
   });
-}
+  expect(logs).toEqual([]);
+});
 
-for (const [index, stderr] of [`  ${diagnostic}\n  `, " \n\t", ""].entries()) {
+test("uploads feedback when the selected session is unavailable", async () => {
+  const { send, home, options, receipt } = await setup();
+  await writeSessionEvents(home, "unrelated");
+  expect(
+    await send({
+      ...options,
+      scan: {
+        scanId: scan.scanId,
+        continuationThreadId: scan.continuationThreadId,
+      },
+    }),
+  ).toEqual({
+    feedbackId: "feedback-1",
+    scanId: scan.scanId,
+    includedLogs: true,
+  });
+  const { params, logs } = await receipt();
+  expect(params).toMatchObject({ includeLogs: true, extraLogFiles: [] });
+  expect(logs).toEqual([]);
+});
+
+const diagnostic = "  Synthetic configuration failure: café 日本語\n  ";
+test.each([
+  [
+    "reported error",
+    '{"id":2,"error":{"message":"Upload failed"}}',
+    "Upload failed",
+    diagnostic,
+  ],
+  [
+    "missing ID",
+    '{"id":2,"result":{}}',
+    "Codex did not return a feedback ID.",
+    diagnostic,
+  ],
+  ["malformed JSON", "not-json", expect.stringContaining("JSON"), diagnostic],
+  ["early exit", "exit", "Codex exited before feedback was uploaded.", ""],
+  ["exit with diagnostic", "exit", diagnostic, diagnostic],
+  ["exit with whitespace", "exit", " \n\t", " \n\t"],
+] as const)(
+  "removes attached logs and exposes the %s",
+  async (_, reply, message, stderr) => {
+    const { environment, home, options, send, receipt } = await setup();
+    await writeSessionEvents(home, "owner");
+    environment.FEEDBACK_REPLY = reply;
+    environment.FEEDBACK_STDERR = stderr;
+    await expect(send(options)).rejects.toMatchObject({ message });
+    expect((await receipt()).logs).toHaveLength(1);
+  },
+);
+
+for (const [index, stderr] of [diagnostic, " \n\t", ""].entries()) {
   test(`stdin failure case ${index + 1} preserves ${stderr ? "stderr through cleanup" : "the transport error without stderr"}`, async () => {
     const context = await setup();
     const error = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
@@ -290,30 +267,15 @@ for (const [index, stderr] of [`  ${diagnostic}\n  `, " \n\t", ""].entries()) {
 }
 
 test("respects disabled feedback without starting Codex", async () => {
-  const context = await setup();
-  await mkdir(context.environment.CODEX_HOME);
+  const { environment, options } = await setup();
+  await mkdir(environment.CODEX_HOME);
   await writeFile(
-    join(context.environment.CODEX_HOME, "config.toml"),
+    join(environment.CODEX_HOME, "config.toml"),
     "[feedback]\nenabled = false\n",
   );
   await expect(
-    sendFeedback(context.options, throwing("Must not start Codex")),
+    sendFeedback(options, throwing("Must not start Codex")),
   ).rejects.toThrow("disabled by configuration");
-});
-
-test("sends feedback when saved session logs are unavailable", async () => {
-  const context = await setup();
-  await rm(join(context.home, "sessions"), { recursive: true });
-  expect(await sendFeedback(context.options, context.startCodex)).toEqual({
-    feedbackId: "feedback-1",
-    scanId: "scan-1",
-    includedLogs: true,
-  });
-  const { requests, attachments } = await context.transcript();
-  expect(requests[2].params.includeLogs).toBe(true);
-  expect(requests[2].params.extraLogFiles).toEqual([]);
-  expect(attachments).toEqual([]);
-  context.expectClosed();
 });
 
 test("reports failure to start Codex", async () => {
@@ -322,23 +284,31 @@ test("reports failure to start Codex", async () => {
     sendFeedback(
       { ...context.options, includeLogs: false },
       (_command, _args, options) =>
-        spawn(join(context.directory, "missing-executable"), [], options),
+        spawn(
+          join(context.options.workingDirectory, "missing-executable"),
+          [],
+          options,
+        ),
     ),
   ).rejects.toThrow("ENOENT");
 });
 
-test("cancellation stops the Codex process", async () => {
-  const context = await setup();
+test("canceling an upload closes the active server and deletes its attached logs", async () => {
+  const { environment, home, options, start, receipt } = await setup();
+  await writeSessionEvents(home, "owner");
   const controller = new AbortController();
-  await expect(
-    sendFeedback(
-      { ...context.options, signal: controller.signal },
-      (...args) => {
-        const child = context.startCodex(...args);
-        child.stdout.once("data", () => controller.abort());
-        return child;
-      },
-    ),
-  ).rejects.toThrow("abort");
-  context.expectClosed();
+  const reason = new Error("Stopped while uploading");
+  environment.FEEDBACK_REPLY = "";
+  const pending = sendFeedback(
+    { ...options, signal: controller.signal },
+    (...args) => {
+      const child = start(...args);
+      createInterface({ input: child.stdout }).on("line", (line) => {
+        if (JSON.parse(line).method === "uploading") controller.abort(reason);
+      });
+      return child;
+    },
+  );
+  await expect(pending).rejects.toBe(reason);
+  expect((await receipt()).logs).toHaveLength(1);
 });
