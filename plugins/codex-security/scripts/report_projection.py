@@ -108,6 +108,38 @@ def _cell(value: Any) -> str:
     return _text(value, "none").replace("|", "\\|").replace("\n", "<br>")
 
 
+def _has_identity_text(value: Any) -> bool:
+    # Match JavaScript String.trim when selecting optional identity metadata.
+    return isinstance(value, str) and bool(
+        value.strip(
+            "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680"
+            "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+            "\u2028\u2029\u202f\u205f\u3000\ufeff"
+        )
+    )
+
+
+def _candidate_id_values(finding: dict[str, Any], include_report_ids: bool = True) -> Iterator[Any]:
+    if isinstance(provenance := finding.get("provenance"), dict):
+        yield provenance.get("candidateId")
+    if isinstance(extensions := finding.get("extensions"), dict):
+        yield extensions.get("candidateId")
+        if include_report_ids:
+            yield extensions.get("reportId")
+            yield extensions.get("ledgerRowId")
+
+
+def finding_candidate_id(finding: dict[str, Any], *, include_report_ids: bool = True) -> str | None:
+    return next(
+        (
+            value
+            for value in _candidate_id_values(finding, include_report_ids)
+            if _has_identity_text(value)
+        ),
+        None,
+    )
+
+
 def _deep_report_id(finding: dict[str, Any]) -> str:
     extensions = finding.get("extensions")
     if isinstance(extensions, dict):
@@ -130,25 +162,32 @@ def _deep_report_id(finding: dict[str, Any]) -> str:
     )
 
 
-def _explicit_deep_candidate_id(finding: dict[str, Any]) -> str | None:
-    for key in ("provenance", "extensions"):
-        metadata = finding.get(key)
-        candidate_id = metadata.get("candidateId") if isinstance(metadata, dict) else None
-        if isinstance(candidate_id, str) and candidate_id.strip():
-            return candidate_id
-    return None
+def _candidate_worker(finding: dict[str, Any]) -> str | None:
+    provenance = finding.get("provenance")
+    if not isinstance(provenance, dict) or not _has_identity_text(provenance.get("candidateId")):
+        return None
+    # The reducer copies its representative from the first worker:index source.
+    sources = provenance.get("sourceFindingIds")
+    if isinstance(sources, list) and sources and isinstance(sources[0], str):
+        if match := re.fullmatch(r"(.+):[0-9]+", sources[0]):
+            return match[1]
+    owner = provenance.get("workerId")
+    return owner if _has_identity_text(owner) else None
 
 
-def _deep_candidate_id(finding: dict[str, Any]) -> str:
-    return _explicit_deep_candidate_id(finding) or _deep_report_id(finding)
+def _deep_candidate_key(finding: dict[str, Any]) -> tuple[str | None, str]:
+    candidate = finding_candidate_id(finding, include_report_ids=False)
+    return _candidate_worker(finding), candidate or _deep_report_id(finding)
 
 
 def _has_deep_child_metadata(finding: dict[str, Any]) -> bool:
-    if _explicit_deep_candidate_id(finding) is not None:
-        return True
     extensions = finding.get("extensions")
-    report_id = extensions.get("reportId") if isinstance(extensions, dict) else None
-    return isinstance(report_id, str) and bool(report_id.strip())
+    if isinstance(extensions, dict) and any(
+        _has_identity_text(extensions.get(field)) for field in ("candidateId", "reportId")
+    ):
+        return True
+    # Standard scoped scans also retain provenance.candidateId.
+    return _candidate_worker(finding) is not None
 
 
 def uses_deep_presentation(coverage: dict[str, Any], findings: list[dict[str, Any]]) -> bool:
@@ -793,11 +832,13 @@ def build_report_markdown(
             + ", ".join(duplicate_writeup_paths)
         )
     deep_presentation = uses_deep_presentation(coverage, findings)
-    deep_finding_groups: dict[str, list[tuple[int, dict[str, Any], str | None]]] = {}
+    deep_finding_groups: dict[
+        tuple[str | None, str], list[tuple[int, dict[str, Any], str | None]]
+    ] = {}
     if deep_presentation:
         for entry in numbered_findings:
             _, finding, _ = entry
-            deep_finding_groups.setdefault(_deep_candidate_id(finding), []).append(entry)
+            deep_finding_groups.setdefault(_deep_candidate_key(finding), []).append(entry)
     hardening_portfolio_path = _hardening_portfolio_path(scan)
     include_paths = [
         _path_text(path) for path in coverage.get("includePaths", scope.get("includePaths", []))

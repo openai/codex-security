@@ -345,29 +345,34 @@ def test_projection_groups_deep_reports_by_candidate_id(mode):
 
 
 @pytest.mark.parametrize("mode", ["deep_repository", "scoped_path"])
-@pytest.mark.parametrize("legacy_alias", [False, True])
-def test_projection_groups_deep_findings_from_canonical_candidate_provenance(mode, legacy_alias):
+def test_deep_reports_group_canonical_candidates_within_the_originating_worker(mode):
     manifest, findings, coverage = canonical_documents()
     coverage["mode"] = mode
     original = findings["findings"][0]
     findings["findings"] = [
         {
             **original,
-            "title": "Shared control",
-            "occurrenceId": f"occ-{instance}",
-            "provenance": {"candidateId": "DSS-079"},
+            "title": title,
+            "occurrenceId": f"occ-{index}",
+            "provenance": {"candidateId": "candidate-1", "sourceFindingIds": [source]},
         }
-        for instance in ("one", "two")
+        for index, (source, title) in enumerate(
+            [
+                ("a:0", "Shared control"),
+                ("a:1", "Shared control"),
+                ("b:0", "Other control"),
+            ]
+        )
     ]
-    # A legacy alias may still be present after canonical provenance is written.
-    if legacy_alias:
-        findings["findings"][0]["extensions"] = {"candidateId": "DSS-legacy"}
+    if mode == "deep_repository":
+        findings["findings"][0]["extensions"] = {"candidateId": "conflicting"}
 
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
 
-    assert "| Reportable DSS findings | 1 |" in markdown
-    assert "| Report instances | 2 |" in markdown
-    assert "| Shared control | [occ-one](#finding-1)<br>[occ-two](#finding-2) |" in markdown
+    assert "| Reportable DSS findings | 2 |" in markdown
+    assert "| Report instances | 3 |" in markdown
+    assert "| Shared control | [occ-0](#finding-1)<br>[occ-1](#finding-2) |" in markdown
+    assert "| Other control | [occ-2](#finding-3) |" in markdown
 
 
 def test_projection_uses_legacy_annotations_to_distinguish_reports_with_the_same_id():
@@ -396,6 +401,7 @@ def test_projection_keeps_standard_findings_table_unchanged() -> None:
     coverage["inventoryStrategy"] = "scoped_path"
     finding = findings["findings"][0]
     finding["title"] = "Parser boundary [SCAN-001-parser]"
+    finding["provenance"] = {"source": "local_plugin", "candidateId": "candidate-1"}
     finding["extensions"] = {"ledgerRowId": "SCAN-001-parser"}
 
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
