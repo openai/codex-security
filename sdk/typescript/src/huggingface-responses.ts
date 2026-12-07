@@ -41,17 +41,13 @@ function translate(parsed: Record<string, unknown>) {
       response: { ...completed, status: "in_progress", output: [] },
     };
     for (const [output_index, item] of completed.output.entries()) {
-      for (const type of [
-        "response.output_item.added",
-        "response.output_item.done",
-      ]) {
-        const eventItem =
-          type === "response.output_item.added" &&
-          item["type"] === "custom_tool_call"
-            ? { ...item, input: "" }
-            : item;
-        yield { type, output_index, item: eventItem };
-      }
+      yield {
+        type: "response.output_item.added",
+        output_index,
+        item:
+          item["type"] === "custom_tool_call" ? { ...item, input: "" } : item,
+      };
+      yield { type: "response.output_item.done", output_index, item };
     }
     yield { type: "response.completed", response: completed };
   }

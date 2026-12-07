@@ -97,7 +97,9 @@ test("assembles interleaved tool deltas and preserves cached and reasoning usage
     choices: [
       {
         index: 0,
-        delta: { tool_calls: [{ index: 1, function: { arguments: "}" } }] },
+        delta: {
+          tool_calls: [{ index: 1, id: "", function: { arguments: "}" } }],
+        },
         finish_reason: "tool_calls",
       },
     ],
@@ -248,4 +250,15 @@ test("cannot splice fragments of different calls into one executable call", () =
     });
   add("first", "{");
   expect(() => add("second", "}")).toThrow("Conflicting HF tool-call IDs");
+});
+
+test("a later stop cannot turn a truncated generation into a completed response", () => {
+  const response = huggingFaceChatResponse();
+  response.add({
+    choices: [
+      { index: 0, delta: { content: "partial" }, finish_reason: "length" },
+    ],
+  });
+  response.add({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
+  expect(() => response.finish()).toThrow("finish_reason=length");
 });

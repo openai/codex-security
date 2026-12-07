@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { isRecord } from "./record.js";
+import { asRecord, isRecord } from "./record.js";
 
 /** Map the text/function subset used by the scanner to HF's chat endpoint. */
 export function huggingFaceChatRequest(request: Record<string, unknown>) {
@@ -10,7 +10,12 @@ export function huggingFaceChatRequest(request: Record<string, unknown>) {
     throw new Error(
       "HF chat needs the full conversation history in the input.",
     );
-  const messages: Record<string, unknown>[] = [];
+  const messages: {
+    role: string;
+    content: unknown;
+    tool_calls?: unknown[];
+    tool_call_id?: unknown;
+  }[] = [];
   if (request["instructions"])
     messages.push({ role: "system", content: request["instructions"] });
   messages.push({
@@ -32,22 +37,17 @@ export function huggingFaceChatRequest(request: Record<string, unknown>) {
         type: "function",
         function: { name: item["name"], arguments: item["arguments"] },
       };
-      const previous = messages.at(-1);
-      if (previous?.["role"] === "assistant") {
-        previous["tool_calls"] = [
-          ...(Array.isArray(previous["tool_calls"])
-            ? previous["tool_calls"]
-            : []),
-          call,
-        ];
-      } else
-        messages.push({ role: "assistant", content: null, tool_calls: [call] });
+      let message = messages.at(-1);
+      if (message?.role !== "assistant") {
+        message = { role: "assistant", content: null };
+        messages.push(message);
+      }
+      (message.tool_calls ??= []).push(call);
     } else if (item["type"] === "function_call_output") {
-      const output = item["output"];
       messages.push({
         role: "tool",
         tool_call_id: item["call_id"],
-        content: typeof output === "string" ? output : content(output),
+        content: content(item["output"]),
       });
     } else if (typeof item["role"] === "string") {
       messages.push({
@@ -57,9 +57,7 @@ export function huggingFaceChatRequest(request: Record<string, unknown>) {
     } else
       throw new Error(`HF does not support conversation item ${item["type"]}.`);
   }
-  const format = isRecord(request["text"])
-    ? request["text"]["format"]
-    : undefined;
+  const format = asRecord(request["text"])?.["format"];
   let responseFormat;
   if (isRecord(format) && format["type"] === "json_schema") {
     const { type, ...json_schema } = format;
@@ -78,7 +76,6 @@ export function huggingFaceChatRequest(request: Record<string, unknown>) {
       throw new Error(`HF does not support tool choice ${choice["type"]}.`);
     choice = { type: "function", function: { name: choice["name"] } };
   }
-  const reasoning = request["reasoning"];
   return {
     model: request["model"],
     messages,
@@ -100,10 +97,8 @@ export function huggingFaceChatRequest(request: Record<string, unknown>) {
     max_tokens: request["max_output_tokens"],
     temperature: request["temperature"],
     top_p: request["top_p"],
-    reasoning_effort: isRecord(reasoning) ? reasoning["effort"] : undefined,
-    ...(responseFormat === undefined
-      ? {}
-      : { response_format: responseFormat }),
+    reasoning_effort: asRecord(request["reasoning"])?.["effort"],
+    ...(responseFormat && { response_format: responseFormat }),
     stream: true,
     stream_options: { include_usage: true },
   };
@@ -145,7 +140,7 @@ export function huggingFaceChatResponse() {
         ? chunk["choices"]
         : []) {
         if (!isRecord(choice) || choice["index"] !== 0) continue;
-        if (choice["finish_reason"] != null) finish = choice["finish_reason"];
+        finish ??= choice["finish_reason"];
         const delta = choice["delta"];
         if (!isRecord(delta)) continue;
         if (typeof delta["refusal"] === "string") refusal += delta["refusal"];
@@ -214,32 +209,29 @@ export function huggingFaceChatResponse() {
         throw new Error(
           "HF generation ended without assistant content or tool calls.",
         );
-      const promptDetails = isRecord(usage?.["prompt_tokens_details"])
-        ? usage["prompt_tokens_details"]
-        : {};
-      const completionDetails = isRecord(usage?.["completion_tokens_details"])
-        ? usage["completion_tokens_details"]
-        : {};
       return {
         id: `resp_${randomUUID()}`,
         object: "response",
         status: "completed",
         output,
-        ...(usage === undefined
-          ? {}
-          : {
-              usage: {
-                input_tokens: usage["prompt_tokens"],
-                output_tokens: usage["completion_tokens"],
-                total_tokens: usage["total_tokens"],
-                input_tokens_details: {
-                  cached_tokens: promptDetails["cached_tokens"] ?? 0,
-                },
-                output_tokens_details: {
-                  reasoning_tokens: completionDetails["reasoning_tokens"] ?? 0,
-                },
-              },
-            }),
+        ...(usage && {
+          usage: {
+            input_tokens: usage["prompt_tokens"],
+            output_tokens: usage["completion_tokens"],
+            total_tokens: usage["total_tokens"],
+            input_tokens_details: {
+              cached_tokens:
+                asRecord(usage["prompt_tokens_details"])?.["cached_tokens"] ??
+                0,
+            },
+            output_tokens_details: {
+              reasoning_tokens:
+                asRecord(usage["completion_tokens_details"])?.[
+                  "reasoning_tokens"
+                ] ?? 0,
+            },
+          },
+        }),
       };
     },
   };
