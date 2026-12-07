@@ -316,7 +316,7 @@ def budget_exhausted_candidates(scan: sqlite3.Row, scan_dir: Path) -> list[dict[
             descriptor = open_scan_local_file_descriptor(scan_dir, relative, label)
             with os.fdopen(descriptor, encoding="utf-8", newline="") as source:
                 yield source
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             raise SystemExit(f"{label} is invalid: {exc}") from exc
 
     with read_input("inScopeFilesPath", "in-scope inventory") as source:

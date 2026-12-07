@@ -339,6 +339,9 @@ def test_budget_completion_requires_finished_discovery_and_safe_ledger_before_pu
     assert get_scan(state, scan_id)["scan"]["progress"]["status"] == "running"
     mark_deep_coordinator_succeeded(state, scan_id, scan)
     valid = ledger.read_text()
+    ledger.write_bytes(b"[" * 50_000)
+    reject("candidate ledger is invalid", finish)
+    ledger.write_text(valid)
     inventory = ledger.with_name("in_scope_files.txt")
     for artifact, label in [(inventory, "in-scope inventory"), (ledger, "candidate ledger")]:
         saved = artifact.read_bytes()
