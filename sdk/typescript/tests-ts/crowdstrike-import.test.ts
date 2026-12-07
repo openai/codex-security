@@ -385,6 +385,44 @@ test("replayed findings keep the location of their native detection", async () =
   );
 });
 
+test("Cloud rejects CrowdStrike detections that resolve outside the scanned checkout", async () => {
+  await using fixture = await checkout();
+  await fixture.writeJson(single);
+  const { preview } = await fixture.prepare();
+  const file = join(fixture.repository, detection.file);
+  const outside = join(fixture.root, "shared.tf");
+  await writeFile(outside, "");
+  await rm(file);
+  await symlink(outside, file);
+  // FCS follows symlinks for local imports; Cloud must bind locations to its checkout.
+  await fixture.prepare();
+  const unexpected = mock(async () => {
+    throw new Error("Unexpected Cloud call");
+  });
+  const options = { ...source, repository: repositoryUrl };
+  const deps = {
+    environment: fixture.environment,
+    sourceCheckout: fixture.repository,
+    credentials: unexpected,
+    fetch: unexpected,
+  };
+  for (const prepare of [
+    () => prepareExternalPublication(fixture.file, options, deps),
+    () => prepareNormalizedExternalPublication(preview, options, deps),
+  ])
+    await expect(prepare()).rejects.toThrow(
+      /resolves outside the scanned checkout/u,
+    );
+  expect(unexpected).not.toHaveBeenCalled();
+
+  await rm(file);
+  await symlink(join(fixture.repository, "infra", "provider.tf"), file);
+  await expect(
+    prepareExternalPublication(fixture.file, options, deps),
+  ).rejects.toThrow("Unexpected Cloud call");
+  expect(unexpected).toHaveBeenCalledTimes(1);
+});
+
 test("Cloud verifies the scanned checkout and retained evidence before authentication", async () => {
   await using fixture = await checkout();
   await fixture.writeJson(single);
