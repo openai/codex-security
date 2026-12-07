@@ -8,6 +8,11 @@ export function isReviewRefusal(
     codexErrorInfo === "misalignmentPolicyViolation"
   )
     return true;
+  if (
+    codexErrorInfo === "policyCapacityUnavailable" ||
+    codexErrorInfo === "flexUnavailable"
+  )
+    return false;
   // Structured transport failures take precedence over fallback refusal wording.
   if (
     codexErrorInfo !== null &&
