@@ -1402,6 +1402,7 @@ For filesystem and approval behavior, see the
 | `CODEX_SECURITY_PROJECT_CONFIG`                                             | Selected project file; `-c` overrides it.                                                                            |
 | `CODEX_HOME`                                                                | Ambient Codex home; default `~/.codex`.                                                                              |
 | `CODEX_CLI_PATH`                                                            | Codex executable for login, setup, scans, and workers.                                                               |
+| `CODEX_MCP_NODE_PATH`                                                       | Node executable for the MCP plugin launcher. See [helper Node runtime](#helper-node-runtime).                        |
 | `PYTHON`                                                                    | Python interpreter unless an explicit option overrides it.                                                           |
 | `CODEX_SECURITY_LOG_LEVEL`                                                  | CLI diagnostics; `debug` enables verbose output.                                                                     |
 | `LOG_LEVEL`                                                                 | Fallback if `CODEX_SECURITY_LOG_LEVEL` is unset or blank.                                                            |
@@ -1428,6 +1429,23 @@ On POSIX, `CODEX_CLI_PATH` and `PYTHON` preserve trailing whitespace in an
 explicit path that selects an executable. Use an absolute path or a `./`
 prefix for filenames beginning or ending in whitespace. Bare command names
 are trimmed before lookup.
+
+#### Helper Node runtime
+
+If macOS reports `different Team IDs` when loading `unix.node`, update the
+CLI or plugin that launched the helper. The npm CLI removed the addon in
+[0.12.0](https://github.com/openai/codex-security/releases/tag/npm-v0.12.0).
+
+For a pinned build, install `node@24` with Homebrew and select its executable.
+
+```sh
+node_prefix=$(brew --prefix --installed node@24) &&
+  test -x "$node_prefix/bin/node" &&
+  export CODEX_MCP_NODE_PATH="$node_prefix/bin/node"
+```
+
+Restart the CLI or plugin host from that terminal. To restore automatic
+selection, run `unset CODEX_MCP_NODE_PATH` and restart.
 
 ### Troubleshooting
 
