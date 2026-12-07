@@ -10,11 +10,20 @@ import { importSource } from "./import-module.ts";
 import { fixturePython } from "./support/python.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 
+function importStorage(pluginRoot = "") {
+  return importSource("src/artifact-storage.ts", {
+    define: {
+      __dirname: JSON.stringify(applicationRoot),
+      "process.env.CODEX_SECURITY_PLUGIN_ROOT": JSON.stringify(pluginRoot),
+    },
+  });
+}
+
 const {
   readCodexSecurityArtifact: read,
   saveCodexSecurityArtifact: save,
   standaloneArtifactContext,
-} = await importSource("src/artifact-storage.ts");
+} = await importStorage();
 
 const noWorkbench = () => assert.fail("unexpected workbench invocation");
 
@@ -44,15 +53,12 @@ test(
     );
     syncBuiltinESMExports();
     try {
-      await assert.rejects(
-        read({ root }, input, noWorkbench, () => true),
-        failure,
-      );
+      await assert.rejects(read({ root }, input, noWorkbench), failure);
     } finally {
       mock.mock.restore();
       syncBuiltinESMExports();
     }
-    const result = await read({ root }, input, noWorkbench, () => true);
+    const result = await read({ root }, input, noWorkbench);
     assert.equal(result.content, "replacement");
   },
 );
@@ -173,6 +179,8 @@ test(
   },
 );
 
+// Exercise the external workbench's own file operations in the swap tests.
+const externalStorage = await importStorage(applicationRoot);
 const replaceOnOpen = `
 import os, runpy, sys
 from pathlib import Path
@@ -211,6 +219,10 @@ for (const [operation, storage, replacement] of [
     async (t) => {
       const dirs = createTemporaryDirectories(true);
       t.after(() => dirs.cleanup());
+      const {
+        readCodexSecurityArtifact: read,
+        saveCodexSecurityArtifact: save,
+      } = externalStorage;
       const root = await dirs.create("storage-swap-");
       const context = { root };
       const artifact = { storage, path: "artifacts/nested/proof.bin" };

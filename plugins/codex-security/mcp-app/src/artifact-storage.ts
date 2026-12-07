@@ -17,6 +17,7 @@ import type { RunArtifactWorkbench } from "./artifact-context.js";
 import { openScanReadRoot } from "./scan-read-root.js";
 import { trackingPortableRelativePath } from "./tracking-contract-compat.js";
 import { handoffClaimTokenSchema } from "./server/handoff-tools.js";
+import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 
 const locationShape = {
@@ -178,7 +179,6 @@ export async function saveCodexSecurityArtifact(
   context: ArtifactContext,
   input: z.infer<typeof saveArtifactInputSchema>,
   runWorkbench: RunArtifactWorkbench,
-  useLocalReader?: () => boolean,
 ): Promise<Record<string, unknown>> {
   const hasContent = input.content !== undefined;
   const hasSource = input.sourcePath !== undefined;
@@ -218,7 +218,6 @@ export async function saveCodexSecurityArtifact(
       scratch,
       components(source.split(sep).join("/")),
       runWorkbench,
-      useLocalReader,
     );
   } else {
     bytes = Buffer.from(input.content!, "utf8");
@@ -256,16 +255,10 @@ export async function readCodexSecurityArtifact(
   context: ArtifactContext,
   input: z.infer<typeof readArtifactInputSchema>,
   runWorkbench: RunArtifactWorkbench,
-  useLocalReader?: () => boolean,
 ): Promise<Record<string, unknown>> {
   const parts = supplementalPath(input, context);
   const selected = await storageContext(context, input.storage, false);
-  const bytes = await readArtifactBytes(
-    selected,
-    parts,
-    runWorkbench,
-    useLocalReader,
-  );
+  const bytes = await readArtifactBytes(selected, parts, runWorkbench);
   return {
     storage: input.storage,
     directory: selected.root,
@@ -280,13 +273,10 @@ async function readArtifactBytes(
   context: ArtifactContext,
   parts: string[],
   runWorkbench: RunArtifactWorkbench,
-  useLocalReader?: () => boolean,
 ): Promise<Buffer> {
   const artifactPath = parts.join("/");
-  if (useLocalReader?.()) {
-    const bytes = await tryReadSupplementalFile(context.root, artifactPath);
-    if (bytes) return bytes;
-  }
+  const bytes = await tryReadSupplementalFile(context.root, artifactPath);
+  if (bytes) return bytes;
   const result = await runWorkbench(
     workbenchArgs("read-artifact", {
       artifactRoot: context.root,
@@ -302,7 +292,7 @@ async function tryReadSupplementalFile(
   directory: string,
   relativePath: string,
 ) {
-  if (process.platform !== "linux") return;
+  if (process.platform !== "linux" || !usesLoadedWorkbench()) return;
   let reader;
   try {
     relativePath = trackingPortableRelativePath(
