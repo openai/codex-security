@@ -211,15 +211,14 @@ export function renderScanHistory(
     const repositoryPaths = new Set(
       scans.map((scan) => String(scan["targetPath"])),
     );
-    const multipleRepositories = repositoryPaths.size > 1;
+    const multipleRepositories =
+      options.repository === undefined && repositoryPaths.size > 1;
     const wide = width >= (multipleRepositories ? 97 : 80);
     const repositoryLabel = (path: string): string => {
       const name = basename(clean(path));
-      return wide ? fitCell(name, 18, "") : name;
+      return wide && multipleRepositories ? fitCell(name, 18, "") : name;
     };
-    const repositoriesByLabel = multipleRepositories
-      ? Map.groupBy(repositoryPaths, repositoryLabel)
-      : undefined;
+    const repositoriesByLabel = Map.groupBy(repositoryPaths, repositoryLabel);
     lines.push(
       `  ${strong(clean(repository))}  ${accent("·")}  ${scans.length} ${scans.length === 1 ? "scan" : "scans"}${latest === undefined ? "" : `  ${accent("·")}  latest: ${clean(latest)} finding${latest === 1 ? "" : "s"}`}`,
       "",
@@ -241,7 +240,7 @@ export function renderScanHistory(
       const findings = clean(scan["findingCount"]);
       const repositoryPath = String(scan["targetPath"]);
       const label = repositoryLabel(repositoryPath);
-      const ambiguous = (repositoriesByLabel?.get(label)?.length ?? 0) > 1;
+      const ambiguous = repositoriesByLabel.get(label)!.length > 1;
       if (wide) {
         lines.push(
           `  ${clean(scan["scanId"]).padEnd(36)} ${started.padEnd(10)} ${clean(scan["mode"]).padEnd(8)}${multipleRepositories ? ` ${label}` : ""} ${findings.padEnd(8)} ${statusLabel}`,
@@ -252,11 +251,12 @@ export function renderScanHistory(
         const separator = `  ${accent("·")}  `;
         const summary = `${findings} finding${scan["findingCount"] === 1 ? "" : "s"}${separator}${statusLabel}`;
         const scanRepository = ambiguous ? clean(repositoryPath) : label;
-        const location = multipleRepositories
-          ? `${scanRepository}${separator}`
-          : "";
+        const location =
+          multipleRepositories || ambiguous
+            ? `${scanRepository}${separator}`
+            : "";
         const line = `    ${started}${separator}${location}${summary}`;
-        if (multipleRepositories && stringWidth(line) > width) {
+        if (location && stringWidth(line) > width) {
           lines.push(`    ${started}${separator}${summary}`);
           wrap([scanRepository], 4);
         } else {
