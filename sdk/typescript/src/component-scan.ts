@@ -21,10 +21,8 @@ import {
   type ComponentPlanningOptions,
 } from "./component-plan.js";
 import {
-  hasCommandAuth,
   mergedCodexConfig,
-  scanModelProvider,
-  scanProviderEnvKey,
+  scanProviderAuth,
   type CodexSecurityConfig,
 } from "./config.js";
 import type {
@@ -184,13 +182,16 @@ export async function runComponentScans(
       options.config ?? {},
       scanCodexHome(source),
     );
-    const provider = scanModelProvider(configuration);
-    const providerEnvKey = scanProviderEnvKey(configuration);
+    const {
+      modelProvider: provider,
+      commandAuth,
+      providerEnvKey,
+    } = scanProviderAuth(configuration);
     scanAuthentication(
       source,
       auth,
       provider,
-      hasCommandAuth(configuration),
+      commandAuth,
       false,
       providerEnvKey,
     );

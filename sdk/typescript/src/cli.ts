@@ -234,7 +234,6 @@ import {
   EXTERNAL_CODEX_PROVIDERS,
   isExternalModelProvider,
   mergeCodexOverrides,
-  hasCommandAuth,
   inlineToml,
   quoteTomlString,
   modelProviderConfigOverride,
@@ -248,7 +247,8 @@ import {
   scanModel,
   scanModelConfiguration,
   scanModelProvider,
-  scanProviderEnvKey,
+  scanProviderAuth,
+  DAYBREAK_FEATURES,
   writeCodexConfig,
   type CodexSecurityConfig,
   type ExternalModelProvider,
@@ -535,11 +535,6 @@ const SKILL_CONFIG_OPTIONS = MODEL_OPTIONS.extend({
   codex: repeatedValue("--codex").describe(SKILL_CODEX_OVERRIDE_DESCRIPTION),
 });
 type SkillConfiguration = z.infer<typeof SKILL_CONFIG_OPTIONS>;
-const DAYBREAK_FEATURES = [
-  "cli_daybreak",
-  "api_key_cyber_access_programs",
-  "api_key_model_discovery",
-] as const;
 const CODEX_OVERRIDE_DESCRIPTION = `Repeat TOML KEY=VALUE; e.g. --codex "model_reasoning_effort='high'". Prefer --effort for reasoning effort.`;
 const RUNTIME_OPTION_SCHEMAS = runtimeOptions(optionValue);
 
@@ -12159,17 +12154,19 @@ async function chooseInteractiveAuthentication(
   dependencies: CliDependencies,
 ): Promise<ScanAuthMode | undefined> {
   const { auth, config, signal } = options;
+  if (errorOutput.isTTY !== true) return auth;
+  const { modelProvider, commandAuth, providerEnvKey } =
+    scanProviderAuth(config);
   if (
-    errorOutput.isTTY !== true ||
-    hasCommandAuth(config) ||
-    scanProviderEnvKey(config) !== undefined ||
+    commandAuth ||
+    providerEnvKey !== undefined ||
     (auth !== undefined && auth !== "auto")
   )
     return auth;
   const authentication = scanAuthentication(
     dependencies.environment,
     auth,
-    scanModelProvider(config),
+    modelProvider,
   );
   if (authentication.method !== "api_key") return auth;
   const prompt =
@@ -12388,7 +12385,11 @@ async function executeScan(
     ({ model: effectiveModel, reasoningEffort: effectiveReasoningEffort } =
       scanModelConfiguration(effectiveConfiguration));
     resolvedConfiguration = resolveCodexProfile(effectiveConfiguration);
-    const provider = scanModelProvider(effectiveConfiguration);
+    const {
+      modelProvider: provider,
+      commandAuth,
+      providerEnvKey,
+    } = scanProviderAuth(effectiveConfiguration, resolvedConfiguration);
     const otel = resolvedConfiguration["otel"];
     if (isJsonObject(otel)) patchOtel = otel;
     auth =
@@ -12425,9 +12426,9 @@ async function executeScan(
           dependencies.environment,
           auth,
           provider,
-          hasCommandAuth(effectiveConfiguration),
+          commandAuth,
           arguments_.dryRun,
-          scanProviderEnvKey(effectiveConfiguration),
+          providerEnvKey,
         );
     diagnostic("scan.configuration", {
       cli_version: VERSION,

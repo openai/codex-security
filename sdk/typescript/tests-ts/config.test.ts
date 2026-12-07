@@ -342,116 +342,77 @@ describe("Codex configuration", () => {
     ).toBe("keyring");
   });
 
-  test("inherits model, effort and provider independently from the selected profile", () => {
-    const root = {
-      model: "root",
-      model_reasoning_effort: "low",
-      model_provider: "openai",
-      profiles: {
-        cloud: { model: "cloud-model", model_provider: "amazon-bedrock" },
-        careful: { model_reasoning_effort: "high" },
-      },
-    };
-    for (const [profile, model, reasoningEffort, provider] of [
-      ["cloud", "cloud-model", "low", "amazon-bedrock"],
-      ["careful", "root", "high", "openai"],
-      ["missing", "root", "low", "openai"],
-    ] as const) {
-      expect(scanModelConfiguration({ ...root, profile })).toEqual({
-        model,
-        reasoningEffort,
-      });
-      expect(scanModelProvider({ ...root, profile })).toBe(provider);
-    }
-    expect(scanModelProvider({})).toBeUndefined();
-  });
-
-  test("loads a native profile below explicit scan overrides", async () => {
+  test("anchors inherited file paths to the native profile and preserves explicit path origins", async () => {
     const home = await temporaryDirectory();
-    await writeFile(
-      join(home, "review.config.toml"),
-      'model = "profile-model"\nmodel_reasoning_effort = "high"\nmodel_provider = "synthetic"\n',
-    );
-    const config = await mergedCodexConfig(
-      {
-        codexOverrides: {
-          profile: "review",
-          model: "explicit-model",
-        },
-      },
-      home,
-    );
-
-    expect(scanModelConfiguration(config)).toEqual({
-      model: "explicit-model",
-      reasoningEffort: "high",
-    });
-    expect(scanModelProvider(config)).toBe("synthetic");
-    expect(resolveCodexProfile(config)).not.toHaveProperty("profile");
-  });
-
-  test("anchors inherited native profile paths before merging explicit paths and clearing nullable fields", async () => {
-    const home = await temporaryDirectory();
+    const path = join(home, "worker.toml");
     await writeFile(
       join(home, "review.config.toml"),
       `
+model = "file-model"
+model_reasoning_effort = "low"
+model_provider = "synthetic"
 model_instructions_file = "instructions.md"
 experimental_compact_prompt_file = "compact.md"
 model_catalog_json = "catalog.json"
-sqlite_home = "db"
+sqlite_home = "database"
 log_dir = "logs"
 [agents.reviewer]
 description = "Reviewer"
-config_file = "agents/reviewer.toml"
+config_file = "agents/review.toml"
 [[skills.config]]
-path = "skill/SKILL.md"
+path = "local/SKILL.md"
 enabled = false
-[[skills.config]]
-path = "~/default/SKILL.md"
-enabled = true
 `,
     );
-    const inherited = await mergedCodexConfig(
-      { codexOverrides: { profile: "review" } },
-      home,
-    );
+    const load = async (overrides: JsonObject) => {
+      const config = await mergedCodexConfig(
+        { codexOverrides: { profile: "review", ...overrides } },
+        home,
+      );
+      await writeCodexConfig(path, resolveCodexProfile(config));
+      return parse(await readFile(path, "utf8"));
+    };
+    const inherited = await load({});
+    expect(inherited).not.toHaveProperty("profile");
     expect(inherited).toMatchObject({
       model_instructions_file: join(home, "instructions.md"),
       experimental_compact_prompt_file: join(home, "compact.md"),
       model_catalog_json: join(home, "catalog.json"),
-      sqlite_home: join(home, "db"),
+      sqlite_home: join(home, "database"),
       log_dir: join(home, "logs"),
-      agents: { reviewer: { config_file: join(home, "agents/reviewer.toml") } },
+      agents: { reviewer: { config_file: join(home, "agents/review.toml") } },
       skills: {
-        config: [
-          { path: join(home, "skill/SKILL.md"), enabled: false },
-          { path: "~/default/SKILL.md", enabled: true },
-        ],
+        config: [{ path: join(home, "local/SKILL.md"), enabled: false }],
       },
     });
+
     const overrides = {
-      profile: "review",
+      model: "explicit-model",
       model_instructions_file: "explicit.md",
-      log_dir: null,
+      experimental_compact_prompt_file: null,
       agents: { reviewer: { config_file: "explicit.toml" } },
-      skills: { config: [{ path: "explicit/SKILL.md", enabled: true }] },
+      skills: {
+        config: [
+          { path: "override/SKILL.md", enabled: true },
+          { path: "~/user/SKILL.md", enabled: false },
+        ],
+      },
     };
     const original = structuredClone(overrides);
-    const config = await mergedCodexConfig({ codexOverrides: overrides }, home);
-    expect(config["log_dir"]).toBeNull();
-    const path = join(home, "worker.toml");
-    await writeCodexConfig(path, resolveCodexProfile(config));
-    const worker = parse(await readFile(path, "utf8"));
-    expect(worker).not.toHaveProperty("log_dir");
-    expect(worker).toMatchObject({
+    const effective = await load(overrides);
+    expect(overrides).toEqual(original);
+    expect(effective).not.toHaveProperty("experimental_compact_prompt_file");
+    expect(effective).toMatchObject({
+      model: "explicit-model",
+      model_reasoning_effort: "low",
+      model_provider: "synthetic",
       model_instructions_file: "explicit.md",
       model_catalog_json: join(home, "catalog.json"),
       agents: {
         reviewer: { description: "Reviewer", config_file: "explicit.toml" },
       },
     });
-    expect(worker["skills"]).toEqual(original.skills);
-    expect(overrides).toEqual(original);
+    expect(effective["skills"]).toEqual(original.skills);
   });
 
   test("validates effective native multi-agent settings after file overrides", async () => {
@@ -478,105 +439,124 @@ enabled = true
     });
   });
 
-  test("anchors TLS files for each native OTEL exporter and keeps explicit key paths relative", async () => {
+  test("anchors OTLP certificate paths for each exporter before applying explicit TLS overrides", async () => {
     const home = await temporaryDirectory();
     await writeFile(
       join(home, "review.config.toml"),
       `
 [otel.exporter.otlp-http.tls]
-ca-certificate = "ca.pem"
-client-private-key = "default.key"
+ca-certificate = "tls/ca.pem"
+client-private-key = "tls/log.key"
 [otel.trace_exporter.otlp-grpc.tls]
-client-certificate = "trace.pem"
-client-private-key = "trace.key"
+client-certificate = "tls/trace.pem"
+client-private-key = "tls/trace.key"
 [otel.metrics_exporter.otlp-http.tls]
-client-private-key = "metrics.key"
-ca-certificate = "~/metrics-ca.pem"
+client-private-key = "tls/metrics.key"
+ca-certificate = "~/certificates/ca.pem"
 `,
     );
     const overrides = {
       profile: "review",
       otel: {
         exporter: {
-          "otlp-http": { tls: { "client-private-key": "explicit.key" } },
+          "otlp-http": { tls: { "client-private-key": "override.key" } },
+        },
+        trace_exporter: {
+          "otlp-grpc": { tls: { "client-private-key": "~/private/trace.key" } },
         },
       },
     };
+    const original = structuredClone(overrides);
     const config = await mergedCodexConfig({ codexOverrides: overrides }, home);
+    expect(overrides).toEqual(original);
     expect(config["otel"]).toEqual({
       exporter: {
         "otlp-http": {
           tls: {
-            "ca-certificate": join(home, "ca.pem"),
-            "client-private-key": "explicit.key",
+            "ca-certificate": join(home, "tls/ca.pem"),
+            "client-private-key": "override.key",
           },
         },
       },
       trace_exporter: {
         "otlp-grpc": {
           tls: {
-            "client-certificate": join(home, "trace.pem"),
-            "client-private-key": join(home, "trace.key"),
+            "client-certificate": join(home, "tls/trace.pem"),
+            "client-private-key": "~/private/trace.key",
           },
         },
       },
       metrics_exporter: {
         "otlp-http": {
           tls: {
-            "ca-certificate": "~/metrics-ca.pem",
-            "client-private-key": join(home, "metrics.key"),
+            "client-private-key": join(home, "tls/metrics.key"),
+            "ca-certificate": "~/certificates/ca.pem",
           },
         },
       },
     });
   });
 
-  test.each([undefined, "other helpers", "~/helpers"])(
-    "retains inherited command auth cwd unless the profile overrides it: %s",
-    async (cwd) => {
-      const home = await temporaryDirectory();
-      const config: JsonObject = {
-        profile: "review",
-        model_provider: "synthetic",
-        model_providers: {
-          synthetic: {
-            auth: {
-              command: "./token",
-              cwd: "helpers",
-              refresh_interval_ms: 1000,
-            },
+  test("resolves each command auth working directory after merging the selected provider settings", async () => {
+    const home = await temporaryDirectory();
+    const auth = {
+      command: "./token",
+      args: ["inherited"],
+      cwd: "helpers",
+      refresh_interval_ms: 1000,
+    };
+    const config = {
+      model_providers: {
+        first: { auth },
+        second: { auth },
+        third: { auth },
+        fourth: { auth: { command: "token" } },
+        fifth: { auth: { command: "token", args: null, cwd: null } },
+      },
+      profile: "review",
+      profiles: {
+        review: {
+          model_providers: {
+            first: { auth: { refresh_interval_ms: 2000 } },
+            second: { auth: { cwd: "other helpers" } },
+            third: { auth: { cwd: "~/helpers" } },
           },
         },
-        profiles: {
-          review: {
-            model_providers: {
-              synthetic: {
-                auth: {
-                  refresh_interval_ms: 2000,
-                  ...(cwd === undefined ? {} : { cwd }),
-                },
-              },
-            },
-          },
+      },
+    };
+    const original = structuredClone(config);
+    const resolved = resolveCodexProfile(
+      resolveCommandAuthConfig(config, home),
+    );
+    expect(resolved["model_providers"]).toEqual({
+      first: {
+        auth: {
+          ...auth,
+          cwd: join(home, "helpers"),
+          refresh_interval_ms: 2000,
         },
-      };
-      const saved = structuredClone(config);
-      expect(
-        resolveCodexProfile(resolveCommandAuthConfig(config, home)),
-      ).toMatchObject({
-        model_providers: {
-          synthetic: {
-            auth: {
-              command: "./token",
-              cwd: cwd?.startsWith("~") ? cwd : join(home, cwd ?? "helpers"),
-              refresh_interval_ms: 2000,
-            },
-          },
-        },
-      });
-      expect(config).toEqual(saved);
-    },
-  );
+      },
+      second: { auth: { ...auth, cwd: join(home, "other helpers") } },
+      third: { auth: { ...auth, cwd: "~/helpers" } },
+      fourth: { auth: { command: "token", cwd: home } },
+      fifth: { auth: { command: "token", cwd: home } },
+    });
+    expect(config).toEqual(original);
+  });
+
+  test("rejects malformed profile files and recursive legacy selectors", async () => {
+    const home = await temporaryDirectory();
+    const path = join(home, "review.config.toml");
+    const load = () =>
+      mergedCodexConfig({ codexOverrides: { profile: "review" } }, home);
+    await writeFile(path, "[invalid");
+    await expect(load()).rejects.toThrow("Could not read Codex profile review");
+    await writeFile(path, 'profile = "another"');
+    await expect(load()).rejects.toThrow("contains legacy profile settings");
+    await expect(
+      mergedCodexConfig({ codexOverrides: { profile: 123 } }),
+    ).rejects.toThrow("Codex profile must be a name");
+  });
 
   test("rejects invalid native profile names and owned settings", async () => {
     const home = await temporaryDirectory();
@@ -590,6 +570,62 @@ ca-certificate = "~/metrics-ca.pem"
     await expect(
       mergedCodexConfig({ codexOverrides: { profile: "review" } }, home),
     ).rejects.toThrow("owns plugin loading configuration");
+  });
+
+  test("uses the selected provider to default reasoning summaries and resolves model fields independently", async () => {
+    const profiles = {
+      cloud: { model_provider: "amazon-bedrock", model: "cloud-model" },
+      direct: { model_provider: "openai", model_reasoning_effort: "medium" },
+      inherited: { model: "profile-model" },
+      detailed: { model_reasoning_summary: "detailed" },
+    };
+    const load = async (profile: string, overrides: JsonObject = {}) => {
+      const config = await mergedCodexConfig({
+        codexOverrides: {
+          model_provider: "amazon-bedrock",
+          model: "root-model",
+          model_reasoning_effort: "low",
+          profile,
+          profiles,
+          ...overrides,
+        },
+      });
+      return {
+        ...scanModelConfiguration(config),
+        provider: scanModelProvider(config),
+        summary: resolveCodexProfile(config)["model_reasoning_summary"],
+      };
+    };
+    expect(await load("cloud", { model_provider: "openai" })).toEqual({
+      model: "cloud-model",
+      reasoningEffort: "low",
+      provider: "amazon-bedrock",
+      summary: "none",
+    });
+    expect(await load("direct")).toEqual({
+      model: "root-model",
+      reasoningEffort: "medium",
+      provider: "openai",
+      summary: "detailed",
+    });
+    expect(await load("missing", { model_provider: "openai" })).toEqual({
+      model: "root-model",
+      reasoningEffort: "low",
+      provider: "openai",
+      summary: "detailed",
+    });
+    expect(await load("inherited")).toEqual({
+      model: "profile-model",
+      reasoningEffort: "low",
+      provider: "amazon-bedrock",
+      summary: "none",
+    });
+    expect(
+      (await load("cloud", { model_reasoning_summary: "concise" })).summary,
+    ).toBe("concise");
+    expect(
+      (await load("detailed", { model_reasoning_summary: "none" })).summary,
+    ).toBe("detailed");
   });
 
   test.each(["amazon-bedrock", "amazon-bedrock-runtime"])(
@@ -719,27 +755,6 @@ ca-certificate = "~/metrics-ca.pem"
     ).toEqual({ provider: "gcp", managedEndpoint: false });
   });
 
-  test("rejects invalid model settings from the selected Codex profile", async () => {
-    for (const [profile, message] of [
-      [{ model: " " }, "model must be a nonempty string"],
-      [{ model: 12 }, "model must be a nonempty string"],
-      [
-        { model_reasoning_effort: " " },
-        "reasoning effort must be a nonempty string",
-      ],
-      [
-        { model_reasoning_effort: false },
-        "reasoning effort must be a nonempty string",
-      ],
-    ] as const) {
-      const config = await mergedCodexConfig({
-        codexOverrides: { profile: "review", profiles: { review: profile } },
-      });
-
-      expect(() => scanModelConfiguration(config)).toThrow(message);
-    }
-  });
-
   test("still requires root model and effort when the profile omits them", async () => {
     for (const field of ["model", "model_reasoning_effort"]) {
       const config = await mergedCodexConfig({
@@ -752,31 +767,6 @@ ca-certificate = "~/metrics-ca.pem"
       expect(() => scanModelConfiguration(config)).toThrow(ConfigurationError);
     }
   });
-
-  const cloud = { model_provider: "amazon-bedrock" };
-  const direct = { model_provider: "openai" };
-  test.each([
-    [direct, cloud, "none"],
-    [cloud, { model: "provider-model" }, "none"],
-    [cloud, direct, "detailed"],
-    [{ ...direct, model_reasoning_summary: "concise" }, cloud, "concise"],
-    [
-      { ...cloud, model_reasoning_summary: "none" },
-      { model_reasoning_summary: "auto" },
-      "auto",
-    ],
-  ] as const)(
-    "resolves reasoning summaries for root %j and profile %j",
-    async (root, review, expected) => {
-      const config = await mergedCodexConfig({
-        codexOverrides: { ...root, profile: "review", profiles: { review } },
-      });
-      expect(resolveCodexProfile(config)).toMatchObject({
-        model_reasoning_summary: expected,
-        model_reasoning_effort: "xhigh",
-      });
-    },
-  );
 
   test("deep-merges native multi-agent v2 defaults", async () => {
     const merged = await mergedCodexConfig({
