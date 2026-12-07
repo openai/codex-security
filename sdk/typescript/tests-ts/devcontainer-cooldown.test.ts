@@ -80,6 +80,14 @@ test("selects a changed Ona pin against its own previous lock and enforces the c
   expect(changes).toEqual([
     { manifestPath: ".ona/devcontainer.json", features: pins },
   ]);
+  // A repaired lock has no reliable previous digests. Verify every configured pin.
+  const repaired = await configuredFeatureChanges(
+    root.path,
+    7,
+    (path) => JSON.parse(path.startsWith(".ona/") ? "{" : "null"),
+    [],
+  );
+  expect(repaired.map((entry) => entry.features)).toEqual([pins, pins]);
   const check = (now: Date) =>
     checkCooldown(changes[0]!.features, 7, async () => published, now);
   const eligible = new Date("2026-01-08T12:00:00.000Z");

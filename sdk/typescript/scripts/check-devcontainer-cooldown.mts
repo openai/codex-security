@@ -118,22 +118,33 @@ export async function configuredFeatureChanges(
     try {
       return decode(await readFile(join(root, path), "utf8"));
     } catch (cause) {
-      if (isRecord(cause) && cause["code"] === "ENOENT")
-        return decode('{"features":{}}');
+      if (isRecord(cause) && cause["code"] === "ENOENT") return decode("{}");
       if (cause instanceof SyntaxError)
         throw new SyntaxError(`${path}: ${cause.message}`, { cause });
       throw cause;
+    }
+  }
+  const lock = (value: unknown): Lockfile => ({
+    features: featureMap(value) as Lockfile["features"],
+  });
+  function baseline(path: string): Lockfile {
+    try {
+      return lock(previousLock(path));
+    } catch (error) {
+      // A malformed base cannot establish that any current digest was checked.
+      if (error instanceof SyntaxError) return { features: {} };
+      throw error;
     }
   }
   for (const directory of configurationDirectories) {
     const manifestPath = `${directory}/devcontainer.json`;
     const lockPath = `${directory}/devcontainer-lock.json`;
     const configured = await readConfig(manifestPath, configuredFeatures);
-    const current = await readConfig(lockPath, (source) => ({
-      features: featureMap(JSON.parse(source)) as Lockfile["features"],
-    }));
+    const current = await readConfig(lockPath, (source) =>
+      lock(JSON.parse(source)),
+    );
     const features = featuresToCheck(
-      previousLock(lockPath),
+      baseline(lockPath),
       current,
       configured,
       changedPaths,
