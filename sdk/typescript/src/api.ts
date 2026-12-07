@@ -102,6 +102,7 @@ import {
   scanModelConfiguration,
   scanModelProvider,
   scanProviderEnvKey,
+  splitCodexConfig,
   structuredCodexConfig,
   type CodexSecurityConfig,
   type JsonObject,
@@ -7808,25 +7809,24 @@ function selectedWorkerRuntimeConfig(
 ): JsonObject {
   const provider =
     typeof selectedProvider === "string" ? selectedProvider : undefined;
-  const {
-    projects,
-    permissions,
-    model_providers: providers,
-    ...resolved
-  } = resolveCodexProfile(config);
-  resolveNestedConfigPaths(resolved, workingDirectory);
+  const { resolved, structured } = splitCodexConfig(config);
+  const providers = resolved["model_providers"];
+  resolveNestedConfigPaths(structured, workingDirectory);
   const providerEnvironment =
     nativeProviderEnvironment ??
     declaredProviderEnvironment(providers, environment);
   // Workers use separate directories; preserve the parent scan's native paths.
   for (const key of [...MODEL_FILE_SETTINGS, "sqlite_home"]) {
-    const file = resolved[key];
+    const file = structured[key];
     if (typeof file === "string") {
-      resolved[key] = resolve(workingDirectory, expandHome(file, environment));
+      structured[key] = resolve(
+        workingDirectory,
+        expandHome(file, environment),
+      );
     }
   }
   return {
-    ...resolved,
+    ...structured,
     ...(provider === undefined ? {} : { model_provider: provider }),
     ...(Object.keys(providerEnvironment).length === 0
       ? {}

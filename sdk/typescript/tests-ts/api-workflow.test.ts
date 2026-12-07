@@ -37,7 +37,7 @@ test.each(["model interruption", "lost receipt"] as const)(
   "recovers a workflow across clients after %s",
   async (scenario) => {
     const lostReceipt = scenario === "lost receipt";
-    const program = lostReceipt ? undefined : ("daybreak_blue" as const);
+    const program = lostReceipt ? undefined : "daybreak_blue";
     const resolveProgram = mock(async () => program);
     const root = await temporaryDirectory();
     const repository = join(root, "repository");

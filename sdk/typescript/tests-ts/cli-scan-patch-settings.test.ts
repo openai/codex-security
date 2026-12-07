@@ -4,7 +4,6 @@ import { describe, expect, test } from "bun:test";
 import { parse } from "smol-toml";
 import { main, runCodexSkillCommand } from "../src/cli.js";
 import { FIREWORKS_CODEX_PROVIDER, inlineToml } from "../src/config.js";
-import { ScanResult } from "../src/result.js";
 import { dependencies, fakePreflight, fakeResult } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
 import { temporaryDirectory } from "./support/temporary-directories.js";
@@ -85,7 +84,7 @@ async function patchSettings(
     homeConfig?: string;
     standalone?: boolean;
     programs?: string[];
-    scanProgram?: ScanResult["requestedCyberAccessProgram"];
+    scanProgram?: ReturnType<typeof fakeResult>["requestedCyberAccessProgram"];
     onValidate?: NonNullable<Parameters<typeof dependencies>[0]>["onValidate"];
   } = {},
 ): Promise<ChildReceipt> {
@@ -97,8 +96,7 @@ async function patchSettings(
     await mkdir(repository);
     await writeFile(join(repository, "app.ts"), "const value = 1;\n");
     await writeFile(child, childSource);
-    const result = new ScanResult({
-      ...fakeResult(["high"]),
+    const result = Object.assign(fakeResult(["high"]), {
       scanDir: root,
       requestedCyberAccessProgram: options.scanProgram,
     });

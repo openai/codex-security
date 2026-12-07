@@ -302,13 +302,15 @@ export function modelProviderConfigOverride(config: JsonObject): string[] {
     : [`model_providers=${inlineToml(config["model_providers"])}`];
 }
 
-/** @internal Resolve settings; literal-key tables use native file layers. */
+/** @internal Literal-key tables belong in native files, never SDK flags. */
+export function splitCodexConfig(config: JsonObject = {}) {
+  const resolved = resolveCodexProfile(config);
+  const { projects, permissions, model_providers, ...structured } = resolved;
+  return { resolved, structured };
+}
+
 export function structuredCodexConfig(config: JsonObject = {}): JsonObject {
-  const structured = resolveCodexProfile(config);
-  delete structured["projects"];
-  delete structured["permissions"];
-  delete structured["model_providers"];
-  return structured;
+  return splitCodexConfig(config).structured;
 }
 
 /** @internal Quote a TOML string without changing its contents. */
@@ -532,6 +534,15 @@ export async function mergedCodexConfig(
   profileHome?: string,
   purpose: "scan" | "login" = "scan",
 ): Promise<JsonObject> {
+  return (await loadCodexConfig(config, profileHome, purpose)).config;
+}
+
+/** @internal Keep the requested settings and SDK defaults from a single profile read. */
+export async function loadCodexConfig(
+  config: CodexSecurityConfig,
+  profileHome?: string,
+  purpose: "scan" | "login" = "scan",
+) {
   if (config.codexOverrides !== undefined && !isObject(config.codexOverrides)) {
     throw new ConfigurationError("codexOverrides must be an object.");
   }
@@ -565,7 +576,10 @@ export async function mergedCodexConfig(
     // Bedrock models can reject reasoning.summary before the scan starts.
     defaults["model_reasoning_summary"] = "none";
   }
-  return deepMerge(defaults, effectiveOverrides);
+  return {
+    config: deepMerge(defaults, effectiveOverrides),
+    overrides: effectiveOverrides,
+  };
 }
 
 /** @internal Preserve existing native Windows backend selections. */

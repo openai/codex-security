@@ -35,15 +35,14 @@ import {
   isExternalModelProvider,
   validateScanCyberAccessProgram,
   scanProviderEnvKey,
-  mergedCodexConfig,
-  readCodexFileProfile,
+  loadCodexConfig,
   normalizeLegacyWindowsSandboxOverride,
   resolveCodexProfile,
   resolveCommandAuthConfig,
   scanCyberAccessConfig,
   scanModelConfiguration,
   scanModelProvider,
-  structuredCodexConfig,
+  splitCodexConfig,
   type CodexSecurityConfig,
   type JsonObject,
 } from "./config.js";
@@ -541,10 +540,10 @@ export async function withReadOnlyCodex<T>(
     ...(options.environment ?? process.env),
     CODEX_HOME: scanCodexHome(options.environment ?? process.env),
   };
-  const config =
+  const { config, overrides } =
     options.config === undefined
-      ? undefined
-      : await mergedCodexConfig(options.config, configuredCodexHome(source));
+      ? {}
+      : await loadCodexConfig(options.config, configuredCodexHome(source));
   const configuredModel =
     config === undefined ? undefined : scanModelConfiguration(config);
   const model = options.model ?? configuredModel?.model;
@@ -567,15 +566,14 @@ export async function withReadOnlyCodex<T>(
     cyberAccessProgram: options.cyberAccessProgram,
     signal: options.signal,
   };
-  const useClient = (client: ReadOnlyCodex) => {
-    return use(() => {
+  const useClient = (client: ReadOnlyCodex) =>
+    use(() => {
       const thread = client.startThread(threadOptions);
       return {
         run: async (prompt) =>
           (await thread.run(prompt, turnOptions)).finalResponse,
       };
     });
-  };
   if (options.codex !== undefined) return useClient(options.codex);
   const { componentRepository } = options;
   if (componentRepository !== undefined) {
@@ -588,27 +586,15 @@ export async function withReadOnlyCodex<T>(
   const homeConfig = await readCodexHomeConfig(source, options.signal);
   const homeExecutionConfig = resolveCodexProfile(homeConfig);
   normalizeLegacyWindowsSandboxOverride(homeExecutionConfig);
+  const { resolved, structured: sdkConfig } = splitCodexConfig(config);
   const providerConfig = resolveCommandAuthConfig(
-    deepMerge(
-      structuredClone(homeExecutionConfig),
-      resolveCodexProfile(config ?? {}),
-    ),
+    deepMerge(structuredClone(homeExecutionConfig), resolved),
     configuredCodexHome(source),
   );
-  const suppliedConfig = resolveCodexProfile(
-    deepMerge(
-      await readCodexFileProfile(
-        options.config?.codexOverrides ?? {},
-        configuredCodexHome(source),
-      ),
-      options.config?.codexOverrides ?? {},
-    ),
-  );
-  normalizeLegacyWindowsSandboxOverride(suppliedConfig);
   const windows =
-    suppliedConfig["windows"] === undefined
+    resolveCodexProfile(overrides ?? {})["windows"] === undefined
       ? (homeExecutionConfig["windows"] ?? DEFAULT_CODEX_CONFIG["windows"])
-      : resolveCodexProfile(config ?? {})["windows"];
+      : resolved["windows"];
   const commandAuth = hasCommandAuth(providerConfig);
   if (
     commandAuth &&
@@ -622,7 +608,6 @@ export async function withReadOnlyCodex<T>(
         "Remove the conflicting provider configuration or select command authentication through codexOverrides.",
     );
   }
-  const sdkConfig = structuredCodexConfig(config);
   const requestContext = codexSecurityRequestContext(
     {
       ...sdkConfig,
@@ -640,11 +625,12 @@ export async function withReadOnlyCodex<T>(
   );
   delete sdkConfig["responses_api_metadata"];
   delete sdkConfig["default_permissions"];
-  const providerSettings = commandAuth ? providerConfig : (config ?? {});
+  const providerSettings = commandAuth ? providerConfig : resolved;
   const modelProvider = scanModelProvider(providerConfig);
   validateScanCyberAccessProgram(modelProvider, options.cyberAccessProgram);
-  const effectiveFeatures = resolveCodexProfile(
-    scanCyberAccessConfig(providerConfig, options.cyberAccessProgram),
+  const effectiveFeatures = scanCyberAccessConfig(
+    providerConfig,
+    options.cyberAccessProgram,
   )["features"] as JsonObject | undefined;
   const nativeKey =
     !commandAuth && !isExternalModelProvider(modelProvider)
@@ -709,7 +695,7 @@ export async function withReadOnlyCodex<T>(
   const projectKey = openAI ? codexOptions.apiKey : undefined;
   // Native exec uses the saved login for workspace policy even with a project key.
   if (projectKey) delete codexOptions.config["chatgpt_base_url"];
-  const providers = resolveCodexProfile(providerSettings)["model_providers"];
+  const providers = providerSettings["model_providers"];
   const ownProfile =
     options.nativeProfile === undefined &&
     isRecord(providers) &&

@@ -1362,6 +1362,7 @@ async function bundledScanOptions(model = "gpt-test") {
       SystemRoot: process.env["SystemRoot"],
       CODEX_HOME: await temporaryDirectory(),
       OPENAI_API_KEY: "synthetic-key",
+      CODEX_API_KEY: "secondary",
     },
     config: {
       codexOverrides: {
@@ -1445,8 +1446,12 @@ test("plans and fills gaps within each batch, enforcing its scope and cancellati
       };
     },
   );
-  const plan = await planComponents(repository, await bundledScanOptions());
+  const options = await bundledScanOptions();
+  const plan = await planComponents(repository, options);
   expect(discovery).toHaveBeenCalledTimes(1);
+  expect(discovery.mock.calls[0]![0].environment["CODEX_API_KEY"]).toBe(
+    options.environment.OPENAI_API_KEY,
+  );
   expect(threads.size).toBeGreaterThan(1);
   expect(threads.size).toBe(batches.length);
   expect(plan.components.some(({ name }) => name === "Other files")).toBe(true);
@@ -1711,9 +1716,13 @@ test("CLI writes a reusable component plan with safe replay options", async () =
   );
 });
 
-test.each(["auto", "chatgpt"] as const)(
-  "CLI uses %s authentication and the selected Cyber program for planning, scans, and matching",
-  async (auth) => {
+test.each([
+  ["auto", undefined],
+  ["auto", "daybreak_blue"],
+  ["chatgpt", "daybreak_blue"],
+] as const)(
+  "headless CLI forwards %s auth and program %p and reports warnings from each stage",
+  async (auth, program) => {
     const paths = await fixture();
     const environment = {
       OPENAI_API_KEY: "synthetic-openai-key",
@@ -1722,14 +1731,12 @@ test.each(["auto", "chatgpt"] as const)(
     };
     const expectedEnvironment =
       auth === "chatgpt" ? { CODEX_HOME: environment.CODEX_HOME } : environment;
-    let planned = false,
-      matched = false;
     const result = await cli(
       paths,
       [
         "--auto",
-        "--cyber-access-program",
-        "daybreak_blue",
+        "--headless",
+        ...(program ? ["--cyber-access-program", program] : []),
         ...(auth === "auto" ? [] : ["--auth", auth]),
       ],
       {
@@ -1737,53 +1744,34 @@ test.each(["auto", "chatgpt"] as const)(
         planComponents: async (_repository, options) => {
           expect(options?.surface).toBe("cli");
           expect(options?.auth).toBe(auth);
-          expect(options?.cyberAccessProgram).toBe("daybreak_blue");
+          expect(options?.cyberAccessProgram).toBe(program);
           expect(options?.environment).toEqual(expectedEnvironment);
-          planned = true;
+          options?.onWarning?.("planning warning");
           return { components: pair };
         },
         createSecurity: client(async (repository, options) => {
           expect(options.auth).toBe(auth);
-          expect(options.cyberAccessProgram).toBe("daybreak_blue");
+          expect(options.cyberAccessProgram).toBe(program);
+          options.onWarning?.("scan warning");
           return completed(repository, options);
         }),
         matchFindings: async (_input, options) => {
           expect(options?.auth).toBe(auth);
-          expect(options?.cyberAccessProgram).toBe("daybreak_blue");
+          expect(options?.cyberAccessProgram).toBe(program);
           expect(options?.environment).toEqual(expectedEnvironment);
-          matched = true;
+          options?.onWarning?.("matching warning");
           return noMatches;
         },
       },
     );
     expect(result.code).toBe(0);
-    expect([planned, matched]).toEqual([true, true]);
     expect(environment.OPENAI_API_KEY).toBe("synthetic-openai-key");
+    expect(result.stderr).toContain("warning: planning warning");
+    expect(result.stderr).toContain("API | warning: scan warning");
+    expect(result.stderr).toContain("Web | warning: scan warning");
+    expect(result.stderr).toContain("warning: matching warning");
   },
 );
-
-test("headless component scans report planning, scan, and matching warnings", async () => {
-  const paths = await fixture();
-  const result = await cli(paths, ["--auto", "--headless"], {
-    planComponents: async (_repository, options) => {
-      options?.onWarning?.("planning uses Standard");
-      return { components: pair };
-    },
-    createSecurity: client(async (repository, options) => {
-      options.onWarning?.("scan uses Standard");
-      return completed(repository, options);
-    }),
-    matchFindings: async (_input, options) => {
-      options?.onWarning?.("matching uses Standard");
-      return noMatches;
-    },
-  });
-  expect(result.code).toBe(0);
-  expect(result.stderr).toContain("warning: planning uses Standard");
-  expect(result.stderr).toContain("API | warning: scan uses Standard");
-  expect(result.stderr).toContain("Web | warning: scan uses Standard");
-  expect(result.stderr).toContain("warning: matching uses Standard");
-});
 
 test.each([
   ["fireworks", "chatgpt", "inline"],
