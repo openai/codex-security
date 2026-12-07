@@ -35,6 +35,8 @@ test("checks tracked Markdown including leading-dash paths and skips deleted, un
       "README.md",
       "CONTRIBUTING.md",
       "CODE_OF_CONDUCT.md",
+      "SECURITY.md",
+      "examples/README.md",
       "docs/nested/guide.md",
       "github-action/README.md",
       "docker/README.md",
