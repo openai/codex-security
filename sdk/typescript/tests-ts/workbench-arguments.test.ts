@@ -214,6 +214,8 @@ test.skipIf(process.platform === "win32")(
     const stateDirectory = join(parent, "alias");
     await mkdir(parent, { recursive: true });
     await symlink(dirname(databasePath), stateDirectory);
-    expect(await read(undefined, { stateDirectory })).toEqual(await reference());
+    expect(await read(undefined, { stateDirectory })).toEqual(
+      await reference(),
+    );
   },
 );
