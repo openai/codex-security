@@ -1,3 +1,4 @@
+import { promisify } from "node:util";
 import {
   closeSync,
   constants,
@@ -9,7 +10,6 @@ import {
   realpathSync,
   type BigIntStats,
 } from "node:fs";
-import { promisify } from "node:util";
 import { join } from "node:path";
 import { fsPath } from "./helpers/helper-files.js";
 
@@ -30,6 +30,16 @@ function verifyIdentity(before: BigIntStats, after: BigIntStats) {
     throw new Error("Scan path changed while opening");
 }
 
+async function* readChunks(fd: number, nextBuffer: () => Buffer) {
+  const readChunk = promisify(read);
+  while (true) {
+    const buffer = nextBuffer();
+    const { bytesRead } = await readChunk(fd, { buffer });
+    if (!bytesRead) return;
+    yield buffer.subarray(0, bytesRead);
+  }
+}
+
 function heldFile(descriptor: number) {
   let fd: number | undefined = descriptor;
   return {
@@ -41,6 +51,16 @@ function heldFile(descriptor: number) {
     close() {
       if (fd !== undefined) closeSync(fd);
       fd = undefined;
+    },
+    async readAll() {
+      if (fd === undefined) throw new Error("Scan file is closed");
+      const chunks: Buffer[] = [];
+      for await (const chunk of readChunks(fd, () =>
+        Buffer.allocUnsafe(64 * 1024),
+      )) {
+        chunks.push(chunk);
+      }
+      return Buffer.concat(chunks);
     },
   };
 }
@@ -104,58 +124,26 @@ export function openScanReadRoot(path: string, readable = false) {
     }
   }
 
-  // Callers validate portable relative paths before opening them.
-  function openLeaf(relativePath: string, supplemental = false) {
-    const parents = [verify()];
-    const parts = relativePath.split("/");
-    let fd: number | undefined;
-    try {
-      const leaf = withLeaf(parts, parents, (current) => {
-        const info = metadata(current);
-        if (!info.isFile())
-          throw new Error("Expected a regular non-symlink scan file");
-        fd = openSync(fsPath(current), fileFlags);
-        return info;
-      });
-      const opened = identity(fd!);
-      if (!opened.isFile())
-        throw new Error("Expected a regular non-symlink scan file");
-      return { fd: fd!, parts, parents, leaf, opened };
-    } catch (error) {
-      if (fd !== undefined) closeSync(fd);
-      else if (
-        supplemental ||
-        (error as NodeJS.ErrnoException).code === "ENOENT"
-      )
-        return null;
-      throw error;
-    }
-  }
-
   return {
-    async readSupplementalFile(relativePath: string) {
-      if (!linux) return;
-      const file = openLeaf(relativePath, true);
-      if (!file) return;
-      // Continue reading the opened file across parent or leaf renames.
+    // The caller validates the portable relative path before opening it.
+    openFile(relativePath: string, binding: "path" | "parent" = "path") {
+      if (binding === "parent" && !linux) return null;
+      const parents = [verify()];
+      const parts = relativePath.split("/");
+      let fd: number | undefined;
       try {
-        const readChunk = promisify(read);
-        const chunks: Buffer[] = [];
-        while (true) {
-          const buffer = Buffer.allocUnsafe(64 * 1024);
-          const { bytesRead } = await readChunk(file.fd, { buffer });
-          if (!bytesRead) return Buffer.concat(chunks);
-          chunks.push(buffer.subarray(0, bytesRead));
-        }
-      } finally {
-        closeSync(file.fd);
-      }
-    },
-    openFile(relativePath: string) {
-      const file = openLeaf(relativePath);
-      if (!file) return null;
-      const { fd, leaf, opened, parts, parents } = file;
-      try {
+        const leaf = withLeaf(parts, parents, (current) => {
+          const info = metadata(current);
+          if (!info.isFile())
+            throw new Error("Expected a regular non-symlink scan file");
+          fd = openSync(fsPath(current), fileFlags);
+          return info;
+        });
+        const opened = identity(fd!);
+        if (!opened.isFile())
+          throw new Error("Expected a regular non-symlink scan file");
+        // A supplemental read follows its held parent across a rename.
+        if (binding === "parent") return heldFile(fd!);
         // Windows reports different volume serial widths through lstat and fstat.
         // Compare full path identities again below on every platform.
         if (leaf.ino !== opened.ino || (!windows && leaf.dev !== opened.dev))
@@ -164,9 +152,14 @@ export function openScanReadRoot(path: string, readable = false) {
           verifyIdentity(leaf, metadata(current)),
         );
         verify();
-        return heldFile(fd);
+        return heldFile(fd!);
       } catch (error) {
-        closeSync(fd);
+        if (fd !== undefined) closeSync(fd);
+        else if (
+          binding === "parent" ||
+          (error as NodeJS.ErrnoException).code === "ENOENT"
+        )
+          return null;
         throw error;
       }
     },
