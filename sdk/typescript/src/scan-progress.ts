@@ -254,7 +254,7 @@ export function createScanProgressReporter(
       ...progress,
       phase: options.isValidating?.() ? ("validation" as const) : latestPhase,
       filesTotal,
-      ...(reviewItems === undefined ? {} : { reviewItems }),
+      ...(reviewItems === undefined ? {} : { reviewItems: { ...reviewItems } }),
     };
     const key = progressKey(update);
     if (lastProgress === key) return;

@@ -3313,7 +3313,10 @@ if __name__ == "__main__":
       });
 
       const result = await client.run(repository, {
-        onProgress: (progress) => updates.push(progress),
+        onProgress(progress) {
+          updates.push(structuredClone(progress));
+          if (progress.reviewItems) progress.reviewItems.completed = 99;
+        },
         onWorkerEvent: (event) => workers.push(event),
         onSessionEvent: (event) => {
           sessionEvents.push(event);
