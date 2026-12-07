@@ -211,8 +211,7 @@ export function renderScanHistory(
     const repositoryPaths = new Set(
       scans.map((scan) => String(scan["targetPath"])),
     );
-    const multipleRepositories =
-      options.repository === undefined && repositoryPaths.size > 1;
+    const multipleRepositories = repositoryPaths.size > 1;
     const wide = width >= (multipleRepositories ? 97 : 80);
     const repositoryLabel = (path: string): string => {
       const name = basename(clean(path));
@@ -241,15 +240,18 @@ export function renderScanHistory(
       const started = clean(scan["startedAt"]).slice(0, 10);
       const findings = clean(scan["findingCount"]);
       const repositoryPath = String(scan["targetPath"]);
-      const scanRepository = repositoryLabel(repositoryPath);
+      const label = repositoryLabel(repositoryPath);
+      const ambiguous = (repositoriesByLabel?.get(label)?.length ?? 0) > 1;
       if (wide) {
         lines.push(
-          `  ${clean(scan["scanId"]).padEnd(36)} ${started.padEnd(10)} ${clean(scan["mode"]).padEnd(8)}${multipleRepositories ? ` ${scanRepository}` : ""} ${findings.padEnd(8)} ${statusLabel}`,
+          `  ${clean(scan["scanId"]).padEnd(36)} ${started.padEnd(10)} ${clean(scan["mode"]).padEnd(8)}${multipleRepositories ? ` ${label}` : ""} ${findings.padEnd(8)} ${statusLabel}`,
         );
+        if (ambiguous) wrap([repositoryPath], 4);
       } else {
         lines.push(`  ${clean(scan["scanId"])}`);
         const separator = `  ${accent("·")}  `;
         const summary = `${findings} finding${scan["findingCount"] === 1 ? "" : "s"}${separator}${statusLabel}`;
+        const scanRepository = ambiguous ? clean(repositoryPath) : label;
         const location = multipleRepositories
           ? `${scanRepository}${separator}`
           : "";
@@ -261,8 +263,6 @@ export function renderScanHistory(
           lines.push(line);
         }
       }
-      if ((repositoriesByLabel?.get(scanRepository)?.length ?? 0) > 1)
-        wrap([repositoryPath], 4);
       const updatedAt = scan["updatedAt"];
       if (
         status === "running" &&

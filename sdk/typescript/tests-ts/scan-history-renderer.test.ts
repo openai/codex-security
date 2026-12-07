@@ -229,13 +229,18 @@ describe("scan history renderer", () => {
     }
   });
 
-  test.each([60, 100])(
-    "distinguishes same-named checkouts in scan-root history at %i columns",
-    (columns) => {
+  test.each([
+    [60, "repository"],
+    [100, "scanRoot"],
+  ] as const)(
+    "distinguishes same-named checkouts at %i columns in %s history",
+    (columns, filter) => {
       const root = join(sep, "demo");
-      const paths = ["first", "second", "other"].map((name, i) =>
-        join(root, name, i < 2 ? "service" : "utility"),
-      );
+      const paths = [
+        join(root, "first", "service"),
+        join(root, "second", "service"),
+        join(root, "other", "utility"),
+      ];
       const scans = paths.map((targetPath, i) => ({
         ...scan,
         scanId: String(i + 1).repeat(36),
@@ -246,7 +251,7 @@ describe("scan history renderer", () => {
       const output = renderScanHistory({ scans }, "list", {
         ...plain,
         columns,
-        scanRoot: join(root, "results"),
+        [filter]: filter === "repository" ? paths[0] : join(root, "results"),
       });
 
       expect(output).toContain(join("demo", "first", "service"));
