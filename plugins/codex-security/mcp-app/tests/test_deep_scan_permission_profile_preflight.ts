@@ -786,24 +786,19 @@ test("only a terminal policy failure in the watched turn stops discovery", async
   const fallback = "The input was rejected by the content policy.";
   for (const [code, message, expected] of [
     ["cyber_policy", "Synthetic refusal", "Synthetic refusal"],
+    ["bio_policy", "Synthetic refusal", "Synthetic refusal"],
+    ["misalignment_policy_violation", "Synthetic refusal", "Synthetic refusal"],
     ["invalid_prompt", fallback, fallback],
     ["invalid_prompt", "Command failed: " + fallback, undefined],
     ["policy_capacity_unavailable", fallback, undefined],
   ] as const) {
     await withFakeCodex({ parentRollout: [] }, async (fixture) => {
-      const options = {
+      const { readRefusal } = await readDeepScanParentTurn({
         codexPath: fixture.codexPath,
         cwd: fixture.cwd,
         configOverrides: rawOverrides,
         parentTurn,
         signal: new AbortController().signal,
-      };
-      assert.equal(
-        (await readDeepScanParentTurn(options))?.readRefusal,
-        undefined,
-      );
-      const { readRefusal } = await readDeepScanParentTurn({
-        ...options,
         watchRefusal: true,
       });
       const rollout = fixture.callsPath + ".parent.jsonl";
@@ -843,16 +838,17 @@ test(async function testParentTurnCyberAccessProgram() {
       ...(program === undefined ? {} : { cyber_access_program: program }),
     },
   });
-  const read = async (fixture: PreflightFixture) =>
-    (
-      await readDeepScanParentTurn({
-        codexPath: fixture.codexPath,
-        cwd: fixture.cwd,
-        configOverrides: rawOverrides,
-        parentTurn,
-        signal: new AbortController().signal,
-      })
-    )?.cyberAccessProgram;
+  const read = async (fixture: PreflightFixture) => {
+    const parent = await readDeepScanParentTurn({
+      codexPath: fixture.codexPath,
+      cwd: fixture.cwd,
+      configOverrides: rawOverrides,
+      parentTurn,
+      signal: new AbortController().signal,
+    });
+    assert.equal(parent?.readRefusal, undefined);
+    return parent?.cyberAccessProgram;
+  };
   for (const program of ["future_program", null]) {
     await withFakeCodex(
       {
