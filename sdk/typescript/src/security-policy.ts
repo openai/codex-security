@@ -2,7 +2,8 @@ import { workbenchArgs } from "./workbench-arguments.js";
 import { execFile } from "node:child_process";
 import { writePrivateFile } from "./private-file.js";
 import { notify } from "./value.js";
-import { contractHelper, sha256Text as digest } from "./contract.js";
+import { contractHelper } from "./bundled-plugin.js";
+import { sha256Text as digest } from "./contract.js";
 import { constants } from "node:fs";
 import {
   lstat,

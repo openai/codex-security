@@ -1,7 +1,5 @@
 import { constants, type BigIntStats, type Stats } from "node:fs";
 import { lstat, open, type FileHandle } from "node:fs/promises";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { ContractValidationError, abortReason } from "./errors.js";
 import type {
   CoverageDocument,
@@ -9,7 +7,7 @@ import type {
   ScanManifest,
 } from "./models.js";
 import type { NormalizedTarget, ScanMode } from "./targets.js";
-import { bundledPluginRoot } from "./runtime.js";
+import { contractHelper } from "./bundled-plugin.js";
 import { safeScopePath as sharedSafeScopePath } from "./contract-values.js";
 export {
   DEFERRED_PATH_LOCATION,
@@ -45,21 +43,13 @@ export const validatedFileDigests = new WeakMap<
 
 export class ContractSchemaError extends ContractValidationError {}
 
-type LoadContractOptions = {
+interface LoadContractOptions {
   pluginRoot: string;
   expectedScanId?: string;
   expectedManifestDigest?: string;
   expectation?: ScanExpectation;
   workbenchValidated?: boolean;
   signal?: AbortSignal;
-};
-
-export async function contractHelper() {
-  return (
-    await import(
-      pathToFileURL(join(await bundledPluginRoot(), "mcp/helpers.mjs")).href
-    )
-  ).default;
 }
 
 async function translateContractError<T>(
