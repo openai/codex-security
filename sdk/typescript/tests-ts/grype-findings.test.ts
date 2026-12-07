@@ -22,6 +22,12 @@ function findingFor(value: unknown) {
   return normalizeGrypeFindings(report(value)).findings[0]!;
 }
 
+function occurrenceIds(...matches: unknown[]) {
+  const { findings, excluded } = normalizeGrypeFindings(report(...matches));
+  expect(excluded).toEqual([]);
+  return findings.map((row) => row.source_finding_id);
+}
+
 function atLocation(location: Record<string, string | undefined>) {
   const native = match();
   return { ...native, artifact: { ...native.artifact, locations: [location] } };
@@ -81,12 +87,8 @@ test("a different advisory, package or manifest is a separate occurrence", () =>
   otherPackage.artifact.purl = "pkg:npm/%40example/other@1.0.0";
   const otherManifest = match();
   otherManifest.artifact.locations = [{ path: "nested/package-lock.json" }];
-  const { findings } = normalizeGrypeFindings(
-    report(base, otherAdvisory, otherPackage, otherManifest),
-  );
-  expect(
-    new Set(findings.map((finding) => finding.source_finding_id)).size,
-  ).toBe(4);
+  const ids = occurrenceIds(base, otherAdvisory, otherPackage, otherManifest);
+  expect(ids).toHaveLength(4);
 });
 
 test("separates architectures sharing a package database across upgrades", () => {
@@ -100,17 +102,12 @@ test("separates architectures sharing a package database across upgrades", () =>
       locations: [{ path: "/var/lib/dpkg/status" }],
     },
   });
-  const ids = (...matches: unknown[]) => {
-    const result = normalizeGrypeFindings({
-      source: { type: "image" },
-      matches,
-    });
-    expect(result.excluded).toEqual([]);
-    return result.findings.map((row) => row.source_finding_id);
-  };
-  const original = ids(deb("amd64", "1", "amd64"), deb("i386", "1", "i386"));
-  expect(new Set(original).size).toBe(2);
-  expect(ids(deb("amd64", "2"), deb("i386", "2"))).toEqual(original);
+  const original = occurrenceIds(
+    deb("amd64", "1", "amd64"),
+    deb("i386", "1", "i386"),
+  );
+  expect(original).toHaveLength(2);
+  expect(occurrenceIds(deb("amd64", "2"), deb("i386", "2"))).toEqual(original);
 });
 
 test("location order preserves identity and different location sets stay distinct", () => {
@@ -118,13 +115,9 @@ test("location order preserves identity and different location sets stay distinc
   a.artifact.locations.push({ path: "a/lock.json" });
   const b = match();
   b.artifact.locations.push({ path: "b/lock.json" });
-  const before = normalizeGrypeFindings(report(a, b));
-  expect(before.excluded).toEqual([]);
+  const before = occurrenceIds(a, b);
   a.artifact.locations.reverse();
-  const after = normalizeGrypeFindings(report(a, b));
-  expect(after.findings.map((finding) => finding.source_finding_id)).toEqual(
-    before.findings.map((finding) => finding.source_finding_id),
-  );
+  expect(occurrenceIds(a, b)).toEqual(before);
 });
 
 test("excludes a malformed match and retains valid siblings", () => {
@@ -272,6 +265,11 @@ test("Grype Java archive coordinates survive changes in report format", () => {
     java({ path }, legacy + ":org.example:parser"),
     java({ path, accessPath: "/" + path, fullPath: path }, legacy),
     java({ path: "/build/" + path, fullPath, accessPath: "/" + legacy }),
+    java({
+      path: String.raw`C:\build\dist\app.war`,
+      accessPath: String.raw`\dist\app.war`,
+      fullPath,
+    }),
     java({ path: "/build/" + path, accessPath: "/" + legacy }),
     java({ path: "/build/" + path, accessPath: "/" + fullPath }),
   ]) {

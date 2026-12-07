@@ -34,8 +34,10 @@ function parseMatch(value: unknown, directory: boolean, index: number) {
   const group = text(metadata?.["pomGroupID"]);
   const artifactId = text(metadata?.["pomArtifactID"]);
   const coordinate = group && artifactId ? group + ":" + artifactId : null;
-  const name = parsePackageUrl(purl)?.name ?? coordinate ?? artifactName;
+  const pkg = parsePackageUrl(purl);
+  const name = pkg?.name ?? coordinate ?? artifactName;
   const ecosystem =
+    pkg?.ecosystem ??
     purl?.match(/^pkg:([a-z][a-z\d.+-]*)\//iu)?.[1]?.toLowerCase() ??
     (coordinate ? "maven" : null) ??
     text(artifact["language"]) ??
@@ -113,7 +115,11 @@ function artifactLocations(
   // Older reports keep Java members in metadata.virtualPath. Syft appended
   // :artifactId for shaded packages before switching to :groupId:artifactId.
   const metadata = asRecord(artifact["metadata"]);
-  let virtualPath = text(metadata?.["virtualPath"]);
+  const nativePath = (value: unknown) => {
+    const path = text(value);
+    return directory && path ? path.replaceAll("\\", "/") : path;
+  };
+  let virtualPath = nativePath(metadata?.["virtualPath"]);
   for (const suffix of [coordinate, text(metadata?.["pomArtifactID"])]) {
     if (suffix && virtualPath?.endsWith(":" + suffix)) {
       virtualPath = virtualPath.slice(0, -suffix.length - 1);
@@ -126,9 +132,9 @@ function artifactLocations(
     "Grype artifact locations",
   )) {
     const location = record(value, "Grype location");
-    const raw = text(location["path"]);
-    let access = text(location["accessPath"]);
-    const full = text(location["fullPath"]);
+    const raw = nativePath(location["path"]);
+    let access = nativePath(location["accessPath"]);
+    const full = nativePath(location["fullPath"]);
     const accessSuffix = archiveSuffix(raw, access, java);
     const suffix =
       archiveSuffix(raw, full, java) ||
@@ -174,31 +180,27 @@ function compareMatches(a: Match, b: Match) {
 // A lockfile can contain multiple installations of one dependency. Keep their
 // versions on the same occurrence so partial upgrades update its evidence.
 function groupMatches(values: unknown[], directory: boolean) {
-  const rows = values.map((value, index) => {
+  const records: (Match[] | { index: number; error: unknown })[] = [];
+  const matches: Match[] = [];
+  for (const [index, value] of values.entries()) {
     try {
-      return parseMatch(value, directory, index);
+      matches.push(parseMatch(value, directory, index));
     } catch (error) {
-      return { index, error };
+      records[index] = { index, error };
     }
-  });
-  const groups = Map.groupBy(
-    rows.filter((row): row is Match => !("error" in row)),
-    (row) => row.id,
-  );
-  for (const [id, group] of groups) {
-    if (group.length < 2) continue;
+  }
+  for (const group of Map.groupBy(matches, (match) => match.id).values()) {
+    // Keep the group's first position even when a later match ranks higher.
+    records[group[0]!.index] = group;
+    if (group.length === 1) continue;
     const versions = new Set(
       group.map((match) => match.package.installed_version),
     );
-    // Leave ambiguous matches in their original positions for normalizeRecords.
-    if (versions.has(null) || versions.size < group.length) groups.delete(id);
+    if (versions.has(null) || versions.size < group.length) {
+      for (const match of group) records[match.index] = [match];
+    } else group.sort(compareMatches);
   }
-  return rows.flatMap<Match[] | { index: number; error: unknown }>((row) => {
-    if ("error" in row) return [row];
-    const group = groups.get(row.id);
-    if (!group || group.length === 1) return [[row]];
-    return group[0] === row ? [group.toSorted(compareMatches)] : [];
-  });
+  return records.filter(Boolean);
 }
 
 /** Import native `grype -o json` SCA matches as dependency findings. Grype

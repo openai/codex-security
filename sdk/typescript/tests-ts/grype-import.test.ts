@@ -57,14 +57,14 @@ test("replays a reordered multi-version report and updates only the changed occu
     unchanged: 1,
   });
   const rows = await fixture.read();
+  const [updated, sibling] = normalizeGrypeFindings(report).findings;
   expect(rows).toHaveLength(2);
-  const byAdvisory = (id: string) =>
-    rows.find((row) => row.evidence.advisory_ids?.includes(id));
-  expect(byAdvisory("CVE-2099-0001")).toMatchObject({
-    version: 2,
-    evidence: normalizeGrypeFindings(report).findings[0]!.evidence,
-  });
-  expect(byAdvisory("CVE-2099-0002")?.version).toBe(1);
+  expect(rows).toContainEqual(
+    expect.objectContaining({ version: 2, evidence: updated!.evidence }),
+  );
+  expect(rows).toContainEqual(
+    expect.objectContaining({ version: 1, evidence: sibling!.evidence }),
+  );
 });
 
 test("the reader rejects a source repository URL grype cannot corroborate", async () => {
