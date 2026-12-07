@@ -160,7 +160,12 @@ export function huggingFaceChatResponse() {
             name: "",
             arguments: "",
           };
-          if (typeof fragment["id"] === "string") call.id = fragment["id"];
+          const id = fragment["id"];
+          if (typeof id === "string" && id) {
+            if (call.id && call.id !== id)
+              throw new Error("Conflicting HF tool-call IDs at one index.");
+            call.id = id;
+          }
           const fn = fragment["function"];
           if (isRecord(fn)) {
             if (typeof fn["name"] === "string") call.name += fn["name"];
@@ -192,7 +197,8 @@ export function huggingFaceChatResponse() {
         });
       const ids = new Set<string>();
       for (const [, call] of [...calls].sort(([a], [b]) => a - b)) {
-        if (!call.id || !call.name) throw new Error("Incomplete HF tool call.");
+        if (!call.id.trim() || !call.name)
+          throw new Error("Incomplete HF tool call.");
         if (ids.has(call.id)) throw new Error("Duplicate HF tool-call ID.");
         ids.add(call.id);
         output.push({

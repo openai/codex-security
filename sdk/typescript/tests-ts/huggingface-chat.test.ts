@@ -232,3 +232,20 @@ test("rejects a batch with duplicate call IDs", () => {
   });
   expect(() => response.finish()).toThrow("Duplicate HF tool-call ID");
 });
+
+test("cannot splice fragments of different calls into one executable call", () => {
+  const response = huggingFaceChatResponse();
+  const add = (id: string, args: string) =>
+    response.add({
+      choices: [
+        {
+          index: 0,
+          delta: {
+            tool_calls: [{ index: 0, id, function: { arguments: args } }],
+          },
+        },
+      ],
+    });
+  add("first", "{");
+  expect(() => add("second", "}")).toThrow("Conflicting HF tool-call IDs");
+});

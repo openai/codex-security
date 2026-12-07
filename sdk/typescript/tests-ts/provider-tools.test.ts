@@ -53,9 +53,10 @@ test("moves a Responses Lite catalog from the prefix and ignores retired declara
   const current = prepareProviderTools({ ...request, tools: [plain] });
   expect(current.body["tools"]).toEqual([plain]);
   expect(() => current.output(flat[0]!)).toThrow(/unknown tool/);
-  expect(() =>
-    prepareProviderTools({ input: [catalog, call, catalog] }),
-  ).toThrow(/incremental_tools=false/);
+  for (const input of [[catalog, call, catalog], [{ ...catalog, tools: null }]])
+    expect(() => prepareProviderTools({ input })).toThrow(
+      /incremental_tools=false/,
+    );
 });
 
 test("round-trips tools and preserves call IDs, choices and historical aliases", () => {
