@@ -1,33 +1,25 @@
-import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { expect, test } from "bun:test";
+import { runCommand, writeSource } from "./support/shell.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
-test("preserves the previous tokenizer when inventory validation fails", async () => {
-  const root = await mkdtemp(join(tmpdir(), "embedding-tokenizer-"));
-  try {
-    await mkdir(join(root, "src/server"), { recursive: true });
-    await mkdir(join(root, "dist/server"), { recursive: true });
-    const previous = ["js", "js.map", "cdx.json"].map((extension) =>
-      join(root, "dist/server", `embedding-tokenizer.${extension}`),
+test("the standalone tokenizer build preserves its outputs when inventory validation fails", async () => {
+  await using root = await scopedTemporaryDirectory("embedding-tokenizer-");
+  writeSource(root.path, "src/server/embedding-tokenizer.ts", "export {};");
+  const outputs = ["js", "js.map", "cdx.json"].map(
+    (extension) => `dist/server/embedding-tokenizer.${extension}`,
+  );
+  for (const path of outputs) writeSource(root.path, path, "previous build");
+  const script = fileURLToPath(
+    new URL("../scripts/build-embedding-tokenizer.mjs", import.meta.url),
+  );
+  const result = await runCommand("node", [script], { cwd: root.path });
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain("Missing tokenizer bundle inputs");
+  for (const path of outputs)
+    expect(await readFile(join(root.path, path), "utf8")).toBe(
+      "previous build",
     );
-    for (const path of previous) await writeFile(path, "previous build");
-    await writeFile(
-      join(root, "src/server/embedding-tokenizer.ts"),
-      "export {};",
-    );
-    const build = fileURLToPath(
-      new URL("../scripts/build-embedding-tokenizer.mjs", import.meta.url),
-    );
-    await expect(
-      promisify(execFile)("node", [build], { cwd: root }),
-    ).rejects.toThrow("Missing tokenizer bundle inputs");
-    for (const path of previous)
-      expect(await readFile(path, "utf8")).toBe("previous build");
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
 });
