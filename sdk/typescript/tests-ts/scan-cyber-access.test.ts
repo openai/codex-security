@@ -33,23 +33,25 @@ const endpoint = "http://127.0.0.1:1";
 const homeSettings = `chatgpt_base_url="${endpoint}"\nopenai_base_url="${endpoint}/v1"\n`;
 const savedLogin = { auth_mode: "chatgpt", tokens: chatGptTokens };
 const stored = { environment: { CODEX_API_KEY: "" } };
+const model = (slug: string, cyber?: string[]) => ({
+  ...catalogFixture.models[0]!,
+  slug,
+  available_access_programs: cyber && { cyber },
+});
 let home: string;
 let catalog: string;
+const homeFile = (name: string) => join(home, name);
+const writeHomeConfig = (extra = "") =>
+  writeFile(homeFile("config.toml"), homeSettings + extra);
 
 beforeEach(async () => {
   home = await temporaryDirectory();
-  catalog = join(home, "catalog.json");
-  const base = catalogFixture.models[0]!;
-  const model = (slug: string, cyber?: string[]) => ({
-    ...base,
-    slug,
-    available_access_programs: cyber && { cyber },
-  });
-  await writeJson(join(home, "auth.json"), savedLogin);
-  await writeFile(join(home, "config.toml"), homeSettings);
+  catalog = homeFile("catalog.json");
+  await writeJson(homeFile("auth.json"), savedLogin);
+  await writeHomeConfig();
   await writeJson(catalog, {
     models: [
-      base,
+      catalogFixture.models[0]!,
       { ...model("standard", ["daybreak_red"]), priority: 10 },
       model("standard", ["daybreak_red", "standard"]),
       model("red", ["daybreak_red"]),
@@ -102,6 +104,11 @@ function select(
   });
 }
 
+const scanEnvironment = () => ({
+  ...keyEnvironment(),
+  CODEX_SECURITY_STATE_DIR: homeFile("state"),
+});
+
 test("bundled scans use available model programs even with remote discovery disabled", async () => {
   const offline = {
     features: { api_key_model_discovery: false },
@@ -113,12 +120,11 @@ test("bundled scans use available model programs even with remote discovery disa
     "--cyber-access-program daybreak_red",
   );
   const warnings: string[] = [];
+  const warningOptions = {
+    onWarning: (message: string) => warnings.push(message),
+  };
   for (const model of ["chatgpt-only", "no-metadata", "absent"]) {
-    expect(
-      await select(model, offline, {
-        onWarning: (message) => warnings.push(message),
-      }),
-    ).toBe("standard");
+    expect(await select(model, offline, warningOptions)).toBe("standard");
     expect(warnings.at(-1)).toContain(model);
   }
   expect(warnings).toHaveLength(3);
@@ -164,15 +170,12 @@ test("native catalog routing follows the scan's selected identity", async () => 
   expect(warnings[0]).toContain("Standard");
   expect(warnings[0]).not.toContain("private-catalog");
 
-  await writeFile(
-    join(home, "config.toml"),
-    homeSettings + `model_catalog_json=${JSON.stringify(catalog)}\n`,
-  );
+  await writeHomeConfig(`model_catalog_json=${JSON.stringify(catalog)}\n`);
   for (const credentials of [stored, {}])
     expect(await select("gpt-test", route, credentials)).toBe("daybreak_blue");
   expect(await select("chatgpt-only", route)).toBe("standard");
-  expect(await Bun.file(join(home, "auth.json")).json()).toEqual(savedLogin);
-  await writeJson(join(home, "auth.json"), {
+  expect(await Bun.file(homeFile("auth.json")).json()).toEqual(savedLogin);
+  await writeJson(homeFile("auth.json"), {
     auth_mode: "apikey",
     OPENAI_API_KEY: "synthetic-stored-key",
   });
@@ -186,10 +189,8 @@ test.each([false, true])(
   async (inherited) => {
     const route = "https://chatgpt.com/custom/models";
     if (inherited)
-      await writeFile(
-        join(home, "config.toml"),
-        homeSettings +
-          `[model_providers.openai]\nmodel_catalog_url="${route}"\n`,
+      await writeHomeConfig(
+        `[model_providers.openai]\nmodel_catalog_url="${route}"\n`,
       );
     // Substitute a local catalog at the file boundary. Native app-server still
     // authenticates, filters API models and resolves duplicate priorities.
@@ -221,7 +222,7 @@ test.each([false, true])(
       ),
     ).toBe("daybreak_blue");
     expect(probe).toHaveBeenCalledTimes(1);
-    expect(await Bun.file(join(home, "auth.json")).json()).toEqual(savedLogin);
+    expect(await Bun.file(homeFile("auth.json")).json()).toEqual(savedLogin);
   },
 );
 
@@ -283,13 +284,13 @@ test("catalog reads and component planning use the saved login for workspace pol
   });
   const origin = server.url.origin;
   await writeFile(
-    join(home, "config.toml"),
+    homeFile("config.toml"),
     `chatgpt_base_url="${origin}/backend-api"\nopenai_base_url="${origin}/v1"\n[features]\nplugins=true\n`,
   );
   expect(await select("gpt-test", { chatgpt_base_url: origin }, stored)).toBe(
     "daybreak_blue",
   );
-  await writeFile(join(home, "auth.json"), login, { mode: 0o600 });
+  await writeFile(homeFile("auth.json"), login, { mode: 0o600 });
   const projectRoutes = {
     chatgpt_base_url: origin + "/project",
     openai_base_url: origin + "/project/v1",
@@ -322,7 +323,7 @@ test("catalog reads and component planning use the saved login for workspace pol
   ]);
   for (const [, authorization] of projectRequests)
     expect(authorization).toBe("Bearer synthetic-scan-key");
-  expect(await readFile(join(home, "auth.json"), "utf8")).toBe(login);
+  expect(await readFile(homeFile("auth.json"), "utf8")).toBe(login);
 });
 
 test("explicit opt-outs request Standard even for a Red-only model", async () => {
@@ -363,10 +364,7 @@ test.each(["leaf", "table"])(
   async (kind) => {
     const repository = await temporaryDirectory();
     const scanDir = await temporaryDirectory();
-    const environment = {
-      ...keyEnvironment(),
-      CODEX_SECURITY_STATE_DIR: join(home, "state"),
-    };
+    const environment = scanEnvironment();
     const url = "https://chatgpt.com/example/models";
     const codexOverrides: JsonObject = {
       model: "red",
@@ -455,10 +453,7 @@ test("bulk catalog reads stay bound to bundled Codex when a source alias changes
 test("automatically selected Blue reaches fresh and resumed direct workers", async () => {
   const repository = await temporaryDirectory();
   const scanDir = await temporaryDirectory();
-  const environment = {
-    ...keyEnvironment(),
-    CODEX_SECURITY_STATE_DIR: join(home, "state"),
-  };
+  const environment = scanEnvironment();
   const prompt = join(repository, "prompt.md");
   await writeFile(prompt, "Test scan.");
   const fixture = (relative: string) =>
@@ -510,17 +505,16 @@ test("automatically selected Blue reaches fresh and resumed direct workers", asy
           },
         );
         const [, fresh, resumed] = parseJsonLines(output);
-        expect(fresh).toMatchObject({
-          program: "daybreak_blue",
-          daybreakFeatures: { api_key_model_discovery: false },
-          resumed: false,
-        });
-        expect(resumed).toMatchObject({
-          program: "daybreak_blue",
-          daybreakFeatures: { api_key_model_discovery: false },
-          resumed: true,
-          threadId: fresh.threadId,
-        });
+        for (const [worker, didResume] of [
+          [fresh, false],
+          [resumed, true],
+        ])
+          expect(worker).toMatchObject({
+            program: "daybreak_blue",
+            daybreakFeatures: { api_key_model_discovery: false },
+            resumed: didResume,
+          });
+        expect(resumed.threadId).toBe(fresh.threadId);
         throw new Error("worker launches verified");
       },
     },

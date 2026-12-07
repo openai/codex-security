@@ -8,7 +8,7 @@ export type AppServerRequest = (
   params: JsonObject,
 ) => Promise<JsonObject>;
 
-async function* listPages(
+async function* listEntries(
   request: AppServerRequest,
   method: string,
   params: JsonObject,
@@ -19,8 +19,9 @@ async function* listPages(
       method,
       cursor === undefined ? params : { ...params, cursor },
     );
-    if (Array.isArray(data))
-      yield data.filter((row): row is JsonObject => isRecord(row));
+    if (Array.isArray(data)) {
+      for (const row of data) if (isRecord(row)) yield row;
+    }
     cursor = typeof nextCursor === "string" ? nextCursor : undefined;
   } while (cursor !== undefined);
 }
@@ -30,15 +31,13 @@ export async function daybreakFeatures(
   threadId?: string,
 ) {
   const features = new Map<string, unknown>();
-  const pages = listPages(
+  const flags = listEntries(
     request,
     "experimentalFeature/list",
     threadId === undefined ? {} : { threadId },
   );
-  for await (const flags of pages) {
-    for (const { name, enabled } of flags) {
-      if (typeof name === "string") features.set(name, enabled);
-    }
+  for await (const { name, enabled } of flags) {
+    if (typeof name === "string") features.set(name, enabled);
     if (threadId !== undefined && features.get("cli_daybreak") === false) break;
     if (
       features.has("cli_daybreak") &&
@@ -54,12 +53,10 @@ export async function modelCyberAccessPrograms(
   model: string,
   request: AppServerRequest,
 ) {
-  for await (const models of listPages(request, "model/list", {
-    includeHidden: true,
-  })) {
-    const selected = models.find((entry) => entry["model"] === model);
-    if (selected === undefined) continue;
-    const programs = asRecord(selected["availableAccessPrograms"])?.["cyber"];
+  const models = listEntries(request, "model/list", { includeHidden: true });
+  for await (const entry of models) {
+    if (entry["model"] !== model) continue;
+    const programs = asRecord(entry["availableAccessPrograms"])?.["cyber"];
     return Array.isArray(programs) ? programs : undefined;
   }
   return undefined;

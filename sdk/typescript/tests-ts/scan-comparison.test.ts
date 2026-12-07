@@ -1,4 +1,3 @@
-import { delimiter } from "node:path";
 import * as cyberAccess from "../src/scan-cyber-access.js";
 import { modelResponseText, recordingCodex } from "./support/codex.js";
 import { confirmedGroup, findingPair } from "./support/finding-matches.js";
@@ -16,7 +15,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { basename, dirname, join, relative, win32 } from "node:path";
+import { basename, delimiter, dirname, join, relative, win32 } from "node:path";
 import { parse, stringify } from "smol-toml";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { resolveCodexCommand, runCodexCommand } from "../src/runtime.js";
@@ -85,6 +84,8 @@ function comparisonOptions(
     config: { codexOverrides },
   };
 }
+
+const sourcePlan = { components: [{ name: "Source", paths: ["source.ts"] }] };
 
 function overrides(args: string[]) {
   return args.flatMap((arg, i) =>
@@ -1003,10 +1004,8 @@ describe("semantic scan comparison", () => {
       );
       expect(env["AWS_PROFILE"]).toBe("synthetic");
       expect(env["CODEX_HOME"]).toBe(home);
-      const discover = spyOn(cyberAccess, "resolveScanCyberAccessProgram");
-      const model = captureModel(home, {
-        components: [{ name: "Source", paths: ["source.ts"] }],
-      });
+      using discover = spyOn(cyberAccess, "resolveScanCyberAccessProgram");
+      const model = captureModel(home, sourcePlan);
       await planComponents(repo, {
         ...options,
         environment: {
@@ -2027,9 +2026,7 @@ test("the planning catalog uses the selected model identity and excludes the che
     cyberAccess,
     "resolveScanCyberAccessProgram",
   ).mockResolvedValue("daybreak_blue");
-  const child = captureModel(home, {
-    components: [{ name: "Source", paths: ["source.ts"] }],
-  });
+  const child = captureModel(home, sourcePlan);
   await planComponents(repository, options);
   expect(discovery).toHaveBeenCalledTimes(1);
   const [probe] = discovery.mock.calls[0]!;

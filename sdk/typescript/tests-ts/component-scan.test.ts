@@ -91,6 +91,9 @@ async function fixture() {
 }
 
 const pair = components.slice(0, 2);
+const nativeModelCatalog = fileURLToPath(
+  new URL("./fixtures/native-skill-model-catalog.json", import.meta.url),
+);
 const measurement = {
   coverage: "partial" as const,
   cost: null,
@@ -1352,10 +1355,7 @@ test("batches root files, package scopes and manifests without losing prompt ent
   expect(inventories.flatMap((row) => row.manifests)).toEqual(manifests);
 });
 
-async function bundledScanOptions() {
-  const catalog = fileURLToPath(
-    new URL("./fixtures/native-skill-model-catalog.json", import.meta.url),
-  );
+async function bundledScanOptions(model = "gpt-test") {
   return {
     environment: {
       PATH: process.env["PATH"],
@@ -1365,8 +1365,8 @@ async function bundledScanOptions() {
     },
     config: {
       codexOverrides: {
-        model: "gpt-test",
-        model_catalog_json: catalog,
+        model,
+        model_catalog_json: nativeModelCatalog,
         chatgpt_base_url: "http://127.0.0.1:1",
         openai_base_url: "http://127.0.0.1:1/v1",
       },
@@ -1374,41 +1374,37 @@ async function bundledScanOptions() {
   };
 }
 
-test.each(["throws", "rejects"])(
-  "planning still requests Standard when the fallback warning observer %s",
-  async (failure) => {
-    const repository = await temporaryDirectory();
-    await writeFile(join(repository, "index.ts"), "export {};");
-    const options = await bundledScanOptions();
-    options.config.codexOverrides.model = "absent-from-catalog";
-    const onWarning = mock(
-      failure === "throws"
-        ? throwing("logger failed")
-        : rejecting("logger failed"),
-    );
-    const plan = { components: [{ name: "App", paths: ["index.ts"] }] };
-    using turn = spyOn(Thread.prototype, "run").mockResolvedValue({
-      finalResponse: JSON.stringify(plan),
-      items: [],
-      usage: null,
-    });
+const bundledTurn = (response: unknown) =>
+  spyOn(Thread.prototype, "run").mockResolvedValue({
+    finalResponse: JSON.stringify(response),
+    items: [],
+    usage: null,
+  });
+
+test("planning requests Standard when a fallback warning observer throws or rejects", async () => {
+  const repository = await temporaryDirectory();
+  await writeFile(join(repository, "index.ts"), "export {};");
+  const options = await bundledScanOptions("absent-from-catalog");
+  const plan = { components: [{ name: "App", paths: ["index.ts"] }] };
+  using turn = bundledTurn(plan);
+  for (const observer of [
+    throwing("logger failed"),
+    rejecting("logger failed"),
+  ]) {
+    const onWarning = mock(observer);
     expect(await planComponents(repository, { ...options, onWarning })).toEqual(
       plan,
     );
     expect(onWarning).toHaveBeenCalledTimes(1);
     expect(turn.mock.lastCall?.[1]?.cyberAccessProgram).toBe("standard");
-  },
-);
+  }
+});
 
 test("component matching requests Blue with the bundled model catalog", async () => {
   const paths = await fixture();
-  using turn = spyOn(Thread.prototype, "run").mockResolvedValue({
-    finalResponse: JSON.stringify(noMatches),
-    items: [],
-    usage: null,
-  });
+  using turn = bundledTurn(noMatches);
   const result = await scan(paths, {
-    components: components.slice(0, 2),
+    components: pair,
     matchFindings: undefined,
     ...(await bundledScanOptions()),
   });

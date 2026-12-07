@@ -110,13 +110,6 @@ function openAiProvider(providers: unknown) {
   return asRecord(asRecord(providers)?.["openai"]);
 }
 
-// Explicit catalog URLs are normalized into the private provider table.
-// Native Codex merges provider fields across layers, retaining inherited URLs.
-function explicitCatalogUrl(config: JsonObject): string | undefined {
-  const url = openAiProvider(config["model_providers"])?.["model_catalog_url"];
-  return typeof url === "string" ? url : undefined;
-}
-
 type ConfigLayer = {
   name: { type: string };
   config: JsonObject;
@@ -300,7 +293,10 @@ export async function resolveScanCyberAccessProgram(
       cwd,
       expandHome(projected["model_catalog_json"], env),
     );
-  const scanCatalogUrl = explicitCatalogUrl(resolved);
+  // Native Codex merges provider fields across layers, retaining inherited URLs.
+  const { model_catalog_url: url } =
+    openAiProvider(resolved["model_providers"]) ?? {};
+  const scanCatalogUrl = typeof url === "string" ? url : undefined;
   const maskCatalog =
     (Boolean(apiKey) || scanCatalogUrl !== undefined) &&
     !projected["model_catalog_json"];
@@ -392,7 +388,8 @@ export async function resolveScanCyberAccessProgram(
 
     // Keep the project route private and send the key only through app-server stdin.
     await writeCodexConfig(join(scratch, "config.toml"), {
-      ...catalogConfig(settings),
+      // The effective feature table below replaces this projection.
+      ...pickSettings(settings, catalogSettings),
       ...pickSettings(settings, ["analytics", "responses_api_metadata"]),
       ...pickSettings(projected, endpoints),
       features: { ...features, plugins: false },
@@ -405,21 +402,16 @@ export async function resolveScanCyberAccessProgram(
         }),
       project_root_markers: [],
     });
-    const isolated = Object.fromEntries(
-      Object.entries(env).filter(
-        ([name]) =>
-          !["CODEX_ACCESS_TOKEN", "CODEX_HOME"].includes(name.toUpperCase()),
-      ),
-    );
+    const isolated = { ...env };
+    for (const name of Object.keys(isolated))
+      if (["CODEX_ACCESS_TOKEN", "CODEX_HOME"].includes(name.toUpperCase()))
+        delete isolated[name];
     isolated["CODEX_HOME"] = scratch;
-    return await probe(
-      [],
-      async (request) => {
-        await request("account/login/start", { type: "apiKey", apiKey });
-        return readProgram(request);
-      },
-      isolated,
-    );
+    const loginAndRead = async (request: AppServerRequest) => {
+      await request("account/login/start", { type: "apiKey", apiKey });
+      return readProgram(request);
+    };
+    return await probe([], loginAndRead, isolated);
   } catch (error) {
     signal.throwIfAborted();
     throw error;

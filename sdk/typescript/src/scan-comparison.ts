@@ -188,6 +188,7 @@ interface ReadOnlyCodexRuntime {
   surface: CodexSecuritySurface;
   command: string;
   threadSource: ReadOnlyCodexThreadSource;
+  nativeProviderEnvironment?: Record<string, string>;
 }
 
 /** @internal */
@@ -532,9 +533,7 @@ export async function matchScanFindingsInternal(
 /** @internal Prepare one read-only client. Each new thread starts with an empty conversation. */
 export async function withReadOnlyCodex<T>(
   options: ReadOnlyCodexOptions,
-  runtimeOptions: ReadOnlyCodexRuntime & {
-    nativeProviderEnvironment?: Record<string, string>;
-  },
+  runtimeOptions: ReadOnlyCodexRuntime,
   outputSchema: unknown,
   use: (startThread: StartReadOnlyThread) => Promise<T>,
 ): Promise<T> {
@@ -563,15 +562,12 @@ export async function withReadOnlyCodex<T>(
     workingDirectory: options.workingDirectory ?? process.cwd(),
     skipGitRepoCheck: true,
   };
-  const useClient = (
-    client: ReadOnlyCodex,
-    cyberAccessProgram?: CyberAccessProgram,
-  ) => {
-    const turnOptions = {
-      outputSchema,
-      cyberAccessProgram,
-      signal: options.signal,
-    };
+  const turnOptions: TurnOptions = {
+    outputSchema,
+    cyberAccessProgram: options.cyberAccessProgram,
+    signal: options.signal,
+  };
+  const useClient = (client: ReadOnlyCodex) => {
     return use(() => {
       const thread = client.startThread(threadOptions);
       return {
@@ -580,8 +576,7 @@ export async function withReadOnlyCodex<T>(
       };
     });
   };
-  if (options.codex !== undefined)
-    return useClient(options.codex, options.cyberAccessProgram);
+  if (options.codex !== undefined) return useClient(options.codex);
   const { componentRepository } = options;
   if (componentRepository !== undefined) {
     const root =
@@ -710,8 +705,8 @@ export async function withReadOnlyCodex<T>(
       },
     } as NonNullable<CodexOptions["config"]>,
   } satisfies CodexOptions;
-  const projectKey =
-    (modelProvider ?? "openai") === "openai" ? codexOptions.apiKey : undefined;
+  const openAI = (modelProvider ?? "openai") === "openai";
+  const projectKey = openAI ? codexOptions.apiKey : undefined;
   // Native exec uses the saved login for workspace policy even with a project key.
   if (projectKey) delete codexOptions.config["chatgpt_base_url"];
   const providers = resolveCodexProfile(providerSettings)["model_providers"];
@@ -762,21 +757,20 @@ export async function withReadOnlyCodex<T>(
         ...environment,
       };
     }
-    let cyberAccessProgram = options.cyberAccessProgram;
     if (
-      cyberAccessProgram === undefined &&
-      (modelProvider ?? "openai") === "openai" &&
+      turnOptions.cyberAccessProgram === undefined &&
+      openAI &&
       componentRepository !== undefined &&
       model !== undefined
     ) {
       // The helper may use a different credential home than the caller.
       // Only send configuration that this Codex process actually receives.
-      cyberAccessProgram = await resolveScanCyberAccessProgram({
+      turnOptions.cyberAccessProgram = await resolveScanCyberAccessProgram({
         command,
         cwd: threadOptions.workingDirectory!,
         environment: {
           ...codexOptions.env,
-          ...(codexOptions.apiKey && { CODEX_API_KEY: codexOptions.apiKey }),
+          ...(projectKey && { CODEX_API_KEY: projectKey }),
         },
         config: {
           ...(codexOptions.config as JsonObject),
@@ -797,7 +791,7 @@ export async function withReadOnlyCodex<T>(
             profile.name,
             requestedPermissionProfile,
           );
-    return await useClient(codex, cyberAccessProgram);
+    return await useClient(codex);
   } finally {
     await ownProfile?.cleanup();
   }

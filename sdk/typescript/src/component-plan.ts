@@ -148,7 +148,7 @@ async function planBatches(
       });
     }
   }
-  return await normalizeComponentPlan(repository, plan, signal);
+  return normalizeComponentPlan(repository, plan, signal);
 }
 
 // Codex turn/start rejects text inputs above this character limit.

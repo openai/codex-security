@@ -188,9 +188,9 @@ Some cybersecurity requests and protected findings require
 
 ### Daybreak opt-in
 
-Passing `daybreak=true` opts in to native Codex selection, which can choose
-Red when the model offers Red without Blue. To use the bundled runtime's scan
-default, leave the toggle unset. See [Select a Cyber access program](#select-a-cyber-access-program).
+Use `--codex daybreak=true` for native Codex selection. This can choose Red
+when a model offers Red without Blue. Leave the toggle unset for the
+[scan default](#select-a-cyber-access-program), or set it to `false` for Standard.
 
 ```bash
 codex-security scan . --codex daybreak=true
@@ -244,58 +244,35 @@ codex-security scan /path/to/repository \
 
 In the SDK, select your model through `codexOverrides.model` and pass
 `auth: "api-key"` and `cyberAccessProgram: "daybreak_blue"` in the scan options.
-Use `--mode deep` in the CLI or `mode: "deep"` in SDK scan options for Deep Scan.
-The selection reaches discovery workers, including resumed workers. See [Select a Cyber access program](#select-a-cyber-access-program)
-for configuration precedence and the API-key feature setting.
-
 `access_programs.cyber` is a Responses API field. Use `--cyber-access-program`
 instead of passing it as a `--codex` configuration key.
 
 ### Select a Cyber access program
 
-With bundled Codex and the built-in OpenAI provider, CLI and SDK scans check
-the selected model's catalog entry for the scan credentials. The scan requests
-Blue when advertised. Otherwise it requests Standard if available.
-A Red-only entry stops automatic selection before inference.
-To use that model, pass `--cyber-access-program daybreak_red`.
-
-If the catalog lacks program metadata, workspace policy prevents discovery, or
-a saved login uses a different private per-scan catalog URL, the scan warns and
-requests Standard. This can override an API default of Blue. Supply a local
-`model_catalog_json` or select a program explicitly to avoid that fallback.
+With bundled Codex and the built-in OpenAI provider, scans check the selected
+model's catalog entry for the scan credentials. They prefer Blue, then Standard.
+For a Red-only model, scans stop before inference unless you explicitly select Red.
 `init` and `scan --dry-run` stay offline.
 
-Set `daybreak=false` to request Standard, even on a model that defaults to Red.
-Automatic selection also requests Standard when `features.cli_daybreak` is off.
-With API-key authentication, disabling `features.api_key_cyber_access_programs`
-stops automatic selection before inference. Codex cannot forward Standard or
-Blue in that configuration, and an omitted program could default to Red.
+If metadata is missing, policy prevents discovery, or a saved login cannot use
+a private catalog URL, the scan warns and requests Standard. This can override
+an API default of Blue. Supply a local `model_catalog_json` or choose a program
+explicitly to avoid that fallback.
 
-With a custom Codex executable or launcher, an omitted program uses that
-launcher's native behavior, which can include Red. To request a specific
-program, pass `standard`, `daybreak_blue`, or `daybreak_red`.
+For `scan` and `scan-components`, pass `--cyber-access-program` with `standard`,
+`daybreak_blue`, or `daybreak_red`. CLI and SDK choices override
+`scan.cyber_access_program` in project files, including for bulk scans.
+An explicit program overrides the native `daybreak` toggle. Custom launchers
+keep their native defaults, which can include Red.
 
-```bash
-codex-security scan . --auth api-key --cyber-access-program daybreak_blue
-```
+Automatic selection requests Standard when `features.cli_daybreak` is off.
+Explicit API-key choices enable program forwarding unless
+`features.api_key_cyber_access_programs` is disabled. With forwarding disabled,
+automatic API-key scans stop before inference to avoid a server default of Red.
 
-```ts
-await security.run("/path/to/repository", {
-  auth: "api-key",
-  cyberAccessProgram: "daybreak_blue",
-});
-```
-
-`scan-components` accepts the same flag. Project files use
-`scan.cyber_access_program`, including for bulk scans. Explicit CLI or SDK values
-override the file. An explicit program takes precedence over the native
-`daybreak` toggle, which in turn takes precedence over automatic selection.
-
-The selection applies to workers, planning, matching, and scan follow-ups.
-A resume retains the recorded program. A fresh rerun repeats automatic selection
-if the original scan used it. An explicit API-key program enables Codex's
-experimental Cyber support unless native configuration disables
-`features.api_key_cyber_access_programs`. Access denials remain errors.
+Workers, planning, matching, and follow-ups use the selected program.
+Resuming a scan preserves its program. A fresh rerun repeats automatic
+selection unless the original program was explicit.
 
 ### Native command authentication and other providers
 

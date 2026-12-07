@@ -2548,17 +2548,13 @@ export class CodexSecurity {
           pluginVersion: runtime.plugin.version,
           mode,
         }).metadata;
-      const workerSnapshot: JsonObject = {
-        ...workerRuntimeConfig,
-        ...(workerEnvironment === undefined
-          ? {}
-          : { environment: workerEnvironment }),
-      };
-      delete workerSnapshot["model_providers"];
-      if (runtime.providerProfile !== undefined) {
-        workerSnapshot["native_profile"] = runtime.providerProfile.name;
-      }
       if (deepScanConfiguration !== undefined) {
+        // Provider definitions stay in the private native profile.
+        const { model_providers, ...workerSnapshot } = workerRuntimeConfig;
+        if (workerEnvironment)
+          workerSnapshot["environment"] = workerEnvironment;
+        if (runtime.providerProfile)
+          workerSnapshot["native_profile"] = runtime.providerProfile.name;
         await writeDeepScanConfig(
           runtime.deepScanConfigPath!,
           deepScanConfiguration,
@@ -2930,17 +2926,12 @@ export class CodexSecurity {
               options.resumeScanId,
             ])
           : undefined;
-      if (
-        resumeRegistration !== undefined ||
-        inputs.retryRecipe !== undefined
-      ) {
+      const discover = this.#dependencies.resolveScanCyberAccessProgram;
+      if (resumeRegistration || inputs.retryRecipe) {
         const savedProgram = savedCyberAccessProgram(
           resumeRegistration?.["recipe"] ?? inputs.retryRecipe,
         );
-        if (
-          cyberAccessProgram !== undefined &&
-          cyberAccessProgram !== savedProgram
-        ) {
+        if (cyberAccessProgram && cyberAccessProgram !== savedProgram) {
           throw new ConfigurationError(
             "The Cyber access program cannot change when continuing a saved scan.",
           );
@@ -2949,7 +2940,7 @@ export class CodexSecurity {
         cyberAccessProgram = savedProgram;
       } else if (
         cyberAccessProgram === undefined &&
-        this.#dependencies.resolveScanCyberAccessProgram !== undefined &&
+        discover &&
         (modelProvider ?? "openai") === "openai"
       ) {
         // An empty sibling inherits the replacement output's project layers.
@@ -2958,20 +2949,19 @@ export class CodexSecurity {
             ? await prepareOutputDir(undefined, "catalog", dirname(scanDir))
             : undefined;
         try {
-          cyberAccessProgram =
-            await this.#dependencies.resolveScanCyberAccessProgram({
-              command: this.#codexCommand(),
-              cwd: archiveWorkspace ?? scanDir,
-              nativeProfile: runtime.providerProfile !== undefined,
-              environment: definedEnvironment({
-                ...environmentWithGit(workerProviderEnvironment, git),
-                CODEX_HOME: runtimeHome,
-              }),
-              config: workerRuntimeConfig,
-              model,
-              signal,
-              onWarning: notifyObserver(options, "onWarning"),
-            });
+          cyberAccessProgram = await discover({
+            command: this.#codexCommand(),
+            cwd: archiveWorkspace ?? scanDir,
+            nativeProfile: runtime.providerProfile !== undefined,
+            environment: definedEnvironment({
+              ...environmentWithGit(workerProviderEnvironment, git),
+              CODEX_HOME: runtimeHome,
+            }),
+            config: workerRuntimeConfig,
+            model,
+            signal,
+            onWarning: notifyObserver(options, "onWarning"),
+          });
         } finally {
           if (archiveWorkspace !== undefined)
             await cleanupSdkDirectory(archiveWorkspace);
@@ -7818,9 +7808,13 @@ function selectedWorkerRuntimeConfig(
 ): JsonObject {
   const provider =
     typeof selectedProvider === "string" ? selectedProvider : undefined;
-  const resolved = structuredCodexConfig(config);
+  const {
+    projects,
+    permissions,
+    model_providers: providers,
+    ...resolved
+  } = resolveCodexProfile(config);
   resolveNestedConfigPaths(resolved, workingDirectory);
-  const providers = resolveCodexProfile(config)["model_providers"];
   const providerEnvironment =
     nativeProviderEnvironment ??
     declaredProviderEnvironment(providers, environment);

@@ -75,7 +75,11 @@ type ResumeOptions = {
     | "knowledgeBasePaths"
     | "cyberAccessProgram"
     | "severityRubric"
-  > & { config?: JsonObject; providerProfile?: JsonObject };
+  > & {
+    config?: JsonObject;
+    providerProfile?: JsonObject;
+    requestedCyberAccessProgram?: ScanOptions["cyberAccessProgram"];
+  };
   resolvedDeep?: boolean;
   legacyKnowledge?: boolean;
   beforeCheckpoint?: boolean;
@@ -915,6 +919,53 @@ test.each(["access", "local"])(
     });
     expect(cli.stderr.text()).not.toContain(
       `codex-security scans resume ${f.scanId}`,
+    );
+  },
+);
+
+test.each([
+  [{ requestedCyberAccessProgram: "daybreak_blue" }, "daybreak_blue"],
+  [{ cyberAccessProgram: "daybreak_red" }, "daybreak_red"],
+  [{}, undefined],
+] as const)(
+  "restores the saved Cyber access program %p",
+  async (settings, expected) => {
+    const f = await interruptedScan({ settings });
+    const configPath = join(f.root, "worker.toml");
+    let turns = 0;
+    await using client = TestClient.withDependencies({
+      environment: f.environment,
+      prepareRuntime: async () => ({
+        ...preparedRuntime(f.codexHome),
+        configPath,
+      }),
+      resolvePluginPython: async () => f.python,
+      runWorkbench,
+      resolveScanCyberAccessProgram: async () => fail("Unexpected rediscovery"),
+      createCodex: () =>
+        resumingCodex(f.threadId, async (_, options) => {
+          turns++;
+          expect(options?.cyberAccessProgram).toBe(expected);
+          throw new Error("resumed turn");
+        }),
+    });
+    const resume = {
+      mode: "deep",
+      resumeScanId: f.scanId,
+      outputDir: f.scanDir,
+    } as const;
+    await expect(
+      client.run(f.repository, { ...resume, cyberAccessProgram: "standard" }),
+    ).rejects.toThrow("Cyber access program cannot change");
+    expect(turns).toBe(0);
+    await expect(client.run(f.repository, resume)).rejects.toThrow(
+      "resumed turn",
+    );
+    expect(turns).toBe(1);
+    expect(
+      parseToml(await readFile(configPath, "utf8"))["codex_security"],
+    ).toEqual(
+      expected === undefined ? undefined : { cyber_access_program: expected },
     );
   },
 );

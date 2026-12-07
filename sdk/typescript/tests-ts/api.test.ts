@@ -824,14 +824,13 @@ describe("CodexSecurity orchestration", () => {
     }
   });
 
-  test.each(["amazon-bedrock", "amazon-bedrock-runtime"])(
+  test.each([
+    ["amazon-bedrock", "openai.gpt-6-cyber"],
+    ["amazon-bedrock-runtime", "us.openai.gpt-6-cyber"],
+  ] as const)(
     "%s uses AWS credentials and rejects a Cyber program that cannot override the model ID",
-    async (provider) => {
+    async (provider, model) => {
       const { repository } = await repositoryDirectories();
-      const model =
-        provider === "amazon-bedrock"
-          ? "openai.gpt-6-cyber"
-          : "us.openai.gpt-6-cyber";
       const fixture = localClient(
         {
           codexOverrides: {
@@ -849,12 +848,10 @@ describe("CodexSecurity orchestration", () => {
         authentication: { method: "aws_credentials", source: "AWS_PROFILE" },
       });
       const options = { cyberAccessProgram: "standard" } as const;
-      await expect(client.preflight(repository, options)).rejects.toThrow(
-        "provisioned model ID",
-      );
-      await expect(client.run(repository, options)).rejects.toThrow(
-        "provisioned model ID",
-      );
+      for (const operation of ["preflight", "run"] as const)
+        await expect(client[operation](repository, options)).rejects.toThrow(
+          "provisioned model ID",
+        );
       expect(fixture.prepareRuntime).not.toHaveBeenCalled();
     },
   );
@@ -7014,72 +7011,6 @@ if __name__ == "__main__":
       expect(warnings).toEqual([]);
       expect(turns).toEqual(
         postScanPrompt ? [{ prompt: postScanPrompt, paths: target }] : [],
-      );
-    },
-  );
-
-  test.each([
-    [{ requestedCyberAccessProgram: "daybreak_blue" }, "daybreak_blue"],
-    [{ cyberAccessProgram: "daybreak_red" }, "daybreak_red"],
-    [{}, undefined],
-  ] as const)(
-    "restores the saved Cyber access program %p",
-    async (saved, expected) => {
-      const { repository, codexHome, scanDir } = await scanDirectories();
-      const scanId = "scan_example_001";
-      const threadId = "thread-1";
-      const configPath = join(codexHome, "worker.toml");
-      await writeUsageSession(codexHome, threadId, {}, { cwd: scanDir });
-      const recipe = {
-        repository,
-        target: { kind: "repository", paths: [] },
-        ...saved,
-      };
-      const runStreamed = mock(rejecting("resumed turn"));
-      await using client = TestClient.withDependencies({
-        ...scanRuntimeDependencies(codexHome, scanDir),
-        prepareRuntime: async () => ({
-          ...preparedRuntime(codexHome),
-          configPath,
-        }),
-        resolveScanCyberAccessProgram: rejecting("unexpected rediscovery"),
-        readDeepScanParentConfig: async () => undefined,
-        runWorkbench: async (_options, args, input): Promise<JsonObject> =>
-          args[0] === "get-cli-scan-resume"
-            ? {
-                ...mockScanRegistration(
-                  ["--registration-json-stdin", "--scan-dir", scanDir],
-                  JSON.stringify({ recipe }),
-                ),
-                recipe,
-                threadId,
-              }
-            : mockWorkbench(args, input),
-        createCodex: () => ({
-          startThread: throwing("expected resume"),
-          resumeThread: () => ({ id: threadId, runStreamed }),
-        }),
-      });
-      const resume = {
-        mode: "deep",
-        resumeScanId: scanId,
-        outputDir: scanDir,
-      } as const;
-      await expect(
-        client.run(repository, { ...resume, cyberAccessProgram: "standard" }),
-      ).rejects.toThrow("Cyber access program cannot change");
-      expect(runStreamed).not.toHaveBeenCalled();
-      await expect(client.run(repository, resume)).rejects.toThrow(
-        "resumed turn",
-      );
-      expect(runStreamed).toHaveBeenCalledWith(
-        expect.any(String),
-        expect.objectContaining({ cyberAccessProgram: expected }),
-      );
-      expect(
-        parseToml(await readFile(configPath, "utf8"))["codex_security"],
-      ).toEqual(
-        expected === undefined ? undefined : { cyber_access_program: expected },
       );
     },
   );

@@ -196,6 +196,8 @@ export async function runComponentScans(
       throw new OutputDirectoryNotEmptyError(error.directory, "component");
     throw error;
   });
+  const onWarning = (message: string): void =>
+    notify(() => options.onWarning?.(message));
   const plan = await normalizeComponentPlan(
     repository,
     options.auto
@@ -205,7 +207,7 @@ export async function runComponentScans(
           cyberAccessProgram: options.scanOptions?.cyberAccessProgram,
           config: options.config,
           environment,
-          onWarning: (message) => notify(() => options.onWarning?.(message)),
+          onWarning,
           signal: options.signal,
         })
       : { components: options.components },
@@ -358,6 +360,7 @@ export async function runComponentScans(
       ...options,
       repository,
       environment,
+      onWarning,
     });
   const deduplication: ComponentDeduplicationSummary = {
     status: skipped ? "skipped" : error === undefined ? "completed" : "failed",
@@ -478,7 +481,7 @@ async function deduplicateFindings(
           cyberAccessProgram: options.scanOptions?.cyberAccessProgram,
           config: options.config ?? {},
           environment: options.environment,
-          onWarning: (message) => notify(() => options.onWarning?.(message)),
+          onWarning: options.onWarning,
           signal: options.signal,
           workingDirectory: tmpdir(),
         },
