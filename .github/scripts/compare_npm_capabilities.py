@@ -372,7 +372,7 @@ def capability_map(value: object) -> dict:
 
 
 def bin_path(path: str) -> str:
-    if not capability_text(path):
+    if not capability_text(path) or "\0" in path:
         raise ValueError("Malformed or oversized bin path")
     # npm normalizes separators and resolves components from the package root.
     path = path.replace("\\", "/").replace(":", "/")
@@ -445,10 +445,14 @@ def command_capabilities(manifest: dict, members: Iterable[str]) -> dict:
             "directory": directories["bin"],
             "requiresEmptyBinRemoval": bins != "",
         }
+    # npm resolves aliases in declaration order, so reordering can change links.
+    declaration = manifest.get("bin")
+    if isinstance(declaration, dict):
+        declaration = {"entries": list(declaration.items())}
     return {
         "bin": commands,
         "binDirectory": fallback,
-        "declarations": {"bin": manifest.get("bin")},
+        "declarations": {"bin": declaration},
     }
 
 

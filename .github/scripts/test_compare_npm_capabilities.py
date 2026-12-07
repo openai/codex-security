@@ -99,17 +99,25 @@ class CapabilityReviewTests(unittest.TestCase):
 
     def test_reports_bin_declarations_that_normalize_to_the_same_target(self):
         files = {"bin/tool": b"#!/usr/bin/env node"}
+        aliases = {"group:tool": "bin:tool", "tool": "bin/tool"}
         for before, after in (
             ("bin:tool", "bin/tool"),
             (["bin:tool"], ["bin/tool"]),
             ({"tool": "bin:tool"}, {"tool": "bin/tool"}),
+            (aliases, dict(reversed(aliases.items()))),
         ):
             old, new = snapshot(files, bin=before), snapshot(files, bin=after)
             self.assertEqual(old["capabilities"]["bin"], new["capabilities"]["bin"])
-            changed = review.compare(old, new)["manifest_changes"]
-            self.assertEqual(
-                changed["declarations"]["bin"], {"old": before, "new": after}
-            )
+            report = json.loads(json.dumps(review.compare(old, new), sort_keys=True))
+            changed = report["manifest_changes"]["declarations"]["bin"]
+            self.assertNotEqual(changed["old"], changed["new"])
+            for key, raw in (("old", before), ("new", after)):
+                if isinstance(raw, dict):
+                    self.assertEqual(
+                        changed[key]["entries"], list(map(list, raw.items()))
+                    )
+                else:
+                    self.assertEqual(changed[key], raw)
 
     def test_normalizes_empty_bins_before_expanding_directory(self):
         files = {"bin/tool": b""}
@@ -315,6 +323,7 @@ class CapabilityReviewTests(unittest.TestCase):
         for response in (
             archive(record("package/package.json", nested)),
             archive(manifest("1.1.0", bin=[None])),
+            archive(manifest("1.1.0", directories={"bin": "bin\0"})),
             archive(
                 manifest("1.1.0", bin=[r"tools\."], directories={"bin": "bin"}),
                 record("package/bin/tool"),
