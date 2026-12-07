@@ -54,6 +54,86 @@ def inspect(data, version="1.0.0"):
 
 
 class CapabilityReviewTests(unittest.TestCase):
+    def test_directory_bin_adds_commands_for_existing_archive_members(self):
+        members = [
+            record("package/bin/runner"),
+            record("package/bin/tools/nested"),
+            record("package/bin/.hidden"),
+            record("package/bin/tools/.hidden/private"),
+            record("package/bin-other/unrelated"),
+        ]
+        old = inspect(archive(manifest(), *members))
+        new = inspect(archive(manifest(directories={"bin": "./bin"}), *members))
+        report = review.compare(old, new)
+        self.assertEqual(
+            report["manifest_changes"]["bin"],
+            {
+                "runner": {"old": None, "new": "bin/runner"},
+                "tools": {"old": None, "new": "bin/tools"},
+                "nested": {"old": None, "new": "bin/tools/nested"},
+            },
+        )
+        self.assertEqual(report["new_executable_members"], [])
+        with self.assertRaisesRegex(ValueError, "Ambiguous npm command"):
+            inspect(
+                archive(
+                    manifest(directories={"bin": "bin"}),
+                    *members,
+                    record("package/bin/nested"),
+                )
+            )
+
+    def test_normalizes_scoped_string_array_and_map_bins(self):
+        for declaration in (
+            "./bin/example",
+            ["bin/example"],
+            {"example": "bin/example"},
+        ):
+            data = archive(
+                manifest(
+                    name="@scope/example", bin=declaration, directories={"bin": "other"}
+                ),
+                record("package/other/fallback"),
+                record("package/bin/example"),
+            )
+            snapshot = review.package(data, sri(data), "@scope/example", "1.0.0")
+            self.assertEqual(
+                review.manifest_capabilities(snapshot)["bin"],
+                {"example": "bin/example"},
+            )
+
+    def test_extensionless_node_commands_and_native_headers(self):
+        records = [
+            record("package/bin/js", b"#!/usr/bin/env node\r\nprocess.env.SETTING"),
+            record(
+                "package/bin/js-args", b"#!/usr/bin/env -S node --debug\nfetch(url)"
+            ),
+            record("package/bin/js-path", b"#!/usr/bin/node\nrequire('fs')"),
+            record("package/bin/bash", b"#!/bin/sh\n# process.env.EXAMPLE"),
+            record("package/bin/elf", b"\x7fELF"),
+            record("package/bin/macho", b"\xcf\xfa\xed\xfe"),
+            record("package/bin/wasm", b"\0asm"),
+            record("package/bin/pe", b"MZ" + bytes(58) + b"\x40\0\0\0PE\0\0"),
+            record("package/readme", b"MZ" + bytes(70)),
+        ]
+        report = review.compare(
+            inspect(archive(manifest())), inspect(archive(manifest(), *records))
+        )
+        self.assertEqual(
+            report["new_native_or_wasm"], ["bin/elf", "bin/macho", "bin/pe", "bin/wasm"]
+        )
+        self.assertEqual(
+            {
+                (item["file"], item["category"], item["line"])
+                for item in report["new_static_signals"]
+            },
+            {
+                ("bin/js", "environment", 2),
+                ("bin/js-args", "network", 2),
+                ("bin/js-path", "filesystem", 2),
+            },
+        )
+
     def test_reports_effective_native_install_hook(self):
         old = inspect(archive(manifest()))
         for filename, fields, expected in (

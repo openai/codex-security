@@ -7,6 +7,7 @@ import argparse
 import base64
 import hashlib
 import json
+import posixpath
 import re
 import tarfile
 import unicodedata
@@ -26,6 +27,17 @@ MAX_CAPABILITY_ENTRIES = 1000
 MAX_CAPABILITY_TEXT = 4096
 SOURCE_SUFFIXES = {".js", ".cjs", ".mjs", ".ts", ".cts", ".mts", ".jsx", ".tsx"}
 EXEC_SUFFIXES = {".node", ".so", ".dll", ".dylib", ".exe", ".wasm"}
+NATIVE_HEADERS = {
+    b"\x7fELF",
+    b"\x00asm",
+    b"\xfe\xed\xfa\xce",
+    b"\xce\xfa\xed\xfe",  # Mach-O 32-bit
+    b"\xfe\xed\xfa\xcf",
+    b"\xcf\xfa\xed\xfe",  # Mach-O 64-bit
+}
+NODE_SHEBANG = re.compile(
+    rb"^#![ \t]*(?:[^ \t\r\n]*/)?(?:env[ \t]+(?:-S[ \t]+)?)?node(?:js)?(?=[ \t\r\n]|$)"
+)
 LIFECYCLE = {"prepack", "postpack", "prepublishOnly"} | {
     prefix + event
     for event in ("install", "prepare", "publish", "dependencies")
@@ -209,6 +221,15 @@ def reject_constant(value: str):
     raise ValueError(f"Invalid JSON constant {value}")
 
 
+def native_header(contents: memoryview) -> bool:
+    if bytes(contents[:4]) in NATIVE_HEADERS:
+        return True
+    if contents[:2] == b"MZ" and len(contents) >= 64:
+        offset = int.from_bytes(contents[60:64], "little")
+        return contents[offset : offset + 4] == b"PE\0\0"
+    return False
+
+
 def package(data: bytes, expected: str, expected_name: str, version: str) -> dict:
     verify_sri(data, expected)
     sources: dict[str, memoryview] = {}
@@ -216,6 +237,7 @@ def package(data: bytes, expected: str, expected_name: str, version: str) -> dic
     executable: set[str] = set()
     native: set[str] = set()
     paths: dict[str, bool] = {}
+    names: list[str] = []
     digests: dict[str, str] = {}
     root = None
     for member, contents in archive_members(data):
@@ -228,12 +250,13 @@ def package(data: bytes, expected: str, expected_name: str, version: str) -> dic
         if alias in paths:
             raise ValueError("Archive contains duplicate or aliased member paths")
         paths[alias] = member.isdir()
+        names.append(relative)
         if member.isdir():
             continue
         if member.mode & 0o111:
             executable.add(relative)
         suffix = PurePosixPath(relative).suffix.lower()
-        if suffix in EXEC_SUFFIXES:
+        if suffix in EXEC_SUFFIXES or native_header(contents):
             native.add(relative)
         digests[relative] = hashlib.sha256(contents).hexdigest()
         if relative == "package.json":
@@ -242,7 +265,7 @@ def package(data: bytes, expected: str, expected_name: str, version: str) -> dic
             manifest = json.loads(
                 str(contents, "utf-8-sig"), parse_constant=reject_constant
             )
-        elif suffix in SOURCE_SUFFIXES:
+        elif suffix in SOURCE_SUFFIXES or NODE_SHEBANG.match(contents):
             sources[relative] = contents
     for path in paths:
         while "/" in path:
@@ -258,6 +281,7 @@ def package(data: bytes, expected: str, expected_name: str, version: str) -> dic
     signals, categories = source_indicators(sources)
     return {
         "manifest": manifest,
+        "commands": command_map(manifest, names),
         "signals": signals,
         "digests": digests,
         "native": native,
@@ -322,6 +346,58 @@ def capability_map(value: object) -> dict:
     return value
 
 
+def bin_path(path: str) -> str:
+    if not capability_text(path):
+        raise ValueError("Malformed or oversized bin path")
+    # npm normalizes separators and resolves components from the package root.
+    path = path.replace("\\", "/").replace(":", "/")
+    return posixpath.normpath("/" + path).lstrip("/")
+
+
+def directory_commands(directory: str, members: list[str]):
+    prefix = bin_path(directory)
+    if prefix:
+        prefix += "/"
+    # npm expands directories.bin with glob("**"), including implicit folders.
+    for path in members:
+        if not path.startswith(prefix):
+            continue
+        parent = prefix
+        for name in path[len(prefix) :].split("/"):
+            if not name or name.startswith("."):
+                break
+            yield name, parent + name
+            parent += name + "/"
+
+
+def command_map(manifest: dict, members: list[str]) -> dict:
+    bins = manifest.get("bin", "")
+    directories = manifest.get("directories")
+    if bins == "":
+        if isinstance(directories, dict) and directories.get("bin"):
+            pairs = directory_commands(directories["bin"], members)
+        else:
+            return {}
+    elif isinstance(bins, str):
+        pairs = [(manifest["name"], bins)]
+    elif isinstance(bins, list) and len(bins) <= MAX_CAPABILITY_ENTRIES:
+        pairs = ((entry, entry) for entry in bins)
+    else:
+        pairs = capability_map(bins).items()
+    commands = {}
+    for name, path in pairs:
+        command = posixpath.basename(bin_path(name))
+        target = bin_path(path)
+        if not command or not target:
+            raise ValueError("Empty npm command or target")
+        if command in commands and commands[command] != target:
+            raise ValueError(f"Ambiguous npm command: {command}")
+        commands[command] = target
+        if len(commands) > MAX_CAPABILITY_ENTRIES:
+            raise ValueError("Oversized npm command map")
+    return commands
+
+
 def manifest_capabilities(snapshot: dict) -> dict:
     manifest = snapshot["manifest"]
     scripts = manifest.get("scripts", {})
@@ -337,9 +413,6 @@ def manifest_capabilities(snapshot: dict) -> dict:
         and not scripts.get("install")
     ):
         lifecycle["install"] = "node-gyp rebuild"
-    bins = manifest.get("bin", {})
-    if isinstance(bins, str):
-        bins = {manifest["name"]: bins}
     platform = {key: manifest[key] for key in ("os", "cpu", "libc") if key in manifest}
     for item in platform.values():
         if not (
@@ -351,7 +424,7 @@ def manifest_capabilities(snapshot: dict) -> dict:
             raise ValueError("Malformed or oversized platform constraint")
     return {
         "lifecycle": lifecycle,
-        "bin": capability_map(bins),
+        "bin": snapshot["commands"],
         "optionalDependencies": capability_map(
             manifest.get("optionalDependencies", {})
         ),

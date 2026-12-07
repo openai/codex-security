@@ -10,6 +10,8 @@ python3 .github/scripts/compare_npm_capabilities.py cross-spawn 7.0.6 7.1.2 \
 
 In this example, six files changed and the new version adds a `prepare` hook that invokes Husky. The JSON report also lists changes to install and publish hooks, binaries, optional dependencies and platform constraints. It identifies newly executable files, native libraries, Wasm and literal references to child processes, the network, files, environment variables, dynamic code and module loading.
 
+The binary comparison normalizes npm’s string, array and object declarations to command names and targets. It expands `directories.bin` using visible archive paths and reports ambiguous commands as `uninspected`. The executable member list tracks archive mode bits. Native and Wasm detection considers suffixes and the ELF, Mach-O, PE and Wasm headers. Source inspection includes Node shebangs on extensionless commands.
+
 The lifecycle comparison includes npm’s implicit `node-gyp rebuild` install hook when the archive contains `binding.gyp` at the package root. A package can override this default with a `preinstall` or `install` script or disable it by setting `gypfile` to `false`.
 
 Use the file names and line numbers to focus your review. A literal match may come from a comment, and a call through an alias may escape detection. Check the installer context to determine which hooks run. Verify publisher identity and build provenance separately from the archive hash.
