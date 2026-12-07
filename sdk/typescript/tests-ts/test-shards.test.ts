@@ -78,19 +78,17 @@ test("balances by platform, estimating new files from discovered timings", () =>
   ]);
 });
 
-test("keeps zero-duration files distributed across the available shards", () => {
-  const files = ["c", "b", "a"];
-  const timings = {
-    a: { linux: 0 },
-    b: { linux: 0 },
-    c: { linux: 0 },
-  };
-  expect(partitionTests(files, 3, timings, "linux")).toEqual([
-    ["a"],
-    ["b"],
-    ["c"],
-  ]);
-});
+test.each([{ seconds: [0, 0, 0, 0, 0] }, { seconds: [1, 0.9, 0.2, 0.2, 0.2] }])(
+  "balances file counts when measured and estimated durations tie ($seconds)",
+  ({ seconds }) => {
+    const timings = Object.fromEntries(
+      seconds.map((linux, index) => [String(index), { linux }]),
+    );
+    const files = [...Object.keys(timings), "new"];
+    const shards = partitionTests(files, 2, timings, "linux");
+    expect(shards.map((shard) => shard.length)).toEqual([3, 3]);
+  },
+);
 
 test("executes discovered files once across shards and records the selected timeout in JUnit", async () => {
   const { root, file, run } = await runner({
