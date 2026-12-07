@@ -119,19 +119,6 @@ function fixture(repo) {
   };
 }
 
-test("a neutral installation job does not report that verification passed", async () => {
-  const f = fixture();
-  f.setRun(3, "node-github-release", { conclusion: "neutral" });
-  f.jobs(3, [
-    job("verify published installation / linux"),
-    job("verify published installation / windows", "neutral"),
-  ]);
-
-  await f.update(3);
-
-  assert.match(f.body(), /Published installation checks \| Neutral/u);
-});
-
 test("an incomplete job page stops polling and leaves the progress comment intact", async () => {
   const f = fixture();
   f.setRun(1, "node-release");
@@ -308,7 +295,7 @@ test("observer follows protected approval through completion without workflow ev
   assert.equal(f.comments.length, 0);
 });
 
-test("tracks protected container approval and failed reusable workflow jobs", async () => {
+test("tracks protected container approval and reusable workflow conclusions", async () => {
   const f = fixture();
   f.setRun(3, "node-github-release").path += "@main";
   f.jobs(3, [job("publish matching container / source")]);
@@ -321,6 +308,8 @@ test("tracks protected container approval and failed reusable workflow jobs", as
     f.approval(3, null);
     f.complete(3, "failure");
     f.jobs(3, [
+      job("verify published installation / linux"),
+      job("verify published installation / windows", "neutral"),
       job("publish matching container / source"),
       job("publish matching container / publish-linux-amd64", "failure"),
       job("release status", "skipped"),
@@ -328,6 +317,7 @@ test("tracks protected container approval and failed reusable workflow jobs", as
   });
   assert.equal(f.writes.length, 2);
   await f.update(3);
+  assert.match(f.body(), /Published installation checks \| Neutral/u);
   assert.match(f.body(), /Container image \| Failed/u);
   assert.match(f.body(), /Final release status \| Failed/u);
   assert.doesNotMatch(f.body(), /## Automated release complete/u);

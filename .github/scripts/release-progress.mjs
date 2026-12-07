@@ -59,13 +59,10 @@ function jobStatus(jobs, run) {
     return run?.status === "completed" ? "Not reached" : "Not started";
   const unfinished = jobs.find((job) => job.status !== "completed");
   if (unfinished) return status(unfinished);
-  const unqualified = jobs.find(
-    (job) => !["success", "skipped"].includes(job.conclusion),
-  );
-  if (unqualified) return status(unqualified);
-  return jobs.every((job) => job.conclusion === "skipped")
-    ? "Skipped"
-    : "Passed";
+  const ran = jobs.filter((job) => job.conclusion !== "skipped");
+  const unsuccessful = ran.find((job) => job.conclusion !== "success");
+  if (unsuccessful) return status(unsuccessful);
+  return ran.length ? "Passed" : "Skipped";
 }
 
 export function renderProgress(
