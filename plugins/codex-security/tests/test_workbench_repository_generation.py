@@ -300,6 +300,7 @@ def test_preview_anchor_only_authenticates_checkouts_predating_their_scans(previ
         return state.GitRepositoryIdentity("shared", ".", "saved", 1, 2, 100, 5_000_000_000)
 
     monkeypatch.setattr(state, "_repository_identity_details", details)
+    monkeypatch.setattr(state.filesystem, "volume_identity", lambda _: None)
     save("current", "shared")
     save("removed", "shared").rmdir()
     save("opaque", "unanchored").rmdir()
