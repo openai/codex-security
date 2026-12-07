@@ -30,21 +30,14 @@ export function combineMeasurements(
   pricingContext?: ScanPricingContext,
 ): ScanUsageMeasurement {
   let usage: ScanTokenUsage | null = null;
-  let observedAt = values[0]?.observedAt;
   for (const value of values) {
     if (value.usage !== null) usage = addTokenUsage(usage, value.usage);
-    if (
-      observedAt === undefined ||
-      compareTimestamps(value.observedAt, observedAt) > 0
-    )
-      observedAt = value.observedAt;
   }
   const warnings = [
     ...new Set(values.flatMap((value) => value.warnings ?? [])),
   ].sort();
   return {
     ...measurementFromUsage(usage, model, pricingContext),
-    ...(observedAt === undefined ? {} : { observedAt }),
     ...(warnings.length ? { warnings } : {}),
     coverage:
       usage === null
@@ -52,6 +45,13 @@ export function combineMeasurements(
         : values.every((value) => value.coverage === "complete")
           ? "complete"
           : "partial",
+    ...(values.length > 0 && {
+      observedAt: values.reduce((latest, stage) =>
+        compareTimestamps(stage.observedAt, latest.observedAt) > 0
+          ? stage
+          : latest,
+      ).observedAt,
+    }),
     threadCount: values.reduce((sum, value) => sum + value.threadCount, 0),
     missingThreadCount: values.reduce(
       (sum, value) => sum + value.missingThreadCount,
