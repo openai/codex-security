@@ -278,7 +278,6 @@ describe("saved scan logs", () => {
     const deep = join(artifacts, "deep_discovery");
     const casing = (path: string) =>
       process.platform === "win32" ? path.toUpperCase() : path;
-    const completedAt = "2026-08-11T12:03:00.124Z";
     await writeSession(home, "parent", [], { cwd: original, timestamp: start });
     await writeSession(home, "worker", [], {
       cwd: casing(join(deep, "workers", "w", "output")),
@@ -287,11 +286,11 @@ describe("saved scan logs", () => {
     await writeSession(home, "child", [], { parent: "worker" });
     await writeSession(home, "reducer", [], {
       cwd: casing(artifacts),
-      timestamp: during,
+      timestamp: "2026-08-11T12:03:00.123500Z",
     });
     for (const [id, timestamp, cwd] of [
-      ["old", before, artifacts],
-      ["replacement", completedAt, artifacts],
+      ["old", "2026-08-11T12:00:00.900100Z", artifacts],
+      ["replacement", during, artifacts],
       ["malformed", "invalid", artifacts],
       ["unknown", undefined, artifacts],
       ["sibling", during, join(deep, "output")],
@@ -299,12 +298,13 @@ describe("saved scan logs", () => {
       ["unbound", during, join(home, "unrelated", "artifacts")],
     ] as const)
       await writeSession(home, id, [], { timestamp, cwd });
-    const logs = (name: string, cutoff: string | null = completedAt) =>
+    const logs = (name: string, cutoff: string | null = finish) =>
       readScanLogs({
         scanId: "scan",
         threadId: "parent",
         codexHome: home,
         scanDirectory: join(home, name),
+        startedAt: "2026-08-11T12:00:00.900400Z",
         completedAt: cutoff,
       });
     for (const name of ["results", archived, shortArchive])
@@ -341,34 +341,6 @@ describe("saved scan logs", () => {
         logCompletedAt: finish,
       }),
     ).toEqual({ completedAt: null, logCompletedAt: null });
-  });
-
-  test("uses fractional timestamps when inferring parentless workers in a reused output directory", async () => {
-    const home = await temporaryHome();
-    const cwd = join(home, "artifacts");
-    const startedAt = "2026-08-11T12:03:00.123400Z";
-    const finishedAt = "2026-08-11T12:03:00.123800Z";
-    await writeSession(home, "parent", [], { timestamp: startedAt });
-    await writeSession(home, "previous", [], {
-      cwd,
-      timestamp: "2026-08-11T12:03:00.123000Z",
-    });
-    await writeSession(home, "current", [], {
-      cwd,
-      timestamp: "2026-08-11T12:03:00.123600Z",
-    });
-    await writeSession(home, "next", [], { cwd, timestamp: finishedAt });
-    const logs = await readSavedScanLogs(
-      {
-        ...parentScan(),
-        mode: "deep",
-        scanDir: home,
-        lifecycle: { startedAt, finishedAt },
-        progress: completion,
-      },
-      home,
-    );
-    expect(ids(logs)).toEqual(["current", "parent"]);
   });
 
   test("a persisted boundary keeps the finishing turn through its reply, then excludes new turns and workers", async () => {

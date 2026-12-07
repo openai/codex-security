@@ -157,13 +157,10 @@ export async function readScanLogs(options: ScanLogOptions) {
   // Comparisons have no spawn edge. The saved scan window also works for a
   // shared Desktop owner, whose unrelated child threads must stay excluded.
   const startedAt =
-    options.startedAt ??
-    (root && traversed.has(root.threadId) ? root.timestamp : null);
-  if (
-    options.scanDirectory &&
-    startedAt !== null &&
-    sessionStartedAt(startedAt) !== null
-  ) {
+    options.startedAt === undefined && root && traversed.has(root.threadId)
+      ? root.timestamp
+      : options.startedAt;
+  if (options.scanDirectory && typeof startedAt === "string") {
     const directories = [options.scanDirectory];
     const name = basename(options.scanDirectory);
     const parent = dirname(options.scanDirectory);
@@ -274,27 +271,21 @@ function belongsToScan(
   startedAt: string,
   options: ScanLogOptions,
 ): boolean {
-  if (
-    session.workingDirectory === null ||
-    session.timestamp === null ||
-    session.startedAt === null ||
-    compareTimestamps(session.timestamp, startedAt) < 0
-  ) {
-    return false;
-  }
-  const completedAt = options.logCompletedAt ?? options.completedAt;
-  if (
-    completedAt != null &&
-    !(compareTimestamps(session.timestamp, completedAt) < 0)
-  )
-    return false;
-
-  for (const directoryRoot of directories) {
-    if (isScanArtifactDirectory(directoryRoot, session.workingDirectory)) {
-      return true;
-    }
-  }
-  return false;
+  const { timestamp, workingDirectory } = session;
+  if (timestamp === null || workingDirectory === null) return false;
+  // A worker's timestamp can omit sub-millisecond digits present in the scan window.
+  const subMilliseconds = /(?<=\.\d{3})\d+/u;
+  const width = timestamp.match(subMilliseconds)?.[0].length ?? 0;
+  const truncate = (digits: string) => digits.slice(0, width);
+  const start = startedAt.replace(subMilliseconds, truncate);
+  const end =
+    options.logCompletedAt ??
+    options.completedAt?.replace(subMilliseconds, truncate);
+  return (
+    compareTimestamps(timestamp, start) >= 0 &&
+    (end == null || compareTimestamps(timestamp, end) < 0) &&
+    directories.some((dir) => isScanArtifactDirectory(dir, workingDirectory))
+  );
 }
 
 // Prefer a longer copy only when it preserves every event in the earlier copy.
