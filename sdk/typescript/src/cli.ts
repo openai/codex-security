@@ -8125,9 +8125,8 @@ export async function main(
         let preview: string | undefined;
         try {
           const directory = dependencies.currentDirectory();
-          const path = resolveCliPath(
-            directory,
-            args.file ?? "codex-security.yaml",
+          const path = await resolveParentTraversal(
+            resolveInputPath(args.file ?? "codex-security.yaml", directory),
           );
           preview = `${PREVIEW_LABEL}: ${projectPreviewCommand(directory, path)}`;
           await writeFile(path, projectConfigStarter(path, directory), {

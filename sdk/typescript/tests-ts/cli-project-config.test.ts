@@ -165,6 +165,29 @@ test.each([undefined, "settings/starter.json"])(
   },
 );
 
+test.skipIf(process.platform === "win32")(
+  "init follows a symlink before a parent component in the requested destination",
+  async () => {
+    const input = await fixture({});
+    const child = join(input.configDirectory, "child");
+    await mkdir(child);
+    await symlink(child, join(input.repository, "link"));
+    const { runCli, stdout } = createCliTest(main);
+    expect(
+      await runCli(
+        ["init", "link/../starter.json", "--json"],
+        input.dependencies(),
+      ),
+    ).toBe(0);
+    const path = join(input.configDirectory, "starter.json");
+    expect(JSON.parse(stdout.text())).toEqual({ path });
+    expect((await readProjectConfig(path)).input).toEqual({});
+    await expect(
+      readFile(join(input.repository, "starter.json")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+  },
+);
+
 test("init shows how to select a custom config and info reports the same preview", async () => {
   const input = await fixture({});
   const file = "config for review.yaml";
