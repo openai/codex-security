@@ -162,12 +162,10 @@ export function validateScanCyberAccessProgram(
   provider: unknown,
   program: CyberAccessProgram | undefined,
 ) {
-  if (program === undefined || (provider ?? "openai") === "openai") return;
-  throw new ConfigurationError(
-    isBedrockProvider(provider)
-      ? "Amazon Bedrock selects Cyber access through the provisioned model ID. Remove --cyber-access-program and choose the appropriate Bedrock model."
-      : "Cyber access programs require the OpenAI model provider.",
-  );
+  if (program !== undefined && isBedrockProvider(provider))
+    throw new ConfigurationError(
+      "Amazon Bedrock selects Cyber access through the provisioned model ID. Remove --cyber-access-program and choose the appropriate Bedrock model.",
+    );
 }
 
 function bedrockPricingRegion(

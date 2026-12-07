@@ -2945,8 +2945,7 @@ export class CodexSecurity {
             "The Cyber access program cannot change when continuing a saved scan.",
           );
         }
-        if (!hosted)
-          validateScanCyberAccessProgram(modelProvider, savedProgram);
+        validateScanCyberAccessProgram(modelProvider, savedProgram);
         cyberAccessProgram = savedProgram;
       } else if (
         cyberAccessProgram === undefined &&

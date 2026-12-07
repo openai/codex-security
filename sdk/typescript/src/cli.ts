@@ -234,7 +234,6 @@ import {
   EXTERNAL_CODEX_PROVIDERS,
   isBedrockProvider,
   isExternalModelProvider,
-  validateScanCyberAccessProgram,
   mergeCodexOverrides,
   hasCommandAuth,
   inlineToml,
@@ -10975,7 +10974,10 @@ async function executeDependencyAgent(
     typeof overrides["model_provider"] === "string"
       ? overrides["model_provider"]
       : undefined;
-  validateScanCyberAccessProgram(provider, request.cyberAccessProgram);
+  if (request.cyberAccessProgram && provider && provider !== "openai")
+    throw new ConfigurationError(
+      "Cyber access programs require the OpenAI model provider.",
+    );
   // The reviewer ignores user config, including endpoint overrides for the
   // built-in OpenAI provider. Never fall back to a different endpoint.
   if (

@@ -223,7 +223,7 @@ takes precedence over the toggle for that turn.
 On Amazon Bedrock, set `AWS_REGION` and pass
 `--provider amazon-bedrock --model <mantle-model-id>` for your provisioned model.
 Bedrock selects Daybreak through the model ID. Scans reject
-`--cyber-access-program` with non-OpenAI providers, even for `standard`.
+`--cyber-access-program` with Bedrock, even for `standard`.
 See [Daybreak model IDs and Mantle regions](https://github.com/openai/codex-security/blob/main/docs/bedrock.md#daybreak-blue-and-red).
 
 ### Daybreak Blue with an API key

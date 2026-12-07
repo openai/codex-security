@@ -150,7 +150,7 @@ test.each(cases)(
     const deepScanConfigPath = join(codexHome, "deep-scan.toml");
     const modelProvider = scenario.provider ?? "openai";
     const cyberAccessProgram =
-      modelProvider === "openai" ? "daybreak_blue" : undefined;
+      modelProvider === "amazon-bedrock" ? undefined : "daybreak_blue";
     const onAuthentication = mock();
     const runtimeEnvironment: Record<string, string> = { ...environment };
     delete runtimeEnvironment["CODEX_MCP_NODE_PATH"];
