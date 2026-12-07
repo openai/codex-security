@@ -131,10 +131,14 @@ function usdPerMillionTokens(pricing: ModelPricing, unitsPerUsd: number) {
   };
 }
 
-export function tokenUsage(
+export function tokenUsage(value: unknown): ScanTokenUsage | null {
+  const usage = parseTokenUsage(value);
+  return usage === "overflow" ? null : usage;
+}
+
+export function parseTokenUsage(
   value: unknown,
-  onOverflow?: () => void,
-): ScanTokenUsage | null {
+): ScanTokenUsage | "overflow" | null {
   if (!isRecord(value)) return null;
   const input = value["input_tokens"];
   const cached = value["cached_input_tokens"] ?? 0;
@@ -163,17 +167,15 @@ export function tokenUsage(
         (n) => typeof n === "number" && n > Number.MAX_SAFE_INTEGER,
       )
     )
-      onOverflow?.();
+      return "overflow";
     return null;
   }
   const total = input + output;
   if (
     !Number.isSafeInteger(total) ||
     !Number.isSafeInteger(cached + cacheWrite)
-  ) {
-    onOverflow?.();
-    return null;
-  }
+  )
+    return "overflow";
   if (cached + cacheWrite > input || reasoning > output) return null;
   return {
     input_tokens: input,
@@ -201,9 +203,10 @@ export class TokenUsageSum {
   }
 
   read(value: unknown) {
-    return tokenUsage(value, () => {
-      this.#total = "overflow";
-    });
+    const usage = parseTokenUsage(value);
+    if (usage !== "overflow") return usage;
+    this.#total = usage;
+    return null;
   }
 
   add(value: unknown) {

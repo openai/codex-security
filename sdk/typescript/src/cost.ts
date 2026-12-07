@@ -20,6 +20,7 @@ import { errorMessage } from "./errors.js";
 import { sessionLines } from "./session-lines.js";
 import {
   estimateScanCost,
+  parseTokenUsage,
   TokenUsageSum,
   tokenUsage,
   type ScanCost,
@@ -2306,9 +2307,10 @@ export class ScanCostTracker {
   }
 
   #readReceipt(threadId: string | null, value: unknown) {
-    return tokenUsage(value, () => {
-      if (threadId !== null) this.#overflowedThreads.add(threadId);
-    });
+    const usage = parseTokenUsage(value);
+    if (usage !== "overflow") return usage;
+    if (threadId !== null) this.#overflowedThreads.add(threadId);
+    return null;
   }
 
   public start(threadId: string): void {
@@ -3397,12 +3399,6 @@ async function readSessionUsage(
   }
 }
 
-function readInheritedSnapshot(session: SessionUsage, value: unknown) {
-  return tokenUsage(value, () => {
-    session.inheritedUsage = "overflow";
-  });
-}
-
 function readSessionEvent(
   line: string,
   session: SessionUsage,
@@ -3435,12 +3431,10 @@ function readSessionEvent(
   if (session.replaying) {
     if (event["type"] !== "event_msg") return;
     if (payload["type"] === "token_count" && isRecord(payload["info"])) {
-      const usage = readInheritedSnapshot(
-        session,
-        payload["info"]["total_token_usage"],
-      );
-      if (usage !== null && session.inheritedUsage !== "overflow")
-        session.inheritedUsage = usage;
+      if (session.inheritedUsage !== "overflow")
+        session.inheritedUsage =
+          parseTokenUsage(payload["info"]["total_token_usage"]) ??
+          session.inheritedUsage;
     }
     if (
       payload["type"] === "task_started" &&
@@ -3657,8 +3651,9 @@ function readSessionEvent(
   } else {
     // An inexact inherited snapshot prevents legacy subtraction. Native
     // thread totals independently cover the current turn and all earlier turns.
-    const usage = readInheritedSnapshot(session, snapshot);
-    if (session.inheritedUsage === "overflow") {
+    const usage = parseTokenUsage(snapshot);
+    if (usage === "overflow" || session.inheritedUsage === "overflow") {
+      session.inheritedUsage = "overflow";
       if (isRecord(snapshot) && session.legacyCoverage !== "native")
         session.legacyCoverage = "missing";
       ownUsage = null;
