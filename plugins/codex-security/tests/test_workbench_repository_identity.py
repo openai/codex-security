@@ -337,13 +337,18 @@ def test_persisted_reviews_remain_visible_to_a_fresh_worktree_after_replacement(
     add_detached_worktree(repository, clone)
     changes = db.total_changes
     probes = []
-    inspect_location = state._repository_worktree_location
+    inspect_location = state._repository_worktree
 
     def probe(path):
         probes.append(Path(path))
         return inspect_location(path)
 
-    monkeypatch.setattr(state, "_repository_worktree_location", probe)
+    monkeypatch.setattr(state, "_repository_worktree", probe)
+    child = repository / "unscanned"
+    child.mkdir()
+    assert state.RepositoryIdentityCache(db).history_path(str(child)) == str(repository)
+    assert probes == [child]
+    probes.clear()
     assert listed(db, repository) == sorted([local, current, peer])
     assert probes == [repository]
     probes.clear()

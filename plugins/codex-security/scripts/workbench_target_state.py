@@ -234,7 +234,14 @@ def _identity_digest(material: str, prefix: str = "repository_sha256_") -> str:
     return f"{prefix}{hashlib.sha256(material.encode(errors='surrogateescape')).hexdigest()}"
 
 
-def _repository_worktree_location(target: Path) -> tuple[Path | None, str] | None:
+@dataclass(frozen=True)
+class WorktreeLocation:
+    root: Path
+    relative: str
+    common_directory: Path | None
+
+
+def _repository_worktree_location(target: Path) -> WorktreeLocation | None:
     worktree = _repository_worktree(target)
     if worktree is None:
         return None
@@ -242,7 +249,7 @@ def _repository_worktree_location(target: Path) -> tuple[Path | None, str] | Non
     common = _git_path(target, "rev-parse", "--path-format=absolute", "--git-common-dir")
     if common is not None and not _registered_worktree(target, root, common):
         common = None
-    return common, relative
+    return WorktreeLocation(root, relative, common)
 
 
 def _repository_identity_details(target: Path | str) -> GitRepositoryIdentity | None:
@@ -251,11 +258,12 @@ def _repository_identity_details(target: Path | str) -> GitRepositoryIdentity | 
 
 
 def _identity_at_location(
-    target: Path, location: tuple[Path | None, str] | None
+    target: Path, location: WorktreeLocation | None
 ) -> GitRepositoryIdentity | None:
-    if location is None or location[0] is None:
+    if location is None or location.common_directory is None:
         return None
-    common_directory, relative = location
+    common_directory = location.common_directory
+    relative = location.relative
     object_directory = _git_path(
         target, "rev-parse", "--path-format=absolute", "--git-path", "objects"
     )
@@ -364,7 +372,7 @@ class RepositoryTargetState:
     has_historical_scans: bool = False
     missing: bool = False
     previous_generation: str | None = None
-    worktree_location: tuple[Path | None, str] | None = None
+    worktree_location: WorktreeLocation | None = None
 
     @property
     def live_identity(self) -> str | None:
@@ -713,7 +721,8 @@ class RepositoryIdentityCache:
             not requested.ownership_matches
             or requested.target_id
             or requested.repository is None
-            or requested.repository.relative_path == "."
+            or requested.worktree_location is None
+            or requested.worktree_location.relative == "."
         ):
             return target_path
         if (
@@ -724,8 +733,7 @@ class RepositoryIdentityCache:
             ).fetchone()
         ):
             return target_path
-        worktree = _repository_worktree(Path(target_path))
-        return str(worktree[0]) if worktree is not None else target_path
+        return str(requested.worktree_location.root)
 
     def scope_for_path(self, target_path: str) -> RepositoryScanScope:
         return self._scope_for_state(self.for_path(target_path))
@@ -755,10 +763,10 @@ class RepositoryIdentityCache:
             return True
         first = before.worktree_location
         second = after.worktree_location
-        if first is None or second is None or first[1] != second[1]:
+        if first is None or second is None or first.relative != second.relative:
             return False
         if before.repository is None or after.repository is None:
-            if _same_existing_path(first[0], second[0]):
+            if _same_existing_path(first.common_directory, second.common_directory):
                 return True
         origin = self.origin(after)
         return origin is not None and self.origin(before) == origin
