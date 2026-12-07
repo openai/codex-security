@@ -1236,18 +1236,15 @@ test("standard failure replay retains a saved legacy diagnostic", async (t) => {
 async function diagnosticRun(t: TestContext) {
   const fixture = await createWorkbenchFixture(t);
   const { runWorkbench, targetPath, scanRoot } = fixture;
-  let last: { args: string[]; payload: unknown };
-  const store = new WorkbenchDeepScanStore(async (args: string[]) => {
-    const result = await runWorkbench(args);
-    last = { args, payload: result.deepScan };
-    return result;
-  });
+  const command = t.mock.fn(runWorkbench);
+  const store = new WorkbenchDeepScanStore(command);
   const run = await store.begin({ threadId, targetPath, scanRoot });
   const { scanId } = run;
   const resume = () => store.begin({ threadId, scanId, scanRoot });
   async function replay() {
-    const repeated = await runWorkbench(last.args);
-    assert.deepEqual(repeated.deepScan, last.payload);
+    const { arguments: args, result } = command.mock.calls.at(-1)!;
+    const repeated = await runWorkbench(...args);
+    assert.deepEqual(repeated.deepScan, (await result).deepScan);
   }
   return { ...fixture, run, scanId, store, replay, resume };
 }
