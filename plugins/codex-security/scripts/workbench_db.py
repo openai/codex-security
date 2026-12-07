@@ -2799,11 +2799,13 @@ def scan_result(
         "targetPath": scan["target_path"],
         "targetRevision": scan["target_revision"],
         "targetSummary": scan["target_summary"],
-        "updatedAt": max(
-            scan["updated_at"],
-            scan["progress_updated_at"],
-            review_updated_at,
-            finding_management_updated_at(connection, scan["id"]) or "",
+        "updatedAt": scan_history.latest_activity_timestamp(
+            (
+                scan["updated_at"],
+                scan["progress_updated_at"],
+                review_updated_at,
+                finding_management_updated_at(connection, scan["id"]),
+            )
         ),
         "userContext": scan["user_context"],
         "warnings": json.loads(scan["completion_warnings_json"]),

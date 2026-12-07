@@ -1250,24 +1250,32 @@ def finding_relations(
     return result
 
 
+def latest_activity_timestamp(values: Iterable[str | None]) -> str | None:
+    """Pick the newest stored instant without changing its original timestamp text."""
+
+    def key(value: str) -> tuple[bool, int | Fraction, str]:
+        instant = _timestamp_ns(value)
+        return instant is not None, instant if instant is not None else 0, value
+
+    return max((value for value in values if value), key=key, default=None)
+
+
 def finding_management_updated_at(connection: sqlite3.Connection, scan_id: str) -> str | None:
-    return connection.execute(
+    rows = connection.execute(
         """
-        SELECT MAX(updated_at)
-        FROM (
-            SELECT triage.updated_at
-            FROM finding_triage AS triage
-            JOIN finding_occurrences AS occurrences ON occurrences.id = triage.occurrence_id
-            WHERE occurrences.scan_id = ?
-            UNION ALL
-            SELECT remediation.updated_at
-            FROM finding_remediation_attempts AS remediation
-            JOIN finding_occurrences AS occurrences ON occurrences.id = remediation.occurrence_id
-            WHERE occurrences.scan_id = ?
-        )
+        SELECT triage.updated_at
+        FROM finding_triage AS triage
+        JOIN finding_occurrences AS occurrences ON occurrences.id = triage.occurrence_id
+        WHERE occurrences.scan_id = ?
+        UNION ALL
+        SELECT remediation.updated_at
+        FROM finding_remediation_attempts AS remediation
+        JOIN finding_occurrences AS occurrences ON occurrences.id = remediation.occurrence_id
+        WHERE occurrences.scan_id = ?
         """,
         (scan_id, scan_id),
-    ).fetchone()[0]
+    )
+    return latest_activity_timestamp(row[0] for row in rows)
 
 
 def finding_triage_result(connection: sqlite3.Connection, occurrence_id: str) -> dict[str, Any]:

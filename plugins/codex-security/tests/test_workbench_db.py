@@ -1920,3 +1920,28 @@ def test_large_patch_preview_preserves_digest_checks(
     captured = capfd.readouterr()
     assert captured.out.removeprefix("\ufeff").strip(" \t\r\n") == ""
     assert captured.err.removeprefix("\ufeff") == ""
+
+
+def test_saved_scan_details_pick_the_latest_activity_instant(tmp_path):
+    state, target = empty_target_paths(tmp_path)
+    scan_id, scan_dir = start_saved_scan(state, target, tmp_path / "scans")
+    write_completed_contract(scan_dir, scan_id, target)
+    completed = scan_command(state, "complete-scan", scan_id)["scan"]
+    [finding] = completed["findings"]
+    latest = "2026-11-20T00:00:00.222222Z"
+
+    with sqlite3.connect(state / "workbench.sqlite3") as connection:
+        connection.execute(
+            "UPDATE scans SET updated_at = ? WHERE id = ?",
+            ("2026-11-20T01:00:00+01:00", scan_id),
+        )
+        connection.execute(
+            "UPDATE scan_progress SET updated_at = ? WHERE scan_id = ?",
+            ("2026-11-20T00:00:00.100000Z", scan_id),
+        )
+        connection.execute(
+            "INSERT INTO finding_triage (occurrence_id, status, updated_at) VALUES (?, 'open', ?)",
+            (finding["occurrenceId"], latest),
+        )
+
+    assert get_scan(state, scan_id)["scan"]["updatedAt"] == latest
