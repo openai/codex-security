@@ -2672,8 +2672,9 @@ apostrophes from older CSV exports.
 
 HTML writes an offline report to `./findings.html` by default. The header identifies
 the target, recorded revision or snapshot, scan mode, paths and limitations. It shows
-the severity, locations, summary, and remediation for each finding. The index
-shows the primary location, and the details include all recorded locations.
+the severity, locations, summary, and remediation for each finding. Findings
+appear in severity order, including informational findings. The index shows
+the primary location, and the details include all recorded locations.
 The report includes scan warnings and any deferred review reasons present in
 the seal, including when the scan reported zero findings. Compact seals retain
 exclusions and omit deferred review details. Consult the original `report.md`

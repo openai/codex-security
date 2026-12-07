@@ -1094,6 +1094,10 @@ def build_report_markdown(
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _html_fields(fields: list[tuple[str, str]]) -> str:
+    return "".join(f"<dt>{label}</dt><dd>{html.escape(value)}</dd>" for label, value in fields)
+
+
 def build_html_projection(
     manifest: dict[str, Any], findings: dict[str, Any], coverage: dict[str, Any]
 ) -> bytes:
@@ -1101,7 +1105,7 @@ def build_html_projection(
     escape = html.escape
     scan = manifest["scan"]
     heading = "Codex Security findings — " + escape(scan["target"]["displayName"])
-    items = findings["findings"]
+    items = sorted(findings["findings"], key=_finding_sort_key)
     summary = "1 finding" if len(items) == 1 else f"{len(items)} findings"
     if items:
         summary += f" · {_level_mix(items, 'severity', SEVERITY_ORDER)}"
@@ -1113,7 +1117,6 @@ def build_html_projection(
         fields.append(("Scope", scope_summary))
     if limitations := _scope_limitations(scan, coverage):
         fields.append(("Limitations and exclusions", "\n".join(limitations)))
-    scope = "".join(f"<dt>{label}</dt><dd>{escape(value)}</dd>" for label, value in fields)
     note = "This sealed snapshot excludes triage status and detailed review coverage."
     if "review" in scan and "reviewState" not in scan and "coverageRef" not in scan:
         note += " The compact seal omits details of deferred review."
@@ -1132,19 +1135,16 @@ def build_html_projection(
             f'<tr><td>{badge}</td><td><a href="#finding-{index}">{title}</a></td>'
             f"<td>{locations[0]}</td></tr>"
         )
-        description = "".join(
-            f"<dt>{label}</dt><dd>{escape(finding[key])}</dd>"
-            for label, key in (
-                ("Finding ID", "findingId"),
-                ("Occurrence ID", "occurrenceId"),
-                ("Summary", "summary"),
-                ("Remediation", "remediation"),
-            )
-        )
+        description = [
+            ("Finding ID", finding["findingId"]),
+            ("Occurrence ID", finding["occurrenceId"]),
+            ("Summary", finding["summary"]),
+            ("Remediation", finding["remediation"]),
+        ]
         details.append(
             f'<article class="finding" id="finding-{index}"><h2>{title}</h2>'
             f"<dl><dt>Severity</dt><dd>{badge}</dd><dt>{location_label}</dt><dd>{'<br>'.join(locations)}</dd>"
-            f"{description}</dl></article>"
+            f"{_html_fields(description)}</dl></article>"
         )
     if not items:
         rows.append(f'<tr><td colspan="3">{_empty_findings_message(scan)}</td></tr>')
@@ -1163,7 +1163,7 @@ def build_html_projection(
 <style>{_HTML_EXPORT_STYLE}</style>
 </head>
 <body>
-<header><h1>{heading}</h1><p>{meta}</p><dl>{scope}</dl>
+<header><h1>{heading}</h1><p>{meta}</p><dl>{_html_fields(fields)}</dl>
 <p>{note}</p><p>{summary}</p></header>
 {warnings}
 <table>

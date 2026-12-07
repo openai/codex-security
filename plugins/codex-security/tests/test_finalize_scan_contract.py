@@ -897,6 +897,11 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
             {"path": "src/<b>.py", "startLine": 7, "endLine": 9, "role": "sink"},
             {"path": "src/root.py", "startLine": 2, "role": "root_control"},
         ]
+        note = copy.deepcopy(finding)
+        note["identity"]["instance"] = "note"
+        note["severity"]["level"] = "informational"
+        note["title"] = "Informational context"
+        self.findings["findings"].insert(0, note)
         self.write_sealed_scan()
 
         html = FINALIZER.build_findings_export(self.scan_dir, "html").decode()
@@ -905,6 +910,8 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertIn("&lt;img src=", html)
         self.assertNotIn('<img src="x"', html)
         index, details = html.split("</table>")
+        for section in (index, details):
+            self.assertLess(section.index("&lt;script&gt;"), section.index("Informational context"))
         self.assertIn("src/root.py:2", index)
         self.assertNotIn("src/&lt;b&gt;.py", index)
         self.assertIn("src/root.py:2", details)
