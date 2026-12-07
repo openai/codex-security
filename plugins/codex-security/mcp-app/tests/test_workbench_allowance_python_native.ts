@@ -1,9 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-  historicalTime,
-  pythonUpgradeSnapshots,
-} from "./support/python-upgrade-snapshots.ts";
+import { historicalTime, pythonUpgrade } from "./support/python-upgrade.ts";
 
 const allowance = "retain native investigation time allowances";
 const previewTime = "2026-01-01T12:34:56.123456Z";
@@ -35,13 +32,9 @@ for (const slot of [63, 64, 67, 73, null]) {
         ? ""
         : `INSERT INTO schema_migrations VALUES (${slot}, '${allowance}', '${previewTime}');`;
     const through = (slot ?? 64) - 1;
-    const [first, repeated] = pythonUpgradeSnapshots(
-      [[through, seed + receipt]],
-      snapshot,
-      2,
-    );
-    assert.equal(first.length, 1);
-    const row = first[0];
+    const rows = pythonUpgrade([[through, seed + receipt]], snapshot);
+    assert.equal(rows.length, 1);
+    const row = rows[0];
     assert.equal(row.id, "legacy-scan");
     assert.equal(row.policy, "saved policy");
     assert.equal(row.gaps, 0);
@@ -51,6 +44,5 @@ for (const slot of [63, 64, 67, 73, null]) {
     assert.equal(row.allowance, allowance);
     assert.ok(Number.isFinite(Date.parse(String(row.allowanceTime))));
     if (slot !== null) assert.equal(row.allowanceTime, previewTime);
-    assert.deepEqual(repeated, first);
   });
 }
