@@ -903,7 +903,10 @@ def build_report_markdown(
             f"This report omits details for {informational_count} informational {noun}. "
             "See `findings.json` or export the findings as SARIF or CSV."
         )
+    stopped = scan.get("status") in ("failed", "canceled", "interrupted")
     if findings:
+        if stopped:
+            lines.extend(["The scan stopped early. These findings reflect a partial review.", ""])
         if informational_note:
             lines.extend([informational_note, ""])
         if deep_presentation:
@@ -947,11 +950,6 @@ def build_report_markdown(
             else:
                 lines.extend(["", *_finding_section(number, finding)])
     else:
-        stopped = manifest.get("scan", {}).get("status") in {
-            "failed",
-            "canceled",
-            "interrupted",
-        }
         heading = "### No reportable findings" if informational_note else "### No findings"
         message = informational_note or (
             "No findings were retained before the scan stopped."
