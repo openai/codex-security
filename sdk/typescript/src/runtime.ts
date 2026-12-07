@@ -4,10 +4,13 @@ import {
   isExplicitPathWithTrailingWhitespace,
   isExecutableFile,
 } from "./executable-path.js";
-import { contractHelper } from "./contract.js";
 import { retryWindowsRename } from "./retry-windows-rename.js";
 export { executablePathForSpawn } from "./executable-path.js";
-import { bundledPluginRoot, hasPluginManifest } from "./bundled-plugin.js";
+import {
+  contractHelper,
+  bundledPluginRoot,
+  hasPluginManifest,
+} from "./bundled-plugin.js";
 export {
   bundledPluginCandidates,
   bundledPluginRoot,
