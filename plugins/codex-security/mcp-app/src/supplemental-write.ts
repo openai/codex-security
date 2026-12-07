@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import fs, { constants, type BigIntStats } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { openScanReadRoot } from "./scan-read-root.js";
+import { openScanReadRoot, requireDescriptorPaths } from "./scan-read-root.js";
 import { trackingPortableRelativePath } from "./tracking-contract-compat.js";
 
 const fileFlags =
@@ -66,19 +66,18 @@ export async function tryWriteSupplementalFile(
   bytes: Buffer,
 ) {
   if (process.platform !== "linux") return false;
-  let root;
   try {
     relativePath = trackingPortableRelativePath(
       relativePath.toWellFormed(),
       "scan-local output path",
     );
-    root = openScanReadRoot(directory, true);
+    requireDescriptorPaths();
   } catch {
     return false;
   }
+  const root = openScanReadRoot(directory, true);
   try {
     const leaf = root.prepareWrite(relativePath);
-    if (!leaf) return false;
     await publish(leaf.path, relativePath, bytes).finally(leaf.close);
     return true;
   } finally {

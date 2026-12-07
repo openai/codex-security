@@ -29,6 +29,21 @@ function verifyIdentity(before: BigIntStats, after: BigIntStats) {
     throw new Error("Scan path changed while opening");
 }
 
+function verifyDescriptorPath(fd: number, expected: BigIntStats) {
+  verifyIdentity(expected, metadata("/proc/self/fd/" + fd + "/."));
+}
+
+// Select the writer before looking up the artifact root. Retrying a failed
+// root lookup by name could publish into a replacement directory.
+export function requireDescriptorPaths() {
+  const fd = openSync("/", searchDirectoryFlags);
+  try {
+    verifyDescriptorPath(fd, identity(fd));
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function heldFile(descriptor: number) {
   let fd: number | undefined = descriptor;
   return {
@@ -51,8 +66,17 @@ export function openScanReadRoot(path: string, readable = false) {
   const bytes = fsPath(path);
   const root = metadata(path);
   if (!root.isDirectory()) throw new Error("Expected a scan directory");
+  if (readable) verifyCanonical();
   const rootFd = windows ? undefined : openSync(bytes, directoryFlags);
   let closed = false;
+
+  function verifyCanonical() {
+    if (
+      Buffer.isBuffer(bytes) &&
+      !realpathSync.native(bytes, { encoding: "buffer" }).equals(bytes)
+    )
+      throw new Error("Scan directory must remain canonical");
+  }
 
   function verify() {
     if (closed) throw new Error("Scan directory is closed");
@@ -60,11 +84,7 @@ export function openScanReadRoot(path: string, readable = false) {
     verifyIdentity(root, current);
     if (rootFd !== undefined) {
       verifyIdentity(root, identity(rootFd));
-      if (
-        Buffer.isBuffer(bytes) &&
-        !realpathSync.native(bytes, { encoding: "buffer" }).equals(bytes)
-      )
-        throw new Error("Scan directory must remain canonical");
+      verifyCanonical();
     }
     return current;
   }
@@ -163,13 +183,9 @@ export function openScanReadRoot(path: string, readable = false) {
     },
     // The caller validates the relative path and keeps the root open until publication.
     prepareWrite(relativePath: string) {
-      if (!linux) return;
-      try {
-        verifyIdentity(verify(), metadata("/proc/self/fd/" + rootFd + "/."));
-      } catch {
-        return;
-      }
-      // From here on, traversal can create directories. Never retry by name.
+      if (!linux || !readable || closed)
+        throw new Error("Expected an open, readable Linux directory");
+      verifyDescriptorPath(rootFd!, root);
       try {
         return holdLeaf(relativePath.split("/"), [root], true);
       } catch (cause) {

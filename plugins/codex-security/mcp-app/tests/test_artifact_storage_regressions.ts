@@ -286,3 +286,32 @@ test(
     );
   },
 );
+
+test(
+  "publication uses the opened root after its name is reused",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { openScanReadRoot } = await importSource("src/scan-read-root.ts");
+    const dirs = createTemporaryDirectories(true);
+    t.after(() => dirs.cleanup());
+    const fixture = await dirs.create("storage-swap-");
+    const directory = path.join(fixture, "selected");
+    const moved = path.join(fixture, "moved");
+    await fs.mkdir(directory);
+    const root = openScanReadRoot(directory, true);
+    try {
+      await fs.rename(directory, moved);
+      await fs.mkdir(directory);
+      const destination = root.prepareWrite("artifacts/note");
+      assert.ok(destination);
+      await fs.writeFile(destination.path, "saved").finally(destination.close);
+    } finally {
+      root.close();
+    }
+    assert.deepEqual(await fs.readdir(directory), []);
+    assert.equal(
+      await fs.readFile(path.join(moved, "artifacts/note"), "utf8"),
+      "saved",
+    );
+  },
+);
