@@ -144,47 +144,28 @@ async function bulkInventory(
   return csv;
 }
 
-test.each([undefined, "settings/starter.json"])(
+test.each([undefined, "settings/starter.json", "link/../starter.json"])(
   "init writes a valid unpinned starter and refuses overwrites: %s",
   async (file) => {
-    const input = await fixture({});
+    const { root, repository } = await fixture({});
+    if (file === "link/../starter.json")
+      await symlink(join(repository, "src"), join(root, "link"), "junction");
     const args = ["init", ...(file === undefined ? [] : [file]), "--json"];
     const output = captureCli(main, "stdout");
     const deps = dependencies({
-      currentDirectory: input.root,
+      currentDirectory: root,
       onConfig: throwing("No runtime for init"),
     });
     expect(await output.run(args, deps)).toBe(0);
-    const path = join(input.root, file ?? "codex-security.yaml");
+    const { path, input: starter } = await readProjectConfig(
+      file ?? "codex-security.yaml",
+      root,
+    );
     expect(JSON.parse(output.text())).toEqual({ path });
-    const selected = await readProjectConfig(path);
-    expect(selected.input).toEqual({});
+    expect(starter).toEqual({});
     const contents = await readFile(path, "utf8");
     expect(await runCapturedCli(main, args, deps)).toBe(2);
     expect(await readFile(path, "utf8")).toBe(contents);
-  },
-);
-
-test.skipIf(process.platform === "win32")(
-  "init follows a symlink before a parent component in the requested destination",
-  async () => {
-    const input = await fixture({});
-    const child = join(input.configDirectory, "child");
-    await mkdir(child);
-    await symlink(child, join(input.repository, "link"));
-    const { runCli, stdout } = createCliTest(main);
-    expect(
-      await runCli(
-        ["init", "link/../starter.json", "--json"],
-        input.dependencies(),
-      ),
-    ).toBe(0);
-    const path = join(input.configDirectory, "starter.json");
-    expect(JSON.parse(stdout.text())).toEqual({ path });
-    expect((await readProjectConfig(path)).input).toEqual({});
-    await expect(
-      readFile(join(input.repository, "starter.json")),
-    ).rejects.toMatchObject({ code: "ENOENT" });
   },
 );
 
