@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { hash } from "node:crypto";
 import { readFile, type FileHandle } from "node:fs/promises";
 import { posix } from "node:path";
@@ -281,10 +282,39 @@ export function stableId(prefix: string, fields: unknown[]): string {
 const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
 const gunzipAsync = promisify(gunzip);
 
-async function readScannerInput(path: string | FileHandle) {
+async function loadScannerInput(path: string | FileHandle) {
   const bytes = await readFile(path);
   const gzip = bytes[0] === 0x1f && bytes[1] === 0x8b;
   return { gzip, bytes: gzip ? await gunzipAsync(bytes) : bytes };
+}
+
+interface ScannerSnapshot {
+  path?: string;
+  input?: ReturnType<typeof loadScannerInput>;
+}
+
+const activeReport = new AsyncLocalStorage<ScannerSnapshot>();
+
+/** @internal Detect, infer the source and prepare evidence from the same export. */
+export async function withScannerInput<T>(
+  path: string,
+  prepare: () => Promise<T>,
+): Promise<T> {
+  const snapshot: ScannerSnapshot = { path };
+  try {
+    return await activeReport.run(snapshot, prepare);
+  } finally {
+    // A detached task may retain the async context after preparation returns.
+    delete snapshot.path;
+    delete snapshot.input;
+  }
+}
+
+function readScannerInput(path: string | FileHandle) {
+  const snapshot = activeReport.getStore();
+  if (snapshot && path === snapshot.path)
+    return (snapshot.input ??= loadScannerInput(path));
+  return loadScannerInput(path);
 }
 
 export async function readScannerBytes(

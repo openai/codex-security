@@ -151,6 +151,7 @@ import {
   type ExternalPublicationProgress,
   type ExternalPublicationResult,
 } from "./external-findings-publish.js";
+import { withScannerInput } from "./scanner-import.js";
 import { detectScannerProvider } from "./scanner-detection.js";
 import {
   resolveScannerDefaults,
@@ -4529,6 +4530,9 @@ export async function main(
           : []),
       ],
       examples: [
+        ...(legacy
+          ? []
+          : [{ args: { file: "dependabot.json" }, options: { dryRun: true } }]),
         {
           args: { file: "selected-wiz.json" },
           options: {
@@ -4626,7 +4630,9 @@ export async function main(
             "Read and preview the destination and findings without storing them.",
           ),
           yes: optInFlag(
-            "Confirm without a prompt. Cloud uploads require --repository with --yes. Continuum inbox updates require a matching --dry-run.",
+            local
+              ? "Save the selected evidence locally without prompting."
+              : "Confirm without a prompt. Cloud uploads require --repository with --yes. Continuum inbox updates require a matching --dry-run.",
           ),
         })
         .refine(
@@ -4851,67 +4857,82 @@ export async function main(
                     ? "Provide a scanner report file."
                     : "Provide a report file or use --import-id.",
                 );
-              const report = resolveInputPath(args.file, directory);
-              options.provider ??= await detectScannerProvider(
-                report,
-                controller.signal,
-              );
-              const repository = await resolveRepository();
-              options.repository = repository;
-              if (!legacy) {
-                const defaults = await resolveScannerDefaults(
-                  {
-                    file: report,
-                    checkout: options.to === "local" ? repository : directory,
-                    provider: options.provider,
-                    sourceKey: options.sourceKey,
-                    sourceRepositoryUrl: options.sourceRepositoryUrl,
-                    trivyScanRoot: options.trivyScanRoot,
-                    rememberSource: options.rememberSource,
-                  },
-                  {
+              const requestedFile = resolveInputPath(args.file, directory);
+              // Resolve aliases before reading so a replacement symlink cannot
+              // move a remembered source to another file during preparation.
+              const report = legacy
+                ? requestedFile
+                : await realpath(requestedFile);
+              const fileInput = await withScannerInput(report, async () => {
+                options.provider ??= await detectScannerProvider(
+                  report,
+                  controller.signal,
+                );
+                const repository = await resolveRepository();
+                options.repository = repository;
+                if (!legacy) {
+                  const defaults = await resolveScannerDefaults(
+                    {
+                      file: report,
+                      checkout: options.to === "local" ? repository : directory,
+                      provider: options.provider,
+                      sourceKey: options.sourceKey,
+                      sourceRepositoryUrl: options.sourceRepositoryUrl,
+                      trivyScanRoot: options.trivyScanRoot,
+                      rememberSource: options.rememberSource,
+                    },
+                    {
+                      environment: dependencies.environment,
+                      signal: controller.signal,
+                    },
+                  );
+                  options.sourceKey = defaults.sourceKey;
+                  options.sourceRepositoryUrl = defaults.sourceRepositoryUrl;
+                  options.trivyScanRoot = defaults.trivyScanRoot;
+                  remember = defaults.remember;
+                }
+                if (!options.sourceKey)
+                  throw new CodexSecurityError(
+                    "Pass --source-key for this report.",
+                  );
+
+                let inspectorProjectMap: Map<string, string> | undefined;
+                if (inspectorProjectArn !== undefined) {
+                  if (options.provider !== "inspector")
+                    throw new CodexSecurityError(
+                      "--inspector-project-arn requires --provider inspector.",
+                    );
+                  const url = validateInspectorProjectMapping(
+                    inspectorProjectArn,
+                    options.sourceRepositoryUrl,
+                  );
+                  inspectorProjectMap = new Map([[inspectorProjectArn, url]]);
+                }
+                const publicationOptions = {
+                  sourceRepositoryUrl: options.sourceRepositoryUrl,
+                  trivyScanRoot: options.trivyScanRoot,
+                  provider: options.provider,
+                  sourceKey: options.sourceKey,
+                  repository,
+                  inspectorProjectMap,
+                };
+                if (options.to === "local") {
+                  return (
+                    dependencies.prepareLocalExternalImport ??
+                    prepareLocalExternalImport
+                  )(report, publicationOptions, {
                     environment: dependencies.environment,
                     signal: controller.signal,
-                  },
-                );
-                options.sourceKey = defaults.sourceKey;
-                options.sourceRepositoryUrl = defaults.sourceRepositoryUrl;
-                options.trivyScanRoot = defaults.trivyScanRoot;
-                remember = defaults.remember;
-              }
-              if (!options.sourceKey)
-                throw new CodexSecurityError(
-                  "Pass --source-key for this report.",
-                );
-
-              let inspectorProjectMap: Map<string, string> | undefined;
-              if (inspectorProjectArn !== undefined) {
-                if (options.provider !== "inspector")
-                  throw new CodexSecurityError(
-                    "--inspector-project-arn requires --provider inspector.",
-                  );
-                const url = validateInspectorProjectMapping(
-                  inspectorProjectArn,
-                  options.sourceRepositoryUrl,
-                );
-                inspectorProjectMap = new Map([[inspectorProjectArn, url]]);
-              }
-              const publicationOptions = {
-                sourceRepositoryUrl: options.sourceRepositoryUrl,
-                trivyScanRoot: options.trivyScanRoot,
-                provider: options.provider,
-                sourceKey: options.sourceKey,
-                repository,
-                inspectorProjectMap,
-              };
-              if (options.to === "local") {
-                const prepared = await (
-                  dependencies.prepareLocalExternalImport ??
-                  prepareLocalExternalImport
-                )(report, publicationOptions, {
-                  environment: dependencies.environment,
-                  signal: controller.signal,
+                  });
+                }
+                return prepareExternalPublication(report, publicationOptions, {
+                  ...cloudDependencies,
+                  sourceCheckout:
+                    options.provider === "crowdstrike" ? directory : undefined,
                 });
+              });
+              if ("import" in fileInput) {
+                const prepared = fileInput;
                 const { preview } = prepared;
                 const showPreview = () => {
                   showScannerReport(preview);
@@ -4955,15 +4976,7 @@ export async function main(
                 else if (!structured) writeDiagnostic(summary);
                 return { ...result };
               }
-              prepared = await prepareExternalPublication(
-                report,
-                publicationOptions,
-                {
-                  ...cloudDependencies,
-                  sourceCheckout:
-                    options.provider === "crowdstrike" ? directory : undefined,
-                },
-              );
+              prepared = fileInput;
               reviewKey = report;
               evidenceLabel = `Evidence file: ${diagnosticValue(report)}`;
             }

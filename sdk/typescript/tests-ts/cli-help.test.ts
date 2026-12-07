@@ -476,6 +476,20 @@ describe("CLI help", () => {
     expect(stderr).toContain(".yaml");
   });
 
+  test("findings help leads with the short preview and keeps destinations separate", async () => {
+    for (const verb of ["import", "upload"]) {
+      const menu = (await help(["findings", verb, "--help"])).replace(
+        /\s+/gu,
+        " ",
+      );
+      expect(menu).toContain(`findings ${verb} dependabot.json --dry-run`);
+      expect(menu).not.toContain("--to ");
+      if (verb === "import")
+        expect(menu).not.toContain("Cloud uploads require");
+      else expect(menu).toContain("--import-id");
+    }
+  });
+
   test("links both file import routes", async () => {
     const menu = (await help(["import", "--help"])).replace(/\s+/gu, " ");
     expect(menu).toContain("findings import --help");
