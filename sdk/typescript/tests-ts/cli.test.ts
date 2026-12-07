@@ -3838,7 +3838,6 @@ command="synthetic-auth"`,
     expect(stdout.text()).toContain("mode: standard");
     expect(stderr.text()).toContain("Validating scan inputs");
     expect(stderr.text()).toContain("Preflight complete");
-    expect(stderr.text()).not.toContain("worker sandbox");
     expect(stderr.text()).not.toContain("Running scan");
   });
 
@@ -3887,6 +3886,7 @@ command="synthetic-auth"`,
     expect(stdout.text()).toContain(
       "archiveDir: /tmp/results.previous-20260721T031422-1234abcd",
     );
+    expect(stderr.text()).not.toContain("worker sandbox");
     expect(stderr.text()).not.toContain("Running scan");
   });
 
