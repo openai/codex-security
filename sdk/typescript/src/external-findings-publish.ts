@@ -1572,6 +1572,9 @@ async function preparePublicationInput(
     );
   if (
     readerSources.some(({ platform, url }) => {
+      // Saved Tenable URLs on custom Enterprise hosts have no local SCM hint.
+      if (options.provider === "tenable" && platform === undefined)
+        return catalogKey(url) !== catalogKey(approvedUrl);
       const source = normalizeHostedGitRepositoryUrl(
         url,
         approvedUrl,
