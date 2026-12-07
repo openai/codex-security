@@ -1437,58 +1437,53 @@ function restorePublishedIds(
   sources: ScanDraftInput[],
   savedSurfaces: DraftCoverage["surfaces"],
 ) {
-  const savedDeferred = sources.flatMap(
-    (source) => source.reviewState.deferred,
+  const restoreSurfaces = createIdRestorer(
+    savedSurfaces,
+    (row) => ({ ...row, receiptRefs: row.receiptRefs ?? [] }),
+    normalizeSurfaces,
   );
-  const surfaceContent = (row: JsonObject) => ({
-    ...row,
-    receiptRefs: row.receiptRefs ?? [],
-  });
-  const taskContent = (row: JsonObject) =>
-    carriesCandidate(row) ? undefined : row;
-  const anonymous = (row: JsonObject) => typeof row.id !== "string";
+  const restoreDeferred = createIdRestorer(
+    sources.flatMap((source) => source.reviewState.deferred),
+    (row) => (carriesCandidate(row) ? undefined : row),
+    normalizeDeferred,
+  );
   for (const { reviewState } of sources) {
-    if (reviewState.surfaces.some(anonymous)) {
-      const restored = restoreMissingIds(
-        reviewState.surfaces,
-        savedSurfaces,
-        surfaceContent,
-      );
-      const normalized = normalizeSurfaces(restored);
-      // Retain explicit duplicate IDs so closure checks can still detect ambiguity.
-      reviewState.surfaces = restored.map((row, index) =>
-        anonymous(row) ? normalized[index]! : row,
-      );
-    }
-    if (reviewState.deferred.some(anonymous)) {
-      reviewState.deferred = normalizeDeferred(
-        restoreMissingIds(reviewState.deferred, savedDeferred, taskContent),
-      );
-    }
+    reviewState.surfaces = restoreSurfaces(reviewState.surfaces);
+    reviewState.deferred = restoreDeferred(reviewState.deferred);
   }
 }
 
-function restoreMissingIds<T extends JsonObject>(
-  rows: T[],
+function createIdRestorer<T extends JsonObject>(
   saved: T[],
   content: (row: JsonObject) => JsonObject | undefined,
-): T[] {
-  const used = new Set(rows.map((row) => row.id));
-  const published = saved.flatMap(({ id, ...row }) =>
-    typeof id === "string" ? [{ id, content: content(row) }] : [],
-  );
-  return rows.map((row) => {
-    if (typeof row.id === "string") return row;
-    const original = content(row);
-    if (original === undefined) return row;
-    const match = published.find(
-      (previous) =>
-        !used.has(previous.id) && isDeepStrictEqual(original, previous.content),
+  normalize: (rows: T[]) => T[],
+) {
+  let published: { id: string; content: JsonObject | undefined }[] | undefined;
+  return (rows: T[]) => {
+    if (rows.every((row) => typeof row.id === "string")) return rows;
+    const candidates = (published ??= saved.flatMap(({ id, ...row }) =>
+      typeof id === "string" ? [{ id, content: content(row) }] : [],
+    ));
+    const used = new Set(rows.map((row) => row.id));
+    const restored = rows.map((row) => {
+      if (typeof row.id === "string") return row;
+      const original = content(row);
+      if (original === undefined) return row;
+      const match = candidates.find(
+        (previous) =>
+          !used.has(previous.id) &&
+          isDeepStrictEqual(original, previous.content),
+      );
+      if (!match) return row;
+      used.add(match.id);
+      return { ...row, id: match.id };
+    });
+    // Retain explicit duplicate IDs so closure checks can still detect ambiguity.
+    const normalized = normalize(restored);
+    return restored.map((row, index) =>
+      typeof row.id === "string" ? row : normalized[index]!,
     );
-    if (!match) return row;
-    used.add(match.id);
-    return { ...row, id: match.id };
-  });
+  };
 }
 
 function carriesCandidate(row: JsonObject) {

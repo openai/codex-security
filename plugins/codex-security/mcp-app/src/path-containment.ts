@@ -4,19 +4,18 @@ export function scanScopeMatcher(
   filePaths: readonly string[] = [],
 ) {
   if (paths.length === 0) return () => false;
-  const directories = new Set(paths);
-  if (directories.has(".")) return () => true;
-  const files = new Set<string>();
-  for (const path of filePaths) {
-    if (directories.delete(path)) files.add(path);
-  }
-  // All directories of the same length share one lookup at the next path separator.
-  const lengths = [...new Set([...directories].map((path) => path.length))];
-  return (path: string) =>
-    files.has(path) ||
-    directories.has(path) ||
-    lengths.some(
-      (length) =>
-        path[length] === "/" && directories.has(path.slice(0, length)),
-    );
+  const scopes = new Set(paths);
+  if (scopes.has(".")) return () => true;
+  const files = new Set(filePaths);
+  const lengths = new Set(paths.map((path) => path.length));
+  return (path: string) => {
+    if (scopes.has(path)) return true;
+    // Only hash parent paths whose length could match a requested scope.
+    for (let i = path.indexOf("/"); i >= 0; i = path.indexOf("/", i + 1)) {
+      if (!lengths.has(i)) continue;
+      const parent = path.slice(0, i);
+      if (scopes.has(parent) && !files.has(parent)) return true;
+    }
+    return false;
+  };
 }
