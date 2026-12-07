@@ -7,6 +7,7 @@ import argparse
 import base64
 import hashlib
 import json
+import ntpath
 import posixpath
 import re
 import struct
@@ -235,18 +236,18 @@ def native_header(contents: memoryview) -> bool:
         return True
     if magic in FAT_ARCH_FORMATS and len(contents) >= 8:
         # Java class files share the fat magic. Require a complete architecture
-        # table and a Mach-O header at the offset of the first slice.
+        # table with a Mach-O slice. The loader selects by CPU architecture.
         fmt = FAT_ARCH_FORMATS[magic]
         count = struct.unpack_from(fmt[0] + "I", contents, 4)[0]
         table_end = 8 + count * struct.calcsize(fmt)
         if count == 0 or table_end > len(contents):
             return False
-        offset, size = struct.unpack_from(fmt, contents, 8)
-        return (
+        return any(
             offset >= table_end
             and size >= 4
             and offset + size <= len(contents)
             and bytes(contents[offset : offset + 4]) in MACH_O_HEADERS
+            for offset, size in struct.iter_unpack(fmt, contents[8:table_end])
         )
     if contents[:2] == b"MZ" and len(contents) >= 64:
         offset = int.from_bytes(contents[60:64], "little")
@@ -401,7 +402,10 @@ def normalized_commands(pairs) -> dict:
         target = bin_path(path)
         if not command or not target:
             continue
-        if command in commands and commands[command] != target:
+        # npm can drop __proto__ when assigning a normalized name to a JS object.
+        if command == "__proto__" or (
+            command in commands and commands[command] != target
+        ):
             raise ValueError(f"Ambiguous npm command: {command}")
         commands[command] = target
         if len(commands) > MAX_CAPABILITY_ENTRIES:
@@ -409,15 +413,30 @@ def normalized_commands(pairs) -> dict:
     return commands
 
 
+def array_commands(entries: list[str]) -> dict:
+    if not all(capability_text(entry) for entry in entries):
+        raise ValueError("Malformed or oversized bin path")
+
+    # npm takes the platform basename before resolving dot components.
+    posix = normalized_commands(
+        (posixpath.basename(entry.rstrip("/")), entry) for entry in entries
+    )
+    windows = normalized_commands(
+        (ntpath.basename(entry.rstrip("/\\")), entry) for entry in entries
+    )
+    if posix != windows:
+        raise ValueError("Ambiguous npm command names across platforms")
+    return posix
+
+
 def command_capabilities(manifest: dict, members: list[str]) -> dict:
     bins = manifest.get("bin", {})
     if isinstance(bins, str):
-        pairs = [(manifest["name"], bins)]
+        commands = normalized_commands([(manifest["name"], bins)])
     elif isinstance(bins, list) and len(bins) <= MAX_CAPABILITY_ENTRIES:
-        pairs = ((entry, entry) for entry in bins)
+        commands = array_commands(bins)
     else:
-        pairs = capability_map(bins).items()
-    commands = normalized_commands(pairs)
+        commands = normalized_commands(capability_map(bins).items())
     directories = manifest.get("directories")
     fallback = {}
     if not commands and isinstance(directories, dict) and directories.get("bin"):

@@ -88,6 +88,7 @@ class CapabilityReviewTests(unittest.TestCase):
         for declaration in (
             "./bin/example",
             ["bin/example"],
+            [r"bin\example"],
             {"example": "bin/example"},
         ):
             data = archive(
@@ -108,7 +109,7 @@ class CapabilityReviewTests(unittest.TestCase):
         fields = {"directories": {"bin": "bin"}}
         absent = inspect(archive(manifest(), member))
         implicit = inspect(archive(manifest(**fields), member))
-        for declaration in ({}, [], {"tool": ""}, ["."]):
+        for declaration in ({}, [], {"tool": ""}, ["."], ["tools/."], ["tools/sub/.."]):
             with self.subTest(declaration=declaration):
                 conditional = inspect(
                     archive(manifest(bin=declaration, **fields), member)
@@ -129,17 +130,20 @@ class CapabilityReviewTests(unittest.TestCase):
             for wide in (False, True):
                 with self.subTest(order=order, wide=wide):
                     magic = 0xCAFEBABF if wide else 0xCAFEBABE
-                    table = struct.pack(order + "II", magic, 1)
+                    table = struct.pack(order + "II", magic, 2)
                     arch = order + ("IIQQI4x" if wide else "IIIII")
-                    table += struct.pack(arch, 0x1000007, 3, 64, 32, 4)
-                    content = table.ljust(64, b"\0") + b"\xcf\xfa\xed\xfe" + bytes(28)
+                    # A PowerPC archive precedes the x86_64 Mach-O slice.
+                    table += struct.pack(arch, 18, 0, 80, 8, 3)
+                    table += struct.pack(arch, 0x1000007, 3, 88, 32, 3)
+                    prefix = table.ljust(80, b"\0") + b"!<arch>\n"
+                    content = prefix + b"\xcf\xfa\xed\xfe" + bytes(28)
                     new = inspect(
                         archive(
                             manifest(),
                             record("package/tool", content),
                             record("package/partial", content[:-1]),
                             record("package/truncated", table[:10]),
-                            record("package/wrong-slice", content[:64] + bytes(32)),
+                            record("package/wrong-slice", prefix + bytes(32)),
                             record(
                                 "package/Example.class",
                                 b"\xca\xfe\xba\xbe\0\0\0\x3d" + bytes(2048),
@@ -333,6 +337,15 @@ class CapabilityReviewTests(unittest.TestCase):
         old = archive(manifest())
         for response in (
             archive(record("package/package.json", nested)),
+            archive(manifest("1.1.0", bin=[None])),
+            archive(
+                manifest("1.1.0", bin=[r"tools\."], directories={"bin": "bin"}),
+                record("package/bin/tool"),
+            ),
+            archive(
+                manifest("1.1.0", bin=["tools/__proto__"], directories={"bin": "bin"}),
+                record("package/bin/tool"),
+            ),
             archive(manifest("1.1.0", bin={"example": {"nested": "value"}})),
             IncompleteRead(b""),
         ):
