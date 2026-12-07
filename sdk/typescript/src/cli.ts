@@ -6915,6 +6915,7 @@ export async function main(
                       codexOverrides: recipe.codexOverrides,
                     });
                     try {
+                      prompts.requireOwner();
                       return await security.run(recipe.repository!, {
                         ...pickScanSettings(recipe),
                         ...batchScanBudget(

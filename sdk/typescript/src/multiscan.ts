@@ -132,6 +132,7 @@ export interface MultiscanOptions extends ScanPromptSettings {
     scanDir: string,
     prompts: ScanPromptSettings &
       Pick<ScanOptions, "onMeasurement" | "onTelemetry" | "signal"> & {
+        requireOwner(): void;
         maxTotalCostShareUsd?: number;
         knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
         /** @internal Preserve correlation when the resumed SDK has no saved binding. */
@@ -624,6 +625,7 @@ async function runCampaign(
               }
               result = await options.recoverScan(scanDir, {
                 ...options,
+                requireOwner,
                 ...(options.maxTotalCostUsd === undefined
                   ? {}
                   : { maxTotalCostShareUsd: maxCostUsd }),

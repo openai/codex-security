@@ -1129,6 +1129,32 @@ test.each(["completed", "failed"] as const)(
   },
 );
 
+test("stops before resuming a bulk worker after losing the lease during preflight", async () => {
+  const f = await interruptedScan({ bulk: true });
+  const owner = join(f.root, ".lock", "owner.json");
+  let dispatched = false;
+  const deps = noLaunch(f);
+  const result = await f.resume({
+    ...deps,
+    runWorkbench: async (args, input) => {
+      if (args[0] === "get-cli-scan-resume")
+        await writeFile(owner, "replacement");
+      return f.command(args, input);
+    },
+    createSecurity(config) {
+      const security = deps.createSecurity(config);
+      security.run = async () => {
+        dispatched = true;
+        throw new Error("Unexpected scan dispatch");
+      };
+      return security;
+    },
+  });
+  expect(result.error).toContain("no longer holds the output lock");
+  expect(dispatched).toBe(false);
+  expect(await readFile(owner, "utf8")).toBe("replacement");
+});
+
 async function clearContext(f: Scan) {
   await f.command(
     [
