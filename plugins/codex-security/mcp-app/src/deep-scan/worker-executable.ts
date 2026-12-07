@@ -232,8 +232,7 @@ export function resolveCodexPath(
       absoluteCodexPath(managedPackageRoot, platform, originalCwd),
       architecture,
     );
-    if (managedBinary && !isWindowsAppsPath(managedBinary))
-      return managedBinary;
+    if (managedBinary) return managedBinary;
   }
 
   const pathBinary = resolveWindowsFromSearchPath(
@@ -305,12 +304,11 @@ function resolveWindowsFromSearchPath(
   const name = command.toLowerCase().endsWith(".exe")
     ? command
     : command + ".exe";
-  const searchPackages = command === "codex" || command === "codex.exe";
+  const searchPackages = name.toLowerCase() === "codex.exe";
   for (const directory of searchPath?.split(delimiter) ?? []) {
     const absoluteDirectory = resolve(originalCwd, directory);
     const directBinary = join(absoluteDirectory, name);
-    if (!isWindowsAppsPath(directBinary) && existsSync(directBinary))
-      return directBinary;
+    if (windowsBinaryMetadata(directBinary)) return directBinary;
     if (!searchPackages) continue;
 
     const packageRoot = join(
@@ -320,13 +318,23 @@ function resolveWindowsFromSearchPath(
       "codex",
     );
     const nativeBinary = resolveWindowsPackageBinary(packageRoot, architecture);
-    if (nativeBinary && !isWindowsAppsPath(nativeBinary)) return nativeBinary;
+    if (nativeBinary) return nativeBinary;
   }
   return undefined;
 }
 
 function isWindowsAppsPath(candidate: string): boolean {
   return /(?:^|[\\/])windowsapps(?:[\\/]|$)/iu.test(candidate);
+}
+
+function windowsBinaryMetadata(candidate: string) {
+  if (isWindowsAppsPath(candidate)) return;
+  try {
+    const file = statSync(candidate);
+    if (file.isFile() && file.size > 0) return file;
+  } catch {
+    // An absent or inaccessible candidate leaves the search open.
+  }
 }
 
 function resolveWindowsCachedBinary(
@@ -342,18 +350,8 @@ function resolveWindowsCachedBinary(
       if (!entry.isDirectory() || !/^[a-f0-9]{8,128}$/iu.test(entry.name))
         continue;
       const candidate = join(cacheRoot, entry.name, "codex.exe");
-      let metadata: ReturnType<typeof statSync>;
-      try {
-        metadata = statSync(candidate);
-      } catch {
-        continue;
-      }
-      if (
-        !metadata.isFile() ||
-        metadata.size === 0 ||
-        isWindowsAppsPath(candidate)
-      )
-        continue;
+      const metadata = windowsBinaryMetadata(candidate);
+      if (!metadata) continue;
       if (
         !selected ||
         metadata.mtimeMs > selected.modifiedAt ||
@@ -417,7 +415,7 @@ function resolveWindowsPackageBinary(
       "bin",
       "codex.exe",
     );
-    return existsSync(nativeBinary) ? nativeBinary : undefined;
+    return windowsBinaryMetadata(nativeBinary) ? nativeBinary : undefined;
   } catch {
     return undefined;
   }

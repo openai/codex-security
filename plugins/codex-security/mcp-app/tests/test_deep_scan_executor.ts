@@ -486,7 +486,7 @@ async function testWindowsPackageSelection() {
   const shim = path.join(root, "shim");
   const direct = path.join(root, "bin", "codex.exe");
   await mkdir(path.dirname(direct));
-  await mkdir(shim);
+  await mkdir(path.join(shim, "codex.exe"), { recursive: true });
   await writeFile(path.join(shim, "codex"), "#!/bin/sh\nexit 1\n");
   await writeFile(direct, "direct executable", { mode: 0o755 });
   const nested = await npmPackage(npm, architecture);
@@ -527,7 +527,9 @@ async function testWindowsPackageSelection() {
       root,
     );
   assert.equal(resolve("codex.exe"), nested.binary);
-  assert.equal(resolve("codex"), nested.binary);
+  assert.equal(resolve("Codex"), nested.binary);
+  await writeFile(nested.binary, "");
+  assert.equal(resolve("codex"), direct);
   const custom = path.join(path.dirname(direct), "custom.exe");
   await writeFile(custom, "custom executable", { mode: 0o755 });
   assert.equal(resolve("custom"), custom);
