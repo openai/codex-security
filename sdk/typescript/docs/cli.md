@@ -1094,6 +1094,10 @@ codex-security scan-components /path/to/project \
   --workers 4 --output-dir /path/outside/project/results
 ```
 
+In the component table, `—/3 files` means three files are in scope and the
+scan has yet to report a completed file review. The table shows `1/3 files`
+when the scan reports one reviewed file.
+
 Use `-c FILE` to share scan settings, including Deep mode, context, cost limits,
 and severity policy. Component plans override the file's scope. Use `--auto` to
 propose a split, then review the saved plan:

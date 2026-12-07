@@ -969,15 +969,9 @@ export class ScanDashboard {
     const visible = this.#components
       .slice(first, first + rows)
       .map(({ receipt, dashboard }) => {
-        const count =
-          dashboard.#files === null
-            ? null
-            : scanProgressCount(dashboard.#files);
         const progress =
           dashboard.#componentReviews ??
-          (count === null
-            ? "—"
-            : `${formatCount(count.completed)}/${formatCount(count.total)} ${count.label}`);
+          formatComponentProgress(dashboard.#files);
         const status =
           receipt.status === "started"
             ? dashboard.#stage
@@ -1746,6 +1740,15 @@ function styleLine(
 
 function formatCount(value: number): string {
   return value.toLocaleString("en-US");
+}
+
+function formatComponentProgress(progress: ScanProgress | null): string {
+  if (progress === null) return "—";
+  const { label, completed, total } = scanProgressCount(progress);
+  if (total === 0) return "0 files";
+  const reviewed =
+    label === "files" && completed === 0 ? "—" : formatCount(completed);
+  return `${reviewed}/${formatCount(total)} ${label}`;
 }
 
 function budgetBar(cost: number, limit: number): string {
