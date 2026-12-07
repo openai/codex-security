@@ -87,6 +87,24 @@ test("warning-only budget measurements keep the reason for partial coverage in t
   });
 });
 
+test("identifies overflow in the indexed workbench total alongside existing warnings", async () => {
+  const result = await readScanBudgetUsage(
+    async () => ({
+      ...ownedPythonUsage,
+      inputTokens: Number.MAX_SAFE_INTEGER,
+      coverage: "partial",
+      warnings: ["turn_interrupted"],
+    }),
+    "scan",
+    "primary",
+  );
+  expect(result).toMatchObject({
+    usage: null,
+    complete: false,
+    warnings: ["turn_interrupted", "token_usage_overflow"],
+  });
+});
+
 test("a partial owned subtotal includes spending absent from local session logs", async () => {
   const home = await codexHome();
   const observed: Array<[number, boolean]> = [];

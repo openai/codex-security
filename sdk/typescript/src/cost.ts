@@ -64,17 +64,22 @@ export async function readScanBudgetUsage(
     output_tokens: result["outputTokens"],
     reasoning_output_tokens: result["reasoningOutputTokens"],
   };
+  const total = new TokenUsageSum();
+  total.add(counts);
   const usage = Object.values(counts).every(Number.isSafeInteger)
-    ? tokenUsage(counts)
+    ? total.usage
     : null;
   const scope = result["coverageScope"];
-  const warnings = result["warnings"];
+  const reported = result["warnings"];
+  const warnings =
+    Array.isArray(reported) &&
+    reported.every((item): item is string => typeof item === "string")
+      ? [...reported]
+      : [];
+  if (total.overflowed && !warnings.includes("token_usage_overflow"))
+    warnings.push("token_usage_overflow");
   const ownership = {
-    ...(Array.isArray(warnings) &&
-    warnings.length > 0 &&
-    warnings.every((item): item is string => typeof item === "string")
-      ? { warnings }
-      : {}),
+    ...(warnings.length && { warnings }),
     ...(isSafeNonNegativeInteger(result["threadCount"])
       ? { threadCount: result["threadCount"] }
       : {}),
