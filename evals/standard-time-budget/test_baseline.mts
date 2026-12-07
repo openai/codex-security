@@ -228,6 +228,8 @@ test("quality, missing runs and unknown usage stay visible across unequal corpor
   assert.equal(candidate.completionRate, 1 / 3);
   assert.equal(candidate.safeControlFindings, 2);
   assert.equal(candidate.comparableSafeControlFindings, 1);
+  assert.equal(arms.baseline.controls[0]!.candidateAccusedRuns, 1);
+  assert.equal(arms.baseline.controls[0]!.candidateFindings, 1);
   assert.equal(candidate.duplicateFindings, 1);
   assert.equal(candidate.unmatchedFindings, 1);
   assert.equal(flags.hasRunFailures, true);
@@ -302,4 +304,17 @@ test("literal expected CWE changes follow the grader when comparing saved scores
   );
   assert.deepEqual(result.corpus.positives.changed, [entry.id]);
   assert.deepEqual(result.arms.baseline.flags.regressedCases, []);
+});
+
+test("recorded advisory budgets agree with the experiment and arm", () => {
+  const run = { ...failed, advisoryBudgetMinutes: 5 };
+  const input = saved(fixture, [run]);
+  const baseline = createReleaseBaseline(input);
+  baseline.experiment.budgetMinutes = 6;
+  assert.throws(() => validateReleaseBaseline(baseline), /Invalid timing/);
+  assert.throws(
+    () =>
+      createReleaseBaseline(saved(fixture, [{ ...run, variant: "baseline" }])),
+    /Invalid timing/,
+  );
 });

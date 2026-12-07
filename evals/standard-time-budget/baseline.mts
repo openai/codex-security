@@ -221,7 +221,7 @@ function runUsage(usage: unknown) {
 
 function checkedRuns(
   runs: ProjectedRun[],
-  pairs: number,
+  { pairs, budgetMinutes }: ExperimentConfig,
   positives: BaselineCase[],
   controls: BaselineCase[],
 ) {
@@ -251,8 +251,8 @@ function checkedRuns(
         Number.isFinite(elapsedMs) &&
         elapsedMs >= 0 &&
         (advisoryBudgetMinutes === null ||
-          (Number.isFinite(advisoryBudgetMinutes) &&
-            advisoryBudgetMinutes > 0)),
+          (variant === "time-aware" &&
+            advisoryBudgetMinutes === budgetMinutes)),
       `Invalid timing: ${key}`,
     );
     const metadata = {
@@ -377,7 +377,7 @@ function prepareBaseline(input: unknown) {
       },
     },
     corpus: { positives, controls },
-    runs: checkedRuns(value.runs, config.pairs, positives, controls),
+    runs: checkedRuns(value.runs, config, positives, controls),
   };
 }
 
@@ -477,7 +477,9 @@ function summarizeArm(
   const reports = finished.map((run) => run.report);
   const completed = reports.length;
   const comparable = new Set(corpus.positives.comparable);
-  const controls = new Set(corpus.controls.comparable);
+  const accusations = new Map(
+    corpus.controls.comparable.map((id) => [id, { runs: 0, findings: 0 }]),
+  );
   const found = new Map<string, number>();
   const shared = recall(
     reports.map(({ matchedIds }) => {
@@ -497,13 +499,21 @@ function summarizeArm(
   const sum = (fn: (r: ScoreReport) => number) => sumKnown(reports.map(fn));
   const duplicateFindings = sum((r) => r.duplicateFindings);
   const safeControlFindings = sum((r) => r.safeControlFindings);
-  const comparableSafeControlFindings = controls.size
-    ? sum(
-        (r) =>
-          r.safeControlAccusations.filter((ids) =>
-            ids.some((id) => controls.has(id)),
-          ).length,
-      )
+  const comparableSafeControlFindings = accusations.size
+    ? sum((report) => {
+        let count = 0;
+        const accused = new Set<string>();
+        for (const ids of report.safeControlAccusations) {
+          const sharedIds = new Set(ids.filter((id) => accusations.has(id)));
+          if (sharedIds.size) count++;
+          for (const id of sharedIds) {
+            accusations.get(id)!.findings++;
+            accused.add(id);
+          }
+        }
+        for (const id of accused) accusations.get(id)!.runs++;
+        return count;
+      })
     : null;
   const unmatchedFindings = sum((r) => r.unmatchedFindingsCount);
   const evidenceErrors = sum((r) => r.evidenceErrorsCount);
@@ -521,16 +531,7 @@ function summarizeArm(
         recall: rate(foundRuns, completed),
       };
     },
-    accusations(id: string) {
-      const counts = reports.map(
-        (r) =>
-          r.safeControlAccusations.filter((ids) => ids.includes(id)).length,
-      );
-      return {
-        runs: counts.filter((n) => n > 0).length,
-        findings: sumKnown(counts) ?? 0,
-      };
-    },
+    accusations,
     summary: {
       configured,
       ...attemptStats,
@@ -637,8 +638,8 @@ function compareArm(
       changed: corpus.positives.changed.map(pair),
     },
     controls: corpus.controls.comparable.map((id) => {
-      const b = before.accusations(id);
-      const c = after.accusations(id);
+      const b = before.accusations.get(id)!;
+      const c = after.accusations.get(id)!;
       return {
         id,
         baselineAccusedRuns: b.runs,
@@ -698,6 +699,20 @@ export function compareBaselines(
   );
 }
 
+function provenance({
+  source,
+  evaluator,
+  digests,
+  packageVersions,
+  ...config
+}: ReleaseBaseline["experiment"]) {
+  return {
+    config,
+    packageVersions,
+    digests: { ...digests, graderSha256: evaluator["grade.mts"] ?? null },
+  };
+}
+
 function compareValidated(
   baseline: ReleaseBaseline,
   candidate: ReleaseBaseline,
@@ -707,18 +722,9 @@ function compareValidated(
     ({ added, removed, changed }) =>
       !added.length && !removed.length && !changed.length,
   );
-  const config = (experiment: ReleaseBaseline["experiment"]) => ({
-    model: experiment.model,
-    pairs: experiment.pairs,
-    budgetMinutes: experiment.budgetMinutes,
-    reasoningEffort: experiment.reasoningEffort,
-  });
-  const b = baseline.experiment;
-  const c = candidate.experiment;
-  const digests = diffFields(
-    { ...b.digests, graderSha256: b.evaluator["grade.mts"] ?? null },
-    { ...c.digests, graderSha256: c.evaluator["grade.mts"] ?? null },
-  );
+  const b = provenance(baseline.experiment);
+  const c = provenance(candidate.experiment);
+  const digests = diffFields(b.digests, c.digests);
   const grader = digests.graderSha256;
   const revision = {
     corpusChanged: !fixtureIdentical,
@@ -728,7 +734,7 @@ function compareValidated(
     schemaVersion: BASELINE_SCHEMA_VERSION,
     provenance: {
       fixtureIdentical,
-      ...diffFields(config(b), config(c)),
+      ...diffFields(b.config, c.config),
       packageVersions: diffFields(b.packageVersions, c.packageVersions),
       digests,
     },
