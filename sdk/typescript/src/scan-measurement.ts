@@ -5,6 +5,7 @@ import {
   type ScanPricingContext,
   type ScanTokenUsage,
 } from "./cost-model.js";
+import { compareTimestamps } from "./timestamps.js";
 
 export function measurementFromUsage(
   value: unknown,
@@ -29,14 +30,21 @@ export function combineMeasurements(
   pricingContext?: ScanPricingContext,
 ): ScanUsageMeasurement {
   let usage: ScanTokenUsage | null = null;
+  let observedAt = values[0]?.observedAt;
   for (const value of values) {
     if (value.usage !== null) usage = addTokenUsage(usage, value.usage);
+    if (
+      observedAt === undefined ||
+      compareTimestamps(value.observedAt, observedAt) > 0
+    )
+      observedAt = value.observedAt;
   }
   const warnings = [
     ...new Set(values.flatMap((value) => value.warnings ?? [])),
   ].sort();
   return {
     ...measurementFromUsage(usage, model, pricingContext),
+    ...(observedAt === undefined ? {} : { observedAt }),
     ...(warnings.length ? { warnings } : {}),
     coverage:
       usage === null

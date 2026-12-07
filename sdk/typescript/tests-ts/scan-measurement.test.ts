@@ -44,3 +44,15 @@ test("disjoint stage measurements retain the union of known coverage scopes", ()
     ),
   ).not.toHaveProperty("coverageScope");
 });
+
+test("combined usage retains its newest observation through delayed reconciliation", () => {
+  const base = measurementFromUsage(usage, "synthetic-unpriced-model");
+  const first = { ...base, observedAt: "2026-11-20T12:15:25.900Z" };
+  const second = { ...base, observedAt: "2026-11-20T13:15:25.001+01:00" };
+  const combined = combineMeasurements(
+    [first, second],
+    "synthetic-unpriced-model",
+  );
+
+  expect(measuredScanCost(combined)?.usage.observedAt).toBe(first.observedAt);
+});
