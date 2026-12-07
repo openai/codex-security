@@ -1796,8 +1796,9 @@ Choose the command by what you want to keep. [Scanner guides](https://github.com
 
 | Input and goal                                               | Command                                                                                            | Service contacted                 | Where to find the result                                                                                       |
 | ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| Save vendor evidence for a checkout                          | `findings import FILE`                                                                             | None                              | `findings imported PATH` lists unassessed local findings.                                                      |
+| Save vendor evidence for a checkout                          | `findings import FILE`                                                                             | None                              | `findings list` includes the saved evidence.                                                                 |
 | Upload a supported vendor report                             | [`findings upload FILE`](#publish-findings-to-cloud)                                               | Codex Security Cloud              | The receipt identifies the private inbox job or repository records.                                            |
+| Save live scanner findings                                   | [`findings collect PROVIDER`](#collect-live-findings-into-the-workbench)                             | Selected vendor                   | Review the batch with `findings imports` before uploading it.                                                 |
 | Collect upstream records to a file                           | `import continuum`, `import github`, `import github-advisories`, `import semgrep` or `import snyk` | Selected vendor                   | Redirect the complete `--format json` output to a private file, then preview it with `findings import`.        |
 | Collect live Sonar issues                                    | [`import sonar --dry-run`](#import-sonarqube-cloud-issues)                                         | SonarQube Cloud during collection | The `capture` field gives a private file path. Replay it to save locally or save locally and publish to Cloud. |
 | Save Codex Security findings CSV or JSON as a completed scan | [`scan import`](#import-findings-as-a-saved-scan)                                                  | None                              | `scans list --scan-root DIR --json` shows imports under the artifact root.                                     |
@@ -1859,10 +1860,11 @@ For Tenable One Code Repository findings, use `--provider tenable` and set `--so
 
 For Tenzai Test findings, export all pages with `tenzai --output json finding list --test-id UUID --paginate`, then use `--provider tenzai` and `--source-repository-url` for the verified source repository. The URL must match a Git fetch remote for local imports or the selected repository for Cloud imports. Native code references and runtime evidence are retained without guessing checkout locations. [Tenzai export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenzai.md)
 
-For CrowdStrike FCS CLI 4.x IaC reports, use `--provider crowdstrike` and select the directory where FCS ran with `--repository`. It does not need to be a Git checkout, but each scanned file must be unchanged since the scan. Add `--source-repository-url` to record the repository; it must match a fetch remote when the directory is a Git checkout. For Cloud, run from the scanned Git checkout, use `--to cloud --repository CONNECTED_REPOSITORY --source-repository-url CLONE_URL`, and preview with `--dry-run`. Each detection must still match the checked-out file, and the checkout and Cloud destination must identify the same repository. [CrowdStrike import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/crowdstrike.md)
+For CrowdStrike FCS CLI 4.x IaC reports, use `--provider crowdstrike` and select the directory where FCS ran with `--repository`. It does not need to be a Git checkout, but each scanned file must be unchanged since the scan. Add `--source-repository-url` to record the repository; it must match a fetch remote when the directory is a Git checkout. For Cloud, run from the scanned Git checkout, use `findings upload FILE --provider crowdstrike --source-key KEY --repository CONNECTED_REPOSITORY --source-repository-url CLONE_URL`, and preview with `--dry-run`. Each detection must still match the checked-out file, and the checkout and Cloud destination must identify the same repository. [CrowdStrike import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/crowdstrike.md)
 
-Local readback uses `findings imported [PATH]`. The path defaults to the current
-directory. Each imported record starts as `not_assessed`. Unknown revisions and
+Use `findings list [PATH]` to review saved findings or `findings imported [PATH]`
+to see only imported evidence. The path defaults to the current directory.
+Each imported record starts as `not_assessed`. Unknown revisions and
 locations stay unknown. Repository-scoped sources are checked against comparable
 configured Git remotes as described in the provider guide. Reimporting the same
 source key and finding ID reports created, updated, or unchanged records.
@@ -2553,11 +2555,14 @@ in the workbench, without changing sealed report timestamps.
 | `scans rerun [SCAN_ID]`                               | Rerun a saved recipe in its checkout.                                            |
 | `scans match --all`                                   | Match completed scans in this repository generation, including linked worktrees. |
 | `scans compare [BEFORE] [AFTER]`                      | Compare scans; defaults to latest two completed.                                 |
-| `findings list [REPOSITORY]`                          | List open findings.                                                              |
+| `findings list [REPOSITORY]`                          | List open scan findings and imported vendor evidence.                           |
+| `findings show ID`                                    | Inspect one imported finding or scan occurrence.                                 |
+| `findings imports [--cloud]`                          | Review local batches and optionally include Cloud activity.                      |
+| `findings export [--import-id ID]`                    | Write current scanner evidence to stdout as JSON.                                |
 | `findings imported [REPOSITORY]`                      | Read locally imported, unassessed vendor evidence.                               |
 | `findings false-positive OCCURRENCE_ID --reason TEXT` | Dismiss a finding while the reason applies.                                      |
 
-In the terminal, `findings list` shows the occurrence ID for each open finding.
+In the terminal, `findings list` shows the occurrence ID for each open scan finding.
 Copy that ID into `findings false-positive` with your reason. Subsequent scans can
 use the explanation while it applies. In `scans show SCAN_ID --json`, each
 displayed occurrence has its saved rationale in `triage.note` after dismissal. The list identifies
