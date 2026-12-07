@@ -11,5 +11,5 @@
     "lib": ["ES2025"],
     "allowImportingTsExtensions": true
   },
-  "include": ["*.ts", "src", "tests/**/*.ts", "scripts/*.mts", "../tests/*.mts"]
+  "include": ["*.ts", "src", "tests/**/*.ts", "scripts/*.mts"]
 }

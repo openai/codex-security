@@ -170,7 +170,7 @@ describe("TypeScript package skeleton", () => {
 
   test("requires a nonempty native Python report without skips", () => {
     const step = ci.jobs["plugin-source"]!.steps!.find(
-      ({ name }) => name === "Require native pytest coverage",
+      ({ name }) => name === "Require native platform coverage",
     )!;
     expect(step).toMatchObject({
       if: "runner.os != 'Linux'",

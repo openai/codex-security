@@ -20,7 +20,6 @@ tasks:
     command: |
       pnpm --dir sdk/typescript run test
       pnpm --dir sdk/typescript run test:mcp
-      PYTHON=python node --experimental-strip-types --test "plugins/codex-security/tests/test_*.mts"
       python -m pytest plugins/codex-security/tests -q
     dependsOn:
       - build

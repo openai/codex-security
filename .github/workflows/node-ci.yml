@@ -106,7 +106,7 @@ jobs:
       - name: Check formatting
         run: pnpm --dir sdk/typescript run format
       - name: Check MCP formatting
-        run: pnpm --dir plugins/codex-security/mcp-app exec prettier --check "../{mcp-app/**,tests}/*.{cjs,cts,js,jsx,mjs,mts,ts,tsx}"
+        run: pnpm --dir plugins/codex-security/mcp-app exec prettier --check "**/*.{cjs,cts,js,jsx,mjs,mts,ts,tsx}"
       - name: Audit changed dependency inventories
         if: needs.classify-changes.outputs.audit-lockfiles != ''
         uses: ./.github/actions/audit-pnpm-lockfiles
@@ -395,7 +395,9 @@ jobs:
           fi
           python -m pytest plugins/codex-security/tests -m "$PYTEST_MARKERS" -q -n 4 --dist worksteal --max-worker-restart 0 --durations=30 --junitxml=reports/python.xml
       - name: Require native platform coverage
-          for TypeScript tests of Python source contracts
+        if: runner.os != 'Linux'
+        run: python .github/scripts/require_native_python_report.py
+      - name: Test native Python contracts from TypeScript
         if: ${{ !cancelled() && steps.pytest.outcome != 'skipped' }}
         shell: bash
         run: |
@@ -403,11 +405,8 @@ jobs:
           PYTHON=python node --experimental-strip-types --test \
             --test-reporter=spec --test-reporter-destination=stdout \
             --test-reporter=junit --test-reporter-destination=reports/python-node.xml \
-            "plugins/codex-security/tests/test_*.mts"
+            "plugins/codex-security/mcp-app/tests/test_*_python_native.ts"
           python .github/scripts/require_native_python_report.py reports/python-node.xml
-      - name: Require native pytest coverage
-        if: runner.os != 'Linux'
-        run: python .github/scripts/require_native_python_report.py
       - name: Upload Python test reports
         if: always()
         continue-on-error: true

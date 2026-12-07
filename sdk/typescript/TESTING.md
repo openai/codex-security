@@ -120,18 +120,14 @@ before proposing a coverage floor.
 
 ## Python test dependencies
 
-Use Python 3.10 or later. From the repository root, install the dependencies and run both plugin source suites in the same Python environment.
+Use Python 3.10 or later. From the repository root, install the Python test and lint dependencies with:
 
 ```sh
 python -m pip install --disable-pip-version-check --no-input -r plugins/codex-security/requirements-test.txt
-python -m pytest plugins/codex-security/tests
-node --experimental-strip-types --test "plugins/codex-security/tests/test_*.mts"
 ```
 
 Tests load the plugin scripts from source; the repository does not need an installed Python distribution.
 The requirements file is the single list of pinned Python test dependencies. Ruff and pytest settings remain in `plugins/codex-security/pyproject.toml`; the Ruff dependency and its `required-version` setting must agree.
-
-The TypeScript suite uses `python` from `PATH` or the interpreter selected by `PYTHON`.
 
 ## Writing tests
 
@@ -159,8 +155,7 @@ The TypeScript suite uses `python` from `PATH` or the interpreter selected by `P
   requests; `checkpointWorkbench` stores review results without reproducing the
   Python workflow engine. Keep real workbench calls in the focused workflow
   integration file for process termination, migration, and source snapshots.
-- Test Python database behavior by calling the production functions from pytest
-  or through the selected interpreter from a TypeScript test.
+- Test Python database behavior by calling the production functions in pytest.
   The `workbench_db` fixture copies a migrated, empty schema into a fresh
   in-memory SQLite database for each test, with foreign keys enabled. Use
   file-backed databases for migrations, reopening, locking, and crash recovery;

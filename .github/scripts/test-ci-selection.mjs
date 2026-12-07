@@ -121,7 +121,9 @@ test("only edits to existing direct Python contract tests skip independent jobs"
     git("add", "--force", "plugins");
     git("commit", "-qm", "fixture");
   }
-  commit("test_2fa.py", "test_upgrade.mts", "conftest.py");
+  const native = "../mcp-app/tests/test_upgrade_python_native.ts";
+  fs.mkdirSync(join(files, "../mcp-app/tests"), { recursive: true });
+  commit("test_2fa.py", native, "conftest.py");
   const reduced = {
     ...fullQualification,
     "compatibility-matrix": matrix(...baselineNode, ubuntuNode("26"), macNode),
@@ -129,7 +131,7 @@ test("only edits to existing direct Python contract tests skip independent jobs"
   };
   for (const [names, expected] of [
     [["test_2fa.py"], reduced],
-    [["test_upgrade.mts"], reduced],
+    [[native], reduced],
     [["test_2fa.py", "test_added.py"], fullQualification],
     [["test_2fa.py", "conftest.py"], fullQualification],
   ]) {
