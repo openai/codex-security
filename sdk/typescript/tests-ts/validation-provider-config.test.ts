@@ -149,6 +149,9 @@ test("validates only the requested saved occurrence and reports its receipt on f
     });
     expect(cli.stderr.text()).toContain("including any secrets");
     expect(cli.stderr.text()).toContain("environment-1");
+    expect(cli.stderr.text()).toContain(
+      "Submitting or polling 1 selected finding.",
+    );
     expect(cli.stderr.text()).toContain("validate --scan scan -c");
     expect(cli.stderr.text()).toContain("occ_1");
     expect(cli.stderr.text()).not.toContain("occ_0");

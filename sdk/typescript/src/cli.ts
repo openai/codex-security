@@ -14132,7 +14132,7 @@ function announceContinuum(
     ? " New submissions include the full local validation method and summary, including any secrets."
     : "";
   stderr.write(
-    `Continuum environment ${diagnosticValue(settings.environment_id)}. Submitting or polling ${count} selected findings.${detail}\n`,
+    `Continuum environment ${diagnosticValue(settings.environment_id)}. Submitting or polling ${formatItemCount(count, "selected finding")}.${detail}\n`,
   );
 }
 
