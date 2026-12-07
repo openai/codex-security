@@ -44,11 +44,26 @@ import {
 } from "./src/helpers/json";
 import { decodeUtf8 } from "./src/helpers/utf8";
 
+const lazyCommands = new Map<string, (args: string[]) => Promise<number>>();
+lazyCommands.set("validate-patch-risk-assessment", async (args) => {
+  const { validatePatchRiskAssessmentCommand } =
+    await import("./src/helpers/validate-patch-risk-assessment");
+  return validatePatchRiskAssessmentCommand(args);
+});
+
 // Importing the bundled parser does not invoke its CLI adapter.
 const entryPath = import.meta.url.startsWith("file:")
   ? fileURLToPath(import.meta.url)
   : import.meta.url;
 const invokedPath = process.argv[1];
+lazyCommands.set("collect-checkmarx", async (args) => {
+  const modulePath = entryPath.endsWith(".ts")
+    ? "./src/helpers/checkmarx/collect.ts"
+    : "./collect-checkmarx.mjs";
+  const module = await import(modulePath);
+  const { collectCheckmarxCommand } = module.default ?? module;
+  return collectCheckmarxCommand(args);
+});
 if (
   invokedPath &&
   existsSync(invokedPath) &&
@@ -122,19 +137,9 @@ function runHelper(): void {
     process.exitCode = resolveSecurityMdCommand(args, posixHome);
   } else if (command === "normalize-candidates") {
     process.exitCode = normalizeCandidatesCommand(args, posixHome);
-  } else if (command === "validate-patch-risk-assessment") {
-    void import("./src/helpers/validate-patch-risk-assessment").then(
-      ({ validatePatchRiskAssessmentCommand }) => {
-        process.exitCode = validatePatchRiskAssessmentCommand(args);
-      },
-    );
-  } else if (command === "collect-checkmarx") {
-    const modulePath = entryPath.endsWith(".ts")
-      ? "./src/helpers/checkmarx/collect.ts"
-      : "./collect-checkmarx.mjs";
-    void import(modulePath).then(async (module) => {
-      const { collectCheckmarxCommand } = module.default ?? module;
-      process.exitCode = await collectCheckmarxCommand(args);
+  } else if (lazyCommands.has(command)) {
+    void lazyCommands.get(command)!(args).then((status) => {
+      process.exitCode = status;
     });
   } else if (command === "validate-tracking-source") {
     void validateTrackingSourceCommand(args, posixHome).then((status) => {
@@ -192,7 +197,7 @@ function runHelper(): void {
     });
   } else {
     console.error(
-      `Usage: launch_codex_security_mcp[.cmd] --helper <generate-in-scope-files | make-repo-scope-input | make-diff-rank-input | resolve-security-md | normalize-candidates | validate-patch-risk-assessment | validate-tracking-source | collect-checkmarx | copy-deep-review-input | bind-repo-scopes | ${Object.keys(workbenchUsage).join(" | ")}> [options]`,
+      `Usage: launch_codex_security_mcp[.cmd] --helper <generate-in-scope-files | make-repo-scope-input | make-diff-rank-input | resolve-security-md | normalize-candidates | ${Array.from(lazyCommands.keys()).join(" | ")} | validate-tracking-source | copy-deep-review-input | bind-repo-scopes | ${Object.keys(workbenchUsage).join(" | ")}> [options]`,
     );
     process.exitCode = 2;
   }

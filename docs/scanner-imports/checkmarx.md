@@ -27,7 +27,8 @@ and retries. [Save or publish and verify](README.md#save-or-publish-and-verify).
 
 ## Collect an existing scan with Codex
 
-Ask **publish-findings** for the full scan from a trusted session. Supply a native
+In a trusted Codex session with the Codex Security plugin enabled, ask
+`$publish-findings` to collect the full scan. The collector needs a native
 Node.js 22.13+ runtime and vendor tools installed outside the scanned source tree.
 
 > Preview the full Checkmarx One scan `SCAN_ID` for `example-project` on `main`.

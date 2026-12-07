@@ -1,5 +1,4 @@
-import { isAscii } from "node:buffer";
-import { reportEncoding } from "../../checkmarx-encoding";
+import { decodeReport } from "../../checkmarx-encoding";
 import { parseArgs } from "node:util";
 import { hasRequiredFindingText } from "../../contract-values";
 import { writeFileSync } from "node:fs";
@@ -204,39 +203,8 @@ function verifyReport(path: string, options: CxSast) {
       throw new Error("The CxSAST report does not match the requested team.");
     parser.off("opentag");
   });
-  let encoding: string | undefined, decoder: TextDecoder | undefined;
-  parser.on("xmldecl", ({ encoding: label }) => {
-    const declared = label?.toLowerCase();
-    if (
-      !declared ||
-      declared === encoding ||
-      (declared === "utf-16" && encoding?.startsWith(declared))
-    )
-      return;
-    throw new Error(
-      "The CxSAST XML encoding is unsupported or does not match the report bytes.",
-    );
-  });
-  for (const bytes of readChunks(path)) {
-    if (!encoding) {
-      encoding = reportEncoding(bytes);
-      const legacy =
-        /^<\?xml\s[^?]*encoding\s*=\s*['"](iso-8859-1|us-ascii)['"]/i.exec(
-          bytes.toString("latin1"),
-        );
-      if (legacy) encoding = legacy[1].toLowerCase();
-      else decoder = new TextDecoder(encoding, { fatal: true });
-    }
-    if (encoding === "us-ascii" && !isAscii(bytes))
-      throw new Error("Invalid ASCII in CxSAST report.");
-    // WHATWG TextDecoder maps ISO-8859-1 to Windows-1252.
-    parser.write(
-      decoder
-        ? decoder.decode(bytes, { stream: true })
-        : bytes.toString("latin1"),
-    );
-  }
-  parser.write(decoder?.decode() ?? "").close();
+  for (const text of decodeReport(readChunks(path))) parser.write(text);
+  parser.close();
 }
 
 function configUri(path: string) {

@@ -14,6 +14,7 @@ import { constants } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { zipSync, strToU8 } from "fflate";
+import { readCheckmarxFindings } from "../src/checkmarx-findings.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
 
@@ -489,10 +490,45 @@ test.skipIf(!windows)(
   },
 );
 
+test.each([
+  ["UTF8", "Projet 東京", "Projet 東京", "utf8"],
+  ["ASCII", "Projet", "Projet", "ascii"],
+  ["ISO-8859-1", "café", "café", "latin1"],
+  ["windows-1252", "Prix \x80", "Prix €", "latin1"],
+] as const)(
+  "imports the same project from a collected %s report",
+  async (label, rawName, projectName, encoding) => {
+    const { sast, ok } = fixture();
+    sast[sast.indexOf("--project") + 1] = projectName;
+    // Place the encoding attribute in the second chunk of the streamed read.
+    const header =
+      '<?xml version="1.0"' +
+      " ".repeat(64 * 1024) +
+      'encoding="' +
+      label +
+      '"?>';
+    const { path } = ok(
+      sast,
+      header + xml.replace("Projet 東京", rawName),
+      encoding,
+    );
+    const { report } = await readCheckmarxFindings(
+      path,
+      "https://github.com/example/project",
+      "local",
+    );
+    expect(report?.["projectName"]).toBe(projectName);
+  },
+);
+
 test("binds XML declarations to exact characters and byte order", () => {
   const { sast, plan, fail, ok } = fixture();
   const declared = (label: string) =>
     '<?xml version="1.0" encoding="' + label + '"?>' + xml;
+  plan({ data: declared("ASCII") });
+  fail(sast, "ASCII");
+  plan({ data: "\ufeff" + declared("windows-1252") });
+  fail(sast, "encoding");
   plan({ data: declared("UTF-16") });
   fail(sast, "encoding");
   plan({ data: declared("UTF-16BE"), encoding: "utf16le" });
