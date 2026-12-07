@@ -8,6 +8,8 @@ const documentation =
 const ordinarySource =
   /^(?:sdk\/typescript\/(?:src|tests-ts)|plugins\/codex-security\/mcp-app\/(?:src|tests))\/.*\.ts$/;
 const pythonTest = /^plugins\/codex-security\/tests\/test_[^/]*\.py$/;
+const pythonContract =
+  /^plugins\/codex-security\/mcp-app\/tests\/test_[^/]+_python\.ts$/;
 const sdkTest = /^sdk\/typescript\/tests-ts\/[^/]+\.test\.ts$/;
 const actionFiles =
   /^(?:action\.yml|github-action\/(?:README\.md|(?:runtime\/)?package(?:-lock)?\.json|dist\/(?:index|post)\.cjs|(?:src|scripts|tests)\/[^/]+\.(?:mjs|ts)))$/;
@@ -71,12 +73,7 @@ export function selectChecks(paths, options) {
   const scope = scopeFor(paths, options);
   const full = scope === "full";
   const pythonTestsOnly = scope === "python-tests";
-  const allUbuntuNodeVersions = full || pythonTestsOnly;
-  const allUbuntuVersions =
-    allUbuntuNodeVersions ||
-    paths.includes(
-      "plugins/codex-security/mcp-app/tests/test_workbench_embedding_migration.ts",
-    );
+  const allUbuntuVersions = full || pythonTestsOnly;
   const source = full || scope === "source";
   const sdkTestsOnly =
     scope === "source" && paths.every((path) => sdkTest.test(path));
@@ -88,16 +85,18 @@ export function selectChecks(paths, options) {
         actionFiles.test(path) || path === "sdk/typescript/src/git-remote.ts",
     );
   const compatibility = ["22.13.0", "24.0.0", "24", "26.0.0", "26"]
-    .filter((version) => allUbuntuNodeVersions || version !== "26")
+    .filter((version) => allUbuntuVersions || version !== "26")
     .map((version) => ({ os: "ubuntu-latest", node: version }));
   compatibility.push({ os: "macos-latest", node: "22.13.0" });
   if (!pythonTestsOnly) {
     compatibility.push({ os: "windows-latest", node: "22.13.0" });
     if (full) compatibility.push({ os: "windows-latest", node: "24" });
   }
+  const allPythonVersions =
+    allUbuntuVersions || paths.some((path) => pythonContract.test(path));
   const pythonMatrix = [
     ...["3.10", "3.12", "3.14"]
-      .filter((version) => allUbuntuVersions || version === "3.12")
+      .filter((version) => allPythonVersions || version === "3.12")
       .map((version) => ({
         os: "ubuntu-latest",
         python: version,

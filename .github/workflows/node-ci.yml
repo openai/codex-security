@@ -393,12 +393,13 @@ jobs:
             export TEMP="$WINDOWS_TEST_ROOT" TMP="$WINDOWS_TEST_ROOT" TMPDIR="$WINDOWS_TEST_ROOT"
           fi
           python -m pytest plugins/codex-security/tests -m "$PYTEST_MARKERS" -q -n 4 --dist worksteal --max-worker-restart 0 --durations=30 --junitxml=reports/python.xml
+      - name: Test Python contracts from TypeScript
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: plugins/codex-security/mcp-app
+        run: PYTHON="$(command -v python)" node --experimental-strip-types --test "tests/test_*_python.ts"
       - name: Require native platform coverage
         if: runner.os != 'Linux'
         run: python .github/scripts/require_native_python_report.py
-      - name: Test Python embedding migrations
-        if: matrix.os == 'ubuntu-latest'
-        run: PYTHON="$(command -v python)" node --experimental-strip-types --test --test-skip-pattern='^Node migrations' plugins/codex-security/mcp-app/tests/test_workbench_embedding_migration.ts
       - name: Upload Python test reports
         if: always()
         continue-on-error: true
