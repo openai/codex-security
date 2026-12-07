@@ -554,14 +554,14 @@ describe("CodexSecurity orchestration", () => {
         model: "unpriced",
         model_reasoning_effort: "high",
         profiles: {
-          review: { model: "gpt-5.6-terra", model_reasoning_effort: "low" },
+          review: { model: "gpt-6.2-sol", model_reasoning_effort: "low" },
         },
       },
     }).client;
     await expect(
       client.preflight(repository, { maxCostUsd: 5 }),
     ).resolves.toMatchObject({
-      model: "gpt-5.6-terra",
+      model: "gpt-6.2-sol",
       reasoningEffort: "low",
       maxCostUsd: 5,
     });
