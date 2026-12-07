@@ -381,6 +381,7 @@ test("renamed-file hints require the cited author and original blame commit but 
   const changed = repo.head();
   repo.git("mv", "handler.ts", path);
   repo.commitAll("Rename", blair);
+  const renameCommit = repo.head();
   repo.write("record 1.ts", "unrelated");
   repo.commitAll("Add decoy");
   const revision = repo.head();
@@ -403,6 +404,7 @@ test("renamed-file hints require the cited author and original blame commit but 
     hint(commentCommit),
     hint(originalCommit),
     hint(changed),
+    hint(renameCommit, blair.email),
     hint(revision),
     hint(originalCommit, "unobserved@example.test"),
     "invalid",
@@ -438,6 +440,11 @@ test("renamed-file hints require the cited author and original blame commit but 
     { status: "identified", owner: alex, evidence: [blame(1)] },
     { status: "identified", owner: alex, evidence: [blame(2)] },
     { status: "identified", owner: { ...alex, email }, evidence: [blame(3)] },
+    {
+      status: "identified",
+      owner: blair,
+      evidence: [{ kind: "history", path, commit: renameCommit }],
+    },
     { status: "error", owner: null },
     { status: "error", owner: null },
     { status: "error", owner: null },
