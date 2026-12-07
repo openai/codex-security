@@ -1276,7 +1276,7 @@ def _iter_git_directory_paths(
                     continue
             if onerror is not None:
                 _check_nested_worktree(path)
-            yield from source_directory_paths(path, onerror=onerror)
+            yield from _source_directory_paths(path, onerror=onerror)
         except OSError as exc:
             entry_error(exc)
             nested_worktrees.add(identity)
@@ -1380,13 +1380,13 @@ def source_directory_snapshot_paths(
     onerror: Callable[[OSError], None] | None = None,
 ) -> list[Path]:
     return sorted(
-        source_directory_paths(
+        _source_directory_paths(
             target, excluded, include_git_metadata=include_git_metadata, onerror=onerror
         )
     )
 
 
-def source_directory_paths(
+def _source_directory_paths(
     target: Path,
     excluded: tuple[Path, ...] = (),
     *,
