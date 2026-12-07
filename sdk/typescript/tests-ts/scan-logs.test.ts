@@ -489,6 +489,24 @@ describe("saved scan logs", () => {
     });
   });
 
+  test("an unreadable archived header does not prevent reading an identified scan", async () => {
+    const home = await temporaryHome();
+    await writeSession(home, "parent", [legacyMessage("scan complete")]);
+    const archive = join(home, "archived_sessions");
+    await mkdir(archive);
+    const frame = zstdCompressSync('{"type":"session_meta"}\n');
+    await writeFile(
+      join(archive, "interrupted.jsonl.zst"),
+      frame.subarray(0, 6),
+    );
+
+    const result = await readParentLogs(home);
+    expect(ids(result)).toEqual(["parent"]);
+    expect(result.events.at(-1)?.["event"]).toEqual(
+      legacyMessage("scan complete"),
+    );
+  });
+
   test("rejects a truncated final frame in the selected compressed rollout", async () => {
     const home = await temporaryHome();
     const path = await writeSession(home, "parent");

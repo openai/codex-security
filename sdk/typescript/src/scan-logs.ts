@@ -83,9 +83,28 @@ export function readSavedScanLogs(
 
 type SessionLog = NonNullable<Awaited<ReturnType<typeof findScanSession>>>;
 
-async function* scanSessions(codexHome: string, directory = "sessions") {
+async function* scanSessions(
+  codexHome: string,
+  directory = "sessions",
+  onUnreadableHeader?: (error: Error) => void,
+) {
   for await (const path of sessionFiles(join(codexHome, directory))) {
-    const first = await firstSessionEvent(path);
+    let first;
+    try {
+      first = await firstSessionEvent(path);
+    } catch (error) {
+      // The bundled decoder uses numeric codes. Filesystem and runtime errors
+      // still fail discovery.
+      if (
+        onUnreadableHeader === undefined ||
+        !path.endsWith(".zst") ||
+        !(error instanceof Error) ||
+        typeof (error as Error & { code?: unknown }).code !== "number"
+      )
+        throw error;
+      onUnreadableHeader(error);
+      continue;
+    }
     if (first?.["type"] !== "session_meta" || !isRecord(first["payload"]))
       continue;
     const metadata = first["payload"];
@@ -120,9 +139,17 @@ export async function readScanLogs(options: ScanLogOptions) {
       ? [options.codexHome]
       : options.codexHome,
   );
+  let unreadableHeader: Error | undefined;
+  const recordUnreadableHeader = (error: Error) => {
+    unreadableHeader ??= error;
+  };
   for (const directory of ["sessions", "archived_sessions"]) {
     for (const home of homes) {
-      for await (const session of scanSessions(home, directory)) {
+      for await (const session of scanSessions(
+        home,
+        directory,
+        recordUnreadableHeader,
+      )) {
         const copies = logs.get(session.threadId);
         if (copies === undefined) logs.set(session.threadId, [session]);
         else copies.push(session);
@@ -132,6 +159,7 @@ export async function readScanLogs(options: ScanLogOptions) {
 
   const root = options.threadId ? logs.get(options.threadId)?.[0] : undefined;
   if (root === undefined && !options.allowMissingRoot) {
+    if (unreadableHeader) throw unreadableHeader;
     throw new CodexSecurityError(
       `No saved session logs are available for scan ${options.scanId}.`,
     );
@@ -232,6 +260,7 @@ export async function readScanLogs(options: ScanLogOptions) {
     }
     sessions.push(session);
   }
+  if (sessions.length === 0 && unreadableHeader) throw unreadableHeader;
   const events: Record<string, unknown>[] = [];
   // Recorded completion can precede the scan turn's final response. Keep that
   // turn's remaining events, then stop before a post-completion turn starts.
