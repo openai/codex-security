@@ -484,11 +484,12 @@ async function securityPolicyPaths(
     // Ignored trees can still point to Git storage outside the tree. Walk
     // their directories, but use the listing to avoid probing absent files.
     // Fall back to filesystem lookup for DOS aliases and Unicode folding.
-    const inspect =
-      process.platform === "win32" ||
-      entries.some(({ name }) =>
-        /^(?:HEAD|config|SECURITY\.md)$|[^\x00-\x7f]/iu.test(name),
-      );
+    const inspect = entries.some(
+      (entry) =>
+        !entry.isDirectory() &&
+        (process.platform === "win32" ||
+          /^(?:HEAD|config|SECURITY\.md)$|[^\x00-\x7f]/iu.test(entry.name)),
+    );
     let gitMetadata: boolean;
     try {
       gitMetadata =
