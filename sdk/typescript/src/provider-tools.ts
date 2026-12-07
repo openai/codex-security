@@ -135,26 +135,25 @@ export function prepareProviderTools(request: Item) {
       };
     });
   }
-  const { tool_choice: choice } = request;
-  let { tools: declared, input } = request;
-  if (Array.isArray(input)) {
-    const isCatalog = (item: unknown) =>
-      isRecord(item) && item["type"] === "additional_tools";
-    // Responses Lite can prefix the request with the full current catalog.
-    // Incremental histories can also contain retired declarations.
-    const catalogs = input.filter(isCatalog);
-    if (catalogs.length && !Array.isArray(declared)) {
-      if (catalogs.length !== 1 || !isCatalog(input[0]))
-        throw new Error(
-          "The provider adapter requires a complete tool catalog. Start a new scan with features.incremental_tools=false.",
-        );
-      declared = catalogs[0]["tools"];
-    }
-    if (catalogs.length) input = input.filter((item) => !isCatalog(item));
-  }
+  const { tool_choice: choice, input } = request;
+  let declared = request["tools"];
+  const body = { ...request };
+  if (Array.isArray(input))
+    body["input"] = input.flatMap((item, index) => {
+      if (!isRecord(item) || item["type"] !== "additional_tools")
+        return [replayInput(item)];
+      // A top-level catalog supersedes retired declarations in the history.
+      if (!Array.isArray(request["tools"])) {
+        if (index !== 0 || !Array.isArray(item["tools"]))
+          throw new Error(
+            "The provider adapter requires a complete tool catalog. Start a new scan with features.incremental_tools=false.",
+          );
+        declared = item["tools"];
+      }
+      return [];
+    });
   const flattened = tools(Array.isArray(declared) ? declared : []);
-  const body: Item = { ...request, tools: flattened };
-  if (Array.isArray(input)) body["input"] = input.map(replayInput);
+  body["tools"] = flattened;
   if (
     isRecord(choice) &&
     (choice["type"] === "function" || choice["type"] === "custom")

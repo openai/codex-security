@@ -45,6 +45,9 @@ const flat = prepareProviderTools({ tools, input: [call, edit] }).body[
 test("moves a Responses Lite catalog from the prefix and ignores retired declarations", () => {
   const catalog = { type: "additional_tools", role: "developer", tools };
   const request = { input: [catalog, call, edit] };
+  expect(() =>
+    prepareProviderTools({ input: [{ ...catalog, tools: null }] }),
+  ).toThrow(/complete tool catalog/);
   const { body, output } = prepareProviderTools(request);
   expect(body).toEqual(
     prepareProviderTools({ tools, input: [call, edit] }).body,
