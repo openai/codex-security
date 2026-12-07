@@ -523,7 +523,7 @@ def _worker_usage_receipts(
                 previous.tokens, observed_at=previous.tokens_updated_at
             ):
                 receipts[thread_id] = RolloutUsage(tokens, set(), observed, {})
-        except (OSError, UnicodeError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             warnings.add("worker_usage_receipt_unavailable")
             missing.add(f"worker-attempt:{path.stem}")
             scope.add(f"worker-attempt:{path.stem}")

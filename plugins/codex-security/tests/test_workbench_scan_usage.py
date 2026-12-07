@@ -2039,6 +2039,16 @@ def test_inaccessible_worker_receipts_count_as_one_directory_gap(deep, kind) -> 
     ]
 
 
+def test_nested_invalid_receipt_preserves_measured_parent_usage(deep) -> None:
+    path = deep.receipt("worker", _tokens(1))
+    path.write_text("[" * 10_000 + "]" * 10_000)
+    deep.write_parent_rollout([_token_event(deep.started_at, 10, 2)])
+    usage = deep.fail()["scan"]["usage"]
+    assert usage["coverage"] == "partial"
+    assert usage["totalTokens"] == 12
+    assert usage["coverageScope"] == ["thread:scan-parent", f"worker-attempt:{path.stem}"]
+
+
 def test_cumulative_worker_receipts_count_once_without_native_database(deep):
     deep.receipt("receipt-worker", _tokens(100))
     deep.receipt("receipt-worker", _tokens(150), attempt=2)
