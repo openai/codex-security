@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { bundledPluginRoot } from "./bundled-plugin.js";
 import { loadContract } from "./contract.js";
 import { lstat } from "node:fs/promises";
@@ -185,6 +186,17 @@ export async function tryLoadScanDiffFromPath(
   };
 }
 
+const savedId = z.string().regex(/\S/u, "Expected a nonblank ID");
+const detachedFindings = z.object({
+  documentType: z.literal("codex-security.findings").optional(),
+  schemaVersion: z.literal("1.0").optional(),
+  scanId: savedId,
+  targetId: savedId.optional(),
+  findings: z.array(
+    z.custom<ScanDiffFinding>(isRecord, "Expected a finding object"),
+  ),
+});
+
 function parseSavedScanFindings(text: string, source: string): ScanDiffInput {
   let document: unknown;
   try {
@@ -194,40 +206,15 @@ function parseSavedScanFindings(text: string, source: string): ScanDiffInput {
       cause: error,
     });
   }
-  if (!isRecord(document) || !Array.isArray(document["findings"])) {
+  const parsed = detachedFindings.safeParse(document);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0]!;
     throw new CodexSecurityError(
-      `Saved scan ${source} does not contain a findings list.`,
+      `Invalid findings document ${source} (${issue.path.join(".") || "document"}): ${issue.message}`,
     );
   }
-  const findings = document["findings"];
-  const { documentType, schemaVersion, scanId, targetId } = document;
-  if (
-    (documentType !== undefined &&
-      documentType !== "codex-security.findings") ||
-    (schemaVersion !== undefined && schemaVersion !== "1.0")
-  ) {
-    throw new CodexSecurityError(
-      `Saved scan ${source} has an unsupported findings document.`,
-    );
-  }
-  for (const [index, finding] of findings.entries()) {
-    if (!isRecord(finding)) {
-      throw new CodexSecurityError(
-        `Saved scan ${source} has an invalid finding at index ${index}.`,
-      );
-    }
-  }
-  if (typeof scanId !== "string" || !scanId.trim()) {
-    throw new CodexSecurityError(
-      `Saved scan ${source} does not contain a scan ID.`,
-    );
-  }
-  if (targetId === undefined) return { scanId, findings };
-  if (typeof targetId !== "string" || !targetId.trim())
-    throw new CodexSecurityError(
-      `Saved scan ${source} has an invalid target ID.`,
-    );
-  return { scanId, targetId, findings };
+  const { scanId, targetId, findings } = parsed.data;
+  return { scanId, ...(targetId === undefined ? {} : { targetId }), findings };
 }
 
 function groupByIdentity(
@@ -266,14 +253,15 @@ function findingSeverity({ severity }: ScanDiffFinding): string | undefined {
 function findingPath(finding: ScanDiffFinding): string | undefined {
   const path = nonblank(finding.path);
   if (path !== undefined) return path;
-  const locations = finding.locations;
-  if (!Array.isArray(locations)) return;
-  // Saved catalogue rows put the root control first; exported artifacts preserve input order.
-  const location =
-    locations.find(
-      (entry) => isRecord(entry) && entry["role"] === "root_control",
-    ) ?? locations.find(isRecord);
-  return nonblank(location?.["path"]);
+  if (!Array.isArray(finding.locations)) return;
+  let first: string | undefined;
+  for (const location of finding.locations) {
+    const record = asRecord(location);
+    const path = nonblank(record?.["path"]);
+    if (path && record?.["role"] === "root_control") return path;
+    first ??= path;
+  }
+  return first;
 }
 
 function isPathReference(value: string): boolean {

@@ -26,7 +26,10 @@ describe("diffScanFindings", () => {
     const issue = {
       findingId: "csf_aaaaaaaaaaaaaaaaaaaaaaaa",
       severity: { level: "high" },
-      locations: [{ path: "src/a.ts", startLine: 1 }],
+      locations: [
+        { role: "root_control", path: " " },
+        { path: "src/a.ts", startLine: 1 },
+      ],
     };
     const diff = diffScanFindings(
       {
@@ -220,22 +223,17 @@ describe("saved scan fixtures", () => {
     await expect(tryLoadScanDiffFromPath(path, directory)).rejects.toThrow(
       /Could not parse findings/,
     );
-    await writeFile(path, JSON.stringify({ findings: ["nope"] }));
-    await expect(tryLoadScanDiffFromPath(path, directory)).rejects.toThrow(
-      /invalid finding/,
-    );
-    await writeFile(path, JSON.stringify({ findings: [] }));
-    await expect(tryLoadScanDiffFromPath(path, directory)).rejects.toThrow(
-      /does not contain a scan ID/,
-    );
     const records = { scanId: "after", targetId: "other", findings: [] };
-    for (const metadata of [
-      { documentType: "codex-security.coverage", schemaVersion: "1.0" },
-      { documentType: "codex-security.findings", schemaVersion: "2.0" },
-    ]) {
-      await writeFile(path, JSON.stringify({ ...records, ...metadata }));
+    for (const [fields, location] of [
+      [{ findings: ["nope"] }, "findings.0"],
+      [{ scanId: undefined }, "scanId"],
+      [{ targetId: " " }, "targetId"],
+      [{ documentType: "codex-security.coverage" }, "documentType"],
+      [{ schemaVersion: "2.0" }, "schemaVersion"],
+    ] as const) {
+      await writeFile(path, JSON.stringify({ ...records, ...fields }));
       await expect(tryLoadScanDiffFromPath(path, directory)).rejects.toThrow(
-        /unsupported findings document/,
+        `(${location})`,
       );
     }
     await writeFile(path, JSON.stringify(records));
