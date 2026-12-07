@@ -483,6 +483,8 @@ describe("npm package tar listings", () => {
         packageTar({ overrides: { [path]: bytes } }),
         [],
         {
+          // Invalid metadata can be rejected before invoking native tar.
+          ...(error ? { PATH: "" } : {}),
           CODEX_SECURITY_EXPECTED_GIT_HEAD: "a".repeat(40),
         },
       );

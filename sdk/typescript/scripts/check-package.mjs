@@ -57,6 +57,21 @@ assertPublicPackageContents(
   storedArchive.files,
   Buffer.concat(storedArchive.metadata),
 );
+
+const npmManifest = storedArchive.npmFiles.get("package/package.json");
+if (npmManifest === undefined) invalidTarEntry();
+const packageJson = JSON.parse(npmManifest.toString("utf8"));
+if (
+  packageJson.name !== "@openai/codex-security" ||
+  packageJson.license !== "Apache-2.0"
+) {
+  throw new Error("npm package does not contain the expected public metadata.");
+}
+assertExpectedGitHead(
+  packageJson,
+  process.env.CODEX_SECURITY_EXPECTED_GIT_HEAD,
+);
+
 const processEnvironment = { ...process.env };
 delete processEnvironment.TAR_OPTIONS;
 const characterLocale =
@@ -306,20 +321,6 @@ function extractedArchiveFiles() {
 }
 
 const archiveFiles = extractedArchiveFiles();
-const npmManifest = storedArchive.npmFiles.get("package/package.json");
-if (npmManifest === undefined) invalidTarEntry();
-const packageJson = JSON.parse(npmManifest.toString("utf8"));
-if (
-  packageJson.name !== "@openai/codex-security" ||
-  packageJson.license !== "Apache-2.0"
-) {
-  throw new Error("npm package does not contain the expected public metadata.");
-}
-assertExpectedGitHead(
-  packageJson,
-  process.env.CODEX_SECURITY_EXPECTED_GIT_HEAD,
-);
-
 assertPublicPackageContents(archiveFiles);
 // Keep the separate UTF-8 decoding of headers and padding alongside the raw metadata scan.
 assertPublicText(
