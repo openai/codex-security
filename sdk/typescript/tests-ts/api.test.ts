@@ -2977,7 +2977,7 @@ if __name__ == "__main__":
         if (cancel === "before") controller.abort();
         try {
           if (type !== "turn.failed") yield { type: "error", message };
-          yield* failedEvents(message);
+          else yield* failedEvents(message);
         } finally {
           // The reader closes the stream when it observes a failure.
           if (cancel === "after") controller.abort();
