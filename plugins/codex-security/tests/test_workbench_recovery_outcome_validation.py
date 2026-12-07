@@ -12,15 +12,33 @@ from workbench_test_support import (
 )
 
 
+def link_report_inputs(scan):
+    writeup = "findings/example/example.md"
+    portfolio = "hardening/hardening.md"
+    scan.findings[0]["writeup"] = {"reportPath": writeup}
+    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": scan.findings}))
+    path = scan.scan_dir / "scan-manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["scan"]["hardening"] = {"portfolioPath": portfolio}
+    path.write_text(json.dumps(manifest))
+    for name in (writeup, portfolio):
+        linked = scan.scan_dir / name
+        linked.parent.mkdir(parents=True, exist_ok=True)
+        linked.write_text("Details")
+    return writeup, portfolio
+
+
 @pytest.mark.cross_platform
 @pytest.mark.parametrize("mode", ["standard", "deep"])
 def test_failed_scan_offers_recovery_when_only_markdown_is_missing(
     publication_scan, monkeypatch, mode
 ):
     scan = publication_scan(mode=mode)
+    links = link_report_inputs(scan)
     failed = scan.fail()
     report = scan.scan_dir / "report.md"
     expected = report.read_bytes()
+    assert all(name.encode() in expected for name in links)
     assert not failed["resultsRecoveryNeeded"]
     report.unlink()
 
@@ -32,15 +50,15 @@ def test_failed_scan_offers_recovery_when_only_markdown_is_missing(
         assert scan.needs_recovery()
     assert not report.exists()
 
-    # Recovery consumes both the sealed findings and the frozen checkpoint set.
-    for name in ["findings.json", *scan.manifest()["preservedSources"]]:
+    for name in [*links, "findings.json", *scan.manifest()["preservedSources"]]:
         path = scan.scan_dir / name
         saved = path.read_bytes()
         path.unlink()
         assert not scan.needs_recovery(), name
         assert not path.exists(), name
-        path.write_bytes(b"{}")
-        assert not scan.needs_recovery(), name
+        if name not in links:
+            path.write_bytes(b"{}")
+            assert not scan.needs_recovery(), name
         path.write_bytes(saved)
     report.mkdir()
     assert not scan.needs_recovery()
@@ -52,37 +70,6 @@ def test_failed_scan_offers_recovery_when_only_markdown_is_missing(
     assert report.read_bytes() == expected
     assert recovered["sealManifestDigest"] == failed["sealManifestDigest"]
     assert scan.scan_row()["status"] == "failed"
-
-
-@pytest.mark.cross_platform
-@pytest.mark.parametrize("kind", ["writeup", "hardening"])
-def test_report_recovery_requires_linked_file(publication_scan, kind):
-    scan = publication_scan(mode="standard")
-    if kind == "writeup":
-        link = "findings/example/example.md"
-        path = scan.scan_dir / "findings.json"
-        document = json.loads(path.read_text())
-        document["findings"][0]["writeup"] = {"reportPath": link}
-    else:
-        link = "hardening/hardening.md"
-        path = scan.scan_dir / "scan-manifest.json"
-        document = json.loads(path.read_text())
-        document["scan"]["hardening"] = {"portfolioPath": link}
-    path.write_text(json.dumps(document))
-    linked_file = scan.scan_dir / link
-    linked_file.parent.mkdir(parents=True, exist_ok=True)
-    linked_file.write_text("Details")
-    scan.fail()
-    report = scan.scan_dir / "report.md"
-    assert link in report.read_text(encoding="utf-8")
-    report.unlink()
-    linked_file.unlink()
-
-    assert not scan.needs_recovery()
-    assert not report.exists()
-    linked_file.write_text("Details")
-    assert scan.needs_recovery()
-    assert scan.recover()["reportAvailable"]
 
 
 @pytest.mark.parametrize(

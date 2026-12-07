@@ -243,6 +243,7 @@ def _saved_results_need_publication(db: Any, connection: Any, scan: Any) -> bool
 def _recovery_source_digests(
     db: Any, connection: Any, scan: Any, *, verified_manifest: dict[str, Any] | None = None
 ) -> tuple[dict[str, str], bool, dict[str, str | None]]:
+    """Validate frozen inputs. With a verified manifest, stop before capturing new sources."""
     scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
     retained = _retained_source_state(scan["retained_source_digests_json"])
     frozen_sources = retained.get("sources")
