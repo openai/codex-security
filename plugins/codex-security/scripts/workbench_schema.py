@@ -8,9 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 _SHARED = Path(__file__).resolve().parents[1] / "shared"
-PROGRESS_SNAPSHOT = "\n".join(
-    json.loads((_SHARED / "workbench-scan-progress.json").read_text(encoding="utf-8"))
-)
+PROGRESS_SNAPSHOT = (_SHARED / "workbench-scan-progress.sql").read_text(encoding="utf-8")
 _HISTORY = json.loads((_SHARED / "workbench-migrations.json").read_text(encoding="utf-8"))
 _STATEMENTS = {migration["version"]: migration["statements"] for migration in _HISTORY}
 _REPAIR_HISTORY = json.dumps(_HISTORY)

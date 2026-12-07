@@ -2,8 +2,8 @@ import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, symlink } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runWorkbench } from "../src/runtime.js";
 import {
@@ -205,3 +205,15 @@ test("prefix lookups and full scan requests keep their Python dispatch", async (
     await expect(read(args)).rejects.toThrow();
   }
 });
+
+test.skipIf(process.platform === "win32")(
+  "progress polls resolve a long symlink to the registered state directory",
+  async () => {
+    const { root, databasePath, read, reference } = await register();
+    const parent = join(root, ...Array<string>(3).fill("a".repeat(180)));
+    const stateDirectory = join(parent, "alias");
+    await mkdir(parent, { recursive: true });
+    await symlink(dirname(databasePath), stateDirectory);
+    expect(await read(undefined, { stateDirectory })).toEqual(await reference());
+  },
+);

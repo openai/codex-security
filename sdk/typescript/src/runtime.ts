@@ -31,6 +31,7 @@ import {
   type ChildProcessWithoutNullStreams,
   type SpawnOptionsWithoutStdio,
 } from "node:child_process";
+import { isUtf8 } from "node:buffer";
 import { createHash, randomUUID, type Hash } from "node:crypto";
 import { shortArchivePrefix } from "./scan-archive-path.js";
 import {
@@ -1098,13 +1099,28 @@ else:
     runpy.run_path(sys.argv[0], run_name="__main__")
 `;
 
+async function bundledWorkbenchStateDirectory(
+  options: Omit<WorkbenchCommandOptions, "python">,
+): Promise<string | undefined> {
+  if (!(await sameFile(options.pluginRoot, await bundledPluginRoot())))
+    return undefined;
+  const state =
+    options.stateDirectory ?? codexSecurityStateDirectory(options.environment);
+  const path = await realpath(state, { encoding: "buffer" }).catch(
+    nullIfMissingFileError,
+  );
+  if (path === null) return state;
+  // Python can open state directories whose resolved POSIX names contain raw bytes.
+  return isUtf8(path) ? path.toString() : undefined;
+}
+
 export async function runWorkbench(
   options: Omit<WorkbenchCommandOptions, "python"> & { python?: string },
   args: readonly string[],
   input?: string,
 ): Promise<JsonObject> {
+  let bundledStateDirectory: string | undefined;
   const script = join(options.pluginRoot, "scripts", "workbench_db.py");
-  const signal = options.signal;
   const progressPoll =
     input === undefined &&
     args.length === 4 &&
@@ -1112,9 +1128,12 @@ export async function runWorkbench(
     args[1] === "--scan-id" &&
     /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(args[2]!) &&
     args[3] === "--progress-only";
+  if (progressPoll)
+    bundledStateDirectory = await bundledWorkbenchStateDirectory(options);
+  const signal = options.signal;
   // Explicitly selected external plugins retain their own workbench protocol.
-  const bundledHelper =
-    (args[0] === "local-dedupe" || progressPoll) &&
+  const nativeLocalDedupe =
+    args[0] === "local-dedupe" &&
     (await sameFile(options.pluginRoot, await bundledPluginRoot()));
   const run = async (
     arguments_: readonly string[],
@@ -1122,7 +1141,8 @@ export async function runWorkbench(
     registrationHandshake = false,
   ): Promise<string> => {
     const native =
-      bundledHelper ||
+      bundledStateDirectory !== undefined ||
+      nativeLocalDedupe ||
       [
         "database-info",
         "store-findings",
@@ -1161,11 +1181,12 @@ export async function runWorkbench(
           signal: options.signal,
         }));
     const stateDirectory = native
-      ? (options.stateDirectory ??
+      ? (bundledStateDirectory ??
+        options.stateDirectory ??
         codexSecurityStateDirectory(options.environment))
       : undefined;
     // Validate one JSON document before framing its unchanged source as payload.
-    if (bundledHelper && input !== undefined) JSON.parse(input);
+    if (nativeLocalDedupe && input !== undefined) JSON.parse(input);
     const nodeArgs = progressPoll
       ? [join(options.pluginRoot, "mcp", "scan-progress.mjs"), args[2]!]
       : [join(options.pluginRoot, "mcp", "helpers.mjs"), ...arguments_];
@@ -1201,7 +1222,7 @@ export async function runWorkbench(
           : {}),
       }),
       // The SDK owns configuration normalization; the helper receives its resolved location.
-      bundledHelper
+      nativeLocalDedupe
         ? `{"stateDirectory":${JSON.stringify(stateDirectory)},"payload":${input ?? "null"}}`
         : native
           ? JSON.stringify(

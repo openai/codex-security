@@ -110,7 +110,7 @@
     "scripts/workbench_validation.py",
     "shared/workbench-history-repairs.json",
     "shared/workbench-migrations.json",
-    "shared/workbench-scan-progress.json",
+    "shared/workbench-scan-progress.sql",
     "skills/assess-patch-risk/SKILL.md",
     "skills/assess-patch-risk/agents/openai.yaml",
     "skills/assess-patch-risk/references/risk-rubric.md",

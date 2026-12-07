@@ -75,6 +75,7 @@ export async function buildMcpApp({ output }) {
       join(root, "src/workbench/scan-progress.ts"),
     ],
     entryNames: "[name]",
+    loader: { ".sql": "text" },
     format: "esm",
     outdir: mcpDir,
     outExtension: { ".js": ".mjs" },
