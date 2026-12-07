@@ -81,6 +81,23 @@ For an unfamiliar format, Codex inspects sample records and writes a parser. It 
 
 ## Publish in a later session
 
+To publish a whole import from the terminal, run these commands in the original
+checkout. Replace `IMPORT_ID` with the ID for the source and timestamp you want,
+and use your connected Cloud repository URL or ID.
+
+```sh
+cs findings imported --imports --format json
+cs publish findings --import-id IMPORT_ID --to cloud \
+  --repository https://github.com/example/project --dry-run --format json
+```
+
+Review the account, repository, evidence and exclusions. Remove `--dry-run`
+and confirm to publish. You can delete the vendor export after saving it
+locally. If a later import changes a selected finding, the old batch stops
+before uploading. Select a current batch and review it again.
+
+For a subset or multiple sources, ask Codex to select exact finding versions.
+
 > Publish the high-severity findings from my Trivy and Semgrep imports for acme/payments to its connected Cloud repository.
 
 Codex uses the import history and the requested severity to select stored finding IDs and versions. You can also give it an import ID to select the whole batch. The vendor login and original report are no longer needed. Codex calls `prepareStoredFindingsPublication(selection, { repository: cloudRepository })` and shows the destination, source groups, evidence and exclusions. A group is one provider and source key. Cloud eligibility depends on the provider, selected evidence and destination.
@@ -124,5 +141,5 @@ For each Cloud-supported reader, preview a native file with `prepareExternalPubl
 
 ```sh
 node --experimental-strip-types --test evals/workflow-routing/test_*.mts
-(cd sdk/typescript && bun test --timeout 60000 tests-ts/cli-help.test.ts tests-ts/cli-external-imports.test.ts tests-ts/cli-local-import.test.ts)
+(cd sdk/typescript && bun test --timeout 60000 tests-ts/cli-help.test.ts tests-ts/cli-external-imports.test.ts tests-ts/cli-local-import.test.ts tests-ts/cli-stored-import.test.ts)
 ```

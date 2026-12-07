@@ -13,6 +13,7 @@ the local workbench in a later session using their stored IDs and versions.
 | Starting point                 | Command                                                                                                                                                                |
 | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Saved vendor report            | `codex-security publish findings FILE --provider PROVIDER --source-key KEY --repository . --to local --dry-run` previews the evidence. Remove `--dry-run` to save it.  |
+| Saved workbench import         | From the original checkout, run `cs findings imported --imports`, then `cs publish findings --import-id ID --to cloud --repository REPO --dry-run`.                    |
 | Codex Security findings export | `codex-security scan import FILE` saves findings from a .csv or .json file as a completed scan. Use `--input-format` for other filenames and `--json` for JSON output. |
 | Live provider                  | `codex-security import --help` lists the Continuum, GitHub, Semgrep, Snyk and Sonar collectors. The Sonar collector can also replay its saved capture.                 |
 

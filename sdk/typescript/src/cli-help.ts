@@ -331,7 +331,7 @@ export function formatCliHelp(
               {
                 label: "Workbench findings",
                 description:
-                  "Ask Codex to publish a stored import or selected finding versions.",
+                  "Use publish findings --import-id ID --to cloud --repository REPO to publish a stored import.",
               },
               {
                 label: "Saved vendor report",

@@ -1921,6 +1921,23 @@ start a scan. For filters, ref selection and SDK validation, see the
 Use `publish findings FILE` for a [saved scanner report](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md).
 If you're collecting live issues with `import sonar`, [publish from the Sonar preview's saved capture](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/sonar.md#import-and-verify).
 
+### Publish a saved workbench import
+
+Run these commands from the checkout where you saved the report. Use the
+`importId` from the local import receipt or look it up by source and time.
+
+```sh
+cs findings imported --imports --format json
+cs publish findings --import-id IMPORT_ID --to cloud \
+  --repository https://github.com/example/project --dry-run --format json
+```
+
+Review the destination, evidence and exclusions. Remove `--dry-run` and
+confirm to publish. The CLI uses the saved provider, source key and finding
+versions, even if the original report is gone. Omit the file and reader flags.
+If a later import changed any selected finding, choose a current import ID
+and review it again. Custom providers remain local.
+
 ### Preview and publish
 
 Set `--to cloud`. For `--repository`, use the connected GitHub or GitHub
@@ -1955,12 +1972,12 @@ Run the command with `--dry-run --format json`. Check `accountId`,
   default.
 
 To import, run the same command without `--dry-run` and confirm. The terminal
-shows the file, exclusions, severities and up to five finding IDs and titles.
+shows the file or import ID, exclusions, severities and up to five finding IDs and titles.
 The prompt defaults to No. For a noninteractive import, add `--yes` after
 reviewing the full JSON preview. For new Continuum inbox jobs with a
 `privateImport.sourceCheckpoint`, `--yes` checks the upload, destination and
 source revision against a digest saved by the latest dry run for the same
-file path and state directory. Use separate paths for independent reviews.
+file path or workbench import ID in the same state directory.
 If the revision changes, compare the current inbox evidence with a fresh
 preview before approving an update.
 

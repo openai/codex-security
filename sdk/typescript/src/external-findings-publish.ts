@@ -1304,7 +1304,10 @@ async function preparePublicationInput(
   const report: ExternalFindings & Partial<SnykIssuesFindings> =
     crowdstrike?.report ?? resolved.current;
   const source = { provider: options.provider, source_key: options.sourceKey };
-  const importPrefix = source.provider === "sonar" ? "/v2" : "";
+  const importPrefix =
+    mediaType === "application/json" && source.provider === "sonar"
+      ? "/v2"
+      : "";
   const sourceReportsPath = importPrefix + sourcePath(destination);
   const hosted = options.provider === "snyk" || options.provider === "semgrep";
   const parsed = hostedPublicationFindings(

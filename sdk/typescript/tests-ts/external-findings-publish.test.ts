@@ -2291,6 +2291,41 @@ test("Sonar replays the selected evidence locally and to Cloud without signing i
   expect(history.map((row) => row.version).sort()).toEqual([1, 3]);
 });
 
+test("Sonar CLI uses the negotiated repository routes for lookup, submission and readback", async () => {
+  const f = await fixture(sonarCapture(exampleRepository), exampleRepository);
+  f.state.mediaType = scannerMedia;
+  f.state.catalogHeaders[scopeHeader] = "personal";
+  const requests: string[] = [];
+  const result = await runJson(
+    [
+      ...f.commandFor("sonar"),
+      "--source-repository-url",
+      exampleRepository,
+      "--yes",
+    ],
+    {
+      ...f.cliDeps,
+      environment: {
+        ...f.environment,
+        CODEX_SECURITY_CLOUD_BASE_URL: "https://cloud.example.test",
+      },
+      cloudFetch: (url, init) => {
+        requests.push(`${init.method} ${new URL(url).pathname}`);
+        return f.cliDeps.cloudFetch(url, init);
+      },
+    },
+  );
+  expect(result.verified).toBe(1);
+  const repository = f.destination();
+  const reports = `/external/repository_connectors/${repository.repo_connector_id}/repositories/${repository.id}/source_reports`;
+  expect(requests).toEqual([
+    "GET /external/repositories",
+    `GET ${reports}`,
+    "POST /external/finding_imports",
+    `GET ${reports}/${f.reports.get("issue-1")!.id}`,
+  ]);
+});
+
 test("normalized Sonar publication checks retained bindings on preview and retry", async () => {
   const f = await fixture();
   const repository = f.state.repositoryUrl;
