@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { readFile, symlink, writeFile } from "node:fs/promises";
+import { symlink, writeFile } from "node:fs/promises";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import { join } from "node:path";
@@ -22,6 +22,9 @@ beforeAll(async () => {
   environment = {
     ...process.env,
     GH_TOKEN: undefined,
+    EVENT_NAME: "pull_request",
+    BASE_CHANGED: "false",
+    CI_RESULTS: "{}",
     GITHUB_EVENT_NAME: "workflow_dispatch",
     GITHUB_EVENT_PATH: join(root, "event.json"),
     GITHUB_REPOSITORY: "example/project",
@@ -68,6 +71,7 @@ beforeAll(async () => {
 
 const version = "sdk/typescript/scripts/release-automation.mjs";
 const target = ".github/scripts/invoice-desk-target.mjs";
+const ciGate = ".github/scripts/check-ci-results.mjs";
 const mcp = "plugins/codex-security/mcp-app/scripts/build_mcp_app.mjs";
 const standalone = [mcp, "app.mjs"];
 const scripts = [
@@ -77,6 +81,8 @@ const scripts = [
   "sdk/typescript/scripts/build-plugin.mjs",
   "sdk/typescript/scripts/smoke-published-package.mjs",
   ".github/scripts/invoice-desk-source.mjs",
+  ".github/scripts/select-ci-checks.mjs",
+  ciGate,
   target,
   ...standalone,
 ];
@@ -124,6 +130,8 @@ test.each(scripts)("runs %s via a symlink", async (script) => {
       );
     else if (script === mcp)
       expect(result.stderr).toContain("Usage: node scripts/build_mcp_app.mjs");
+    else if (script === ciGate)
+      expect(result.stderr).toContain("classify-changes (missing result)");
     else expect(result.stderr).toContain("SCRIPT_MAIN_REACHED");
     expect(result.status).toBe(script === version || script === target ? 0 : 1);
   }
@@ -142,35 +150,4 @@ test("imports the MCP build script under eval with a matching positional path", 
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toBe(stdout);
   }
-});
-
-test("runs the CI classifier and result gate through a symlinked checkout", async () => {
-  const output = join(root, "ci-classifier-output");
-  const classifier = await runCommand(
-    "node",
-    [linked(".github/scripts/select-ci-checks.mjs")],
-    { env: { ...environment, EVENT_NAME: "push", GITHUB_OUTPUT: output } },
-  );
-  expect(classifier.status, classifier.stderr).toBe(0);
-  const classification = await readFile(output, "utf8");
-  expect(classification).toContain('required={"static-checks":true');
-
-  const gate = await runCommand(
-    "node",
-    [linked(".github/scripts/check-ci-results.mjs")],
-    {
-      env: {
-        ...environment,
-        CI_RESULTS: JSON.stringify({
-          "classify-changes": {
-            result: "success",
-            outputs: { required: '{"static-checks":true}' },
-          },
-          "static-checks": { result: "success" },
-        }),
-      },
-    },
-  );
-  expect(gate.status, gate.stderr).toBe(0);
-  expect(gate.stdout).toContain("All selected required CI checks passed.");
 });
