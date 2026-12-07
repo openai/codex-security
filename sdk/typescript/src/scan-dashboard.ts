@@ -154,6 +154,10 @@ const LINE_STYLES: Record<DashboardActivityLine["kind"] | "title", string> = {
   warning: "33",
 };
 
+function beforeDeduplication(count = 0) {
+  return `${formatItemCount(count, "finding")} before deduplication`;
+}
+
 export class ScanDashboard {
   readonly #stream: DashboardStream;
   readonly #options: ScanDashboardOptions;
@@ -503,7 +507,7 @@ export class ScanDashboard {
         dashboard.setStage(status);
         dashboard.note(
           receipt.error ??
-            `${status} · ${formatItemCount(receipt.findingCount ?? 0, "finding")} before deduplication`,
+            `${status} · ${beforeDeduplication(receipt.findingCount)}`,
         );
       }
     }
@@ -1038,13 +1042,14 @@ export class ScanDashboard {
       this.#components.filter(({ receipt }) => receipt.status === status)
         .length;
     const selected = this.#components[this.#selectedComponent]?.receipt;
-    const rawFindings = this.#components.reduce(
-      (sum, { receipt }) => sum + (receipt.findingCount ?? 0),
-      0,
-    );
     const findings =
       this.#componentSummary ??
-      `${formatItemCount(rawFindings, "finding")} before deduplication`;
+      beforeDeduplication(
+        this.#components.reduce(
+          (sum, { receipt }) => sum + (receipt.findingCount ?? 0),
+          0,
+        ),
+      );
     const divider = `  ${"─".repeat(Math.max(0, width - 4))}`;
     return this.#formatFrame([
       `  CODEX SECURITY  ·  COMPONENTS  ·  ${basename(this.#options.repository)}`,
