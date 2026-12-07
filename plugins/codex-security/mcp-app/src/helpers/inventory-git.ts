@@ -784,7 +784,7 @@ function inheritedToolPaths(additional: string[] = []): Record<string, string> {
       ...additional,
       ...toolConfiguration,
     ].flatMap((name) => {
-      const value = environmentValue(name, keys);
+      const value = environmentValue(name);
       return value === undefined ? [] : [[name, value]];
     }),
   );

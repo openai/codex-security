@@ -82,17 +82,14 @@ function inheritedLinuxValue(name: string): Buffer | undefined {
     return Buffer.from(entry.slice(prefix.length), "latin1");
 }
 
-export function environmentValue(
-  name: string,
-  keys?: string[],
-): string | undefined {
+export function environmentValue(name: string): string | undefined {
   const value = process.env[name];
   // Node gives Windows workers a case-sensitive copy of the host environment.
   if (value === undefined && process.platform === "win32") {
     const upper = name.toUpperCase();
-    const key = (keys ?? Object.keys(process.env)).find(
-      (key) => key.toUpperCase() === upper,
-    );
+    const key = Object.keys(process.env)
+      .sort()
+      .find((key) => key.toUpperCase() === upper);
     return key === undefined ? undefined : process.env[key];
   }
   if (!value?.includes("\ufffd")) return value;
