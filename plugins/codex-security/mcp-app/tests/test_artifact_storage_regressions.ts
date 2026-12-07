@@ -241,3 +241,48 @@ for (const [operation, storage, replacement] of [
     },
   );
 }
+
+test(
+  "standalone publication cleans up on failure and follows a held parent on retry",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const dirs = createTemporaryDirectories(true);
+    t.after(() => dirs.cleanup());
+    const root = await dirs.create("storage-parent-");
+    const parent = path.join(root, "artifacts");
+    const moved = path.join(root, "moved");
+    const note = path.join(parent, "note");
+    await fs.mkdir(parent);
+    await fs.writeFile(note, "previous");
+    const write = () =>
+      save(
+        { root },
+        { storage: "persistent", path: "artifacts/note", content: "published" },
+        noWorkbench,
+        () => true,
+      );
+
+    const rename = fs.rename;
+    const error = new Error("interrupted");
+    const interrupted = t.mock.method(fs, "rename", async () => {
+      throw error;
+    });
+    await assert.rejects(write(), error);
+    assert.equal(await fs.readFile(note, "utf8"), "previous");
+    assert.deepEqual(await fs.readdir(parent), ["note"]);
+    interrupted.mock.restore();
+
+    t.mock.method(fs, "rename", async (from: string, to: string) => {
+      await rename(parent, moved);
+      await fs.mkdir(parent);
+      await rename(from, to);
+    });
+    await write();
+    assert.deepEqual(await fs.readdir(parent), []);
+    assert.deepEqual(await fs.readdir(moved), ["note"]);
+    assert.equal(
+      await fs.readFile(path.join(moved, "note"), "utf8"),
+      "published",
+    );
+  },
+);

@@ -3,6 +3,7 @@ import {
   constants,
   fstatSync,
   lstatSync,
+  mkdirSync,
   openSync,
   readSync,
   realpathSync,
@@ -18,7 +19,7 @@ const noFollow =
   process.platform === "darwin" ? 0x20000000 : (constants.O_NOFOLLOW ?? 0);
 const fileFlags = constants.O_RDONLY | noFollow | (constants.O_NONBLOCK ?? 0);
 // Linux O_PATH permits traversal through search-only directories.
-const directoryFlags =
+const searchDirectoryFlags =
   (linux ? 0x200000 | noFollow : fileFlags) | constants.O_DIRECTORY;
 const metadata = (path: string) => lstatSync(fsPath(path), { bigint: true });
 const identity = (fd: number) => fstatSync(fd, { bigint: true });
@@ -43,7 +44,10 @@ function heldFile(descriptor: number) {
   };
 }
 
-export function openScanReadRoot(path: string) {
+export function openScanReadRoot(path: string, readable = false) {
+  const directoryFlags = readable
+    ? fileFlags | constants.O_DIRECTORY
+    : searchDirectoryFlags;
   const bytes = fsPath(path);
   const root = metadata(path);
   if (!root.isDirectory()) throw new Error("Expected a scan directory");
@@ -67,13 +71,16 @@ export function openScanReadRoot(path: string) {
 
   // On Linux, look up each child from a held parent descriptor. Walk again
   // to verify each identity without keeping every ancestor open at once.
-  function withLeaf<T>(
+  function holdLeaf(
     parts: string[],
     parents: BigIntStats[],
-    use: (path: string) => T,
-  ): T {
+    createDirectories = false,
+  ) {
     let current = path;
     let parent = rootFd;
+    function close() {
+      if (parent !== rootFd) closeSync(parent!);
+    }
     try {
       for (const [index, part] of parts.entries()) {
         const info = linux ? identity(parent!) : metadata(current);
@@ -88,14 +95,36 @@ export function openScanReadRoot(path: string) {
         } else parents.push(info);
         current = join(linux ? "/proc/self/fd/" + parent : current, part);
         if (linux && index < parts.length - 1) {
-          const next = openSync(fsPath(current), directoryFlags);
-          if (parent !== rootFd) closeSync(parent!);
-          parent = next;
+          if (createDirectories) {
+            try {
+              mkdirSync(current, { mode: 0o700 });
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== "EEXIST")
+                throw error;
+            }
+          }
+          const previous = parent;
+          parent = openSync(fsPath(current), directoryFlags);
+          if (previous !== rootFd) closeSync(previous!);
         }
       }
-      return use(current);
+      return { path: current, close };
+    } catch (error) {
+      close();
+      throw error;
+    }
+  }
+
+  function withLeaf<T>(
+    parts: string[],
+    parents: BigIntStats[],
+    use: (path: string) => T,
+  ): T {
+    const leaf = holdLeaf(parts, parents);
+    try {
+      return use(leaf.path);
     } finally {
-      if (parent !== rootFd) closeSync(parent!);
+      leaf.close();
     }
   }
 
@@ -130,6 +159,24 @@ export function openScanReadRoot(path: string) {
         else if ((error as NodeJS.ErrnoException).code === "ENOENT")
           return null;
         throw error;
+      }
+    },
+    // The caller validates the relative path and keeps the root open until publication.
+    prepareWrite(relativePath: string) {
+      if (!linux) return;
+      try {
+        verifyIdentity(verify(), metadata("/proc/self/fd/" + rootFd + "/."));
+      } catch {
+        return;
+      }
+      // From here on, traversal can create directories. Never retry by name.
+      try {
+        return holdLeaf(relativePath.split("/"), [root], true);
+      } catch (cause) {
+        throw new Error(
+          `${relativePath}: expected a path inside the scan directory`,
+          { cause },
+        );
       }
     },
     verify,

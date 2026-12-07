@@ -11,6 +11,7 @@ import {
   sep,
 } from "node:path";
 import * as z from "zod/v4";
+import { tryWriteSupplementalFile } from "./supplemental-write.js";
 import reservedArtifactPaths from "../../scripts/reserved_artifact_paths.json";
 import { requireArtifactRoot, type ArtifactContext } from "./artifact-io.js";
 import type { RunArtifactWorkbench } from "./artifact-context.js";
@@ -176,6 +177,7 @@ export async function saveCodexSecurityArtifact(
   context: ArtifactContext,
   input: z.infer<typeof saveArtifactInputSchema>,
   runWorkbench: RunArtifactWorkbench,
+  useLocalReader?: () => boolean,
 ): Promise<Record<string, unknown>> {
   const hasContent = input.content !== undefined;
   const hasSource = input.sourcePath !== undefined;
@@ -219,22 +221,27 @@ export async function saveCodexSecurityArtifact(
   } else {
     bytes = Buffer.from(input.content!, "utf8");
   }
+  const artifactPath = parts.join("/");
   const destination = join(selected.root, ...parts);
   if (input.storage === "persistent" && context.scanId) {
     await runWorkbench(
       workbenchArgs("save-scan-artifact", {
         scanId: context.scanId,
-        artifactPath: parts.join("/"),
+        artifactPath,
         claimToken: context.handoffClaimToken || undefined,
         modelThreadId: context.modelThreadId,
       }),
       bytes,
     );
-  } else {
+  } else if (
+    context.scanId ||
+    !useLocalReader?.() ||
+    !(await tryWriteSupplementalFile(selected.root, artifactPath, bytes))
+  ) {
     await runWorkbench(
       workbenchArgs("save-artifact", {
         artifactRoot: selected.root,
-        artifactPath: parts.join("/"),
+        artifactPath,
       }),
       bytes,
     );
@@ -243,7 +250,7 @@ export async function saveCodexSecurityArtifact(
     storage: input.storage,
     directory: selected.root,
     path: destination,
-    relativePath: parts.join("/"),
+    relativePath: artifactPath,
     sha256: createHash("sha256").update(bytes).digest("hex"),
   };
 }
