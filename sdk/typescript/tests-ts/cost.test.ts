@@ -92,6 +92,7 @@ test("identifies overflow in the indexed workbench total alongside existing warn
     async () => ({
       ...ownedPythonUsage,
       inputTokens: Number.MAX_SAFE_INTEGER,
+      totalTokens: Number.MAX_SAFE_INTEGER + ownedPythonUsage.outputTokens,
       coverage: "partial",
       warnings: ["turn_interrupted"],
     }),
@@ -170,6 +171,12 @@ function writeScanWorker(
   usage: Record<string, number>,
 ) {
   return writeSession(home, id, usage, { parent: "scan-thread" });
+}
+
+async function archivePath(home: string) {
+  const dir = join(home, "archived_sessions");
+  await filesystem.mkdir(dir);
+  return join(dir, "rollout-copy.jsonl");
 }
 
 async function workerSessionFixture() {
@@ -716,9 +723,7 @@ test.each([
   async (_, events) => {
     const home = await codexHome();
     const path = await writeSession(home, scanThreadId, ownedSdkUsage);
-    const archive = join(home, "archived_sessions");
-    await filesystem.mkdir(archive);
-    await filesystem.copyFile(path, join(archive, "rollout-old.jsonl"));
+    await filesystem.copyFile(path, await archivePath(home));
     await appendRecords(path, events);
     const tracker = costTracker(home);
     tracker.start(scanThreadId);
@@ -741,64 +746,69 @@ test("failed collection preserves a newly overflowed thread before any successfu
   expect(snapshot.measurement.warnings).toContain("token_usage_overflow");
 });
 
-test("an overflowed inherited baseline makes the child usage unknown", async () => {
+async function forkCostTracker(
+  inherited: Record<string, number>,
+  ...events: Record<string, unknown>[]
+) {
   const home = await codexHome();
-  await writeSession(home, scanThreadId, ownedSdkUsage);
-  const rollout = ownershipRollout([lowerUuid7Turn]);
-  rollout[3] = legacyUsageRecord(inexact);
-  await writeRollout(home, childUuid7Thread, rollout);
+  await writeSession(home, scanThreadId, basicUsage(0, 0));
+  const [childMeta, parentMeta, , childStart] = ownershipRollout([]);
+  const path = await writeRollout(home, childUuid7Thread, [
+    childMeta,
+    parentMeta,
+    legacyUsageRecord(inherited),
+    childStart,
+    ...events,
+  ]);
   const tracker = costTracker(home);
   tracker.start(scanThreadId);
-  expect((await tracker.stop()).measurement).toMatchObject({
-    coverage: "partial",
-    missingThreadCount: 1,
-    usage: ownedSdkUsage,
-    warnings: ["token_usage_overflow"],
-  });
-});
+  return { home, path, tracker };
+}
 
 test.each([maximum, inexact])(
-  "native child totals survive inexact legacy snapshots with parent %p",
+  "subtracts inherited counters before checking the child's total with parent %p",
   async (baseline) => {
-    const home = await codexHome();
-    await writeSession(home, scanThreadId, inexact);
-    const rollout = ownershipRollout([lowerUuid7Turn]);
-    rollout[3] = legacyUsageRecord(baseline);
-    rollout[5] = legacyUsageRecord(inexact);
-    const path = await writeRollout(
-      home,
-      childUuid7Thread,
-      rollout.slice(0, 6),
+    const snapshot = (output: number) =>
+      legacyUsageRecord(
+        basicUsage(baseline.input_tokens, baseline.output_tokens + output),
+      );
+    const { tracker } = await forkCostTracker(
+      baseline,
+      nativeUsageRecord(childUuid7Thread, "first", basicUsage(0, 2)),
+      snapshot(2),
+      snapshot(3),
     );
-    const archive = join(home, "archived_sessions");
-    await filesystem.mkdir(archive);
-    await filesystem.copyFile(path, join(archive, "rollout-old.jsonl"));
-    const tracker = costTracker(home);
-    tracker.start(scanThreadId);
-    expect((await tracker.refresh()).measurement.missingThreadCount).toBe(2);
+    expect((await tracker.stop()).measurement).toMatchObject({
+      coverage: "complete",
+      usage: basicUsage(0, 3),
+    });
+  },
+);
 
+const unsafeInput = Number.MAX_SAFE_INTEGER + 1;
+
+test.each([
+  ["a smaller legacy snapshot", inexact, ownedSdkUsage],
+  [
+    "an unsafe input counter",
+    basicUsage(unsafeInput, 0),
+    basicUsage(unsafeInput + 60, 4),
+  ],
+] as const)(
+  "a newer native total restores coverage after %s in an archived fork",
+  async (_, baseline, snapshot) => {
     const first = basicUsage(40, 3);
-    await appendRecords(path, [
+    const { tracker, path, home } = await forkCostTracker(
+      baseline,
       nativeUsageRecord(childUuid7Thread, "first", first),
-      legacyUsageRecord(inexact),
-    ]);
+      legacyUsageRecord(snapshot),
+    );
+    await filesystem.copyFile(path, await archivePath(home));
     expect((await tracker.refresh()).measurement).toMatchObject({
       coverage: "partial",
       usage: first,
       missingThreadCount: 1,
       warnings: ["token_usage_overflow"],
-    });
-
-    await appendRecords(path, [
-      {
-        type: "event_msg",
-        payload: { type: "task_started", turn_id: "second" },
-      },
-      legacyUsageRecord(inexact),
-    ]);
-    expect((await tracker.refresh()).measurement).toMatchObject({
-      usage: first,
-      missingThreadCount: 2,
     });
     const total = basicUsage(60, 4);
     await appendRecord(
@@ -806,8 +816,9 @@ test.each([maximum, inexact])(
       nativeUsageRecord(childUuid7Thread, "second", basicUsage(20, 1), total),
     );
     expect((await tracker.stop()).measurement).toMatchObject({
+      coverage: "complete",
       usage: total,
-      missingThreadCount: 1,
+      missingThreadCount: 0,
     });
   },
 );
@@ -1460,12 +1471,6 @@ describe("live scan cost tracking", () => {
       await readJsonLines(worker),
     );
   });
-
-  async function archivePath(home: string) {
-    const dir = join(home, "archived_sessions");
-    await filesystem.mkdir(dir);
-    return join(dir, "rollout-copy.jsonl");
-  }
 
   for (const compressed of [false, true]) {
     test.skipIf(compressed && typeof zlib.zstdCompressSync !== "function")(

@@ -139,6 +139,18 @@ export function tokenUsage(value: unknown): ScanTokenUsage | null {
 export function parseTokenUsage(
   value: unknown,
 ): ScanTokenUsage | "overflow" | null {
+  const counters = parseTokenCounters(value);
+  if (counters === null || counters === "overflow") return counters;
+  const total = counters.input_tokens + counters.output_tokens;
+  if (!Number.isSafeInteger(total)) return "overflow";
+  return { ...counters, total_tokens: total };
+}
+
+type TokenCounters = Omit<ScanTokenUsage, "total_tokens">;
+
+export function parseTokenCounters(
+  value: unknown,
+): TokenCounters | "overflow" | null {
   if (!isRecord(value)) return null;
   const input = value["input_tokens"];
   const cached = value["cached_input_tokens"] ?? 0;
@@ -170,13 +182,14 @@ export function parseTokenUsage(
       return "overflow";
     return null;
   }
-  const total = input + output;
-  if (
-    !Number.isSafeInteger(total) ||
-    !Number.isSafeInteger(cached + cacheWrite)
-  )
-    return "overflow";
-  if (cached + cacheWrite > input || reasoning > output) return null;
+  if (cached + cacheWrite > input || reasoning > output) {
+    if (
+      !Number.isSafeInteger(cached + cacheWrite) ||
+      !Number.isSafeInteger(input + output)
+    )
+      return "overflow";
+    return null;
+  }
   return {
     input_tokens: input,
     cached_input_tokens: cached,
@@ -187,7 +200,6 @@ export function parseTokenUsage(
       : {}),
     output_tokens: output,
     reasoning_output_tokens: reasoning,
-    total_tokens: total,
   };
 }
 

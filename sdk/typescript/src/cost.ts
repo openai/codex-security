@@ -20,9 +20,9 @@ import { errorMessage } from "./errors.js";
 import { sessionLines } from "./session-lines.js";
 import {
   estimateScanCost,
+  parseTokenCounters,
   parseTokenUsage,
   TokenUsageSum,
-  tokenUsage,
   type ScanCost,
   type ScanPricingContext,
   type ScanTokenUsage,
@@ -65,11 +65,6 @@ export async function readScanBudgetUsage(
     output_tokens: result["outputTokens"],
     reasoning_output_tokens: result["reasoningOutputTokens"],
   };
-  const total = new TokenUsageSum();
-  total.add(counts);
-  const usage = Object.values(counts).every(Number.isSafeInteger)
-    ? total.usage
-    : null;
   const scope = result["coverageScope"];
   const reported = result["warnings"];
   const warnings =
@@ -77,7 +72,8 @@ export async function readScanBudgetUsage(
     reported.every((item): item is string => typeof item === "string")
       ? [...reported]
       : [];
-  if (total.overflowed && !warnings.includes("token_usage_overflow"))
+  const usage = parseTokenUsage(counts);
+  if (usage === "overflow" && !warnings.includes("token_usage_overflow"))
     warnings.push("token_usage_overflow");
   const ownership = {
     ...(warnings.length && { warnings }),
@@ -97,7 +93,9 @@ export async function readScanBudgetUsage(
   const coverage = result["coverage"];
   if (
     (coverage !== "complete" && coverage !== "partial") ||
+    !Object.values(counts).every(Number.isSafeInteger) ||
     usage === null ||
+    usage === "overflow" ||
     usage.total_tokens !== result["totalTokens"]
   )
     return { ...ownership, usage: null, complete: false };
@@ -411,8 +409,8 @@ function createSessionUsage(observeUsage: boolean) {
     parentThreadId: null as string | null,
     workingDirectory: null as string | null,
     startedAt: null as number | null,
-    inheritedUsage: null as ScanTokenUsage | "overflow" | null,
-    legacyCoverage: null as "missing" | "native" | "prior-native" | null,
+    inheritedUsage: null as ReturnType<typeof parseTokenCounters>,
+    legacyCoverage: null as "missing" | "native" | null,
     replaying: false,
     usage: null as ScanTokenUsage | null,
     tokensUpdatedAt: null as string | null,
@@ -3433,7 +3431,7 @@ function readSessionEvent(
     if (payload["type"] === "token_count" && isRecord(payload["info"])) {
       if (session.inheritedUsage !== "overflow")
         session.inheritedUsage =
-          parseTokenUsage(payload["info"]["total_token_usage"]) ??
+          parseTokenCounters(payload["info"]["total_token_usage"]) ??
           session.inheritedUsage;
     }
     if (
@@ -3447,12 +3445,6 @@ function readSessionEvent(
   }
   session.events?.push(sessionObservation(session, event));
   const position = ++session.position;
-  if (
-    event["type"] === "event_msg" &&
-    payload["type"] === "task_started" &&
-    session.legacyCoverage === "native"
-  )
-    session.legacyCoverage = "prior-native";
   if (event["type"] === "token_usage_record") {
     const responseId = payload["response_id"];
     if (
@@ -3645,22 +3637,7 @@ function readSessionEvent(
   const snapshot = isRecord(payload["info"])
     ? payload["info"]["total_token_usage"]
     : null;
-  let ownUsage: ScanTokenUsage | null;
-  if (session.inheritedUsage === null) {
-    ownUsage = session.responses.read(snapshot);
-  } else {
-    // An inexact inherited snapshot prevents legacy subtraction. Native
-    // thread totals independently cover the current turn and all earlier turns.
-    const usage = parseTokenUsage(snapshot);
-    if (usage === "overflow" || session.inheritedUsage === "overflow") {
-      session.inheritedUsage = "overflow";
-      if (isRecord(snapshot) && session.legacyCoverage !== "native")
-        session.legacyCoverage = "missing";
-      ownUsage = null;
-    } else {
-      ownUsage = usage && subtractTokenUsage(usage, session.inheritedUsage);
-    }
-  }
+  const ownUsage = readLegacyUsage(session, snapshot);
   // Older runtimes only emit token_count. In newer rollouts these snapshots can
   // lag compaction receipts, so do not replace a more complete native total.
   const measured =
@@ -4030,11 +4007,17 @@ function readResponseProgress(
   );
 }
 
-function subtractTokenUsage(
-  usage: ScanTokenUsage,
-  inherited: ScanTokenUsage,
-): ScanTokenUsage | null {
-  return tokenUsage({
+function readLegacyUsage(session: SessionUsage, snapshot: unknown) {
+  const inherited = session.inheritedUsage;
+  if (inherited === null) return session.responses.read(snapshot);
+  const usage = parseTokenCounters(snapshot);
+  if (usage === null) return null;
+  if (inherited === "overflow" || usage === "overflow") {
+    session.legacyCoverage = "missing";
+    return null;
+  }
+  // The parent's counters can have an unsafe sum while each child delta is exact.
+  const child = session.responses.read({
     input_tokens: usage.input_tokens - inherited.input_tokens,
     cached_input_tokens:
       usage.cached_input_tokens - inherited.cached_input_tokens,
@@ -4048,6 +4031,13 @@ function subtractTokenUsage(
     reasoning_output_tokens:
       usage.reasoning_output_tokens - inherited.reasoning_output_tokens,
   });
+  if (
+    child === null &&
+    (!Number.isSafeInteger(inherited.input_tokens + inherited.output_tokens) ||
+      !Number.isSafeInteger(usage.input_tokens + usage.output_tokens))
+  )
+    session.legacyCoverage = "missing";
+  return child;
 }
 
 function isBlockedLogRead(error: unknown): boolean {
