@@ -538,7 +538,7 @@ test("only a native config type mismatch stops retries while preserving the RPC 
     ["config/read", -32603, mismatch, true],
     ["config/read", -32603, mismatch, true, "parent"],
     ["config/read", -32602, mismatch, false],
-    ["config/read", undefined, "SECRET_REPOSITORY_PATH=/repo/private", false],
+    ["config/read", undefined, mismatch, false],
     ["config/read", -32603, "transport error: " + mismatch, false],
     [
       "config/read",
