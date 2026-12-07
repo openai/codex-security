@@ -56,6 +56,7 @@ test.each([false, true])(
       { path, enabled: "invalid" },
       { path },
       { path, name: "ambiguous", enabled: true },
+      { path, enabled: true, extra: 1 },
     ];
     const selected = { config: [...retained, { path, enabled: true }] };
     const config: JsonObject = {

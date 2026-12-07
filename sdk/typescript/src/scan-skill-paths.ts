@@ -45,7 +45,7 @@ export async function scanSkillConfig(
         (entry) =>
           !isRecord(entry) ||
           typeof entry["enabled"] !== "boolean" ||
-          entry["name"] !== undefined ||
+          Object.keys(entry).length !== 2 ||
           typeof entry["path"] !== "string" ||
           !paths.has(entry["path"]),
       ),
