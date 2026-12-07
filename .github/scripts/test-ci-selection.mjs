@@ -231,6 +231,10 @@ test("ordinary source and helper changes retain the reduced version matrices", (
   ])
     assert.deepEqual(select([path]), regularSource, path);
   assert.deepEqual(
+    select(["plugins/codex-security/mcp-app/tests/test_workbench_python.ts"]),
+    { ...regularSource, "python-matrix": fullQualification["python-matrix"] },
+  );
+  assert.deepEqual(
     select([
       "README.md",
       "sdk/typescript/docs/cli.md",
