@@ -1,7 +1,8 @@
 import type { ComponentScanResult } from "./component-scan.js";
 import type { ScanCostTracker, ParentProgressSource } from "./cost.js";
 import type { ScanMode } from "./scan-modes.js";
-import { asRecord, isRecord } from "./record.js";
+import { asRecord } from "./record.js";
+import { isSafeNonNegativeInteger } from "./value.js";
 import { z } from "zod";
 import {
   scanPhaseSchema,
@@ -60,8 +61,7 @@ export class ScanProgressTracker {
   #timer: NodeJS.Timeout | null = null;
   #pending: Promise<void> | null = null;
   readonly #abortController = new AbortController();
-  #lastDeepProgress: DeepScanProgress | null = null;
-  #lastScanProgress: string | null = null;
+  readonly #lastProgress: { scan?: string; deep?: string } = {};
 
   public constructor(options: ScanProgressTrackerOptions) {
     this.#options = options;
@@ -90,6 +90,16 @@ export class ScanProgressTracker {
     }
   }
 
+  #changed(
+    kind: "scan" | "deep",
+    progress: SavedScanProgress | DeepScanProgress,
+  ) {
+    const key = JSON.stringify(progress);
+    if (key === this.#lastProgress[kind]) return false;
+    this.#lastProgress[kind] = key;
+    return true;
+  }
+
   async #poll(): Promise<void> {
     const { signal } = this.#abortController;
     try {
@@ -97,28 +107,13 @@ export class ScanProgressTracker {
       if (signal.aborted) return;
       if (this.#options.onProgress !== undefined) {
         const progress = scanProgressFromWorkbench(result);
-        if (progress !== null) {
-          const key = JSON.stringify(progress);
-          if (key !== this.#lastScanProgress) {
-            this.#lastScanProgress = key;
-            this.#options.onProgress(progress);
-          }
-        }
+        if (progress && this.#changed("scan", progress))
+          this.#options.onProgress(progress);
       }
-      if (this.#options.onDeepProgress === undefined) return;
+      if (signal.aborted || this.#options.onDeepProgress === undefined) return;
       const progress = deepScanProgressFromWorkbench(result);
-      if (
-        signal.aborted ||
-        progress === null ||
-        (progress.completed === this.#lastDeepProgress?.completed &&
-          progress.active === this.#lastDeepProgress?.active &&
-          progress.maximum === this.#lastDeepProgress?.maximum &&
-          progress.consolidating === this.#lastDeepProgress?.consolidating)
-      ) {
-        return;
-      }
-      this.#lastDeepProgress = progress;
-      this.#options.onDeepProgress(progress);
+      if (progress && this.#changed("deep", progress))
+        this.#options.onDeepProgress(progress);
     } catch (error) {
       if (signal.aborted) return;
       throw error;
@@ -151,8 +146,7 @@ export interface SavedScanProgress {
 }
 
 function workbenchProgress(result: unknown) {
-  if (!isRecord(result)) return null;
-  const scan = asRecord(result["scan"]);
+  const scan = asRecord(asRecord(result)?.["scan"]);
   return asRecord(scan?.["progress"]);
 }
 
@@ -291,11 +285,7 @@ export function createScanProgressReporter(
       latestPhase =
         scanPhaseSchema.safeParse(registration["phase"]).data ?? latestPhase;
       const count = registration["scopeFileCount"];
-      setScope(
-        typeof count === "number" && Number.isSafeInteger(count) && count >= 0
-          ? count
-          : null,
-      );
+      setScope(isSafeNonNegativeInteger(count) ? count : null);
       reportCount(latestPhase);
     },
     onSessionProgress(progress: ScanProgress, source?: ParentProgressSource) {

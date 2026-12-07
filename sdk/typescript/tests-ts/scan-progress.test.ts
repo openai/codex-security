@@ -19,7 +19,11 @@ test("each observer receives changes to its own workbench projection", async () 
   const tracker = new ScanProgressTracker({
     read: async () => response(progress),
     onProgress: (value) => saved.push(value),
-    onDeepProgress: (value) => deep.push(value),
+    onDeepProgress(value) {
+      deep.push({ ...value });
+      // Editing an observer's copy must not change which receipts look new.
+      value.active = 0;
+    },
   });
   async function poll(update = {}) {
     progress = { ...progress, ...update };
