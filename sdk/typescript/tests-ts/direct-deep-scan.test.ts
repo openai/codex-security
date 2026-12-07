@@ -12,6 +12,7 @@ import {
   runDeepScan,
   DIRECT_DEEP_SCAN_CONTROL_USAGE,
 } from "../src/deep-scan.js";
+import { CodexSecurityError } from "../src/errors.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
 const { temporaryDirectory, cleanup } = createApiTestFixtures();
@@ -184,13 +185,28 @@ test("rejects invalid engine output and identifies silent exit failures", async 
   for (const [mode, message] of [
     ["wrong-id", foreign],
     ["wrong-path", foreign],
-    ["invalid-json", invalid],
     ["null-result", invalid],
     ["silent-failure", "Deep Scan engine exited with code 7."],
   ] as const) {
     const options = await request(mode, { ENGINE_MODE: mode });
     await assert.rejects(Array.fromAsync(runDeepScan(options)), { message });
   }
+});
+
+test("malformed engine output retains the parser diagnostic and cause", async () => {
+  const request = await fixture();
+  const output = '{"scanId":invalid}';
+  const options = await request("scan", { ENGINE_OUTPUT: output });
+  await assert.rejects(
+    Array.fromAsync(runDeepScan(options)),
+    (error: unknown) => {
+      assert.ok(error instanceof CodexSecurityError);
+      assert.throws(() => JSON.parse(output), { message: error.message });
+      assert.ok(error.cause instanceof SyntaxError);
+      assert.equal(error.message, error.cause.message);
+      return true;
+    },
+  );
 });
 
 test("a child that rejects the pending request retains its startup diagnostic", async () => {

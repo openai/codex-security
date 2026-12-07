@@ -89,7 +89,8 @@ async function run() {
     process.exitCode = 7;
     return;
   }
-  if (mode === "invalid-json") return console.log("private engine output");
+  if (env.ENGINE_OUTPUT !== undefined)
+    return process.stdout.write(env.ENGINE_OUTPUT);
   if (mode === "null-result") return console.log("null");
   const root = mode === "wrong-path" ? join(directory, "other") : directory;
   console.log(

@@ -7,7 +7,7 @@ import {
   nativeCodexLaunch,
   resolveBundledCodexExecutable,
 } from "./codex-sdk-environment.js";
-import { CodexSecurityError } from "./errors.js";
+import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
   deepMerge,
   inlineToml,
@@ -15,7 +15,6 @@ import {
   type JsonValue,
 } from "./config.js";
 import { isRecord } from "./record.js";
-import { parseJson } from "./value.js";
 import {
   executablePathForSpawn,
   isDisconnectedChildStdin,
@@ -421,7 +420,12 @@ export async function* runDeepScan(
     options.signal,
     options.onDiagnostic,
   );
-  const completed = parseJson(() => output);
+  let completed: unknown;
+  try {
+    completed = JSON.parse(output);
+  } catch (cause) {
+    throw new CodexSecurityError(errorMessage(cause), { cause });
+  }
   if (!isRecord(completed))
     throw new CodexSecurityError(
       "Deep Scan engine returned an invalid completion.",
