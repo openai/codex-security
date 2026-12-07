@@ -47,17 +47,17 @@ test.each([false, true])(
       path: join(root, "other-plugin", "SKILL.md"),
       enabled: true,
     };
-    const previouslyDisabled = {
-      path: join(root, "disabled", "SKILL.md"),
-      enabled: false,
-    };
-    const selected: JsonObject = {
-      config: [
-        unrelated,
-        previouslyDisabled,
-        { ...blocked[0]!, enabled: true },
-      ],
-    };
+    const path = blocked[0]!.path;
+    const retained: JsonObject[] = [
+      unrelated,
+      { path: join(root, "disabled", "SKILL.md"), enabled: false },
+      { path: `${dirname(path)}/./SKILL.md`, enabled: true },
+      { path: [path], enabled: false },
+      { path, enabled: "invalid" },
+      { path },
+      { path, name: "ambiguous", enabled: true },
+    ];
+    const selected = { config: [...retained, { path, enabled: true }] };
     const config: JsonObject = {
       plugins: { "selected@local": { enabled: true } },
       skills: profile
@@ -83,7 +83,7 @@ test.each([false, true])(
     expect(actual).not.toBe(config);
     expect(selection(resolveCodexProfile(actual))).toEqual(
       selection({
-        skills: { config: [unrelated, previouslyDisabled, ...blocked] },
+        skills: { config: [...retained, ...blocked] },
       }),
     );
     expect(actual["plugins"]).toEqual(config["plugins"]);
@@ -170,26 +170,6 @@ test.each([false, true])(
     }
   },
 );
-
-test("preserves native selectors and malformed rules for cached paths", async () => {
-  const { home, plugin, blocked } = await fixture();
-  const path = blocked[0]!.path;
-  const rules: JsonObject[] = [
-    { path: `${dirname(path)}/./SKILL.md`, enabled: true },
-    { path: [path], enabled: false },
-    { path, enabled: "invalid" },
-    { path },
-    { path, name: "ambiguous", enabled: true },
-  ];
-  const actual = await scanSkillConfig(
-    { skills: { config: rules } },
-    plugin,
-    home,
-  );
-  expect(selection(actual)).toEqual(
-    selection({ skills: { config: [...rules, ...blocked] } }),
-  );
-});
 
 test.each([null, { config: null }])(
   "resolves null skill settings at the root or in a profile (%j)",
