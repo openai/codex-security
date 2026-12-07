@@ -1,3 +1,4 @@
+import { withoutModelCredentials } from "./helper-environment.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -715,7 +716,12 @@ export async function resolveSecurityPolicyGuidance(
         out: "-",
       }),
     ],
-    { encoding: "utf8", maxBuffer: Infinity, env: environment, signal },
+    {
+      encoding: "utf8",
+      maxBuffer: Infinity,
+      env: withoutModelCredentials(environment),
+      signal,
+    },
   );
   const sections = [stdout];
   for (const path of policyPaths) {

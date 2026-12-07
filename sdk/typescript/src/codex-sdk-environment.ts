@@ -4,38 +4,6 @@ import { delimiter, dirname, join } from "node:path";
 import { PluginBootstrapError } from "./errors.js";
 import { campaignExecutable } from "./trusted-executable.js";
 
-const MODEL_CREDENTIAL_VARIABLES = new Set([
-  "AWS_BEARER_TOKEN_BEDROCK",
-  "STANDARD_COMPUTE_API_KEY",
-  "OPENAI_API_KEY",
-  "CODEX_API_KEY",
-  "OPENROUTER_API_KEY",
-  "FIREWORKS_API_KEY",
-  // Existing installations may still export the retired provider's key.
-  "CHEAPER_INFERENCE_API_KEY",
-  "HF_TOKEN",
-  "MINIMAX_API_KEY",
-  "OPPER_API_KEY",
-  "XAI_API_KEY",
-  "MARTLLM_API_KEY",
-  "MORSE_API_KEY",
-  "GATEWAY_API_KEY",
-]);
-
-/** Local helpers and Git filters inspecting a scan target do not authenticate model requests. */
-export function withoutModelCredentials(
-  environment: Readonly<NodeJS.ProcessEnv>,
-  declared: string[] = [],
-): NodeJS.ProcessEnv {
-  const keys = new Set(MODEL_CREDENTIAL_VARIABLES);
-  for (const name of declared) keys.add(name.toUpperCase());
-  return Object.fromEntries(
-    Object.entries(environment).filter(
-      ([name]) => !keys.has(name.toUpperCase()),
-    ),
-  );
-}
-
 export function definedEnvironment(
   environment: Readonly<NodeJS.ProcessEnv>,
 ): Record<string, string> {

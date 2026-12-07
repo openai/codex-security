@@ -1,3 +1,4 @@
+import { withoutModelCredentials } from "./helper-environment.js";
 /// <reference lib="esnext.disposable" preserve="true" />
 import { workbenchArgs } from "./workbench-arguments.js";
 
@@ -266,7 +267,6 @@ import { readSavedScanLifecycle } from "./saved-scan-bootstrap.js";
 import {
   bundledCodexSdkEnvironment,
   definedEnvironment,
-  withoutModelCredentials,
 } from "./codex-sdk-environment.js";
 import {
   canonicalConfigPath,

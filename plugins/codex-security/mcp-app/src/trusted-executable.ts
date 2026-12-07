@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import { access, realpath, stat } from "node:fs/promises";
 import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { helperEnvironment } from "./helper-environment.ts";
+import { withoutModelCredentials } from "./helper-environment.ts";
 
 export interface TrustedExecutable {
   executable: string;
@@ -63,7 +63,7 @@ export async function resolveTrustedExecutable(
   }
   if (executable === null) return null;
 
-  const sanitizedEnvironment = helperEnvironment(environment);
+  const sanitizedEnvironment = withoutModelCredentials(environment);
   for (const name of Object.keys(sanitizedEnvironment)) {
     if (name.toUpperCase() === "PATH") delete sanitizedEnvironment[name];
   }

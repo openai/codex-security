@@ -33,7 +33,13 @@ const deepSettings = await readFile(
 const rubricPath = "references/default-severity-rubric.md";
 const rubric = await readFile(new URL(rubricPath, plugin), "utf8");
 
+const helperPath = "mcp-app/src/helper-environment.ts";
+const helper = await readFile(new URL(helperPath, plugin), "utf8");
 for (const [filename, source] of [
+  [
+    "helper-environment.ts",
+    `// Generated from the plugin ${helperPath}. Run pnpm build.\n${helper}`,
+  ],
   [
     "deep-scan-defaults.ts",
     `// Generated from the plugin Deep Scan defaults and settings. Run pnpm build.\nexport const DEFAULT_DEEP_SCAN_SETTINGS = ${JSON.stringify(deepDefaults)} as const;\n\n${deepSettings}`,

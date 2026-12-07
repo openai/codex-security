@@ -1,3 +1,4 @@
+import { withoutModelCredentials } from "./helper-environment.js";
 import {
   configuredExecutableValue,
   executablePathForSpawn,
@@ -16,10 +17,7 @@ import {
   PLUGIN_PYTHON_PROBE_TIMEOUT_MS,
   PLUGIN_PYTHON_READY,
 } from "./plugin-python-probe.js";
-import {
-  resolveBundledCodexExecutable,
-  withoutModelCredentials,
-} from "./codex-sdk-environment.js";
+import { resolveBundledCodexExecutable } from "./codex-sdk-environment.js";
 import {
   abortable,
   gitProtectionRoots,

@@ -8822,10 +8822,12 @@ if __name__ == "__main__":
         /^(openai|codex)_api_key$/i.test(key),
       ),
     ).toEqual([]);
-    expect(python.mock.lastCall?.[0]).toMatchObject({
-      environment,
-      protectedRoot: await realpath(f.repository),
-    });
+    expect(python.mock.lastCall?.[0]).toEqual(
+      expect.objectContaining({
+        environment: {},
+        protectedRoot: await realpath(f.repository),
+      }),
+    );
     expect(existsSync(join(f.codexHome, "auth.json"))).toBe(false);
   });
 

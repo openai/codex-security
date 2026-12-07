@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { withoutModelCredentials } from "./codex-sdk-environment.js";
+import { withoutModelCredentials } from "./helper-environment.js";
 import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { severityRubricSchema } from "./severity-rubric.js";
 import { explicitlyCanceled } from "./scan-executor.js";

@@ -1,4 +1,4 @@
-import { withoutModelCredentials } from "./codex-sdk-environment.js";
+import { withoutModelCredentials } from "./helper-environment.js";
 import { isNonEmptyString } from "./value.js";
 import { isUtf8 } from "node:buffer";
 import { execFile as execFileCallback } from "node:child_process";

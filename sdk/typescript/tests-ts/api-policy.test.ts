@@ -1057,6 +1057,17 @@ describe("CodexSecurity policy API", () => {
     );
   });
 
+  test("isolates model credentials during policy guidance resolution", async () => {
+    await using f = await setup({
+      environment: { MINIMAX_API_KEY: "synthetic-key" },
+    });
+    f.runtime.plugin.pluginRoot = await policyPlugin(
+      f.root,
+      'if (process.env.MINIMAX_API_KEY) throw new Error("unexpected model credential");',
+    );
+    await f.generate();
+  });
+
   test("rejects policy changes made while resolving generation guidance", async () => {
     for (const scope of [".", "component"]) {
       await using f = await setup();

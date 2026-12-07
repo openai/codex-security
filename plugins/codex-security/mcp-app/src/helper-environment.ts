@@ -1,4 +1,3 @@
-// Match the SDK's withoutModelCredentials for the standalone plugin.
 const MODEL_CREDENTIAL_VARIABLES = new Set([
   "AWS_BEARER_TOKEN_BEDROCK",
   "STANDARD_COMPUTE_API_KEY",
@@ -6,6 +5,7 @@ const MODEL_CREDENTIAL_VARIABLES = new Set([
   "CODEX_API_KEY",
   "OPENROUTER_API_KEY",
   "FIREWORKS_API_KEY",
+  // Existing installations may still export the retired provider's key.
   "CHEAPER_INFERENCE_API_KEY",
   "HF_TOKEN",
   "MINIMAX_API_KEY",
@@ -16,11 +16,20 @@ const MODEL_CREDENTIAL_VARIABLES = new Set([
   "GATEWAY_API_KEY",
 ]);
 
-/** Keep native model credentials out of local helper processes. */
-export function helperEnvironment(env = process.env): NodeJS.ProcessEnv {
+/** Local helpers and Git filters inspecting a scan target do not authenticate model requests. */
+export function withoutModelCredentials(
+  environment: Readonly<NodeJS.ProcessEnv> = process.env,
+  declared: string[] = [],
+): NodeJS.ProcessEnv {
+  const keys = declared.length
+    ? new Set([
+        ...MODEL_CREDENTIAL_VARIABLES,
+        ...declared.map((name) => name.toUpperCase()),
+      ])
+    : MODEL_CREDENTIAL_VARIABLES;
   return Object.fromEntries(
-    Object.entries(env).filter(
-      ([name]) => !MODEL_CREDENTIAL_VARIABLES.has(name.toUpperCase()),
+    Object.entries(environment).filter(
+      ([name]) => !keys.has(name.toUpperCase()),
     ),
   );
 }

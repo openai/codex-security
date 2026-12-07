@@ -54,7 +54,7 @@ import {
   windows,
 } from "./inventory-paths";
 import { createSourceSampler } from "./source-preview";
-import { helperEnvironment } from "../helper-environment";
+import { withoutModelCredentials } from "../helper-environment";
 
 interface ToolResult {
   status: number | null;
@@ -678,7 +678,7 @@ function spawnTool(
   inheritedEnvironment: Record<string, string>,
   inputFd: 0 | 3 = 0,
 ) {
-  const env = helperEnvironment(options.env);
+  const env = withoutModelCredentials(options.env);
   const stdio = [...options.stdio];
   if (inputFd === 3) stdio.push("pipe");
   const environment = Object.fromEntries(
