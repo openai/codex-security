@@ -1277,6 +1277,9 @@ export async function resolveScanOutputPath(
 ): Promise<string> {
   try {
     const requested = resolveInputPath(outputDirectory);
+    // Inspect links before collapsing a missing parent followed by "..".
+    if (requested.split(sep).includes(".."))
+      await nearestOutputParent(requested);
     const path = await resolveParentTraversal(requested, {
       allowMissing: true,
     });
@@ -1286,7 +1289,7 @@ export async function resolveScanOutputPath(
     }
     return path;
   } catch (error) {
-    return failOutputInspection(outputDirectory, error);
+    throw outputInspectionError(outputDirectory, error);
   }
 }
 
@@ -1303,6 +1306,7 @@ export async function validateOutputDir(
       outputDirectory,
       validateTraversalLink,
     );
+    const parent = await nearestOutputParent(path);
     const metadata = await lstat(path).catch(nullIfMissingFileError);
     if (metadata !== null) {
       if (!metadata.isDirectory()) {
@@ -1319,21 +1323,18 @@ export async function validateOutputDir(
       return canonical;
     }
 
-    const parent = await nearestOutputParent(path);
     const canonical = resolve(await realpath(parent), relative(parent, path));
     requireModelSafeOutputDir(canonical);
     await requireSecureOutputAncestry(canonical);
     return canonical;
   } catch (error) {
-    return failOutputInspection(outputDirectory, error);
+    throw outputInspectionError(outputDirectory, error);
   }
 }
 
-async function nearestOutputParent(path: string, blocked?: unknown) {
+async function nearestOutputParent(path: string) {
   const missingOrBlocked = (error: unknown) =>
-    blocked && nodeErrorCode(error) === "ENOTDIR"
-      ? null
-      : nullIfMissingFileError(error);
+    nodeErrorCode(error) === "ENOTDIR" ? null : nullIfMissingFileError(error);
   for (const parent of pathAncestors(dirname(path))) {
     const entry = await lstat(parent).catch(missingOrBlocked);
     if (entry === null) continue;
@@ -1343,7 +1344,6 @@ async function nearestOutputParent(path: string, blocked?: unknown) {
     if (!ancestor?.isDirectory()) {
       throw new OutputDirectoryError(
         `Scan output parent is not a directory: ${parent}`,
-        { cause: blocked },
       );
     }
     return parent;
@@ -1353,23 +1353,16 @@ async function nearestOutputParent(path: string, blocked?: unknown) {
   );
 }
 
-async function failOutputInspection(
+function outputInspectionError(
   outputDirectory: string,
   cause: unknown,
-): Promise<never> {
-  if (cause instanceof OutputDirectoryError) throw cause;
-  if (nodeErrorCode(cause) === "ENOTDIR") {
-    // Diagnose the original spelling even if resolving ".." failed.
-    try {
-      await nearestOutputParent(resolveInputPath(outputDirectory), cause);
-    } catch (error) {
-      if (error instanceof OutputDirectoryError) throw error;
-    }
-  }
-  throw new OutputDirectoryError(
-    `Unable to inspect scan output directory: ${outputDirectory}`,
-    { cause },
-  );
+): OutputDirectoryError {
+  return cause instanceof OutputDirectoryError
+    ? cause
+    : new OutputDirectoryError(
+        `Unable to inspect scan output directory: ${outputDirectory}`,
+        { cause },
+      );
 }
 
 /** Check each traversed directory link at its physical location, including linked targets. */
