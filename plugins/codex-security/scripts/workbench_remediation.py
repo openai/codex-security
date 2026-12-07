@@ -128,16 +128,7 @@ def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
                 files += not mail
         elif git_header and re.match(_GIT_FILE_METADATA, line):
             git_header = "extended"
-            if line.startswith(
-                (
-                    b"new mode ",
-                    b"new file mode ",
-                    b"deleted file mode ",
-                    b"rename to ",
-                    b"copy to ",
-                    b"GIT binary patch",
-                )
-            ):
+            if _STANDALONE_GIT_CHANGE.match(line):
                 files += pending_file
                 pending_file = False
             continue
@@ -290,6 +281,10 @@ _FORMAT_PATCH_FROM = re.compile(
 _GIT_FILE_METADATA = (
     rb"index |--- |@@ |old mode|new mode|new file|deleted file"
     rb"|(?:dis)?similarity index|(?:rename|copy) |GIT binary patch|Binary files |Files |Only in "
+)
+# These metadata changes count as files even without a text hunk.
+_STANDALONE_GIT_CHANGE = re.compile(
+    rb"new mode |new file mode |deleted file mode |rename to |copy to |GIT binary patch"
 )
 _HUNK_HEADER = re.compile(rb"@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@")
 _QUOTED_GIT_PATH = rb'"((?:[^"\\]|\\(?:[abfnrtv"\\]|[0-3][0-7]{2}))*)"'

@@ -1944,31 +1944,6 @@ def test_patch_preview_keeps_displaying_malformed_hunk_counts(tmp_path, workbenc
 
 
 @pytest.mark.cross_platform
-def test_patch_preview_counts_a_unified_file_after_a_git_hunk_without_path_headers(
-    tmp_path, workbench_api
-):
-    patch = (
-        b"diff --git a/f b/f\nindex 2df..4ad 100644\n"
-        b"@@ -1,2 +1,2 @@\n--- foo\n-old\n+++ bar\n+new\n"
-        b"--- a/y\n+++ b/y\n@@ -1 +1 @@\n-old\n+new\n"
-    )
-    workbench_api["remediation_state"].require_valid_patch(tmp_path, patch)
-    _, stats = saved_patch_preview(workbench_api, tmp_path, patch)
-    assert stats == {"fileCount": 2, "deletions": 3, "additions": 3, "previewTruncated": False}
-
-
-@pytest.mark.cross_platform
-def test_patch_preview_counts_plain_unified_patch_in_mail(tmp_path, workbench_api):
-    patch = (
-        b"From " + b"0" * 40 + b" Mon Sep 17 00:00:00 2001\n"
-        b"Subject: [PATCH] Change\n\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n"
-    )
-    workbench_api["remediation_state"].require_valid_patch(tmp_path, patch)
-    _, stats = saved_patch_preview(workbench_api, tmp_path, patch)
-    assert stats == {"fileCount": 1, "deletions": 1, "additions": 1, "previewTruncated": False}
-
-
-@pytest.mark.cross_platform
 def test_patch_preview_counts_each_commit_in_a_format_patch_series(tmp_path, workbench_api):
     repo = tmp_path / "repo"
     initialize_git_repository(repo)
@@ -1993,15 +1968,25 @@ def test_patch_preview_counts_each_commit_in_a_format_patch_series(tmp_path, wor
         b"---\n second | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n\n"
         b"diff --git a/second b/second\n",
         b"diff --git a/first b/first\nold mode 100644\nnew mode 100755\n-- \n",
+        (
+            b"diff --git a/first b/first\nindex 2df..4ad 100644\n"
+            b"@@ -1,2 +1,2 @@\n--- foo\n-old\n+++ bar\n+new\n"
+        ),
+        b"From " + b"0" * 40 + b" Mon Sep 17 00:00:00 2001\nSubject: [PATCH] Change\n\n",
     ],
-    ids=["mail-with-diff-in-message", "mode-change-before-unified-patch"],
+    ids=[
+        "mail-with-diff-in-message",
+        "mode-change-before-unified-patch",
+        "headerless-git-hunk",
+        "plain-unified-mail",
+    ],
 )
 def test_preview_totals_match_git_for_mixed_patches(tmp_path, workbench_api, prefix):
     patch = prefix + b"--- a/second\n+++ b/second\n@@ -1 +1 @@\n-old\n+new\n"
     workbench_api["remediation_state"].require_valid_patch(tmp_path, patch)
     output = subprocess.check_output(["git", "apply", "--numstat", "-"], input=patch, cwd=tmp_path)
     records = [line.split(b"\t") for line in output.splitlines()]
-    assert [path for _, _, path in records] == [b"first", b"second"]
+    assert records[-1][2] == b"second"
     _, stats = saved_patch_preview(workbench_api, tmp_path, patch)
     assert stats == {
         "fileCount": len(records),
