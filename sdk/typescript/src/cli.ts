@@ -4492,15 +4492,17 @@ export async function main(
     },
   });
   // Each verb fixes its destination. Only the original spelling accepts --to.
-  for (const verb of ["import", "upload", "findings"] as const) {
+  function findingsCommand(
+    verb: "import" | "upload" | "findings",
+    collector?: string,
+  ) {
     const legacy = verb === "findings";
     const local = verb === "import";
-    const group: Cli.Cli = legacy ? publication : findingFeedback;
     const destination = legacy ? ({ to: true, repository: true } as const) : {};
     const exampleRepository = local
       ? "."
       : "https://github.com/example/project";
-    group.command(verb, {
+    return Cli.command({
       description: local
         ? "Save scanner evidence in the local workbench without contacting Cloud."
         : legacy
@@ -4922,7 +4924,7 @@ export async function main(
                       `  ${diagnosticValue(finding.source_finding_id)} [${finding.evidence.severity}] ${diagnosticValue(finding.evidence.title)}\n`,
                     );
                   writeDiagnostic(
-                    `Evidence file: ${diagnosticValue(report)}\nImported evidence remains not assessed by Codex.\nUse --dry-run --format json to inspect all normalized findings and complete evidence before storing them.\n`,
+                    `${collector ? `Collected from: ${collector}` : `Evidence file: ${diagnosticValue(report)}`}\nImported evidence remains not assessed by Codex.\nUse --dry-run --format json to inspect all normalized findings and complete evidence before storing them.\n`,
                   );
                 };
                 const disposition = externalImportDisposition(preview);
@@ -5100,6 +5102,9 @@ export async function main(
       },
     });
   }
+  findingFeedback.command("import", findingsCommand("import"));
+  findingFeedback.command("upload", findingsCommand("upload"));
+  publication.command("findings", findingsCommand("findings"));
   publication.command("check", {
     description:
       "Check saved scan history and Linear access without creating issues.",
@@ -5148,7 +5153,150 @@ export async function main(
   const imports = Cli.create("import", {
     description:
       "Collect findings from Continuum, GitHub, Semgrep, Snyk or Sonar.",
-  }).command("github", {
+  });
+  const collect = Cli.create("collect", {
+    description: "Fetch findings from a scanner and save them locally.",
+  });
+  findingFeedback.command(collect);
+  const collectors = {
+    command<
+      Args extends z.ZodObject,
+      Options extends z.ZodObject,
+      Output extends z.ZodType,
+    >(
+      name:
+        | "github"
+        | "github-advisories"
+        | "snyk"
+        | "semgrep"
+        | "continuum"
+        | "sonar",
+      definition: Cli.FileCommand<Args, undefined, Options, Output>,
+    ) {
+      imports.command(name, definition);
+      type CollectorOptions = Parameters<typeof definition.run>[0]["options"];
+      // Sonar already records a reviewed capture and saves the selected versions.
+      // Its dedicated Cloud option belongs only to the original command.
+      if (name === "sonar") {
+        const schema: z.ZodObject = definition.options!;
+        collect.command(name, {
+          ...definition,
+          hint: "Uses the active Sonar CLI login. Preview with --dry-run, then use the returned capture path to confirm that selection locally.",
+          options: schema.omit({ to: true }),
+          examples: definition.examples?.map((example) => ({ ...example })),
+          run: (context) =>
+            definition.run({
+              ...context,
+              options: {
+                ...context.options,
+                to: "local",
+              } as CollectorOptions & { to: "local" },
+            }),
+        });
+        return this;
+      }
+      // Keep credentials, selectors, validation and pagination on the same path
+      // as the raw collector. Output filtering applies only to the receipt.
+      const localOptions = z.object({
+        repository: optionValue("--repository")
+          .default(".")
+          .describe("Local checkout path."),
+        sourceKey: optionalValue("--source-key").describe(
+          "Use an existing source identity instead of the one inferred from the capture.",
+        ),
+        dryRun: optInFlag("Fetch and preview findings without storing them."),
+        yes: optInFlag("Confirm storage of the collected findings locally."),
+      });
+      const options = definition.options!.safeExtend({
+        ...localOptions.shape,
+        ...(name === "continuum" && {
+          sourceRepositoryUrl: optionalValue(
+            "--source-repository-url",
+          ).describe("Verified repository URL for a single Continuum finding."),
+        }),
+      });
+
+      const local = findingsCommand("import", name);
+      collect.command<typeof name, Args, undefined, typeof options>(name, {
+        args: definition.args,
+        description: definition.description + " Save the selection locally.",
+        usage: definition.usage,
+        examples: definition.examples?.map(({ args, options }) => ({
+          args,
+          options: { ...options, dryRun: true },
+        })),
+        hint: "Use --dry-run to preview the selection. Confirm to store it locally, then use findings upload --import-id ID to upload it separately.",
+        destructive: true,
+        options,
+        async run(context) {
+          // safeExtend preserves provider checks, including cross-field refinements.
+          const selected = context.options as CollectorOptions &
+            z.output<typeof localOptions> & { sourceRepositoryUrl?: string };
+          const capture = await definition.run({
+            ...context,
+            options: selected,
+          });
+          if (exitCode !== 0 || capture === undefined) return capture;
+          const rows =
+            name === "continuum" && isJsonObject(capture)
+              ? capture["issues"]
+              : capture;
+          if (Array.isArray(rows) && !rows.length) {
+            if (!context.formatExplicit && useDefaultOutput(context.format))
+              renderedOutput = "No findings collected. Nothing was stored.\n";
+            return {
+              read: 0,
+              findings: [],
+              excluded: [],
+              imported: false,
+              dryRun: selected.dryRun,
+            };
+          }
+          const { repository, sourceKey, dryRun, yes, sourceRepositoryUrl } =
+            selected;
+          // Run the same file reader over a private capture, outside the checkout.
+          const cwd = dependencies.currentDirectory();
+          const checkout = await realpath(resolveInputPath(repository, cwd));
+          const roots = [
+            checkout,
+            ...(await commandGitProtectionRoots(
+              checkout,
+              dependencies.environment,
+              undefined,
+              { cwd },
+            )),
+          ];
+          const directory = await createIsolatedHome(undefined, (path) =>
+            requireOutputOutsideRepositories(roots, path, "runtime"),
+          );
+          try {
+            const file = join(directory, "report.json");
+            await writeFile(file, JSON.stringify(capture), {
+              mode: 0o600,
+              flag: "wx",
+            });
+            return await local.run({
+              ...context,
+              args: { file },
+              options: {
+                repository,
+                provider: name === "github-advisories" ? "github" : name,
+                sourceKey,
+                sourceRepositoryUrl,
+                dryRun,
+                yes,
+                rememberSource: false,
+              },
+            });
+          } finally {
+            await cleanupSdkDirectory(directory);
+          }
+        },
+      });
+      return this;
+    },
+  };
+  collectors.command("github", {
     examples: [{ args: { repository: "owner/repo" } }],
     description: "Read GitHub code scanning alerts without changing GitHub.",
     hint: "Save complete --format json output for findings import --provider github. This command reads code-scanning alerts; Dependabot and secret-scanning alerts are not supported. To save CSV or JSON findings as a local scan, use codex-security scan import --help.",
@@ -5278,7 +5426,7 @@ export async function main(
     escapeFrameworkOutput =
       format === "md" || (format === "toon" && output.isTTY === true);
   }
-  imports
+  collectors
     .command("continuum", {
       examples: [
         { args: { environmentId: "abc123" } },
@@ -5788,6 +5936,8 @@ export async function main(
             if (humanSummary) {
               const { created, updated, unchanged } = result.local.counts;
               renderedOutput = `Local import: ${created} created, ${updated} updated, ${unchanged} unchanged.\n${importedFindingsCommand(info.repository)}\n`;
+              if (!result.cloud && result.local.importId)
+                renderedOutput += `Preview an upload: cs findings upload --import-id ${quoteCliPath(result.local.importId)} --dry-run\n`;
               if (result.cloud)
                 renderedOutput += renderExternalPublicationSummary(
                   result.cloud,
@@ -9768,6 +9918,11 @@ function normalizeImportArguments(
   subcommand: string | undefined,
 ): { args: readonly string[]; error?: string } {
   const scanImport = command === "scan" && subcommand === "import";
+  if (command === "findings" && subcommand === "collect") {
+    verbIndex = firstNonGlobal(argv, verbIndex + 1);
+    command = "import";
+    subcommand = argv[verbIndex];
+  }
   const providerAliases: Record<string, string> =
     command === "import" && subcommand === "semgrep"
       ? { "--semgrep-deployment": "--deployment", "--semgrep-ref": "--ref" }

@@ -1879,6 +1879,25 @@ Preview the same file and source key again for the intended destination before
 publishing. Semgrep Guardian selections, Web API SAST selections and full
 project collections support both destinations. Choose the [Semgrep import method](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md) that matches your source.
 
+### Collect live findings into the workbench
+
+`cs findings collect` contacts the chosen provider, previews its findings
+and asks before saving them in this checkout. It never uploads to Cloud.
+The same provider selectors work on the raw `cs import` commands.
+
+```sh
+cs findings collect github example/project --github-alert 12 --dry-run
+cs findings collect semgrep example/project --deployment example --ref refs/heads/main --dry-run
+```
+
+Run from the matching checkout. Omit `--dry-run` to fetch again and confirm
+the selection. Pass `--source-key` to continue an existing source or when
+the report does not identify one. For Sonar, confirm the reviewed capture
+with `cs findings collect sonar CAPTURE --yes`. To upload a saved batch, use
+`cs findings upload --import-id ID --dry-run` and review the destination.
+See the [collector examples](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/workbench.md#collect-existing-upstream-findings)
+for credentials and source options.
+
 ### Review saved scanner findings and uploads
 
 Run these commands in the original checkout. They work offline.

@@ -1,0 +1,233 @@
+import { expect, mock, test } from "bun:test";
+import { main } from "../src/cli.js";
+import { listLocalExternalImports } from "../src/external-findings-local.js";
+import { dependencies } from "./cli-fixtures.js";
+import { localFindingsFixture } from "./external-findings-local-helpers.js";
+import { createCliTest } from "./support/cli-run.js";
+import {
+  importedAdvisory,
+  importedAlert,
+} from "./support/github-import-fixtures.js";
+import { continuumIssueExport } from "./support/continuum-import-fixtures.js";
+import { sonarCapture } from "./support/sonar-import-fixtures.js";
+import {
+  snykOptions,
+  snykRestFixture,
+  snykTransport,
+} from "./support/snyk-rest-fixtures.js";
+
+const remote = "https://github.com/example/project";
+async function setup(url = remote) {
+  const local = await localFindingsFixture({ remote: url });
+  const cloudFetch = mock(async () => {
+    throw new Error("unexpected Cloud request");
+  });
+  const environment = {
+    ...local.environment,
+    SNYK_TOKEN: "synthetic",
+    SEMGREP_APP_TOKEN: "synthetic",
+  };
+  const collect = async (
+    args: string[],
+    overrides: Partial<Parameters<typeof main>[3]> = {},
+    expected = 0,
+  ) => {
+    const cli = createCliTest(main);
+    const status = await cli.runCli(
+      ["findings", "collect", ...args, "--format", "json"],
+      {
+        ...dependencies({ currentDirectory: local.repository, environment }),
+        cloudFetch,
+        ...overrides,
+      },
+    );
+    expect(status, cli.stderr.text() + cli.stdout.text()).toBe(expected);
+    expect(cloudFetch).not.toHaveBeenCalled();
+    return JSON.parse(cli.stdout.text() || "null");
+  };
+  const imports = () =>
+    listLocalExternalImports({ repository: local.repository }, { environment });
+  return { ...local, collect, imports };
+}
+
+test("live GitHub collection previews, confirms and updates one local source without uploading", async () => {
+  await using f = await setup();
+  const flags = [
+    "github",
+    "example/project",
+    "--github-alert",
+    "12",
+    "--source-key",
+    "example/code-scanning",
+  ];
+  const input = { importGitHubAlerts: async () => [importedAlert()] };
+  expect(await f.collect([...flags, "--dry-run"], input)).toMatchObject({
+    dryRun: true,
+    read: 1,
+    source: { provider: "github", source_key: "example/code-scanning" },
+  });
+  expect(await f.collect(flags, input, 2)).toMatchObject({
+    error: expect.stringContaining("confirmation"),
+  });
+  expect(await f.imports()).toHaveLength(0);
+  const saved = await f.collect(
+    [...flags, "--repository", f.repository, "--yes"],
+    input,
+  );
+  expect(saved.counts.created).toBe(1);
+  expect(await f.imports()).toMatchObject([
+    { importId: saved.importId, count: 1 },
+  ]);
+  expect((await f.collect([...flags, "--yes"], input)).counts.unchanged).toBe(
+    1,
+  );
+});
+
+test("GitHub advisory and Continuum live selections use the local file readers", async () => {
+  await using f = await setup();
+  const flags = ["--dry-run"];
+  expect(
+    await f.collect(["github-advisories", "example/project", ...flags], {
+      importGitHubAdvisories: async () => [importedAdvisory()],
+    }),
+  ).toMatchObject({ source: { provider: "github" }, read: 1 });
+  expect(
+    await f.collect(["continuum", "example", ...flags], {
+      collectContinuumIssues: async () => {
+        const capture = continuumIssueExport();
+        return {
+          ...capture,
+          sourceRepositoryUrl: remote,
+          issues: capture.issues.map(({ issue, findings }) => ({
+            issue: { ...issue, artifacts: [] },
+            findings,
+          })),
+        };
+      },
+    }),
+  ).toMatchObject({ source: { provider: "continuum" }, read: 1 });
+  expect(await f.imports()).toHaveLength(0);
+});
+
+test("Snyk and Semgrep fetch their own authenticated reports before local preview", async () => {
+  await using f = await setup(snykOptions.sourceRepositoryUrl);
+  const { sourceRepositoryUrl, organizationId, projectId } = snykOptions;
+  const report = snykRestFixture();
+  const api = snykTransport(
+    { data: JSON.parse(report.projectJson) },
+    new Response(report.pages[0]!.responseJson),
+  );
+  const flags = ["--dry-run"];
+  expect(
+    await f.collect(
+      [
+        "snyk",
+        projectId,
+        "--snyk-org",
+        organizationId,
+        "--source-repository-url",
+        sourceRepositoryUrl,
+        ...flags,
+      ],
+      {
+        hostedScannerFetch: api.fetch,
+      },
+    ),
+  ).toMatchObject({ source: { provider: "snyk" }, read: 1 });
+  const ref = "refs/heads/main";
+  const project = {
+    name: "example/repository",
+    id: 77,
+    url: sourceRepositoryUrl,
+  };
+  const findings = [
+    { id: 9, ref, rule_name: "example.rule", repository: { url: project.url } },
+  ];
+  expect(
+    await f.collect(
+      [
+        "semgrep",
+        project.name,
+        "--deployment",
+        "example",
+        "--ref",
+        ref,
+        ...flags,
+      ],
+      {
+        hostedScannerFetch: async (url) =>
+          Response.json(
+            url.pathname.endsWith("/findings") ? { findings } : { project },
+          ),
+      },
+    ),
+  ).toMatchObject({ source: { provider: "semgrep" }, read: 1 });
+  expect(await f.imports()).toHaveLength(0);
+});
+
+test("Sonar collection preserves capture review and disallows Cloud destinations", async () => {
+  await using f = await setup();
+  const input = { collectSonarIssues: async () => sonarCapture(remote) };
+  const preview = await f.collect(["sonar", "--dry-run"], input);
+  expect(preview.local.read).toBe(1);
+  const saved = await f.collect(["sonar", preview.capture, "--yes"], input);
+  expect(saved.local.counts.created).toBe(1);
+  await f.collect(["sonar", "--to", "cloud", "--yes"], input, 2);
+  expect(await f.imports()).toHaveLength(1);
+});
+
+test("live collection handles an empty response and checks provider selectors before a call", async () => {
+  await using f = await setup();
+  const preview = await f.collect(["github", "example/project", "--dry-run"], {
+    importGitHubAlerts: async () => [importedAlert()],
+  });
+  expect(preview.source).toMatchObject({
+    provider: "github",
+    source_key: "github.com/example/project/code-scanning",
+  });
+  const empty = await f.collect(["github", "example/project", "--yes"], {
+    importGitHubAlerts: async () => [],
+  });
+  expect(empty).toMatchObject({ read: 0, imported: false });
+  const fetch = mock(async () => continuumIssueExport());
+  await f.collect(
+    ["continuum", "example", "--finding-id", "one", "--yes"],
+    { collectContinuumFinding: fetch },
+    2,
+  );
+  expect(fetch).not.toHaveBeenCalled();
+  expect(await f.imports()).toHaveLength(0);
+});
+
+test("a collector error remains the result and never reaches the workbench", async () => {
+  await using f = await setup();
+  const prepare = mock(async () => {
+    throw new Error("Unexpected file import");
+  });
+  const failure = await f.collect(
+    [
+      "github",
+      "example/project",
+      "--full-output",
+      "--yes",
+      "--source-key",
+      "example/source",
+    ],
+    {
+      importGitHubAlerts: async () => {
+        throw new Error("Synthetic collection error");
+      },
+      prepareLocalExternalImport: prepare,
+    },
+    2,
+  );
+  expect(failure).toMatchObject({
+    ok: false,
+    error: {
+      code: "GITHUB_IMPORT_FAILED",
+      message: "Synthetic collection error",
+    },
+  });
+  expect(prepare).not.toHaveBeenCalled();
+  expect(await f.imports()).toHaveLength(0);
+});
