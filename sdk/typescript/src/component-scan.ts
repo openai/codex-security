@@ -73,6 +73,7 @@ export interface ComponentScanOptions {
   matchFindings?: typeof matchScanFindingsInternal;
   onPlan?: (components: ComponentReceipt[]) => void;
   onScanEvent?: (event: ComponentScanEvent) => void;
+  onWarning?: (message: string) => void;
   onComplete?: (result: ComponentScanResult) => void;
   onDeduplicationStarted?: () => void;
   onProgress?: (component: ComponentReceipt) => void;
@@ -204,6 +205,7 @@ export async function runComponentScans(
           cyberAccessProgram: options.scanOptions?.cyberAccessProgram,
           config: options.config,
           environment,
+          onWarning: (message) => notify(() => options.onWarning?.(message)),
           signal: options.signal,
         })
       : { components: options.components },
@@ -476,6 +478,7 @@ async function deduplicateFindings(
           cyberAccessProgram: options.scanOptions?.cyberAccessProgram,
           config: options.config ?? {},
           environment: options.environment,
+          onWarning: (message) => notify(() => options.onWarning?.(message)),
           signal: options.signal,
           workingDirectory: tmpdir(),
         },

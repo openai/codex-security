@@ -149,6 +149,8 @@ test.each(cases)(
     const configPath = join(codexHome, "scan-runtime.toml");
     const deepScanConfigPath = join(codexHome, "deep-scan.toml");
     const modelProvider = scenario.provider ?? "openai";
+    const cyberAccessProgram =
+      modelProvider === "openai" ? "daybreak_blue" : undefined;
     const onAuthentication = mock();
     const runtimeEnvironment: Record<string, string> = { ...environment };
     delete runtimeEnvironment["CODEX_MCP_NODE_PATH"];
@@ -197,7 +199,7 @@ test.each(cases)(
       client.run(repository, {
         mode: "deep",
         auth: scenario.auth,
-        cyberAccessProgram: "daybreak_blue",
+        cyberAccessProgram,
         onAuthentication,
       }),
     ).rejects.toThrow(`${scenario.route} route reached`);
@@ -224,9 +226,12 @@ test.each(cases)(
       model_provider: modelProvider,
       features: { api_key_cyber_access_programs: false },
     });
-    expect(parse(await readFile(configPath, "utf8"))).toMatchObject({
-      codex_security: { cyber_access_program: "daybreak_blue" },
-      features: { api_key_cyber_access_programs: false },
+    const runtime = parse(await readFile(configPath, "utf8"));
+    expect(runtime["codex_security"]).toEqual(
+      cyberAccessProgram && { cyber_access_program: cyberAccessProgram },
+    );
+    expect(runtime["features"]).toMatchObject({
+      api_key_cyber_access_programs: false,
     });
     expect(parse(await readFile(deepScanConfigPath, "utf8"))).toMatchObject({
       worker_runtime: {

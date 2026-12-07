@@ -86,7 +86,9 @@ import {
   CODEX_AUTH_CONFIG_KEYS,
   EXTERNAL_CODEX_PROVIDERS,
   inlineToml,
+  isBedrockProvider,
   isExternalModelProvider,
+  validateScanCyberAccessProgram,
   hasCommandAuth,
   mergedCodexConfig,
   resolveCodexProfile,
@@ -1816,6 +1818,7 @@ export class CodexSecurity {
     );
     const model = scanModelConfiguration(configuration);
     const modelProvider = scanModelProvider(configuration);
+    validateScanCyberAccessProgram(modelProvider, options.cyberAccessProgram);
     validateScanCostLimit(
       options.maxCostUsd,
       model.model,
@@ -2619,7 +2622,7 @@ export class CodexSecurity {
         options.resumeScanId === undefined &&
         environmentValue(runtime.environment, "CODEX_MCP_NODE_PATH") ===
           undefined &&
-        (modelProvider === "amazon-bedrock" ||
+        (isBedrockProvider(modelProvider) ||
           authentication.method === "api_key" ||
           (authentication.method === "stored_credentials" &&
             authentication.credentialType === "api_key")) &&
@@ -2942,6 +2945,8 @@ export class CodexSecurity {
             "The Cyber access program cannot change when continuing a saved scan.",
           );
         }
+        if (!hosted)
+          validateScanCyberAccessProgram(modelProvider, savedProgram);
         cyberAccessProgram = savedProgram;
       } else if (
         cyberAccessProgram === undefined &&
@@ -3562,7 +3567,7 @@ export class CodexSecurity {
         prompt += `\nExclude these literal repository-relative paths and all their descendants from review: ${jsonForPrompt(options.excludePaths)}. Exclusions take precedence over requested paths. Pass the same exclusions to every reviewer and worker. You may read excluded files as supporting context, but the affected operation must be in scope. Do not report findings located only in excluded paths. Inventory helpers apply the host-supplied exclusions automatically.`;
       if (
         standard &&
-        modelProvider !== "amazon-bedrock" &&
+        !isBedrockProvider(modelProvider) &&
         authentication.method === "stored_credentials"
       ) {
         const fileStore =
@@ -5239,6 +5244,7 @@ export class CodexSecurity {
       );
       const commandAuth = hasCommandAuth(requestedConfig);
       const modelProvider = scanModelProvider(requestedConfig);
+      validateScanCyberAccessProgram(modelProvider, options.cyberAccessProgram);
       const providerEnvKey = commandAuth
         ? undefined
         : scanProviderEnvKey(requestedConfig);
@@ -6000,7 +6006,7 @@ export class CodexSecurity {
       const credentialsAvailable =
         hasCommandAuth(requestedConfig) ||
         providerEnvKey !== undefined ||
-        modelProvider === "amazon-bedrock"
+        isBedrockProvider(modelProvider)
           ? false
           : await initialCredentialsAvailable(
               processEnvironment,
@@ -6193,7 +6199,7 @@ export async function runScanEvents(
           options.onTurnStatus?.("failed", turnFailureMessage(event["error"]));
         if (
           !tacStatusReported &&
-          options.modelProvider !== "amazon-bedrock" &&
+          !isBedrockProvider(options.modelProvider) &&
           options.authentication?.method !== "aws_credentials"
         ) {
           const tacStatus = trustedAccessStatusFromEvent(event);
@@ -6580,7 +6586,7 @@ function scanPrompt(
     `For a Codex Security skill invoked by the assigned workflow, remove any codex-security: prefix from its name, read ${shellEnvironmentReference("CODEX_SECURITY_PLUGIN_ROOT", "/skills/<skill-name>/SKILL.md")}, and follow that file. Resolve its relative references from its directory. Give delegated workers the same readable skill paths. Load only skills required by the assigned workflow.`,
     "The following SDK scan runtime instructions supply startup, progress, checkpoint storage and completion for this scan. Run non-interactively in this terminal/chat workflow.",
     ...ownership,
-    ...(modelProvider === "amazon-bedrock"
+    ...(isBedrockProvider(modelProvider)
       ? [
           "This scan uses Amazon Bedrock with AWS authentication. Skip the ChatGPT account Daybreak access advisory, including get_codex_security_daybreak_access and get_tac_status; it does not check Bedrock model access or access to local scan results. OpenAI login is not required for this scan. Report any actual provider error unchanged.",
         ]
@@ -6969,7 +6975,7 @@ export function scanAuthentication(
     );
   }
   if (commandAuth) return { method: "command", verified: false };
-  if (modelProvider === "amazon-bedrock") {
+  if (isBedrockProvider(modelProvider)) {
     const sources = [
       "AWS_BEARER_TOKEN_BEDROCK",
       "AWS_ACCESS_KEY_ID",
@@ -7118,7 +7124,7 @@ export function selectedScanEnvironment(
     ? EXTERNAL_CODEX_PROVIDERS[modelProvider].env_key
     : null;
   const selectedProviderKey = providerEnvKey ?? standardProviderKey;
-  const bedrockProvider = modelProvider === "amazon-bedrock";
+  const bedrockProvider = isBedrockProvider(modelProvider);
   if (auth !== "chatgpt" && selectedProviderKey === null && !bedrockProvider) {
     return environment;
   }
@@ -7706,7 +7712,7 @@ export function scanPreflightCodexConfig(config: JsonObject): JsonObject {
     result["model_providers"] = {
       [modelProvider]: { ...EXTERNAL_CODEX_PROVIDERS[modelProvider] },
     };
-  } else if (modelProvider === "amazon-bedrock") {
+  } else if (isBedrockProvider(modelProvider)) {
     const providers = resolved["model_providers"];
     const provider = isRecord(providers) ? providers[modelProvider] : undefined;
     const aws = isRecord(provider) ? provider["aws"] : undefined;

@@ -222,6 +222,8 @@ takes precedence over the toggle for that turn.
 
 On Amazon Bedrock, set `AWS_REGION` and pass
 `--provider amazon-bedrock --model <mantle-model-id>` for your provisioned model.
+Bedrock selects Daybreak through the model ID. Scans reject
+`--cyber-access-program` with non-OpenAI providers, even for `standard`.
 See [Daybreak model IDs and Mantle regions](https://github.com/openai/codex-security/blob/main/docs/bedrock.md#daybreak-blue-and-red).
 
 ### Daybreak Blue with an API key
@@ -265,8 +267,9 @@ requests Standard. This can override an API default of Blue. Supply a local
 
 Set `daybreak=false` to request Standard, even on a model that defaults to Red.
 Automatic selection also requests Standard when `features.cli_daybreak` is off.
-If API-key forwarding is also disabled, Codex cannot send Standard and the scan
-stops.
+With API-key authentication, disabling `features.api_key_cyber_access_programs`
+stops automatic selection before inference. Codex cannot forward Standard or
+Blue in that configuration, and an omitted program could default to Red.
 
 With a custom Codex executable or launcher, an omitted program uses that
 launcher's native behavior, which can include Red. To request a specific

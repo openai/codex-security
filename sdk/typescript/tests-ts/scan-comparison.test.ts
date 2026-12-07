@@ -979,6 +979,53 @@ describe("semantic scan comparison", () => {
     },
   );
 
+  test.each(["amazon-bedrock", "amazon-bedrock-runtime"])(
+    "planning with %s keeps AWS credentials and skips OpenAI login and discovery",
+    async (provider) => {
+      const home = await temporaryDirectory();
+      const repo = await temporaryDirectory();
+      await writeFile(join(repo, "source.ts"), "export {};\n");
+      await mkdir(join(home, "state", "codex-home"), {
+        recursive: true,
+        mode: 0o700,
+      });
+      const options = comparisonOptions(
+        home,
+        { model_provider: provider, model: "openai.gpt-daybreak-blue-6-sol" },
+        { AWS_PROFILE: "synthetic" },
+      );
+      const env = await comparisonEnvironment(
+        options.environment,
+        async () => fail("Unexpected login probe"),
+        undefined,
+        undefined,
+        options.config.codexOverrides,
+      );
+      expect(env["AWS_PROFILE"]).toBe("synthetic");
+      expect(env["CODEX_HOME"]).toBe(home);
+      const discover = spyOn(cyberAccess, "resolveScanCyberAccessProgram");
+      const model = captureModel(home, {
+        components: [{ name: "Source", paths: ["source.ts"] }],
+      });
+      await planComponents(repo, {
+        ...options,
+        environment: {
+          ...options.environment,
+          OPENAI_API_KEY: "competing",
+          CODEX_API_KEY: "competing",
+        },
+      });
+      const turn = await model.turn();
+      expect(turn.env).not.toHaveProperty("OPENAI_API_KEY");
+      expect(turn.env).not.toHaveProperty("CODEX_API_KEY");
+      expect(turn.args).not.toContain("--cyber-access-program");
+      expect(discover).not.toHaveBeenCalled();
+      await expect(
+        planComponents(repo, { ...options, cyberAccessProgram: "standard" }),
+      ).rejects.toThrow("provisioned model ID");
+    },
+  );
+
   test("keeps active scan credentials and API keys ahead of the managed login", async () => {
     const state = await temporaryDirectory();
     await mkdir(join(state, "codex-home"), { mode: 0o700 });

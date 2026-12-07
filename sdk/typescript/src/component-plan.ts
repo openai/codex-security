@@ -37,7 +37,7 @@ export interface ComponentPlan {
 
 export interface ComponentPlanningOptions extends Pick<
   ReadOnlyCodexOptions,
-  "config" | "environment" | "signal"
+  "config" | "environment" | "onWarning" | "signal"
 > {
   /** @internal Calling surface, inherited from the component scan. */
   surface?: CodexSecuritySurface;

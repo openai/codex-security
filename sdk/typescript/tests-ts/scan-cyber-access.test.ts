@@ -135,7 +135,10 @@ test("bundled scans use available model programs even with remote discovery disa
 
 test("the API-key forwarding gate is scoped to the selected credentials", async () => {
   const disabled = { "features.api_key_cyber_access_programs": false };
-  expect(await select("gpt-test", disabled)).toBeUndefined();
+  for (const model of ["gpt-test", "red"])
+    await expect(select(model, disabled)).rejects.toThrow(
+      "features.api_key_cyber_access_programs",
+    );
   expect(await select("gpt-test", disabled, stored)).toBe("daybreak_blue");
   expect(
     await select("gpt-test", {

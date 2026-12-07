@@ -824,6 +824,41 @@ describe("CodexSecurity orchestration", () => {
     }
   });
 
+  test.each(["amazon-bedrock", "amazon-bedrock-runtime"])(
+    "%s uses AWS credentials and rejects a Cyber program that cannot override the model ID",
+    async (provider) => {
+      const { repository } = await repositoryDirectories();
+      const model =
+        provider === "amazon-bedrock"
+          ? "openai.gpt-6-cyber"
+          : "us.openai.gpt-6-cyber";
+      const fixture = localClient(
+        {
+          codexOverrides: {
+            profile: "selected",
+            model_provider: "openai",
+            profiles: { selected: { model_provider: provider, model } },
+          },
+        },
+        { AWS_PROFILE: "synthetic", OPENAI_API_KEY: "competing" },
+      );
+      await using client = fixture.client;
+      await expect(client.preflight(repository)).resolves.toMatchObject({
+        model,
+        modelProvider: provider,
+        authentication: { method: "aws_credentials", source: "AWS_PROFILE" },
+      });
+      const options = { cyberAccessProgram: "standard" } as const;
+      await expect(client.preflight(repository, options)).rejects.toThrow(
+        "provisioned model ID",
+      );
+      await expect(client.run(repository, options)).rejects.toThrow(
+        "provisioned model ID",
+      );
+      expect(fixture.prepareRuntime).not.toHaveBeenCalled();
+    },
+  );
+
   test("uses the selected Bedrock profile for authentication and cost limits", async () => {
     const { root, repository, codexHome, scanDir } = await scanDirectories();
     const createCodex = mock(completedCodex(root));

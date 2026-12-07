@@ -150,6 +150,26 @@ export function scanModelProvider(config: Readonly<JsonObject>): unknown {
   return selectedProfile?.["model_provider"] ?? config["model_provider"];
 }
 
+/** @internal Mantle and Runtime both authenticate with AWS and select Daybreak by model ID. */
+export function isBedrockProvider(
+  provider: unknown,
+): provider is "amazon-bedrock" | "amazon-bedrock-runtime" {
+  return provider === "amazon-bedrock" || provider === "amazon-bedrock-runtime";
+}
+
+/** @internal */
+export function validateScanCyberAccessProgram(
+  provider: unknown,
+  program: CyberAccessProgram | undefined,
+) {
+  if (program === undefined || (provider ?? "openai") === "openai") return;
+  throw new ConfigurationError(
+    isBedrockProvider(provider)
+      ? "Amazon Bedrock selects Cyber access through the provisioned model ID. Remove --cyber-access-program and choose the appropriate Bedrock model."
+      : "Cyber access programs require the OpenAI model provider.",
+  );
+}
+
 function bedrockPricingRegion(
   provider: JsonValue | undefined,
   environment: Readonly<Record<string, string | undefined>>,
@@ -186,7 +206,7 @@ export function scanPricingContext(
     : config;
   const providers = resolved["model_providers"];
   const provider = isObject(providers) ? providers[selected] : undefined;
-  if (selected === "amazon-bedrock" || selected === "amazon-bedrock-runtime") {
+  if (isBedrockProvider(selected)) {
     return {
       provider: "amazon-bedrock",
       region: bedrockPricingRegion(provider, environment),
@@ -229,7 +249,8 @@ export function scanProviderEnvKey(
   const selected = scanModelProvider(config);
   if (
     typeof selected !== "string" ||
-    ["openai", "ollama", "lmstudio", "amazon-bedrock"].includes(selected)
+    isBedrockProvider(selected) ||
+    ["openai", "ollama", "lmstudio"].includes(selected)
   )
     return undefined;
   const providers = resolveCodexProfile(config)["model_providers"];
@@ -542,7 +563,7 @@ export async function mergedCodexConfig(
   normalizeCyberSettings(nativeProfile);
   const effectiveOverrides = deepMerge(nativeProfile, overrides);
   validateNativeMultiAgentV2Overrides(effectiveOverrides);
-  if (scanModelProvider(effectiveOverrides) === "amazon-bedrock") {
+  if (isBedrockProvider(scanModelProvider(effectiveOverrides))) {
     // Bedrock models can reject reasoning.summary before the scan starts.
     defaults["model_reasoning_summary"] = "none";
   }

@@ -217,13 +217,10 @@ async function readWorkspaceCatalog(
       !policy["allowedLoginMethods"].includes("api")
     )
       return undefined;
-    if (enabled("api_key_cyber_access_programs") !== true) {
-      if (disabled)
-        throw new ConfigurationError(
-          "Cannot request Standard with API-key Cyber access program forwarding disabled.",
-        );
-      return undefined;
-    }
+    if (enabled("api_key_cyber_access_programs") !== true)
+      throw new ConfigurationError(
+        "Cannot request Standard or Daybreak Blue with API-key Cyber access program forwarding disabled. Enable features.api_key_cyber_access_programs to avoid an implicit server default.",
+      );
   } else if (accountType !== "chatgpt") return undefined;
 
   if (disabled) return "standard" as const;

@@ -31,7 +31,9 @@ import {
   DEFAULT_CODEX_CONFIG,
   deepMerge,
   hasCommandAuth,
+  isBedrockProvider,
   isExternalModelProvider,
+  validateScanCyberAccessProgram,
   scanProviderEnvKey,
   mergedCodexConfig,
   readCodexFileProfile,
@@ -209,6 +211,7 @@ export interface ReadOnlyCodexOptions {
   model?: string;
   /** Passed through to Codex; support depends on the runtime, model, and provider. */
   reasoningEffort?: string;
+  onWarning?: (message: string) => void;
   signal?: AbortSignal;
   workingDirectory?: string;
 }
@@ -643,10 +646,11 @@ export async function withReadOnlyCodex<T>(
   delete sdkConfig["responses_api_metadata"];
   delete sdkConfig["default_permissions"];
   const providerSettings = commandAuth ? providerConfig : (config ?? {});
+  const modelProvider = scanModelProvider(providerConfig);
+  validateScanCyberAccessProgram(modelProvider, options.cyberAccessProgram);
   const effectiveFeatures = resolveCodexProfile(
     scanCyberAccessConfig(providerConfig, options.cyberAccessProgram),
   )["features"] as JsonObject | undefined;
-  const modelProvider = scanModelProvider(providerConfig);
   const nativeKey =
     !commandAuth && !isExternalModelProvider(modelProvider)
       ? scanProviderEnvKey(providerConfig)
@@ -761,6 +765,7 @@ export async function withReadOnlyCodex<T>(
     let cyberAccessProgram = options.cyberAccessProgram;
     if (
       cyberAccessProgram === undefined &&
+      (modelProvider ?? "openai") === "openai" &&
       componentRepository !== undefined &&
       model !== undefined
     ) {
@@ -781,6 +786,7 @@ export async function withReadOnlyCodex<T>(
         model,
         nativeProfile: profile !== undefined,
         signal: options.signal ?? new AbortController().signal,
+        onWarning: options.onWarning,
       });
     }
     const codex =
@@ -1293,6 +1299,7 @@ export async function comparisonEnvironment(
   }
   const provider = scanModelProvider(effectiveConfig) ?? "openai";
   if (
+    isBedrockProvider(provider) ||
     nativeKey !== undefined ||
     (auth === "api-key" && provider === "openai")
   ) {

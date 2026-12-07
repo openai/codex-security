@@ -1740,6 +1740,29 @@ test.each(["auto", "chatgpt"] as const)(
   },
 );
 
+test("headless component scans report planning, scan, and matching warnings", async () => {
+  const paths = await fixture();
+  const result = await cli(paths, ["--auto", "--headless"], {
+    planComponents: async (_repository, options) => {
+      options?.onWarning?.("planning uses Standard");
+      return { components: pair };
+    },
+    createSecurity: client(async (repository, options) => {
+      options.onWarning?.("scan uses Standard");
+      return completed(repository, options);
+    }),
+    matchFindings: async (_input, options) => {
+      options?.onWarning?.("matching uses Standard");
+      return noMatches;
+    },
+  });
+  expect(result.code).toBe(0);
+  expect(result.stderr).toContain("warning: planning uses Standard");
+  expect(result.stderr).toContain("API | warning: scan uses Standard");
+  expect(result.stderr).toContain("Web | warning: scan uses Standard");
+  expect(result.stderr).toContain("warning: matching uses Standard");
+});
+
 test.each([
   ["fireworks", "chatgpt", "inline"],
   ["openrouter", "api-key", "codex_home"],
