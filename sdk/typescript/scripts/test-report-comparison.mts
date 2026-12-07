@@ -36,7 +36,11 @@ function seconds(value: string): number {
   return Number(number.replace(/inf(?:inity)?/iu, "Infinity"));
 }
 
-function readReport(path: string, output: Output) {
+function collectReport(
+  path: string,
+  cases: Map<string, number>,
+  output: Output,
+) {
   const parser = new SaxesParser({ xmlns: true, fileName: path });
   let root: SaxesTagNS | undefined;
   const stack: Array<TestRecord | undefined> = [];
@@ -65,7 +69,7 @@ function readReport(path: string, output: Output) {
   );
   parser.write(content).close();
 
-  const cases = new Map<string, number>();
+  if (!records.length) throw new Error(`${path}: no test cases`);
   for (const { attributes, status } of records) {
     const identity: TestIdentity = [
       (attributes["file"]?.value ?? "")
@@ -82,7 +86,6 @@ function readReport(path: string, output: Output) {
     const key = JSON.stringify([...identity, status, assertions]);
     cases.set(key, (cases.get(key) ?? 0) + 1);
   }
-  if (!cases.size) throw new Error(`${path}: no test cases`);
   if (
     integer(root!.attributes["tests"]?.value ?? String(records.length)) !==
     BigInt(records.length)
@@ -102,11 +105,7 @@ function readReport(path: string, output: Output) {
   output.log(
     `| ${basename(path)} | ${records.length} | ${skipped} | ${duration.toFixed(2)} |`,
   );
-  return {
-    cases,
-    duration,
-    failed,
-  };
+  return { duration, failed };
 }
 
 function readReports(paths: string[], group: string, output: Output) {
@@ -115,10 +114,8 @@ function readReports(paths: string[], group: string, output: Output) {
   const durations: number[] = [];
   let failed = false;
   for (const path of paths) {
-    const report = readReport(path, output);
+    const report = collectReport(path, cases, output);
     failed ||= report.failed;
-    for (const [identity, count] of report.cases)
-      cases.set(identity, (cases.get(identity) ?? 0) + count);
     durations.push(report.duration);
   }
   return { cases, durations, failed };

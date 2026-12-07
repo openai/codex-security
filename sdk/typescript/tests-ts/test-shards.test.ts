@@ -55,27 +55,36 @@ async function runner(timings: TestTimings = {}) {
   return { root, file, run };
 }
 
-test("balances by platform, estimating new files from discovered timings", () => {
-  const files = ["new", "c", "b", "a"];
+test("balances by platform, estimating unknown files from the remaining history", () => {
+  const files = ["d", "b", "a", "c", "new"];
   const timings = {
-    a: { linux: 100, win32: 60 },
-    b: { linux: 60, win32: 100 },
-    c: { linux: 40, win32: 40 },
-    deleted: { linux: 1000 },
+    a: { linux: 10, win32: 1, darwin: 0.4 },
+    b: { linux: 8, win32: 1, darwin: 0.1 },
+    c: { linux: 1, win32: 10, darwin: 0.4 },
+    d: { linux: 1, win32: 8, darwin: 0.3 },
+    deleted: { linux: 1000, win32: 1000 },
   };
-  // "new" falls between 60 and 100. With no history, names break the ties.
+  // The new file takes 5 seconds in the estimate, so it can share the
+  // 8-second file's shard, leaving both small files with the 10-second file.
   expect(partitionTests(files, 2, timings, "linux")).toEqual([
-    ["a", "c"],
+    ["a", "c", "d"],
     ["b", "new"],
   ]);
   expect(partitionTests(files, 2, timings, "win32")).toEqual([
-    ["b", "c"],
-    ["a", "new"],
+    ["a", "b", "c"],
+    ["d", "new"],
   ]);
+  // Summing in discovery order can make the mean slightly greater than d's
+  // duration. Every job must break the tie with the new file the same way.
   expect(partitionTests(files, 2, timings, "darwin")).toEqual([
-    ["a", "c"],
-    ["b", "new"],
+    ["a", "b", "d"],
+    ["c", "new"],
   ]);
+  expect(partitionTests(files, 2, {}, "darwin")).toEqual([
+    ["a", "c", "new"],
+    ["b", "d"],
+  ]);
+  expect(files).toEqual(["d", "b", "a", "c", "new"]);
 });
 
 test("executes discovered files once across shards and records the selected timeout in JUnit", async () => {

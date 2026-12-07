@@ -9,7 +9,9 @@ export function partitionTests(
   timings: TestTimings,
   platform: NodeJS.Platform,
 ): string[][] {
-  const known = files.flatMap((file) => {
+  // Stable input order for both floating-point sums and equal durations.
+  const ordered = [...files].sort();
+  const known = ordered.flatMap((file) => {
     const seconds = timings[file]?.[platform];
     return seconds === undefined ? [] : [seconds];
   });
@@ -21,9 +23,8 @@ export function partitionTests(
     files: [] as string[],
     seconds: 0,
   }));
-  for (const file of [...files]
-    .sort()
-    .sort((left, right) => duration(right) - duration(left))) {
+  ordered.sort((left, right) => duration(right) - duration(left));
+  for (const file of ordered) {
     const shard = shards.reduce((least, candidate) =>
       candidate.seconds < least.seconds ? candidate : least,
     );
