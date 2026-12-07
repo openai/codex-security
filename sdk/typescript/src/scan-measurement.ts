@@ -1,7 +1,7 @@
 import type { ScanUsageMeasurement } from "./cost.js";
 import {
   estimateScanCost,
-  tokenUsage,
+  parseTokenUsage,
   type ScanPricingContext,
   TokenUsageSum,
 } from "./cost-model.js";
@@ -11,9 +11,11 @@ export function measurementFromUsage(
   model: string,
   pricingContext?: ScanPricingContext,
 ): ScanUsageMeasurement {
-  const usage = tokenUsage(value);
+  const parsed = parseTokenUsage(value);
+  const usage = parsed === "overflow" ? null : parsed;
   return {
     usage,
+    ...(parsed === "overflow" && { warnings: ["token_usage_overflow"] }),
     cost: estimateScanCost(model, usage, pricingContext),
     coverage: usage === null ? "unavailable" : "complete",
     observedAt: new Date().toISOString(),

@@ -203,6 +203,26 @@ export function parseTokenCounters(
   };
 }
 
+function combineTokenCounters(
+  left: TokenCounters,
+  right: TokenCounters,
+  combine: (a: number, b: number) => number,
+) {
+  const result = { ...left };
+  for (const key of [
+    "input_tokens",
+    "cached_input_tokens",
+    "cache_write_input_tokens",
+    "output_tokens",
+    "reasoning_output_tokens",
+  ] as const) {
+    result[key] = combine(left[key], right[key]);
+  }
+  if (right.cache_write_input_tokens_reported === false)
+    result.cache_write_input_tokens_reported = false;
+  return result;
+}
+
 /** A sum of disjoint receipts cannot become exact again after overflow. */
 export class TokenUsageSum {
   #total: ScanTokenUsage | "overflow" | null = null;
@@ -221,6 +241,10 @@ export class TokenUsageSum {
     return null;
   }
 
+  readDifference(usage: TokenCounters, baseline: TokenCounters) {
+    return this.read(combineTokenCounters(usage, baseline, (a, b) => a - b));
+  }
+
   add(value: unknown) {
     const previous = this.#total;
     if (previous === "overflow") return null;
@@ -237,18 +261,7 @@ export class TokenUsageSum {
       return null;
     }
     this.#total = {
-      input_tokens: previous.input_tokens + next.input_tokens,
-      cached_input_tokens:
-        previous.cached_input_tokens + next.cached_input_tokens,
-      cache_write_input_tokens:
-        previous.cache_write_input_tokens + next.cache_write_input_tokens,
-      ...(previous.cache_write_input_tokens_reported === false ||
-      next.cache_write_input_tokens_reported === false
-        ? { cache_write_input_tokens_reported: false }
-        : {}),
-      output_tokens: previous.output_tokens + next.output_tokens,
-      reasoning_output_tokens:
-        previous.reasoning_output_tokens + next.reasoning_output_tokens,
+      ...combineTokenCounters(previous, next, (a, b) => a + b),
       total_tokens: total,
     };
     return this.#total;

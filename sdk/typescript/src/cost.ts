@@ -4017,20 +4017,7 @@ function readLegacyUsage(session: SessionUsage, snapshot: unknown) {
     return null;
   }
   // The parent's counters can have an unsafe sum while each child delta is exact.
-  const child = session.responses.read({
-    input_tokens: usage.input_tokens - inherited.input_tokens,
-    cached_input_tokens:
-      usage.cached_input_tokens - inherited.cached_input_tokens,
-    cache_write_input_tokens:
-      usage.cache_write_input_tokens - inherited.cache_write_input_tokens,
-    ...(usage.cache_write_input_tokens_reported === false ||
-    inherited.cache_write_input_tokens_reported === false
-      ? { cache_write_input_tokens_reported: false }
-      : {}),
-    output_tokens: usage.output_tokens - inherited.output_tokens,
-    reasoning_output_tokens:
-      usage.reasoning_output_tokens - inherited.reasoning_output_tokens,
-  });
+  const child = session.responses.readDifference(usage, inherited);
   if (
     child === null &&
     (!Number.isSafeInteger(inherited.input_tokens + inherited.output_tokens) ||

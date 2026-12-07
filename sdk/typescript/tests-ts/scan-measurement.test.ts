@@ -45,13 +45,18 @@ test("disjoint stage measurements retain the union of known coverage scopes", ()
   ).not.toHaveProperty("coverageScope");
 });
 
-test("an unsafe stage sum remains unavailable after another stage", () => {
+test("reports overflow in individual stage receipts and their sum", () => {
+  const model = "synthetic-unpriced-model";
+  const unsafe = { input_tokens: Number.MAX_SAFE_INTEGER, output_tokens: 2 };
+  expect(measurementFromUsage(unsafe, model).warnings).toEqual([
+    "token_usage_overflow",
+  ]);
   const stages = [
     { input_tokens: Number.MAX_SAFE_INTEGER, output_tokens: 0 },
     { input_tokens: 0, output_tokens: 2 },
     { input_tokens: 0, output_tokens: 1 },
-  ].map((value) => measurementFromUsage(value, "synthetic-unpriced-model"));
-  const combined = combineMeasurements(stages, "synthetic-unpriced-model");
+  ].map((value) => measurementFromUsage(value, model));
+  const combined = combineMeasurements(stages, model);
   expect(combined).toMatchObject({
     usage: null,
     cost: null,
