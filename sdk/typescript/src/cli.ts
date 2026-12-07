@@ -163,7 +163,6 @@ import {
 } from "./continuum-collector.js";
 import { validateInspectorProjectMapping } from "./inspector-findings.js";
 import {
-  listLocalExternalImports,
   listLocalFindingPublications,
   readLocalImportHistory,
   selectLocalExternalFindings,
@@ -816,7 +815,13 @@ function renderImportedFindings(
   const lines = [
     `${formatItemCount(findings.length, "imported finding")} in ${diagnosticValue(repository)}`,
   ];
-  for (const { provider, sourceKey, sourceFindingId, evidence } of findings) {
+  for (const {
+    id,
+    provider,
+    sourceKey,
+    sourceFindingId,
+    evidence,
+  } of findings) {
     lines.push("", `[${evidence.severity}] ${diagnosticValue(evidence.title)}`);
     if (evidence.title === evidence.details?.rule?.id) {
       const message = evidence.description?.trim().split(/[\r\n]/u, 1)[0];
@@ -829,7 +834,8 @@ function renderImportedFindings(
     if (scanner && scanner.toLowerCase() !== provider.toLowerCase())
       lines.push(`  Scanner: ${diagnosticValue(scanner)}`);
     lines.push(
-      `  Source: ${diagnosticValue(provider)} (${diagnosticValue(sourceKey)})  Finding ID: ${diagnosticValue(sourceFindingId)}`,
+      `  Local ID: ${diagnosticValue(id)}`,
+      `  Source: ${diagnosticValue(provider)} (${diagnosticValue(sourceKey)})  Vendor ID: ${diagnosticValue(sourceFindingId)}`,
     );
 
     const pkg = evidence.packages?.[0];
@@ -3008,7 +3014,7 @@ export async function main(
     });
   };
   const findingFeedback = Cli.create("findings", {
-    description: "Review saved findings (default: list).",
+    description: "Import, review, or upload findings (default: list).",
   }).command("false-positive", {
     usage: [{ suffix: "OCCURRENCE_ID --reason TEXT" }],
     description: "Mark a finding as a false positive for future scans.",
@@ -3171,7 +3177,7 @@ export async function main(
   findingFeedback.command("export", {
     description:
       "Write local scanner evidence to stdout as JSON, including saved vendor data.",
-    hint: "Use --import-id for one batch. Use the top-level export command for a completed scan.",
+    hint: "Use --import-id for one batch. To upload it, run findings upload --import-id ID. The archive is not a scanner report.",
     args: z.object({ repository: historyRepository }),
     options: z.object({
       importId: optionalValue("--import-id").describe(
@@ -3202,18 +3208,10 @@ export async function main(
     description: "List open scan findings and unassessed scanner evidence.",
     examples: [{ args: { repository: "." } }],
     hint: "Use findings show ID to inspect a record. Use findings false-positive for a scan occurrence.",
-    args: z.object({
-      repository: z
-        .string()
-        .optional()
-        .describe("Repository to inspect (default: current directory)."),
-    }),
+    args: z.object({ repository: historyRepository }),
     output: z.record(z.string(), z.unknown()).optional(),
     async run({ args, format }) {
-      const requestedPath = resolveInputPath(
-        args.repository ?? ".",
-        dependencies.currentDirectory(),
-      );
+      const requestedPath = checkout(args.repository);
       const storedPath = await resolveParentTraversal(requestedPath).catch(
         () => undefined,
       );
@@ -3293,8 +3291,10 @@ export async function main(
         }),
       );
       if (useInteractiveHistory(format)) {
-        renderedOutput +=
-          "\n" +
+        renderedOutput =
+          (Array.isArray(scanned["findings"]) && scanned["findings"].length
+            ? renderedOutput + "\n"
+            : "") +
           [
             formatItemCount(importedFindings.length, "imported finding") +
               " · unassessed",
@@ -3308,59 +3308,18 @@ export async function main(
     },
   });
   findingFeedback.command("imported", {
-    description: "List imported vendor evidence for a local repository.",
-    examples: [{ args: { repository: "." } }],
-    hint: "Use findings imports to see saved batches and local Cloud receipts. --imports retains the original batch listing.",
-    args: z.object({
-      repository: z
-        .string()
-        .optional()
-        .describe("Local repository to inspect (default: current directory)."),
-    }),
-    options: z.object({
-      imports: optInFlag(
-        "List saved batches with their import IDs, newest first.",
-      ),
-    }),
+    description: "Read only the imported evidence for a local checkout.",
+    hint: "Use findings show ID for a single finding or findings imports for saved batches.",
+    args: z.object({ repository: historyRepository }),
     output: z.record(z.string(), z.unknown()).optional(),
-    async run({ args, options, format, error: incurError }) {
+    async run({ args, format, error: incurError }) {
       const controller = new AbortController();
       const removeSignals = listenForAbort(dependencies, controller);
       try {
-        const repository = resolveInputPath(
-          args.repository ?? ".",
-          dependencies.currentDirectory(),
-        );
         controller.signal.throwIfAborted();
-        if (options.imports) {
-          const imports = await listLocalExternalImports(
-            { repository },
-            {
-              environment: dependencies.environment,
-              signal: controller.signal,
-            },
-          );
-          if (useInteractiveHistory(format))
-            renderedOutput =
-              [
-                formatItemCount(imports.length, "saved import"),
-                ...imports.map(
-                  ({ importId, createdAt, provider, sourceKey, count }) =>
-                    diagnosticValue(
-                      `${importId}  ${createdAt}  ${provider} / ${sourceKey}  ${formatItemCount(count, "finding")}`,
-                    ),
-                ),
-              ].join("\n") + "\n";
-          return { imports };
-        }
-        const result = await (
-          dependencies.readLocalExternalFindings ?? readLocalExternalFindings
-        )(
-          { repository },
-          {
-            environment: dependencies.environment,
-            signal: controller.signal,
-          },
+        const result = await localEvidence(
+          { repository: checkout(args.repository) },
+          { ...evidenceEnvironment, signal: controller.signal },
         );
         if (useInteractiveHistory(format))
           renderedOutput = renderImportedFindings(
@@ -4486,50 +4445,28 @@ export async function main(
       });
     },
   });
-  // Each verb fixes its destination. Only the original spelling accepts --to.
-  for (const verb of ["import", "upload", "findings"] as const) {
-    const legacy = verb === "findings";
+  for (const verb of ["import", "upload"] as const) {
     const local = verb === "import";
-    const group: Cli.Cli = legacy ? publication : findingFeedback;
-    const destination = legacy ? { to: true as const } : {};
     const exampleRepository = local
       ? "."
       : "https://github.com/example/project";
-    group.command(verb, {
+    findingFeedback.command(verb, {
       description: local
-        ? "Save scanner evidence in the local workbench without contacting Cloud."
-        : legacy
-          ? "Use findings import for local reports or findings upload for Cloud."
-          : "Upload a scanner report or a saved import to Cloud.",
-      usage: [
-        {
-          args: { file: true as const },
-          options: {
-            ...destination,
-            ...(!local && { repository: true as const }),
-            provider: true as const,
-            sourceKey: true as const,
-          },
-          suffix: "[options]",
-        },
-        ...(!local
-          ? [
-              {
-                options: {
-                  importId: true as const,
-                  ...destination,
-                  repository: true as const,
-                },
-                suffix: "[options]",
-              },
-            ]
-          : []),
-      ],
+        ? "Save scanner evidence locally without contacting Cloud."
+        : "Upload a scanner report or a saved import to Cloud.",
+      usage: local
+        ? [{ suffix: "FILE --provider PROVIDER --source-key KEY [options]" }]
+        : [
+            {
+              suffix:
+                "FILE --provider PROVIDER --source-key KEY --repository REPO [options]",
+            },
+            { suffix: "--import-id ID --repository REPO [options]" },
+          ],
       examples: [
         {
           args: { file: "selected-wiz.json" },
           options: {
-            ...(legacy && { to: "cloud" as const }),
             repository: exampleRepository,
             provider: "wiz",
             sourceKey: "tenant/vulnerability-finding",
@@ -4541,7 +4478,6 @@ export async function main(
               {
                 options: {
                   importId: "IMPORT_ID",
-                  ...(legacy && { to: "cloud" as const }),
                   repository: exampleRepository,
                   dryRun: true,
                 },
@@ -4567,19 +4503,12 @@ export async function main(
       }),
       options: z
         .object({
-          ...(legacy && {
-            to: z
-              .enum(["cloud", "local"])
-              .describe("Import destination (required)."),
-          }),
           repository: local
             ? optionValue("--repository")
                 .default(".")
                 .describe("Local checkout path.")
             : optionValue("--repository").describe(
-                legacy
-                  ? "Local path for --to local or connected repository ID or URL for --to cloud."
-                  : "Connected Cloud repository ID or URL.",
+                "Connected Cloud repository ID or URL.",
               ),
           ...(!local && {
             importId: optionalValue("--import-id").describe(
@@ -4626,19 +4555,7 @@ export async function main(
           when: () => true,
         }),
       output: z.record(z.string(), z.unknown()).optional(),
-      async run({
-        args,
-        options: input,
-        format,
-        formatExplicit,
-        error: incurError,
-      }) {
-        const options = {
-          ...input,
-          importId:
-            typeof input.importId === "string" ? input.importId : undefined,
-          to: legacy ? input.to : local ? "local" : "cloud",
-        };
+      async run({ args, options, format, formatExplicit, error: incurError }) {
         return await withTerminalErrorsHandled(errorOutput, async () => {
           const writeDiagnostic = (message: string): void =>
             notify(() => errorOutput.write(message));
@@ -4681,7 +4598,6 @@ export async function main(
             const prompt =
               dependencies.externalPublicationPrompt ??
               createTerminalPrompt(errorOutput);
-            const local = options.to === "local";
             if (!prompt.isInteractive())
               throw new CodexSecurityError(
                 `${local ? "Local import" : "Publication"} needs confirmation. Run --dry-run, review the results, then use --yes to approve this input.`,
@@ -4692,9 +4608,7 @@ export async function main(
               count === 1 ? "this finding" : `these ${count} findings`;
             let action = local
               ? `Store ${findings} locally`
-              : legacy
-                ? `Publish ${findings}`
-                : `Upload ${findings} to Cloud`;
+              : `Upload ${findings} to Cloud`;
             const excluded = preview.excluded.length;
             if (excluded)
               action += ` and skip ${formatItemCount(excluded, "excluded record")}`;
@@ -4747,11 +4661,7 @@ export async function main(
             let prepared: PreparedExternalPublication;
             let reviewKey: string;
             let evidenceLabel: string;
-            if (importId !== undefined) {
-              if (options.to !== "cloud")
-                throw new CodexSecurityError(
-                  "--import-id requires --to cloud.",
-                );
+            if (typeof importId === "string") {
               if (
                 args.file !== undefined ||
                 options.provider !== undefined ||
@@ -4819,10 +4729,9 @@ export async function main(
                 inspectorProjectMap = new Map([[inspectorProjectArn, url]]);
               }
               const report = resolveInputPath(args.file, directory);
-              const repository =
-                options.to === "local"
-                  ? resolveInputPath(options.repository, directory)
-                  : options.repository;
+              const repository = local
+                ? resolveInputPath(options.repository, directory)
+                : options.repository;
               const publicationOptions = {
                 ...readerOptions,
                 provider: options.provider,
@@ -4830,7 +4739,7 @@ export async function main(
                 repository,
                 inspectorProjectMap,
               };
-              if (options.to === "local") {
+              if (local) {
                 const prepared = await (
                   dependencies.prepareLocalExternalImport ??
                   prepareLocalExternalImport
@@ -14472,9 +14381,9 @@ function suggestedOutputArgument(protectedRoot: string): string | undefined {
 
 function importedFindingsCommand(repository: string): string {
   if (diagnosticValue(repository) !== repository)
-    return "From the repository directory, run codex-security findings imported.";
+    return "From the repository directory, run codex-security findings list.";
   const path = quoteCliPath(repository);
-  return `Stored evidence${cliShellLabel(path)}: codex-security findings imported ${path}`;
+  return `Stored evidence${cliShellLabel(path)}: codex-security findings list ${path}`;
 }
 
 async function checkValidationTarget(
