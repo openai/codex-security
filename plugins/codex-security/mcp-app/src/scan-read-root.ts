@@ -12,7 +12,6 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { fsPath } from "./helpers/helper-files.js";
-import { trackingPortableRelativePath } from "./tracking-contract-compat.js";
 
 const linux = process.platform === "linux";
 const windows = process.platform === "win32";
@@ -134,6 +133,11 @@ export function openScanReadRoot(path: string, readable = false) {
   }
 
   return {
+    restorationIds() {
+      const { dev, ino } = verify();
+      // Node's bigint stats can represent unsigned inode numbers as negative.
+      return [dev, ino].map((id) => String(BigInt.asUintN(64, id)));
+    },
     // The caller validates the portable relative path before opening it.
     openFile(relativePath: string) {
       const parents = [verify()];
@@ -194,9 +198,6 @@ export function openScanReadRoot(path: string, readable = false) {
   };
 }
 
-// Node's bigint stats can represent unsigned inode numbers as negative.
-const unsignedId = (n: bigint) => String(BigInt.asUintN(64, n));
-
 export function scanRestorationIdentity(path: string) {
   if (
     (!linux && process.platform !== "darwin") ||
@@ -206,26 +207,7 @@ export function scanRestorationIdentity(path: string) {
     return null;
   const root = openScanReadRoot(path, true);
   try {
-    const { dev, ino } = root.verify();
-    return [path, unsignedId(dev), unsignedId(ino)];
-  } finally {
-    root.close();
-  }
-}
-
-export async function matchesSavedArtifact(
-  [path, dev, ino]: [string, string, string],
-  relativePath: string,
-  contents: Uint8Array,
-) {
-  if (!linux) return false;
-  const name = trackingPortableRelativePath(relativePath, "Saved artifact");
-  const root = openScanReadRoot(path, true);
-  try {
-    const current = root.verify();
-    if (unsignedId(current.dev) !== dev || unsignedId(current.ino) !== ino)
-      return false;
-    return await root.matches(name, contents);
+    return [path, ...root.restorationIds()];
   } finally {
     root.close();
   }

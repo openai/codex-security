@@ -1439,13 +1439,13 @@ export async function prepareScanArtifactRestorer(
 
   return {
     async restore(relativePath, contents) {
+      const matches = await contractHelper()
+        .then((helper) =>
+          helper.matchesSavedArtifact(identity, relativePath, contents),
+        )
+        .catch(() => false);
+      if (matches) return;
       try {
-        const matches = await contractHelper()
-          .then((helper) =>
-            helper.matchesSavedArtifact(identity, relativePath, contents),
-          )
-          .catch(() => false);
-        if (matches) return;
         await run([...identity, relativePath], contents);
       } catch (error) {
         throw new OutputDirectoryError(

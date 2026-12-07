@@ -654,6 +654,23 @@ export async function requireSealedScanFile(
   }
 }
 
+export async function matchesSavedArtifact(
+  [path, dev, ino]: [string, string, string],
+  relativePath: string,
+  contents: Uint8Array,
+) {
+  if (process.platform !== "linux") return false;
+  const name = trackingPortableRelativePath(relativePath, "Saved artifact");
+  const root = openScanReadRoot(path, true);
+  try {
+    const [currentDev, currentIno] = root.restorationIds();
+    if (currentDev !== dev || currentIno !== ino) return false;
+    return await root.matches(name, contents);
+  } finally {
+    root.close();
+  }
+}
+
 export async function readSealedScanFile(
   scanDirectory: string,
   relativePath: string,
