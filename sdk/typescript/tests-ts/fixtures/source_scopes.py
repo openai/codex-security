@@ -22,6 +22,24 @@ os.environ.pop("GIT_NO_REPLACE_OBJECTS", None)
 os.environ.pop("GIT_REPLACE_REF_BASE", None)
 
 sys.path.insert(0, sys.argv[1])
+
+if sys.argv[2] == "migrate":
+    from workbench_schema import MIGRATIONS, apply_migrations
+
+    path, timestamp, *limit = sys.argv[3:]
+    selected = MIGRATIONS
+    if limit:
+        through = int(limit[0])
+        selected = tuple(item for item in MIGRATIONS if item[0] <= through)
+    with closing(sqlite3.connect(path)) as connection:
+        connection.row_factory = sqlite3.Row
+        try:
+            apply_migrations(connection, selected, lambda: timestamp, lambda _: None)
+        except SystemExit as error:
+            print(error)
+        assert not connection.in_transaction
+    sys.exit(0)
+
 import workbench_source_excerpt as excerpts
 import workbench_source_scopes as scopes
 from workbench_target import clean_worktree_content_digest
@@ -831,94 +849,6 @@ def writer(repository: Path, kind: str) -> None:
         assert excerpt(row, repository, "selected.py", ["."]) == "1  selected file"
 
 
-def migration(_: Path) -> None:
-    """Check how source-scope migrations handle preexisting scans and conflicting migration records."""
-    from workbench_schema import MIGRATIONS, apply_migrations
-
-    timestamp = "2026-08-01T00:00:00Z"
-    historical = tuple(item for item in MIGRATIONS if item[0] < 43)
-    for conflict in (False, True):
-        connection = sqlite3.connect(":memory:")
-        connection.row_factory = sqlite3.Row
-
-        def apply(
-            migrations: tuple[tuple[int, str, str], ...], connection=connection
-        ) -> None:
-            apply_migrations(connection, migrations, lambda: timestamp, lambda _: None)
-
-        apply(historical)
-        connection.execute(
-            "INSERT INTO scans (id, workspace_id, target_path, target_revision, scope, mode, scan_dir, status, phase, started_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                "synthetic-scan",
-                "synthetic-workspace",
-                "synthetic-target",
-                "synthetic-revision",
-                ".",
-                "standard",
-                "synthetic-output",
-                "complete",
-                "reporting",
-                timestamp,
-                timestamp,
-                timestamp,
-            ),
-        )
-        if conflict:
-            connection.execute(
-                "INSERT INTO schema_migrations VALUES (43, ?, ?)",
-                ("unrelated migration", timestamp),
-            )
-        connection.commit()
-        before = [
-            tuple(row)
-            for row in connection.execute(
-                "SELECT * FROM schema_migrations ORDER BY version"
-            )
-        ]
-        try:
-            apply(MIGRATIONS)
-        except SystemExit as error:
-            assert conflict and "unsupported source-scope migration history" in str(
-                error
-            )
-            assert [
-                tuple(row)
-                for row in connection.execute(
-                    "SELECT * FROM schema_migrations ORDER BY version"
-                )
-            ] == before
-            assert "source_scopes_json" not in {
-                row["name"] for row in connection.execute("PRAGMA table_info(scans)")
-            }
-        else:
-            assert not conflict
-            assert (
-                connection.execute("SELECT source_scopes_json FROM scans").fetchone()[0]
-                is None
-            )
-            assert [
-                tuple(row)
-                for row in connection.execute(
-                    "SELECT * FROM schema_migrations WHERE version < 43 ORDER BY version"
-                )
-            ] == before
-            assert (
-                connection.execute(
-                    "SELECT name FROM schema_migrations WHERE version=50"
-                ).fetchone()[0]
-                == "persist authorized source excerpt scopes"
-            )
-            assert (
-                connection.execute(
-                    "SELECT name FROM schema_migrations WHERE version=43"
-                ).fetchone()[0]
-                == "preserve severity assessments per scan"
-            )
-            apply(MIGRATIONS)
-        connection.close()
-
-
 with tempfile.TemporaryDirectory(prefix="codex-security-source-scopes-") as temporary:
     repository = Path(temporary).resolve() / "repository"
     repository.mkdir()
@@ -941,5 +871,4 @@ with tempfile.TemporaryDirectory(prefix="codex-security-source-scopes-") as temp
             "descendant_aliases": descendant_aliases,
             "alias_evidence": alias_evidence,
             "worktrees": worktrees,
-            "migration": migration,
         }[scenario](repository)
