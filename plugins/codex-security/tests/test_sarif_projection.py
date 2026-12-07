@@ -8,6 +8,9 @@ import io
 import json
 import os
 import shutil
+import subprocess
+import sys
+import tempfile
 from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import TestCase
@@ -192,6 +195,234 @@ class SarifProjectionTest(TestCase):
         self.assertIn(f"Weaknesses: {', '.join(sorted(cwes))}.", rule["fullDescription"]["text"])
         self.assertIn(f"Weaknesses: {', '.join(cwes)}", run["results"][0]["message"]["text"])
         self.assertEqual(self.finding["taxonomy"]["cwe"], cwes)
+
+    @pytest.mark.cross_platform
+    def test_sarif_uses_the_root_location_then_lists_distinct_source_and_evidence_spans(self):
+        self.finding["locations"] = [
+            {
+                "path": "src/archive handlers/route.py",
+                "startLine": 10,
+                "role": "entrypoint/wrapper",
+            },
+            {"path": "./src//control.py", "startLine": 20, "role": "root_control"},
+            {"path": "./src/write.py", "startLine": 30, "role": "sink"},
+        ]
+        self.finding["codeEvidence"] = [
+            {
+                "id": "template",
+                "path": "src/template.html",
+                "startLine": 44,
+                "endLine": 45,
+                "code": "emit()",
+            },
+            {"id": "duplicate", "path": "src/write.py", "startLine": 30, "code": "write()"},
+            {
+                "id": "other-span",
+                "path": "src/write.py",
+                "startLine": 30,
+                "endLine": 31,
+                "code": "write()",
+            },
+            {"id": "source", "path": "src/source.py", "startLine": 12, "code": "read()"},
+        ]
+        self.finding["code_evidence"] = [
+            {"id": label, "path": path, "startLine": start, "endLine": end, "code": "legacy()"}
+            for label, path, start, end in (
+                ("legacy", "old.py", 37, 39),
+                ("no-end", "old.py", 40, None),
+                ("reversed", "old.py", 48, 47),
+                ("text-end", "old.py", 59, "60"),
+                ("zero", "invalid.py", 0, 1),
+                ("negative", "invalid.py", -1, 1),
+                ("boolean", "invalid.py", True, 1),
+                ("unsafe", "../outside.py", 81, 82),
+                ("source", "duplicate-id.py", 90, 91),
+            )
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "src").mkdir()
+            (root / "src/control.py").write_text("\n" * 19 + "root control\n")
+            sarif = FINALIZER.build_sarif(self.manifest, {"findings": [self.finding]}, root)
+        (run,) = sarif["runs"]
+        (result,) = run["results"]
+        self.assertNotIn("relatedLocations", result)
+        self.assertEqual(
+            result["partialFingerprints"]["primaryLocationLineHash"], "41499a4b14756ba2:1"
+        )
+        expected = [
+            ("./src//control.py", 20, 20, "root_control"),
+            ("src/archive%20handlers/route.py", 10, 10, "entrypoint/wrapper"),
+            ("./src/write.py", 30, 30, "sink"),
+            ("src/template.html", 44, 45, "evidence:template"),
+            ("src/write.py", 30, 31, "evidence:other-span"),
+            ("src/source.py", 12, 12, "evidence:source"),
+            ("old.py", 37, 39, "evidence:legacy"),
+            ("old.py", 40, 40, "evidence:no-end"),
+            ("old.py", 48, 48, "evidence:reversed"),
+            ("old.py", 59, 59, "evidence:text-end"),
+        ]
+        self.assertEqual(
+            result["locations"],
+            [
+                {
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": uri},
+                        "region": {"startLine": start, "endLine": end},
+                    },
+                    "message": {"text": role},
+                }
+                for uri, start, end, role in expected
+            ],
+        )
+
+    def test_sarif_only_emits_provenance_for_immutable_revision(self) -> None:
+        sarif = FINALIZER.build_sarif(self.manifest, {"findings": []})
+        self.assertNotIn("originalUriBaseIds", sarif["runs"][0])
+        self.assertNotIn("versionControlProvenance", sarif["runs"][0])
+
+        self.manifest["scan"]["target"]["kind"] = "git_revision"
+        sarif = FINALIZER.build_sarif(self.manifest, {"findings": []})
+        self.assertEqual(
+            sarif["runs"][0]["versionControlProvenance"],
+            [{"repositoryUri": "https://github.com/example/repo", "revisionId": "deadbeef"}],
+        )
+
+    def test_sarif_line_hash_streams_source(self) -> None:
+        class ShortReads(io.StringIO):
+            def read(self, size: int = -1) -> str:
+                if size <= 0:
+                    raise AssertionError("expected a bounded source read")
+                return super().read(min(size, 3))
+
+        with ShortReads("line 1\nline 2\n") as source:
+            self.assertEqual(FINALIZER._github_line_hashes(source, {1}), {1: "a4060029c94de37e:1"})
+
+        # Each repeated line fills a UTF-16 window. The first CRLF splits across reads.
+        with ShortReads(("😀" * 50 + "\r\n") * 2) as source:
+            self.assertEqual(
+                FINALIZER._github_line_hashes(source, {2, 3}),
+                {2: "e4a94f1d18cd866a:2", 3: "c129715d7a2bc9a3:1"},
+            )
+
+
+def projected_hashes(root, *sites):
+    manifest = json.loads((EXAMPLE_DIR / "scan-manifest.json").read_text())
+    example = json.loads((EXAMPLE_DIR / "findings.json").read_text())["findings"][0]
+    findings = [
+        {**example, "occurrenceId": f"occ_{i}", "locations": [{"path": path, "startLine": line}]}
+        for i, (path, line) in enumerate(sites)
+    ]
+    results = FINALIZER.build_sarif(manifest, {"findings": findings}, root)["runs"][0]["results"]
+    return [r["partialFingerprints"].get("primaryLocationLineHash") for r in results]
+
+
+def test_hashes_multiple_large_files_through_the_last_line(tmp_path):
+    padding = b" " * (5 * 1024 * 1024)
+    (tmp_path / "large").write_bytes(padding + b"\n" * 100000 + b"source\n")
+    (tmp_path / "bad-utf8").write_bytes(padding + b"invalid: \xff\n")
+    assert projected_hashes(tmp_path, ("large", 100001), ("bad-utf8", 1)) == [
+        "1a05dc69a29a528e:1",
+        "aa45e477e7c81a6b:1",
+    ]
+
+
+@pytest.mark.parametrize("replacement", ["missing-root", "root-link", "leaf-link"])
+def test_occurrence_hashes_follow_the_open_file_across_replacements(
+    tmp_path, monkeypatch, replacement
+):
+    root = tmp_path / "source"
+    moved = tmp_path / "moved"
+    other = tmp_path / "other"
+    root.mkdir()
+    other.mkdir()
+    (root / "file").write_text("line 1\nline 2\n")
+    (other / "file").write_text("replaced 1\nreplaced 2\n")
+    open_file = FINALIZER.open_scan_local_file_descriptor
+
+    def change_after_open(*args, **kwargs):
+        fd = open_file(*args, **kwargs)
+        if replacement == "leaf-link":
+            (root / "file").rename(moved)
+            (root / "file").symlink_to(other / "file")
+        elif not moved.exists():
+            root.rename(moved)
+            if replacement == "root-link":
+                root.symlink_to(other, target_is_directory=True)
+        return fd
+
+    monkeypatch.setattr(FINALIZER, "open_scan_local_file_descriptor", change_after_open)
+    assert projected_hashes(root, ("file", 1), ("./file", 2)) == [
+        "a4060029c94de37e:1",
+        "be45c2d33099e6f7:1",
+    ]
+    assert moved.exists()
+
+
+def test_source_created_after_failed_capture_is_not_adopted(tmp_path, monkeypatch):
+    root = tmp_path / "late"
+    resolve = Path.resolve
+
+    def create_on_miss(path, *args, **kwargs):
+        try:
+            return resolve(path, *args, **kwargs)
+        except FileNotFoundError:
+            if path == root:
+                root.mkdir()
+                (root / "file").write_text("source\n")
+            raise
+
+    monkeypatch.setattr(Path, "resolve", create_on_miss)
+    assert projected_hashes(root, ("file", 1)) == [None]
+    assert projected_hashes(root, ("file", 1)) == ["1a05dc69a29a528e:1"]
+
+
+def test_unreadable_source_does_not_hide_other_fingerprints(tmp_path, monkeypatch):
+    root = tmp_path / "source"
+    root.mkdir()
+    (root / "valid").write_text("source\n")
+    damaged = root / "damaged"
+    damaged.write_text("source\n")
+    (root / "alias").symlink_to(root / "valid")
+    read = FINALIZER._github_line_hashes
+
+    def read_unless_damaged(handle, *args):
+        if os.path.samestat(os.fstat(handle.fileno()), damaged.stat()):
+            raise OSError("simulated mid-read failure")
+        return read(handle, *args)
+
+    monkeypatch.setattr(FINALIZER, "_github_line_hashes", read_unless_damaged)
+    assert projected_hashes(root, ("damaged", 1), ("alias", 1), ("valid", 1)) == [
+        None,
+        None,
+        "1a05dc69a29a528e:1",
+    ]
+    assert FINALIZER._open_source_file(root, "valid\0suffix") is None
+    with pytest.raises(FINALIZER.ContractError, match="safe repository-relative"):
+        projected_hashes(root, ("valid\0suffix", 1))
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires FIFO support")
+def test_sarif_export_does_not_wait_for_a_fifo_writer(tmp_path):
+    (tmp_path / "src").mkdir()
+    os.mkfifo(tmp_path / "src/extract.py")
+    output = subprocess.run(
+        [
+            sys.executable,
+            FINALIZER.__file__,
+            "--scan-dir",
+            str(EXAMPLE_DIR),
+            "--sarif-only",
+            "--source-root",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        check=True,
+        timeout=10,
+    )
+    (result,) = json.loads(output.stdout)["runs"][0]["results"]
+    assert result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "src/extract.py"
+    assert "primaryLocationLineHash" not in result["partialFingerprints"]
 
 
 @pytest.fixture

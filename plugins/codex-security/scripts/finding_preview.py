@@ -237,35 +237,25 @@ def merged_bounded_code_evidence(value: dict[str, Any]) -> tuple[str | None, Any
             continue
         if item["id"] in bounded:
             continue
-        if len(bounded) >= FINDING_CODE_EVIDENCE_LIMIT:
-            return evidence_keys[0], list(bounded.values())
         evidence = dict(item)
-        for field in ("explanation", "label", "language", "path"):
+        for field in ("explanation", "label", "language", "path", "role"):
+            if field == "role" and evidence.get(field) is None:
+                continue
             if field in evidence and not isinstance(evidence[field], str):
                 evidence.pop(field)
-        if (
-            "role" in evidence
-            and evidence["role"] is not None
-            and not isinstance(evidence["role"], str)
-        ):
-            evidence.pop("role")
-        start_line = evidence.get("startLine")
-        if "startLine" in evidence and (
-            not isinstance(start_line, int) or isinstance(start_line, bool) or start_line < 1
-        ):
-            evidence.pop("startLine")
-        end_line = evidence.get("endLine")
-        if (
-            "endLine" in evidence
-            and end_line is not None
-            and (not isinstance(end_line, int) or isinstance(end_line, bool) or end_line < 1)
-        ):
-            evidence.pop("endLine")
+        for field in ("startLine", "endLine"):
+            line = evidence.get(field)
+            if field == "endLine" and line is None:
+                continue
+            if not isinstance(line, int) or isinstance(line, bool) or line < 1:
+                evidence.pop(field, None)
         evidence["code"] = bounded_json_text(
             evidence["code"],
             FINDING_CODE_EVIDENCE_SNIPPET_BYTES,
         )
         bounded[item["id"]] = evidence
+        if len(bounded) >= FINDING_CODE_EVIDENCE_LIMIT:
+            break
     return evidence_keys[0], list(bounded.values())
 
 
@@ -346,10 +336,12 @@ def bounded_json_value(
 
 def bounded_json_text(value: str, maximum_bytes: int) -> str:
     """Find the longest prefix that fits, counting quotes and JSON escapes. Default to empty."""
-    length = bisect_right(
-        range(min(len(value), maximum_bytes) + 1), maximum_bytes, key=lambda n: json_size(value[:n])
-    )
-    return value[: max(0, length - 1)]
+    # Quotes cost two bytes. Usually the remaining characters all fit in one probe.
+    prefix = value[: max(0, maximum_bytes - 2)]
+    if json_size(prefix) <= maximum_bytes:
+        return prefix
+    length = bisect_right(range(len(prefix)), maximum_bytes, key=lambda n: json_size(prefix[:n]))
+    return prefix[: max(0, length - 1)]
 
 
 if __name__ == "__main__":

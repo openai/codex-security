@@ -8,16 +8,18 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import main, mock, skipIf
 
 import pytest
-from finalize_sarif_cases import FINALIZER, FinalizerSarifCases
-from workbench_test_support import ScanFixtureTestCase, review_surface
+from workbench_test_support import ScanFixtureTestCase, load_script, review_surface
 
+FINALIZER = load_script("finalize_scan_contract")
 EXAMPLE_DIR = Path(__file__).resolve().parent.parent / "examples" / "legacy-completed-scan"
 CANONICAL_FILES = ("scan-manifest.json", "findings.json", "coverage.json")
 SOURCE_EVIDENCE = {
@@ -54,7 +56,7 @@ def test_restoration_compares_existing_bytes_with_bounded_memory(tmp_path):
     assert artifact.read_bytes() == payload
 
 
-class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
+class FinalizeScanContractTest(ScanFixtureTestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.scan_dir = Path(self.temp_dir.name).resolve() / "scan"
@@ -137,8 +139,8 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
                     FINALIZER.open_scan_local_file_descriptor(source_root, name, "artifact")
 
     def run_finalizer(
-        self, *args: str, cwd: Path | None = None
-    ) -> subprocess.CompletedProcess[str]:
+        self, *args: str, cwd: Path | None = None, text: bool = True
+    ) -> subprocess.CompletedProcess:
         return subprocess.run(
             [
                 sys.executable,
@@ -148,7 +150,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
                 *args,
             ],
             capture_output=True,
-            text=True,
+            text=text,
             check=False,
             cwd=cwd,
         )
@@ -188,13 +190,6 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
             "coverageMode": "repository",
         }
 
-    def sarif_finding(self, fingerprint: str, suffix: str = "example") -> dict:
-        finding = copy.deepcopy(self.finding)
-        finding["findingId"] = f"csf_{suffix}"
-        finding["occurrenceId"] = f"occ_{suffix}"
-        finding["fingerprints"] = {"primary": fingerprint}
-        return finding
-
     def write_line_hash_source(self) -> Path:
         source_root = self.scan_dir / "source"
         source_path = source_root / "src" / "extract.py"
@@ -203,11 +198,6 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
             "\n".join(f"line {index}" for index in range(1, 60)), encoding="utf-8"
         )
         return source_root
-
-    def sarif_result(self, finding: dict, source_root: Path) -> dict:
-        return FINALIZER.build_sarif(self.manifest, {"findings": [finding]}, source_root)["runs"][
-            0
-        ]["results"][0]
 
     def project_csv(self) -> csv.DictReader:
         finding = {**self.finding, "findingId": "csf_example", "occurrenceId": "occ_example"}
@@ -357,38 +347,49 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         after = {path.name: path.read_bytes() for path in self.scan_dir.iterdir() if path.is_file()}
         self.assertEqual(before, after)
 
-    def test_sealed_rerun_preserves_existing_document_bytes(self) -> None:
-        findings = self.seal_and_read_json("findings.json")
-        findings["findings"][0]["summary"] = "é" * 128
-        compact = (json.dumps(findings, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
-            "utf-8"
-        )
-        path = self.scan_dir / "findings.json"
-        path.write_bytes(compact)
-        manifest = self.read_json("scan-manifest.json")
-        for artifact in manifest["scan"]["artifacts"]:
-            if artifact["path"] == "findings.json":
-                artifact["sha256"] = hashlib.sha256(compact).hexdigest()
-                break
-        self.write_json("scan-manifest.json", manifest)
-        self.assertGreater(len(FINALIZER._json_bytes(findings)), len(compact))
-
-        _, accepted, _ = FINALIZER.finalize_scan(self.scan_dir)
-
-        self.assertEqual(accepted, findings)
-        self.assertEqual(path.read_bytes(), compact)
-
     @pytest.mark.cross_platform
-    def test_sealed_legacy_coverage_remains_readable_and_unchanged(self) -> None:
-        _, _, coverage = self.write_sealed_scan()
+    def test_rerun_regenerates_reports_and_source_hashes_from_the_original_sealed_bytes(self):
+        _, findings, coverage = self.write_sealed_scan()
+        (finding,) = findings["findings"]
+        finding["summary"] = "é" * 128
+        compact = (json.dumps(findings, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+        (self.scan_dir / "findings.json").write_bytes(compact)
         coverage["completeness"] = "partial"
         self.rewrite_sealed_artifact("coverage.json", coverage)
-        original = self.scan_file_bytes(*CANONICAL_FILES)
+        extra = "exports/extra.json"
+        self.write_json(extra, {})
+        manifest = self.read_json("scan-manifest.json")
+        records = manifest["scan"]["artifacts"]
+        next(a for a in records if a["path"] == "findings.json")["sha256"] = hashlib.sha256(
+            compact
+        ).hexdigest()
+        records.append(
+            {"path": extra, "sha256": self.sha256_file(extra), "mediaType": "application/json"}
+        )
+        self.write_json("scan-manifest.json", manifest)
+        seal = self.scan_file_bytes(*CANONICAL_FILES, extra)
+        (self.scan_dir / "report.md").write_text("# stale report\n")
+        (self.scan_dir / "exports/results.sarif").unlink()
 
-        _, _, retained = FINALIZER.finalize_scan(self.scan_dir)
-
+        source = self.write_line_hash_source()
+        result = self.run_finalizer("--source-root", str(source))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.scan_file_bytes(*seal), seal)
+        (row,) = self.read_json("exports/results.sarif")["runs"][0]["results"]
+        self.assertEqual(
+            row["partialFingerprints"]["primaryLocationLineHash"], "614150a715d5311d:1"
+        )
+        self.assertEqual(
+            row["partialFingerprints"]["codexSecurity/v1"], finding["fingerprints"]["primary"]
+        )
+        report = (self.scan_dir / "report.md").read_text(encoding="utf-8")
+        self.assertIn(finding["summary"], report)
+        self.assertNotIn("stale report", report)
+        self.assertFalse((self.scan_dir / "report.html").exists())
+        _, accepted, retained = FINALIZER.finalize_scan(self.scan_dir)
+        self.assertEqual(accepted, findings)
         self.assertEqual(retained["completeness"], "partial")
-        self.assertEqual(self.scan_file_bytes(*CANONICAL_FILES), original)
+        self.assertEqual(self.scan_file_bytes(*seal), seal)
 
     def assert_sealed_findings_preserved(self, findings: dict) -> None:
         self.rewrite_sealed_artifact("findings.json", findings)
@@ -474,61 +475,30 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
             path,
         )
 
-    def test_finalize_normalizes_unsealed_deep_inventory_strategy_alias(self) -> None:
-        self.coverage["mode"] = "deep_repository"
-        self.coverage["inventoryStrategy"] = "deep_repository_repeated_discovery"
+    def test_only_an_unsealed_deep_scan_can_repair_the_inventory_strategy(self):
+        alias = "deep_repository_repeated_discovery"
+        invalid = "coverage.schema.inventoryStrategy: unsupported value"
+        for mode in ("repository", "scoped_path"):
+            with self.subTest(mode=mode):
+                self.coverage.update(mode=mode, inventoryStrategy=alias)
+                self.write_scan()
+                with self.assertRaisesRegex(FINALIZER.ContractError, invalid):
+                    FINALIZER.finalize_scan(self.scan_dir, expected_coverage_mode=mode)
+        self.coverage.update(mode="deep_repository", inventoryStrategy=alias + "_v2")
         self.write_scan()
-
+        self.assert_finalization_fails(invalid)
+        self.coverage["inventoryStrategy"] = alias
+        self.write_json("coverage.json", self.coverage)
         _, _, coverage = FINALIZER.finalize_scan(
-            self.scan_dir,
-            expected_coverage_mode="deep_repository",
+            self.scan_dir, expected_coverage_mode="deep_repository"
         )
-
         self.assertEqual(coverage["inventoryStrategy"], "repository")
         self.assertEqual(self.read_json("coverage.json")["inventoryStrategy"], "repository")
-
-    def test_finalize_rejects_deep_inventory_strategy_alias_outside_deep(self) -> None:
-        for expected_mode in ("repository", "scoped_path"):
-            with self.subTest(expected_mode=expected_mode):
-                self.coverage["mode"] = expected_mode
-                self.coverage["inventoryStrategy"] = "deep_repository_repeated_discovery"
-                self.write_scan()
-
-                with self.assertRaisesRegex(
-                    FINALIZER.ContractError,
-                    "coverage.schema.inventoryStrategy: unsupported value",
-                ):
-                    FINALIZER.finalize_scan(
-                        self.scan_dir,
-                        expected_coverage_mode=expected_mode,
-                    )
-
-    def test_finalize_rejects_unknown_inventory_without_selected_deep_mode(self) -> None:
-        self.coverage["mode"] = "deep_repository"
-        self.coverage["inventoryStrategy"] = "deep_repository_repeated_discovery_v2"
-        self.write_scan()
-
-        self.assert_finalization_fails("coverage.schema.inventoryStrategy: unsupported value")
-
-    def test_finalize_rejects_sealed_deep_inventory_strategy_alias(self) -> None:
-        self.coverage["mode"] = "deep_repository"
-        self.write_scan()
-        FINALIZER.finalize_scan(
-            self.scan_dir,
-            expected_coverage_mode="deep_repository",
-        )
-        coverage = self.read_json("coverage.json")
-        coverage["inventoryStrategy"] = "deep_repository_repeated_discovery"
-        self.rewrite_sealed_artifact("coverage.json", coverage)
-
-        with self.assertRaisesRegex(
-            FINALIZER.ContractError,
-            "coverage.schema.inventoryStrategy: unsupported value",
-        ):
-            FINALIZER.finalize_scan(
-                self.scan_dir,
-                expected_coverage_mode="deep_repository",
-            )
+        self.rewrite_sealed_artifact("coverage.json", {**coverage, "inventoryStrategy": alias})
+        before = self.scan_file_bytes(*CANONICAL_FILES)
+        with self.assertRaisesRegex(FINALIZER.ContractError, invalid):
+            FINALIZER.finalize_scan(self.scan_dir, expected_coverage_mode="deep_repository")
+        self.assertEqual(self.scan_file_bytes(*before), before)
 
     def test_finalize_allows_diff_and_deep_findings_without_optional_documents(self) -> None:
         for coverage_mode, inventory_strategy in (
@@ -595,127 +565,94 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         portfolio.unlink()
         self.assert_finalization_fails("expected a file inside")
 
-    def test_rerun_regenerates_sarif_projection_without_mutating_seal(self) -> None:
-        self.write_sealed_scan()
-        first_manifest = (self.scan_dir / "scan-manifest.json").read_bytes()
-
-        source_root = self.write_line_hash_source()
-        FINALIZER.finalize_scan(self.scan_dir, source_root=source_root)
-
-        self.assertEqual(first_manifest, (self.scan_dir / "scan-manifest.json").read_bytes())
-        sarif = self.read_json("exports/results.sarif")
-        result = sarif["runs"][0]["results"][0]
-        self.assertIn("primaryLocationLineHash", result["partialFingerprints"])
-
-    def test_sarif_export_failure_does_not_fail_finalization(self) -> None:
+    @pytest.mark.cross_platform
+    def test_automatic_sarif_can_retry_after_output_directory_repair(self):
         self.write_scan()
-        with tempfile.TemporaryDirectory() as external_dir:
-            (self.scan_dir / "exports").symlink_to(external_dir, target_is_directory=True)
-            stderr = io.StringIO()
-            with mock.patch("sys.stderr", stderr):
-                FINALIZER.finalize_scan(self.scan_dir)
-            self.assertIn("automatic SARIF", stderr.getvalue())
+        exports = self.scan_dir / "exports"
+        exports.write_text("occupied")
+
+        def finalize_with_warning():
+            with redirect_stderr(io.StringIO()) as errors:
+                manifest, findings, _ = FINALIZER.finalize_scan(self.scan_dir)
+            self.assertEqual(manifest["scan"]["status"], "completed")
+            self.assertEqual(manifest["scan"]["completedAt"], "2026-05-31T18:09:00Z")
+            self.assertEqual(len(findings["findings"]), 1)
+            self.assertIn("automatic SARIF export failed", errors.getvalue())
             self.assertIn(
                 "Run `codex-security export <scan-dir> --export-format sarif` to retry.",
-                stderr.getvalue(),
+                errors.getvalue(),
             )
+
+        finalize_with_warning()
+        seal = self.scan_file_bytes(*CANONICAL_FILES)
+        finalize_with_warning()
+        self.assertEqual(self.scan_file_bytes(*seal), seal)
+        self.assertEqual(exports.read_text(), "occupied")
+        exports.unlink()
+        if os.name != "nt":
+            outside = self.scan_dir.parent / "outside"
+            outside.mkdir()
+            exports.symlink_to(outside, target_is_directory=True)
+            finalize_with_warning()
             with self.assertRaisesRegex(FINALIZER.ContractError, "inside the scan directory"):
                 FINALIZER.write_sarif_projection(self.scan_dir)
-            self.assertFalse((Path(external_dir) / "results.sarif").exists())
-            manifest = self.read_json("scan-manifest.json")
-            self.assertEqual(manifest["scan"]["completedAt"], "2026-05-31T18:09:00Z")
+            self.assertFalse((outside / "results.sarif").exists())
+            exports.unlink()
+        FINALIZER.finalize_scan(self.scan_dir)
+        self.assertEqual(self.scan_file_bytes(*seal), seal)
+        self.assertEqual(self.read_json("exports/results.sarif")["version"], "2.1.0")
 
-    def test_sarif_cli_alias_exports_to_stdout_or_external_file_from_read_only_scan(self) -> None:
-        self.write_sealed_scan()
-        sarif_path = self.scan_dir / "exports" / "results.sarif"
-        expected = sarif_path.read_bytes()
-        sarif_path.unlink()
-        sarif_path.parent.rmdir()
-        canonical = self.scan_file_bytes(*CANONICAL_FILES, "report.md")
-        output = self.scan_dir.parent / "results.sarif"
-        self.scan_dir.chmod(0o500)
-        try:
-            stdout = self.run_finalizer("--sarif-only")
-            to_file = self.run_finalizer("--sarif-only", "--sarif-output", str(output))
-        finally:
-            self.scan_dir.chmod(0o700)
-
-        self.assertEqual(stdout.returncode, 0, stdout.stderr)
-        self.assertEqual(json.loads(stdout.stdout), json.loads(expected))
-        self.assertEqual(to_file.returncode, 0, to_file.stderr)
-        self.assertEqual(to_file.stdout, "")
-        self.assertEqual(output.read_bytes(), expected)
-        self.assertFalse(sarif_path.parent.exists())
-        self.assertEqual(canonical, self.scan_file_bytes(*canonical))
-
-    def test_export_entrypoint_writes_json_csv_and_sarif_without_mutating_a_sealed_scan(
-        self,
-    ) -> None:
-        self.finding["title"] = "=Unsafe archive extraction"
-        self.finding["locations"] = [
+    def test_cli_exports_from_a_read_only_seal_to_stdout_and_external_files(self):
+        finding = self.findings["findings"][0]
+        finding["title"] = "=Unsafe archive extraction"
+        finding["locations"] = [
             {"path": "src/support.py", "startLine": 4, "role": "supporting_evidence"},
             {"path": "src/extract.py", "startLine": 41, "endLine": 44, "role": "root_control"},
         ]
-        self.findings["findings"] = [copy.deepcopy(self.finding)]
         self.write_sealed_scan()
-        canonical = self.scan_file_bytes(*CANONICAL_FILES, "report.md")
+        seal = self.scan_file_bytes(*CANONICAL_FILES, "report.md")
+        path = self.scan_dir / "exports/results.sarif"
+        automatic = path.read_bytes()
+        path.unlink()
+        path.parent.rmdir()
+        self.scan_dir.chmod(0o500)
 
-        for export_format in ("json", "csv", "sarif"):
-            with self.subTest(export_format=export_format):
-                result = subprocess.run(
-                    [
-                        sys.executable,
-                        str(Path(FINALIZER.__file__)),
-                        "--scan-dir",
-                        str(self.scan_dir),
-                        "--export-format",
-                        export_format,
-                    ],
-                    capture_output=True,
-                    check=False,
-                )
+        def export(*flags):
+            result = self.run_finalizer(*flags, text=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.scan_file_bytes(*seal), seal)
+            self.assertFalse(path.parent.exists())
+            return result.stdout
 
-                self.assertEqual(result.returncode, 0, result.stderr.decode())
-                if export_format == "json":
-                    self.assertEqual(result.stdout, canonical["findings.json"])
-                elif export_format == "csv":
-                    reader = csv.DictReader(io.StringIO(result.stdout.decode(), newline=""))
-                    self.assertEqual(
-                        reader.fieldnames,
-                        [
-                            "occurrence_id",
-                            "finding_id",
-                            "title",
-                            "summary",
-                            "severity",
-                            "confidence",
-                            "status",
-                            "close_reason",
-                            "note",
-                            "remediation",
-                            "path",
-                            "start_line",
-                            "end_line",
-                        ],
-                    )
-                    row = next(reader)
-                    self.assertEqual(row["title"], "'=Unsafe archive extraction")
-                    self.assertEqual(row["status"], "open")
-                    self.assertEqual(row["path"], "src/extract.py")
-                    self.assertEqual(row["start_line"], "41")
-                    self.assertEqual(row["end_line"], "44")
-                else:
-                    sarif = json.loads(result.stdout)
-                    self.assertEqual(sarif["version"], "2.1.0")
-                    rule = sarif["runs"][0]["tool"]["driver"]["rules"][0]
-                    self.assertEqual(rule["id"], self.finding["ruleId"])
-                    self.assertIn(self.finding["remediation"], rule["help"]["markdown"])
-                    self.assertEqual(rule["properties"]["security-severity"], "8.1")
-                    self.assertIn("external/cwe/cwe-022", rule["properties"]["tags"])
-                self.assertEqual(
-                    canonical,
-                    self.scan_file_bytes(*canonical),
-                )
+        try:
+            self.assertEqual(export("--export-format", "json"), seal["findings.json"])
+            content = export("--export-format", "csv")
+            header = b"occurrence_id,finding_id,title,summary,severity,confidence,status,close_reason,note,remediation,path,start_line,end_line"
+            self.assertEqual(content.splitlines()[0], header)
+            (row,) = csv.DictReader(io.StringIO(content.decode("utf-8"), newline=""))
+            self.assertEqual(row["title"], "'=Unsafe archive extraction")
+            self.assertEqual(row["status"], "open")
+            self.assertEqual(
+                (row["path"], row["start_line"], row["end_line"]), ("src/extract.py", "41", "44")
+            )
+            outfile = self.scan_dir.parent / "findings.csv"
+            self.assertEqual(export("--export-format", "csv", "--export-output", str(outfile)), b"")
+            self.assertEqual(outfile.read_bytes(), content)
+
+            sarif = json.loads(export("--export-format", "sarif"))
+            self.assertEqual(sarif["version"], "2.1.0")
+            (rule,) = sarif["runs"][0]["tool"]["driver"]["rules"]
+            self.assertEqual(rule["id"], finding["ruleId"])
+            self.assertIn(finding["remediation"], rule["help"]["markdown"])
+            self.assertEqual(rule["properties"]["security-severity"], "8.1")
+            self.assertIn("external/cwe/cwe-022", rule["properties"]["tags"])
+            self.assertEqual(sarif, json.loads(automatic))
+            self.assertEqual(export("--sarif-only"), automatic)
+            file = self.scan_dir.parent / "results.sarif"
+            self.assertEqual(export("--sarif-only", "--sarif-output", str(file)), b"")
+            self.assertEqual(file.read_bytes(), automatic)
+        finally:
+            self.scan_dir.chmod(0o700)
 
     @pytest.mark.cross_platform
     def test_informational_report_note_preserves_sealed_findings_and_exports(self) -> None:
@@ -803,60 +740,57 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertEqual(row["summary"], "'＝1+1")
         self.assertEqual(row["remediation"], "' \t＋1+1")
 
-    def test_exports_reject_unsealed_and_tampered_scans(self) -> None:
+    def test_exports_reject_unsealed_then_tampered_scans_without_writing(self):
         self.write_scan()
-        for export_format in ("json", "csv"):
-            with self.subTest(export_format=export_format, state="unsealed"):
-                with self.assertRaisesRegex(
-                    FINALIZER.ContractError,
-                    f"{export_format.upper()} export requires a sealed scan",
-                ):
-                    FINALIZER.build_findings_export(self.scan_dir, export_format)
-
-        sarif_path = self.scan_dir / "exports" / "results.sarif"
-        result = self.run_finalizer("--export-format", "sarif", "--export-output", str(sarif_path))
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("SARIF projection requires a sealed scan", result.stderr)
-        self.assertFalse(sarif_path.parent.exists())
-
+        path = self.scan_dir / "exports/results.sarif"
+        before = self.scan_file_bytes(*CANONICAL_FILES)
+        for fmt in ("json", "csv"):
+            with self.assertRaisesRegex(
+                FINALIZER.ContractError, f"{fmt.upper()} export requires a sealed scan"
+            ):
+                FINALIZER.build_findings_export(self.scan_dir, fmt)
+        rejected = self.run_finalizer("--export-format", "sarif", "--export-output", str(path))
+        self.assertEqual(rejected.returncode, 2)
+        self.assertIn("SARIF projection requires a sealed scan", rejected.stderr)
+        self.assertFalse(path.parent.exists())
+        self.assertEqual(self.scan_file_bytes(*before), before)
         FINALIZER.finalize_scan(self.scan_dir)
-        sarif_path.unlink()
+        path.unlink()
         self.write_json("findings.json", {"changed": True})
-        for export_format in ("json", "csv"):
-            with self.subTest(export_format=export_format, state="tampered"):
-                with self.assertRaisesRegex(FINALIZER.ContractError, "sealed artifact changed"):
-                    FINALIZER.build_findings_export(self.scan_dir, export_format)
-        result = self.run_finalizer("--export-format", "sarif")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("sealed artifact changed or is missing", result.stderr)
-        self.assertFalse(sarif_path.exists())
+        tampered = self.scan_file_bytes(*CANONICAL_FILES, "report.md")
+        self.assert_finalization_fails("sealed artifact changed")
+        for fmt in ("json", "csv"):
+            with self.assertRaisesRegex(FINALIZER.ContractError, "sealed artifact changed"):
+                FINALIZER.build_findings_export(self.scan_dir, fmt)
+        rejected = self.run_finalizer("--export-format", "sarif")
+        self.assertEqual(rejected.returncode, 2)
+        self.assertIn("sealed artifact changed or is missing", rejected.stderr)
+        self.assertEqual(rejected.stdout, "")
+        self.assertFalse(path.exists())
+        self.assertEqual(self.scan_file_bytes(*tampered), tampered)
 
-    def test_export_entrypoint_writes_external_output_and_rejects_artifact_overwrite(self) -> None:
+    def test_cli_rejects_unsafe_or_unavailable_export_destinations(self):
         self.write_sealed_scan()
-        findings = self.scan_dir / "findings.json"
-        before = findings.read_bytes()
-        output = self.scan_dir.parent / "findings.csv"
-
-        exported = self.run_finalizer("--export-format", "csv", "--export-output", str(output))
-        rejected = self.run_finalizer(
-            "--export-format", "json", "--export-output", findings.name, cwd=self.scan_dir
-        )
-
-        self.assertEqual(exported.returncode, 0, exported.stderr)
-        self.assertTrue(output.read_text().startswith("occurrence_id,finding_id,title,summary"))
-        self.assertEqual(exported.stdout, "")
-        self.assertNotEqual(rejected.returncode, 0)
-        self.assertIn("JSON output path cannot overwrite a scan artifact", rejected.stderr)
-        self.assertEqual(findings.read_bytes(), before)
-
-    def test_export_failure_names_the_missing_output_directory(self) -> None:
-        self.write_sealed_scan()
-        output = self.scan_dir.parent / "missing-output" / "findings.csv"
-        result = self.run_finalizer("--export-format", "csv", "--export-output", str(output))
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("output directory", result.stderr)
-        self.assertIn(str(output.parent), result.stderr)
-        self.assertNotIn("Traceback", result.stderr)
+        before = self.scan_file_bytes(*CANONICAL_FILES)
+        missing = self.scan_dir.parent / "missing" / "output.csv"
+        taken = self.scan_dir.parent / "taken.csv"
+        taken.write_text("previous")
+        for fmt, dest, extra, error in (
+            ("json", "findings.json", (), ("JSON output path cannot overwrite a scan artifact",)),
+            ("csv", str(missing), (), ("output directory", str(missing.parent))),
+            ("csv", str(taken), ("--no-clobber",), ("already exists", str(taken))),
+        ):
+            with self.subTest(dest=dest):
+                result = self.run_finalizer(
+                    "--export-format", fmt, "--export-output", dest, *extra, cwd=self.scan_dir
+                )
+                self.assertEqual(result.returncode, 2)
+                for part in error:
+                    self.assertIn(part, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(self.scan_file_bytes(*before), before)
+                self.assertFalse(missing.parent.exists())
+                self.assertEqual(taken.read_text(), "previous")
 
     def test_unwritable_export_preserves_the_filesystem_diagnostic(self) -> None:
         self.write_sealed_scan()
@@ -1144,101 +1078,67 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         with self.assertRaisesRegex(FINALIZER.ContractError, "safe repository-relative"):
             FINALIZER.write_sarif_projection(self.scan_dir)
 
-    def test_sarif_projection_uses_findings_read_before_seal_validation(self) -> None:
+    def test_sarif_checks_and_exports_the_same_snapshot_despite_replacement(self):
         self.write_sealed_scan()
-        original_summary = self.finding["summary"]
-        replaced = self.read_json("findings.json")
-        replaced["findings"][0]["summary"] = "Replaced after seal validation"
-        validate_seal = FINALIZER._validate_existing_seal
+        findings = self.scan_dir / "findings.json"
+        valid = findings.read_bytes()
+        changed = self.read_json("findings.json")
+        changed["findings"][0]["summary"] = "Unsealed swap content"
+        unsealed = json.dumps(changed).encode()
+        validate = FINALIZER._validate_existing_seal
 
-        def validate_then_replace(
-            scan_dir: Path,
-            scan: dict[str, object],
-            *,
-            artifact_contents: dict[str, bytes] | None = None,
-        ) -> None:
-            validate_seal(scan_dir, scan, artifact_contents=artifact_contents)
-            self.write_json("findings.json", replaced)
+        def swap_then_validate(*args, **kwargs):
+            findings.write_bytes(unsealed if findings.read_bytes() == valid else valid)
+            return validate(*args, **kwargs)
 
-        with mock.patch.object(
-            FINALIZER,
-            "_validate_existing_seal",
-            side_effect=validate_then_replace,
-        ):
+        path = self.scan_dir / "exports/results.sarif"
+        path.unlink()
+        with mock.patch.object(FINALIZER, "_validate_existing_seal", swap_then_validate):
             FINALIZER.write_sarif_projection(self.scan_dir)
-
-        result = self.read_json("exports/results.sarif")["runs"][0]["results"][0]
-        self.assertIn(original_summary, result["message"]["text"])
-        self.assertNotIn("Replaced after seal validation", result["message"]["text"])
-
-    def test_sarif_projection_hashes_the_findings_bytes_it_parsed(self) -> None:
-        self.write_sealed_scan()
-        findings_path = self.scan_dir / "findings.json"
-        sealed_bytes = findings_path.read_bytes()
-        replaced = self.read_json("findings.json")
-        replaced["findings"][0]["summary"] = "Unsealed swap content"
-        self.write_json("findings.json", replaced)
-        validate_seal = FINALIZER._validate_existing_seal
-
-        def restore_then_validate(
-            scan_dir: Path,
-            scan: dict[str, object],
-            *,
-            artifact_contents: dict[str, bytes] | None = None,
-        ) -> None:
-            findings_path.write_bytes(sealed_bytes)
-            validate_seal(scan_dir, scan, artifact_contents=artifact_contents)
-
-        with mock.patch.object(
-            FINALIZER,
-            "_validate_existing_seal",
-            side_effect=restore_then_validate,
-        ):
+            self.assertEqual(findings.read_bytes(), unsealed)
+            exported = path.read_bytes()
+            message = json.loads(exported)["runs"][0]["results"][0]["message"]["text"]
+            self.assertIn(self.finding["summary"], message)
+            self.assertNotIn("Unsealed swap content", message)
             with self.assertRaisesRegex(FINALIZER.ContractError, "sealed artifact changed"):
                 FINALIZER.write_sarif_projection(self.scan_dir)
+            self.assertEqual(findings.read_bytes(), valid)
+            self.assertEqual(path.read_bytes(), exported)
 
-    def test_first_seal_revalidates_receipts_after_manifest_publication(self) -> None:
-        receipt_ref = "artifacts/02_discovery/work_ledger.jsonl"
-        receipt = self.scan_dir / receipt_ref
-        receipt.parent.mkdir(parents=True)
-        receipt.write_text('{"candidate":"original"}\n')
-        self.coverage["surfaces"][0]["receiptRefs"] = [receipt_ref]
+    def test_first_seal_revalidates_receipts_after_manifest_publication(self):
+        ref = "artifacts/ledger.jsonl"
+        receipt = self.scan_dir / ref
+        receipt.parent.mkdir()
+        receipt.write_bytes(b"original")
+        self.coverage["surfaces"][0]["receiptRefs"] = [ref]
         self.write_scan()
-        artifact_record = FINALIZER._artifact_record
+        publish = FINALIZER.write_scan_local_bytes
 
-        def record_then_replace(
-            scan_dir: Path,
-            relative_path: str,
-            media_type: str,
-            contents: bytes | None = None,
-        ) -> dict[str, str]:
-            record = artifact_record(scan_dir, relative_path, media_type, contents)
-            if relative_path == receipt_ref:
-                receipt.write_text('{"candidate":"changed"}\n')
-            return record
+        def publish_then_replace(directory, path, *args, **kwargs):
+            publish(directory, path, *args, **kwargs)
+            if path == "scan-manifest.json":
+                receipt.write_bytes(b"changed")
 
-        with mock.patch.object(
-            FINALIZER,
-            "_artifact_record",
-            side_effect=record_then_replace,
-        ):
+        with mock.patch.object(FINALIZER, "write_scan_local_bytes", publish_then_replace):
             self.assert_finalization_fails("sealed artifact changed")
 
-    def test_sarif_projection_requires_canonical_sealed_artifacts(self) -> None:
-        sealed_manifest = self.seal_and_read_json("scan-manifest.json")
-
-        for required_path in ("findings.json", "coverage.json"):
-            with self.subTest(required_path=required_path):
-                manifest = copy.deepcopy(sealed_manifest)
-                manifest["scan"]["artifacts"] = [
-                    artifact
-                    for artifact in manifest["scan"]["artifacts"]
-                    if artifact["path"] != required_path
-                ]
+    def test_rerun_recovery_and_export_require_every_artifact_in_the_seal(self):
+        ref = "artifacts/ledger.jsonl"
+        self.write_sealed_receipt_scan(ref)
+        manifest = self.read_json("scan-manifest.json")
+        records = manifest["scan"]["artifacts"]
+        for path in ("findings.json", "coverage.json", ref):
+            with self.subTest(path=path):
+                manifest["scan"]["artifacts"] = [r for r in records if r["path"] != path]
                 self.write_json("scan-manifest.json", manifest)
-
-                with self.assertRaisesRegex(FINALIZER.ContractError, required_path):
+                message = "missing .*: " + re.escape(path)
+                before = self.scan_file_bytes(*CANONICAL_FILES, "exports/results.sarif")
+                self.assert_finalization_fails(message)
+                with self.assertRaisesRegex(FINALIZER.ContractError, message):
+                    FINALIZER._prepare_scan_finalization(self.scan_dir, recover_unsealed=True)
+                with self.assertRaisesRegex(FINALIZER.ContractError, message):
                     FINALIZER.write_sarif_projection(self.scan_dir)
+                self.assertEqual(self.scan_file_bytes(*before), before)
 
     def test_sarif_projection_revalidates_sealed_coverage_receipts(self) -> None:
         receipt_ref = "artifacts/02_discovery/work_ledger.jsonl"
@@ -1270,20 +1170,6 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
                 self.assert_finalization_fails("safe repository-relative")
                 self.assertNotIn("artifacts", self.read_json("scan-manifest.json")["scan"])
 
-    @pytest.mark.cross_platform
-    def test_optional_sarif_failure_does_not_abort_first_or_repeated_finalization(self) -> None:
-        self.write_scan()
-        destination = self.scan_dir / "exports"
-        destination.write_bytes(b"existing file")
-        with mock.patch("sys.stderr", io.StringIO()) as errors:
-            FINALIZER.finalize_scan(self.scan_dir)
-            before = self.scan_file_bytes(*CANONICAL_FILES)
-            FINALIZER.finalize_scan(self.scan_dir)
-        self.assertIn("automatic SARIF export failed", errors.getvalue())
-        self.assertEqual(destination.read_bytes(), b"existing file")
-        self.assertEqual(self.scan_file_bytes(*CANONICAL_FILES), before)
-        self.assertIn("artifacts", self.read_json("scan-manifest.json")["scan"])
-
     def test_sarif_output_fails_closed_without_secure_file_backend(self) -> None:
         with mock.patch.object(FINALIZER.os, "supports_dir_fd", set()):
             with self.assertRaisesRegex(FINALIZER.ContractError, "descriptor-relative"):
@@ -1293,36 +1179,24 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
 
         self.assertFalse((self.scan_dir / "exports" / "results.sarif").exists())
 
-    def test_rejects_symlink_sarif_export_file(self) -> None:
+    def test_sarif_rejects_a_symbolic_link_and_replaces_a_hard_link_at_publication(self):
         self.write_scan()
-        exports_dir = self.scan_dir / "exports"
-        exports_dir.mkdir()
-        with tempfile.TemporaryDirectory() as external_dir:
-            external_path = Path(external_dir) / "results.sarif"
-            external_path.write_text("unchanged\n", encoding="utf-8")
-            (exports_dir / "results.sarif").symlink_to(external_path)
-            FINALIZER.finalize_scan(self.scan_dir)
-            with self.assertRaisesRegex(FINALIZER.ContractError, "non-symlink file"):
-                FINALIZER.write_sarif_projection(self.scan_dir)
-            self.assertEqual(external_path.read_text(encoding="utf-8"), "unchanged\n")
-
-    def test_sarif_export_replaces_hard_link_without_overwriting_target(self) -> None:
-        self.write_scan()
-        exports_dir = self.scan_dir / "exports"
-        exports_dir.mkdir()
-        with tempfile.TemporaryDirectory() as external_dir:
-            external_path = Path(external_dir) / "results.sarif"
-            external_path.write_text("unchanged\n", encoding="utf-8")
-            sarif_path = exports_dir / "results.sarif"
-            os.link(external_path, sarif_path)
-            FINALIZER.finalize_scan(self.scan_dir)
-            self.assertEqual(external_path.read_text(encoding="utf-8"), "unchanged\n")
-            self.assertNotEqual(sarif_path.stat().st_ino, external_path.stat().st_ino)
-
-    def test_rejects_changed_canonical_artifact_after_sealing(self) -> None:
-        self.write_sealed_scan()
-        (self.scan_dir / "findings.json").write_text("{}\n", encoding="utf-8")
-        self.assert_finalization_fails("sealed artifact changed")
+        external = self.scan_dir.parent / "external"
+        external.write_text("unchanged")
+        path = self.scan_dir / "exports/results.sarif"
+        path.parent.mkdir()
+        path.symlink_to(external)
+        FINALIZER.finalize_scan(self.scan_dir)
+        with self.assertRaisesRegex(FINALIZER.ContractError, "non-symlink file"):
+            FINALIZER.write_sarif_projection(self.scan_dir)
+        self.assertEqual(external.read_text(), "unchanged")
+        self.assertTrue(path.is_symlink())
+        path.unlink()
+        os.link(external, path)
+        FINALIZER.finalize_scan(self.scan_dir)
+        self.assertFalse(path.samefile(external))
+        self.assertEqual(external.read_text(), "unchanged")
+        self.assertEqual(self.read_json("exports/results.sarif")["version"], "2.1.0")
 
     def test_rejects_sealed_findings_missing_derived_identity(self) -> None:
         sealed_findings = self.seal_and_read_json("findings.json")
@@ -1700,22 +1574,6 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         FINALIZER.finalize_scan(self.scan_dir)
 
         self.assertEqual(sealed_manifest, (self.scan_dir / "scan-manifest.json").read_bytes())
-
-    def test_rejects_unsealed_coverage_receipt_ref_in_sealed_bundle(self) -> None:
-        receipt_ref = "artifacts/02_discovery/work_ledger.jsonl"
-        self.write_sealed_receipt_scan(receipt_ref)
-        manifest = self.read_json("scan-manifest.json")
-        manifest["scan"]["artifacts"] = [
-            artifact
-            for artifact in manifest["scan"]["artifacts"]
-            if artifact["path"] != receipt_ref
-        ]
-        self.write_json("scan-manifest.json", manifest)
-
-        self.assert_finalization_fails("missing from sealed artifacts")
-
-        with self.assertRaisesRegex(FINALIZER.ContractError, "missing from sealed artifacts"):
-            FINALIZER._prepare_scan_finalization(self.scan_dir, recover_unsealed=True)
 
     def test_finding_identity_survives_renamed_file_in_new_worktree_snapshot(self) -> None:
         _, before, _ = self.write_sealed_scan()

@@ -185,7 +185,13 @@ def test_filters_malformed_and_duplicate_evidence_before_truncating_catalog():
     result = bounded(
         {
             **guidance,
-            "codeEvidence": [valid[0], duplicate, valid[1]],
+            "codeEvidence": [
+                {"id": "0", "code": " "},
+                {"id": " ", "code": "unidentified()"},
+                valid[0],
+                duplicate,
+                valid[1],
+            ],
             "code_evidence": [duplicate, None, {}, {"id": "blank", "code": ""}, *valid[2:]],
         }
     )
