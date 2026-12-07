@@ -192,9 +192,17 @@ const detachedFindings = z.object({
   schemaVersion: z.literal("1.0").optional(),
   scanId: savedId,
   targetId: savedId.optional(),
-  findings: z.array(
-    z.custom<ScanDiffFinding>(isRecord, "Expected a finding object"),
-  ),
+  findings: z
+    .custom<ScanDiffFinding[]>(Array.isArray, "Expected a findings list")
+    .superRefine((rows, ctx) => {
+      const index = rows.findIndex((row) => !isRecord(row));
+      if (index !== -1)
+        ctx.addIssue({
+          code: "custom",
+          path: [index],
+          message: "Expected a finding object",
+        });
+    }),
 });
 
 function parseSavedScanFindings(text: string, source: string): ScanDiffInput {
