@@ -62,6 +62,25 @@ def test_report_points_to_distinct_worker_models_in_the_manifest(monkeypatch) ->
     assert "scan.reviewState.reviews" in markdown
 
 
+def test_report_omits_comparison_note_when_workers_retain_the_same_model(monkeypatch):
+    monkeypatch.syspath_prepend(Path(PROJECTION.__file__).parent)
+    manifest, findings, coverage = canonical_documents()
+    model = manifest["scan"]["threatModel"]
+    manifest["scan"].update(
+        review={},
+        reviewState={
+            "reviews": [
+                {"workerId": "reuse", "threatModel": copy.deepcopy(model)},
+                {"workerId": "unrecorded"},
+            ]
+        },
+    )
+
+    markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
+
+    assert "Other reviews recorded different threat models." not in markdown
+
+
 def report_with_finding(**fields: object) -> str:
     manifest, findings, coverage = canonical_documents()
     findings["findings"][0].update(fields)

@@ -880,7 +880,9 @@ def build_report_markdown(
                 lines.extend(["", f"### {heading}", "", *(f"- {value}" for value in values)])
     reviews = scan.get("reviewState", {}).get("reviews")
     if isinstance(reviews, list) and any(
-        isinstance(review, dict) and isinstance(review.get("threatModel"), dict)
+        isinstance(review, dict)
+        and isinstance(worker_model := review.get("threatModel"), dict)
+        and worker_model != threat_model
         for review in reviews
     ):
         lines.extend(
