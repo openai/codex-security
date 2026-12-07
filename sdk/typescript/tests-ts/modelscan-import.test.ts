@@ -1,146 +1,119 @@
 import { expect, test } from "bun:test";
-import { mkdir, writeFile } from "node:fs/promises";
+import { symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import example from "../../../examples/modelscan/report.json";
 import { readModelScanFindings } from "../src/modelscan-findings.js";
-import { localReportFixture } from "./external-findings-local-helpers.js";
+import {
+  createAndReplayFinding,
+  localReportFixture,
+  updateStoredFinding,
+} from "./external-findings-local-helpers.js";
 import { fileReader, localOnlyPreview } from "./support/local-only-import.js";
 
-const repositoryUrl = "https://github.com/example/project";
 const source = {
   provider: "modelscan",
   sourceKey: "example/project/models",
-  sourceRepositoryUrl: repositoryUrl,
+  sourceRepositoryUrl: "https://github.com/example/project",
 } as const;
-const [pickle, archive] = example.issues;
-const single = { ...example, issues: [pickle] };
-
+const issue = example.issues[0]!;
 const read = fileReader(readModelScanFindings, source);
-
-async function checkout(...files: string[]) {
-  const fixture = await localReportFixture("modelscan.json", source, {
-    remote: repositoryUrl,
+const checkout = () =>
+  localReportFixture("modelscan.json", source, {
+    remote: source.sourceRepositoryUrl,
   });
-  for (const file of files) {
-    const path = join(fixture.repository, ...file.split("/"));
-    await mkdir(join(path, ".."), { recursive: true });
-    await writeFile(path, "synthetic model");
-  }
-  return fixture;
-}
 
-test("ModelScan maps issue sources, including archive members, to checkout paths", async () => {
-  const { findings, excluded } = await read(example);
-  expect(excluded).toEqual([]);
-  expect(findings.map(({ evidence }) => evidence)).toMatchObject([
-    {
-      title: pickle!.description,
-      severity: "critical",
-      description: null,
-      locations: [{ path: "models/classifier.pkl" }],
-      source_data: { issue: pickle },
-    },
-    {
-      title: archive!.description,
-      severity: "critical",
-      description: "Found in archive member archive/data.pkl.",
-      locations: [{ path: "models/encoder.pt" }],
-      source_data: { issue: archive },
-    },
-  ]);
-});
-
-test("ModelScan resolves paths from a scanned directory or file and rejects an absolute scan path", async () => {
-  const scanned = (input_path: string, absolute_path: string, issue = {}) =>
-    read({
-      ...single,
-      summary: { ...example.summary, input_path, absolute_path },
-      issues: [{ ...pickle, ...issue }],
-    });
-  for (const [input, absolute, issue] of [
-    ["models", "/home/runner/work/project/project/models", "classifier.pkl"],
-    ["./models/", "/home/runner/work/project/project/models", "classifier.pkl"],
-    ["models\\", "D:\\a\\project\\project\\models", "classifier.pkl"],
-    [
-      "models/classifier.pkl",
-      "/home/runner/work/project/project/models",
-      "classifier.pkl",
-    ],
-  ] as const) {
-    const { findings } = await scanned(input, absolute, { source: issue });
-    expect(findings[0]?.evidence.locations).toMatchObject([
-      { path: "models/classifier.pkl" },
-    ]);
-  }
-  await expect(
-    scanned("/home/runner/work/project/project", "/home/runner/work"),
-  ).rejects.toThrow("checkout root");
-  const outside = await scanned(".", "/project", { source: "../model.pkl" });
-  expect(outside.findings).toEqual([]);
-  expect(outside.excluded).toHaveLength(1);
-});
-
-test("ModelScan rejects other JSON and excludes ambiguous issues", async () => {
-  await expect(read({ summary: example.summary })).rejects.toThrow("-r json");
-  await expect(read([pickle])).rejects.toThrow("ModelScan report");
-  const result = await read({ ...example, issues: [pickle, pickle, archive] });
-  expect(result.findings.map(({ evidence }) => evidence.title)).toEqual([
-    archive!.description,
-  ]);
-  expect(result.excluded.map(({ position }) => position)).toEqual([1, 2]);
-});
-
-test("a local-only ModelScan preview imports and updates a finding", async () => {
-  await using fixture = await checkout("models/classifier.pkl");
-  await fixture.writeJson(single);
+test("repeated Keras layers share a stable local finding and retain their count", async () => {
+  await using fixture = await checkout();
+  await writeFile(join(fixture.repository, "encoder.keras"), "synthetic model");
+  await fixture.writeJson({ ...example, issues: [issue, issue] });
   const preview = await localOnlyPreview(fixture, source);
-  expect(
-    (await (await fixture.prepareNormalized(preview)).import()).counts,
-  ).toMatchObject({ created: 1 });
-  await fixture.writeJson({
-    ...single,
-    issues: [{ ...pickle, severity: "HIGH" }],
+  expect(preview.report).toMatchObject({ issue_count: 2 });
+  const stored = await createAndReplayFinding(fixture, preview);
+  expect(stored.evidence).toMatchObject({
+    title: issue.description,
+    severity: "medium",
+    description: "Found in archive member config.json.",
+    locations: [{ path: "encoder.keras" }],
+    source_data: { issue, occurrences: 2 },
   });
-  expect((await (await fixture.prepare()).import()).counts.updated).toBe(1);
-  expect(await fixture.read()).toMatchObject([
-    {
-      provider: "modelscan",
-      sourceKey: source.sourceKey,
-      version: 2,
-      evidence: {
-        severity: "high",
-        locations: [{ path: "models/classifier.pkl" }],
-      },
-    },
-  ]);
+  await fixture.writeJson(example);
+  const updated = await updateStoredFinding(fixture, stored);
+  expect(updated.evidence.source_data).toMatchObject({ occurrences: 1 });
 });
 
-test("ModelScan requires the scanned file, its location and the declared repository", async () => {
-  await using fixture = await checkout("models/classifier.pkl");
-  await fixture.writeJson(example);
-  await expect(fixture.prepare()).rejects.toThrow(
-    '"models/encoder.pt" is not in',
+test("file and directory scans resolve to the same checkout-relative identity", async () => {
+  const scan = (input_path: string, absolute_path: string, source: string) =>
+    read({
+      summary: { input_path, absolute_path },
+      issues: [{ ...issue, source }],
+    });
+  const path = "models/encoder.h5";
+  const { findings } = await scan(".", "/project", path);
+  expect(findings[0]?.evidence.locations).toMatchObject([{ path }]);
+  for (const [input, absolute] of [
+    ["./models/", "/project/models"],
+    ["models\\", "D:\\project\\models"],
+    [path, "/project/models"],
+  ] as const) {
+    const next = await scan(input, absolute, "encoder.h5");
+    expect(next.findings[0]?.source_finding_id).toBe(
+      findings[0]!.source_finding_id,
+    );
+  }
+  await expect(scan("/models", "/models", path)).rejects.toThrow(
+    "relative --path",
   );
-  await fixture.writeJson(single);
-  await expect(
-    fixture.prepare({ sourceRepositoryUrl: undefined }),
-  ).rejects.toThrow(/source-repository-url/u);
+  for (const source of ["../encoder.h5", "/encoder.h5", "D:\\encoder.h5"])
+    expect(
+      (await scan("models", "/project/models", source)).excluded,
+    ).toHaveLength(1);
+});
+
+test("conflicting issues stay excluded and scan errors remain visible", async () => {
+  const errors = [{ description: "Model could not be scanned" }];
+  const result = await read({
+    ...example,
+    issues: [issue, { ...issue, severity: "HIGH" }],
+    errors,
+  });
+  expect(result.findings).toEqual([]);
+  expect(result.excluded).toHaveLength(2);
+  expect(result.report?.["errors"]).toEqual(errors);
+});
+
+test("normalized imports verify the native identity, location and checkout", async () => {
+  await using fixture = await checkout();
+  await fixture.writeJson(example);
+  await expect(fixture.prepare()).rejects.toThrow('"encoder.keras" is not in');
+  await writeFile(join(fixture.repository, "encoder.keras"), "synthetic model");
   const { preview } = await fixture.prepare();
   const moved = structuredClone(preview);
-  moved.findings[0]!.evidence.locations = [{ path: "models/other.pkl" }];
+  moved.findings[0]!.evidence.locations = [{ path: "other.keras" }];
   await expect(fixture.prepareNormalized(moved)).rejects.toThrow(
-    "native issue source",
+    "native issue",
   );
-  const foreign = structuredClone(preview);
-  foreign.report!["repositoryUrl"] = "https://github.com/example/other";
-  await expect(fixture.prepareNormalized(foreign)).rejects.toThrow(
-    "does not match",
+  const renamed = structuredClone(preview);
+  renamed.findings[0]!.source_finding_id = "other";
+  await expect(fixture.prepareNormalized(renamed)).rejects.toThrow(
+    "native issue",
   );
-  fixture.git(
-    "remote",
-    "set-url",
-    "origin",
-    "https://github.com/example/other",
+  const foreign = "https://github.com/example/other";
+  await expect(
+    fixture.prepareNormalized(preview, { sourceRepositoryUrl: foreign }),
+  ).rejects.toThrow("does not match");
+  fixture.git("remote", "set-url", "origin", foreign);
+  await expect(fixture.prepare()).rejects.toThrow("fetch remote");
+});
+
+test("a model under a directory link must resolve inside the selected checkout", async () => {
+  await using fixture = await checkout();
+  await writeFile(join(fixture.root, "encoder.keras"), "synthetic model");
+  await symlink(fixture.root, join(fixture.repository, "models"), "junction");
+  await fixture.writeJson({
+    ...example,
+    issues: [{ ...issue, source: `models/${issue.source}` }],
+  });
+  await expect(fixture.prepare()).rejects.toThrow(
+    '"models/encoder.keras" is not in',
   );
-  await expect(fixture.prepare()).rejects.toThrow(/fetch remote/u);
 });
