@@ -1968,6 +1968,12 @@ def _require_unique_artifact_path(artifact: Any, context: str, collision_keys: s
     return path
 
 
+def _require_terminal_status(scan: dict[str, Any], expected: str) -> None:
+    status = scan.get("status")
+    if status not in ("completed", "failed", "canceled", "interrupted"):
+        raise _required_field_error(status, "manifest.scan.status", expected)
+
+
 def _validate_manifest(manifest: dict[str, Any]) -> None:
     if manifest.get("documentType") != "codex-security.scan-manifest":
         raise ContractError("manifest.documentType: expected codex-security.scan-manifest")
@@ -1976,8 +1982,7 @@ def _validate_manifest(manifest: dict[str, Any]) -> None:
     scan = _require_dict(manifest, "scan", "manifest")
     for key in ("id", "startedAt", "completedAt"):
         _require_str(scan, key, "manifest.scan")
-    if scan.get("status") not in {"completed", "failed", "canceled", "interrupted"}:
-        raise ContractError("manifest.scan.status: expected a terminal scan outcome")
+    _require_terminal_status(scan, "a terminal scan outcome")
     if scan["status"] == "completed" and scan.get("complete") is False:
         raise ContractError("manifest.scan: cannot validate an incomplete scan as completed")
     producer = _require_dict(scan, "producer", "manifest.scan")
@@ -3141,8 +3146,7 @@ def _prepare_scan_finalization(
 
     if manifest.get("schemaVersion") != SCHEMA_VERSION:
         raise ContractError(f"manifest.schemaVersion: expected {SCHEMA_VERSION}")
-    if scan.get("status") not in {"completed", "failed", "canceled", "interrupted"}:
-        raise ContractError("manifest.scan.status: expected a terminal scan outcome before sealing")
+    _require_terminal_status(scan, "a terminal scan outcome before sealing")
     if (
         expected_coverage_mode is not None
         and completion_binding is not None

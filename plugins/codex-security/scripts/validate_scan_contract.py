@@ -21,6 +21,7 @@ _PUBLIC_LOCATIONS = {
     "scan-manifest.schema.scan.mode",
     "scan-manifest.schema.scan.review",
     "manifest.scan.completedAt",
+    "manifest.scan.status",
 }
 
 
