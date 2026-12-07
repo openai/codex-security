@@ -38,7 +38,7 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
     core: dict[str, Any] = {}
     writeup = value.get("writeup")
     if isinstance(writeup, dict) and isinstance(writeup.get("reportPath"), str):
-        core["writeup"] = {"reportPath": bounded_json_text(writeup["reportPath"], 512)}
+        core["writeup"] = {"reportPath": writeup["reportPath"]}
 
     root_key, root_cause = merged_root_cause(value)
     for key, maximum_bytes, priority_keys, reserved_fields in (
