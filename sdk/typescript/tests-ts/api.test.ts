@@ -1765,14 +1765,12 @@ if __name__ == "__main__":
         expect(
           await readFile(join(root, "registration-input.json"), "utf8"),
         ).toBe(submitted!);
-        const snapshot = fresh
-          ? join(
-              runtime.codexSecurityCredentialHome(environment),
-              `${JSON.parse(submitted!).recipe.providerProfile.name}.config.json`,
-            )
-          : undefined;
-        if (snapshot)
+        const profileHome = runtime.codexSecurityCredentialHome(environment);
+        if (fresh) {
+          const { name } = JSON.parse(submitted!).recipe.providerProfile;
+          const snapshot = join(profileHome, `${name}.config.json`);
           expect(await readFile(snapshot, "utf8")).toContain(endpoint);
+        }
         // Terminating the paused child can reset its socket on Windows. Still
         // wait for close, and preserve the deadline and other socket errors.
         deadline.throwIfAborted();
@@ -1808,7 +1806,12 @@ if __name__ == "__main__":
         expect(error).toBeInstanceOf(Error);
         expect((error as Error).message).toMatch(/closed|interrupted/);
         await closing;
-        if (snapshot) expect(await Bun.file(snapshot).exists()).toBe(false);
+        if (fresh) {
+          const profiles = (await readdir(profileHome)).filter((name) =>
+            name.endsWith(".config.json"),
+          );
+          expect(profiles).toEqual([]);
+        }
         const scans = (await workbench(["list-scans"]))["scans"] as Array<{
           scanId: string;
           scanDir: string;
