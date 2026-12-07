@@ -88,7 +88,7 @@ test("builds and loads the standalone plugin from source", async (t) => {
       [
         "--experimental-strip-types",
         "--test",
-        "--test-name-pattern=^Deep worker runtime settings at the child-process boundary$",
+        "--test-name-pattern=^Deep worker runtime settings$",
         "mcp-app/tests/test_deep_scan_executor.ts",
       ],
       { env },

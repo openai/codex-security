@@ -217,8 +217,8 @@ export async function testExecutorExecutablePinning() {
       if (!windows) {
         assert.equal(await readFile(launcher, "utf8"), executable);
         assert.equal(worker.bundledTool, summary);
-        assert.equal(worker.runtimeEnvironment.PATH, tools);
-        assert.equal(preflight.gitEnvironment.PATH, tools);
+        assert.equal(worker.path, tools);
+        assert.equal(preflight.path, tools);
       }
       await rm(preflightMarkerPath);
       await rm(markerPath);

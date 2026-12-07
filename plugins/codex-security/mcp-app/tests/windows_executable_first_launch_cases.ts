@@ -1,186 +1,195 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import fs, { promises } from "node:fs";
-import {
-  copyFile,
-  mkdir,
-  rename,
-  rm,
-  stat,
-  utimes,
-  writeFile,
-} from "node:fs/promises";
+import fs, { promises as files } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
-import { test, type TestContext } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
+import type * as Pins from "../src/deep-scan/worker-executable.js";
 import { executablePathForSpawn } from "../src/executable-path.ts";
+import { importSource } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
-import {
-  bindCodexExecutable,
-  verifyBoundCodexExecutable,
-} from "./support/deep-scan-executor-module.ts";
 
-const windows = { skip: process.platform !== "win32" };
-const changed = { name: "DeepScanNonRetryableError" };
-const fixed = new Date("2025-01-01T00:00:00Z");
-async function setup(t: TestContext, name = "fixture.exe") {
-  const root = await temporaryDirectory("worker-pin-", true);
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const executable = path.join(root, name);
-  const bind = (signal?: AbortSignal) =>
-    bindCodexExecutable({ CODEX_CLI_PATH: executable }, root, signal);
-  async function write(text: string) {
-    await writeFile(executable, text);
-    await utimes(executable, fixed, fixed);
+const source = "src/deep-scan/worker-executable.ts";
+const native = (await importSource(source)) as typeof Pins;
+// Exercise the Windows content checks against real files on every CI host.
+const windows = (await importSource(source, {
+  define: { "process.platform": '"win32"' },
+})) as typeof Pins;
+const changed = {
+  name: "DeepScanNonRetryableError",
+  message: /changed after this Deep Scan started/,
+};
+const initial = "version A";
+const updated = "version B";
+const modified = 1700000000;
+
+async function fixture(t: TestContext, pins = windows, name = "worker.exe") {
+  const root = await temporaryDirectory("worker-executable-", true);
+  t.after(() =>
+    files.rm(root, { recursive: true, force: true, maxRetries: 10 }),
+  );
+  const file = path.join(root, name);
+  await files.mkdir(path.dirname(file), { recursive: true });
+  async function write(bytes: string, destination = file) {
+    await files.writeFile(destination, bytes);
+    await files.utimes(destination, modified, modified);
   }
-  await mkdir(path.dirname(executable), { recursive: true });
-  await write("revision A");
-  return { executable, bind, write };
+  await write(initial);
+  const controller = new AbortController();
+  const { signal } = controller;
+  const bind = () =>
+    pins.bindCodexExecutable({ CODEX_CLI_PATH: "./" + name }, root, signal);
+  const verify = (pin: Pins.BoundCodexExecutable) =>
+    pins.verifyBoundCodexExecutable(pin, signal);
+  function changeTime(clock: (read: number) => bigint | Promise<bigint>) {
+    const stat = files.stat;
+    let reads = 0;
+    // Control only change time. Size, mtime, inode and the content stream come from disk.
+    t.mock.method(files, "stat", async (...args: Parameters<typeof stat>) => {
+      if (path.resolve(String(args[0])) !== file) return stat(...args);
+      const ctimeNs = await clock(++reads);
+      const identity = await stat(...args);
+      assert.ok(identity);
+      return Object.assign(identity, { ctimeNs });
+    });
+  }
+  return { file, write, bind, verify, changeTime, controller };
 }
 
 export function registerWorkerExecutableFirstLaunchTests() {
   test(
     "a pinned long-path Windows binary survives its first execution",
-    windows,
+    { skip: process.platform !== "win32" },
     async (t) => {
-      const { executable, bind } = await setup(
+      const { file, bind, verify } = await fixture(
         t,
+        native,
         path.join(...Array(10).fill("nested executable directory"), "node.exe"),
       );
-      await copyFile(process.execPath, executable);
-      const bound = await bind();
+      await files.copyFile(process.execPath, file);
+      const pin = await bind();
       const { stdout } = await promisify(execFile)(
-        executablePathForSpawn(executable),
+        executablePathForSpawn(pin.path),
         ["--version"],
         { windowsHide: true },
       );
       assert.equal(stdout.trim(), process.version);
-      await verifyBoundCodexExecutable(bound);
+      await verify(pin);
     },
   );
 
-  for (const change of ["content", "inode", "mtime"]) {
-    test(`a same-size ${change} change invalidates the executable pin`, async (t) => {
-      const { executable, bind, write } = await setup(t);
-      const pin = await bind();
-      if (change === "content") {
-        // Keep inode, size and mtime stable. A coarse clock may need another tick.
-        await write("revision B");
-        const changedTime = async () =>
-          (await stat(executable, { bigint: true })).ctimeNs !==
-          pin.identity.ctimeNs;
-        if (!(await changedTime())) {
-          await delay(2200);
-          await write("revision C");
-          if (!(await changedTime()))
-            return t.skip("filesystem did not advance change time");
-        }
-      } else if (change === "inode") {
-        const copy = executable + ".new";
-        await copyFile(executable, copy);
-        await utimes(copy, fixed, fixed);
-        await rename(copy, executable);
-      } else {
-        await utimes(executable, fixed, new Date("2025-01-02"));
-      }
-      await assert.rejects(verifyBoundCodexExecutable(pin), changed);
-    });
-  }
-
-  test("already canceled pin requests propagate the caller's reason without inspecting the file", async (t) => {
-    const { bind } = await setup(t);
-    const pin = await bind();
-    const reason = new Error("canceled");
-    const abort = AbortSignal.abort(reason);
-    const inspect = t.mock.method(promises, "stat");
-    await assert.rejects(bind(abort), (error) => error === reason);
-    await assert.rejects(
-      verifyBoundCodexExecutable(pin, abort),
-      (error) => error === reason,
-    );
-    assert.equal(inspect.mock.callCount(), 0);
+  test("non-files and empty files cannot establish an executable pin", async (t) => {
+    const { file, bind, write } = await fixture(t, native);
+    await write("");
+    await assert.rejects(bind(), /non-empty file/);
+    await files.rm(file);
+    await files.mkdir(file);
+    await assert.rejects(bind(), /non-empty file/);
   });
 
-  for (const [phase, change] of [
-    ["binding", "content"],
-    ["verification", "content"],
-    ["verification", "metadata only"],
-    ["verification", "cancellation"],
-  ]) {
-    test(
-      `Windows handles ${change} during pin ${phase}`,
-      windows,
-      async (t) => {
-        const { executable, bind, write } = await setup(t);
-        const pin = phase === "verification" ? await bind() : undefined;
-        const controller = new AbortController();
-        const reason = new Error("canceled during metadata churn");
-        const time = (await stat(executable, { bigint: true })).ctimeNs;
-        let observations = 0;
-        const original = promises.stat;
-        t.mock.method(
-          promises,
-          "stat",
-          async (...args: Parameters<typeof original>) => {
-            if (args[0] !== executable) return original(...args);
-            observations++;
-            if (observations === 2 && change === "content")
-              await write("revision B");
-            if (observations === 3 && change === "cancellation")
-              controller.abort(reason);
-            // The first digest read straddles a metadata transition. Later reads stabilize.
-            const identity = await original(executable, { bigint: true });
-            identity.ctimeNs = time + BigInt(Math.min(observations, 2));
-            return identity;
-          },
-        );
-        const pending = pin
-          ? verifyBoundCodexExecutable(pin, controller.signal)
-          : bind();
-        if (change === "cancellation")
-          await assert.rejects(pending, (e) => e === reason);
-        else if (change === "content") await assert.rejects(pending, changed);
-        else await pending;
-        assert.ok(observations >= 2);
+  test("the pin binds file identity and modification time independently of the bytes", async (t) => {
+    const { file, bind, verify, write, changeTime } = await fixture(t);
+    changeTime(() => 1n);
+    const pin = await bind();
+    await files.utimes(file, modified, modified + 5);
+    await assert.rejects(verify(pin), changed);
+    await write(initial + "!");
+    await assert.rejects(verify(pin), changed);
+    await write(initial);
+    await verify(pin);
+    await write(initial, file + ".new");
+    await files.rename(file + ".new", file);
+    await assert.rejects(verify(pin), changed);
+  });
+
+  test("a changed file with matching size and mtime invalidates the current host's pin", async (t) => {
+    const { bind, verify, write, changeTime } = await fixture(t, native);
+    let time = 1n;
+    changeTime(() => time);
+    const pin = await bind();
+    await write(updated);
+    time++;
+    await assert.rejects(verify(pin), changed);
+  });
+
+  test("a Windows pin requires stable metadata across its initial digest", async (t) => {
+    const { bind, write, changeTime } = await fixture(t);
+    changeTime(async (read) => {
+      if (read === 2) await write(updated);
+      return read === 1 ? 1n : 2n;
+    });
+    await assert.rejects(bind(), changed);
+  });
+
+  test("Windows accepts a stable metadata-only change and checks the bytes again if metadata changes mid-read", async (t) => {
+    const { bind, verify, write, changeTime } = await fixture(t);
+    const pin = await bind();
+    const times = [1n, 2n];
+    changeTime(async () => {
+      const current = times.shift() ?? 2n;
+      if (current === 4n) await write(updated);
+      return current;
+    });
+    await verify(pin);
+    times.push(3n, 4n);
+    await assert.rejects(verify(pin), changed);
+  });
+
+  test("cancellation before lookup or verification prevents metadata reads", async (t) => {
+    const { bind, verify, controller } = await fixture(t);
+    const pin = await bind();
+    controller.abort(new Error("scan stopped"));
+    const stat = t.mock.method(files, "stat");
+    const stopped = (error: unknown) => error === controller.signal.reason;
+    await assert.rejects(bind(), stopped);
+    await assert.rejects(verify(pin), stopped);
+    assert.equal(stat.mock.callCount(), 0);
+  });
+
+  test("cancellation during a Windows digest closes its content stream", async (t) => {
+    const { bind, file, write, controller } = await fixture(t);
+    await write(initial.repeat(32768));
+    let stream: fs.ReadStream | undefined;
+    const create = fs.createReadStream;
+    const mock = t.mock.method(
+      fs,
+      "createReadStream",
+      (...args: Parameters<typeof create>) => {
+        const result = create(...args);
+        if (args[0] === file) {
+          stream = result;
+          result.once("data", () =>
+            controller.abort(new Error("scan stopped during read")),
+          );
+        }
+        return result;
       },
     );
-  }
-
-  test(
-    "cancellation during binding closes the active content stream",
-    windows,
-    async (t) => {
-      const { executable, write, bind } = await setup(t);
-      await write("bytes".repeat(32000));
-      const controller = new AbortController();
-      const reason = new Error("canceled during digest");
-      const original = fs.createReadStream;
-      let stream: fs.ReadStream | undefined;
-      const reading = t.mock.method(
-        fs,
-        "createReadStream",
-        (...args: Parameters<typeof original>) => {
-          const opened = original(...args);
-          if (args[0] === executable) {
-            stream = opened;
-            opened.once("data", () => controller.abort(reason));
-          }
-          return opened;
-        },
-      );
+    t.after(() => {
+      mock.mock.restore();
       syncBuiltinESMExports();
-      try {
-        await assert.rejects(bind(controller.signal), (e) => e === reason);
-        assert.ok(stream);
-        if (!stream.closed)
-          await new Promise<void>((resolve) => stream!.once("close", resolve));
-        assert.ok(stream.destroyed);
-      } finally {
-        reading.mock.restore();
-        syncBuiltinESMExports();
-      }
-    },
-  );
+    });
+    syncBuiltinESMExports();
+    await assert.rejects(bind(), (error) => error === controller.signal.reason);
+    assert.ok(stream);
+    if (!stream.closed)
+      await new Promise<void>((resolve) => stream!.once("close", resolve));
+    assert.equal(stream.destroyed, true);
+    assert.ok(stream.bytesRead < Buffer.byteLength(initial) * 32768);
+  });
+
+  test("Windows honors cancellation while retrying an unstable digest", async (t) => {
+    const { bind, verify, controller, changeTime } = await fixture(t);
+    const pin = await bind();
+    changeTime((read) => {
+      if (read === 3)
+        controller.abort(new Error("scan stopped during recheck"));
+      return BigInt(Math.min(read, 3));
+    });
+    await assert.rejects(
+      verify(pin),
+      (error) => error === controller.signal.reason,
+    );
+  });
 }

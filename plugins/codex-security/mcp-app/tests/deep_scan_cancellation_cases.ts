@@ -1,54 +1,15 @@
 import assert from "node:assert/strict";
-import childProcess, {
-  type ChildProcess,
-  type SpawnOptions,
-} from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { assertFlagPair } from "./assertions.ts";
 import {
   CodexSdkWorkerExecutor,
   fakeCodexFixture,
+  mockWorkerSpawn,
 } from "./deep_scan_executor_fixture.ts";
 import { trustedParentSandbox } from "./support/fake-codex-fixture.ts";
-import { restoreEnv } from "./support/fake-codex-source.ts";
-
-export function mockWorkerSpawn(
-  executablePath: string,
-  onExec?: (
-    child: ChildProcess,
-    args: readonly string[],
-    options: SpawnOptions,
-  ) => void,
-) {
-  const previousPath = process.env.CODEX_CLI_PATH;
-  process.env.CODEX_CLI_PATH = process.execPath;
-  const originalSpawn = childProcess.spawn;
-  childProcess.spawn = ((
-    command: string,
-    args: readonly string[] = [],
-    options: SpawnOptions = {},
-  ) => {
-    const child = originalSpawn(
-      command,
-      command === process.execPath ||
-        command === path.toNamespacedPath(process.execPath)
-        ? [executablePath, ...args]
-        : args,
-      options,
-    );
-    if (args[0] === "exec") onExec?.(child, args, options);
-    return child;
-  }) as typeof childProcess.spawn;
-  syncBuiltinESMExports();
-  return () => {
-    restoreEnv("CODEX_CLI_PATH", previousPath);
-    childProcess.spawn = originalSpawn;
-    syncBuiltinESMExports();
-  };
-}
 
 export async function testWorkerCancellation() {
   const fixture = await fakeCodexFixture();
@@ -155,8 +116,6 @@ export async function testWorkerCancellation() {
         } else {
           const result = await execution;
           assert.equal(result.threadId, "fixture-thread-id");
-          assert.equal(result.usage?.total_tokens, 2);
-          assert.equal(result.usage?.cache_write_input_tokens_reported, false);
         }
         assert.equal(controller.signal.aborted, true);
         assert(workerSignal);

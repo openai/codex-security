@@ -11,7 +11,7 @@ export function fakeCodexSource(
 import { existsSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-const preflightProfile = process.env.FAKE_CODEX_PREFLIGHT_PROFILE ? JSON.parse(process.env.FAKE_CODEX_PREFLIGHT_PROFILE) : ${
+const preflightProfile = ${
     preflightProfile === null
       ? `(await import(${JSON.stringify(import.meta.resolve("smol-toml"))})).parse(process.argv.find(arg => arg.startsWith('permissions.codex_security_deep_scan_worker=')) ?? '').permissions?.codex_security_deep_scan_worker`
       : JSON.stringify(preflightProfile)
@@ -19,25 +19,13 @@ const preflightProfile = process.env.FAKE_CODEX_PREFLIGHT_PROFILE ? JSON.parse(p
 const preflightAllowed = ${JSON.stringify(preflightAllowed)};
 const accountResult = ${JSON.stringify(accountResult)};
 const preflightMarkerPath = process.env.FAKE_CODEX_PREFLIGHT_MARKER ?? ${JSON.stringify(preflightMarkerPath)};
-const env = process.env;
-const pick = (...names) => Object.fromEntries(names.map(name => [name, env[name]]));
+const environment = Object.fromEntries(JSON.parse(process.env.FAKE_CODEX_CAPTURE_VARIABLES ?? '[]').map(key => [key, process.env[key]]));
 const launch = {
-  executablePath: process.argv[1],
-  argv: process.argv.slice(2),
-  cwd: process.cwd(),
-  codexHome: env.CODEX_HOME,
-  configPath: env.CODEX_SECURITY_CONFIG_PATH,
-  cacheDirectory: env.XDG_CACHE_HOME,
-  temporaryEnvironment: pick('TEMP', 'TMP'),
-  providerKey: env.SYNTHETIC_GATEWAY_KEY,
-  providerHeaders: pick('SYNTHETIC_HEADER_VALUE', 'OPENROUTER_API_KEY', 'FIREWORKS_API_KEY'),
-  gitEnvironment: pick('PATH', 'HOME', 'NODE_OPTIONS', 'NODE_DEBUG', 'NODE_EXTRA_CA_CERTS',
-    'CODEX_MCP_NODE_PATH', 'CODEX_SECURITY_GIT', 'GIT_SSH_COMMAND', 'GIT_CONFIG_GLOBAL',
-    'GIT_DIFF_OPTS', 'GIT_GLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS'),
+  executablePath: process.argv[1], argv: process.argv.slice(2), cwd: process.cwd(),
+  codexHome: process.env.CODEX_HOME, path: process.env.PATH, environment,
 };
 if (process.argv.includes('app-server')) {
-  const preflight = { ...launch, stateDirectory: env.CODEX_SECURITY_STATE_DIR,
-    runnerTrackingId: env.RUNNER_TRACKING_ID, libraryPath: env.LD_LIBRARY_PATH, requests: [] };
+  const preflight = { ...launch, requests: [] };
   writeFileSync(preflightMarkerPath, JSON.stringify(preflight));
 ${jsonLineInputSource(`      if (message.method === 'initialized') return;
       if (message.method === 'config/read' || message.method === 'permissionProfile/list') {
@@ -84,14 +72,7 @@ let scopeInput;
 
 const profileIndex = process.argv.indexOf('--profile');
 const profileContents = profileIndex === -1 ? undefined : readFileSync(join(process.env.CODEX_HOME, process.argv[profileIndex + 1] + '.config.toml'), 'utf8');
-const openaiAuthentication = stdin.includes('CAPTURE_SYNTHETIC_OPENAI_AUTH') ? pick('OPENAI_API_KEY', 'CODEX_API_KEY') : undefined;
-const configuration = stdin.includes('CAPTURE_SYNTHETIC_OPENAI_AUTH') ? readFileSync(process.env.CODEX_SECURITY_CONFIG_PATH ?? join(process.env.CODEX_HOME, 'config.toml'), 'utf8') : undefined;
-const bedrockAuthentication = stdin.includes('CAPTURE_SYNTHETIC_BEDROCK_AUTH') ? pick(...JSON.parse(env.FAKE_CODEX_BEDROCK_ENV_KEYS)) : undefined;
 const codexConfig = stdin.includes('CAPTURE_SYNTHETIC_CODEX_CONFIG') ? readFileSync(join(process.env.CODEX_HOME, 'config.toml'), 'utf8') : undefined;
-const runtimeEnvironment = pick('PATH', 'HOME', 'PYTHON', 'PYTHONUTF8', 'PYTHONIOENCODING',
-  'CODEX_MCP_NODE_PATH', 'CODEX_BROWSER_USE_NODE_PATH', 'CODEX_ELECTRON_RESOURCES_PATH',
-  'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'DYLD_FALLBACK_LIBRARY_PATH',
-  'CODEX_SECURITY_STATE_DIR', 'RUNNER_TRACKING_ID');
 const toolProbe = stdin.includes('CAPTURE_SYNTHETIC_RG') ? spawnSync('rg', ['--version'], { encoding: 'utf8' }) : undefined;
 if (toolProbe && toolProbe.status !== 0) throw toolProbe.error ?? new Error(toolProbe.stderr);
 const pythonProbe = stdin.includes('CAPTURE_SYNTHETIC_PYTHON') ? spawnSync(process.env.PYTHON, ['-I', '-c', 'import json,os,sys; print(json.dumps([sys.prefix,os.environ.get("LD_LIBRARY_PATH")]))'], { encoding: 'utf8' }) : undefined;
@@ -100,15 +81,15 @@ const pythonRuntime = pythonProbe ? JSON.parse(pythonProbe.stdout) : undefined;
 const knowledgePath = stdin.includes('synthetic worker configuration fixture') ? process.env.CODEX_SECURITY_KNOWLEDGE_BASE : undefined;
 const knowledgeDocuments = knowledgePath === undefined ? undefined : Object.fromEntries(readdirSync(knowledgePath).map(name => [name, readFileSync(join(knowledgePath, name), 'utf8')]));
 const deepConfig = process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH ? readFileSync(process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH, 'utf8') : undefined;
-writeFileSync(env.FAKE_CODEX_MARKER, JSON.stringify({
-  ...launch, stdin, scopeInput, profileContents, configuration, knowledgeDocuments,
-  openaiAuthentication, bedrockAuthentication, runtimeEnvironment, deepConfig, codexConfig,
-  deepConfigPath: env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH, python: env.PYTHON,
-  bundledTool: toolProbe?.stdout.trim(), pythonPrefix: pythonRuntime?.[0],
-  pythonLibraryPath: pythonRuntime?.[1], scanExclusions: env.CODEX_SECURITY_EXCLUDE_PATHS,
-  originator: env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE,
+writeFileSync(process.env.FAKE_CODEX_MARKER, JSON.stringify({
+  ...launch, stdin, scopeInput, knowledgeDocuments, deepConfig, codexConfig, profileContents,
+  deepConfigPath: process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH,
+  scanExclusions: process.env.CODEX_SECURITY_EXCLUDE_PATHS,
+  originator: process.env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE,
+  bundledTool: toolProbe?.stdout.trim(),
+  pythonPrefix: pythonRuntime?.[0], pythonLibraryPath: pythonRuntime?.[1],
 }));
-if (stdin.includes('COMPLETE_THEN_HANG')) process.on('SIGTERM', () => setTimeout(() => process.exit(0), 100));
+if (stdin.includes('COMPLETE_THEN_HANG')) process.on('SIGTERM', () => { if (!stdin.includes('IGNORE_TERMINATION')) setTimeout(() => process.exit(0), 100); });
 
 if (stdin.includes('THREAD_START_CONFIG_ERROR')) { console.error('Error: thread/start: thread/start failed: agents.max_threads cannot be set when features.multi_agent_v2 is enabled (code -32600)'); process.exit(1); }
 if (stdin.includes('CONFIG_ERROR')) { console.error('failed to load configuration: invalid value'); process.exit(2); }
@@ -122,7 +103,9 @@ if (stdin.includes('ARTIFACT_MCP_STARTUP_TIMEOUT')) {
 const resumeIndex = process.argv.indexOf('resume');
 const threadId = resumeIndex === -1 ? 'fixture-thread-id' : process.argv[resumeIndex + 1];
 console.log(JSON.stringify({ type: 'thread.started', thread_id: threadId }));
-if (stdin.includes('STREAM_EVENTS')) for (const event of JSON.parse(stdin.split('\\n')[1])) console.log(JSON.stringify(event));
+if (stdin.startsWith('FIXTURE_EVENTS_NULL_USAGE')) {
+  for (const event of JSON.parse(stdin.split('\\n')[1])) console.log(JSON.stringify(event));
+}
 if (stdin.includes('MALFORMED_COMMAND_EVENT')) {
   const output = JSON.parse(stdin.split('\\n')[1]);
   const event = { type: 'item.completed', item: { id: 'fixture-command', type: 'command_execution', command: 'cat example.ts', aggregated_output: output, exit_code: 0, status: 'completed' } };
@@ -132,7 +115,7 @@ if (stdin.includes('MALFORMED_COMMAND_EVENT')) {
 const permissionProfileFallbackWarning = 'Configured value for \`permission_profile\` is disallowed by requirements; falling back from \`codex_security_deep_scan_worker\` to required value \`:read-only\`.';
 if (stdin.includes('PERMISSION_PROFILE_FALLBACK_ITEM')) console.log(JSON.stringify({ type: 'item.completed', item: { id: 'warning-1', type: 'error', message: permissionProfileFallbackWarning } }));
 if (stdin.includes('PERMISSION_PROFILE_FALLBACK_EVENT')) console.log(JSON.stringify({ type: 'error', message: permissionProfileFallbackWarning }));
-if (stdin.includes('BLOCK_AFTER_START')) await new Promise(() => {});
+if (stdin.includes('BLOCK_AFTER_START')) { setInterval(() => {}, 1_000); await new Promise(() => {}); }
 if (stdin.includes('FAIL_THEN_HANG')) { console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'fixture worker failed' } })); setInterval(() => {}, 1_000); await new Promise(() => {}); }
 if (stdin.includes('INCOMPLETE_STREAM')) { console.log(JSON.stringify({ type: 'error', message: 'fixture stream interrupted' })); process.exit(0); }
 const schemaIndex = process.argv.indexOf('--output-schema');
@@ -189,17 +172,6 @@ export function workerRuntimeEnvironment(root: string, virtualenv?: string) {
     DYLD_FALLBACK_LIBRARY_PATH: path.join(root, "fallback-libraries"),
     CODEX_SECURITY_STATE_DIR: path.join(root, "state"),
     RUNNER_TRACKING_ID: "synthetic-worker-job",
-  };
-}
-
-export function workerScanEnvironment(root: string) {
-  return {
-    HOME: path.join(root, "scan home"),
-    PATH: path.join(root, "scan tools"),
-    NODE_OPTIONS: "--stack-trace-limit=21",
-    NODE_DEBUG: "synthetic-scan-debug",
-    NODE_EXTRA_CA_CERTS: path.join(root, "scan-ca.pem"),
-    CODEX_MCP_NODE_PATH: path.join(root, "scan node"),
   };
 }
 
