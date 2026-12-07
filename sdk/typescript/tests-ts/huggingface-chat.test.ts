@@ -105,7 +105,12 @@ test("assembles interleaved tool deltas and preserves cached and reasoning usage
     ],
   });
   response.add({
-    choices: [],
+    choices: [
+      {
+        index: 0,
+        delta: { tool_calls: [{ index: 0, function: { name: "_late" } }] },
+      },
+    ],
     usage: {
       prompt_tokens: 100,
       completion_tokens: 20,

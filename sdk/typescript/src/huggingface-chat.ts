@@ -145,10 +145,12 @@ export function huggingFaceChatResponse() {
           throw new Error(
             `Conflicting HF finish reasons: ${String(finish)} and ${String(reason)}.`,
           );
+        const finished = finish != null;
         finish ??= reason;
         const delta = choice["delta"];
         if (!isRecord(delta)) continue;
         if (typeof delta["refusal"] === "string") refusal += delta["refusal"];
+        if (finished) continue;
         if (typeof delta["content"] === "string") text += delta["content"];
         for (const fragment of Array.isArray(delta["tool_calls"])
           ? delta["tool_calls"]
