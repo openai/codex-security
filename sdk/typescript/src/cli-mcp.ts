@@ -54,6 +54,8 @@ function mcpServerConfig(
   const value = (command ?? defaultCommand).trim();
   if (!value) throw new Error("--command requires a launcher.");
   if (/^https?:\/\//u.test(value)) return { url: value, type: "http" };
+  // Preserve an existing literal path with spaces. Otherwise a path starts
+  // a command line and can be followed by positional arguments or flags.
   const tokens = splitCommand(value, "literal");
   const explicitPath = /^(?:\/|~(?:\/|$)|\.{1,2}\/|[A-Za-z]:[\\/]|\\\\)/u.test(
     value,
