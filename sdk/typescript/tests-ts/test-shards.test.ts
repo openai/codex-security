@@ -90,6 +90,21 @@ test.each([{ seconds: [0, 0, 0, 0, 0] }, { seconds: [1, 0.9, 0.2, 0.2, 0.2] }])(
   },
 );
 
+test.each([0.001, 1e307])(
+  "uses the supplied duration outside the snapshot range (%s)",
+  (unit) => {
+    const timings = {
+      a: { linux: 3 * unit },
+      b: { linux: 4 * unit },
+      c: { linux: 5 * unit },
+    };
+    expect(partitionTests(["a", "b", "c"], 2, timings, "linux")).toEqual([
+      ["c"],
+      ["a", "b"],
+    ]);
+  },
+);
+
 test("executes discovered files once across shards and records the selected timeout in JUnit", async () => {
   const { root, file, run } = await runner({
     "slow.test.ts": { [process.platform]: 100 },
