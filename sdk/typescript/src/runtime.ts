@@ -1392,6 +1392,9 @@ export async function prepareScanArtifactRestorer(
   purpose: "rollback" | "publish" = "rollback",
 ): Promise<ScanArtifactRestorer> {
   let helperPath: string;
+  let root: string;
+  let helper: ReturnType<typeof contractHelper>;
+  const loadHelper = () => (helper ??= contractHelper(root).catch(() => null));
   let identity: [canonicalPath: string, dev: string, ino: string];
   async function run(args: string[], contents?: Uint8Array) {
     const setup = contents === undefined;
@@ -1413,17 +1416,14 @@ export async function prepareScanArtifactRestorer(
   }
   try {
     // Recovery uses the SDK-owned writer, even if the scan selected a custom plugin.
-    const root = await bundledPluginRoot();
+    root = await bundledPluginRoot();
     helperPath = join(root, "scripts/finalize_scan_contract.py");
     // Preflight the Python writer before a follow-up can change sealed files.
     // Publishing a new artifact only needs to bind the destination directory.
-    const helper =
-      purpose === "publish"
-        ? await contractHelper(root).catch(() => null)
-        : null;
+    const reader = purpose === "publish" ? await loadHelper() : null;
     throwIfSignalAborted(options.signal);
     const prepared: unknown =
-      helper?.scanRestorationIdentity(scanDirectory) ??
+      reader?.scanRestorationIdentity(scanDirectory) ??
       JSON.parse(await run([scanDirectory]));
     const decimal = (part: unknown): part is string =>
       typeof part === "string" && /^(?:0|[1-9]\d*)$/u.test(part);
@@ -1447,10 +1447,10 @@ export async function prepareScanArtifactRestorer(
 
   return {
     async restore(relativePath, contents) {
-      const matches = await contractHelper()
-        .then((helper) =>
-          helper.matchesSavedArtifact(identity, relativePath, contents),
-        )
+      const matches = await (
+        await loadHelper()
+      )
+        ?.matchesSavedArtifact?.(identity, relativePath, contents)
         .catch(() => false);
       if (matches) return;
       try {
