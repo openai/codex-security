@@ -731,17 +731,6 @@ def include_execution_settings(connection: sqlite3.Connection, result: dict[str,
             scan["executionAttribution"]["codexHome"] = home
 
 
-def read_deep_scan_execution_settings(scan_dir: Path) -> dict[str, Any]:
-    relative_path = "artifacts/deep_discovery/execution-settings.json"
-    if not (scan_dir / relative_path).exists():
-        raise SystemExit(
-            "This Deep Scan has no recorded original execution settings; "
-            "its executable and Codex home cannot be recovered."
-        )
-    saved = _read_scan_local_json(scan_dir, relative_path, "Deep Scan execution settings")
-    return validate_deep_scan_execution_settings(saved)
-
-
 def validate_deep_scan_execution_settings(saved: dict[str, Any]) -> dict[str, Any]:
     if saved.get("version") != 1:
         raise SystemExit("This Deep Scan uses an unsupported execution settings version.")
