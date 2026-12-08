@@ -39,11 +39,17 @@ async function savedRequest(t: TestContext, original: string | null) {
   return {
     first,
     db,
-    command,
-    byId,
-    start,
-    owner,
-    other,
+    edit: (context: string | null) =>
+      command(
+        "update-scan-context",
+        { ...byId, userContextStdin: true },
+        context ?? "",
+      ),
+    get: () => command("get-scan", { scanId }),
+    resume: (id = scanId) =>
+      start(id === scanId ? byId : { scanId: id, threadId: other.threadId }),
+    begin: (context: string | null) => start(owner, context),
+    join: () => start(other, original),
     joined: { ...first, disposition: "joined" },
     replace: (input: string | null) => create(next, input),
     snapshot(id = scanId) {
@@ -71,15 +77,12 @@ for (const [change, original, edited] of [
 ] as const) {
   test(`saved request identity survives ${change} context`, async (t) => {
     const f = await savedRequest(t, original);
-    const fields = { ...f.byId, userContextStdin: true };
-    await f.command("update-scan-context", fields, edited ?? "");
-    const active = await f.start(f.owner, "An unrelated document.");
-    assert.deepEqual(active, f.joined);
-    assert.deepEqual(await f.start(f.byId), f.joined);
+    await f.edit(edited);
+    assert.deepEqual(await f.begin("An unrelated document."), f.joined);
+    assert.deepEqual(await f.resume(), f.joined);
     await f.markSucceeded();
-    assert.deepEqual(await f.start(f.other, original), f.joined);
-    const { scan } = await f.command("get-scan", { scanId: f.first.scanId });
-    assert.equal(scan.userContext, edited);
+    assert.deepEqual(await f.join(), f.joined);
+    assert.equal((await f.get()).scan.userContext, edited);
     await f.replace(edited);
   });
 }
@@ -91,11 +94,10 @@ for (const mode of ["begin", "resume"]) {
       DROP TABLE deep_scan_workers;
       DROP TABLE deep_scan_runs;`);
     const resume = mode === "resume";
-    const run = resume ? await f.start(f.byId) : await f.replace(final);
+    const run = resume ? await f.resume() : await f.replace(final);
     if (resume) assert.deepEqual(run, f.first);
     const { scanId, userContext } = run;
-    const { threadId } = resume ? f.owner : f.other;
-    const joined = await f.start({ scanId, threadId });
+    const joined = await f.resume(scanId);
     assert.deepEqual(joined, { ...run, disposition: "joined" });
     assert.equal(f.snapshot(scanId), JSON.stringify(userContext));
   });
@@ -113,7 +115,7 @@ for (const [receipt, context] of [
     );
     if (receipt === "missing")
       f.db.exec("DELETE FROM schema_migrations WHERE version = 47");
-    assert.deepEqual(await f.start(f.byId), f.joined);
+    assert.deepEqual(await f.resume(), f.joined);
     const replacement = await f.replace(context);
     assert.equal(f.snapshot(), null);
     assert.equal(f.snapshot(replacement.scanId), JSON.stringify(context));
