@@ -11,6 +11,7 @@ import { isAbsolute, posix } from "node:path";
 import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
 import validSemver from "semver/functions/valid.js";
+import { sameCheckedFileDevice } from "./contract.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
 import { REPORTABLE_SEVERITIES, SCAN_SEVERITIES } from "./scan-settings.js";
@@ -301,11 +302,14 @@ const activeReport = new AsyncLocalStorage<ScannerSnapshot>();
 async function namedReportPath(path: string, file: FileHandle) {
   const resolved = await realpath(path).catch(() => null);
   if (!resolved || !isAbsolute(resolved)) return null;
-  const named = await stat(resolved, { bigint: true }).catch(() => null);
+  const metadata = await stat(resolved, { bigint: true }).catch(() => null);
+  if (!metadata) return null;
   const opened = await file.stat({ bigint: true });
-  return named?.ino === opened.ino && named.dev === opened.dev
-    ? resolved
-    : null;
+  const checked = { path: resolved, metadata };
+  const matches = await sameCheckedFileDevice(file, checked, opened).catch(
+    () => false,
+  );
+  return matches ? resolved : null;
 }
 
 /** @internal Detect, infer the source and prepare evidence from the same export. */

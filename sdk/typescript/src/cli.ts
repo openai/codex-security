@@ -4789,14 +4789,11 @@ export async function main(
                 const { remember: rememberKey, ...source } =
                   await resolveScannerDefaults(
                     {
+                      ...options,
                       file: report,
                       sourcePath,
                       checkout: local ? repository : directory,
                       provider: options.provider,
-                      sourceKey: options.sourceKey,
-                      sourceRepositoryUrl: options.sourceRepositoryUrl,
-                      trivyScanRoot: options.trivyScanRoot,
-                      rememberSource: options.rememberSource,
                     },
                     readerDependencies,
                   );
