@@ -6,9 +6,9 @@ import { checkoutBase } from "./verify-pr-source.mjs";
 const documentation =
   /^(?:README\.md|CONTRIBUTING\.md|CODE_OF_CONDUCT\.md|docs\/.*\.md|github-action\/README\.md|docker\/README\.md)$/;
 const ordinarySource =
-  /^(?:sdk\/typescript\/(?:src|tests-ts)|plugins\/codex-security\/mcp-app\/(?:src|tests))\/.*\.ts$/;
+  /^(?:sdk\/typescript\/src|plugins\/codex-security\/mcp-app\/(?:src|tests))\/.*\.ts$/;
 const pythonTest = /^plugins\/codex-security\/tests\/test_[^/]*\.py$/;
-const sdkTest = /^sdk\/typescript\/tests-ts\/[^/]+\.test\.ts$/;
+const sdkTest = /^sdk\/typescript\/tests-ts\/.*\.m?ts$/;
 const actionFiles =
   /^(?:action\.yml|github-action\/(?:README\.md|(?:runtime\/)?package(?:-lock)?\.json|dist\/(?:index|post)\.cjs|(?:src|scripts|tests)\/[^/]+\.(?:mjs|ts)))$/;
 const evalFiles =
@@ -42,6 +42,7 @@ const packagedDocs = new Set(
 );
 const isDocumentation = (path) =>
   documentation.test(path) || packagedDocs.has(path);
+const isSource = (path) => ordinarySource.test(path) || sdkTest.test(path);
 
 function scopeFor(paths, { event, baseChanged, modifiedOnly }) {
   if (event !== "pull_request" || baseChanged || !paths.length) return "full";
@@ -54,7 +55,7 @@ function scopeFor(paths, { event, baseChanged, modifiedOnly }) {
   }
   if (paths.every((path) => actionFiles.test(path))) return "action";
   if (paths.every((path) => evalFiles.test(path))) return "evals";
-  if (paths.every((path) => ordinarySource.test(path) || isDocumentation(path)))
+  if (paths.every((path) => isSource(path) || isDocumentation(path)))
     return "source";
   return "full";
 }
