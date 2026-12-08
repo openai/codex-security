@@ -1073,6 +1073,20 @@ export async function preparePersistentOutputRoot(
   return root;
 }
 
+async function bundledWorkbenchStateDirectory(
+  options: Omit<WorkbenchCommandOptions, "python">,
+): Promise<string | undefined> {
+  if (!(await sameFile(options.pluginRoot, await bundledPluginRoot()))) return;
+  const state =
+    options.stateDirectory ?? codexSecurityStateDirectory(options.environment);
+  const path = await realpath(state, { encoding: "buffer" }).catch(
+    nullIfMissingFileError,
+  );
+  // Python can open state directories whose resolved POSIX names contain raw bytes.
+  if (path && !isUtf8(path)) return;
+  return path?.toString() ?? state;
+}
+
 const WORKBENCH_ARGUMENTS_PROGRAM = String.raw`
 import json, sys
 sys.argv[2:] = json.loads(sys.stdin.buffer.readline())
@@ -1100,25 +1114,6 @@ else:
     runpy.run_path(sys.argv[0], run_name="__main__")
 `;
 
-async function bundledReviewStateDirectory(
-  options: Omit<WorkbenchCommandOptions, "python">,
-  input: string | undefined,
-): Promise<string | undefined> {
-  if (input === undefined || process.versions["bun"]) return undefined;
-  const action = JSON.parse(input)?.action;
-  if (action !== "get-review" && action !== "save-review") return undefined;
-  if (!(await sameFile(options.pluginRoot, await bundledPluginRoot())))
-    return undefined;
-  const state =
-    options.stateDirectory ?? codexSecurityStateDirectory(options.environment);
-  const path = await realpath(state, { encoding: "buffer" }).catch(
-    nullIfMissingFileError,
-  );
-  if (path === null) return state;
-  // Python can open state directories whose resolved POSIX names contain raw bytes.
-  return isUtf8(path) ? path.toString() : undefined;
-}
-
 export async function runWorkbench(
   options: Omit<WorkbenchCommandOptions, "python"> & { python?: string },
   args: readonly string[],
@@ -1136,8 +1131,11 @@ export async function runWorkbench(
     registrationHandshake = false,
   ): Promise<string> => {
     const reviewDirectory =
-      arguments_[0] === "finding-workflow"
-        ? await bundledReviewStateDirectory(options, input)
+      arguments_[0] === "finding-workflow" &&
+      !process.versions["bun"] &&
+      input !== undefined &&
+      ["get-review", "save-review"].includes(JSON.parse(input)?.action)
+        ? await bundledWorkbenchStateDirectory(options)
         : undefined;
     if (reviewDirectory !== undefined) arguments_ = ["finding-workflow-review"];
     const preserveJson =
