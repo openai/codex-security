@@ -96,6 +96,24 @@ test("trace scopes stay inside the checkout and avoid large files", async (t) =>
   await assert.rejects(provider.run(file, AbortSignal.abort()));
 });
 
+test("a checkout alias cannot resolve to another directory through UTF-8 replacement", async (t) => {
+  if (process.platform !== "linux") return t.skip("requires raw POSIX names");
+  const root = await traceDirectories(t).create("trace-raw-root-");
+  const raw = Buffer.concat([Buffer.from(root + "/"), Buffer.from([0xff])]);
+  const alias = join(root, "checkout");
+  await mkdir(raw);
+  await symlink(raw, alias);
+  await writeSources(root, {
+    "\uFFFD/package.json": '{"dependencies":{"codec":"1"}}',
+  });
+  const result = await localProvider(alias).run(
+    { kind: "file", package: "codec", path: "package.json" },
+    signal,
+  );
+  assert.equal(result.complete, false);
+  assert.match(result.reason ?? "", /UTF-8/u);
+});
+
 test("literal discovery recurses in scope and observes dirty and added files", async (t) => {
   if (!rg) return t.skip("rg required");
   const dirs = traceDirectories(t);
