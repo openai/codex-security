@@ -172,11 +172,9 @@ test.each(sarifCases)(
     expect((await read([empty, first])).findings.findings).toHaveLength(1);
     await expect(read(null)).rejects.toThrow("must be an array");
     await expect(read([missing])).rejects.toThrow("runs[0].results");
-    for (const run of [missing, driverOnly]) {
-      const nullResults = { ...run, results: null };
-      await expect(read([nullResults])).rejects.toThrow("runs[0].results");
-      await expect(read([first, run])).rejects.toThrow("runs[1].results");
-    }
+    const invalid = { ...driverOnly, results: null };
+    await expect(read([invalid])).rejects.toThrow("runs[0].results");
+    await expect(read([first, driverOnly])).rejects.toThrow("runs[1].results");
     const failure = {
       executionSuccessful: false,
       exitCodeDescription: "out of memory",

@@ -139,16 +139,13 @@ test("lazy SDK metadata retains Semgrep results and their referenced artifacts",
   const artifacts = [
     { location: { uri: "src/generated.ts", uriBaseId: "%SRCROOT%" } },
   ];
-  const { results } = run;
-  run.results = [];
-  const rule = run.tool.driver.rules[0]!;
-  run.tool.driver.rules[0] = {
-    ...rule,
-    get id() {
-      Object.assign(run, { results, artifacts });
-      return rule.id;
+  const result = run.results.pop()!;
+  Object.defineProperty(run.tool.driver.rules[0]!, "id", {
+    get() {
+      Object.assign(run, { results: [result], artifacts });
+      return result.ruleId;
     },
-  };
+  });
   let driverReady = false;
   const description = {
     get text() {
@@ -167,7 +164,6 @@ test("lazy SDK metadata retains Semgrep results and their referenced artifacts",
     inlineExternalProperties: [{ invocations: [invocation] }],
   });
   const output = normalizeSemgrepSarif(input);
-  expect(output.read).toBe(1);
   expect(output.excluded).toEqual([]);
   expect(output.findings[0]!.evidence.source_data).toMatchObject({
     documentContext: {

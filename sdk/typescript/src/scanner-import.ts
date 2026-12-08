@@ -469,12 +469,13 @@ export function directSarifLocation(location: unknown, label: string) {
 type SarifObject = Record<string, unknown>;
 type SarifProducer = "Endor" | "Semgrep" | "Snyk";
 
-function indexSarifRules(input: unknown, producer: SarifProducer) {
+function indexSarifRules(driver: SarifObject, producer: SarifProducer) {
   const snyk = producer === "Snyk";
   const label = snyk ? "SARIF" : producer;
-  const rules = array(input, `${label} rules`).map((rule) =>
-    record(rule, `${label} rule`),
-  );
+  const rules = array(
+    snyk ? driver["rules"] : (driver["rules"] ?? []),
+    `${label} rules`,
+  ).map((rule) => record(rule, `${label} rule`));
   const byId = new Map<unknown, { rule: SarifObject; index: number } | null>();
   for (const [index, rule] of rules.entries()) {
     // Snyk allows sparse descriptor slots. Keep their original indexes.
@@ -510,13 +511,12 @@ export function readSarifResults(
 
     const snyk = producer === "Snyk";
     const path = `${producer} SARIF runs[${index}].results`;
-    const rules = driver["rules"] ?? (snyk ? undefined : []);
-    // Diagnose missing results first if both arrays are invalid.
-    if (!Array.isArray(rules)) array(run["results"], path);
-    // Indexing valid rules can materialize results and metadata in lazy SDK inputs.
-    const rulesById = indexSarifRules(rules, producer);
+    // A driver-only Snyk run lacks both arrays. Report the missing findings first.
+    if (snyk && !("rules" in driver)) array(run["results"], path);
+    const rulesById = indexSarifRules(driver, producer);
     const project = readProject?.(run) ?? null;
-    const documentContext = snyk ? undefined : documentMetadata(document);
+    // Keep each scanner's original metadata traversal order for lazy SDK inputs.
+    let documentContext = snyk ? undefined : documentMetadata(document);
     const { results: _results, tool: _tool, ...runContext } = run;
     const { rules: _rules, ...driverContext } = driver;
     const { driver: _driver, ...toolContext } = tool;
@@ -528,6 +528,7 @@ export function readSarifResults(
         return [];
     }
     if (snyk) runContext["tool"] = toolContext;
+    documentContext ??= documentMetadata(document);
     const context = {
       producer,
       rulesById,
@@ -535,7 +536,7 @@ export function readSarifResults(
       runContext,
       driver: driverContext,
       tool: toolContext,
-      document: documentContext ?? documentMetadata(document),
+      document: documentContext,
       selectRun: sarifRunContextSelector(runContext),
     };
     return array(run["results"], path).map((result) => ({ result, context }));
