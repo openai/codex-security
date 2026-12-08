@@ -1012,18 +1012,23 @@ export async function prepareLocalImport(
       context.repository,
     );
     // Only CrowdStrike also scans directories without Git metadata.
-    const remotes =
-      source &&
-      (await hostedCheckoutRemotes(context.repository, context.options));
-    const bound = provider !== "crowdstrike" || remotes !== undefined;
-    if (
-      bound &&
-      (!source ||
-        !remotes?.some((remote) => hostedRepositoryMatches(source, remote)))
-    )
-      throw new CodexSecurityError(
-        `${LOCAL_ONLY_PROVIDERS[provider]}'s source repository must match a configured Git fetch remote of the selected checkout.`,
+    const bound =
+      provider !== "crowdstrike" ||
+      (source !== undefined &&
+        (await hasGitMetadata(context.repository, dependencies.signal)));
+    if (bound) {
+      const remotes = await hostedCheckoutRemotes(
+        context.repository,
+        context.options,
       );
+      if (
+        !source ||
+        !remotes?.some((remote) => hostedRepositoryMatches(source, remote))
+      )
+        throw new CodexSecurityError(
+          `${LOCAL_ONLY_PROVIDERS[provider]}'s source repository must match a configured Git fetch remote of the selected checkout.`,
+        );
+    }
     return preparedLocalStorage(
       current,
       options,

@@ -291,6 +291,8 @@ test("CrowdStrike previews publish only locally and retain their identity on rep
 test("a plain directory imports without Git or a repository URL", async () => {
   await using fixture = await checkout();
   await fixture.writeJson(single);
+  fixture.git("remote", "remove", "origin");
+  await expect(fixture.prepare()).rejects.toThrow(/fetch remote/u);
   await rm(join(fixture.repository, ".git"), { recursive: true });
   const { preview } = await fixture.prepare({ sourceRepositoryUrl: undefined });
   const { evidence } = preview.findings[0]!;
