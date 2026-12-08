@@ -86,7 +86,7 @@ The Action supports GitHub.com and GitHub Enterprise Cloud on `*.ghe.com`.
 Checkout origins can use HTTPS, SCP-style SSH (`USER@HOST:OWNER/REPO.git`),
 or an `ssh://` URL, including an explicit port 22. Repository names and hostnames
 are compared without regard to case; a `.git` suffix and trailing slash are optional.
-When `origin` has several fetch URLs, each must identify the triggering repository.
+When `origin` has several active fetch URLs, each must identify the triggering repository.
 The Action reads the `repository` input as a literal checkout path, including spaces.
 
 On GitHub.com, `ssh://git@ssh.github.com:443/OWNER/REPO.git` is also supported.
