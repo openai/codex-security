@@ -1,3 +1,4 @@
+import { providerModelPricing } from "./cost-model.js";
 /// <reference lib="esnext.disposable" preserve="true" />
 import { workbenchArgs } from "./workbench-arguments.js";
 
@@ -6754,32 +6755,25 @@ function validateScanCostLimit(
   model: string,
   pricingContext?: ScanPricingContext,
 ): void {
-  if (maxCostUsd === undefined) return;
-  if (
-    estimateScanCost(
-      model,
-      { input_tokens: 0, output_tokens: 0 },
-      pricingContext,
-    ) === null
-  ) {
-    const region =
-      pricingContext?.provider === "amazon-bedrock"
-        ? pricingContext.region
-        : undefined;
-    const location =
-      pricingContext?.provider === "gcp"
-        ? " on Google Cloud"
-        : region
-          ? ` in ${region}`
-          : "";
-    const detail =
-      region === null
-        ? " Set the Bedrock billing region to check its regional price."
-        : " Choose a model with known token prices to enforce the limit.";
-    throw new CodexSecurityError(
-      `A scan cost limit is not available for the configured model: ${model}${location}.${detail}`,
-    );
-  }
+  if (maxCostUsd === undefined || providerModelPricing(model, pricingContext))
+    return;
+  const region =
+    pricingContext?.provider === "amazon-bedrock"
+      ? pricingContext.region
+      : undefined;
+  const location =
+    pricingContext?.provider === "gcp"
+      ? " on Google Cloud"
+      : region
+        ? ` in ${region}`
+        : "";
+  const detail =
+    region === null
+      ? " Set the Bedrock billing region to check its regional price."
+      : " Choose a model with known token prices to enforce the limit.";
+  throw new CodexSecurityError(
+    `A scan cost limit is not available for the configured model: ${model}${location}.${detail}`,
+  );
 }
 
 function addScanCosts(
