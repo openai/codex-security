@@ -621,20 +621,41 @@ function workerReceiptLayout(root: string) {
   };
 }
 
+function sharedReceiptRefs(surface?: JsonObject): string[] {
+  const refs = (surface?.provenance as JsonObject | undefined)?.scanReceiptRefs;
+  return Array.isArray(refs) ? refs : [];
+}
+
+function addSharedReceiptRefs(surface: JsonObject, refs: string[]) {
+  surface.provenance = {
+    ...(isObject(surface.provenance) ? surface.provenance : {}),
+    scanReceiptRefs: [...new Set([...sharedReceiptRefs(surface), ...refs])],
+  };
+}
+
 export function workerCoverageReceiptLocation(
   context: ArtifactContext,
   surface: JsonObject,
   ref: string,
-): { context: ArtifactContext; components: string[] } {
+) {
+  return coverageReceiptLocation(
+    context,
+    ref,
+    sharedReceiptRefs(surface).includes(ref),
+  );
+}
+
+function coverageReceiptLocation(
+  context: ArtifactContext,
+  ref: string,
+  shared: boolean,
+) {
   const components = coverageReceiptComponents(ref);
   if (context.layout !== "worker") return { context, components };
   const { activePrefix, archivePrefix, scanRoot } = workerReceiptLayout(
     context.root,
   );
   const normalized = components.join("/");
-  const shared =
-    isObject(surface.provenance) &&
-    (surface.provenance.scanReceiptRefs as string[] | undefined)?.includes(ref);
   if (
     shared ||
     normalized.startsWith(activePrefix) ||
@@ -698,12 +719,7 @@ async function qualifyWorkerReceipts(
   for (const surface of input.reviewState.surfaces as JsonObject[]) {
     if (!Array.isArray(surface.receiptRefs)) continue;
     const previous = retainedSurface?.(surface);
-    const declaredShared = new Set(
-      isObject(previous?.provenance) &&
-        Array.isArray(previous.provenance.scanReceiptRefs)
-        ? previous.provenance.scanReceiptRefs
-        : [],
-    );
+    const declaredShared = new Set(sharedReceiptRefs(previous));
     const savedShared = new Set<string>();
     const savedLocal = new Map<string, string>();
     for (const value of (previous?.receiptRefs as string[] | undefined) ?? []) {
@@ -751,14 +767,11 @@ async function qualifyWorkerReceipts(
       }),
     );
     if (isObject(surface.provenance)) delete surface.provenance.scanReceiptRefs;
-    if (shared.size > 0) {
-      surface.provenance = {
-        ...(isObject(surface.provenance) ? surface.provenance : {}),
-        scanReceiptRefs: exactUnion(
-          (surface.receiptRefs as string[]).filter((ref) => shared.has(ref)),
-        ),
-      };
-    }
+    if (shared.size > 0)
+      addSharedReceiptRefs(
+        surface,
+        (surface.receiptRefs as string[]).filter((ref) => shared.has(ref)),
+      );
   }
 }
 
@@ -827,9 +840,7 @@ async function preserveScanDraft(
   for (const source of archived) {
     for (const row of source.input.reviewState.surfaces as JsonObject[]) {
       if (!Array.isArray(row.receiptRefs)) continue;
-      const shared = isObject(row.provenance)
-        ? ((row.provenance.scanReceiptRefs as string[] | undefined) ?? [])
-        : [];
+      const shared = sharedReceiptRefs(row);
       row.receiptRefs = (row.receiptRefs as string[]).map((ref) => {
         if (shared.includes(ref) || !ref.startsWith(archivePrefix)) return ref;
         // The copy retains its source attempt in its path, while the current
@@ -1079,9 +1090,8 @@ async function preserveScanDraft(
 
   for (const source of sources) {
     for (const previous of source.reviewState.surfaces as JsonObject[]) {
-      if (!isObject(previous.provenance)) continue;
-      const inherited = previous.provenance.scanReceiptRefs;
-      if (!Array.isArray(inherited)) continue;
+      const inherited = sharedReceiptRefs(previous);
+      if (!inherited.length) continue;
       const current = (result.reviewState.surfaces as JsonObject[]).find(
         (surface) =>
           coverageEntryPresent([surface], previous, ambiguousDeferredIds) &&
@@ -1095,20 +1105,8 @@ async function preserveScanDraft(
           posix.normalize(ref),
         ),
       );
-      const retained = inherited.filter(
-        (ref) => typeof ref === "string" && refs.has(ref),
-      );
-      if (retained.length === 0) continue;
-      const provenance = isObject(current.provenance) ? current.provenance : {};
-      current.provenance = {
-        ...provenance,
-        scanReceiptRefs: exactUnion(
-          Array.isArray(provenance.scanReceiptRefs)
-            ? provenance.scanReceiptRefs
-            : [],
-          retained,
-        ),
-      };
+      const retained = inherited.filter((ref) => refs.has(ref));
+      if (retained.length) addSharedReceiptRefs(current, retained);
     }
     const deferred = result.reviewState.deferred as JsonObject[];
     const dispositions = (result.reviewState.surfaces as JsonObject[]).filter(
@@ -1213,20 +1211,13 @@ async function preserveScanDraft(
     // Older checkpoints predate the coordinator's requested-path binding.
     result.findings = workerFindingsWithinScope(context, result.findings);
   }
-  const owners = [result, ...sources]
-    .flatMap((draft) => draft.reviewState.surfaces)
-    .filter(
-      (row) =>
-        isObject(row.provenance) && row.provenance.scanReceiptRefs != null,
-    );
-  const receiptLocation = (ref: string) => {
-    const owner = owners.find((row) =>
-      (
-        row.provenance as { scanReceiptRefs: string[] }
-      ).scanReceiptRefs.includes(ref),
-    );
-    return workerCoverageReceiptLocation(context, owner ?? {}, ref);
-  };
+  const sharedReceipts = new Set(
+    [result, ...sources].flatMap((draft) =>
+      draft.reviewState.surfaces.flatMap(sharedReceiptRefs),
+    ),
+  );
+  const receiptLocation = (ref: string) =>
+    coverageReceiptLocation(context, ref, sharedReceipts.has(ref));
   // Archived attempts move their receipt files with them. Copy only evidence
   // still retained by this draft into its current, independently bound output.
   // Superseded surfaces must not reserve a discarded receipt's spelling.
@@ -2215,12 +2206,7 @@ async function readArchivedWorkerCheckpoints(
           (surface.receiptRefs as string[]).map(async (value) => {
             const ref = posix.normalize(value);
             if (ref.startsWith(archivePrefix)) return ref;
-            if (
-              isObject(surface.provenance) &&
-              Array.isArray(surface.provenance.scanReceiptRefs) &&
-              surface.provenance.scanReceiptRefs.includes(ref)
-            )
-              return ref;
+            if (sharedReceiptRefs(surface).includes(ref)) return ref;
             if (!ref.startsWith(activePrefix)) {
               try {
                 await requireRegularFile(
@@ -2234,19 +2220,7 @@ async function readArchivedWorkerCheckpoints(
               }
               try {
                 await requireRegularFile(join(scanRoot, ref), scanRoot, true);
-                const provenance = isObject(surface.provenance)
-                  ? surface.provenance
-                  : {};
-                surface.provenance = {
-                  ...provenance,
-                  scanReceiptRefs: [
-                    ...new Set([
-                      ...((provenance.scanReceiptRefs as
-                        string[] | undefined) ?? []),
-                      ref,
-                    ]),
-                  ],
-                };
+                addSharedReceiptRefs(surface, [ref]);
                 return ref;
               } catch {
                 // Worker-output receipts moved with this archived attempt.
