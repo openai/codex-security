@@ -4439,7 +4439,12 @@ export async function main(
   });
   for (const verb of ["import", "upload"] as const) {
     const local = verb === "import";
-    const file = z.string().describe("Saved scanner report.");
+    const file = local
+      ? z.string().describe("Saved scanner report.")
+      : z
+          .string()
+          .optional()
+          .describe("Saved scanner report. Omit when using --import-id.");
     const previewOptions = {
       repository: local ? "." : "https://github.com/example/project",
       dryRun: true,
@@ -4477,7 +4482,7 @@ export async function main(
           : "Use a file or pass --import-id from the original checkout. Preview the account, repository, visibility and exclusions with --dry-run before confirming.") +
         " Reuse --source-key for the same scanner source. Gzip files are supported. See https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md.",
       destructive: true,
-      args: z.object({ file: local ? file : file.optional() }),
+      args: z.object({ file }),
       options: z
         .object({
           repository: local
