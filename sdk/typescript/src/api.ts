@@ -58,6 +58,7 @@ import {
   VerificationModeSchema,
 } from "./remediation.js";
 import {
+  configuredParentSessionThreadLimit,
   createProfileCodex,
   createProviderProfile,
   privateReplayOverrides,
@@ -99,7 +100,6 @@ import {
   scanApprovalPolicy,
   scanPricingContext,
   scanCyberAccessConfig,
-  configuredParentSessionThreadLimit,
   scanModelConfiguration,
   scanModelProvider,
   scanProviderAuth,

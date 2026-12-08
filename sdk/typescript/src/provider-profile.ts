@@ -15,7 +15,8 @@ import {
   writePrivateConfig,
   type JsonObject,
 } from "./config.js";
-import { isRecord } from "./record.js";
+import { asRecord, isRecord } from "./record.js";
+import { isSafeNonNegativeInteger } from "./value.js";
 import { nativeCodexLaunch } from "./codex-sdk-environment.js";
 import {
   bundledPluginRoot,
@@ -66,6 +67,29 @@ function sdkConfigFlags(config: JsonObject, prefix = ""): string[] {
       ? sdkConfigFlags(value, path)
       : [`${path}=${inlineToml(value)}`];
   });
+}
+
+export function configuredParentSessionThreadLimit(
+  resolved: JsonObject,
+): number | undefined {
+  const key = "max_concurrent_threads_per_session";
+  const agents = asRecord(resolved["features"])?.["multi_agent_v2"];
+  const limit = asRecord(agents)?.[key];
+  if (!isSafeNonNegativeInteger(limit) || limit === 0) return;
+
+  // A literal key can shadow the nested limit when the SDK flattens it for -c.
+  const target = `features.multi_agent_v2.${key}`;
+  const overlapping = sdkConfigFlags(resolved).filter((flag) => {
+    const name = flag
+      .split("=", 1)[0]!
+      .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+    return (
+      name === target ||
+      name.startsWith(target + ".") ||
+      target.startsWith(name + ".")
+    );
+  });
+  return overlapping.length === 1 ? limit : undefined;
 }
 
 /** Keep provider metadata, analytics consent, and attribution on no-turn commands. */

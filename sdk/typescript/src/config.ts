@@ -5,8 +5,6 @@ import { dirname, join, resolve } from "node:path";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
 import { parse, stringify } from "smol-toml";
 import { ConfigurationError, errorMessage } from "./errors.js";
-import { asRecord, isRecord } from "./record.js";
-import { isSafeNonNegativeInteger } from "./value.js";
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | JsonObject;
@@ -151,42 +149,6 @@ export function scanModelConfiguration(
       "reasoning effort",
     ),
   };
-}
-
-// The stock SDK emits one flag per leaf, including literal dotted keys in order.
-export function sdkConfigEntries(
-  config: JsonObject,
-  prefix = "",
-): [string, JsonValue][] {
-  return Object.entries(config).flatMap(([key, value]) => {
-    const path = prefix ? `${prefix}.${key}` : key;
-    return isRecord(value) && Object.keys(value).length
-      ? sdkConfigEntries(value, path)
-      : [[path, value]];
-  });
-}
-
-export function configuredParentSessionThreadLimit(
-  resolved: JsonObject,
-): number | undefined {
-  const key = "max_concurrent_threads_per_session";
-  const agents = asRecord(resolved["features"])?.["multi_agent_v2"];
-  const limit = asRecord(agents)?.[key];
-  if (!isSafeNonNegativeInteger(limit) || limit === 0) return;
-
-  // A literal key can shadow the nested limit when the SDK flattens it for -c.
-  const target = `features.multi_agent_v2.${key}`;
-  const overlapping = sdkConfigEntries(resolved).filter(([path]) => {
-    const name = path
-      .split("=", 1)[0]!
-      .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
-    return (
-      name === target ||
-      name.startsWith(target + ".") ||
-      target.startsWith(name + ".")
-    );
-  });
-  return overlapping.length === 1 ? limit : undefined;
 }
 
 export function scanModel(config: Readonly<JsonObject>): unknown {

@@ -559,13 +559,7 @@ describe("CodexSecurity orchestration", () => {
         model: "unpriced",
         model_reasoning_effort: "high",
         profiles: {
-          review: {
-            model: "gpt-5.6-terra",
-            model_reasoning_effort: "low",
-            features: {
-              multi_agent_v2: { max_concurrent_threads_per_session: 1 },
-            },
-          },
+          review: { model: "gpt-5.6-terra", model_reasoning_effort: "low" },
         },
       },
     }).client;
@@ -574,7 +568,6 @@ describe("CodexSecurity orchestration", () => {
     ).resolves.toMatchObject({
       model: "gpt-5.6-terra",
       reasoningEffort: "low",
-      configuredParentSessionThreadLimit: 1,
       maxCostUsd: 5,
     });
   });
@@ -586,6 +579,7 @@ describe("CodexSecurity orchestration", () => {
     const overrides: [JsonObject, number | undefined][] = [
       [{ [table]: { enabled: true } }, 9],
       [{ [`.${table}`]: { [key]: 3 } }, 9],
+      [{ features: { multi_agent_v2: { [key]: 1 } } }, 1],
       [{ features: { multi_agent_v2: { [key]: 0 } } }, undefined],
       [{ [table]: { [`${key}\u0085`]: 3 } }, undefined],
       [{ [`${table}.${key}.value`]: 3 }, undefined],
