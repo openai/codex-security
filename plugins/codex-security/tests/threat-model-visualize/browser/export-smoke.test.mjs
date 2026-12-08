@@ -138,7 +138,29 @@ test('downloaded SVG preserves the selected route and unverified detection basis
     select.dispatchEvent(new Event('change', {bubbles: true}));
   })()`);
   assert.equal(await evaluate('document.querySelector("#route-select").value'), 'alternate-route');
-  await click('[data-panel="controls"]');
+  const tabState = () => evaluate(`[...document.querySelectorAll('[role="tab"]')].map(tab => {
+    const panel = document.getElementById(tab.getAttribute('aria-controls'));
+    return [tab.dataset.panel, tab.tabIndex, tab.getAttribute('aria-selected'), panel?.hidden,
+      panel?.getAttribute('aria-labelledby') === tab.id, tab === document.activeElement];
+  })`);
+  const press = async key => {
+    await send('Input.dispatchKeyEvent', {type: 'keyDown', key, code: key});
+    await send('Input.dispatchKeyEvent', {type: 'keyUp', key, code: key});
+  };
+  await click('[data-panel="path"]');
+  const pathSelected = [['path', 0, 'true', false, true, true], ['controls', -1, 'false', true, true, false]];
+  const controlsSelected = [['path', -1, 'false', true, true, false], ['controls', 0, 'true', false, true, true]];
+  await press('ArrowRight');
+  assert.equal(await evaluate('document.activeElement.dataset.panel'), 'controls');
+  assert.deepEqual(await tabState(), controlsSelected);
+  await press('ArrowRight');
+  assert.deepEqual(await tabState(), pathSelected, 'Arrow navigation wraps');
+  await press('End');
+  assert.deepEqual(await tabState(), controlsSelected);
+  await press('Home');
+  assert.deepEqual(await tabState(), pathSelected);
+  await press('ArrowLeft');
+  assert.deepEqual(await tabState(), controlsSelected);
   await click('[data-control="audit"]');
   assert.equal(await evaluate('document.querySelector("[data-control=audit]").getAttribute("aria-pressed")'), 'true');
   await click('#in');

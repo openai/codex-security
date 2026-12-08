@@ -136,7 +136,11 @@ function renderTrace(view, resolvedRoute) {
   if (!s) return `<h2 class="trace-title">${esc(M.overviewTitle)}</h2><p>${esc(M.overview)}</p><h3 style="margin-top:18px">Evidence boundary</h3><p>${esc(M.evidenceBoundary)}</p><p>Select a scenario to keep its map, steps and controls in this workspace.</p>`;
   const routing = route ? `<div class="route-picker">${s.routes.length > 1 ? `<label for="route-select">Documented flow · choose an alternative</label><select id="route-select">${s.routes.map(r => `<option value="${esc(r.id)}" ${r.id === route.id ? 'selected' : ''}>${esc(r.label)}</option>`).join('')}</select>` : `<p class="group-label">${esc(route.label)}</p>`}<p class="route-key">Filled components carry this route. Normal outlines indicate transit; orange outlines mark the scenario focus, subject to its stated confidence.</p>${refs(route.evidence)}${branchEvidence(resolvedRoute, s)}</div>` : '';
   const context = `<details><summary>Conditions, impact & source evidence</summary><h3>Required conditions</h3><p>${esc(s.prerequisites)}</p><h3>Potential impact</h3><p>${esc(s.impact)}</p><h3>Severity & confidence</h3><p>${esc(s.calibration)}</p>${s.pathNote ? `<p><strong>Path scope:</strong> ${esc(s.pathNote)}</p>` : ''}${refs(s.evidence)}</details>`;
-  const tabs = `<div class="panel-tabs" role="tablist" aria-label="Inspector view"><button role="tab" data-panel="path" aria-selected="${state.tab === 'path'}">Path trace</button><button role="tab" data-panel="controls" aria-selected="${state.tab === 'controls'}">Controls · ${applicable.length}</button></div>`;
+  const tab = (id, label) => {
+    const selected = state.tab === id;
+    return `<button role="tab" id="tab-${id}" data-panel="${id}" aria-controls="panel-${id}" aria-selected="${selected}" tabindex="${selected ? 0 : -1}">${label}</button>`;
+  };
+  const tabs = `<div class="panel-tabs" role="tablist" aria-label="Inspector view">${tab('path', 'Path trace')}${tab('controls', `Controls · ${applicable.length}`)}</div>`;
   const steps = `<div class="steps" aria-label="Ordered path">${s.steps.map((t, i) => {
     const stopped = i === stop, unreached = stop >= 0 && i > stop;
     return `<button data-step="${i}" class="${state.step === i ? 'current ' : ''}${stopped ? 'stop ' + esc(blocker.kind) : ''}${unreached ? 'unreached' : ''}" aria-pressed="${state.step === i}" ${unreached ? 'disabled' : ''}><span>${stopped ? blocker.kind === 'proposed' ? 'Proposed control · would stop at ' : 'CONTROL · STOP AT ' : unreached ? 'NOT REACHED · ' : ''}${String(i + 1).padStart(2, '0')}</span>${esc(stopped ? blocker.effect.label : t.title)}</button>`;
@@ -144,7 +148,11 @@ function renderTrace(view, resolvedRoute) {
   const stepText = state.step >= 0 ? `<div class="step-description">${state.step === stop ? esc(blocker.effect.reason) : esc(s.steps[state.step].description)}</div>` : '';
   const rating = (s.priority ? ' · ' + esc(s.priority) + ' review priority' : '') +
     (s.severity ? ' · ' + esc(s.severity) + ' severity' : '');
-  return `<span class="badge">${esc(s.status)}${rating}</span><h2 class="trace-title">${esc(s.title)}</h2>${tabs}${state.tab === 'controls' ? renderControls(view) : `${sourceContext(s, roles)}${routing}<p>${hasContinuingBlock ? '<strong>Assessment context:</strong> ' : ''}${esc(s.summary)}</p>${blocker ? effectCard(blocker, true) : ''}${blocker && continuing.length ? '<p>A separate barrier may stop the flow before another effect occurs.</p>' : ''}${continuing.map(c => effectCard(c, true)).join('')}${steps}${stepText}${!s.steps.length ? `<p>${esc(s.pathNote || 'Affected components only; an ordered path is not established.')}</p>` : ''}`}${context}`;
+  const panel = (id, content) =>
+    `<div role="tabpanel" id="panel-${id}" aria-labelledby="tab-${id}" tabindex="0"${state.tab === id ? '' : ' hidden'}>${content}</div>`;
+  const path = state.tab === 'path' ? `${sourceContext(s, roles)}${routing}<p>${hasContinuingBlock ? '<strong>Assessment context:</strong> ' : ''}${esc(s.summary)}</p>${blocker ? effectCard(blocker, true) : ''}${blocker && continuing.length ? '<p>A separate barrier may stop the flow before another effect occurs.</p>' : ''}${continuing.map(c => effectCard(c, true)).join('')}${steps}${stepText}${!s.steps.length ? `<p>${esc(s.pathNote || 'Affected components only; an ordered path is not established.')}</p>` : ''}` : '';
+  const controls = state.tab === 'controls' ? renderControls(view) : '';
+  return `<span class="badge">${esc(s.status)}${rating}</span><h2 class="trace-title">${esc(s.title)}</h2>${tabs}${panel('path', path)}${panel('controls', controls)}${context}`;
 }
 function render() {
   const focus = focusTarget(), panel = document.querySelector('.detail-panel'), scroll = panel.scrollTop;
@@ -312,6 +320,18 @@ document.addEventListener('click', event => {
   else if (t.id === 'full') { state.step = -1; state.tab = 'path'; render(); }
   else if (t.id === 'edge-context') { state.context = !state.context; render(); }
   else if (t.id === 'close-inspector') { state.node = null; render(); }
+});
+document.addEventListener('keydown', event => {
+  const tab = event.target.closest('button[data-panel]');
+  if (!tab) return;
+  if (event.key === 'Home') state.tab = 'path';
+  else if (event.key === 'End') state.tab = 'controls';
+  else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight')
+    state.tab = tab.dataset.panel === 'path' ? 'controls' : 'path';
+  else return;
+  event.preventDefault();
+  render();
+  $('tab-' + state.tab).focus({preventScroll:true});
 });
 document.addEventListener('change', event => {
   if (event.target.id === 'route-select') {
