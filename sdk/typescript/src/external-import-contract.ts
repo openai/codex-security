@@ -258,12 +258,11 @@ export function sourcePath(repository: ImportRepository): string {
 
 type Page<T> = { data: T[]; has_more: boolean; next: string | null };
 
-export async function importPages<T>(
+export async function* importRows<T>(
   load: (cursor?: string) => Promise<Page<T>>,
   label = "import history",
 ) {
   const seen = new Set<string>();
-  const rows: T[] = [];
   let cursor: string | undefined;
   for (;;) {
     const page = await load(cursor);
@@ -274,8 +273,8 @@ export async function importPages<T>(
       throw new CodexSecurityError(
         `Cloud returned invalid ${label} pagination.`,
       );
-    rows.push(...page.data);
-    if (page.next === null) return rows;
+    yield* page.data;
+    if (page.next === null) return;
     cursor = page.next;
     seen.add(cursor);
   }
@@ -299,14 +298,17 @@ export async function selectImportRepository(
   catalogKey = cloudRepositoryUrlKey,
 ) {
   const path = `/repositories?limit=20&repository=${encodeURIComponent(repository)}`;
-  const catalog = await importPages(async (page) => {
+  const catalog = importRows(async (page) => {
     const suffix = page ? `&page=${encodeURIComponent(page)}` : "";
     return validateRepositories(await request(path + suffix));
   }, "repository");
-  const matches = catalog.filter(
-    (item) =>
-      item.id === repository || catalogKey(item.url) === catalogKey(repository),
-  );
+  const matches = [];
+  for await (const item of catalog)
+    if (
+      item.id === repository ||
+      catalogKey(item.url) === catalogKey(repository)
+    )
+      matches.push(item);
   if (matches.length !== 1)
     throw new CodexSecurityError(
       matches.length

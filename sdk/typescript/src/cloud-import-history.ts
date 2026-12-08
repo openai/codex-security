@@ -7,7 +7,7 @@ import { readCloudCredentials } from "./cloud-publish.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   checkScannerImportMedia,
-  importPages,
+  importRows,
   scannerImportScope,
   SCANNER_IMPORT_MEDIA_TYPE,
   selectImportRepository,
@@ -65,22 +65,23 @@ export async function readCloudImportHistory(
     selected = { id, connectorId, url };
     if (scope === "personal") {
       const path = `/external${sourcePath(destination)}`;
-      const reports = await importPages(async (cursor) =>
+      const reports = importRows(async (cursor) =>
         validateSourceReports(await page(path, {}, cursor)),
       );
-      const records = reports.map((row) => {
+      const records = [];
+      for await (const row of reports) {
         if (row.repo_id !== id || row.repo_connector_id !== connectorId)
           throw new CodexSecurityError(
             "Cloud returned a report for another repository or connector.",
           );
-        return {
+        records.push({
           id: row.id,
           source: row.source,
           sourceFindingId: row.source_finding_id,
           version: row.version,
           updatedAt: row.updated_at,
-        };
-      });
+        });
+      }
       return {
         kind: "repository" as const,
         accountId,
@@ -100,30 +101,29 @@ export async function readCloudImportHistory(
       "This account does not advertise private import history.",
     );
   const query = { context_version: context.context_version };
-  const jobs = await importPages(async (cursor) =>
+  const jobs = importRows(async (cursor) =>
     jobPage.parse(await page("/finding-imports/jobs", query, cursor)),
   );
-  const matching = jobs.filter(
-    (job) =>
-      !selected ||
-      job.default_targets.some(
+  const matching = [];
+  for await (const job of jobs) {
+    if (
+      selected &&
+      !job.default_targets.some(
         (target) =>
           target.type === "repository" &&
           target.repo_id === selected.id &&
           target.repo_connector_id === selected.connectorId,
-      ),
-  );
+      )
+    )
+      continue;
+    const { id, source, status, counts, created_at } = job;
+    matching.push({ id, source, status, counts, createdAt: created_at });
+  }
   return {
     kind: "inbox" as const,
     accountId,
     cloudApiUrl: `${base}/finding-imports`,
     repository: selected,
-    jobs: matching.map(({ id, source, status, counts, created_at }) => ({
-      id,
-      source,
-      status,
-      counts,
-      createdAt: created_at,
-    })),
+    jobs: matching,
   };
 }
