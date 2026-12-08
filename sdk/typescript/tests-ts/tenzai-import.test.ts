@@ -150,6 +150,14 @@ test("Tenzai Cloud verifies the retained Test and repository before sending evid
   await expect(
     cloud.prepareNormalized(input, { ...cloudOptions, provider: "wiz" }),
   ).rejects.toThrow(/tenzai provider/i);
+  const foreign = structuredClone(input);
+  foreign.findings[0]!.evidence.details = {
+    kind: "sast",
+    repository: { url: "https://github.com/example/other" },
+  };
+  await expect(cloud.prepareNormalized(foreign, cloudOptions)).rejects.toThrow(
+    /repository/i,
+  );
   const changed = structuredClone(input);
   changed.findings[0]!.evidence.source_scan_id = "different-test";
   await expect(cloud.prepareNormalized(changed, cloudOptions)).rejects.toThrow(
