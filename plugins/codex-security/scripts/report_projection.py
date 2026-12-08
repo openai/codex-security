@@ -1081,7 +1081,9 @@ def build_html_projection(
     fields["Scope"] = scan["scope"].get("summary", "")
     if "review" in scan and "reviewState" not in scan and "coverageRef" not in scan:
         warnings.append("The compact seal omits details of deferred review.")
-    warnings.extend(item["reason"] for item in coverage["deferred"])
+    for item in coverage["deferred"]:
+        paths = _path_list(item["paths"], _path_label) + ": " if item.get("paths") else ""
+        warnings.append(paths + item["reason"])
     warnings.extend(scan.get("warnings", []))
     parts = [
         '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">',

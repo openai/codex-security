@@ -145,8 +145,8 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
                     FINALIZER.open_scan_local_file_descriptor(source_root, name, "artifact")
 
     def run_finalizer(
-        self, *args: str, cwd: Path | None = None
-    ) -> subprocess.CompletedProcess[str]:
+        self, *args: str, cwd: Path | None = None, text: bool = True
+    ) -> subprocess.CompletedProcess:
         return subprocess.run(
             [
                 sys.executable,
@@ -156,7 +156,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
                 *args,
             ],
             capture_output=True,
-            text=True,
+            text=text,
             check=False,
             cwd=cwd,
         )
@@ -669,19 +669,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
 
         for export_format in ("json", "csv", "html", "sarif"):
             with self.subTest(export_format=export_format):
-                result = subprocess.run(
-                    [
-                        sys.executable,
-                        str(Path(FINALIZER.__file__)),
-                        "--scan-dir",
-                        str(self.scan_dir),
-                        "--export-format",
-                        export_format,
-                    ],
-                    capture_output=True,
-                    check=False,
-                )
-
+                result = self.run_finalizer("--export-format", export_format, text=False)
                 self.assertEqual(result.returncode, 0, result.stderr.decode())
                 if export_format == "json":
                     self.assertEqual(result.stdout, canonical["findings.json"])
@@ -727,10 +715,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
                     self.assertIn(self.finding["remediation"], rule["help"]["markdown"])
                     self.assertEqual(rule["properties"]["security-severity"], "8.1")
                     self.assertIn("external/cwe/cwe-022", rule["properties"]["tags"])
-                self.assertEqual(
-                    canonical,
-                    self.scan_file_bytes(*canonical),
-                )
+                self.assertEqual(canonical, self.scan_file_bytes(*canonical))
 
     @pytest.mark.cross_platform
     def test_informational_report_note_preserves_sealed_findings_and_exports(self) -> None:
@@ -896,7 +881,9 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
 
     def test_empty_html_export_conveys_interrupted_review(self) -> None:
         self.findings["findings"] = []
-        self.coverage["deferred"] = [{"id": "pending", "reason": "Review of <route> is pending."}]
+        self.coverage["deferred"] = [
+            {"id": name, "reason": "Pending.", "paths": [name + ".py"]} for name in ("a&b", "c")
+        ]
         self.manifest["scan"]["warnings"] = ["Source unavailable."]
         self.write_scan()
         FINALIZER.finalize_scan(
@@ -905,7 +892,8 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         )
 
         html = FINALIZER.build_findings_export(self.scan_dir, "html")
-        self.assertIn(b"Review of &lt;route&gt; is pending.", html)
+        self.assertIn(b"a&amp;b.py: Pending.", html)
+        self.assertIn(b"c.py: Pending.", html)
         self.assertIn(b"Source unavailable.", html)
         self.assertIn(b"No vulnerability conclusion can be drawn.", html)
 

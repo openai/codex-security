@@ -2744,7 +2744,7 @@ codex-security export --scan SCAN_ID --export-format html
 Open `./findings.html` to see the target, revision, scan outcome and findings,
 including informational records. Expand **Scan scope** for the configured paths
 or a finding for its summary, remediation, locations and identifiers. The
-export includes warnings and deferred reasons retained in the seal. Read
+export includes warnings and any deferred paths and reasons in the seal. Read
 `report.md` for review coverage and use the workbench for current triage.
 
 For SARIF, `--source-root` adds source-line fingerprints that help tools match
