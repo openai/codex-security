@@ -271,6 +271,15 @@ test("matches sealed scan history end to end without merging related findings", 
       expect.objectContaining({ findingId: d.findingId, occurrenceCount: 1 }),
     ]),
   );
+  expect(await cli("findings", "show", a.occurrenceId)).toMatchObject({
+    kind: "scan",
+    finding: {
+      occurrenceId: a.occurrenceId,
+      scanId: first.scanId,
+      title: a.title,
+      occurrenceCount: 4,
+    },
+  });
   expect((await detail())["related"]).toContainEqual(
     expect.objectContaining({ occurrenceId: e.occurrenceId }),
   );
