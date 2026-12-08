@@ -1,7 +1,6 @@
 // Exercise the installed Node scanner and its children under a test-only Linux sandbox.
 // All credentials, paths, requests, and scan results in this fixture are synthetic.
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -54,10 +53,9 @@ try {
     for (const path of [bin, join(runtime, 'tmp'), paths.codexHome, paths.stateDirectory]) {
       await mkdir(path, {recursive: true, mode: 0o700});
     }
-    const probe = join(bin, 'probe.mjs');
+    const probe = join(bin, 'python3');
     await writeFile(probe, probeSource, {mode: 0o700});
     await symlink(node, join(bin, 'node'));
-    await symlink(probe, join(bin, 'python3'));
     const output = join(runtime, 'reports');
     const log = join(runtime, 'canary.jsonl');
     const args = ['--import', pathToFileURL(probe).href, cli, ...scanArguments(inputs, {repository}, output), '--mock'];
@@ -66,14 +64,14 @@ try {
       CANARY_CLI: cli, CANARY_OUTSIDE: outside, CANARY_SOURCE: source,
       CANARY_ENDPOINT: endpoint, CANARY_LOG: log,
     };
-    const mounts = [];
-    for (const path of ['/usr', '/bin', '/lib', '/lib64', '/etc/ld.so.cache', '/etc/ssl/openssl.cnf']) {
-      if (existsSync(path)) mounts.push('--ro-bind', path, path);
-    }
-    const command = isolated ? '/usr/bin/bwrap' : node;
-    const actual = isolated ? ['--unshare-net', '--unshare-pid', '--unshare-ipc', '--die-with-parent', '--new-session', '--proc', '/proc', '--dev', '/dev', ...mounts,
+    const [command, ...actual] = isolated ? [
+      '/usr/bin/bwrap', '--unshare-net', '--unshare-pid', '--unshare-ipc', '--die-with-parent', '--new-session',
+      '--proc', '/proc', '--dev', '/dev',
+      ...['/usr', '/bin', '/lib', '/lib64', '/etc/ld.so.cache', '/etc/ssl/openssl.cnf']
+        .flatMap(path => ['--ro-bind-try', path, path]),
       '--ro-bind', node, node, '--ro-bind', modules, modules, '--ro-bind', repository, repository,
-      '--bind', runtime, runtime, '--ro-bind', bin, bin, '--', node, ...args] : args;
+      '--bind', runtime, runtime, '--ro-bind', bin, bin, '--', node, ...args,
+    ] : [node, ...args];
     const result = await runProcess(command, actual, {cwd:repository, env, timeoutMs:120_000});
     assert.equal(result.exitCode, 0, result.stderr + result.stdout);
     const report = JSON.parse(result.stdout);
@@ -81,31 +79,28 @@ try {
     const analyzed = await analyzeResults({stdout:result.stdout, resultsDirectory:output, exitCode:0, publishable:true, scannedSha:sha});
     assert.equal(analyzed.sarifUploadReady, true, analyzed.errors.join('\n'));
     const probes = (await readFile(log, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-    assert.deepEqual(probes.slice(0, 2).map(probe => probe.role), ['scanner', 'dependency-child']);
-    const helpers = probes.slice(2);
-    assert.ok(helpers.length > 0, 'Expected a workbench helper probe');
-    for (const helper of helpers) assert.equal(helper.role, 'workbench-helper');
-    const [scanner, ...children] = probes;
-    for (const child of children) assert.equal(child.parentPid, scanner.pid, child.role);
-    return probes;
+    const roles = probes.map(probe => probe.role);
+    assert.deepEqual(roles.slice(0, 2), ['scanner', 'dependency-child']);
+    assert.ok(roles.length > 2, 'Expected a workbench helper probe');
+    for (const [index, proof] of probes.entries()) {
+      if (index >= 2) assert.equal(proof.role, 'workbench-helper');
+      if (index > 0) assert.equal(proof.parentPid, probes[0].pid, proof.role);
+      const hasKey = !isolated && proof.role !== 'workbench-helper';
+      assert.deepEqual(proof.credentialNames, hasKey ? ['OPENAI_API_KEY'] : [], proof.role);
+      assert.equal(proof.outside, isolated ? 'ENOENT' : 'synthetic adjacent file', proof.role);
+      if (isolated) {
+        assert.ok(['EACCES', 'EPERM', 'EROFS'].includes(proof.source), JSON.stringify(proof));
+        assert.ok(['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(proof.network), JSON.stringify(proof));
+      } else {
+        assert.equal(proof.source, 'writable', proof.role);
+        assert.equal(proof.network, 204, proof.role);
+      }
+    }
+    return roles;
   }
-  const control = await scan('control');
-  for (const proof of control) {
-    assert.deepEqual(proof.credentialNames, proof.role === 'workbench-helper' ? [] : ['OPENAI_API_KEY'], proof.role);
-    assert.equal(proof.outside, 'synthetic adjacent file', proof.role);
-    assert.equal(proof.source, 'writable', proof.role);
-    assert.equal(proof.network, 204, proof.role);
-  }
-  const roles = control.map(probe => probe.role);
+  const roles = await scan('control');
   assert.deepEqual(calls, roles);
-  const isolated = await scan('isolated');
-  assert.deepEqual(isolated.map(probe => probe.role), roles);
-  for (const proof of isolated) {
-    assert.deepEqual(proof.credentialNames, [], proof.role);
-    assert.equal(proof.outside, 'ENOENT', proof.role);
-    assert.ok(['EACCES', 'EPERM', 'EROFS'].includes(proof.source), JSON.stringify(proof));
-    assert.ok(['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(proof.network), JSON.stringify(proof));
-  }
+  assert.deepEqual(await scan('isolated'), roles);
   assert.deepEqual(calls, roles);
   console.log('Both mock scans completed and verified scanner, Node child and workbench helper authority.');
 } finally {
