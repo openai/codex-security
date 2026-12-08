@@ -76,7 +76,6 @@ for (const [label, status, message] of [
       store.fail(scanId, changed),
       /terminal failure state is immutable/,
     );
-    if (label === "legacy") return;
 
     const publication = message.replaceAll("diagnostic", "publication");
     const expected = publication + "\nOriginal Deep Scan failure:\n" + message;
