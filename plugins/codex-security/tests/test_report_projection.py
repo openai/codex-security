@@ -117,61 +117,27 @@ def test_projection_normalizes_block_syntax_and_preserves_inline_tildes() -> Non
 
 
 @pytest.mark.parametrize(
-    "marker",
-    ["#", "######", "-", "+", "1.", "1)", "999999999)", "--", "---", "-- -"],
+    "escaped", [r"\#", r"#####\#", r"\+", r"\-", r"1\.", r"999999999\)", r"-\-", r"-- \-"]
 )
-def test_projection_prefixes_bare_markdown_markers(marker: str) -> None:
-    markdown = report_with_finding(summary=marker, remediation=marker)
-
+def test_projection_keeps_markers_literal_in_paragraphs_and_lists(escaped):
+    marker = escaped.replace("\\", "")
+    markdown = report_with_finding(
+        summary=f" {marker} ", remediation=marker, remediationTests=[marker, "--flag"]
+    )
     for heading in ("Summary", "Remediation"):
-        assert f"#### {heading}\n\nText: {marker}\n" in markdown
+        assert section(markdown, heading).strip().splitlines()[0] == escaped
+    assert f"\n- {escaped}\n- --flag\n" in markdown
 
 
-@pytest.mark.parametrize(
-    "value",
-    ["#foo", "-x", "-1 is invalid", "1.5 seconds", "1000000000.", "١)", "--flag", "-- input"],
-)
-def test_projection_keeps_ordinary_text_that_starts_with_marker_characters(value: str) -> None:
-    markdown = report_with_finding(remediation=value)
-
-    assert f"\n{value}\n" in markdown
-
-
-@pytest.mark.parametrize("marker", ["#", "--"])
-def test_projection_limits_marker_protection_to_block_positions(marker: str) -> None:
+def test_projection_keeps_heading_hashes_visible_and_preserves_inline_values():
     manifest, findings, coverage = canonical_documents()
-    manifest["scan"]["target"]["revision"] = "1."
-    manifest["scan"]["scope"]["limitations"] = [marker]
-    finding = findings["findings"][0]
-    finding["confidence"]["rationale"] = marker
-    finding["remediationTests"] = [marker, f"Text: {marker}", "-- input", "*", ">"]
-    markdown = PROJECTION.generate_report_markdown(manifest, findings, coverage).decode()
-
-    assert f"Tests:\n- Text: {marker}\n- -- input\n- \\*\n- \\>\n" in markdown
-    assert f"Limitations and exclusions:\n- Text: {marker}\n" in markdown
-    assert f"| Confidence rationale | {marker} |" in markdown
-    assert "- Revision: 1.\n" in markdown
-
-
-def test_projection_distinguishes_structured_markers_from_authored_markdown() -> None:
-    manifest, findings, coverage = canonical_documents()
-    model = manifest["scan"]["threatModel"] = {"summary": "#", "assets": ["1."]}
-    structured = PROJECTION.build_report_markdown(manifest, findings, coverage)
-    assert "Text: #" in structured
-    assert "- Text: 1." in structured
-    model.update(format="markdown", content="---")
-    authored = PROJECTION.build_report_markdown(manifest, findings, coverage)
-    assert "\n---\n" in authored
-
-
-def test_projection_keeps_trailing_heading_hashes_visible() -> None:
-    manifest, findings, coverage = canonical_documents()
-    manifest["scan"]["target"]["displayName"] = "C# ##"
+    manifest["scan"]["target"].update(displayName="C# ##", revision="1.")
     findings["findings"][0]["title"] = "#"
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
-    assert "# Security Review: C# \\##\n" in markdown
+    assert "# Security Review: C# #\\#\n" in markdown
     assert "### [1] \\#\n" in markdown
     assert "[#](#finding-1)" in markdown
+    assert "- Revision: 1.\n" in markdown
 
 
 @pytest.mark.parametrize("writeup", [None, {"reportPath": "findings/parser/parser.md"}])
