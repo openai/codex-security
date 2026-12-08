@@ -45,8 +45,8 @@ type ContractProfile = "sdk" | "tracking";
 
 type ScanRoot = {
   path: string;
-  reader: ReturnType<typeof openScanReadRoot>;
   digestBuffer?: Buffer;
+  reader: ReturnType<typeof openScanReadRoot>;
   profile: ContractProfile;
 };
 export interface LoadedSealedContract {
