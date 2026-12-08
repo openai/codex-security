@@ -1,3 +1,4 @@
+import { resolveNpmTar } from "./package-smoke-npm.mjs";
 import { assertPublicText } from "./package-public-content.mjs";
 
 const blockSize = 512;
@@ -24,7 +25,7 @@ function paxAttributes(contents) {
   let offset = 0;
   while (offset < contents.byteLength) {
     const separator = contents.indexOf(0x20, offset);
-    const lengthField = contents.subarray(offset, separator).toString("ascii");
+    const lengthField = contents.subarray(offset, separator).toString("latin1");
     if (separator === -1 || !/^[0-9]+$/u.test(lengthField)) invalidTarEntry();
     const end = offset + Number(lengthField);
     const equals = contents.indexOf(0x3d, separator + 1);
@@ -53,16 +54,56 @@ function paxAttributes(contents) {
   return attributes;
 }
 
+const tar = await resolveNpmTar();
+
+function readNpmInventory(bytes, entries, files) {
+  const pending = new Set(entries.map(({ path }) => path));
+  const npmFiles = new Map();
+  let valid = true;
+  let finished = false;
+  const reject = () => {
+    valid = false;
+  };
+  // npm's reader consumes this uncompressed buffer synchronously. Require a
+  // complete, warning-free list with the same unique members and file bytes.
+  const parser = tar.t({
+    sync: true,
+    onwarn: reject,
+    onentry(entry) {
+      const { path, type } = entry;
+      if (!pending.delete(path)) reject();
+      if (type === "Directory" && path.endsWith("/")) return;
+      if (type !== "File" && type !== "OldFile") return reject();
+      const chunks = [];
+      entry.on("data", (chunk) => chunks.push(chunk));
+      entry.on("end", () => {
+        const contents =
+          chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+        if (!files.get(path)?.equals(contents)) reject();
+        npmFiles.set(path, contents);
+      });
+    },
+  });
+  parser.on("ignoredEntry", reject);
+  parser.on("end", () => {
+    finished = true;
+  });
+  // npm skips a single zero block before a nonzero header. Feed it that block
+  // so it treats the first header as tar even if its name starts with gzip or
+  // zstd magic. One write of the expanded tar avoids buffering chunks past EOF.
+  if (bytes[0]) parser.write(Buffer.alloc(blockSize));
+  parser.end(bytes);
+  return { npmFiles, matchesNpm: finished && valid && pending.size === 0 };
+}
+
 export function readTarArchive(archiveBytes) {
   const entries = [];
   const archiveFiles = new Map();
   const archiveMetadata = [];
-  const npmFiles = new Map();
   let offset = 0;
   const globalAttributes = new Map();
   const nextAttributes = new Map();
   let nextName;
-  let nextNpmPath;
 
   while (offset + blockSize <= archiveBytes.byteLength) {
     const header = archiveBytes.subarray(offset, offset + blockSize);
@@ -73,31 +114,30 @@ export function readTarArchive(archiveBytes) {
     }
 
     const signature = header.subarray(257, 265).toString("latin1");
-    const directory = header[156] === 0x35;
+    const posix = signature === "ustar\0" + "00";
+    const gnu = signature === "ustar  \0";
+    const type = header[156];
+    const directory = type === 0x35;
     // libarchive also reads the GNU sparse map, continuation flag and real
     // size from GNU member headers, even on an otherwise regular entry.
     if (
-      header[156] === 0x53 ||
-      (signature === "ustar  \0" &&
-        (header[386] !== 0 || header[482] !== 0 || header[483] !== 0))
+      type === 0x53 ||
+      (gnu && (header[386] !== 0 || header[482] !== 0 || header[483] !== 0))
     ) {
       unsupportedSparseEntry();
     }
-    const longName = header[156] === 0x4c;
-    const extended = header[156] === 0x78 || header[156] === 0x67 || longName;
+    const longName = type === 0x4c;
+    const extended = type === 0x78 || type === 0x67 || longName;
     if (
-      (header[156] !== 0 && header[156] !== 0x30 && !directory && !extended) ||
-      (signature !== "ustar\0" + "00" &&
-        signature !== "ustar  \0" &&
-        signature !== "\0".repeat(8))
+      (type !== 0 && type !== 0x30 && !directory && !extended) ||
+      (!posix && !gnu && signature !== "\0".repeat(8))
     ) {
       invalidTarEntry();
     }
 
     const name = headerText(header, 0, 100);
     // GNU headers use this area for timestamps and sparse-file metadata.
-    const prefix =
-      signature === "ustar\0" + "00" ? headerText(header, 345, 500) : "";
+    const prefix = posix ? headerText(header, 345, 500) : "";
     const attribute = (key) =>
       nextAttributes.has(key)
         ? nextAttributes.get(key) || undefined
@@ -119,38 +159,32 @@ export function readTarArchive(archiveBytes) {
       invalidTarEntry();
     }
 
-    if (extended) {
-      const contents = archiveBytes.subarray(contentsStart, contentsEnd);
+    const contents = archiveBytes.subarray(contentsStart, contentsEnd);
+    if (extended || directory) {
       archiveMetadata.push(archiveBytes.subarray(offset, nextOffset));
+    } else {
+      archiveMetadata.push(
+        header,
+        archiveBytes.subarray(contentsEnd, nextOffset),
+      );
+      archiveFiles.set(path, contents);
+    }
+
+    if (extended) {
       if (longName) {
         nextName = headerText(contents, 0, contents.length);
-        nextNpmPath = nextName;
       } else {
-        const destination =
-          header[156] === 0x67 ? globalAttributes : nextAttributes;
+        const destination = type === 0x67 ? globalAttributes : nextAttributes;
         for (const [key, value] of paxAttributes(contents)) {
-          // npm merges local PAX paths and GNU long names in record order.
-          if (destination === nextAttributes && key === "path")
-            nextNpmPath = value || undefined;
           if (destination === globalAttributes && value === "")
             destination.delete(key);
           else destination.set(key, value);
         }
       }
     } else {
-      if (directory)
-        archiveMetadata.push(archiveBytes.subarray(offset, nextOffset));
-      else {
-        const contents = archiveBytes.subarray(contentsStart, contentsEnd);
-        npmFiles.set(nextNpmPath ?? headerPath, contents);
-        archiveFiles.set(path, contents);
-        archiveMetadata.push(archiveBytes.subarray(offset, contentsStart));
-        archiveMetadata.push(archiveBytes.subarray(contentsEnd, nextOffset));
-      }
       entries.push({ path, size });
       nextAttributes.clear();
       nextName = undefined;
-      nextNpmPath = undefined;
     }
     offset = nextOffset;
   }
@@ -161,6 +195,6 @@ export function readTarArchive(archiveBytes) {
     entries,
     files: archiveFiles,
     metadata: archiveMetadata,
-    npmFiles,
+    ...readNpmInventory(archiveBytes, entries, archiveFiles),
   };
 }
