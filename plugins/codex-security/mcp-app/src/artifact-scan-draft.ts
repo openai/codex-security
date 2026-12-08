@@ -6,7 +6,12 @@ import {
   validateRetainedCoverage,
   validateWorkerReport,
 } from "./coverage-publication.js";
-import { asRecord, isNonEmptyString, isRecord as isObject } from "./record.js";
+import {
+  asRecord,
+  canonicalJson,
+  isNonEmptyString,
+  isRecord as isObject,
+} from "./record.js";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { basename, dirname, join, posix, sep } from "node:path";
@@ -1458,22 +1463,29 @@ function createIdRestorer<T extends JsonObject>(
   content: (row: JsonObject) => JsonObject | undefined,
   normalize: (rows: T[]) => T[],
 ) {
-  let published: { id: string; content: JsonObject | undefined }[] | undefined;
+  let published: Map<string, { id: string; content: JsonObject }[]> | undefined;
   return (rows: T[]) => {
     if (rows.every((row) => typeof row.id === "string")) return rows;
-    const candidates = (published ??= saved.flatMap(({ id, ...row }) =>
-      typeof id === "string" ? [{ id, content: content(row) }] : [],
+    const candidates = (published ??= Map.groupBy(
+      saved.flatMap(({ id, ...row }) => {
+        if (typeof id !== "string") return [];
+        const fields = content(row);
+        return fields === undefined ? [] : [{ id, content: fields }];
+      }),
+      (candidate) => canonicalJson(candidate.content),
     ));
     const used = new Set(rows.map((row) => row.id));
     const restored = rows.map((row) => {
       if (typeof row.id === "string") return row;
       const original = content(row);
       if (original === undefined) return row;
-      const match = candidates.find(
-        (previous) =>
-          !used.has(previous.id) &&
-          isDeepStrictEqual(original, previous.content),
-      );
+      const match = candidates
+        .get(canonicalJson(original))
+        ?.find(
+          (previous) =>
+            !used.has(previous.id) &&
+            isDeepStrictEqual(original, previous.content),
+        );
       if (!match) return row;
       used.add(match.id);
       return { ...row, id: match.id };
