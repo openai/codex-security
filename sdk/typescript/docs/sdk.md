@@ -361,11 +361,11 @@ console.log(plan);
 ```
 
 `preflight()` checks local inputs without starting Codex or using the network. The returned `stateDirectory` identifies the checked storage root, including when the final scan directory will be allocated automatically.
-The optional `configuredParentSessionThreadLimit` counts the parent and its
-delegated threads. Direct Deep Scan can run without a parent, and each
-discovery worker gets its own session with up to `subagents` children.
-Use nested keys in `codexOverrides`. Preflight omits the limit when literal
-dotted keys overlap the nested setting.
+Local preflight reports `configuredParentSessionThreadLimit` when the resolved
+`features.multi_agent_v2.max_concurrent_threads_per_session` is an unambiguous
+positive integer. This ceiling includes the parent thread. Use nested keys in
+`codexOverrides` to avoid competing literal dotted keys. Direct Deep Scan can
+run without a parent, and each discovery worker has its own session.
 Preflight does not verify credentials, model access, Python, or the plugin. The CLI
 equivalent is `scan --dry-run`.
 Neither preflight starts a Deep Scan worker or executes a command under its

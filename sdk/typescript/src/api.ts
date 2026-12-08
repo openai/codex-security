@@ -1812,20 +1812,24 @@ export class CodexSecurity {
       scanCodexHome(this.#dependencies.environment),
     );
     const model = scanModelConfiguration(configuration);
-    const resolved = resolveCodexProfile(configuration);
-    const parentThreadLimit = configuredParentSessionThreadLimit(resolved);
     validateScanCostLimit(
       options.maxCostUsd,
       model.model,
-      scanPricingContext(resolved, this.#dependencies.environment),
+      scanPricingContext(configuration, this.#dependencies.environment),
     );
     const archiveDir =
       options.archiveExisting === true
         ? await planOutputArchive(inputs.outputDir)
         : null;
     this.#requireOpen();
-    const { modelProvider, commandAuth, providerEnvKey } =
-      scanProviderAuth(configuration);
+    const resolved = resolveCodexProfile(configuration);
+    const { modelProvider, commandAuth, providerEnvKey } = scanProviderAuth(
+      configuration,
+      resolved,
+    );
+    const parentThreadLimit = this.#dependencies.hostedScan
+      ? undefined
+      : configuredParentSessionThreadLimit(resolved);
     return {
       repository: inputs.repository,
       target: inputs.target,

@@ -12,6 +12,7 @@ import { CodexSecurityError } from "./errors.js";
 import {
   deepMerge,
   inlineToml,
+  sdkConfigEntries,
   type JsonObject,
   type JsonValue,
 } from "./config.js";
@@ -42,16 +43,6 @@ export interface DirectDeepScanOptions {
   scanId: string;
   prompt: string;
   signal: AbortSignal;
-}
-
-// The stock SDK emits one flag per leaf, including literal dotted keys in order.
-function sdkConfigFlags(config: JsonObject, prefix = ""): string[] {
-  return Object.entries(config).flatMap(([key, value]) => {
-    const path = prefix ? `${prefix}.${key}` : key;
-    return isRecord(value) && Object.keys(value).length
-      ? sdkConfigFlags(value, path)
-      : [`${path}=${inlineToml(value)}`];
-  });
 }
 
 // An older custom launcher must start in the caller's directory. Only use
@@ -136,7 +127,9 @@ export async function readDeepScanParentConfig(
   // The provider-profile launcher emits whole top-level tables instead.
   const overrides =
     codexOptions.nativeProfile === undefined
-      ? sdkConfigFlags(config)
+      ? sdkConfigEntries(config).map(
+          ([key, value]) => `${key}=${inlineToml(value)}`,
+        )
       : (await nativeProfileClient()).profileConfigOverrides(config);
   const { command, environment } = await deepScanLaunch(options);
   const configOverrides = [

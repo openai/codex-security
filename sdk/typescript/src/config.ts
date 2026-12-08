@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
 import { parse, stringify } from "smol-toml";
 import { ConfigurationError, errorMessage } from "./errors.js";
+import { asRecord, isRecord } from "./record.js";
 import { isSafeNonNegativeInteger } from "./value.js";
 
 export type JsonPrimitive = string | number | boolean | null;
@@ -152,44 +153,40 @@ export function scanModelConfiguration(
   };
 }
 
-/** Parent session capacity in a resolved Codex profile, including its root thread. */
+// The stock SDK emits one flag per leaf, including literal dotted keys in order.
+export function sdkConfigEntries(
+  config: JsonObject,
+  prefix = "",
+): [string, JsonValue][] {
+  return Object.entries(config).flatMap(([key, value]) => {
+    const path = prefix ? `${prefix}.${key}` : key;
+    return isRecord(value) && Object.keys(value).length
+      ? sdkConfigEntries(value, path)
+      : [[path, value]];
+  });
+}
+
 export function configuredParentSessionThreadLimit(
-  resolved: Readonly<JsonObject>,
+  resolved: JsonObject,
 ): number | undefined {
-  const features = resolved["features"];
-  const agents = isObject(features) ? features["multi_agent_v2"] : undefined;
   const key = "max_concurrent_threads_per_session";
-  const capacity = isObject(agents) ? agents[key] : undefined;
-  if (capacity === undefined) return undefined;
-  const setting = `features.multi_agent_v2.${key}`;
-  function hasCompetingOverride(table: JsonObject, prefix = ""): boolean {
-    return Object.entries(table).some(([name, value]) => {
-      if (table === agents && name === key) return false;
-      const path = prefix + name;
-      // The SDK emits leaf paths and empty tables as CLI overrides.
-      if (isObject(value) && Object.keys(value).length > 0)
-        return hasCompetingOverride(value, path + ".");
-      // Codex splits at the first equals sign and trims each segment.
-      const nativePath = path
-        .split("=", 1)[0]!
-        .split(".")
-        .map((part) =>
-          part.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, ""),
-        )
-        .filter(Boolean)
-        .join(".");
-      return (
-        setting === nativePath ||
-        setting.startsWith(nativePath + ".") ||
-        nativePath.startsWith(setting + ".")
-      );
-    });
-  }
-  if (hasCompetingOverride(resolved)) return undefined;
-  if (!isSafeNonNegativeInteger(capacity) || capacity === 0) {
-    throw new ConfigurationError(`${setting} must be a positive integer.`);
-  }
-  return capacity;
+  const agents = asRecord(resolved["features"])?.["multi_agent_v2"];
+  const limit = asRecord(agents)?.[key];
+  if (!isSafeNonNegativeInteger(limit) || limit === 0) return;
+
+  // A literal key can shadow the nested limit when the SDK flattens it for -c.
+  const target = ["features", "multi_agent_v2", key];
+  const overlapping = sdkConfigEntries(resolved).filter(([path]) => {
+    const parts = path
+      .split("=", 1)[0]!
+      .split(".")
+      .map((part) => part.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, ""))
+      .filter(Boolean);
+    return parts
+      .slice(0, target.length)
+      .every((part, index) => part === target[index]);
+  });
+  return overlapping.length === 1 ? limit : undefined;
 }
 
 export function scanModel(config: Readonly<JsonObject>): unknown {

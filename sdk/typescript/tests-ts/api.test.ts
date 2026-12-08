@@ -579,20 +579,18 @@ describe("CodexSecurity orchestration", () => {
     });
   });
 
-  test("omits the parent thread limit only for overlapping dotted SDK keys", async () => {
+  test("reports a parent thread limit only when the configured value is unambiguous and positive", async () => {
     const { repository } = await repositoryDirectories();
     const table = "features.multi_agent_v2";
     const key = "max_concurrent_threads_per_session";
     const overrides: [JsonObject, number | undefined][] = [
       [{ [table]: { enabled: true } }, 9],
-      [{ "features. multi_agent_v2 ": { enabled: true } }, 9],
+      [{ features: { multi_agent_v2: { [key]: 0 } } }, undefined],
       [{ [table]: { [`\u0085${key}`]: 3 } }, undefined],
       [{ [`${table}.${key}.value`]: 3 }, undefined],
       [{ [`${table}.${key}=3#`]: 0 }, undefined],
       [{ [table]: {} }, undefined],
       [{ [table]: { [key]: 4 } }, undefined],
-      [{ [`${table}.${key}`]: 0 }, undefined],
-      [{ features: { [`multi_agent_v2.${key}`]: 4 } }, undefined],
     ];
     for (const [settings, expected] of overrides) {
       await using client = localClient({
@@ -621,16 +619,6 @@ describe("CodexSecurity orchestration", () => {
       [{}, { mode: "deep", workers: 1.5 }, "integer"],
       [{}, { mode: "deep", maxTimeHours: 96.5 }, "no greater than 96"],
     ];
-    for (const limit of [0, -1, 1.5, { value: 3 }])
-      invalid.push([
-        {
-          features: {
-            multi_agent_v2: { max_concurrent_threads_per_session: limit },
-          },
-        },
-        {},
-        "max_concurrent_threads_per_session must be a positive integer",
-      ]);
     for (const [codexOverrides, options, message] of invalid) {
       await using client = localClient({ codexOverrides }).client;
       await expect(client.preflight(repository, options)).rejects.toThrow(

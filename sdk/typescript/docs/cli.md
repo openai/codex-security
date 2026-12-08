@@ -678,10 +678,6 @@ Pass boolean scan options as bare flags or use lowercase `=true` or `=false`.
 When a cost limit is configured, `scan --dry-run` shows the resolved
 `maxCostUsd` and a `costLimitNote` explaining how the scan measures usage
 against the limit and why in-flight requests can exceed it.
-The dry-run field `configuredParentSessionThreadLimit` includes the root
-thread. Deep Scan workers use separate sessions. Set
-`features.multi_agent_v2.max_concurrent_threads_per_session` with
-`--codex KEY=VALUE` or nested project keys. See [SDK preflight](sdk.md#check-inputs-before-scanning).
 
 Whole-codebase and path scans also accept ordinary directories, including SVN
 working copies. Their source inventories exclude `.git` and `.svn` metadata.
@@ -1273,7 +1269,9 @@ resume and rerun do not depend on later changes to legacy defaults.
 
 Scans use an isolated Codex configuration. The default model and effort are
 `gpt-5.6-sol` and `xhigh`. Multi-agent v2 allows nine concurrent threads: the
-parent and up to eight delegated workers. That limit is separate from Deep Scan
+parent and up to eight delegated workers. To check the configured ceiling after
+profile and CLI overrides, read `configuredParentSessionThreadLimit` in
+`scan --dry-run --json`. That limit is separate from Deep Scan
 and bulk worker counts.
 
 ```bash
