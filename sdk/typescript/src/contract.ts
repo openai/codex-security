@@ -99,10 +99,6 @@ export async function readSealedFindingsBytes(
       profile: "findings-export",
       signal,
     });
-    if (!Buffer.isBuffer(findingsBytes))
-      throw new ContractValidationError(
-        "Missing verified findings.json bytes.",
-      );
     return findingsBytes;
   });
 }

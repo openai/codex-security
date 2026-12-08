@@ -72,8 +72,8 @@ export async function loadSealedContract(
   findingsBytes: Buffer | undefined;
 }> {
   const operation = options.profile ?? "sdk";
-  // Tracking and projections share the historical Python validation rules.
-  const profile = operation === "sdk" ? "sdk" : "tracking";
+  const exporting = operation === "findings-export";
+  const profile = exporting ? "tracking" : operation;
   const validators = await loadContractValidators(
     options.pluginRoot ??
       dirname(
@@ -95,7 +95,6 @@ export async function loadSealedContract(
     const fileDigests = new Map<string, string>();
     const payloads: Record<string, unknown> = {};
     const manifestFile = "scan-manifest.json";
-    const exporting = operation === "findings-export";
     const readDocument = async (name: keyof typeof DOCUMENTS) => {
       const bytes = await readHeldFile(scanRoot, name, name, options.signal);
       fileDigests.set(name, hash("sha256", bytes));
