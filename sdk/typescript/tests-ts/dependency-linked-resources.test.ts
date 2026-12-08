@@ -388,6 +388,20 @@ test("a late graph pin withholds invalid snapshots and their descendants until a
   });
 });
 
+function expectChain(
+  origin: string,
+  records: LinkedDependencyEvidence[],
+  path: string[],
+) {
+  expect(records.map((r) => r.arguments)).toEqual(
+    path.map((uri) => ({ server: "readings", uri })),
+  );
+  expect(records.map((r) => r.linkedFrom)).toEqual([
+    origin,
+    ...records.slice(0, -1).map((r) => r.sha256),
+  ]);
+}
+
 const json = "application/json";
 const plain = "text/plain";
 
@@ -433,12 +447,51 @@ test.each([
     expect(diagnostics).toHaveLength(1);
     const expected = [next, parent, shared];
     if (publishesLeaf) expected.push(leaf);
-    expect(records.map((r) => r.arguments)).toEqual(
-      expected.map((uri) => ({ server: "readings", uri })),
+    expectChain(origin.sha256, records, expected);
+  },
+);
+
+test.each([false, true])(
+  "binds an untyped page's descendants through its JSON advertisement (cycle: %p)",
+  async (cycle) => {
+    const { follow, records, diagnostics } = capture();
+    const leaf = "sample://capture/leaf";
+    const sibling = "sample://capture/sibling";
+    const sharedLink = { ...link(primary), mimeType: plain };
+    const pageLink = { ...link(next), mimeType: json };
+    const origin = receipt({
+      content: cycle ? [sharedLink] : [sharedLink, pageLink],
+    });
+    const block = (uri: string, advertisement: unknown, mimeType?: string) => ({
+      uri,
+      mimeType,
+      text: JSON.stringify({ content: [advertisement] }),
+    });
+    const responses = {
+      [primary]: [
+        block(primary, link(leaf)),
+        block(primary, cycle ? pageLink : link(sibling), json),
+      ],
+      [next]: [block(next, { ...sharedLink, mimeType: json })],
+      [leaf]: [{ uri: leaf, text: "evidence" }],
+      [sibling]: [{ uri: sibling, text: "sibling" }],
+    } as Record<string, unknown[]>;
+    const reads: string[] = [];
+    await follow(origin, async (_server, uri) => {
+      reads.push(uri);
+      return { contents: responses[uri] };
+    });
+    expect(reads).toEqual(
+      cycle ? [primary, next, leaf] : [primary, next, sibling, leaf],
     );
-    expect(records.map((r) => r.linkedFrom)).toEqual([
-      origin.sha256,
-      ...records.slice(0, -1).map((r) => r.sha256),
-    ]);
+    expect(diagnostics).toEqual([]);
+    const path = [next, primary, leaf];
+    if (cycle) path.unshift(primary);
+    else
+      expect(records.pop()).toMatchObject({
+        arguments: { uri: sibling },
+        linkedFrom: records[1]!.sha256,
+      });
+    expectChain(origin.sha256, records, path);
   },
 );
