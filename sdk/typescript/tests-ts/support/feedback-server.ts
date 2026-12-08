@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, toNamespacedPath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect } from "bun:test";
 import type { JsonObject } from "../../src/config.js";
@@ -41,6 +41,7 @@ export function feedbackServer(root: string) {
   const home = codexSecurityCredentialHome(environment);
   let child: ChildProcessWithoutNullStreams;
   const start: StartCodex = (command, args, options) => {
+    expect(command).toBe(toNamespacedPath(process.execPath));
     expect(args).toEqual(["app-server", "--stdio"]);
     expect(options.env?.["CODEX_HOME"]).toBe(home);
     child = spawn(command, [fixture], options);
