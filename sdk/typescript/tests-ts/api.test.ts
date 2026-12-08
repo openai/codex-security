@@ -585,8 +585,9 @@ describe("CodexSecurity orchestration", () => {
     const key = "max_concurrent_threads_per_session";
     const overrides: [JsonObject, number | undefined][] = [
       [{ [table]: { enabled: true } }, 9],
+      [{ [`.${table}`]: { [key]: 3 } }, 9],
       [{ features: { multi_agent_v2: { [key]: 0 } } }, undefined],
-      [{ [table]: { [`\u0085${key}`]: 3 } }, undefined],
+      [{ [table]: { [`${key}\u0085`]: 3 } }, undefined],
       [{ [`${table}.${key}.value`]: 3 }, undefined],
       [{ [`${table}.${key}=3#`]: 0 }, undefined],
       [{ [table]: {} }, undefined],

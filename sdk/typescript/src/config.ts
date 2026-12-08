@@ -175,16 +175,16 @@ export function configuredParentSessionThreadLimit(
   if (!isSafeNonNegativeInteger(limit) || limit === 0) return;
 
   // A literal key can shadow the nested limit when the SDK flattens it for -c.
-  const target = ["features", "multi_agent_v2", key];
+  const target = `features.multi_agent_v2.${key}`;
   const overlapping = sdkConfigEntries(resolved).filter(([path]) => {
-    const parts = path
+    const name = path
       .split("=", 1)[0]!
-      .split(".")
-      .map((part) => part.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, ""))
-      .filter(Boolean);
-    return parts
-      .slice(0, target.length)
-      .every((part, index) => part === target[index]);
+      .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+    return (
+      name === target ||
+      name.startsWith(target + ".") ||
+      target.startsWith(name + ".")
+    );
   });
   return overlapping.length === 1 ? limit : undefined;
 }
