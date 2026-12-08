@@ -10,6 +10,7 @@ import {
 import { isRecord } from "./record.js";
 import {
   array,
+  isDirectoryPath,
   normalizeRecords,
   readScannerJson,
   record,
@@ -216,7 +217,8 @@ export function trivyRepositoryUrl(
 
 function repositoryPath(value: unknown, directory = false): string | null {
   const raw = text(value);
-  if (!raw || !relativePath(raw)) return null;
+  if (!raw || !relativePath(raw) || (!directory && isDirectoryPath(raw)))
+    return null;
   // Check the emitted spelling across platforms while retaining literal POSIX backslashes.
   const path = posix.normalize(raw);
   const portable = posix.normalize(path.replaceAll("\\", "/"));

@@ -288,7 +288,28 @@ test.each([
   },
 );
 
+test("keeps a directory observation distinct from a same-named source file", () => {
+  const input = opengrepJson();
+  const file = input.results[0]!;
+  const directory = { ...file, path: file.path + "/." };
+  input.results.push(directory);
+  const output = normalize(input, options);
+  expect(output.excluded).toEqual([]);
+  expect(output.findings).toHaveLength(2);
+  expect(output.findings.map(({ evidence }) => evidence)).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ locations: [{ path: file.path, line: 3 }] }),
+      expect.objectContaining({
+        locations: [],
+        source_data: expect.objectContaining({ results: [directory] }),
+      }),
+    ]),
+  );
+});
+
 test.each([
+  ".",
+  "src/",
   "/tmp/example.ts",
   "C:\\repo\\example.ts",
   "./C:file.ts",

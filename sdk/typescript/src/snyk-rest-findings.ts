@@ -977,8 +977,7 @@ function problemIds(entries: Resource[], type?: string) {
 
 function findingFilePath(value: unknown) {
   const path = hostedRepositoryPath(value);
-  if (path?.endsWith("/.") || !repositoryFilePath(path)) return null;
-  return path;
+  return repositoryFilePath(path) ? path : null;
 }
 
 function packageEvidence(

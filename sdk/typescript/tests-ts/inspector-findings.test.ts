@@ -183,6 +183,8 @@ test("projects only repository-relative code locations with a matching filename"
   ).toBeNull();
   for (const path of [
     "src/other.ts",
+    "src/example.ts/.",
+    "src\\example.ts\\.",
     "src/../example.ts",
     "~/example.ts",
     "./C:/work/example.ts",

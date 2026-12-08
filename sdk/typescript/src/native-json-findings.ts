@@ -6,6 +6,7 @@ import {
 } from "./external-import-contract.js";
 import { isRecord } from "./record.js";
 import {
+  isDirectoryPath,
   record,
   relativePath,
   requiredText,
@@ -65,7 +66,7 @@ export function nativeResultPath(
   raw: string,
   relative = relativePath(raw),
 ): string | null {
-  if (relative === null) return null;
+  if (relative === null || isDirectoryPath(raw)) return null;
   const path = posix.normalize(raw);
   return relativePath(posix.normalize(path.replaceAll("\\", "/")))
     ? path

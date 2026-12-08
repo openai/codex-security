@@ -262,14 +262,17 @@ export function hostedRepositoryPath(value: unknown) {
     : null;
 }
 
+/** Check before normalization, which drops a final /. directory component. */
+export function isDirectoryPath(path: string): boolean {
+  return path === "." || path.endsWith("/") || path.endsWith("/.");
+}
+
 export function repositoryFilePath(value: unknown): string | null {
   const relative = relativePath(value);
-  if (!relative) return null;
+  if (!relative || isDirectoryPath(relative)) return null;
   const path = posix.normalize(relative);
   // Anchor the SCP branch at the first eligible @ to avoid rescanning long filenames.
-  return path === "." ||
-    path.endsWith("/") ||
-    /^(?:[a-z][a-z\d+.-]*:|~[^/]*(?:\/|$)|[^/][^/@]*@[^/]+:)/iu.test(path)
+  return /^(?:[a-z][a-z\d+.-]*:|~[^/]*(?:\/|$)|[^/][^/@]*@[^/]+:)/iu.test(path)
     ? null
     : path;
 }
