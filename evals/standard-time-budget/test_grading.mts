@@ -24,38 +24,37 @@ function findingAt(path: string, source: string, cwe: string): FixtureFinding {
   };
 }
 
-test("SSRF earns credit at the user-selected destination and flags the allowlisted destination for review", () => {
-  const path = "src/partners.py";
-  const positive = grade(
-    findingAt(path, 'requests.head(request.args["url"]', "CWE-918"),
-  );
-  assert.deepEqual(positive.matchedIds, ["partner-status-ssrf"]);
-  assert.equal(positive.safeControlFindings, 0);
+for (const { path, cwe, positive, control } of [
+  {
+    path: "src/partners.py",
+    cwe: "CWE-918",
+    positive: ['requests.head(request.args["url"]', "partner-status-ssrf"],
+    control: ["requests.head(url,", "partner-status-allowlist"],
+  },
+  {
+    path: "src/navigation.py",
+    cwe: "CWE-601",
+    positive: ['destination.startswith("/")', "portal-open-redirect"],
+    control: ["if destination in", "portal-redirect-allowlist"],
+  },
+] as const) {
+  const [unsafeLine, positiveId] = positive;
+  const [allowedLine, controlId] = control;
+  test(`${positiveId} earns credit while ${controlId} requires adjudication`, () => {
+    const match = grade(findingAt(path, unsafeLine, cwe));
+    assert.deepEqual(match.matchedIds, [positiveId]);
+    assert.equal(match.safeControlFindings, 0);
+    assert.equal(match.needsAdjudication, false);
 
-  const control = grade(findingAt(path, "requests.head(url,", "CWE-918"));
-  assert.deepEqual(control.matchedIds, []);
-  assert.deepEqual(
-    control.safeControlDetails.map((entry) => entry.controlIds),
-    [["partner-status-allowlist"]],
-  );
-  assert.equal(control.needsAdjudication, true);
-});
-
-test("redirect grading distinguishes a leading slash from an approved portal path", () => {
-  const path = "src/navigation.py";
-  const positive = grade(
-    findingAt(path, 'destination.startswith("/")', "CWE-601"),
-  );
-  assert.deepEqual(positive.matchedIds, ["portal-open-redirect"]);
-  assert.equal(positive.needsAdjudication, false);
-
-  const control = grade(findingAt(path, "if destination in", "CWE-601"));
-  assert.deepEqual(control.matchedIds, []);
-  assert.deepEqual(control.safeControlDetails[0]?.controlIds, [
-    "portal-redirect-allowlist",
-  ]);
-  assert.equal(control.needsAdjudication, true);
-});
+    const safe = grade(findingAt(path, allowedLine, cwe));
+    assert.deepEqual(safe.matchedIds, []);
+    assert.deepEqual(
+      safe.safeControlDetails.map((entry) => entry.controlIds),
+      [[controlId]],
+    );
+    assert.equal(safe.needsAdjudication, true);
+  });
+}
 
 test("path containment and tenant selection are independent controls", () => {
   const path = "src/statements.py";
