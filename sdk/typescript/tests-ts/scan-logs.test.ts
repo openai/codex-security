@@ -72,11 +72,11 @@ function commandEvent(command: string, id: string, timestamp?: string) {
   };
 }
 
-function taskStarted(turnId: string, timestamp?: string) {
+function taskEvent(type: string, turnId: string, timestamp?: string) {
   return {
     type: "event_msg",
     ...(timestamp === undefined ? {} : { timestamp }),
-    payload: { type: "task_started", turn_id: turnId },
+    payload: { type, turn_id: turnId },
   };
 }
 
@@ -346,27 +346,22 @@ describe("saved scan logs", () => {
   test("a persisted boundary keeps the launching and finishing turns and excludes other work", async () => {
     const home = await temporaryHome();
     const cwd = join(home, "artifacts");
-    const ended = (timestamp: string) => ({
-      type: "event_msg",
-      timestamp,
-      payload: { type: "task_complete" },
-    });
     const earlier = [
-      taskStarted("earlier", before),
-      ended(before),
-      taskStarted("interrupted", before),
+      taskEvent("task_started", "earlier", before),
+      taskEvent("task_complete", "earlier", before),
+      taskEvent("task_started", "interrupted", before),
       legacyMessage("previous prompt"),
     ];
     const finishing = [
-      taskStarted("launching", before),
-      ended(during),
-      taskStarted("missing"),
-      taskStarted("invalid", "invalid"),
-      taskStarted("resumed", during),
+      taskEvent("task_started", "launching", before),
+      taskEvent("task_complete", "launching", during),
+      taskEvent("task_started", "missing"),
+      taskEvent("task_started", "invalid", "invalid"),
+      taskEvent("task_started", "resumed", during),
       { ...legacyMessage("report ready"), timestamp: later },
     ];
     const followup = [
-      taskStarted("followup", finish),
+      taskEvent("task_started", "followup", finish),
       legacyMessage("private followup"),
     ];
     const history = [...earlier, ...finishing, ...followup];

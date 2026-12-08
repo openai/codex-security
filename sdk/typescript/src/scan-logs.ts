@@ -254,23 +254,19 @@ export async function readScanLogs(options: ScanLogOptions) {
     let firstTurn: number | undefined;
     let replaying = false;
     for await (const event of sessionEvents(session.path)) {
-      const payload = event["payload"];
-      if (event["type"] === "session_meta" && isRecord(payload)) {
+      const payload = asRecord(event["payload"]);
+      if (event["type"] === "session_meta" && payload)
         replaying = payload["id"] !== session.threadId;
-      }
-      const message =
-        event["type"] === "event_msg" && isRecord(payload) ? payload : null;
+      const message = event["type"] === "event_msg" ? payload : undefined;
       const taskStarted = message?.["type"] === "task_started";
-      if (replaying) {
-        if (!taskStarted || !sessionOwnsTurn(session, message)) continue;
-        replaying = false;
-      }
       if (taskStarted) {
+        if (replaying && !sessionOwnsTurn(session, message)) continue;
         if (startsAfterCompletion(event["timestamp"])) break;
+        replaying = false;
         firstTurn ??= events.length;
       }
-      // After an interruption, the next task start can be the only evidence
-      // that an earlier turn ended. Keep the preamble preceding the first turn.
+      if (replaying) continue;
+      // A later start also ends an interrupted turn. Retain the session preamble.
       if (
         logStart !== null &&
         firstTurn !== undefined &&
