@@ -2,6 +2,7 @@ import { errorMonitor } from "node:events";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { resolving } from "./support/promises.js";
 import { parseJsonLines } from "./support/json.js";
+import { startRpc } from "../scripts/fixtures/package-rpc.mjs";
 import { writeFileSync } from "node:fs";
 import {
   chmod,
@@ -524,7 +525,7 @@ describe("CLI", () => {
     expect(completions.text()).toContain('export COMPLETE="bash"');
     for (const name of ["codex-security", "cs"]) {
       expect(completions.text()).toMatch(
-        new RegExp(`^complete .+ ${name}$`, "mu"),
+        new RegExp(`^ *complete .+ ${name}$`, "mu"),
       );
     }
   });
@@ -1163,61 +1164,57 @@ CodexSecurity.prototype.run = async (repository, options) => {
   });
 
   test("exposes only typed, read-only SDK metadata over MCP", async () => {
-    const child = await runCommand(
+    const client = await startRpc(
       process.execPath,
       [join(import.meta.dir, "../src/cli.ts"), "--mcp"],
-      {
-        env: { ...process.env, COMPLETE: "0" },
-        input: [
-          '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"codex-security-test","version":"1.0.0"}}}',
-          '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}',
-          '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}',
-          '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"info","arguments":{}}}',
-          '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"scans_list","arguments":{}}}',
-          "",
-        ].join("\n"),
-        timeout: 30_000,
-      },
+      { env: { ...process.env, COMPLETE: "0" } },
     );
-    expect(child.status).toBe(0);
-    const responses = parseJsonLines(child.stdout);
-    const tools = responses.find((response) => response.id === 2).result.tools;
-    expect(tools).toHaveLength(1);
-    expect(tools[0]).toMatchObject({
-      name: "info",
-      annotations: {
-        readOnlyHint: true,
-        idempotentHint: true,
-        destructiveHint: false,
-        openWorldHint: false,
-      },
-      outputSchema: {
-        properties: {
-          sdkVersion: { type: "string" },
-          bundledPluginVersion: { type: "string" },
-          scanMcp: { const: false },
-          cancellationNote: { type: "string" },
+    try {
+      const { tools } = (await client.request("tools/list")) as {
+        tools: unknown[];
+      };
+      expect(tools).toHaveLength(1);
+      expect(tools[0]).toMatchObject({
+        name: "info",
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
         },
-      },
-    });
-    expect(responses.find((response) => response.id === 4).error).toMatchObject(
-      {
-        code: -32602,
-        message: "Tool scans_list not found",
-      },
-    );
-    const metadata = responses.find((response) => response.id === 3).result;
-    expect(metadata.structuredContent).toMatchObject({
-      sdkVersion: VERSION,
-      bundledPluginVersion: BUNDLED_PLUGIN_VERSION,
-      scanMcp: false,
-      cliVersion: VERSION,
-      codexVersion: CODEX_EXECUTABLE_VERSION,
-      codexSdkVersion: CODEX_SDK_VERSION,
-      model: "gpt-5.6-sol",
-      reasoningEffort: "xhigh",
-      nextStep: "codex-security scan . --dry-run",
-    });
+        outputSchema: {
+          properties: {
+            sdkVersion: { type: "string" },
+            bundledPluginVersion: { type: "string" },
+            scanMcp: { const: false },
+            cancellationNote: { type: "string" },
+          },
+        },
+      });
+      await expect(
+        client.request("tools/call", { name: "scans_list", arguments: {} }),
+      ).rejects.toThrow(/-32602.*Tool scans_list not found/u);
+      const metadata = await client.request("tools/call", {
+        name: "info",
+        arguments: {},
+      });
+      expect(metadata).toMatchObject({
+        structuredContent: {
+          sdkVersion: VERSION,
+          bundledPluginVersion: BUNDLED_PLUGIN_VERSION,
+          scanMcp: false,
+          cliVersion: VERSION,
+          codexVersion: CODEX_EXECUTABLE_VERSION,
+          codexSdkVersion: CODEX_SDK_VERSION,
+          model: "gpt-5.6-sol",
+          reasoningEffort: "xhigh",
+          nextStep: "codex-security scan . --dry-run",
+        },
+      });
+    } finally {
+      await client.close();
+    }
+    expect(client.child.exitCode).toBe(0);
   }, 30_000);
 
   test("keeps inactive running scans visible with their last activity in interactive history", async () => {

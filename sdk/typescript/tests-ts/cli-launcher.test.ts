@@ -60,7 +60,7 @@ describe("CLI launcher", () => {
     expect(status, stderr).toBe(2);
     expect(stdout).toBe("");
     expect(stderr).toBe(
-      `working directory is unavailable: ${SYNTHETIC_CREDENTIALS}\n`,
+      `codex-security: working directory is unavailable: ${SYNTHETIC_CREDENTIALS}\n`,
     );
   });
 

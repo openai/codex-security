@@ -379,7 +379,7 @@ export async function serveIntegration(
         `Unexpected positional argument for ${group}${verb ? " " + verb : ""}.`,
       );
     if (verb && !Cli.toCommands.get(section)!.has(verb)) {
-      await cli.serve([group, verb, "--help"], output);
+      await cli.serve([group, verb], output);
       return true;
     }
   }

@@ -8605,25 +8605,33 @@ export async function main(
       index += 1;
     }
     const beforeDelimiter = positionals.length;
+    const variadic =
+      command === "validate" || command === "verify-fix" || command === "patch";
     positionals.push(...literalArgs);
     if (command === "login" && !subcommand && positionals.length)
       return "Use login to sign in or login status to inspect authentication.";
-    // Incur's global flag extractor doesn't recognize --. Supply literal
-    // arguments to the positional schema as inputs so its normal validation
-    // still applies and no layer can reinterpret a value as a framework flag.
-    if (literalArgs.length && selected && "args" in selected && selected.args) {
+    // The handlers consume the full list from positionals. Let Incur parse
+    // repeated findings at dispatch while preserving their discovery schemas.
+    const repeated = variadic && !inspection && beforeDelimiter > 1;
+    if (
+      (literalArgs.length || repeated) &&
+      selected &&
+      "args" in selected &&
+      selected.args
+    ) {
       const shape: Record<string, z.ZodType> = {};
       for (const [index, key] of Object.keys(selected.args.shape).entries()) {
         const literal = literalArgs[index - beforeDelimiter];
-        if (literal !== undefined)
+        // Incur's global flag extractor doesn't recognize --. Supply literals
+        // as schema inputs so no layer can reinterpret them as flags.
+        if (repeated) shape[key] = selected.args.shape[key].array();
+        else if (literal !== undefined)
           shape[key] = selected.args.shape[key].prefault(literal);
       }
       selected.args = selected.args.extend(shape);
     }
     if (
-      command !== "validate" &&
-      command !== "verify-fix" &&
-      command !== "patch" &&
+      !variadic &&
       positionals.length >
         (selected && "args" in selected && selected.args
           ? Object.keys(selected.args.shape).length
