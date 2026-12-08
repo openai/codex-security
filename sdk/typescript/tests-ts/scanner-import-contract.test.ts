@@ -147,11 +147,12 @@ const sarifCases = [
   ["snyk", snykSarif],
 ] as const;
 test.each(sarifCases)(
-  "%s distinguishes empty SARIF runs from failed scans and verifies their provenance",
+  "%s requires explicit SARIF results and verifies empty run provenance",
   async (provider, fixture) => {
     const report = fixture();
     const first = report.runs[0]!;
     const { results: _results, ...empty } = first;
+    const explicitEmpty = { ...empty, results: [] };
     await using root = await scopedTemporaryDirectory(
       "scanner-import-contract-",
     );
@@ -165,11 +166,27 @@ test.each(sarifCases)(
       return readExternalFindings(path, options, "local");
     };
     expect((await read([])).findings).toMatchObject(emptySelection);
-    expect((await read([empty])).findings).toMatchObject(emptySelection);
     await expect(read(null)).rejects.toThrow("must be an array");
-    await expect(read([{ ...empty, results: null }])).rejects.toThrow(
-      "must be an array",
+    for (const invalid of [empty, { ...empty, results: null }]) {
+      await expect(read([invalid])).rejects.toThrow("results must be an array");
+      for (const runs of [
+        [invalid, first],
+        [first, invalid],
+      ])
+        await expect(read(runs)).rejects.toThrow("results must be an array");
+    }
+    expect((await read([explicitEmpty])).findings).toMatchObject(
+      emptySelection,
     );
+    for (const runs of [
+      [explicitEmpty, first],
+      [first, explicitEmpty],
+    ])
+      expect((await read(runs)).findings).toMatchObject({
+        read: first.results.length,
+        findings: [expect.anything()],
+        excluded: [],
+      });
     await expect(
       read([
         first,
@@ -186,7 +203,7 @@ test.each(sarifCases)(
     ).rejects.toThrow("out of memory");
     const here = { repositoryUri: repositoryUrl };
     await expect(
-      read([{ ...empty, versionControlProvenance: here }]),
+      read([{ ...explicitEmpty, versionControlProvenance: here }]),
     ).rejects.toThrow("version control provenance must be an array");
     const url = "https://github.com/example/other";
     const foreign = {
