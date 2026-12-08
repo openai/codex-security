@@ -43,14 +43,14 @@ export const validatedFileDigests = new WeakMap<
 
 export class ContractSchemaError extends ContractValidationError {}
 
-interface LoadContractOptions {
+type LoadContractOptions = {
   pluginRoot: string;
   expectedScanId?: string;
   expectedManifestDigest?: string;
   expectation?: ScanExpectation;
   workbenchValidated?: boolean;
   signal?: AbortSignal;
-}
+};
 
 async function translateContractError<T>(
   operation: () => Promise<T>,
