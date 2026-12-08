@@ -189,6 +189,9 @@ test(
     setFindingIdentity(result.manifest.scan, expected);
     expect(report).toEqual(expected);
     expect(result.findings.findings).toEqual(sealed.findings);
+    expect(result.turnResult.finalResponse).toBe(
+      await readFile(join(scanDir, "report.md"), "utf8"),
+    );
 
     expect(commands).toEqual(lifecycle);
     expect(requests).toHaveLength(3);
@@ -230,10 +233,10 @@ test(
         ...usage,
         source: "codex_runtime",
         missingThreadCount: 0,
-        coverageScope: expect.arrayContaining([
-          "thread:" + owner,
-          "thread:" + worker,
-        ]),
+        coverageScope: [
+          ...["thread:" + owner, "thread:" + worker].sort(),
+          expect.stringMatching(/^worker-attempt:.+/),
+        ],
       },
     });
     expect(saved).toMatchObject({
