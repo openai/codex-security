@@ -28,7 +28,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { delimiter, dirname, join } from "node:path";
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { parse as parseToml } from "smol-toml";
 import { strToU8, zipSync } from "fflate";
 import { main } from "../src/cli.js";
@@ -75,7 +75,11 @@ type ResumeOptions = {
     | "knowledgeBasePaths"
     | "cyberAccessProgram"
     | "severityRubric"
-  > & { config?: JsonObject; providerProfile?: JsonObject };
+  > & {
+    config?: JsonObject;
+    providerProfile?: JsonObject;
+    requestedCyberAccessProgram?: ScanOptions["cyberAccessProgram"];
+  };
   resolvedDeep?: boolean;
   legacyKnowledge?: boolean;
   beforeCheckpoint?: boolean;
@@ -319,9 +323,7 @@ function resumeDependencies(
   f: Awaited<ReturnType<typeof workspace>>,
   createCodex: CreateCodex,
   runtimeOverrides: Partial<ReturnType<typeof preparedRuntime>> = {},
-  createOperationTelemetry?: ConstructorParameters<
-    typeof TestClient
-  >[1]["createOperationTelemetry"],
+  overrides: ConstructorParameters<typeof TestClient>[1] = {},
 ) {
   return {
     ...dependencies({ environment: f.environment, currentDirectory: f.root }),
@@ -351,7 +353,7 @@ function resumeDependencies(
         resolvePluginPython: async () => f.python,
         runWorkbench,
         createCodex,
-        createOperationTelemetry,
+        ...overrides,
       }),
   };
 }
@@ -860,7 +862,7 @@ test("a new default Standard scan remains resumable after a network failure", as
       }),
     }),
     {},
-    (options) => new OperationTelemetry(options),
+    { createOperationTelemetry: (options) => new OperationTelemetry(options) },
   );
   await using client = deps.createSecurity({});
   await expect(
@@ -915,6 +917,50 @@ test.each(["access", "local"])(
     });
     expect(cli.stderr.text()).not.toContain(
       `codex-security scans resume ${f.scanId}`,
+    );
+  },
+);
+
+test.each([
+  [{ requestedCyberAccessProgram: "daybreak_blue" }, "daybreak_blue"],
+  [{ cyberAccessProgram: "daybreak_red" }, "daybreak_red"],
+  [{}, undefined],
+] as const)(
+  "restores the saved Cyber access program %p",
+  async (settings, expected) => {
+    const f = await interruptedScan({ settings });
+    const discover = mock(async () => "standard" as const);
+    const turn = mock<TestThread["runStreamed"]>(async () => ({
+      events: failedEvents("403 forbidden: access denied"),
+    }));
+    const deps = resumeDependencies(
+      f,
+      () => resumingCodex(f.threadId, turn),
+      {},
+      { resolveScanCyberAccessProgram: discover },
+    );
+    await using client = deps.createSecurity({});
+    const resume = {
+      mode: "deep",
+      resumeScanId: f.scanId,
+      outputDir: f.scanDir,
+    } as const;
+    await expect(
+      client.run(f.repository, { ...resume, cyberAccessProgram: "standard" }),
+    ).rejects.toThrow("Cyber access program cannot change");
+    expect(turn).not.toHaveBeenCalled();
+    await expect(client.run(f.repository, resume)).rejects.toThrow(
+      "403 forbidden",
+    );
+    expect(turn).toHaveBeenCalledTimes(1);
+    expect(turn.mock.calls[0]![1]?.cyberAccessProgram).toBe(expected);
+    expect(discover).not.toHaveBeenCalled();
+    expect(
+      parseToml(await readFile(join(f.root, "resumed-runtime.toml"), "utf8"))[
+        "codex_security"
+      ],
+    ).toEqual(
+      expected === undefined ? undefined : { cyber_access_program: expected },
     );
   },
 );
@@ -1067,7 +1113,10 @@ test.each(["completed", "failed"] as const)(
             return completed(f);
           }),
         {},
-        (options) => new OperationTelemetry(options),
+        {
+          createOperationTelemetry: (options) =>
+            new OperationTelemetry(options),
+        },
       ),
     );
     expect(code, error).toBe(outcome === "completed" ? 0 : 2);
