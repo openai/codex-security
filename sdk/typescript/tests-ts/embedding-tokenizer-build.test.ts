@@ -11,11 +11,11 @@ test("the SDK build preserves tokenizer outputs when inventory validation fails"
   const bundle = "dist/server/embedding-tokenizer.js";
   writeSource(cwd, bundle, "previous build");
   const sdk = join(import.meta.dirname, "..");
-  await copyFile(join(sdk, "package.json"), join(cwd, "package.json"));
-  await symlink(join(sdk, "scripts"), join(cwd, "scripts"), "junction");
-  const result = await runCommand("node", ["--run", "build"], {
-    cwd,
-  });
+  for (const file of ["package.json", "tsconfig.json", "tsconfig.build.json"])
+    await copyFile(join(sdk, file), join(cwd, file));
+  for (const dir of ["scripts", "node_modules"])
+    await symlink(join(sdk, dir), join(cwd, dir), "junction");
+  const result = await runCommand("node", ["--run", "build"], { cwd });
   expect(result.status).toBe(1);
   expect(result.stderr).toContain("Missing tokenizer bundle inputs");
   expect(await readFile(join(cwd, bundle), "utf8")).toBe("previous build");
