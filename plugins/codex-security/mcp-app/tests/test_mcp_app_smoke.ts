@@ -1365,6 +1365,13 @@ test("opening a workspace preserves scope and only its host thread can reopen th
   });
   assert.equal(deep.workspace.mode, "deep");
   assert.equal(deep.workspace.scope, ".");
+  // The server runs from the plugin root, not the target.
+  const relative = await read(openWorkspace, {
+    targetPath,
+    scope: "./",
+    mode: "deep",
+  });
+  assert.equal(relative.workspace.mode, "deep");
   await reject(
     openWorkspace,
     { targetPath, scope: "src", mode: "deep" },
