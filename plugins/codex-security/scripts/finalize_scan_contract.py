@@ -2581,7 +2581,8 @@ def _sarif_result(
         "occurrenceId": finding["occurrenceId"],
         "severity": finding["severity"]["level"],
     }
-    if candidate_id := finding_candidate_id(finding, include_report_ids=False):
+    explicit = report_projection.explicit_candidate_id_values(finding)
+    if candidate_id := next(filter(_has_identity_text, explicit), None):
         properties["candidateId"] = candidate_id
     partial_fingerprints = {
         "codexSecurity/v1": finding["fingerprints"]["primary"],
@@ -2843,18 +2844,17 @@ def _has_identity_text(value: Any) -> bool:
     )
 
 
-def _candidate_id_values(finding: dict[str, Any], include_report_ids: bool = True) -> Iterator[Any]:
-    if isinstance(provenance := finding.get("provenance"), dict):
-        yield provenance.get("candidateId")
+def _candidate_id_values(finding: dict[str, Any]) -> Iterator[Any]:
+    yield from report_projection.explicit_candidate_id_values(finding)
     if isinstance(extensions := finding.get("extensions"), dict):
-        yield extensions.get("candidateId")
-        if include_report_ids:
-            yield extensions.get("reportId")
-            yield extensions.get("ledgerRowId")
+        yield extensions.get("reportId")
+        yield extensions.get("ledgerRowId")
 
 
-def finding_candidate_id(finding: dict[str, Any], *, include_report_ids: bool = True) -> str | None:
-    return next(filter(_has_identity_text, _candidate_id_values(finding, include_report_ids)), None)
+def finding_candidate_id(finding: dict[str, Any]) -> str | None:
+    return next(
+        (value for value in _candidate_id_values(finding) if _has_identity_text(value)), None
+    )
 
 
 def _csv_candidate_id(finding: dict[str, Any]) -> str | None:

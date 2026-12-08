@@ -108,6 +108,12 @@ def _cell(value: Any) -> str:
     return _text(value, "none").replace("|", "\\|").replace("\n", "<br>")
 
 
+def explicit_candidate_id_values(finding: dict[str, Any]) -> Iterator[Any]:
+    for field in ("provenance", "extensions"):
+        if isinstance(metadata := finding.get(field), dict):
+            yield metadata.get("candidateId")
+
+
 def _deep_report_id(finding: dict[str, Any]) -> str:
     extensions = finding.get("extensions")
     if isinstance(extensions, dict):
