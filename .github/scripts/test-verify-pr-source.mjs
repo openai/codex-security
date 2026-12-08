@@ -72,6 +72,7 @@ function edit(id, conclusion = "success") {
 function routes(history, options = {}) {
   const { id = 2, jobs, targets = [target], comparisons = [] } = options;
   const selectedJobs = [ci, classify].map((job) => ({ ...job, run_id: id }));
+  const current = { ...edit(99), run_attempt: options.reportedAttempt ?? 1 };
   const runs = `actions/workflows/node-ci.yml/runs?event=pull_request&head_sha=${pr.head.sha}&per_page=100`;
   const compare = `compare/refs%2Fheads%2Fmain...${pr.base.sha}?per_page=1`;
   return {
@@ -82,7 +83,7 @@ function routes(history, options = {}) {
     [compare]: comparisons,
     [runs]: history.map((rows) =>
       Array.isArray(rows)
-        ? { workflow_runs: [edit(99), ...rows], total_count: rows.length + 1 }
+        ? { workflow_runs: [current, ...rows], total_count: rows.length + 1 }
         : rows,
     ),
   };
@@ -129,7 +130,7 @@ test("a unique source, its edits and the current attempt must come from a comple
   for (const rows of [
     [],
     [edit(8)],
-    [source({ id: 3 }), initial],
+    [source({ id: 3, run_number: 6 }), initial],
     [initial, edit(5, "failure"), edit(8)],
     [initial, edit(5, "cancelled"), edit(8)],
     { total_count: 1, workflow_runs: [initial] },
@@ -184,14 +185,16 @@ test("waiting and post-job rechecks preserve failures even across cancelled edit
     [[[green, stop]], "full"],
     [[[source({ conclusion: "cancelled" }), stop]], "full"],
     [[[red, stop, edit(7)]], "full"],
-    [[[green], [source({ run_attempt: 2 })]], "full"],
+    [[[green], [{ ...edit(3), run_attempt: 2 }, green]], "full"],
     [[[green], [source({ id: 3 })]], "full"],
   ])
     assert.equal(await fixture(history, { wait: true }).check(), expected);
 });
 
 test("an edit retry or changed source loses its previous qualification", async () => {
-  const retry = fixture([[source()]], { attempt: 2 });
+  const stale = fixture([[source()]], { attempt: 2 });
+  assert.equal(await stale.check(), "full");
+  const retry = fixture([[source()]], { attempt: 2, reportedAttempt: 2 });
   assert.equal(await retry.check(), "full");
   for (const expected of [2, undefined])
     await assert.rejects(retry.finish(expected, 1), /Re-run all jobs/);
