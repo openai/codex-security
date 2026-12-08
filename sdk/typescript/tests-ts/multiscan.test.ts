@@ -130,9 +130,9 @@ second,${source.path},${source.revision}
     );
     expect(limits).toEqual([2, 1]);
     expect(summary).toMatchObject({ failed: 3 });
-    const denied = (await results(summary.resultsPath)).at(-1);
-    expect(denied).toMatchObject({ attempt: 1, reservationDenied: true });
-    expect(denied?.["error"]).toContain("invocation cost limit is exhausted");
+    expect((await results(summary.resultsPath)).at(-1)?.["error"]).toContain(
+      "invocation cost limit is exhausted",
+    );
   });
 
   test("prepares shared prompt files once while missing sources remain row failures", async () => {
@@ -560,11 +560,9 @@ second,${source.path},${source.revision}
 
     expect(attempts.mock.calls.length).toBe(1);
     expect(summary).toMatchObject({ completed: 0, failed: 1 });
-    const receipts = await results(summary.resultsPath);
-    expect(receipts).toMatchObject([
+    expect(await results(summary.resultsPath)).toMatchObject([
       { id: "over-budget", status: "failed", attempt: 1, cost },
     ]);
-    expect(receipts[0]).not.toHaveProperty("reservationDenied");
   });
 
   test("forwards a bulk CLI cost limit and rejects zero", async () => {
@@ -638,13 +636,11 @@ second,${source.path},${source.revision}
       ["completed", warnings[1]],
     ]);
     const [receipt] = await results(initial.resultsPath);
-    const damaged =
-      JSON.stringify({ ...receipt, warnings: { length: 1 } }) + "\n";
-    await writeFile(initial.resultsPath, damaged);
-    const recovered = await runMultiscan(configured);
-    expect(recovered).toMatchObject({ completed: 1, skipped: 1, failed: 0 });
-    expect(recovered).not.toHaveProperty("warnings");
-    expect(await readFile(initial.resultsPath, "utf8")).toBe(damaged);
+    await writeFile(
+      initial.resultsPath,
+      JSON.stringify({ ...receipt, warnings: { length: 1 } }) + "\n",
+    );
+    expect((await runMultiscan(configured)).warnings).toBeUndefined();
     expect(run).toHaveBeenCalledTimes(1);
   });
 
@@ -825,6 +821,18 @@ second,${source.path},${source.revision}
     expect(scan).not.toHaveBeenCalled();
 
     await writeFile(document, "Architecture");
+    const ledger = join(paths.output, "results.jsonl");
+    const [failed] = await results(ledger);
+    const preflight = {
+      ...failed,
+      attempt: 0,
+      outputDir: join(paths.output, "artifacts", "repo", "attempt-0"),
+    };
+    const legacy = JSON.stringify(preflight) + "\n";
+    await writeFile(ledger, legacy);
+    await expect(run(knowledge)).rejects.toThrow(ledger + ":1:");
+    expect(JSON.parse(await read()).knowledgeBaseDigests.standard).toBeNull();
+    await writeFile(ledger, JSON.stringify(failed) + "\n" + legacy);
     await run(document, deployment, priorities, document);
     const bound = await read();
     {

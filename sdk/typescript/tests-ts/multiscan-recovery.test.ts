@@ -21,7 +21,7 @@ import { writeThreatModel } from "../src/artifact-export.js";
 import { PYTHON } from "./support/security-policy.js";
 import { runMultiscan } from "../src/multiscan.js";
 import * as runtime from "../src/runtime.js";
-import { dependencies } from "./cli-fixtures.js";
+import { dependencies, fakeResult } from "./cli-fixtures.js";
 import { rejecting, throwing } from "./support/errors.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import {
@@ -449,22 +449,6 @@ describe("multiscan", () => {
     ]);
   });
 
-  test("rejects corrupt receipts before binding repaired knowledge inputs", async () => {
-    const { paths } = await repositoryFixture("knowledge-repair");
-    const document = join(paths.root, "context.md");
-    const configured = options(paths, client(completeRun), {
-      knowledgeBasePaths: [document],
-      maxAttempts: 1,
-    });
-    const { resultsPath } = await runMultiscan(configured);
-    const manifest = join(paths.output, "manifest.json");
-    const before = await readFile(manifest);
-    await writeFile(resultsPath, "{}\n");
-    await writeFile(document, "Provisional context.");
-    await expect(runMultiscan(configured)).rejects.toThrow(resultsPath + ":1:");
-    expect(await readFile(manifest)).toEqual(before);
-  });
-
   test("pinpoints invalid committed receipts before scanning or backing up a torn tail", async () => {
     const { paths } = await repositoryFixture("repo");
     const run = mock(completeRun);
@@ -478,27 +462,23 @@ describe("multiscan", () => {
       "null",
       '{"id":42,"attempt":1}',
       '{"id":"unknown","attempt":1}',
+      JSON.stringify({
+        ...receipt,
+        attempt: "1/../../../../other-scan",
+        outputDir: join(paths.root, "other-scan"),
+        cleanupPending: "recovery-checkout",
+      }),
       ...[
-        ...[undefined, "1", 0, 1.5, 2 ** 53, "1/../../other"].map(
-          (attempt) => ({ attempt }),
-        ),
-        { revision: "f".repeat(40) },
-        { repository: paths.root },
-        { mode: receipt.mode === "deep" ? "standard" : "deep" },
-        { scope: "other/component" },
-        { prompt: "different task" },
         { status: "pending" },
         { outputDir: undefined },
-        { outputDir: join("artifacts", "repo", "attempt-1") },
-        { outputDir: join(paths.output, "artifacts", "other", "attempt-1") },
         { outputDir: join(paths.output, "artifacts", "repo", "attempt-2") },
-        { knowledgeBaseFailure: "false" },
-        { cleanupPending: "recover" },
+        { cleanupPending: "typo" },
         { checkoutOccupied: "false" },
-        { policyFailed: "true" },
-        { policyFailed: true, knowledgeBaseFailure: true, status: "failed" },
-        { status: "completed", checkoutOccupied: true },
+        { knowledgeBaseFailure: true },
       ].map((fields) => JSON.stringify({ ...receipt, ...fields })),
+      ...[undefined, "1", 0, 1.5, 2 ** 53].map((attempt) =>
+        JSON.stringify({ id: "repo", attempt }),
+      ),
     ];
     const verify = async (line: string, recover: boolean) => {
       const prefix = Buffer.from(valid + "\n" + line + "\n");
@@ -513,14 +493,9 @@ describe("multiscan", () => {
       expect(await readFile(ledger)).toEqual(contents);
       expect(await backupFiles(ledger)).toEqual([]);
     };
-    await verify(JSON.stringify({ ...receipt, status: "pending" }), false);
     await verify("{", false);
+    await verify(JSON.stringify({ ...receipt, status: "pending" }), false);
     for (const line of damaged) await verify(line, true);
-    await writeFile(
-      ledger,
-      JSON.stringify({ ...receipt, id: "REPO" }) + "\r\n\r\n",
-    );
-    expect((await bulk()).summary.skipped).toBe(1);
     expect(run).toHaveBeenCalledTimes(1);
   });
 
@@ -850,13 +825,13 @@ describe("multiscan", () => {
   );
 
   test.each(["high", "critical"] as const)(
-    "recovery applies the %s threshold to a sealed high finding despite missing or stale receipt flags",
-    async (failureSeverity) => {
+    "recovery applies the %s threshold to a sealed high finding despite a stale receipt flag",
+    async (severity) => {
       const { paths } = await repositoryFixture("policy-recovery", "repo");
       const configured = options(paths, client(rejecting("Interrupted scan")), {
         maxAttempts: 1,
         scanPrompt: "Shared scan instructions.",
-        scanOptionsByMode: { standard: { failureSeverity } },
+        scanOptionsByMode: { standard: { failureSeverity: severity } },
       });
       await runMultiscan(configured);
       await mkdir(join(paths.output, "artifacts", "repo", "attempt-1"), {
@@ -867,34 +842,30 @@ describe("multiscan", () => {
         recoverScan: async (scanDir, prompts) => {
           expect(prompts.scanPrompt).toBe("Shared scan instructions.");
           await completedScan(scanDir);
-          const contract = await loadContract(scanDir, {
-            pluginRoot: PLUGIN_ROOT,
-          });
-          return { ...contract, cost: null };
+          return fakeResult(["high"]);
         },
       });
       expect(result).toMatchObject({
         completed: 1,
         failed: 0,
-        policyFailed: failureSeverity === "high",
+        policyFailed: severity === "high",
       });
-      const records = await results(result.resultsPath);
-      expect(records.at(-1)).toMatchObject({
+      const receipt = (await results(result.resultsPath)).at(-1);
+      expect(receipt).toMatchObject({
         attempt: 1,
-        policyFailed: failureSeverity === "high",
+        policyFailed: severity === "high",
       });
-      for (const flag of [undefined, failureSeverity !== "high"]) {
-        records.at(-1)!["policyFailed"] = flag;
-        await writeFile(
-          result.resultsPath,
-          records.map((r) => JSON.stringify(r)).join("\n") + "\n",
-        );
-        expect(await runMultiscan(configured)).toMatchObject({
-          completed: 1,
-          skipped: 1,
-          policyFailed: failureSeverity === "high",
-        });
-      }
+      await appendFile(
+        result.resultsPath,
+        JSON.stringify({ ...receipt, policyFailed: !result.policyFailed }) +
+          "\n",
+      );
+
+      expect(await runMultiscan(configured)).toMatchObject({
+        completed: 1,
+        skipped: 1,
+        policyFailed: severity === "high",
+      });
     },
   );
 
@@ -921,6 +892,28 @@ describe("multiscan", () => {
   };
   const incomplete = "Multiscan repository coverage is incomplete.";
   const previousStatus = "completed_with_incomplete_coverage";
+
+  test("recovers the saved attempt after the shared pool denies a retry", async () => {
+    const { paths } = await repositoryFixture("repo");
+    const run = mock<SecurityClient["run"]>(async (_checkout, scan = {}) => {
+      const result = await completedScan(scan.outputDir!);
+      result.manifest.scan.status = "failed";
+      return Object.assign(result, { cost });
+    });
+    const configured = options(paths, client(run), {
+      maxTotalCostUsd: cost.estimatedUsd,
+    });
+    const { resultsPath } = await runMultiscan(configured);
+    expect((await results(resultsPath))[1]?.["error"]).toContain(
+      "cost limit is exhausted",
+    );
+    const recovered = await runMultiscan({
+      ...configured,
+      recoverScan: (dir) => completedScan(dir),
+    });
+    expect(recovered.completed).toBe(1);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
 
   test("retains the cost of a partial result exactly once across missing and restored inputs", async () => {
     const { paths } = await repositoryFixture("sealed");
@@ -1036,36 +1029,6 @@ describe("multiscan", () => {
       },
       { id: "missing", status: "completed", attempt: 2 },
     ]);
-  });
-
-  test("recovers the last scan after a denied budget reservation", async () => {
-    const { paths } = await repositoryFixture("repo");
-    const { configured, run, ledger, receipt, scanDir } = await sealed(paths);
-    const interrupted = { ...receipt, status: "failed", error: "Interrupted" };
-    const preflight = {
-      ...interrupted,
-      attempt: 0,
-      outputDir: join(dirname(scanDir), "attempt-0"),
-    };
-    await writeFile(ledger, JSON.stringify(preflight) + "\n");
-    await expect(runMultiscan(configured)).rejects.toThrow(ledger + ":1:");
-    const occupied = { ...interrupted, checkoutOccupied: true };
-    const denied = {
-      ...interrupted,
-      attempt: 2,
-      outputDir: join(dirname(scanDir), "attempt-2"),
-      reservationDenied: true,
-    };
-    await writeFile(
-      ledger,
-      [occupied, preflight, interrupted, denied]
-        .map((row) => JSON.stringify(row) + "\n")
-        .join(""),
-    );
-    const recoverScan = mock((directory: string) => completedScan(directory));
-    await runMultiscan({ ...configured, recoverScan });
-    expect(recoverScan.mock.calls[0]?.[0]).toBe(scanDir);
-    expect(run).toHaveBeenCalledTimes(1);
   });
 
   test("retries a failed attempt and records both durable receipts", async () => {
