@@ -1,4 +1,3 @@
-import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { fixturePython } from "./python.ts";
@@ -21,7 +20,9 @@ with closing(sqlite3.connect(":memory:")) as db:
     def upgrade():
         workbench.apply_migrations(db)
         return [dict(row) for row in db.execute(query)]
-    print(json.dumps([upgrade(), upgrade()]))
+    rows = upgrade()
+    assert upgrade() == rows, "Repeated migration changed the stored rows"
+    print(json.dumps(rows))
 `;
 
 type Seed = readonly [through: number, sql: string];
@@ -30,8 +31,7 @@ type Row = Record<string, string | number | null>;
 export function pythonUpgrade(seeds: readonly Seed[], query: string): Row[] {
   const args = ["-I", "-B", "-X", "utf8", "-c", program, scripts];
   const input = JSON.stringify([seeds, query]);
-  const output = execFileSync(fixturePython, args, { input });
-  const [rows, repeated] = JSON.parse(output.toString());
-  assert.deepEqual(repeated, rows);
-  return rows;
+  return JSON.parse(
+    execFileSync(fixturePython, args, { input, encoding: "utf8" }),
+  );
 }
