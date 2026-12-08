@@ -262,7 +262,7 @@ instead of passing it as a `--codex` configuration key.
 
 With bundled Codex and the built-in OpenAI provider, scans check the selected
 model's catalog entry for the scan credentials. They prefer Blue, then Standard.
-For a Red-only model, scans stop before inference unless you explicitly select Red.
+If automatic selection finds only Red in the catalog, the scan stops before inference.
 `init` and `scan --dry-run` stay offline.
 
 If metadata is missing, policy prevents discovery, or a saved login cannot use

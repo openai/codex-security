@@ -62,6 +62,7 @@ import {
   createProviderProfile,
   privateReplayOverrides,
   providerPreflightCommand,
+  workspacePolicyConfig,
   type ProviderProfile,
 } from "./provider-profile.js";
 
@@ -2559,7 +2560,7 @@ export class CodexSecurity {
         await writeDeepScanConfig(
           runtime.deepScanConfigPath!,
           deepScanConfiguration,
-          workerSnapshot,
+          workspacePolicyConfig(workerSnapshot, session.apiKey, "inference"),
         );
       }
       checkOpen();
@@ -5056,7 +5057,11 @@ export class CodexSecurity {
     if (session.safetyIdentifier !== undefined) {
       environment[SAFETY_IDENTIFIER_ENV] = session.safetyIdentifier;
     }
-    const sdkCodexConfig = structuredCodexConfig(config ?? sessionConfig);
+    const sdkCodexConfig = workspacePolicyConfig(
+      structuredCodexConfig(config ?? sessionConfig),
+      apiKey,
+      "inference",
+    );
     // Windows configures sandbox ACL access for named roots, including private sources.
     const sourceReadRoot =
       process.platform === "win32" && command === "scan"

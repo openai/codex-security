@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
-import { scanPreflightCodexConfig } from "../src/api.js";
+import { DEFAULT_DEPENDENCIES, scanPreflightCodexConfig } from "../src/api.js";
 import { resolveBundledCodexExecutable } from "../src/codex-sdk-environment.js";
 import * as configuration from "../src/config.js";
 import { planComponents } from "../src/component-plan.js";
@@ -224,7 +224,7 @@ test.each([false, true])(
   },
 );
 
-test("catalog reads and component planning use the saved login for workspace policy", async () => {
+test("catalog reads, planning and scan turns use the saved login for workspace policy", async () => {
   const account = "synthetic-workspace";
   const claims = Buffer.from(
     JSON.stringify({
@@ -246,27 +246,36 @@ test("catalog reads and component planning use the saved login for workspace pol
     },
   };
   const bundle = "/backend-api/wham/config/bundle";
+  const projectBundle = "/project/api/codex/config/bundle";
+  const inference = "/project/v1/responses";
+  const policyCache = homeFile("cloud-config-bundle-cache.json");
   const requests: { path: string; headers: Headers }[] = [];
+  const programs: unknown[] = [];
   const policy = {
     id: "managed",
     name: "Disabled Daybreak",
     contents: "[features]\ncli_daybreak=false\n",
   };
+  let workspacePolicies = [policy];
   using server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    fetch(request) {
+    async fetch(request) {
       const path = new URL(request.url).pathname;
       requests.push({ path, headers: new Headers(request.headers) });
-      if (path.startsWith("/project/"))
-        return Response.json(
-          { error: { message: "synthetic inference" } },
-          { status: 400 },
-        );
-      if (path !== bundle) return new Response(null, { status: 404 });
-      return Response.json({
-        requirements_toml: { enterprise_managed: [policy] },
-      });
+      if (path === bundle || path === projectBundle)
+        return Response.json({
+          requirements_toml: {
+            enterprise_managed: path === bundle ? workspacePolicies : [policy],
+          },
+        });
+      if (path !== inference) return new Response(null, { status: 404 });
+      if (request.method !== "POST") return new Response(null, { status: 426 });
+      programs.push((await request.json()).access_programs?.cyber);
+      return Response.json(
+        { error: { message: "synthetic inference" } },
+        { status: 400 },
+      );
     },
   });
   const { origin } = server.url;
@@ -308,7 +317,45 @@ test("catalog reads and component planning use the saved login for workspace pol
       environment: keyEnvironment(),
     }),
   ).rejects.toThrow("synthetic inference");
-  expect(requests.map(({ path }) => path)).toContain("/project/v1/responses");
+  expect(programs).toEqual(["standard"]);
+
+  // Only the project endpoint disables Daybreak for this scan.
+  workspacePolicies = [];
+  await unlink(policyCache);
+  const dependencies = await scanFixture();
+  let beforeTurn = requests.length;
+  await using client = new TestClient(
+    {
+      codexOverrides: {
+        ...projectRoutes,
+        model: "gpt-test",
+        model_catalog_json: catalog,
+      },
+    },
+    {
+      ...dependencies,
+      createCodex: DEFAULT_DEPENDENCIES.createCodex,
+      prepareRuntime: async () => ({
+        ...preparedRuntime(home),
+        environment: dependencies.environment,
+      }),
+      runWorkbench: async (_, args, input) => {
+        if (args[0] === "register-cli-scan") {
+          // Force exec to fetch policy again after discovery chose a program.
+          await unlink(policyCache);
+          beforeTurn = requests.length;
+        }
+        return mockWorkbench(args, input);
+      },
+    },
+  );
+  await expect(client.run(repository, { auth: "api-key" })).rejects.toThrow(
+    "synthetic inference",
+  );
+  const turnRoutes = requests.slice(beforeTurn).map(({ path }) => path);
+  expect(turnRoutes).toContain(bundle);
+  expect(turnRoutes).not.toContain(projectBundle);
+  expect(programs).toEqual(["standard", "daybreak_blue"]);
   for (const { path, headers } of requests) {
     if (path === bundle) {
       expect(headers.get("authorization")).toBe(

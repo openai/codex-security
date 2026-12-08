@@ -693,8 +693,11 @@ export async function withReadOnlyCodex<T>(
   } satisfies CodexOptions;
   const openAI = (modelProvider ?? "openai") === "openai";
   const projectKey = openAI ? codexOptions.apiKey : undefined;
-  // Native exec uses the saved login for workspace policy even with a project key.
-  if (projectKey) delete codexOptions.config["chatgpt_base_url"];
+  codexOptions.config = workspacePolicyConfig(
+    codexOptions.config,
+    projectKey,
+    "inference",
+  );
   const providers = providerSettings["model_providers"];
   const ownProfile =
     options.nativeProfile === undefined &&
@@ -717,7 +720,11 @@ export async function withReadOnlyCodex<T>(
             apiKey: undefined,
             env: withoutOpenAiApiKeys(environment),
           }),
-          config: workspacePolicyConfig(codexOptions.config, projectKey),
+          config: workspacePolicyConfig(
+            codexOptions.config,
+            projectKey,
+            "preflight",
+          ),
         },
         {
           extends: ":read-only",

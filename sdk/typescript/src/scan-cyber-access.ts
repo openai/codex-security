@@ -339,7 +339,7 @@ export async function resolveScanCyberAccessProgram(
     );
     const policyOverrides = await preflightConfigOverrides(
       {
-        ...workspacePolicyConfig(projected, apiKey),
+        ...workspacePolicyConfig(projected, apiKey, "preflight"),
         ...pickSettings(resolved, ["analytics", "analytics.enabled"]),
         sqlite_home: sqliteHome,
         // A catalog read needs no background refresh of the user's plugins.
