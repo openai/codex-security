@@ -579,7 +579,9 @@ const PROJECT_CONFIG_OPTION = optionalValue("--config").describe(
 const VALIDATION_PROMPT_OPTION = optionalValue("--validation-prompt-file");
 const POST_SCAN_PROMPT_OPTION = optionalValue(
   "--post-scan-prompt-file",
-).describe("Run FILE after completion or an ordinary scan failure.");
+).describe(
+  "Send FILE as model instructions after scanning (best effort). Skips setup failures, cancellation, cost exhaustion, and recognized local Standard policy refusals.",
+);
 const EXPORT_DEFAULT_OUTPUTS = ARTIFACT_EXPORT_FILENAMES;
 const PROVIDER_OPTION = z
   .enum(["openai", "openrouter", "fireworks", "amazon-bedrock"])
@@ -5615,9 +5617,7 @@ export async function main(
           validationPromptFile: VALIDATION_PROMPT_OPTION.describe(
             "Replace final validation with model instructions from FILE; standard mode only.",
           ),
-          postScanPromptFile: POST_SCAN_PROMPT_OPTION.describe(
-            "Send FILE as model instructions after scanning (best effort); skips setup failures, cancellation, and cost exhaustion.",
-          ),
+          postScanPromptFile: POST_SCAN_PROMPT_OPTION,
           diff: optionalValue("--diff").describe(
             "Scan committed changes from this ref to --head; requires a clean, nonsparse checkout, including no untracked files.",
           ),

@@ -737,7 +737,8 @@ optional export fails, the scan can still complete. Use the
 
 `--post-scan-prompt-file FILE` sends the file contents as model instructions; it
 does not execute a shell script. This best-effort follow-up skips early setup
-failures, cancellation, and budget exhaustion. A bounded scan cannot run follow-up patching or validation.
+failures, cancellation, budget exhaustion, and recognized policy refusals from
+the primary local Standard turn. A bounded scan cannot run follow-up patching or validation.
 
 Completed scans exit with `0` by default. Configure `--fail-on-severity high`
 to return `1` for high or critical findings. Scope exclusions, skipped files, and follow-up notes

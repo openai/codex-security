@@ -10,3 +10,8 @@ export function readCodexSessionTurn<Event extends { type: string }>(options: {
   usage: unknown;
   lastStreamError: string | null;
 }>;
+
+export function classifyNativeTurnFailure(message: string): {
+  reason: string;
+  refused: boolean;
+};

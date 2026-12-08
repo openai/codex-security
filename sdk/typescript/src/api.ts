@@ -1,5 +1,4 @@
 /// <reference lib="esnext.disposable" preserve="true" />
-import { isNativePolicyRefusal } from "./native-policy-refusals.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 
 import { isSafeNonNegativeInteger as safeInteger } from "./value.js";
@@ -3749,25 +3748,16 @@ export class CodexSecurity {
         workbenchValidated: true,
         model,
         pricingContext,
-        onTurnStatus: (status, message) => {
-          // The stream can close on a refusal before emitting turn.failed.
-          if (
-            !hosted &&
-            mode === "standard" &&
-            isNativePolicyRefusal(message)
-          ) {
-            runPostScan = null;
-            status = "failed";
-          }
-          if (status === "error") return;
+        onTurnStatus: (status, message, refused) => {
           scanTurnStatus = status;
           // A later caller abort during iterator cleanup cannot undo a reported failure.
           if (
             status === "failed" &&
-            !hosted &&
             !directDeepScan &&
+            !hosted &&
             !signal.aborted
           ) {
+            if (refused && mode === "standard") runPostScan = null;
             nativeTurnFailure = message;
             if (this.#operationTelemetry !== null)
               this.#operationTelemetry.nativeTurnFailed = true;
@@ -6117,8 +6107,9 @@ interface ScanEventRunOptions extends Pick<ScanOptions, "onReconnect"> {
   pricingContext?: ScanPricingContext;
   onFinalize?: (usage: unknown) => Promise<unknown>;
   onTurnStatus?: (
-    status: "completed" | "failed" | "error",
+    status: "completed" | "failed",
     message?: string,
+    refused?: boolean,
   ) => void;
   onThreadStarted?: (threadId: string) => Promise<void> | void;
   onScanStarted?: () => void;
@@ -6142,13 +6133,8 @@ export async function runScanEvents(
     const turn = await readCodexTurn({
       thread: options.thread,
       events: options.events,
+      onTurnStatus: options.onTurnStatus,
       onEvent: async (event) => {
-        if (event.type === "turn.completed")
-          options.onTurnStatus?.("completed");
-        if (event.type === "turn.failed")
-          options.onTurnStatus?.("failed", turnFailureMessage(event["error"]));
-        if (event.type === "error" && typeof event["message"] === "string")
-          options.onTurnStatus?.("error", event["message"]);
         if (
           !tacStatusReported &&
           options.modelProvider !== "amazon-bedrock" &&
@@ -6334,6 +6320,7 @@ function codexTurnError(error: unknown): CodexSecurityError {
 async function readCodexTurn(options: {
   thread: Pick<CodexThreadLike, "id">;
   events: AsyncGenerator<ScanEvent>;
+  onTurnStatus?: ScanEventRunOptions["onTurnStatus"];
   onEvent?: (event: ScanEvent) => Promise<void> | void;
   onReconnect?: (message: string, attempts: [number, number]) => void;
 }): Promise<{
@@ -6343,7 +6330,7 @@ async function readCodexTurn(options: {
   usage: unknown;
   lastStreamError: string | null;
 }> {
-  const { readCodexSessionTurn } = await import(
+  const { readCodexSessionTurn, classifyNativeTurnFailure } = await import(
     pathToFileURL(
       join(await bundledPluginRoot(), "scripts", "codex_session.mjs"),
     ).href
@@ -6361,12 +6348,21 @@ async function readCodexTurn(options: {
     ...options,
     events: transportEvents(),
     onEvent: async (event: ScanEvent) => {
-      await options.onEvent?.(event);
-      if (event.type === "turn.failed") {
-        throw codexTurnError(turnFailureMessage(event["error"]));
+      if (event.type === "turn.completed") options.onTurnStatus?.("completed");
+      const failed = event.type === "turn.failed";
+      const message = failed
+        ? turnFailureMessage(event["error"])
+        : event.type === "error"
+          ? event["message"]
+          : undefined;
+      if (typeof message === "string") {
+        const { refused } = classifyNativeTurnFailure(message);
+        if (failed || refused)
+          options.onTurnStatus?.("failed", message, refused);
       }
-      if (event.type === "error" && typeof event["message"] === "string") {
-        const message = event["message"];
+      await options.onEvent?.(event);
+      if (failed) throw codexTurnError(message);
+      if (typeof message === "string") {
         const classification = classifyConnectionFailure(message);
         if (
           classification === "unauthorized" ||

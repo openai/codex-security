@@ -51,3 +51,24 @@ async function* eventsWithOptionalUsage(events) {
 function isRecord(value) {
   return typeof value === "object" && value !== null;
 }
+
+// The SDK currently exposes only the message for turn errors. Match known
+// terminal messages exactly so repository output embedded in another error
+// cannot be mistaken for a permanent failure.
+const policyRefusalMessages = new Set([
+  "This content was flagged for possible biological risk.",
+  "Request blocked by cyberPolicy.",
+  "Request blocked by a safety policy violation.",
+  "This content was flagged for possible cybersecurity risk.",
+  "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. To get authorized for security work, join the Trusted Access for Cyber program: https://chatgpt.com/cyber",
+  "This content was flagged for potentially high-risk cyber activity.",
+  "This request has been flagged for possible cybersecurity risk.",
+  "This request has been flagged for potentially high-risk cyber activity.",
+  "The input was rejected by the content policy.",
+  "This request was blocked due to a misalignment policy violation.",
+]);
+
+export function classifyNativeTurnFailure(message) {
+  const reason = message.replace(/^Error running remote compact task: /, "");
+  return { reason, refused: policyRefusalMessages.has(reason) };
+}

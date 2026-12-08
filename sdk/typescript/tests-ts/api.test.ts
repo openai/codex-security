@@ -2957,37 +2957,29 @@ if __name__ == "__main__":
     expect(commands).not.toContain("complete-scan");
   });
 
-  const refusal = "This content was flagged for possible cybersecurity risk.";
-  const contentRefusal = "The input was rejected by the content policy.";
-  const bioRefusal = "This content was flagged for possible biological risk.";
-  const nativeFailure = "Synthetic native turn failure";
+  const refusal = "This content was flagged for possible biological risk.";
   test.each([
-    ["turn.failed", refusal, null, 1],
-    ["error", `Error running remote compact task: ${contentRefusal}`, null, 1],
-    ["working tree error", bioRefusal, null, 1],
-    ["error", `Command failed: ${refusal}`, null, 2],
-    ["turn.failed", nativeFailure, "before", 1],
-    ["turn.failed", nativeFailure, "after", 1],
-    ["error", contentRefusal, "before", 1],
-    ["error", contentRefusal, "after", 1],
+    ["turn.failed", true],
+    ["turn.failed", false],
+    ["error", true],
+    ["error", false],
   ] as const)(
-    "records the scan outcome and Standard follow-up for %s (%s, cancel %p)",
-    async (type, message, cancel, turns) => {
+    "records a native failure only when %s preceded cancellation (failure first: %p)",
+    async (type, failureFirst) => {
       const { root, repository, codexHome, scanDir } = await scanDirectories();
-      if (type === "working tree error") initGit(repository);
       const controller = new AbortController();
+      const message =
+        type === "error" ? refusal : "Synthetic native turn failure";
       async function* events(): AsyncGenerator<ThreadEvent> {
-        yield { type: "thread.started", thread_id: "thread-1" };
-        if (cancel === "before") controller.abort();
+        if (!failureFirst) controller.abort();
         try {
-          if (type !== "turn.failed") yield { type: "error", message };
-          else yield* failedEvents(message);
+          if (type === "error") yield { type, message };
+          else yield { type, error: { message } };
         } finally {
-          // The reader closes the stream when it observes a failure.
-          if (cancel === "after") controller.abort();
+          // The reader closes a failed stream after observing its terminal event.
+          if (failureFirst) controller.abort();
         }
       }
-      const runStreamed = mock(async () => ({ events: events() }));
       const telemetry: Readonly<OperationTelemetryEvent>[] = [];
       let stopped: readonly string[] | undefined;
       await using client = TestClient.withDependencies({
@@ -2997,7 +2989,7 @@ if __name__ == "__main__":
             ...options,
             directory: join(root, "journal"),
           }),
-        createCodex: codexFactory(runStreamed),
+        createCodex: codexFactory(async () => ({ events: events() })),
         runWorkbench: async (_options, args, input) => {
           if (args[0] === "fail-scan" || args[0] === "cancel-scan")
             stopped = args;
@@ -3006,28 +2998,21 @@ if __name__ == "__main__":
       });
       await expect(
         client.run(repository, {
-          target:
-            type === "working tree error"
-              ? DiffTarget.workingTree({ base: "HEAD" })
-              : "repository",
           signal: controller.signal,
-          postScanPrompt: "Summarize the scan.",
           onTelemetry: (event) => telemetry.push(event),
         }),
-      ).rejects.toThrow(cancel === null ? message : undefined);
-      expect(runStreamed).toHaveBeenCalledTimes(turns);
-      const canceled = cancel === "before";
+      ).rejects.toThrow();
       expect(
         telemetry.filter((event) => event.type === "attempt_finished"),
       ).toEqual([
         expect.objectContaining({
-          outcome: canceled ? "canceled" : "failed",
-          failureCategory: canceled ? "canceled" : "execution",
+          outcome: failureFirst ? "failed" : "canceled",
+          failureCategory: failureFirst ? "execution" : "canceled",
         }),
       ]);
-      expect(controller.signal.aborted).toBe(cancel !== null);
-      expect(stopped?.[0]).toBe(canceled ? "cancel-scan" : "fail-scan");
-      if (!canceled) expect(stopped).toContain(`--message=${message}`);
+      expect(controller.signal.aborted).toBe(true);
+      expect(stopped?.[0]).toBe(failureFirst ? "fail-scan" : "cancel-scan");
+      if (failureFirst) expect(stopped).toContain(`--message=${message}`);
     },
   );
 
@@ -7038,29 +7023,39 @@ if __name__ == "__main__":
     expect(runStreamed).not.toHaveBeenCalled();
   });
 
-  test("keeps the scan failure when its requested follow-up fails too", async () => {
-    const { repository, codexHome, scanDir } = await scanDirectories();
-    const warnings: string[] = [];
-    const followUp = "Summarize the failure.";
-    await using client = TestClient.withDependencies({
-      ...scanRuntimeDependencies(codexHome, scanDir),
-      createCodex: codexFactory(
-        async (prompt: string) => ({
-          events: failedEvents(
-            prompt === followUp ? "Summary failed" : "Scan failed",
-          ),
+  test.each([
+    ["turn.failed", "Scan failed", 2],
+    ["turn.failed", refusal, 1],
+    ["error", `Error running remote compact task: ${refusal}`, 1],
+    ["error", `Command failed: ${refusal}`, 2],
+  ] as const)(
+    "keeps the primary %s (%s) when a follow-up is requested",
+    async (type, message, turns) => {
+      const { repository, codexHome, scanDir } = await scanDirectories();
+      const followUp = "Summarize the failure.";
+      const warnings: string[] = [];
+      async function* events(prompt: string): AsyncGenerator<ThreadEvent> {
+        if (prompt === followUp) yield* failedEvents("Summary failed");
+        else if (type === "error") yield { type, message };
+        else yield* failedEvents(message);
+      }
+      const run = mock(async (prompt: string) => ({ events: events(prompt) }));
+      await using client = TestClient.withDependencies({
+        ...scanRuntimeDependencies(codexHome, scanDir),
+        createCodex: codexFactory(run, "thread-1"),
+      });
+      await expect(
+        client.run(repository, {
+          postScanPrompt: followUp,
+          onWarning: (warning) => warnings.push(warning),
         }),
-        "thread-1",
-      ),
-    });
-    await expect(
-      client.run(repository, {
-        postScanPrompt: followUp,
-        onWarning: (warning) => warnings.push(warning),
-      }),
-    ).rejects.toThrow("Scan failed");
-    expect(warnings).toEqual([expect.stringContaining("Summary failed")]);
-  });
+      ).rejects.toThrow(message);
+      expect(run).toHaveBeenCalledTimes(turns);
+      expect(warnings).toEqual(
+        turns === 2 ? [expect.stringContaining("Summary failed")] : [],
+      );
+    },
+  );
 
   test("runs a follow-up for legacy partial coverage and observes workers only for the scan", async () => {
     const { root, repository, codexHome, scanDir } = await scanDirectories();

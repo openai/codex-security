@@ -92,7 +92,6 @@ generate().then((models) => {
     "workbench-arguments",
     "executable-path",
     "contract-values",
-    "native-policy-refusals",
     "token-usage",
     "windows-path",
   ].map((name) => [

@@ -1,7 +1,4 @@
-import {
-  isNativePolicyRefusal,
-  nativeTurnFailureReason,
-} from "../native-policy-refusals.js";
+import { classifyNativeTurnFailure } from "../../../scripts/codex_session.mjs";
 import { asRecord } from "../record.js";
 import type { DeepScanRunState } from "./types.js";
 
@@ -27,9 +24,9 @@ const USAGE_LIMIT_MESSAGES = new Set([
 
 // Classify only terminal turn failures; diagnostics can contain arbitrary output.
 export function codexWorkerTurnError(message: string): Error {
-  const reason = nativeTurnFailureReason(message);
+  const { reason, refused } = classifyNativeTurnFailure(message);
   if (
-    isNativePolicyRefusal(message) ||
+    refused ||
     USAGE_LIMIT_MESSAGES.has(reason) ||
     reason.startsWith("You’ve hit your usage limit.") ||
     reason.startsWith("You’ve hit your usage limit for ")
