@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-from pathlib import Path
 
 import pytest
 from workbench_test_support import load_script
@@ -51,15 +50,28 @@ def canonical_documents() -> tuple[dict[str, object], dict[str, object], dict[st
     return manifest, findings, coverage
 
 
-def test_report_points_to_distinct_worker_models_in_the_manifest(monkeypatch) -> None:
-    monkeypatch.syspath_prepend(Path(PROJECTION.__file__).parent)
+@pytest.mark.parametrize("external", [False, True], ids=["inline", "coverage"])
+@pytest.mark.parametrize("distinct", [False, True], ids=["same-model", "additional-model"])
+def test_report_points_to_saved_distinct_worker_models(external, distinct):
     manifest, findings, coverage = canonical_documents()
-    manifest["scan"].update(
-        review={},
-        reviewState={"reviews": [{"workerId": "worker", "threatModel": {"summary": "Job state"}}]},
-    )
+    scan = manifest["scan"]
+    reviews = [
+        {"workerId": "same", "threatModel": copy.deepcopy(scan["threatModel"])},
+        {"workerId": "unrecorded"},
+    ]
+    if distinct:
+        reviews.append({"workerId": "other", "threatModel": {"summary": "Job state"}})
+    if external:
+        scan["coverageRef"] = "coverage.json"
+        coverage["reviews"] = reviews
+        reference = "`reviews` in the [coverage record](coverage.json)"
+    else:
+        scan["reviewState"] = {"reviews": reviews}
+        reference = "`scan.reviewState.reviews` in the [scan manifest](scan-manifest.json)"
+
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
-    assert "scan.reviewState.reviews" in markdown
+
+    assert (reference in markdown) == distinct
 
 
 def report_with_finding(**fields: object) -> str:
@@ -646,6 +658,19 @@ def test_deep_projection_counts_omitted_informational_findings() -> None:
     assert "This report omits details for 2 informational findings." in markdown
     assert r"Parser \| boundary" in markdown
     assert "Informational detail" not in markdown
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "canceled", "interrupted"])
+def test_report_labels_retained_findings_as_partial_after_a_stop(status: str) -> None:
+    manifest, findings, coverage = canonical_documents()
+    manifest["scan"]["status"] = status
+
+    markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
+
+    _, findings_section = markdown.split("## Findings", 1)
+    assert "#finding-1" in findings_section
+    intro = findings_section.split("| Finding", 1)[0]
+    assert ("partial review" in intro) == (status != "completed")
 
 
 def test_projection_does_not_claim_completed_gates_for_stopped_scan() -> None:
