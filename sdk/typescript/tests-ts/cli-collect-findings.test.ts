@@ -1,4 +1,6 @@
 import { expect, mock, test } from "bun:test";
+import { mkdir, writeFile } from "node:fs/promises";
+import { delimiter, join } from "node:path";
 import { main } from "../src/cli.js";
 import { listLocalExternalImports } from "../src/external-findings-local.js";
 import { dependencies } from "./cli-fixtures.js";
@@ -254,3 +256,32 @@ test("a collector error remains the result and never reaches the workbench", asy
   expect(prepare).not.toHaveBeenCalled();
   expect(await f.imports()).toHaveLength(0);
 });
+
+test.skipIf(process.platform === "win32").each([
+  ["github", "example/project", "gh"],
+  ["github-advisories", "example/project", "gh"],
+  ["continuum", "example", "aws"],
+] as const)(
+  "%s rejects a launcher in an external --repository",
+  async (provider, target, tool) => {
+    await using f = await setup();
+    const caller = join(f.root, "caller");
+    const tools = join(f.root, "tools");
+    await mkdir(caller);
+    await mkdir(tools);
+    const script = '#!/bin/sh\n: > "$0.launched"\nexit 1\n';
+    for (const directory of [f.repository, tools])
+      await writeFile(join(directory, tool), script, { mode: 0o755 });
+    await f.collect(
+      [provider, target, "--repository", f.repository, "--dry-run"],
+      {
+        currentDirectory: () => caller,
+        environment: { PATH: [f.repository, tools].join(delimiter) },
+      },
+      2,
+    );
+    const marker = tool + ".launched";
+    expect(await Bun.file(join(f.repository, marker)).exists()).toBe(false);
+    expect(await Bun.file(join(tools, marker)).exists()).toBe(true);
+  },
+);
