@@ -88,7 +88,7 @@ test("the Docker context excludes the test modules skipped by container CI", () 
     .find((file) => fs.existsSync(file));
   const rules = fs.readFileSync(ignore, "utf8");
   assert.match(rules, /^plugins\/codex-security\/tests\r?$/m);
-  assert.match(rules, /^sdk\/typescript\/tests-ts\/\*\.test\.ts\r?$/m);
+  assert.match(rules, /^sdk\/typescript\/tests-ts\/\*\*\/\*\.ts\r?$/m);
   assert.doesNotMatch(rules, /^\s*!/m);
 });
 
@@ -222,7 +222,6 @@ test("each supported eval family selects deterministic contracts", () => {
 test("ordinary source and helper changes retain the reduced version matrices", () => {
   for (const path of [
     "sdk/typescript/src/index.ts",
-    "sdk/typescript/tests-ts/support/test-subprocess.ts",
     "plugins/codex-security/mcp-app/src/stdio-transport.ts",
     "plugins/codex-security/mcp-app/tests/test_deep_scan_executor.ts",
     "plugins/codex-security/mcp-app/tests/support/fixture.ts",
@@ -241,6 +240,7 @@ test("ordinary source and helper changes retain the reduced version matrices", (
 test("SDK test-only PRs skip independent suites and retain any changed eval input", () => {
   const paths = [
     "sdk/typescript/tests-ts/skeleton.test.ts",
+    "sdk/typescript/tests-ts/support/test-subprocess.ts",
     "sdk/typescript/tests-ts/windows-machine-policy.test.ts",
   ];
   const sdk = {
@@ -253,11 +253,7 @@ test("SDK test-only PRs skip independent suites and retain any changed eval inpu
     select([...paths, "sdk/typescript/tests-ts/codex-dependency-pins.test.ts"]),
     sdk,
   );
-  for (const other of [
-    "README.md",
-    "sdk/typescript/tests-ts/support/test-subprocess.ts",
-    "sdk/typescript/src/api.ts",
-  ]) {
+  for (const other of ["README.md", "sdk/typescript/src/api.ts"]) {
     assert.deepEqual(select([...paths, other]), regularSource, other);
   }
   for (const options of [
