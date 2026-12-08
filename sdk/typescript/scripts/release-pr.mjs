@@ -325,19 +325,17 @@ export function readVersionHistory(repo, mainSha) {
 async function recentMergedPulls(github, commits) {
   const wanted = new Set(commits);
   const found = new Map();
-  // A page is worthwhile while it can replace multiple commit lookups.
-  for (let page = 1; wanted.size - found.size > 1; page++) {
-    const pulls = await github.request(
-      "GET",
-      `pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100&page=${page}`,
-    );
+  if (wanted.size < 2 || !github.pages) return found;
+  const path =
+    "pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100";
+  for await (const pulls of github.pages(path)) {
     const previousCount = found.size;
     for (const pull of pulls) {
       const sha = pull.merge_commit_sha;
       if (pull.merged_at && wanted.has(sha))
         found.set(sha, found.has(sha) ? null : pull);
     }
-    if (found.size === previousCount || pulls.length < 100) break;
+    if (found.size === previousCount || wanted.size - found.size < 2) break;
   }
   return found;
 }
@@ -949,6 +947,14 @@ export function createGitHubClient(
       throw error;
     }
   }
+  async function* pages(path) {
+    const prefix = `${path}${path.includes("?") ? "&" : "?"}page=`;
+    for (let page = 1; ; page++) {
+      const { data, headers } = await responseFor("GET", prefix + page);
+      yield data;
+      if (!headers.get("link")?.includes('rel="next"')) return;
+    }
+  }
   return {
     repository,
     owner,
@@ -979,16 +985,11 @@ export function createGitHubClient(
         );
       return result.data.repository;
     },
+    pages,
     async list(path) {
       const items = [];
-      for (let page = 1; ; page += 1) {
-        const response = await responseFor(
-          "GET",
-          `${path}${path.includes("?") ? "&" : "?"}page=${page}`,
-        );
-        items.push(...response.data);
-        if (!response.headers.get("link")?.includes('rel="next"')) return items;
-      }
+      for await (const page of pages(path)) items.push(...page);
+      return items;
     },
   };
 }
