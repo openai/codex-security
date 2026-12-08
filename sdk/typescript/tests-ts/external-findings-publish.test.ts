@@ -7215,7 +7215,47 @@ for (const [provider, raw, native] of [
     },
     tenableFinding,
   ],
-] as const)
+] as const) {
+  test(`${provider} uses the verified enterprise remote for stored rows after the file is removed`, async () => {
+    const url = "https://git.example.com/Org/Repo";
+    const cloud = await fixture(
+      provider === "tenable" ? { ...raw, repository_url: url } : raw,
+      url,
+    );
+    cloud.state.mediaType = scannerMedia;
+    cloud.state.catalogHeaders[scopeHeader] = "personal";
+    await using local = await storedPublicationFixture(cloud);
+    const { repository, deps } = local;
+    const prepared = await prepareLocalExternalImport(
+      cloud.file,
+      { ...options, provider, repository, sourceRepositoryUrl: url },
+      deps,
+    );
+    await prepared.import();
+    const [row] = await listLocalExternalFindings({ repository }, deps);
+    const selection = {
+      repository,
+      findings: [{ id: row!.id, version: row!.version }],
+    };
+    await rm(cloud.file);
+
+    cloud.state.repositoryUrl = "https://git.example.com/Org/Another";
+    await expect(local.prepare(selection)).rejects.toThrow(/repository/i);
+    cloud.state.repositoryUrl = url.toLowerCase();
+    await expect(
+      prepareStoredFindingsPublication(selection, options, {
+        ...deps,
+        sourceRepositories: [{ url, platform: "gitlab" }],
+      }),
+    ).rejects.toThrow(/repository/i);
+    expect(cloud.posts).toHaveLength(0);
+    const group = await local.group(selection);
+    expect((await group.publish(group.reviewId)).verified).toBe(1);
+    expect(
+      cloud.reports.get(row!.sourceFindingId)?.evidence.source_data,
+    ).toEqual(row!.evidence.source_data);
+  });
+
   test(`${provider} requires workspace enrollment and uploads the reviewed native evidence`, async () => {
     const { f, inbox, uploads, jobs, prepareFile } = await privateUploadFixture(
       raw,
@@ -7241,6 +7281,7 @@ for (const [provider, raw, native] of [
       JSON.parse(uploads[0]!.bytes).findings[0].evidence.source_data.finding,
     ).toEqual(native);
   });
+}
 
 test("a versioned private upload resumes through the negotiated scanner route after an upgrade", async () => {
   const { f, inbox, prepareFile, uploads, jobs } = await privateUploadFixture(
