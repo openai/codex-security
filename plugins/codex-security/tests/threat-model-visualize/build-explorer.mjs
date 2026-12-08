@@ -8,7 +8,7 @@ const bundled = fileURLToPath(new URL('../../../../sdk/typescript/_bundled_plugi
 
 const template = new URL('../../skills/threat-model-visualize/assets/explorer.html', import.meta.url);
 export const rendererFiles = Array.from(
-  readFileSync(template, 'utf8').matchAll(/\{\{([a-z0-9-]+\.js)\}\}/g),
+  readFileSync(template, 'utf8').matchAll(/\/\* embed ([a-z0-9-]+\.js) \*\//g),
   ([, filename]) => filename,
 );
 

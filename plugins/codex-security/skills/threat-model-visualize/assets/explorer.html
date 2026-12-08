@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Threat model explorer</title>
-<style>{{explorer.css}}</style>
+<style>/* embed explorer.css */</style>
 </head>
 <body>
 <header><div class="brand" id="brand"></div><div class="actions"><button id="svg-download">Download map SVG</button><button id="html-download">Download HTML</button></div></header>
@@ -27,12 +27,12 @@
 <footer id="footer"></footer>
 </main>
 <dialog id="dialog" aria-labelledby="evidence-title"><button class="close" id="close-dialog" aria-label="Close evidence">×</button><div id="dialog-content"></div></dialog>
-<script id="model-data" type="application/json">{{model.json}}</script>
-<script id="assessment-data" type="application/json">{{assessment.json}}</script>
-<script>{{control-effects.js}}</script>
-<script>{{route-paths.js}}</script>
-<script>{{source-roles.js}}</script>
-<script>{{svg-layout.js}}</script>
-<script>{{explorer.js}}</script>
+<script id="model-data" type="application/json">/* embed model.json */</script>
+<script id="assessment-data" type="application/json">/* embed assessment.json */</script>
+<script>/* embed control-effects.js */</script>
+<script>/* embed route-paths.js */</script>
+<script>/* embed source-roles.js */</script>
+<script>/* embed svg-layout.js */</script>
+<script>/* embed explorer.js */</script>
 </body>
 </html>

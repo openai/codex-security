@@ -26,7 +26,7 @@ function render(assets: string, model: string, assessment: string): string {
     ["assessment.json", embed(JSON.stringify(assessment))],
   ]);
   return asset("explorer.html").replace(
-    /\{\{([a-z0-9-]+\.[a-z]+)\}\}/g,
+    /\/\* embed ([a-z0-9-]+\.[a-z]+) \*\//g,
     (_, filename) => inputs.get(filename) ?? asset(filename),
   );
 }
