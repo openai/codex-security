@@ -2068,7 +2068,7 @@ def merge_saved_results(
                 finding_source_order(previous[0], True),
                 _finding_strength(previous[1]),
             ):
-                observations[source_owner] = (source, value)
+                observations[source_owner] = (source, value, index)
                 match["latest"] = max(
                     observations.values(),
                     key=lambda observation: (
@@ -3005,23 +3005,23 @@ def merge_saved_results(
     for finding in generated_worker_findings:
         finding.pop("identity", None)
 
-    def publication_order(item):
-        _, group = item
-        source, value = group["observations"][group["owner"]]
-        index = next(index for index, row in enumerate(source[1]["findings"]) if row is value)
-        return finding_source_order(source, True), -index
+    retained_groups = {
+        position: group for position, group in finding_positions.values() if group is not None
+    }
+    publication_orders = {}
+    for position, group in retained_groups.items():
+        if group["identity"] is None:
+            owner = group["owner"]
+            source, _, index = group["observations"][owner]
+            publication_orders.setdefault(owner, {})[position] = (
+                finding_source_order(source, True),
+                -index,
+            )
 
     identity_order = list(findings)
-    for owner in {group["owner"] for _, group in finding_positions.values() if group is not None}:
-        positions = [
-            (position, group)
-            for position, group in finding_positions.values()
-            if group is not None and group["owner"] == owner and group["identity"] is None
-        ]
-
-        for (position, _), (published_position, _) in zip(
-            positions, sorted(positions, key=publication_order, reverse=True), strict=True
-        ):
+    for order in publication_orders.values():
+        published = sorted(order, key=order.__getitem__, reverse=True)
+        for position, published_position in zip(order, published, strict=True):
             identity_order[position] = findings[published_position]
     identity_order = [
         finding
@@ -3031,9 +3031,6 @@ def merge_saved_results(
     instances = _ensure_finding_identities(identity_order)
 
     identities: dict[bytes, dict[str, list[tuple[dict[str, Any] | None, str | None]]]] = {}
-    retained_groups = {
-        position: group for position, group in finding_positions.values() if group is not None
-    }
     for position, finding in enumerate(findings):
         if not valid_finding(finding):
             continue
