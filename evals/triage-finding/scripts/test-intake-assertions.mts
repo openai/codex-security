@@ -201,6 +201,7 @@ test("source_type matching tolerates Markdown around the exact field or value", 
     '{"source_type":"advisory"}',
     "(`source_type: advisory`)",
     "**source_type**: _advisory_.",
+    "**source_type:** advisory.",
     "__Normalize as `advisory`__.",
     "***Normalize as advisory: preserve the identifier***",
   ])
@@ -213,6 +214,11 @@ test("source_type matching tolerates Markdown around the exact field or value", 
     '{"source_type":"advisory other"}',
     "source_type: advisory/other",
     "**source_type: advisory_other**",
+    "`source_type*: advisory`",
+    "`source_type: advisory*`",
+    "`source_type_: advisory`",
+    "`source_type: advisory_`",
+    "source_type: advisory.json",
   ])
     assert.equal(malware(collection, filters, text), false, text);
 });

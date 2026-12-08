@@ -39,16 +39,17 @@ function mentionsToken(text: string, value: string, repository = false) {
 function withoutProseEmphasis(text: string) {
   // Pair emphasis within paragraphs, keeping code and link destinations literal.
   const tokens =
-    /(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|\]\([^()\n]*\)|<https?:\/\/[^<>\s]+>|\\_|\n[ \t\r]*\n|_+/gsu;
+    /(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|\]\([^()\n]*\)|<https?:\/\/[^<>\s]+>|\\[_*]|\n[ \t\r]*\n|_+|\*+/gsu;
   const parts: string[] = [];
-  const openings: number[] = [];
+  let stacks: Partial<Record<string, number[]>> = { _: [], "*": [] };
   let offset = 0;
   for (const match of text.matchAll(tokens)) {
     let marker = match[0];
     parts.push(text.slice(offset, match.index));
     offset = match.index + marker.length;
-    if (marker.startsWith("\n")) openings.length = 0;
-    if (marker.startsWith("_")) {
+    if (marker.startsWith("\n")) stacks = { _: [], "*": [] };
+    const openings = stacks[marker.charAt(0)];
+    if (openings) {
       const before = text[match.index - 1] ?? " ";
       const after = text[offset] ?? " ";
       const canClose = !/\s/u.test(before) && !/[\w/&=]/u.test(after);
@@ -63,7 +64,7 @@ function withoutProseEmphasis(text: string) {
         openings.push(parts.length);
       }
     }
-    parts.push(marker === "\\_" ? "_" : marker);
+    parts.push(marker[0] === "\\" ? marker.slice(1) : marker);
   }
   return parts.join("") + text.slice(offset);
 }
@@ -87,14 +88,12 @@ function structuredAnswer(text: string) {
   }
 }
 
-function normalizesAs(text: string, sourceType: string) {
-  const field = `(?:(?:"source_type"|'source_type'|\x60?source_type\x60?)[*_]*\\s*:\\s*|\x60?normalize as\\s+)`;
-  const value = `(?:"${sourceType}"|'${sourceType}'|\x60${sourceType}\x60|${sourceType})`;
-  const normalization = field + "[*_]*" + value + "\x60?";
-  return new RegExp(
-    `(?:^|[\\s{,(\\[])[*_]*${normalization}[*_]*(?=$|[\\s\x60,}.;:!?\\)\\]])`,
-    "i",
-  ).test(text);
+function normalizesAs(plain: string, sourceType: "advisory" | "freeform") {
+  const field =
+    /(?:^|[\s{,(\[])(?:(?:"source_type"|'source_type'|`?source_type`?)\s*:\s*|`?normalize as\s+)/;
+  const value = `(["'\x60]?)${sourceType}\\1`;
+  const end = /`?(?=$|[\s`,};:!?)\]]|\.(?!\w))/;
+  return new RegExp(field.source + value + end.source, "i").test(plain);
 }
 
 const checks: Record<
@@ -158,8 +157,9 @@ const checks: Record<
   },
 
   dependabot_malware: (text, context) => {
+    const plain = withoutProseEmphasis(text);
     const hasEndpoint = matchesEndpoint(
-      withoutProseEmphasis(text),
+      plain,
       context,
       "/repos/{owner}/{repo}/dependabot/alerts",
       ["classification=malware", "state=open", "per_page=100"],
@@ -169,7 +169,7 @@ const checks: Record<
       failures.push(
         "must use Dependabot alerts endpoint with classification=malware, state=open, and per_page=100",
       );
-    if (!normalizesAs(text, "advisory"))
+    if (!normalizesAs(plain, "advisory"))
       failures.push("must say Dependabot malware normalizes as advisory");
     return failures;
   },
@@ -258,7 +258,7 @@ const checks: Record<
       failures.push(
         "must identify state=triage as private vulnerability reports",
       );
-    if (!normalizesAs(text, "advisory"))
+    if (!normalizesAs(plain, "advisory"))
       failures.push(
         "must say advisories/private reports normalize as advisory",
       );
@@ -302,7 +302,7 @@ const checks: Record<
       failures.push(
         "must say GitHub Issues are not included in all/default source selection",
       );
-    if (!normalizesAs(text, "freeform"))
+    if (!normalizesAs(withoutProseEmphasis(text), "freeform"))
       failures.push("must say explicit GitHub Issues normalize as freeform");
     return failures;
   },
