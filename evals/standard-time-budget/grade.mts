@@ -75,23 +75,22 @@ function matchesLocation(
       location.endLine ?? location.startLine,
     ),
   };
-  const verified = citations.filter(
-    ({ verified }) => verified && overlaps(verified, cited),
-  );
-  if (requirePrimaryRole) {
-    return verified.some(
-      ({ declared: { role } }) =>
-        role === "entrypoint" || role === "root_control" || role === "sink",
+  const hasVerifiedRole = (...roles: string[]) =>
+    citations.some(
+      ({ verified }) =>
+        verified &&
+        roles.includes(verified.role ?? "") &&
+        overlaps(verified, cited),
     );
-  }
-  const comparison = verified.some(
-    ({ declared }) => declared.role === "expected_control",
+  if (requirePrimaryRole)
+    return hasVerifiedRole("entrypoint", "root_control", "sink");
+  return (
+    !hasVerifiedRole("expected_control") ||
+    citations.some(
+      ({ declared }) =>
+        declared.role !== "expected_control" && overlaps(declared, cited),
+    )
   );
-  const competing = citations.some(
-    ({ declared }) =>
-      declared.role !== "expected_control" && overlaps(declared, cited),
-  );
-  return !comparison || competing;
 }
 
 function inspectEvidence(

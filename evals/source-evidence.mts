@@ -11,8 +11,8 @@ export function sourceEvidence(
 ) {
   const sources = new Map<string | undefined, string[]>();
   for (const [path, text] of Object.entries(files)) {
-    const lines = text.replaceAll("\r\n", "\n").split("\n");
-    lines.length = text.trimEnd().split("\n").length;
+    const lines = text.split(/\r?\n/u);
+    while (lines.length > 1 && !lines.at(-1)?.trim()) lines.pop();
     sources.set(normalize(path), lines);
   }
 
