@@ -62,17 +62,14 @@ function findingSeverity(finding: JsonObject): string {
 }
 
 export function savedScanTimestamps(scan: JsonObject) {
-  const { startedAt: start, finishedAt } = asRecord(scan["lifecycle"]) ?? {};
-  const startedAt = typeof start === "string" ? start : scan["startedAt"];
-  const updatedAt = scan["updatedAt"];
+  const { startedAt, finishedAt: finish } = asRecord(scan["lifecycle"]) ?? {};
+  const start = typeof startedAt === "string" ? startedAt : scan["startedAt"];
+  const updated = scan["updatedAt"];
   const times: [string, string][] = [];
-  if (typeof startedAt === "string") times.push(["started", startedAt]);
-  if (typeof finishedAt === "string") {
-    times.push(["finished", finishedAt]);
-    if (updatedAt === finishedAt) return times;
-  }
-  if (typeof updatedAt === "string" && updatedAt !== startedAt)
-    times.push(["updated", updatedAt]);
+  if (typeof start === "string") times.push(["started", start]);
+  if (typeof finish === "string") times.push(["finished", finish]);
+  if (typeof updated === "string" && updated !== start && updated !== finish)
+    times.push(["updated", updated]);
   return times;
 }
 
