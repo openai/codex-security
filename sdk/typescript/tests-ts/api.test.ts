@@ -576,7 +576,12 @@ describe("CodexSecurity orchestration", () => {
     const { repository } = await repositoryDirectories();
     const table = "features.multi_agent_v2";
     const key = "max_concurrent_threads_per_session";
+    const alias = { "features ": { plugins: false } };
+    const model_providers = { example: { name: "Example" } };
     const overrides: [JsonObject, number | undefined][] = [
+      [alias, 9],
+      [{ model_providers }, 9],
+      [{ ...alias, model_providers }, undefined],
       [{ [table]: { enabled: true } }, 9],
       [{ [`.${table}`]: { [key]: 3 } }, 9],
       [{ features: { multi_agent_v2: { [key]: 1 } } }, 1],

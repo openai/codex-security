@@ -6,6 +6,7 @@ import type { Codex, CodexOptions } from "@openai/codex-sdk";
 import { parse } from "smol-toml";
 import { configuredCodexHome } from "./auth.js";
 import { CodexSecurityError } from "./errors.js";
+import { isSafeNonNegativeInteger } from "./value.js";
 import {
   resolveCodexProfile,
   deepMerge,
@@ -15,8 +16,7 @@ import {
   writePrivateConfig,
   type JsonObject,
 } from "./config.js";
-import { asRecord, isRecord } from "./record.js";
-import { isSafeNonNegativeInteger } from "./value.js";
+import { isRecord } from "./record.js";
 import { nativeCodexLaunch } from "./codex-sdk-environment.js";
 import {
   bundledPluginRoot,
@@ -73,13 +73,18 @@ export function configuredParentSessionThreadLimit(
   resolved: JsonObject,
 ): number | undefined {
   const key = "max_concurrent_threads_per_session";
-  const agents = asRecord(resolved["features"])?.["multi_agent_v2"];
-  const limit = asRecord(agents)?.[key];
+  const { features, model_providers: providers } = resolved;
+  if (!isRecord(features) || !isRecord(features["multi_agent_v2"])) return;
+  const limit = features["multi_agent_v2"][key];
   if (!isSafeNonNegativeInteger(limit) || limit === 0) return;
 
-  // A literal key can shadow the nested limit when the SDK flattens it for -c.
+  // Native provider profiles emit whole top-level tables. The stock SDK emits leaves.
+  const flags =
+    isRecord(providers) && Object.keys(providers).length
+      ? Object.keys(resolved)
+      : sdkConfigFlags(resolved);
   const target = `features.multi_agent_v2.${key}`;
-  const overlapping = sdkConfigFlags(resolved).filter((flag) => {
+  const overlapping = flags.filter((flag) => {
     const name = flag
       .split("=", 1)[0]!
       .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
