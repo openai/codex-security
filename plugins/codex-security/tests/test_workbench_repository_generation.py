@@ -263,7 +263,7 @@ def test_legacy_hash_upgrade_distinguishes_scopes_and_preserves_unbound_scans(pr
     replaced.rename(replaced.with_name("old-inode"))
     replaced.mkdir()
 
-    def details(target, _location):
+    def details(target):
         scope = "Service" if target == upper else "service"
         return state.GitRepositoryIdentity(scope, scope, "saved", 11, 22, 100, 200)
 
@@ -274,7 +274,7 @@ def test_legacy_hash_upgrade_distinguishes_scopes_and_preserves_unbound_scans(pr
             return SimpleNamespace(st_mode=0o100644, st_dev=44, st_ino=55, st_ctime_ns=66)
         return old_stat(path, *args, **kwargs)
 
-    monkeypatch.setattr(state, "_identity_at_location", details)
+    monkeypatch.setattr(state, "_repository_identity_details", details)
     monkeypatch.setattr(Path, "lstat", stat)
     migrate(db)
     lower = "repository_sha256_e9ac6654dfeffcd60b0aaa905cba987d29360483bd8d05fa5b7c35b5e43355ad"
@@ -296,10 +296,10 @@ def test_preview_anchor_only_authenticates_checkouts_predating_their_scans(previ
 
     db, save, migrate = preview
 
-    def details(target, _location):
+    def details(target):
         return state.GitRepositoryIdentity("shared", ".", "saved", 1, 2, 100, 5_000_000_000)
 
-    monkeypatch.setattr(state, "_identity_at_location", details)
+    monkeypatch.setattr(state, "_repository_identity_details", details)
     save("current", "shared")
     save("removed", "shared").rmdir()
     save("opaque", "unanchored").rmdir()

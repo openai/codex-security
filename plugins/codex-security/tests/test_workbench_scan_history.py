@@ -2124,9 +2124,8 @@ def test_repository_identity_preserves_directory_aliases(
     monkeypatch.setattr(os.path, "realpath", preserve_alias)
     expected = target_state.repository_identity(repository / scope)
     assert expected is not None
-    identity = target_state._repository_identity_details(selected)
-    assert identity.value == expected
-    assert identity.relative_path == scope
+    assert target_state.repository_identity(selected) == expected
+    assert target_state.repository_relative_path(selected) == scope
 
 
 def change_repository_metadata(
@@ -2378,7 +2377,7 @@ def test_repository_generation_migration_preserves_null_history(
             def unexpected_probe(*args, **kwargs):
                 raise AssertionError("A completed migration reprobed repository identity")
 
-            no_probes.setattr(target_state, "_repository_worktree_location", unexpected_probe)
+            no_probes.setattr(target_state, "_repository_identity_details", unexpected_probe)
             workbench.apply_migrations(connection)
         if binding == "authenticated":
             registration = target_state.register_security_target(connection, str(repository))

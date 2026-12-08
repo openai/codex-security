@@ -120,10 +120,7 @@ def test_automatic_history_and_lineage_follow_scoped_generation_through_worktree
     root = register(repository)
     sibling = register(component(repository, "Other"))
     foreign = register(component(clone))
-    assert (
-        state.RepositoryIdentityCache(db).for_path(str(target)).worktree_location.relative
-        == "Service"
-    )
+    assert state.repository_relative_path(target) == "Service"
     assert listed(db, target) == sorted([current, prior])
     assert listed(db, repository) == [root]
     # A same-origin clone is eligible for an explicit comparison.
@@ -340,18 +337,13 @@ def test_persisted_reviews_remain_visible_to_a_fresh_worktree_after_replacement(
     add_detached_worktree(repository, clone)
     changes = db.total_changes
     probes = []
-    inspect_location = state.git_worktree_context
+    identity = state._repository_identity_details
 
     def probe(path):
         probes.append(Path(path))
-        return inspect_location(path)
+        return identity(path)
 
-    monkeypatch.setattr(state, "git_worktree_context", probe)
-    child = repository / "unscanned"
-    child.mkdir()
-    assert state.RepositoryIdentityCache(db).history_path(str(child)) == str(repository)
-    assert probes == [child]
-    probes.clear()
+    monkeypatch.setattr(state, "_repository_identity_details", probe)
     assert listed(db, repository) == sorted([local, current, peer])
     assert probes == [repository]
     probes.clear()
@@ -481,14 +473,14 @@ def test_late_workspace_binding_only_probes_the_selected_unscanned_target(
     with db:
         db.execute("UPDATE scans SET repository_generation=NULL")
         db.execute("UPDATE security_targets SET repository_identity=NULL")
-    inspect = state._repository_worktree_location
+    inspect = state._repository_identity_details
     probes = []
 
     def probe(target):
         probes.append(Path(target))
         return inspect(target)
 
-    monkeypatch.setattr(state, "_repository_worktree_location", probe)
+    monkeypatch.setattr(state, "_repository_identity_details", probe)
     workbench_api["apply_migrations"](db)
     assert probes == []
     assert state.ensure_security_target(db, str(linked)) == peer
@@ -498,7 +490,7 @@ def test_late_workspace_binding_only_probes_the_selected_unscanned_target(
         str(linked): saved["repository_generation"],
         str(clone): None,
     }
-    legacy = state._repository_identity_details(repository)
+    legacy = inspect(repository)
     with db:
         db.execute(
             "UPDATE security_targets SET repository_identity=? WHERE id=?",

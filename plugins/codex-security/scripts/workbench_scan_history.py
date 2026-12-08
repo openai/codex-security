@@ -36,6 +36,8 @@ from workbench_target import (
 from workbench_target_state import (
     RepositoryIdentityCache,
     _timestamp_ns,
+    repository_relative_path,
+    same_repository_worktree,
     scan_repository_generation,
 )
 from workbench_validation import timestamp_key
@@ -367,7 +369,30 @@ def _same_repository(
         and before_state.resolved_path == after_state.resolved_path
     ):
         return before_stored is None or after_stored is None
-    return identities.matches_repository(before_state, after_state)
+    if before_state.repository is None or after_state.repository is None:
+        if same_repository_worktree(Path(before_state.target_path), Path(after_state.target_path)):
+            return True
+        before_relative = repository_relative_path(Path(before_state.target_path))
+        after_relative = repository_relative_path(Path(after_state.target_path))
+        after_origin = identities.origin(after_state)
+        return (
+            before_relative is not None
+            and before_relative == after_relative
+            and after_origin is not None
+            and identities.origin(before_state) == after_origin
+        )
+    before_identity = before_state.live_identity
+    after_identity = after_state.live_identity
+    if before_identity is not None and before_identity == after_identity:
+        return True
+    if before_identity is None or after_identity is None:
+        return False
+    after_origin = identities.origin(after_state)
+    return (
+        after_origin is not None
+        and identities.origin(before_state) == after_origin
+        and before_state.repository.relative_path == after_state.repository.relative_path
+    )
 
 
 SCAN_SUMMARY_COLUMNS = """

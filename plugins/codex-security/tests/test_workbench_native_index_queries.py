@@ -320,7 +320,7 @@ def test_scan_root_filter_matches_windows_path_aliases(
     assert {scan["scanId"] for scan in scans} == {SCAN_IDS[0], SCAN_IDS[2]}
 
 
-def test_non_git_lookups_probe_each_target_once_per_request(
+def test_scan_list_probes_requested_repository_once(
     workbench_api, indexed_collections, monkeypatch
 ):
     import workbench_target as target_module
@@ -331,21 +331,14 @@ def test_non_git_lookups_probe_each_target_once_per_request(
     git_command = target_module.git_command
 
     def record_git_command(target, *arguments, **kwargs):
-        probes.append((target, arguments))
+        probes.append(target)
         return git_command(target, *arguments, **kwargs)
 
     monkeypatch.setattr(target_module, "git_command", record_git_command)
     result = history.list_scans(connection, query_args(repository=str(targets[0]), limit=1))
 
     assert [scan["scanId"] for scan in result["scans"]] == [SCAN_IDS[0]]
-    assert len(probes) <= 1
-    assert all(target == targets[0] for target, _ in probes)
-
-    identities = history.RepositoryIdentityCache(connection)
-    probes.clear()
-    before, after = [identities.for_path(str(target)) for target in targets[:2]]
-    assert not identities.matches_repository(before, after)
-    assert [target for target, _ in probes] == list(targets[:2])
+    assert probes == [targets[0]]
 
 
 @pytest.mark.parametrize(

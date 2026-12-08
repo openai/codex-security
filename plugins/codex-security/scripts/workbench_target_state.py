@@ -25,7 +25,6 @@ from filesystem_identity import (
     stored_filesystem_identity_matches,
 )
 from workbench_target import (
-    GitWorktreeContextError,
     _protected_repository_root,
     git_bytes,
     git_output,
@@ -38,6 +37,19 @@ def stable_target_id(target: Path) -> str:
     """Hash the supplied path spelling into the workbench ID for a local workspace."""
     digest = hashlib.sha256(f"local-workspace\0{target}".encode()).hexdigest()
     return f"target_sha256_{digest}"
+
+
+def repository_relative_path(target: Path) -> str | None:
+    """Return the target's normalized location within its own Git worktree."""
+    worktree = _repository_worktree(target)
+    return worktree[1] if worktree is not None else None
+
+
+def _repository_worktree(target: Path) -> tuple[Path, str] | None:
+    try:
+        return git_worktree_context(target)
+    except SystemExit:
+        return None
 
 
 def _path_from_git_bytes(
@@ -221,36 +233,33 @@ def _identity_digest(material: str, prefix: str = "repository_sha256_") -> str:
     return f"{prefix}{hashlib.sha256(material.encode(errors='surrogateescape')).hexdigest()}"
 
 
-@dataclass(frozen=True)
-class WorktreeLocation:
-    root: Path
-    relative: str
-    common_directory: Path | None
-
-
-def _repository_worktree_location(target: Path) -> WorktreeLocation | None:
-    try:
-        root, relative = git_worktree_context(target)
-    except GitWorktreeContextError:
+def _repository_worktree_location(target: Path) -> tuple[Path, str] | None:
+    common_directory = _git_path(target, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if common_directory is None or (worktree := _repository_worktree(target)) is None:
         return None
-    common = _git_path(target, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if common is not None and not _registered_worktree(target, root, common):
-        common = None
-    return WorktreeLocation(root, relative, common)
+    worktree_root, relative = worktree
+    if not _registered_worktree(target, worktree_root, common_directory):
+        return None
+    return common_directory, relative
+
+
+def same_repository_worktree(before: Path, after: Path) -> bool:
+    before_location = _repository_worktree_location(before)
+    after_location = _repository_worktree_location(after)
+    return (
+        before_location is not None
+        and after_location is not None
+        and before_location[1] == after_location[1]
+        and _same_existing_path(before_location[0], after_location[0])
+    )
 
 
 def _repository_identity_details(target: Path | str) -> GitRepositoryIdentity | None:
     target = Path(target)
-    return _identity_at_location(target, _repository_worktree_location(target))
-
-
-def _identity_at_location(
-    target: Path, location: WorktreeLocation | None
-) -> GitRepositoryIdentity | None:
-    if location is None or location.common_directory is None:
+    location = _repository_worktree_location(target)
+    if location is None:
         return None
-    common_directory = location.common_directory
-    relative = location.relative
+    common_directory, relative = location
     object_directory = _git_path(
         target, "rev-parse", "--path-format=absolute", "--git-path", "objects"
     )
@@ -359,7 +368,6 @@ class RepositoryTargetState:
     has_historical_scans: bool = False
     missing: bool = False
     previous_generation: str | None = None
-    worktree_location: WorktreeLocation | None = None
 
     @property
     def live_identity(self) -> str | None:
@@ -420,8 +428,7 @@ def _inspect_repository_target(
         return RepositoryTargetState(
             target_id, target_path, stored_identity, resolved_path=resolved_path
         )
-    location = _repository_worktree_location(target)
-    repository = _identity_at_location(target, location)
+    repository = _repository_identity_details(target)
     if scan_columns is None:
         scan_columns = {row["name"] for row in connection.execute("PRAGMA table_info(scans)")}
     historical_scan = False
@@ -556,7 +563,6 @@ def _inspect_repository_target(
         generation_predates_history,
         historical_scan,
         previous_generation=previous_generation,
-        worktree_location=location,
     )
 
 
@@ -708,8 +714,7 @@ class RepositoryIdentityCache:
             not requested.ownership_matches
             or requested.target_id
             or requested.repository is None
-            or requested.worktree_location is None
-            or requested.worktree_location.relative == "."
+            or requested.repository.relative_path == "."
         ):
             return target_path
         if (
@@ -720,7 +725,8 @@ class RepositoryIdentityCache:
             ).fetchone()
         ):
             return target_path
-        return str(requested.worktree_location.root)
+        worktree = _repository_worktree(Path(target_path))
+        return str(worktree[0]) if worktree is not None else target_path
 
     def scope_for_path(self, target_path: str) -> RepositoryScanScope:
         return self._scope_for_state(self.for_path(target_path))
@@ -742,21 +748,6 @@ class RepositoryIdentityCache:
             requested.target_id or None,
             exact_target=requested.missing,
         )
-
-    def matches_repository(
-        self, before: RepositoryTargetState, after: RepositoryTargetState
-    ) -> bool:
-        if before.live_identity is not None and before.live_identity == after.live_identity:
-            return True
-        first = before.worktree_location
-        second = after.worktree_location
-        if first is None or second is None or first.relative != second.relative:
-            return False
-        if before.repository is None or after.repository is None:
-            if _same_existing_path(first.common_directory, second.common_directory):
-                return True
-        origin = self.origin(after)
-        return origin is not None and self.origin(before) == origin
 
     def origin(self, state: RepositoryTargetState) -> tuple[str, str] | None:
         if state.target_path not in self._origins:
