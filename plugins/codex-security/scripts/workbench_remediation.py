@@ -99,8 +99,8 @@ def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
             pending_file = git_header = True
             bare_files += 1
             remaining = 0
-            continue
-        if (pending_file or files) and (hunk := _HUNK_HEADER.match(line)):
+        elif (pending_file or files) and (hunk := _HUNK_HEADER.match(line)):
+            git_header = False
             files += pending_file
             pending_file = False
             remaining = 0
@@ -122,11 +122,10 @@ def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
             if _STANDALONE_GIT_CHANGE.match(line):
                 files += pending_file
                 pending_file = False
-            continue
         else:
+            git_header = False
             bare_additions += line.startswith(b"+")
             bare_deletions += line.startswith(b"-")
-        git_header = False
     if not files:
         # Older saved patches can contain headers and edits without a hunk.
         files = bare_files or min(old_headers, new_headers)

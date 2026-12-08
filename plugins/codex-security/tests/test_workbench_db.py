@@ -1929,7 +1929,7 @@ def test_large_patch_preview_preserves_digest_checks(
         b"From " + b"0" * 40 + b" Mon Sep 17 00:00:00 2001\nSubject: [PATCH] Increment\n\n"
         b"diff --git a/counter.c b/counter.c\nThis line quotes a header.\n\n"
         b"---\n counter.c | 2 +-\n\ndiff --git a/counter.c b/counter.c\n",
-        b"diff --git a/first b/first\nold mode 100644\nnew mode 100755\n\n",
+        b"diff --git a/first b/first\n--- a/first\n+++ b/first\nold mode 100644\nnew mode 100755\n\n",
         b"diff --git a/first b/first\nindex 2df..4ad 100644\n@@ -1 +1 @@\n-old\n+new\n",
     ],
     ids=["plain-with-prose", "mail-with-quoted-header", "mode-then-plain", "git-hunk-then-plain"],
