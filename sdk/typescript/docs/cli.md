@@ -298,8 +298,8 @@ comparisons, and deduplication preserve that selection. Relative helper paths an
 `auth.cwd` resolve from `CODEX_HOME` (default `~/.codex`). Comparisons and reviews
 also honor the selected command provider in that home's `config.toml`.
 
-Preview a file profile with `--dry-run --json`. Check `modelProvider` and `model`.
-A missing file can select the defaults. `authentication.source` can name an unset key.
+Check `modelProvider` and `model` against the file profile with `--dry-run --json`.
+A missing file can select defaults. For an `env_key`, add `--auth api-key` to catch an unset key.
 
 For OrcaRouter, save this profile in `$CODEX_HOME/orcarouter.config.toml`
 (default `~/.codex/orcarouter.config.toml`), then run
@@ -334,9 +334,8 @@ codex-security scan . --provider fireworks --model accounts/fireworks/models/qwe
 
 Save [MartLLM's manual Codex settings](https://martllm.com/docs/codex#setup)
 in `$CODEX_HOME/martllm.config.toml` and export `MARTLLM_API_KEY`.
-Run `codex-security scan . --codex 'profile="martllm"' --dry-run --json`.
-Check the provider ID against `model_provider` in the file before removing
-`--dry-run`. Live MartLLM scan completion remains unverified.
+Run `codex-security scan . --codex 'profile="martllm"' --auth api-key --dry-run --json`.
+The provider ID comes from `model_provider` in the file. Live completion remains unverified.
 
 When CLI or project settings select an external provider, supply its model
 with `--model` or native configuration. A provider selected only by a native
