@@ -891,15 +891,6 @@ def test_default_deep_config_with_limited_parallelism(tmp_path):
 
 
 @pytest.mark.cross_platform
-def test_discovery_count_must_fit_sdk_integer_range(tmp_path: Path) -> None:
-    begin = target_request(tmp_path)
-    config = write_deep_config(tmp_path / "codex-home", "[deep_scan]\nmax_discovery_runs = 1e30\n")
-    reject(f"deep_scan.max_discovery_runs must be no greater than {2**53 - 1}", begin)
-    config.write_text(f"[deep_scan]\nmax_discovery_runs = {2**53 - 1}.0\n")
-    assert begin()["deepScan"]["config"]["maxDiscoveryRuns"] == 2**53 - 1
-
-
-@pytest.mark.cross_platform
 @pytest.mark.parametrize("delivered", [False, True])
 def test_unsafe_saved_count_fails_before_registration(tmp_path: Path, delivered: bool) -> None:
     state, target = empty_target_paths(tmp_path)
@@ -922,19 +913,25 @@ def test_unsafe_saved_count_fails_before_registration(tmp_path: Path, delivered:
         assert not db.execute("SELECT 1 FROM deep_scan_runs").fetchone()
 
 
+@pytest.mark.cross_platform
 def test_explicit_config_allows_retry_after_invalid_home_config(tmp_path, monkeypatch):
     begin = target_request(tmp_path)
-    write_deep_config(tmp_path / "codex-home", "[deep_scan]\nsubagents = -1\n")
+    home = write_deep_config(tmp_path / "codex-home", "[deep_scan]\nsubagents = -1\n")
     reject("deep_scan.subagents must be a non-negative integer", begin)
+    home.write_text("[deep_scan]\nmax_discovery_runs = 1e30\n")
+    reject(f"deep_scan.max_discovery_runs must be no greater than {2**53 - 1}", begin)
     with workbench_transaction(tmp_path / "state") as db:
         assert not db.execute("SELECT 1 FROM scans").fetchone()
 
     config = tmp_path / "explicit.toml"
-    config.write_text("[deep_scan]\nworkers = 7\nstop_after_consecutive_errors = 2\n")
+    config.write_text(
+        f"[deep_scan]\nworkers = 7\nstop_after_consecutive_errors = 2\nmax_discovery_runs = {2**53 - 1}.0\n"
+    )
     monkeypatch.setenv("CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH", str(config))
     retry = begin("--available-parallelism", "1")
     assert retry["startDisposition"] == "created"
     assert retry["deepScan"]["config"]["workers"] == 7
+    assert retry["deepScan"]["config"]["maxDiscoveryRuns"] == 2**53 - 1
     assert retry["deepScan"]["config"]["stopAfterConsecutiveErrors"] == 2
     assert retry["deepScan"]["consecutiveErrors"] == 0
 

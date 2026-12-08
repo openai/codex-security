@@ -15,7 +15,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import workbench_saved_results as saved_results
-from deep_scan_config import MAX_TIME_HOURS, check_count_limits, resolve_deep_scan_setup
+from deep_scan_config import CONFIG_FIELDS, MAX_TIME_HOURS, require_count, resolve_deep_scan_setup
 from finalize_scan_contract import ContractError, open_scan_local_file_descriptor
 from workbench.handoff import require_current_continuation, require_tokenless_scan_owner
 from workbench.storage import (
@@ -554,7 +554,9 @@ def saved_deep_scan_setup(workspace: sqlite3.Row) -> dict[str, Any] | None:
     if workspace["deep_scan_config_json"] is None:
         return None
     saved = json.loads(workspace["deep_scan_config_json"])
-    check_count_limits(saved["settings"])
+    for name, key in CONFIG_FIELDS.items():
+        if name != "maxTimeHours":
+            require_count(saved["settings"].get(name), key)
     return saved
 
 
