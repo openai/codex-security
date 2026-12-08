@@ -193,34 +193,34 @@ function projectConfigExtension(path: string): string {
   return extension;
 }
 
-export function projectConfigStarter(
-  path: string,
-  directory = process.cwd(),
-): string {
+function starterSchema(path: string, directory: string) {
   const schemaPath = resolve(
     directory,
     "node_modules/@openai/codex-security/schemas/project-config.schema.json",
   );
-  const relativeSchema = relative(
-    dirname(resolve(directory, path)),
-    schemaPath,
+  if (!existsSync(schemaPath)) return;
+  const ref = relative(dirname(resolve(directory, path)), schemaPath);
+  if (isAbsolute(ref)) return pathToFileURL(schemaPath).href;
+  const uri = encodeURI(ref.split(sep).join("/")).replace(
+    /[#?]/gu,
+    encodeURIComponent,
   );
-  const schema = isAbsolute(relativeSchema)
-    ? pathToFileURL(schemaPath).href
-    : `${relativeSchema.startsWith(".") ? "" : "./"}${encodeURI(
-        relativeSchema.split(sep).join("/"),
-      ).replace(/[#?]/gu, encodeURIComponent)}`;
-  const hasSchema = existsSync(schemaPath);
+  return uri.startsWith(".") ? uri : `./${uri}`;
+}
+
+export function projectConfigStarter(
+  path: string,
+  directory = process.cwd(),
+): string {
+  const schema = starterSchema(path, directory);
   if (projectConfigExtension(path) === ".json")
-    return `${JSON.stringify(hasSchema ? { $schema: schema } : {}, null, 2)}\n`;
+    return `${JSON.stringify({ $schema: schema }, null, 2)}\n`;
   return [
-    ...(hasSchema ? [`# yaml-language-server: $schema=${schema}`] : []),
+    ...(schema ? [`# yaml-language-server: $schema=${schema}`] : []),
     "# This file is trusted like CLI options. Keep it outside untrusted inputs.",
-    ...(hasSchema
-      ? [`$schema: ${schema}`]
-      : ["# Replace the empty mapping below when enabling settings.", "{}"]),
+    "{}",
     "",
-    "# Uncomment the settings you want to override. Defaults remain unpinned.",
+    "# Replace {} with the settings you want to override. Defaults remain unpinned.",
     `# auth: ${DEFAULT_SCAN_AUTH}`,
     "# scan:",
     `#   mode: ${DEFAULT_SCAN_MODE}`,

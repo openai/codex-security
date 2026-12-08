@@ -181,7 +181,7 @@ test("init shows how to select a custom config and info reports the same preview
   expect(info.text()).not.toContain("codex.reasoning");
 });
 
-test.each(["yaml", "json"])(
+test.each(["yaml", "yml", "json"])(
   "init preserves URI-sensitive directory names in the %s schema reference",
   async (extension) => {
     const input = await fixture({});
@@ -191,36 +191,23 @@ test.each(["yaml", "json"])(
         ? "project #draft %25"
         : 'project #draft %25 ?review: "quoted"',
     );
-    const schemaDirectory = join(
-      workspace,
-      "node_modules",
-      "@openai",
-      "codex-security",
-      "schemas",
-    );
-    await mkdir(schemaDirectory, { recursive: true });
-    const schema = join(schemaDirectory, "project-config.schema.json");
+    const dir = join(workspace, "node_modules/@openai/codex-security/schemas");
+    await mkdir(dir, { recursive: true });
+    const schema = join(dir, "project-config.schema.json");
     const contents = '{"type":"object"}\n';
     await writeFile(schema, contents);
     const path = join(input.configDirectory, `starter.${extension}`);
 
-    expect(
-      await runCapturedCli(
-        main,
-        ["init", path, "--json"],
-        dependencies({ currentDirectory: workspace }),
-      ),
-    ).toBe(0);
-
-    const selected = await readProjectConfig(path);
-    if (extension === "yaml") {
-      expect((await readFile(path, "utf8")).split("\n", 1)[0]).toBe(
-        `# yaml-language-server: $schema=${selected.input.$schema}`,
-      );
+    const args = ["init", path, "--json"];
+    expect(await input.run(args, { currentDirectory: workspace })).toBe(0);
+    const { input: config } = await readProjectConfig(path);
+    let hint = config.$schema;
+    if (extension !== "json") {
+      expect(config).toEqual({});
+      const yaml = await readFile(path, "utf8");
+      hint = /^# yaml-language-server: \$schema=(.+)/u.exec(yaml)?.[1];
     }
-    const reference = new URL(selected.input.$schema!, pathToFileURL(path));
-    expect(reference.hash).toBe("");
-    expect(reference.search).toBe("");
+    const reference = new URL(hint!, pathToFileURL(path));
     expect(await readFile(reference, "utf8")).toBe(contents);
     expect(reference.href).toBe(pathToFileURL(schema).href);
   },
