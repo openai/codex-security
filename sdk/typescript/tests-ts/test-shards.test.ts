@@ -3,7 +3,7 @@ import { delimiter, dirname, join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { bunTestTimeout } from "../scripts/bun-test-timeout.mts";
 import { partitionTests, type TestTimings } from "../scripts/test-shards.mts";
-import { runCommand, writeSource } from "./support/shell.js";
+import { runCommand } from "./support/shell.js";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
 
 const node = Bun.which("node")!;
@@ -31,7 +31,7 @@ async function runner(timings: TestTimings = {}) {
   const runnerPath = join(scripts, "run-ci-tests.mts");
   const run = (
     selection: string,
-    options: readonly string[] = [],
+    options: string[] = [],
     environment: NodeJS.ProcessEnv = {},
   ) =>
     runCommand(
@@ -124,8 +124,9 @@ test("${name} timeout=" + process.env.CODEX_SECURITY_TEST_TIMEOUT_MS, () => {});
     );
   }
   const excluded = 'throw new Error("Unexpected test");';
-  writeSource(root, "tests-ts/windows-machine-policy.test.ts", excluded);
-  writeSource(root, "tests-ts/fixtures.test.ts/nested.test.ts", excluded);
+  await writeFile(file("windows-machine-policy.test.ts"), excluded);
+  await mkdir(file("fixtures.test.ts"));
+  await writeFile(file("fixtures.test.ts/nested.test.ts"), excluded);
   for (const [shard, options, expected] of [
     [1, [], [`slow.test.ts timeout=${defaultTimeoutMs}`]],
     [
@@ -134,7 +135,7 @@ test("${name} timeout=" + process.env.CODEX_SECURITY_TEST_TIMEOUT_MS, () => {});
       ["fast.test.ts timeout=7000", "new.test.ts timeout=7000"],
     ],
   ] as const) {
-    const result = await run(`${shard}/2`, options, {
+    const result = await run(`${shard}/2`, [...options], {
       CODEX_SECURITY_TEST_TIMEOUT_MS: "1",
     });
     expect(result.status, result.stderr).toBe(0);
@@ -157,11 +158,12 @@ test("keeps worker tests assigned when Linux runs their MCP suite separately", a
   const worker = "deep-scan-worker-shutdown.test.ts";
   await copyFile(new URL(worker, import.meta.url), file(worker));
   const mcpApp = join(root, "../../plugins/codex-security/mcp-app");
+  const executor = join(mcpApp, "tests/test_deep_scan_executor.ts");
   const executed = join(root, "worker-ran");
-  writeSource(mcpApp, "package.json", '{"type":"module"}');
-  writeSource(
-    mcpApp,
-    "tests/test_deep_scan_executor.ts",
+  await mkdir(dirname(executor), { recursive: true });
+  await writeFile(join(mcpApp, "package.json"), '{"type":"module"}');
+  await writeFile(
+    executor,
     `import { writeFileSync } from "node:fs";
 import { test } from "node:test";
 test("Deep worker lifecycle", () => writeFileSync(${JSON.stringify(executed)}, "ran"));`,
@@ -295,11 +297,11 @@ function runMcpShard(root: string, shard: number, count: number) {
 
 test("MCP shards run each literal test filename once and propagate failures", async () => {
   const root = await directories.create("mcp-shard-");
+  await mkdir(join(root, "tests"));
   const files = ["test_route_[ab].ts", "test_route_a.ts", "test_route_b.ts"];
   for (const file of files) {
-    writeSource(
-      root,
-      `tests/${file}`,
+    await writeFile(
+      join(root, "tests", file),
       `
 import {appendFileSync} from "node:fs";
 import {test} from "node:test";
@@ -324,9 +326,9 @@ test.skipIf(process.platform !== "linux")(
     const pid = Bun.file(join(root, "worker.pid"));
     const stopped = Bun.file(join(root, "stopped"));
     try {
-      writeSource(
-        root,
-        "tests/test_cancel.ts",
+      await mkdir(join(root, "tests"));
+      await writeFile(
+        join(root, "tests/test_cancel.ts"),
         `
         import { writeFileSync } from "node:fs";
         import { test } from "node:test";
