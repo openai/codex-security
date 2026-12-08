@@ -351,7 +351,12 @@ describe("saved scan logs", () => {
       timestamp,
       payload: { type: "task_complete" },
     });
-    const earlier = [taskStarted("earlier", before), ended(before)];
+    const earlier = [
+      taskStarted("earlier", before),
+      ended(before),
+      taskStarted("interrupted", before),
+      legacyMessage("previous prompt"),
+    ];
     const finishing = [
       taskStarted("launching", before),
       ended(during),

@@ -149,14 +149,10 @@ export async function readScanLogs(options: ScanLogOptions) {
     );
   }
 
-  const logEnd =
-    typeof options.logCompletedAt === "string" ? options.logCompletedAt : null;
-  const recordedStart = sessionStartedAt(options.startedAt);
-  const logStart = sessionStartedAt(logEnd) === null ? null : recordedStart;
-  const compareToLogEnd = (timestamp: unknown) =>
-    typeof timestamp === "string" && logEnd != null
-      ? compareTimestamps(timestamp, logEnd)
-      : Number.NaN;
+  const startsAfterCompletion = (timestamp: unknown) =>
+    typeof options.logCompletedAt === "string" &&
+    typeof timestamp === "string" &&
+    compareTimestamps(timestamp, options.logCompletedAt) >= 0;
 
   const included = new Set([
     ...(options.threadId ? [options.threadId] : []),
@@ -172,6 +168,7 @@ export async function readScanLogs(options: ScanLogOptions) {
   );
   // Comparisons have no spawn edge. The saved scan window also works for a
   // shared Desktop owner, whose unrelated child threads must stay excluded.
+  const recordedStart = sessionStartedAt(options.startedAt);
   const startedAt =
     options.startedAt === undefined && root && traversed.has(root.threadId)
       ? root.startedAt
@@ -185,14 +182,14 @@ export async function readScanLogs(options: ScanLogOptions) {
       if (marker.index)
         originals.add(join(parent, name.slice(0, marker.index)));
     }
-    const workers = Array.from(
-      traversed,
-      (id) => logs.get(id)?.[0].workingDirectory,
-    );
     if (name.startsWith(".previous-")) {
       // A short archive has no readable source name. Only already-bound
       // sessions can supply a sibling whose complete filename matches its hash.
-      for (const cwd of [root?.workingDirectory, ...workers]) {
+      const boundCwds = [
+        root?.workingDirectory,
+        ...Array.from(traversed, (id) => logs.get(id)?.[0].workingDirectory),
+      ];
+      for (const cwd of boundCwds) {
         if (!cwd) continue;
         const path = relative(parent, cwd);
         const sibling = path.split(sep, 1)[0];
@@ -212,25 +209,17 @@ export async function readScanLogs(options: ScanLogOptions) {
       if (
         (root?.workingDirectory != null &&
           relative(original, root.workingDirectory) === "") ||
-        workers.some(
-          (cwd) => cwd != null && isScanArtifactDirectory(original, cwd),
-        )
+        Array.from(traversed).some((threadId) => {
+          const cwd = logs.get(threadId)?.[0].workingDirectory;
+          return cwd != null && isScanArtifactDirectory(original, cwd);
+        })
       )
         directories.push(original);
     }
-    const legacyEnd =
-      options.completedAt == null ? Infinity : Date.parse(options.completedAt);
     for (const session of children.get(null) ?? []) {
-      const { startedAt: time, workingDirectory: cwd } = session;
-      if (session === root || cwd === null || time === null || time < startedAt)
-        continue;
-      const beforeEnd =
-        logEnd == null
-          ? time < legacyEnd
-          : compareToLogEnd(session.timestamp) < 0;
       if (
-        beforeEnd &&
-        directories.some((dir) => isScanArtifactDirectory(dir, cwd))
+        session !== root &&
+        belongsToScan(session, directories, startedAt, options)
       ) {
         included.add(session.threadId);
         traversed.add(session.threadId);
@@ -239,7 +228,7 @@ export async function readScanLogs(options: ScanLogOptions) {
   }
   for (const parentId of traversed) {
     for (const session of children.get(parentId) ?? []) {
-      if (compareToLogEnd(session.timestamp) >= 0) continue;
+      if (startsAfterCompletion(session.timestamp)) continue;
       included.add(session.threadId);
       traversed.add(session.threadId);
     }
@@ -258,10 +247,12 @@ export async function readScanLogs(options: ScanLogOptions) {
     sessions.push(session);
   }
   const events: Record<string, unknown>[] = [];
-  // A scan may begin and finish inside a turn. Keep both boundary turns.
+  const logStart =
+    sessionStartedAt(options.logCompletedAt) === null ? null : recordedStart;
+  // A scan can begin and finish inside a turn. Keep both boundary turns.
   for (const session of sessions) {
+    let firstTurn: number | undefined;
     let replaying = false;
-    let turnStart: number | undefined;
     for await (const event of sessionEvents(session.path)) {
       const payload = event["payload"];
       if (event["type"] === "session_meta" && isRecord(payload)) {
@@ -275,20 +266,23 @@ export async function readScanLogs(options: ScanLogOptions) {
         replaying = false;
       }
       if (taskStarted) {
-        if (compareToLogEnd(event["timestamp"]) >= 0) break;
-        turnStart = events.length;
+        if (startsAfterCompletion(event["timestamp"])) break;
+        firstTurn ??= events.length;
       }
-      events.push({ threadId: session.threadId, event });
+      // After an interruption, the next task start can be the only evidence
+      // that an earlier turn ended. Keep the preamble preceding the first turn.
       if (
         logStart !== null &&
-        turnStart !== undefined &&
-        (message?.["type"] === "task_complete" ||
-          message?.["type"] === "turn_aborted")
+        firstTurn !== undefined &&
+        (taskStarted ||
+          message?.["type"] === "task_complete" ||
+          message?.["type"] === "turn_aborted") &&
+        (sessionStartedAt(event["timestamp"]) ?? Infinity) < logStart
       ) {
-        const end = sessionStartedAt(event["timestamp"]);
-        if (end !== null && end < logStart) events.length = turnStart;
-        turnStart = undefined;
+        events.length = firstTurn;
+        if (!taskStarted) continue;
       }
+      events.push({ threadId: session.threadId, event });
     }
   }
 
@@ -302,6 +296,31 @@ export async function readScanLogs(options: ScanLogOptions) {
     })),
     events,
   };
+}
+
+function belongsToScan(
+  session: SessionLog,
+  directories: string[],
+  startedAt: number,
+  options: ScanLogOptions,
+): boolean {
+  const cwd = session.workingDirectory;
+  if (
+    cwd === null ||
+    session.startedAt === null ||
+    session.startedAt < startedAt
+  ) {
+    return false;
+  }
+  const beforeCompletion =
+    typeof options.logCompletedAt === "string" && session.timestamp !== null
+      ? compareTimestamps(session.timestamp, options.logCompletedAt) < 0
+      : options.completedAt == null ||
+        session.startedAt < Date.parse(options.completedAt);
+  return (
+    beforeCompletion &&
+    directories.some((root) => isScanArtifactDirectory(root, cwd))
+  );
 }
 
 // Prefer a longer copy only when it preserves every event in the earlier copy.
