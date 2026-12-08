@@ -10,23 +10,37 @@ import {
   type RunRecord,
   type Variant,
 } from "./experiment.mts";
-import { discoveryMetrics } from "./grade.mts";
 import type { Fixture, SourceCase } from "./fixtures.mts";
 import {
-  delta,
-  mapFields,
-  mean,
-  rate,
   sumKnown,
   summarizeAttempts,
-  tokenFields,
   usageFields,
   variants,
 } from "./summary.mts";
 
-export const BASELINE_SCHEMA_VERSION = 1;
+function mapFields<K extends string, V>(
+  fields: readonly K[],
+  value: (field: K) => V,
+) {
+  return Object.fromEntries(fields.map((key) => [key, value(key)])) as Record<
+    K,
+    V
+  >;
+}
+
+function rate(numerator: number | null, denominator: number) {
+  return numerator === null || denominator === 0
+    ? null
+    : numerator / denominator;
+}
+
+function delta(base: number | null, cand: number | null) {
+  return base === null || cand === null ? null : cand - base;
+}
+
+const BASELINE_SCHEMA_VERSION = 1;
 type Snapshot = Record<string, string>;
-export interface SavedExperiment extends ExperimentConfig {
+interface SavedExperiment extends ExperimentConfig {
   reasoningEffort?: string | null;
   evaluator: Snapshot;
   source: Snapshot;
@@ -48,7 +62,6 @@ function digest(value: string) {
 }
 
 function snapshotEntries(files: Snapshot) {
-  // Stable across host locales and insertion order.
   return Object.keys(files)
     .sort()
     .map((path) => [path, digest(files[path]!)] as const);
@@ -105,7 +118,6 @@ function corpusCases(entries: BaselineCase[], source: Snapshot) {
   });
 }
 
-// Both input forms pass through checkedRuns, which selects the portable fields.
 function projectRun(run: RunRecord) {
   if (run.status === "failed") return run;
   const { safeControlDetails, unmatchedFindings, evidenceErrors, ...scores } =
@@ -172,8 +184,12 @@ function checkedReport(
       "Invalid safe-control accusations.",
     );
 
+  const matchedIds = cases.filter((c) => c.found).map((c) => c.id);
   const measured = {
-    ...discoveryMetrics(cases),
+    matchedIds,
+    foundCount: matchedIds.length,
+    expectedCount: cases.length,
+    recall: matchedIds.length / cases.length,
     safeControlFindings: safeControlAccusations.length,
   };
   verifyFields(report, measured, "Run metric mismatch");
@@ -379,7 +395,7 @@ function prepareBaseline(input: unknown) {
   };
 }
 
-export type ReleaseBaseline = ReturnType<typeof prepareBaseline>;
+type ReleaseBaseline = ReturnType<typeof prepareBaseline>;
 
 export function validateReleaseBaseline(input: unknown) {
   const baseline = prepareBaseline(input);
@@ -434,310 +450,110 @@ function diffCorpus(base: ReleaseBaseline, cand: ReleaseBaseline) {
   };
 }
 
-type Corpus = ReturnType<typeof diffCorpus>;
-type ScoreReport = ReturnType<typeof checkedReport>;
-
-function recall(counts: number[], size: number) {
-  const expected = counts.length * size;
-  let found = 0;
-  let min = size;
-  let max = 0;
-  for (const count of counts) {
-    found += count;
-    min = Math.min(min, count);
-    max = Math.max(max, count);
-  }
-  return {
-    found: expected ? found : null,
-    expected: expected || null,
-    // Divide once so equivalent fractions yield identical rates across runs.
-    score: {
-      mean: rate(found, expected),
-      min: expected ? min / size : null,
-      max: expected ? max / size : null,
-    },
-  };
-}
-
 function summarizeArm(
   baseline: ReleaseBaseline,
   variant: Variant,
-  corpus: Corpus,
+  corpus: ReturnType<typeof diffCorpus>,
 ) {
-  const configured = baseline.experiment.pairs;
   const attempts = baseline.runs.filter((run) => run.variant === variant);
-  const finished = attempts.filter((run) => run.status === "completed");
+  const reports = attempts
+    .filter((r) => r.status === "completed")
+    .map((r) => r.report);
   const failures = attempts
-    .filter((run) => run.status === "failed")
+    .filter((r) => r.status === "failed")
     .map(({ pair, error }) => ({ pair, error }));
-  const reports = finished.map((run) => run.report);
-  const completed = reports.length;
-  const comparable = new Set(corpus.positives.comparable);
-  const accusations = new Map(
-    corpus.controls.comparable.map((id) => [id, { runs: 0, findings: 0 }]),
+  const shared = corpus.positives.comparable;
+  const controls = new Set(corpus.controls.comparable);
+  const hits = reports.map((report) => new Set(report.matchedIds));
+  const sharedHits = hits.map(
+    (ids) => shared.filter((id) => ids.has(id)).length,
   );
-  const found = new Map<string, number>();
-  const shared = recall(
-    reports.map(({ matchedIds }) => {
-      let sharedCount = 0;
-      for (const id of matchedIds) {
-        found.set(id, (found.get(id) ?? 0) + 1);
-        if (comparable.has(id)) sharedCount++;
-      }
-      return sharedCount;
-    }),
-    comparable.size,
-  );
-  const raw = recall(
-    reports.map((r) => r.foundCount),
-    baseline.corpus.positives.length,
-  );
-  const sum = (fn: (r: ScoreReport) => number) => sumKnown(reports.map(fn));
-  const duplicateFindings = sum((r) => r.duplicateFindings);
-  const safeControlFindings = sum((r) => r.safeControlFindings);
-  const comparableSafeControlFindings = accusations.size
-    ? sum((report) => {
-        let count = 0;
-        const accused = new Set<string>();
-        for (const ids of report.safeControlAccusations) {
-          const sharedIds = new Set(ids.filter((id) => accusations.has(id)));
-          if (sharedIds.size) count++;
-          for (const id of sharedIds) {
-            accusations.get(id)!.findings++;
-            accused.add(id);
-          }
-        }
-        for (const id of accused) accusations.get(id)!.runs++;
-        return count;
-      })
-    : null;
-  const unmatchedFindings = sum((r) => r.unmatchedFindingsCount);
-  const evidenceErrors = sum((r) => r.evidenceErrorsCount);
-  const adjudicationRequiredRuns = reports.filter(
-    (r) => r.needsAdjudication,
-  ).length;
-  const { usage, ...attemptStats } = summarizeAttempts(attempts, completed);
-  const { missingUsageRuns, ...totals } = usage;
+  const sum = (select: (report: (typeof reports)[number]) => number) =>
+    sumKnown(reports.map(select));
+  const foundCount = sum((r) => r.foundCount);
   return {
-    caseRate(id: string) {
-      const foundRuns = found.get(id) ?? 0;
-      return {
-        foundRuns,
-        completedRuns: completed,
-        recall: rate(foundRuns, completed),
-      };
+    caseRecall(id: string) {
+      return rate(hits.filter((ids) => ids.has(id)).length, reports.length);
     },
-    accusations,
-    summary: {
-      configured,
-      ...attemptStats,
-      missing: configured - attempts.length,
-      completionRate: completed / configured,
+    metrics: {
+      ...summarizeAttempts(attempts, reports.length),
+      missing: baseline.experiment.pairs - attempts.length,
       failures,
-      comparableRecall: shared.score,
-      comparableFoundCount: shared.found,
-      comparableExpectedCount: shared.expected,
-      rawRecall: raw.score,
-      rawFoundCount: raw.found,
-      rawExpectedCount: raw.expected,
-      duplicateFindings,
-      meanDuplicateFindings: rate(duplicateFindings, completed),
-      safeControlFindings,
-      meanSafeControlFindings: rate(safeControlFindings, completed),
-      comparableSafeControlFindings,
-      meanComparableSafeControlFindings: rate(
-        comparableSafeControlFindings,
-        completed,
+      foundCount,
+      rawRecall: rate(
+        foundCount,
+        reports.length * baseline.corpus.positives.length,
       ),
-      unmatchedFindings,
-      meanUnmatchedFindings: rate(unmatchedFindings, completed),
-      evidenceErrors,
-      meanEvidenceErrors: rate(evidenceErrors, completed),
-      adjudicationRequiredRuns,
-      adjudicationRate: rate(adjudicationRequiredRuns, completed),
-      meanCompletedElapsedMs: mean(finished.map((r) => r.elapsedMs)),
-      usage: {
-        totals,
-        missingUsageRuns,
-        meanPerRun: mapFields(tokenFields, (field) =>
-          rate(totals[field], attempts.length),
-        ),
-      },
+      comparableRecall: rate(
+        sumKnown(sharedHits),
+        reports.length * shared.length,
+      ),
+      comparableHitsPerRun: sharedHits,
+      duplicateFindings: sum((r) => r.duplicateFindings),
+      safeControlFindings: sum((r) => r.safeControlFindings),
+      comparableSafeControlFindings: controls.size
+        ? sum(
+            (r) =>
+              r.safeControlAccusations.filter((ids) =>
+                ids.some((id) => controls.has(id)),
+              ).length,
+          )
+        : null,
+      unmatchedFindings: sum((r) => r.unmatchedFindingsCount),
+      evidenceErrors: sum((r) => r.evidenceErrorsCount),
+      adjudicationRequiredRuns: reports.filter((r) => r.needsAdjudication)
+        .length,
     },
-  };
-}
-
-function compareArm(
-  base: ReleaseBaseline,
-  cand: ReleaseBaseline,
-  variant: Variant,
-  corpus: Corpus,
-  revision: { corpusChanged: boolean; graderChanged: boolean | null },
-) {
-  const before = summarizeArm(base, variant, corpus);
-  const after = summarizeArm(cand, variant, corpus);
-  const b = before.summary;
-  const c = after.summary;
-  const pair = (id: string) => ({
-    id,
-    baseline: before.caseRate(id),
-    candidate: after.caseRate(id),
-  });
-  const comparable = corpus.positives.comparable.map((id) => {
-    const rates = pair(id);
-    const recallDelta = delta(rates.baseline.recall, rates.candidate.recall);
-    const status =
-      recallDelta === null
-        ? "unmeasured"
-        : recallDelta > 0
-          ? "improved"
-          : recallDelta < 0
-            ? "regressed"
-            : "unchanged";
-    return { ...rates, recallDelta, status };
-  });
-  const changes = {
-    comparableRecall: delta(b.comparableRecall.mean, c.comparableRecall.mean),
-    rawRecall: delta(b.rawRecall.mean, c.rawRecall.mean),
-    ...mapFields(
-      [
-        "successRate",
-        "completionRate",
-        "meanElapsedMs",
-        "meanCompletedElapsedMs",
-        "meanDuplicateFindings",
-        "meanSafeControlFindings",
-        "meanComparableSafeControlFindings",
-        "meanUnmatchedFindings",
-        "meanEvidenceErrors",
-      ],
-      (key) => delta(b[key], c[key]),
-    ),
-    meanUsage: mapFields(tokenFields, (k) =>
-      delta(b.usage.meanPerRun[k], c.usage.meanPerRun[k]),
-    ),
-  };
-  return {
-    baseline: b,
-    candidate: c,
-    delta: changes,
-    cases: {
-      comparable,
-      added: corpus.positives.added.map((id) => ({
-        id,
-        candidate: after.caseRate(id),
-      })),
-      removed: corpus.positives.removed.map((id) => ({
-        id,
-        baseline: before.caseRate(id),
-      })),
-      changed: corpus.positives.changed.map(pair),
-    },
-    controls: corpus.controls.comparable.map((id) => {
-      const b = before.accusations.get(id)!;
-      const c = after.accusations.get(id)!;
-      return {
-        id,
-        baselineAccusedRuns: b.runs,
-        candidateAccusedRuns: c.runs,
-        baselineFindings: b.findings,
-        candidateFindings: c.findings,
-      };
-    }),
-    flags: {
-      ...revision,
-      regressedCases: comparable
-        .filter((r) => r.status === "regressed")
-        .map((r) => r.id),
-      improvedCases: comparable
-        .filter((r) => r.status === "improved")
-        .map((r) => r.id),
-      hasRunFailures: b.failed > 0 || c.failed > 0,
-      hasMissingRuns: b.missing > 0 || c.missing > 0,
-      hasUnknownUsage:
-        b.usage.missingUsageRuns > 0 || c.usage.missingUsageRuns > 0,
-      needsAdjudication:
-        b.adjudicationRequiredRuns > 0 || c.adjudicationRequiredRuns > 0,
-      evidenceErrorsIncreased: (changes.meanEvidenceErrors ?? 0) > 0,
-      duplicatesIncreased: (changes.meanDuplicateFindings ?? 0) > 0,
-      comparableControlAccusationsIncreased:
-        (changes.meanComparableSafeControlFindings ?? 0) > 0,
-    },
-  };
-}
-
-function diffFields<T extends Record<string, unknown>>(before: T, after: T) {
-  const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
-  return mapFields([...keys].sort(), (key) => {
-    const baseline = Object.hasOwn(before, key) ? before[key] : null;
-    const candidate = Object.hasOwn(after, key) ? after[key] : null;
-    return {
-      baseline,
-      candidate,
-      changed: !isDeepStrictEqual(baseline, candidate),
-    };
-  }) as {
-    [K in keyof T]: {
-      baseline: T[K] | null;
-      candidate: T[K] | null;
-      changed: boolean;
-    };
   };
 }
 
 export function compareBaselines(
-  baselineInput: ReleaseBaseline,
-  candidateInput: ReleaseBaseline,
-) {
-  return compareValidated(
-    validateReleaseBaseline(baselineInput),
-    validateReleaseBaseline(candidateInput),
-  );
-}
-
-function provenance({
-  source,
-  evaluator,
-  digests,
-  packageVersions,
-  ...config
-}: ReleaseBaseline["experiment"]) {
-  return {
-    config,
-    packageVersions,
-    digests: { ...digests, graderSha256: evaluator["grade.mts"] ?? null },
-  };
-}
-
-function compareValidated(
   baseline: ReleaseBaseline,
   candidate: ReleaseBaseline,
 ) {
   const corpus = diffCorpus(baseline, candidate);
-  const fixtureIdentical = Object.values(corpus).every(
-    ({ added, removed, changed }) =>
-      !added.length && !removed.length && !changed.length,
-  );
-  const b = provenance(baseline.experiment);
-  const c = provenance(candidate.experiment);
-  const digests = diffFields(b.digests, c.digests);
-  const grader = digests.graderSha256;
-  const revision = {
-    corpusChanged: !fixtureIdentical,
-    graderChanged: grader.baseline && grader.candidate ? grader.changed : null,
-  };
+  const before = baseline.experiment;
+  const after = candidate.experiment;
+  const grader = before.evaluator["grade.mts"];
+  const nextGrader = after.evaluator["grade.mts"];
   return {
-    schemaVersion: BASELINE_SCHEMA_VERSION,
-    provenance: {
-      fixtureIdentical,
-      ...diffFields(b.config, c.config),
-      packageVersions: diffFields(b.packageVersions, c.packageVersions),
-      digests,
-    },
-    corpus,
-    arms: mapFields(variants, (variant) =>
-      compareArm(baseline, candidate, variant, corpus, revision),
+    graderChanged: grader && nextGrader ? grader !== nextGrader : null,
+    changedExperiment: (Object.keys(before) as (keyof typeof before)[]).filter(
+      (key) => !isDeepStrictEqual(before[key], after[key]),
     ),
+    corpus,
+    arms: mapFields(variants, (variant) => {
+      const { caseRecall: baselineRecall, metrics: b } = summarizeArm(
+        baseline,
+        variant,
+        corpus,
+      );
+      const { caseRecall: candidateRecall, metrics: c } = summarizeArm(
+        candidate,
+        variant,
+        corpus,
+      );
+      return {
+        baseline: b,
+        candidate: c,
+        delta: {
+          comparableRecall: delta(b.comparableRecall, c.comparableRecall),
+          meanUsage: mapFields(
+            [...usageFields, "total_tokens"] as const,
+            (field) =>
+              delta(
+                rate(b.usage[field], b.attempted),
+                rate(c.usage[field], c.attempted),
+              ),
+          ),
+        },
+        cases: corpus.positives.comparable.map((id) => ({
+          id,
+          baseline: baselineRecall(id),
+          candidate: candidateRecall(id),
+        })),
+      };
+    }),
   };
 }
 
@@ -754,7 +570,7 @@ async function main([command, ...args]: string[]) {
   const result =
     inputs === 1
       ? baseline
-      : compareValidated(baseline, await loadBaseline(args[1]!));
+      : compareBaselines(baseline, await loadBaseline(args[1]!));
   const text = JSON.stringify(result, null, 2) + "\n";
   const output = args[inputs];
   if (output === undefined) process.stdout.write(text);

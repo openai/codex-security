@@ -149,28 +149,24 @@ structured host paths. **Review exports and comparisons before sharing.**
 Failure messages are preserved verbatim and may contain local paths, command
 output, or secrets.
 
-Use `comparableRecall` to compare discovery across corpus revisions. A case
-is comparable when its ID, relative path, line span, set of literal expected CWE values, and
-source-file hash are unchanged. Check the separate lists of added, removed,
-and changed cases and files. A change to a shared context file can affect a
-case even if its own source file is unchanged.
+For each arm, `delta.comparableRecall` measures the change in recall across
+completed runs on cases with the same ID, path, span, literal expected CWE
+set and source-file hash. It is `null` when there are no shared cases or
+either side has no completed runs. Inspect `cases` for per-case recall and
+`comparableHitsPerRun` for variation among completed runs in pair order.
+Check `corpus` for added, removed and changed cases and files. A change in
+a context file can affect a case with an unchanged source file.
 
-Check each arm's `flags.graderChanged` before interpreting a change in
-recall. It is `null` if either snapshot lacks the `grade.mts` hash. A changed
-grader can score identical findings differently. The comparison keeps the
-original scores. To isolate a discovery change, grade both sets of saved
-findings with the same grader.
+Check `changedExperiment` for differences in settings and provenance. When
+`graderChanged` is true the saved scores came from different revisions of
+`grade.mts`. It is `null` if either hash is missing. Regrade both sets of
+saved findings with the same grader to isolate a discovery change.
 
-Compare completion rates alongside recall. Failed and unattempted runs do not
-contribute to recall. Token totals stay unknown when usage is missing.
-Review unmatched findings and safe-control overlaps by hand. A lower observed
-recall flags a case for investigation and can reflect variation across runs.
+Review failed and missing attempts alongside recall. Token means use all
+attempts, including failures. A missing token count leaves its mean delta
+unknown. Adjudicate unmatched findings and safe-control overlaps by hand.
 
 ## Interpretation and checks
-
-Use the `fixtures.mts` hash in `experiment.json` to identify the corpus revision.
-If two runs have different revisions, compare their results on `comparable` cases
-with the baseline comparison tool above.
 
 Review findings
 without variant labels and compare grounded recall, adjudicated false

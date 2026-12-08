@@ -1,4 +1,9 @@
-import type { CompletedRunRecord, RunRecord, Variant } from "./experiment.mts";
+import type {
+  CompletedRunRecord,
+  RunRecord,
+  RunReport,
+  Variant,
+} from "./experiment.mts";
 
 export const variants = ["baseline", "time-aware"] as const;
 export const usageFields = [
@@ -6,66 +11,31 @@ export const usageFields = [
   "cached_input_tokens",
   "output_tokens",
 ] as const;
-export const tokenFields = [...usageFields, "total_tokens"] as const;
-type TokenField = (typeof tokenFields)[number];
+type UsageField = (typeof usageFields)[number];
 
-export function mapFields<K extends string, V>(
-  fields: readonly K[],
-  value: (field: K) => V,
-) {
-  return Object.fromEntries(fields.map((key) => [key, value(key)])) as Record<
-    K,
-    V
-  >;
+function mean(values: number[]) {
+  return values.length
+    ? values.reduce((total, value) => total + value, 0) / values.length
+    : null;
 }
 
-export function rate(numerator: number | null, denominator: number) {
-  return numerator === null || denominator === 0
-    ? null
-    : numerator / denominator;
-}
-
-export function delta(base: number | null, cand: number | null) {
-  return base === null || cand === null ? null : cand - base;
-}
-
-export function mean(values: (number | null)[]) {
-  return rate(sumKnown(values), values.length);
-}
-
-function usageValue(
-  record: Pick<RunRecord, "usage">,
-  field: TokenField,
-): number | null {
-  if (field === "total_tokens")
-    return sumKnown([
-      usageValue(record, "input_tokens"),
-      usageValue(record, "output_tokens"),
-    ]);
-  const usage = record.usage as Partial<Record<TokenField, number>> | undefined;
+function usageValue(record: Pick<RunRecord, "usage">, field: UsageField) {
+  const usage = record.usage as Partial<Record<UsageField, number>> | undefined;
   const value = usage?.[field];
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-export function sumKnown(values: (number | null)[]) {
-  if (!values.length) return null;
-  let total = 0;
-  for (const value of values) {
-    if (value === null) return null;
-    total += value;
-  }
-  return total;
+function totalTokens(record: Pick<RunRecord, "usage">) {
+  const input = usageValue(record, "input_tokens");
+  const output = usageValue(record, "output_tokens");
+  return input === null || output === null ? null : input + output;
 }
 
-function summarizeUsage(records: Pick<RunRecord, "usage">[]) {
-  return {
-    ...mapFields(tokenFields, (field) =>
-      sumKnown(records.map((record) => usageValue(record, field))),
-    ),
-    missingUsageRuns: records.filter((record) =>
-      usageFields.some((field) => usageValue(record, field) === null),
-    ).length,
-  };
+export function sumKnown(values: (number | null)[]) {
+  return values.length &&
+    values.every((value): value is number => value !== null)
+    ? values.reduce((total, value) => total + value, 0)
+    : null;
 }
 
 export function summarizeAttempts(
@@ -76,30 +46,41 @@ export function summarizeAttempts(
     attempted: records.length,
     completed,
     failed: records.length - completed,
-    successRate: rate(completed, records.length),
+    successRate: records.length ? completed / records.length : null,
     meanElapsedMs: mean(records.map((record) => record.elapsedMs)),
-    usage: summarizeUsage(records),
-  };
-}
-
-function aggregateQuality(
-  aggregate: (select: (record: CompletedRunRecord) => number) => number | null,
-) {
-  return {
-    foundCount: aggregate((r) => r.report.foundCount),
-    safeControlFindings: aggregate((r) => r.report.safeControlFindings),
-    unmatchedFindings: aggregate((r) => r.report.unmatchedFindings.length),
-    evidenceErrors: aggregate((r) => r.report.evidenceErrors.length),
+    usage: {
+      ...(Object.fromEntries(
+        usageFields.map((field) => [
+          field,
+          sumKnown(records.map((record) => usageValue(record, field))),
+        ]),
+      ) as Record<UsageField, number | null>),
+      total_tokens: sumKnown(records.map(totalTokens)),
+      missingUsageRuns: records.filter((record) =>
+        usageFields.some((field) => usageValue(record, field) === null),
+      ).length,
+    },
   };
 }
 
 function summarizeArm(records: RunRecord[]) {
-  const completed = records.filter((r) => r.status === "completed");
+  const completed = records.filter(
+    (record): record is CompletedRunRecord => record.status === "completed",
+  );
+  const qualityCount = (getValue: (report: RunReport) => number) =>
+    completed.length
+      ? completed.reduce((total, record) => total + getValue(record.report), 0)
+      : null;
   return {
     ...summarizeAttempts(records, completed.length),
     meanRecall: mean(completed.map((record) => record.report.recall)),
-    expectedCount: sumKnown(completed.map((r) => r.report.expectedCount)),
-    ...aggregateQuality((select) => sumKnown(completed.map(select))),
+    foundCount: qualityCount((report) => report.foundCount),
+    expectedCount: qualityCount((report) => report.expectedCount),
+    safeControlFindings: qualityCount((report) => report.safeControlFindings),
+    unmatchedFindings: qualityCount(
+      (report) => report.unmatchedFindings.length,
+    ),
+    evidenceErrors: qualityCount((report) => report.evidenceErrors.length),
   };
 }
 
@@ -120,15 +101,26 @@ export function summarizeRuns(records: RunRecord[]) {
     (pair): pair is Record<Variant, CompletedRunRecord> =>
       variants.every((variant) => pair[variant]?.status === "completed"),
   );
-  const meanDelta = (getValue: (record: CompletedRunRecord) => number | null) =>
-    mean(
-      completedPairs.map((pair) =>
-        delta(getValue(pair.baseline), getValue(pair["time-aware"])),
-      ),
-    );
+  const meanDelta = (
+    getValue: (record: CompletedRunRecord) => number | null,
+  ) => {
+    const deltas = completedPairs.map((pair) => {
+      const baseline = getValue(pair.baseline);
+      const timeAware = getValue(pair["time-aware"]);
+      return baseline === null || timeAware === null
+        ? null
+        : timeAware - baseline;
+    });
+    return deltas.every((delta): delta is number => delta !== null)
+      ? mean(deltas)
+      : null;
+  };
   return {
-    arms: mapFields(variants, (variant) =>
-      summarizeArm(records.filter((record) => record.variant === variant)),
+    arms: Object.fromEntries(
+      variants.map((variant) => [
+        variant,
+        summarizeArm(records.filter((record) => record.variant === variant)),
+      ]),
     ),
     paired: {
       totalPairs: pairs.size,
@@ -137,10 +129,23 @@ export function summarizeRuns(records: RunRecord[]) {
       meanDelta: {
         recall: meanDelta((record) => record.report.recall),
         elapsedMs: meanDelta((record) => record.elapsedMs),
-        ...aggregateQuality(meanDelta),
-        ...mapFields(tokenFields, (field) =>
-          meanDelta((record) => usageValue(record, field)),
+        foundCount: meanDelta((record) => record.report.foundCount),
+        safeControlFindings: meanDelta(
+          (record) => record.report.safeControlFindings,
         ),
+        unmatchedFindings: meanDelta(
+          (record) => record.report.unmatchedFindings.length,
+        ),
+        evidenceErrors: meanDelta(
+          (record) => record.report.evidenceErrors.length,
+        ),
+        ...(Object.fromEntries(
+          usageFields.map((field) => [
+            field,
+            meanDelta((record) => usageValue(record, field)),
+          ]),
+        ) as Record<UsageField, number | null>),
+        total_tokens: meanDelta(totalTokens),
       },
     },
   };

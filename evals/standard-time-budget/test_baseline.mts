@@ -127,7 +127,7 @@ test("CLI round-trips saved runs, omits source and host fields, and preserves fa
   const compared = cli("compare", file, root);
   assert.equal(compared.status, 0, compared.stderr);
   const result = JSON.parse(compared.stdout);
-  assert.equal(result.provenance.fixtureIdentical, true);
+  assert.deepEqual(result.changedExperiment, []);
   assert.equal(
     result.arms["time-aware"].baseline.failures[0].error,
     failed.error,
@@ -147,13 +147,16 @@ test("added cases cannot mask a regression on shared cases", () => {
     );
   const same = compare(smaller.positives);
   assert.equal(same.corpus.positives.added.length, 2);
-  assert.equal(same.provenance.digests.fixturesModuleSha256.changed, true);
   assert.equal(same.arms.baseline.delta.comparableRecall, 0);
-  assert.ok(same.arms.baseline.delta.rawRecall! < 0);
+  assert.ok(same.arms.baseline.candidate.rawRecall! < 1);
   const masked = compare(fixture.positives.slice(1)).arms.baseline;
-  assert.ok(masked.candidate.rawFoundCount! > masked.baseline.rawFoundCount!);
+  assert.ok(masked.candidate.foundCount! > masked.baseline.foundCount!);
   assert.ok(masked.delta.comparableRecall! < 0);
-  assert.deepEqual(masked.flags.regressedCases, [smaller.positives[0]!.id]);
+  assert.deepEqual(masked.cases[0], {
+    id: smaller.positives[0]!.id,
+    baseline: 1,
+    candidate: 0,
+  });
 });
 
 test("distinguishes grader changes from changes in other evaluator files", () => {
@@ -167,22 +170,21 @@ test("distinguishes grader changes from changes in other evaluator files", () =>
   };
   const first = sample("old", "summary");
   const changed = compareBaselines(first, sample("new", "summary"));
-  assert.equal(changed.provenance.fixtureIdentical, true);
-  assert.equal(changed.provenance.digests.graderSha256.changed, true);
-  assert.equal(changed.arms.baseline.flags.graderChanged, true);
+  assert.equal(changed.graderChanged, true);
   const same = compareBaselines(first, sample("old", "edited"));
-  assert.equal(same.provenance.digests.evaluatorSha256.changed, true);
-  assert.equal(same.arms.baseline.flags.graderChanged, false);
+  assert.equal(same.changedExperiment.includes("evaluator"), true);
+  assert.equal(same.graderChanged, false);
   const unknown = compareBaselines(
     first,
     createReleaseBaseline(saved(fixture)),
   );
-  assert.equal(unknown.arms.baseline.flags.graderChanged, null);
+  assert.equal(unknown.graderChanged, null);
 });
 
-test("source or span changes break comparability, unlike reordered CWEs or explicit single-line spans", () => {
+test("comparability requires the same source, span and literal CWE set", () => {
   const f = createFixture();
-  const [edited, moved, same] = f.positives;
+  const [edited, moved, same, recoded] = f.positives;
+  recoded!.cwes = recoded!.cwes.map((cwe) => cwe.toLowerCase());
   f.files[edited!.path] += "\n";
   moved!.line++;
   same!.cwes.reverse();
@@ -193,10 +195,14 @@ test("source or span changes break comparability, unlike reordered CWEs or expli
     createReleaseBaseline(saved(f)),
   );
   assert.deepEqual(result.corpus.sourceFiles.changed, [edited!.path]);
-  assert.deepEqual(result.corpus.positives.changed, [edited!.id, moved!.id]);
+  assert.deepEqual(result.corpus.positives.changed, [
+    edited!.id,
+    moved!.id,
+    recoded!.id,
+  ]);
   assert.deepEqual(result.corpus.positives.removed, [removed.id]);
   assert.ok(result.corpus.positives.comparable.includes(same!.id));
-  assert.deepEqual(result.arms.baseline.flags.regressedCases, []);
+  assert.equal(result.arms.baseline.delta.comparableRecall, 0);
 });
 
 test("quality, missing runs and unknown usage stay visible across unequal corpora", () => {
@@ -218,28 +224,27 @@ test("quality, missing runs and unknown usage stay visible across unequal corpor
     ),
   );
   const { arms } = compareBaselines(before, after);
-  const { baseline, candidate, flags } = arms.baseline;
-  assert.equal(baseline.usage.totals.total_tokens, 120);
-  assert.equal(baseline.usage.totals.cached_input_tokens, null);
-  assert.equal(candidate.usage.totals.total_tokens, null);
+  const { baseline, candidate, delta } = arms.baseline;
+  assert.equal(baseline.usage.total_tokens, 120);
+  assert.equal(baseline.usage.cached_input_tokens, null);
+  assert.equal(candidate.usage.total_tokens, null);
   assert.equal(candidate.usage.missingUsageRuns, 2);
   assert.equal(candidate.missing, 1);
   assert.equal(candidate.successRate, 1 / 2);
-  assert.equal(candidate.completionRate, 1 / 3);
+  assert.equal(candidate.completed, 1);
   assert.equal(candidate.safeControlFindings, 2);
   assert.equal(candidate.comparableSafeControlFindings, 1);
-  assert.equal(arms.baseline.controls[0]!.candidateAccusedRuns, 1);
-  assert.equal(arms.baseline.controls[0]!.candidateFindings, 1);
   assert.equal(candidate.duplicateFindings, 1);
   assert.equal(candidate.unmatchedFindings, 1);
-  assert.equal(flags.hasRunFailures, true);
-  assert.equal(flags.needsAdjudication, true);
-  assert.equal(flags.evidenceErrorsIncreased, true);
-  assert.equal(flags.comparableControlAccusationsIncreased, true);
-  assert.equal(arms["time-aware"].cases.comparable[0]!.status, "unmeasured");
+  assert.equal(candidate.failed, 1);
+  assert.equal(candidate.adjudicationRequiredRuns, 1);
+  assert.ok(candidate.evidenceErrors! > 0);
+  assert.equal(delta.meanUsage.total_tokens, null);
+  assert.equal(arms["time-aware"].cases[0]!.candidate, null);
+  assert.equal(arms["time-aware"].delta.comparableRecall, null);
 });
 
-test("equivalent rates across pair counts have zero delta and retain the range", () => {
+test("equivalent rates across pair counts have zero delta and retain individual hit counts", () => {
   const sample = (pairs: number) => {
     const runs = Array.from({ length: pairs }, (_, i) => ({
       ...completed(fixture, i % 3 ? fixture.positives : []),
@@ -247,10 +252,11 @@ test("equivalent rates across pair counts have zero delta and retain the range",
     }));
     return createReleaseBaseline(saved(fixture, runs, pairs));
   };
-  const { candidate, delta, cases } = compareBaselines(sample(3), sample(6))
-    .arms.baseline;
-  assert.deepEqual(candidate.comparableRecall, { mean: 2 / 3, min: 0, max: 1 });
-  assert.equal(cases.comparable[0]!.recallDelta, 0);
+  const { candidate, delta } = compareBaselines(sample(3), sample(6)).arms
+    .baseline;
+  assert.equal(candidate.comparableRecall, 2 / 3);
+  const n = fixture.positives.length;
+  assert.deepEqual(candidate.comparableHitsPerRun, [0, n, n, 0, n, n]);
   assert.equal(delta.comparableRecall, 0);
 });
 
@@ -293,20 +299,6 @@ test("rejects contradictory scores in saved runs and exported baselines", () => 
   const malformed = saved(fixture);
   Object.assign(malformed.runs[0]!.report!, { evidenceErrors: { length: 0 } });
   assert.throws(() => createReleaseBaseline(malformed), /grading observations/);
-});
-
-test("literal expected CWE changes follow the grader when comparing saved scores", () => {
-  const edited = createFixture();
-  const entry = edited.positives[0]!;
-  entry.cwes = entry.cwes.map((cwe) => cwe.toLowerCase());
-  const result = compareBaselines(
-    createReleaseBaseline(saved(fixture)),
-    createReleaseBaseline(
-      saved(edited, [completed(edited, fixture.positives)]),
-    ),
-  );
-  assert.deepEqual(result.corpus.positives.changed, [entry.id]);
-  assert.deepEqual(result.arms.baseline.flags.regressedCases, []);
 });
 
 test("recorded advisory budgets agree with the experiment and arm", () => {
