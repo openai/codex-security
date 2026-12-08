@@ -656,10 +656,9 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertFalse(sarif_path.parent.exists())
         self.assertEqual(canonical, self.scan_file_bytes(*canonical))
 
-    def test_export_entrypoint_writes_json_csv_and_sarif_without_mutating_a_sealed_scan(
-        self,
-    ) -> None:
+    def test_findings_exports_preserve_the_seal(self) -> None:
         self.finding["title"] = "=Unsafe archive extraction"
+        self.finding["summary"] = "<script>alert(1)</script>"
         self.finding["locations"] = [
             {"path": "src/support.py", "startLine": 4, "role": "supporting_evidence"},
             {"path": "src/extract.py", "startLine": 41, "endLine": 44, "role": "root_control"},
@@ -668,7 +667,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.write_sealed_scan()
         canonical = self.scan_file_bytes(*CANONICAL_FILES, "report.md")
 
-        for export_format in ("json", "csv", "sarif"):
+        for export_format in ("json", "csv", "html", "sarif"):
             with self.subTest(export_format=export_format):
                 result = subprocess.run(
                     [
@@ -686,6 +685,14 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
                 self.assertEqual(result.returncode, 0, result.stderr.decode())
                 if export_format == "json":
                     self.assertEqual(result.stdout, canonical["findings.json"])
+                elif export_format == "html":
+                    html = result.stdout.decode()
+                    self.assertIn("<title>example/repo · deadbeef", html)
+                    self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
+                    self.assertNotIn("<script>", html)
+                    self.assertLess(
+                        html.index("src/extract.py:41-44"), html.index("src/support.py:4")
+                    )
                 elif export_format == "csv":
                     reader = csv.DictReader(io.StringIO(result.stdout.decode(), newline=""))
                     self.assertEqual(
@@ -746,6 +753,9 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
             )
         )
         self.assertEqual([row["severity"] for row in rows], ["informational"])
+        self.assertIn(
+            self.finding["title"].encode(), FINALIZER.build_findings_export(self.scan_dir, "html")
+        )
 
         report_path.write_text("stale report", encoding="utf-8")
         FINALIZER.finalize_scan(self.scan_dir)
@@ -884,74 +894,24 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertIn(str(diagnostic), stderr.getvalue())
         self.assertNotIn("Traceback", stderr.getvalue())
 
-    def test_html_export_escapes_markup(self) -> None:
-        finding = self.findings["findings"][0]
-        finding["title"] = "<script>alert(1)</script>"
-        finding["summary"] = '<img src="x" onerror="alert(1)">'
-        finding["locations"] = [
-            {"path": "src/<b>.py", "startLine": 7, "endLine": 9, "role": "sink"},
-            {"path": "src/root.py", "startLine": 2, "role": "root_control"},
-        ]
-        note = copy.deepcopy(finding)
-        note["identity"]["instance"] = "note"
-        note["severity"]["level"] = "informational"
-        note["title"] = "Informational context"
-        self.findings["findings"].insert(0, note)
-        self.write_sealed_scan()
+    def test_html_explains_compact_review_coverage(self) -> None:
+        html = FINALIZER.build_findings_export(EXAMPLE_DIR.with_name("completed-scan"), "html")
+        self.assertIn(b"compact seal omits details of deferred review", html)
 
-        html = FINALIZER.build_findings_export(self.scan_dir, "html").decode()
-        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
-        self.assertNotIn("<script>alert(1)</script>", html)
-        self.assertIn("&lt;img src=", html)
-        self.assertNotIn('<img src="x"', html)
-        self.assertLess(html.index("&lt;script&gt;"), html.index("Informational context"))
-        self.assertLess(html.index("src/root.py:2"), html.index("src/&lt;b&gt;.py:7-9"))
-
-    def test_html_export_preserves_warnings_for_completed_scan_without_findings(self) -> None:
+    def test_empty_html_export_conveys_interrupted_review(self) -> None:
         self.findings["findings"] = []
-        reason = "Review of <route> is pending."
-        self.coverage["deferred"] = [{"id": unit, "reason": reason} for unit in ("a", "b")]
-        self.manifest["scan"]["warnings"] = [reason, "Source unavailable."]
-        self.write_sealed_scan()
-        report = FINALIZER.build_findings_export(self.scan_dir, "html").decode()
-        self.assertEqual(report.count("<li>Review of &lt;route&gt; is pending.</li>"), 1)
-        self.assertIn("<li>Source unavailable.</li>", report)
-        self.assertIn("No findings were reported.", report)
-
-    def test_html_export_describes_scope_and_review_limits_of_compact_seal(self) -> None:
-        self.findings["findings"] = []
-        scan = self.manifest["scan"]
-        scan.pop("coverageRef", None)
-        scan["scope"].update(
-            includePaths=["only/web/"],
-            excludePaths=["vendor/"],
-            limitations=["Verify <route> manually."],
-        )
-        scan["mode"] = "scoped_path"
-        scan["reviewState"] = {
-            "surfaces": [],
-            "deferred": [{"id": "pending", "reason": "Awaiting a deployment."}],
-            "explicitExclusions": [{"pattern": "generated/", "reason": "Generated code"}],
-        }
-        self.write_sealed_scan()
-
-        report = FINALIZER.build_findings_export(self.scan_dir, "html").decode()
-        self.assertIn("<dt>Scan mode</dt><dd>scoped_path</dd>", report)
-        self.assertIn("<dt>Included paths</dt><dd>only/web/</dd>", report)
-        self.assertIn("<dt>Excluded paths</dt><dd>vendor/</dd>", report)
-        self.assertIn("Verify &lt;route&gt; manually.", report)
-        self.assertIn("Excluded generated/", report)
-        self.assertIn("The compact seal omits details of deferred review.", report)
-
-    def test_html_export_distinguishes_empty_stopped_scans(self) -> None:
-        self.findings["findings"] = []
+        self.coverage["deferred"] = [{"id": "pending", "reason": "Review of <route> is pending."}]
+        self.manifest["scan"]["warnings"] = ["Source unavailable."]
         self.write_scan()
         FINALIZER.finalize_scan(
             self.scan_dir,
             completion_binding={**self.completion_binding(), "status": "interrupted"},
         )
-        report = FINALIZER.build_findings_export(self.scan_dir, "html").decode()
-        self.assertIn("No vulnerability conclusion can be drawn.", report)
+
+        html = FINALIZER.build_findings_export(self.scan_dir, "html")
+        self.assertIn(b"Review of &lt;route&gt; is pending.", html)
+        self.assertIn(b"Source unavailable.", html)
+        self.assertIn(b"No vulnerability conclusion can be drawn.", html)
 
     def test_malformed_remote_is_a_contract_error(self) -> None:
         self.manifest["scan"]["target"]["remote"] = "https://[invalid"

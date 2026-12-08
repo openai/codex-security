@@ -2718,13 +2718,11 @@ Export a saved scan for offline review in a browser.
 codex-security export --scan SCAN_ID --export-format html
 ```
 
-Open `./findings.html`. Expand **Scan scope** to inspect the target revision
-and the included and excluded paths. Each finding record, including
-informational findings, shows its severity and primary location. Expand it for the summary,
-remediation, other locations and identifiers. The report includes warnings,
-exclusions and deferred review reasons present in the seal. Compact seals omit
-deferred details. See the original `report.md` for coverage and the workbench
-for current triage.
+Open `./findings.html` to see the target, revision, scan outcome and findings,
+including informational records. Expand **Scan scope** for the configured paths
+or a finding for its summary, remediation, locations and identifiers. The
+export includes warnings and deferred reasons retained in the seal. Read
+`report.md` for review coverage and use the workbench for current triage.
 
 For SARIF, `--source-root` adds source-line fingerprints that help tools match
 findings across scans. Before changing the scanned files or applying patches,

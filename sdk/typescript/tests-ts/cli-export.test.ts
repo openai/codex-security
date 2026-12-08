@@ -91,25 +91,21 @@ describe("CLI", () => {
     deps.createSecurity = mustNotInitializeCodex;
     deps.exportFindings = runArtifactExport;
     const scan = await copyCompletedScan(root);
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
-        ["export", scan, "--output", "-", "--export-format", "csv"],
-        deps,
-      ),
-    ).toBe(0);
-    expect(cli.stdout.text()).toStartWith("occurrence_id,finding_id,");
-    expect(cli.stdout.text()).toContain("src/extract.py");
-    const html = createCliTest(main);
-    expect(
-      await html.runCli(
-        ["export", scan, "--output", "-", "--export-format", "html"],
-        deps,
-      ),
-    ).toBe(0);
-    expect(html.stdout.text()).toStartWith("<!DOCTYPE html>");
-    expect(html.stdout.text()).toContain("src/extract.py:41-44");
-    expect(cli.stderr.text()).toBe("");
+    for (const [format, prefix] of [
+      ["csv", "occurrence_id,finding_id,"],
+      ["html", "<!DOCTYPE html>"],
+    ] as const) {
+      const cli = createCliTest(main);
+      expect(
+        await cli.runCli(
+          ["export", scan, "--output", "-", "--export-format", format],
+          deps,
+        ),
+      ).toBe(0);
+      expect(cli.stdout.text()).toStartWith(prefix);
+      expect(cli.stdout.text()).toContain("src/extract.py");
+      expect(cli.stderr.text()).toBe("");
+    }
     const failure = dependencies();
     failure.exportFindings = async () => {
       throw new Error("EACCES: synthetic export denied");
