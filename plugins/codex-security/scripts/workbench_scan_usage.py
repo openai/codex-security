@@ -269,7 +269,11 @@ def collect_scan_usage_safely(
 
 
 def save_scan_sessions(
-    connection: sqlite3.Connection, scan_id: str, sessions: SessionIndex
+    connection: sqlite3.Connection,
+    scan_id: str,
+    sessions: SessionIndex,
+    *,
+    owner: str | None = None,
 ) -> None:
     if not sessions:
         return
@@ -278,13 +282,14 @@ def save_scan_sessions(
             connection.execute(
                 """
                 INSERT INTO scan_rollout_sessions (scan_id, thread_id, parent_thread_id, recorded)
-                SELECT ?, key, json_extract(value, '$[0]'), json_extract(value, '$[1]')
-                FROM json_each(?) WHERE true
+                SELECT scans.id, key, json_extract(value, '$[0]'), json_extract(value, '$[1]')
+                FROM scans, json_each(?) WHERE scans.id = ?
+                    AND (? IS NULL OR (status = 'running' AND continuation_thread_id = ?))
                 ON CONFLICT(scan_id, thread_id) DO UPDATE SET
                     parent_thread_id = coalesce(parent_thread_id, excluded.parent_thread_id),
                     recorded = max(recorded, excluded.recorded)
                 """,
-                (scan_id, json.dumps(sessions, ensure_ascii=False)),
+                (json.dumps(sessions, ensure_ascii=False), scan_id, owner, owner),
             )
     except (sqlite3.Error, UnicodeError) as exc:
         with suppress(OSError):
@@ -309,7 +314,7 @@ def collect_scan_usage(
     """
 
     owners, workers = _scan_threads(connection, scan)
-    validators = _thread_ids(validation_thread_id)
+    validators = []
     if json.loads(scan["recipe_json"] or "{}").get("validationMode") == "custom":
         # Custom validation creates independent threads alongside the coordinator.
         validators.extend(
@@ -320,6 +325,11 @@ def collect_scan_usage(
             )
             if row[0] not in owners
         )
+        if thread_id and validation_thread_id and validation_thread_id not in validators:
+            save_scan_sessions(
+                connection, scan["id"], {validation_thread_id: (None, True)}, owner=thread_id
+            )
+    validators = _thread_ids(validation_thread_id, *validators)
     parents = _thread_ids(thread_id, *owners, *validators)
     parent_ids = set(parents)
     warnings: set[str] = set()

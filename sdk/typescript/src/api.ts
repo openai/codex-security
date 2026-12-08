@@ -3713,29 +3713,6 @@ export class CodexSecurity {
         timeBudgetStartedAt = timing.startedAt;
         prompt += `\n\n${renderScanTimeBudgetPolicy(timePolicy, timing)}`;
       }
-      const saveScanThread = async (
-        threadId: string,
-        validationThreadId?: string,
-      ) => {
-        try {
-          await workbench(
-            workbenchOptions,
-            workbenchArgs("set-scan-thread", {
-              scanId,
-              threadId,
-              validationThreadId,
-              ...(registration["canSaveTimeBudgetStart"] === true && {
-                timeBudgetStartedAt,
-              }),
-            }),
-          );
-        } catch (error) {
-          notifyObserver(
-            options,
-            "onWarning",
-          )(`Could not save scan session: ${errorMessage(error)}`);
-        }
-      };
       tracker.beginParentTurn(resumeThreadId !== undefined);
       const events = directDeepScan
         ? (this.#dependencies.runDeepScan ?? runDeepScan)({
@@ -3799,7 +3776,23 @@ export class CodexSecurity {
           if (directDeepScan)
             tracker.recordUsage(DIRECT_DEEP_SCAN_CONTROL_USAGE, threadId);
           tracker.start(threadId);
-          await saveScanThread(threadId);
+          try {
+            await workbench(
+              workbenchOptions,
+              workbenchArgs("set-scan-thread", {
+                scanId,
+                threadId,
+                ...(registration["canSaveTimeBudgetStart"] === true && {
+                  timeBudgetStartedAt,
+                }),
+              }),
+            );
+          } catch (error) {
+            notifyObserver(
+              options,
+              "onWarning",
+            )(`Could not save scan session: ${errorMessage(error)}`);
+          }
         },
         onFinalize: async (usage) => {
           if (options.validationPrompt !== undefined) {
@@ -3847,8 +3840,14 @@ export class CodexSecurity {
                       typeof event["thread_id"] === "string"
                     ) {
                       validationThreadId = event["thread_id"];
+                      // Record the validator even if its turn fails before reporting usage.
                       if (scanThreadId)
-                        await saveScanThread(scanThreadId, validationThreadId);
+                        await readScanBudgetUsage(
+                          (args) => workbench(workbenchOptions, args),
+                          scanId,
+                          scanThreadId,
+                          validationThreadId,
+                        ).catch(warnTrackingError);
                     }
                   },
                   onReconnect: (message, attempts) =>
