@@ -134,7 +134,10 @@ export function tokenUsage(value: unknown): ScanTokenUsage | null {
 export function parseTokenUsage(
   value: unknown,
 ): ScanTokenUsage | "overflow" | null {
-  const counters = parseTokenCounters(value);
+  return checkedTotal(parseTokenCounters(value));
+}
+
+function checkedTotal(counters: ReturnType<typeof parseTokenCounters>) {
   if (counters === null || counters === "overflow") return counters;
   const total = counters.input_tokens + counters.output_tokens;
   if (!Number.isSafeInteger(total)) return "overflow";
@@ -184,25 +187,15 @@ export class TokenUsageSum {
   }
 
   add(value: unknown) {
-    const previous = this.#total;
-    if (previous === "overflow") return null;
-    const next = this.read(value);
+    if (this.#total === "overflow") return null;
+    const next = parseTokenCounters(value);
     if (next === null) return null;
-    if (previous === null) {
-      this.#total = next;
-      return next;
-    }
-    // Both receipts are normalized. Every component is bounded by the total.
-    const total = previous.total_tokens + next.total_tokens;
-    if (!Number.isSafeInteger(total)) {
-      this.#total = "overflow";
-      return null;
-    }
-    this.#total = {
-      ...combineTokenCounters(previous, next, (a, b) => a + b),
-      total_tokens: total,
-    };
-    return this.#total;
+    this.#total = checkedTotal(
+      this.#total === null || next === "overflow"
+        ? next
+        : combineTokenCounters(this.#total, next, (a, b) => a + b),
+    );
+    return this.usage;
   }
 }
 
