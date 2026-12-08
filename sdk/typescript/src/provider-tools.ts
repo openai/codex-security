@@ -95,6 +95,11 @@ export function prepareProviderTools(request: Item) {
       if (!isRecord(value))
         throw new Error("Invalid provider tool declaration.");
       const { type, format } = value;
+      if (type === "web_search") {
+        // xAI rejects both fields and its search always uses live content.
+        const { external_web_access, search_context_size, ...search } = value;
+        return external_web_access === false ? [] : search;
+      }
       if (type === "namespace" && Array.isArray(value["tools"]))
         return tools(value["tools"], String(value["name"]));
       if (type !== "custom" && type !== "function") return value;

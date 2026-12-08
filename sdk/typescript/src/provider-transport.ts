@@ -14,7 +14,6 @@ type Item = Record<string, unknown>;
 interface Translation {
   body: Item;
   events: (frames: AsyncIterable<Item>) => AsyncIterable<Item | null>;
-  response?: (value: unknown) => unknown;
 }
 
 /** Split each chunk once, even when a tool payload spans thousands of reads. */
@@ -106,7 +105,7 @@ export async function startProviderTransport(
     environmentEntry(environment, name.toLowerCase()) ??
     "";
   // Load only for adapted providers. The explicit path avoids Bun’s partial built-in undici shim.
-  const { EnvHttpProxyAgent, fetch } = await import("undici/index.js");
+  const { Agent, ProxyAgent, fetch } = await import("undici/index.js");
   const caPath =
     environmentEntry(environment, "CODEX_CA_CERTIFICATE") ||
     environmentEntry(environment, "SSL_CERT_FILE");
@@ -121,13 +120,23 @@ export async function startProviderTransport(
   const secure = upstreamUrl.protocol === "https:";
   const proxy =
     setting(secure ? "HTTPS_PROXY" : "HTTP_PROXY") || setting("ALL_PROXY");
-  const dispatcher = new EnvHttpProxyAgent({
-    httpProxy: secure ? "" : proxy,
-    httpsProxy: secure ? proxy : "",
-    noProxy: setting("NO_PROXY"),
-    proxyTunnel: false,
-    ...(trust && { connect: trust, requestTls: trust, proxyTls: trust }),
-  });
+  const bypass = setting("NO_PROXY")
+    .split(",")
+    .some((entry) => {
+      const domain = entry.trim().toLowerCase().replace(/^\./, "");
+      const host = upstreamUrl.hostname;
+      return domain === "*" || host === domain || host.endsWith("." + domain);
+    });
+  const dispatcher =
+    proxy && !bypass
+      ? new ProxyAgent({
+          // Undici's SOCKS5 agent sends the hostname to the proxy.
+          uri: proxy.includes("://")
+            ? proxy.replace(/^socks5h:/i, "socks5:")
+            : `http://${proxy}`,
+          ...(trust && { requestTls: trust, proxyTls: trust }),
+        })
+      : new Agent(trust && { connect: trust });
   const path = `/${randomUUID()}/v1`;
   const server = createServer(async (request, response) => {
     const controller = new AbortController();
@@ -167,17 +176,9 @@ export async function startProviderTransport(
         const events = translation.events(compatFrames(result.body));
         await pipeline(encodeEvents(events), response);
       } else {
-        if (!translation.response) {
-          const diagnostic = await result.text();
-          throw new Error(
-            `Expected a streaming provider response.${diagnostic ? " " + diagnostic : ""}`,
-          );
-        }
-        const payload = translation.response(await result.json());
-        forwarded["content-type"] = "application/json";
-        response
-          .writeHead(result.status, forwarded)
-          .end(JSON.stringify(payload));
+        throw new Error(
+          `Expected a streaming provider response. ${await result.text()}`,
+        );
       }
     } catch (error) {
       if (response.destroyed) return;

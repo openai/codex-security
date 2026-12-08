@@ -992,13 +992,16 @@ test.each([
                 NO_PROXY: options.env!["NO_PROXY"],
                 XAI_API_KEY: environment.XAI_API_KEY,
               });
-              const providers = expected["model_providers"] as Record<
-                string,
-                JsonObject
-              >;
-              providers[provider]!["base_url"] = expect.stringMatching(
-                /^http:\/\/127\.0\.0\.1:\d+\//,
-              );
+              const url = (
+                profile["model_providers"] as Record<
+                  string,
+                  { base_url: string }
+                >
+              )[provider]!.base_url;
+              expect(new URL(url).hostname).toBe("127.0.0.1");
+              (expected["model_providers"] as Record<string, JsonObject>)[
+                provider
+              ]!["base_url"] = url;
             }
             expect({ ...worker.config, ...profile }).toMatchObject(expected);
             expect({ ...options.config, ...profile }).toMatchObject(expected);

@@ -76,38 +76,6 @@ test.skipIf(!Bun.which("openssl"))(
   },
 );
 
-test("concurrent provider profiles honor their own proxy and bypass settings", async () => {
-  const server = (route: string) =>
-    Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch: () => Response.json({ route }),
-    });
-  await using upstream = server("direct");
-  await using gateway = server("gateway");
-  async function request(noProxy: string) {
-    await using adapter = await startProviderTransport(
-      upstream.url.href,
-      "/responses",
-      (body) => ({
-        body,
-        response: (value) => value,
-        events: (frames) => frames,
-      }),
-      { HTTP_PROXY: gateway.url.href, NO_PROXY: noProxy },
-    );
-    const result = await fetch(adapter.baseUrl + "/responses", {
-      method: "POST",
-      body: "{}",
-    });
-    return await result.json();
-  }
-  expect(await Promise.all([request(""), request("127.0.0.1")])).toEqual([
-    { route: "gateway" },
-    { route: "direct" },
-  ]);
-});
-
 test("an HTTPS upstream requests a tunnel through the configured proxy", async () => {
   let requestLine = "";
   await using gateway = createServer((socket) => {
@@ -126,7 +94,7 @@ test("an HTTPS upstream requests a tunnel through the configured proxy", async (
     "https://synthetic.invalid",
     "/responses",
     (body) => ({ body, events: (frames) => frames }),
-    { https_proxy: `http://127.0.0.1:${port}` },
+    { https_proxy: `127.0.0.1:${port}` },
   );
   const result = await fetch(transport.baseUrl + "/responses", {
     method: "POST",

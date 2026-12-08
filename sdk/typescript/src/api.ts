@@ -61,7 +61,6 @@ import {
   createProviderProfile,
   privateReplayOverrides,
   providerPreflightCommand,
-  profileProxyExclusions,
   type ProviderProfile,
 } from "./provider-profile.js";
 
@@ -2523,7 +2522,7 @@ export class CodexSecurity {
           scanDir,
           workerProviderEnvironment,
           session.nativeProviderEnvironment,
-          runtime.providerProfile,
+          runtime.providerProfile?.environment,
         );
       const sqliteHome = workerRuntimeConfig["sqlite_home"];
       const sqliteEnvironment: Record<string, string> =
@@ -5074,10 +5073,7 @@ export class CodexSecurity {
         ? {}
         : { nativeProfile: runtime.providerProfile.name }),
       configOverrides: [...configOverrides, requestContext.configOverride],
-      env: {
-        ...sdkEnvironment,
-        ...profileProxyExclusions(runtime.providerProfile, sdkEnvironment),
-      },
+      env: { ...sdkEnvironment, ...runtime.providerProfile?.environment },
       config: sdkCodexConfig as NonNullable<CodexOptions["config"]>,
     };
     const codex = await this.#dependencies.createCodex(codexOptions);
@@ -7735,7 +7731,7 @@ function selectedWorkerRuntimeConfig(
   workingDirectory: string,
   environment: ProcessEnvironment,
   nativeProviderEnvironment?: Record<string, string>,
-  profile?: ProviderProfile,
+  profileEnvironment?: Record<string, string>,
 ): JsonObject {
   const provider =
     typeof selectedProvider === "string" ? selectedProvider : undefined;
@@ -7745,7 +7741,7 @@ function selectedWorkerRuntimeConfig(
   const providerEnvironment = {
     ...(nativeProviderEnvironment ??
       declaredProviderEnvironment(providers, environment)),
-    ...profileProxyExclusions(profile, environment),
+    ...profileEnvironment,
   };
   // Workers use separate directories; preserve the parent scan's native paths.
   for (const key of [...MODEL_FILE_SETTINGS, "sqlite_home"]) {

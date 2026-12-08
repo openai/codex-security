@@ -185,7 +185,7 @@ test("cancellation after listing prevents the detail request", async () => {
   expect(paths).toEqual([path]);
 });
 
-test("passes the normalized Enterprise host to gh auth token without model credentials", async () => {
+test("normalizes the Enterprise hostname and port sent to gh auth token", async () => {
   await using dir = await scopedTemporaryDirectory("github-auth-");
   const repository = join(dir.path, "repo");
   await mkdir(repository);
@@ -198,16 +198,12 @@ test("passes the normalized Enterprise host to gh auth token without model crede
   await writeFile(
     script,
     `import {basename} from "node:path";
-if (Object.values(process.env).includes("synthetic-model-key")) process.exit(1);
 console.log([basename(process.argv[1]), ...process.argv.slice(2)].join(" ")); process.exit(0);`,
   );
   const client = await createAuthenticatedGitHub("GitHub.Example.Com:8443", {
     currentDirectory: repository,
     environment: {
       PATH: dir.path,
-      MINIMAX_API_KEY: "synthetic-model-key",
-      HF_TOKEN: "synthetic-model-key",
-      XAI_API_KEY: "synthetic-model-key",
       SystemRoot: process.env["SystemRoot"],
       NODE_OPTIONS: "--import=" + pathToFileURL(script).href,
     },

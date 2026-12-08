@@ -355,22 +355,15 @@ See [Opper's Codex setup guide](https://docs.opper.ai/integrations/coding-agents
 
 ### xAI Responses API
 
-Codex sends collaboration and Codex Security MCP tools as `namespace`
-declarations. [xAI's Responses API](https://docs.x.ai/developers/rest-api-reference/inference/responses)
-accepts functions and web search. For direct HTTP requests to
-`https://api.x.ai/v1`, the SDK starts a private adapter on `127.0.0.1` for
-the scan parent and its discovery workers. CLI validation, patch and verification
-turns start their own adapter for the duration of the command. It translates declarations to functions,
-restores tool calls, and replays plaintext subagent messages as assistant text
-with the sender and recipient. It rejects encrypted subagent messages.
-The adapter uses the scan’s proxy and bypass settings and trusts the CA bundle
-from `CODEX_CA_CERTIFICATE` or `SSL_CERT_FILE` for upstream requests. The private
-profile sets `features.incremental_tools=false` so Responses Lite sends the
-complete tool catalog on each turn.
+For streaming requests to `https://api.x.ai/v1`, the SDK starts a temporary
+adapter on `127.0.0.1`. It exposes the collaboration and Codex Security MCP
+tools as functions and replays plaintext subagent messages with their sender
+and recipient. xAI's search tool fetches live content. The adapter omits it
+when Codex requests cached-only access. [xAI Responses API](https://docs.x.ai/developers/rest-api-reference/inference/responses)
 
-Set `XAI_API_KEY` in your environment. Try the command in a repository you
-can share with xAI. Standard and resumed Deep scans have been tested with
-synthetic responses. [Live direct scans remain unverified.](https://github.com/openai/codex-security/issues/2412)
+Set `CODEX_API_KEY` to your xAI key in the scan's environment. Run the command
+in a repository you can share with xAI. We verified a delegated Standard scan
+against a synthetic HTTPS endpoint. [Direct xAI provider issue](https://github.com/openai/codex-security/issues/2412)
 
 ```bash
 codex-security scan . --auth api-key --model grok-4.7 --effort low \
@@ -378,7 +371,7 @@ codex-security scan . --auth api-key --model grok-4.7 --effort low \
   --codex "model_providers.xai.name='xAI'" \
   --codex "model_providers.xai.base_url='https://api.x.ai/v1'" \
   --codex "model_providers.xai.wire_api='responses'" \
-  --codex "model_providers.xai.env_key='XAI_API_KEY'"
+  --codex "model_providers.xai.env_key='CODEX_API_KEY'"
 ```
 
 #### CLIProxyAPI gateway

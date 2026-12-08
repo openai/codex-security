@@ -52,7 +52,6 @@ import {
   createProfileCodex,
   createProviderProfile,
   preflightReadOnlyProfileCodex,
-  profileProxyExclusions,
   type ProviderProfile,
   providerPreflightCommand,
 } from "./provider-profile.js";
@@ -711,10 +710,11 @@ async function startReadOnlyCodexThread(
         ...environment,
       };
     }
-    if (profile?.loopback) {
-      const env = codexOptions.env ?? environment;
-      codexOptions.env = { ...env, ...profileProxyExclusions(profile, env) };
-    }
+    if (profile?.environment)
+      codexOptions.env = {
+        ...(codexOptions.env ?? environment),
+        ...profile.environment,
+      };
     const codex =
       profile === undefined
         ? new Codex(codexOptions)
