@@ -691,14 +691,10 @@ export async function requireSealedScanFile(
   context: string,
   signal?: AbortSignal,
 ): Promise<string> {
-  const root = await requireScanRoot(scanDirectory, signal);
-  try {
+  return withVerifiedScanRoot(scanDirectory, signal, async (root) => {
     await checkScanFile(root, relativePath, context, signal);
-    await verifyScanRoot(root, signal);
     return join(root.path, portableRelativePath(relativePath, context));
-  } finally {
-    root.reader.close();
-  }
+  });
 }
 
 export async function readSealedScanFile(
