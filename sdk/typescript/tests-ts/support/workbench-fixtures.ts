@@ -26,11 +26,7 @@ export async function createLegacyWorkbench(
   await mkdir(state, { mode: 0o700 });
   using db = new DatabaseSync(":memory:");
   applyMigrations(db, migrations);
-  db.prepare("UPDATE schema_migrations SET applied_at = ?").run(
-    copyScansFrom === undefined
-      ? "2026-08-01T00:00:00Z"
-      : "2026-01-01T00:00:00Z",
-  );
+  db.exec("UPDATE schema_migrations SET applied_at = '2026-01-01T00:00:00Z'");
   if (copyScansFrom !== undefined) {
     db.exec("BEGIN; PRAGMA defer_foreign_keys = ON");
     db.prepare("ATTACH DATABASE ? AS source").run(copyScansFrom);
