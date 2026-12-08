@@ -12,8 +12,11 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
-import { unzipSync } from "fflate";
+import { addAbortSignal } from "node:stream";
+import { buffer } from "node:stream/consumers";
+import { crc32 } from "node:zlib";
 import { SaxesParser } from "saxes";
+import { fromBufferPromise, type Entry } from "yauzl";
 import {
   CodexSecurityError,
   ConfigurationError,
@@ -127,7 +130,7 @@ export async function readKnowledgeBaseSnapshot(
         extension === ".pdf"
           ? await extractPdf(document, bytes, signal)
           : extension === ".docx"
-            ? extractDocx(document, bytes)
+            ? await extractDocx(document, bytes, signal)
             : decodeText(document, bytes);
       if ((extension === ".pdf" || extension === ".docx") && !text.trim()) {
         throw new Error(
@@ -344,19 +347,34 @@ async function extractPdf(
   }
 }
 
-function extractDocx(path: string, bytes: Uint8Array): string {
+async function extractDocx(
+  path: string,
+  bytes: Buffer,
+  signal?: AbortSignal,
+): Promise<string> {
   try {
-    const files = unzipSync(bytes, {
-      filter: (file) => {
-        if (file.name !== "word/document.xml") return false;
-        if (file.originalSize > 25 * 1024 * 1024) {
+    const zip = await fromBufferPromise(bytes);
+    let document: Buffer;
+    try {
+      let part: Entry | undefined;
+      for await (const entry of zip.eachEntry()) {
+        signal?.throwIfAborted();
+        if (entry.fileName !== "word/document.xml") continue;
+        if (part) throw new Error("Duplicate word/document.xml.");
+        if (entry.uncompressedSize > 25 * 1024 * 1024)
           throw new Error("DOCX document text exceeds 25 MB.");
-        }
-        return true;
-      },
-    });
-    const document = files["word/document.xml"];
-    if (document === undefined) throw new Error("Missing word/document.xml.");
+        part = entry;
+      }
+      if (!part) throw new Error("Missing word/document.xml.");
+      // yauzl checks the actual streamed size against the bounded declaration.
+      const stream = await zip.openReadStreamPromise(part);
+      document = await buffer(signal ? addAbortSignal(signal, stream) : stream);
+      if (crc32(document) !== part.crc32)
+        throw new Error("Invalid word/document.xml checksum.");
+    } finally {
+      zip.close();
+    }
+    signal?.throwIfAborted();
     const xml = decodeText(path, document);
     // Joining arrays at every field or text box copies the nested text at each level.
     let text = "";
@@ -496,6 +514,7 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     while (fields.length > 0) finishField(false);
     return text;
   } catch (error) {
+    signal?.throwIfAborted();
     throw new Error(`Cannot extract text from knowledge base DOCX: ${path}`, {
       cause: error,
     });

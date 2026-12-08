@@ -38,9 +38,6 @@ importers:
       ajv:
         specifier: 8.20.0
         version: 8.20.0
-      fflate:
-        specifier: 0.8.3
-        version: 0.8.3
       incur:
         specifier: 0.10.0
         version: 0.10.0
@@ -114,6 +111,9 @@ importers:
       fast-check:
         specifier: 4.11.0
         version: 4.11.0
+      fflate:
+        specifier: 0.8.3
+        version: 0.8.3
       ink-testing-library:
         specifier: 4.0.0
         version: 4.0.0(@types/react@19.3.2)

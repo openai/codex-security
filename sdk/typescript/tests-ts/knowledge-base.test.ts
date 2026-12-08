@@ -457,6 +457,54 @@ test("preserves text through deeply nested DOCX fields and text boxes", async ()
   ]);
 });
 
+test("rejects inconsistent DOCX sizes and truncated central directories", async () => {
+  const xml = "<document>visible</document>";
+  for (const level of [0, 8] as const) {
+    const archive = Buffer.from(
+      zipSync({ "word/document.xml": strToU8(xml + " ") }, { level }),
+    );
+    const end = archive.length - 22;
+    const central = archive.readUInt32LE(end + 16);
+    // A lying length must not truncate the stream to a parseable prefix.
+    for (const size of [xml.length, xml.length + 2, 25 * 1024 * 1024 + 1]) {
+      const modified = Buffer.from(archive);
+      modified.writeUInt32LE(size, central + 24);
+      modified.writeUInt32LE(size, 22);
+      const path = await document("size.docx", modified);
+      await expect(documents(path)).rejects.toThrow("Cannot extract text");
+    }
+    archive.writeUInt16LE(2, end + 8);
+    archive.writeUInt16LE(2, end + 10);
+    const path = await document("count.docx", archive);
+    await expect(documents(path)).rejects.toThrow("Cannot extract text");
+  }
+});
+
+test("reads only the DOCX document part and rejects ambiguous or corrupt text", async () => {
+  const archive = Buffer.from(
+    zipSync(
+      {
+        "word/document.xml": strToU8("<document>first</document>"),
+        "word/documen2.xml": strToU8("<document>other</document>"),
+      },
+      { level: 0 },
+    ),
+  );
+  const path = await document("parts.docx", archive);
+  expect(await documents(path)).toEqual(["first"]);
+  const duplicate = Buffer.from(archive);
+  for (const offset of [
+    duplicate.indexOf("word/documen2.xml"),
+    duplicate.lastIndexOf("word/documen2.xml"),
+  ])
+    duplicate.write("word/document.xml", offset);
+  await writeFile(path, duplicate);
+  await expect(documents(path)).rejects.toThrow("Cannot extract text");
+  archive.write("other", archive.indexOf("first"));
+  await writeFile(path, archive);
+  await expect(documents(path)).rejects.toThrow("Cannot extract text");
+});
+
 test.each([
   ["load", false, ["load"]],
   ["page 1", false, ["load", "page 1"]],
