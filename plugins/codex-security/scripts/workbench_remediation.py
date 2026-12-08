@@ -103,6 +103,41 @@ def patch_artifact_preview(
     }
 
 
+def _check_binary_hunk_sizes(source: BinaryIO) -> None:
+    """Older Git inflates even excluded files and both directions of a binary patch."""
+    in_header = False
+    hunks_left = 0
+    for line in source:
+        # Git can skip an incomplete section and resume at the next file.
+        if line.startswith(b"diff --git "):
+            in_header = True
+            hunks_left = 0
+        elif in_header:
+            if line in (b"GIT binary patch\n", b"GIT binary patch\r\n"):
+                hunks_left = 2  # Forward hunk and optional reverse hunk.
+            in_header = (
+                re.match(
+                    rb"(?:index|old mode|new mode|(?:new|deleted) file mode|rename|copy|"
+                    rb"(?:dis)?similarity index|---|\+\+\+) ",
+                    line,
+                )
+                is not None
+            )
+        elif hunks_left and b" " in line:  # Base85 payload lines contain no spaces.
+            if not line.startswith((b"literal ", b"delta ")):
+                hunks_left = 0
+                continue
+            hunks_left -= 1
+            size = line.partition(b" ")[2].strip().removeprefix(b"+")
+            if not size.isdigit():
+                raise SystemExit("Invalid binary patch hunk size.")
+            size = size.lstrip(b"0") or b"0"
+            # Match MAX_APPLY_SIZE before Git allocates the advertised length.
+            # https://github.com/git/git/blob/v2.56.1/apply.c#L2074
+            if len(size) > 10 or int(size) >= 1023 * 1024 * 1024:
+                raise SystemExit("Binary patch hunk exceeds Git's size limit.")
+
+
 def reverse_reviewed_patch(
     target: Path,
     checkout: Path,
@@ -114,6 +149,9 @@ def reverse_reviewed_patch(
     pathspec: str | None,
 ) -> tuple[Path | None, Path | None]:
     """Reverse reviewed bytes and select the Git references for subsequent content snapshots."""
+
+    with patch.open("rb") as source:
+        _check_binary_hunk_sizes(source)
 
     arguments = ["--reverse", "--whitespace=nowarn"]
     if pathspec is None:
@@ -443,6 +481,7 @@ def require_valid_patch(target: Path, patch: bytes) -> None:
     # Parse every header and hunk, then skip checkout reads and repository clean filters.
     apply = ("apply", "--no-index", "--whitespace=nowarn")
     body, sections = _patch_file_sections(patch, incomplete)
+    _check_binary_hunk_sizes(io.BytesIO(patch))
     git(patch, *apply, "--check", "--exclude=*", "-")
     # Git silently ignores some incomplete sections when another file is valid.
     # NUL termination gives one record per file, even for unusual pathnames.

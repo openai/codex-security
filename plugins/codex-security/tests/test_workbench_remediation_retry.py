@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -88,6 +88,35 @@ def test_generated_patch_does_not_fetch_missing_git_objects(tmp_path, workbench_
     # An explicit transport can reach the same helper through the caller's environment.
     assert subprocess.run(["git", "ls-remote", "origin"], cwd=repo).returncode != 0
     assert marker.exists()
+
+
+@pytest.mark.cross_platform
+def test_binary_hunk_sizes_are_checked_before_git(tmp_path: Path, workbench_api, monkeypatch):
+    remediation = workbench_api["remediation_state"]
+    marker = b"GIT binary patch\nliteral 1072693248\n"
+    text = b"--- /dev/null\n+++ b/note\n@@ -0,0 +1,2 @@\n+GIT binary patch\n+literal 1072693248\n"
+    remediation.require_valid_patch(tmp_path, MAIL + b"\n" + marker + b"\n" + text)
+
+    def no_git(*args, **kwargs):
+        pytest.fail("Oversized binary hunk reached Git")
+
+    monkeypatch.setattr(remediation, "git_command", no_git)
+    header = b"diff --git a/asset b/asset\nindex abcd..def0 100644\n"
+    forward = b"GIT binary patch\nliteral 2\nJcmZQb0ssJH0Am0E\n\n"
+    saved = tmp_path / "reviewed.patch"
+    for patch in (
+        header + marker,
+        b"diff --git a/z b/z\nGIT binary patch\nliteral 2\n" + header + marker,
+        header + forward + b"delta 1072693249\n",
+        header + forward + header + marker,  # No reverse hunk in the first file.
+    ):
+        with pytest.raises(SystemExit, match="Binary patch hunk exceeds Git"):
+            remediation.require_valid_patch(tmp_path, patch)
+        saved.write_bytes(patch)
+        with ExitStack() as pins, pytest.raises(SystemExit, match="Binary patch hunk exceeds Git"):
+            remediation.reverse_reviewed_patch(
+                tmp_path, tmp_path, None, None, "", pins, saved, None
+            )
 
 
 @pytest.mark.cross_platform
