@@ -622,7 +622,7 @@ os.write(1, b"B")
         highWaterMark,
         write(chunk, _encoding, cb) {
           received += chunk.toString();
-          if (outcome === "failure") setImmediate(() => cb(error));
+          if (outcome === "failure") queueMicrotask(() => cb(error));
           else if (received === "A") rm(gate).then(() => cb(), cb);
           else cb();
         },
