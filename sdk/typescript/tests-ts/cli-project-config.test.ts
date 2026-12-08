@@ -24,8 +24,8 @@ import { copyCompletedScanFixture } from "./plugin-root.js";
 import { rejecting, throwing } from "./support/errors.js";
 import {
   createCliTest,
-  failingOutput,
   captureCli,
+  failingOutput,
   runCapturedCli,
 } from "./support/cli-run.js";
 
@@ -168,23 +168,17 @@ test.each([undefined, "settings/starter.json", "link/../starter.json"])(
 );
 
 test.each(["sync", "async"] as const)(
-  "init reports successful creation despite a %s preview diagnostic failure",
+  "init creates once and refuses to overwrite when stderr fails (%s)",
   async (kind) => {
-    const input = await fixture({});
-    const stderr = failingOutput(kind);
-    const { stdout } = createCliTest(main);
-    expect(
-      await main(
-        ["init", "starter.json"],
-        stdout.stream,
-        stderr.stream,
-        input.dependencies(),
-      ),
-    ).toBe(0);
-    await stderr.check();
-    const path = join(input.repository, "starter.json");
-    expect(stdout.text()).toContain(path);
-    expect((await readProjectConfig(path)).input).toEqual({});
+    const deps = (await fixture({})).dependencies();
+    for (const status of [0, 2]) {
+      const { stdout } = createCliTest(main);
+      const stderr = failingOutput(kind);
+      const code = await main(["init"], stdout.stream, stderr.stream, deps);
+      await stderr.check();
+      expect(code).toBe(status);
+      if (code === 0) expect(stdout.text()).toContain("codex-security.yaml");
+    }
   },
 );
 

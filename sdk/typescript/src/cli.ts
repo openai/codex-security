@@ -2785,11 +2785,11 @@ export async function main(
     withTerminalErrorsHandled(errorOutput, () =>
       runScanImport(options, errorOutput, dependencies),
     );
-  function failCommand(error: unknown, status = 2): never {
+  function failCommand(error: unknown, status = 2, hint = ""): never {
     exitCode = status;
     writeOptionalDiagnostic(
       errorOutput,
-      `codex-security: ${diagnosticLines(error)}\n`,
+      `codex-security: ${diagnosticLines(error)}\n${hint}`,
     );
     throw error;
   }
@@ -8103,32 +8103,26 @@ export async function main(
       }),
       output: z.object({ path: z.string() }).optional(),
       async run({ args, format }) {
-        let preview: string | undefined;
+        let preview = "";
         try {
           const directory = dependencies.currentDirectory();
           const path = await resolveConfigParent(
             resolveInputPath(args.file ?? "codex-security.yaml", directory),
           );
-          preview = `${PREVIEW_LABEL}: ${projectPreviewCommand(directory, path)}`;
+          preview = `${PREVIEW_LABEL}: ${projectPreviewCommand(directory, path)}\n`;
           await writeFile(path, projectConfigStarter(path, directory), {
             flag: "wx",
             mode: 0o600,
           });
           if (useDefaultOutput(format)) {
             if (output.isTTY)
-              renderedOutput = `Created ${escapeTerminalText(path)}\n${preview}\n`;
-            else writeOptionalDiagnostic(errorOutput, `${preview}\n`);
+              renderedOutput = `Created ${escapeTerminalText(path)}\n${preview}`;
+            else writeOptionalDiagnostic(errorOutput, preview);
           }
           return { path };
         } catch (error) {
-          exitCode = 2;
-          writeOptionalDiagnostic(
-            errorOutput,
-            `codex-security: ${diagnosticLines(error)}\n`,
-          );
-          if ((error as NodeJS.ErrnoException).code === "EEXIST" && preview)
-            writeOptionalDiagnostic(errorOutput, `${preview}\n`);
-          throw error;
+          const exists = (error as NodeJS.ErrnoException).code === "EEXIST";
+          failCommand(error, 2, exists ? preview : "");
         }
       },
     })
