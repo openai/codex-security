@@ -1073,6 +1073,20 @@ export async function preparePersistentOutputRoot(
   return root;
 }
 
+async function bundledWorkbenchStateDirectory(
+  options: Omit<WorkbenchCommandOptions, "python">,
+): Promise<string | undefined> {
+  if (!(await sameFile(options.pluginRoot, await bundledPluginRoot()))) return;
+  const state =
+    options.stateDirectory ?? codexSecurityStateDirectory(options.environment);
+  const path = await realpath(state, { encoding: "buffer" }).catch(
+    nullIfMissingFileError,
+  );
+  // Python can open state directories whose resolved POSIX names contain raw bytes.
+  if (path && !isUtf8(path)) return;
+  return path?.toString() ?? state;
+}
+
 const WORKBENCH_ARGUMENTS_PROGRAM = String.raw`
 import json, sys
 sys.argv[2:] = json.loads(sys.stdin.buffer.readline())
@@ -1111,17 +1125,13 @@ async function progressReaderLaunch(
     args[0] !== "get-scan" ||
     args[1] !== "--scan-id" ||
     !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(args[2]!) ||
-    args[3] !== "--progress-only" ||
-    !(await sameFile(options.pluginRoot, await bundledPluginRoot()))
+    args[3] !== "--progress-only"
   )
     return undefined;
-  const state =
-    options.stateDirectory ?? codexSecurityStateDirectory(options.environment);
-  const path = await realpath(state, { encoding: "buffer" });
-  // Python can open state directories whose resolved POSIX names contain raw bytes.
-  if (!isUtf8(path)) return;
+  const stateDirectory = await bundledWorkbenchStateDirectory(options);
+  if (stateDirectory === undefined) return undefined;
   return {
-    stateDirectory: path.toString(),
+    stateDirectory,
     args: [join(options.pluginRoot, "mcp", "scan-progress.mjs"), args[2]!],
   };
 }
