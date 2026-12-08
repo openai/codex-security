@@ -9,7 +9,6 @@ import hashlib
 import json
 import math
 import os
-import re
 import sqlite3
 import stat
 import sys
@@ -54,6 +53,7 @@ from finalize_scan_contract import (
     open_scan_local_file_descriptor,
 )
 from finding_preview import bounded_finding_details
+from report_projection import WRITEUP_REPORT_PATH_RE
 from windows_scan_local_files import pin_replay_metadata
 from workbench import handoff
 from workbench.storage import (
@@ -171,7 +171,6 @@ from workbench_validation import (
 
 FINDING_ARTIFACT_DIRECTORIES_LIMIT = 80
 FINDING_ARTIFACTS_LIMIT = 40
-FINDING_WRITEUP_REPORT_PATH = re.compile(r"^findings/([a-z0-9][a-z0-9._-]*)/\1\.md$")
 
 
 def now() -> str:
@@ -3004,13 +3003,8 @@ def finding_result(
 
 def finding_artifact_paths(scan_dir: Path, details: dict[str, Any]) -> list[str]:
     writeup = details.get("writeup")
-    if not isinstance(writeup, dict):
-        return []
-    report_path = writeup.get("reportPath")
-    if (
-        not isinstance(report_path, str)
-        or FINDING_WRITEUP_REPORT_PATH.fullmatch(report_path) is None
-    ):
+    report_path = writeup.get("reportPath") if isinstance(writeup, dict) else None
+    if not isinstance(report_path, str) or not WRITEUP_REPORT_PATH_RE.fullmatch(report_path):
         return []
     artifacts = [report_path] if scan_local_regular_file(scan_dir, report_path) else []
 
