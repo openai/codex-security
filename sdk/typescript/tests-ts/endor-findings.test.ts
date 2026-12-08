@@ -117,8 +117,8 @@ test("recognizes empty Endor exports with omitted protobuf fields", () => {
   const sarif = (...runs: unknown[]) =>
     normalizeEndorFindings({ version: "2.1.0", runs });
   expect(sarif(run)).toEqual(empty);
-  expect(() => sarif(...endorSarif().runs, run)).toThrow("Endor results");
-  expect(() => sarif({ ...run, results: null })).toThrow("Endor results");
+  expect(() => sarif(...endorSarif().runs, run)).toThrow("runs[1].results");
+  expect(() => sarif({ ...run, results: null })).toThrow("runs[0].results");
   for (const list of [
     {},
     { objects: [], response: null },

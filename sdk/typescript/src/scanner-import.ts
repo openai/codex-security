@@ -502,7 +502,7 @@ export function readSarifResults(
   if (document["version"] !== "2.1.0")
     throw new Error(`Expected ${producer} SARIF 2.1.0.`);
   const runs = array(document["runs"], "SARIF runs");
-  return runs.flatMap((value) => {
+  return runs.flatMap((value, index) => {
     const run = record(value, "SARIF run");
     const tool = record(run["tool"], "SARIF tool");
     const driver = record(tool["driver"], "SARIF driver");
@@ -536,12 +536,8 @@ export function readSarifResults(
       document: documentContext,
       selectRun: sarifRunContextSelector(runContext),
     };
-    const label = snyk ? "SARIF" : producer;
-    // SARIF §3.14.23 requires a results array once analysis begins.
-    return array(run["results"], `${label} results`).map((result) => ({
-      result,
-      context,
-    }));
+    const path = `${producer} SARIF runs[${index}].results`;
+    return array(run["results"], path).map((result) => ({ result, context }));
   });
 }
 

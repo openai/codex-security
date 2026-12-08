@@ -2057,10 +2057,9 @@ checkout and create no workbench database. Explicit scanner errors
 and selections containing only excluded records fail; JSON output retains their
 diagnostics and exclusion reasons. Existing findings stay open.
 
-For automation, check the scanner's exit status as well as the import's. SARIF
-imports require a `results` array in each run, including `"results": []` for
-zero findings. The reader also accepts `"runs": []` and the empty export from
-`endorctl`, a single run containing only the driver's `name` and `semanticVersion`.
+Check the scanner's exit status as well as the import's. Each SARIF run needs
+a `results` array, even when empty. Reports with `"runs": []` and `endorctl`'s
+single run with only the driver's `name` and `semanticVersion` import as `empty`.
 
 For a partial or interrupted import, check `excluded` and any `error` before
 retrying. Some records may already have reached Cloud.
