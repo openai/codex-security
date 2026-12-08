@@ -184,6 +184,11 @@ test("progress polls do not initialize state or apply pending migrations", async
   const args = pollArgs(scanId);
   await expect(read(args, { stateDirectory: missing })).rejects.toThrow();
   expect(existsSync(missing)).toBe(false);
+  if (process.platform !== "win32") {
+    // SQLite would collapse the missing component and open the existing database.
+    const stateDirectory = `${dirname(databasePath)}/missing/..`;
+    await expect(read(args, { stateDirectory })).rejects.toThrow();
+  }
   await expect(read(pollArgs(randomUUID()))).rejects.toThrow("scan not found");
   await expect(
     read(args, { signal: AbortSignal.abort() }),
