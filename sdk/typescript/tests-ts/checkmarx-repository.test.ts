@@ -286,6 +286,31 @@ test("normalized CxSAST batches compare the known viewer instances, including li
     selection.check([second, projected("pathid=2", "1")]),
   ).rejects.toThrow(/DeepLink/);
   await selection.check([second, projected("scanid=1&projectid=1")]);
+  await expect(
+    selection.check([projected("scanid=1&SCANID=2")]),
+  ).rejects.toThrow(/DeepLink scanid/);
+});
+
+test("a native CxSAST row binds its viewer to the retained instance and preserves its identity", async () => {
+  const row = xml("1").findings[0]!;
+  const id = row.source_finding_id;
+  await using selection = await selectionFixture();
+  resultAttributes(row)["DeepLink"] =
+    "https://one.example/Team/CxWebClient/ViewerMain.aspx";
+  const data = row.evidence.source_data!;
+  for (const instance of [
+    "https://one.example/team",
+    "https://one.example:8443/Team",
+  ]) {
+    data["instance"] = instance;
+    await expect(selection.check([row])).rejects.toThrow(/same instance/i);
+  }
+  data["instance"] = "https://ONE.EXAMPLE:443/Team";
+  const { findings } = await selection.check([row]);
+  expect(findings[0]).toMatchObject({
+    source_finding_id: id,
+    evidence: { source_data: { instance: "https://ONE.EXAMPLE:443/Team" } },
+  });
 });
 
 test("recognized native rows retain their occurrence IDs and require the Checkmarx provider", async () => {
