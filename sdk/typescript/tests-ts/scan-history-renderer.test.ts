@@ -280,6 +280,7 @@ describe("scan history renderer", () => {
 
   test("shows truncated findings and saved configuration with distinct input digests", () => {
     const output = show({
+      lifecycle: { finishedAt: "2026-01-01T11:00:00Z" },
       updatedAt: "2026-01-01T12:00:00Z",
       parentScanId: "87654321-abcd",
       progress: {
@@ -323,6 +324,7 @@ describe("scan history renderer", () => {
       },
     });
     for (const text of [
+      "FINISHED  2026-01-01T11:00:00Z",
       "UPDATED  2026-01-01T12:00:00Z",
       "PARENT SCAN  87654321\n",
       "FINDINGS  1 of 75",
