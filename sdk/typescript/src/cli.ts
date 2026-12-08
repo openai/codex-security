@@ -13249,12 +13249,11 @@ async function executeScan(
       data: {
         dryRun: true,
         ...effectivePreflight,
-        ...(arguments_.defaultPreview && effectivePreflight.mode === "standard"
-          ? {
-              checkpointNote:
-                "Standard scans can save the first incomplete draft with a usable threat model and zero validated findings.",
-            }
-          : {}),
+        ...(arguments_.defaultPreview &&
+          effectivePreflight.mode === "standard" && {
+            checkpointNote:
+              "Standard scans can save the first incomplete draft with a usable threat model and zero validated findings.",
+          }),
         ...(effectivePreflight.maxCostUsd === undefined
           ? {}
           : {
