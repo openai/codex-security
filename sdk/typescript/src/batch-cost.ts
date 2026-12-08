@@ -28,6 +28,8 @@ export function batchScanBudget(
   };
 }
 
+export class ReservationDeniedError extends ConfigurationError {}
+
 /** Reserve before dispatch, including in-flight attempts. Charge observed overruns to the remaining pool. */
 export class BatchCostPool {
   static readonly exhaustedMessage =
@@ -47,7 +49,7 @@ export class BatchCostPool {
   reserve(share = this.share) {
     const maxCostUsd = Math.min(share, this.#remaining);
     if (maxCostUsd <= 0)
-      throw new ConfigurationError(BatchCostPool.exhaustedMessage);
+      throw new ReservationDeniedError(BatchCostPool.exhaustedMessage);
     this.#remaining -= maxCostUsd;
     let charged = maxCostUsd;
     return {

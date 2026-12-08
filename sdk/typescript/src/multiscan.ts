@@ -25,7 +25,11 @@ import type { CodexSecurity, ScanOptions } from "./api.js";
 import type { CodexSecurityConfig, JsonObject } from "./config.js";
 import { ContractSchemaError, loadContract, readScanFile } from "./contract.js";
 import type { ScanCost, ScanUsageMeasurement } from "./cost.js";
-import { BatchCostPool, batchScanBudget } from "./batch-cost.js";
+import {
+  BatchCostPool,
+  batchScanBudget,
+  ReservationDeniedError,
+} from "./batch-cost.js";
 import { deepScanOptions } from "./deep-config.js";
 import { readThreatModelPath } from "./artifact-export.js";
 import {
@@ -91,6 +95,7 @@ interface MultiscanReceipt extends MultiscanTask {
   policyFailed?: boolean;
   knowledgeBaseFailure?: true;
   checkoutOccupied?: true;
+  reservationDenied?: true;
   cleanupPending?: "checkout" | "recovery-checkout";
 }
 
@@ -508,7 +513,14 @@ async function runCampaign(
       const history = receipts.get(task.id.toLowerCase());
       let operationId = history?.scan?.operationId;
       let maxAttempt = history?.maxAttempt ?? 0;
-      let attempt = history?.scan?.attempt ?? 1;
+      const nextAttempt = () => {
+        if (maxAttempt === Number.MAX_SAFE_INTEGER)
+          throw new AttemptNumberExhaustedError(
+            `No more attempt numbers are available for ${task.id}. Start a separate campaign in a new --output-dir.`,
+          );
+        return ++maxAttempt;
+      };
+      let recoveryAttempt = history?.scan?.attempt ?? 1;
       const artifactRoot = join(output, "artifacts", task.id);
       if (options.recoverScan !== undefined) {
         await ensureOutputDirectory(artifactRoot);
@@ -516,10 +528,11 @@ async function runCampaign(
           const match = /^attempt-([1-9][0-9]*)$/u.exec(name);
           if (match && Number.isSafeInteger(Number(match[1]))) {
             maxAttempt = Math.max(maxAttempt, Number(match[1]));
-            attempt = Math.max(attempt, Number(match[1]));
+            recoveryAttempt = Math.max(recoveryAttempt, Number(match[1]));
           }
         }
       }
+      let attempt = recoveryAttempt;
       for (let retry = 0; retry < options.maxAttempts; retry += 1) {
         options.signal?.throwIfAborted();
         let scanDir = join(artifactRoot, `attempt-${attempt}`);
@@ -532,6 +545,7 @@ async function runCampaign(
         let attemptPolicyFailed: boolean | undefined;
         let cost: Readonly<ScanCost> | null = null;
         let measurement: Readonly<ScanUsageMeasurement> | null = null;
+        let reservationDenied: true | undefined;
         let reservation: ReturnType<BatchCostPool["reserve"]> | undefined;
         let savedUsage: JsonObject | undefined;
         const observers: Pick<ScanOptions, "onMeasurement" | "onTelemetry"> = {
@@ -551,13 +565,7 @@ async function runCampaign(
             ? batchScanBudget(pool && budget.maxCostUsd, saved)
             : budget;
           reservation = pool?.reserve(requested.maxCostUsd);
-          if (!saved) {
-            if (maxAttempt === Number.MAX_SAFE_INTEGER)
-              throw new AttemptNumberExhaustedError(
-                `No more attempt numbers are available for ${task.id}. Start a separate campaign in a new --output-dir.`,
-              );
-            attempt = ++maxAttempt;
-          }
+          if (!saved) attempt = nextAttempt();
           const maxCostUsd = reservation?.maxCostUsd ?? requested.maxCostUsd;
           notifyProgress(options, {
             repository: task.id,
@@ -726,6 +734,7 @@ async function runCampaign(
           // Recovery retains its resumable attempt and checkout; SDK telemetry records cancellation.
           if (options.signal?.aborted && options.recoverScan !== undefined)
             options.signal.throwIfAborted();
+          if (error instanceof ReservationDeniedError) reservationDenied = true;
           if (error instanceof ScanCostLimitExceededError) {
             cost = error.cost;
             reservation?.record(cost);
@@ -775,6 +784,7 @@ async function runCampaign(
               : {}),
           ...(knowledgeBaseFailure ? { knowledgeBaseFailure: true } : {}),
           ...(checkoutOccupied ? { checkoutOccupied: true } : {}),
+          reservationDenied,
           ...(runWarnings.length === 0 ? {} : { warnings: runWarnings }),
           policyFailed: attemptPolicyFailed,
         };
@@ -803,7 +813,7 @@ async function runCampaign(
         }
         if (
           exhaustedBudget ||
-          failure === BatchCostPool.exhaustedMessage ||
+          reservationDenied ||
           attemptedResume ||
           requiresRecovery ||
           checkoutOccupied
@@ -1226,37 +1236,47 @@ async function readReceipts(
   const receipts = new Map<string, MultiscanHistory>();
   for (const [index, line] of lines.entries()) {
     if (!line) continue;
+    let saved;
+    let id: string;
+    let previous: MultiscanHistory | undefined;
+    let preScan: boolean;
     try {
-      const saved = JSON.parse(line);
+      saved = JSON.parse(line);
       if (typeof saved?.id !== "string")
         throw new Error("Expected a receipt with a string id");
-      const id = saved.id.toLowerCase();
+      id = saved.id.toLowerCase();
       if (!campaignIds.has(id))
-        throw new Error("Receipt task id is absent from the campaign manifest");
-      const previous = receipts.get(id);
-      const denied =
-        saved.status === "failed" &&
-        saved.error === BatchCostPool.exhaustedMessage;
-      // After a pre-scan failure, older recovery wrote zero when the pool denied the first scan.
-      if (denied && saved.attempt === 0 && previous && !previous.scan) continue;
-      if (!Number.isSafeInteger(saved.attempt) || saved.attempt < 1)
-        throw new Error("Expected a positive integer receipt attempt");
+        throw new Error(
+          "Receipt task id is absent from the requested inventory. If the campaign manifest does not match this inventory, retry with the original inventory",
+        );
+      previous = receipts.get(id);
       if (saved.status === "completed_with_incomplete_coverage")
         saved.status = "completed";
-      const receipt = saved as MultiscanReceipt;
-      receipts.set(id, {
-        maxAttempt: Math.max(previous?.maxAttempt ?? 0, receipt.attempt),
-        scan:
-          receipt.knowledgeBaseFailure || receipt.checkoutOccupied || denied
-            ? previous?.scan
-            : receipt,
-      });
+      // Older budget denials lacked a marker and could record attempt zero.
+      preScan =
+        saved.status === "failed" &&
+        (saved.knowledgeBaseFailure ||
+          saved.checkoutOccupied ||
+          (saved.reservationDenied ??
+            saved.error === BatchCostPool.exhaustedMessage));
+      const preflight =
+        saved.attempt === 0 && preScan && previous && !previous.scan;
+      if (
+        !preflight &&
+        (!Number.isSafeInteger(saved.attempt) || saved.attempt < 1)
+      )
+        throw new Error("Expected a positive integer receipt attempt");
     } catch (cause) {
       throw new Error(
         `${path}:${index + 1}: ${errorMessage(cause)}. Restore a complete ledger backup that includes every committed attempt, or start a separate campaign in a new --output-dir.`,
         { cause },
       );
     }
+    if (saved.attempt === 0) continue;
+    receipts.set(id, {
+      maxAttempt: Math.max(previous?.maxAttempt ?? 0, saved.attempt),
+      scan: preScan ? previous?.scan : saved,
+    });
   }
   if (contents.at(-1) !== 10) {
     const partial = contents.subarray(end);

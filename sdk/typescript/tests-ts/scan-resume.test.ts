@@ -1204,12 +1204,12 @@ test("bulk recovery registers a completed scan after exhausting the budget", asy
     return (await readJsonLines(ledger)).at(-1);
   };
   const denied = await run();
-  expect(denied.attempt).toBe(1);
-  expect(denied.error).toContain("invocation cost limit is exhausted");
+  expect(denied).toMatchObject({ attempt: 1, reservationDenied: true });
   // Earlier recovery wrote zero after a checkout collision. Ordinary retries advanced to two.
   for (const attempt of [0, 2])
     await appendRecord(ledger, {
       ...denied,
+      reservationDenied: undefined,
       attempt,
       outputDir: join(dirname(f.scanDir), `attempt-${attempt}`),
     });
