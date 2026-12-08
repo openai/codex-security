@@ -54,7 +54,7 @@ test("Markdown renders saved identifiers literally and keeps links and code span
     "__proto__ _only_ src/www.app.__init__.py www.module.__proto__()";
   const url = "https://example.org/_next_/guide";
   const www = "www.example.org./__main__.py";
-  const email = "team.__role@example.org";
+  const email = "www._role@example.org";
   const reason = `${names} merge_deep \`__len__\` ${url} ${www} ${email}`;
   const model = prepareDependencyReport(
     repositoryReport(report([], [unresolved(1, { reason })])),
