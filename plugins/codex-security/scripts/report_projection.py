@@ -364,6 +364,10 @@ def _root_cause_code_evidence(
     ]
 
 
+def is_line_number(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
 def _code_evidence_location(item: dict[str, Any]) -> str:
     location = item.get("location")
     if isinstance(location, str):
@@ -376,9 +380,9 @@ def _code_evidence_location(item: dict[str, Any]) -> str:
     if not isinstance(path, str) or not path:
         return ""
     path = _path_label(path)
-    if not isinstance(start, int) or isinstance(start, bool) or start < 1:
+    if not is_line_number(start):
         return path
-    if not isinstance(end, int) or isinstance(end, bool) or end <= start:
+    if not is_line_number(end) or end <= start:
         return f"{path}:{start}"
     return f"{path}:{start}-{end}"
 

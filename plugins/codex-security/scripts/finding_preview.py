@@ -15,6 +15,7 @@ from report_projection import (
     CODE_EVIDENCE_KEYS,
     code_evidence_catalogs,
     code_evidence_rows,
+    is_line_number,
     merged_root_cause,
 )
 from workbench_constants import (
@@ -246,7 +247,7 @@ def merged_bounded_code_evidence(value: dict[str, Any]) -> tuple[str | None, Any
             line = evidence.get(field)
             if field == "endLine" and line is None:
                 continue
-            if not isinstance(line, int) or isinstance(line, bool) or line < 1:
+            if not is_line_number(line):
                 evidence.pop(field, None)
         evidence["code"] = bounded_json_text(
             evidence["code"],
