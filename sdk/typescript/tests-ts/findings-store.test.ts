@@ -224,7 +224,8 @@ test("migrates existing complete scan findings and invalidates stale embeddings 
   expect((await store.list({ limit: 50, offset: 0 })).findings).toEqual([
     original,
   ]);
-  using db = new Database(databaseFile(environment), { readonly: true });
+  // macOS SQLite needs a writable handle to open the migrated WAL database.
+  using db = new Database(databaseFile(environment));
   const repositories = db.query(
     "SELECT repository_id, finding_id FROM finding_repositories ORDER BY finding_id",
   );
