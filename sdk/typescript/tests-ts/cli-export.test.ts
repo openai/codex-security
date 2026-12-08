@@ -581,7 +581,7 @@ sys.stdout.buffer.write(b"B")
         highWaterMark,
         write(chunk, _encoding, cb) {
           received += chunk.toString();
-          if (outcome === "failure") setImmediate(() => cb(error));
+          if (outcome === "failure") queueMicrotask(() => cb(error));
           else if (received === "A") {
             writeFile(pidFile + ".received", "").then(() => cb(), cb);
           } else cb();
