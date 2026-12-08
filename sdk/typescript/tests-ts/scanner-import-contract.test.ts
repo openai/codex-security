@@ -151,8 +151,8 @@ test.each(sarifCases)(
   async (provider, fixture) => {
     const report = fixture();
     const first = report.runs[0]!;
-    const { results: _results, ...empty } = first;
-    const explicitEmpty = { ...empty, results: [] };
+    const { results: _results, ...missing } = first;
+    const empty = { ...first, results: [] };
     await using root = await scopedTemporaryDirectory(
       "scanner-import-contract-",
     );
@@ -166,32 +166,23 @@ test.each(sarifCases)(
       return readExternalFindings(path, options, "local");
     };
     expect((await read([])).findings).toMatchObject(emptySelection);
-    await expect(read(null)).rejects.toThrow("must be an array");
-    for (const invalid of [empty, { ...empty, results: null }]) {
-      await expect(read([invalid])).rejects.toThrow("results must be an array");
-      for (const runs of [
-        [invalid, first],
-        [first, invalid],
-      ])
-        await expect(read(runs)).rejects.toThrow("results must be an array");
-    }
-    expect((await read([explicitEmpty])).findings).toMatchObject(
-      emptySelection,
+    expect((await read([empty])).findings).toMatchObject(emptySelection);
+    expect((await read([empty, first, empty])).findings).toEqual(
+      (await read([first])).findings,
     );
+    await expect(read(null)).rejects.toThrow("must be an array");
     for (const runs of [
-      [explicitEmpty, first],
-      [first, explicitEmpty],
+      [missing],
+      [first, missing],
+      [missing, first],
+      [{ ...first, results: null }],
     ])
-      expect((await read(runs)).findings).toMatchObject({
-        read: first.results.length,
-        findings: [expect.anything()],
-        excluded: [],
-      });
+      await expect(read(runs)).rejects.toThrow("results must be an array");
     await expect(
       read([
         first,
         {
-          ...empty,
+          ...missing,
           invocations: [
             {
               executionSuccessful: false,
@@ -203,12 +194,11 @@ test.each(sarifCases)(
     ).rejects.toThrow("out of memory");
     const here = { repositoryUri: repositoryUrl };
     await expect(
-      read([{ ...explicitEmpty, versionControlProvenance: here }]),
+      read([{ ...empty, versionControlProvenance: here }]),
     ).rejects.toThrow("version control provenance must be an array");
     const url = "https://github.com/example/other";
     const foreign = {
       ...empty,
-      results: [],
       versionControlProvenance: [{ repositoryUri: url }],
     };
     for (const runs of [

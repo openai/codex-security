@@ -2057,9 +2057,9 @@ checkout and create no workbench database. Explicit scanner errors
 and selections containing only excluded records fail; JSON output retains their
 diagnostics and exclusion reasons. Existing findings stay open.
 
-For automation, check the scanner's exit status as well as the import's. SARIF
-can contain no runs or omit results in a rules-only export. `empty` describes
-the selected report, not whether a scan completed successfully.
+For automation, check the scanner's exit status as well as the import's.
+SARIF imports require a `results` array in every run. A run with no findings has
+`"results": []`. A report with `"runs": []` also returns `empty`.
 
 For a partial or interrupted import, check `excluded` and any `error` before
 retrying. Some records may already have reached Cloud.

@@ -529,7 +529,7 @@ export function readSarifResults(
       selectRun: sarifRunContextSelector(runContext),
     };
     const label = snyk ? "SARIF" : producer;
-    // Unlike most SARIF arrays, an absent results property defaults to null.
+    // SARIF §3.14.23 requires a results array once analysis begins.
     return array(run["results"], `${label} results`).map((result) => ({
       result,
       context,
