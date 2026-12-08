@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { expect, mock, test } from "bun:test";
 import { parse } from "smol-toml";
 import type { ScanOptions, ScanAuthentication } from "../src/api.js";
+import { isBedrockProvider } from "../src/config.js";
 import { preparedRuntime } from "./support/api-events.js";
 import { observeDeepRoute, prepareScanCaller } from "./support/scan-launch.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -47,6 +48,7 @@ const routes: ["parent" | "direct", Credentials, ScanAuthentication][] = [
   ["direct", { stored: "apikey" }, storedKey],
   ["direct", { stored: "api_key" }, storedKey],
   ["direct", { provider: bedrock, stored: "chatgpt" }, aws],
+  ["direct", { provider: "amazon-bedrock-runtime" }, aws],
   ["direct", { provider: bedrock, command: true }, command],
   [
     "direct",
@@ -100,7 +102,9 @@ test.each(routes)(
         }
       : model;
     const onAuthentication = mock();
-    const cyberAccessProgram = "daybreak_blue";
+    const cyberAccessProgram = isBedrockProvider(provider)
+      ? undefined
+      : "daybreak_blue";
     const invocation = await observeDeepRoute(
       caller,
       { codexOverrides: overrides },
@@ -134,10 +138,11 @@ test.each(routes)(
       expect(invocation.prompt).toContain("start_codex_security_deep_scan");
       expect(invocation.turn?.cyberAccessProgram).toBe(cyberAccessProgram);
     } else expect(invocation.repository).toBe(caller.repo);
-    expect(parse(await readFile(configPath, "utf8"))).toMatchObject({
-      codex_security: { cyber_access_program: cyberAccessProgram },
-      features: worker.features,
-    });
+    const runtime = parse(await readFile(configPath, "utf8"));
+    expect(runtime["codex_security"]).toEqual(
+      cyberAccessProgram && { cyber_access_program: cyberAccessProgram },
+    );
+    expect(runtime["features"]).toMatchObject(worker.features);
     expect(parse(await readFile(deepScanConfigPath, "utf8"))).toMatchObject({
       worker_runtime: worker,
     });
