@@ -211,13 +211,26 @@ def _generated_budget_candidate_surface(item: dict[str, Any]) -> bool:
     )
 
 
+def _budget_reason(summary, evidence):
+    return f"Validation was deferred because the scan reached its cost limit: {summary}. Evidence: {evidence}"
+
+
+def _rows_by_candidate(rows):
+    grouped = {}
+    for row in rows:
+        if isinstance(row, dict) and (key := coverage_candidate_key(row)) is not None:
+            grouped.setdefault(key, []).append(row)
+    return grouped
+
+
+def _candidate_baseline(candidate):
+    return {k: v for k, v in candidate.items() if k not in {"validation", "attack_path"}}
+
+
 def _budget_candidate_deferred(candidate: dict[str, Any], surface_ids: list[str]) -> dict[str, Any]:
     return {
         "candidate": candidate,
-        "reason": (
-            "Validation was deferred because the scan reached its cost limit: "
-            f"{candidate['summary']}. Evidence: {candidate['evidence']}"
-        ),
+        "reason": _budget_reason(candidate["summary"], candidate["evidence"]),
         "paths": list(dict.fromkeys(location["path"] for location in candidate["locations"])),
         "surfaceIds": surface_ids,
     }
@@ -253,6 +266,7 @@ def preserve_budget_candidates(
     candidates_by_surface_id = {
         f"candidate-{candidate['candidate_id']}": candidate for candidate in candidates
     }
+    deferred_by_candidate = _rows_by_candidate(coverage["deferred"])
     legacy_generated = set()
     for surface in coverage["surfaces"]:
         if not isinstance(surface, dict):
@@ -272,15 +286,10 @@ def preserve_budget_candidates(
                     and surface.get("notes") == candidate["evidence"]
                 )
                 or any(
-                    isinstance(row, dict)
-                    and coverage_candidate_key(row) == (None, candidate["candidate_id"])
-                    and row.get("surfaceIds") == [surface_id]
+                    row.get("surfaceIds") == [surface_id]
                     and row.get("reason")
-                    == (
-                        "Validation was deferred because the scan reached its cost limit: "
-                        f"{surface.get('label')}. Evidence: {surface.get('notes')}"
-                    )
-                    for row in coverage["deferred"]
+                    == _budget_reason(surface.get("label"), surface.get("notes"))
+                    for row in deferred_by_candidate.get((None, candidate["candidate_id"]), ())
                 )
             )
             and surface.get("disposition") in ("needs_follow_up", "rejected", "not_applicable")
@@ -340,30 +349,19 @@ def preserve_budget_candidates(
         elif item.get("receiptReopenedDecision") == phase:
             receipt_reopened.add(key)
 
+    reopened = receipt_reopened | pending_decisions
     dispositions = {
-        (None, candidate["candidate_id"]): (
+        key: (
             "reported"
-            if (None, candidate["candidate_id"]) in findings_by_candidate
-            else terminal_decisions.get((None, candidate["candidate_id"]))
-            or (
-                diff_candidate_disposition(candidate)
-                if (None, candidate["candidate_id"]) not in receipt_reopened | pending_decisions
-                else None
-            )
+            if key in findings_by_candidate
+            else terminal_decisions.get(key)
+            or (diff_candidate_disposition(candidate) if key not in reopened else None)
             or "needs_follow_up"
         )
-        for candidate in candidates
+        for key, candidate in candidates_by_key.items()
     }
-    deferred_by_candidate = {}
-    surfaces_by_candidate = {}
+    surfaces_by_candidate = _rows_by_candidate(coverage["surfaces"])
     surfaces_by_id = index_surfaces(coverage["surfaces"])
-    for field, index in (
-        ("deferred", deferred_by_candidate),
-        ("surfaces", surfaces_by_candidate),
-    ):
-        for item in coverage[field]:
-            if isinstance(item, dict) and (key := coverage_candidate_key(item)) is not None:
-                index.setdefault(key, []).append(item)
     coverage["deferred"] = [
         item
         for item in coverage["deferred"]
@@ -416,11 +414,7 @@ def preserve_budget_candidates(
             for item in deferred
             if item.get("candidate") is None
             and item.get("surfaceIds") == [surface.get("id")]
-            and item.get("reason")
-            == (
-                "Validation was deferred because the scan reached its cost limit: "
-                f"{surface.get('label')}. Evidence: {surface.get('notes')}"
-            )
+            and item.get("reason") == _budget_reason(surface.get("label"), surface.get("notes"))
             and isinstance(item.get("paths"), list)
             and all(isinstance(path, str) for path in item["paths"])
         }
@@ -438,14 +432,7 @@ def preserve_budget_candidates(
                 label=candidate["summary"],
                 disposition=disposition,
                 notes=candidate["evidence"],
-                candidate={
-                    **{
-                        k: v
-                        for k, v in (surface.get("candidate") or {}).items()
-                        if k not in {"validation", "attack_path"}
-                    },
-                    **candidate,
-                },
+                candidate={**_candidate_baseline(surface.get("candidate") or {}), **candidate},
             )
             if isinstance(previous, dict):
                 archive_candidate_payloads(surface, [{"candidate": previous}])
@@ -462,14 +449,7 @@ def preserve_budget_candidates(
                         continue
                     generated = _budget_candidate_deferred(previous, saved_ids)
                     if all(item.get(field) == value for field, value in generated.items()):
-                        refreshed = {
-                            **{
-                                field: value
-                                for field, value in previous.items()
-                                if field not in {"validation", "attack_path"}
-                            },
-                            **candidate,
-                        }
+                        refreshed = {**_candidate_baseline(previous), **candidate}
                         item.update(_budget_candidate_deferred(refreshed, saved_ids))
                 elif id(item) in legacy_deferred:
                     refreshed = _budget_candidate_deferred(candidate, item["surfaceIds"])
@@ -525,9 +505,7 @@ def preserve_budget_candidates(
         for item in [*deferred, *surfaces]:
             previous = item.get("candidate")
             if isinstance(previous, dict):
-                retained_candidate.update(
-                    {k: v for k, v in previous.items() if k not in {"validation", "attack_path"}}
-                )
+                retained_candidate.update(_candidate_baseline(previous))
         for surface in surfaces:
             if disposition == "reported" or surface.get("disposition") not in (
                 "rejected",
