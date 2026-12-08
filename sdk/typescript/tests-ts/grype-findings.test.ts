@@ -11,7 +11,7 @@ import { localOnlyPreview } from "./support/local-only-import.js";
 const first = example.matches[0]!;
 const source = { provider: "grype", sourceKey: "example/main" } as const;
 const remote = "https://github.com/example/project.git";
-const checkout = () => localReportFixture("grype.json", source, { remote });
+
 const report = (...matches: unknown[]) => ({ ...example, matches });
 function project(fields: object) {
   const artifact = { ...first.artifact, ...fields };
@@ -20,19 +20,24 @@ function project(fields: object) {
 }
 
 test("imports every installation of one vulnerable package, updates it in place and keeps it local", async () => {
-  await using fixture = await checkout();
+  await using fixture = await localReportFixture("grype.json", source, {
+    remote,
+  });
   const bundled = { ...first, artifact: { ...first.artifact, id: "bundled" } };
   const upgraded = structuredClone(first);
   upgraded.artifact.version = "2.0.0";
   upgraded.artifact.purl = "pkg:npm/%40example/parser@2.0.0";
   upgraded.vulnerability.severity = "Critical";
-  upgraded.vulnerability.fix.versions = ["2.0.1"];
+  upgraded.vulnerability.fix!.versions = ["2.0.1"];
   await fixture.writeJson(report(first, bundled, upgraded));
   const preview = await localOnlyPreview(fixture, source);
   expect(preview.report?.["native_match_count"]).toBe(3);
   expect(preview.findings[0]?.evidence).toMatchObject({
     severity: "critical",
-    advisory_ids: [first.vulnerability.id, first.relatedVulnerabilities[0]!.id],
+    advisory_ids: [
+      first.vulnerability.id,
+      first.relatedVulnerabilities![0]!.id,
+    ],
     packages: [
       {
         name: "@example/parser",
@@ -49,17 +54,13 @@ test("imports every installation of one vulnerable package, updates it in place 
   const saved = await createAndReplayFinding(fixture, preview);
   await fixture.writeJson(report(first));
   await updateStoredFinding(fixture, saved);
-});
 
-test("normalized SDK imports check declared repositories even though native Grype reports lack a Git URL", async () => {
-  await using fixture = await checkout();
-  await fixture.writeJson(example);
+  // Only the normalized SDK path accepts a declared Git URL.
   await expect(
     fixture.prepare({ sourceRepositoryUrl: remote }),
   ).rejects.toThrow(/source repository/i);
-  const input = normalizeGrypeFindings(example);
   const prepare = (sourceRepositoryUrl: string) =>
-    fixture.prepareNormalized(input, { sourceRepositoryUrl });
+    fixture.prepareNormalized(preview, { sourceRepositoryUrl });
   expect((await prepare(remote)).matchesRepositoryRemote).toBe(true);
   await expect(prepare("https://github.com/example/other.git")).rejects.toThrow(
     /does not match/,
@@ -96,10 +97,24 @@ test("directory locations resolve relative to the scan root and identify the loc
 test("image packages retain their native paths and store the full image metadata once", () => {
   const target = { imageID: "example", manifest: "m", config: "c", layers: [] };
   const source = { type: "image", target };
-  const result = normalizeGrypeFindings({ ...report(first), source });
+  const url = "https://example.org/vuln";
+  const vulnerability = {
+    id: "CVE-1",
+    severity: "Negligible",
+    dataSource: "nvd:cpe",
+    urls: [url],
+  };
+  const result = normalizeGrypeFindings({
+    ...report({ ...first, vulnerability }),
+    source,
+  });
   expect(result.report?.["source"]).toEqual(source);
   const evidence = result.findings[0]!.evidence;
-  expect(evidence.locations).toEqual([]);
+  expect(evidence).toMatchObject({
+    locations: [],
+    severity: "informational",
+    url,
+  });
   expect(evidence.source_data?.["source"]).toEqual({
     type: "image",
     target: { imageID: "example" },
@@ -152,19 +167,4 @@ test("nested Java members keep their identity across Syft path formats and point
     jar({ path, fullPath }, "", "pkg:maven/org.other/parser@1"),
   ])
     expect(other.source_finding_id).not.toBe(modern.source_finding_id);
-});
-
-test("a negligible advisory links to its first web reference", () => {
-  const url = first.vulnerability.dataSource;
-  const vulnerability = {
-    id: first.vulnerability.id,
-    severity: "Negligible",
-    dataSource: "nvd:cpe",
-    urls: [url],
-  };
-  const result = normalizeGrypeFindings(report({ ...first, vulnerability }));
-  expect(result.findings[0]!.evidence).toMatchObject({
-    url,
-    severity: "informational",
-  });
 });

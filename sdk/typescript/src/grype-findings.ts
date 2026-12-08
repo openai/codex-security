@@ -3,12 +3,12 @@ import { errorMessage } from "./errors.js";
 import type { ExternalFindings } from "./external-findings.js";
 import { validateExternalEvidence } from "./external-import-contract.js";
 import type { ExternalFindingEvidence } from "./external-import-models.js";
+import { parsePackageUrl } from "./blackduck-findings.js";
+import { manifestPath } from "./inspector-findings.js";
 import { asRecord, canonicalJson } from "./record.js";
 import { SCAN_SEVERITIES } from "./scan-settings.js";
 import {
   array,
-  manifestPath,
-  parsePackageUrl,
   record,
   repositoryFilePath,
   requiredText,
@@ -23,11 +23,7 @@ export const grypeReportFormat = "grype-scan/v1";
 
 type NativeRecord = Record<string, unknown>;
 
-function parseMatch(
-  value: unknown,
-  directory: boolean,
-  sourceData: NativeRecord,
-) {
+function parseMatch(value: unknown, sourceData: NativeRecord) {
   const match = record(value, "Grype match");
   const vulnerability = record(match["vulnerability"], "Grype vulnerability");
   const artifact = record(match["artifact"], "Grype artifact");
@@ -46,37 +42,31 @@ function parseMatch(
     (coordinate ? "maven" : null) ??
     text(artifact["language"]) ??
     text(artifact["type"]);
+  const directory = asRecord(sourceData["source"])?.["type"] === "directory";
   const { paths, coordinates } = locations(artifact, directory, coordinate);
   const architecture =
     text(artifact["architecture"]) ??
     URL.parse(purl ?? "")?.searchParams.get("arch") ??
     text(metadata?.["architecture"]);
-  const id = stableId("grype", [
-    ecosystem,
-    advisory,
-    name,
-    coordinates,
-    ...(architecture ? [architecture] : []),
-  ]);
+  const identity = [ecosystem, advisory, name, coordinates];
+  if (architecture) identity.push(architecture);
   const manifests = paths.filter(manifestPath);
   const related = array(
     match["relatedVulnerabilities"] ?? [],
     "Grype relatedVulnerabilities",
   ).map((value) => record(value, "Grype related vulnerability")["id"]);
   const severity = text(vulnerability["severity"])?.toLowerCase();
-  const urls = [
-    text(vulnerability["dataSource"]),
-    ...strings(vulnerability["urls"]),
-  ];
+  const urls = strings(vulnerability["urls"]);
+  urls.unshift(text(vulnerability["dataSource"]) ?? "");
   return {
-    id,
+    id: stableId("grype", identity),
     evidence: {
       title: `${advisory} in ${name}`,
       severity: scannerSeverity(
         severity === "negligible" ? "informational" : severity,
       ),
       description: text(vulnerability["description"]),
-      url: urls.find((url) => url && /^https?:\/\//iu.test(url)) ?? null,
+      url: urls.find((url) => /^https?:\/\//iu.test(url)) ?? null,
       locations: paths.map((path) => ({ path, line: null })),
       advisory_ids: [...new Set([advisory, ...strings(related)])],
       packages: [
@@ -200,7 +190,6 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
     ...(version && { grype_version: version }),
   };
   const source = asRecord(document["source"]);
-  const directory = source?.["type"] === "directory";
   // Grype embeds whole image manifests, configs and layer lists in the target.
   // Keep those once in the report and copy only source identifiers to each finding.
   const target = asRecord(source?.["target"]);
@@ -213,7 +202,7 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
   for (const [index, match] of matches.entries()) {
     let id: string | null = null;
     try {
-      const row = parseMatch(match, directory, sourceData);
+      const row = parseMatch(match, sourceData);
       id = row.id;
       validateExternalEvidence(row.evidence, "local");
       const group = groups.get(id);
