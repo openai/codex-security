@@ -40,10 +40,12 @@ test('eligible SARIF survives a severity failure while the scan job remains fail
   assert.equal(transfer.id, 'sarif');
   assert.equal(scan.outputs['transfer-outcome'], '${{ steps.sarif.outcome }}');
   assert.equal(publish.if, "${{ !cancelled() && needs.scan.outputs.transfer-outcome == 'success' }}");
-  assert.equal(transfer.with.path, '${{ runner.temp }}/${{ env.SARIF_NAME }}');
-  assert.equal(transfer.with.archive, false);
-  assert.equal(transfer.with['retention-days'], 1);
-  assert.equal(transfer.with['if-no-files-found'], 'error');
+  assert.deepEqual(transfer.with, {
+    path: '${{ runner.temp }}/${{ env.SARIF_NAME }}',
+    archive: false,
+    'retention-days': 1,
+    'if-no-files-found': 'error',
+  });
 });
 
 test('a fresh publisher rejects revision mismatches and selects the exact artifact from this run', () => {
@@ -59,11 +61,12 @@ test('a fresh publisher rejects revision mismatches and selects the exact artifa
   assert.notEqual(run(verify.run, {...matching, ANALYSIS_REF:'refs/heads/other'}).status, 0);
   for (const artifact of ['', '123,456', 'other']) assert.notEqual(run(verify.run, {...matching, ARTIFACT_ID:artifact}).status, 0);
   const download = action(publish, 'actions/download-artifact');
-  assert.equal(download.with['artifact-ids'], '${{ needs.scan.outputs.artifact-id }}');
-  assert.equal(download.with['run-id'], undefined);
-  assert.equal(download.with['github-token'], undefined);
-  assert.equal(download.with['digest-mismatch'], 'error');
-  assert.equal(download.with['skip-decompress'], true);
+  assert.deepEqual(download.with, {
+    'artifact-ids': '${{ needs.scan.outputs.artifact-id }}',
+    path: '${{ runner.temp }}/codex-security-sarif',
+    'digest-mismatch': 'error',
+    'skip-decompress': true,
+  });
   const upload = action(publish, 'github/codeql-action/upload-sarif');
   assert.equal(upload.with.sha, '${{ github.sha }}');
   assert.equal(upload.with.ref, '${{ github.ref }}');
