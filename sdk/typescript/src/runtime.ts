@@ -1413,15 +1413,14 @@ export async function prepareScanArtifactRestorer(
   }
   try {
     // Recovery uses the SDK-owned writer, even if the scan selected a custom plugin.
-    helperPath = join(
-      await bundledPluginRoot(),
-      "scripts",
-      "finalize_scan_contract.py",
-    );
+    const root = await bundledPluginRoot();
+    helperPath = join(root, "scripts/finalize_scan_contract.py");
     // Preflight the Python writer before a follow-up can change sealed files.
     // Publishing a new artifact only needs to bind the destination directory.
     const helper =
-      purpose === "publish" ? await contractHelper().catch(() => null) : null;
+      purpose === "publish"
+        ? await contractHelper(root).catch(() => null)
+        : null;
     throwIfSignalAborted(options.signal);
     const prepared: unknown =
       helper?.scanRestorationIdentity(scanDirectory) ??
