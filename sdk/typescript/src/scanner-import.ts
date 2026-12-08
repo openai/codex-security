@@ -10,9 +10,8 @@ import { REPORTABLE_SEVERITIES, SCAN_SEVERITIES } from "./scan-settings.js";
 import { asRecord, isRecord } from "./record.js";
 
 export function record(value: unknown, label: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value))
-    throw new Error(`${label} must be an object.`);
-  return value as Record<string, unknown>;
+  if (!isRecord(value)) throw new Error(`${label} must be an object.`);
+  return value;
 }
 
 export function array(value: unknown, label: string): unknown[] {
@@ -311,18 +310,14 @@ export function parseJsonOrJsonl(contents: string): unknown {
     return JSON.parse(contents);
   } catch (documentError) {
     const records: unknown[] = [];
-    for (const [index, line] of contents.split(/\r?\n/u).entries()) {
+    for (const [index, line] of contents.split("\n").entries()) {
       if (!line.trim()) continue;
       try {
         records.push(JSON.parse(line));
       } catch (cause) {
         if (records.length === 0) throw documentError;
-        throw new SyntaxError(
-          `JSONL line ${index + 1}: ${errorMessage(cause)}`,
-          {
-            cause,
-          },
-        );
+        const message = `JSONL line ${index + 1}: ${errorMessage(cause)}`;
+        throw new CodexSecurityError(message, { cause });
       }
     }
     return records;

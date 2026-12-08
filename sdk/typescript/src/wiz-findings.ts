@@ -1,4 +1,4 @@
-import { CodexSecurityError } from "./errors.js";
+import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
   repositoryUrlKey,
   validateExternalEvidence,
@@ -334,54 +334,42 @@ function records(payload: unknown): FindingInput {
       "Wiz repository inventory has another page. Finish the selected inventory before publishing.",
     );
   if (Array.isArray(inventory?.["nodes"])) {
-    const entries = inventory["nodes"].flatMap((entry) => {
+    // Resolve all platform hints before comparing URLs. A later GITHUB row
+    // can make a case variant of an earlier URL equivalent.
+    const entries = [];
+    for (const entry of inventory["nodes"]) {
       const node = asRecord(entry);
       const repository = asRecord(node?.["repository"]);
       const id = text(repository?.["id"]);
       const url = text(repository?.["url"]);
-      return id && url
-        ? [
-            {
-              id,
-              name: text(repository?.["name"]),
-              url,
-              platform: text(node?.["platform"]),
-            },
-          ]
-        : [];
-    });
-    // Resolve provider hints before comparing URLs, so duplicate row order cannot
-    // discard a known platform or reject a case variant before its GITHUB hint.
-    for (const entry of entries) {
-      const previous = repositories.get(entry.id);
-      if (
-        previous?.platform &&
-        entry.platform &&
-        previous.platform !== entry.platform
-      )
+      if (!id || !url) continue;
+      entries.push({ id, url });
+      const name = text(repository?.["name"]);
+      const platform = text(node?.["platform"]);
+      const previous = repositories.get(id);
+      if (previous?.platform && platform && previous.platform !== platform)
         throw new Error(
-          `Repository inventory contains conflicting platforms for ${JSON.stringify(entry.id)}.`,
+          `Repository inventory contains conflicting platforms for ${JSON.stringify(id)}.`,
         );
-      repositories.set(entry.id, {
-        ...entry,
-        // Equivalent inventory aliases must produce the same evidence when the
-        // export reorders its rows. Keep a stable supplied URL and nonempty name.
-        url: previous && previous.url < entry.url ? previous.url : entry.url,
+      // Choose stable aliases regardless of export order.
+      repositories.set(id, {
+        id,
+        url: previous && previous.url < url ? previous.url : url,
         name:
-          previous?.name && (!entry.name || previous.name < entry.name)
+          previous?.name && (!name || previous.name < name)
             ? previous.name
-            : entry.name,
-        platform: entry.platform ?? previous?.platform ?? null,
+            : name,
+        platform: platform ?? previous?.platform ?? null,
       });
     }
-    for (const entry of entries) {
-      const resolved = repositories.get(entry.id)!;
+    for (const { id, url } of entries) {
+      const resolved = repositories.get(id)!;
       if (
-        inventoryRepositoryUrlKey(entry.url, resolved.platform) !==
+        inventoryRepositoryUrlKey(url, resolved.platform) !==
         inventoryRepositoryUrlKey(resolved.url, resolved.platform)
       )
         throw new Error(
-          `Repository inventory contains conflicting URLs for ${JSON.stringify(entry.id)}.`,
+          `Repository inventory contains conflicting URLs for ${JSON.stringify(id)}.`,
         );
     }
   }
@@ -415,11 +403,7 @@ function records(payload: unknown): FindingInput {
     throw new Error(
       `Wiz ${countedCollection}.totalCount reports findings, but the export contains no finding nodes.`,
     );
-  if (found)
-    return {
-      records: selected,
-      repositories,
-    };
+  if (found) return { records: selected, repositories };
   throw new Error(
     "Unsupported Wiz export. Supply repository vulnerability CSV, vulnerability finding objects, named sastFindings/secretInstances/iacFindings collections, or normalized JSONL. Other CSV reports need an explicit normalized JSONL mapping.",
   );
@@ -500,22 +484,20 @@ export async function readWizSelection(
 async function readFindingInput(path: string): Promise<FindingInput> {
   try {
     const contents = await readScannerText(path);
-    let payload: unknown;
     try {
-      payload = JSON.parse(contents);
-    } catch {
-      const csv = readWizCsv(contents);
-      if (csv)
-        return {
-          records: csv.map((value) => ({ value, kind: "sca_csv" })),
-          repositories: new Map(),
-        };
-      payload = parseJsonOrJsonl(contents);
+      return records(parseJsonOrJsonl(contents));
+    } catch (error) {
+      // Only probe CSV if even the first JSON record failed to parse.
+      const csv = error instanceof SyntaxError && readWizCsv(contents);
+      if (!csv) throw error;
+      return {
+        records: csv.map((value) => ({ value, kind: "sca_csv" })),
+        repositories: new Map(),
+      };
     }
-    return records(payload);
   } catch (cause) {
     throw new CodexSecurityError(
-      `Could not read vendor findings as UTF-8 JSON, JSONL, or Wiz CSV: ${cause instanceof Error ? cause.message : String(cause)}`,
+      `Could not read vendor findings as UTF-8 JSON, JSONL, or Wiz CSV: ${errorMessage(cause)}`,
       { cause },
     );
   }
@@ -636,7 +618,7 @@ function normalizeFindings(
           item.kind === "sca_csv"
             ? text(record?.["ID"])
             : (text(record?.["source_finding_id"]) ?? text(record?.["id"])),
-        reason: error instanceof Error ? error.message : String(error),
+        reason: errorMessage(error),
       });
     }
   }
