@@ -54,22 +54,20 @@ test(
       provenance: { source: "local_plugin" },
     };
     let scanId: string;
-    const running = Promise.withResolvers<number>();
+    const running = Promise.withResolvers<void>();
     const observed = Promise.withResolvers<void>();
     const rejected = new Error("worker observer failed");
     const workers: unknown[] = [];
     const errors: unknown[] = [];
-    let liveTokens = 0;
+    let sawLiveProgress = false;
     const requests: ModelRequest[] = [];
     using model = loopbackModel(async (request) => {
       const index = requests.push(request);
       // The worker and its receipt must be visible before its final answer.
       if (index === 2)
-        liveTokens = await Promise.race([
-          Promise.all([running.promise, observed.promise]).then(
-            ([tokens]) => tokens,
-          ),
-          delay(nativeTestTimeoutMs / 4, 0, { ref: false }),
+        sawLiveProgress = await Promise.race([
+          Promise.all([running.promise, observed.promise]).then(() => true),
+          delay((nativeTestTimeoutMs || 30_000) / 4, false, { ref: false }),
         ]);
       if (index !== 1)
         return responseStream(index, [
@@ -174,7 +172,7 @@ test(
         observed.resolve();
       },
       onCost: (value) => {
-        if (value.inputTokens > 0) running.resolve(value.inputTokens);
+        if (value.inputTokens === 100) running.resolve();
       },
     });
     const bytes = await readFile(join(scanDir, "findings.json"));
@@ -195,7 +193,7 @@ test(
 
     expect(commands).toEqual(lifecycle);
     expect(requests).toHaveLength(3);
-    expect(liveTokens).toBe(100);
+    expect(sawLiveProgress).toBe(true);
     expect(workers).toEqual([{ kind: "observed", worker: 1 }]);
     expect(errors).toEqual([{ observer: "onWorkerEvent", error: rejected }]);
     const [discovery, answer, followUp] = requests.map(

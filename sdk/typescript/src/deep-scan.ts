@@ -214,7 +214,15 @@ function parentRegistrations(
   const servers = { ...pluginServers, ...configured };
   const ownerConfig = servers[PLUGIN_NAME];
   if (!isRecord(ownerConfig) || ownerConfig["enabled"] === false) return;
-  return { configured, servers, ownerConfig };
+  // Only edit a native transport or an existing omission leaf in place.
+  // Adding an owner here would shadow the plugin's transport and policy.
+  const omitted = ownerConfig["omit_tools_from"];
+  const editable =
+    Object.hasOwn(configured, PLUGIN_NAME) &&
+    (Array.isArray(omitted) ||
+      typeof ownerConfig["command"] === "string" ||
+      typeof ownerConfig["url"] === "string");
+  return { configured, servers, omitted, editable };
 }
 
 async function inspectFilteredPeers(
@@ -223,16 +231,8 @@ async function inspectFilteredPeers(
   hasEmptyCatalog: (server: string) => Promise<boolean>,
 ): Promise<JsonObject> {
   const registrations = parentRegistrations(config, pluginServers);
-  if (!registrations) return config;
+  if (!registrations || registrations.editable) return config;
   const { configured, servers } = registrations;
-  const owner = configured[PLUGIN_NAME];
-  if (
-    isRecord(owner) &&
-    (owner["command"] ||
-      owner["url"] ||
-      Array.isArray(owner["omit_tools_from"]))
-  )
-    return config;
   const routing = { ...configured };
   for (const [name, settings] of Object.entries(servers)) {
     if (
@@ -279,17 +279,9 @@ export function deepScanParentToolOverrides(
   const overrides: string[] = [];
   const registrations = parentRegistrations(config, pluginServers);
   if (!registrations) return [];
-  const { configured, servers, ownerConfig } = registrations;
-  const omitted = ownerConfig["omit_tools_from"];
+  const { servers, omitted, editable } = registrations;
   if (Array.isArray(omitted) && omitted.includes("direct")) return [];
-  // A raw transport or an existing omission leaf can be updated in place.
-  // Adding a new registration would shadow a plugin's transport and policy.
-  if (
-    Object.hasOwn(configured, owner) &&
-    (Array.isArray(omitted) ||
-      typeof ownerConfig["command"] === "string" ||
-      typeof ownerConfig["url"] === "string")
-  ) {
+  if (editable) {
     if (omitted != null && !Array.isArray(omitted)) return [];
     const surfaces = omitted ?? [];
     if (surfaces.includes("code_mode") && surfaces.includes("deferred"))
