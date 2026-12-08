@@ -59,6 +59,9 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
   let success = false;
   let finalSummary: string | ((budget: number, cleanupFailed: boolean) => string) = '';
   let finalTitle = 'Scan could not complete.';
+  const log = (message: string): void => {
+    for (const line of safeLogLines(message)) core.info(line);
+  };
   for (const name of OUTPUT_NAMES) core.setOutput(name, '');
   core.setOutput('scan-status', 'failed');
   core.setOutput('policy-status', 'not-evaluated');
@@ -99,9 +102,6 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
       core.saveState('runtime-root', runtime.root);
       core.saveState('runtime-temp-root', tempRoot);
       const args = scanArguments(inputs, target, runtime.resultsDirectory);
-      const log = (message: string): void => {
-        for (const line of safeLogLines(message)) core.info(line);
-      };
       log(`Target commit: ${target.scannedSha}.${target.diffBase ? ` Diff: ${target.diffBase}..${target.diffHead}.` : ''}`);
       if (inputs.paths.length) log(`Paths: ${inputs.paths.join(', ')}.`);
       log(`Model: ${inputs.model || '(not specified)'}; estimated cost stop threshold: ${inputs.maxCost === undefined ? 'unset' : `$${inputs.maxCost}`}; findings failure threshold: ${inputs.failOnSeverity}.`);
@@ -181,7 +181,7 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
     }
   } catch (error) {
     const message = plain(error instanceof Error ? error.message : 'Unexpected action failure.');
-    finalSummary = budget => failureSummary(message, budget);
+    finalSummary = budget => failureSummary(message, budget, log);
     core.setOutput('sarif-upload-ready', 'false');
     core.error(message);
   } finally {

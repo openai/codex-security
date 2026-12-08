@@ -323,7 +323,7 @@ test('oversized setup failures keep a summary and the full diagnostic in logs', 
   assert.ok(Buffer.byteLength(result.summary) <= 1024 * 1024);
   assert.match(result.summary, /<pre>Setup failed: /);
   assert.match(result.summary, /<\/pre>.*full diagnostic/s);
-  assert.ok(result.logs.includes(message));
+  assert.ok(result.logs.split(/\r?\n/).includes(`[codex-security] ${message}`));
 });
 
 test('cleanup failure fails the job and appears in the summary and final error', async (t) => {

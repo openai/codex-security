@@ -24,12 +24,14 @@ export function resultTitle(result: ScanResults, inputs: Inputs): string {
 }
 export const STEP_SUMMARY_BYTES = 1024 * 1024;
 
-export function failureSummary(message: string, maxBytes: number): string {
+export function failureSummary(message: string, maxBytes: number, log: (message: string) => void): string {
   const pre = (text: string) => `<pre>${html(text, /[&<>@]/g)}</pre>`;
   if (message.length <= maxBytes) {
     const complete = pre(message);
     if (Buffer.byteLength(complete) <= maxBytes) return complete;
   }
+  // The runner truncates ::error:: messages before logging them.
+  log(message);
   return `${pre(plain(message, 4000))}\n\nSee the action logs for the full diagnostic.`;
 }
 

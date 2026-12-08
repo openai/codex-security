@@ -98174,12 +98174,13 @@ function resultTitle(result, inputs) {
   return "Scan completed. No findings meet the failure threshold.";
 }
 var STEP_SUMMARY_BYTES = 1024 * 1024;
-function failureSummary(message, maxBytes) {
+function failureSummary(message, maxBytes, log2) {
   const pre = (text) => `<pre>${html(text, /[&<>@]/g)}</pre>`;
   if (message.length <= maxBytes) {
     const complete = pre(message);
     if (Buffer.byteLength(complete) <= maxBytes) return complete;
   }
+  log2(message);
   return `${pre(plain(message, 4e3))}
 
 See the action logs for the full diagnostic.`;
@@ -98331,6 +98332,9 @@ async function runAction(actionRoot, overrides = {}) {
   let success = false;
   let finalSummary = "";
   let finalTitle = "Scan could not complete.";
+  const log2 = (message) => {
+    for (const line of safeLogLines(message)) info(line);
+  };
   for (const name of OUTPUT_NAMES) setOutput(name, "");
   setOutput("scan-status", "failed");
   setOutput("policy-status", "not-evaluated");
@@ -98370,9 +98374,6 @@ async function runAction(actionRoot, overrides = {}) {
       saveState("runtime-root", runtime.root);
       saveState("runtime-temp-root", tempRoot);
       const args = scanArguments(inputs, target, runtime.resultsDirectory);
-      const log2 = (message) => {
-        for (const line of safeLogLines(message)) info(line);
-      };
       log2(`Target commit: ${target.scannedSha}.${target.diffBase ? ` Diff: ${target.diffBase}..${target.diffHead}.` : ""}`);
       if (inputs.paths.length) log2(`Paths: ${inputs.paths.join(", ")}.`);
       log2(`Model: ${inputs.model || "(not specified)"}; estimated cost stop threshold: ${inputs.maxCost === void 0 ? "unset" : `$${inputs.maxCost}`}; findings failure threshold: ${inputs.failOnSeverity}.`);
@@ -98466,7 +98467,7 @@ async function runAction(actionRoot, overrides = {}) {
     }
   } catch (error2) {
     const message = plain(error2 instanceof Error ? error2.message : "Unexpected action failure.");
-    finalSummary = (budget) => failureSummary(message, budget);
+    finalSummary = (budget) => failureSummary(message, budget, log2);
     setOutput("sarif-upload-ready", "false");
     error(message);
   } finally {
