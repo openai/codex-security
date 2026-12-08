@@ -203,6 +203,22 @@ function isBundledExecutable(command: string): boolean {
 const bareNamespace = "codex_security";
 const prefixedNamespace = "mcp__codex_security";
 
+function* competingPeers(servers: Record<string, unknown>) {
+  for (const [name, settings] of Object.entries(servers)) {
+    if (
+      name === PLUGIN_NAME ||
+      !isRecord(settings) ||
+      settings["enabled"] === false
+    )
+      continue;
+    const normalized = normalizedServerName(name);
+    if (normalized !== bareNamespace && normalized !== prefixedNamespace)
+      continue;
+    const tools = settings["enabled_tools"];
+    if (!Array.isArray(tools) || tools.length) yield [name, settings] as const;
+  }
+}
+
 function parentRegistrations(
   config: JsonObject,
   pluginServers?: Record<string, unknown>,
@@ -222,7 +238,7 @@ function parentRegistrations(
     (Array.isArray(omitted) ||
       typeof ownerConfig["command"] === "string" ||
       typeof ownerConfig["url"] === "string");
-  return { configured, servers, omitted, editable };
+  return { configured, peers: competingPeers(servers), omitted, editable };
 }
 
 async function inspectFilteredPeers(
@@ -232,23 +248,14 @@ async function inspectFilteredPeers(
 ): Promise<JsonObject> {
   const registrations = parentRegistrations(config, pluginServers);
   if (!registrations || registrations.editable) return config;
-  const { configured, servers } = registrations;
+  const { configured, peers } = registrations;
   const routing = { ...configured };
-  for (const [name, settings] of Object.entries(servers)) {
-    if (
-      name === PLUGIN_NAME ||
-      !isRecord(settings) ||
-      settings["enabled"] === false ||
-      ![bareNamespace, prefixedNamespace].includes(normalizedServerName(name))
-    )
-      continue;
-    if (
-      ![settings["enabled_tools"], settings["disabled_tools"]].some(
-        (tools) => Array.isArray(tools) && tools.length > 0,
-      )
-    )
-      continue;
-    if (await hasEmptyCatalog(name)) {
+  for (const [name, settings] of peers) {
+    const filtered = [
+      settings["enabled_tools"],
+      settings["disabled_tools"],
+    ].some((tools) => Array.isArray(tools) && tools.length > 0);
+    if (filtered && (await hasEmptyCatalog(name))) {
       // This view is used only to select a namespace. Never change the peer's config.
       routing[name] = { enabled_tools: [] };
     }
@@ -279,7 +286,7 @@ export function deepScanParentToolOverrides(
   const overrides: string[] = [];
   const registrations = parentRegistrations(config, pluginServers);
   if (!registrations) return [];
-  const { servers, omitted, editable } = registrations;
+  const { peers, omitted, editable } = registrations;
   if (Array.isArray(omitted) && omitted.includes("direct")) return [];
   if (editable) {
     if (omitted != null && !Array.isArray(omitted)) return [];
@@ -300,18 +307,7 @@ export function deepScanParentToolOverrides(
       enabled && (!Array.isArray(selected) || selected.includes(server));
     return omitPrefix || name.startsWith("mcp__") ? name : `mcp__${name}`;
   }
-  const occupied = new Set(
-    Object.entries(servers)
-      .filter(
-        ([server, settings]) =>
-          server !== owner &&
-          isRecord(settings) &&
-          settings["enabled"] !== false &&
-          (!Array.isArray(settings["enabled_tools"]) ||
-            settings["enabled_tools"].length > 0),
-      )
-      .map(([server]) => namespace(server)),
-  );
+  const occupied = new Set(Array.from(peers, ([server]) => namespace(server)));
   const current = namespace(owner);
   if (occupied.has(current)) {
     const excluded = isRecord(mode) ? mode["excluded_tool_namespaces"] : null;
