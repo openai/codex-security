@@ -286,7 +286,9 @@ def collect_scan_usage(
     roots = _thread_ids(*parents, *workers)
     parent_ids = set(parents)
     completion_thread_id = thread_id
-    attribution = scan_execution_attribution(connection, scan)
+    run = _usage_run(connection, scan)
+    attribution = _execution_attribution(scan, run, _thread_fields(scan, owners, workers))
+    home = attribution.get("workerCodexHome") if attribution else None
     if attribution and attribution.get("legacy"):
         attribution = None
     execution_roots = set(attribution["executionThreadIds"]) if attribution else None
@@ -300,25 +302,7 @@ def collect_scan_usage(
     warnings: set[str] = set()
     worker_directories = _scan_worker_directories(connection, scan, warnings)
     current_database = _codex_state_database()
-    worker_codex_home = None
-    if scan["mode"] == "deep":
-        # Only the workbench-bound original settings select a worker log home.
-        from deep_scan_workbench import (
-            recorded_deep_scan_execution_settings,
-            validate_deep_scan_execution_settings,
-        )
-
-        run = connection.execute(
-            "SELECT * FROM deep_scan_runs WHERE scan_id = ?", (scan["id"],)
-        ).fetchone()
-        saved = recorded_deep_scan_execution_settings(run) if run is not None else None
-        if saved is not None:
-            try:
-                settings = validate_deep_scan_execution_settings(saved)
-                worker_codex_home = Path(settings["codexHome"])
-            except SystemExit:
-                # Legacy scans may have no recorded home. Keep usage best effort.
-                pass
+    worker_codex_home = Path(home) if home is not None else None
     groups = [(current_database, roots)]
     worker_roots: set[str] = set()
     recorded_roots: set[str] = set()
@@ -761,8 +745,9 @@ def _scan_threads(
     return owners, workers
 
 
-def scan_thread_fields(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict[str, list[str]]:
-    owners, workers = _scan_threads(connection, scan)
+def _thread_fields(
+    scan: sqlite3.Row, owners: list[str | None], workers: list[str | None]
+) -> dict[str, list[str]]:
     # CLI recipes identify dedicated executions; Desktop continuations can be shared.
     execution = scan["continuation_thread_id"] if scan["recipe_json"] is not None else None
     return {
@@ -771,16 +756,19 @@ def scan_thread_fields(connection: sqlite3.Connection, scan: sqlite3.Row) -> dic
     }
 
 
-def capture_scan_usage_owner(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict[str, Any]:
-    """Bind the active native turn once; joining a scan does not bind later conversation work."""
-    roots = scan_thread_fields(connection, scan)["threadIds"]
-    owner = roots[0] if roots else None
-    result = {
-        "threadId": owner,
+def _initial_usage_owner(scan: sqlite3.Row, roots: list[str]) -> dict[str, Any]:
+    return {
+        "threadId": roots[0] if roots else None,
         "turnId": None,
         "startedAt": scan["started_at"],
         "dedicated": scan["recipe_json"] is not None,
     }
+
+
+def capture_scan_usage_owner(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict[str, Any]:
+    roots = _thread_fields(scan, *_scan_threads(connection, scan))["threadIds"]
+    result = _initial_usage_owner(scan, roots)
+    owner = result["threadId"]
     database = _codex_state_database()
     if owner is None or database is None:
         return result
@@ -810,30 +798,23 @@ def capture_scan_usage_owner(connection: sqlite3.Connection, scan: sqlite3.Row) 
     return result
 
 
-def scan_execution_attribution(
-    connection: sqlite3.Connection, scan: sqlite3.Row
-) -> dict[str, Any] | None:
+def _usage_run(connection: sqlite3.Connection, scan: sqlite3.Row) -> sqlite3.Row | None:
     if scan["mode"] != "deep":
         return None
-    run = connection.execute(
+    return connection.execute(
         "SELECT * FROM deep_scan_runs WHERE scan_id = ?", (scan["id"],)
     ).fetchone()
+
+
+def _execution_attribution(
+    scan: sqlite3.Row, run: sqlite3.Row | None, fields: dict[str, list[str]]
+) -> dict[str, Any] | None:
     if run is None:
         return None
     owner_json = run["usage_owner_json"] if "usage_owner_json" in run.keys() else None
-    legacy = False
-    if owner_json is None:
-        legacy = True
-        roots = scan_thread_fields(connection, scan)["threadIds"]
-        owner = {
-            "threadId": roots[0] if roots else None,
-            "turnId": None,
-            "startedAt": scan["started_at"],
-            "dedicated": scan["recipe_json"] is not None,
-        }
-    else:
-        owner = json.loads(owner_json)
-    executions = scan_thread_fields(connection, scan)["executionThreadIds"]
+    legacy = owner_json is None
+    owner = _initial_usage_owner(scan, fields["threadIds"]) if legacy else json.loads(owner_json)
+    executions = fields["executionThreadIds"].copy()
     if owner.get("dedicated") and owner.get("threadId") not in executions:
         executions.append(owner["threadId"])
     from deep_scan_workbench import (
@@ -862,10 +843,10 @@ def scan_execution_attribution(
 
 
 def scan_execution_fields(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict[str, Any]:
+    fields = _thread_fields(scan, *_scan_threads(connection, scan))
     return {
-        "threadIds": scan_thread_fields(connection, scan)["threadIds"],
-        "executionThreadIds": scan_thread_fields(connection, scan)["executionThreadIds"],
-        "executionAttribution": scan_execution_attribution(connection, scan),
+        **fields,
+        "executionAttribution": _execution_attribution(scan, _usage_run(connection, scan), fields),
     }
 
 
@@ -1192,20 +1173,6 @@ def _discover_recorded_worker_sessions(
             included.add(child_id)
             pending.append(child_id)
     return sessions
-
-
-def _require_state_columns(
-    connection: sqlite3.Connection,
-    table: str,
-    required: set[str],
-) -> None:
-    statements = {
-        "threads": "PRAGMA table_info(threads)",
-        "thread_spawn_edges": "PRAGMA table_info(thread_spawn_edges)",
-    }
-    columns = {str(row["name"]) for row in connection.execute(statements[table])}
-    if not required.issubset(columns):
-        raise ValueError("Codex state graph does not expose the required thread columns.")
 
 
 def _rollout_path(value: object) -> Path | None:

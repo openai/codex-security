@@ -380,21 +380,6 @@ def _recovery_source_digests(
     return recovery_sources, include_parent, checkpoint_heads
 
 
-def validate_sealed_budget_draft(
-    db: Any, scan: sqlite3.Row, scan_dir: Path, manifest: dict[str, Any]
-) -> None:
-    # The seal can reach disk before parent completion commits. Validate
-    # it without changing bytes; the existing finalizer commits replay.
-    try:
-        _prepare_scan_finalization(
-            scan_dir,
-            expected_coverage_mode=db.expected_coverage_mode(scan),
-            completion_binding=db.workbench_completion_binding(scan, scan["started_at"], manifest),
-        )
-    except ContractError as exc:
-        raise SystemExit(str(exc)) from exc
-
-
 def scan_results_recovery_needed(db: Any, connection: Any, scan: Any) -> bool:
     """Return whether a failed, uncanceled scan has a publication error or saved evidence to recover."""
     if scan["status"] != "failed" or scan["canceled_at"] is not None:

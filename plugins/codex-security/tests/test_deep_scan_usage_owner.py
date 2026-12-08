@@ -108,7 +108,7 @@ def test_original_usage_turn_survives_join_and_coordinator_recovery(tmp_path: Pa
 def test_migrated_owner_accounting_survives_first_worker_attempt(
     tmp_path: Path, migrated: bool, attempt: bool, workbench_api, monkeypatch
 ) -> None:
-    from workbench_scan_usage import collect_scan_usage, scan_execution_attribution
+    from workbench_scan_usage import collect_scan_usage, scan_execution_fields
 
     state = tmp_path / "state"
     target = tmp_path / "target"
@@ -204,7 +204,7 @@ def test_migrated_owner_accounting_survives_first_worker_attempt(
     with sqlite3.connect(database) as connection:
         connection.row_factory = sqlite3.Row
         scan = workbench_api["require_scan"](connection, begun["scanId"])
-        attribution = scan_execution_attribution(connection, scan)
+        attribution = scan_execution_fields(connection, scan)["executionAttribution"]
         assert bool(attribution.get("legacy")) is migrated
         usage = collect_scan_usage(connection, scan)
     assert usage["inputTokens"] == 100
