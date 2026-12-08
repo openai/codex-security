@@ -176,7 +176,7 @@ export interface LocalFindingReceipt {
   cloudFindingId?: string;
 }
 
-interface CloudFindingDestination {
+export interface CloudFindingDestination {
   cloudApiUrl: string;
   accountId: string;
   destinationId: string;
