@@ -859,14 +859,14 @@ async function readHeldFile(
     ? (root.digestBuffer ??= Buffer.allocUnsafe(chunkSize))
     : undefined;
   const chunks: Buffer[] = [];
+  const onChunk = consume ?? ((chunk: Buffer) => chunks.push(chunk));
   const file = openHeldFile(root, relativePath, context, signal);
   try {
     while (true) {
       throwIfAborted(signal);
       const chunk = file.read(scratch ?? Buffer.allocUnsafe(chunkSize));
       if (chunk.length === 0) break;
-      if (consume) consume(chunk);
-      else chunks.push(chunk);
+      onChunk(chunk);
       await setImmediate();
     }
     throwIfAborted(signal);
