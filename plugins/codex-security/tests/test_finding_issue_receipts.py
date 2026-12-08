@@ -299,10 +299,10 @@ def test_invalid_source_is_rejected_before_creating_state(
 
 @pytest.mark.native_windows
 @pytest.mark.skipif(os.name != "nt", reason="requires Windows SQLite")
-def test_inspects_receipt_in_long_windows_state_directory(tmp_path, source) -> None:
+def test_inspects_receipt_in_long_windows_state_directory(tmp_path, source, issues) -> None:
     scan_dir, validated = source
-    seed = tmp_path / "seed" / "workbench.sqlite3"
-    legacy_database(seed, validated, LINEAR)
+    recorded = issues(scan_dir, "record", receipts=[receipt_for(validated)])
+    seed = tmp_path / "state" / "workbench.sqlite3"
     # Exceed the default Win32 SQLite VFS's 1,040-byte filename limit.
     components = ["界" * 70] * 5
     directory = tmp_path.joinpath("state #%", *components)
@@ -311,6 +311,5 @@ def test_inspects_receipt_in_long_windows_state_directory(tmp_path, source) -> N
     shutil.copyfile(seed, path)
     request = {"action": "inspect", "scanDirectory": str(scan_dir), "destination": LINEAR}
     for state in (directory, path.parent):
-        result = run_workbench(state, "finding-issues", input_text=json.dumps(request))
-        assert result["receipts"][0]["issueIdentifier"] == "SEC-101"
+        assert run_workbench(state, "finding-issues", input_text=json.dumps(request)) == recorded
     assert path.read_bytes() == seed.read_bytes()
