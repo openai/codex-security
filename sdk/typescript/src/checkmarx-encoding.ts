@@ -2,7 +2,7 @@
 import { isAscii } from "node:buffer";
 
 // XML can signal its byte order with a BOM or the opening '<' code unit.
-export function reportEncoding(bytes: Buffer) {
+function initialEncoding(bytes: Buffer) {
   const [first, second] = bytes;
   if ((first === 0xff && second === 0xfe) || (first === 0x3c && second === 0))
     return "utf-16le";
@@ -27,7 +27,7 @@ function* reportBlocks(chunks: Iterable<Buffer>) {
     if (state === "prefix") {
       if (length < 14) continue; // BOM and '<?xml ' in UTF-16
       const start = Buffer.concat(prefix, 14);
-      const text = new TextDecoder(reportEncoding(start)).decode(start);
+      const text = new TextDecoder(initialEncoding(start)).decode(start);
       if (/^<\?xml\s/u.test(text)) state = "declaration";
     }
     if (state === "declaration" && !bytes.includes(0x3e)) continue;
@@ -38,8 +38,8 @@ function* reportBlocks(chunks: Iterable<Buffer>) {
   if (prefix.length) yield Buffer.concat(prefix);
 }
 
-function declaredEncoding(bytes: Buffer) {
-  const detected = reportEncoding(bytes);
+export function reportEncoding(bytes: Buffer) {
+  const detected = initialEncoding(bytes);
   const end = bytes.indexOf(0x3e);
   if (end < 0) return detected;
   const header = new TextDecoder(detected).decode(bytes.subarray(0, end));
@@ -66,7 +66,7 @@ export function* decodeReport(chunks: Iterable<Buffer>) {
   let encoding: string | undefined;
   let decoder: TextDecoder | undefined;
   for (const bytes of reportBlocks(chunks)) {
-    encoding ??= declaredEncoding(bytes);
+    encoding ??= reportEncoding(bytes);
     if (encoding === "ascii" && !isAscii(bytes))
       throw new Error("Invalid ASCII in CxSAST report.");
     // WHATWG TextDecoder maps ISO-8859-1 to Windows-1252.
