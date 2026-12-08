@@ -199,29 +199,22 @@ def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) ->
         previous, observed = observed, previous
     previous_scope = previous.get("coverageScope")
     observed_scope = observed.get("coverageScope")
+    both_scoped = previous_scope is not None and observed_scope is not None
+    scope_gap = set(previous_scope).difference(observed_scope) if both_scoped else set()
+    # A discovered worker attempt replaces the gap left by a failed directory listing.
+    if "worker-receipts" in scope_gap and any(
+        label.startswith("worker-attempt:") for label in observed_scope
+    ):
+        scope_gap.remove("worker-receipts")
+    unresolved_previous = bool(scope_gap) or (not both_scoped and previous["coverage"] == "partial")
     merged = {**observed}
-    uncovered = None
-    if previous_scope is not None and observed_scope is not None:
-        uncovered = set(previous_scope).difference(observed_scope)
-        # A discovered worker attempt replaces the gap left by a failed directory listing.
-        if "worker-receipts" in uncovered and any(
-            label.startswith("worker-attempt:") for label in observed_scope
-        ):
-            uncovered.remove("worker-receipts")
-        merged["coverageScope"] = sorted(uncovered.union(observed_scope))
-    elif previous_scope is not None and observed["coverage"] == "complete":
-        merged["coverageScope"] = previous_scope
-    elif previous["coverage"] == "partial":
-        # An older subtotal without scope cannot prove which gaps a later
-        # collector has resolved. Retain that uncertainty across future merges.
-        merged.pop("coverageScope", None)
-    if uncovered or (uncovered is None and previous["coverage"] == "partial"):
+    if unresolved_previous:
         merged["coverage"] = "partial"
         merged["missingThreadCount"] = max(
             previous.get("missingThreadCount", 0), observed.get("missingThreadCount", 0)
         )
         warnings = set(previous.get("warnings", [])) | set(observed.get("warnings", []))
-        if uncovered:
+        if scope_gap:
             # A newer subset can grow while still staying below the older
             # aggregate. Neither subtotal proves complete usage for the union.
             warnings.add("usage_scope_incomplete")
@@ -229,6 +222,14 @@ def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) ->
             merged["warnings"] = sorted(warnings)
         if previous.get("completion", {}).get("finalized") is False:
             merged["completion"] = previous["completion"]
+    if both_scoped:
+        merged["coverageScope"] = sorted(scope_gap.union(observed_scope))
+    elif previous_scope is not None and observed["coverage"] == "complete":
+        merged["coverageScope"] = previous_scope
+    elif unresolved_previous:
+        # An older subtotal without scope cannot prove which gaps a later
+        # collector has resolved. Retain that uncertainty across future merges.
+        merged.pop("coverageScope", None)
     return merged
 
 
