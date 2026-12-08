@@ -14,7 +14,11 @@ import { tmpdir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
 import { unzipSync } from "fflate";
 import { SaxesParser } from "saxes";
-import { ConfigurationError, errorMessage } from "./errors.js";
+import {
+  CodexSecurityError,
+  ConfigurationError,
+  errorMessage,
+} from "./errors.js";
 import { checkDocumentPath, type DocumentRootSource } from "./prompt-files.js";
 import { expandHome } from "./runtime.js";
 import {
@@ -23,6 +27,7 @@ import {
   isGitMetadataDirectory,
   nullIfMissingFile,
 } from "./targets.js";
+import { isWindowsUnsafePathComponent } from "./windows-path.js";
 
 const DOCUMENT_EXTENSIONS = new Set([
   ".md",
@@ -149,6 +154,21 @@ export async function readKnowledgeBaseSnapshot(
   }
 }
 
+export function checkKnowledgeDocumentName(name: string): void {
+  if (
+    !name ||
+    name === "." ||
+    name === ".." ||
+    basename(name) !== name ||
+    name.includes("\0") ||
+    (process.platform === "win32" && isWindowsUnsafePathComponent(name))
+  ) {
+    throw new CodexSecurityError(
+      "Saved knowledge-base documents must have plain filenames.",
+    );
+  }
+}
+
 export async function prepareKnowledgeBase(
   input: readonly string[] | KnowledgeBaseSnapshot,
   signal?: AbortSignal,
@@ -167,8 +187,10 @@ export async function prepareKnowledgeBase(
     try {
       for (const [filename, text] of Object.entries(snapshot.documents)) {
         signal?.throwIfAborted();
+        checkKnowledgeDocumentName(filename);
         await writeFile(join(path, filename), text, {
           encoding: "utf8",
+          flag: "wx",
           mode: 0o600,
           signal,
         });
