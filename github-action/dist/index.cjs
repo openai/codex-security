@@ -98208,41 +98208,40 @@ function resultSummary(result, inputs, target, artifactUrl, maxBytes = STEP_SUMM
   if (result.scanStatus !== "completed") parts.push("**Scan execution failed. Retained findings are shown below; absence of findings is inconclusive.**");
   const footer = "Check the action outputs for available reports and the action logs for diagnostics. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.";
   const notes = result.scopeLimitations ?? [];
-  const omitted = { metadata: parts.length, diagnostics: result.errors.length, findings: result.findings.length, "scope limitations": notes.length };
-  const blocks2 = [];
-  let bytes = Buffer.byteLength(footer);
-  function append(kind, text) {
-    const size = Buffer.byteLength(text) + 2;
-    if (bytes + size > maxBytes) return false;
-    blocks2.push({ kind, text, size });
-    omitted[kind]--;
-    bytes += size;
-    return true;
-  }
-  for (const part of parts) append("metadata", part);
-  for (const error2 of result.errors.slice(0, 10)) append("diagnostics", `<pre>${esc(error2)}</pre>`);
-  for (const finding of result.findings.slice(0, 30)) {
-    append("findings", `<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>
+  let reserved = 0;
+  for (; ; ) {
+    let append2 = function(kind, text) {
+      const size = Buffer.byteLength(text) + 2;
+      if (size + reserved > remaining) return false;
+      blocks2.push(text);
+      omitted[kind]--;
+      remaining -= size;
+      return true;
+    };
+    var append = append2;
+    const omitted = { metadata: parts.length, diagnostics: result.errors.length, findings: result.findings.length, "scope limitations": notes.length };
+    const blocks2 = [];
+    let remaining = maxBytes - Buffer.byteLength(footer);
+    for (const part of parts) append2("metadata", part);
+    for (const error2 of result.errors.slice(0, 10)) append2("diagnostics", `<pre>${esc(error2)}</pre>`);
+    for (const finding of result.findings.slice(0, 30)) {
+      append2("findings", `<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>
 
 <code>${esc(finding.path ?? "No source location")}:${finding.startLine ?? "?"}</code>
 
 <pre>${esc(finding.summary, 1200)}</pre>`);
-  }
-  for (const [index, note] of notes.entries()) {
-    if (!append("scope limitations", (index ? "" : "**Scope limitations**\n\n") + `- ${esc(note)}`)) break;
-  }
-  function notice2() {
+    }
+    for (const [index, note] of notes.entries()) {
+      if (!append2("scope limitations", (index ? "" : "**Scope limitations**\n\n") + `- ${esc(note)}`)) break;
+    }
     const counts2 = Object.entries(omitted).filter(([, count]) => count > 0).map(([kind, count]) => `${kind}: ${count}`);
-    return counts2.length ? `**Omitted from this summary:** ${counts2.join(" \xB7 ")}
+    const notice2 = counts2.length ? `**Omitted from this summary:** ${counts2.join(" \xB7 ")}
 
 ` : "";
+    reserved = Buffer.byteLength(notice2);
+    if (reserved <= remaining) return [...blocks2, notice2 + footer].join("\n\n");
+    if (!blocks2.length) throw new Error("Summary budget too small for report guidance.");
   }
-  while (blocks2.length && bytes + Buffer.byteLength(notice2()) > maxBytes) {
-    const block = blocks2.pop();
-    bytes -= block.size;
-    omitted[block.kind]++;
-  }
-  return [...blocks2.map((block) => block.text), notice2() + footer].join("\n\n");
 }
 function emitAnnotations(result) {
   for (const finding of result.findings.slice(0, 50)) {
@@ -98325,7 +98324,9 @@ function heartbeat(label, started) {
 }
 async function runAction(actionRoot, overrides = {}) {
   const deps = { setupRuntime, runProcess, cleanupRuntime, ...overrides };
-  let summaryEnabled;
+  let inputs;
+  let target;
+  let result;
   let runtime;
   let tempRoot = "";
   let success = false;
@@ -98340,11 +98341,10 @@ async function runAction(actionRoot, overrides = {}) {
   setOutput("report-status", "failed");
   setOutput("sarif-upload-ready", "false");
   try {
-    const inputs = parseInputs((name) => getInput(name, { trimWhitespace: false }), process.env.GITHUB_WORKSPACE ?? "");
-    summaryEnabled = inputs.summary;
+    inputs = parseInputs((name) => getInput(name, { trimWhitespace: false }), process.env.GITHUB_WORKSPACE ?? "");
     const credentials = scanCredentials(inputs.provider, process.env);
     const event = await context5();
-    const target = await resolveTarget(inputs, event);
+    target = await resolveTarget(inputs, event);
     setOutput("scanned-sha", target.scannedSha);
     setOutput("analysis-ref", target.analysisRef);
     if (target.emptyDiff && !inputs.dryRun) {
@@ -98414,7 +98414,7 @@ async function runAction(actionRoot, overrides = {}) {
             checkoutError = "The source checkout changed during scanning. Results cannot establish a completed scan of the requested revision.";
           }
         }
-        const result = await analyzeResults({
+        result = await analyzeResults({
           stdout: execution.stdout,
           resultsDirectory: runtime.resultsDirectory,
           scannedSha: target.scannedSha,
@@ -98449,10 +98449,7 @@ async function runAction(actionRoot, overrides = {}) {
         info(`Estimated cost: ${result.estimatedCost === void 0 ? "unavailable" : `$${result.estimatedCost.toFixed(4)}`}.`);
         for (const error2 of result.errors) log2(`Report diagnostic: ${error2}`);
         result.findings.sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity]);
-        finalSummary = (budget, cleanupFailed) => {
-          if (cleanupFailed) result.reportStatus = "failed";
-          return resultSummary(result, inputs, target, artifactUrl, budget);
-        };
+        finalSummary = resultSummary.bind(null, result, inputs, target, artifactUrl);
         if (inputs.annotations) emitAnnotations(result);
         success = result.reportStatus !== "failed" && result.scanStatus === "completed" && result.policyStatus === "passed";
         finalTitle = resultTitle(result, inputs);
@@ -98472,12 +98469,13 @@ async function runAction(actionRoot, overrides = {}) {
       } catch {
         success = false;
         finalTitle += " Runtime cleanup failed.";
+        if (result) result.reportStatus = "failed";
         cleanupNote = "\n\nTemporary runtime cleanup failed; inspect this dedicated runner before reuse.";
         setOutput("report-status", "failed");
         setOutput("sarif-upload-ready", "false");
       }
     }
-    if (summaryEnabled ?? getInput("summary") !== "false") {
+    if (inputs?.summary ?? getInput("summary") !== "false") {
       try {
         const header = `## Codex Security
 
@@ -98485,7 +98483,7 @@ async function runAction(actionRoot, overrides = {}) {
 
 `;
         const budget = STEP_SUMMARY_BYTES - Buffer.byteLength(header + cleanupNote);
-        const body2 = typeof finalSummary === "string" ? finalSummary : finalSummary(budget, !!cleanupNote);
+        const body2 = typeof finalSummary === "string" ? finalSummary : finalSummary(budget);
         await summary.addRaw(header + body2 + cleanupNote).write();
       } catch {
         warning("Could not write the job summary.");

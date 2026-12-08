@@ -59,38 +59,34 @@ export function resultSummary(result: ScanResults, inputs: Inputs, target: Targe
   if (result.scanStatus !== 'completed') parts.push('**Scan execution failed. Retained findings are shown below; absence of findings is inconclusive.**');
   const footer = 'Check the action outputs for available reports and the action logs for diagnostics. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.';
   const notes = result.scopeLimitations ?? [];
-  const omitted = {metadata: parts.length, diagnostics: result.errors.length, findings: result.findings.length, 'scope limitations': notes.length};
-  type Kind = keyof typeof omitted;
-  const blocks: {kind: Kind, text: string, size: number}[] = [];
-  let bytes = Buffer.byteLength(footer);
-  function append(kind: Kind, text: string): boolean {
-    const size = Buffer.byteLength(text) + 2;
-    if (bytes + size > maxBytes) return false;
-    blocks.push({kind, text, size});
-    omitted[kind]--;
-    bytes += size;
-    return true;
-  }
-  for (const part of parts) append('metadata', part);
-  for (const error of result.errors.slice(0, 10)) append('diagnostics', `<pre>${esc(error)}</pre>`);
-  for (const finding of result.findings.slice(0, 30)) {
-    append('findings', `<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>\n\n<code>${esc(finding.path ?? 'No source location')}:${finding.startLine ?? '?'}</code>\n\n<pre>${esc(finding.summary, 1200)}</pre>`);
-  }
-  for (const [index, note] of notes.entries()) {
-    if (!append('scope limitations', (index ? '' : '**Scope limitations**\n\n') + `- ${esc(note)}`)) break;
-  }
-
-  // Keep the complete report on exact fits. Make room for notices only when needed.
-  function notice() {
+  // Reserve space only if the notice overflows. Each retry increases the reservation.
+  let reserved = 0;
+  for (;;) {
+    const omitted = {metadata: parts.length, diagnostics: result.errors.length, findings: result.findings.length, 'scope limitations': notes.length};
+    const blocks: string[] = [];
+    let remaining = maxBytes - Buffer.byteLength(footer);
+    function append(kind: keyof typeof omitted, text: string): boolean {
+      const size = Buffer.byteLength(text) + 2;
+      if (size + reserved > remaining) return false;
+      blocks.push(text);
+      omitted[kind]--;
+      remaining -= size;
+      return true;
+    }
+    for (const part of parts) append('metadata', part);
+    for (const error of result.errors.slice(0, 10)) append('diagnostics', `<pre>${esc(error)}</pre>`);
+    for (const finding of result.findings.slice(0, 30)) {
+      append('findings', `<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>\n\n<code>${esc(finding.path ?? 'No source location')}:${finding.startLine ?? '?'}</code>\n\n<pre>${esc(finding.summary, 1200)}</pre>`);
+    }
+    for (const [index, note] of notes.entries()) {
+      if (!append('scope limitations', (index ? '' : '**Scope limitations**\n\n') + `- ${esc(note)}`)) break;
+    }
     const counts = Object.entries(omitted).filter(([,count]) => count > 0).map(([kind,count]) => `${kind}: ${count}`);
-    return counts.length ? `**Omitted from this summary:** ${counts.join(' · ')}\n\n` : '';
+    const notice = counts.length ? `**Omitted from this summary:** ${counts.join(' · ')}\n\n` : '';
+    reserved = Buffer.byteLength(notice);
+    if (reserved <= remaining) return [...blocks, notice + footer].join('\n\n');
+    if (!blocks.length) throw new Error('Summary budget too small for report guidance.');
   }
-  while (blocks.length && bytes + Buffer.byteLength(notice()) > maxBytes) {
-    const block = blocks.pop()!;
-    bytes -= block.size;
-    omitted[block.kind]++;
-  }
-  return [...blocks.map(block => block.text), notice() + footer].join('\n\n');
 }
 
 export function emitAnnotations(result: ScanResults): void {

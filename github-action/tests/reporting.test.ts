@@ -38,15 +38,12 @@ test('an exact fit keeps the whole finding, and a smaller budget counts it as om
   const bytes = Buffer.byteLength(full);
   assert.ok(full.includes('� &amp; 😀'.repeat(100) + '</pre>'));
   assert.equal(summarize({findings}, {}, bytes), full);
-  const short = summarize({findings}, {}, bytes - 1);
-  assert.ok(Buffer.byteLength(short) < bytes);
-  assert.match(short, /Omitted from this summary:.*findings: 1/);
-  assert.doesNotMatch(short, /<h3>/);
-
   const smaller = {...finding, title:'Smaller', summary:'Details'};
-  const mixed = summarize({findings:[finding, smaller]}, {}, bytes - 1);
-  assert.ok(mixed.includes('<h3>LOW: Smaller</h3>'));
-  assert.match(mixed, /Omitted from this summary:.*findings: 1/);
+  for (const limit of [bytes, bytes - 1]) {
+    const mixed = summarize({findings:[finding, smaller]}, {}, limit);
+    assert.ok(Buffer.byteLength(mixed) <= limit);
+    assert.match(mixed, /<h3>LOW: Smaller<\/h3>.*Omitted from this summary:.*findings: 1/s);
+  }
 });
 
 test('oversized scope limitations leave room for diagnostics, findings and report guidance', () => {

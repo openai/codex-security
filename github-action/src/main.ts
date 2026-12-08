@@ -1,6 +1,6 @@
 import * as core from '@actions/core';
 import { readFile, realpath } from 'node:fs/promises';
-import { parseInputs, scanArguments } from './inputs.ts';
+import { parseInputs, scanArguments, type Inputs } from './inputs.ts';
 import { resolveTarget, type EventContext, type Target } from './targets.ts';
 import { SUPPORTED_CLI_VERSION, setupRuntime, cleanupRuntime, runtimeEnvironment, scanCredentials, API_KEY_ENVIRONMENT_VARIABLES, type Runtime } from './runtime.ts';
 import { runProcess, safeLogLines } from './process.ts';
@@ -53,11 +53,13 @@ function heartbeat(label: string, started: number): NodeJS.Timeout {
 
 export async function runAction(actionRoot: string, overrides: Partial<Dependencies> = {}): Promise<void> {
   const deps = {setupRuntime, runProcess, cleanupRuntime, ...overrides};
-  let summaryEnabled: boolean | undefined;
+  let inputs: Inputs | undefined;
+  let target: Target | undefined;
+  let result: ScanResults | undefined;
   let runtime: Runtime | undefined;
   let tempRoot = '';
   let success = false;
-  let finalSummary: string | ((budget: number, cleanupFailed: boolean) => string) = '';
+  let finalSummary: string | ((budget: number) => string) = '';
   let finalTitle = 'Scan could not complete.';
   const log = (message: string): void => {
     for (const line of safeLogLines(message)) core.info(line);
@@ -68,11 +70,10 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
   core.setOutput('report-status', 'failed');
   core.setOutput('sarif-upload-ready', 'false');
   try {
-    const inputs = parseInputs(name => core.getInput(name, {trimWhitespace: false}), process.env.GITHUB_WORKSPACE ?? '');
-    summaryEnabled = inputs.summary;
+    inputs = parseInputs(name => core.getInput(name, {trimWhitespace: false}), process.env.GITHUB_WORKSPACE ?? '');
     const credentials = scanCredentials(inputs.provider, process.env);
     const event = await context();
-    const target = await resolveTarget(inputs, event);
+    target = await resolveTarget(inputs, event);
     core.setOutput('scanned-sha', target.scannedSha);
     core.setOutput('analysis-ref', target.analysisRef);
     if (target.emptyDiff && !inputs.dryRun) {
@@ -138,7 +139,7 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
           try { await resolveTarget(inputs, event); }
           catch { checkoutError = 'The source checkout changed during scanning. Results cannot establish a completed scan of the requested revision.'; }
         }
-        const result = await analyzeResults({stdout: execution.stdout, resultsDirectory: runtime.resultsDirectory, scannedSha: target.scannedSha,
+        result = await analyzeResults({stdout: execution.stdout, resultsDirectory: runtime.resultsDirectory, scannedSha: target.scannedSha,
           exitCode: execution.exitCode, executionFailed: interrupted || !!checkoutError, publishable: target.publishable});
         if (result.paths.jsonPath && !result.paths.sarifPath)
           core.warning('SARIF report is unavailable; scan results and other reports are still available.');
@@ -168,10 +169,7 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
         core.info(`Estimated cost: ${result.estimatedCost === undefined ? 'unavailable' : `$${result.estimatedCost.toFixed(4)}`}.`);
         for (const error of result.errors) log(`Report diagnostic: ${error}`);
         result.findings.sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity]);
-        finalSummary = (budget, cleanupFailed) => {
-          if (cleanupFailed) result.reportStatus = 'failed';
-          return resultSummary(result, inputs, target, artifactUrl, budget);
-        };
+        finalSummary = resultSummary.bind(null, result, inputs, target, artifactUrl);
         if (inputs.annotations) emitAnnotations(result);
         success = result.reportStatus !== 'failed' && result.scanStatus === 'completed' && result.policyStatus === 'passed';
         finalTitle = resultTitle(result, inputs);
@@ -191,16 +189,17 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
       catch {
         success = false;
         finalTitle += ' Runtime cleanup failed.';
+        if (result) result.reportStatus = 'failed';
         cleanupNote = '\n\nTemporary runtime cleanup failed; inspect this dedicated runner before reuse.';
         core.setOutput('report-status', 'failed');
         core.setOutput('sarif-upload-ready', 'false');
       }
     }
-    if (summaryEnabled ?? (core.getInput('summary') !== 'false')) {
+    if (inputs?.summary ?? (core.getInput('summary') !== 'false')) {
       try {
         const header = `## Codex Security\n\n**${finalTitle}**\n\n`;
         const budget = STEP_SUMMARY_BYTES - Buffer.byteLength(header + cleanupNote);
-        const body = typeof finalSummary === 'string' ? finalSummary : finalSummary(budget, !!cleanupNote);
+        const body = typeof finalSummary === 'string' ? finalSummary : finalSummary(budget);
         await core.summary.addRaw(header + body + cleanupNote).write();
       } catch { core.warning('Could not write the job summary.'); }
     }
