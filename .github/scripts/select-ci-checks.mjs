@@ -39,6 +39,7 @@ function scopeFor(paths, { event, baseChanged, modifiedOnly }) {
   }
   if (paths.every((path) => actionFiles.test(path))) return "action";
   if (paths.every((path) => evalFiles.test(path))) return "evals";
+  if (paths.every((path) => sdkTest.test(path))) return "sdk-tests";
   if (paths.every((path) => ordinarySource.test(path) || isDocumentation(path)))
     return "source";
   return "full";
@@ -73,9 +74,7 @@ export function selectChecks(paths, options) {
   const pythonTestsOnly = scope === "python-tests";
   const allUbuntuVersions = full || pythonTestsOnly;
   const source = full || scope === "source";
-  const sdkTestsOnly =
-    scope === "source" && paths.every((path) => sdkTest.test(path));
-  const sourceBeyondSdkTests = source && !sdkTestsOnly;
+  const sdkTests = source || scope === "sdk-tests";
   const action =
     full ||
     paths.some(
@@ -109,29 +108,29 @@ export function selectChecks(paths, options) {
       markers: "cross_platform or native_windows",
     },
   ];
-  const build = source || pythonTestsOnly || scope === "action";
-  const plugin = sourceBeyondSdkTests || pythonTestsOnly;
+  const build = sdkTests || pythonTestsOnly || scope === "action";
+  const plugin = source || pythonTestsOnly;
   return {
     required: {
       "static-checks": true,
       package: build,
       compatibility: build,
-      test: source,
-      "windows-test": source,
-      "container-validate": sourceBeyondSdkTests,
+      test: sdkTests,
+      "windows-test": sdkTests,
+      "container-validate": source,
       mcp: plugin,
       "plugin-host": plugin,
       "plugin-source": plugin,
       "workflow-quality": full || pythonTestsOnly,
       "action-ci": action,
       "eval-contracts":
-        sourceBeyondSdkTests ||
+        source ||
         scope === "evals" ||
         paths.includes("sdk/typescript/tests-ts/codex-dependency-pins.test.ts"),
     },
     "compatibility-matrix": {
       include:
-        scope === "action" || sdkTestsOnly
+        scope === "action" || scope === "sdk-tests"
           ? [{ os: "ubuntu-latest", node: "24" }]
           : compatibility,
     },
