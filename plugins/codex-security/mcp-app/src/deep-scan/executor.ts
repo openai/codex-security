@@ -557,8 +557,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
                   draftSubmissionFailure = isRecord(item.result)
                     ? "rejected"
                     : "transport";
-                  diagnostics.length = 0;
-                  diagnostics.push({
+                  diagnostics.unshift({
                     code: "artifact_tool_failed",
                     message: `Deep Scan worker stopped after ${failedSubmissions} consecutive failed draft submissions.`,
                   });

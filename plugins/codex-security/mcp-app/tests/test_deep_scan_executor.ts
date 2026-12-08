@@ -2613,6 +2613,10 @@ async function testDraftSubmissionLimit() {
     );
     assert.equal(successful.draftSubmissionFailure, undefined);
     assert.equal(transient.draftSubmissionFailure, "transport");
+    assert.deepEqual(
+      transient.diagnostics?.slice(-2).map((d) => d.message),
+      ["Invalid input at threatModel", "Disconnected"],
+    );
   });
 }
 

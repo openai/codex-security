@@ -532,30 +532,16 @@ for (const draftSubmissionFailure of ["rejected", "transport"] as const) {
         async run(request) {
           const result = await executor.run(request);
           const complete = executor.discoveryCalls === 2;
+          const candidate = complete ? undefined : "retained";
           await recordCodexSecurityWorkerScanDraft(
-            {
-              root: request.workingDirectory,
-              layout: "worker",
-              scanId,
-              repoRoot: targetPath,
-            },
-            {
-              ...standardScanDraft(
-                scanId,
-                complete ? undefined : "retained",
-                "worker",
-              ),
-              complete,
-            },
+            { ...request.artifactContext!, scanId, repoRoot: targetPath },
+            { ...standardScanDraft(scanId, candidate, "worker"), complete },
           );
           return {
             ...result,
             draftSubmissionFailure,
             diagnostics: [
-              {
-                code: "artifact_tool_failed",
-                message: "Invalid input at threatModel",
-              },
+              { code: "artifact_tool_failed", message: "Bad draft" },
             ],
           };
         },
@@ -572,7 +558,7 @@ for (const draftSubmissionFailure of ["rejected", "transport"] as const) {
     assert.equal(retry.resumeThreadId, first.threadId);
     if (draftSubmissionFailure === "rejected") {
       assert.deepEqual(sleeps, [0]);
-      assert.match(retry.continuationPrompt!, /Invalid input at threatModel/);
+      assert.match(retry.continuationPrompt!, /Bad draft/);
     } else assert.deepEqual(sleeps, [60_000]);
     assert.equal(drafts[0].findings.length, 1);
   });
