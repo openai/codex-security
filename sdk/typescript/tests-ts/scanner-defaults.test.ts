@@ -1,13 +1,6 @@
 import { expect, test } from "bun:test";
-import {
-  chmod,
-  lstat,
-  mkdir,
-  readdir,
-  symlink,
-  writeFile,
-} from "node:fs/promises";
-import { join } from "node:path";
+import { chmod, lstat, readdir, symlink, writeFile } from "node:fs/promises";
+import { delimiter, join } from "node:path";
 import { gzipSync } from "node:zlib";
 import {
   resolveScannerDefaults,
@@ -26,8 +19,8 @@ import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const remote = "https://github.com/example/project";
 type Input = Parameters<typeof resolveScannerDefaults>[0];
-async function fixture() {
-  const local = await localFindingsFixture({ remote });
+async function fixture(environment?: NodeJS.ProcessEnv) {
+  const local = await localFindingsFixture({ remote, environment });
   const file = join(local.root, "findings.json");
   return {
     ...local,
@@ -64,34 +57,28 @@ test("an implicit Cloud destination requires one unambiguous checkout binding", 
 });
 
 test.skipIf(process.platform === "win32")(
-  "saved source discovery excludes Git from checkouts traversed by directory links",
+  "remembered sources use trusted Git through nested checkout aliases",
   async () => {
-    await using f = await fixture();
-    await using other = await localFindingsFixture();
-    const intermediate = join(other.repository, "link");
-    const checkout = join(f.root, "selected");
-    await symlink(f.repository, intermediate);
-    await symlink(intermediate, checkout);
-    const git = join(other.repository, "git");
-    await writeFile(git, '#!/bin/sh\n: > "$0.launched"\nexit 1\n', {
-      mode: 0o700,
+    await using owner = await localFindingsFixture();
+    await using f = await fixture({
+      ...process.env,
+      PATH: [owner.repository, process.env["PATH"]].join(delimiter),
     });
-    await mkdir(join(f.stateDirectory, "scanner-sources"), {
-      recursive: true,
-      mode: 0o700,
-    });
-    await f.write([importedAlert()]);
-    const defaults = await resolveScannerDefaults(
-      { provider: "github", file: f.file, checkout },
-      {
-        environment: {
-          ...f.environment,
-          PATH: `${other.repository}:${process.env["PATH"]}`,
-        },
-      },
+    await f.write({});
+    const options = { sourceKey: "approved", rememberSource: true };
+    const saved = await f.resolve("wiz", options);
+    await saved.remember!();
+    const link = join(owner.repository, "selected");
+    const checkout = join(f.root, "alias");
+    await symlink(f.repository, link);
+    await symlink(link, checkout);
+    const launcher = join(owner.repository, "git");
+    const script = '#!/bin/sh\n: > "$0.launched"\ncommand -p git "$@"\n';
+    await writeFile(launcher, script, { mode: 0o755 });
+    expect((await f.resolve("wiz", { checkout })).sourceKey).toBe(
+      options.sourceKey,
     );
-    expect(await Bun.file(git + ".launched").exists()).toBe(false);
-    expect(defaults.sourceKey).toBe("github.com/example/project/code-scanning");
+    expect(await Bun.file(launcher + ".launched").exists()).toBe(false);
   },
 );
 
