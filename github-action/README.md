@@ -541,15 +541,11 @@ setup and requirements for self-hosted runners and job containers.
 npm and Python are found on the runner's `PATH`; `actions/setup-node` and `actions/setup-python` can select installations.
 Python helpers preserve the selected virtual environment and library settings.
 The runner's process tracking marker is retained by the scan coordinator and Deep Scan workers.
-By default, CLI installation ignores runner npm configuration. On trusted runners
-whose registry setup provides `NPM_CONFIG_USERCONFIG` or `NODE_EXTRA_CA_CERTS`, set
-`use-runner-npm-config: 'true'` on the Action step. The selected regular files are
-used only by the pinned `npm ci` installation; the npm configuration and CA path
-are not forwarded to the CLI or its scan workers. Lifecycle scripts remain disabled
-and the committed runtime lockfile remains authoritative.
-Use a runner-managed npm config that can authenticate with the installer’s isolated
-environment. A config that relies on an ambient `NPM_TOKEN` will need an alternative
-credential setup because the installer does not inherit that variable.
+On trusted runners, set `use-runner-npm-config: 'true'` to use the registry and
+credentials in `NPM_CONFIG_USERCONFIG` and the CA bundle in `NODE_EXTRA_CA_CERTS`
+during the pinned CLI installation. Either file can be supplied independently.
+Use a self-contained npm configuration because the installer runs without ambient
+tokens such as `NPM_TOKEN` or `NODE_AUTH_TOKEN`. Both paths stay out of the scan environment.
 See [inference providers](#inference-providers) for the environment variables
 to pass to the scan step.
 Temporary runtime files are removed after the job; reports remain available to

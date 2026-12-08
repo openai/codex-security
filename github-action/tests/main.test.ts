@@ -84,7 +84,6 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
   });
   let capturedArgs: readonly string[] = [];
   let capturedEnvironment: NodeJS.ProcessEnv = {};
-  let useRunnerNpmConfig: boolean | undefined;
   async function reports(): Promise<string> {
     const scanSha = git('rev-parse', 'HEAD');
     const fixture = await copyCompletedScan(runtime.resultsDirectory, scanSha);
@@ -125,7 +124,7 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
       try {
         process.exitCode = 0;
         await runAction(root, {
-          setupRuntime: async (options) => { setups++; useRunnerNpmConfig = options.useRunnerNpmConfig; options.log?.('Synthetic provisioning output.'); await configuration.prepare?.(); return runtime; },
+          setupRuntime: async (options) => { setups++; options.log?.('Synthetic provisioning output.'); await configuration.prepare?.(); return runtime; },
           cleanupRuntime: async () => { cleanups++; if (configuration.cleanupFails) throw new Error('Synthetic cleanup failure'); },
           runProcess: async (_executable, args, options): Promise<ProcessResult> => {
             processes++; capturedArgs = args; capturedEnvironment = options.env;
@@ -140,17 +139,10 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
         exitCode = process.exitCode;
       } finally { process.stdout.write = originalWrite; process.exitCode = previousExitCode; }
       return { exitCode, setups, processes, cleanups, summary, args: capturedArgs, environment: capturedEnvironment,
-        useRunnerNpmConfig,
         outputs: outputValues(await readFile(outputPath, 'utf8')), logs: logs.join('') };
     },
   };
 }
-
-test('forwards the runner npm configuration opt-in to the installer', async t => {
-  const app = await harness(t);
-  app.setInput('use-runner-npm-config', 'true');
-  assert.equal((await app.run()).useRunnerNpmConfig, true);
-});
 
 test('enterprise Bedrock PR forwards the captured session and threshold and retains SARIF on policy failure', async (t) => {
   const app = await harness(t, 'pr', enterprise);

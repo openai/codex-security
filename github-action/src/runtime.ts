@@ -101,14 +101,11 @@ async function regularFile(path: string): Promise<string> {
 async function runnerConfigurationFile(name: 'NPM_CONFIG_USERCONFIG' | 'NODE_EXTRA_CA_CERTS'): Promise<string | undefined> {
   const path = process.env[name];
   if (path === undefined) return undefined;
-  const invalid = `${name} must be an absolute path to a readable regular file.`;
-  if (!isAbsolute(path)) throw new Error(invalid);
-  try {
-    const file = await regularFile(path);
-    // npm silently uses its default registry if it cannot read the selected config.
-    await access(file, fs.constants.R_OK);
-    return file;
-  } catch { throw new Error(invalid); }
+  if (!isAbsolute(path)) throw new Error(`${name} must be an absolute path.`);
+  const file = await regularFile(path);
+  // npm silently falls back to its default registry for an unreadable user config.
+  await access(file, fs.constants.R_OK);
+  return file;
 }
 
 /** Anchor PATH lookup before installer, scanner, or worker cwd changes. */
@@ -232,10 +229,6 @@ export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
   const runnerLibraryPath = process.env.LD_LIBRARY_PATH;
   const tempRoot = await realpath(options.tempRoot);
   const actionRoot = await realpath(options.actionRoot);
-  const [runnerUserConfig, runnerCaCerts] = options.useRunnerNpmConfig ? await Promise.all([
-    runnerConfigurationFile('NPM_CONFIG_USERCONFIG'),
-    runnerConfigurationFile('NODE_EXTRA_CA_CERTS'),
-  ]) : [];
   const npmPath = await resolveTool('npm', runnerPath);
   const pythonPath = await resolveTool('python3', runnerPath);
   const nodePath = process.execPath;
@@ -261,16 +254,17 @@ export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
     const destination = join(root, 'install');
     await copyFile(packagePath, join(destination, 'package.json'));
     await writeFile(join(destination, 'package-lock.json'), lockBytes, { mode: 0o600, flag: 'wx' });
+    const runnerUserConfig = options.useRunnerNpmConfig ? await runnerConfigurationFile('NPM_CONFIG_USERCONFIG') : undefined;
+    const caCerts = options.useRunnerNpmConfig ? await runnerConfigurationFile('NODE_EXTRA_CA_CERTS') : undefined;
     const userConfig = runnerUserConfig ?? join(root, 'npm-user.conf');
     const globalConfig = join(root, 'npm-global.conf');
     if (!runnerUserConfig) await writeFile(userConfig, '', { mode: 0o600, flag: 'wx' });
     await writeFile(globalConfig, '', { mode: 0o600, flag: 'wx' });
-    const installEnv = {...env, NODE_EXTRA_CA_CERTS: runnerCaCerts};
     const install = await runProcess(npmPath, ['ci', '--ignore-scripts', '--include=optional',
       ...(runnerUserConfig ? [] : [`--registry=${REGISTRY}`]),
       `--userconfig=${userConfig}`, `--globalconfig=${globalConfig}`, `--cache=${join(root, 'npm-cache')}`,
       '--no-audit', '--no-fund', '--loglevel=error'],
-    { cwd: destination, env: installEnv, timeoutMs: 10 * 60 * 1000, log: options.log });
+    { cwd: destination, env: {...env, NODE_EXTRA_CA_CERTS: caCerts}, timeoutMs: 10 * 60 * 1000, log: options.log });
     if (install.exitCode !== 0 || install.timedOut || install.interrupted) {
       // npm can write lockfile diagnostics to stdout.
       const details = safeLogLines([install.stderr, install.stdout].join('\n')).join('\n');

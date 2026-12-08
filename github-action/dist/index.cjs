@@ -54780,15 +54780,10 @@ async function regularFile(path6) {
 async function runnerConfigurationFile(name) {
   const path6 = process.env[name];
   if (path6 === void 0) return void 0;
-  const invalid = `${name} must be an absolute path to a readable regular file.`;
-  if (!(0, import_node_path4.isAbsolute)(path6)) throw new Error(invalid);
-  try {
-    const file = await regularFile(path6);
-    await (0, import_promises3.access)(file, import_node_fs.default.constants.R_OK);
-    return file;
-  } catch {
-    throw new Error(invalid);
-  }
+  if (!(0, import_node_path4.isAbsolute)(path6)) throw new Error(`${name} must be an absolute path.`);
+  const file = await regularFile(path6);
+  await (0, import_promises3.access)(file, import_node_fs.default.constants.R_OK);
+  return file;
 }
 function captureRunnerPath(value = process.env.PATH ?? "/usr/bin:/bin", cwd = process.cwd()) {
   return value.split(import_node_path4.delimiter).map((entry) => (0, import_node_path4.resolve)(cwd, entry)).join(import_node_path4.delimiter);
@@ -54902,10 +54897,6 @@ async function setupRuntime(options) {
   const runnerLibraryPath = process.env.LD_LIBRARY_PATH;
   const tempRoot = await (0, import_promises3.realpath)(options.tempRoot);
   const actionRoot = await (0, import_promises3.realpath)(options.actionRoot);
-  const [runnerUserConfig, runnerCaCerts] = options.useRunnerNpmConfig ? await Promise.all([
-    runnerConfigurationFile("NPM_CONFIG_USERCONFIG"),
-    runnerConfigurationFile("NODE_EXTRA_CA_CERTS")
-  ]) : [];
   const npmPath = await resolveTool("npm", runnerPath);
   const pythonPath = await resolveTool("python3", runnerPath);
   const nodePath = process.execPath;
@@ -54931,11 +54922,12 @@ async function setupRuntime(options) {
     const destination = (0, import_node_path4.join)(root, "install");
     await (0, import_promises3.copyFile)(packagePath, (0, import_node_path4.join)(destination, "package.json"));
     await (0, import_promises3.writeFile)((0, import_node_path4.join)(destination, "package-lock.json"), lockBytes, { mode: 384, flag: "wx" });
+    const runnerUserConfig = options.useRunnerNpmConfig ? await runnerConfigurationFile("NPM_CONFIG_USERCONFIG") : void 0;
+    const caCerts = options.useRunnerNpmConfig ? await runnerConfigurationFile("NODE_EXTRA_CA_CERTS") : void 0;
     const userConfig = runnerUserConfig ?? (0, import_node_path4.join)(root, "npm-user.conf");
     const globalConfig = (0, import_node_path4.join)(root, "npm-global.conf");
     if (!runnerUserConfig) await (0, import_promises3.writeFile)(userConfig, "", { mode: 384, flag: "wx" });
     await (0, import_promises3.writeFile)(globalConfig, "", { mode: 384, flag: "wx" });
-    const installEnv = { ...env, NODE_EXTRA_CA_CERTS: runnerCaCerts };
     const install = await runProcess(
       npmPath,
       [
@@ -54950,7 +54942,7 @@ async function setupRuntime(options) {
         "--no-fund",
         "--loglevel=error"
       ],
-      { cwd: destination, env: installEnv, timeoutMs: 10 * 60 * 1e3, log: options.log }
+      { cwd: destination, env: { ...env, NODE_EXTRA_CA_CERTS: caCerts }, timeoutMs: 10 * 60 * 1e3, log: options.log }
     );
     if (install.exitCode !== 0 || install.timedOut || install.interrupted) {
       const details = safeLogLines([install.stderr, install.stdout].join("\n")).join("\n");

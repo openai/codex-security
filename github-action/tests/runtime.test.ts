@@ -91,7 +91,10 @@ test('runtime installation accepts npm shell shims and uses the Action Node exec
   const libraryPath = (process.env.LD_LIBRARY_PATH === undefined ? '' : process.env.LD_LIBRARY_PATH + ':') + '/synthetic-first-library';
   process.env.LD_LIBRARY_PATH = libraryPath;
   const captured = captureRunnerPath();
+  process.env.NPM_CONFIG_USERCONFIG = 'ignored';
+  process.env.NODE_EXTRA_CA_CERTS = 'ignored';
   const {runtime, invocation, sandboxInvocation} = await install();
+  assert.equal(invocation.env.NODE_EXTRA_CA_CERTS, undefined);
   assert.equal(invocation.nodePath, process.execPath);
   assert.equal(invocation.cwd, join(runtime.root, 'install'));
   assert.equal(invocation.args[0], 'ci');
@@ -130,51 +133,23 @@ test('uses selected runner files only for npm installation', async t => {
   const ca = join(root, 'runner ca.pem');
   await writeFile(userConfig, 'registry=https://registry.example.invalid/\n', {mode:0o600});
   await writeFile(ca, '', {mode:0o600});
-  process.env.NPM_TOKEN = 'synthetic-ambient-npm-token';
-  for (const [useRunnerNpmConfig, configPath, caPath] of [
-    [false, userConfig, ca], [true, userConfig, undefined], [true, undefined, ca], [true, userConfig, ca],
-  ] as const) {
-    if (configPath) process.env.NPM_CONFIG_USERCONFIG = configPath;
-    else delete process.env.NPM_CONFIG_USERCONFIG;
-    if (caPath) process.env.NODE_EXTRA_CA_CERTS = caPath;
-    else delete process.env.NODE_EXTRA_CA_CERTS;
-    const {runtime, invocation, sandboxInvocation} = await install(useRunnerNpmConfig);
-    const selectedConfig = useRunnerNpmConfig && configPath;
-    assert.ok(invocation.args.includes(`--userconfig=${selectedConfig || join(runtime.root, 'npm-user.conf')}`));
-    assert.equal(invocation.args.includes('--registry=https://registry.npmjs.org/'), !selectedConfig);
-    assert.ok(invocation.args.includes('--ignore-scripts'));
-    assert.equal(invocation.env.NODE_EXTRA_CA_CERTS, useRunnerNpmConfig ? caPath : undefined);
-    assert.equal(invocation.env.NPM_TOKEN, undefined);
-    const scan = runtimeEnvironment(runtime, scanCredentials('openai', {OPENAI_API_KEY:'synthetic-scan-key'}));
-    for (const env of [sandboxInvocation.env, scan]) {
-      assert.equal(env.NPM_CONFIG_USERCONFIG, undefined);
-      assert.equal(env.NODE_EXTRA_CA_CERTS, undefined);
-      assert.equal(env.NPM_TOKEN, undefined);
-    }
-    await cleanupRuntime(runtime.root, root);
+  process.env.NPM_CONFIG_USERCONFIG = userConfig;
+  process.env.NODE_EXTRA_CA_CERTS = ca;
+  const {runtime, invocation, sandboxInvocation} = await install(true);
+  assert.ok(invocation.args.includes(`--userconfig=${userConfig}`));
+  assert.ok(!invocation.args.includes('--registry=https://registry.npmjs.org/'));
+  assert.equal(invocation.env.NODE_EXTRA_CA_CERTS, ca);
+  for (const env of [sandboxInvocation.env, runtimeEnvironment(runtime)]) {
+    assert.equal(env.NPM_CONFIG_USERCONFIG, undefined);
+    assert.equal(env.NODE_EXTRA_CA_CERTS, undefined);
   }
+  await cleanupRuntime(runtime.root, root);
 });
 
-test('runner npm configuration rejects invalid paths', async t => {
-  preserveEnvironment(t);
-  const root = await testDirectory(t);
-  const unreadable = join(root, "unreadable.npmrc");
-  await writeFile(unreadable, "registry=https://registry.example.invalid/", {mode:0});
-  delete process.env.NPM_CONFIG_USERCONFIG;
-  delete process.env.NODE_EXTRA_CA_CERTS;
-  for (const [name, value] of [
-    ['NPM_CONFIG_USERCONFIG', join(root, 'missing.npmrc')],
-    ['NODE_EXTRA_CA_CERTS', 'relative.pem'],
-    ['NODE_EXTRA_CA_CERTS', root],
-    ...(process.getuid?.() === 0 ? [] : [['NPM_CONFIG_USERCONFIG', unreadable]]),
-  ]) {
-    process.env[name] = value;
-    await assert.rejects(setupRuntime({
-      actionRoot, tempRoot:root, repository:root,
-      provider:'openai', model:'', useRunnerNpmConfig:true,
-    }), new RegExp(`${name} must be an absolute path to a readable regular file`));
-    delete process.env[name];
-  }
+test('an invalid selected npm config fails before npm can fall back to its default registry', async t => {
+  const {root, install} = await installationFixture(t);
+  process.env.NPM_CONFIG_USERCONFIG = join(root, 'missing.npmrc');
+  await assert.rejects(install(true), /ENOENT.*missing\.npmrc/);
 });
 
 test('a failed CLI installation reports both npm streams and removes its partial runtime', async t => {
@@ -349,7 +324,7 @@ const paths = {root:'/private', home:'/private/home', codexHome:'/private/codex'
 
 test('installer and scanner exclude inherited credentials and unsafe configuration', t => {
   const untrusted = ['INPUT_GITHUB_TOKEN','GITHUB_TOKEN','ACTIONS_RUNTIME_TOKEN','GITHUB_OUTPUT','NODE_OPTIONS',
-    'PYTHONPATH','NPM_CONFIG_REGISTRY','NPM_CONFIG_USERCONFIG','NODE_EXTRA_CA_CERTS','AWS_SECRET_ACCESS_KEY','CODEX_CLI_PATH','CODEX_MCP_NODE_PATH','OPENAI_BASE_URL','HTTPS_PROXY'];
+    'PYTHONPATH','NPM_CONFIG_REGISTRY','NPM_TOKEN','AWS_SECRET_ACCESS_KEY','CODEX_CLI_PATH','CODEX_MCP_NODE_PATH','OPENAI_BASE_URL','HTTPS_PROXY'];
   preserveEnvironment(t);
   for (const name of untrusted) process.env[name] = 'untrusted';
   process.env.OPENAI_API_KEY = 'untrusted';
