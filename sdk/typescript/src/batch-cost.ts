@@ -28,8 +28,12 @@ export function batchScanBudget(
   };
 }
 
+export class ReservationDeniedError extends ConfigurationError {}
+
 /** Reserve before dispatch, including in-flight attempts. Charge observed overruns to the remaining pool. */
 export class BatchCostPool {
+  static readonly exhaustedMessage =
+    "The invocation cost limit is exhausted. No further scan attempts can start.";
   #remaining: number;
   readonly share: number;
 
@@ -45,9 +49,7 @@ export class BatchCostPool {
   reserve(share = this.share) {
     const maxCostUsd = Math.min(share, this.#remaining);
     if (maxCostUsd <= 0)
-      throw new ConfigurationError(
-        "The invocation cost limit is exhausted. No further scan attempts can start.",
-      );
+      throw new ReservationDeniedError(BatchCostPool.exhaustedMessage);
     this.#remaining -= maxCostUsd;
     let charged = maxCostUsd;
     return {

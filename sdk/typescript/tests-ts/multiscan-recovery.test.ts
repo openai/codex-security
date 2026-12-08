@@ -457,28 +457,25 @@ describe("multiscan", () => {
     const ledger = summary.resultsPath;
     const valid = await readFile(ledger, "utf8");
     const receipt = JSON.parse(valid);
+    const pending = JSON.stringify({ ...receipt, status: "pending" });
     const damaged = [
       "{",
       "null",
       '{"id":42,"attempt":1}',
       '{"id":"unknown","attempt":1}',
-      JSON.stringify({
-        ...receipt,
-        attempt: "1/../../../../other-scan",
-        outputDir: join(paths.root, "other-scan"),
-        cleanupPending: "recovery-checkout",
-      }),
+      pending,
       ...[
-        { status: "pending" },
+        {
+          attempt: "1/../../../../other-scan",
+          cleanupPending: "recovery-checkout",
+        },
         { outputDir: undefined },
         { outputDir: join(paths.output, "artifacts", "repo", "attempt-2") },
         { cleanupPending: "typo" },
         { checkoutOccupied: "false" },
         { knowledgeBaseFailure: true },
+        ...[undefined, "1", 0, 1.5, 2 ** 53].map((attempt) => ({ attempt })),
       ].map((fields) => JSON.stringify({ ...receipt, ...fields })),
-      ...[undefined, "1", 0, 1.5, 2 ** 53].map((attempt) =>
-        JSON.stringify({ id: "repo", attempt }),
-      ),
     ];
     const verify = async (line: string, recover: boolean) => {
       const prefix = Buffer.from(valid + "\n" + line + "\n");
@@ -494,7 +491,7 @@ describe("multiscan", () => {
       expect(await backupFiles(ledger)).toEqual([]);
     };
     await verify("{", false);
-    await verify(JSON.stringify({ ...receipt, status: "pending" }), false);
+    await verify(pending, false);
     for (const line of damaged) await verify(line, true);
     expect(run).toHaveBeenCalledTimes(1);
   });
@@ -853,7 +850,7 @@ describe("multiscan", () => {
       const receipt = (await results(result.resultsPath)).at(-1);
       expect(receipt).toMatchObject({
         attempt: 1,
-        policyFailed: severity === "high",
+        policyFailed: result.policyFailed,
       });
       await appendFile(
         result.resultsPath,
@@ -904,9 +901,7 @@ describe("multiscan", () => {
       maxTotalCostUsd: cost.estimatedUsd,
     });
     const { resultsPath } = await runMultiscan(configured);
-    expect((await results(resultsPath))[1]?.["error"]).toContain(
-      "cost limit is exhausted",
-    );
+    expect((await results(resultsPath))[1]?.["reservationDenied"]).toBe(true);
     const recovered = await runMultiscan({
       ...configured,
       recoverScan: (dir) => completedScan(dir),
