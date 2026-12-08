@@ -73,48 +73,50 @@ export class ScanProgressTracker {
     poll();
   }
 
-  public async refresh(): Promise<void> {
-    if (this.#abortController.signal.aborted) return;
-    if (this.#pending !== null) return await this.#pending;
-    const abortController = this.#abortController;
-    let update: Promise<void> | null = null;
-    update = (async () => {
-      try {
-        const result = await this.#options.read(abortController.signal);
-        if (abortController.signal.aborted) return;
-        if (this.#options.onProgress !== undefined) {
-          const progress = scanProgressFromWorkbench(result);
-          if (progress !== null) {
-            const key = JSON.stringify(progress);
-            if (key !== this.#lastScanProgress) {
-              this.#lastScanProgress = key;
-              this.#options.onProgress(progress);
-            }
+  public refresh(): Promise<void> {
+    const { signal } = this.#abortController;
+    if (signal.aborted) return Promise.resolve();
+    if (this.#pending) return this.#pending;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.#pending = promise.finally(() => {
+      this.#pending = null;
+    });
+    resolve(this.#publishProgress(signal));
+    return this.#pending;
+  }
+
+  async #publishProgress(signal: AbortSignal) {
+    try {
+      const result = await this.#options.read(signal);
+      if (signal.aborted) return;
+      if (this.#options.onProgress !== undefined) {
+        const progress = scanProgressFromWorkbench(result);
+        if (progress !== null) {
+          const key = JSON.stringify(progress);
+          if (key !== this.#lastScanProgress) {
+            this.#lastScanProgress = key;
+            this.#options.onProgress(progress);
           }
         }
-        if (this.#options.onDeepProgress === undefined) return;
-        const progress = deepScanProgressFromWorkbench(result);
-        if (
-          abortController.signal.aborted ||
-          progress === null ||
-          (progress.completed === this.#lastDeepProgress?.completed &&
-            progress.active === this.#lastDeepProgress?.active &&
-            progress.maximum === this.#lastDeepProgress?.maximum &&
-            progress.consolidating === this.#lastDeepProgress?.consolidating)
-        ) {
-          return;
-        }
-        this.#lastDeepProgress = progress;
-        this.#options.onDeepProgress(progress);
-      } catch (error) {
-        if (abortController.signal.aborted) return;
-        throw error;
-      } finally {
-        if (this.#pending === update) this.#pending = null;
       }
-    })();
-    this.#pending = update;
-    await update;
+      if (this.#options.onDeepProgress === undefined) return;
+      const progress = deepScanProgressFromWorkbench(result);
+      if (
+        signal.aborted ||
+        progress === null ||
+        (progress.completed === this.#lastDeepProgress?.completed &&
+          progress.active === this.#lastDeepProgress?.active &&
+          progress.maximum === this.#lastDeepProgress?.maximum &&
+          progress.consolidating === this.#lastDeepProgress?.consolidating)
+      ) {
+        return;
+      }
+      this.#lastDeepProgress = progress;
+      this.#options.onDeepProgress(progress);
+    } catch (error) {
+      if (signal.aborted) return;
+      throw error;
+    }
   }
 
   public stop(): void {

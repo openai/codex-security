@@ -1,6 +1,6 @@
-import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import { isMain } from "../../sdk/typescript/scripts/is-main.mjs";
+import { readRepositoryApi } from "./repository-api.mjs";
 
 function eligible(pr, repository, sha) {
   return (
@@ -51,12 +51,7 @@ if (isMain(import.meta.url)) {
               sha: process.env.SOURCE_SHA,
             },
     },
-    (number) =>
-      JSON.parse(
-        execFileSync("gh", ["api", `repos/${repository}/pulls/${number}`], {
-          encoding: "utf8",
-        }),
-      ),
+    (number) => readRepositoryApi(`pulls/${number}`),
   );
   appendFileSync(
     process.env.GITHUB_OUTPUT,
