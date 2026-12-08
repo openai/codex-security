@@ -532,30 +532,51 @@ test(async function testStdioFailuresRemainRetryable() {
   }
 });
 
-test(async function testUnknownJsonRpcFailuresPreserveNativeDiagnostics() {
-  for (const code of [-32602, undefined]) {
+test("only a native config type mismatch stops retries while preserving the RPC diagnostic", async () => {
+  const mismatch =
+    "invalid configuration: invalid type: integer `1`, expected a string\nin `model`\n";
+  for (const [method, code, message, terminal, context] of [
+    ["config/read", -32603, mismatch, true],
+    ["config/read", -32603, mismatch, true, "parent"],
+    ["config/read", -32602, mismatch, false],
+    ["config/read", undefined, mismatch, false],
+    ["config/read", -32603, "transport error: " + mismatch, false],
+    [
+      "config/read",
+      -32603,
+      "invalid configuration: remote lookup failed",
+      false,
+    ],
+    ["initialize", -32603, mismatch, false],
+  ] as const) {
+    const failure = code === undefined ? { message } : { code, message };
     await withFakeCodex(
-      {
-        methodErrors: {
-          "config/read": {
-            ...(code === undefined ? {} : { code }),
-            message: "SECRET_REPOSITORY_PATH=/repo/private",
-          },
-        },
-      },
+      { methodErrors: { [method]: failure } },
       async ({ codexPath, cwd, terminatedPath, children }) => {
-        await assert.rejects(
-          preflight(codexPath, cwd),
-          (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
-            error?.name === "Error" &&
-            error.message.includes(JSON.stringify(codexPath)) &&
-            error.message.includes("config/read") &&
-            (code === undefined
-              ? !error.message.includes("JSON-RPC code")
-              : error.message.includes(`JSON-RPC code ${code}`)) &&
-            error.message.includes("SECRET_REPOSITORY_PATH") &&
-            !error.message.includes("does not support"),
-        );
+        const running =
+          context !== "parent"
+            ? preflight(codexPath, cwd)
+            : readDeepScanRuntimeConfig({
+                codexPath,
+                cwd,
+                configOverrides: rawOverrides,
+                context: "parent-config",
+                signal: new AbortController().signal,
+              });
+        await assert.rejects(running, (error: Error) => {
+          assert.equal(
+            error.name,
+            terminal ? "DeepScanNonRetryableError" : "Error",
+          );
+          assert.ok(error.message.includes(JSON.stringify(codexPath)));
+          assert.ok(error.message.includes(method));
+          assert.ok(error.message.includes(message.trimEnd()));
+          assert.deepEqual(error.cause, failure);
+          if (code === undefined)
+            assert.doesNotMatch(error.message, /JSON-RPC code/);
+          else assert.ok(error.message.includes(`JSON-RPC code ${code}`));
+          return true;
+        });
         await assertPreflightStopped(children, terminatedPath);
       },
     );

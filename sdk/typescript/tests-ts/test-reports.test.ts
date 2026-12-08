@@ -204,15 +204,32 @@ describe("JUnit inventory comparison", () => {
     }
   });
 
-  test("distinguishes absent assertions from an explicit zero", () => {
+  test("distinguishes Bun TODO results from skipped tests", () => {
+    const todo = report("base", [
+      testcase("partial", '<skipped message="TODO"/>', "0"),
+    ]);
+    const skipped = report("part", [testcase("partial", "<skipped/>", "0")]);
+
+    expect(compare(todo, todo).summary).toContain("| base | 1 | 1 | 1.25 |");
+    const result = compare(todo, skipped);
+    expect(result.status).toBe(1);
+    expect(result.errors).toEqual([
+      "Missing (1): tests-ts/example.test.ts > example > partial > todo > assertions=0",
+      "Extra (1): tests-ts/example.test.ts > example > partial > skipped > assertions=0",
+    ]);
+  });
+
+  test("reports absent and explicit zero assertion counts in byte order", () => {
     const result = compare(
-      report("base", [testcase("case", "", "0")]),
-      report("part", [testcase("case")]),
+      report("base", [testcase("é", "", "0"), testcase("z", "", "0")]),
+      report("part", [testcase("é"), testcase("z")]),
     );
     expect(result.status).toBe(1);
     expect(result.errors).toEqual([
-      "Missing (1): tests-ts/example.test.ts > example > case > passed > assertions=0",
-      "Extra (1): tests-ts/example.test.ts > example > case > passed",
+      "Missing (1): tests-ts/example.test.ts > example > z > passed > assertions=0",
+      "Missing (1): tests-ts/example.test.ts > example > é > passed > assertions=0",
+      "Extra (1): tests-ts/example.test.ts > example > z > passed",
+      "Extra (1): tests-ts/example.test.ts > example > é > passed",
     ]);
   });
 
@@ -297,8 +314,9 @@ describe("JUnit inventory comparison", () => {
     '<testsuite tests="1.0"><testcase/></testsuite>',
     '<testsuite failures="invalid"><testcase/></testsuite>',
     '<testsuite time="1oops"><testcase/></testsuite>',
-  ])("rejects matching invalid reports: %s", (contents) => {
+  ])("rejects an invalid report after a valid shard: %s", (contents) => {
+    const first = report("part1", [testcase("kept")]);
     const file = xml("invalid", contents);
-    expect(compare(file, file).status).toBe(1);
+    expect(compare(first, file, "--", first, file).status).toBe(1);
   });
 });
