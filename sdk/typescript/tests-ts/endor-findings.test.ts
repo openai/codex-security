@@ -167,6 +167,19 @@ test.each([
   ).toThrow("another page");
 });
 
+test.each([
+  (count: number) => ({
+    list: { objects: [endorFinding()], response: { total_size: count } },
+  }),
+  (count: number) => ({
+    list: { objects: [endorFinding()] },
+    count_response: { count: String(count) },
+  }),
+])("checks the declared result count when objects are present", (report) => {
+  expect(normalizeEndorFindings(report(1)).read).toBe(1);
+  expect(() => normalizeEndorFindings(report(2))).toThrow("complete export");
+});
+
 test("prefers reported SAST lines over manifest paths and deduplicates locations across both analysis types", () => {
   const finding = endorFinding();
   const path = "src/schema:prod.ts";

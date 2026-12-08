@@ -39,10 +39,10 @@ export function endorRepositoryUrls(
   return sarifRunRepositories(run, "Endor").map((ref) => ref.url);
 }
 
-function positiveCount(value: unknown): boolean {
+function exceedsObjectCount(value: unknown, length: number): boolean {
   return (
     (typeof value === "number" || typeof value === "string") &&
-    Number(value) > 0
+    Number(value) > length
   );
 }
 
@@ -64,36 +64,37 @@ function endorListObjects(root: Record<string, unknown>): unknown[] {
       "The Endor list response has another page. Supply a complete export or an explicitly selected array.",
     );
   const values = array(list["objects"] ?? [], "Endor list.objects");
+  const { count } = record(
+    root["count_response"] ?? {},
+    "Endor count response",
+  );
+  if (
+    exceedsObjectCount(total, values.length) ||
+    exceedsObjectCount(count, values.length)
+  )
+    throw new Error(
+      "Endor list.objects contains fewer findings than the summary reports. Supply a complete export or an explicitly selected array.",
+    );
   if (values.length) return values;
 
   // Protobuf can omit an empty repeated field. Recognize only its known
   // pagination envelope; don't mistake an unrecognized payload for no matches.
   if (
-    positiveCount(total) ||
-    (list["objects"] == null &&
-      (Object.keys(list).some(
-        (key) => key !== "response" && key !== "objects",
-      ) ||
-        Object.keys(response).some(
-          (key) =>
-            !["next_page_token", "next_page_id"].includes(key) &&
-            !(key === "total_size" && (total === 0 || total === "0")),
-        )))
+    list["objects"] == null &&
+    (Object.keys(list).some((key) => key !== "response" && key !== "objects") ||
+      Object.keys(response).some(
+        (key) =>
+          !["next_page_token", "next_page_id"].includes(key) &&
+          !(key === "total_size" && (total === 0 || total === "0")),
+      ))
   )
     throw new Error("Expected Endor list.objects in the finding export.");
 
-  const { count } = record(
-    root["count_response"] ?? {},
-    "Endor count response",
-  );
   const { groups } = record(
     root["group_response"] ?? {},
     "Endor group response",
   );
-  if (
-    positiveCount(count) ||
-    (groups != null && Object.keys(record(groups, "Endor groups")).length)
-  )
+  if (groups != null && Object.keys(record(groups, "Endor groups")).length)
     throw new Error(
       "The Endor report contains a summary without finding objects. Supply the complete finding export.",
     );
