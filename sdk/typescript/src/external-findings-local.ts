@@ -576,6 +576,10 @@ type CheckoutOptions = {
   signal?: AbortSignal;
 };
 
+function canonicalCallerDirectory(signal?: AbortSignal) {
+  return abortable(() => canonicalConfigPath(process.cwd()), signal);
+}
+
 /** @internal Effective fetch URLs from the selected, protected checkout. */
 export async function configuredFetchRemotes(
   repository: string,
@@ -586,9 +590,7 @@ export async function configuredFetchRemotes(
   const gitProtectedRoots = [...protectedRoot];
   // The Sonar caller includes the discovered Git roots for both checkouts.
   if (provider !== "sonar")
-    gitProtectedRoots.push(
-      await abortable(() => canonicalConfigPath(process.cwd()), signal),
-    );
+    gitProtectedRoots.push(await canonicalCallerDirectory(signal));
   if (
     provider === "sonar" &&
     !(await boundSonarWorktree(
@@ -644,7 +646,7 @@ async function hostedCheckoutRemotes(
   if (!(await hasGitMetadata(repository, signal))) return undefined;
   return readHostedGitRemotes(
     repository,
-    [...protectedRoots, await canonicalConfigPath(process.cwd())],
+    [...protectedRoots, await canonicalCallerDirectory(signal)],
     environment,
     signal,
   );
@@ -1038,6 +1040,7 @@ export async function prepareLocalImport(
       options.sourceRepositoryUrl,
       [...readerSources, ...parsedSources],
       context.repository,
+      dependencies.signal,
     );
     // FCS scans plain directories; only a Git checkout has remotes to compare.
     const bound =

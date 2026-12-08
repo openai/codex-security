@@ -27,6 +27,7 @@ import { snykRestFixture } from "./support/snyk-rest-fixtures.js";
 import {
   listLocalExternalFindings,
   prepareNormalizedLocalImport,
+  requireMatchingRepository,
   type LocalExternalImportDependencies,
   type NormalizedLocalImportOptions,
 } from "../src/external-findings-local.js";
@@ -481,6 +482,20 @@ describe("local normalized scanner findings", () => {
         expect(await snapshot()).toEqual(before);
       },
     );
+
+  test("cancels hosted remote verification while resolving the caller directory", async () => {
+    const { repository, environment } = await fixture({ remote: githubUrl });
+    const controller = new AbortController();
+    await expectLookupCancellation("realpath", process.cwd(), controller, () =>
+      requireMatchingRepository(repository, "wiz", {
+        environment,
+        protectedRoot: [repository],
+        sources: [],
+        hosted: [{ url: githubUrl }],
+        signal: controller.signal,
+      }),
+    );
+  });
 
   for (const [site, operation, method] of [
     ["repository", "read", "realpath"],
