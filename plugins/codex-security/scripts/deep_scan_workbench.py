@@ -325,6 +325,7 @@ def budget_exhausted_candidates(scan: sqlite3.Row, scan_dir: Path) -> list[dict[
     with read_input("candidateLedgerPath", "candidate ledger") as source:
         candidates = []
         for number, line in enumerate(source, 1):
+            line = line.rstrip("\r\n")
             if line.strip():
                 try:
                     candidates.append(json.loads(line, parse_constant=reject_non_finite_json))
