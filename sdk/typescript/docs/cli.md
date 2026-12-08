@@ -295,6 +295,9 @@ comparisons, and deduplication preserve that selection. Relative helper paths an
 `auth.cwd` resolve from `CODEX_HOME` (default `~/.codex`). Comparisons and reviews
 also honor the selected command provider in that home's `config.toml`.
 
+Preview a file profile with `--dry-run --json`. Check `modelProvider` and `model`.
+A missing file can select the defaults. `authentication.source` can name an unset key.
+
 For OrcaRouter, save this profile in `$CODEX_HOME/orcarouter.config.toml`
 (default `~/.codex/orcarouter.config.toml`), then run
 `codex-security scan . --codex 'profile="orcarouter"'`. Sign in to the 1Password CLI and
@@ -326,22 +329,17 @@ export FIREWORKS_API_KEY="<your-fireworks-api-key>"
 codex-security scan . --provider fireworks --model accounts/fireworks/models/qwen3-235b-a22b
 ```
 
+Save [MartLLM's manual Codex settings](https://martllm.com/docs/codex#setup)
+in `$CODEX_HOME/martllm.config.toml` and export `MARTLLM_API_KEY`.
+Run `codex-security scan . --codex 'profile="martllm"' --dry-run --json`.
+Check the provider ID against `model_provider` in the file before removing
+`--dry-run`. Live MartLLM scan completion remains unverified.
+
 When CLI or project settings select an external provider, supply its model
 with `--model` or native configuration. A provider selected only by a native
 Codex profile file can use the default model. An explicit
 `--provider openai` selects OpenAI. Omit `--provider` to retain the configured
 provider.
-
-For MartLLM, save the TOML block from its manual Codex setup as
-`$CODEX_HOME/martllm.config.toml` (default `~/.codex/martllm.config.toml`).
-Set `MARTLLM_API_KEY` in your environment. [MartLLM setup](https://martllm.com/docs/codex#setup)
-
-Run `codex-security scan . --codex "profile='martllm'" --dry-run --json`.
-A missing file can pass preflight with scanner defaults. Before removing
-`--dry-run`, check `modelProvider` and `model` against the file's `model_provider`
-and `model`. Preflight reports `MARTLLM_API_KEY` in `authentication.source` even
-if the variable is unset. A Standard scan completed with a local Responses
-fixture. Live MartLLM completion remains unverified.
 
 For Opper, save this profile in `$CODEX_HOME/opper.config.toml`
 (default `~/.codex/opper.config.toml`). Opper requires `web_search = "disabled"`.
