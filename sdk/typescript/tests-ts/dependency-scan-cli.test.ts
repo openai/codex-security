@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FindingWorkflow } from "../src/finding-workflow.js";
@@ -102,7 +103,9 @@ describe("dependency scanning CLI", () => {
       pluginRoot: fileURLToPath(
         new URL("../../../plugins/codex-security/", import.meta.url),
       ),
-      python: await resolvePluginPython({ environment: fixture.environment }),
+      python: await realpath(
+        await resolvePluginPython({ environment: fixture.environment }),
+      ),
     };
     const workbench: typeof runWorkbench = (_options, args, input) =>
       runWorkbench(workbenchOptions, args, input);
