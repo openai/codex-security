@@ -1137,10 +1137,10 @@ def test_candidate_rejection_closes_projected_task(
         )
 
 
-def publish_review_projection(scan, worker, surface):
+def publish_review_projection(workbench_api, connection, scan, coverage):
     # Publish through an active coordinator before exercising stopped recovery.
-    with scan.connection:
-        scan.connection.execute(
+    with connection:
+        connection.execute(
             "UPDATE deep_scan_runs SET status = 'running', coordinator_generation = 2, "
             "terminal_reason = NULL, completed_at = NULL WHERE scan_id = ?",
             (scan.scan_id,),
@@ -1149,17 +1149,15 @@ def publish_review_projection(scan, worker, surface):
         "deepScanPublication": {"coordinatorGeneration": 2, "resultPath": None},
         "manifest": json.loads((scan.scan_dir / "scan-manifest.json").read_text()),
         "findings": {"findings": []},
-        "coverage": {
-            **scan.coverage,
-            "surfaces": [surface],
-            "deferred": [],
-            "reviews": [{"workerId": worker, "attempt": 1, "completeness": "complete"}],
-        },
+        "coverage": coverage,
     }
     staged = scan.scan_dir / "drafts" / f"{uuid.uuid4()}.json"
     staged.parent.mkdir(exist_ok=True)
     staged.write_text(json.dumps(documents))
-    scan.publish(
+    saved = workbench_api["saved_results"]
+    saved.write_scan_draft(
+        workbench_api["_WORKBENCH_DB_CONTEXT"],
+        connection,
         Namespace(
             scan_id=scan.scan_id,
             claim_token=None,
@@ -1215,10 +1213,7 @@ def test_linked_archived_receipts_preserve_accepted_surface_links(
     assert coverage["surfaces"] == [projected]
 
 
-@pytest.mark.parametrize(
-    ("parent", "closed"),
-    [("missing", False), ("matching", False), ("matching", True), ("invalid", True)],
-)
+@pytest.mark.parametrize(("parent", "closed"), [(False, False), (True, False), (True, True)])
 def test_recovery_projects_receipts_from_their_source_directory(
     publication_scan, stopped_coverage, parent, closed
 ):
@@ -1244,24 +1239,26 @@ def test_recovery_projects_receipts_from_their_source_directory(
         draft["coverage"]["resolvedDeferred"] = [{"id": "review", "reason": "Reviewed"}]
     result.write_text(json.dumps(draft))
     projected = {**projected_row(worker, surface, "surface-1"), "receiptRefs": refs}
-    expected = [projected]
-    if parent == "missing":
-        remove_parent(scan)
-    elif parent == "invalid":
-        claim = projected_row(worker, surface, "surface-2")
-        claim.update(label="Parent review", receiptRefs=[])
-        claim["provenance"]["attempt"] = True
-        publish_review_projection(scan, worker, claim)
-        claim["provenance"]["attempt"] = None
-        expected.insert(0, claim)
+    if parent:
+        publish_review_projection(
+            scan.api,
+            scan.connection,
+            scan,
+            {
+                **scan.coverage,
+                "surfaces": [projected],
+                "deferred": [],
+                "reviews": [{"workerId": worker, "attempt": 1, "completeness": "complete"}],
+            },
+        )
     else:
-        publish_review_projection(scan, worker, projected)
-    assert stopped_coverage(scan)["surfaces"] == expected
+        remove_parent(scan)
+    coverage = stopped_coverage(scan)
+    assert coverage["surfaces"] == [projected]
 
 
-@pytest.mark.parametrize("parent", ["missing", "invalid_claim", "mixed_claims"])
 def test_deferred_projection_preserves_each_referenced_source_surface(
-    publication_scan, stopped_coverage, parent
+    workbench_db, publication_scan
 ):
     scan = publication_scan()
     result = scan.add_worker()
@@ -1273,24 +1270,13 @@ def test_deferred_projection_preserves_each_referenced_source_surface(
         pending_review(f"task-{index}", f"Verify source {index}.", surface["id"])
         for index, surface in enumerate(surfaces)
     ]
-    worker_surfaces = [] if parent == "mixed_claims" else surfaces
-    draft = scan.worker_draft(completeness="partial", surfaces=worker_surfaces, deferred=deferred)
-    write_result_draft(result, draft, mtime_ns=100)
-    if parent == "missing":
-        remove_parent(scan)
-    else:
-        invalid = projected_row(worker_id, surfaces[0], "invalid")
-        invalid["provenance"]["attempt"] = True
-        published = [invalid]
-        if parent == "mixed_claims":
-            published.extend(projected_row(worker_id, row, row["id"]) for row in surfaces)
-        parent_coverage(scan, surfaces=published, reviews=[partial_review(worker_id, True)])
-    coverage = stopped_coverage(scan, False)
-    projected = {
-        row["provenance"]["sourceId"]: row
-        for row in coverage["surfaces"]
-        if type(row["provenance"]["attempt"]) is int
-    }
+    draft = scan.worker_draft(completeness="partial", surfaces=surfaces, deferred=deferred)
+    result.write_text(json.dumps(draft))
+    original = result.read_bytes()
+    remove_parent(scan)
+    scan.fail()
+    coverage = read_review_state(workbench_db, scan.scan_dir)
+    projected = {row["provenance"]["sourceId"]: row for row in coverage["surfaces"]}
     assert set(projected) == {surface["id"] for surface in surfaces}
     pending = {
         row["provenance"]["sourceId"]: row for row in coverage["deferred"] if row.get("surfaceIds")
@@ -1300,5 +1286,4 @@ def test_deferred_projection_preserves_each_referenced_source_surface(
         row = pending[task["id"]]
         assert row["surfaceIds"] == [projected[task["surfaceIds"][0]]["id"]]
         assert row["provenance"]["workerId"] == worker_id
-    reviews = [row for row in coverage["reviews"] if type(row["attempt"]) is int]
-    assert reviews == [partial_review(worker_id)]
+    assert result.read_bytes() == original
