@@ -26,6 +26,7 @@ import {
   evidencePreviews,
 } from "../src/exploitability/investigation-session";
 import { renderDependencyReport } from "../src/exploitability/report/renderer";
+import { prepareDependencyReport } from "../src/exploitability/report/model";
 import { renderDependencyReportMarkdown } from "../src/exploitability/report/text";
 import {
   runPreparedAnalyzers,
@@ -1353,6 +1354,7 @@ test("an operational failure records earlier checks and leaves the remaining adv
     () => {},
     signal,
     {
+      skipped: ["stacks"],
       async synthesize() {
         extraCalls++;
         throw Error("Model unavailable.");
@@ -1374,6 +1376,11 @@ test("an operational failure records earlier checks and leaves the remaining adv
     },
     { id: ids[1], status: "blocked", result: null, findings: [] },
     { id: ids[2], status: "pending", result: null, findings: [] },
+  ]);
+  expect(prepareDependencyReport(result).sections).toMatchObject([
+    { pending: false, blocked: { reason: result.reason } },
+    { pending: false },
+    { pending: true },
   ]);
 });
 
