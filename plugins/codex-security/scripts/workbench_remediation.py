@@ -357,6 +357,7 @@ def _patch_file_sections(patch: bytes, incomplete: str) -> tuple[bytes, int]:
                         start = summary.start()
             patch = patch[start:]
 
+    max_count_digits = len(str(len(patch)))
     sections = old_lines = new_lines = 0
     git_paths = b""
     pending_paths = None
@@ -422,8 +423,12 @@ def _patch_file_sections(patch: bytes, incomplete: str) -> tuple[bytes, int]:
                 continue
             git_paths = b""
         if hunk:
-            old_lines = int(hunk[1] or b"1")
-            new_lines = int(hunk[2] or b"1")
+            # Git permits leading zeroes. A hunk cannot contain more lines than
+            # the patch has bytes, so skip impossible counts before integer conversion.
+            counts = [(value or b"1").lstrip(b"0") or b"0" for value in hunk.groups()]
+            if any(len(count) > max_count_digits for count in counts):
+                raise SystemExit(incomplete)
+            old_lines, new_lines = map(int, counts)
         elif (
             line.startswith((b"Binary files ", b"Files "))
             and line.endswith(b" differ")

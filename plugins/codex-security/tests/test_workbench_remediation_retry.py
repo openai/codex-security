@@ -91,6 +91,16 @@ def test_generated_patch_does_not_fetch_missing_git_objects(tmp_path, workbench_
 
 
 @pytest.mark.cross_platform
+def test_patch_line_counts_can_be_zero_padded(tmp_path: Path, workbench_api):
+    validate = workbench_api["remediation_state"].require_valid_patch
+    patch = b"--- a/file\n+++ b/file\n@@ -1,%s +1,%s @@\n-old\n+new\n"
+    padded = b"0" * 5000 + b"1"
+    validate(tmp_path, patch % (padded, padded))
+    with pytest.raises(SystemExit, match="omits file content"):
+        validate(tmp_path, patch % (b"1", b"9" * 5000))
+
+
+@pytest.mark.cross_platform
 def test_binary_hunk_sizes_are_checked_before_git(tmp_path: Path, workbench_api, monkeypatch):
     remediation = workbench_api["remediation_state"]
     marker = b"GIT binary patch\nliteral 1072693248\n"
