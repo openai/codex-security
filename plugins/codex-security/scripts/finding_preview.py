@@ -36,6 +36,10 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         return {}
     core: dict[str, Any] = {}
+    writeup = value.get("writeup")
+    if isinstance(writeup, dict) and isinstance(writeup.get("reportPath"), str):
+        core["writeup"] = {"reportPath": writeup["reportPath"]}
+
     root_key, root_cause = merged_root_cause(value)
     for key, maximum_bytes, priority_keys, reserved_fields in (
         (
@@ -154,10 +158,6 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
         metadata[key] = bounded_json_value(item, metadata_budget // (len(metadata) - index))
         metadata_budget -= json_size(metadata[key])
 
-    writeup = value.get("writeup")
-    if isinstance(writeup, dict) and isinstance(writeup.get("reportPath"), str):
-        metadata["writeup"] = {"reportPath": writeup["reportPath"]}
-
     guidance_keys = ("remediationTests", "preventiveControls")
     guidance = {key: value[key] for key in guidance_keys if isinstance(value.get(key), list)}
     # Non-list guidance comes last, with controls before tests.
@@ -173,12 +173,12 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
         fixed = {**metadata, **selected_guidance}
         reserved = json_size(fixed) - 1 if fixed else 0
         budget = FINDING_DETAILS_PREVIEW_BYTES - reserved
-        projected_core = bounded_json_value(core, budget, max_depth=5) or {}
-        if projected_core.keys() == core.keys():
+        projected = bounded_json_value(core, budget, max_depth=5) or {}
+        if projected.keys() == core.keys() and projected.get("writeup") == core.get("writeup"):
             break
     ordered_guidance = dict(sorted(guidance.items(), key=lambda entry: bool(entry[1])))
     return bounded_json_value(
-        {**metadata, **projected_core, **ordered_guidance, **non_list_guidance},
+        {**metadata, **projected, **ordered_guidance, **non_list_guidance},
         FINDING_DETAILS_PREVIEW_BYTES,
         max_depth=5,
     )
