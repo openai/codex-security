@@ -333,15 +333,15 @@ Codex profile file can use the default model. An explicit
 provider.
 
 For MartLLM, save the TOML block from its manual Codex setup as
-`$CODEX_HOME/martllm.config.toml` (default `~/.codex/martllm.config.toml`)
-and set `MARTLLM_API_KEY`. [MartLLM setup](https://martllm.com/docs/codex#setup)
+`$CODEX_HOME/martllm.config.toml` (default `~/.codex/martllm.config.toml`).
+Set `MARTLLM_API_KEY` in your environment. [MartLLM setup](https://martllm.com/docs/codex#setup)
 
 Run `codex-security scan . --codex "profile='martllm'" --dry-run --json`.
 A missing file can pass preflight with scanner defaults. Before removing
-`--dry-run`, check that `modelProvider` and `model` match `model_provider`
-and `model` in the file and that `authentication.source` is `MARTLLM_API_KEY`.
-Verification covered a Standard scan with a local Responses fixture.
-Live MartLLM completion remains unverified.
+`--dry-run`, check `modelProvider` and `model` against the file's `model_provider`
+and `model`. Preflight reports `MARTLLM_API_KEY` in `authentication.source` even
+if the variable is unset. A Standard scan completed with a local Responses
+fixture. Live MartLLM completion remains unverified.
 
 For Opper, save this profile in `$CODEX_HOME/opper.config.toml`
 (default `~/.codex/opper.config.toml`). Opper requires `web_search = "disabled"`.
