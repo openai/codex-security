@@ -232,25 +232,23 @@ test("migrates existing complete scan findings and invalidates stale embeddings 
   expect((await store.list({ limit: 50, offset: 0 })).findings).toEqual([
     original,
   ]);
-  function rows(sql: string) {
-    using db = new Database(databaseFile(environment));
-    return db.query(sql).values();
-  }
-  const repositories =
-    "SELECT repository_id, finding_id FROM finding_repositories ORDER BY finding_id";
-  expect(rows(repositories)).toEqual([
+  using db = new Database(databaseFile(environment), { readonly: true });
+  const repositories = db.query(
+    "SELECT repository_id, finding_id FROM finding_repositories ORDER BY finding_id",
+  );
+  expect(repositories.values()).toEqual([
     ["repository-history", original.findingId],
   ]);
   await store.insert([
     { finding: original, embedding: { model: "synthetic", vector: [1, 0] } },
   ]);
 
-  const embeddings = "SELECT COUNT(*) FROM finding_embeddings";
+  const embeddings = db.query("SELECT finding_id FROM finding_embeddings");
   indexFinding(original);
-  expect(rows(embeddings)).toEqual([[1]]);
+  expect(embeddings.values()).toEqual([[original.findingId]]);
   const changed = { ...original, summary: "A newer scan updated this finding" };
   indexFinding(changed);
-  expect(rows(embeddings)).toEqual([[0]]);
+  expect(embeddings.values()).toEqual([]);
   await expect(
     store.findPotentialDuplicates(original.findingId, {
       allRepositories: true,
@@ -260,7 +258,7 @@ test("migrates existing complete scan findings and invalidates stale embeddings 
     changed,
   ]);
   indexFinding(finding(2));
-  expect(rows(repositories)).toEqual([
+  expect(repositories.values()).toEqual([
     ["repository-history", original.findingId],
     ["repository-history", finding(2).findingId],
   ]);
