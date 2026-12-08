@@ -358,13 +358,14 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     const document = files["word/document.xml"];
     if (document === undefined) throw new Error("Missing word/document.xml.");
     const xml = decodeText(path, document);
-    let text: string[] = [];
+    // Joining arrays at every field or text box copies the nested text at each level.
+    let text = "";
     let fields: {
       instructions: boolean;
-      literal: string[];
-      result: string[];
+      literal: string;
+      result: string;
     }[] = [];
-    const stories: { text: string[]; fields: typeof fields }[] = [];
+    const stories: { text: string; fields: typeof fields }[] = [];
     const parser = new SaxesParser();
     const positions = new Set(["align", "posOffset"]);
     const drawingLayout = new Map([
@@ -397,15 +398,15 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     const append = (value: string) => {
       if (ignoredDepth > 0) return;
       const field = fields.at(-1);
-      if (field === undefined) text.push(value);
-      else if (!field.instructions) field.result.push(value);
-      else if (!instructionText) field.literal.push(value);
+      if (field === undefined) text += value;
+      else if (!field.instructions) field.result += value;
+      else if (!instructionText) field.literal += value;
     };
     const finishField = (closed: boolean) => {
       const field = fields.pop();
       if (field !== undefined) {
         // Unclosed fields retain ordinary runs; completed fields show only results.
-        append((closed ? "" : field.literal.join("")) + field.result.join(""));
+        append((closed ? "" : field.literal) + field.result);
       }
     };
     parser.on("attribute", ({ name, value }) => {
@@ -442,14 +443,14 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       if (localName === "txbxContent") {
         // Text boxes have their own field boundaries.
         stories.push({ text, fields });
-        text = [];
+        text = "";
         fields = [];
       } else if (localName === "document") documentElement = true;
       else if (localName === "instrText") instructionText = true;
       else if (localName === "fldChar") {
         const type = wordAttribute(attributes, "fldCharType");
         if (type === "begin")
-          fields.push({ instructions: true, literal: [], result: [] });
+          fields.push({ instructions: true, literal: "", result: "" });
         else if (type === "separate" && fields.length > 0)
           fields.at(-1)!.instructions = false;
         else if (type === "end") finishField(true);
@@ -473,7 +474,7 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       if (localName === "sdt") placeholders.pop();
       if (localName === "txbxContent") {
         while (fields.length > 0) finishField(false);
-        const content = text.join("");
+        const content = text;
         ({ text, fields } = stories.pop()!);
         append(content);
       }
@@ -493,7 +494,7 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     parser.write(xml.replaceAll("&", "&amp;")).close();
     if (!documentElement) throw new Error("Malformed word/document.xml.");
     while (fields.length > 0) finishField(false);
-    return text.join("");
+    return text;
   } catch (error) {
     throw new Error(`Cannot extract text from knowledge base DOCX: ${path}`, {
       cause: error,

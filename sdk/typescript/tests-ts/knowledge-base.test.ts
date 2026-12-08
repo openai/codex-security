@@ -441,6 +441,22 @@ test.each([
   expect(await documents(path)).toEqual([expected]);
 });
 
+test("preserves text through deeply nested DOCX fields and text boxes", async () => {
+  const depth = 1_000;
+  const open =
+    '<w:fldChar w:fldCharType="begin"/><w:t>hidden</w:t>' +
+    '<w:fldChar w:fldCharType="separate"/><w:t>a</w:t><w:txbxContent>';
+  const close = '</w:txbxContent><w:t>b</w:t><w:fldChar w:fldCharType="end"/>';
+  const inner = "Visible text. ".repeat(5_000);
+  const path = await document(
+    "nested.docx",
+    docxBody(open.repeat(depth) + `<w:t>${inner}</w:t>` + close.repeat(depth)),
+  );
+  expect(await documents(path)).toEqual([
+    "a".repeat(depth) + inner + "b".repeat(depth),
+  ]);
+});
+
 test.each([
   ["load", false, ["load"]],
   ["page 1", false, ["load", "page 1"]],
