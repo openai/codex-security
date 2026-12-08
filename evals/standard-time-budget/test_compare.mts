@@ -72,8 +72,11 @@ test("release comparison regrades saved findings and detects a decline masked by
   const shared = fixture.positives.slice(0, 4);
   const added = fixture.positives.slice(4);
   const lost = shared[0]!;
-  await save(reference, { ...fixture, positives: shared }, shared.slice(0, 2));
-  await save(candidate, fixture, [shared[1]!, ...added]);
+  const controls = fixture.controls.slice(0, 1);
+  const referenceFixture = { ...fixture, positives: shared, controls };
+  const addedControls = fixture.controls.slice(1, 3);
+  await save(reference, referenceFixture, [...shared.slice(0, 2), ...controls]);
+  await save(candidate, fixture, [shared[1]!, ...added, ...addedControls]);
   const { arms, corpus } = compare();
   const { baseline } = arms;
   assert.equal(baseline.reference.meanRecall, 2 / 4);
@@ -90,6 +93,14 @@ test("release comparison regrades saved findings and detects a decline masked by
   );
   assert.equal(baseline.candidate.usage.total_tokens, null);
   assert.equal(baseline.candidate.usage.missingUsageRuns, 1);
+  assert.equal(baseline.reference.safeControlFindings, 1);
+  assert.equal(baseline.candidate.safeControlFindings, 2);
+  assert.equal(baseline.reference.comparableSafeControlFindings, 1);
+  assert.equal(baseline.candidate.comparableSafeControlFindings, 0);
+  assert.equal(
+    arms["time-aware"].candidate.comparableSafeControlFindings,
+    null,
+  );
   assert.equal(arms["time-aware"].comparableRecallDelta, null);
   assert.equal(arms["time-aware"].reference.missing, 1);
   assert.deepEqual(arms["time-aware"].reference.failures, [

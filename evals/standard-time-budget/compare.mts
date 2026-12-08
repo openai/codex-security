@@ -91,12 +91,17 @@ function diffEntries<T>(before: Map<string, T>, after: Map<string, T>) {
 
 type Run = Awaited<ReturnType<typeof loadRun>>;
 
-function summarize(run: Run, variant: Variant, comparable: string[]) {
+function summarize(
+  run: Run,
+  variant: Variant,
+  shared: { positives: string[]; controls: Set<string> },
+) {
   const summary = run.arms[variant]!;
-  const found = new Map(comparable.map((id) => [id, 0]));
+  const found = new Map(shared.positives.map((id) => [id, 0]));
   const failures = [];
   const comparableHitsPerRun = [];
   let total = 0;
+  let controlFindings = 0;
   for (const attempt of run.runs) {
     if (attempt.variant !== variant) continue;
     if (attempt.status === "failed") {
@@ -112,14 +117,19 @@ function summarize(run: Run, variant: Variant, comparable: string[]) {
     }
     total += hits;
     comparableHitsPerRun.push({ pair: attempt.pair, hits });
+    for (const { controlIds } of attempt.report.safeControlDetails) {
+      if (controlIds.some((id) => shared.controls.has(id))) controlFindings++;
+    }
   }
-  const expected = comparable.length * summary.completed;
+  const expected = shared.positives.length * summary.completed;
   return {
     ...summary,
     missing: run.settings.pairs - summary.attempted,
     failures,
     comparableHitsPerRun,
     comparableRecall: expected ? total / expected : null,
+    comparableSafeControlFindings:
+      shared.controls.size && summary.completed ? controlFindings : null,
     caseRecall: Object.fromEntries(
       [...found].map(([id, count]) => [
         id,
@@ -131,9 +141,14 @@ function summarize(run: Run, variant: Variant, comparable: string[]) {
 
 async function compare(reference: Run, candidate: Run) {
   const positives = diffEntries(reference.positives, candidate.positives);
+  const controls = diffEntries(reference.controls, candidate.controls);
+  const shared = {
+    positives: positives.comparable,
+    controls: new Set(controls.comparable),
+  };
   function compareArm(variant: Variant) {
-    const before = summarize(reference, variant, positives.comparable);
-    const after = summarize(candidate, variant, positives.comparable);
+    const before = summarize(reference, variant, shared);
+    const after = summarize(candidate, variant, shared);
     return {
       reference: before,
       candidate: after,
@@ -151,7 +166,7 @@ async function compare(reference: Run, candidate: Run) {
     candidate: candidate.settings,
     corpus: {
       positives,
-      controls: diffEntries(reference.controls, candidate.controls),
+      controls,
       sourceFiles: diffEntries(reference.files, candidate.files),
     },
     arms: {

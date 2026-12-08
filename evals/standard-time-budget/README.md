@@ -151,6 +151,10 @@ attempts, or `null` if either side lacks a measurement. Inspect
 `comparableHitsPerRun` for variation across pairs and check failed and
 missing attempts alongside recall.
 
+`comparableSafeControlFindings` counts findings that overlap any unchanged
+safe control. Divide by `completed` when comparing unequal run counts.
+It is `null` if the arm has no completed runs or the corpora share no controls.
+
 Inspect `corpus` for changes to other cases, controls and surrounding source.
 A change in a shared context file can affect discovery or how a citation
 in that file is graded. The original
