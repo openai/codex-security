@@ -29,6 +29,7 @@ import { parseArgs } from "node:util";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { resolveSecurityMdCommand } from "./src/helpers/resolve-security-md";
 import { decodePosixBytes } from "./src/helpers/posix-path";
+export { decodePosixBytes };
 import {
   normalizeCandidateBatch,
   normalizeCandidatesCommand,

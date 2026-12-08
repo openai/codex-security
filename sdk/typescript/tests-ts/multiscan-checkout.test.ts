@@ -20,6 +20,11 @@ import * as filesystem from "node:fs/promises";
 import { hostname } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
+import {
+  resolveTrustedExecutable,
+  withProtectedExecutableRoots,
+} from "../src/trusted-executable.js";
+import { localFetchProtectionRoots } from "../src/local-git-metadata.js";
 import { buildGitHubCredentialArgs, runMultiscan } from "../src/multiscan.js";
 import { gitOutput, normalizeTarget } from "../src/targets.js";
 import { probeCodexSandbox, runCodexCommand } from "../src/runtime.js";
@@ -72,6 +77,59 @@ const expire = (path: string) => {
 };
 
 describe("multiscan", () => {
+  async function expectProtectedSource(
+    source: string,
+    { path, revision }: Awaited<ReturnType<typeof repository>>,
+  ) {
+    expect(git(path, "ls-remote", source, "HEAD")).toBe(`${revision}\tHEAD`);
+    await executable(join(path, "git"), "#!/bin/sh\nexit 1\n");
+    const roots = await localFetchProtectionRoots(source);
+    await withProtectedExecutableRoots(roots, async () => {
+      expect(
+        await resolveTrustedExecutable("git", { PATH: path }, []),
+      ).toBeNull();
+    });
+  }
+
+  testPosix.each([".", "objects/.."])(
+    "protects a gitfile source traversing a symlinked .git/%s",
+    async (suffix) => {
+      const root = await temporaryDirectory();
+      const selected = await repository(root, "checkout");
+      const marker = join(selected.path, ".git");
+      const storage =
+        suffix === "." && process.platform === "linux"
+          ? Buffer.concat([Buffer.from(`${root}/`), Buffer.of(0xff)])
+          : join(root, "storage");
+      await rename(marker, storage);
+      await symlink(storage, marker);
+      const outer = await repository(root, "outer");
+      const alias = join(outer.path, "via");
+      await symlink(selected.path, alias);
+      const source = join(root, "alias");
+      await writeFile(`${source}.git`, `gitdir: ${alias}/.git/${suffix}\n`);
+      await expectProtectedSource(source, selected);
+    },
+  );
+
+  test.skipIf(process.platform !== "linux")(
+    "protects the suffixed source when the literal objects lookup exceeds Git's symlink limit",
+    async () => {
+      const root = await temporaryDirectory();
+      const early = await repository(root, "source");
+      const selected = await repository(root, "source.git");
+      const objects = join(early.path, ".git", "objects");
+      await rename(objects, join(root, "objects"));
+      await symlink(join(root, "objects"), objects);
+      // Linux follows 40 links. Only the unsuffixed objects path needs a 41st.
+      await symlink(".", join(root, "hop"));
+      await expectProtectedSource(
+        join(root, "hop/".repeat(40), "source"),
+        selected,
+      );
+    },
+  );
+
   test("requires a bare host when selecting GitHub credentials", () => {
     expect(buildGitHubCredentialArgs(undefined)).toEqual([]);
     for (const host of [

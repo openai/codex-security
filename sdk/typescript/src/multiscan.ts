@@ -199,7 +199,7 @@ export async function runMultiscan(
   const documentRoots = () =>
     (pendingRoots ??= bulkDocumentRoots(localSources, options.signal));
   const requestedOutput = resolve(options.outputDir);
-  const sourceRoots: string[] = [];
+  const sourceRoots: (string | Buffer)[] = [];
   for (const source of localSources) {
     sourceRoots.push(
       ...(await localFetchProtectionRoots(source, options.signal)),
