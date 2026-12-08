@@ -89,6 +89,8 @@ export async function workbenchCommand(
     workbenchDatabasePath(stateDirectory),
     {
       deferred:
+        (command !== "finding-workflow-review" ||
+          (payload as ReviewRequest)?.action !== "save-review") &&
         command !== "local-dedupe" &&
         command !== "store-findings" &&
         command !== "store-external-findings" &&
