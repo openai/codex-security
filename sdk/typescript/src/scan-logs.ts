@@ -2,6 +2,7 @@ import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   firstNativeSessionLine,
+  type HeaderDamage,
   parseSessionLine,
   sessionLines,
 } from "./session-lines.js";
@@ -85,8 +86,6 @@ export function readSavedScanLogs(
 }
 
 type SessionLog = NonNullable<Awaited<ReturnType<typeof findScanSession>>>;
-
-type HeaderDamage = { error?: unknown };
 
 async function* scanSessions(directory: string, damage: HeaderDamage) {
   for await (const path of sessionFiles(directory)) {
@@ -334,16 +333,11 @@ async function firstSessionEvent(path: string, damage: HeaderDamage) {
 
 async function* sessionEvents(path: string, damage?: HeaderDamage) {
   try {
-    for await (const line of sessionLines(path)) {
+    for await (const line of sessionLines(path, damage)) {
       const event = parseSessionLine(line);
       if (event) yield event;
     }
   } catch (error) {
-    const code = asRecord(error)?.["code"];
-    if (code === "ENOENT") return;
-    // Only header lookup can defer an fzstd decoder error (numeric code).
-    if (!damage || !path.endsWith(".zst") || typeof code !== "number")
-      throw error;
-    damage.error ??= error;
+    if (asRecord(error)?.["code"] !== "ENOENT") throw error;
   }
 }
