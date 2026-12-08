@@ -1,6 +1,7 @@
 import * as z from "zod/v4";
 
 const text = z.string().trim().min(1);
+const literalName = z.string().min(1);
 
 export const traceInputSchema = z
   .strictObject({
@@ -15,7 +16,7 @@ export const traceInputSchema = z
         "Known bare name of a local input-producing call; with symbol, check candidate flow to that sink within one file.",
       ),
     paths: z
-      .array(text)
+      .array(literalName)
       .min(1)
       .optional()
       .describe(
@@ -30,7 +31,7 @@ export const traceInputSchema = z
         "Literal source import or wrapper names. Search directories for any term and the operation, then pass those files to OpenGrep in batches. This is initial source discovery even at zero hops.",
       ),
     files: z
-      .array(text)
+      .array(literalName)
       .min(1)
       .optional()
       .describe(
@@ -78,7 +79,7 @@ export const traceInputSchema = z
 
 export type TraceRequest = z.output<typeof traceInputSchema>;
 
-const graphName = text.max(4096);
+const graphName = literalName.max(4096);
 export const serviceInputSchema = z
   .strictObject({
     project: graphName
@@ -105,7 +106,8 @@ export const graphQuerySchema = z.strictObject({
     .describe(
       "Exact node name or graph ID. Omit for counts, services, and sampled witness summaries.",
     ),
-  witness: graphName
+  witness: text
+    .max(4096)
     .optional()
     .describe(
       "Graph witness ID (summary.id, not native_id). With a node, return only that witness's adjacent observed calls; alone, return its root-first frames.",

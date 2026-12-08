@@ -45,7 +45,7 @@ test("compact manifests identify packages by key and deduplicate across dependen
 });
 test("line citations follow effective JSON keys, including escaped and duplicate names", () => {
   const contents = [
-    '{"dependencies":{"codec":"1"},',
+    '\uFEFF{"dependencies":{"codec":"1"},',
     '"description":"examples like {\\"codec\\":null}",',
     '"dependencies":{"codec":"2",',
     '"\\u0063odec":',

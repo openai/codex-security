@@ -233,12 +233,23 @@ function leaf(scope: TraceScope) {
   return scope.symbol?.split(/::|\./u).at(-1) || scope.package;
 }
 
+function escapeRegExp(text: string) {
+  return text.replace(/[.*+?^$(){}|[\]\\]/gu, "\\$&");
+}
+
+function operationPattern(symbol: string) {
+  // A word boundary beside punctuation can exclude a literal call like api.$read().
+  const start = /^\w/u.test(symbol) ? "\\b" : "";
+  const end = /\w$/u.test(symbol) ? "\\b" : "";
+  return start + escapeRegExp(symbol) + end;
+}
+
 // Match both literals within the same file before scheduling source batches.
 function sourceSearchPattern(symbol: string, terms: readonly string[]) {
-  const operation = "\\b" + symbol + "\\b";
+  const operation = operationPattern(symbol);
   const symbolPattern = new RegExp(operation, "u");
   const alternatives = terms.map((term) => {
-    const literal = term.replace(/[.*+?^$(){}|[\]\\]/gu, "\\$&");
+    const literal = escapeRegExp(term);
     if (symbol.includes(term)) return operation;
     if (symbolPattern.test(term)) return literal;
     return literal + ".*" + operation + "|" + operation + ".*" + literal;
@@ -277,7 +288,7 @@ function inlinePythonOperationLeads(
   }
 
   const literal = /[rRuU]?("""|''')(.*?)\1/suy;
-  const operation = new RegExp("\\b" + symbol + "[ \\t]*\\(", "u");
+  const operation = new RegExp(operationPattern(symbol) + "[ \\t]*\\(", "u");
   const lines = new Set<number>();
   for (const start of literalStarts) {
     literal.lastIndex = start;
@@ -379,7 +390,7 @@ export async function findProjectReferences(
     const needle = relative(canonicalRoot, path).split(sep).join("/");
     // ripgrep searches literally. Filter partial path components such as
     // "apps/mail-preview" for "apps/mail" before publishing candidate lines.
-    const literal = needle.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+    const literal = escapeRegExp(needle);
     const component = new RegExp(
       "(?<![\\p{L}\\p{N}_.-])" + literal + "(?![\\p{L}\\p{N}_.-])",
       "u",

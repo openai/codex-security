@@ -447,6 +447,37 @@ test("an unsupported symbol returns source leads and incomplete call coverage", 
   ]);
 });
 
+test(
+  "source discovery finds literal JavaScript operation names with dollar signs",
+  both,
+  async (t) => {
+    const root = await traceDirectories(t).create("trace-js-symbol-");
+    const tracer = createDependencyTracer(root);
+    t.after(() => tracer.close());
+    for (const symbol of ["fs$rename", "$rename", "rename$"]) {
+      await writeFile(
+        join(root, "consumer.js"),
+        `import api from 'image_lib';\napi.${symbol}();\n`,
+      );
+      const response = traceResponse(
+        await tracer.trace({
+          package: "image_lib",
+          source_terms: ["image_lib"],
+          symbol,
+          rules: nativeRules(symbol, "javascript"),
+          max_hops: 0,
+          time_budget_ms: 15000,
+        }),
+      );
+      assert.equal(response.coverage.complete, true);
+      assert.deepEqual(
+        response.trace.map(({ calleeText }) => calleeText),
+        [symbol],
+      );
+    }
+  },
+);
+
 test("Git discovery includes the worktree copy of force-tracked ignored files", async (t) => {
   if (!rg || !(await available("git"))) return t.skip("rg and git required");
   const dirs = traceDirectories(t);

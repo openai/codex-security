@@ -252,6 +252,32 @@ test(
   },
 );
 
+test("dependency tools preserve whitespace in exact checkout names", async (t) => {
+  const path = " app/package.json";
+  const { session: create } = await fixture(t, {
+    [path]: '{"dependencies":{"codec":"1"}}',
+    "app/package.json": "{}",
+  });
+  const session = await create(true);
+  const request = {
+    package: "codec",
+    time_budget_ms: 5000,
+    max_hops: 1,
+    source_only: true,
+  };
+  const exact = await run(session, { ...request, files: [path] });
+  assert.deepEqual(hits(exact), [path]);
+  const scoped = await run(session, { ...request, paths: [" app"] });
+  assert.deepEqual(hits(scoped), [path]);
+  const queued = await session.call(resolve, {
+    paths: [path],
+    project: " app",
+  });
+  assert.deepEqual(queued.service_resolution.paths, [path]);
+  const lookup = await session.call(query, { node: path });
+  assert.equal(lookup.service_lookup, "pending");
+});
+
 test("dependency graph sessions preserve source evidence with no service catalog", async (t) => {
   const { checkout, session: create } = await fixture(t);
   const session = await create(false);
