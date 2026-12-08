@@ -20,6 +20,7 @@ import { errorMessage } from "./errors.js";
 import { sessionLines } from "./session-lines.js";
 import {
   estimateScanCost,
+  nativeTokenCounters,
   parseTokenCounters,
   parseTokenUsage,
   TokenUsageSum,
@@ -58,13 +59,7 @@ export async function readScanBudgetUsage(
   const result = await workbench(
     workbenchArgs("read-scan-usage", { scanId, threadId, validationThreadId }),
   );
-  const counts = {
-    input_tokens: result["inputTokens"],
-    cached_input_tokens: result["cachedInputTokens"],
-    cache_write_input_tokens: result["cacheWriteInputTokens"],
-    output_tokens: result["outputTokens"],
-    reasoning_output_tokens: result["reasoningOutputTokens"],
-  };
+  const counts = nativeTokenCounters(result);
   const scope = result["coverageScope"];
   const reported = result["warnings"];
   const warnings =

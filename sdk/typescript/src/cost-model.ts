@@ -126,6 +126,16 @@ function usdPerMillionTokens(pricing: ModelPricing, unitsPerUsd: number) {
   };
 }
 
+export function nativeTokenCounters(counts: Record<string, unknown>) {
+  return {
+    input_tokens: counts["inputTokens"],
+    cached_input_tokens: counts["cachedInputTokens"],
+    cache_write_input_tokens: counts["cacheWriteInputTokens"],
+    output_tokens: counts["outputTokens"],
+    reasoning_output_tokens: counts["reasoningOutputTokens"],
+  };
+}
+
 export function tokenUsage(value: unknown): ScanTokenUsage | null {
   const usage = parseTokenUsage(value);
   return usage === "overflow" ? null : usage;
@@ -184,6 +194,16 @@ export class TokenUsageSum {
 
   readDifference(usage: TokenCounters, baseline: TokenCounters) {
     return this.read(combineTokenCounters(usage, baseline, (a, b) => a - b));
+  }
+
+  addCumulativeDelta(current: ScanTokenUsage, previous?: ScanTokenUsage) {
+    let delta: ScanTokenUsage | null = current;
+    if (previous) {
+      // A cumulative update supplies its own cache-write reporting status.
+      const { cache_write_input_tokens_reported: _, ...baseline } = previous;
+      delta = this.readDifference(current, baseline);
+    }
+    if (delta && delta.total_tokens > 0) this.add(delta);
   }
 
   add(value: unknown) {
