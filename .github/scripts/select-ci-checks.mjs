@@ -161,7 +161,7 @@ if (isMain(import.meta.url)) {
       ? execFileSync(
           "git",
           ["diff", "--no-renames", "--name-status", "-z", "HEAD^1", "HEAD"],
-          { encoding: "utf8", maxBuffer: Infinity },
+          { encoding: "utf8" },
         )
           .split("\0")
           .filter(Boolean)

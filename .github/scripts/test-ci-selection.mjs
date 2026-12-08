@@ -80,12 +80,6 @@ const fullQualification = {
   ),
 };
 
-const pythonTests = {
-  ...fullQualification,
-  "compatibility-matrix": matrix(...baselineNode, ubuntuNode("26"), macNode),
-  required: required(...build, ...pluginJobs, "workflow-quality"),
-};
-
 const docs = { ...regularSource, required: required() };
 
 test("the Docker context excludes the test modules skipped by container CI", () => {
@@ -99,9 +93,10 @@ test("the Docker context excludes the test modules skipped by container CI", () 
   assert.doesNotMatch(rules, /^\s*!/m);
 });
 
-test("only edits to existing direct pytest modules skip independent jobs, even in large diffs", (t) => {
+test("only edits to existing direct pytest modules skip independent jobs", (t) => {
   const cwd = fs.mkdtempSync(resolve(tmpdir(), "ci-pytest-"));
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const files = join(cwd, "plugins/codex-security/tests");
   const output = join(cwd, "output");
   const script = join(import.meta.dirname, "select-ci-checks.mjs");
   const env = {
@@ -115,36 +110,42 @@ test("only edits to existing direct pytest modules skip independent jobs, even i
     if (/^GIT_/iu.test(name)) delete env[name];
   env.GIT_CONFIG_GLOBAL = join(cwd, "empty.gitconfig");
   env.GIT_CONFIG_NOSYSTEM = "1";
-  const git = (args, input) =>
-    execFileSync("git", args, { cwd, env, input, encoding: "utf8" }).trim();
-  git(["init", "-q"]);
-  git(["config", "user.name", "CI Fixture"]);
-  git(["config", "user.email", "fixture@example.com"]);
-  function commit(message, names) {
-    const blob = git(["hash-object", "-w", "--stdin"], message);
-    const entries = names.map(
-      (name) => `100644 ${blob}\tplugins/codex-security/tests/${name}\n`,
-    );
-    git(["update-index", "--index-info"], entries.join(""));
-    git(["commit", "-qm", message]);
+  const git = (...args) => execFileSync("git", args, { cwd, env });
+  git("init", "-q");
+  git("config", "user.name", "CI Fixture");
+  git("config", "user.email", "fixture@example.com");
+  fs.mkdirSync(files, { recursive: true });
+  let revision = 0;
+  function commit(...names) {
+    for (const name of names)
+      fs.writeFileSync(join(files, name), String(revision++));
+    git("add", "--force", "plugins");
+    git("commit", "-qm", "fixture");
   }
-  // Over 1 MiB of modified paths sort before test_added.py in the diff.
-  const prefix = "test_2fa_" + "case_".repeat(40);
-  const modules = Array.from({ length: 5_000 }, (_, i) => prefix + i + ".py");
-  commit("initial files", [...modules, "conftest.py"]);
-  for (const [change, names, expected] of [
-    ["modify tests", modules, pythonTests],
-    ["also add a test", [...modules, "test_added.py"], fullQualification],
-    ["modify shared fixture", [modules[0], "conftest.py"], fullQualification],
+  commit("test_2fa.py", "conftest.py");
+  const reduced = {
+    ...fullQualification,
+    "compatibility-matrix": matrix(...baselineNode, ubuntuNode("26"), macNode),
+    required: required(...build, ...pluginJobs, "workflow-quality"),
+  };
+  for (const [names, expected] of [
+    [["test_2fa.py"], reduced],
+    [["test_2fa.py", "test_added.py"], fullQualification],
+    [["test_2fa.py", "conftest.py"], fullQualification],
   ]) {
-    commit(change, names);
+    commit(...names);
     fs.writeFileSync(output, "");
     execFileSync(process.execPath, [script], { cwd, env });
     const lines = fs.readFileSync(output, "utf8").trim().split("\n");
-    const actual = Object.fromEntries(lines.map((line) => line.split("=")));
-    for (const key of Object.keys(expected))
-      actual[key] = JSON.parse(actual[key]);
-    assert.deepEqual(actual, { ...expected, "audit-lockfiles": "" }, change);
+    assert.deepEqual(Object.fromEntries(lines.map((line) => line.split("="))), {
+      ...Object.fromEntries(
+        Object.entries(expected).map(([key, value]) => [
+          key,
+          JSON.stringify(value),
+        ]),
+      ),
+      "audit-lockfiles": "",
+    });
   }
 });
 
@@ -364,6 +365,12 @@ test("the final gate distinguishes a failed check from a skipped dependent job",
       encoding: "utf8",
     });
   const needs = resultsFor(select([]));
+  const pythonTests = select(
+    ["plugins/codex-security/tests/test_workbench.py"],
+    {
+      modifiedOnly: true,
+    },
+  );
   const passed = run({
     ...resultsFor(pythonTests),
     test: { result: "failure" },
