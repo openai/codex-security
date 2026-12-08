@@ -1,8 +1,11 @@
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { firstNativeSessionLine, sessionLines } from "./session-lines.js";
-import { parseJson } from "./value.js";
-import { isRecord } from "./record.js";
+import {
+  firstNativeSessionLine,
+  parseSessionLine,
+  sessionLines,
+} from "./session-lines.js";
+import { asRecord, isRecord } from "./record.js";
 import { sessionFiles } from "./cost.js";
 import { CodexSecurityError } from "./errors.js";
 import type { JsonObject } from "./config.js";
@@ -83,9 +86,11 @@ export function readSavedScanLogs(
 
 type SessionLog = NonNullable<Awaited<ReturnType<typeof findScanSession>>>;
 
-async function* scanSessions(codexHome: string, directory = "sessions") {
-  for await (const path of sessionFiles(join(codexHome, directory))) {
-    const first = await firstSessionEvent(path);
+type HeaderDamage = { error?: unknown };
+
+async function* scanSessions(directory: string, damage: HeaderDamage) {
+  for await (const path of sessionFiles(directory)) {
+    const first = await firstSessionEvent(path, damage);
     if (first?.["type"] !== "session_meta" || !isRecord(first["payload"]))
       continue;
     const metadata = first["payload"];
@@ -107,9 +112,14 @@ async function* scanSessions(codexHome: string, directory = "sessions") {
 }
 
 export async function findScanSession(codexHome: string, threadId: string) {
-  for await (const session of scanSessions(codexHome)) {
+  const damage: HeaderDamage = {};
+  for await (const session of scanSessions(
+    join(codexHome, "sessions"),
+    damage,
+  )) {
     if (session.threadId === threadId) return session;
   }
+  if (damage.error) throw damage.error;
   return null;
 }
 
@@ -120,9 +130,10 @@ export async function readScanLogs(options: ScanLogOptions) {
       ? [options.codexHome]
       : options.codexHome,
   );
+  const damage: HeaderDamage = {};
   for (const directory of ["sessions", "archived_sessions"]) {
     for (const home of homes) {
-      for await (const session of scanSessions(home, directory)) {
+      for await (const session of scanSessions(join(home, directory), damage)) {
         const copies = logs.get(session.threadId);
         if (copies === undefined) logs.set(session.threadId, [session]);
         else copies.push(session);
@@ -132,6 +143,7 @@ export async function readScanLogs(options: ScanLogOptions) {
 
   const root = options.threadId ? logs.get(options.threadId)?.[0] : undefined;
   if (root === undefined && !options.allowMissingRoot) {
+    if (damage.error) throw damage.error;
     throw new CodexSecurityError(
       `No saved session logs are available for scan ${options.scanId}.`,
     );
@@ -222,6 +234,9 @@ export async function readScanLogs(options: ScanLogOptions) {
       traversed.add(session.threadId);
     }
   }
+  // A damaged header might belong to a missing owner or registered worker.
+  if (damage.error && (!included.size || !included.isSubsetOf(logs)))
+    throw damage.error;
   const sessions: SessionLog[] = [];
   for (const threadId of included) {
     const copies = logs.get(threadId);
@@ -273,8 +288,9 @@ function belongsToScan(
   startedAt: number,
   options: ScanLogOptions,
 ): boolean {
+  const cwd = session.workingDirectory;
   if (
-    session.workingDirectory === null ||
+    cwd === null ||
     session.startedAt === null ||
     session.startedAt < startedAt
   ) {
@@ -285,14 +301,10 @@ function belongsToScan(
       ? compareTimestamps(session.timestamp, options.logCompletedAt) < 0
       : options.completedAt == null ||
         session.startedAt < Date.parse(options.completedAt);
-  if (!beforeCompletion) return false;
-
-  for (const directoryRoot of directories) {
-    if (isScanArtifactDirectory(directoryRoot, session.workingDirectory)) {
-      return true;
-    }
-  }
-  return false;
+  return (
+    beforeCompletion &&
+    directories.some((root) => isScanArtifactDirectory(root, cwd))
+  );
 }
 
 // Prefer a longer copy only when it preserves every event in the earlier copy.
@@ -313,30 +325,25 @@ async function extendsSessionLog(
   }
 }
 
-async function firstSessionEvent(path: string) {
-  const line = await firstNativeSessionLine(path);
-  if (line !== undefined) {
-    const event = parseJson(() => line);
-    if (isRecord(event)) return event;
-  }
+async function firstSessionEvent(path: string, damage: HeaderDamage) {
+  const event = parseSessionLine(await firstNativeSessionLine(path));
+  if (event) return event;
   // Also handles metadata split across frames and malformed prefix lines.
-  for await (const event of sessionEvents(path)) return event;
+  for await (const event of sessionEvents(path, damage)) return event;
 }
 
-async function* sessionEvents(
-  path: string,
-): AsyncGenerator<Record<string, unknown>> {
+async function* sessionEvents(path: string, damage?: HeaderDamage) {
   try {
     for await (const line of sessionLines(path)) {
-      if (line.trim() === "") continue;
-      try {
-        const event: unknown = JSON.parse(line);
-        if (isRecord(event)) yield event;
-      } catch {
-        continue;
-      }
+      const event = parseSessionLine(line);
+      if (event) yield event;
     }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    const code = asRecord(error)?.["code"];
+    if (code === "ENOENT") return;
+    // Only header lookup can defer an fzstd decoder error (numeric code).
+    if (!damage || !path.endsWith(".zst") || typeof code !== "number")
+      throw error;
+    damage.error ??= error;
   }
 }
