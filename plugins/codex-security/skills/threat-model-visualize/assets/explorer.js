@@ -74,7 +74,7 @@ function readHash() {
 function focusTarget() {
   const el = document.activeElement;
   if (!el) return null;
-  for (const key of ['data-scenario','data-step','data-node','data-control','data-control-inspect','data-panel'])
+  for (const key of ['data-scenario','data-step','data-node','data-control','data-control-inspect'])
     if (el.hasAttribute(key)) return '[' + key + '="' + CSS.escape(el.getAttribute(key)) + '"]';
   return el.id ? '#' + CSS.escape(el.id) : null;
 }
@@ -154,8 +154,8 @@ function renderTrace(view, resolvedRoute) {
   const controls = state.tab === 'controls' ? renderControls(view) : '';
   return `<span class="badge">${esc(s.status)}${rating}</span><h2 class="trace-title">${esc(s.title)}</h2>${tabs}${panel('path', path)}${panel('controls', controls)}${context}`;
 }
-function render() {
-  const focus = focusTarget(), panel = document.querySelector('.detail-panel'), scroll = panel.scrollTop;
+function render(focus = focusTarget()) {
+  const panel = document.querySelector('.detail-panel'), scroll = panel.scrollTop;
   const view = currentView();
   const {scenario:s, route, roles, inspected, proposal, blocker, stop} = view;
   state.route = route?.id || null;
@@ -196,7 +196,6 @@ function markerSvg(c, isBarrier, placement) {
   return `<g data-control-inspect="${esc(c.id)}" data-barrier="${isBarrier}" data-arrival="${isBarrier && e.arrival === true}" tabindex="0" role="button" aria-label="Inspect ${esc(c.title)}: ${esc(ControlEffects.caption(c))}" style="cursor:pointer"><title>${esc(ControlEffects.caption(c))}. ${esc(e.reason)} ${esc(e.conditions)}</title><path d="M${esc(px)} ${esc(py)} L${esc(center[0])} ${esc(center[1])}" stroke="${color}" stroke-width="1.2" stroke-dasharray="4 4" fill="none"/>${isBarrier && !e.arrival ? `<path d="M${esc(px - nx * 14)} ${esc(py - ny * 14)} L${esc(px + nx * 14)} ${esc(py + ny * 14)}" stroke="${color}" stroke-width="5"/><circle cx="${esc(px)}" cy="${esc(py)}" r="9" fill="${color}" stroke="white" stroke-width="2"/><path d="M${esc(px - 4)} ${esc(py)} h8" stroke="white" stroke-width="2"/>` : `<circle cx="${esc(px)}" cy="${esc(py)}" r="7" fill="white" stroke="${color}" stroke-width="2"/>`}<rect data-caption="${esc(placement.id)}" data-caption-kind="control" data-layout-unresolved="${placement.conflicts>0}" x="${esc(x)}" y="${esc(y)}" width="${esc(w)}" height="${esc(h)}" rx="7" fill="${c.kind === 'proposed' ? '#f7efff' : '#eaf6ef'}" stroke="${color}" stroke-width="1.5" ${c.kind === 'proposed' ? 'stroke-dasharray="5 3"' : ''}/><text x="${esc(x + 12)}" y="${esc(y + 18)}" fill="${color}" font-size="10" font-weight="700">${esc(ControlEffects.basis(c))}</text>${label.map((t, i) => `<text x="${esc(x + 12)}" y="${esc(y + 40 + i * placement.lineHeight)}" fill="${color}" font-size="16" font-weight="600">${esc(t)}</text>`).join('')}</g>`;
 }
 function renderMap({scenario:s, roles, applicable, inspected, blocker, stop}, routing) {
-  const focus = focusTarget();
   const selected = inspected || (!blocker ? applicable.find(c => c.kind === 'existing' && c.effect?.marker) : null);
   const path = s?.steps || [], edgesOnPath = new Map(path.map((t, i) => [t.edge, i]));
   const arrived = blocker?.effect.arrival === true;
@@ -287,7 +286,7 @@ function renderMap({scenario:s, roles, applicable, inspected, blocker, stop}, ro
   $('source-legend').innerHTML = legendRoles.map(kind => `<span class="source-key"><i style="background:${SourceRoles.palette[kind].fill};border-color:${SourceRoles.palette[kind].ink}"></i>${esc(SourceRoles.palette[kind].label)}</span>`).join('');
   document.querySelector('.legend .risk').textContent = s && !routing && !path.length ? 'Scenario relationships' : 'Selected route';
   document.querySelector('.legend .transit').textContent = s && !routing && !path.length ? 'Related component · normal outline' : 'On route · normal outline';
-  transform(); restoreFocus(focus);
+  transform();
 }
 function transform() { $('viewport').setAttribute('transform', `translate(${state.x} ${state.y}) scale(${state.zoom})`); }
 function showEvidence(id) {
@@ -302,7 +301,7 @@ document.addEventListener('click', event => {
     state.scenario = t.dataset.scenario || null; state.route = null; state.source = null; state.step = -1; state.control = null; state.proposal = null; state.node = null; state.tab = 'path';
     document.querySelector('.detail-panel').scrollTop = 0; render();
   } else if (t.hasAttribute('data-step')) { state.step = Number(t.dataset.step); render(); }
-  else if (t.hasAttribute('data-panel')) { state.tab = t.dataset.panel; render(); }
+  else if (t.hasAttribute('data-panel')) { state.tab = t.dataset.panel; render('#' + t.id); }
   else if (t.hasAttribute('data-control-inspect')) { state.control = t.dataset.controlInspect; state.tab = 'controls'; document.querySelector('.detail-panel').scrollTop = 0; render(); }
   else if (t.hasAttribute('data-control')) {
     const c = currentView().applicable.find(c => c.id === t.dataset.control);
@@ -321,17 +320,14 @@ document.addEventListener('click', event => {
   else if (t.id === 'edge-context') { state.context = !state.context; render(); }
   else if (t.id === 'close-inspector') { state.node = null; render(); }
 });
-document.addEventListener('keydown', event => {
-  const tab = event.target.closest('button[data-panel]');
-  if (!tab) return;
-  if (event.key === 'Home') state.tab = 'path';
-  else if (event.key === 'End') state.tab = 'controls';
-  else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight')
-    state.tab = tab.dataset.panel === 'path' ? 'controls' : 'path';
-  else return;
+$('trace').addEventListener('keydown', event => {
+  const {key, target, altKey, ctrlKey, metaKey, shiftKey} = event;
+  if (!target.dataset.panel || altKey || ctrlKey || metaKey || shiftKey) return;
+  const other = target.dataset.panel === 'path' ? 'controls' : 'path';
+  const next = {Home:'path', End:'controls', ArrowLeft:other, ArrowRight:other}[key];
+  if (!next) return;
   event.preventDefault();
-  render();
-  $('tab-' + state.tab).focus({preventScroll:true});
+  if (next !== state.tab) $('tab-' + next).click();
 });
 document.addEventListener('change', event => {
   if (event.target.id === 'route-select') {

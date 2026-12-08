@@ -81,7 +81,7 @@ function launchChrome(executable, profile) {
   };
 }
 
-test('downloaded SVG preserves the selected route and unverified detection basis', {timeout: 60_000}, async t => {
+test('inspector keyboard navigation preserves the selected route and detection basis in SVG exports', {timeout: 60_000}, async t => {
   assert.ok(process.env.CHROME_PATH, 'Set CHROME_PATH to an installed Chrome/Chromium executable; this check never skips.');
   const work = await mkdtemp(join(tmpdir(), 'threat-model-browser-'));
   let server, chrome;
@@ -138,29 +138,25 @@ test('downloaded SVG preserves the selected route and unverified detection basis
     select.dispatchEvent(new Event('change', {bubbles: true}));
   })()`);
   assert.equal(await evaluate('document.querySelector("#route-select").value'), 'alternate-route');
-  const tabState = () => evaluate(`[...document.querySelectorAll('[role="tab"]')].map(tab => {
-    const panel = document.getElementById(tab.getAttribute('aria-controls'));
-    return [tab.dataset.panel, tab.tabIndex, tab.getAttribute('aria-selected'), panel?.hidden,
-      panel?.getAttribute('aria-labelledby') === tab.id, tab === document.activeElement];
-  })`);
-  const press = async key => {
-    await send('Input.dispatchKeyEvent', {type: 'keyDown', key, code: key});
-    await send('Input.dispatchKeyEvent', {type: 'keyUp', key, code: key});
-  };
   await click('[data-panel="path"]');
-  const pathSelected = [['path', 0, 'true', false, true, true], ['controls', -1, 'false', true, true, false]];
-  const controlsSelected = [['path', -1, 'false', true, true, false], ['controls', 0, 'true', false, true, true]];
-  await press('ArrowRight');
-  assert.equal(await evaluate('document.activeElement.dataset.panel'), 'controls');
-  assert.deepEqual(await tabState(), controlsSelected);
-  await press('ArrowRight');
-  assert.deepEqual(await tabState(), pathSelected, 'Arrow navigation wraps');
-  await press('End');
-  assert.deepEqual(await tabState(), controlsSelected);
-  await press('Home');
-  assert.deepEqual(await tabState(), pathSelected);
-  await press('ArrowLeft');
-  assert.deepEqual(await tabState(), controlsSelected);
+  for (const [key, selected, modifiers = 0] of [
+    ['ArrowLeft', 'path', 1], // Alt+Left belongs to the browser.
+    ['ArrowRight', 'controls'], ['ArrowRight', 'path'],
+    ['End', 'controls'], ['Home', 'path'], ['ArrowLeft', 'controls'],
+  ]) {
+    for (const type of ['keyDown', 'keyUp'])
+      await send('Input.dispatchKeyEvent', {type, key, code: key, modifiers});
+    assert.equal(await evaluate('document.activeElement.dataset.panel'), selected, key);
+    const tabs = await evaluate(`[...document.querySelectorAll('[role=tab]')].map(tab => {
+      const panel = document.getElementById(tab.getAttribute('aria-controls'));
+      return {id: tab.dataset.panel, tabIndex: tab.tabIndex, selected: tab.ariaSelected,
+        hidden: panel.hidden, labelled: panel.getAttribute('aria-labelledby') === tab.id};
+    })`);
+    assert.deepEqual(tabs, ['path', 'controls'].map(id => ({
+      id, tabIndex: id === selected ? 0 : -1, selected: String(id === selected),
+      hidden: id !== selected, labelled: true,
+    })), key);
+  }
   await click('[data-control="audit"]');
   assert.equal(await evaluate('document.querySelector("[data-control=audit]").getAttribute("aria-pressed")'), 'true');
   await click('#in');
