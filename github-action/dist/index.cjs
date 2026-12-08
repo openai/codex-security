@@ -54602,6 +54602,7 @@ async function containedPath(repository, input) {
   return path6;
 }
 function originMatches(url2, repository, serverUrl) {
+  if (/[\\\x00-\x20]/u.test(url2)) return false;
   try {
     const host = new URL(serverUrl).hostname;
     const sshUser = host === "github.com" ? "git" : host.slice(0, -".ghe.com".length);
@@ -54619,7 +54620,8 @@ function originMatches(url2, repository, serverUrl) {
 async function resolveTarget(inputs, event) {
   validateEvent(event);
   const repository = await (0, import_promises.realpath)((0, import_node_path2.resolve)(inputs.repository));
-  if ((await git(repository, ["rev-parse", "--show-toplevel"])).replace(/\n$/, "") !== repository)
+  if (await git(repository, ["rev-parse", "--show-toplevel"]) !== `${repository}
+`)
     throw new Error("repository must point to the checkout root. Use paths for folders within it.");
   const configKeys = (await git(repository, ["config", "--show-scope", "--no-includes", "--name-only", "--list"])).toLowerCase().split("\n").filter((key) => /^(?:local|worktree)\t/.test(key)).map((key) => key.slice(key.indexOf("	") + 1));
   if (configKeys.some((key) => /^credential\.|^http\..*extraheader$|^include\.path$|^includeif\..*\.path$|^core\.sshcommand$|^url\..*\.insteadof$/.test(key)))

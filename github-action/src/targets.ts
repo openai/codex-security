@@ -76,7 +76,8 @@ export async function containedPath(repository: string, input: string): Promise<
 }
 
 export function originMatches(url: string, repository: string, serverUrl: string): boolean {
-  // Parse without printing potentially embedded tokens.
+  // URL normalizes backslashes and control characters before parsing the Git host.
+  if (/[\\\x00-\x20]/u.test(url)) return false;
   try {
     const host = new URL(serverUrl).hostname;
     const sshUser = host === 'github.com' ? 'git' : host.slice(0, -'.ghe.com'.length);
@@ -96,7 +97,7 @@ export function originMatches(url: string, repository: string, serverUrl: string
 export async function resolveTarget(inputs: Inputs, event: EventContext): Promise<Target> {
   validateEvent(event);
   const repository = await realpath(resolve(inputs.repository));
-  if ((await git(repository, ['rev-parse', '--show-toplevel'])).replace(/\n$/, '') !== repository)
+  if (await git(repository, ['rev-parse', '--show-toplevel']) !== `${repository}\n`)
     throw new Error('repository must point to the checkout root. Use paths for folders within it.');
   const configKeys = (await git(repository, ['config', '--show-scope', '--no-includes', '--name-only', '--list']))
     .toLowerCase().split('\n').filter(key => /^(?:local|worktree)\t/.test(key)).map(key => key.slice(key.indexOf('\t') + 1));
