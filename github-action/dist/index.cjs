@@ -54611,6 +54611,8 @@ function originMatches(url2, repository, serverUrl) {
     if (!remote) return false;
     const parsed = remote.url;
     const ssh = parsed.protocol === "ssh:";
+    if (ssh && !remote.scpStyle && url2.replace(/^ssh:\/\/[^/?#]+/i, "") !== parsed.pathname)
+      return false;
     const originHost = parsed.hostname.toLowerCase();
     const matchesHost = originHost === host || host === "github.com" && ssh && originHost === "ssh.github.com" && parsed.port === "443";
     return matchesHost && !parsed.password && (ssh ? parsed.username === sshUser : parsed.protocol === "https:" && !parsed.username) && remote.path.replace(/\/$/, "").replace(/\.git$/, "").toLowerCase() === repository.toLowerCase();

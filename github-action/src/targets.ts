@@ -86,6 +86,9 @@ export function originMatches(url: string, repository: string, serverUrl: string
     if (!remote) return false;
     const parsed = remote.url;
     const ssh = parsed.protocol === 'ssh:';
+    // Git sends SSH path segments and any ? or # suffix to git-upload-pack.
+    if (ssh && !remote.scpStyle && url.replace(/^ssh:\/\/[^/?#]+/i, '') !== parsed.pathname)
+      return false;
     const originHost = parsed.hostname.toLowerCase();
     const matchesHost = originHost === host ||
       (host === 'github.com' && ssh && originHost === 'ssh.github.com' && parsed.port === '443');

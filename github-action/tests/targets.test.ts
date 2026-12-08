@@ -130,6 +130,8 @@ test('origins must match the event host, SSH endpoint and literal repository pat
   for (const origin of ['https://ssh.github.com/example/repo.git', 'ssh://git@ssh.github.com:22/example/repo.git',
     'https://github.com\\@elsewhere.invalid/../example/repo.git', 'https://github.com/example/re\tpo.git',
     'ssh://git@ssh.github.com:443/other/repo.git', 'ssh://other@ssh.github.com:443/example/repo.git',
+    'ssh://git@github.com/other/../example/repo.git', 'ssh://git@github.com/other/%2e%2e/example/repo.git',
+    'ssh://git@github.com/example/repo.git?query', 'ssh://git@github.com/example/repo.git#',
     'git@github.com:example/repo.git#suffix', 'git@github.com:example/repo.git?suffix',
     'git@github.com:other/../example/repo.git']) {
     assert.equal(originMatches(origin, 'example/repo', 'https://github.com'), false, origin);
