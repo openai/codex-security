@@ -1304,6 +1304,42 @@ test("worker: an empty checkpoint returns only retained follow-up surfaces", asy
 });
 
 for (const layout of ["standard", "worker"] as const) {
+  test(`${layout}: reordering coverage metadata reuses generated IDs across upgrades`, async (t) => {
+    const f = await fixture(t, layout);
+    const extensions = { z: 1, a: 2 };
+    const surface = {
+      label: "API",
+      disposition: "needs_follow_up",
+      extensions,
+    };
+    const task = { ...generic, extensions };
+    const original = f.draft({ surfaces: [surface], deferred: [task] });
+    const reversed = { a: 2, z: 1 };
+    const retry = f.draft({
+      surfaces: [{ ...surface, extensions: reversed }],
+      deferred: [{ ...task, extensions: reversed }],
+    });
+    assert.deepEqual(
+      draftApi.parseScanDraft(original),
+      draftApi.parseScanDraft(retry),
+    );
+
+    const legacyHash = (row: object) =>
+      hash("sha256", JSON.stringify(row)).slice(0, 16);
+    const surfaceId = "surface-" + legacyHash(surface);
+    const taskId = "deferred-" + legacyHash(task);
+    const initial = await f.writeReviewState({
+      surfaces: [{ ...surface, id: surfaceId }],
+      deferred: [{ ...task, id: taskId }],
+    });
+    const saved = await f.write(retry);
+    assert.deepEqual(saved.reviewState, initial.reviewState);
+    const receipt = draftApi.scanDraftToolResponse(saved, retry);
+    assert.deepEqual(receipt.assignedSurfaces, [{ index: 0, id: surfaceId }]);
+    assert.deepEqual(receipt.assignedDeferred, [{ index: 0, id: taskId }]);
+    assert.deepEqual(await f.read(), initial.reviewState);
+  });
+
   test(`${layout}: interrupted publication yields stable IDs for linking, retry, closeout and reopening`, async (t) => {
     const f = await fixture(t, layout);
     const input = f.draft({
