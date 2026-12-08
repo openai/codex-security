@@ -19,6 +19,31 @@ def scoped_usage(source, threads, seconds, input_tokens, output_tokens=0):
     }
 
 
+def test_new_native_receipt_recovers_legacy_inherited_counter_gap(workbench_api):
+    merge = workbench_api["_WORKBENCH_DB_CONTEXT"].scan_usage.merge_scan_usage_fields
+    threads = ["child", "parent"]
+    previous = {
+        **scoped_usage("codex_runtime", threads, 1, 40, 3),
+        "coverage": "partial",
+        "missingThreadCount": 1,
+        "warnings": ["token_usage_overflow"],
+    }
+    complete = scoped_usage("codex_runtime", threads, 2, 60, 4)
+    assert merge({"usage": previous}, {"usage": complete})["usage"] == complete
+    assert merge({"usage": complete}, {"usage": previous})["usage"] == complete
+    for stale in (
+        {**complete, "observedAt": previous["observedAt"]},
+        {**complete, "tokensUpdatedAt": previous["observedAt"]},
+        {**complete, "coverage": "partial"},
+        scoped_usage("codex_runtime", ["parent"], 2, 60, 4),
+    ):
+        assert merge({"usage": previous}, {"usage": stale})["usage"] == previous
+
+    # A genuinely overflowed child contributes no measured thread.
+    overflow = {**previous, "threadCount": 1}
+    assert merge({"usage": overflow}, {"usage": complete})["usage"] == overflow
+
+
 @pytest.mark.parametrize(
     ("previous_input", "previous_output", "latest_roles"),
     [(21, 8, True), (37, 8, True), (20, 9, True), (21, 8, False)],

@@ -112,22 +112,27 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     latest_coverage: dict[str, Any] | None = None
     rate_limits: dict[str, dict[str, Any]] = {}
     overflow_observation = None
+    candidates = []
     for observation in observations:
         usage = observation.get("usage")
         if not isinstance(usage, dict):
+            candidates.append(observation)
             continue
-        if "token_usage_overflow" in usage.get("warnings", []):
-            overflow_observation = observation
         for snapshot in usage.get("accountRateLimits", []):
             key = snapshot["limitId"]
             if key not in rate_limits or snapshot["observedAt"] >= rate_limits[key]["observedAt"]:
                 rate_limits[key] = snapshot
+        if "token_usage_overflow" in usage.get("warnings", []):
+            if _has_recovered_fork_usage(usage, observations):
+                continue
+            overflow_observation = observation
+        candidates.append(observation)
 
     # Callers supply stored measurements before fresh ones. Even an earlier
     # partial subtotal can include another worker whose latest receipt overflowed.
     if overflow_observation is not None:
-        observations = (overflow_observation,)
-    for observation in observations:
+        candidates = [overflow_observation]
+    for observation in candidates:
         if isinstance(observation.get("cost"), dict):
             merged["cost"] = observation["cost"]
         usage = observation.get("usage")
@@ -195,6 +200,41 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             "accountRateLimits": list(rate_limits.values()),
         }
     return merged
+
+
+def _has_recovered_fork_usage(
+    previous: Mapping[str, Any], observations: tuple[Mapping[str, Any], ...]
+) -> bool:
+    # Older SDKs retained all thread subtotals for an unreadable inherited delta.
+    # Genuine overflow removes a measured thread or leaves an unmeasured worker attempt.
+    scope = set(previous.get("coverageScope") or ())
+    previous_at = _timestamp(previous.get("observedAt"))
+    if (
+        previous.get("source") != "codex_runtime"
+        or previous.get("coverage") != "partial"
+        or not scope
+        or previous.get("threadCount") != len(scope)
+        or any(not identity.startswith("thread:") for identity in scope)
+        or previous_at is None
+    ):
+        return False
+    for observation in observations:
+        usage = observation.get("usage")
+        if not isinstance(usage, dict) or usage.get("coverage") != "complete":
+            continue
+        observed_at = _timestamp(usage.get("observedAt"))
+        updated_at = _timestamp(usage.get("tokensUpdatedAt", usage.get("observedAt")))
+        if (
+            observed_at is not None
+            and updated_at is not None
+            and min(observed_at, updated_at) > previous_at
+            and set(usage.get("coverageScope") or ()) == scope
+            and usage.get("threadCount") == len(scope)
+            and type(usage.get("totalTokens")) is int
+            and 0 <= usage["totalTokens"] < 2**53
+        ):
+            return True
+    return False
 
 
 def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) -> dict[str, Any]:
