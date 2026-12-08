@@ -596,6 +596,11 @@ describe("multiscan", () => {
     if (process.platform !== "win32") {
       // The fully specified first source takes precedence over this sibling.
       const { path: operatorBin } = await repository(paths.root, "first.git");
+      // Git skips this shared storage because the alias has an invalid HEAD.
+      await writeFile(
+        join(alias.path, ".git", "commondir"),
+        join(operatorBin, ".git"),
+      );
       await executable(
         join(second.path, "sh"),
         '#!/bin/sh\n: > "$SHIM_MARKER"\nexec /bin/sh "$@"\n',
