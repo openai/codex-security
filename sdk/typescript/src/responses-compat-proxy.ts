@@ -251,9 +251,11 @@ export async function startXaiAdapter(
   }
   const proxy = await startResponsesCompatProxy(upstream, environment);
   return {
-    // Translation needs the complete tool catalog on each request.
-    overrides: { "features.incremental_tools": false },
-    config: { model_providers: { [selected]: { base_url: proxy.baseUrl } } },
+    config: {
+      // Translation needs the complete tool catalog on each request.
+      features: { incremental_tools: false },
+      model_providers: { [selected]: { base_url: proxy.baseUrl } },
+    },
     environment: loopbackEnvironment(environment),
     close: proxy.close,
   };

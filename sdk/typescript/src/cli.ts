@@ -2144,7 +2144,9 @@ async function runCodexSkillProcess(
       adapter = await startXaiAdapter(resolved.config, selected, provider);
       if (adapter) {
         const routed = mergeCodexOverrides(resolved.overrides, adapter.config);
-        const overrides = await preflightConfigOverrides(adapter.overrides);
+        const overrides = await preflightConfigOverrides({
+          features: adapter.config.features,
+        });
         args = [
           ...args,
           ...overrides

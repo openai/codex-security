@@ -62,7 +62,6 @@ import {
   createProviderProfile,
   privateReplayOverrides,
   providerPreflightCommand,
-  withProfileOverrides,
   workspacePolicyConfig,
   type ProviderProfile,
 } from "./provider-profile.js";
@@ -5144,12 +5143,13 @@ export class CodexSecurity {
       ...(runtime.providerProfile === undefined
         ? {}
         : { nativeProfile: runtime.providerProfile.name }),
-      configOverrides: [...configOverrides, requestContext.configOverride],
+      configOverrides: [
+        ...configOverrides,
+        requestContext.configOverride,
+        ...(runtime.providerProfile?.configOverrides ?? []),
+      ],
       env: { ...sdkEnvironment, ...runtime.providerProfile?.environment },
-      config: withProfileOverrides(
-        sdkCodexConfig,
-        runtime.providerProfile?.overrides,
-      ) as NonNullable<CodexOptions["config"]>,
+      config: sdkCodexConfig as NonNullable<CodexOptions["config"]>,
     };
     const codex = await this.#dependencies.createCodex(codexOptions);
     return { codex, environment, codexOptions };
@@ -7849,7 +7849,7 @@ function selectedWorkerRuntimeConfig(
     }
   }
   return {
-    ...withProfileOverrides(structured, profile?.overrides),
+    ...structured,
     ...(provider === undefined ? {} : { model_provider: provider }),
     ...(Object.keys(providerEnvironment).length === 0
       ? {}

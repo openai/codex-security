@@ -33,27 +33,8 @@ export interface ProviderProfile {
   name: string;
   path: string;
   environment?: Record<string, string>;
-  overrides?: { "features.incremental_tools": boolean };
+  configOverrides?: string[];
   cleanup(): Promise<void>;
-}
-
-// Native flags and worker snapshots can put either spelling of a feature last.
-export function withProfileOverrides<T extends Record<string, unknown>>(
-  config: T,
-  overrides?: ProviderProfile["overrides"],
-) {
-  if (!overrides) return config;
-  const features = config["features"];
-  return {
-    ...config,
-    ...overrides,
-    ...(isRecord(features) && {
-      features: {
-        ...features,
-        incremental_tools: overrides["features.incremental_tools"],
-      },
-    }),
-  };
 }
 
 /** With a separate OpenAI key, native Codex still reads policy with the saved workspace login. */
@@ -186,7 +167,8 @@ export async function createProviderProfile(
     name,
     path,
     environment: adapter?.environment,
-    overrides: adapter?.overrides,
+    configOverrides:
+      adapter && sdkConfigFlags({ features: adapter.config.features }),
     cleanup: adapter ? () => adapter.close().finally(cleanup) : cleanup,
   };
 }

@@ -1026,6 +1026,7 @@ test.each([
               model_catalog_json: catalogPath,
               "features.incremental_tools": true,
               features: { incremental_tools: true },
+              "features ": { incremental_tools: true },
             }),
             model_provider: provider,
             model_providers: {
@@ -1088,7 +1089,6 @@ test.each([
                   ? {
                       model_provider: provider,
                       features: { incremental_tools: false },
-                      "features.incremental_tools": false,
                     }
                   : inference,
               );
@@ -1097,6 +1097,9 @@ test.each([
               );
             }
             if (probe) {
+              expect(options.configOverrides).toContain(
+                "features.incremental_tools=false",
+              );
               expect(options.env!["NO_PROXY"]).toBe(
                 "example.invalid,127.0.0.1",
               );

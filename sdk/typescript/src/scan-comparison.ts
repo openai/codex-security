@@ -55,7 +55,6 @@ import {
   preflightReadOnlyProfileCodex,
   type ProviderProfile,
   providerPreflightCommand,
-  withProfileOverrides,
   workspacePolicyConfig,
 } from "./provider-profile.js";
 import {
@@ -715,10 +714,7 @@ export async function withReadOnlyCodex<T>(
   try {
     let requestedPermissionProfile: string | undefined;
     if (profile !== undefined) {
-      codexOptions.config = withProfileOverrides(
-        codexOptions.config,
-        profile.overrides,
-      );
+      configOverrides.push(...(profile.configOverrides ?? []));
       delete threadOptions.sandboxMode;
       const permissions = await preflightReadOnlyProfileCodex(
         {
