@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { lstat, writeFile } from "node:fs/promises";
+import { chmod, lstat, readdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import {
@@ -15,6 +15,7 @@ import { sonarCapture } from "./support/sonar-import-fixtures.js";
 import { snykRestFixture } from "./support/snyk-rest-fixtures.js";
 import { trivyReport } from "./support/trivy-import-fixtures.js";
 import { continuumIssueExport } from "./support/continuum-import-fixtures.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const remote = "https://github.com/example/project";
 type Input = Parameters<typeof resolveScannerDefaults>[0];
@@ -238,4 +239,23 @@ test("source mappings require explicit consent and protected user state", async 
   await expect(lstat(f.stateDirectory)).rejects.toMatchObject({
     code: "ENOENT",
   });
+
+  if (process.platform === "win32") return;
+  await using store = await scopedTemporaryDirectory("scanner-sources-");
+  await symlink(store.path, f.stateDirectory);
+  const { remember } = await f.resolve("wiz", select);
+  await remember!();
+  const state = join(f.stateDirectory, "scanner-sources");
+  const [name] = await readdir(state);
+  const file = join(state, name!);
+  await chmod(file, 0o666);
+  await expect(f.resolve("wiz")).rejects.toThrow(/untrusted/i);
+  await chmod(file, 0o600);
+  expect((await f.resolve("wiz")).sourceKey).toBe(select.sourceKey);
+  for (const directory of [state, f.root]) {
+    await chmod(directory, 0o777);
+    await expect(f.resolve("wiz")).rejects.toThrow(/writable/i);
+    await expect(remember!()).rejects.toThrow(/writable/i);
+    await chmod(directory, 0o700);
+  }
 });

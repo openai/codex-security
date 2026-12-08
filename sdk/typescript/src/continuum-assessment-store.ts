@@ -2,17 +2,15 @@ import { hash } from "node:crypto";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { commandGitProtectionRoots } from "./local-git-metadata.js";
-import { readRegularInputFile } from "./prompt-files.js";
-import { withPublicationLock, writeAtomicJson } from "./publication-state.js";
+import {
+  readTrustedStateFile,
+  withPublicationLock,
+  writeAtomicJson,
+} from "./publication-state.js";
 import {
   type ProcessEnvironment,
   codexSecurityStateDirectory,
-  prepareScanRegistrationOutput,
-  requireOutputDirectoryOwnership,
-  requireOutputOutsideRepositories,
-  requirePrivateOutputDirectory,
-  validateDirectoryLinks,
-  validatePreparedOutputDir,
+  resolveTrustedStateDirectory,
 } from "./runtime.js";
 import { nullIfMissingFile } from "./targets.js";
 
@@ -53,40 +51,16 @@ export async function assessmentStore(
     repositoryPath,
     scanId,
   };
-  const windows = process.platform === "win32";
   let gitRoots: Promise<string[]> | undefined;
   let pluginDirectory: Promise<string> | undefined;
 
   async function directory(path: string, create = false) {
     gitRoots ??= commandGitProtectionRoots(repositoryPath, environment);
     const roots = [repositoryPath, ...(await gitRoots)];
-    const check = (location: string) =>
-      requireOutputOutsideRepositories(roots, location, "state");
-    check(path);
-    await validateDirectoryLinks(path, check);
-    const prepared = create
-      ? await prepareScanRegistrationOutput(
-          path,
-          scanId,
-          undefined,
-          check,
-          true,
-        )
-      : await validatePreparedOutputDir(path, check, true);
-    if (!windows) {
-      const metadata = await lstat(prepared);
-      if (path === cli) requirePrivateOutputDirectory(metadata, prepared);
-      else if (metadata.mode & 0o022) throw new Error("Writable plugin cache.");
-    }
-    return prepared;
-  }
-
-  async function read(path: string) {
-    const metadata = await lstat(path, { bigint: true });
-    requireOutputDirectoryOwnership({ uid: Number(metadata.uid) }, path);
-    if (metadata.nlink !== 1n || (!windows && metadata.mode & 0o022n))
-      throw new Error("Untrusted assessment file.");
-    return readRegularInputFile(path, null, metadata);
+    return resolveTrustedStateDirectory(path, roots, {
+      create,
+      privateDirectory: path === cli,
+    });
   }
 
   async function readPlugin(suffix: string): Promise<unknown> {
@@ -95,7 +69,7 @@ export async function assessmentStore(
       if (!(await lstat(join(plugin, name)).catch(nullIfMissingFile)))
         return undefined;
       const prepared = await (pluginDirectory ??= directory(plugin));
-      return JSON.parse(await read(join(prepared, name)));
+      return JSON.parse(await readTrustedStateFile(join(prepared, name)));
     } catch {
       // An invalid binding must stay distinct from a missing one.
       return null;
@@ -104,7 +78,7 @@ export async function assessmentStore(
 
   async function readEntries(dir: string, name: string, itemId: string) {
     const { entries, checksum, ...saved } = JSON.parse(
-      await read(join(dir, name)),
+      await readTrustedStateFile(join(dir, name)),
     );
     if (
       saved.schemaVersion !== scope.schemaVersion ||
