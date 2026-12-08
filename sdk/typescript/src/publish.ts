@@ -1,3 +1,7 @@
+import {
+  loadLinearSdk,
+  preloadIntegrationClients,
+} from "./integration-clients.js";
 import { findingEntry, notify } from "./value.js";
 import {
   PublicationTelemetryRecorder,
@@ -361,6 +365,7 @@ async function publishScanAttempt(
     linearClient === undefined
       ? (dependencies.resolveCodex ?? resolveCodexCommand)(environment)
       : undefined;
+  if (command !== undefined) await preloadIntegrationClients();
   options.signal?.throwIfAborted();
   const handoff = await createPublicationHandoff(prepared, environment);
   const progressObserver = options.onProgress;
@@ -790,7 +795,7 @@ async function publishLinearApiIssues(
   signal?: AbortSignal,
 ): Promise<void> {
   const { InternalLinearError, NetworkLinearError, UnknownLinearError } =
-    await import("@linear/sdk");
+    await loadLinearSdk();
   let handoffWrites = Promise.resolve("");
   let recorded = 0;
   const appendHandoff = async (

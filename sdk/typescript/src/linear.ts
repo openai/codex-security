@@ -1,3 +1,4 @@
+import { loadLinearSdk } from "./integration-clients.js";
 import { parseJson } from "./value.js";
 import type { webcrypto } from "node:crypto";
 import type { LinearClient } from "@linear/sdk";
@@ -37,7 +38,7 @@ export async function createLinearClient<Method extends keyof LinearClient>(
 ): Promise<Pick<LinearClient, Method>> {
   const configuration = { ...options, redirect: "error" as const };
   if (factory) return factory(configuration);
-  const { LinearClient: Client } = await import("@linear/sdk");
+  const { LinearClient: Client } = await loadLinearSdk();
   return new Client(configuration);
 }
 
@@ -141,7 +142,7 @@ export async function importLinearIssues(options: {
     return imports;
   } catch (error) {
     if (error instanceof CodexSecurityError) throw error;
-    const linear = await import("@linear/sdk");
+    const linear = await loadLinearSdk();
     if (
       error instanceof linear.AuthenticationLinearError ||
       error instanceof linear.ForbiddenLinearError

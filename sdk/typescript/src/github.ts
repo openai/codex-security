@@ -1,3 +1,4 @@
+import { loadGitHubSdk } from "./integration-clients.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import type { Octokit } from "@octokit/core";
@@ -91,7 +92,7 @@ export async function createAuthenticatedGitHub(
   if (token.trim().length === 0) {
     throw new CodexSecurityError("GitHub access token must not be empty.");
   }
-  const { Octokit } = await import("@octokit/core");
+  const { Octokit } = await loadGitHubSdk();
   return new Octokit({
     auth: token,
     baseUrl: isGitHubCloudHost(host)

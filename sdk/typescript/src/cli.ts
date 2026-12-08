@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { preloadIntegrationClients } from "./integration-clients.js";
 import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { severityRubricSchema } from "./severity-rubric.js";
 import { explicitlyCanceled } from "./scan-executor.js";
@@ -1854,6 +1855,7 @@ export async function runCodexSkillCommand(
   processEnvironment: NodeJS.ProcessEnv = process.env,
   input?: string,
 ): Promise<number> {
+  await preloadIntegrationClients();
   let journal: OperationTelemetry | null = null;
   if (output !== undefined) {
     try {

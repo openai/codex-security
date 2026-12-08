@@ -1,3 +1,4 @@
+import { runTestInSubprocess } from "./support/test-subprocess.js";
 import {
   completedMessage,
   appendRecord,
@@ -128,6 +129,23 @@ describe("CodexSecurity headless patching", () => {
       projectTrustKey,
     };
   }
+
+  const preloadTest =
+    "loads integration clients before allowing repository writes";
+  test(preloadTest, async () => {
+    if (runTestInSubprocess(import.meta.path, preloadTest)) return;
+    const loaded = () =>
+      ["@octokit/core", "@linear/sdk"].map((id) =>
+        Boolean(require.cache[require.resolve(id)]),
+      );
+    expect(loaded()).toEqual([false, false]);
+    const { client, options } = await patchClient(async function* () {
+      expect(loaded()).toEqual([true, true]);
+      yield* patchEvents();
+    });
+    await using security = client;
+    expect(await security.patch(options)).toMatchObject(verified);
+  });
 
   test("patches and verifies oversized evidence through a temporary file", async () => {
     const finding = {
