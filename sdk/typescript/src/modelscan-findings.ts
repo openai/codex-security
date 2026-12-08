@@ -1,4 +1,4 @@
-import { realpath, stat } from "node:fs/promises";
+import { lstat, realpath, stat } from "node:fs/promises";
 import { join, posix } from "node:path";
 import { CodexSecurityError } from "./errors.js";
 import type { ExternalSourceRepository } from "./external-findings.js";
@@ -35,8 +35,16 @@ function sourceUrl(url: unknown) {
 
 async function checkoutEntry(checkout: string, path: string) {
   if (process.platform === "win32" && /[\\:]/u.test(path)) return;
-  const actual = await realpath(join(checkout, path));
-  if (isWithin(checkout, actual)) return stat(actual);
+  const candidate = join(checkout, path);
+  try {
+    const actual = await realpath(candidate);
+    if (isWithin(checkout, actual)) return await stat(actual);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENAMETOOLONG") throw error;
+    // Only stop extending the name if its spelling is too long. Its final
+    // component can be a short symlink with an overlong target.
+    await lstat(candidate);
+  }
 }
 
 // ModelScan paths are relative to the directory input or the parent of a file input.
@@ -78,7 +86,8 @@ async function modelLocator(repository: string, summary: Issue) {
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         if (code === "ENAMETOOLONG") break;
-        if (code === "ENOENT" || code === "ENOTDIR") continue;
+        if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP")
+          continue;
         throw error;
       }
       if (file)

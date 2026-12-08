@@ -96,13 +96,15 @@ test.skipIf(process.platform === "win32")(
   "distinguishes literal POSIX filenames from archive members",
   async () => {
     await using fixture = await checkout();
-    const source = "layer\\encoder.keras:config.json";
+    const model = "layer\\encoder.pt";
+    const source = model + ":x:y.pkl";
     await fixture.writeJson({ ...example, issues: [{ ...issue, source }] });
     await writeFile(join(fixture.repository, source), "");
     const { preview } = await fixture.prepare();
     const { evidence } = preview.findings[0]!;
     expect(evidence.locations?.[0]?.path).toBe(source);
-    await writeFile(join(fixture.repository, "layer\\encoder.keras"), "");
+    await writeFile(join(fixture.repository, model), "");
+    await symlink("z".repeat(256), join(fixture.repository, model + ":x"));
     await expect(fixture.prepare()).rejects.toThrow("Ambiguous");
   },
 );
