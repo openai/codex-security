@@ -1,25 +1,23 @@
-import { takeTenzaiToken } from "./src/tenzai-host.js";
 import { CodexSecurityStdioTransport } from "./src/stdio-transport.js";
 
-async function createServer(tenzaiToken?: string) {
+async function createServer() {
   if (process.argv.includes("--artifact-writer")) {
     const { createCodexSecurityArtifactWriterServer } =
       await import("./artifact-writer-main.js");
     return createCodexSecurityArtifactWriterServer();
   }
   const { createCodexSecurityServer } = await import("./server.js");
-  return createCodexSecurityServer(tenzaiToken);
+  return createCodexSecurityServer();
 }
 
 async function main(): Promise<void> {
-  const tenzaiToken = takeTenzaiToken();
   if (process.argv.includes("--deep-scan-engine")) {
     const { runCliDeepScan } = await import("./deep-scan-main.js");
     await runCliDeepScan();
     return;
   }
   const artifactWriter = process.argv.includes("--artifact-writer");
-  const server = await createServer(tenzaiToken);
+  const server = await createServer();
   await server.connect(
     new CodexSecurityStdioTransport(
       process.stdin,

@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { withoutTenzaiToken } from "./tenzai-environment.js";
 import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { severityRubricSchema } from "./severity-rubric.js";
 import { explicitlyCanceled } from "./scan-executor.js";
@@ -311,14 +310,11 @@ import {
 } from "./snyk-rest-findings.js";
 import type { HostedScannerHttpOptions } from "./hosted-scanner-http.js";
 import { semgrepPlatformFormat } from "./semgrep-platform-findings.js";
+import { collectTenzaiFindings } from "./tenzai-findings.js";
 import {
   collectSemgrepPlatformFindings,
   SEMGREP_PLATFORM_PRODUCTS,
 } from "./semgrep-platform-collector.js";
-import {
-  collectTenzaiFindings,
-  tenzaiCollectionSchema,
-} from "./tenzai-collector.js";
 import {
   GITHUB_ALERT_STATES,
   importGitHubCodeScanningAlerts,
@@ -489,7 +485,6 @@ import {
 import { validationSummary } from "./validation-provider-report.js";
 import { validationProviderFromConfiguration } from "./validation-providers.js";
 import {
-  resumableValidationProvider,
   retryableAssessment,
   supplementalValidationStatus,
   unavailableAssessment,
@@ -1668,10 +1663,7 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
     }
     const result = execFile(executable.executable, [...args], {
       cwd: repository,
-      env: {
-        ...executable.environment,
-        ...withoutTenzaiToken(options?.environment ?? {}),
-      },
+      env: { ...executable.environment, ...options?.environment },
       windowsHide: true,
       maxBuffer: Infinity,
     });
@@ -1942,7 +1934,6 @@ async function runCodexSkillProcess(
   processEnvironment: NodeJS.ProcessEnv,
   input?: string,
 ): Promise<number> {
-  processEnvironment = withoutTenzaiToken(processEnvironment);
   let releaseCredentialHome: (() => Promise<void>) | undefined;
   let stackHome: string | undefined;
   try {
@@ -5128,6 +5119,46 @@ export async function main(
         );
       },
     })
+    .command("tenzai", {
+      usage: [{ args: { testId: true }, suffix: "[options]" }],
+      description:
+        "Read the findings of one Tenzai Test through the Tenzai API.",
+      examples: [
+        { args: { testId: "TEST_ID" } },
+        {
+          args: { testId: "TEST_ID" },
+          options: { findingId: ["FIND-123"] },
+          description: "Collect selected findings of the Test.",
+        },
+      ],
+      hint: "Requires TENZAI_SERVICE_ACCOUNT_TOKEN with read access to the application. For a tenant with multiple organizations, set TENZAI_ORG_ID to the application's organization UUID. Save the complete --format json output for publish findings --provider tenzai. This command reads an existing Test.",
+      destructive: false,
+      args: z.object({
+        testId: z
+          .string()
+          .min(1)
+          .describe("Tenzai Test UUID or console link ID."),
+      }),
+      options: z.object({
+        findingId: optionalRepeatedValue("--finding-id").describe(
+          "Finding UUID or display ID such as FIND-123. Repeat to select a subset.",
+        ),
+      }),
+      output: z.array(z.record(z.string(), z.unknown())).optional(),
+      run: ({ args, options, error, format }) => {
+        setTerminalOutputFormat(format);
+        return collectHostedFindings("Tenzai", error, (signal) =>
+          collectTenzaiFindings(
+            {
+              testId: args.testId,
+              findingIds: options.findingId,
+              signal,
+            },
+            hostedScannerDependencies,
+          ),
+        );
+      },
+    })
     .command("sonar", {
       usage: [
         { suffix: "[--sonar-project KEY] [options]" },
@@ -5344,46 +5375,6 @@ export async function main(
             removeSignals();
           }
         });
-      },
-    })
-    .command("tenzai", {
-      usage: [{ args: { testId: true }, suffix: "[options]" }],
-      description:
-        "Read the findings of one Tenzai Test through the Tenzai API.",
-      examples: [
-        { args: { testId: "TEST_ID" } },
-        {
-          args: { testId: "TEST_ID" },
-          options: { findingId: ["FIND-123"] },
-          description: "Collect selected findings of the Test.",
-        },
-      ],
-      hint: "Requires TENZAI_SERVICE_ACCOUNT_TOKEN with read access to the application. For a tenant with multiple organizations, set TENZAI_ORG_ID to the application's organization UUID. Save the complete --format json output for publish findings --provider tenzai. This command reads an existing Test.",
-      destructive: false,
-      args: z.object({
-        testId: z
-          .string()
-          .min(1)
-          .describe("Tenzai Test UUID or console link ID."),
-      }),
-      options: z.object({
-        findingId: repeatedValue("--finding-id").describe(
-          "Finding UUID or display ID such as FIND-123; repeat to select a subset.",
-        ),
-      }),
-      output: tenzaiCollectionSchema.optional(),
-      run: ({ args, options, error, format }) => {
-        setTerminalOutputFormat(format);
-        return collectHostedFindings("Tenzai", error, (signal) =>
-          collectTenzaiFindings(
-            {
-              testId: args.testId,
-              findingIds: options.findingId,
-              signal,
-            },
-            hostedScannerDependencies,
-          ),
-        );
       },
     });
   const withLoginEnvironment = async (
@@ -7259,7 +7250,6 @@ export async function main(
             const removeSignals = listenForAbort(dependencies, controller);
             try {
               const context = {
-                restartFailedOccurrences: new Set(positionals),
                 repositoryPath: selected.repository,
                 signal: controller.signal,
                 checkSubmissionTarget: (signal?: AbortSignal) =>
@@ -7270,7 +7260,7 @@ export async function main(
                     signal,
                   ),
               };
-              announceValidationDestination(
+              announceContinuum(
                 errorOutput,
                 configuration,
                 selected.findings.length,
@@ -13037,7 +13027,7 @@ async function executeScan(
             let providerAssessments: ValidationProviderAssessment[] | undefined;
             const requestedAt = performance.timeOrigin + performance.now();
             try {
-              announceValidationDestination(
+              announceContinuum(
                 errorOutput,
                 configuredValidation,
                 validationInputs.length,
@@ -13058,7 +13048,7 @@ async function executeScan(
                       );
               if (
                 providerAssessments &&
-                resumableValidationProvider(validationProvider?.name)
+                validationProvider?.name === "continuum"
               )
                 errorOutput.write(
                   validationSummary(providerAssessments) + "\n",
@@ -14145,22 +14135,11 @@ async function checkValidationTarget(
   }
 }
 
-function announceValidationDestination(
+function announceContinuum(
   stderr: Writable,
   configuration: ResolvedScanSettings["validationProvider"],
   count: number,
 ) {
-  const tenzai = configuration?.tenzai;
-  if (
-    tenzai &&
-    count &&
-    configuration?.provider.trim().toLowerCase() === "tenzai"
-  ) {
-    stderr.write(
-      `Tenzai target ${diagnosticValue(tenzai.target_url)}. Application ${diagnosticValue(tenzai.application_id)}. Starting or polling tests for ${count} selected findings. Each new test consumes allowance and sends finding details, which may include code or secrets.\n`,
-    );
-    return;
-  }
   const settings = configuration?.continuum;
   if (!settings || !count) return;
   const detail = settings.include_local_validation
@@ -14178,25 +14157,16 @@ function showValidationRetry(
   results: readonly ValidationProviderAssessment[],
 ) {
   const pending = results.flatMap((item) =>
-    item.record &&
-    resumableValidationProvider(item.record.provider) &&
-    retryableAssessment(item)
-      ? [item.record]
+    item.record?.provider === "continuum" && retryableAssessment(item)
+      ? [item.record.itemId]
       : [],
   );
-  const provider = pending[0]?.provider;
-  if (!provider) return;
-  const warning =
-    provider === "tenzai"
-      ? "A retry after a terminal failure or a changed payload or destination can start another paid test."
-      : "Changing the payload or destination can create a new finding.";
+  if (!pending.length) return;
   const config =
     file && escapeTerminalText(file) === file ? quoteCliPath(file) : "FILE";
-  const ids = pending
-    .map(({ itemId }) => quoteCliPath(diagnosticValue(itemId)))
-    .join(" ");
+  const ids = pending.map((id) => quoteCliPath(diagnosticValue(id))).join(" ");
   stderr.write(
-    `To retry pending findings, make sure the file sets scan.validation.provider to ${provider}. Keep the other settings and host state, then run${cliShellLabel(config)} codex-security validate --scan ${quoteCliPath(diagnosticValue(scanId))} -c ${config} ${ids}\n${warning}\n`,
+    `To retry pending findings, make sure the file sets scan.validation.provider to continuum. Keep the other settings and host state, then run${cliShellLabel(config)} codex-security validate --scan ${quoteCliPath(diagnosticValue(scanId))} -c ${config} ${ids}\nChanging the payload or destination can create a new finding.\n`,
   );
 }
 

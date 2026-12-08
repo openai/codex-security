@@ -248,11 +248,6 @@ The adapter rejects descriptions over 65,536 characters or documents over 256 Ki
 before saving the request. [AWS document limits](https://docs.aws.amazon.com/continuum/latest/APIReference/API_CreateCodeFinding.html)
 and [field limits](https://docs.aws.amazon.com/continuum/latest/APIReference/API_FindingVulnerability.html).
 
-For `provider: tenzai`, set `scan.validation.tenzai.application_id` to an
-existing application UUID or console link ID and `scan.validation.tenzai.target_url` to its
-authorized target. Each new test sends finding details and consumes allowance.
-See [Tenzai validation](tenzai-validation.md) for optional settings and retries.
-
 `--validate=NAME` overrides the provider name, not its settings. Without a
 configured provider, bare `--validate` keeps the existing Codex validation.
 The inference provider selected by `--provider` is separate. See

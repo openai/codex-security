@@ -12,7 +12,6 @@ import {
 import { validationProviderFromConfiguration } from "./validation-providers.js";
 import {
   supplementalValidationStatus,
-  resumableValidationProvider,
   retryableAssessment,
   unavailableAssessment,
   type ValidationItemRecord,
@@ -22,7 +21,6 @@ import {
 } from "./validation-provider.js";
 
 export { validationProviderFromConfiguration };
-export { sameTenzaiDestination } from "./tenzai-validation-provider.js";
 export { codexSecurityStateDirectory } from "./runtime.js";
 export { continuumAssessmentVersion } from "./continuum-assessment-store.js";
 export { savedContinuumAssessments } from "./saved-continuum-assessment.js";
@@ -334,10 +332,10 @@ export async function assessPluginFindings(
       assessment.record ? [assessment.record] : [],
     ),
   };
-  // Retain definitive results when a provider supports retrying selected items.
+  // Continuum persists requests and receipts before polling. It is safe to
+  // retry transport failures while reusing each definitive provider result.
   const retry =
-    resumableValidationProvider(provider.name) &&
-    assessments.some(retryableAssessment)
+    provider.name === "continuum" && assessments.some(retryableAssessment)
       ? assessments
       : null;
   const status = supplementalValidationStatus(provider, assessments);

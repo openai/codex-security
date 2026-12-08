@@ -1,5 +1,4 @@
 /// <reference lib="esnext.disposable" preserve="true" />
-import { withoutTenzaiToken } from "./tenzai-environment.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 
 import { isSafeNonNegativeInteger as safeInteger } from "./value.js";
@@ -868,12 +867,7 @@ export class CodexSecurity {
     runtimeOptions: CodexSecurityRuntimeOptions = { surface: "sdk" },
   ) {
     this.config = structuredClone(config);
-    this.#dependencies = {
-      ...dependencies,
-      get environment() {
-        return withoutTenzaiToken(dependencies.environment);
-      },
-    };
+    this.#dependencies = dependencies;
     this.#surface = runtimeOptions.surface;
     this.#onDeepScanDiagnostic = runtimeOptions.onDeepScanDiagnostic;
   }
@@ -7036,7 +7030,6 @@ export function selectedScanEnvironment(
   providerEnvKey?: string,
   config?: JsonObject,
 ): ProcessEnvironment {
-  environment = withoutTenzaiToken(environment);
   const standardProviderKey = isExternalModelProvider(modelProvider)
     ? EXTERNAL_CODEX_PROVIDERS[modelProvider].env_key
     : null;

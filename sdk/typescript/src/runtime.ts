@@ -1,4 +1,3 @@
-import { withoutTenzaiToken } from "./tenzai-environment.js";
 import {
   configuredExecutableValue,
   executablePathForSpawn,
@@ -3144,7 +3143,7 @@ export function environmentWithGit(
 export function pythonUtf8Environment(
   environment: ProcessEnvironment,
 ): ProcessEnvironment {
-  const normalized = withoutTenzaiToken(environment);
+  const normalized = { ...environment };
   for (const name of Object.keys(normalized)) {
     if (name.toUpperCase() === "PYTHONUTF8") delete normalized[name];
   }
@@ -3214,7 +3213,7 @@ export async function runCodexCommand(
     [...(command.args ?? []), ...commandArgs],
     {
       cwd,
-      env: selected?.environment ?? withoutTenzaiToken(environment),
+      env: selected?.environment ?? environment,
       stdio: registrationHandshake
         ? ["pipe", "pipe", "pipe", "pipe"]
         : ["pipe", "pipe", "pipe"],

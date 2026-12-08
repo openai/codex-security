@@ -1,4 +1,3 @@
-import { withoutTenzaiToken } from "./tenzai-environment.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { isIP } from "node:net";
 import { readFile } from "node:fs/promises";
@@ -123,7 +122,7 @@ export class CodexLoginHandle {
       executablePathForSpawn(command.command),
       [...(command.args ?? []), ...args],
       {
-        env: withoutTenzaiToken(environment),
+        env: environment,
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
       },

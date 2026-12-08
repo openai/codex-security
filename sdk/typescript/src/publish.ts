@@ -1,4 +1,3 @@
-import { withoutTenzaiToken } from "./tenzai-environment.js";
 import { findingEntry, notify } from "./value.js";
 import {
   PublicationTelemetryRecorder,
@@ -1359,7 +1358,7 @@ async function runPublicationCodex(
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const child = spawn(executablePathForSpawn(command.command), [...args], {
-      env: withoutTenzaiToken(environment),
+      env: environment,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       detached: process.platform !== "win32" && signal !== undefined,

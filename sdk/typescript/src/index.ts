@@ -381,7 +381,11 @@ export {
 } from "./stored-findings-publication.js";
 export { readTenableFindings } from "./tenable-findings.js";
 export { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
-export { readTenzaiFindings } from "./tenzai-findings.js";
+export {
+  collectTenzaiFindings,
+  readTenzaiFindings,
+  type TenzaiCollectionOptions,
+} from "./tenzai-findings.js";
 export {
   normalizeOpenGrepFindings,
   readOpenGrepFindings,
@@ -432,11 +436,6 @@ export {
   type SemgrepImportOptions,
 } from "./semgrep-findings.js";
 export { collectSemgrepPlatformFindings } from "./semgrep-platform-collector.js";
-export { collectTenzaiFindings } from "./tenzai-collector.js";
-export type {
-  TenzaiCollectionOptions,
-  TenzaiCollectionReport,
-} from "./tenzai-collector.js";
 export { collectSelectedSemgrepGuardianFindings } from "./semgrep-guardian-findings.js";
 export type {
   SemgrepPlatformOptions,

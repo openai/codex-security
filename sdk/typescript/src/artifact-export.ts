@@ -1,4 +1,3 @@
-import { withoutTenzaiToken } from "./tenzai-environment.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { spawn } from "node:child_process";
 import { realpath as callbackRealpath } from "node:fs";
@@ -167,9 +166,7 @@ export async function runArtifactHelper(
       ...args,
     ],
     {
-      env:
-        (await campaignCommandEnvironment(environment)) ??
-        withoutTenzaiToken(environment),
+      env: (await campaignCommandEnvironment(environment)) ?? environment,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       signal: options.signal,

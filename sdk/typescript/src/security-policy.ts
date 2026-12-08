@@ -1,4 +1,3 @@
-import { withoutTenzaiToken } from "./tenzai-environment.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -716,12 +715,7 @@ export async function resolveSecurityPolicyGuidance(
         out: "-",
       }),
     ],
-    {
-      encoding: "utf8",
-      maxBuffer: Infinity,
-      env: withoutTenzaiToken(environment ?? process.env),
-      signal,
-    },
+    { encoding: "utf8", maxBuffer: Infinity, env: environment, signal },
   );
   const sections = [stdout];
   for (const path of policyPaths) {

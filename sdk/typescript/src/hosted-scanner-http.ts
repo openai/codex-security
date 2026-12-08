@@ -181,26 +181,15 @@ function retryAfterMs(response: Response): number | undefined {
 // Bound only the remote diagnostic; successful vendor findings use the normal parser.
 const HTTP_ERROR_DETAIL_BYTES = 64 * 1024;
 
-export class ScannerHttpError extends CodexSecurityError {
-  constructor(
-    readonly status: number,
-    message: string,
-    options?: ErrorOptions,
-  ) {
-    super(message, options);
-  }
-}
-
 async function scannerHttpError(
-  method: "GET" | "POST",
   url: URL,
   response: Response,
   signal?: AbortSignal,
 ) {
   const retry = response.headers.get("retry-after");
-  const status = `${method} ${url.origin}${url.pathname} failed (HTTP ${response.status})${retry ? `; Retry-After: ${retry}` : ""}`;
+  const status = `GET ${url.origin}${url.pathname} failed (HTTP ${response.status})${retry ? `; Retry-After: ${retry}` : ""}`;
   const reader = response.body?.getReader();
-  if (!reader) return new ScannerHttpError(response.status, `${status}.`);
+  if (!reader) return new CodexSecurityError(`${status}.`);
   const decoder = new TextDecoder();
   let remaining = HTTP_ERROR_DETAIL_BYTES;
   let detail = "";
@@ -221,21 +210,16 @@ async function scannerHttpError(
       }
     }
   } catch (cause) {
-    // Preserve a rejected POST status even when cancellation interrupts its diagnostics.
-    if (method === "GET") signal?.throwIfAborted();
+    signal?.throwIfAborted();
     const received = detail ? `: ${detail}` : "";
-    return new ScannerHttpError(
-      response.status,
+    return new CodexSecurityError(
       `${status}${received}\nReading the error response failed: ${errorMessage(cause)}`,
       { cause },
     );
   } finally {
     reader.releaseLock();
   }
-  return new ScannerHttpError(
-    response.status,
-    `${status}${detail ? `: ${detail}` : "."}`,
-  );
+  return new CodexSecurityError(`${status}${detail ? `: ${detail}` : "."}`);
 }
 
 export function hostedScannerHttp(
@@ -249,40 +233,38 @@ export function hostedScannerHttp(
       : (callerSignal ?? transportSignal);
   signal?.throwIfAborted();
   const request = dependencies.fetch?.bind(dependencies) ?? fetch;
-  async function requestText(url: URL, authorization: string, body?: object) {
+  async function getJson(
+    url: URL,
+    authorization: string,
+    parse = parseHostedScannerJson,
+  ): Promise<unknown> {
     signal?.throwIfAborted();
     if (/[\0\r\n]/u.test(authorization))
       throw new Error("Scanner API token cannot contain a NUL or line break.");
-    const method = body === undefined ? "GET" : "POST";
-    const attempt = () =>
+    const get = () =>
       request(new URL(url), {
-        method,
+        method: "GET",
         headers: {
           accept: "application/vnd.api+json, application/json",
           authorization,
-          ...(body && { "content-type": "application/json" }),
         },
-        ...(body && { body: JSON.stringify(body) }),
         redirect: "error",
         signal,
       });
-    let response = await attempt();
-    // A POST can start a paid test. Only replay reads.
-    const delay = method === "GET" ? retryAfterMs(response) : undefined;
+    let response = await get();
+    const delay = retryAfterMs(response);
     if (delay !== undefined) {
       void response.body?.cancel().catch(() => undefined);
       if (delay > 0) await waitForRetry(delay, signal);
       signal?.throwIfAborted();
-      response = await attempt();
+      response = await get();
     }
-    if (!response.ok)
-      throw await scannerHttpError(method, url, response, signal);
-    return new TextDecoder("utf-8", { fatal: true }).decode(
-      await response.arrayBuffer(),
+    if (!response.ok) throw await scannerHttpError(url, response, signal);
+    return parse(
+      new TextDecoder("utf-8", { fatal: true }).decode(
+        await response.arrayBuffer(),
+      ),
     );
   }
-  async function getJson(url: URL, authorization: string) {
-    return parseHostedScannerJson(await requestText(url, authorization));
-  }
-  return { signal, getJson, requestText };
+  return { signal, getJson };
 }

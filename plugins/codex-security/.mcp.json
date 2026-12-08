@@ -8,8 +8,6 @@
         "CODEX_HOME",
         "CODEX_SQLITE_HOME",
         "CODEX_API_KEY",
-        "TENZAI_API_URL",
-        "TENZAI_SERVICE_ACCOUNT_TOKEN",
         "CODEX_OSS_BASE_URL",
         "CODEX_OSS_PORT",
         "CODEX_SAFETY_IDENTIFIER",

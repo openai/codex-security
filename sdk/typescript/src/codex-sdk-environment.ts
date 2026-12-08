@@ -1,4 +1,3 @@
-import { TENZAI_TOKEN_ENV, withoutTenzaiToken } from "./tenzai-environment.js";
 import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { delimiter, dirname, join } from "node:path";
@@ -20,16 +19,8 @@ export async function nativeCodexLaunch(
   command: string,
   inherited?: Record<string, string>,
 ) {
-  if (
-    !inherited &&
-    Object.keys(process.env).some(
-      (name) => name.toUpperCase() === TENZAI_TOKEN_ENV,
-    )
-  )
-    inherited = definedEnvironment(process.env);
   const environment =
-    inherited &&
-    bundledCodexSdkEnvironment(command, withoutTenzaiToken(inherited));
+    inherited && bundledCodexSdkEnvironment(command, inherited);
   const campaign = campaignExecutable(command, environment ?? process.env);
   if (!campaign) return { command, environment };
   const selected = await campaign;

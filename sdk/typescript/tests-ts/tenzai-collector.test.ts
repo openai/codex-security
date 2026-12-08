@@ -1,259 +1,132 @@
 import { expect, test } from "bun:test";
-import { writeFile } from "node:fs/promises";
-import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
-import { join } from "node:path";
-import { collectTenzaiFindings } from "../src/tenzai-collector.js";
+import example from "../../../examples/tenzai/findings.json";
+import { main } from "../src/cli.js";
 import {
+  collectTenzaiFindings,
   readTenzaiFindings,
-  tenzaiSourceRepository,
 } from "../src/tenzai-findings.js";
+import { dependencies } from "./cli-fixtures.js";
+import { createCliTest } from "./support/cli-run.js";
+import { fileReader } from "./support/local-only-import.js";
 
 const testId = "11111111-2222-4333-8444-555555555555";
-const appId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
-const environment = { TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic" };
+const finding = { ...example[0]!, testId };
+const second = {
+  ...finding,
+  id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+  displayId: "FIND-2",
+};
+const environment = {
+  TENZAI_API_URL: "https://tenzai.example.test",
+  TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic",
+  TENZAI_ORG_ID: "50000000-0000-4000-8000-000000000001",
+};
+const read = fileReader(readTenzaiFindings, {
+  provider: "tenzai",
+  sourceKey: "example/test",
+  sourceRepositoryUrl: "https://github.com/example/project",
+});
 
-function finding(index: number, overrides: Record<string, unknown> = {}) {
+function service(...pages: { items: readonly unknown[]; total: number }[]) {
+  const replies = [{ id: testId, applicationId: finding.appId }, ...pages];
   return {
-    id: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
-    displayId: `FIND-${index}`,
-    testId,
-    appId,
-    name: `Synthetic finding ${index}`,
-    severity: "HIGH",
-    description: "A synthetic description.",
-    cvssV4Score: 6.9,
-    ...overrides,
-  };
-}
-
-/** Serve the Test lookup, then findings pages of `size` rows from `rows`. */
-function tenzai(
-  rows: unknown[],
-  options: { total?: number[]; omitApp?: boolean } = {},
-) {
-  const requests: { url: URL; authorization: string | null }[] = [];
-  let pageRequests = 0;
-  return {
-    requests,
     environment,
-    fetch: async (url: URL, init: RequestInit) => {
-      requests.push({
-        url,
-        authorization: new Headers(init.headers).get("authorization"),
-      });
-      if (!url.pathname.endsWith("/findings"))
-        return Response.json({
-          id: testId,
-          applicationId: options.omitApp ? undefined : appId,
-        });
-      const page = Number(url.searchParams.get("page"));
-      const size = Number(url.searchParams.get("size"));
-      const total = options.total?.[pageRequests++] ?? rows.length;
-      return Response.json({
-        items: rows.slice((page - 1) * size, page * size),
-        total,
-        page,
-        size,
-        pages: Math.ceil(total / size),
-      });
+    async fetch(url: URL, init: RequestInit) {
+      const base = `/v1/tests/${testId}`;
+      const page = pages.length + 1 - replies.length;
+      expect(url.origin).toBe(environment.TENZAI_API_URL);
+      expect(url.pathname).toBe(page ? `${base}/findings` : base);
+      if (page) expect(url.searchParams.get("page")).toBe(String(page));
+      expect(url.searchParams.get("org_id")).toBe(environment.TENZAI_ORG_ID);
+      expect(init.method).toBe("GET");
+      expect(new Headers(init.headers).get("authorization")).toBe(
+        "Bearer synthetic",
+      );
+      return Response.json(replies.shift());
     },
   };
 }
 
-test("collects every page of one Test with the access token", async () => {
-  const rows = Array.from({ length: 150 }, (_, index) => finding(index + 1));
-  const service = tenzai(rows);
+test.each([
+  { name: "the full test", flags: [], expected: [finding, second] },
+  {
+    name: "one display ID",
+    flags: ["--finding-id", second.displayId],
+    expected: [second],
+  },
+])(
+  "import tenzai collects $name across pages for the local reader",
+  async ({ flags, expected }) => {
+    const remote = service(
+      { total: 2, items: [finding] },
+      { total: 2, items: [second] },
+    );
+    const cli = createCliTest(main);
+    const status = await cli.runCli(
+      [
+        "import",
+        "tenzai",
+        "0WCfTonfsFCDyJRADVk41d",
+        ...flags,
+        "--format",
+        "json",
+      ],
+      { ...dependencies({ environment }), hostedScannerFetch: remote.fetch },
+    );
+    expect(status, cli.stderr.text()).toBe(0);
+    const result = JSON.parse(cli.stdout.text());
+    expect(result).toEqual(expected);
+    const imported = await read(result);
+    expect(imported.findings.map((f) => f.source_finding_id)).toEqual(
+      expected.map((f) => f.id),
+    );
+  },
+);
 
-  const report = await collectTenzaiFindings({ testId }, service);
-
-  expect(report).toMatchObject({
-    apiOrigin: "https://api.tenzai.io",
-    testId,
-    appId,
-    findingCount: 150,
-    total: 150,
-    page: 1,
-    pages: 1,
-  });
-  expect(report.items.map((item) => item["id"])).toEqual(
-    rows.map((row) => row.id),
+test("collectTenzaiFindings keeps the requested selection while collecting", async () => {
+  const findingIds = [second.id.toUpperCase(), finding.displayId];
+  const pending = collectTenzaiFindings(
+    { testId, findingIds },
+    service({ total: 2, items: [finding, second] }),
   );
-  expect(service.requests.map(({ url }) => url.pathname + url.search)).toEqual([
-    `/v1/tests/${testId}`,
-    `/v1/tests/${testId}/findings?page=1&size=100`,
-    `/v1/tests/${testId}/findings?page=2&size=100`,
-  ]);
-  expect(
-    service.requests.every(
-      ({ authorization }) => authorization === "Bearer synthetic",
-    ),
-  ).toBe(true);
-});
-
-test("selects findings by display ID or UUID in the requested order", async () => {
-  const rows = [finding(1), finding(2), finding(3)];
-
-  const findingIds = ["FIND-3", rows[0]!.id];
-  const pending = collectTenzaiFindings({ testId, findingIds }, tenzai(rows));
   findingIds.length = 0;
-  const report = await pending;
-
-  expect(report.items.map((item) => item["displayId"])).toEqual([
-    "FIND-3",
-    "FIND-1",
-  ]);
-  expect(report).toMatchObject({ findingCount: 2, total: 2 });
-});
-
-test("routes the test lookup and each findings page to the selected organization", async () => {
-  const orgId = "50000000-0000-4000-8000-000000000001";
-  const rows = Array.from({ length: 101 }, (_, index) => finding(index + 1));
-  const service = tenzai(rows);
-  const report = await collectTenzaiFindings(
-    { testId },
-    { ...service, environment: { ...environment, TENZAI_ORG_ID: orgId } },
-  );
-  expect(report.findingCount).toBe(101);
-  expect(service.requests).toHaveLength(3);
-  for (const { url } of service.requests)
-    expect(url.searchParams.get("org_id")).toBe(orgId);
-});
-
-test("rejects a selected finding the Test does not contain", async () => {
-  await expect(
-    collectTenzaiFindings(
-      { testId, findingIds: ["FIND-9"] },
-      tenzai([finding(1)]),
+  expect(await pending).toEqual([second, finding]);
+  expect(
+    await collectTenzaiFindings(
+      { testId, findingIds },
+      service({ total: 1, items: [finding] }),
     ),
-  ).rejects.toThrow("has no finding matching FIND-9");
+  ).toEqual([]);
 });
 
-test("rejects one finding selected by both of its identifiers", async () => {
-  const row = finding(1);
-  await expect(
-    collectTenzaiFindings(
-      { testId, findingIds: ["FIND-1", row.id] },
-      tenzai([row]),
-    ),
-  ).rejects.toThrow("Select each Tenzai finding once");
-});
-
-test("stops when findings change between pages", async () => {
-  const rows = Array.from({ length: 150 }, (_, index) => finding(index + 1));
-  await expect(
-    collectTenzaiFindings({ testId }, tenzai(rows, { total: [150, 151] })),
-  ).rejects.toThrow("changed across pages");
-});
-
-test("rejects a finding that belongs to another Test", async () => {
-  await expect(
-    collectTenzaiFindings(
-      { testId },
-      tenzai([finding(1, { testId: "99999999-2222-4333-8444-555555555555" })]),
-    ),
-  ).rejects.toThrow("different Test");
-});
-
-test("requires an access token and a Test UUID before any request", async () => {
-  const service = tenzai([finding(1)]);
-  await expect(
-    collectTenzaiFindings({ testId }, { ...service, environment: {} }),
-  ).rejects.toThrow("TENZAI_SERVICE_ACCOUNT_TOKEN");
-  await expect(
-    collectTenzaiFindings({ testId: "TEST-1" }, service),
-  ).rejects.toThrow("must be a UUID or the 22-character ID");
-  expect(service.requests).toEqual([]);
-});
-
-test("accepts the Test ID a console link carries", async () => {
-  const service = tenzai([finding(1)]);
-
-  const report = await collectTenzaiFindings(
-    { testId: "0WCfTonfsFCDyJRADVk41d" },
-    service,
-  );
-
-  expect(report.testId).toBe(testId);
-  expect(service.requests[0]!.url.pathname).toBe(`/v1/tests/${testId}`);
-});
-
-test("uses a selected API origin and rejects one with a path", async () => {
-  const fromEnvironment = tenzai([finding(1)]);
-  await collectTenzaiFindings(
-    { testId },
-    {
-      ...fromEnvironment,
-      environment: {
-        ...environment,
-        TENZAI_API_URL: "https://eu.tenzai.example.test",
-      },
-    },
-  );
-  expect(fromEnvironment.requests[0]!.url.origin).toBe(
-    "https://eu.tenzai.example.test",
-  );
-
-  for (const apiOrigin of [
-    "https://tenzai.example.test/v1",
-    "http://tenzai.example.test",
-  ])
+test.each([
+  [{ total: 2, items: [] }, "incomplete"],
+  [{ total: 2, items: [finding] }, "repeated"],
+  [{ total: 3, items: [second] }, "changed"],
+  [{ total: 2, items: [{ ...second, testId: second.id }] }, "one Test"],
+  [{ total: 2, items: [{ ...second, appId: second.id }] }, "one Test"],
+  [
+    { total: 2, items: [{ ...second, displayId: finding.displayId }] },
+    "2 findings matching",
+  ],
+] as const)(
+  "rejects a selection with a conflicting second page %#",
+  async (next, error) => {
     await expect(
       collectTenzaiFindings(
-        { testId },
-        {
-          ...tenzai([finding(1)]),
-          environment: { ...environment, TENZAI_API_URL: apiOrigin },
-        },
+        { testId, findingIds: [finding.displayId] },
+        service({ total: 2, items: [finding] }, next),
       ),
-    ).rejects.toThrow("must be an https origin");
-});
+    ).rejects.toThrow(error);
+  },
+);
 
-test("the saved collection is a report the Tenzai reader imports", async () => {
-  const report = await collectTenzaiFindings(
-    { testId },
-    tenzai([finding(1, { appId: appId.toUpperCase() }), finding(2)]),
-  );
-  await using directory = await scopedTemporaryDirectory("tenzai-collection-");
-  const path = join(directory.path, "tenzai.json");
-  await writeFile(path, JSON.stringify(report));
-
-  const imported = await readTenzaiFindings(
-    path,
-    "https://github.com/example/service",
-  );
-
-  expect(imported.findings.map((item) => item.source_finding_id)).toEqual(
-    report.items.map((item) => item["id"] as string),
-  );
-  expect(imported.report).toMatchObject({ testId, appId });
-  tenzaiSourceRepository(imported, "https://github.com/example/service", []);
-  expect(imported.findings[0]!.evidence.source_data?.["finding"]).toMatchObject(
-    { displayId: "FIND-1", cvssV4Score: 6.9 },
-  );
-});
-
-test("enforces one application when the Test omits its application ID", async () => {
-  const rows = [finding(1), finding(2, { appId: testId })];
+test("fails instead of returning a partial selection when a finding is absent", async () => {
+  const remote = service({ total: 1, items: [finding] });
   await expect(
-    collectTenzaiFindings({ testId }, tenzai(rows, { omitApp: true })),
-  ).rejects.toThrow("different Test or application");
-});
-
-test("retains the collection scope even when no findings identify it", async () => {
-  const report = await collectTenzaiFindings({ testId }, tenzai([]));
-  await using directory = await scopedTemporaryDirectory("tenzai-collection-");
-  const path = join(directory.path, "tenzai.json");
-  await writeFile(path, JSON.stringify(report));
-  const read = () =>
-    readTenzaiFindings(path, "https://github.com/example/service");
-  expect((await read()).report).toMatchObject({ testId, appId });
-
-  report.findingCount = 1;
-  await writeFile(path, JSON.stringify(report));
-  await expect(read()).rejects.toThrow("finding count");
-
-  report.total = 1;
-  report.items.push(finding(1, { testId: appId }));
-  await writeFile(path, JSON.stringify(report));
-  await expect(read()).rejects.toThrow("different Test or application");
+    collectTenzaiFindings(
+      { testId, findingIds: [finding.id, second.id] },
+      remote,
+    ),
+  ).rejects.toThrow(second.id);
 });
