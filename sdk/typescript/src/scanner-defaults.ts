@@ -228,12 +228,11 @@ export async function resolveScannerDefaults(
 ): Promise<Defaults> {
   signal?.throwIfAborted();
   const { sourceKey, rememberSource, provider, trivyScanRoot } = selection;
-  const { sourcePath = selection.file } = selection;
   if (rememberSource && !sourceKey?.trim())
     throw new CodexSecurityError(
       "Use --remember-source with an explicit --source-key.",
     );
-  if (rememberSource && sourcePath === null)
+  if (rememberSource && selection.sourcePath === null)
     throw new CodexSecurityError(
       "Select a named report file to use --remember-source.",
     );
@@ -259,7 +258,7 @@ export async function resolveScannerDefaults(
     "scanner-sources",
   );
   if (
-    sourcePath &&
+    selection.sourcePath !== null &&
     (rememberSource || (await lstat(state).catch(nullIfMissingFile)))
   ) {
     const { directory, protectedRoot, remotes, root } = await checkoutScope(
@@ -288,7 +287,7 @@ export async function resolveScannerDefaults(
         remotes,
         branch,
         provider,
-        sourcePath,
+        selection.sourcePath ?? (await realpath(selection.file)),
         sourceRepositoryUrl,
         trivyScanRoot,
         inferred,
