@@ -258,30 +258,36 @@ test("a collector error remains the result and never reaches the workbench", asy
 });
 
 test.skipIf(process.platform === "win32").each([
-  ["github", "example/project", "gh"],
-  ["github-advisories", "example/project", "gh"],
-  ["continuum", "example", "aws"],
+  ["github", "example/project", "gh", "portal/selected"],
+  ["github-advisories", "example/project", "gh", "portal/../child/selected"],
+  ["continuum", "example", "aws", "portal/selected"],
 ] as const)(
-  "%s rejects a launcher in an external --repository",
-  async (provider, target, tool) => {
+  "%s protects the external checkout and the repository containing its alias",
+  async (provider, target, tool, selection) => {
     await using f = await setup();
+    await using other = await localFindingsFixture();
     const caller = join(f.root, "caller");
     const tools = join(f.root, "tools");
     await mkdir(caller);
     await mkdir(tools);
+    await mkdir(join(other.repository, "child"));
+    await symlink(join(other.repository, "child"), join(caller, "portal"));
+    await symlink(f.repository, join(other.repository, "child", "selected"));
+    const directories = [f.repository, other.repository, tools];
     const script = '#!/bin/sh\n: > "$0.launched"\nexit 1\n';
-    for (const directory of [f.repository, tools])
+    for (const directory of directories)
       await writeFile(join(directory, tool), script, { mode: 0o755 });
     await f.collect(
-      [provider, target, "--repository", f.repository, "--dry-run"],
+      [provider, target, "--repository", selection, "--dry-run"],
       {
         currentDirectory: () => caller,
-        environment: { PATH: [f.repository, tools].join(delimiter) },
+        environment: { PATH: directories.join(delimiter) },
       },
       2,
     );
     const marker = tool + ".launched";
     expect(await Bun.file(join(f.repository, marker)).exists()).toBe(false);
+    expect(await Bun.file(join(other.repository, marker)).exists()).toBe(false);
     expect(await Bun.file(join(tools, marker)).exists()).toBe(true);
   },
 );
@@ -305,3 +311,18 @@ test("collection keeps state outside the checkout containing the selected alias"
   );
   await expect(lstat(state)).rejects.toMatchObject({ code: "ENOENT" });
 });
+
+test.skipIf(process.platform !== "linux")(
+  "collection stops before launch when a directory link contains invalid UTF-8",
+  async () => {
+    await using f = await setup();
+    const raw = Buffer.concat([Buffer.from(f.root + "/"), Buffer.from([0xff])]);
+    const alias = join(f.root, "selected");
+    await symlink(f.repository, raw);
+    await symlink(raw, alias);
+    const args = ["github", "example/project", "--repository", alias];
+    const importGitHubAlerts = mock(async () => []);
+    await f.collect(args, { importGitHubAlerts }, 2);
+    expect(importGitHubAlerts).not.toHaveBeenCalled();
+  },
+);
