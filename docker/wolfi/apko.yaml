@@ -14,7 +14,8 @@ contents:
     - "@LOCAL_PACKAGE@"
     - cyrus-sasl-heimdal-libs=2.1.28-r58
     - gdbm=1.26-r8
-    - git=2.56.0-r3
+    - git=2.56.1-r4
+    - glibc-2.44-iconv-common=2.44-r32
     - glibc-2.44-locale-posix=2.44-r32
     - glibc-2.44=2.44-r32
     - heimdal-libs=7.8.0-r54
