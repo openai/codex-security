@@ -812,6 +812,12 @@ function publicationIssueUrl(value: string | undefined): string | undefined {
   return value;
 }
 
+function createIsolatedRuntimeHome(protectedRoots: string[]) {
+  return createIsolatedHome(undefined, (path) =>
+    requireOutputOutsideRepositories(protectedRoots, path, "runtime"),
+  );
+}
+
 function renderImportedFindings(
   repository: string,
   findings: readonly StoredExternalFinding[],
@@ -1831,13 +1837,10 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
     const workspace =
       pluginPath === undefined
         ? undefined
-        : await createIsolatedHome(undefined, (path) =>
-            requireOutputOutsideRepositories(
-              [...protectedRoots, ...gitProtectedRoots],
-              path,
-              "runtime",
-            ),
-          );
+        : await createIsolatedRuntimeHome([
+            ...protectedRoots,
+            ...gitProtectedRoots,
+          ]);
     try {
       return await runWorkbench(
         {
@@ -2118,9 +2121,7 @@ async function runCodexSkillProcess(
             output.signal,
           )),
         ];
-        stackHome = await createIsolatedHome(undefined, (path) =>
-          requireOutputOutsideRepositories(protectedRoots, path, "runtime"),
-        );
+        stackHome = await createIsolatedRuntimeHome(protectedRoots);
         credentialConfig = ambientConfig;
         selected = { ...selected, CODEX_HOME: stackHome };
         args = [
@@ -5133,9 +5134,7 @@ export async function main(
               { cwd },
             )),
           ];
-          const directory = await createIsolatedHome(undefined, (path) =>
-            requireOutputOutsideRepositories(roots, path, "runtime"),
-          );
+          const directory = await createIsolatedRuntimeHome(roots);
           try {
             const file = join(directory, "report.json");
             await writeFile(file, JSON.stringify(capture), {
