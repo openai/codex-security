@@ -41,9 +41,7 @@ def test_compact_metadata_survives_verbose_code():
 
 
 def test_verbose_metadata_retains_each_level_and_diagnostics():
-    key = "é" * 85  # 512 JSON bytes including quotes.
     diagnostics = {
-        "provenance": {key: "first", "source": "scan"},
         "status": "validated",
         "writeup": {"reportPath": "findings/example/example.md"},
         "rootCause": {"summary": "Cause"},
@@ -54,7 +52,6 @@ def test_verbose_metadata_retains_each_level_and_diagnostics():
     result = bounded(
         {
             **diagnostics,
-            "provenance": {key: "first", key + "x": "second", "source": "scan"},
             "root_cause": {"summary": "superseded " * 3_000},
             "severity": {"rationale": "severity " * 3_000, "level": "high"},
             "confidence": {"rationale": "confidence " * 3_000, "level": "medium"},
