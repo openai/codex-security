@@ -116,6 +116,9 @@ test("local history associates receipts only with the uploaded versions and dest
   const rendered = await f.run(["imports"], true);
   expect(rendered).toContain("1/2 acknowledged");
   expect(rendered).toContain("superseded");
+  const scope = "dest-a · account example · https://cloud.example.test";
+  expect(rendered).toContain(scope);
+  expect(await f.run(["show", first!.id], true)).toContain(scope);
   const shown = await f.json("show", first!.id);
   expect(shown.finding.version).toBe(2);
   expect(shown.uploads.map((r: { version: number }) => r.version)).toEqual([

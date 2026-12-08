@@ -184,6 +184,7 @@ import {
   selectLocalExternalFindings,
   resolveLocalImportCheckout,
   readLocalExternalFindings,
+  type CloudFindingDestination,
   type LocalExternalImportPreview,
   type StoredExternalFinding,
 } from "./external-findings-local.js";
@@ -834,7 +835,7 @@ function renderImportHistory(
     if (!entry.uploads.length) lines.push("  No Cloud receipts recorded.");
     for (const upload of entry.uploads)
       lines.push(
-        `  ${upload.acknowledged}/${count} acknowledged · ${upload.destination} ${upload.destinationId} · account ${upload.accountId} · ${upload.latestAt}`,
+        `  ${upload.acknowledged}/${count} acknowledged · ${upload.destination} ${receiptDestination(upload)} · ${upload.latestAt}`,
       );
   }
   if (cloud) {
@@ -929,6 +930,10 @@ function renderImportedFindings(
       "Scanner evidence is unassessed. Use --format json for all fields and saved scanner data.",
     );
   return `${lines.join("\n")}\n`;
+}
+
+function receiptDestination(receipt: CloudFindingDestination): string {
+  return `${receipt.destinationId} · account ${receipt.accountId} · ${receipt.cloudApiUrl}`;
 }
 
 function renderExternalPublicationSummary(
@@ -3257,7 +3262,7 @@ export async function main(
                 .map(
                   (receipt) =>
                     diagnosticValue(
-                      `  v${receipt.version} · ${receipt.destinationId} · ${receipt.outcome} · ${receipt.receiptId}`,
+                      `  v${receipt.version} · ${receiptDestination(receipt)} · ${receipt.outcome} · ${receipt.receiptId}`,
                     ) + "\n",
                 )
                 .join("");
