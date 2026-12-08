@@ -333,14 +333,13 @@ def collect_scan_usage(
     receipts, missing_receipts, receipt_scope = _worker_usage_receipts(
         scan, started_at, stopped_at, warnings
     )
-    dedicated = set(_execution_threads(scan, workers)).union(validators)
-    dedicated.update(
-        key.removeprefix("thread:") for key in receipt_scope if key.startswith("thread:")
+    workers.extend(
+        key.removeprefix("thread:") for key in sorted(receipt_scope) if key.startswith("thread:")
     )
-    roots = _thread_ids(*parents, *workers, *sorted(dedicated))
+    roots = _thread_ids(*parents, *workers)
+    dedicated = set(_execution_threads(scan, workers)).union(validators)
     if session_index is not None:
-        recorded = set(roots)
-        session_index.update(dict.fromkeys(recorded, (None, True)))
+        session_index.update(dict.fromkeys(roots, (None, True)))
     state_database = _codex_state_database()
     sessions: list[RolloutSession] = []
     missing_thread_ids: set[str] = set()
@@ -433,15 +432,12 @@ def collect_scan_usage(
             )
 
     if session_index is not None:
-        for thread in _parents_first(accepted_parents):
-            parent = accepted_parents[thread]
-            if parent in dedicated:
+        for thread, parent in _parents_first(accepted_parents):
+            if thread in session_index and parent in session_index:
+                session_index[thread] = (parent, True)
+            elif parent in dedicated:
                 dedicated.add(thread)
-            if thread in dedicated or thread in recorded:
-                session_index[thread] = (
-                    parent if parent in session_index else None,
-                    thread in recorded,
-                )
+                session_index[thread] = (parent, False)
 
     runtime_receipts_used = False
     for receipt_thread_id, receipt in receipts.items():
@@ -627,14 +623,14 @@ def _execution_threads(scan: sqlite3.Row, workers: list[str | None]) -> list[str
     return _thread_ids(execution, *workers)
 
 
-def _parents_first(parents: dict[str, str | None]) -> Iterator[str]:
+def _parents_first(parents: dict[str, str | None]) -> Iterator[tuple[str, str | None]]:
     children: dict[str | None, list[str]] = {}
     for thread, parent in parents.items():
         children.setdefault(parent if parent in parents else None, []).append(thread)
     pending = deque(children.get(None, ()))
     while pending:
         thread = pending.popleft()
-        yield thread
+        yield thread, parents[thread]
         pending.extend(children.get(thread, ()))
 
 
@@ -656,10 +652,10 @@ def scan_thread_fields(connection: sqlite3.Connection, scan: sqlite3.Row) -> dic
         "rolloutSessions": [
             {
                 "threadId": thread,
-                "parentThreadId": parents[thread],
+                "parentThreadId": parent,
                 "attribution": "recorded" if thread in recorded else "inferred",
             }
-            for thread in _parents_first(parents)
+            for thread, parent in _parents_first(parents)
         ],
     }
 

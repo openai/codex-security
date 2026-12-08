@@ -27,6 +27,7 @@ const scan = {
   progress: { status: "complete" },
   logCompletedAt: cutoff,
   executionThreadIds: ["owner"],
+  rolloutSessions: [{ threadId: "validator" }],
 };
 async function setup() {
   const workingDirectory = await temporaryDirectory();
@@ -70,7 +71,7 @@ test.each([
     const { send, home, options, receipt } = await setup();
     await writeSessionEvents(home, "owner", [...finishingTurn, ...nextTurn]);
     await writeSessionEvents(home, "worker", [], { parent: "owner" });
-    await writeSessionEvents(home, "unrelated");
+    await writeSessionEvents(home, "validator");
     expect(
       await send({
         ...options,

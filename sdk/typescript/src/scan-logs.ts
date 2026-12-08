@@ -17,14 +17,13 @@ import {
 } from "./scan-sessions.js";
 import { compareTimestamps } from "./timestamps.js";
 import { shortArchivePrefix } from "./scan-archive-path.js";
-import type { ScanSession } from "./saved-scan.js";
 
 interface ScanLogOptions {
   scanId: string;
   threadId?: string;
   threadIds?: readonly string[];
   executionThreadIds?: readonly string[];
-  rolloutSessions?: readonly Pick<ScanSession, "threadId">[];
+  rolloutSessions?: ScanLogSource["rolloutSessions"];
   codexHome: string | readonly string[];
   scanDirectory?: string;
   startedAt?: string;
@@ -38,7 +37,7 @@ export type ScanLogSource = JsonObject & {
   continuationThreadId?: string;
   threadIds?: string[];
   executionThreadIds?: string[];
-  rolloutSessions?: ScanSession[];
+  rolloutSessions?: { threadId: string }[];
   mode?: string;
   scanDir?: string;
   logCompletedAt?: string | null;

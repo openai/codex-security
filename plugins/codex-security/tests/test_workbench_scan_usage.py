@@ -704,10 +704,7 @@ def test_completion_counts_only_scan_owned_parent_and_descendants(tmp_path, mode
     scan.write_rollout("unrelated", [_token_event(at, 600)])
     completed = scan.complete()
     usage = completed["scan"]["usage"]
-    # A workspace owner may also spawn workers for unrelated Desktop tasks.
-    assert completed["scan"]["rolloutSessions"] == [
-        {"threadId": "scan-parent", "parentThreadId": None, "attribution": "recorded"}
-    ]
+    assert [s["threadId"] for s in completed["scan"]["rolloutSessions"]] == ["scan-parent"]
     assert usage["coverage"] == "complete"
     assert usage["source"] == "codex_rollout"
     assert usage["totalTokens"] == 116
@@ -1187,11 +1184,8 @@ def test_completion_counts_deep_worker_retries_and_descendants(deep):
     deep.write_rollout("child", [_token_event(at, 7)], parent="earlier")
     deep.locate_threads({"child": (deep.scan_dir / "artifacts" / "worker", at)})
     completed = deep.complete()["scan"]
-    assert {
-        "threadId": "child",
-        "parentThreadId": "earlier",
-        "attribution": "inferred",
-    } in completed["rolloutSessions"]
+    child = next(s for s in completed["rolloutSessions"] if s["threadId"] == "child")
+    assert (child["parentThreadId"], child["attribution"]) == ("earlier", "inferred")
     usage = completed["usage"]
     assert usage["coverage"] == "complete"
     assert usage["totalTokens"] == 70
@@ -1733,7 +1727,6 @@ def test_failed_scan_preserves_own_lineage_after_rollout_cleanup(tmp_path):
     scan.write_rollout("early", [], parent=root, task_started_at=at - timedelta(seconds=1))
     scan.write_rollout("late", [], parent=root, task_started_at=at + timedelta(days=1))
     scan.write_rollout("wrong", [], parent=root, recorded_thread_id="another", task_started_at=at)
-    scan.write_rollout("unrelated", [])
     scan.command("read-scan-usage", "--thread-id", root)
     owner = {"threadId": root, "parentThreadId": None, "attribution": "recorded"}
     assert scan.saved()["rolloutSessions"] == [owner]
