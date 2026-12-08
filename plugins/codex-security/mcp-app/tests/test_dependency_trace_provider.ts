@@ -543,15 +543,12 @@ test("discovery preserves valid matches when Git lists a non-UTF-8 path", async 
   // Git can store this name in its index even on macOS, where the
   // filesystem cannot represent it. Its UTF-8 replacement is untracked.
   const oid = git("rev-parse", ":vendor/keep.js").toString().trim();
-  const suffix = Buffer.from("\xff.js", "latin1");
+  const invalidName = "\xff.js";
   execFileSync("git", ["-C", root, "update-index", "-z", "--index-info"], {
-    input: Buffer.concat([
-      Buffer.from("100644 " + oid + "\tvendor/"),
-      suffix,
-      Buffer.from([0]),
-    ]),
+    input: Buffer.from(`100644 ${oid}\tvendor/${invalidName}\0`, "latin1"),
   });
   if (process.platform !== "darwin") {
+    const suffix = Buffer.from(invalidName, "latin1");
     for (const directory of [root, root + "/vendor"]) {
       const path = Buffer.concat([Buffer.from(directory + "/"), suffix]);
       await writeFile(path, "image_lib");

@@ -604,28 +604,10 @@ export function localProvider(
       relative(checkout, file).split(sep).join("/");
     // Keep ignored, untracked catalogs out of results just like source files.
     if (git) {
-      const list = await invoke(
-        git,
-        [
-          "--literal-pathspecs",
-          "-c",
-          "core.fsmonitor=false",
-          "-C",
-          checkout,
-          "ls-files",
-          "--cached",
-          "--others",
-          "--exclude-standard",
-          "-z",
-          "--",
-          ...paths.map(toRelative),
-        ],
-        tmpdir(),
-        signal,
-        "list",
-      );
+      const names = paths.map(toRelative);
+      const list = await listGitFiles(git, checkout, "--others", names, signal);
       const { paths: visible } = decodePaths(list.stdout);
-      return paths.map(toRelative).filter((file) => visible.has(file));
+      return names.filter((file) => visible.has(file));
     }
     const rg = await tool("rg");
     if (!rg) return [];
@@ -655,13 +637,14 @@ export function localProvider(
     return paths.filter((file) => visible.has(file)).map(toRelative);
   }
 
-  function trackedIgnoredFiles(
+  function listGitFiles(
     git: TrustedExecutable,
-    dir: string,
     checkout: string,
+    selection: "--ignored" | "--others",
+    paths: string[],
     signal: AbortSignal,
   ) {
-    // Read only index metadata for the scope. Contents come from the worktree.
+    // Git supplies filenames only. Contents come from the worktree.
     return invoke(
       git,
       [
@@ -673,11 +656,11 @@ export function localProvider(
         checkout,
         "ls-files",
         "--cached",
-        "--ignored",
+        selection,
         "--exclude-standard",
         "-z",
         "--",
-        relative(checkout, dir) || ".",
+        ...paths,
       ],
       tmpdir(),
       signal,
@@ -686,7 +669,7 @@ export function localProvider(
   }
 
   async function findTrackedIgnored(
-    list: Promise<{ stdout: Buffer; truncated: boolean }>,
+    list: ReturnType<typeof listGitFiles>,
     dir: string,
     checkout: string,
     include: (filename: string) => boolean,
@@ -740,7 +723,7 @@ export function localProvider(
             );
             if (match.truncated)
               reason ??= "Tracked ignored file search did not finish.";
-            if (Number(match.stdout.toString().trim()) > 0) files.add(path);
+            if (Number(match.stdout.toString()) > 0) files.add(path);
           }
         }
         if (process.platform === "win32" || !inheritedDescriptors) {
@@ -1237,7 +1220,7 @@ export function localProvider(
           const leadGlobs = manifests
             ? [MANIFEST_GLOB]
             : [MANIFEST_GLOB, sourceGlob];
-          let ignoredFiles: ReturnType<typeof trackedIgnoredFiles> | undefined;
+          let ignoredFiles: ReturnType<typeof listGitFiles> | undefined;
           async function matchingFiles(structural: boolean) {
             if (!structural && symbolSearch)
               return { files: new Set<string>() };
@@ -1278,10 +1261,11 @@ export function localProvider(
             const { paths: matched, reason: invalidPath } = decodePaths(stdout);
             let reason = truncated ? "File discovery did not finish." : gitGap;
             if (git && !reason) {
-              ignoredFiles ??= trackedIgnoredFiles(
+              ignoredFiles ??= listGitFiles(
                 git,
-                path,
                 canonicalRoot,
+                "--ignored",
+                [relative(canonicalRoot, path) || "."],
                 signal,
               );
               reason = await findTrackedIgnored(
@@ -1304,10 +1288,7 @@ export function localProvider(
                 );
               });
             }
-            return {
-              files: matched,
-              reason: reason ?? invalidPath,
-            };
+            return { files: matched, reason: reason ?? invalidPath };
           }
           const [scan, leads] = await Promise.all([
             matchingFiles(true),
@@ -1379,7 +1360,6 @@ export function localProvider(
               });
             }
           }
-          const complete = !reason;
           return {
             evidence: [],
             textMatches: [...leads.files, ...files].map((file) => ({
@@ -1387,13 +1367,9 @@ export function localProvider(
               text: needle,
             })),
             next,
-            complete,
+            complete: !reason,
             ...scopeCoverage,
-            ...(complete
-              ? {}
-              : {
-                  reason,
-                }),
+            ...(reason && { reason }),
           };
         }
         const analyzer = fileAnalyzer(scope, path);
