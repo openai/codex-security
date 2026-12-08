@@ -74,17 +74,20 @@ function resultSection(name: "turn" | "cost" | "coverage") {
   return record(value);
 }
 
-const findings = completed
-  ? readJson(join(scan, "findings.json"))["findings"]
-  : [];
-if (!Array.isArray(findings)) throw new Error("Expected a findings array");
-const counts: Record<string, number> = Object.create(null);
-for (const finding of findings) {
-  const level = finding.severity.level;
-  if (level === undefined || (typeof level === "object" && level !== null))
-    throw new Error("Invalid finding severity");
-  counts[level] = (counts[level] ?? 0) + 1;
+function findingMetrics() {
+  const findingsBySeverity: Record<string, number> = Object.create(null);
+  if (!completed) return { findings: null, findingsBySeverity };
+  const findings = readJson(join(scan, "findings.json"))["findings"];
+  if (!Array.isArray(findings)) throw new Error("Expected a findings array");
+  for (const finding of findings) {
+    const level = finding.severity.level;
+    if (level === undefined || (typeof level === "object" && level !== null))
+      throw new Error("Invalid finding severity");
+    findingsBySeverity[level] = (findingsBySeverity[level] ?? 0) + 1;
+  }
+  return { findings: findings.length, findingsBySeverity };
 }
+
 const { includePaths = [], excludePaths = [] } = completed
   ? readJson(join(scan, "coverage.json"))
   : resultSection("coverage");
@@ -103,8 +106,7 @@ const metrics = {
   elapsedSeconds: integer("SCAN_ELAPSED_SECONDS"),
   packageCacheReusedFromPreviousRun: env("PREVIOUS_CACHE_HIT") === "true",
   packageCacheRestoredForScan: env("SCAN_CACHE_HIT") === "true",
-  findings: completed ? findings.length : null,
-  findingsBySeverity: counts,
+  ...findingMetrics(),
   scope: { includePaths, excludePaths },
   tokenUsage: tokenUsage(resultSection("turn")["usage"]),
   estimatedUsdRange: resultSection("cost")["estimatedUsdRange"] ?? null,
@@ -112,29 +114,27 @@ const metrics = {
 };
 writeFileSync(join(root, "invoice-desk-metrics.json"), json(metrics) + "\n");
 
-const levels = ["critical", "high", "medium", "low", "informational"];
-const outcome = completed
-  ? [
-      `Scan completed. Reported findings: **${metrics.findings}**.`,
-      "Scope:",
-      "```json\n" + json(metrics.scope) + "\n```",
-      [
-        "| Severity | Count |",
-        "| --- | --- |",
-        ...levels.map((level) => `| ${level} | ${counts[level] ?? 0} |`),
-      ].join("\n"),
-      "Download the report and metrics artifacts to compare distinct root causes with the ten seeded cases. Extra reports and duplicates need review; raw counts do not measure recall.",
-    ]
-  : [
-      "The scan did not complete. Check the scan step and any saved reports; this is not a clean security result.",
-    ];
+function outcome({ findings, findingsBySeverity, scope }: typeof metrics) {
+  if (findings === null)
+    return "The scan did not complete. Check the scan step and any saved reports; this is not a clean security result.";
+  const levels = ["critical", "high", "medium", "low", "informational"];
+  const rows = levels.map(
+    (level) => `| ${level} | ${findingsBySeverity[level] ?? 0} |`,
+  );
+  return [
+    `Scan completed. Reported findings: **${findings}**.`,
+    "Scope:\n\n```json\n" + json(scope) + "\n```",
+    ["| Severity | Count |", "| --- | --- |", ...rows].join("\n"),
+    "Download the report and metrics artifacts to compare distinct root causes with the ten seeded cases. Extra reports and duplicates need review; raw counts do not measure recall.",
+  ].join("\n\n");
+}
 const cache = metrics.packageCacheReusedFromPreviousRun ? "True" : "False";
 const summary = [
   "## Invoice Desk security scan",
   `Source commit: \`${metrics.sourceSha}\`.`,
   ...(metrics.pullRequest ? [`Pull request: #${metrics.pullRequest}.`] : []),
   `Scan elapsed: **${metrics.elapsedSeconds} seconds**. Package cache reused from an earlier run: **${cache}**.`,
-  ...outcome,
+  outcome(metrics),
   `Scanner: @openai/codex-security@${metrics.cliVersion}; OpenAI ${metrics.model}; ${metrics.mode} mode; ${metrics.effort} effort.`,
 ];
 appendFileSync(env("GITHUB_STEP_SUMMARY"), summary.join("\n\n") + "\n");
