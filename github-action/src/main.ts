@@ -167,21 +167,21 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
         core.info(`Findings: ${result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(', ') : 'unavailable'}.`);
         core.info(`Estimated cost: ${result.estimatedCost === undefined ? 'unavailable' : `$${result.estimatedCost.toFixed(4)}`}.`);
         for (const error of result.errors) log(`Report diagnostic: ${error}`);
-        const displayResult = {
-          ...result,
-          findings: [...result.findings].sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity]),
+        result.findings.sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity]);
+        finalSummary = (budget, cleanupFailed) => {
+          if (cleanupFailed) result.reportStatus = 'failed';
+          return resultSummary(result, inputs, target, artifactUrl, budget);
         };
-        finalSummary = (budget, cleanupFailed) => resultSummary(
-          cleanupFailed ? {...displayResult, reportStatus: 'failed'} : displayResult, inputs, target, artifactUrl, budget,
-        );
-        if (inputs.annotations) emitAnnotations(displayResult);
+        if (inputs.annotations) emitAnnotations(result);
         success = result.reportStatus !== 'failed' && result.scanStatus === 'completed' && result.policyStatus === 'passed';
         finalTitle = resultTitle(result, inputs);
       }
     }
   } catch (error) {
     const message = plain(error instanceof Error ? error.message : 'Unexpected action failure.');
-    finalSummary = budget => failureSummary(message, budget, log);
+    // Actions truncates ::error:: messages at 4096 UTF-16 units, even with summaries disabled.
+    if (message.length > 4096) log(message);
+    finalSummary = budget => failureSummary(message, budget);
     core.setOutput('sarif-upload-ready', 'false');
     core.error(message);
   } finally {

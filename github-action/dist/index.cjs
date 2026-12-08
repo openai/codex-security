@@ -98174,13 +98174,12 @@ function resultTitle(result, inputs) {
   return "Scan completed. No findings meet the failure threshold.";
 }
 var STEP_SUMMARY_BYTES = 1024 * 1024;
-function failureSummary(message, maxBytes, log2) {
+function failureSummary(message, maxBytes) {
   const pre = (text) => `<pre>${html(text, /[&<>@]/g)}</pre>`;
   if (message.length <= maxBytes) {
     const complete = pre(message);
     if (Buffer.byteLength(complete) <= maxBytes) return complete;
   }
-  log2(message);
   return `${pre(plain(message, 4e3))}
 
 See the action logs for the full diagnostic.`;
@@ -98449,25 +98448,20 @@ async function runAction(actionRoot, overrides = {}) {
         info(`Findings: ${result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(", ") : "unavailable"}.`);
         info(`Estimated cost: ${result.estimatedCost === void 0 ? "unavailable" : `$${result.estimatedCost.toFixed(4)}`}.`);
         for (const error2 of result.errors) log2(`Report diagnostic: ${error2}`);
-        const displayResult = {
-          ...result,
-          findings: [...result.findings].sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity])
+        result.findings.sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity]);
+        finalSummary = (budget, cleanupFailed) => {
+          if (cleanupFailed) result.reportStatus = "failed";
+          return resultSummary(result, inputs, target, artifactUrl, budget);
         };
-        finalSummary = (budget, cleanupFailed) => resultSummary(
-          cleanupFailed ? { ...displayResult, reportStatus: "failed" } : displayResult,
-          inputs,
-          target,
-          artifactUrl,
-          budget
-        );
-        if (inputs.annotations) emitAnnotations(displayResult);
+        if (inputs.annotations) emitAnnotations(result);
         success = result.reportStatus !== "failed" && result.scanStatus === "completed" && result.policyStatus === "passed";
         finalTitle = resultTitle(result, inputs);
       }
     }
   } catch (error2) {
     const message = plain(error2 instanceof Error ? error2.message : "Unexpected action failure.");
-    finalSummary = (budget) => failureSummary(message, budget, log2);
+    if (message.length > 4096) log2(message);
+    finalSummary = (budget) => failureSummary(message, budget);
     setOutput("sarif-upload-ready", "false");
     error(message);
   } finally {

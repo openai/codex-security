@@ -318,6 +318,11 @@ test('oversized setup failures keep a summary and the full diagnostic in logs', 
   const app = await harness(t);
   const message = 'Setup failed: ' + '&'.repeat(220_000) + 'details';
   app.configure({prepare: () => { throw new Error(message); }});
+  app.setInput('summary', 'false');
+  const disabled = await app.run();
+  assert.equal(disabled.summary, '');
+  assert.ok(disabled.logs.includes(`[codex-security] ${message}`));
+  app.setInput('summary', 'true');
   const result = await app.run();
   assert.equal(result.exitCode, 1);
   assert.ok(Buffer.byteLength(result.summary) <= 1024 * 1024);
