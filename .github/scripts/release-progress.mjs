@@ -49,14 +49,19 @@ function status(value) {
 }
 
 function jobStatus(jobs, run) {
-  if (!jobs.length)
+  const failed = jobs.find((job) =>
+    ["failure", "cancelled", "timed_out", "action_required"].includes(
+      job.conclusion,
+    ),
+  );
+  if (failed) return status(failed);
+  if (jobs.length === 0)
     return run?.status === "completed" ? "Not reached" : "Not started";
-  const ran = jobs.filter((job) => job.conclusion !== "skipped");
-  const failures = ["failure", "cancelled", "timed_out", "action_required"];
-  const failed = ran.find((job) => failures.includes(job.conclusion));
-  const unfinished = ran.find((job) => job.status !== "completed");
-  const other = ran.find((job) => job.conclusion !== "success");
-  return status(failed ?? unfinished ?? other ?? ran[0] ?? jobs[0]);
+  const unfinished = jobs.find((job) => job.status !== "completed");
+  if (unfinished) return status(unfinished);
+  return jobs.every((job) => job.conclusion === "skipped")
+    ? "Skipped"
+    : "Passed";
 }
 
 export function renderProgress(
@@ -269,13 +274,11 @@ async function awaitingEnvironment(github, run, environment) {
 }
 
 async function progressBody(github, runs) {
-  const jobs = Object.fromEntries(
-    await Promise.all(
-      Object.entries(runs).map(async ([name, run]) => [
-        name,
-        await runJobs(github, run.id),
-      ]),
-    ),
+  const jobs = {};
+  await Promise.all(
+    Object.entries(runs).map(async ([name, run]) => {
+      if (name !== "node-ci") jobs[name] = await runJobs(github, run.id);
+    }),
   );
   const [awaitingNpm, awaitingContainer] = await Promise.all([
     awaitingEnvironment(github, runs["node-release"], "npm"),
@@ -334,7 +337,7 @@ export async function updateReleaseProgress(
   const ids = saved ? JSON.parse(saved) : {};
   const runs = {};
   for (const name of workflows) {
-    if (!ids[name]) continue;
+    if (!ids[name] || ids[name] === incoming.id) continue;
     try {
       runs[name] = await github.request("GET", `actions/runs/${ids[name]}`);
     } catch (error) {
