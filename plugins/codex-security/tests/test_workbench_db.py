@@ -1922,18 +1922,32 @@ def test_large_patch_preview_preserves_digest_checks(
 
 
 @pytest.mark.cross_platform
-@pytest.mark.parametrize("mail", [False, True])
-def test_saved_patch_stats_count_header_like_source_lines(tmp_path, workbench_api, mail):
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        b"- Previous behavior\n+ New behavior\n",
+        b"From " + b"0" * 40 + b" Mon Sep 17 00:00:00 2001\nSubject: [PATCH] Increment\n\n"
+        b"diff --git a/counter.c b/counter.c\nThis line quotes a header.\n\n"
+        b"---\n counter.c | 2 +-\n\ndiff --git a/counter.c b/counter.c\n",
+        b"diff --git a/first b/first\nold mode 100644\nnew mode 100755\n\n",
+        b"diff --git a/first b/first\nindex 2df..4ad 100644\n@@ -1 +1 @@\n-old\n+new\n",
+    ],
+    ids=["plain-with-prose", "mail-with-quoted-header", "mode-then-plain", "git-hunk-then-plain"],
+)
+def test_saved_patch_stats_count_header_like_source_lines(tmp_path, workbench_api, prefix):
     patch = (
-        b"--- a/counter.c\n+++ b/counter.c\n@@ -1,2 +1,2 @@\n int count;\n--- count;\n+++ count;\n"
+        prefix
+        + b"--- a/counter.c\n+++ b/counter.c\n@@ -1,2 +1,2 @@\n int count;\n--- count;\n+++ count;\n-- \n"
     )
-    if mail:
-        patch = (
-            b"From " + b"0" * 40 + b" Mon Sep 17 00:00:00 2001\n"
-            b"Subject: [PATCH] Increment\n\n---\n counter.c | 2 +-\n\n"
-            b"diff --git a/counter.c b/counter.c\n" + patch + b"-- \n2.50.0\n"
-        )
+    workbench_api["remediation_state"].require_valid_patch(tmp_path, patch)
+    output = subprocess.check_output(["git", "apply", "--numstat", "-"], input=patch, cwd=tmp_path)
+    records = [line.split(b"\t") for line in output.splitlines()]
     (tmp_path / "remediation.patch").write_bytes(patch)
     digest = f"sha256:{hashlib.sha256(patch).hexdigest()}"
     _, stats = workbench_api["patch_artifact_preview"](tmp_path, "remediation.patch", digest)
-    assert stats == {"additions": 1, "deletions": 1, "fileCount": 1, "previewTruncated": False}
+    assert stats == {
+        "additions": sum(int(added) for added, _, _ in records),
+        "deletions": sum(int(removed) for _, removed, _ in records),
+        "fileCount": len(records),
+        "previewTruncated": False,
+    }
