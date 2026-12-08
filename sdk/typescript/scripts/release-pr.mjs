@@ -287,8 +287,11 @@ export function createReleasePlan(history, previous = null) {
 }
 
 export function createGitRepository(directory, env = process.env) {
-  const git = (...args) =>
-    gitText(args, { cwd: directory, env, stdio: ["pipe", "pipe", "pipe"] });
+  const git = (...args) => {
+    // A release log includes the combined bodies of every commit in its window.
+    const maxBuffer = args[0] === "log" ? Infinity : undefined;
+    return gitText(args, { cwd: directory, env, stdio: "pipe", maxBuffer });
+  };
   return {
     git,
     ensureCommit(sha) {
@@ -323,19 +326,18 @@ export function readVersionHistory(repo, mainSha) {
 }
 
 async function recentMergedPulls(github, commits) {
-  const wanted = new Set(commits);
   const found = new Map();
-  if (wanted.size < 2 || !github.pages) return found;
+  if (commits.size < 2 || !github.pages) return found;
   const path =
     "pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100";
   for await (const pulls of github.pages(path)) {
     const previousCount = found.size;
     for (const pull of pulls) {
       const sha = pull.merge_commit_sha;
-      if (pull.merged_at && wanted.has(sha))
+      if (pull.merged_at && commits.has(sha))
         found.set(sha, found.has(sha) ? null : pull);
     }
-    if (found.size === previousCount || wanted.size - found.size < 2) break;
+    if (found.size === previousCount || commits.size - found.size < 2) break;
   }
   return found;
 }
@@ -345,15 +347,18 @@ export async function readReleaseHistory(repo, mainSha, github) {
     repo,
     mainSha,
   );
-  const commits = repo
-    .git("rev-list", "--first-parent", "--reverse", `${baseCommit}..${mainSha}`)
-    .trim()
-    .split("\n")
-    .filter(Boolean);
+  // NUL delimits both fields and records, keeping multiline commit bodies intact.
+  const format = ["--no-show-signature", "-z", "--format=%H%x00%B"];
+  const range = `${baseCommit}..${mainSha}`;
+  const fields = repo
+    .git("log", "--first-parent", "--reverse", ...format, range)
+    .split("\0");
+  const commits = new Map();
+  for (let i = 0; i + 1 < fields.length; i += 2)
+    commits.set(fields[i], fields[i + 1]);
   const changes = new Map();
   const recent = await recentMergedPulls(github, commits);
-  for (const sha of commits) {
-    const body = repo.git("show", "-s", "--format=%B", sha);
+  for (const [sha, body] of commits) {
     // Resolve ambiguous merges, earlier commits in a rebase, and direct pushes individually.
     const pull =
       recent.get(sha) ??
