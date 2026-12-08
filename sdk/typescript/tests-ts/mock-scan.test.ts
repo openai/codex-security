@@ -207,7 +207,8 @@ test("mock scans seal real artifacts and index shared and unique findings withou
       ["get-scan", "--scan-id", first.manifest.scan.id],
     );
     const savedScan = saved["scan"] as JsonObject;
-    expect(typeof savedScan["updatedAt"]).toBe("string");
+    const finishedAt = first.manifest.scan.completedAt;
+    expect(savedScan["updatedAt"]).toBe(finishedAt);
     const showOutput = capture(true);
     const showDiagnostics = capture();
     expect(
@@ -218,11 +219,10 @@ test("mock scans seal real artifacts and index shared and unique findings withou
         dependencies({ onWorkbench: async () => saved }),
       ),
     ).toBe(0);
-    expect(showDiagnostics.text()).toContain(
-      `updated ${savedScan["updatedAt"]}`,
-    );
-    expect(showOutput.text()).toContain("UPDATED");
-    expect(showOutput.text()).toContain(savedScan["updatedAt"] as string);
+    expect(showDiagnostics.text()).toContain(`finished ${finishedAt}`);
+    expect(showOutput.text()).toContain("FINISHED");
+    expect(showOutput.text()).toContain(finishedAt);
+    expect(showOutput.text()).not.toContain("UPDATED");
     const recipe = await runWorkbench(
       { python, pluginRoot: PLUGIN_ROOT, environment },
       ["get-scan-recipe", "--scan-id", first.manifest.scan.id],
