@@ -4758,6 +4758,7 @@ test("invalid Cloud endpoints fail before authentication", async () => {
     CODEX_SECURITY_CLOUD_WEB_URL: invalid,
     CODEX_SECURITY_CLOUD_BASE_URL: [
       ...invalid,
+      "https://example.test/?",
       "https://example.test?deployment=pilot",
       "https://example.test#pilot",
       "http://127.example.test",

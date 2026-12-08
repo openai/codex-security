@@ -14,21 +14,14 @@ export function cloudFindingsUrl(
 ): string | undefined {
   const configured = environment["CODEX_SECURITY_CLOUD_WEB_URL"];
   const api = new URL(cloudBaseUrl(environment));
-  const hosted = api.href === DEFAULT_CLOUD_BASE_URL;
-  if (configured === undefined && !hosted) return undefined;
-  let url: URL;
-  try {
-    url = new URL(configured?.trim() ?? `${api.origin}${CLOUD_APP_PATH}`);
-  } catch {
+  if (configured === undefined && api.href !== DEFAULT_CLOUD_BASE_URL)
+    return undefined;
+  const url = URL.parse(configured?.trim() ?? `${api.origin}${CLOUD_APP_PATH}`);
+  if (!url)
     throw new CodexSecurityError(
       "CODEX_SECURITY_CLOUD_WEB_URL must be an absolute HTTP(S) Cloud app URL.",
     );
-  }
-  if (
-    !["https:", "http:"].includes(url.protocol) ||
-    url.username ||
-    url.password
-  )
+  if (!isHttpUrlWithoutCredentials(url))
     throw new CodexSecurityError(
       "CODEX_SECURITY_CLOUD_WEB_URL must be an HTTP(S) Cloud app URL without credentials.",
     );
@@ -36,15 +29,15 @@ export function cloudFindingsUrl(
   return url.href;
 }
 
+function isHttpUrlWithoutCredentials(url: URL): boolean {
+  return (
+    ["https:", "http:"].includes(url.protocol) && !url.username && !url.password
+  );
+}
+
 function parseCloudApiUrl(value: string, variable: string): string {
   const url = URL.parse(value);
-  if (
-    !url ||
-    !["https:", "http:"].includes(url.protocol) ||
-    url.username ||
-    url.password ||
-    url.href.includes("#")
-  )
+  if (!url || !isHttpUrlWithoutCredentials(url) || url.href.includes("#"))
     throw new CodexSecurityError(
       `${variable} must be an absolute HTTP(S) URL without credentials or a fragment.`,
     );

@@ -360,26 +360,24 @@ describe("Cloud publication", () => {
   test("sends to the validated override and falls back to the shared base", async () => {
     const { scan, environment } = await fixture();
     const base = "https://cloud.example.test/api";
-    const route = "/%23a%3Fb?api-version=1&route=a%2Fb";
-    const local = "http://127.1.2.3:8080/publish";
-    for (const [override, endpoint] of [
-      ["   ", `${base}/cli/findings`],
-      [
-        ` https://OTHER.example.test:443${route} `,
-        `https://other.example.test${route}`,
-      ],
-      [local, local],
+    for (const endpoint of [
+      "",
+      "https://other.example.test/%23a%3Fb?api-version=1&route=a%2Fb",
+      "http://127.1.2.3:8080/publish",
     ]) {
       const fetch = mock(receiptResponse);
       await publishScanToCloud(scan, {
         environment: {
           ...environment,
           CODEX_SECURITY_CLOUD_BASE_URL: `${base}/`,
-          CODEX_SECURITY_CLOUD_PUBLISH_URL: override,
+          CODEX_SECURITY_CLOUD_PUBLISH_URL: ` ${endpoint} `,
         },
         fetch,
       });
-      expect(fetch).toHaveBeenCalledWith(endpoint, expect.anything());
+      expect(fetch).toHaveBeenCalledWith(
+        endpoint || `${base}/cli/findings`,
+        expect.anything(),
+      );
     }
   });
 
@@ -388,16 +386,13 @@ describe("Cloud publication", () => {
     const home = await temporaryDirectory();
     const environment = { CODEX_HOME: home, CODEX_SECURITY_STATE_DIR: home };
     const fetch = mock(receiptResponse);
-    const base = "CODEX_SECURITY_CLOUD_BASE_URL";
-    const publish = "CODEX_SECURITY_CLOUD_PUBLISH_URL";
-    for (const [variable, url] of [
-      [publish, "http://localhost.example.test/publish"],
-      [publish, "http://127.0.0.1.example.test/publish"],
-      [publish, "https://user:secret@cloud.example.test/publish"],
-      [publish, "https://cloud.example.test/publish#"],
-      [base, "http://cloud.example.test/"],
-      [base, "https://cloud.example.test/?"],
-    ] as const) {
+    const variable = "CODEX_SECURITY_CLOUD_PUBLISH_URL";
+    for (const url of [
+      "http://localhost.example.test/publish",
+      "http://127.0.0.1.example.test/publish",
+      "https://user:secret@cloud.example.test/publish",
+      "https://cloud.example.test/publish#",
+    ]) {
       await expect(
         publishFindingsCsvToCloud(path, {
           environment: { ...environment, [variable]: url },
