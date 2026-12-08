@@ -38,7 +38,7 @@ URL_TOKEN_RE = re.compile(
     r"|(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
 )
 # Backslashes alter GFM link destinations. Intraword runs cannot delimit emphasis.
-URL_LITERAL_RE = re.compile(r"(?<=[A-Za-z0-9])_+(?=[A-Za-z0-9])|&")
+URL_LITERAL_RE = re.compile(r"(?<=[^\W_])_+(?=[^\W_])|&")
 MARKDOWN_ESCAPE_RE = re.compile(rf"[\\`*_\[\]<>]|{ENTITY_AMP_RE}")
 MARKDOWN_SPAN_RE = re.compile(f"{INLINE_CODE_RE}|{MARKDOWN_ESCAPE_RE.pattern}")
 

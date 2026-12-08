@@ -14,7 +14,7 @@ function collapse(value: string): string {
 // with /, ? or #, and bare www links inside Markdown punctuation.
 const urlTokens =
   /(?<![^ <>])(?:[^ <>]*\/\/|[^./ <>]*\.[^ <>]*[/?#])[^ <>]*|(?<![^ *_~(])www\.[^ <>]+/giu;
-const urlLiteral = /(?<=[A-Za-z0-9])_+(?=[A-Za-z0-9])|&/gu;
+const urlLiteral = /(?<=[\p{L}\p{N}])_+(?=[\p{L}\p{N}])|&/gu;
 const markdown = new RegExp(
   /(?<!`)`[^`\n]+`(?!`)|[\\`*_\[\]<>]/u.source + "|" + entityAmp.source,
   "gu",
