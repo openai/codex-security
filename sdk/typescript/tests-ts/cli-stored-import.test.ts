@@ -39,35 +39,33 @@ async function fixture(
     if (exit !== 0 && !cli.stdout.text()) return { error: cli.stderr.text() };
     return JSON.parse(cli.stdout.text());
   }
+  const file = [
+    cloud.file,
+    "--provider",
+    provider,
+    "--source-key",
+    sourceKey,
+    "--source-repository-url",
+    remote,
+  ];
+  const importFile = ["findings", "import", ...file];
   const save = () =>
-    run(
-      [
-        "findings",
-        "import",
-        cloud.file,
-        "--repository",
-        ".",
-        "--provider",
-        provider,
-        "--source-key",
-        sourceKey,
-        "--source-repository-url",
-        remote,
-        "--yes",
-      ],
-      saveExit,
-    );
+    run([...importFile, "--repository", ".", "--yes"], saveExit);
   const saved = await save();
   expect(saved.importId).toEqual(expect.any(String));
-  const publish = [
-    "findings",
-    "upload",
-    "--import-id",
-    saved.importId,
-    "--repository",
-    "repo-example",
-  ];
-  return { cloud, environment, run, save, saved, publish };
+  const upload = ["findings", "upload", "--repository", "repo-example"];
+  const publish = [...upload, "--import-id", saved.importId];
+  return {
+    cloud,
+    environment,
+    run,
+    save,
+    saved,
+    publish,
+    importFile,
+    file,
+    upload,
+  };
 }
 
 test("the CLI publishes an import after the scanner export is removed and records the receipt", async () => {
@@ -196,26 +194,15 @@ test("the CLI cannot mix an import ID with a file or reader options", async () =
 
 test("findings import stays offline and upload accepts either the report or its saved batch", async () => {
   await using local = await localFindingsFixture({ remote });
-  const { cloud, run, saved } = await fixture(local);
-  const file = [
-    cloud.file,
-    "--provider",
-    "tenzai",
-    "--source-key",
-    sourceKey,
-    "--source-repository-url",
-    remote,
-  ];
-  const save = ["findings", "import", ...file];
-  expect(await run([...save, "--dry-run"])).toMatchObject({
+  const { cloud, run, saved, file, importFile, upload } = await fixture(local);
+  expect(await run([...importFile, "--dry-run"])).toMatchObject({
     dryRun: true,
     repository: local.repository,
   });
-  const batch = await run([...save, "--yes"]);
+  const batch = await run([...importFile, "--yes"]);
   expect(batch.importId).toEqual(expect.any(String));
   expect(batch.importId).not.toEqual(saved.importId);
   expect(cloud.state.catalogReads).toBe(0);
-  const upload = ["findings", "upload", "--repository", "repo-example"];
   const preview = await run([...upload, ...file, "--dry-run"]);
   expect(preview.dryRun).toBe(true);
   await rm(cloud.file);
@@ -234,31 +221,10 @@ test("findings import stays offline and upload accepts either the report or its 
 
 test("a destination flag cannot change a findings verb", async () => {
   await using local = await localFindingsFixture({ remote });
-  const { cloud, run, saved } = await fixture(local);
+  const { cloud, run, importFile, publish } = await fixture(local);
   for (const args of [
-    [
-      "findings",
-      "import",
-      cloud.file,
-      "--provider",
-      "tenzai",
-      "--source-key",
-      sourceKey,
-      "--source-repository-url",
-      remote,
-      "--to",
-      "cloud",
-    ],
-    [
-      "findings",
-      "upload",
-      "--repository",
-      "repo-example",
-      "--import-id",
-      saved.importId,
-      "--to",
-      "local",
-    ],
+    [...importFile, "--to", "cloud"],
+    [...publish, "--to", "local"],
   ]) {
     const result = await run([...args, "--yes"], 2);
     expect(result.error ?? result.message).toContain("--to");
