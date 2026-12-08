@@ -56,15 +56,30 @@ interface ScanProgressTrackerOptions {
 
 const PROGRESS_POLL_INTERVAL_MS = 5_000;
 
+function reportChanges<T>(report: (update: T) => void) {
+  let previous: string | undefined;
+  return (update: T | null) => {
+    if (update === null) return;
+    const snapshot = JSON.stringify(update);
+    if (snapshot === previous) return;
+    previous = snapshot;
+    report(update);
+  };
+}
+
 export class ScanProgressTracker {
   readonly #options: ScanProgressTrackerOptions;
   #timer: NodeJS.Timeout | null = null;
   #pending: Promise<void> | null = null;
   readonly #abortController = new AbortController();
-  readonly #lastProgress: { scan?: string; deep?: string } = {};
+  readonly #reportScan;
+  readonly #reportDeep;
 
   public constructor(options: ScanProgressTrackerOptions) {
     this.#options = options;
+    this.#reportScan = options.onProgress && reportChanges(options.onProgress);
+    this.#reportDeep =
+      options.onDeepProgress && reportChanges(options.onDeepProgress);
   }
 
   public start(): void {
@@ -90,30 +105,14 @@ export class ScanProgressTracker {
     }
   }
 
-  #changed(
-    kind: "scan" | "deep",
-    progress: SavedScanProgress | DeepScanProgress,
-  ) {
-    const key = JSON.stringify(progress);
-    if (key === this.#lastProgress[kind]) return false;
-    this.#lastProgress[kind] = key;
-    return true;
-  }
-
   async #poll(): Promise<void> {
     const { signal } = this.#abortController;
     try {
       const result = await this.#options.read(signal);
       if (signal.aborted) return;
-      if (this.#options.onProgress !== undefined) {
-        const progress = scanProgressFromWorkbench(result);
-        if (progress && this.#changed("scan", progress))
-          this.#options.onProgress(progress);
-      }
-      if (signal.aborted || this.#options.onDeepProgress === undefined) return;
-      const progress = deepScanProgressFromWorkbench(result);
-      if (progress && this.#changed("deep", progress))
-        this.#options.onDeepProgress(progress);
+      this.#reportScan?.(scanProgressFromWorkbench(result));
+      if (!signal.aborted)
+        this.#reportDeep?.(deepScanProgressFromWorkbench(result));
     } catch (error) {
       if (signal.aborted) return;
       throw error;
@@ -196,7 +195,7 @@ export function createScanProgressReporter(
   let reviewedFileCount = 0;
   let latestPhase: ScanProgress["phase"] = "preflight";
   let reviewItems: ScanProgress["reviewItems"];
-  let lastProgress: string | null = null;
+  const report = reportChanges(options.onProgress);
   function setScope(count: number | null) {
     scopeFileCount = count;
     if (count !== null) tracker.setExpectedFilesTotal(count);
@@ -211,8 +210,6 @@ export function createScanProgressReporter(
       });
   }
 
-  const progressKey = (progress: ScanProgress): string =>
-    `${progress.phase}:${progress.filesCompleted}:${progress.filesTotal}:${progress.reviewItems?.completed}:${progress.reviewItems?.total}`;
   const reportProgress = (
     progress: ScanProgress,
     source?: ParentProgressSource,
@@ -250,16 +247,15 @@ export function createScanProgressReporter(
     ) {
       latestPhase = progress.phase;
     }
-    const update = {
-      ...progress,
-      phase: options.isValidating?.() ? ("validation" as const) : latestPhase,
+    const items = reviewItems ?? progress.reviewItems;
+    report({
+      phase: options.isValidating?.() ? "validation" : latestPhase,
+      filesCompleted: reviewedFileCount,
       filesTotal,
-      ...(reviewItems === undefined ? {} : { reviewItems: { ...reviewItems } }),
-    };
-    const key = progressKey(update);
-    if (lastProgress === key) return;
-    lastProgress = key;
-    options.onProgress(update);
+      ...(items && {
+        reviewItems: { completed: items.completed, total: items.total },
+      }),
+    });
   };
   const reportWorkerStatus = (status: ScanWorkerStatus): void => {
     if (options.mode !== "deep") {
