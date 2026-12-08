@@ -94,6 +94,8 @@ test.each([
       codexPathOverride: resolveCodexCommand({}).command,
       env: environment,
       config: {
+        // A background plugin marketplace fetch can keep the temporary home open.
+        features: { plugins: false },
         model_provider: "synthetic",
         model_providers: {
           synthetic: {
