@@ -519,7 +519,7 @@ def test_export_validation_checks_binding_without_writing_or_pinning_legacy_arti
 @pytest.mark.parametrize(
     ("probe", "kind"), [("resolve", "sarifReport"), ("is_file", "markdownReport")]
 )
-def test_get_scan_omits_only_inaccessible_artifacts(tmp_path, monkeypatch, probe, kind):
+def test_inaccessible_artifacts_are_optional_in_get_scan(tmp_path, monkeypatch, probe, kind):
     state, target, scan_id, directory = empty_target_scan(tmp_path)
     write_completed_contract(directory, scan_id, target)
     scan_command(state, "complete-scan", scan_id)
@@ -531,7 +531,7 @@ def test_get_scan_omits_only_inaccessible_artifacts(tmp_path, monkeypatch, probe
 
     def deny(path, *args, **kwargs):
         if path == blocked:
-            raise PermissionError("artifact access denied")
+            raise PermissionError(path.name)
         return original(path, *args, **kwargs)
 
     with monkeypatch.context() as patch:
@@ -541,6 +541,10 @@ def test_get_scan_omits_only_inaccessible_artifacts(tmp_path, monkeypatch, probe
             "artifacts": available,
             "reportAvailable": "markdownReport" in available,
         }
+        blocked = directory / "exports" / "findings.csv"
+        with pytest.raises(PermissionError, match=r"findings\.csv"):
+            call_workbench(state, "export-findings", "--scan-id", scan_id, "--format", "csv")
+    assert blocked.exists()
     assert read()["scan"] == before
 
 
