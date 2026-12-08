@@ -3154,10 +3154,8 @@ export class CodexSecurity {
       const progressReporter = createScanProgressReporter(tracker, {
         mode,
         isValidating: () => customValidation.status === "running",
-        onProgress: (progress) =>
-          notifyObserver(options, "onProgress")(progress),
-        onWorkerStatus: (status) =>
-          notifyObserver(options, "onWorkerStatus")(status),
+        onProgress: notifyObserver(options, "onProgress"),
+        onWorkerStatus: notifyObserver(options, "onWorkerStatus"),
       });
       const targetRevision =
         registeredRevision === "unversioned" ? null : registeredRevision;

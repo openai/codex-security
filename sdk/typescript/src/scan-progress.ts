@@ -210,6 +210,13 @@ export function createScanProgressReporter(
       });
   }
 
+  function advancePhase(phase: ScanProgress["phase"]) {
+    const phases = scanPhaseSchema.options;
+    if (phases.indexOf(phase) < phases.indexOf(latestPhase)) return false;
+    latestPhase = phase;
+    return true;
+  }
+
   const reportProgress = (
     progress: ScanProgress,
     source?: ParentProgressSource,
@@ -239,14 +246,9 @@ export function createScanProgressReporter(
     reviewedFileCount = progress.filesCompleted;
     if (liveEvent !== undefined)
       tracker.acceptParentProgress(progress, liveEvent);
-    if (
-      source !== undefined ||
-      options.mode === "deep" ||
-      scanPhaseSchema.options.indexOf(progress.phase) >
-        scanPhaseSchema.options.indexOf(latestPhase)
-    ) {
+    if (source !== undefined || options.mode === "deep")
       latestPhase = progress.phase;
-    }
+    else advancePhase(progress.phase);
     const items = reviewItems ?? progress.reviewItems;
     report({
       phase: options.isValidating?.() ? "validation" : latestPhase,
@@ -263,12 +265,7 @@ export function createScanProgressReporter(
         status.phase === "ranking" || status.phase === "file_review"
           ? "discovery"
           : status.phase;
-      if (
-        scanPhaseSchema.options.indexOf(phase) <
-        scanPhaseSchema.options.indexOf(latestPhase)
-      )
-        return;
-      latestPhase = phase;
+      if (!advancePhase(phase)) return;
     }
     options.onWorkerStatus?.(status);
   };
