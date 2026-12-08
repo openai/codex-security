@@ -200,11 +200,6 @@ export function normalizeSemgrepFindings(
   return normalizeSemgrepJson(document, options, target);
 }
 
-function semgrepLocation(raw: string) {
-  // Semgrep retains the scanner's path spelling after validation.
-  return nativeResultPath(raw) === null ? null : raw;
-}
-
 function normalizeSemgrepJson(
   document: Record<string, unknown>,
   options: Partial<SemgrepImportOptions>,
@@ -229,16 +224,12 @@ function normalizeSemgrepJson(
   return normalizeRecords(
     rows,
     (value) =>
-      projectNativeJsonResult(
-        parseNativeJsonResult(value, "Semgrep", semgrepLocation),
-        {
-          origin: "Semgrep",
-          repositoryUrl,
-          severity,
-          sourceData: (result) => structuredClone({ report: context, result }),
-          target,
-        },
-      ).evidence,
+      projectNativeJsonResult(parseNativeJsonResult(value, "Semgrep"), {
+        repositoryUrl,
+        severity,
+        sourceData: (result) => structuredClone({ report: context, result }),
+        target,
+      }).evidence,
     jsonIdentity,
     target,
   );
@@ -313,8 +304,7 @@ export function normalizeSemgrepSarif(
         artifact["uriBaseId"] !== "%SRCROOT%" &&
         typeof artifact["uri"] === "string" &&
         /^[a-z][a-z\d+.-]*:/iu.test(artifact["uri"]);
-      const path =
-        rawPath === null || absoluteUri ? null : semgrepLocation(rawPath);
+      const path = absoluteUri ? null : nativeResultPath(rawPath, "Semgrep");
       return validateExternalEvidence(
         {
           title: ruleId,
