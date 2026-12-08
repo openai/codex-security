@@ -28,18 +28,12 @@ export function createMultiscanFixtures() {
     };
   }
 
-  async function repositoryFixture(
-    name: string,
-    ids: string | string[] = name,
-  ) {
+  async function repositoryFixture(name: string, id = name) {
     const paths = await fixture();
     const source = await repository(paths.root, name);
-    const rows = (typeof ids === "string" ? [ids] : ids).map((id) =>
-      [id, source.path, source.revision].join(","),
-    );
     await writeFile(
       paths.input,
-      ["id,repository,revision", ...rows, ""].join("\n"),
+      `id,repository,revision\n${id},${source.path},${source.revision}\n`,
     );
     return { paths, source };
   }

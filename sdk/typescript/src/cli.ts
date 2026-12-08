@@ -6887,7 +6887,7 @@ export async function main(
                       currentDirectory,
                       dependencies.environment,
                     );
-                    const budget = prompts.reserveResumeBudget(recipe);
+                    const budget = prompts.startResume(recipe);
                     const security = dependencies.createSecurity({
                       pluginPath: options.pluginPath,
                       pythonPath: options.python,

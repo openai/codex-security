@@ -32,6 +32,8 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { parse as parseToml } from "smol-toml";
 import { strToU8, zipSync } from "fflate";
 import { main } from "../src/cli.js";
+import { estimateScanCost } from "../src/cost.js";
+import { ScanCostLimitExceededError } from "../src/errors.js";
 import { scanPreflightCodexConfig, type ScanOptions } from "../src/api.js";
 import { writeCodexConfig, type JsonObject } from "../src/config.js";
 import { resolvePluginSource, runWorkbench } from "../src/runtime.js";
@@ -64,6 +66,7 @@ afterEach(cleanup);
 type ResumeOptions = {
   mode?: "deep" | "standard";
   bulk?: boolean;
+  bulkIds?: string[];
   settings?: Pick<
     ScanOptions,
     | "safetyIdentifier"
@@ -130,6 +133,7 @@ const context = "Keep the original scan instructions.";
 async function interruptedScan({
   mode = "deep",
   bulk = false,
+  bulkIds = ["repo"],
   settings = {},
   resolvedDeep = false,
   legacyKnowledge = false,
@@ -159,30 +163,34 @@ async function interruptedScan({
     const source = join(root, "source");
     git(repository, "clone", "--quiet", "--no-hardlinks", repository, source);
     const task = {
-      id: "repo",
       repository: source,
       revision: git(repository, "rev-parse", "HEAD"),
       mode,
     };
+    const tasks = bulkIds.map((id) => ({ id, ...task }));
     await writeFile(
       input,
-      `id,repository,revision,mode\nrepo,${source},${task.revision},${mode}\n`,
+      [
+        "id,repository,revision,mode",
+        ...tasks.map(({ id }) => `${id},${source},${task.revision},${mode}`),
+      ].join("\n"),
     );
 
     await writeJson(join(root, "manifest.json"), {
       version: 2,
-      tasks: [task],
+      tasks,
       knowledgeBaseDigests: knowledge
         ? { [mode]: workflowDigest(knowledge.documents) }
         : undefined,
     });
-    await appendRecord(join(root, "results.jsonl"), {
-      ...task,
-      status: "failed",
-      attempt: 1,
-      outputDir: scanDir,
-      error: "Occupied attempt",
-    });
+    for (const row of tasks)
+      await appendRecord(join(root, "results.jsonl"), {
+        ...row,
+        status: "failed",
+        attempt: 1,
+        outputDir: join(root, "artifacts", row.id, "attempt-1"),
+        error: "Occupied attempt",
+      });
   }
   const knowledgeSnapshot = bulk ? undefined : knowledge;
   const recipe = {
@@ -1170,6 +1178,45 @@ test("an already finished coordinator resumes with terminal progress and cleared
   expect(result.manifest.scan.artifacts.length).toBeGreaterThan(0);
   expect(result.manifest.scan).not.toHaveProperty("sealedAt");
   expect(result.cost).toMatchObject({ inputTokens: 10000, outputTokens: 2000 });
+});
+
+test("bulk recovery registers a completed scan after exhausting the budget", async () => {
+  const f = await interruptedScan({ bulk: true, bulkIds: ["overrun", "repo"] });
+  const cost = estimateScanCost("gpt-5.6-sol", basicUsage(10000, 2000))!;
+  let launches = 0;
+  const deps = dependencies({
+    environment: f.environment,
+    onTurn: (_repo, { outputDir, maxCostUsd }) => {
+      launches++;
+      throw new ScanCostLimitExceededError(maxCostUsd!, cost, outputDir!);
+    },
+  });
+  const recover = async () => {
+    const { output } = await f.resume(
+      { ...deps, runWorkbench: f.command },
+      "--workers",
+      "1",
+      "--max-total-cost",
+      String(cost.estimatedUsd),
+    );
+    return (await readJsonLines(JSON.parse(output).resultsPath)).at(-1);
+  };
+  const receipt = { id: "repo", attempt: 1, outputDir: f.scanDir };
+  const denied = {
+    ...receipt,
+    status: "failed",
+    error: expect.stringContaining("invocation cost limit is exhausted"),
+  };
+  expect(await recover()).toMatchObject(denied);
+  const hidden = join(f.root, "unavailable");
+  await rename(f.scanDir, hidden);
+  expect(await recover()).toMatchObject(denied);
+  await rename(hidden, f.scanDir);
+
+  await finishDiscovery(f);
+  await f.scanCommand("complete-scan");
+  expect(await recover()).toMatchObject({ ...receipt, status: "completed" });
+  expect(launches).toBe(3);
 });
 
 test("bulk resume restores a lost completion receipt for the original attempt and skips it thereafter", async () => {

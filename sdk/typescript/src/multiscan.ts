@@ -119,9 +119,8 @@ export interface MultiscanOptions extends ScanPromptSettings {
     scanDir: string,
     prompts: ScanPromptSettings &
       Pick<ScanOptions, "onMeasurement" | "onTelemetry"> & {
-        /** Reserve budget only when resuming execution of a saved scan. */
-        reserveResumeBudget: (
-          settings: Parameters<typeof batchScanBudget>[1],
+        startResume: (
+          settings: ScanSettings,
         ) => ReturnType<typeof batchScanBudget>;
         knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
         /** @internal Preserve correlation when the resumed SDK has no saved binding. */
@@ -558,22 +557,25 @@ async function runCampaign(
         };
         let threatModelPath: string | null | undefined;
         let exhaustedBudget = false;
-        const startAttempt = (maxCostUsd: number | undefined) =>
+        const startAttempt = (saved?: ScanSettings) => {
+          const requested = saved
+            ? batchScanBudget(pool && budget.maxCostUsd, saved)
+            : budget;
+          try {
+            reservation = pool?.reserve(requested.maxCostUsd);
+          } catch (error) {
+            exhaustedBudget = true;
+            throw error;
+          }
+          if (!saved && options.recoverScan) attempt = nextAttempt();
+          const maxCostUsd = reservation?.maxCostUsd ?? requested.maxCostUsd;
           notifyProgress(options, {
             repository: task.id,
             attempt,
             status: "started",
             maxCostUsd,
           });
-        const reserveBudget = (requested = budget) => {
-          if (!pool) return requested;
-          try {
-            reservation ??= pool.reserve(requested.maxCostUsd);
-            return { ...requested, maxCostUsd: reservation.maxCostUsd };
-          } catch (error) {
-            exhaustedBudget = true;
-            throw error;
-          }
+          return { ...requested, maxCostUsd };
         };
         let requiresRecovery = false;
         let knowledgeBaseFailure = false;
@@ -590,7 +592,6 @@ async function runCampaign(
           if (
             options.recoverScan !== undefined &&
             retry === 0 &&
-            attempt > 0 &&
             !rejectedCompleted.has(scanDir)
           ) {
             const existing = await lstat(scanDir).catch(undefinedIfMissingFile);
@@ -616,13 +617,7 @@ async function runCampaign(
               }
               result = await options.recoverScan(scanDir, {
                 ...options,
-                reserveResumeBudget(settings) {
-                  const resumed = reserveBudget(
-                    batchScanBudget(pool && budget.maxCostUsd, settings),
-                  );
-                  startAttempt(resumed.maxCostUsd);
-                  return resumed;
-                },
+                startResume: startAttempt,
                 knowledgeBaseSnapshot: knowledge?.snapshot,
                 ...observers,
                 ...(operationId === undefined
@@ -633,11 +628,8 @@ async function runCampaign(
             }
           }
           if (result === undefined) {
-            // A denied reservation must leave the saved attempt available for recovery.
-            const reserved = reserveBudget();
-            if (options.recoverScan !== undefined) attempt = nextAttempt();
+            const reserved = startAttempt();
             scanDir = join(artifactRoot, `attempt-${attempt}`);
-            startAttempt(reserved.maxCostUsd);
             if (options.recoverScan === undefined)
               await validateOutputDir(scanDir);
             if (knowledge?.failure !== undefined) {
