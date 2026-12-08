@@ -52,6 +52,8 @@ cs exploitability check CVE-2019-10744 --format md --report-file review.md
 
 To trace a particular path, add `--sources handle --sinks defaultsDeep`. Repeat either flag for more functions. Omit a flag to discover that end of the path.
 
+If your platform already runs an agent, give it the Markdown from `cs exploitability run skill`. The agent can drive the investigation with `cs exploitability run` without starting another model.
+
 The [dependency exploitability guide](dependency-exploitability.md) covers [source and sink selection](dependency-exploitability.md#trace-an-input-to-a-vulnerable-function), captured stacks, report verdicts and hosted agent integration.
 
 ## Updating the CLI
@@ -166,6 +168,17 @@ after logout completes.
 Scans and status checks expand a home-relative `CODEX_HOME` using the caller's
 `HOME` or `USERPROFILE` environment setting.
 
+On Windows, if your sandbox can write to your profile, provision a state
+directory outside its writable tree and the scanned repository. Only you and
+trusted administrators should be able to access its contents or replace it.
+New entries should inherit those permissions. Protect any credentials and
+reports left in the previous directory. Set the new path in each PowerShell
+session before using the CLI or SDK.
+
+```powershell
+$env:CODEX_SECURITY_STATE_DIR = (Resolve-Path -LiteralPath 'D:\Private\MyAccount\codex-security' -ErrorAction Stop).ProviderPath
+```
+
 If you use file-based ChatGPT credentials with both Codex and Codex Security,
 run `codex-security login` before your first scan or status check to give Codex
 Security its own session. An imported sign-in shares a single-use refresh token.
@@ -212,10 +225,14 @@ Codex session, including an explicit Standard selection. Discovery workers retai
 persisted turn context, workers use their runner configuration; CLI and SDK scans
 use the explicit scan settings above.
 
-Daybreak requires the built-in OpenAI provider and compatible account or API
+The Daybreak toggle requires the built-in OpenAI provider and compatible account or API
 project access. Codex selects the available program; this setting does not
 grant access. An explicit [Cyber access program](#select-a-cyber-access-program)
 takes precedence over the toggle for that turn.
+
+On Amazon Bedrock, set `AWS_REGION` and pass
+`--provider amazon-bedrock --model <mantle-model-id>` for your provisioned model.
+See [Daybreak model IDs and Mantle regions](https://github.com/openai/codex-security/blob/main/docs/bedrock.md#daybreak-blue-and-red).
 
 ### Daybreak Blue with an API key
 
@@ -652,8 +669,11 @@ requested work separately from optional `coverage.openQuestions` follow-up.
 Human-readable output quotes ambiguous paths, while JSON retains their original strings.
 
 A dry run reports `stateDirectory`, the root for saved scan state. It checks the
-storage location without creating a scan directory. Pass boolean scan options
-as bare flags or use lowercase `=true` or `=false`.
+storage location without creating a scan directory. Deep dry runs report on
+stderr that the [worker sandbox](../../../docs/project-configuration.md#deep-scan-sandbox-qualification)
+is untested because no workers start.
+
+Pass boolean scan options as bare flags or use lowercase `=true` or `=false`.
 
 When a cost limit is configured, `scan --dry-run` shows the resolved
 `maxCostUsd` and a `costLimitNote` explaining how the scan measures usage
@@ -696,16 +716,15 @@ Select external documents directly. Links in a checkout
 must stay inside it. For bulk scans with bare or separate Git storage, use
 canonical paths for shared documents and prompt files.
 
+For DOCX files, put guidance in the main document body (`word/document.xml`).
+Extraction reads that part and preserves ordinary and positional tabs between words.
+
 Use `--output-dir DIR` to choose where a scan saves its results. The directory
 must be empty and outside the scanned directory and enclosing Git worktree.
-Existing directories keep their permissions. Newly created directories are
-private to you by default. On Windows, the directory and its parents must be
-owned by your account, Administrators, SYSTEM, or TrustedInstaller. Choose a
-path where another user cannot replace the output directory or one of its
-parents. A parent can allow other users to read it or create sibling directories.
-For an empty write destination, grant content-writing permissions to children
-through inheritance. Other users must not have permission to set reparse data
-on the destination directory itself.
+Existing directories keep their permissions. New output directories on Windows
+inherit permissions from their parent. On Unix, new output directories are
+private to you by default.
+
 `--archive-existing` moves earlier output to a sibling directory with a unique
 suffix, such as `results.previous-ab12cd34` for an output directory named
 `results`. If adding the suffix exceeds the filesystem's filename limit on POSIX,
@@ -1249,14 +1268,12 @@ resume and rerun do not depend on later changes to legacy defaults.
 ### Runtime configuration and worker limits
 
 Scans use an isolated Codex configuration. The default model and effort are
-`gpt-6.1-sol` and `high`. Multi-agent v2 allows nine concurrent threads: the
+`gpt-5.6-sol` and `xhigh`. Multi-agent v2 allows nine concurrent threads: the
 parent and up to eight delegated workers. That limit is separate from Deep Scan
 and bulk worker counts.
 
-To select a different model and effort for one scan and limit it to four threads, run
-
 ```bash
-codex-security scan . --model gpt-5.6-sol --effort xhigh \
+codex-security scan . --model gpt-6.1-sol --effort high \
   --codex features.multi_agent_v2.max_concurrent_threads_per_session=4
 ```
 
@@ -1303,11 +1320,29 @@ set `codex.profile: review`. The profile file uses top-level Codex TOML keys.
 Its settings override scanner defaults. Explicit scan settings take precedence.
 Relative file paths, including `model_instructions_file`, resolve from the
 profile directory. Saved launches retain the profile name and reload its settings.
-For an omitted model or effort, `scans resume` retains the scanner defaults from
-the original launch. `scans rerun` uses the installed scanner's defaults.
 Include custom provider definitions in the file so the scan
 can use them from its isolated Codex home. An absent file contributes no
 settings. Existing inline `profiles` tables still work.
+
+For API Route, set `API_ROUTE_API_KEY` in the scan environment and put the
+following settings in `review.config.toml`. Replace `<model-id>` with a model
+available to your key. Its route must support streaming Responses and
+namespaced tools, plus web search if enabled. See the
+[API Route specification](https://www.api-route.com/openapi.json).
+
+```toml
+model = "<model-id>"
+model_provider = "api-route"
+
+[model_providers.api-route]
+name = "API Route"
+base_url = "https://global.api-route.com/v1"
+wire_api = "responses"
+env_key = "API_ROUTE_API_KEY"
+```
+
+Verification covered a request to a local Responses endpoint. Scan completion
+through the hosted gateway remains unverified.
 
 Choose plugins with `--plugin-path`; native plugin and marketplace overrides are
 rejected. New and resumed Deep Scans require the current plugin's direct engine,
@@ -1393,6 +1428,7 @@ For filesystem and approval behavior, see the
 | `CODEX_SECURITY_PROJECT_CONFIG`                                             | Selected project file; `-c` overrides it.                                                                            |
 | `CODEX_HOME`                                                                | Ambient Codex home; default `~/.codex`.                                                                              |
 | `CODEX_CLI_PATH`                                                            | Codex executable for login, setup, scans, and workers.                                                               |
+| `CODEX_MCP_NODE_PATH`                                                       | Node executable for the MCP plugin launcher. See [helper Node runtime](#helper-node-runtime).                        |
 | `PYTHON`                                                                    | Python interpreter unless an explicit option overrides it.                                                           |
 | `CODEX_SECURITY_LOG_LEVEL`                                                  | CLI diagnostics; `debug` enables verbose output.                                                                     |
 | `LOG_LEVEL`                                                                 | Fallback if `CODEX_SECURITY_LOG_LEVEL` is unset or blank.                                                            |
@@ -1420,6 +1456,23 @@ explicit path that selects an executable. Use an absolute path or a `./`
 prefix for filenames beginning or ending in whitespace. Bare command names
 are trimmed before lookup.
 
+#### Helper Node runtime
+
+If macOS reports `different Team IDs` when loading `unix.node`, update the
+CLI or plugin that launched the helper. The npm CLI removed the addon in
+[0.12.0](https://github.com/openai/codex-security/releases/tag/npm-v0.12.0).
+
+For a pinned build, install `node@24` with Homebrew and select its executable.
+
+```sh
+node_prefix=$(brew --prefix --installed node@24) &&
+  test -x "$node_prefix/bin/node" &&
+  export CODEX_MCP_NODE_PATH="$node_prefix/bin/node"
+```
+
+Restart the CLI or plugin host from that terminal. To restore automatic
+selection, run `unset CODEX_MCP_NODE_PATH` and restart.
+
 ### Troubleshooting
 
 Use `--verbose` or `CODEX_SECURITY_LOG_LEVEL=debug` for lifecycle, configuration,
@@ -1427,6 +1480,12 @@ retry, and worker diagnostics on stderr. Direct Deep Scans include coordinator e
 such as worker retries and duplicate-comparison failures. Diagnostic text is preserved in output,
 saved failures, receipts, and patch-risk summaries. Review it for sensitive
 information before sharing; upstream Codex output may already be redacted.
+
+A Deep Scan `finding_comparison_failed` event can precede a successful retry.
+If a batch exceeds the model's context window or input length limit, Deep Scan
+retries smaller comparisons for findings that cite the same file. This can take
+many more requests. Pairs that still exceed the limit stay separate. See
+`scan.scope.limitations` in the manifest for details.
 
 Keep state and reports when recovering authentication or locking problems.
 Finish older-version operations before upgrading. Never remove
@@ -1448,32 +1507,17 @@ and does not migrate existing credentials or reports.
 Sandbox startup errors include the native diagnostic followed by a command to
 reproduce it. Linux namespace and AppArmor guidance appears only on Linux.
 
-If Windows Application Control blocks `windows.node` while validating a scan
-output directory, look for the module's block event in Event Viewer under
-Applications and Services Logs → Microsoft → Windows → CodeIntegrity → Operational.
-[Microsoft's App Control event reference](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/operations/event-id-explanations)
+On Windows, the CLI creates `codex-home` inside its state directory using
+normal filesystem permissions. Staged plugin files inherit permissions from
+their containing directory.
 
-On Windows, credential-home checks require trusted ownership and permissions
-through every ancestor, including the volume root. Codex Security can repair
-the credential home and its descendants; it does not change ancestor ownership
-or ACLs. An error identifies the rejected ancestor and its underlying ACL
-problem. A volume root owned by `Everyone` (`S-1-1-0`) is unsupported, even when
-the credential home itself is private.
-
-Preserve existing state, then choose a private `CODEX_SECURITY_STATE_DIR` outside
-the rejected ancestor and the repository, with a full ancestor chain that passes
-the same checks. If the volume root is rejected, another directory on that
-volume cannot resolve it; use a separately provisioned volume with trusted
-ancestry. On Windows, local runtime bootstrap directories are created beside
-`codex-home` in the state directory and removed when the SDK client closes.
-They use the same trusted ancestry checks, so sandbox write permissions on
-`TEMP` do not prevent runtime preparation. `TEMP`, `TMP`, and scan output
-locations are unchanged. Do not change the system volume's owner or ACL to
-make a scan run. If no suitable
-location is available, this layout cannot provision credentials safely under
-the current checks. Sign in again if needed; a new state directory has separate
-scan history and does not migrate credentials or reports from the old state
-directory.
+Check who can access credential files or replace the state directory and its
+ancestors. For each path, inspect explicit and inherited permissions with
+`(Get-Acl -LiteralPath $path).Sddl` in PowerShell. In an allow entry applying
+to a directory, `DC` (`0x2`, `FILE_ADD_FILE`) grants file creation and
+`DT` (`0x40`, `FILE_DELETE_CHILD`) grants deletion even of protected children.
+Entries flagged `IO` (inherit only) apply to descendants. Restrict deletion
+rights on credential paths to trusted accounts.
 
 ### Progress and cost
 
@@ -2459,8 +2503,8 @@ With an omitted ID or the literal `latest`, `scans show` selects the latest comp
 selects the latest scan of any status. Both prefer a scan in the current
 worktree when one qualifies. After a successful scan followed by a
 failed or active scan, these defaults refer to different runs. Human output
-identifies the selected run, labels its saved update time, and gives matching
-commands with its full scan ID:
+identifies the selected run, its recorded start and finish times, and any
+distinct last update. Use the full scan ID for both commands.
 
 ```bash
 codex-security scans show SCAN_ID
@@ -2697,6 +2741,11 @@ codex-security export /path/to/scan-results --source-root . --output results.sar
 
 The `.` selects the current directory as the source root. Its source files must
 be unchanged since the scan. `--source-root` is supported only for SARIF.
+
+In SARIF, read the scan ID from `runs[].properties.codexSecurityScanId`.
+For older, unmodified exports, fall back to `runs[].automationDetails.id`.
+New exports leave `automationDetails` unset so GitHub's `upload-sarif` step
+can apply your workflow's `category`.
 
 If export fails, it exits with `2`. Fix the reported error and rerun the export;
 the saved scan remains available, so you don't need to run another scan.
@@ -3177,7 +3226,8 @@ an installed executable, use its name or path with `--exec` and repeat
 `--arg=VALUE` for each argument. Each value is stored literally, including
 spaces, empty arguments, and leading dashes. To run an npm package, select
 `--package NAME`. The existing `--command` accepts a command line or HTTP(S)
-URL. Quotes group command-line words, and backslashes are literal. A bare
+URL. HTTP and HTTPS schemes accept any ASCII letter case.
+Quotes group command-line words, and backslashes are literal. A bare
 executable name is stored directly. Use `--exec` for a path with
 spaces, including when the executable will be installed on another machine.
 

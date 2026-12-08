@@ -1,7 +1,8 @@
 import { vertexModelPricing } from "./vertex-pricing.js";
 import { bedrockModelPricing } from "./bedrock-pricing.js";
 import { isRecord } from "./record.js";
-import { isSafeNonNegativeInteger } from "./value.js";
+import { normalizeTokenUsage, type ScanTokenUsage } from "./token-usage.js";
+export type { ScanTokenUsage } from "./token-usage.js";
 
 export type ScanPricingContext =
   | { provider: "amazon-bedrock"; region: string | null }
@@ -43,16 +44,6 @@ type ModelPricing = readonly [
   output: number,
 ];
 
-export interface ScanTokenUsage {
-  input_tokens: number;
-  cached_input_tokens: number;
-  cache_write_input_tokens: number;
-  cache_write_input_tokens_reported?: boolean;
-  output_tokens: number;
-  reasoning_output_tokens: number;
-  total_tokens: number;
-}
-
 // Direct Standard rates in nanodollars per token. Omit the long-context
 // rate when there is no verified upper estimate for a model.
 function directRate(
@@ -65,54 +56,59 @@ function directRate(
 }
 
 const gpt55 = directRate(
-  "2026-09-14",
+  "2026-12-04",
   [5_000, 500, 5_000, 30_000],
   [10_000, 1_000, 10_000, 45_000],
   "https://developers.openai.com/api/docs/models/gpt-5.5",
 );
 const gpt56Sol = directRate(
-  "2026-09-14",
-  [4_000, 400, 5_000, 20_000],
-  [8_000, 800, 10_000, 30_000],
+  "2026-12-04",
+  [5_000, 500, 6_250, 30_000],
+  [10_000, 1_000, 12_500, 45_000],
+  "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
 );
 const directPricing: Readonly<Record<string, ReturnType<typeof directRate>>> = {
   "gpt-5.5": gpt55,
   "gpt-5.5-2026-04-23": gpt55,
   "gpt-6-sol": directRate(
-    "2026-10-10",
+    "2026-12-04",
     [2_000, 200, 2_500, 10_000],
     [4_000, 400, 5_000, 15_000],
     "https://developers.openai.com/api/docs/models/gpt-6-sol",
   ),
   "gpt-6.1-sol": directRate(
-    "2026-09-30",
+    "2026-12-04",
     [2_000, 100, 2_500, 10_000],
     [4_000, 200, 5_000, 15_000],
   ),
   "gpt-6-astra": directRate(
-    "2026-09-14",
+    "2026-12-04",
     [10_000, 1_000, 12_500, 50_000],
     [20_000, 2_000, 25_000, 75_000],
   ),
   "gpt-6-luna": directRate(
-    "2026-09-30",
+    "2026-12-04",
     [100, 10, 125, 500],
     [200, 20, 250, 750],
   ),
   "gpt-5.6": gpt56Sol,
   "gpt-5.6-sol": gpt56Sol,
   "gpt-5.6-terra": directRate(
-    "2026-09-14",
+    "2026-12-04",
     [2_000, 200, 2_500, 12_000],
     [4_000, 400, 5_000, 18_000],
   ),
   "gpt-5.6-luna": directRate(
-    "2026-09-14",
+    "2026-12-04",
     [200, 20, 250, 1_200],
     [400, 40, 500, 1_800],
   ),
-  "gpt-5.6-cyber": directRate("2026-10-06", [12_500, 1_250, 15_625, 75_000]),
-  "gpt-6-cyber": directRate("2026-11-05", [20_000, 2_000, 25_000, 100_000]),
+  "gpt-5.6-cyber": directRate("2026-12-04", [12_500, 1_250, 15_625, 75_000]),
+  "gpt-6-cyber": directRate(
+    "2026-12-04",
+    [20_000, 2_000, 25_000, 100_000],
+    [40_000, 4_000, 50_000, 150_000],
+  ),
 };
 
 function usdPerMillionTokens(pricing: ModelPricing, unitsPerUsd: number) {
@@ -127,45 +123,7 @@ function usdPerMillionTokens(pricing: ModelPricing, unitsPerUsd: number) {
 }
 
 export function tokenUsage(value: unknown): ScanTokenUsage | null {
-  if (!isRecord(value)) return null;
-  const input = value["input_tokens"];
-  const cached = value["cached_input_tokens"] ?? 0;
-  const canonicalCacheWrite = value["cache_write_input_tokens"];
-  const legacyCacheWrite = value["cache_write_tokens"];
-  const cacheWrite =
-    canonicalCacheWrite === 0 &&
-    isSafeNonNegativeInteger(input) &&
-    isSafeNonNegativeInteger(cached) &&
-    isSafeNonNegativeInteger(legacyCacheWrite) &&
-    legacyCacheWrite > 0 &&
-    cached + legacyCacheWrite <= input
-      ? legacyCacheWrite
-      : (canonicalCacheWrite ?? legacyCacheWrite ?? 0);
-  const output = value["output_tokens"];
-  const reasoning = value["reasoning_output_tokens"] ?? 0;
-  if (
-    !isSafeNonNegativeInteger(input) ||
-    !isSafeNonNegativeInteger(cached) ||
-    !isSafeNonNegativeInteger(cacheWrite) ||
-    !isSafeNonNegativeInteger(output) ||
-    !isSafeNonNegativeInteger(reasoning) ||
-    cached + cacheWrite > input ||
-    reasoning > output
-  ) {
-    return null;
-  }
-  return {
-    input_tokens: input,
-    cached_input_tokens: cached,
-    cache_write_input_tokens: cacheWrite,
-    ...(value["cache_write_input_tokens_reported"] === false ||
-    (canonicalCacheWrite == null && legacyCacheWrite == null)
-      ? { cache_write_input_tokens_reported: false }
-      : {}),
-    output_tokens: output,
-    reasoning_output_tokens: reasoning,
-    total_tokens: input + output,
-  };
+  return isRecord(value) ? normalizeTokenUsage(value) : null;
 }
 
 function providerModelPricing(

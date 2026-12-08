@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { cp, mkdir, readFile, rm } from "node:fs/promises";
+import { cp, mkdir, readFile, readdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
+import { writeJson } from "./support/json.ts";
 import { startRpcServer } from "./support/rpc-server.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
@@ -23,6 +24,11 @@ test("installed worker MCP saves threat models without Python", async (t) => {
     ),
   );
   const scanId = "7b95abf2-dc04-47a9-9950-53b5c2057f49";
+  const scopeFile = join(root, "scope.json");
+  await writeJson(scopeFile, {
+    paths: ["src", "libs"],
+    excludePaths: ["libs/generated"],
+  });
   const server = startRpcServer({
     command: process.execPath,
     args: [join(pluginRoot, "mcp", "server.mjs"), "--artifact-writer"],
@@ -38,6 +44,8 @@ test("installed worker MCP saves threat models without Python", async (t) => {
       CODEX_SECURITY_REPO_ROOT: repoRoot,
       CODEX_SECURITY_ARTIFACT_LAYOUT: "worker",
       CODEX_SECURITY_SCAN_ID: scanId,
+      CODEX_SECURITY_SCOPE: ".",
+      CODEX_SECURITY_INCLUDE_PATHS_FILE: scopeFile,
     },
   });
   try {
@@ -61,11 +69,14 @@ test("installed worker MCP saves threat models without Python", async (t) => {
       arguments: { ...draft, threatModel },
     });
     assert.equal(result.structuredContent.warnings, undefined);
+    assert.equal((await readdir(join(artifactRoot, "checkpoints"))).length, 1);
     const documentPath = join(artifactRoot, "threatmodel.md");
     const document = await readFile(documentPath, "utf8");
     assert.ok(document.startsWith(content));
     assert.match(document, /Model origin: not recorded\n/);
     assert.match(document, /Model scope: src\/\\\[api\\\]\n/);
+    assert.match(document, /Scan scope: src, libs\n/);
+    assert.match(document, /Scan scope exclusions: libs\/generated\n/);
     assert.match(document, /provisional/);
     await server.callSuccessfulTool(3, {
       name: "record_codex_security_scan_draft",

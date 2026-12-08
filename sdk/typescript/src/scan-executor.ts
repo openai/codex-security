@@ -18,7 +18,7 @@ export interface ScanExecutionRequest {
   revision: string;
   /** When set, review committed changes from this commit to revision. */
   baseRevision?: string;
-  scope: { paths: string[] };
+  scope: { paths: string[]; excludePaths?: string[] };
   identity: { runId: string; attemptId: string; buildId: string };
   severityRubric?: z.infer<typeof severityRubricSnapshotSchema>;
   prompt: string;

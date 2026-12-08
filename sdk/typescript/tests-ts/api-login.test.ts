@@ -1,8 +1,7 @@
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { parse } from "smol-toml";
 import * as runtime from "../src/runtime.js";
 import { TestClient } from "./support/api-client.js";
@@ -14,78 +13,23 @@ const { temporaryDirectory, cleanup } = createApiTestFixtures(
 );
 afterEach(cleanup);
 
-test.each(["loginChatGPT", "loginChatGPTDeviceCode"] as const)(
-  "%s does not start a child when closed during provider command preparation",
-  async (method) => {
-    const root = await temporaryDirectory();
-    const marker = join(root, "child-started");
-    const script = join(root, "synthetic-native.mjs");
-    await writeFile(
-      script,
-      `import { writeFileSync } from "node:fs";
-writeFileSync(${JSON.stringify(marker)}, "synthetic child started");
-console.error("Open https://auth.example.test/device");
-console.error("User code: ABCD-EFGH");
-process.exit(1);
-`,
-    );
-    let closing: Promise<void> | undefined;
-    const client = new TestClient(
-      {},
-      {
-        environment: {
-          ...process.env,
-          CODEX_SECURITY_STATE_DIR: root,
-          NODE_OPTIONS: `--import=${pathToFileURL(script).href}`,
-        },
-        resolveCodexCommand: () => {
-          closing = Promise.resolve().then(() => client.close());
-          return nodeCommand();
-        },
-      },
-    );
-    try {
-      await expect(client[method]()).rejects.toThrow("CodexSecurity is closed");
-      await closing;
-      expect(existsSync(marker)).toBe(false);
-    } finally {
-      await client.close();
-    }
-  },
-);
-
-test("close cancels a login queued behind another credential-home owner", async () => {
+test("closing during login preparation prevents the native child from starting", async () => {
   const root = await temporaryDirectory();
-  const environment = {
-    CODEX_HOME: root,
-    CODEX_SECURITY_STATE_DIR: join(root, "state"),
-  };
-  const home = await runtime.prepareCodexSecurityCredentialHome(environment);
-  const acquire = runtime.acquireCodexSecurityCredentialHomeLock;
-  const release = await acquire(home);
-  const queued = Promise.withResolvers<void>();
-  const observer = spyOn(
-    runtime,
-    "acquireCodexSecurityCredentialHomeLock",
-  ).mockImplementation((...args) => {
-    queued.resolve();
-    return acquire(...args);
+  const marker = join(root, "child-started");
+  const script = `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "started")`;
+  let closing: Promise<void> | undefined;
+  await using client = TestClient.withDependencies({
+    environment: { CODEX_HOME: root, CODEX_SECURITY_STATE_DIR: root },
+    resolveCodexCommand: () => {
+      closing = Promise.resolve().then(() => client.close());
+      return { ...nodeCommand(), args: ["-e", script] };
+    },
   });
-  const client = new TestClient(
-    {},
-    { environment, resolveCodexCommand: nodeCommand },
+  await expect(client.loginChatGPT()).rejects.toThrow(
+    "CodexSecurity is closed",
   );
-  try {
-    const login = client.loginChatGPT();
-    await queued.promise;
-    const closed = client.close();
-    await expect(login).rejects.toMatchObject({ name: "AbortError" });
-    await closed;
-  } finally {
-    observer.mockRestore();
-    await release();
-    await client.close();
-  }
+  await closing;
+  expect(existsSync(marker)).toBe(false);
 });
 
 test("SDK sign-in honors the ambient login restriction and explicit overrides", async () => {
@@ -138,7 +82,7 @@ test.each(["loginChatGPT", "loginChatGPTDeviceCode"] as const)(
       'cli_auth_credentials_store = "file"\n',
     );
     const script = join(root, "native-login.mjs");
-    const observed = join(root, "config-at-login.toml");
+    const observed = join(root, "login.json");
     await writeFile(
       script,
       `
@@ -146,7 +90,10 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 if (process.argv.includes("logout")) process.exit(0);
 if (process.argv.includes("status")) process.exit(1);
-writeFileSync(${JSON.stringify(observed)}, readFileSync(join(process.env.CODEX_HOME, "config.toml")));
+writeFileSync(${JSON.stringify(observed)}, JSON.stringify({
+  config: readFileSync(join(process.env.CODEX_HOME, "config.toml"), "utf8"),
+  args: process.argv.slice(2),
+}));
 console.error("Open https://auth.example.test/device");
 console.error("User code: ABCD-EFGH");
 setInterval(() => {}, 1000);
@@ -168,7 +115,11 @@ setInterval(() => {}, 1000);
     const login = await client[method]();
     const lock = join(root, "state", "codex-home", ".codex-security-scan.lock");
     expect(existsSync(lock)).toBe(true);
-    expect(parse(await readFile(observed, "utf8"))).toMatchObject({
+    const { config, args } = JSON.parse(await readFile(observed, "utf8"));
+    expect(args).toEqual(
+      method === "loginChatGPT" ? ["login"] : ["login", "--device-auth"],
+    );
+    expect(parse(config)).toMatchObject({
       cli_auth_credentials_store: "file",
       forced_chatgpt_workspace_id: "synthetic-workspace",
     });

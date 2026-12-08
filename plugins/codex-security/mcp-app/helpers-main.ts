@@ -29,7 +29,6 @@ import { parseArgs } from "node:util";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { resolveSecurityMdCommand } from "./src/helpers/resolve-security-md";
 import { decodePosixBytes } from "./src/helpers/posix-path";
-import { windowsBinding } from "./src/native";
 import {
   normalizeCandidateBatch,
   normalizeCandidatesCommand,
@@ -61,12 +60,6 @@ if (
 
 function runHelper(): void {
   let commandLine = process.argv.slice(2);
-  if (process.platform === "win32") {
-    const original = windowsBinding().windowsArguments();
-    commandLine = original
-      .slice(original.length - commandLine.length)
-      .map((argument) => argument.toString("utf16le"));
-  }
   let posixHome = process.env.HOME;
   if (commandLine[0] === "--helper") {
     if (process.platform === "win32") {
