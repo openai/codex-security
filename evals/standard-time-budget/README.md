@@ -131,42 +131,32 @@ Each attempt's top-level `usage` includes delegated
 workers, even when completion or grading fails. Missing usage stays unknown,
 cached input is a subset of input tokens, and no dollar cost is inferred.
 
-## Release baselines
+## Interpretation and checks
 
-Export a portable baseline from a saved run directory or compare two runs
-or exported baselines offline. Both commands print JSON unless the last
-argument names a new output file. On Unix, only its owner can read the
-file. Existing files are preserved.
+To compare releases offline, retain each run's `experiment.json`,
+`fixture.json`, `runs.json`, and `pair-<number>-<variant>/result.json` for
+each completed attempt. Pass the two run directories in chronological order.
 
 ```sh
-node --experimental-strip-types evals/standard-time-budget/baseline.mts export evals/standard-time-budget/reports/run-baseline baseline.json
-node --experimental-strip-types evals/standard-time-budget/baseline.mts compare baseline.json evals/standard-time-budget/reports/run-candidate
+node --experimental-strip-types evals/standard-time-budget/compare.mts /path/to/reference /path/to/candidate
 ```
 
-The export records the experiment settings, source and tool digests, case
-definitions, and outcomes of each attempt. It omits the fixture source and
-structured host paths. **Review exports and comparisons before sharing.**
-Failure messages are preserved verbatim and may contain local paths, command
-output, or secrets.
+The command grades both sets of saved findings against their own fixtures
+using this checkout's `grade.mts`. The JSON records its hash and each run's
+original grader and fixture module hashes. Each arm's `meanRecall` covers its full corpus.
+`comparableRecall` and `caseRecall` cover positives with an unchanged ID,
+path, line span, set of expected CWE values, and source file hash.
+`comparableRecallDelta` is candidate minus reference across completed
+attempts, or `null` if either side lacks a measurement. Inspect
+`comparableHitsPerRun` for variation across pairs and check failed and
+missing attempts alongside recall.
 
-For each arm, `delta.comparableRecall` measures the change in recall across
-completed runs on cases with the same ID, path, span, literal expected CWE
-set and source-file hash. It is `null` when there are no shared cases or
-either side has no completed runs. Inspect `cases` for per-case recall and
-`comparableHitsPerRun` for variation among completed runs in pair order.
-Check `corpus` for added, removed and changed cases and files. A change in
-a context file can affect a case with an unchanged source file.
-
-Check `changedExperiment` for differences in settings and provenance. When
-`graderChanged` is true the saved scores came from different revisions of
-`grade.mts`. It is `null` if either hash is missing. Regrade both sets of
-saved findings with the same grader to isolate a discovery change.
-
-Review failed and missing attempts alongside recall. Token means use all
-attempts, including failures. A missing token count leaves its mean delta
-unknown. Adjudicate unmatched findings and safe-control overlaps by hand.
-
-## Interpretation and checks
+Inspect `corpus` for changes to other cases, controls and surrounding source.
+A change in a shared context file can affect discovery or how a citation
+in that file is graded. The original
+`experiment.json` files record tool versions and hashes. Review the output
+before sharing. Failed attempts retain their original error messages, which
+may contain local paths, command output, or secrets.
 
 Review findings
 without variant labels and compare grounded recall, adjudicated false

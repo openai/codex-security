@@ -5,8 +5,8 @@ import type {
   Variant,
 } from "./experiment.mts";
 
-export const variants = ["baseline", "time-aware"] as const;
-export const usageFields = [
+const variants = ["baseline", "time-aware"] as const;
+const usageFields = [
   "input_tokens",
   "cached_input_tokens",
   "output_tokens",
@@ -19,35 +19,47 @@ function mean(values: number[]) {
     : null;
 }
 
-function usageValue(record: Pick<RunRecord, "usage">, field: UsageField) {
+function usageValue(record: RunRecord, field: UsageField) {
   const usage = record.usage as Partial<Record<UsageField, number>> | undefined;
   const value = usage?.[field];
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-function totalTokens(record: Pick<RunRecord, "usage">) {
+function totalTokens(record: RunRecord) {
   const input = usageValue(record, "input_tokens");
   const output = usageValue(record, "output_tokens");
   return input === null || output === null ? null : input + output;
 }
 
-export function sumKnown(values: (number | null)[]) {
+function sumKnown(values: (number | null)[]) {
   return values.length &&
     values.every((value): value is number => value !== null)
     ? values.reduce((total, value) => total + value, 0)
     : null;
 }
 
-export function summarizeAttempts(
-  records: Pick<RunRecord, "elapsedMs" | "usage">[],
-  completed: number,
-) {
+function summarizeArm(records: RunRecord[]) {
+  const completed = records.filter(
+    (record): record is CompletedRunRecord => record.status === "completed",
+  );
+  const qualityCount = (getValue: (report: RunReport) => number) =>
+    completed.length
+      ? completed.reduce((total, record) => total + getValue(record.report), 0)
+      : null;
   return {
     attempted: records.length,
-    completed,
-    failed: records.length - completed,
-    successRate: records.length ? completed / records.length : null,
+    completed: completed.length,
+    failed: records.length - completed.length,
+    successRate: records.length ? completed.length / records.length : null,
     meanElapsedMs: mean(records.map((record) => record.elapsedMs)),
+    meanRecall: mean(completed.map((record) => record.report.recall)),
+    foundCount: qualityCount((report) => report.foundCount),
+    expectedCount: qualityCount((report) => report.expectedCount),
+    safeControlFindings: qualityCount((report) => report.safeControlFindings),
+    unmatchedFindings: qualityCount(
+      (report) => report.unmatchedFindings.length,
+    ),
+    evidenceErrors: qualityCount((report) => report.evidenceErrors.length),
     usage: {
       ...(Object.fromEntries(
         usageFields.map((field) => [
@@ -60,27 +72,6 @@ export function summarizeAttempts(
         usageFields.some((field) => usageValue(record, field) === null),
       ).length,
     },
-  };
-}
-
-function summarizeArm(records: RunRecord[]) {
-  const completed = records.filter(
-    (record): record is CompletedRunRecord => record.status === "completed",
-  );
-  const qualityCount = (getValue: (report: RunReport) => number) =>
-    completed.length
-      ? completed.reduce((total, record) => total + getValue(record.report), 0)
-      : null;
-  return {
-    ...summarizeAttempts(records, completed.length),
-    meanRecall: mean(completed.map((record) => record.report.recall)),
-    foundCount: qualityCount((report) => report.foundCount),
-    expectedCount: qualityCount((report) => report.expectedCount),
-    safeControlFindings: qualityCount((report) => report.safeControlFindings),
-    unmatchedFindings: qualityCount(
-      (report) => report.unmatchedFindings.length,
-    ),
-    evidenceErrors: qualityCount((report) => report.evidenceErrors.length),
   };
 }
 
