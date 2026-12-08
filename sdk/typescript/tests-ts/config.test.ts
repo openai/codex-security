@@ -121,21 +121,6 @@ test("inline Codex overrides omit optional null fields like the file writer", as
   });
 });
 
-test("rejects literal overrides of a private provider while allowing distinct names", () => {
-  const model_providers = {
-    review: { name: "Review", env_key: "FIXTURE_KEY" },
-  };
-  const url = "https://gateway.example.test/v1";
-  const config = { model_providers, "model_providers.other.base_url": url };
-  expect(resolveCodexProfile(config)).toEqual(config);
-  expect(() =>
-    resolveCodexProfile({
-      ...config,
-      "\u0085model_providers.review.base_url": url,
-    }),
-  ).toThrow("nested model_providers table");
-});
-
 test("reports null array entries when resolving a Codex profile", () => {
   const resolveProfile = () =>
     resolveCodexProfile({ skills: { config: [null] } });

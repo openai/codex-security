@@ -1,4 +1,3 @@
-import { withoutModelCredentials } from "./helper-environment.js";
 import { isNonEmptyString } from "./value.js";
 import { isUtf8 } from "node:buffer";
 import { execFile as execFileCallback } from "node:child_process";
@@ -26,6 +25,7 @@ import { promisify } from "node:util";
 import { InvalidTargetError, abortReason, errorMessage } from "./errors.js";
 import {
   resolveTrustedExecutable,
+  withoutModelCredentials,
   type TrustedExecutable,
 } from "./trusted-executable.js";
 import { windowsUnsafePathComponent } from "./windows-path.js";
@@ -1014,7 +1014,7 @@ export async function gitOutput(
     {
       encoding: remoteUrl ? "buffer" : encoding,
       signal,
-      env: { ...command.environment, ...environment },
+      env: withoutModelCredentials({ ...command.environment, ...environment }),
       maxBuffer: Infinity,
     },
   );
@@ -1119,7 +1119,7 @@ function isolatedGitEnvironment(
   preserveGitConfiguration: boolean,
   source: Readonly<Record<string, string | undefined>> = process.env,
 ): NodeJS.ProcessEnv {
-  const environment = withoutModelCredentials(source);
+  const environment = { ...source };
   for (const name of Object.keys(environment)) {
     const normalized = name.toUpperCase();
     if (

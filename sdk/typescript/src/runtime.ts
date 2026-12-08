@@ -1,4 +1,3 @@
-import { withoutModelCredentials } from "./helper-environment.js";
 import {
   configuredExecutableValue,
   executablePathForSpawn,
@@ -112,6 +111,7 @@ import {
   inspectTrustedExecutable,
   isWithin,
   resolveTrustedExecutable,
+  withoutModelCredentials,
   type InspectedExecutable,
 } from "./trusted-executable.js";
 import {
@@ -3524,7 +3524,7 @@ async function usablePython(
       command.executable,
       ["-I", "-c", PLUGIN_PYTHON_PROBE],
       {
-        env: pluginHelperEnvironment(command.environment),
+        env: command.environment,
         encoding: "utf8",
         timeout: PLUGIN_PYTHON_PROBE_TIMEOUT_MS,
         windowsHide: true,

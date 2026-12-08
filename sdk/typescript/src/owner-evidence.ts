@@ -1,4 +1,3 @@
-import { withoutModelCredentials } from "./helper-environment.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { join, relative } from "node:path";
@@ -63,7 +62,7 @@ export async function ownerRepository(
     })) ?? repository;
   const executable = await resolveTrustedExecutable(
     "git",
-    withoutModelCredentials(environment),
+    environment,
     repository,
   );
   if (executable === null)

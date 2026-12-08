@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { withoutModelCredentials } from "./helper-environment.js";
 import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { severityRubricSchema } from "./severity-rubric.js";
 import { explicitlyCanceled } from "./scan-executor.js";
@@ -452,6 +451,7 @@ import {
 import {
   inspectTrustedExecutable,
   resolveTrustedExecutable,
+  withoutModelCredentials,
 } from "./trusted-executable.js";
 import {
   BUNDLED_PLUGIN_VERSION,
@@ -1661,12 +1661,13 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
         `${command} is not available on a trusted PATH.`,
       );
     }
+    const environment = { ...executable.environment, ...options?.environment };
     const result = execFile(executable.executable, [...args], {
       cwd: repository,
-      env: withoutModelCredentials({
-        ...executable.environment,
-        ...options?.environment,
-      }),
+      env:
+        command === "git" && args[0] !== "push"
+          ? withoutModelCredentials(environment)
+          : environment,
       windowsHide: true,
       maxBuffer: Infinity,
     });

@@ -3,7 +3,6 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { JsonObject } from "./types.js";
 import { isRecord } from "./record.js";
-import { withoutModelCredentials } from "./helper-environment.js";
 import {
   missingPythonHelperMessage,
   resolvePythonCommand,
@@ -120,7 +119,7 @@ async function executeWorkbench(
       cwd: PLUGIN_ROOT,
       windowsHide: true,
       env: {
-        ...withoutModelCredentials(),
+        ...process.env,
         CODEX_MCP_NODE_PATH:
           process.env.CODEX_MCP_NODE_PATH || process.execPath,
       },

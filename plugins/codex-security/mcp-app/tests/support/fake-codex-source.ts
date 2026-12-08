@@ -101,9 +101,7 @@ const knowledgePath = stdin.includes('synthetic worker configuration fixture') ?
 const knowledgeDocuments = knowledgePath === undefined ? undefined : Object.fromEntries(readdirSync(knowledgePath).map(name => [name, readFileSync(join(knowledgePath, name), 'utf8')]));
 const deepConfig = process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH ? readFileSync(process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH, 'utf8') : undefined;
 writeFileSync(env.FAKE_CODEX_MARKER, JSON.stringify({
-  ...launch,
-  ...(stdin.includes('CAPTURE_SYNTHETIC_MINIMAX_AUTH') ? {providerKey: env.MINIMAX_API_KEY} : {}),
-  stdin, scopeInput, profileContents, configuration, knowledgeDocuments,
+  ...launch, stdin, scopeInput, profileContents, configuration, knowledgeDocuments,
   openaiAuthentication, bedrockAuthentication, runtimeEnvironment, deepConfig, codexConfig,
   deepConfigPath: env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH, python: env.PYTHON,
   bundledTool: toolProbe?.stdout.trim(), pythonPrefix: pythonRuntime?.[0],

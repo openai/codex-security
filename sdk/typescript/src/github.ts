@@ -1,4 +1,3 @@
-import { withoutModelCredentials } from "./helper-environment.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import { Octokit } from "@octokit/core";
@@ -67,7 +66,7 @@ export async function createAuthenticatedGitHub(
   if (token === undefined) {
     const trusted = await resolveTrustedExecutable(
       "gh",
-      withoutModelCredentials(options.environment ?? process.env),
+      options.environment ?? process.env,
       options.currentDirectory ?? process.cwd(),
     );
     if (trusted === null) {

@@ -6,8 +6,6 @@ import path from "node:path";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { runPythonWithInput } from "../src/python_command.ts";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import { importSource } from "./import-module.ts";
 
@@ -60,31 +58,6 @@ async function fixtureWorkbench(root: string, source: string) {
   await writeFile(path.join(root, "scripts", "workbench_db.py"), source);
   return workbench(root);
 }
-
-await test("local Python helpers omit model credentials while the host keeps them", async (t) => {
-  const root = await fixture(t);
-  const key = "MiniMax_API_Key";
-  t.after(
-    replaceEnvironment({
-      [key]: "fixture-model-key",
-      AWS_BEARER_TOKEN_BEDROCK: "fixture-model-key",
-      STANDARD_COMPUTE_API_KEY: "fixture-model-key",
-      MARTLLM_API_KEY: "fixture-model-key",
-      MORSE_API_KEY: "fixture-model-key",
-      HF_TOKEN: "fixture-model-key",
-      OTHER_API_KEY: "fixture-integration-key",
-    }),
-  );
-  const check =
-    'import os\nassert "fixture-model-key" not in os.environ.values()\nassert os.environ["OTHER_API_KEY"] == "fixture-integration-key"';
-  const execute = await fixtureWorkbench(
-    root,
-    `${check}\ndef main(): print("{}")\n`,
-  );
-  await execute(["list-scans"]);
-  await runPythonWithInput(fixturePython, ["-c", check], "", "fixture helper");
-  assert.equal(process.env[key], "fixture-model-key");
-});
 
 await test("Python compressed-rollout reads inherit the plugin Node without Node on PATH", async (t) => {
   const root = await fixture(t, await userSitePython());

@@ -143,10 +143,9 @@ starting the scan. To use `--auth chatgpt`, select a provider configured for
 account authentication. A custom provider that requires its own key cannot
 honor that combination.
 
-Local workbench, inventory, dependency tracing, and repository helpers omit
-known model credentials such as `MINIMAX_API_KEY` from their child environments.
-This includes Git clean filters invoked while staging a patch. Native workers
-can use the credentials selected in their provider configuration.
+Git clean filters invoked during committed-diff preflight and patch staging
+run without known model credentials such as `OPENAI_API_KEY` and
+`MINIMAX_API_KEY`. Custom variable names can still reach the filters.
 
 Stored OpenAI credentials live in
 `$CODEX_SECURITY_STATE_DIR/codex-home`, or

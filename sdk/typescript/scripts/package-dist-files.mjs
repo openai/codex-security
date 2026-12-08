@@ -128,7 +128,6 @@ const distModules = [
   "wiz-findings",
   "codex-prompt",
   "codex-sdk-environment",
-  "helper-environment",
   "component-plan",
   "component-scan",
   "config",

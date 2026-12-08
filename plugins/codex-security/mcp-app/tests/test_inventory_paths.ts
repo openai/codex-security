@@ -6,25 +6,10 @@ import { syncBuiltinESMExports } from "node:module";
 import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
 
 const define = bundledMcpDefine("helpers");
 const { runTool } = await importSource("src/helpers/inventory-git.ts", {
   define,
-});
-
-test("inventory subprocesses omit the MiniMax credential", async (t) => {
-  const key = "MiniMax_API_Key";
-  t.after(replaceEnvironment({ [key]: "fixture-value" }));
-  for (const argument of ["ordinary", "raw-\udcff"]) {
-    const result = await runTool(process.execPath, [
-      "-e",
-      'process.exitCode = Number(Object.keys(process.env).some(k => k.toUpperCase() === "MINIMAX_API_KEY"))',
-      argument,
-    ]);
-    assert.equal(result.status, 0, result.stderr);
-  }
-  assert.equal(process.env[key], "fixture-value");
 });
 
 const posix = { skip: process.platform === "win32" };

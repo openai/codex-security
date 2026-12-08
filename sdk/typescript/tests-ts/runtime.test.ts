@@ -2201,7 +2201,6 @@ print(json.dumps({"args": sys.argv[1:], "payload": payload, "details": "x" * 500
       FIREWORKS_API_KEY: "synthetic-secret",
       CHEAPER_INFERENCE_API_KEY: "synthetic-secret",
       HF_TOKEN: "synthetic-secret",
-      MINIMAX_API_KEY: "synthetic-secret",
     };
     const args = [
       "finding-issues",
@@ -3192,14 +3191,13 @@ print(json.dumps({"args": sys.argv[1:], "payload": payload, "details": "x" * 500
       await symlink(unsafePython, join(linkedBin, "python3"));
       await writeFile(
         trustedPython,
-        `#!/bin/sh\n[ -z "\${MINIMAX_API_KEY+x}" ] || exit 1\nprintf '%s\\n' "$PATH" > '${observedPath}'\nprintf 'codex-security-python-ok\\n'\n`,
+        `#!/bin/sh\nprintf '%s\\n' "$PATH" > '${observedPath}'\nprintf 'codex-security-python-ok\\n'\n`,
       );
       await chmod(trustedPython, 0o700);
 
       expect(
         await resolvePluginPython({
           environment: {
-            MINIMAX_API_KEY: "fixture-key",
             PATH: [
               unsafeBin,
               linkedBin,
