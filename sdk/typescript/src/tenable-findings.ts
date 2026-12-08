@@ -5,18 +5,16 @@ import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
-import {
-  repositoryUrlKey,
-  validateExternalEvidence,
-} from "./external-import-contract.js";
+import { validateExternalEvidence } from "./external-import-contract.js";
 import {
   readScannerJson,
   repositoryFilePath,
   scannerSeverity,
 } from "./scanner-import.js";
 import {
-  hostedSource,
   declaredScannerRepositoryUrl,
+  hostedSource,
+  matchingLocalRepositoryUrl,
 } from "./scanner-repository-url.js";
 
 export const tenableReportFormat = "tenable-one-code-repository/v1";
@@ -63,12 +61,7 @@ function findingLocations(rawPath?: string, rawLine?: number | string) {
 }
 
 function assertRepository(claim: unknown, expected: string) {
-  const url = declaredScannerRepositoryUrl(claim, "Tenable", "local");
-  if (repositoryUrlKey(url) !== repositoryUrlKey(expected))
-    throw new CodexSecurityError(
-      "Tenable repository URL does not match --source-repository-url.",
-    );
-  return url;
+  return matchingLocalRepositoryUrl("Tenable", claim, expected);
 }
 
 /** Verify retained identities when importing a normalized selection through the SDK. */

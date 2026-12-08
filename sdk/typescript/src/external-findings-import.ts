@@ -47,14 +47,9 @@ export async function prepareLocalExternalImport(
     () => stat(requested, { bigint: true }).catch(() => null),
     dependencies.signal,
   );
+  const reader = { ...settings, repository: requested };
   const parsed = await abortable(
-    () =>
-      readExternalFindings(
-        path,
-        { ...settings, repository: requested },
-        "local",
-        readerSources,
-      ),
+    () => readExternalFindings(path, reader, "local", readerSources),
     dependencies.signal,
   );
   const normalizedOptions = {

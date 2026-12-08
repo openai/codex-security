@@ -1016,23 +1016,20 @@ export async function prepareLocalImport(
     options.provider === "tenzai" ||
     options.provider === "modelscan"
   ) {
+    const { provider, sourceRepositoryUrl } = options;
     const readers = {
       tenable: tenableSourceRepository,
       tenzai: tenzaiSourceRepository,
     };
     const source =
-      options.provider === "modelscan"
+      provider === "modelscan"
         ? parsedSources[0]
-        : readers[options.provider](
-            current,
-            options.sourceRepositoryUrl,
-            references,
-          );
+        : readers[provider](current, sourceRepositoryUrl, references);
     if (!source)
       throw new CodexSecurityError(
         "Import ModelScan findings from the native JSON report.",
       );
-    await requireFetchRemote(source, options.provider);
+    await requireFetchRemote(source, provider);
     return preparedLocalStorage(current, options, context, dependencies, true, {
       sourceRepositories: [source],
     });

@@ -3,10 +3,7 @@ import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
-import {
-  repositoryUrlKey,
-  validateExternalEvidence,
-} from "./external-import-contract.js";
+import { validateExternalEvidence } from "./external-import-contract.js";
 import { asRecord } from "./record.js";
 import {
   array,
@@ -17,7 +14,10 @@ import {
   scannerSeverity,
   text,
 } from "./scanner-import.js";
-import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
+import {
+  declaredScannerRepositoryUrl,
+  matchingLocalRepositoryUrl,
+} from "./scanner-repository-url.js";
 
 export const tenzaiReportFormat = "tenzai-test-findings/v1";
 
@@ -130,19 +130,9 @@ export function tenzaiSourceRepository(
     throw new CodexSecurityError(
       "Tenzai imports require a report from the tenzai reader.",
     );
-  for (const claim of [
-    input.report["repositoryUrl"],
-    ...references.map((ref) => ref.url),
-  ]) {
-    if (
-      repositoryUrlKey(
-        declaredScannerRepositoryUrl(claim, "Tenzai", "local"),
-      ) !== repositoryUrlKey(url)
-    )
-      throw new CodexSecurityError(
-        "Tenzai repository URL does not match --source-repository-url.",
-      );
-  }
+  matchingLocalRepositoryUrl("Tenzai", input.report["repositoryUrl"], url);
+  for (const ref of references)
+    matchingLocalRepositoryUrl("Tenzai", ref.url, url);
   const rows = input.findings.map(({ source_finding_id, evidence }) => {
     validateExternalEvidence(evidence, "local");
     const data = evidence.source_data;

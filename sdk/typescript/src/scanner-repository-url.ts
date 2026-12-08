@@ -1,3 +1,4 @@
+import { CodexSecurityError } from "./errors.js";
 import { isGitHubCloudHost } from "./git-remote.js";
 import type { Provider } from "./external-import-models.js";
 import {
@@ -125,6 +126,19 @@ export function repositoryScopeValidator(
       );
     return repositories;
   };
+}
+
+export function matchingLocalRepositoryUrl(
+  provider: string,
+  claim: unknown,
+  expected: string,
+): string {
+  const url = declaredScannerRepositoryUrl(claim, provider, "local");
+  if (repositoryUrlKey(url) !== repositoryUrlKey(expected))
+    throw new CodexSecurityError(
+      `${provider} repository URL does not match --source-repository-url.`,
+    );
+  return url;
 }
 
 export function hostedSource(url: string): ExternalSourceRepository {

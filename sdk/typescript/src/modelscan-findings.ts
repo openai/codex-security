@@ -2,10 +2,7 @@ import { lstat, realpath, stat } from "node:fs/promises";
 import { join, posix } from "node:path";
 import { CodexSecurityError } from "./errors.js";
 import type { ExternalSourceRepository } from "./external-findings.js";
-import {
-  repositoryUrlKey,
-  validateExternalEvidence,
-} from "./external-import-contract.js";
+import { validateExternalEvidence } from "./external-import-contract.js";
 import { canonicalJson } from "./record.js";
 import {
   array,
@@ -20,17 +17,14 @@ import {
   text,
 } from "./scanner-import.js";
 import {
-  hostedSource,
   declaredScannerRepositoryUrl,
+  hostedSource,
+  matchingLocalRepositoryUrl,
 } from "./scanner-repository-url.js";
 import { isWithin } from "./trusted-executable.js";
 
 export const modelscanReportFormat = "modelscan-json/v1";
 type ModelFile = { path: string; member: string | null };
-
-function sourceUrl(url: unknown) {
-  return declaredScannerRepositoryUrl(url, "ModelScan", "local");
-}
 
 async function checkoutEntry(checkout: string, path: string) {
   if (process.platform === "win32" && /[\\:]/u.test(path)) return;
@@ -118,12 +112,13 @@ export async function readModelScanFindings(
   repository: string,
   references: readonly ExternalSourceRepository[],
 ) {
-  const repositoryUrl = sourceUrl(sourceRepositoryUrl);
-  const key = repositoryUrlKey(repositoryUrl);
-  if (references.some(({ url }) => repositoryUrlKey(sourceUrl(url)) !== key))
-    throw new CodexSecurityError(
-      "ModelScan repository URL does not match --source-repository-url.",
-    );
+  const repositoryUrl = declaredScannerRepositoryUrl(
+    sourceRepositoryUrl,
+    "ModelScan",
+    "local",
+  );
+  for (const ref of references)
+    matchingLocalRepositoryUrl("ModelScan", ref.url, repositoryUrl);
   const document = record(await readScannerJson(path), "ModelScan report");
   const summary = record(document["summary"], "ModelScan summary");
   const locate = await modelLocator(repository, summary);
