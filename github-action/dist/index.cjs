@@ -54922,28 +54922,18 @@ async function setupRuntime(options) {
     const destination = (0, import_node_path4.join)(root, "install");
     await (0, import_promises3.copyFile)(packagePath, (0, import_node_path4.join)(destination, "package.json"));
     await (0, import_promises3.writeFile)((0, import_node_path4.join)(destination, "package-lock.json"), lockBytes, { mode: 384, flag: "wx" });
-    const runnerUserConfig = options.useRunnerNpmConfig ? await runnerConfigurationFile("NPM_CONFIG_USERCONFIG") : void 0;
-    const caCerts = options.useRunnerNpmConfig ? await runnerConfigurationFile("NODE_EXTRA_CA_CERTS") : void 0;
-    const userConfig = runnerUserConfig ?? (0, import_node_path4.join)(root, "npm-user.conf");
+    const args = ["ci", "--ignore-scripts", "--include=optional", "--no-audit", "--no-fund", "--loglevel=error"];
+    let userConfig = options.useRunnerNpmConfig ? await runnerConfigurationFile("NPM_CONFIG_USERCONFIG") : void 0;
+    if (!userConfig) {
+      userConfig = (0, import_node_path4.join)(root, "npm-user.conf");
+      await (0, import_promises3.writeFile)(userConfig, "", { mode: 384, flag: "wx" });
+      args.push(`--registry=${REGISTRY}`);
+    }
     const globalConfig = (0, import_node_path4.join)(root, "npm-global.conf");
-    if (!runnerUserConfig) await (0, import_promises3.writeFile)(userConfig, "", { mode: 384, flag: "wx" });
     await (0, import_promises3.writeFile)(globalConfig, "", { mode: 384, flag: "wx" });
-    const install = await runProcess(
-      npmPath,
-      [
-        "ci",
-        "--ignore-scripts",
-        "--include=optional",
-        ...runnerUserConfig ? [] : [`--registry=${REGISTRY}`],
-        `--userconfig=${userConfig}`,
-        `--globalconfig=${globalConfig}`,
-        `--cache=${(0, import_node_path4.join)(root, "npm-cache")}`,
-        "--no-audit",
-        "--no-fund",
-        "--loglevel=error"
-      ],
-      { cwd: destination, env: { ...env, NODE_EXTRA_CA_CERTS: caCerts }, timeoutMs: 10 * 60 * 1e3, log: options.log }
-    );
+    args.push(`--userconfig=${userConfig}`, `--globalconfig=${globalConfig}`, `--cache=${(0, import_node_path4.join)(root, "npm-cache")}`);
+    const caCerts = options.useRunnerNpmConfig ? await runnerConfigurationFile("NODE_EXTRA_CA_CERTS") : void 0;
+    const install = await runProcess(npmPath, args, { cwd: destination, env: { ...env, NODE_EXTRA_CA_CERTS: caCerts }, timeoutMs: 10 * 60 * 1e3, log: options.log });
     if (install.exitCode !== 0 || install.timedOut || install.interrupted) {
       const details = safeLogLines([install.stderr, install.stdout].join("\n")).join("\n");
       throw new Error(`Integrity-locked CLI installation failed (exit ${install.exitCode}${install.timedOut ? ", timed out" : ""}${install.interrupted ? ", interrupted" : ""}).
