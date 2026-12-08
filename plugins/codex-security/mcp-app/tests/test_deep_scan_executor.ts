@@ -2044,9 +2044,6 @@ async function testExternalProviderCredentialsReachWorker() {
   for (const [provider, key, headerKey] of [
     ["openrouter", "OPENROUTER_API_KEY", "CODEX_API_KEY"],
     ["fireworks", "FIREWORKS_API_KEY", "OPENAI_API_KEY"],
-    ["huggingface", "HF_TOKEN", "CODEX_API_KEY"],
-    ["command-gateway", "HF_TOKEN", "CODEX_API_KEY"],
-    ["account-gateway", "CODEX_API_KEY", "OPENAI_API_KEY"],
   ] as const) {
     const verifyCredentials: Parameters<typeof withWorkerFixture>[0] = async (
       fixture,
@@ -2056,54 +2053,25 @@ async function testExternalProviderCredentialsReachWorker() {
       const configPath = path.join(fixture.root, "provider.toml");
       const deepPath = path.join(fixture.root, "workers.toml");
       const profile = `scan-${provider}`;
-      const parentProvider =
-        provider === "openrouter" || provider === "account-gateway"
-          ? "huggingface"
-          : provider;
       const selectedKey = `synthetic-${provider}-scan-key`;
       const accountHeaders = { [headerKey]: "private-scan-header" };
       const settings = {
         model_provider: provider,
         native_profile: profile,
-        environment: {
-          ...(provider === "huggingface"
-            ? {
-                OPENAI_API_KEY: "alternate-account-key",
-                OPENROUTER_API_KEY: "alternate-router-key",
-              }
-            : {}),
-          HF_TOKEN: "other-scan-credential",
-          [key]: selectedKey,
-          ...accountHeaders,
-        },
+        environment: { [key]: selectedKey, ...accountHeaders },
       };
-      await writeFile(
-        configPath,
-        stringifyToml({ model_provider: parentProvider }),
-      );
+      await writeFile(configPath, stringifyToml({ model_provider: provider }));
       await writeFile(deepPath, stringifyToml({ worker_runtime: settings }));
       await writeFile(
         path.join(fixture.root, `${profile}.config.toml`),
         stringifyToml({
-          model_provider: parentProvider,
+          model_provider: provider,
           model_providers: {
-            ...(parentProvider !== provider
-              ? {
-                  [parentProvider]: {
-                    name: parentProvider,
-                    base_url: "https://parent.example.test/v1",
-                    wire_api: "responses",
-                    env_key: "HF_TOKEN",
-                  },
-                }
-              : {}),
             [provider]: {
               name: provider,
               base_url: `https://${provider}.example.test/v1`,
               wire_api: "responses",
-              ...(provider === "command-gateway"
-                ? { auth: { command: "printenv", args: [key] } }
-                : { env_key: key }),
+              env_key: key,
               ...(headerKey === "OPENAI_API_KEY"
                 ? { requires_openai_auth: true }
                 : {}),
@@ -2122,7 +2090,6 @@ async function testExternalProviderCredentialsReachWorker() {
         CODEX_API_KEY: undefined,
         OPENROUTER_API_KEY: undefined,
         FIREWORKS_API_KEY: undefined,
-        HF_TOKEN: undefined,
         SYNTHETIC_GATEWAY_KEY: undefined,
       };
       const saved = Object.keys(environment).map(
@@ -2135,7 +2102,6 @@ async function testExternalProviderCredentialsReachWorker() {
           parentSandbox: trustedParentSandbox,
         });
         for (const turn of ["fresh", "compare"]) {
-          process.env.HF_TOKEN = "changed-ambient-key";
           process.env[key] = "changed-ambient-key";
           process.env[headerKey] = "changed-ambient-header";
           if (turn === "compare") {
@@ -2150,22 +2116,10 @@ async function testExternalProviderCredentialsReachWorker() {
           }
           const invocation = await readJson(fixture.markerPath);
           assert.equal(
-            invocation.providerKey ??
-              invocation.providerHeaders[key] ??
-              invocation.openaiAuthentication[key],
+            invocation.providerKey ?? invocation.providerHeaders[key],
             selectedKey,
           );
-          if (key !== "HF_TOKEN")
-            assert.equal(invocation.providerHeaders.HF_TOKEN, undefined);
-          if (provider === "huggingface")
-            assert.equal(
-              invocation.providerHeaders.OPENROUTER_API_KEY,
-              undefined,
-            );
-          assert.deepEqual(invocation.openaiAuthentication, {
-            ...accountHeaders,
-            ...(key === "CODEX_API_KEY" ? { [key]: selectedKey } : {}),
-          });
+          assert.deepEqual(invocation.openaiAuthentication, accountHeaders);
           assertFlagPair(invocation.argv, "--profile", profile);
           assertConfigOverrides(invocation.argv, {
             model_provider: provider,

@@ -30,7 +30,7 @@ const launch = {
   cacheDirectory: env.XDG_CACHE_HOME,
   temporaryEnvironment: pick('TEMP', 'TMP'),
   providerKey: env.SYNTHETIC_GATEWAY_KEY,
-  providerHeaders: pick('SYNTHETIC_HEADER_VALUE', 'OPENROUTER_API_KEY', 'FIREWORKS_API_KEY', 'HF_TOKEN'),
+  providerHeaders: pick('SYNTHETIC_HEADER_VALUE', 'OPENROUTER_API_KEY', 'FIREWORKS_API_KEY'),
   gitEnvironment: pick('PATH', 'HOME', 'NODE_OPTIONS', 'NODE_DEBUG', 'NODE_EXTRA_CA_CERTS',
     'CODEX_MCP_NODE_PATH', 'CODEX_SECURITY_GIT', 'GIT_SSH_COMMAND', 'GIT_CONFIG_GLOBAL',
     'GIT_DIFF_OPTS', 'GIT_GLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS'),

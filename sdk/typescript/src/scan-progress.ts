@@ -1,3 +1,4 @@
+import type { ComponentScanResult } from "./component-scan.js";
 import { isRecord } from "./record.js";
 import { z } from "zod";
 import { scanPhaseSchema, type ScanProgress } from "./worker-progress.js";
@@ -17,6 +18,22 @@ const deepProgressSchema = z
 export interface DeepScanProgress extends z.output<typeof deepProgressSchema> {
   /** Whether the coordinator is reducing results or has finished. */
   consolidating?: boolean;
+}
+
+export function formatItemCount(count: number, singular: string): string {
+  return count === 1 ? `1 ${singular}` : `${count} ${singular}s`;
+}
+
+export function formatComponentSummary({
+  sourceFindingCount = 0,
+  findingCount = 0,
+  deduplication,
+}: ComponentScanResult): string {
+  const counts = `${formatItemCount(sourceFindingCount, "finding")} → ${formatItemCount(findingCount, "group")}`;
+  if (deduplication?.status === "failed") return `${counts} (matching failed)`;
+  if (deduplication?.status === "skipped")
+    return `${counts} (matching skipped under total cost limit)`;
+  return counts;
 }
 
 export function formatDeepScanReviews(progress: DeepScanProgress): string {

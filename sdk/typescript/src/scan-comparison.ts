@@ -17,8 +17,6 @@ import {
   scanCodexHome,
   scanAuthentication,
   selectedScanEnvironment,
-  supplementalProviderEnvironment,
-  providerHelperEnvironment,
   definedEnvironment,
   type CodexSecuritySurface,
   type ScanAuthMode,
@@ -29,16 +27,13 @@ import {
   environmentEntry,
   readCodexHomeConfig,
   withoutOpenAiApiKeys,
-  scopedProviderEnvironment,
 } from "./auth.js";
 import {
   DEFAULT_CODEX_CONFIG,
   deepMerge,
   hasCommandAuth,
-  externalProviderDefinition,
-  huggingFaceCredentialSource,
   isExternalModelProvider,
-  scanProviderEnvKey,
+  scanProviderAuth,
   mergedCodexConfig,
   readCodexFileProfile,
   normalizeLegacyWindowsSandboxOverride,
@@ -58,8 +53,6 @@ import {
   createProviderProfile,
   preflightReadOnlyProfileCodex,
   providerPreflightCommand,
-  profileProxyExclusions,
-  type ProviderProfile,
 } from "./provider-profile.js";
 import {
   compactFinding,
@@ -185,26 +178,21 @@ interface ReadOnlyCodex {
   };
 }
 
-interface ScanInferenceOptions {
+export interface ReadOnlyCodexOptions {
+  /** @internal Authentication already selected by the calling scan. */
+  auth?: ScanAuthMode;
   /** @internal Cyber access program already selected by the calling scan. */
   cyberAccessProgram?: CyberAccessProgram;
   config?: CodexSecurityConfig;
   /** @internal Private native profile owned by the calling scan. */
-  nativeProfile?: Omit<ProviderProfile, "cleanup">;
-  /** @internal Declared provider credentials restored only at model launch. */
-  nativeProviderEnvironment?: Record<string, string>;
-  environment?: NodeJS.ProcessEnv;
-  model?: string;
-  signal?: AbortSignal;
-}
-
-export interface ReadOnlyCodexOptions extends ScanInferenceOptions {
-  /** @internal Authentication already selected by the calling scan. */
-  auth?: ScanAuthMode;
+  nativeProfile?: { name: string; path: string };
   /** @internal */
   codex?: ReadOnlyCodex;
+  environment?: NodeJS.ProcessEnv;
+  model?: string;
   /** Passed through to Codex; support depends on the runtime, model, and provider. */
   reasoningEffort?: string;
+  signal?: AbortSignal;
   workingDirectory?: string;
 }
 
@@ -214,7 +202,14 @@ export interface ScanComparisonOptions extends ReadOnlyCodexOptions {
   onProgress?: (progress: ScanComparisonProgress) => void;
 }
 
-interface CompletedScanMatchingOptions extends ScanInferenceOptions {
+interface CompletedScanMatchingOptions extends Pick<
+  ScanComparisonOptions,
+  "config" | "environment" | "model" | "signal"
+> {
+  /** @internal Private native profile owned by the calling scan. */
+  nativeProfile?: ReadOnlyCodexOptions["nativeProfile"];
+  /** @internal Cyber access program already selected by the calling scan. */
+  cyberAccessProgram?: CyberAccessProgram;
   scanId: string;
   repository: string;
   previousFindings: readonly Record<string, unknown>[];
@@ -303,6 +298,7 @@ export async function matchScanFindingsInternal(
   runtimeOptions: {
     surface: CodexSecuritySurface;
     singleTurn?: boolean;
+    nativeProviderEnvironment?: Record<string, string>;
   },
 ): Promise<ScanComparisonResult> {
   options.signal?.throwIfAborted();
@@ -518,7 +514,9 @@ export async function matchScanFindingsInternal(
 
 async function startReadOnlyCodexThread(
   options: ReadOnlyCodexOptions,
-  runtimeOptions: Parameters<typeof runReadOnlyCodex>[3],
+  runtimeOptions: Parameters<typeof runReadOnlyCodex>[3] & {
+    nativeProviderEnvironment?: Record<string, string>;
+  },
 ): Promise<{
   thread: ReturnType<ReadOnlyCodex["startThread"]>;
   cleanup?: () => Promise<void>;
@@ -561,18 +559,6 @@ async function startReadOnlyCodexThread(
     ),
     configuredCodexHome(source),
   );
-  // Read-only commands may inherit the provider solely from their native home.
-  if (scanModelProvider(providerConfig) === "huggingface") {
-    const providers = providerConfig["model_providers"];
-    const definitions = isRecord(providers) ? providers : {};
-    providerConfig["model_providers"] = {
-      ...definitions,
-      huggingface: externalProviderDefinition(
-        "huggingface",
-        definitions["huggingface"],
-      ),
-    };
-  }
   const suppliedConfig = resolveCodexProfile(
     deepMerge(
       await readCodexFileProfile(
@@ -587,7 +573,8 @@ async function startReadOnlyCodexThread(
     suppliedConfig["windows"] === undefined
       ? (homeExecutionConfig["windows"] ?? DEFAULT_CODEX_CONFIG["windows"])
       : resolveCodexProfile(config ?? {})["windows"];
-  const commandAuth = hasCommandAuth(providerConfig);
+  const { modelProvider, commandAuth, providerEnvKey } =
+    scanProviderAuth(providerConfig);
   if (
     commandAuth &&
     options.auth !== undefined &&
@@ -618,17 +605,13 @@ async function startReadOnlyCodexThread(
   );
   delete sdkConfig["responses_api_metadata"];
   delete sdkConfig["default_permissions"];
-  const providerSettings =
-    commandAuth || scanModelProvider(providerConfig) === "huggingface"
-      ? providerConfig
-      : (config ?? {});
+  const providerSettings = commandAuth ? providerConfig : (config ?? {});
   const effectiveFeatures = resolveCodexProfile(
     scanCyberAccessConfig(providerConfig, options.cyberAccessProgram),
   )["features"] as JsonObject | undefined;
-  const modelProvider = scanModelProvider(providerConfig);
   const nativeKey =
-    !commandAuth && !isExternalModelProvider(modelProvider, providerConfig)
-      ? scanProviderEnvKey(providerConfig)
+    !commandAuth && !isExternalModelProvider(modelProvider)
+      ? providerEnvKey
       : undefined;
   const environment = await comparisonEnvironment(
     source,
@@ -639,18 +622,14 @@ async function startReadOnlyCodexThread(
     nativeKey,
     options.auth,
   );
-  const helperEnvironment = providerHelperEnvironment(
-    environment,
-    providerConfig,
-  );
-  const command = resolveCodexCommand(helperEnvironment);
+  const command = resolveCodexCommand(environment);
   const codexOptions: CodexOptions = {
     configOverrides: [requestContext.configOverride],
     codexPathOverride: executablePathForSpawn(command.command),
-    env: helperEnvironment,
+    env: environment,
     // The SDK forwards its apiKey option as CODEX_API_KEY for Codex exec.
     apiKey:
-      nativeKey !== undefined || modelProvider === "huggingface"
+      nativeKey !== undefined
         ? undefined
         : environmentEntry(environment, "OPENAI_API_KEY")?.trim() ||
           environmentEntry(environment, "CODEX_API_KEY")?.trim() ||
@@ -661,7 +640,7 @@ async function startReadOnlyCodexThread(
       mcp_servers: await disabledMcpServers(
         await providerPreflightCommand(command, providerSettings),
         config,
-        helperEnvironment,
+        environment,
         options,
       ),
       allow_login_shell: false,
@@ -696,7 +675,6 @@ async function startReadOnlyCodexThread(
       ? await createProviderProfile(
           configuredCodexHome(environment),
           providerSettings,
-          { environment },
         )
       : undefined;
   const profile = options.nativeProfile ?? ownProfile;
@@ -721,11 +699,15 @@ async function startReadOnlyCodexThread(
       codexOptions.configOverrides = permissions.configOverrides;
       requestedPermissionProfile = permissions.permissionProfileId;
     }
-    codexOptions.env = {
-      ...environment,
-      ...options.nativeProviderEnvironment,
-      ...profileProxyExclusions(profile, environment),
-    };
+    if (
+      nativeKey !== undefined &&
+      runtimeOptions.nativeProviderEnvironment !== undefined
+    ) {
+      codexOptions.env = {
+        ...runtimeOptions.nativeProviderEnvironment,
+        ...environment,
+      };
+    }
     const codex =
       profile === undefined
         ? new Codex(codexOptions)
@@ -868,7 +850,6 @@ export async function matchCompletedScan(
     environment: options.environment,
     model: options.model,
     nativeProfile: options.nativeProfile,
-    nativeProviderEnvironment: options.nativeProviderEnvironment,
     signal: options.signal,
     workingDirectory: options.repository,
   });
@@ -1238,10 +1219,10 @@ export async function comparisonEnvironment(
   auth: ScanAuthMode = "api-key",
 ): Promise<Record<string, string>> {
   signal?.throwIfAborted();
-  const configuration = config ?? (await readCodexHomeConfig(source, signal));
-  const provider = scanModelProvider(configuration);
-  const environment = definedEnvironment(
-    scopedProviderEnvironment(source, configuration, provider, nativeKey),
+  const environment = Object.fromEntries(
+    Object.entries(source).filter(
+      (entry): entry is [string, string] => entry[1] !== undefined,
+    ),
   );
   const home = configuredCodexHome(environment);
   for (const key of Object.keys(environment)) {
@@ -1250,30 +1231,17 @@ export async function comparisonEnvironment(
       environment[key] = home;
     }
   }
-  if (
-    hasCommandAuth(configuration) ||
-    huggingFaceCredentialSource(configuration)
-  )
-    return {
-      ...withoutOpenAiApiKeys(environment),
-      ...supplementalProviderEnvironment(configuration, source),
-    };
-  const selectedKey =
-    nativeKey ??
-    (provider === "huggingface"
-      ? scanProviderEnvKey(configuration)
-      : undefined);
-  if (selectedKey !== undefined) {
-    scanAuthentication(environment, auth, provider, false, false, selectedKey);
+  if (nativeKey !== undefined && config !== undefined) {
+    const provider = scanModelProvider(config);
+    scanAuthentication(environment, auth, provider, false, false, nativeKey);
     return definedEnvironment(
-      selectedScanEnvironment(
-        environment,
-        auth,
-        provider,
-        selectedKey,
-        configuration,
-      ),
+      selectedScanEnvironment(environment, auth, provider, nativeKey, config),
     );
+  }
+  if (
+    hasCommandAuth(config ?? (await readCodexHomeConfig(environment, signal)))
+  ) {
+    return withoutOpenAiApiKeys(environment);
   }
   if (environmentEntry(environment, "CODEX_SECURITY_SCAN_ID") !== undefined) {
     return environment;

@@ -21,10 +21,8 @@ import {
   type ComponentPlanningOptions,
 } from "./component-plan.js";
 import {
-  hasCommandAuth,
   mergedCodexConfig,
-  scanModelProvider,
-  scanProviderEnvKey,
+  scanProviderAuth,
   type CodexSecurityConfig,
 } from "./config.js";
 import type {
@@ -43,7 +41,7 @@ import {
 import type { Finding } from "./models.js";
 import type { ScanResult } from "./result.js";
 import type { ScanActivity } from "./scan-activity.js";
-import type { DeepScanProgress } from "./scan-progress.js";
+import { formatItemCount, type DeepScanProgress } from "./scan-progress.js";
 import type { ScanSettings } from "./scan-settings.js";
 import { BatchCostPool, batchScanBudget } from "./batch-cost.js";
 import type { ScanProgress, ScanWorkerStatus } from "./worker-progress.js";
@@ -184,16 +182,18 @@ export async function runComponentScans(
       options.config ?? {},
       scanCodexHome(source),
     );
-    const provider = scanModelProvider(configuration);
-    const providerEnvKey = scanProviderEnvKey(configuration);
+    const {
+      modelProvider: provider,
+      commandAuth,
+      providerEnvKey,
+    } = scanProviderAuth(configuration);
     scanAuthentication(
       source,
       auth,
       provider,
-      hasCommandAuth(configuration),
+      commandAuth,
       false,
       providerEnvKey,
-      configuration,
     );
     environment = selectedScanEnvironment(
       source,
@@ -570,7 +570,7 @@ function renderReport(
   return [
     "# Component scan report",
     "",
-    `${summary.completed} complete, ${summary.failed} failed. ${findings.length} finding groups.`,
+    `${summary.completed} complete, ${summary.failed} failed. ${formatItemCount(findings.length, "finding group")}.`,
     ...(summary.deduplication?.status === "skipped"
       ? [
           "",
@@ -583,7 +583,7 @@ function renderReport(
     ...(summary.deduplication?.uncertainPairs
       ? [
           "",
-          `${summary.deduplication.uncertainPairs} possible duplicate pairs remain separate. See findings.json.`,
+          `Kept ${formatItemCount(summary.deduplication.uncertainPairs, "possible duplicate pair")} separate. See findings.json.`,
         ]
       : []),
     "",

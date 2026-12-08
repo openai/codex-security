@@ -180,7 +180,6 @@ describe("one-shot scan events", () => {
   ][] = [
     ["not_granted", undefined, personal],
     ["unknown", key("OPENROUTER_API_KEY"), personal],
-    ["unknown", key("HF_TOKEN"), personal],
     ["not_granted", key("OPENAI_API_KEY"), organization],
     ["unknown", key("CODEX_API_KEY"), organization],
     [

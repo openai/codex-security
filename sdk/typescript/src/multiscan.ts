@@ -1,4 +1,3 @@
-import { withoutModelCredentials } from "./codex-sdk-environment.js";
 import { notify } from "./value.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -1426,7 +1425,7 @@ async function checkoutRevision(
   signal?: AbortSignal,
   githubHost?: string,
 ): Promise<void> {
-  const environment = withoutModelCredentials(process.env);
+  const environment = { ...process.env };
   for (const name of Object.keys(environment)) {
     if (UNSUPPORTED_GIT_ENVIRONMENT.has(name.toUpperCase()))
       delete environment[name];

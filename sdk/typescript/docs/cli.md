@@ -168,6 +168,17 @@ after logout completes.
 Scans and status checks expand a home-relative `CODEX_HOME` using the caller's
 `HOME` or `USERPROFILE` environment setting.
 
+On Windows, if your sandbox can write to your profile, provision a state
+directory outside its writable tree and the scanned repository. Only you and
+trusted administrators should be able to access its contents or replace it.
+New entries should inherit those permissions. Protect any credentials and
+reports left in the previous directory. Set the new path in each PowerShell
+session before using the CLI or SDK.
+
+```powershell
+$env:CODEX_SECURITY_STATE_DIR = (Resolve-Path -LiteralPath 'D:\Private\MyAccount\codex-security' -ErrorAction Stop).ProviderPath
+```
+
 If you use file-based ChatGPT credentials with both Codex and Codex Security,
 run `codex-security login` before your first scan or status check to give Codex
 Security its own session. An imported sign-in shares a single-use refresh token.
@@ -403,53 +414,62 @@ unverified with this gateway.
 The SDK has no built-in price for `grok-4.7`, so it rejects `--max-cost` for this
 model before starting a scan.
 
-### Hugging Face Inference Providers
+### Hugging Face Inference Providers through a local gateway
 
-Set an HF token with **Make calls to Inference Providers** permission and choose
-an available model. A provider suffix pins routing:
+Codex Security uses namespaced tools to save scan results. The published
+Hugging Face Responses schema accepts function and MCP declarations. CLIProxyAPI
+translates Codex’s Responses requests into Chat Completions for the Hugging Face
+router and restores the namespace when a model calls a tool.
+[Responses schema](https://github.com/huggingface/responses.js/blob/8789c35b6c04021767366f09fc3031eb31cbe2ee/src/schemas.ts#L219-L232)
 
-```bash
-export HF_TOKEN="<your-hugging-face-token>"
-codex-security scan . --provider huggingface --model zai-org/GLM-5.3:novita
+Install CLIProxyAPI v8.1.18. Outside the scanned checkout, save the following
+as a private YAML file readable only by the gateway user. Choose a private
+gateway client key and supply a Hub token with **Make calls to Inference
+Providers** permission. Choose a model and provider that support streaming
+tool calls. Use the same model ID in both configurations.
+[Gateway release](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.18) · [Hugging Face model routing](https://huggingface.co/docs/inference-providers/integrations/codex)
+
+```yaml
+config-version: 8
+server:
+  host: "127.0.0.1"
+  port: 8317
+access:
+  api-keys: ["<gateway-client-key>"]
+api-keys:
+  openai-compatibility:
+    - name: huggingface
+      base-url: "https://router.huggingface.co/v1"
+      models:
+        - name: "zai-org/GLM-5.3:novita"
+      keys:
+        - api-key: "<hub-token>"
+oauth:
+  auth-dir: "~/.cli-proxy-api-huggingface"
 ```
 
-The SDK accepts `codexOverrides: { model_provider: "huggingface", model:
-"zai-org/GLM-5.3:novita" }`. Existing native provider overrides, including
-`env_key`, `base_url`, and `http_headers`, still apply. For organization
-billing, set `model_providers.huggingface.http_headers` with `X-HF-Bill-To`.
-A provider table with a `name` and no `base_url` uses Codex's native default
-endpoint. To name the hosted router, set `base_url = "https://router.huggingface.co/v1"`
-in that table.
-A custom gateway can authenticate through a static or environment-backed header.
-The implicit `HF_TOKEN` applies only to the hosted router. To send that token
-to a custom gateway, set `env_key = "HF_TOKEN"` in its provider table.
+Run `cli-proxy-api -config /path/to/private/config.yaml -local-model` on the
+scan host. Save this native profile in `$CODEX_HOME/huggingface.config.toml`
+(default `~/.codex/huggingface.config.toml`).
 
-Selecting the hosted HTTP router starts a private loopback adapter. It uses the
-scan’s proxy and bypass settings and trusts the CA bundle from
-`CODEX_CA_CERTIFICATE` or `SSL_CERT_FILE` for upstream requests. The private
-profile sets `features.incremental_tools=false` so Responses Lite sends the
-complete tool catalog on each turn. Custom
-gateways and explicit WebSocket profiles use their native Responses route.
-Standard scans and Deep Scan workers on the hosted router send Codex
-requests to HF's Chat Completions endpoint. The adapter translates namespaced
-functions and freeform tools and restores their identities in the response and
-conversation history. Saved scan recipes retain the upstream URL. Rerunning
-or resuming a scan starts a new adapter. Patch and validation commands,
-including patches generated after a scan, close their adapter when the command
-finishes.
+```toml
+model = "zai-org/GLM-5.3:novita"
+model_provider = "huggingface"
+web_search = "disabled"
 
-The adapter supports text, images, local function tools, and JSON-schema
-output. Plaintext messages between agents keep their sender and recipient.
-Encrypted agent messages cannot be replayed. Hosted web search defaults to
-disabled. Hosted tools, remote compaction, and server-side Responses
-conversation state are unsupported.
-The adapter forwards reasoning effort and delivers generated output once the
-upstream completion finishes. For grammar-constrained tools, the adapter sends
-the grammar to the model as input guidance. The SDK reports token usage for
-these model IDs. `--max-cost` requires bundled prices.
+[model_providers.huggingface]
+name = "Hugging Face"
+base_url = "http://127.0.0.1:8317/v1"
+env_key = "CODEX_API_KEY"
+```
 
-See [HF's Codex integration](https://huggingface.co/docs/inference-providers/integrations/codex)
-and [Responses API](https://huggingface.co/docs/inference-providers/guides/responses-api).
+In the scanning process, set `CODEX_API_KEY` to the gateway client key. For
+the CLI, run `codex-security scan . --codex 'profile="huggingface"'`. For the
+SDK, use `new CodexSecurity({ codexOverrides: { profile: "huggingface" } })`.
+
+A Standard scan using bundled Codex 0.174.0 and a synthetic Chat Completions
+endpoint wrote its draft and sealed the manifest. Hosted inference and Deep Scan
+through this gateway remain unverified.
 
 ### Amazon Bedrock
 
@@ -697,8 +717,11 @@ requested work separately from optional `coverage.openQuestions` follow-up.
 Human-readable output quotes ambiguous paths, while JSON retains their original strings.
 
 A dry run reports `stateDirectory`, the root for saved scan state. It checks the
-storage location without creating a scan directory. Pass boolean scan options
-as bare flags or use lowercase `=true` or `=false`.
+storage location without creating a scan directory. Deep dry runs report on
+stderr that the [worker sandbox](../../../docs/project-configuration.md#deep-scan-sandbox-qualification)
+is untested because no workers start.
+
+Pass boolean scan options as bare flags or use lowercase `=true` or `=false`.
 
 When a cost limit is configured, `scan --dry-run` shows the resolved
 `maxCostUsd` and a `costLimitNote` explaining how the scan measures usage
@@ -740,6 +763,9 @@ from the invocation directory. Bulk scans share this context with every reposito
 Select external documents directly. Links in a checkout
 must stay inside it. For bulk scans with bare or separate Git storage, use
 canonical paths for shared documents and prompt files.
+
+For DOCX files, put guidance in the main document body (`word/document.xml`).
+Extraction reads that part and preserves ordinary and positional tabs between words.
 
 Use `--output-dir DIR` to choose where a scan saves its results. The directory
 must be empty and outside the scanned directory and enclosing Git worktree.
@@ -1430,6 +1456,7 @@ For filesystem and approval behavior, see the
 | `CODEX_SECURITY_PROJECT_CONFIG`                                             | Selected project file; `-c` overrides it.                                                                            |
 | `CODEX_HOME`                                                                | Ambient Codex home; default `~/.codex`.                                                                              |
 | `CODEX_CLI_PATH`                                                            | Codex executable for login, setup, scans, and workers.                                                               |
+| `CODEX_MCP_NODE_PATH`                                                       | Node executable for the MCP plugin launcher. See [helper Node runtime](#helper-node-runtime).                        |
 | `PYTHON`                                                                    | Python interpreter unless an explicit option overrides it.                                                           |
 | `CODEX_SECURITY_LOG_LEVEL`                                                  | CLI diagnostics; `debug` enables verbose output.                                                                     |
 | `LOG_LEVEL`                                                                 | Fallback if `CODEX_SECURITY_LOG_LEVEL` is unset or blank.                                                            |
@@ -1456,6 +1483,23 @@ On POSIX, `CODEX_CLI_PATH` and `PYTHON` preserve trailing whitespace in an
 explicit path that selects an executable. Use an absolute path or a `./`
 prefix for filenames beginning or ending in whitespace. Bare command names
 are trimmed before lookup.
+
+#### Helper Node runtime
+
+If macOS reports `different Team IDs` when loading `unix.node`, update the
+CLI or plugin that launched the helper. The npm CLI removed the addon in
+[0.12.0](https://github.com/openai/codex-security/releases/tag/npm-v0.12.0).
+
+For a pinned build, install `node@24` with Homebrew and select its executable.
+
+```sh
+node_prefix=$(brew --prefix --installed node@24) &&
+  test -x "$node_prefix/bin/node" &&
+  export CODEX_MCP_NODE_PATH="$node_prefix/bin/node"
+```
+
+Restart the CLI or plugin host from that terminal. To restore automatic
+selection, run `unset CODEX_MCP_NODE_PATH` and restart.
 
 ### Troubleshooting
 
@@ -1492,9 +1536,16 @@ Sandbox startup errors include the native diagnostic followed by a command to
 reproduce it. Linux namespace and AppArmor guidance appears only on Linux.
 
 On Windows, the CLI creates `codex-home` inside its state directory using
-normal filesystem permissions. The state directory controls who can access
-stored credentials. Staged plugin files inherit permissions from their
-containing directory.
+normal filesystem permissions. Staged plugin files inherit permissions from
+their containing directory.
+
+Check who can access credential files or replace the state directory and its
+ancestors. For each path, inspect explicit and inherited permissions with
+`(Get-Acl -LiteralPath $path).Sddl` in PowerShell. In an allow entry applying
+to a directory, `DC` (`0x2`, `FILE_ADD_FILE`) grants file creation and
+`DT` (`0x40`, `FILE_DELETE_CHILD`) grants deletion even of protected children.
+Entries flagged `IO` (inherit only) apply to descendants. Restrict deletion
+rights on credential paths to trusted accounts.
 
 ### Progress and cost
 
@@ -2480,8 +2531,8 @@ With an omitted ID or the literal `latest`, `scans show` selects the latest comp
 selects the latest scan of any status. Both prefer a scan in the current
 worktree when one qualifies. After a successful scan followed by a
 failed or active scan, these defaults refer to different runs. Human output
-identifies the selected run, labels its saved update time, and gives matching
-commands with its full scan ID:
+identifies the selected run, its recorded start and finish times, and any
+distinct last update. Use the full scan ID for both commands.
 
 ```bash
 codex-security scans show SCAN_ID
@@ -2718,6 +2769,11 @@ codex-security export /path/to/scan-results --source-root . --output results.sar
 
 The `.` selects the current directory as the source root. Its source files must
 be unchanged since the scan. `--source-root` is supported only for SARIF.
+
+In SARIF, read the scan ID from `runs[].properties.codexSecurityScanId`.
+For older, unmodified exports, fall back to `runs[].automationDetails.id`.
+New exports leave `automationDetails` unset so GitHub's `upload-sarif` step
+can apply your workflow's `category`.
 
 If export fails, it exits with `2`. Fix the reported error and rerun the export;
 the saved scan remains available, so you don't need to run another scan.
@@ -3198,7 +3254,8 @@ an installed executable, use its name or path with `--exec` and repeat
 `--arg=VALUE` for each argument. Each value is stored literally, including
 spaces, empty arguments, and leading dashes. To run an npm package, select
 `--package NAME`. The existing `--command` accepts a command line or HTTP(S)
-URL. Quotes group command-line words, and backslashes are literal. A bare
+URL. HTTP and HTTPS schemes accept any ASCII letter case.
+Quotes group command-line words, and backslashes are literal. A bare
 executable name is stored directly. Use `--exec` for a path with
 spaces, including when the executable will be installed on another machine.
 
