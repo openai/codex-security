@@ -132,17 +132,17 @@ test("completed workflows preserve refusal outcomes without caching a false verd
 
 type Checkpoint = { key: string; binding: JsonObject; result: unknown };
 const timestamp = "2026-08-01T00:00:00Z";
-async function restoreLegacyWorkflow(
+function restoreLegacyWorkflow(
   environment: NodeJS.ProcessEnv,
   state: WorkflowState,
   reviews: Checkpoint[] = [],
 ) {
-  const migrations = await workbenchMigrations(36, 37);
   using db = openWorkflowStore(environment);
   db.exec(`DROP TABLE finding_workflow_reviews;
     DROP TABLE finding_workflows;
     DELETE FROM schema_migrations WHERE version IN (38, 39);`);
-  for (const { statements } of migrations) db.exec(statements.join("\n"));
+  for (const { statements } of workbenchMigrations(36, 37))
+    db.exec(statements.join("\n"));
   db.query("INSERT INTO finding_workflows VALUES (?, ?, ?, ?)").run(
     state.id,
     JSON.stringify(state),
@@ -616,7 +616,7 @@ test("an interrupted request replays a legacy pending write and prepares only th
   delete state.repositoryPath;
   delete (state.stages.dedupe.result as Partial<typeof f.result>)
     .scanRepresentativeFindingIds;
-  await restoreLegacyWorkflow(f.environment, state);
+  restoreLegacyWorkflow(f.environment, state);
   expect(await f.run()).toEqual(f.result);
   const cached = await f.run();
   expect(cached).toEqual(f.result);
@@ -725,11 +725,7 @@ test("older workflow databases store and resume typed screening and pair decisio
   const screening = await first.screen(originals);
   const pair = await first.reviewPair(originals);
   expectRows(false);
-  await restoreLegacyWorkflow(
-    environment,
-    (await workflow.get())!,
-    checkpoints,
-  );
+  restoreLegacyWorkflow(environment, (await workflow.get())!, checkpoints);
   const resumed = await makeReviewer();
   expect(await resumed.screen(originals)).toEqual(screening);
   expect(await resumed.reviewPair(originals)).toEqual(pair);

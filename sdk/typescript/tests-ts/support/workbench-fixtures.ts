@@ -1,3 +1,4 @@
+import migrations from "../../../../plugins/codex-security/shared/workbench-migrations.json" with { type: "json" };
 import { DatabaseSync } from "node:sqlite";
 import { mkdir } from "node:fs/promises";
 import { scanRegistrationArguments } from "./workbench-command.js";
@@ -7,10 +8,7 @@ import { readJson, writeJson } from "./json.js";
 import { copyCompletedScanFixture, PLUGIN_ROOT } from "../plugin-root.js";
 import { runCommand } from "./shell.js";
 
-export async function workbenchMigrations(from: number, to: number) {
-  const migrations = await readJson<
-    { version: number; name: string; statements: string[] }[]
-  >(join(PLUGIN_ROOT, "shared/workbench-migrations.json"));
+export function workbenchMigrations(from: number, to: number) {
   return migrations.filter(({ version }) => from <= version && version <= to);
 }
 
@@ -19,13 +17,12 @@ export async function createLegacyWorkbench(
   throughVersion: number,
   copyScansFrom?: string,
 ) {
-  const migrations = await workbenchMigrations(1, throughVersion);
   const module =
     "../../../../plugins/codex-security/mcp-app/src/workbench/migrations.ts";
   const { applyMigrations } = await import(module);
   await mkdir(state, { mode: 0o700 });
   using db = new DatabaseSync(":memory:");
-  applyMigrations(db, migrations);
+  applyMigrations(db, workbenchMigrations(1, throughVersion));
   db.exec("UPDATE schema_migrations SET applied_at = '2026-01-01T00:00:00Z'");
   if (copyScansFrom !== undefined) {
     db.exec("BEGIN; PRAGMA defer_foreign_keys = ON");
