@@ -41,8 +41,7 @@ import {
   EXTERNAL_FINDINGS_PROVIDERS,
   readExternalFindings,
   requireCloudReader,
-  LOCAL_ONLY_PROVIDERS,
-  localOnlyProviders,
+  localOnlyReaders,
   semgrepSarifRepositories,
   snykFileRepositories,
   type CloudFindingsReader,
@@ -572,9 +571,8 @@ function checkFindingProvider(
   provider: Provider,
 ): void {
   function checkFormat(format: unknown) {
-    for (const provider of localOnlyProviders)
-      if (format === LOCAL_ONLY_PROVIDERS[provider].format)
-        requireCloudReader({ provider });
+    for (const reader of localOnlyReaders)
+      if (format === reader.format) requireCloudReader(reader);
     if (format === guardianSelectionFormat && provider !== "semgrep")
       throw new CodexSecurityError(
         "Use the semgrep provider for Guardian findings.",

@@ -70,9 +70,9 @@ export const LOCAL_ONLY_PROVIDERS = {
 } as const;
 type LocalOnlyProvider = keyof typeof LOCAL_ONLY_PROVIDERS;
 
-export const localOnlyProviders = Object.keys(
-  LOCAL_ONLY_PROVIDERS,
-) as LocalOnlyProvider[];
+export const localOnlyReaders = Object.keys(LOCAL_ONLY_PROVIDERS)
+  .filter(isLocalOnly)
+  .map((provider) => ({ provider, ...LOCAL_ONLY_PROVIDERS[provider] }));
 
 export function isLocalOnly(provider: string): provider is LocalOnlyProvider {
   return Object.hasOwn(LOCAL_ONLY_PROVIDERS, provider);

@@ -52,6 +52,7 @@ import {
   localFindingRepositories,
   semgrepSarifRepositories,
   LOCAL_ONLY_PROVIDERS,
+  localOnlyReaders,
   isLocalOnly,
   type LocalFindingProvider,
 } from "./external-findings-read.js";
@@ -962,9 +963,7 @@ export async function prepareLocalImport(
     "local",
     options.provider,
   );
-  for (const [provider, { name, format }] of Object.entries(
-    LOCAL_ONLY_PROVIDERS,
-  ))
+  for (const { provider, name, format } of localOnlyReaders)
     if (
       options.provider !== provider &&
       (current.report?.["format"] === format ||
