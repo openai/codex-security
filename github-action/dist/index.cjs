@@ -98186,7 +98186,7 @@ function resultSummary(result, inputs, target, artifactUrl) {
     `**Findings:** ${counts}`,
     `**Scope:** ${inputs.scope}${inputs.paths.length ? ` <code>${esc(inputs.paths.join(", "))}</code>` : ""} \xB7 **Mode:** ${inputs.mode}`,
     `**Commit:** <code>${target.scannedSha}</code>`,
-    `**Configured provider:** <code>${esc(inputs.provider)}</code> \xB7 **Model:** <code>${esc(inputs.model)}</code> \xB7 **Reasoning effort:** ${inputs.effort}`,
+    `**Configured provider:** <code>${esc(inputs.provider)}</code> \xB7 **Model:** <code>${esc(inputs.model)}</code> \xB7 **Reasoning effort:** <code>${esc(inputs.effort)}</code>`,
     `**Tokens:** ${tokens} \xB7 **Estimated cost:** ${cost}`,
     `**Failure threshold:** ${inputs.failOnSeverity === "none" ? "report-only findings" : inputs.failOnSeverity + " and above"}. Findings at or above the configured threshold fail the action. Scanner and required reporting errors also fail the action.`,
     ...inputs.maxCost !== void 0 ? [`**Stop threshold:** $${inputs.maxCost} (estimated; in-flight requests can exceed it)`] : [],
@@ -98327,7 +98327,10 @@ async function runAction(actionRoot, overrides = {}) {
       }
       if (!process.env.RUNNER_TEMP) throw new Error("RUNNER_TEMP is required.");
       tempRoot = await (0, import_promises10.realpath)(process.env.RUNNER_TEMP);
-      info(`Preparing Codex Security ${SUPPORTED_CLI_VERSION}. Scope: ${inputs.scope}; mode: ${inputs.mode}; effort: ${inputs.effort}.`);
+      const log2 = (message) => {
+        for (const line of safeLogLines(message)) info(line);
+      };
+      log2(`Preparing Codex Security ${SUPPORTED_CLI_VERSION}. Scope: ${inputs.scope}; mode: ${inputs.mode}; effort: ${inputs.effort}.`);
       const preparationStarted = performance.now();
       let timer = heartbeat("CLI preparation", preparationStarted);
       try {
@@ -98339,9 +98342,6 @@ async function runAction(actionRoot, overrides = {}) {
       saveState("runtime-root", runtime.root);
       saveState("runtime-temp-root", tempRoot);
       const args = scanArguments(inputs, target, runtime.resultsDirectory);
-      const log2 = (message) => {
-        for (const line of safeLogLines(message)) info(line);
-      };
       log2(`Target commit: ${target.scannedSha}.${target.diffBase ? ` Diff: ${target.diffBase}..${target.diffHead}.` : ""}`);
       if (inputs.paths.length) log2(`Paths: ${inputs.paths.join(", ")}.`);
       log2(`Model: ${inputs.model || "(not specified)"}; estimated cost stop threshold: ${inputs.maxCost === void 0 ? "unset" : `$${inputs.maxCost}`}; findings failure threshold: ${inputs.failOnSeverity}.`);
