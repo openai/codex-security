@@ -1,5 +1,12 @@
 import { expect, mock, test } from "bun:test";
-import { lstat, mkdir, symlink, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  rename,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { main } from "../src/cli.js";
 import { listLocalExternalImports } from "../src/external-findings-local.js";
@@ -292,24 +299,51 @@ test.skipIf(process.platform === "win32").each([
   },
 );
 
-test("collection keeps state outside the checkout containing the selected alias", async () => {
+test("collection retains the selected checkout and protects the checkout containing its alias", async () => {
   await using f = await setup();
   await using other = await localFindingsFixture();
   const alias = join(other.repository, "selected");
   const state = join(other.repository, "state");
   await symlink(f.repository, alias, "junction");
   const args = ["github", "example/project", "--repository", alias, "--yes"];
-  const collector = { importGitHubAlerts: async () => [importedAlert()] };
-  expect((await f.collect(args, collector)).counts.created).toBe(1);
   await f.collect(
     args,
     {
-      ...collector,
+      importGitHubAlerts: async () => [importedAlert()],
       environment: { ...f.environment, CODEX_SECURITY_STATE_DIR: state },
     },
     2,
   );
   await expect(lstat(state)).rejects.toMatchObject({ code: "ENOENT" });
+  const stored = await f.collect(args, {
+    importGitHubAlerts: async () => {
+      await unlink(alias);
+      await symlink(other.repository, alias, "junction");
+      return [importedAlert()];
+    },
+  });
+  expect(stored).toMatchObject({
+    repository: f.repository,
+    counts: { created: 1 },
+  });
+});
+
+test("collection refuses to store findings in a replacement checkout", async () => {
+  await using f = await setup();
+  await using other = await localFindingsFixture();
+  const result = await f.collect(
+    ["github", "example/project", "--yes"],
+    {
+      importGitHubAlerts: async () => {
+        await rename(f.repository, join(f.root, "old"));
+        await rename(other.repository, f.repository);
+        return [importedAlert()];
+      },
+    },
+    2,
+  );
+  expect(result.error).toContain("Repository path changed");
+  expect(await f.imports()).toHaveLength(0);
 });
 
 test.skipIf(process.platform !== "linux")(

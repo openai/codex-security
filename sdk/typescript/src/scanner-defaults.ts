@@ -5,6 +5,7 @@ import { CodexSecurityError } from "./errors.js";
 import {
   boundGitWorktree,
   configuredFetchRemotes,
+  resolveLocalImportCheckout,
   sonarRepositoryForRemote,
 } from "./external-findings-local.js";
 import {
@@ -13,7 +14,6 @@ import {
 } from "./external-findings-read.js";
 import type { ExternalFinding } from "./external-findings.js";
 import { repositoryUrlKey } from "./external-import-contract.js";
-import { commandGitProtectionRoots } from "./local-git-metadata.js";
 import { readTrustedStateFile, writeAtomicJson } from "./publication-state.js";
 import { asRecord, isRecord } from "./record.js";
 import {
@@ -57,12 +57,8 @@ async function checkoutScope(
   environment: NodeJS.ProcessEnv,
   signal?: AbortSignal,
 ) {
-  signal?.throwIfAborted();
-  const directory = await realpath(checkout);
-  const protectedRoot = [
-    directory,
-    ...(await commandGitProtectionRoots(directory, environment, signal)),
-  ];
+  const { repository: directory, protectedRoot } =
+    await resolveLocalImportCheckout(checkout, { environment, signal });
   const root = await boundGitWorktree(
     directory,
     protectedRoot,
