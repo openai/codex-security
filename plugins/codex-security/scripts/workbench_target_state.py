@@ -863,6 +863,10 @@ def require_scan_checkout_owner(connection: sqlite3.Connection, scan: sqlite3.Ro
         raise SystemExit("The saved scan no longer matches the selected repository checkout.")
 
 
+SCAN_VOLUME_MATCH = """(scans.target_volume_uuid = ?
+    OR (scans.target_volume_uuid IS NULL AND scans.target_device IN (?, ?)))"""
+
+
 def scan_volume_keys(
     connection: sqlite3.Connection, target: Path, device: int | str
 ) -> tuple[str | None, int | str | None, int | str | None]:
