@@ -583,7 +583,7 @@ function data(html: string, id: string) {
 test("standalone HTML embeds assets in order and substitutes inputs exactly once", () => {
   const { model, effect, evidence } = fixture();
   const tokens =
-    "__MODEL_JSON__ __ASSESSMENT_JSON__ __EXPLORER_JS__ __EXPLORER_CSS__";
+    "{{model.json}} {{assessment.json}} {{explorer.js}} {{explorer.css}}";
   const assessment =
     "\ufeff" +
     tokens +

@@ -21,18 +21,14 @@ function embed(json: string): string {
 
 function render(assets: string, model: string, assessment: string): string {
   const asset = (name: string) => decodeUtf8(readFile(join(assets, name)));
-  const replacements: Record<string, string> = {
-    __MODEL_JSON__: embed(model),
-    __ASSESSMENT_JSON__: embed(JSON.stringify(assessment)),
-    __CONTROL_EFFECTS_JS__: asset("control-effects.js"),
-    __ROUTE_PATHS_JS__: asset("route-paths.js"),
-    __SOURCE_ROLES_JS__: asset("source-roles.js"),
-    __EXPLORER_CSS__: asset("explorer.css"),
-    __SVG_LAYOUT_JS__: asset("svg-layout.js"),
-    __EXPLORER_JS__: asset("explorer.js"),
-  };
-  const tokens = new RegExp(Object.keys(replacements).join("|"), "g");
-  return asset("explorer.html").replace(tokens, (token) => replacements[token]);
+  const inputs = new Map([
+    ["model.json", embed(model)],
+    ["assessment.json", embed(JSON.stringify(assessment))],
+  ]);
+  return asset("explorer.html").replace(
+    /\{\{([a-z0-9-]+\.[a-z]+)\}\}/g,
+    (_, filename) => inputs.get(filename) ?? asset(filename),
+  );
 }
 
 function build(assets: string, inputs: [string, string], output: string) {

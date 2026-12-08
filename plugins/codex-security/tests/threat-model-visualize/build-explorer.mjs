@@ -6,13 +6,11 @@ import {fileURLToPath} from 'node:url';
 
 const bundled = fileURLToPath(new URL('../../../../sdk/typescript/_bundled_plugin/', import.meta.url));
 
-export const rendererFiles = [
-  'control-effects.js',
-  'route-paths.js',
-  'source-roles.js',
-  'svg-layout.js',
-  'explorer.js',
-];
+const template = new URL('../../skills/threat-model-visualize/assets/explorer.html', import.meta.url);
+export const rendererFiles = Array.from(
+  readFileSync(template, 'utf8').matchAll(/\{\{([a-z0-9-]+\.js)\}\}/g),
+  ([, filename]) => filename,
+);
 
 export function scopeFixture(assessment = 'Source evidence') {
   const nodes = ['a','b','c'].map((id,i) => ({id, title:id, x:i*200, y:20, w:100, h:60}));
