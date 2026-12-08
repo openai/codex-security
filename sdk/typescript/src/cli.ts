@@ -4283,6 +4283,23 @@ export async function main(
     const exampleRepository = local
       ? "."
       : "https://github.com/example/project";
+    const file = z.string().describe("Saved scanner report.");
+    const fileExample = {
+      args: { file: "selected-wiz.json" },
+      options: {
+        repository: exampleRepository,
+        provider: "wiz" as const,
+        sourceKey: "tenant/vulnerability-finding",
+        dryRun: true,
+      },
+    };
+    const savedExample = {
+      options: {
+        importId: "IMPORT_ID",
+        repository: exampleRepository,
+        dryRun: true,
+      },
+    };
     findingFeedback.command(verb, {
       description: local
         ? "Save scanner evidence locally without contacting Cloud."
@@ -4296,44 +4313,14 @@ export async function main(
             },
             { suffix: "--import-id ID --repository REPO [options]" },
           ],
-      examples: [
-        {
-          args: { file: "selected-wiz.json" },
-          options: {
-            repository: exampleRepository,
-            provider: "wiz",
-            sourceKey: "tenant/vulnerability-finding",
-            dryRun: true,
-          },
-        },
-        ...(!local
-          ? [
-              {
-                options: {
-                  importId: "IMPORT_ID",
-                  repository: exampleRepository,
-                  dryRun: true,
-                },
-              },
-            ]
-          : []),
-      ],
+      examples: local ? [fileExample] : [fileExample, savedExample],
       hint:
         (local
           ? "Preview with --dry-run. Save the import ID to upload the same versions later with findings upload --import-id ID."
           : "Use a file or pass --import-id from the original checkout. Preview the account, repository, visibility and exclusions with --dry-run before confirming.") +
         " Reuse --source-key for the same scanner source. Gzip files are supported. See https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md.",
       destructive: true,
-      args: z.object({
-        file: z
-          .string()
-          .optional()
-          .describe(
-            local
-              ? "Saved scanner report."
-              : "Saved scanner report. Omit when using --import-id.",
-          ),
-      }),
+      args: z.object({ file: local ? file : file.optional() }),
       options: z
         .object({
           repository: local
