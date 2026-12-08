@@ -603,13 +603,11 @@ export class DeepScanCoordinator {
     }
     this.scheduleHeartbeat();
     if (this.terminal || this.ownershipCheck) return;
-    const ownershipCheck = this.stopAfterOwnershipChange(threadId);
-    this.ownershipCheck = ownershipCheck;
+    this.ownershipCheck = this.stopAfterOwnershipChange(threadId);
     try {
-      await ownershipCheck;
+      await this.ownershipCheck;
     } finally {
-      if (this.ownershipCheck === ownershipCheck)
-        this.ownershipCheck = undefined;
+      this.ownershipCheck = undefined;
     }
   }
 

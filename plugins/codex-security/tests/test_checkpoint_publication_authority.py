@@ -1469,7 +1469,7 @@ def test_skipped_canonical_checkpoint_keeps_valid_model_and_findings(
         with monkeypatch.context() as patch:
             patch.setattr(saved, "_write_prepared_scan_finalization", interrupt_publication)
             scan.fail()
-        published = scan.preserve()
+        scan.preserve()
         os.utime(head, ns=(300, 300))
         published = scan.recover()
     assert len(json.loads((scan.scan_dir / "findings.json").read_text())["findings"]) == 1

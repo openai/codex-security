@@ -37,10 +37,10 @@ from legacy_findings import (
     evidence_reference_fields,
     legacy_strings,
 )
+from posix_scan_local_files import ManagedFd, stage_write
 from posix_scan_local_files import (
     descriptor_relative_writes_available as _descriptor_relative_writes_available,
 )
-from posix_scan_local_files import managed_fd, stage_write
 from review_state import checkpoint_review_state, review_state, review_summary
 
 SCHEMA_VERSION = "1.0"
@@ -911,7 +911,7 @@ def stage_scan_local_bytes(
             ) as publish:
                 yield publish
         return
-    with managed_fd(_open_verified_scan_directory(scan_dir, expected_root_identity)) as root_fd:
+    with ManagedFd(_open_verified_scan_directory(scan_dir, expected_root_identity)) as root_fd:
         parts = PurePosixPath(relative_path).parts
         try:
             parent_fd = _open_scan_local_directory(
@@ -922,16 +922,16 @@ def stage_scan_local_bytes(
                 f"{relative_path}: expected a path inside the scan directory", exc
             ) from exc
 
-        with managed_fd(parent_fd):
+        with ManagedFd(parent_fd):
 
             def check_parent(directory: Path) -> None:
                 # Admission can follow an archive while the staged parent stays open.
                 root = os.fstat(root_fd)
                 with (
-                    managed_fd(
+                    ManagedFd(
                         _open_verified_scan_directory(directory, (root.st_dev, root.st_ino))
                     ) as current,
-                    managed_fd(
+                    ManagedFd(
                         _open_scan_local_directory(current, parts[:-1], create=False)
                     ) as parent,
                 ):

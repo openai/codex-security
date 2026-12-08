@@ -23,13 +23,17 @@ def descriptor_relative_writes_available() -> bool:
     )
 
 
-@contextmanager
-def managed_fd(descriptor: int) -> Iterator[int]:
-    """Yield the descriptor and close it when the context exits, including on error."""
-    try:
-        yield descriptor
-    finally:
-        os.close(descriptor)
+class ManagedFd:
+    """Own an open file descriptor until the context exits."""
+
+    def __init__(self, descriptor: int) -> None:
+        self.descriptor = descriptor
+
+    def __enter__(self) -> int:
+        return self.descriptor
+
+    def __exit__(self, *_exc: object) -> None:
+        os.close(self.descriptor)
 
 
 @contextmanager
@@ -172,7 +176,7 @@ def stage_write(
             if exc.errno not in {errno.ENOENT, errno.EACCES, errno.EPERM}:
                 raise
         else:
-            with managed_fd(existing_fd):
+            with ManagedFd(existing_fd):
                 opened = os.fstat(existing_fd)
                 if not stat.S_ISREG(opened.st_mode):
                     raise contract_error(f"{relative_path}: expected a regular non-symlink file")
