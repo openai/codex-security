@@ -88,6 +88,7 @@ import {
   prepareScanArtifactRestorer,
   prepareScanRegistrationOutput,
   preserveCredentialHomeSettings,
+  importManagedAmbientAuth,
   environmentWithGit,
   requireOutputDirectoryOwnership,
   preparePolicyOutputDirectory,
@@ -972,7 +973,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   });
 
   test.each([undefined, "https://workspace.example.test"])(
-    "an imported login carries its own workspace policy route (%s)",
+    "a login imported into the managed home carries its own workspace policy route (%s)",
     async (url) => {
       const root = await temporaryDirectory();
       const home = join(root, "managed");
@@ -986,14 +987,14 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (url) await writeFile(source, `chatgpt_base_url = "${url}"`);
       const login = '{"token":"synthetic"}';
       await writeFile(join(root, "auth.json"), login);
-      expect(await importAmbientAuth(root, home)).toBe(true);
+      expect(await importManagedAmbientAuth(root, home)).toBe(true);
 
       // Once imported, the managed login owns its route even when ambient settings change.
       await writeFile(
         source,
         'chatgpt_base_url = "https://other.example.test"',
       );
-      expect(await importAmbientAuth(root, home)).toBe(true);
+      expect(await importManagedAmbientAuth(root, home)).toBe(true);
       expect(await readFile(join(home, "auth.json"), "utf8")).toBe(login);
       expect(Bun.TOML.parse(await readFile(target, "utf8"))).toEqual({
         model: "managed-model",
@@ -1009,6 +1010,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       const home = join(root, "isolated");
       const source = join(root, "auth.json");
       const target = join(home, "auth.json");
+      await writeFile(
+        join(root, "config.toml"),
+        'chatgpt_base_url = "https://workspace.example.test"',
+      );
       if (process.platform !== "win32")
         await symlink(join(root, "linked.json"), source);
       const login = '{"token":"winner"}';

@@ -294,7 +294,7 @@ import {
   logoutCredentialHome,
   executablePathForSpawn,
   expandHome,
-  importAmbientAuth,
+  importManagedAmbientAuth,
   prepareCodexSecurityCredentialHome,
   preserveCredentialHomeSettings,
   pluginExecutionEnvironment,
@@ -6098,7 +6098,7 @@ export async function initialCredentialsAvailable(
   environment: ProcessEnvironment,
   ambientHome: string,
   isolatedHome: string,
-  importer: typeof importAmbientAuth = importAmbientAuth,
+  importer = importManagedAmbientAuth,
 ): Promise<boolean> {
   if (environmentApiKey(environment) !== null) return false;
   if (!(await codexSecurityCredentialAllowsAmbientImport(isolatedHome))) {

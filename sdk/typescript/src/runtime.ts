@@ -1840,10 +1840,25 @@ async function importWorkspaceRoute(source: string, destination: string) {
   await writeCodexConfig(join(destination, "config.toml"), managed);
 }
 
-/** Under the credential-home lock, set the source workspace route before publishing its login. */
-export async function importAmbientAuth(
+export function importAmbientAuth(
   ambientHome: string,
   isolatedHome: string,
+): Promise<boolean> {
+  return copyAmbientAuth(ambientHome, isolatedHome);
+}
+
+/** @internal Call under the credential-home lock to publish the route and login together. */
+export function importManagedAmbientAuth(
+  ambientHome: string,
+  managedHome: string,
+): Promise<boolean> {
+  return copyAmbientAuth(ambientHome, managedHome, importWorkspaceRoute);
+}
+
+async function copyAmbientAuth(
+  ambientHome: string,
+  isolatedHome: string,
+  beforePublish?: typeof importWorkspaceRoute,
 ): Promise<boolean> {
   const source = join(expandHome(ambientHome), "auth.json");
   let metadata;
@@ -1871,7 +1886,7 @@ export async function importAmbientAuth(
   try {
     await copyFile(source, temporary, constants.COPYFILE_EXCL);
     await chmod(temporary, 0o600);
-    await importWorkspaceRoute(dirname(source), isolatedHome);
+    await beforePublish?.(dirname(source), isolatedHome);
     try {
       try {
         await link(temporary, destination);
