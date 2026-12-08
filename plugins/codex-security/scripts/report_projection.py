@@ -824,6 +824,7 @@ def build_report_markdown(
     include_paths = coverage.get("includePaths", scope.get("includePaths", []))
     exclude_paths = coverage.get("excludePaths", scope.get("excludePaths", []))
     limitations = _strings(scope.get("limitations"))
+    explicit_exclusions = coverage.get("explicitExclusions", [])
     lines = [
         f"# Security Review: {_text(target['displayName'], 'Unknown target')}",
         "",
@@ -839,11 +840,13 @@ def build_report_markdown(
         f"- Included paths: {_path_list(include_paths)}",
         f"- Excluded paths: {_path_list(exclude_paths)}",
     ]
-    if artifacts := _strings(scope.get("artifactsReviewed")):
-        lines.append("- Artifacts reviewed: " + ", ".join(artifacts))
-    if context := _text(scope.get("context"), ""):
-        lines.append(f"- Scan context: {context}")
-    for exclusion in coverage.get("explicitExclusions", []):
+    artifacts_reviewed = _strings(scope.get("artifactsReviewed"))
+    if artifacts_reviewed:
+        lines.extend(["- Artifacts reviewed: " + ", ".join(artifacts_reviewed)])
+    context = _text(scope.get("context"), "")
+    if context:
+        lines.extend([f"- Scan context: {context}"])
+    for exclusion in explicit_exclusions:
         if isinstance(exclusion, dict):
             pattern = exclusion.get("pattern")
             label = _path_text(pattern) if isinstance(pattern, str) and pattern else "unspecified"
