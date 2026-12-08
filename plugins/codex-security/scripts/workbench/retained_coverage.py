@@ -33,7 +33,6 @@ from workbench.retained_records import (
     _finding_identity,
     _finding_key,
     _identity_candidate,
-    _preserve_identity,
     _recover_preserved_worker_coverage,
     _recover_preserved_worker_source,
     _retained_findings,
@@ -3030,28 +3029,11 @@ def merge_saved_results(
     ]
     instances = _ensure_finding_identities(identity_order)
 
-    identities: dict[bytes, dict[str, list[tuple[dict[str, Any] | None, str | None]]]] = {}
-    for position, finding in enumerate(findings):
-        if not valid_finding(finding):
-            continue
-        identity = finding.get("identity")
-        if not isinstance(identity, dict):
-            continue
-        key = _semantic_identity_key(finding)
-        variant = _finding_key(finding)
-        group = retained_groups.get(position)
-        variants = identities.setdefault(key, {})
-        previous = next(
-            (entry for entry in variants.get(variant, ()) if not distinct_reports(group, entry[0])),
-            None,
-        )
-        if previous is not None and previous[1] is not None:
-            if identity.get("instance") != previous[1]:
-                _preserve_identity(finding)
-                identity["instance"] = previous[1]
-        elif previous is None and variants:
-            instances.assign_suffix(finding, key)
-        variants.setdefault(variant, []).append((group, identity.get("instance")))
+    instances.resolve_revisions(
+        (finding, retained_groups.get(position))
+        for position, finding in enumerate(findings)
+        if valid_finding(finding)
+    )
     coverage.pop("completeness", None)
     if stopped:
         if not isinstance(coverage.get("deferred"), list):

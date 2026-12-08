@@ -137,10 +137,8 @@ def _preserve_identity(finding: dict[str, Any]) -> None:
 class _FindingInstances:
     """Allocate sibling instances while reserving every identity already in the batch."""
 
-    def __init__(self, findings: list[Any]):
-        self.reserved = {
-            _semantic_identity_key(finding) for finding in findings if isinstance(finding, dict)
-        }
+    def __init__(self, reserved: set[bytes]):
+        self.reserved = reserved
         self.next_suffix: dict[tuple[bytes, str], int] = {}
 
     def assign_suffix(self, finding: dict[str, Any], key: bytes, *, preserve: bool = True) -> bytes:
@@ -158,6 +156,31 @@ class _FindingInstances:
                 self.next_suffix[base] = suffix + 1
                 return assigned
             suffix += 1
+
+    def resolve_revisions(self, revisions: Iterator[tuple[dict, dict | None]]) -> None:
+        """Reuse a report's instance for its revisions, allocating siblings for independent reports."""
+        identities: dict[bytes, dict[str, list[tuple[dict[str, Any] | None, str | None]]]] = {}
+        for finding, group in revisions:
+            identity = finding.get("identity")
+            if not isinstance(identity, dict):
+                continue
+            key = _semantic_identity_key(finding)
+            variant = _finding_key(finding)
+            variants = identities.setdefault(key, {})
+            previous = next(
+                (
+                    entry
+                    for entry in variants.get(variant, ())
+                    if not distinct_reports(group, entry[0])
+                ),
+                None,
+            )
+            if previous is None and variants:
+                self.assign_suffix(finding, key)
+            elif previous is not None and identity.get("instance") != previous[1]:
+                _preserve_identity(finding)
+                identity["instance"] = previous[1]
+            variants.setdefault(variant, []).append((group, identity.get("instance")))
 
 
 def _ensure_finding_identities(findings: list[Any], *, deep: bool = False) -> _FindingInstances:
@@ -180,7 +203,7 @@ def _ensure_finding_identities(findings: list[Any], *, deep: bool = False) -> _F
         _digest([findings[index].get("ruleId"), anchor]) for index, anchor in anchors.items()
     )
 
-    generated = []
+    generated = {}
     for index, anchor in anchors.items():
         finding = findings[index]
         if "identity" in finding:
@@ -201,14 +224,15 @@ def _ensure_finding_identities(findings: list[Any], *, deep: bool = False) -> _F
                 sibling or str(finding.get("title") or "finding"), f"finding-{index + 1}"
             )
         finding["identity"] = identity
-        generated.append(finding)
+        generated[id(finding)] = finding
 
-    instances = _FindingInstances(findings)
+    instances = _FindingInstances(
+        authored | {_semantic_identity_key(f) for f in generated.values()}
+    )
     used = set()
-    generated_ids = {id(finding) for finding in generated}
-    for finding in findings if deep else generated:
+    for finding in findings if deep else generated.values():
         key = _semantic_identity_key(finding)
-        original = id(finding) not in generated_ids
+        original = id(finding) not in generated
         if key in used or (not original and key in authored):
             key = instances.assign_suffix(finding, key, preserve=original)
         used.add(key)
