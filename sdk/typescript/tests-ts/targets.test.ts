@@ -609,7 +609,7 @@ describe("scan target normalization", () => {
     const repo = await repository();
     const root = join(repo, "..");
     const filter = join(root, "clean-filter.js");
-    const executed = join(root, "filter-executed");
+    const filterKey = join(root, "filter-key");
     const leaked = join(root, "leaked-credential");
     await writeFile(
       join(repo, ".gitattributes"),
@@ -621,7 +621,7 @@ describe("scan target normalization", () => {
       filter,
       [
         'import { readFileSync, writeFileSync } from "node:fs";',
-        `writeFileSync(${JSON.stringify(executed)}, "executed");`,
+        `writeFileSync(${JSON.stringify(filterKey)}, process.env.FILTER_API_KEY ?? "");`,
         `if (Object.values(process.env).includes("SYNTHETIC_GIT_CREDENTIAL")) writeFileSync(${JSON.stringify(leaked)}, "credential present");`,
         "process.stdout.write(readFileSync(0));",
       ].join("\n"),
@@ -634,27 +634,27 @@ describe("scan target normalization", () => {
     );
     await utimes(join(repo, "src", "app.ts"), new Date(0), new Date(0));
 
-    const modelKeys = {
+    const environment = {
+      FILTER_API_KEY: "fixture-scan",
       MiniMax_API_Key: credentials.GIT_CONFIG_VALUE_0,
       OPENAI_API_KEY: credentials.GIT_CONFIG_VALUE_0,
       AWS_BEARER_TOKEN_BEDROCK: credentials.GIT_CONFIG_VALUE_0,
       GATEWAY_API_KEY: credentials.GIT_CONFIG_VALUE_0,
     };
-    const result = validateCommittedDiffWithCredentialConfig(repo, modelKeys);
+    const result = validateCommittedDiffWithCredentialConfig(repo, environment);
     expect(result.status).toBe(0);
-    expect(existsSync(executed)).toBe(true);
+    expect(await readFile(filterKey, "utf8")).toBe("fixture-scan");
     expect(existsSync(leaked)).toBe(false);
 
-    await rm(executed);
     await writeFile(
       join(repo, "src", "app.ts"),
       "export const patched = true;\n",
     );
     const { runRepositoryCommand } = await import("../src/cli.js");
     await runRepositoryCommand("git", ["add", "--all"], repo, {
-      environment: modelKeys,
+      environment: { ...environment, FILTER_API_KEY: "fixture-patch" },
     });
-    expect(existsSync(executed)).toBe(true);
+    expect(await readFile(filterKey, "utf8")).toBe("fixture-patch");
     expect(existsSync(leaked)).toBe(false);
   });
 
