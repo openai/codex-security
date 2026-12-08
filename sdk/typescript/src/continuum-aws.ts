@@ -6,6 +6,7 @@ import { CodexSecurityError } from "./errors.js";
 import { commandGitProtectionRoots } from "./local-git-metadata.js";
 import {
   isWithin,
+  protectedExecutableRoots,
   resolveTrustedExecutable,
   trustedHostPathResolver,
 } from "./trusted-executable.js";
@@ -151,6 +152,7 @@ export async function prepareContinuumAws(
     );
   const roots = [
     ...new Set([
+      ...protectedExecutableRoots(),
       resolve(source),
       source === cwd ? caller : await realpath(source),
       ...(await commandGitProtectionRoots(source, environment, signal, {
