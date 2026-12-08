@@ -295,3 +295,21 @@ def test_invalid_source_is_rejected_before_creating_state(
     with pytest.raises(SystemExit, match=error):
         issues(scan_dir, "record", **payload)
     assert not state.exists()
+
+
+@pytest.mark.native_windows
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows SQLite")
+def test_inspects_receipt_in_long_windows_state_directory(tmp_path, source, issues) -> None:
+    scan_dir, validated = source
+    recorded = issues(scan_dir, "record", receipts=[receipt_for(validated)])
+    seed = tmp_path / "state" / "workbench.sqlite3"
+    # Exceed the default Win32 SQLite VFS's 1,040-byte filename limit.
+    components = ["界" * 70] * 5
+    directory = tmp_path.joinpath("state #%", *components)
+    path = Path(load_script("windows_scan_local_files")._extended_path(directory / seed.name))
+    path.parent.mkdir(parents=True)
+    shutil.copyfile(seed, path)
+    request = {"action": "inspect", "scanDirectory": str(scan_dir), "destination": LINEAR}
+    for state in (directory, path.parent):
+        assert run_workbench(state, "finding-issues", input_text=json.dumps(request)) == recorded
+    assert path.read_bytes() == seed.read_bytes()
