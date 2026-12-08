@@ -5011,37 +5011,11 @@ export async function main(
       Options extends z.ZodObject,
       Output extends z.ZodType,
     >(
-      name:
-        | "github"
-        | "github-advisories"
-        | "snyk"
-        | "semgrep"
-        | "continuum"
-        | "sonar",
+      name: "github" | "github-advisories" | "snyk" | "semgrep" | "continuum",
       definition: Cli.FileCommand<Args, undefined, Options, Output>,
     ) {
       imports.command(name, definition);
       type CollectorOptions = Parameters<typeof definition.run>[0]["options"];
-      // Sonar already records a reviewed capture and saves the selected versions.
-      // Its dedicated Cloud option belongs only to the original command.
-      if (name === "sonar") {
-        const schema: z.ZodObject = definition.options!;
-        collect.command(name, {
-          ...definition,
-          hint: "Uses the active Sonar CLI login. Preview with --dry-run, then use the returned capture path to confirm that selection locally.",
-          options: schema.omit({ to: true }),
-          examples: definition.examples?.map((example) => ({ ...example })),
-          run: (context) =>
-            definition.run({
-              ...context,
-              options: {
-                ...context.options,
-                to: "local",
-              } as CollectorOptions & { to: "local" },
-            }),
-        });
-        return this;
-      }
       // Keep credentials, selectors, validation and pagination on the same path
       // as the raw collector. Output filtering applies only to the receipt.
       const options = definition.options!.safeExtend({
@@ -5576,8 +5550,11 @@ export async function main(
           ),
         );
       },
-    })
-    .command("sonar", {
+    });
+
+  // Sonar owns its reviewed capture and imports it directly.
+  function sonarCommand(mode: "collect" | "import") {
+    return Cli.command({
       usage: [
         { suffix: "[--sonar-project KEY] [options]" },
         { suffix: "CAPTURE [options]" },
@@ -5588,7 +5565,10 @@ export async function main(
         { options: { sonarProject: "PROJECT_KEY", dryRun: true } },
         { args: { capture: "../reports/sonar.json" } },
       ],
-      hint: "Uses the active sonar CLI login. --to cloud also publishes the locally imported selection to the connected Cloud repository. --dry-run saves a private evidence copy for live and saved inputs and prints its path for confirmation.",
+      hint:
+        mode === "collect"
+          ? "Uses the active Sonar CLI login. Preview with --dry-run, then use the returned capture path to confirm that selection locally."
+          : "Uses the active sonar CLI login. --to cloud also publishes the locally imported selection to the connected Cloud repository. --dry-run saves a private evidence copy for live and saved inputs and prints its path for confirmation.",
       destructive: true,
       args: z.object({
         capture: optionalArgument.describe(
@@ -5611,10 +5591,14 @@ export async function main(
         sourceRepositoryUrl: optionalValue("--source-repository-url").describe(
           "Verified repository URL when Sonar has no SCM binding.",
         ),
-        to: z
-          .enum(["local", "cloud"])
-          .default("local")
-          .describe("Store locally, or also publish to Codex Security Cloud."),
+        ...(mode === "import" && {
+          to: z
+            .enum(["local", "cloud"])
+            .default("local")
+            .describe(
+              "Store locally, or also publish to Codex Security Cloud.",
+            ),
+        }),
         dryRun: optInFlag(
           "Save a private evidence copy and preview the selected findings and destinations.",
         ),
@@ -5650,6 +5634,8 @@ export async function main(
                 exitCode,
               });
             }
+            const to =
+              mode === "import" && options.to === "cloud" ? "cloud" : "local";
             const prepared = await prepareSonarImport(
               {
                 cwd: dependencies.currentDirectory(),
@@ -5659,7 +5645,7 @@ export async function main(
                 pullRequest: options.sonarPullRequest,
                 issueKeys: options.sonarIssue,
                 sourceRepositoryUrl: options.sourceRepositoryUrl,
-                to: options.to,
+                to,
                 dryRun: options.dryRun,
                 yes: options.yes,
               },
@@ -5699,7 +5685,7 @@ export async function main(
                 `Cloud: ${cloud.findings.length} ready, ${cloud.excluded.length} excluded.`,
               );
             }
-            if (options.to === "cloud" && local.read === 0)
+            if (to === "cloud" && local.read === 0)
               note("No Sonar findings to publish to Cloud.");
             if (cloudError)
               note(`Cloud unavailable: ${diagnosticValue(cloudError)}`);
@@ -5797,6 +5783,9 @@ export async function main(
         });
       },
     });
+  }
+  imports.command("sonar", sonarCommand("import"));
+  collect.command("sonar", sonarCommand("collect"));
   const withLoginEnvironment = async (
     run: (
       environment: NodeJS.ProcessEnv & { CODEX_HOME: string },
