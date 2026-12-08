@@ -1727,7 +1727,7 @@ def test_failed_scan_preserves_own_lineage_after_rollout_cleanup(tmp_path):
     root = str(uuid.uuid4())
     scan.command("set-scan-thread", "--thread-id", root)
     at = scan.started_at
-    scan.write_rollout(root, [])
+    scan.write_rollout(root, []).unlink()
     scan.write_rollout("worker", [], parent=root, task_started_at=at)
     scan.write_rollout("verifier", [], parent="worker", task_started_at=at)
     scan.write_rollout("early", [], parent=root, task_started_at=at - timedelta(seconds=1))

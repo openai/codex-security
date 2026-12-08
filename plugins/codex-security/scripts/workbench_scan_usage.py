@@ -309,12 +309,19 @@ def collect_scan_usage(
     """
 
     owners, workers = _scan_threads(connection, scan)
-    parents = _thread_ids(thread_id, *owners)
-    roots = _thread_ids(*parents, *workers)
+    validators = _thread_ids(validation_thread_id)
+    if json.loads(scan["recipe_json"] or "{}").get("validationMode") == "custom":
+        # Custom validation creates independent threads alongside the coordinator.
+        validators.extend(
+            row[0]
+            for row in connection.execute(
+                "SELECT thread_id FROM scan_rollout_sessions WHERE scan_id = ? AND recorded = 1",
+                (scan["id"],),
+            )
+            if row[0] not in owners
+        )
+    parents = _thread_ids(thread_id, *owners, *validators)
     parent_ids = set(parents)
-    if validation_thread_id:
-        roots.append(validation_thread_id)
-        parent_ids.add(validation_thread_id)
     warnings: set[str] = set()
     worker_directories = _scan_worker_directories(connection, scan, warnings)
     started_at = _timestamp(scan["started_at"])
@@ -326,12 +333,13 @@ def collect_scan_usage(
     receipts, missing_receipts, receipt_scope = _worker_usage_receipts(
         scan, started_at, stopped_at, warnings
     )
+    dedicated = set(_execution_threads(scan, workers)).union(validators)
+    dedicated.update(
+        key.removeprefix("thread:") for key in receipt_scope if key.startswith("thread:")
+    )
+    roots = _thread_ids(*parents, *workers, *sorted(dedicated))
     if session_index is not None:
-        dedicated = set(_execution_threads(scan, workers))
-        dedicated.update(
-            key.removeprefix("thread:") for key in receipt_scope if key.startswith("thread:")
-        )
-        recorded = dedicated.union(roots)
+        recorded = set(roots)
         session_index.update(dict.fromkeys(recorded, (None, True)))
     state_database = _codex_state_database()
     sessions: list[RolloutSession] = []
@@ -374,6 +382,7 @@ def collect_scan_usage(
         if (
             session.parent_thread_id is not None
             and session.parent_thread_id not in accepted_parents
+            and session.parent_thread_id not in dedicated
         ):
             missing_thread_ids.add(session.thread_id)
             warnings.add("thread_lineage_incomplete")
@@ -816,16 +825,13 @@ def _discover_rollout_sessions(
                 "SELECT id, rollout_path FROM threads WHERE id = ?",
                 (root,),
             ).fetchone()
-            if row is None:
-                missing_thread_ids.add(root)
-                warnings.add("scan_root_unavailable")
-                continue
-            path = _rollout_path(row["rollout_path"])
+            path = _rollout_path(row["rollout_path"]) if row else None
             if path is None:
                 missing_thread_ids.add(root)
-                warnings.add("rollout_unavailable")
-                continue
-            if root not in roots:
+                warnings.add("rollout_unavailable" if row else "scan_root_unavailable")
+                if root not in roots:
+                    continue
+            elif root not in roots:
                 try:
                     with _rollout_lines(path) as source:
                         metadata = json.loads(next(source, b""))
@@ -846,9 +852,10 @@ def _discover_rollout_sessions(
                     )
                 ):
                     continue
-            if directory is not None:
-                unmatched.difference_update(directory_sources[directory])
-            sessions[root] = RolloutSession(root, None, path)
+            if path is not None:
+                if directory is not None:
+                    unmatched.difference_update(directory_sources[directory])
+                sessions[root] = RolloutSession(root, None, path)
             descendants = database.execute(
                 """
                 WITH RECURSIVE descendants(

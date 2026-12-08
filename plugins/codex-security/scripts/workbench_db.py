@@ -1773,6 +1773,16 @@ def register_cli_scan(
 
 
 def set_scan_thread(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
+    if args.validation_thread_id:
+        connection.execute("BEGIN IMMEDIATE")
+        with connection:
+            scan = require_scan(connection, args.scan_id)
+            if scan["continuation_thread_id"] != args.thread_id:
+                raise SystemExit("Validation requires the owning scan thread.")
+            scan_usage.save_scan_sessions(
+                connection, args.scan_id, {args.validation_thread_id: (None, True)}
+            )
+        return {"scanId": scan["id"], "threadId": args.thread_id}
     return handoff.set_scan_thread(connection, require_scan(connection, args.scan_id), args, now())
 
 

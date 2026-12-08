@@ -759,6 +759,7 @@ describe("custom validation", () => {
           ...(diff ? { target: DiffTarget.workingTree({}) } : {}),
           ...options,
         }),
+      saved: () => workbench(["get-scan", "--scan-id", scanId]),
       report: () => readFile(join(scanDir, "report.md"), "utf8"),
       receipt: () => json<CustomValidationResult>(join(scanDir, resultName)),
       finishCommands: () =>
@@ -999,6 +1000,13 @@ describe("custom validation", () => {
       responseEvents({ status: "incomplete", reason, validations: [] });
     await expect(f.run()).rejects.toThrow(reason);
     expect(f.finishCommands()).toEqual(["fail-scan"]);
+    expect((await f.saved())["scan"]).toMatchObject({
+      rolloutSessions: ["thread-1", "validation-thread"].map((threadId) => ({
+        threadId,
+        parentThreadId: null,
+        attribution: "recorded",
+      })),
+    });
     expect(await f.receipt()).toMatchObject({ status: "incomplete" });
     expect(await json(join(f.scanDir, "scan-manifest.json"))).toMatchObject({
       scan: { status: "failed" },
