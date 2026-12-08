@@ -74,12 +74,9 @@ async function currentThreatModelPath(
       status: scan.status,
     },
   });
-  const matches = await root.reader.matches(
-    name,
-    Buffer.from(markdown),
-    signal,
-  );
-  return matches ? join(root.path, name) : null;
+  return (await root.reader.matches(name, Buffer.from(markdown), signal))
+    ? join(root.path, name)
+    : null;
 }
 
 export async function loadSealedContract(
@@ -98,9 +95,11 @@ export async function loadSealedContract(
   scanDirectory: string;
   fileDigests: ReadonlyMap<string, string>;
 }> {
-  const operation = options.profile ?? "sdk";
   // Tracking and projections share the historical Python validation rules.
-  const profile = operation === "sdk" ? "sdk" : "tracking";
+  const profile =
+    options.profile === "threat-model"
+      ? "tracking"
+      : (options.profile ?? "sdk");
   const validators = await loadContractValidators(
     options.pluginRoot ??
       dirname(
@@ -245,19 +244,16 @@ export async function loadSealedContract(
       fileDigests,
       options.signal,
     );
-    if (operation === "tracking")
+    if (options.profile === "tracking")
       await checkScanFile(scanRoot, "report.md", "report.md", options.signal);
+    const threatModelPath =
+      options.profile === "threat-model"
+        ? await currentThreatModelPath(scanRoot, manifest.scan, options.signal)
+        : null;
     await verifyScanRoot(scanRoot, options.signal);
     return {
       contract: { mode, manifest, findings, review },
-      threatModelPath:
-        operation === "threat-model"
-          ? await currentThreatModelPath(
-              scanRoot,
-              manifest.scan,
-              options.signal,
-            )
-          : null,
+      threatModelPath,
       scanDirectory: scanRoot.path,
       fileDigests,
     };
