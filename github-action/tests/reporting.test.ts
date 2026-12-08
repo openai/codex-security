@@ -63,7 +63,7 @@ test('oversized scope limitations leave room for diagnostics, findings and repor
   assert.ok(summary.includes('diagnostics: 1'));
   assert.ok(summary.includes('<pre>Synthetic failure</pre>'));
   assert.ok(summary.includes('<h3>HIGH: Finding</h3>'));
-  assert.ok(summary.includes('sarif-upload-ready'));
+  assert.match(summary, /action logs.*sarif-upload-ready/);
 });
 
 test('HTML and multiline Markdown stay literal in each report field', () => {

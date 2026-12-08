@@ -98207,7 +98207,7 @@ function resultSummary(result, inputs, target, artifactUrl, maxBytes = STEP_SUMM
   if (result.reportStatus === "partial" || result.paths.jsonPath && !result.paths.sarifPath)
     parts.push("SARIF report is unavailable; scan results and other reports are still available.");
   if (result.scanStatus !== "completed") parts.push("**Scan execution failed. Retained findings are shown below; absence of findings is inconclusive.**");
-  const footer = "Check the action outputs for available reports. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.";
+  const footer = "Check the action outputs for available reports and the action logs for diagnostics. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.";
   const notes = result.scopeLimitations ?? [];
   const omitted = { metadata: parts.length, diagnostics: result.errors.length, findings: result.findings.length, "scope limitations": notes.length };
   const blocks2 = [];
