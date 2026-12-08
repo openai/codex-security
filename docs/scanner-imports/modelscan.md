@@ -27,3 +27,7 @@ such as repeated Keras Lambda layers share one finding with the native issue
 and its `occurrences` in `evidence.source_data`. Conflicting issues with the
 same identity are excluded. The preview retains the original `issue_count`
 and scanner `errors` in `report`.
+
+Existing custom parsers can keep the `modelscan` provider and their own IDs
+with `prepareNormalizedLocalImport`. Evidence marked `modelscan-json/v1`
+requires the native file reader so it can verify the checkout.

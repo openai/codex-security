@@ -58,6 +58,10 @@ export const LOCAL_ONLY_PROVIDERS = {
 } as const;
 type LocalOnlyProvider = keyof typeof LOCAL_ONLY_PROVIDERS;
 
+export function isLocalOnlyProvider(name: string): name is LocalOnlyProvider {
+  return Object.hasOwn(LOCAL_ONLY_PROVIDERS, name);
+}
+
 export const localReportProviders: ReadonlyMap<unknown, LocalOnlyProvider> =
   new Map([
     [tenableReportFormat, "tenable"],
@@ -102,9 +106,9 @@ export function requireCloudReader(
 ): asserts options is ExternalFindingsReaderOptions & {
   provider: CloudFindingsReader;
 } {
-  if (Object.hasOwn(LOCAL_ONLY_PROVIDERS, options.provider))
+  if (isLocalOnlyProvider(options.provider))
     throw new CodexSecurityError(
-      `${LOCAL_ONLY_PROVIDERS[options.provider as LocalOnlyProvider]} findings require a local import (--to local).`,
+      `${LOCAL_ONLY_PROVIDERS[options.provider]} findings require a local import (--to local).`,
     );
 }
 

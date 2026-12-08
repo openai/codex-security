@@ -30,9 +30,13 @@ test("checkout, directory and file imports update one finding for repeated layer
   await fixture.writeJson({ ...example, issues: [rooted, rooted], errors });
   const preview = await localOnlyPreview(fixture, source);
   expect(preview.report).toMatchObject({ issue_count: 2, errors });
-  await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
-    "native JSON report",
-  );
+  for (const input of [
+    { ...preview, report: undefined },
+    { ...preview, read: 0, findings: [] },
+  ])
+    await expect(fixture.prepareNormalized(input)).rejects.toThrow(
+      "native JSON report",
+    );
   const stored = await createAndReplayFinding(fixture);
   expect(stored.evidence).toMatchObject({
     title: issue.description,
