@@ -8,7 +8,14 @@ import {
 
 const primary = "sample://capture/first";
 const next = "sample://capture/second";
-const link = (uri: string) => ({ type: "resource_link", name: "sample", uri });
+const json = "application/json";
+const plain = "text/plain";
+const link = (uri: string, mimeType?: string) => ({
+  type: "resource_link",
+  name: "sample",
+  uri,
+  mimeType,
+});
 const lookup = { content: [link(primary)] };
 const digest = (data: string | Buffer) => hash("sha256", data);
 
@@ -352,13 +359,9 @@ test("repeated delivery shares a read only within the same thread and call", asy
 
 test("a late graph pin withholds invalid snapshots and their descendants until a valid retry", async () => {
   const { follow, records, diagnostics } = capture();
-  const jsonLink = (uri: string) => ({
-    ...link(uri),
-    mimeType: "application/json",
-  });
   const child = "sample://capture/child";
   const first = receipt({
-    content: [jsonLink(primary), jsonLink(next)],
+    content: [link(primary, json), link(next, json)],
   });
   const reads: string[] = [];
   const load = (snapshot: string, pin = snapshot) =>
@@ -402,8 +405,28 @@ function expectChain(
   ]);
 }
 
-const json = "application/json";
-const plain = "text/plain";
+const leaf = "sample://capture/leaf";
+function page(
+  mimeType: string | undefined,
+  target: ReturnType<typeof link>,
+  metadata = {},
+) {
+  return { mimeType, text: JSON.stringify({ ...metadata, content: [target] }) };
+}
+
+async function capturePages(
+  content: ReturnType<typeof link>[],
+  pages: Record<string, { text: string }[]>,
+) {
+  const { follow, records, diagnostics } = capture();
+  const origin = receipt({ content });
+  const reads: string[] = [];
+  await follow(origin, async (_server, uri) => {
+    reads.push(uri);
+    return { contents: pages[uri]!.map((part) => ({ uri, ...part })) };
+  });
+  return { origin, records, diagnostics, reads };
+}
 
 test.each([
   [json, plain, undefined, false],
@@ -413,34 +436,18 @@ test.each([
 ] as const)(
   "rebinds a shared page from %s to %s with part MIME %p",
   async (rejected, surviving, mimeType, publishesLeaf) => {
-    const { follow, records, diagnostics } = capture();
     const parent = "sample://capture/parent";
     const shared = "sample://capture/shared";
-    const leaf = "sample://capture/leaf";
-    const pages: Record<string, unknown> = {
-      [primary]: { content: [{ ...link(shared), mimeType: rejected }] },
-      [next]: { content: [link(parent)] },
-      [shared]: { content: [link(leaf)] },
-      [parent]: {
-        ...descriptor(primary),
-        content: [{ ...link(shared), mimeType: surviving }],
+    const { origin, records, diagnostics, reads } = await capturePages(
+      [link(primary), link(next)],
+      {
+        [primary]: [page(json, link(shared, rejected))],
+        [next]: [page(json, link(parent))],
+        [shared]: [page(mimeType, link(leaf))],
+        [parent]: [page(json, link(shared, surviving), descriptor(primary))],
+        [leaf]: [page(json, link(shared))],
       },
-      [leaf]: { content: [link(shared)] },
-    };
-    const reads: string[] = [];
-    const origin = receipt({ content: [link(primary), link(next)] });
-    await follow(origin, async (_server, uri) => {
-      reads.push(uri);
-      return {
-        contents: [
-          {
-            uri,
-            text: JSON.stringify(pages[uri]),
-            mimeType: uri === shared ? mimeType : json,
-          },
-        ],
-      };
-    });
+    );
     const expectedReads = [primary, next, shared, parent];
     if (mimeType !== plain) expectedReads.push(leaf);
     expect(reads).toEqual(expectedReads);
@@ -454,32 +461,17 @@ test.each([
 test.each([false, true])(
   "binds an untyped page's descendants through its JSON advertisement (cycle: %p)",
   async (cycle) => {
-    const { follow, records, diagnostics } = capture();
-    const leaf = "sample://capture/leaf";
     const sibling = "sample://capture/sibling";
-    const sharedLink = { ...link(primary), mimeType: plain };
-    const pageLink = { ...link(next), mimeType: json };
-    const origin = receipt({
-      content: cycle ? [sharedLink] : [sharedLink, pageLink],
-    });
-    const block = (uri: string, advertisement: unknown, mimeType?: string) => ({
-      uri,
-      mimeType,
-      text: JSON.stringify({ content: [advertisement] }),
-    });
-    const responses = {
+    const roots = [link(primary, plain)];
+    if (!cycle) roots.push(link(next, json));
+    const { origin, records, diagnostics, reads } = await capturePages(roots, {
       [primary]: [
-        block(primary, link(leaf)),
-        block(primary, cycle ? pageLink : link(sibling), json),
+        page(undefined, link(leaf)),
+        page(json, cycle ? link(next, json) : link(sibling)),
       ],
-      [next]: [block(next, { ...sharedLink, mimeType: json })],
-      [leaf]: [{ uri: leaf, text: "evidence" }],
-      [sibling]: [{ uri: sibling, text: "sibling" }],
-    } as Record<string, unknown[]>;
-    const reads: string[] = [];
-    await follow(origin, async (_server, uri) => {
-      reads.push(uri);
-      return { contents: responses[uri] };
+      [next]: [page(undefined, link(primary, json))],
+      [leaf]: [{ text: "evidence" }],
+      [sibling]: [{ text: "sibling" }],
     });
     expect(reads).toEqual(
       cycle ? [primary, next, leaf] : [primary, next, sibling, leaf],
