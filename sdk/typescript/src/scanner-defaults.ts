@@ -24,16 +24,14 @@ import {
 } from "./runtime.js";
 import { sarifRunRepositories, stableId, text } from "./scanner-import.js";
 import { validScannerRepositoryUrl } from "./scanner-repository-url.js";
-import {
-  normalizeSemgrepFindings,
-  readSemgrepReport,
-} from "./semgrep-findings.js";
+import { readSemgrepReport } from "./semgrep-findings.js";
 import {
   isSemgrepPlatformFormat,
-  semgrepPlatformReportScope,
+  semgrepPlatformSourceKey,
 } from "./semgrep-platform-findings.js";
 import { abortable, gitOutput, nullIfMissingFile } from "./targets.js";
 import { trivyRemoteKey, trivyRepositoryUrl } from "./trivy-findings.js";
+import { retainedTrivyReport } from "./trivy-import.js";
 
 interface Selection extends ExternalFindingsReaderOptions {
   /** Canonical path selected before the CLI reads the report snapshot. */
@@ -108,22 +106,8 @@ async function semgrepDefaults(
   const input = await readSemgrepReport(selection.file);
   let sourceRepositoryUrl = selection.sourceRepositoryUrl;
   if (!isRecord(input)) return { sourceRepositoryUrl };
-  if (isSemgrepPlatformFormat(input["format"])) {
-    const scope = semgrepPlatformReportScope(
-      normalizeSemgrepFindings(input, { sourceRepositoryUrl }, "local"),
-    );
-    return {
-      sourceRepositoryUrl,
-      inferred:
-        scope &&
-        stableId("semgrep-platform", [
-          scope.deployment,
-          scope.projectId,
-          scope.ref,
-          scope.product,
-        ]),
-    };
-  }
+  if (isSemgrepPlatformFormat(input["format"]))
+    return { sourceRepositoryUrl, inferred: semgrepPlatformSourceKey(input) };
   if (input["version"] !== "2.1.0" || !Array.isArray(input["runs"]))
     return { sourceRepositoryUrl };
 
@@ -219,8 +203,10 @@ async function reportKey(selection: Selection): Promise<string | undefined> {
       break;
     }
     case "trivy": {
-      const url = trivyRepositoryUrl(report);
-      const metadata = report?.["Metadata"];
+      const header =
+        report ?? (findings[0] && retainedTrivyReport(findings[0]));
+      const url = trivyRepositoryUrl(header);
+      const metadata = isRecord(header) && header["Metadata"];
       const branch = isRecord(metadata) && text(metadata["Branch"]);
       // The reader has already required a scan root or corroborating whole-repo metadata.
       if (url && branch)
