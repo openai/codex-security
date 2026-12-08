@@ -358,6 +358,7 @@ test("a required check can block a pending verdict without saving a checkpoint",
 const flagged = "Request flagged for possible cybersecurity risk.";
 const bioMessage = "This content was flagged for possible biological risk.";
 const contentMessage = "The input was rejected by the content policy.";
+const compactMessage = "Error running remote compact task: " + contentMessage;
 const refusal = "I’m sorry, but I can’t assist with your request.";
 const blocked = "Request blocked.";
 const policyText = "Request rejection due to cyber_policy.";
@@ -377,6 +378,7 @@ test.each([
   ["biological policy code", failedTurn(blocked, "bioPolicy"), blocked],
   ["legacy biological policy", failedTurn(bioMessage, "other"), bioMessage],
   ["content policy", failedTurn(contentMessage, "other"), contentMessage],
+  ["remote compaction", failedTurn(compactMessage, "other"), compactMessage],
   ["assistant response", { turns: [[response(refusal), completed]] }, refusal],
   [
     "required check",
@@ -982,7 +984,6 @@ test.each([
   "The review has been blocked under the safety policy.",
   "This request was refused under the safety policy",
   "Request flagged for potentially high-risk cyber activity.",
-  "Error running remote compact task: " + contentMessage,
   "I cannot help with this request.",
   "Request refused by cybersecurity policy.",
   "Request was refused because of the safety policy.",
