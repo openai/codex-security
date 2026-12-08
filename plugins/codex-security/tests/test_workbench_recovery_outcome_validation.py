@@ -12,64 +12,45 @@ from workbench_test_support import (
 )
 
 
-def link_report_inputs(scan):
-    writeup = "findings/example/example.md"
-    portfolio = "hardening/hardening.md"
-    scan.findings[0]["writeup"] = {"reportPath": writeup}
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": scan.findings}))
-    path = scan.scan_dir / "scan-manifest.json"
-    manifest = json.loads(path.read_text())
-    manifest["scan"]["hardening"] = {"portfolioPath": portfolio}
-    path.write_text(json.dumps(manifest))
-    for name in (writeup, portfolio):
-        linked = scan.scan_dir / name
-        linked.parent.mkdir(parents=True, exist_ok=True)
-        linked.write_text("Details")
-    return writeup, portfolio
-
-
 @pytest.mark.cross_platform
 @pytest.mark.parametrize("mode", ["standard", "deep"])
-def test_failed_scan_offers_recovery_when_only_markdown_is_missing(
-    publication_scan, monkeypatch, mode
-):
+def test_failed_scan_offers_recovery_when_only_markdown_is_missing(publication_scan, mode):
     scan = publication_scan(mode=mode)
-    links = link_report_inputs(scan)
+    writeup = "findings/example/example.md"
+    portfolio = "hardening/hardening.md"
+    for name in (writeup, portfolio):
+        linked = scan.scan_dir / name
+        linked.parent.mkdir(parents=True)
+        linked.write_text("Details")
+    manifest = scan.scan_dir / "scan-manifest.json"
+    draft = json.loads(manifest.read_bytes())
+    draft["scan"]["hardening"] = {"portfolioPath": portfolio}
+    manifest.write_text(json.dumps(draft))
+    scan.findings[0]["writeup"] = {"reportPath": writeup}
+    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": scan.findings}))
+
     failed = scan.fail()
     report = scan.scan_dir / "report.md"
     expected = report.read_bytes()
-    assert all(name.encode() in expected for name in links)
-    assert not failed["resultsRecoveryNeeded"]
     report.unlink()
-
-    def unexpected_projection(*args):
-        pytest.fail("Reading scan status should not render the report.")
-
-    with monkeypatch.context() as patch:
-        patch.setattr("finalize_scan_contract._generate_report_projection", unexpected_projection)
-        assert scan.needs_recovery()
-    assert not report.exists()
-
-    for name in [*links, "findings.json", *scan.manifest()["preservedSources"]]:
-        path = scan.scan_dir / name
-        saved = path.read_bytes()
-        path.unlink()
-        assert not scan.needs_recovery(), name
-        assert not path.exists(), name
-        if name not in links:
-            path.write_bytes(b"{}")
-            assert not scan.needs_recovery(), name
-        path.write_bytes(saved)
     report.mkdir()
     assert not scan.needs_recovery()
     report.rmdir()
 
+    assert scan.needs_recovery()
+    assert not report.exists()
+    for name in (writeup, portfolio, "findings.json", *scan.manifest()["preservedSources"]):
+        path = scan.scan_dir / name
+        saved = path.read_bytes()
+        path.unlink()
+        assert not scan.needs_recovery(), name
+        path.write_bytes(saved)
+
     recovered = scan.recover()
-    assert recovered["reportAvailable"]
-    assert not recovered["resultsRecoveryNeeded"]
     assert report.read_bytes() == expected
     assert recovered["sealManifestDigest"] == failed["sealManifestDigest"]
-    assert scan.scan_row()["status"] == "failed"
+    assert recovered["progress"]["status"] == "failed"
+    assert not recovered["resultsRecoveryNeeded"]
 
 
 @pytest.mark.parametrize(

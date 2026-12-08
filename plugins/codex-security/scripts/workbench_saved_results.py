@@ -222,7 +222,6 @@ def _saved_results_need_publication(db: Any, connection: Any, scan: Any) -> bool
                 _restore_checkpoint_head(checkpoint_heads, published_heads, published_sources, path)
         if current_sources != published_sources or checkpoint_heads != published_heads:
             return True
-        # Only a missing derived report can be regenerated from the seal.
         try:
             (scan_dir / db.ARTIFACTS["markdownReport"]).lstat()
         except FileNotFoundError:
@@ -275,22 +274,14 @@ def _recovery_source_digests(
         if not isinstance(manifest_scan, dict):
             raise ContractError("Saved scan manifest has no scan object")
         if scan["seal_manifest_digest"] is not None or manifest_is_sealed(manifest_scan):
-            if "preservedSources" in manifest_scan:
-                published_sources = _source_digests(
-                    manifest_scan["preservedSources"],
-                    "Published scan source digests are malformed.",
-                )
-                include_parent = not published_sources
-                if published_sources:
-                    if frozen_sources is not None and frozen_sources != published_sources:
-                        raise ContractError(
-                            "Stopped scan sources changed after terminal publication."
-                        )
-                    frozen_sources = published_sources
-                elif frozen_sources is None:
-                    frozen_sources = {}
-            else:
-                include_parent = True
+            published_sources = _source_digests(
+                manifest_scan.get("preservedSources", {}),
+                "Published scan source digests are malformed.",
+            )
+            include_parent = not published_sources
+            if published_sources and frozen_sources not in (None, published_sources):
+                raise ContractError("Stopped scan sources changed after terminal publication.")
+            frozen_sources = published_sources or frozen_sources
 
     workers = saved_deep_workers(connection, scan)
     previous_heads = checkpoint_heads
