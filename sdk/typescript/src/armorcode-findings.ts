@@ -75,8 +75,12 @@ export function normalizeArmorCodeFindings(
   return normalizeRecords(
     raw as ArmorCodeFinding[],
     (finding) => {
-      const url = text(finding["url"]);
-      const fallback = text(finding["findingUrl"]);
+      const scannerUrl = finding["url"];
+      const url = text(scannerUrl ?? finding["findingUrl"]);
+      const fallback =
+        typeof scannerUrl === "string" && !url
+          ? text(finding["findingUrl"])
+          : null;
       const locations = Array.isArray(finding["locations"])
         ? finding["locations"]
         : finding["location"]
@@ -157,7 +161,7 @@ export function normalizeArmorCodeFindings(
       return validateEnrichedExternalEvidence(
         evidence,
         target,
-        !url && fallback ? { url: fallback } : undefined,
+        fallback && URL.canParse(fallback) ? { url: fallback } : undefined,
       );
     },
     (finding) =>

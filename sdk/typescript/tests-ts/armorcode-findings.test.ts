@@ -108,17 +108,24 @@ test("the API envelope binds generic findings to the same checkout as native SAS
   );
 });
 
-test("use only valid fallback links when the scanner link is blank", () => {
+test("only an explicitly blank scanner URL makes the ArmorCode link optional", () => {
   const link = "https://armorcode.example/1";
-  const row = { title: "Example", url: " " };
   const rows = [
-    { ...row, id: 1, findingUrl: link },
-    { ...row, id: 2, findingUrl: "/relative" },
-    { ...row, id: 3, findingUrl: "https://user@example.org" },
-  ];
-  const { findings } = normalizeArmorCodeFindings(rows);
-  expect(findings.map((f) => f.evidence.url)).toEqual([link, null, null]);
-  expect(findings.map((f) => f.evidence.source_data)).toEqual(rows);
+    { url: "", findingUrl: link },
+    { url: " ", findingUrl: link },
+    { url: " ", findingUrl: "/relative" },
+    { url: " ", findingUrl: "https://user@example.org" },
+    { url: " ", findingUrl: "https://bad host/1" },
+    { url: 123, findingUrl: link },
+    { findingUrl: "/relative" },
+    { url: null, findingUrl: "https://user@example.org" },
+    { url: "/relative", findingUrl: link },
+  ].map((row, i) => ({ id: i + 1, title: "Example", ...row }));
+  const { findings, excluded } = normalizeArmorCodeFindings(rows);
+  const urls = findings.map((f) => f.evidence.url);
+  expect(urls).toEqual([link, link, null, null, null, null]);
+  expect(findings.map((f) => f.evidence.source_data)).toEqual(rows.slice(0, 6));
+  expect(excluded.map((e) => e.position)).toEqual([7, 8, 9]);
 });
 
 test("numeric and text aliases for the same ArmorCode ID exclude both rows", async () => {
