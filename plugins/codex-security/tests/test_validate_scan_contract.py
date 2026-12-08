@@ -1,17 +1,18 @@
+"""Exercise read-only validation of sealed bundles, including legacy evidence and unsealed inputs."""
+
 from __future__ import annotations
 
-import io
 import json
+import shutil
 import subprocess
 import sys
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from workbench_test_support import ScanFixtureTestCase, load_script
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
-EXAMPLE_SCAN = PLUGIN_ROOT / "examples" / "completed-scan"
+EXAMPLE_SCAN = PLUGIN_ROOT / "examples" / "legacy-completed-scan"
 
 
 VALIDATOR = load_script("validate_scan_contract")
@@ -21,37 +22,113 @@ class ValidateScanContractTest(ScanFixtureTestCase):
     validator = VALIDATOR
     example_scan = EXAMPLE_SCAN
 
-    def write_json(self, name: str, payload: object) -> None:
-        (self.scan_dir / name).write_text(json.dumps(payload, indent=2) + "\n")
+    def validate_cli(self, *options: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(PLUGIN_ROOT / "scripts" / "validate_scan_contract.py"),
+                "--scan-dir",
+                str(self.scan_dir),
+                *options,
+            ],
+            capture_output=True,
+            text=True,
+        )
 
-    def test_accepts_sealed_contract_without_mutating_it(self) -> None:
-        before = {
-            path.name: path.read_bytes() for path in self.scan_dir.iterdir() if path.is_file()
-        }
-        validated = VALIDATOR.validate_contract(self.scan_dir)
-        after = {path.name: path.read_bytes() for path in self.scan_dir.iterdir() if path.is_file()}
+    def assert_rejection(self, reason: str, location: str | None = None) -> None:
+        result = self.validate_cli("--json-errors")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        expected = {"status": "invalid", "reason": reason}
+        if location:
+            expected["location"] = location
+        self.assertEqual(json.loads(result.stdout), expected)
+        self.assertIn("scan contract validation failed:", result.stderr)
 
-        self.assertEqual(validated["manifest"]["scan"]["status"], "completed")
-        self.assertEqual(before, after)
+    def test_rejection_receipts_keep_the_existing_cli_streams_and_exit_codes(self) -> None:
+        default = self.validate_cli()
+        structured = self.validate_cli("--json-errors")
+        self.assertEqual(structured.returncode, 0, structured.stderr)
+        self.assertEqual((structured.stdout, structured.stderr), (default.stdout, default.stderr))
 
-    def test_accepts_legacy_unknown_nested_evidence_reference(self) -> None:
+        (self.scan_dir / "report.md").unlink()
+        default = self.validate_cli()
+        structured = self.validate_cli("--json-errors")
+        self.assertEqual(default.returncode, 2)
+        self.assertEqual(default.stdout, "")
+        self.assertIn("report.md", default.stderr)
+        self.assertEqual(default.stderr, structured.stderr)
+        self.assertEqual(structured.returncode, 2)
+        self.assertEqual(
+            json.loads(structured.stdout),
+            {"status": "invalid", "reason": "missing_artifact", "location": "report.md"},
+        )
+
+    def test_inline_manifest_requires_mode_and_review(self) -> None:
+        inline = PLUGIN_ROOT / "examples" / "completed-scan"
+        self.scan_dir = shutil.copytree(inline, self.scan_dir.with_name("inline"))
+        for key in ("mode", "review"):
+            with self.subTest(key=key):
+                manifest = json.loads((inline / "scan-manifest.json").read_bytes())
+                del manifest["scan"][key]
+                self.write_json("scan-manifest.json", manifest)
+                self.assert_rejection("missing_required_field", f"scan-manifest.schema.scan.{key}")
+
+    def test_completion_field_rejections(self) -> None:
+        manifest = self.read_json("scan-manifest.json")
+        for field in ("completedAt", "status"):
+            location = f"manifest.scan.{field}"
+            original = manifest["scan"].pop(field)
+            self.write_json("scan-manifest.json", manifest)
+            self.assert_rejection("missing_required_field", location)
+            manifest["scan"][field] = []
+            self.write_json("scan-manifest.json", manifest)
+            self.assert_rejection("invalid_required_field", location)
+            manifest["scan"][field] = original
+
+    def test_artifact_rejections(self) -> None:
+        path = self.scan_dir / "findings.json"
+        path.write_bytes(path.read_bytes() + b"\n")
+        self.assert_rejection("artifact_digest_mismatch", "findings.json")
+        path.write_text("{")
+        self.assert_rejection("invalid_json", "findings.json")
+        path.unlink()
+        self.assert_rejection("missing_artifact", "findings.json")
+
+        manifest = self.read_json("scan-manifest.json")
+        manifest["scan"]["artifacts"] = [
+            item for item in manifest["scan"]["artifacts"] if item["path"] != "findings.json"
+        ]
+        self.write_json("scan-manifest.json", manifest)
+        self.assert_rejection("missing_artifact_record", "findings.json")
+
+    def test_rejection_receipt_omits_custom_paths_and_values(self) -> None:
+        manifest = self.read_json("scan-manifest.json")
+        manifest["scan"]["artifacts"].append(
+            {"path": "artifacts/custom.txt", "sha256": "0" * 64, "mediaType": "text/plain"}
+        )
+        self.write_json("scan-manifest.json", manifest)
+        self.assert_rejection("missing_artifact")
+
+        manifest["scan"]["target"]["kind"] = "custom target"
+        self.write_json("scan-manifest.json", manifest)
+        self.assert_rejection("validation_failed")
+
+    def test_validates_legacy_unknown_evidence_without_mutating_the_seal(self) -> None:
         findings = self.read_json("findings.json")
         findings["findings"][0]["attackPath"] = {
             "dataFlow": {"evidenceRefs": ["legacy-missing-evidence"]}
         }
-        self.write_json("findings.json", findings)
-        manifest = self.read_json("scan-manifest.json")
-        findings_artifact = next(
-            artifact
-            for artifact in manifest["scan"]["artifacts"]
-            if artifact["path"] == "findings.json"
-        )
-        findings_artifact["sha256"] = self.sha256_file("findings.json")
-        self.write_json("scan-manifest.json", manifest)
+        self.rewrite_sealed_artifact("findings.json", findings)
+        before = {path: path.read_bytes() for path in self.scan_dir.iterdir() if path.is_file()}
 
         validated = VALIDATOR.validate_contract(self.scan_dir)
 
         self.assertEqual(validated["findings"], findings)
+        self.assertEqual(
+            before, {path: path.read_bytes() for path in self.scan_dir.iterdir() if path.is_file()}
+        )
 
     def test_accepts_canonical_document_beyond_previous_size_limit(self) -> None:
         manifest = self.read_json("scan-manifest.json")
@@ -63,33 +140,17 @@ class ValidateScanContractTest(ScanFixtureTestCase):
         self.assertEqual(len(validated["manifest"]["metadata"]), 16 * 1024 * 1024)
 
     def test_rejects_unsafe_values_in_sealed_finding_extensions(self) -> None:
-        original_manifest = (self.scan_dir / "scan-manifest.json").read_bytes()
-        original_findings = (self.scan_dir / "findings.json").read_bytes()
+        findings = self.read_json("findings.json")
         for value, reason in (
             (1e20, "unsafe integer-valued JSON numbers"),
             ("bad-" + chr(0xD800), "well-formed Unicode"),
         ):
             with self.subTest(reason=reason):
-                (self.scan_dir / "scan-manifest.json").write_bytes(original_manifest)
-                (self.scan_dir / "findings.json").write_bytes(original_findings)
-                findings = self.read_json("findings.json")
                 findings["findings"][0].setdefault("extensions", {})["unsafe"] = value
-                self.write_json("findings.json", findings)
-                manifest = self.read_json("scan-manifest.json")
-                for artifact in manifest["scan"]["artifacts"]:
-                    if artifact["path"] == "findings.json":
-                        artifact["sha256"] = self.sha256_file("findings.json")
-                        break
-                self.write_json("scan-manifest.json", manifest)
+                self.rewrite_sealed_artifact("findings.json", findings)
 
                 with self.assertRaisesRegex(VALIDATOR.FINALIZER.ContractError, reason):
                     VALIDATOR.validate_contract(self.scan_dir)
-
-    def test_rejects_missing_report(self) -> None:
-        (self.scan_dir / "report.md").unlink()
-
-        with self.assertRaisesRegex(VALIDATOR.FINALIZER.ContractError, "report.md"):
-            VALIDATOR.validate_contract(self.scan_dir)
 
     def test_rejects_unsealed_manifest(self) -> None:
         manifest = self.read_json("scan-manifest.json")
@@ -97,47 +158,38 @@ class ValidateScanContractTest(ScanFixtureTestCase):
         manifest["scan"].pop("artifacts")
         self.write_json("scan-manifest.json", manifest)
 
-        with self.assertRaisesRegex(VALIDATOR.FINALIZER.ContractError, "sealed"):
+        with self.assertRaisesRegex(VALIDATOR.FINALIZER.ContractError, "manifest.scan.artifacts"):
             VALIDATOR.validate_contract(self.scan_dir)
 
-    def test_cli_prints_machine_readable_receipt(self) -> None:
-        stdout = io.StringIO()
-        stderr = io.StringIO()
+    def test_ignores_legacy_timestamp_and_requires_intact_sealed_artifacts(self) -> None:
+        manifest = self.read_json("scan-manifest.json")
+        del manifest["scan"]["sealedAt"]
+        self.write_json("scan-manifest.json", manifest)
+        manifest_path = self.scan_dir / "scan-manifest.json"
+        original = manifest_path.read_bytes()
 
-        with redirect_stdout(stdout), redirect_stderr(stderr):
-            exit_code = VALIDATOR.main(["--scan-dir", str(self.scan_dir)])
+        validated = VALIDATOR.validate_contract(self.scan_dir)
 
-        receipt = json.loads(stdout.getvalue())
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(receipt["status"], "valid")
+        self.assertNotIn("sealedAt", validated["manifest"]["scan"])
+        self.assertEqual(validated["findings"], self.read_json("findings.json"))
+        self.assertEqual(manifest_path.read_bytes(), original)
+
+        manifest["scan"]["sealedAt"] = "obsolete and unrelated to completion"
+        self.write_json("scan-manifest.json", manifest)
         self.assertEqual(
-            receipt["manifestPath"],
-            str(self.scan_dir.resolve() / "scan-manifest.json"),
+            VALIDATOR.validate_contract(self.scan_dir)["findings"], validated["findings"]
         )
-        self.assertEqual(stderr.getvalue(), "")
 
-    def test_finalizer_then_validator_cli_smoke(self) -> None:
-        (self.scan_dir / "report.md").unlink()
-        scan_dir = self.scan_dir.resolve()
-        finalizer = PLUGIN_ROOT / "scripts" / "finalize_scan_contract.py"
-        validator = PLUGIN_ROOT / "scripts" / "validate_scan_contract.py"
+        manifest["scan"]["complete"] = False
+        self.write_json("scan-manifest.json", manifest)
+        with self.assertRaisesRegex(VALIDATOR.FINALIZER.ContractError, "incomplete scan"):
+            VALIDATOR.validate_contract(self.scan_dir)
+        manifest_path.write_bytes(original)
 
-        finalized = subprocess.run(
-            [sys.executable, "-B", str(finalizer), "--scan-dir", str(scan_dir)],
-            capture_output=True,
-            check=False,
-            text=True,
-        )
-        self.assertEqual(finalized.returncode, 0, finalized.stderr)
-
-        validated = subprocess.run(
-            [sys.executable, "-B", str(validator), "--scan-dir", str(scan_dir)],
-            capture_output=True,
-            check=False,
-            text=True,
-        )
-        self.assertEqual(validated.returncode, 0, validated.stderr)
-        self.assertEqual(json.loads(validated.stdout)["status"], "valid")
+        findings_path = self.scan_dir / "findings.json"
+        findings_path.write_bytes(findings_path.read_bytes() + b"\n")
+        with self.assertRaisesRegex(VALIDATOR.FINALIZER.ContractError, "sealed artifact changed"):
+            VALIDATOR.validate_contract(self.scan_dir)
 
 
 if __name__ == "__main__":

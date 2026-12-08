@@ -1,1009 +1,355 @@
-import { readJson } from "./support/json.ts";
-import { mock } from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
-import { availableParallelism, tmpdir } from "node:os";
-import { join } from "node:path";
+import { rm } from "node:fs/promises";
+import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { importSource } from "./import-module.ts";
-import type { WorkbenchDeepScanStore as Store } from "../src/deep-scan/store.js";
+import { readJson } from "./support/json.ts";
+import { temporaryDirectory } from "./support/temporary-directories.ts";
 
-const { WorkbenchDeepScanStore, parseDeepScan } = await importSource(
-  new URL("../src/deep-scan/store.ts", import.meta.url).pathname,
-);
-
-const canonical = {
-  inScopeFilesPath:
-    "/fixture/scans/run/artifacts/02_discovery/in_scope_files.txt",
-  candidateLedgerPath:
-    "/fixture/scans/run/artifacts/02_discovery/candidate_ledger.jsonl",
+const { WorkbenchDeepScanStore, parseDeepScan, isTransientPersistenceError } =
+  await importSource("src/deep-scan/store.ts");
+const scanId = "scan";
+const workerId = "discovery";
+const lease = { scanId, threadId: "owner", handoffClaimToken: "claim" };
+const begin = { ...lease, scanRoot: "scans" };
+const iteration = {
+  scanId,
+  id: "reducer",
+  workerIds: [workerId],
+  resultPath: "merged.json",
+  noNewStreak: 2,
+  consecutiveErrors: 0,
 };
-
-await testBeginProtocolAndParsing();
-await testCanonicalCommitProtocol();
-await testTerminalProtocol();
-testCanonicalNullAndPartialParsing();
-testRunErrorParsing();
-testConfiguredMaximumDurationParsing();
-await testWriteSerializationAndRecovery();
-await testBeginUsesTheWriteQueue();
-await testHeartbeatBypassesBlockedWriteQueue();
-await testOwnershipReadClearsStaleLease();
-await testWorkerResponseParsing();
-await testReplaceableDiscoveryFailureProtocol();
-await testTransientIdempotentPersistenceRetries();
-await testTransientTimeoutAndNestedCauseRetries();
-await testPersistenceRetriesRemainInsideTheWriteQueue();
-await testPersistenceRetryExhaustionPreservesDiagnostics();
-await testDeterministicPersistenceFailuresAreNotRetried();
-await testNonIdempotentMutationsAreNotRetried();
-testInvalidPersistedConfig();
-
-async function testBeginProtocolAndParsing() {
-  const scanId = randomUUID();
-  const calls: { args: string[]; input?: string }[] = [];
-  const runner = async (args: string[], input?: string) => {
-    calls.push({ args, input });
-    return stateResult(scanId, { startDisposition: "created" });
-  };
-  const store = new WorkbenchDeepScanStore(runner);
-  const result = await store.begin({
-    model: "gpt-5.6-sol",
-    reasoningEffort: "high",
-    targetPath: "/fixture/repository",
-    scope: ".",
-    userContext: "focus on archive parsing",
-    threadId: "thread-fixture",
-    scanRoot: "/fixture/scans",
-  });
-  assert.equal(result.scanId, scanId);
-  assert.deepEqual(result.config, {
-    workers: 6,
-    subagents: 3,
-    stopAfterNoNew: 6,
-    stopAfterConsecutiveErrors: 6,
-    maxDiscoveryRuns: 60,
-  });
-  assert.deepEqual(calls[0].args.slice(0, 3), [
-    "begin-deep-scan",
-    "--thread-id",
-    "thread-fixture",
-  ]);
-  assert.equal(
-    flagValue(calls[0].args, "--target-path"),
-    "/fixture/repository",
-  );
-  assert.equal(flagValue(calls[0].args, "--model"), "gpt-5.6-sol");
-  assert.equal(flagValue(calls[0].args, "--reasoning-effort"), "high");
-  assert.equal(flagValue(calls[0].args, "--scope"), ".");
-  assert.equal(calls[0].args.includes("--user-context-stdin"), true);
-  assert.equal(calls[0].input, "focus on archive parsing");
-  assert.equal(flagValue(calls[0].args, "--scan-root"), "/fixture/scans");
-  assert.equal(
-    flagValue(calls[0].args, "--available-parallelism"),
-    String(availableParallelism()),
-  );
-  assert.equal(
-    flagValue(calls[0].args, "--workflow-version"),
-    "deep-scan-mcp/v1",
-  );
-
-  const claimToken = randomUUID();
-  let joinedArgs!: string[];
-  const joinedRunner = async (args: string[]) => {
-    joinedArgs = args;
-    return stateResult(scanId, { startDisposition: "joined" });
-  };
-  const joined = await new WorkbenchDeepScanStore(joinedRunner).begin({
+const config = {
+  workers: 2,
+  subagents: 0,
+  stopAfterNoNew: 3,
+  maxDiscoveryRuns: 20,
+};
+const state = (fields: Record<string, unknown> = {}) => ({
+  deepScan: {
     scanId,
-    handoffClaimToken: claimToken,
-    threadId: "thread-fixture",
-    scanRoot: "/fixture/scans",
-  });
-  assert.equal(joined.scanId, scanId);
-  assert.equal(flagValue(joinedArgs, "--claim-token"), claimToken);
-}
+    status: "running",
+    targetPath: "target",
+    scope: ".",
+    scanDir: "scans",
+    config,
+    dispatchedCount: 0,
+    noNewStreak: 0,
+    ...fields,
+  },
+});
 
-async function testWriteSerializationAndRecovery() {
+test("reading an old run supplies the missing counters and keeps the original scope", () => {
+  const paths = [" api ", "background jobs/café", "./literal/../path"];
+  const run = parseDeepScan(
+    state({
+      includePaths: paths,
+      filePaths: [],
+      coordinatorGeneration: null,
+      workers: null,
+      dedupInputs: null,
+    }),
+  );
+  assert.equal(run.config.stopAfterConsecutiveErrors, 3);
+  assert.equal(run.config.maxTimeHours, undefined);
+  assert.equal(run.consecutiveErrors, 0);
+  assert.deepEqual(run.persistedWorkers, []);
+  assert.deepEqual(run.persistedDedupInputs, []);
+  assert.equal(run.coordinatorGeneration, undefined);
+  assert.deepEqual(run.includePaths, paths);
+  assert.deepEqual(run.filePaths, []);
+  assert.equal(run.excludePaths, undefined);
+});
+
+test("rejects malformed state instead of resuming with unsafe limits or an expanded scope", () => {
+  const parse = (fields: Record<string, unknown>) =>
+    parseDeepScan(state(fields));
+  assert.throws(
+    () => parse({ config: null }),
+    /did not return deepScan\.config/,
+  );
+  for (const field of ["includePaths", "filePaths", "excludePaths"])
+    for (const value of [null, ["api", 1]])
+      assert.throws(() => parse({ [field]: value }), new RegExp(field));
+  assert.throws(
+    () => parse({ status: "retired" }),
+    /Unsupported Deep Scan status: retired/,
+  );
+  assert.throws(() => parse({ consecutiveErrors: -1 }), /consecutiveErrors/);
+  for (const [name, value] of [
+    ["stopAfterConsecutiveErrors", 0],
+    ["maxDiscoveryRuns", 0],
+    ["maxTimeHours", 0],
+    ["maxTimeHours", 96.01],
+    ["maxTimeHours", "2.5"],
+  ] as const)
+    assert.throws(
+      () => parse({ config: { ...config, [name]: value } }),
+      new RegExp(name),
+    );
+  assert.equal(
+    parse({ config: { ...config, maxTimeHours: 96 } }).config.maxTimeHours,
+    96,
+  );
+});
+
+test("worker updates select the requested ID and distinguish a missing legacy counter from an invalid one", async () => {
+  const update = {
+    scanId,
+    id: workerId,
+    kind: "discovery",
+    status: "succeeded",
+    promptPath: "prompt",
+    artifactDir: "output",
+    attempt: 1,
+  };
+  const workers = [
+    null,
+    { id: "unrelated" },
+    {
+      ...update,
+      mergeState: "buffered",
+      sdkThreadId: "resumed",
+      completionSequence: 3,
+    },
+  ];
+  let response = state({ workers });
+  const store = new WorkbenchDeepScanStore(async () => response);
+  const worker = await store.updateWorker(update);
+  assert.equal(worker.id, workerId);
+  assert.equal(worker.threadId, "resumed");
+  assert.equal(worker.completionSequence, 3);
+  assert.equal(worker.consecutiveErrors, undefined);
+  response = state({ workers, consecutiveErrors: null });
+  await assert.rejects(
+    store.updateWorker(update),
+    /invalid deepScan.consecutiveErrors/,
+  );
+});
+
+test("a failed write releases queued progress and begin calls with the original claim", async () => {
+  const gate = Promise.withResolvers<void>();
   const calls: string[][] = [];
-  const firstGate = Promise.withResolvers<void>();
-  const runner = async (args: string[]) => {
+  const store = new WorkbenchDeepScanStore(async (args: string[]) => {
     calls.push(args);
     if (calls.length === 1) {
-      await firstGate.promise;
-      throw new Error("first write failed");
+      await gate.promise;
+      throw new Error("write failed");
     }
-    return {};
-  };
-  const store = new WorkbenchDeepScanStore(runner);
-  const claimToken = randomUUID();
-  const firstWrite = store.updateProgress({
-    scanId: randomUUID(),
-    phase: "discovery",
-    handoffClaimToken: claimToken,
+    return { ...state(), startDisposition: "joined" };
   });
-  const secondWrite = store.updateProgress({
-    scanId: randomUUID(),
-    reviewItemsCompleted: 1,
-  });
-  const finalWrite = store.updateProgress({
-    scanId: randomUUID(),
-    reviewItemsCompleted: 2,
-  });
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(
-    calls.length,
-    1,
-    "workbench mutations must execute through one ordered queue",
+  const first = assert.rejects(
+    store.updateProgress({ scanId, phase: "discovery" }),
+    /write failed/,
   );
-  firstGate.resolve();
-  await assert.rejects(firstWrite, /first write failed/);
-  await Promise.all([secondWrite, finalWrite]);
-  assert.equal(
-    calls.length,
-    3,
-    "a failed mutation must not wedge later persistence",
-  );
-  assert.equal(calls[0][0], "update-progress");
-  assert.equal(flagValue(calls[0], "--claim-token"), claimToken);
-  assert.equal(calls[1][0], "update-progress");
+  const second = store.updateProgress({ ...lease, reviewItemsCompleted: 0 });
+  const last = store.begin(begin);
+  await setImmediate();
+  assert.equal(calls.length, 1);
+  gate.resolve();
+  await Promise.all([first, second, last]);
   assert.deepEqual(
-    calls.slice(1).map((args) => flagValue(args, "--review-items-completed")),
-    ["1", "2"],
-    "later writes must retain invocation order through the persistence queue",
+    calls.map((args) => args[0]),
+    ["update-progress", "update-progress", "begin-deep-scan"],
   );
-}
-
-async function testBeginUsesTheWriteQueue() {
-  const scanId = randomUUID();
-  const calls: string[][] = [];
-  const firstGate = Promise.withResolvers<void>();
-  const runner = async (args: string[]) => {
-    calls.push(args);
-    if (args[0] === "update-progress") {
-      await firstGate.promise;
-      return {};
-    }
-    return stateResult(scanId, { startDisposition: "created" });
-  };
-  const store = new WorkbenchDeepScanStore(runner);
-  const progress = store.updateProgress({ scanId, phase: "discovery" });
-  const begin = store.begin({
-    targetPath: "/fixture/repository",
-    scope: ".",
-    threadId: "thread-fixture",
-    scanRoot: "/fixture/scans",
-  });
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(calls.length, 1, "begin must wait behind an earlier mutation");
-  firstGate.resolve();
-  await Promise.all([progress, begin]);
-  assert.deepEqual(
-    calls.map((args: string[]) => args[0]),
-    ["update-progress", "begin-deep-scan"],
+  for (const args of calls.slice(1))
+    assert.equal(args[args.indexOf("--claim-token") + 1], "claim");
+  assert.equal(
+    calls[1]![calls[1]!.indexOf("--review-items-completed") + 1],
+    "0",
   );
-}
+});
 
-async function testHeartbeatBypassesBlockedWriteQueue() {
-  const scanId = randomUUID();
-  const handoffClaimToken = randomUUID();
-  const scanDir = await mkdtemp(join(tmpdir(), "deep-scan-heartbeat-"));
-  const blockedWriteGate = Promise.withResolvers<void>();
-  const calls: string[][] = [];
-  const runner = async (args: string[]) => {
-    calls.push(args);
-    if (args[0] === "update-progress") {
-      await blockedWriteGate.promise;
-      return {};
-    }
-    return {
-      ...stateResult(scanId, {
-        deepScan: { coordinatorGeneration: 2, scanDir },
-      }),
-      coordinatorDisposition: "claimed",
-    };
-  };
-  const store = new WorkbenchDeepScanStore(runner);
-  const lease = { scanId, threadId: "thread-fixture", handoffClaimToken };
-  await store.claimCoordinator(lease);
-  const blockedWrite = store.updateProgress({ scanId, phase: "discovery" });
-  await new Promise((resolve) => setImmediate(resolve));
-  const heartbeat = store.heartbeatCoordinator(lease);
-
-  try {
-    const renewed = await heartbeat;
-    assert.equal(
-      calls.length,
-      2,
-      "heartbeat must not invoke the SQLite workbench",
-    );
-    assert.equal(renewed.coordinatorGeneration, 2);
+test(
+  "an owner can renew its file lease while a store mutation is blocked",
+  { timeout: 5_000 },
+  async (t) => {
+    const dir = await temporaryDirectory("deep-lease-");
+    const gate = Promise.withResolvers<void>();
+    t.after(async () => {
+      gate.resolve();
+      await rm(dir, { recursive: true, force: true });
+    });
+    const store = new WorkbenchDeepScanStore(async (args: string[]) => {
+      if (args[0] === "update-progress") await gate.promise;
+      else assert.equal(args[0], "claim-deep-scan-coordinator");
+      return {
+        ...state({ scanDir: dir, coordinatorGeneration: 2 }),
+        coordinatorDisposition: "claimed",
+      };
+    });
+    await store.claimCoordinator(lease);
+    const write = store.updateProgress({ scanId, phase: "discovery" });
+    const heartbeat = await store.heartbeatCoordinator(lease);
     assert.deepEqual(
       await readJson(
-        scanDir,
+        dir,
         "artifacts",
         "deep_discovery",
         "coordinator-heartbeat-2.json",
       ),
-      { coordinatorGeneration: 2, updatedAt: renewed.updatedAt },
+      {
+        coordinatorGeneration: 2,
+        updatedAt: heartbeat.updatedAt,
+      },
     );
     await assert.rejects(
-      store.heartbeatCoordinator({ ...lease, handoffClaimToken: randomUUID() }),
+      store.heartbeatCoordinator({ ...lease, handoffClaimToken: "other" }),
       /another continuation/,
     );
-  } finally {
-    blockedWriteGate.resolve();
-    await Promise.allSettled([blockedWrite, heartbeat]);
-    await rm(scanDir, { recursive: true, force: true });
-  }
-}
+    gate.resolve();
+    await write;
+  },
+);
 
-async function testOwnershipReadClearsStaleLease() {
-  const scanId = randomUUID();
-  const calls: string[][] = [];
+const stale = "Deep Scan coordinator lease belongs to a newer generation.";
+test("confirmed replacement through a read or a fenced write clears the generation sent on the next claim", async () => {
   let generation = 2;
   const store = new WorkbenchDeepScanStore(async (args: string[]) => {
-    calls.push(args);
-    if (args[0] === "update-progress") {
-      throw new Error(
-        "Deep Scan coordinator lease belongs to a newer generation.",
-      );
-    }
-    if (args[0] === "get-deep-scan") generation = 3;
+    if (args[0] === "claim-deep-scan-coordinator")
+      assert.ok(!args.includes("--coordinator-generation"));
+    if (args[0] === "update-progress") throw new Error(stale);
     return {
-      ...stateResult(scanId, {
-        deepScan: { coordinatorGeneration: generation },
-      }),
+      ...state({ coordinatorGeneration: generation }),
       coordinatorDisposition: "claimed",
     };
   });
-  const lease = { scanId, threadId: "thread-fixture" };
-
   await store.claimCoordinator(lease);
+  generation = 3;
   await store.get(scanId, lease.threadId);
   await store.claimCoordinator(lease);
-
-  assert.equal(calls[0].includes("--coordinator-generation"), false);
-  assert.equal(
-    calls[2].includes("--coordinator-generation"),
-    false,
-    "a confirmed newer generation must clear the cached lease before a later claim",
-  );
-
-  await assert.rejects(
-    store.updateProgress({ scanId, phase: "discovery" }),
-    /newer generation/,
-  );
   generation = 4;
+  await assert.rejects(store.updateProgress({ scanId }), {
+    name: "DeepScanOwnershipChangedError",
+  });
   await store.claimCoordinator(lease);
-  assert.equal(
-    calls[4].includes("--coordinator-generation"),
-    false,
-    "a fenced mutation must also clear the cached lease",
-  );
-}
+});
 
-async function testWorkerResponseParsing() {
-  const scanId = randomUUID();
-  const workerId = randomUUID();
-  const mutation = {
-    id: workerId,
-    scanId,
-    kind: "discovery",
-    status: "succeeded",
-    promptPath: "/fixture/prompt.md",
-    artifactDir: "/fixture/output",
-    attempt: 1,
-    resultManifestPath: "/fixture/output/result.json",
-  };
-  const worker = await new WorkbenchDeepScanStore(async () =>
-    stateResult(scanId, {
-      deepScan: {
-        workers: [
-          {
-            id: workerId,
-            kind: "discovery",
-            status: "succeeded",
-            mergeState: "buffered",
-            promptPath: mutation.promptPath,
-            artifactDir: mutation.artifactDir,
-            resultManifestPath: mutation.resultManifestPath,
-            attempt: 1,
-            sdkThreadId: "thread-worker",
-            completionSequence: 3,
-            error: "worker was rate limited",
-          },
-        ],
-      },
-    }),
-  ).updateWorker(mutation);
-
-  assert.equal(worker.completionSequence, 3);
-  assert.equal(worker.mergeState, "buffered");
-  assert.equal(worker.threadId, "thread-worker");
-  assert.equal(worker.error, "worker was rate limited");
-}
-
-async function testReplaceableDiscoveryFailureProtocol() {
-  const scanId = randomUUID();
-  const workerId = randomUUID();
-  let invocation!: string[];
+test("a path resembling a stale-lease diagnostic cannot evict the current lease without confirmation", async () => {
+  const denied = new Error("Permission denied: /fixture/" + stale + "/lock");
+  let offline = false;
   const store = new WorkbenchDeepScanStore(async (args: string[]) => {
-    invocation = args;
-    return stateResult(scanId, {
-      deepScan: {
-        consecutiveErrors: 2,
-        workers: [
-          {
-            id: workerId,
-            kind: "discovery",
-            status: "canceled",
-            mergeState: "none",
-            promptPath: "/fixture/prompt.md",
-            artifactDir: "/fixture/output",
-            attempt: 1,
-            error: "policy_refusal: request refused by cybersecurity policy",
-          },
-        ],
-      },
-    });
+    if (args[0] === "update-progress") throw denied;
+    if (args[0] === "get-deep-scan" && offline) throw new Error("read failed");
+    return {
+      ...state({ coordinatorGeneration: 2 }),
+      coordinatorDisposition: "claimed",
+    };
   });
-
-  const worker = await store.updateWorker({
-    id: workerId,
-    scanId,
-    kind: "discovery",
-    status: "canceled",
-    promptPath: "/fixture/prompt.md",
-    artifactDir: "/fixture/output",
-    attempt: 1,
-    replaceableFailureKind: "policy_refusal",
-    error: "policy_refusal: request refused by cybersecurity policy",
-  });
-
-  assert.equal(
-    flagValue(invocation, "--replaceable-failure-kind"),
-    "policy_refusal",
-  );
-  assert.equal(worker.status, "canceled");
-  assert.equal(worker.consecutiveErrors, 2);
-}
-
-async function testCanonicalCommitProtocol() {
-  const scanId = randomUUID();
-  const reducerId = randomUUID();
-  const resultManifestPath =
-    "/fixture/scans/run/artifacts/deep_discovery/dedup/result.json";
-  const runWorkbench = mock.fn(async (args: string[]) => {
-    return stateResult(scanId, { deepScan: { canonicalArtifacts: canonical } });
-  });
-  const store = new WorkbenchDeepScanStore(runWorkbench);
-  const state = await store.commitDedup({
-    id: reducerId,
-    scanId,
-    newFindings: 1,
-    resultManifestPath,
-  });
-  assert.deepEqual(state.canonicalArtifacts, canonical);
-  assert.deepEqual(runWorkbench.mock.calls.at(-1)?.arguments[0], [
-    "commit-deep-scan-dedup",
-    "--scan-id",
-    scanId,
-    "--worker-id",
-    reducerId,
-    "--result-manifest-path",
-    resultManifestPath,
-    "--new-findings-count",
-    "1",
-  ]);
-}
-
-async function testTerminalProtocol() {
-  const scanId = randomUUID();
-  const omittedWorkerIds = [randomUUID(), randomUUID()];
-  const calls: string[][] = [];
-  const store = new WorkbenchDeepScanStore(async (args: string[]) => {
-    calls.push(args);
-    return stateResult(scanId, {
-      deepScan: {
-        status: args[0] === "finish-deep-scan" ? "succeeded" : "failed",
-        manifestPath: flagValue(args, "--manifest-path"),
-        terminalReason:
-          args[0] === "finish-deep-scan" ? "saturated" : undefined,
-        error: args[0] === "fail-deep-scan" ? "fixture failure" : undefined,
-      },
-    });
-  });
-  await store.finish({
-    scanId,
-    reason: "saturated",
-    manifestPath: "/fixture/scans/run/coordinator-manifest.json",
-    omittedWorkerIds,
-  });
-  await store.fail(
-    scanId,
-    "fixture failure",
-    "failed",
-    "/fixture/scans/run/coordinator-failure-manifest.json",
-  );
-  assert.deepEqual(
-    repeatedFlagValues(calls[0], "--omitted-worker-id"),
-    omittedWorkerIds,
-  );
-  assert.equal(
-    flagValue(calls[1], "--manifest-path"),
-    "/fixture/scans/run/coordinator-failure-manifest.json",
-  );
-}
-
-async function testTransientIdempotentPersistenceRetries() {
-  for (const scenario of idempotentPersistenceScenarios()) {
-    const calls: string[][] = [];
-    const store = new WorkbenchDeepScanStore(async (args: string[]) => {
-      calls.push([...args]);
-      if (calls.length < 3) {
-        throw Object.assign(
-          new Error("sqlite3.OperationalError: database is locked"),
-          {
-            code: "SQLITE_BUSY",
-          },
-        );
-      }
-      return scenario.result;
-    });
-
-    await scenario.invoke(store);
-
-    assert.equal(
-      calls.length,
-      3,
-      `${scenario.operation} should retry bounded transient contention`,
-    );
-    assert.equal(calls[0][0], scenario.operation);
-    assert.deepEqual(
-      calls[1],
-      calls[0],
-      `${scenario.operation} must replay the identical mutation`,
-    );
-    assert.deepEqual(
-      calls[2],
-      calls[0],
-      `${scenario.operation} must preserve its original identities and inputs`,
-    );
-  }
-}
-
-async function testTransientTimeoutAndNestedCauseRetries() {
-  for (const failure of [
-    Object.assign(new Error("workbench command timed out"), {
-      code: "ETIMEDOUT",
-    }),
-    new Error("workbench command failed", {
-      cause: Object.assign(
-        new Error("sqlite3.OperationalError: database is locked"),
-        {
-          code: "SQLITE_LOCKED",
-        },
-      ),
-    }),
-    Object.assign(
-      new Error("workbench command ended before returning its commit"),
-      {
-        killed: true,
-        signal: "SIGTERM",
-      },
-    ),
-  ]) {
-    const scenario = idempotentPersistenceScenarios()[1];
-    let attempts = 0;
-    const store = new WorkbenchDeepScanStore(async () => {
-      attempts += 1;
-      if (attempts === 1) throw failure;
-      return scenario.result;
-    });
-
-    await scenario.invoke(store);
-    assert.equal(
-      attempts,
-      2,
-      `expected one exact replay for ${failure.message}`,
-    );
-  }
-}
-
-async function testPersistenceRetriesRemainInsideTheWriteQueue() {
-  const scanId = randomUUID();
-  const calls: string[] = [];
-  const store = new WorkbenchDeepScanStore(async (args: string[]) => {
-    calls.push(args[0]);
-    if (args[0] === "claim-deep-scan-dedup" && calls.length === 1) {
-      throw new Error("sqlite3.OperationalError: database is locked");
-    }
-    return {};
-  });
-
-  const claim = store.claimDedup({
-    id: randomUUID(),
-    scanId,
-    workerIds: [randomUUID()],
-    promptPath: "/fixture/reducer/prompt.md",
-    artifactDir: "/fixture/reducer/output",
-  });
-  const progress = store.updateProgress({ scanId, phase: "discovery" });
-  await Promise.all([claim, progress]);
-
-  assert.deepEqual(
-    calls,
-    ["claim-deep-scan-dedup", "claim-deep-scan-dedup", "update-progress"],
-    "later mutations must not interleave with an idempotent persistence replay",
-  );
-}
-
-async function testPersistenceRetryExhaustionPreservesDiagnostics() {
-  const scanId = randomUUID();
-  const reducerId = randomUUID();
-  const originalFailure = Object.assign(
-    new Error("sqlite3.OperationalError: database is locked"),
-    {
-      code: "SQLITE_BUSY",
-      exitCode: 1,
-      signal: "SIGTERM",
-      killed: true,
-      timeout: 30_000,
-    },
-  );
-  const calls: string[][] = [];
-  const events: string[] = [];
-  const originalConsoleError = console.error;
-  const store = new WorkbenchDeepScanStore(async (args: string[]) => {
-    calls.push([...args]);
-    if (args[0] === "claim-deep-scan-dedup") throw originalFailure;
-    return {};
-  });
-  console.error = (event) => events.push(event);
-
-  try {
+  await store.claimCoordinator(lease);
+  for (offline of [false, true]) {
     await assert.rejects(
-      store.claimDedup({
-        id: reducerId,
-        scanId,
-        workerIds: [randomUUID()],
-        promptPath: "/fixture/reducer/prompt.md",
-        artifactDir: "/fixture/reducer/output",
-      }),
-      (error: Error & Record<string, unknown>) => {
-        assert.equal(error.name, "DeepScanPersistenceError");
-        assert.equal(error.operation, "claim-deep-scan-dedup");
-        assert.equal(error.scanId, scanId);
-        assert.equal(error.workerId, reducerId);
-        assert.equal(error.attempts, 3);
-        assert.equal(error.code, "SQLITE_BUSY");
-        assert.equal(error.exitCode, 1);
-        assert.equal(error.signal, "SIGTERM");
-        assert.equal(error.killed, true);
-        assert.equal(error.timeoutMs, 30_000);
-        assert.equal(error.cause, originalFailure);
-        assert.match(error.message, /database is locked/);
-        assert.match(error.message, /failed after 3 attempts/);
-        assert.ok(
-          Number.isInteger(error.elapsedMs) && (error.elapsedMs as number) >= 0,
-        );
-        return true;
-      },
+      store.updateProgress({ scanId }),
+      (error) => error === denied,
     );
-  } finally {
-    console.error = originalConsoleError;
+    assert.equal(store.coordinatorGeneration(scanId), 2);
   }
+});
 
+test("the retry classifier recognizes nested contention and killed children but gives permanent errors precedence", () => {
+  const timeout = { message: "workbench command timed out" };
   assert.equal(
-    calls.length,
-    3,
-    "transient failures must stop at the bounded replay budget",
-  );
-  assert.equal(
-    events.length,
-    1,
-    "retry exhaustion must leave one diagnostic event",
-  );
-  const event = JSON.parse(events[0]);
-  assert.equal(event.event, "persistence_retry_exhausted");
-  assert.equal(event.operation, "claim-deep-scan-dedup");
-  assert.equal(event.scanId, scanId);
-  assert.equal(event.workerId, reducerId);
-  assert.equal(event.attempts, 3);
-  assert.equal(event.code, "SQLITE_BUSY");
-  assert.equal(event.exitCode, 1);
-  assert.equal(event.signal, "SIGTERM");
-  assert.equal(event.killed, true);
-  assert.equal(event.timeoutMs, 30_000);
-  assert.match(event.error, /database is locked/);
-
-  await store.updateProgress({ scanId, phase: "discovery" });
-  assert.equal(
-    calls[3][0],
-    "update-progress",
-    "exhaustion must not wedge subsequent persistence",
-  );
-}
-
-async function testDeterministicPersistenceFailuresAreNotRetried() {
-  for (const diagnostic of [
-    "Reducer must claim an ordered prefix of buffered discovery results.",
-    "sqlite3.DatabaseError: database disk image is malformed",
-    "SQLITE_CORRUPT: invalid database page",
-    "sqlite3.OperationalError: no such table: deep_scan_workers",
-    "sqlite3.OperationalError: attempt to write a readonly database",
-    "Reducer source provenance contains an unknown worker.",
-    "Artifact path escapes the assigned scan directory.",
-    "Authentication required for Codex Security workbench.",
-  ]) {
-    const scenario = idempotentPersistenceScenarios()[1];
-    const expected = new Error(diagnostic);
-    let attempts = 0;
-    const store = new WorkbenchDeepScanStore(async () => {
-      attempts += 1;
-      throw expected;
-    });
-
-    await assert.rejects(
-      scenario.invoke(store),
-      (error: Error & Record<string, unknown>) => error === expected,
-    );
-    assert.equal(attempts, 1, `${diagnostic} must not be blindly replayed`);
-  }
-
-  const canceled = Object.assign(new Error("workbench command timed out"), {
-    code: "ABORT_ERR",
-    name: "AbortError",
-  });
-  const attempts = mock.fn(Promise.reject.bind(Promise, canceled));
-  const store = new WorkbenchDeepScanStore(attempts);
-  await assert.rejects(
-    idempotentPersistenceScenarios()[1].invoke(store),
-    (error: unknown) => error === canceled,
-  );
-  assert.equal(
-    attempts.mock.callCount(),
-    1,
-    "explicit cancellation must never be treated as a transient timeout",
-  );
-
-  for (const status of [
-    "queued",
-    "running",
-    "succeeded",
-    "failed",
-    "canceled",
-  ]) {
-    for (const failure of [
-      Object.assign(
-        new Error("sqlite3.DatabaseError: database disk image is malformed"),
-        {
-          code: "SQLITE_CORRUPT",
-        },
-      ),
-      Object.assign(new Error("workbench command timed out"), {
-        code: "ABORT_ERR",
-        name: "AbortError",
-      }),
-    ]) {
-      const workerAttempts = mock.fn(Promise.reject.bind(Promise, failure));
-      const workerStore = new WorkbenchDeepScanStore(workerAttempts);
-
-      await assert.rejects(
-        workerStore.updateWorker({
-          id: randomUUID(),
-          scanId: randomUUID(),
-          kind: "discovery",
-          status,
-          promptPath: "/fixture/worker/prompt.md",
-          artifactDir: "/fixture/worker/output",
-          attempt: 1,
-        }),
-        (error: unknown) => error === failure,
-      );
-      assert.equal(
-        workerAttempts.mock.callCount(),
-        1,
-        `${status} updates must not replay ${failure.code}`,
-      );
-    }
-  }
-}
-
-async function testNonIdempotentMutationsAreNotRetried() {
-  for (const operation of ["progress", "fail", "begin"]) {
-    const expected = new Error("sqlite3.OperationalError: database is locked");
-    const attempts = mock.fn(Promise.reject.bind(Promise, expected));
-    const store = new WorkbenchDeepScanStore(attempts);
-    const scanId = randomUUID();
-    const request =
-      operation === "progress"
-        ? store.updateProgress({ scanId, phase: "discovery" })
-        : operation === "fail"
-          ? store.fail(scanId, "fixture failure")
-          : store.begin({
-              targetPath: "/fixture/repository",
-              threadId: "thread-fixture",
-              scanRoot: "/fixture/scans",
-            });
-
-    await assert.rejects(
-      request,
-      (error: Error & Record<string, unknown>) => error === expected,
-    );
-    assert.equal(
-      attempts.mock.callCount(),
-      1,
-      `${operation} must not gain a new persistence retry policy`,
-    );
-  }
-}
-
-function idempotentPersistenceScenarios() {
-  const scanId = randomUUID();
-  const workerId = randomUUID();
-  const reducerId = randomUUID();
-  const mutation = {
-    id: workerId,
-    kind: "discovery" as const,
-    promptPath: "/fixture/discovery/prompt.md",
-    artifactDir: "/fixture/discovery/output",
-    attempt: 1,
-  };
-  const resultManifestPath = "/fixture/discovery/output/result.json";
-
-  return [
-    ...(
-      [
-        { status: "running" },
-        { status: "running", threadId: "thread-worker" },
-        { status: "queued" },
-        { status: "failed" },
-        { status: "canceled" },
-        { status: "succeeded", resultManifestPath },
-      ] satisfies Partial<
-        import("../src/deep-scan/types.js").DeepScanWorkerMutation
-      >[]
-    ).map((update) => ({
-      operation: "upsert-deep-scan-worker",
-      result: stateResult(scanId, {
-        deepScan: {
-          workers: [
-            {
-              ...mutation,
-              status: update.status,
-              sdkThreadId: update.threadId,
-              mergeState: update.status === "succeeded" ? "buffered" : "none",
-              resultManifestPath: update.resultManifestPath,
-              completionSequence: update.status === "succeeded" ? 1 : undefined,
-            },
-          ],
-        },
-      }),
-      invoke: (store: Store) =>
-        store.updateWorker({ ...mutation, scanId, ...update }),
-    })),
-    {
-      operation: "claim-deep-scan-dedup",
-      result: {},
-      invoke: (store: Store) =>
-        store.claimDedup({
-          id: reducerId,
-          scanId,
-          workerIds: [workerId],
-          promptPath: "/fixture/reducer/prompt.md",
-          artifactDir: "/fixture/reducer/output",
-        }),
-    },
-    {
-      operation: "commit-deep-scan-dedup",
-      result: stateResult(scanId, {
-        deepScan: { canonicalArtifacts: canonical },
-      }),
-      invoke: (store: Store) =>
-        store.commitDedup({
-          id: reducerId,
-          scanId,
-          newFindings: 1,
-          resultManifestPath: "/fixture/reducer/output/result.json",
-        }),
-    },
-    {
-      operation: "finish-deep-scan",
-      result: stateResult(scanId, {
-        deepScan: {
-          status: "succeeded",
-          terminalReason: "saturated",
-          manifestPath: "/fixture/scans/run/coordinator-manifest.json",
-        },
-      }),
-      invoke: (store: Store) =>
-        store.finish({
-          scanId,
-          reason: "saturated",
-          manifestPath: "/fixture/scans/run/coordinator-manifest.json",
-          omittedWorkerIds: [],
-        }),
-    },
-    {
-      operation: "record-deep-scan-publication-failure",
-      result: stateResult(scanId, {
-        deepScan: {
-          status: "canceled",
-          error: "Saved result publication failed: fixture publication failure",
-        },
-      }),
-      invoke: (store: Store) =>
-        store.recordStoppedPublicationFailure(
-          scanId,
-          "Saved result publication failed: fixture publication failure",
-          3,
-        ),
-    },
-  ];
-}
-
-function testInvalidPersistedConfig() {
-  assert.throws(
-    () =>
-      parseDeepScan(
-        stateResult(randomUUID(), {
-          deepScan: { config: { maxDiscoveryRuns: 0 } },
-        }),
-      ),
-    /invalid deepScan\.config\.maxDiscoveryRuns/,
-  );
-  assert.throws(
-    () =>
-      parseDeepScan(
-        stateResult(randomUUID(), {
-          deepScan: { config: { stopAfterConsecutiveErrors: 0 } },
-        }),
-      ),
-    /invalid deepScan\.config\.stopAfterConsecutiveErrors/,
-  );
-  assert.throws(
-    () =>
-      parseDeepScan(
-        stateResult(randomUUID(), {
-          deepScan: { consecutiveErrors: -1 },
-        }),
-      ),
-    /invalid deepScan\.consecutiveErrors/,
-  );
-  for (const maxTimeHours of [
-    0,
-    -1,
-    96.01,
-    Infinity,
-    -Infinity,
-    NaN,
+    isTransientPersistenceError({ cause: { code: "SQLITE_LOCKED" } }),
     true,
-    "2.5",
-  ]) {
-    assert.throws(
-      () =>
-        parseDeepScan(
-          stateResult(randomUUID(), {
-            deepScan: { config: { maxTimeHours } },
-          }),
-        ),
-      /invalid deepScan\.config\.maxTimeHours/,
-      `invalid configured duration ${String(maxTimeHours)} must be rejected`,
-    );
-  }
-}
-
-function testConfiguredMaximumDurationParsing() {
-  for (const maxTimeHours of [0.25, 2.5, 95, 96]) {
-    const state = parseDeepScan(
-      stateResult(randomUUID(), {
-        deepScan: { config: { maxTimeHours } },
-      }),
-    );
-    assert.equal(state.config.maxTimeHours, maxTimeHours);
-  }
-  const legacyState = parseDeepScan(stateResult(randomUUID()));
-  assert.equal(Object.hasOwn(legacyState.config, "maxTimeHours"), false);
-}
-
-function testRunErrorParsing() {
-  const createdAt = "2026-08-12T19:00:00Z";
-  const state = parseDeepScan(
-    stateResult(randomUUID(), {
-      deepScan: {
-        status: "failed",
-        error: "discovery retries exhausted",
-        createdAt,
-      },
-    }),
   );
-  assert.equal(state.createdAt, createdAt);
-  assert.equal(state.error, "discovery retries exhausted");
-}
-
-function testCanonicalNullAndPartialParsing() {
   assert.equal(
-    parseDeepScan(
-      stateResult(randomUUID(), {
-        deepScan: { canonicalArtifacts: null },
-      }),
-    ).canonicalArtifacts,
-    undefined,
+    isTransientPersistenceError({ killed: true, signal: "SIGTERM" }),
+    true,
   );
-  assert.throws(
-    () =>
-      parseDeepScan(
-        stateResult(randomUUID(), {
-          deepScan: {
-            canonicalArtifacts: {
-              inScopeFilesPath:
-                "/fixture/scans/run/artifacts/02_discovery/in_scope_files.txt",
-            },
-          },
-        }),
-      ),
-    /invalid deepScan\.canonicalArtifacts\.candidateLedgerPath/,
+  assert.equal(
+    isTransientPersistenceError({
+      stderr: "sqlite3.OperationalError: database is locked",
+    }),
+    true,
   );
-  assert.throws(
-    () =>
-      parseDeepScan(
-        stateResult(randomUUID(), {
-          deepScan: {
-            canonicalArtifacts: {
-              candidateLedgerPath:
-                "/fixture/scans/run/artifacts/02_discovery/candidate_ledger.jsonl",
-            },
-          },
-        }),
-      ),
-    /invalid deepScan\.canonicalArtifacts\.inScopeFilesPath/,
-  );
-}
+  for (const cause of [
+    { code: "ABORT_ERR" },
+    { name: "AbortError" },
+    { code: "SQLITE_CORRUPT" },
+    { stderr: "database disk image is malformed" },
+    { message: "attempt to write a readonly database" },
+    { message: "no such table: deep_scan_workers" },
+  ])
+    assert.equal(
+      isTransientPersistenceError({ ...timeout, cause }),
+      false,
+      JSON.stringify(cause),
+    );
+});
 
-function stateResult(
-  scanId: string,
-  overrides: {
-    startDisposition?: string;
-    deepScan?: Record<string, unknown> & { config?: Record<string, unknown> };
-  } = {},
-) {
-  const deepScanOverride = overrides.deepScan ?? {};
-  return {
-    startDisposition: overrides.startDisposition,
-    deepScan: {
-      scanId,
-      status: "running",
-      targetPath: "/fixture/repository",
-      scope: ".",
-      userContext: null,
-      scanDir: "/fixture/scans/run",
-      ...deepScanOverride,
-      config: {
-        workers: 6,
-        subagents: 3,
-        stopAfterNoNew: 6,
-        stopAfterConsecutiveErrors: 6,
-        maxDiscoveryRuns: 60,
-        ...(deepScanOverride.config ?? {}),
-      },
-      dispatchedCount: deepScanOverride.dispatchedCount ?? 0,
-      noNewStreak: deepScanOverride.noNewStreak ?? 0,
-      consecutiveErrors: deepScanOverride.consecutiveErrors ?? 0,
-      workers: deepScanOverride.workers ?? [],
-    },
+test("even a retryable command returns its original deterministic rejection after one attempt", async (t) => {
+  const invalid = new Error(
+    "Reducer must claim an ordered prefix of buffered discovery results.",
+  );
+  const command = t.mock.fn(async () => {
+    throw invalid;
+  });
+  await assert.rejects(
+    new WorkbenchDeepScanStore(command).recordIteration(iteration),
+    (err) => err === invalid,
+  );
+  assert.equal(command.mock.callCount(), 1);
+});
+
+test("an exhausted retry reports the affected scan and reducer before accepting the queued progress", async (t) => {
+  const message = "sqlite3.OperationalError: database is locked";
+  const cause = Object.assign(new Error(message), {
+    code: "SQLITE_BUSY",
+    exitCode: 1,
+    signal: "SIGTERM",
+    killed: true,
+    timeout: 30_000,
+  });
+  const calls: string[] = [];
+  const operation = "record-deep-scan-iteration";
+  const store = new WorkbenchDeepScanStore(async (args: string[]) => {
+    calls.push(args[0]!);
+    if (args[0] === operation) throw cause;
+    return {};
+  });
+  const error = t.mock.method(console, "error", () => {});
+  const details = {
+    operation,
+    scanId,
+    workerId: iteration.id,
+    attempts: 3,
+    code: "SQLITE_BUSY",
+    exitCode: 1,
+    signal: "SIGTERM",
+    killed: true,
+    timeoutMs: 30_000,
   };
-}
+  await Promise.all([
+    assert.rejects(store.recordIteration(iteration), {
+      ...details,
+      name: "DeepScanPersistenceError",
+      message: /failed after 3 attempts.*database is locked/,
+      cause,
+    }),
+    store.updateProgress({ scanId }),
+  ]);
+  assert.deepEqual(calls, [operation, operation, operation, "update-progress"]);
+  assert.equal(error.mock.callCount(), 1);
+  const event = JSON.parse(error.mock.calls[0]!.arguments[0]);
+  assert.equal(event.event, "persistence_retry_exhausted");
+  assert.ok(Number.isInteger(event.elapsedMs) && event.elapsedMs >= 0);
+  for (const [field, value] of Object.entries(details))
+    assert.equal(event[field], value, field);
+  assert.match(event.error, /database is locked/);
+});
 
-function flagValue(args: string[], flag: string) {
-  const index = args.indexOf(flag);
-  assert.notEqual(index, -1, `missing ${flag}`);
-  return args[index + 1];
-}
-
-function repeatedFlagValues(args: string[], flag: string) {
-  return args.flatMap((value, index: number) =>
-    value === flag ? [args[index + 1]] : [],
-  );
-}
+test("begin, progress and failure transitions report contention without repeating their writes", async (t) => {
+  const busy = new Error("database is locked");
+  const command = t.mock.fn(async () => {
+    throw busy;
+  });
+  const store = new WorkbenchDeepScanStore(command);
+  for (const request of [
+    store.begin(begin),
+    store.updateProgress({ scanId }),
+    store.fail(scanId, "failed"),
+  ])
+    await assert.rejects(request, (error) => error === busy);
+  assert.equal(command.mock.callCount(), 3);
+});

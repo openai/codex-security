@@ -1,20 +1,18 @@
 import { nodeCommand } from "./support/shell.js";
-import { writeFile } from "node:fs/promises";
+import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, test, mock } from "bun:test";
 import {
   accountStatus,
   CodexLoginHandle,
   loginApiKey,
   logout,
+  readCodexHomeConfig,
 } from "../src/auth.js";
 import { PluginBootstrapError } from "../src/index.js";
 import { runCodexCommand } from "../src/runtime.js";
-import type { CodexCommand } from "../src/index.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { throwing } from "./support/errors.js";
 
 const { temporaryDirectory, cleanup } = createApiTestFixtures(
   "codex-security-auth-",
@@ -23,343 +21,306 @@ const { temporaryDirectory, cleanup } = createApiTestFixtures(
 
 afterEach(cleanup);
 
-async function fakeCodex(): Promise<{
-  command: CodexCommand;
-  environment: NodeJS.ProcessEnv;
-}> {
-  const root = await temporaryDirectory();
-  const script = join(root, "codex.mjs");
-  await writeFile(
-    script,
-    `
-import { basename } from "node:path";
-
-const args = [basename(process.argv[1]), ...process.argv.slice(2)];
-if (args.join(" ") === "login --with-api-key") {
-  const input = await process.stdin.reduce((text, chunk) => text + chunk, "");
-  if (input.trim() !== "secret-key") {
-    console.error("wrong key");
-    process.exitCode = 2;
-  }
-} else if (args.join(" ") === "login status") {
-  console.log("Logged in using ChatGPT");
-} else if (args[0] === "login") {
-  console.error("Listening on http://localhost:1455.");
-  console.error("Listening on http://localhost.:1455.");
-  console.error("Listening on http://callback.localhost:1455.");
-  console.error("Listening on http://127.0.0.2:1455.");
-  console.error("Listening on http://2130706433:1455.");
-  console.error("Listening on http://0x7f000001:1455.");
-  console.error("Listening on http://0.0.0.0:1455.");
-  console.error("Listening on http://[::1]:1455.");
-  console.error("Listening on http://[::]:1455.");
-  console.error("Listening on http://[::ffff:127.0.0.1]:1455.");
-  console.error("Listening on http://[::ffff:0.0.0.0]:1455.");
-  console.error("Listening on http://[::127.0.0.1]:1455.");
-  console.error('Open "\\u001b[32mhttps://127.auth.example.test/device\\u001b[0m"');
-  console.error("Enter this one-time code");
-  console.error("\\u001b[36m8356-V2EGR\\u001b[0m");
-} else if (args.join(" ") !== "logout") {
-  console.error("unexpected args: " + args.join(" "));
-  process.exitCode = 3;
+const node = nodeCommand();
+function command(script: string) {
+  return { ...node, args: ["-e", script, "--"] };
 }
-process.exit(process.exitCode ?? 0);
-`,
+function login(
+  script: string,
+  onSuccess: () => void | Promise<void> = () => {},
+) {
+  return new CodexLoginHandle(
+    command(script),
+    ["login", "--device-auth"],
+    {},
+    onSuccess,
   );
-  return {
-    command: nodeCommand(),
-    environment: {
-      ...process.env,
-      NODE_OPTIONS: `--import=${pathToFileURL(script).href}`,
-    },
-  };
+}
+async function instructions(output: string) {
+  const handle = login(`process.stdout.write(${JSON.stringify(output)})`);
+  await expect(handle.wait()).resolves.toMatchObject({ success: true });
+  return handle;
+}
+const url = "https://auth.example.test/device";
+const ready = `console.error("Open ${url}"); console.error("User code: ABCD-EFGH");`;
+
+async function cancel(handle: CodexLoginHandle) {
+  await handle.waitForInstructions({ deviceCode: true });
+  handle.cancel();
+  const deadline = new AbortController();
+  try {
+    return await Promise.race([
+      handle.wait(),
+      delay(5_000, undefined, { signal: deadline.signal }).then(() => {
+        throw new Error("Canceled login did not settle.");
+      }),
+    ]);
+  } finally {
+    deadline.abort();
+  }
+}
+
+// The descendant inherits the login pipe and writes only after the native login has exited.
+function exitingParent(status: number, afterExit: string) {
+  const descendant = `
+    setTimeout(() => process.exit(2), 10_000).unref();
+    const watcher = setInterval(() => {
+      try { process.kill(Number(process.argv[1]), 0); return; }
+      catch (error) { if (error.code !== "ESRCH") throw error; }
+      clearInterval(watcher);
+      ${afterExit}
+    }, 25);
+  `;
+  return `
+    const child = require("node:child_process").spawn(
+      process.execPath, ["-e", ${JSON.stringify(descendant)}, String(process.pid)],
+      {stdio:["ignore","ignore","inherit"]},
+    );
+    child.once("spawn",()=>process.exit(${status}));
+  `;
 }
 
 describe("Codex authentication process boundary", () => {
-  test("persists API keys through the exact public Codex executable", async () => {
-    const { command, environment } = await fakeCodex();
-    await expect(loginApiKey(command, environment, "")).rejects.toBeInstanceOf(
+  test("preserves configuration parse details and allows absent configuration", async () => {
+    const home = join(
+      await temporaryDirectory(),
+      "configuration-\u009b-sk-proj-SYNTHETIC_SECRET",
+    );
+    await mkdir(home);
+    const path = join(home, "config.toml");
+    const environment = { CODEX_HOME: home };
+    await expect(readCodexHomeConfig(environment)).resolves.toEqual({});
+    await writeFile(
+      path,
+      '[model_providers.synthetic\nwire_api = "responses"\n',
+    );
+    const result = readCodexHomeConfig(environment);
+    await expect(result).rejects.toThrow(path);
+    await expect(result).rejects.toThrow("Invalid TOML");
+    await expect(result).rejects.toMatchObject({
+      name: "CodexSecurityError",
+      message: expect.stringContaining("illegal character in key"),
+      cause: expect.objectContaining({
+        message: expect.stringContaining("model_providers.synthetic"),
+      }),
+    });
+    const controller = new AbortController();
+    const canceled = new Error("Synthetic configuration cancellation");
+    controller.abort(canceled);
+    await expect(
+      readCodexHomeConfig(environment, controller.signal),
+    ).rejects.toBe(canceled);
+  });
+
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "preserves native configuration permission failures",
+    async () => {
+      const home = await temporaryDirectory();
+      const file = join(home, "config.toml");
+      await writeFile(file, 'model = "synthetic"\n', { mode: 0o000 });
+      try {
+        await expect(
+          readCodexHomeConfig({ CODEX_HOME: home }),
+        ).rejects.toMatchObject({
+          message: expect.stringContaining("EACCES"),
+          cause: expect.objectContaining({ code: "EACCES", path: file }),
+        });
+      } finally {
+        await chmod(file, 0o600);
+      }
+    },
+  );
+
+  test("sends the key on native login stdin", async () => {
+    const echo = command(`
+      console.log(JSON.stringify(process.argv.slice(1)));
+      process.stdin.pipe(process.stdout);
+    `);
+    await expect(loginApiKey(echo, {}, " ")).rejects.toBeInstanceOf(
       PluginBootstrapError,
     );
-    await expect(
-      loginApiKey(command, environment, "secret-key"),
-    ).resolves.toMatchObject({
+    await expect(loginApiKey(echo, {}, "secret-key")).resolves.toMatchObject({
       success: true,
-      exitCode: 0,
+      stdout: '["login","--with-api-key"]\nsecret-key\n',
     });
   });
 
   test("handles a child closing API-key stdin before the write completes", async () => {
-    const root = await temporaryDirectory("codex-security-auth-epipe-");
-    const script = join(root, "exit.mjs");
-    await writeFile(script, "process.exit(1);\n");
     await expect(
-      runCodexCommand(
-        { command: process.execPath },
-        [script],
-        process.env,
-        "x".repeat(16 * 1024 * 1024),
-      ),
+      loginApiKey(command("process.exit(1)"), {}, "x".repeat(16 * 1024 * 1024)),
     ).resolves.toMatchObject({ success: false, exitCode: 1 });
   });
 
-  test("retains large noninteractive authentication output", async () => {
-    const root = await temporaryDirectory("codex-security-auth-output-");
-    const output = "verbose authentication output ".repeat(3_000);
-    for (const stream of ["stdout", "stderr"] as const) {
-      const script = join(root, `${stream}.mjs`);
-      await writeFile(
-        script,
-        `process.${stream}.write(${JSON.stringify(output)}, () => process.exit(0));\n`,
-      );
-      const result = await runCodexCommand(
-        { command: process.execPath },
-        [script],
-        process.env,
-      );
-      expect(result.success).toBe(true);
-      expect(result[stream]).toBe(output);
-    }
-  });
-
-  test("reports account state and performs logout", async () => {
-    const { command, environment } = await fakeCodex();
-    await expect(accountStatus(command, environment)).resolves.toMatchObject({
-      authenticated: true,
-      details: "Logged in using ChatGPT",
-    });
-    await expect(logout(command, environment)).resolves.toBeUndefined();
-  });
-
-  test("captures quoted interactive login metadata and completion", async () => {
-    const { command, environment } = await fakeCodex();
-    const observeSucceeded = mock();
-    const handle = new CodexLoginHandle(
-      command,
-      ["login", "--device-auth"],
-      environment,
-      observeSucceeded,
+  test("drains both large noninteractive streams", async () => {
+    const child = command(
+      'process.stdout.write("a".repeat(90000)); process.stderr.write("b".repeat(90000));',
     );
-    await expect(handle.wait()).resolves.toMatchObject({ success: true });
-    expect(handle.loginId).toBeNull();
-    expect(handle.verificationUrl).toBe("https://127.auth.example.test/device");
-    expect(handle.userCode).toBe("8356-V2EGR");
-    expect(observeSucceeded).toHaveBeenCalled();
+    await expect(runCodexCommand(child, [], {})).resolves.toMatchObject({
+      success: true,
+      stdout: "a".repeat(90000),
+      stderr: "b".repeat(90000),
+    });
   });
 
-  test.each(["User code: RIGHT-CODE", "Code: RIGHT-CODE", "RIGHT-CODE"])(
-    "ignores URL parameters when reading device instructions: %s",
-    async (instruction) => {
-      const root = await temporaryDirectory("codex-security-auth-code-");
-      const script = join(root, "login.mjs");
-      const url = "https://auth.example.test/device?code=WRONG-CODE";
-      await writeFile(
-        script,
-        `process.stderr.write(${JSON.stringify(`Open ${url}\n${instruction}\n`)}, () => process.exit(0));\n`,
-      );
-      const handle = new CodexLoginHandle(
-        nodeCommand(),
-        [script],
-        process.env,
-        () => {},
-      );
+  test("reports a signed-out account even after a zero status and preserves native logout failures", async () => {
+    const child = command(`
+      const args=process.argv.slice(1).join(" ");
+      if (args==="login status") console.error("Not logged in");
+      else if (args==="logout") {console.error("store locked"); process.exitCode=1;}
+    `);
+    await expect(accountStatus(child, {})).resolves.toEqual({
+      authenticated: false,
+      details: "Not logged in",
+    });
+    await expect(logout(child, {})).rejects.toThrow("store locked");
+  });
 
-      await expect(handle.wait()).resolves.toMatchObject({ success: true });
-      expect(handle.verificationUrl).toBe(url);
-      expect(handle.userCode).toBe("RIGHT-CODE");
+  test("ignores local callback URLs and plaintext login before quoted HTTPS instructions", async () => {
+    const local = [
+      "localhost",
+      "localhost.",
+      "callback.localhost",
+      "127.0.0.2",
+      "2130706433",
+      "0x7f000001",
+      "0.0.0.0",
+      "[::1]",
+      "[::]",
+      "[::ffff:127.0.0.1]",
+      "[::ffff:0.0.0.0]",
+      "[::127.0.0.1]",
+    ];
+    const real = "https://127.auth.example.test/device?code=WRONG-CODE";
+    const output = [
+      ...local.map((host) => `Listening on https://${host}:1455.`),
+      "Open http://auth.example.test/device",
+      `Open "\u001b[32m${real}\u001b[0m"`,
+      "Enter this one-time code",
+      "\u001b[36m8356-V2EGR\u001b[0m",
+    ].join("\n");
+    const handle = await instructions(output);
+    expect(handle.verificationUrl).toBe(real);
+    expect(handle.userCode).toBe("8356-V2EGR");
+  });
+
+  test.each([
+    ["Open [https://auth.example.test/device.]", url],
+    ["Open [https://[2001:db8::]]", "https://[2001:db8::]"],
+    ["Open [https://[2001:db8::3].]", "https://[2001:db8::3]"],
+    [
+      "Open [https://[2001:db8::4]:8443/device?challenge=ABCD.]",
+      "https://[2001:db8::4]:8443/device?challenge=ABCD",
+    ],
+    ["Open http://[2001:db8::1]", null],
+  ] as const)(
+    "extracts the verification URL from %s",
+    async (output, expected) => {
+      expect((await instructions(output)).verificationUrl).toBe(expected);
     },
   );
 
-  test("retains large interactive output and login instructions", async () => {
-    const root = await temporaryDirectory("codex-security-auth-output-");
-    const script = join(root, "login.mjs");
-    const output = "verbose authentication output ".repeat(3_000);
-    await writeFile(
-      script,
-      `
-console.error("Open https://auth.example.test/device");
-console.error("User code: ABCD-EFGH");
-setTimeout(() => {
-  process.stderr.write(${JSON.stringify(output)}, () => process.exit(0));
-}, 10);
-`,
-    );
-    const observeSucceeded = mock();
-    const handle = new CodexLoginHandle(
-      { command: process.execPath },
-      [script, "login", "--device-auth"],
-      process.env,
-      observeSucceeded,
-    );
-
-    await handle.waitForInstructions({ deviceCode: true });
-    expect(handle.verificationUrl).toBe("https://auth.example.test/device");
-    expect(handle.userCode).toBe("ABCD-EFGH");
-    const result = await handle.wait();
-    expect(result).toMatchObject({ success: true, exitCode: 0, stdout: "" });
-    expect(result.stderr).toContain(output);
-    expect(observeSucceeded).toHaveBeenCalled();
+  test("reads an ST-terminated hyperlink label and a labeled numeric code", async () => {
+    const st = "\u001b\\";
+    const link = `\u001b]8;;https://link.example.test/${st}${url}\u001b]8;;${st}`;
+    const handle = await instructions(`Open ${link}\nUser code: 835612`);
+    expect(handle.verificationUrl).toBe(url);
+    expect(handle.userCode).toBe("835612");
   });
 
-  test("drains native login stderr before resolving authentication", async () => {
-    const root = await temporaryDirectory("codex-security-auth-stderr-");
-    const script = join(root, "login-stderr.mjs");
-    const message = "network timeout while authenticating";
-    await writeFile(
-      script,
-      `process.stderr.write(${JSON.stringify(`${message}\n`)}, (error) => process.exit(error ? 2 : 1));\n`,
-    );
+  test.each(["sync", "async"])(
+    "propagates %s credential persistence failure",
+    async (mode) => {
+      const failure = new Error("Synthetic credential persistence failed");
+      const handle = login("", () => {
+        if (mode === "sync") throw failure;
+        return Promise.reject(failure);
+      });
+      await expect(handle.wait()).rejects.toBe(failure);
+    },
+  );
 
-    const handle = new CodexLoginHandle(
-      { command: process.execPath },
-      [script, "login"],
-      process.env,
-      () => {},
+  test("retains the instructions and large interactive output", async () => {
+    const succeeded = mock();
+    const handle = login(
+      `${ready} process.stderr.write("v".repeat(90000));`,
+      succeeded,
     );
-    await expect(handle.waitForInstructions()).rejects.toThrow(message);
+    await handle.waitForInstructions({ deviceCode: true });
+    expect(handle.verificationUrl).toBe(url);
+    expect(handle.userCode).toBe("ABCD-EFGH");
+    const result = await handle.wait();
+    expect(result.success).toBe(true);
+    expect(result.stderr).toContain("v".repeat(90000));
+    expect(succeeded).toHaveBeenCalledTimes(1);
+  });
+
+  const diagnostic = "network timeout while authenticating";
+  const emitDiagnostic = `console.error("${diagnostic}")`;
+  async function expectDiagnostic(handle: CodexLoginHandle) {
+    await expect(handle.waitForInstructions()).rejects.toThrow(diagnostic);
     await expect(handle.wait()).resolves.toMatchObject({
       success: false,
       exitCode: 1,
-      stderr: expect.stringContaining(message),
+      stderr: expect.stringContaining(diagnostic),
     });
-  });
-
-  test.skipIf(process.platform === "win32")(
-    "drains inherited stderr before resolving interactive login",
-    async () => {
-      const root = await temporaryDirectory("codex-security-auth-drain-");
-      const script = join(root, "inherited-stderr.mjs");
-      const ready = join(root, "grandchild-ready");
-      const release = join(root, "release-grandchild");
-      const message = "network timeout while authenticating";
-      const grandchildScript = `
-import { existsSync, writeFileSync, writeSync } from "node:fs";
-
-const ready = process.argv[1];
-const release = process.argv[2];
-const parentPid = Number(process.argv[3]);
-const timeout = setTimeout(() => process.exit(1), 10_000);
-const watcher = setInterval(() => {
-  if (!existsSync(release)) return;
-  try {
-    process.kill(parentPid, 0);
-    return;
-  } catch (error) {
-    if (error?.code !== "ESRCH") {
-      clearInterval(watcher);
-      clearTimeout(timeout);
-      process.exit(1);
-    }
   }
-  clearInterval(watcher);
-  clearTimeout(timeout);
-  writeSync(2, ${JSON.stringify(`${message}\n`)});
-  process.exit(0);
-}, 25);
-writeFileSync(ready, "ready");
-`;
-      await writeFile(
-        script,
-        `
-import { spawn } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
-
-const ready = ${JSON.stringify(ready)};
-const release = ${JSON.stringify(release)};
-const grandchild = spawn(
-  process.execPath,
-  ["-e", ${JSON.stringify(grandchildScript)}, ready, release, String(process.pid)],
-  { stdio: ["ignore", "ignore", "inherit"], windowsHide: true },
-);
-const readyTimeout = setTimeout(() => {
-  clearInterval(readyWatcher);
-  grandchild.kill();
-  console.error("Timed out waiting for the login grandchild.");
-  process.exit(1);
-}, 10_000);
-const readyWatcher = setInterval(() => {
-  if (!existsSync(ready)) return;
-  clearInterval(readyWatcher);
-  clearTimeout(readyTimeout);
-  writeFileSync(release, "released");
-  process.exit(1);
-}, 25);
-grandchild.once("error", (error) => {
-  clearInterval(readyWatcher);
-  clearTimeout(readyTimeout);
-  console.error(error.message);
-  process.exit(1);
-});
-`,
-      );
-
-      const handle = new CodexLoginHandle(
-        { command: process.execPath },
-        [script, "login"],
-        process.env,
-        () => {},
-      );
-      await expect(handle.waitForInstructions()).rejects.toThrow(message);
-      await expect(handle.wait()).resolves.toMatchObject({
-        success: false,
-        exitCode: 1,
-        stderr: expect.stringContaining(message),
-      });
+  test("drains native stderr on failed login", async () => {
+    await expectDiagnostic(login(`${emitDiagnostic}; process.exitCode=1;`));
+  });
+  test.skipIf(process.platform === "win32")(
+    "drains inherited stderr after the login parent exits",
+    async () => {
+      await expectDiagnostic(login(exitingParent(1, emitDiagnostic)));
     },
   );
 
-  test("escalates cancellation when a login child ignores SIGTERM", async () => {
-    const root = await temporaryDirectory("codex-security-auth-sigkill-");
-    const script = join(root, "codex.mjs");
-    await writeFile(
-      script,
-      `
-console.error("Open https://auth.example.test/device");
-console.error("User code: ABCD-EFGH");
-process.on("SIGTERM", () => {});
-setInterval(() => {}, 1000);
-`,
-    );
-    const observeSucceeded = mock();
-    const handle = new CodexLoginHandle(
-      { command: process.execPath },
-      [script, "login", "--device-auth"],
-      process.env,
-      observeSucceeded,
-    );
-    await handle.waitForInstructions({ deviceCode: true });
-    handle.cancel();
-    await expect(
-      Promise.race([
-        handle.wait(),
-        delay(5_000).then(throwing("Login cancellation did not settle.")),
-      ]),
-    ).resolves.toMatchObject({ success: false });
-    expect(observeSucceeded).not.toHaveBeenCalled();
-  });
+  test.each(["exit zero", "ignore"])(
+    "rejects a canceled login whose SIGTERM handler will %s",
+    async (action) => {
+      const succeeded = mock();
+      const handle = login(
+        `
+      process.on("SIGTERM", () => { ${action === "exit zero" ? "process.exit(0);" : ""} });
+      ${ready}
+      setTimeout(() => process.exit(2), 10_000);
+    `,
+        succeeded,
+      );
+      const result = await cancel(handle);
+      expect(result.success).toBe(false);
+      if (action === "exit zero" && process.platform !== "win32")
+        expect(result.exitCode).toBe(0);
+      expect(succeeded).not.toHaveBeenCalled();
+    },
+  );
 
-  test("does not report a canceled interactive login as successful", async () => {
-    const root = await temporaryDirectory("codex-security-auth-cancel-");
-    const script = join(root, "codex.mjs");
-    await writeFile(
-      script,
-      `
-console.error("Open https://auth.example.test/device");
-console.error("User code: ABCD-EFGH");
-process.on("SIGTERM", () => process.exit(0));
-setInterval(() => {}, 1000);
-`,
-    );
-    const observeSucceeded = mock();
-    const handle = new CodexLoginHandle(
-      { command: process.execPath },
-      [script, "login", "--device-auth"],
-      process.env,
-      observeSucceeded,
-    );
-    await handle.waitForInstructions({ deviceCode: true });
-    handle.cancel();
-    await expect(handle.wait()).resolves.toMatchObject({ success: false });
-    expect(observeSucceeded).not.toHaveBeenCalled();
-  });
+  test.skipIf(process.platform === "win32")(
+    "cancellation releases stderr held by a descendant after the parent exits",
+    async () => {
+      const directory = await temporaryDirectory();
+      const hold = join(directory, "hold");
+      await writeFile(hold, "hold");
+      const succeeded = mock();
+      const handle = login(
+        exitingParent(
+          0,
+          `
+      ${ready}
+      setInterval(() => { if (!require("node:fs").existsSync(${JSON.stringify(hold)})) process.exit(0) },25);
+    `,
+        ),
+        succeeded,
+      );
+      try {
+        expect(await cancel(handle)).toMatchObject({
+          success: false,
+          exitCode: 0,
+        });
+        expect(succeeded).not.toHaveBeenCalled();
+      } finally {
+        await rm(hold);
+        await handle.wait();
+      }
+    },
+  );
 });

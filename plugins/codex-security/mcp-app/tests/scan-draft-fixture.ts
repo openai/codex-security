@@ -1,4 +1,13 @@
+import type { SurfaceDisposition } from "../src/models.js";
+
 export const scanId = "7fc17317-9594-49e0-b06a-d72fd7e14bba";
+
+export function apiSurface(
+  disposition: SurfaceDisposition,
+  receiptRefs: string[],
+) {
+  return reviewSurface("api", "API", disposition, receiptRefs);
+}
 
 export function workerDraft<Finding extends Record<string, unknown>>(
   findings: Finding[],
@@ -7,8 +16,7 @@ export function workerDraft<Finding extends Record<string, unknown>>(
   return {
     scanId,
     findings,
-    coverage: {
-      completeness: "complete",
+    reviewState: {
       surfaces: [],
       explicitExclusions: [],
       deferred: [],
@@ -17,15 +25,24 @@ export function workerDraft<Finding extends Record<string, unknown>>(
   };
 }
 
+export function reviewSurface(
+  id: string,
+  label: string,
+  disposition: SurfaceDisposition,
+  receiptRefs: string[] = [],
+) {
+  return { id, label, disposition, receiptRefs };
+}
+
 export function finding(id: string, repositoryPath: string) {
   return {
     ruleId: "cross-site-scripting." + id,
     identity: { anchor: id },
     title: "Unsafe request output " + id,
     summary: "A request-controlled value reaches an HTML response.",
-    severity: { level: "high" },
+    severity: { level: "high" as const },
     confidence: {
-      level: "high",
+      level: "high" as const,
       rationale: "The source establishes reachability.",
     },
     taxonomy: { category: "cross-site-scripting", cwe: ["CWE-79"] },

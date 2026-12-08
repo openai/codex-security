@@ -7,21 +7,37 @@ minimumReleaseAgeExclude:
 trustLockfile: true
 
 overrides:
-  "@huggingface/transformers@4.2.0>sharp": 0.35.4
-  "@openai/codex": "$@openai/codex-sdk"
-  "@openai/codex-sdk": "$@openai/codex-sdk"
-  "@openai/codex-security@0.1.27>fast-uri": 3.1.8
-  "@opencode-ai/sdk": "$@opencode-ai/sdk"
-  "ibm-cloud-sdk-core@5.6.0>axios": 1.20.0
-  "get-uri@8.0.1>basic-ftp": 6.2.1
-  "onnxruntime-node@1.24.3>adm-zip": 0.6.1
-  "socks@2.8.10>ip-address": 10.7.2
+  # Keep Promptfoo's interactive dependencies compatible with Node 22.22.0.
+  "@inquirer/ansi": 2.0.10
+  "@inquirer/core": 12.0.6
+  "@inquirer/editor": 5.3.6
+  "@inquirer/external-editor": 3.0.7
+  "@inquirer/figures": 2.0.10
+  "@inquirer/select": 5.2.8
+  "glob@13": 14.0.6
+  "minimatch@10": 11.0.10
+  "minimatch@11": 11.0.10
+  "ws@8": 8.23.0
+  "promptfoo@0.126.0>@hono/node-server": 2.1.11
+  "get-uri@8.0.1>basic-ftp": 6.2.6
 
 allowBuilds:
   "@playwright/browser-chromium": false
   "@swc/core": false
-  better-sqlite3: true
   esbuild: false
   onnxruntime-node: false
   protobufjs: false
   sharp: false
+
+# Triage uses the Codex provider, JSON and YAML fixtures, and JavaScript assertions.
+ignoredOptionalDependencies:
+  - "@aws-sdk/*"
+  - "@aws/bedrock-token-generator"
+  - "@azure/*"
+  - "@azure-rest/core-client"
+  - "@opencode-ai/sdk"
+  - natural
+  - node-sql-parser
+  - pdf-parse
+  - read-excel-file
+  - sharp

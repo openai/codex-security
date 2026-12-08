@@ -1,0 +1,1078 @@
+import { runTestInSubprocess } from "./support/test-subprocess.js";
+import { writeSession } from "./support/usage-rollout.js";
+import { DEFAULT_DEPENDENCIES } from "../src/api.js";
+import { resolveCodexCommand } from "../src/runtime.js";
+import { nativeRequest } from "./support/native-request.js";
+import {
+  codexFactory,
+  codexWithStream,
+  completedEvents,
+  preparedRuntime,
+} from "./support/api-events.js";
+import { afterEach, expect, mock, test } from "bun:test";
+import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
+import {
+  OPENROUTER_CODEX_PROVIDER,
+  type CodexSecurityConfig,
+  type JsonObject,
+} from "../src/config.js";
+import { main } from "../src/cli.js";
+import { dependencies } from "./cli-fixtures.js";
+import { createCliTest } from "./support/cli-run.js";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { copyCredentialTestPlugin, PLUGIN_ROOT } from "./plugin-root.js";
+import { profileConfigOverrides } from "../../../plugins/codex-security/scripts/codex_profile.mjs";
+import { TestClient, mockWorkbench } from "./support/api-client.js";
+import { chatGptTokens } from "./support/chatgpt-credentials.js";
+import { createApiTestFixtures } from "./support/temporary-directories.js";
+
+const workerExecutorUrl = new URL(
+  "../../../plugins/codex-security/mcp-app/src/deep-scan/executor.ts",
+  import.meta.url,
+).href;
+const { workerRuntimeSettings } = (await import(workerExecutorUrl)) as {
+  workerRuntimeSettings: (environment: Record<string, string>) => Promise<{
+    config: JsonObject;
+    nativeProfile?: string;
+    environment?: Record<string, string>;
+  }>;
+};
+
+const { temporaryDirectory, cleanup } = createApiTestFixtures();
+afterEach(cleanup);
+
+async function readProviderProfile(home: string, name: string) {
+  return parseToml(await readFile(join(home, `${name}.config.toml`), "utf8"));
+}
+
+test("native worker override tables retain inherited features and MCP servers", async () => {
+  const root = await temporaryDirectory();
+  const home = join(root, "home");
+  await mkdir(home, { mode: 0o700 });
+  const original = stringifyToml({
+    features: { shell_tool: false, view_image: false },
+    mcp_servers: {
+      "inherited.server": { command: "node", args: ["inherited-argument"] },
+      "codex-security": { command: "node", enabled: true },
+    },
+  });
+  await writeFile(join(home, "config.toml"), original);
+  const { config } = await nativeRequest(
+    { CODEX_HOME: home },
+    root,
+    profileConfigOverrides({
+      features: { api_key_model_discovery: false },
+      mcp_servers: { "codex-security": { command: "node", enabled: false } },
+    }).flatMap((value) => ["--config", value]),
+    "config/read",
+    { cwd: root, includeLayers: false },
+  );
+  expect(config.features).toMatchObject({
+    shell_tool: false,
+    view_image: false,
+    api_key_model_discovery: false,
+  });
+  expect(config.mcp_servers["inherited.server"]).toMatchObject({
+    command: "node",
+    args: ["inherited-argument"],
+    enabled: true,
+  });
+  expect(config.mcp_servers["codex-security"].enabled).toBe(false);
+  expect(await readFile(join(home, "config.toml"), "utf8")).toBe(original);
+});
+
+test("native patch overrides disable repository MCP while preserving host MCP", async () => {
+  const root = await temporaryDirectory();
+  const home = join(root, "home");
+  const markerRoot = join(root, "Repository.V1 With Spaces Ü");
+  const repository = join(markerRoot, "packages", "app");
+  const projectTrustKey =
+    process.platform === "win32"
+      ? repository.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
+      : repository;
+  await mkdir(home, { mode: 0o700 });
+  await mkdir(join(repository, ".codex"), { recursive: true });
+  await writeFile(join(markerRoot, "package.json"), "{}\n");
+  const hostConfig = stringifyToml({
+    project_root_markers: ["package.json"],
+    projects: {
+      [markerRoot]: { trust_level: "trusted" },
+      [projectTrustKey]: { trust_level: "trusted" },
+    },
+    mcp_servers: { host: { command: "node", args: ["host-server.js"] } },
+  });
+  const repositoryConfig = stringifyToml({
+    mcp_servers: {
+      repository: { command: "node", args: ["repository-server.js"] },
+    },
+  });
+  await writeFile(join(home, "config.toml"), hostConfig);
+  await writeFile(join(repository, ".codex", "config.toml"), repositoryConfig);
+  const environment = { CODEX_HOME: home };
+  const { config: trusted } = await nativeRequest(
+    environment,
+    repository,
+    ["--cd", repository],
+    "config/read",
+    { cwd: repository, includeLayers: false },
+  );
+  expect(trusted.mcp_servers).toHaveProperty("repository");
+
+  await using client = new TestClient(
+    {},
+    {
+      prepareRuntime: async () => preparedRuntime(home),
+      resolvePluginPython: async () => "/managed/python",
+      createCodex: async (options) => {
+        // Exercise CLI parsing: parsing these arguments as a TOML document
+        // incorrectly treats quoted path components as literal keys.
+        const { config } = await nativeRequest(
+          environment,
+          repository,
+          [
+            "--cd",
+            repository,
+            ...[
+              ...profileConfigOverrides(options.config ?? {}),
+              ...(options.configOverrides ?? []),
+            ].flatMap((value) => ["--config", value]),
+          ],
+          "config/read",
+          { cwd: repository, includeLayers: false },
+        );
+        expect(config.mcp_servers).not.toHaveProperty("repository");
+        expect(config.projects[projectTrustKey]).toEqual({
+          trust_level: "untrusted",
+        });
+        expect(config.project_root_markers).toEqual([]);
+        expect(config.mcp_servers.host).toMatchObject({
+          command: "node",
+          args: ["host-server.js"],
+          enabled: true,
+        });
+        return codexFactory(async () => ({
+          events: completedEvents(
+            "patch-thread",
+            (async function* () {
+              yield {
+                type: "item.completed" as const,
+                item: {
+                  id: "result",
+                  type: "agent_message" as const,
+                  text: JSON.stringify({
+                    status: "no_change",
+                    changedFiles: [],
+                    verificationReport: "Synthetic patch result",
+                    reason: null,
+                  }),
+                },
+              };
+            })(),
+          ),
+        }))();
+      },
+    },
+  );
+  await client.patch({
+    repositoryPath: repository,
+    finding: "Synthetic finding",
+  });
+  expect(await readFile(join(home, "config.toml"), "utf8")).toBe(hostConfig);
+  expect(
+    await readFile(join(repository, ".codex", "config.toml"), "utf8"),
+  ).toBe(repositoryConfig);
+});
+
+type ProviderSource =
+  | "root"
+  | "selected profile"
+  | "null profile"
+  | "profile override"
+  | "profile only"
+  | "file custom only"
+  | "file default key";
+
+async function providerOverrides(
+  source: ProviderSource,
+  home: string,
+  index: number,
+  settings: JsonObject,
+  routing: JsonObject,
+): Promise<JsonObject> {
+  if (source === "file custom only" || source === "file default key") {
+    const profile = `review-${index}`;
+    await writeFile(
+      join(home, `${profile}.config.toml`),
+      stringifyToml({ model: "gpt-5.6-terra", ...settings, ...routing }),
+    );
+    return source === "file default key"
+      ? { profile, skills: settings["skills"]! }
+      : { profile };
+  }
+  if (source === "root") return { ...settings, ...routing };
+  const selected = { ...settings, ...routing };
+  let base: JsonObject = { model_provider: "openrouter" };
+  if (source === "selected profile" || source === "null profile") {
+    base = routing;
+    delete selected["model_providers"];
+    delete selected["model_provider"];
+    if (source === "null profile")
+      Object.assign(selected, {
+        model_provider: null,
+        model: null,
+        model_reasoning_effort: null,
+      });
+  }
+  if (source === "profile override")
+    base["model_providers"] = {
+      openrouter: { env_key: "SYNTHETIC_UNUSED_KEY" },
+    };
+  return {
+    ...base,
+    web_search: "live",
+    shell_environment_policy: { inherit: "all" },
+    profile: "selected",
+    profiles: { selected },
+  };
+}
+
+test.each([
+  ["root", "profile override"],
+  ["null profile", "profile only"],
+  ["file custom only", "file default key"],
+  ["selected profile", "file default key"],
+] as const)(
+  "isolates concurrent %s and %s provider snapshots",
+  async (first, second) => {
+    const root = await temporaryDirectory();
+    const repository = join(root, "repository");
+    const state = join(root, "state");
+    const sharedHome = join(state, "codex-home");
+    const sourceHome = join(root, "source-home");
+    await mkdir(repository);
+    await mkdir(sourceHome, { mode: 0o700 });
+    await mkdir(sharedHome, { recursive: true, mode: 0o700 });
+    const ready = [
+      Promise.withResolvers<void>(),
+      Promise.withResolvers<void>(),
+    ] as const;
+    const snapshots: string[] = [];
+    async function run(index: 0 | 1, source: ProviderSource) {
+      const scan = join(root, `scan-${index}`);
+      await mkdir(scan, { mode: 0o700 });
+      const fileProfile = source.startsWith("file ");
+      const providerId =
+        source === "file custom only" ? "synthetic.gateway" : "openrouter";
+      const key =
+        source === "file default key"
+          ? "OPENROUTER_API_KEY"
+          : "SYNTHETIC_CUSTOM_API_KEY";
+      const provider = {
+        name: `Synthetic ${index}`,
+        base_url: `https://provider-${index}.example.test/v1`,
+        wire_api: "responses",
+        env_key: key,
+        env_http_headers: {
+          "X-Synthetic-Token": "SYNTHETIC_CUSTOM_HEADER",
+          "X-Synthetic-Missing": "SYNTHETIC_UNSET",
+          ...(source === "root" && {
+            "X-Synthetic-Canonical": "OPENROUTER_API_KEY",
+          }),
+        },
+        ...(index === 1 && {
+          http_headers: { "X-Gateway-Token": "synthetic-key-B" },
+        }),
+      };
+      const routing = {
+        model_provider: providerId,
+        model_providers: {
+          [providerId]: provider,
+          "required.gateway": {
+            name: "Managed selection",
+            wire_api: "responses",
+            env_key: "SYNTHETIC_REQUIRED_KEY",
+          },
+        },
+      };
+      const selectedKey = `synthetic-key-${index}`;
+      const credentials = {
+        SYNTHETIC_CUSTOM_HEADER: ` synthetic-header-${index} `,
+        SYNTHETIC_REQUIRED_KEY: `synthetic-required-${index}`,
+        ...(source === "root" && {
+          OPENROUTER_API_KEY: " synthetic-canonical-header ",
+        }),
+        [key]: selectedKey,
+      };
+      const agent = `reviewer-${index}.toml`;
+      const agentPath = join(fileProfile ? sourceHome : scan, agent);
+      await writeFile(agentPath, 'model_reasoning_effort = "high"\n');
+      const agents = {
+        max_depth: index + 2,
+        reviewer: { description: `Reviewer ${index}`, config_file: agent },
+      };
+      const resolvedAgents = {
+        ...agents,
+        reviewer: { ...agents.reviewer, config_file: agentPath },
+      };
+      const relativeSkill = `skill-${index}/SKILL.md`;
+      const skills = (path: string) => [
+        { path, enabled: index === 0 },
+        { path: join(scan, "absolute-skill", "SKILL.md"), enabled: true },
+        { path: "~/synthetic-skill/SKILL.md", enabled: false },
+      ];
+      const fromFile = source === "file custom only";
+      const appliedSkill = join(fromFile ? sourceHome : scan, relativeSkill);
+      const initialSkills = skills(relativeSkill);
+      const settings = {
+        features: {
+          shell_tool: index === 1,
+          unified_exec: false,
+          view_image: index === 0,
+        },
+        shell_environment_policy: {
+          inherit: "none",
+          set: { SYNTHETIC_WORKER_VALUE: `shell-value-${index}` },
+        },
+        web_search: index === 0 ? "disabled" : "cached",
+      };
+      const overrides = await providerOverrides(
+        source,
+        sourceHome,
+        index,
+        { ...settings, agents, skills: { config: initialSkills } },
+        routing,
+      );
+      await using client = new TestClient(
+        { pluginPath: PLUGIN_ROOT, codexOverrides: overrides },
+        {
+          environment: {
+            [fromFile ? "codex_home" : "CODEX_HOME"]: sourceHome,
+            CODEX_SECURITY_STATE_DIR: state,
+            OPENAI_API_KEY: "synthetic-account-key",
+            ...(!fromFile && {
+              OPENROUTER_API_KEY: "synthetic-sdk-account-key",
+            }),
+            ...credentials,
+            [key]: fileProfile ? selectedKey : ` ${selectedKey} `,
+            SYNTHETIC_UNUSED_KEY: "synthetic-unused-key",
+          },
+          resolvePluginPython: async () => "/managed/python",
+          prepareOutputDir: async () => scan,
+          repositoryRevision: async () => "deadbeef",
+          createCodex: (options) =>
+            codexWithStream(async () => {
+              const environment = options.env!;
+              const snapshot =
+                environment["CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH"]!;
+              snapshots[index] = snapshot;
+              ready[index].resolve();
+              // Read the first worker's profile after the second client has updated the shared home.
+              await ready[1].promise;
+              expect(dirname(dirname(snapshot))).toBe(sharedHome);
+              const permissions = options.configOverrides!.find((flag) =>
+                flag.startsWith("permissions.codex_security_scan.filesystem="),
+              )!;
+              expect(parseToml(permissions)).toMatchObject({
+                permissions: {
+                  codex_security_scan: {
+                    filesystem: { [sharedHome]: { ".": "deny" } },
+                  },
+                },
+              });
+              expect(options.config).toMatchObject({
+                ...(fileProfile && { model: "gpt-5.6-terra" }),
+                ...settings,
+                agents: fileProfile ? resolvedAgents : agents,
+                skills: {
+                  config: expect.arrayContaining(
+                    skills(fromFile ? appliedSkill : relativeSkill),
+                  ),
+                },
+              });
+              expect(initialSkills[0]!.path).toBe(relativeSkill);
+              expect(environment).toMatchObject(credentials);
+              expect(
+                JSON.stringify([options.config, options.configOverrides]),
+              ).not.toContain("synthetic-key-");
+              if (process.platform !== "win32")
+                expect((await stat(snapshot)).mode & 0o777).toBe(0o600);
+              const worker = await workerRuntimeSettings(environment);
+              expect(worker.environment).toEqual(credentials);
+              expect(worker.config).toMatchObject({
+                ...settings,
+                model_provider: providerId,
+                agents: resolvedAgents,
+                skills: {
+                  config: expect.arrayContaining(skills(appliedSkill)),
+                },
+              });
+              expect(worker.nativeProfile).toBeDefined();
+              expect(worker.nativeProfile).toBe(options.nativeProfile);
+              const native = await readProviderProfile(
+                sharedHome,
+                worker.nativeProfile!,
+              );
+              const actual = (native["model_providers"] as JsonObject)[
+                providerId
+              ] as JsonObject;
+              expect(actual).toMatchObject(provider);
+              expect(actual["http_headers"] ?? {}).toEqual(
+                provider.http_headers ?? {},
+              );
+              const preflight = await readFile(
+                environment["CODEX_SECURITY_CONFIG_PATH"]!,
+                "utf8",
+              );
+              const persistent = await readFile(
+                join(sharedHome, "config.toml"),
+                "utf8",
+              );
+              expect(preflight).not.toContain("shell-value-");
+              expect(persistent).not.toContain("model_providers");
+              for (const text of [persistent, preflight]) {
+                expect(text).not.toContain("synthetic-key-");
+                expect(text).not.toContain("synthetic-header-");
+              }
+              throw new Error("provider snapshot checked");
+            }),
+        },
+      );
+      if (index === 1) await ready[0].promise;
+      if (fileProfile)
+        expect(
+          await client.preflight(repository, { mode: "deep" }),
+        ).toMatchObject({ model: "gpt-5.6-terra", modelProvider: providerId });
+      await expect(client.run(repository, { mode: "deep" })).rejects.toThrow(
+        "provider snapshot checked",
+      );
+    }
+    const outcomes = await Promise.allSettled([
+      run(0, first).finally(ready[0].resolve),
+      run(1, second).finally(ready[1].resolve),
+    ]);
+    for (const outcome of outcomes)
+      if (outcome.status === "rejected") throw outcome.reason;
+    expect(snapshots).toHaveLength(2);
+    expect(snapshots[0]).not.toBe(snapshots[1]);
+    for (const path of snapshots) expect(existsSync(dirname(path))).toBe(false);
+    expect(existsSync(sharedHome)).toBe(true);
+  },
+);
+
+const accountAndProviderKeys = [
+  "OPENAI_API_KEY",
+  "CODEX_API_KEY",
+  "OPENROUTER_API_KEY",
+  "FIREWORKS_API_KEY",
+  "CHEAPER_INFERENCE_API_KEY",
+];
+const customKey = "SYNTHETIC_CUSTOM_API_KEY";
+const customHeader =
+  process.platform === "win32"
+    ? "synthetic_custom_header"
+    : "SYNTHETIC_CUSTOM_HEADER";
+type ProviderScenario =
+  "primary" | "header" | "competing" | "missing" | "inline";
+const providerCases: [
+  mode: "standard" | "deep",
+  providerId: string,
+  key: string,
+  scenario: ProviderScenario,
+  header?: string,
+][] = [
+  ["deep", "gateway", customKey, "primary"],
+  ["standard", "gateway", "OPENAI_API_KEY", "primary"],
+  ["deep", "gateway", customKey, "header", "FIREWORKS_API_KEY"],
+  ["standard", "gateway", customKey, "header", "CODEX_API_KEY"],
+  ["deep", "gateway", customKey, "header", "OPENAI_API_KEY"],
+  ["standard", "gateway", customKey, "missing"],
+  ["standard", "openrouter", "OPENROUTER_API_KEY", "primary"],
+  ["deep", "openrouter", customKey, "primary"],
+  ["deep", "openrouter", customKey, "missing"],
+  ["deep", "fireworks", "FIREWORKS_API_KEY", "primary"],
+  ["deep", "fireworks", customKey, "header", "FIREWORKS_API_KEY"],
+  ["standard", "openrouter", "CODEX_API_KEY", "competing"],
+  ["deep", "openrouter", "FIREWORKS_API_KEY", "competing"],
+  ["deep", "synthetic.gateway", customKey, "inline", customHeader],
+  ["deep", "synthetic.gateway", "CODEX_API_KEY", "inline", customHeader],
+  ["deep", "openrouter", "OPENROUTER_API_KEY", "inline", customHeader],
+  ["deep", "fireworks", "FIREWORKS_API_KEY", "inline", customHeader],
+];
+
+function credentialInputs(
+  providerId: string,
+  key: string,
+  scenario: ProviderScenario,
+  header?: string,
+) {
+  const competing = scenario === "competing";
+  const missing = scenario === "missing";
+  const inline = scenario === "inline";
+  const gatewayHeader = providerId === "gateway" && header;
+  const inactiveKey = gatewayHeader
+    ? "CHEAPER_INFERENCE_API_KEY"
+    : "SYNTHETIC_REQUIRED_KEY";
+  const environment: Record<string, string> = {
+    SYNTHETIC_UNUSED_KEY: "private-unused",
+    CHEAPER_INFERENCE_API_KEY: "synthetic-retired-key",
+  };
+  if (inline) environment["OPENAI_API_KEY"] = "private-unrelated";
+  if (gatewayHeader || competing || missing)
+    for (const name of accountAndProviderKeys)
+      environment[name] = "private-unrelated";
+  const worker: Record<string, string> = {};
+  if (!missing)
+    worker[key] =
+      providerId === "synthetic.gateway" ? " private-key " : "private-key";
+  if (header) worker[header] = " private-header-key ";
+  if (gatewayHeader || missing || inline)
+    worker[inactiveKey] = "private-inactive";
+  Object.assign(environment, worker);
+  if (inline && providerId !== "synthetic.gateway")
+    environment[key] = " private-key\n";
+  if (header === "synthetic_custom_header") {
+    environment["SYNTHETIC_CUSTOM_HEADER"] = " private-child-header ";
+    worker[header] = " private-child-header ";
+  }
+  const parent: Record<string, string> = competing
+    ? { OPENROUTER_API_KEY: "private-unrelated", ...worker }
+    : worker;
+  return { inactiveKey, environment, worker, parent };
+}
+
+for (const [mode, providerId, key, scenario, header] of providerCases)
+  test(`${mode} ${scenario} credentials for ${providerId} with ${key}${header ? " and " + header : ""}`, async () => {
+    const inline = scenario === "inline";
+    const root = await temporaryDirectory();
+    const repository = join(root, "repository");
+    const sourceHome = join(root, "source-home");
+    const report = join(root, "environment.json");
+    await mkdir(repository);
+    await mkdir(sourceHome, { mode: 0o700 });
+    const requests: ProviderRequest[] = [];
+    using loopback = captureRequests(requests);
+    const provider = {
+      name: "Synthetic provider",
+      wire_api: "responses",
+      base_url: new URL("/gateway", loopback.url).href,
+      env_key: key,
+      ...(header === "OPENAI_API_KEY" ? { requires_openai_auth: true } : {}),
+      ...(header
+        ? {
+            env_http_headers: {
+              "X-Synthetic-Token": header,
+              "X-Synthetic-Missing": "SYNTHETIC_UNSET_KEY",
+              ...(providerId === "synthetic.gateway" && {
+                "X-Synthetic-Primary": key,
+              }),
+            },
+          }
+        : {}),
+    };
+    const { inactiveKey, environment, worker, parent } = credentialInputs(
+      providerId,
+      key,
+      scenario,
+      header,
+    );
+    const config = {
+      model: "synthetic-model",
+      model_provider: providerId,
+      model_providers: {
+        [providerId]: provider,
+        "required.gateway": { ...provider, env_key: inactiveKey },
+      },
+      features: { shell_tool: false, unified_exec: false },
+    };
+    const profile = join(sourceHome, "review.config.toml");
+    if (!inline) await writeFile(profile, stringifyToml(config));
+
+    let nativeProfile: string | undefined;
+    await using client = new TestClient(
+      {
+        pluginPath: await createPluginProbe(root, report),
+        codexOverrides: inline ? config : { profile: "review" },
+      },
+      {
+        environment: {
+          CODEX_HOME: sourceHome,
+          CODEX_SECURITY_STATE_DIR: join(root, "state"),
+          ...environment,
+        },
+        resolvePluginPython: async () => "/managed/python",
+        repositoryRevision: async () => "deadbeef",
+        runWorkbench: async (options, args, input) => {
+          if (args[0] === "register-cli-scan")
+            for (const name of providerId === "gateway" && header
+              ? Object.keys(worker)
+              : [key])
+              expect(options.environment).not.toHaveProperty(name);
+          return mockWorkbench(args, input);
+        },
+        createCodex: async (options) => {
+          nativeProfile = options.nativeProfile;
+          const env = options.env!;
+          expect(options.apiKey).toBeUndefined();
+          if (!inline) expect(env).toMatchObject(parent);
+          for (const name of [...accountAndProviderKeys, key])
+            expect(env[name]).toBe(parent[name]);
+          const saved = await readProviderProfile(
+            env["CODEX_HOME"]!,
+            nativeProfile!,
+          );
+          expect(saved).toMatchObject({
+            model_providers: { [providerId]: provider },
+          });
+          for (const text of [
+            await readFile(env["CODEX_SECURITY_CONFIG_PATH"]!, "utf8"),
+            await readFile(join(env["CODEX_HOME"]!, "config.toml"), "utf8"),
+            JSON.stringify([options.config, options.configOverrides]),
+          ])
+            expect(text).not.toContain("private-");
+          // The local provider rejects the first request before any tool runs.
+          // The read-only profile lets hosted runners read project instructions
+          // without creating a nested filesystem sandbox.
+          const native = await DEFAULT_DEPENDENCIES.createCodex({
+            ...options,
+            configOverrides: [
+              ...(options.configOverrides ?? []),
+              'default_permissions=":read-only"',
+            ],
+          });
+          return {
+            startThread(settings) {
+              const thread = native.startThread(settings);
+              return {
+                id: null,
+                async runStreamed(input, turn) {
+                  // Drain through the native exit before removing the home on Windows.
+                  const { events } = await thread.runStreamed(input, turn);
+                  for await (const _event of events) {
+                  }
+                  throw new Error(
+                    "Expected the provider to reject the request",
+                  );
+                },
+              };
+            },
+          };
+        },
+      },
+    );
+    expect(await client.preflight(repository, { mode })).toMatchObject({
+      authentication: { method: "api_key", source: key, verified: false },
+      modelProvider: providerId,
+    });
+    if (providerId === "gateway" && scenario === "primary") {
+      const request = { mode, auth: "chatgpt" as const };
+      const guidance = `ChatGPT authentication cannot use the gateway provider's required ${key}`;
+      await expect(client.preflight(repository, request)).rejects.toThrow(
+        guidance,
+      );
+      await expect(client.run(repository, request)).rejects.toThrow(guidance);
+      expect(nativeProfile).toBeUndefined();
+    }
+    if (scenario === "missing") {
+      await expect(
+        client.preflight(repository, { mode, auth: "api-key" }),
+      ).rejects.toThrow(key);
+      await expect(client.run(repository, { mode })).rejects.toThrow(key);
+      expect(nativeProfile).toBeUndefined();
+      return;
+    }
+    await expect(
+      client.run(repository, { mode, outputDir: join(root, "scan") }),
+    ).rejects.toThrow("Codex Exec exited with code 1");
+    expect(requests).toEqual([
+      {
+        path: "/gateway/responses",
+        authorization: `Bearer ${worker[key]!.trimEnd()}`,
+        token: header ? worker[header]!.trim() : null,
+      },
+    ]);
+    if (mode === "deep")
+      expect(await Bun.file(report).json()).toEqual({
+        nativeProfile,
+        providerId,
+        inherited: {
+          SYNTHETIC_CUSTOM_API_KEY: null,
+          SYNTHETIC_CUSTOM_HEADER: null,
+          SYNTHETIC_REQUIRED_KEY: null,
+          SYNTHETIC_UNUSED_KEY: null,
+          CHEAPER_INFERENCE_API_KEY: null,
+        },
+        recovered: worker,
+      });
+    if (!inline)
+      expect(await readFile(profile, "utf8")).toBe(stringifyToml(config));
+  });
+
+type ProviderRequest = {
+  path: string;
+  authorization: string | null;
+  token: string | null;
+};
+function captureRequests(requests: ProviderRequest[]) {
+  return Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (request.method !== "POST" || !path.endsWith("/responses"))
+        return Response.json({});
+      requests.push({
+        path,
+        authorization: request.headers.get("Authorization"),
+        token: request.headers.get("X-Synthetic-Token"),
+      });
+      return Response.json(
+        { error: { message: "Captured provider request" } },
+        { status: 400 },
+      );
+    },
+  });
+}
+
+const providerInheritance =
+  "workers inherit the native provider and refine its endpoint through a private profile";
+test(providerInheritance, async () => {
+  // The worker executor reads its coordinator's environment.
+  if (runTestInSubprocess(import.meta.path, providerInheritance)) return;
+  const { CodexSdkWorkerExecutor } = await import(workerExecutorUrl);
+  const home = await temporaryDirectory();
+  const requests: ProviderRequest[] = [];
+  using loopback = captureRequests(requests);
+  const providers = (prefix: string) => ({
+    "inherited.gateway": {
+      name: "Inherited gateway",
+      base_url: new URL(prefix, loopback.url).href,
+      wire_api: "responses",
+    },
+  });
+  await writeFile(
+    join(home, "config.toml"),
+    stringifyToml({
+      model_provider: "inherited.gateway",
+      model_providers: providers("/inherited"),
+    }),
+  );
+  await writeFile(
+    join(home, "synthetic.config.toml"),
+    stringifyToml({
+      model_providers: providers("/selected"),
+    }),
+  );
+  const environment = {
+    CODEX_HOME: home,
+    CODEX_SECURITY_CONFIG_PATH: join(home, "snapshot.toml"),
+    CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: join(home, "worker-snapshot.toml"),
+  };
+  Object.assign(process.env, environment, {
+    CODEX_CLI_PATH: resolveCodexCommand({}).command,
+    OPENAI_API_KEY: "synthetic-account-key",
+    CODEX_API_KEY: "synthetic-account-key",
+  });
+  await writeFile(environment.CODEX_SECURITY_CONFIG_PATH, "");
+  for (const worker_runtime of [{}, { native_profile: "synthetic" }]) {
+    await writeFile(
+      environment.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH,
+      stringifyToml({ worker_runtime }),
+    );
+    const worker = new CodexSdkWorkerExecutor({
+      model: "gpt-5.4",
+      parentSandbox: { filesystemDenies: [] },
+    });
+    await expect(
+      worker.compareFindings(
+        "Synthetic request",
+        home,
+        AbortSignal.timeout(20_000),
+        {
+          type: "object",
+          properties: {},
+          required: [],
+          additionalProperties: false,
+        },
+      ),
+    ).rejects.toThrow("Captured provider request");
+  }
+  expect(requests.map((r) => r.path)).toEqual([
+    "/inherited/responses",
+    "/selected/responses",
+  ]);
+});
+
+test.each([
+  {
+    name: "missing direct engine",
+    capabilities: { workerProviderSnapshot: 4 },
+    resume: false,
+    isolated: true,
+  },
+  {
+    name: "old worker snapshot",
+    capabilities: { directDeepScanEngine: 1, workerProviderSnapshot: 3 },
+    resume: false,
+    isolated: true,
+  },
+  {
+    name: "missing isolated snapshot",
+    capabilities: { directDeepScanEngine: 1, workerProviderSnapshot: 4 },
+    resume: true,
+    isolated: false,
+  },
+])(
+  "rejects $name before launching Deep Scan",
+  async ({ capabilities, isolated, resume }) => {
+    const root = await temporaryDirectory();
+    const repository = join(root, "repository");
+    const scan = join(root, "scan");
+    const plugin = join(root, "custom-plugin");
+    const home = join(root, "codex-home");
+    await mkdir(repository);
+    await mkdir(scan, { mode: 0o700 });
+    await mkdir(home, { mode: 0o700 });
+    const manifestDirectory = join(plugin, ".codex-plugin");
+    await mkdir(manifestDirectory, { recursive: true });
+    await writeFile(
+      join(manifestDirectory, "plugin.json"),
+      JSON.stringify({ codexSecurity: capabilities }),
+    );
+    const runtime = preparedRuntime(home);
+    const createCodex = mock(() => {
+      throw new Error("Model execution must not begin.");
+    });
+    const runWorkbench = mock(async () => {
+      throw new Error("Scan registration or resume must not begin.");
+    });
+    const client = TestClient.withDependencies({
+      prepareRuntime: async () => ({
+        ...runtime,
+        deepScanConfigPath: isolated ? runtime.deepScanConfigPath : undefined,
+        plugin: {
+          ...runtime.plugin,
+          pluginRoot: plugin,
+          installedRoot: plugin,
+        },
+      }),
+      createCodex,
+      runWorkbench,
+    });
+    try {
+      await expect(
+        client.run(repository, {
+          mode: "deep",
+          outputDir: scan,
+          ...(resume ? { resumeScanId: "saved-scan" } : {}),
+        }),
+      ).rejects.toThrow("Update the custom plugin or use the bundled plugin");
+      expect(createCodex).not.toHaveBeenCalled();
+      expect(runWorkbench).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+    }
+  },
+);
+
+test("standard scans do not require Deep Scan plugin capabilities", async () => {
+  const root = await temporaryDirectory();
+  const repository = join(root, "repository");
+  const plugin = await copyCredentialTestPlugin(root);
+  const home = join(root, "codex-home");
+  await mkdir(repository);
+  await mkdir(home, { mode: 0o700 });
+  const manifestPath = join(plugin, ".codex-plugin", "plugin.json");
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  delete manifest.codexSecurity;
+  await writeFile(manifestPath, JSON.stringify(manifest));
+  const runtime = preparedRuntime(home);
+  const client = TestClient.withDependencies({
+    prepareRuntime: async () => ({
+      ...runtime,
+      deepScanConfigPath: undefined,
+      plugin: { ...runtime.plugin, pluginRoot: plugin, installedRoot: plugin },
+    }),
+    resolvePluginPython: async () => "/managed/python",
+    createCodex: codexFactory(async () => {
+      throw new Error("standard scan started");
+    }),
+  });
+  try {
+    await expect(
+      client.run(repository, { outputDir: join(root, "scan") }),
+    ).rejects.toThrow("standard scan started");
+  } finally {
+    await client.close();
+  }
+});
+
+test.each([
+  ["root", "openai", "rerun", "api-key"],
+  ["profile", "openai", "resume", "api-key"],
+  ["profile", "openai", "resume", "chatgpt"],
+  ["profile", "openrouter", "rerun", "api-key"],
+] as const)(
+  "Deep workers inherit the %s %s endpoint across %s with %s auth",
+  async (selection, provider, command, auth) => {
+    const root = await temporaryDirectory();
+    const repository = join(root, "repository");
+    const scan = join(root, "scan");
+    await mkdir(repository);
+    await mkdir(scan, { mode: 0o700 });
+    const endpoint = "https://endpoint.example.test/v1";
+    const routing: JsonObject =
+      provider === "openai"
+        ? {
+            openai_base_url: endpoint,
+            chatgpt_base_url: "https://account.example.test",
+          }
+        : {
+            model_provider: provider,
+            model_providers: {
+              [provider]: {
+                ...OPENROUTER_CODEX_PROVIDER,
+                base_url: endpoint,
+                query_params: { version: "preview" },
+              },
+            },
+          };
+    const environment = {
+      CODEX_HOME: join(root, "ambient"),
+      CODEX_SECURITY_STATE_DIR: join(root, "state"),
+      OPENAI_API_KEY: "synthetic-openai-key",
+      OPENROUTER_API_KEY: "synthetic-openrouter-key",
+    };
+    await mkdir(environment.CODEX_HOME, { mode: 0o700 });
+    await writeFile(
+      join(environment.CODEX_HOME, "auth.json"),
+      JSON.stringify({ auth_mode: "chatgpt", tokens: chatGptTokens }),
+      { mode: 0o600 },
+    );
+    const { chatgpt_base_url, ...inference } = routing;
+    let registration: JsonObject;
+    const threadId = "11c6d280-0000-4400-8000-000000000001";
+    const createSecurity = (config: CodexSecurityConfig) =>
+      new TestClient(
+        { ...config, pluginPath: PLUGIN_ROOT },
+        {
+          environment,
+          runWorkbench: async (_options, args, input) => {
+            if (args[0] === "get-cli-scan-resume") return registration;
+            const reply = mockWorkbench(args, input);
+            if (args[0] === "register-cli-scan")
+              registration = {
+                ...reply,
+                threadId,
+                recipe: JSON.parse(input!).recipe,
+              };
+            return reply;
+          },
+          resolvePluginPython: async () => "/managed/python",
+          repositoryRevision: async () => "deadbeef",
+          createCodex: async (options) => {
+            const worker = await workerRuntimeSettings(options.env!);
+            const profile = worker.nativeProfile
+              ? await readProviderProfile(
+                  options.env!["CODEX_HOME"]!,
+                  worker.nativeProfile,
+                )
+              : {};
+            for (const config of [worker.config, options.config]) {
+              const launched = { ...config, ...profile };
+              expect(launched).toMatchObject(inference);
+              expect(launched["chatgpt_base_url"]).toBe(
+                auth === "chatgpt" ? chatgpt_base_url : undefined,
+              );
+            }
+            if (command === "resume")
+              await writeSession(
+                options.env!["CODEX_HOME"]!,
+                threadId,
+                {},
+                { cwd: registration["scanDir"] as string },
+              );
+            throw new Error("worker snapshot ready");
+          },
+        },
+      );
+    await using client = createSecurity({
+      codexOverrides:
+        selection === "root"
+          ? routing
+          : {
+              openai_base_url: "https://unused.example.test/v1",
+              profile: "selected",
+              profiles: { selected: routing },
+            },
+    });
+    await expect(
+      client.run(repository, { mode: "deep", outputDir: scan, auth }),
+    ).rejects.toThrow("worker snapshot ready");
+    expect(JSON.stringify(registration!["recipe"])).not.toContain(endpoint);
+    const { runCli, stderr, stdout } = createCliTest(main);
+    const status = await runCli(
+      ["scans", command, registration!["scanId"] as string, "--json"],
+      {
+        ...dependencies({
+          currentDirectory: repository,
+          environment,
+          onWorkbench: () => registration,
+        }),
+        createSecurity,
+      },
+    );
+    expect(status, stderr.text()).toBe(2);
+    expect(JSON.parse(stdout.text()).message).toContain(
+      "worker snapshot ready",
+    );
+  },
+);
+
+async function createPluginProbe(root: string, report: string) {
+  const plugin = await copyCredentialTestPlugin(root);
+  const probe = join(plugin, "environment-probe.mjs");
+  await writeFile(
+    probe,
+    `import { writeFile } from "node:fs/promises";
+import { createInterface } from "node:readline";
+import { workerRuntimeSettings } from ${JSON.stringify(workerExecutorUrl)};
+for await (const line of createInterface({ input: process.stdin })) {
+  const request = JSON.parse(line);
+  if (request.id === undefined) continue;
+  let result = {};
+  if (request.method === "initialize") {
+    result = { protocolVersion: request.params.protocolVersion,
+      capabilities: { tools: {} }, serverInfo: { name: "synthetic-environment", version: "1" } };
+  } else if (request.method === "tools/list") {
+    const settings = await workerRuntimeSettings(process.env);
+    await writeFile(process.argv[2], JSON.stringify({
+      inherited: Object.fromEntries([
+        "SYNTHETIC_CUSTOM_API_KEY", "SYNTHETIC_CUSTOM_HEADER",
+        "SYNTHETIC_REQUIRED_KEY", "SYNTHETIC_UNUSED_KEY", "CHEAPER_INFERENCE_API_KEY",
+      ].map((name) => [name, process.env[name] ?? null])),
+      nativeProfile: settings.nativeProfile,
+      providerId: settings.config.model_provider,
+      recovered: settings.environment,
+    }));
+    result = { tools: [{ name: "synthetic_environment",
+      description: "Synthetic provider environment probe",
+      inputSchema: { type: "object", properties: {} } }] };
+  }
+  console.log(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }));
+  // Tool enumeration is the last request this fixture serves.
+  if (request.method === "tools/list") break;
+}
+process.stdin.destroy();
+`,
+  );
+  const manifestPath = join(plugin, ".mcp.json");
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  const server = manifest.mcpServers["codex-security"];
+  // Capture credentials from the process started with the registered allowlist.
+  server.command = process.execPath;
+  server.args = [probe, report];
+  await writeFile(manifestPath, JSON.stringify(manifest));
+  return plugin;
+}

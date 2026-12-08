@@ -1,8 +1,36 @@
 import { CodexSecurity } from "../../src/api.js";
-import type { JsonObject } from "../../src/config.js";
+import {
+  FIREWORKS_CODEX_PROVIDER,
+  OPENROUTER_CODEX_PROVIDER,
+  type JsonObject,
+} from "../../src/config.js";
 import { throwing } from "./errors.js";
 
+export const EXTERNAL_PROVIDER_CASES = [
+  [
+    "OpenRouter",
+    "openrouter",
+    "OPENROUTER_API_KEY",
+    "anthropic/claude-sonnet-4.5",
+    OPENROUTER_CODEX_PROVIDER,
+  ],
+  [
+    "Fireworks AI",
+    "fireworks",
+    "FIREWORKS_API_KEY",
+    "accounts/fireworks/models/qwen3-235b-a22b",
+    FIREWORKS_CODEX_PROVIDER,
+  ],
+] as const;
+
 type ClientArguments = ConstructorParameters<typeof CodexSecurity>;
+type Dependencies = NonNullable<ClientArguments[1]>;
+
+export const deepScanTestDependencies = {
+  runDeepScan: throwing("Unexpected direct Deep Scan in test"),
+  readDeepScanParentConfig: async ({ codexOptions }) =>
+    codexOptions.config ?? {},
+} satisfies Partial<Dependencies>;
 
 export const TEST_SNAPSHOT_DIGEST = `codex-security-snapshot/v1:sha256:${"a".repeat(64)}`;
 
@@ -40,13 +68,33 @@ export function mockScanRegistration(
   };
 }
 
+export function measuredScanUsage(
+  inputTokens: number,
+  cachedInputTokens: number,
+  outputTokens: number,
+  reasoningOutputTokens = 0,
+): JsonObject {
+  return {
+    coverage: "complete",
+    inputTokens,
+    cachedInputTokens,
+    cacheWriteInputTokens: 0,
+    outputTokens,
+    reasoningOutputTokens,
+    totalTokens: inputTokens + outputTokens,
+    byRole: { workers: { threadCount: 0 } },
+  };
+}
+
 export function mockWorkbench(
   args: readonly string[],
   input?: string,
 ): JsonObject {
+  if (args[0] === "list-scans") return { scans: [] };
   if (args[0] === "register-cli-scan") {
     return mockScanRegistration(args, input);
   }
+  if (args[0] === "read-scan-usage") return measuredScanUsage(10, 2, 3, 1);
   if (args[0] === "get-scan-feedback") {
     return {
       scanId: "scan_example_001",
@@ -58,15 +106,23 @@ export function mockWorkbench(
 }
 
 export class TestClient extends CodexSecurity {
+  static withDependencies(
+    dependencies: Partial<NonNullable<ClientArguments[1]>>,
+  ) {
+    return new TestClient({}, dependencies);
+  }
+
   public constructor(
     config: ClientArguments[0],
-    dependencies: Partial<ClientArguments[1]>,
+    dependencies: Partial<NonNullable<ClientArguments[1]>>,
   ) {
     super(
       config,
       {
+        ...deepScanTestDependencies,
         createCodex: throwing("Unexpected Codex invocation in test"),
         environment: {},
+        createOperationTelemetry: () => null,
         probeCodexSandbox: async () => {},
         prepareScanArtifactRestorer: async () => ({
           restore: async () => {},

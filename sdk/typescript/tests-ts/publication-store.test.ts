@@ -1,1042 +1,464 @@
-import { once } from "node:events";
-import { createHash, randomUUID } from "node:crypto";
+import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import {
+  chmod,
+  cp,
   mkdir,
   readFile,
   readdir,
   stat,
-  symlink,
   writeFile,
 } from "node:fs/promises";
 import * as os from "node:os";
-import { dirname, join, toNamespacedPath } from "node:path";
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { join, toNamespacedPath } from "node:path";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import {
   inspectPublicationStore,
   preparePublicationStore,
   recordPublishedIssues,
 } from "../src/publication-store.js";
-import {
-  prepareScanPublication,
-  type PreparedScanPublication,
-} from "../src/publication.js";
-import type { FindingsDocument, ScanManifest } from "../src/models.js";
+import { prepareScanPublication } from "../src/publication.js";
 import type { PublishedScanIssue } from "../src/publish.js";
-import { runWorkbench } from "../src/runtime.js";
 import * as runtime from "../src/runtime.js";
-import { runNodePython } from "./support/python-probe.js";
-import { copyCompletedScanFixture, PLUGIN_ROOT } from "./plugin-root.js";
+import type { FindingsDocument } from "../src/models.js";
+import { PLUGIN_ROOT } from "./plugin-root.js";
+import { sha256 } from "./support/finding-identity.js";
+import { readJson, writeJson } from "./support/json.js";
+import {
+  publicationHistory,
+  copyPublicationScan,
+  seedPublicationScan,
+} from "./support/publication-history.js";
+import { execNodePython } from "./support/python-probe.js";
+import { reseal } from "./support/sealed-scan.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
-const SCAN_ID = "22222222-2222-4222-8222-222222222222";
-const OTHER_SCAN_ID = "33333333-3333-4333-8333-333333333333";
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
-  "codex-security-publication-store-",
-);
-
+const scanId = "22222222-2222-4222-8222-222222222222";
+const options = {
+  destination: "linear",
+  teamId: "team-example",
+  projectId: "project-example",
+} as const;
+const { temporaryDirectory, cleanup } =
+  createApiTestFixtures("publication-store-");
 afterEach(cleanup);
 
-interface PublicationFixture {
-  environment: NodeJS.ProcessEnv;
-  publication: PreparedScanPublication;
-  python: string;
-  stateDirectory: string;
-}
-
-async function publicationFixture(
-  options: {
-    count?: number;
-    createDatabase?: boolean;
-    seedScan?: boolean;
-    stateDirectoryName?: string;
-  } = {},
-): Promise<PublicationFixture> {
-  const root = await temporaryDirectory();
-  const scanDirectory = join(root, "completed-scan");
-  await mkdir(scanDirectory, { mode: 0o700 });
-  const stateDirectory = join(root, options.stateDirectoryName ?? "state");
-  const python = Bun.which("python3") ?? Bun.which("python") ?? Bun.which("py");
-  if (python === null) {
-    throw new Error(
-      "Publication workbench tests require a Python interpreter.",
-    );
-  }
-  const environment = {
-    ...process.env,
-    CODEX_SECURITY_STATE_DIR: stateDirectory,
-    PYTHON: python,
-  };
-  const publication: PreparedScanPublication = {
-    scanId: SCAN_ID,
-    uploadId: SCAN_ID,
-    scanDirectory,
-    destination: {
-      type: "linear",
-      teamId: "team-example",
-      projectId: "project-example",
-    },
-    issues: Array.from({ length: options.count ?? 2 }, (_, index) => ({
-      findingId: `finding-${index + 1}`,
-      occurrenceId: `occurrence-${index + 1}`,
-      title: `[Codex Security][HIGH] Example finding ${index + 1}`,
-      description: `Example finding ${index + 1}`,
-      priority: 2,
-    })),
-  };
-  const fixture = { environment, publication, python, stateDirectory };
-  if (options.createDatabase !== false) {
-    await mkdir(stateDirectory, { mode: 0o700 });
-    await runWorkbench({ python, pluginRoot: PLUGIN_ROOT, environment }, [
-      "database-info",
-    ]);
-    if (options.seedScan !== false) seedPublicationScan(fixture, publication);
-  }
-  return fixture;
-}
-
-function seedPublicationScan(
-  fixture: PublicationFixture,
-  publication: PreparedScanPublication,
-): void {
-  const workspaceId = randomUUID();
-  const seed = runNodePython(fixture.python, [
-    "-c",
-    [
-      "import json, sqlite3, sys",
-      "database, workspace_id, publication = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])",
-      "connection = sqlite3.connect(database)",
-      "connection.execute('PRAGMA foreign_keys = ON')",
-      "timestamp = '2026-08-01T00:00:00Z'",
-      "connection.execute('INSERT INTO workspaces (id, created_at, updated_at) VALUES (?, ?, ?)', (workspace_id, timestamp, timestamp))",
-      "connection.execute('INSERT INTO scans (id, workspace_id, target_path, target_revision, scope, mode, scan_dir, status, phase, started_at, completed_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', (publication['scanId'], workspace_id, publication['scanDirectory'], 'example-revision', '.', 'standard', publication['scanDirectory'], 'complete', 'reporting', timestamp, timestamp, timestamp, timestamp))",
-      "for issue in publication['issues']:",
-      "    connection.execute('INSERT INTO findings (id, fingerprint, rule_id, identity_anchor, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING', (issue['findingId'], 'fingerprint-' + issue['findingId'], 'example-rule', issue['findingId'], timestamp, timestamp))",
-      "    connection.execute('INSERT INTO finding_occurrences (id, finding_id, scan_id, title, summary, severity, confidence, remediation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', (issue['occurrenceId'], issue['findingId'], publication['scanId'], issue['title'], 'example summary', 'high', 'high', 'example remediation', timestamp))",
-      "connection.commit()",
-      "connection.close()",
-    ].join("\n"),
-    join(fixture.stateDirectory, "workbench.sqlite3"),
-    workspaceId,
-    JSON.stringify(publication),
-  ]);
-  expect(seed.status, seed.stderr).toBe(0);
-}
-
-function databaseRows(
-  fixture: PublicationFixture,
-  query: string,
-  values: readonly unknown[] = [],
-): Record<string, unknown>[] {
-  const result = runNodePython(fixture.python, [
-    "-c",
-    [
-      "import json, sqlite3, sys",
-      "connection = sqlite3.connect(sys.argv[1])",
-      "connection.row_factory = sqlite3.Row",
-      "cursor = connection.execute(sys.argv[2], json.loads(sys.argv[3]))",
-      "rows = [dict(row) for row in cursor.fetchall()] if cursor.description else []",
-      "connection.commit()",
-      "connection.close()",
-      "print(json.dumps(rows))",
-    ].join("\n"),
-    join(fixture.stateDirectory, "workbench.sqlite3"),
-    query,
-    JSON.stringify(values),
-  ]);
-  expect(result.status, result.stderr).toBe(0);
-  return JSON.parse(result.stdout) as Record<string, unknown>[];
-}
-
-function publishedIssue(
-  publication: PreparedScanPublication,
-  index: number,
-  identifier = `EXAMPLE-${index + 1}`,
-): PublishedScanIssue {
-  const issue = publication.issues[index]!;
+async function fixture(settings?: Parameters<typeof publicationHistory>[2]) {
+  const history = await publicationHistory(
+    await temporaryDirectory(),
+    scanId,
+    settings,
+  );
+  const { environment, scanDirectory, databasePath } = history;
+  const prepareScan = (directory = scanDirectory) =>
+    prepareScanPublication(directory, { ...options, environment });
+  const publication = await prepareScan();
   return {
-    findingId: issue.findingId,
-    occurrenceId: issue.occurrenceId,
-    issueIdentifier: identifier,
-    url: `https://linear.app/example/issue/${identifier}`,
+    ...history,
+    publication,
+    prepareScan,
+    issue(
+      index: number,
+      identifier = `EXAMPLE-${index + 1}`,
+    ): PublishedScanIssue {
+      const { findingId, occurrenceId } = publication.issues[index]!;
+      return {
+        findingId,
+        occurrenceId,
+        issueIdentifier: identifier,
+        url: `https://linear.app/example/issue/${identifier}`,
+      };
+    },
+    record(issues: PublishedScanIssue[], selected = publication) {
+      return recordPublishedIssues(selected, issues, environment);
+    },
+    inspect(selected = publication) {
+      return inspectPublicationStore(selected, environment);
+    },
+    prepare(selected = publication) {
+      return preparePublicationStore(selected, environment);
+    },
+    sql(query: string, ...values: SQLQueryBindings[]) {
+      using db = new Database(databasePath);
+      return db.query(query).all(...values);
+    },
   };
 }
 
-describe("read-only publication history", () => {
-  test("preserves native paths in the read-only SQLite URI", async () => {
-    const fixture = await publicationFixture({
-      stateDirectoryName: "state #% data",
-    });
-    const stateDirectories = [fixture.stateDirectory];
-    if (process.platform === "win32") {
-      stateDirectories.push(toNamespacedPath(fixture.stateDirectory));
-    }
-    for (const stateDirectory of stateDirectories) {
-      await expect(
-        inspectPublicationStore(fixture.publication, {
-          ...fixture.environment,
-          CODEX_SECURITY_STATE_DIR: stateDirectory,
-        }),
-      ).resolves.toEqual([]);
-    }
-
-    const check = runNodePython(fixture.python, [
+async function legacyFixture(version: number) {
+  const history = await fixture({ createDatabase: false });
+  await mkdir(history.stateDirectory, { mode: 0o700 });
+  execNodePython(
+    history.python,
+    [
       "-c",
-      [
-        "import sys",
-        "from copy import copy",
-        "from pathlib import PureWindowsPath",
-        "from urllib.parse import unquote, urlsplit",
-        "sys.path.insert(0, sys.argv[1])",
-        "import workbench_db as workbench",
-        "import workbench_publication as publication",
-        "class Captured(Exception): pass",
-        "def capture(filename, **options):",
-        "    parsed = urlsplit(filename)",
-        "    assert parsed.scheme == 'file' and parsed.netloc == ''",
-        "    assert unquote(parsed.path) == str(path)",
-        "    assert parsed.query == 'mode=ro' and options == {'uri': True, 'timeout': 5}",
-        "    raise Captured",
-        "publication.sqlite3.connect = capture",
-        "publication.linear_publication_input = lambda *_args, **_options: ({}, {}, [])",
-        "for value in ['C:/state/history.sqlite3', '//server/share/state/history.sqlite3', '//?/C:/state/history.sqlite3', '//?/UNC/server/share/history.sqlite3']:",
-        "    path = PureWindowsPath(value)",
-        "    context = copy(workbench._WORKBENCH_PUBLICATION_CONTEXT)",
-        "    context.database_path = lambda path=path: path",
-        "    try: publication.inspect_linear_publication(context, None)",
-        "    except Captured: pass",
-        "    else: raise AssertionError('SQLite connection was not attempted')",
-      ].join("\n"),
+      `import sqlite3, sys
+sys.path.insert(0, sys.argv[1])
+from workbench_schema import MIGRATIONS, apply_migrations
+db = sqlite3.connect(sys.argv[2])
+db.row_factory = sqlite3.Row
+versions = [m for m in MIGRATIONS if m[0] <= int(sys.argv[3])]
+apply_migrations(db, versions, lambda: '2026-08-01T00:00:00Z', lambda _: None)
+db.close()`,
       join(PLUGIN_ROOT, "scripts"),
-    ]);
-    expect(check.status, check.stderr).toBe(0);
+      history.databasePath,
+      String(version),
+    ],
+    history.environment,
+  );
+  await seedPublicationScan(history.databasePath, history.scanDirectory);
+  return history;
+}
+
+test("inspection reads uncheckpointed receipts from native paths without temporary files", async () => {
+  const f = await fixture({ stateDirectoryName: "state #% data" });
+  await f.record([f.issue(0, "EXAMPLE-401")]);
+  const changed = f.issue(0, "EXAMPLE-402");
+  // Leave the connection open so the commit remains in the WAL during inspection.
+  using db = new Database(f.databasePath);
+  db.run("PRAGMA wal_autocheckpoint = 0");
+  const before = await readFile(f.databasePath);
+  db.run(
+    "UPDATE finding_issue_receipts SET external_id = ?, external_url = ?",
+    [changed.issueIdentifier, changed.url!],
+  );
+  expect(existsSync(f.databasePath + "-wal")).toBe(true);
+  expect(await readFile(f.databasePath)).toEqual(before);
+  using _temporary = spyOn(os, "tmpdir").mockImplementation(() => {
+    throw new Error("No temporary directory available");
   });
-
-  test("matches the manifest recorded when the scan completed", async () => {
-    const fixture = await publicationFixture({ seedScan: false });
-    const scanDirectory = fixture.publication.scanDirectory;
-    await copyCompletedScanFixture(scanDirectory);
-    const options = {
-      destination: "linear" as const,
-      teamId: "team-example",
-      projectId: "project-example",
-      environment: fixture.environment,
-    };
-    const original = await prepareScanPublication(scanDirectory, options);
-    seedPublicationScan(fixture, original);
-    const manifestPath = join(scanDirectory, "scan-manifest.json");
-    const originalManifest = await readFile(manifestPath);
-    const digest = `sha256:${createHash("sha256").update(originalManifest).digest("hex")}`;
-    databaseRows(
-      fixture,
-      "UPDATE scans SET seal_manifest_digest = ? WHERE id = ?",
-      [digest, original.scanId],
-    );
-    await expect(
-      inspectPublicationStore(original, fixture.environment),
-    ).resolves.toEqual([]);
-
-    const findingsPath = join(scanDirectory, "findings.json");
-    const findings = JSON.parse(
-      await readFile(findingsPath, "utf8"),
-    ) as FindingsDocument;
-    findings.findings[0]!.summary = "Updated synthetic finding summary.";
-    await writeFile(findingsPath, `${JSON.stringify(findings, null, 2)}\n`);
-    const manifest = JSON.parse(originalManifest.toString()) as ScanManifest;
-    for (const artifact of manifest.scan.artifacts) {
-      artifact.sha256 = createHash("sha256")
-        .update(await readFile(join(scanDirectory, artifact.path)))
-        .digest("hex");
-    }
-    await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
-    const changed = await prepareScanPublication(scanDirectory, options);
-    expect(changed.issues[0]!.description).toContain(
-      "Updated synthetic finding summary.",
-    );
-    for (const operation of [
-      inspectPublicationStore,
-      preparePublicationStore,
-    ]) {
-      await expect(operation(changed, fixture.environment)).rejects.toThrow(
-        /sealed scan manifest changed after completion/u,
-      );
-    }
+  expect(await f.inspect()).toEqual([changed]);
+  if (process.platform === "win32") {
     expect(
-      databaseRows(
-        fixture,
-        "SELECT seal_manifest_digest FROM scans WHERE id = ?",
-        [original.scanId],
-      ),
-    ).toEqual([{ seal_manifest_digest: digest }]);
-  });
-
-  test("keeps inspection temporaries outside the completed scan", async () => {
-    const fixture = await publicationFixture();
-    const scan = fixture.publication.scanDirectory;
-    const nested = join(scan, "temporary");
-    const alias = join(dirname(fixture.stateDirectory), "temporary-link");
-    await mkdir(nested);
-    await symlink(
-      nested,
-      alias,
-      process.platform === "win32" ? "junction" : "dir",
-    );
-    const temporary = spyOn(os, "tmpdir");
-    try {
-      for (const root of [scan, nested, alias]) {
-        temporary.mockReturnValue(root);
-        await expect(
-          inspectPublicationStore(fixture.publication, fixture.environment),
-        ).rejects.toThrow(/temporary directory must be outside/u);
-        expect(await readdir(scan)).toEqual(["temporary"]);
-        expect(await readdir(nested)).toEqual([]);
-      }
-    } finally {
-      temporary.mockRestore();
-    }
-  });
-
-  test("forwards cancellation to Python discovery and the workbench and cleans up its input", async () => {
-    const fixture = await publicationFixture();
-    const controller = new AbortController();
-    const reason = new Error("Synthetic inspection cancellation.");
-    let inputFile = "";
-    const inspecting = Promise.withResolvers<void>();
-    const python = spyOn(runtime, "resolvePluginPython").mockImplementation(
-      async (options) => {
-        expect(options?.signal).toBe(controller.signal);
-        return fixture.python;
-      },
-    );
-    const workbench = spyOn(runtime, "runWorkbench").mockImplementation(
-      async (options, args) => {
-        inspecting.resolve();
-        expect(options.signal).toBe(controller.signal);
-        expect(args[0]).toBe("inspect-linear-publication");
-        inputFile = args[args.indexOf("--input-file") + 1]!;
-        await once(options.signal!, "abort");
-        throw options.signal!.reason;
-      },
-    );
-    try {
-      const pending = inspectPublicationStore(
-        fixture.publication,
-        fixture.environment,
-        controller.signal,
-      );
-      await inspecting.promise;
-      controller.abort(reason);
-      await expect(pending).rejects.toBe(reason);
-      expect(inputFile).not.toBe("");
-      expect(existsSync(dirname(inputFile))).toBe(false);
-    } finally {
-      controller.abort(reason);
-      workbench.mockRestore();
-      python.mockRestore();
-    }
-  });
-
-  test("rejects a pre-aborted inspection before looking for local history", async () => {
-    const fixture = await publicationFixture({ createDatabase: false });
-    const controller = new AbortController();
-    const reason = new Error("Inspection already canceled.");
-    controller.abort(reason);
-    await expect(
-      inspectPublicationStore(
-        fixture.publication,
-        fixture.environment,
-        controller.signal,
-      ),
-    ).rejects.toBe(reason);
-    expect(existsSync(fixture.stateDirectory)).toBe(false);
-  });
-
-  test("does not create a missing database or migrate old history", async () => {
-    const missing = await publicationFixture({ createDatabase: false });
-    await expect(
-      inspectPublicationStore(missing.publication, missing.environment),
-    ).rejects.toThrow(/scan-history database does not exist/u);
-    expect(existsSync(missing.stateDirectory)).toBe(false);
-
-    const fixture = await publicationFixture();
-    databaseRows(fixture, "DROP TABLE finding_publications");
-    databaseRows(
-      fixture,
-      "DELETE FROM schema_migrations WHERE version >= ?",
-      [29],
-    );
-    const database = join(fixture.stateDirectory, "workbench.sqlite3");
-    const before = await readFile(database);
-    const mode = (await stat(database)).mode;
-    await expect(
-      inspectPublicationStore(fixture.publication, fixture.environment),
-    ).resolves.toEqual([]);
-    expect(await readFile(database)).toEqual(before);
-    expect((await stat(database)).mode).toBe(mode);
-    expect(
-      (await readdir(fixture.stateDirectory)).some((name) =>
-        name.startsWith("publication-"),
-      ),
-    ).toBe(false);
-    expect(
-      databaseRows(
-        fixture,
-        "SELECT version FROM schema_migrations WHERE version >= ?",
-        [29],
-      ),
-    ).toEqual([]);
-    expect(
-      databaseRows(
-        fixture,
-        "SELECT name FROM sqlite_master WHERE name = 'finding_publications'",
-      ),
-    ).toEqual([]);
-  });
-
-  test("reads history from before recorded manifest digests without migrating it", async () => {
-    const fixture = await publicationFixture({ createDatabase: false });
-    await mkdir(fixture.stateDirectory, { mode: 0o700 });
-    const database = join(fixture.stateDirectory, "workbench.sqlite3");
-    const setup = runNodePython(fixture.python, [
-      "-c",
-      [
-        "import sqlite3, sys",
-        "sys.path.insert(0, sys.argv[1])",
-        "from workbench_schema import MIGRATIONS, apply_migrations",
-        "connection = sqlite3.connect(sys.argv[2])",
-        "connection.row_factory = sqlite3.Row",
-        "apply_migrations(connection, tuple(item for item in MIGRATIONS if item[0] < 8), lambda: '2026-08-01T00:00:00Z', lambda _: None)",
-        "connection.close()",
-      ].join("\n"),
-      join(PLUGIN_ROOT, "scripts"),
-      database,
-    ]);
-    expect(setup.status, setup.stderr).toBe(0);
-    seedPublicationScan(fixture, fixture.publication);
-    const before = await readFile(database);
-    await expect(
-      inspectPublicationStore(fixture.publication, fixture.environment),
-    ).resolves.toEqual([]);
-    expect(await readFile(database)).toEqual(before);
-    expect(
-      databaseRows(
-        fixture,
-        "SELECT MAX(version) AS version FROM schema_migrations",
-      ),
-    ).toEqual([{ version: 7 }]);
-  });
-
-  test("returns one recorded issue per exact scan occurrence and destination", async () => {
-    const fixture = await publicationFixture();
-    const first = publishedIssue(fixture.publication, 0, "EXAMPLE-101");
-    const second = publishedIssue(fixture.publication, 1, "EXAMPLE-102");
-    await recordPublishedIssues(
-      fixture.publication,
-      [second, first],
-      fixture.environment,
-    );
-    await recordPublishedIssues(
-      fixture.publication,
-      [publishedIssue(fixture.publication, 0, "EXAMPLE-201")],
-      fixture.environment,
-    );
-    const teamOnly: PreparedScanPublication = {
-      ...fixture.publication,
-      destination: { type: "linear", teamId: "team-example" },
-    };
-    const withoutProject = publishedIssue(teamOnly, 1, "EXAMPLE-301");
-    await recordPublishedIssues(
-      teamOnly,
-      [withoutProject],
-      fixture.environment,
-    );
-
-    await expect(
-      inspectPublicationStore(fixture.publication, fixture.environment),
-    ).resolves.toEqual([first, second]);
-    await expect(
-      inspectPublicationStore(teamOnly, fixture.environment),
-    ).resolves.toEqual([withoutProject]);
-    for (const destination of [
-      { ...fixture.publication.destination, teamId: "another-team" },
-      { ...fixture.publication.destination, projectId: "another-project" },
-    ]) {
-      await expect(
-        inspectPublicationStore(
-          { ...fixture.publication, destination },
-          fixture.environment,
-        ),
-      ).resolves.toEqual([]);
-    }
-
-    const scanDirectory = join(fixture.stateDirectory, "another-scan");
-    await mkdir(scanDirectory, { mode: 0o700 });
-    const otherScan: PreparedScanPublication = {
-      ...fixture.publication,
-      scanId: OTHER_SCAN_ID,
-      uploadId: OTHER_SCAN_ID,
-      scanDirectory,
-      issues: fixture.publication.issues.map((issue) => ({
-        ...issue,
-        occurrenceId: `other-${issue.occurrenceId}`,
-      })),
-    };
-    seedPublicationScan(fixture, otherScan);
-    await expect(
-      inspectPublicationStore(otherScan, fixture.environment),
-    ).resolves.toEqual([]);
-    await expect(
-      inspectPublicationStore(
-        { ...fixture.publication, issues: [fixture.publication.issues[0]!] },
-        fixture.environment,
-      ),
-    ).rejects.toThrow(/exactly match/u);
-  });
-
-  test("includes committed associations that are still in the WAL", async () => {
-    const fixture = await publicationFixture({ count: 1 });
-    const original = publishedIssue(fixture.publication, 0, "EXAMPLE-401");
-    const changed = publishedIssue(fixture.publication, 0, "EXAMPLE-402");
-    await recordPublishedIssues(
-      fixture.publication,
-      [original],
-      fixture.environment,
-    );
-    const database = join(fixture.stateDirectory, "workbench.sqlite3");
-    const update = runNodePython(fixture.python, [
-      "-c",
-      [
-        "import os, sqlite3, sys",
-        "connection = sqlite3.connect(sys.argv[1])",
-        "connection.execute('PRAGMA wal_autocheckpoint = 0')",
-        "connection.execute('UPDATE finding_publications SET external_id = ?, external_url = ?', (sys.argv[2], sys.argv[3]))",
-        "connection.commit()",
-        "os._exit(0)",
-      ].join("\n"),
-      database,
-      changed.issueIdentifier,
-      changed.url!,
-    ]);
-    expect(update.status, update.stderr).toBe(0);
-    expect(existsSync(`${database}-wal`)).toBe(true);
-    await expect(
-      inspectPublicationStore(fixture.publication, fixture.environment),
-    ).resolves.toEqual([changed]);
-  });
+      await inspectPublicationStore(f.publication, {
+        ...f.environment,
+        CODEX_SECURITY_STATE_DIR: toNamespacedPath(f.stateDirectory),
+      }),
+    ).toEqual([changed]);
+  }
 });
 
-describe("persisted finding publication associations", () => {
-  test("rolls back failed migrations without losing populated scan history", async () => {
-    const fixture = await publicationFixture({ count: 1 });
-    await recordPublishedIssues(
-      fixture.publication,
-      [publishedIssue(fixture.publication, 0)],
-      fixture.environment,
+test("resealing a finding cannot replace the manifest recorded at scan completion", async () => {
+  const f = await fixture();
+  const digest =
+    "sha256:" +
+    sha256(await readFile(join(f.scanDirectory, "scan-manifest.json")));
+  f.sql("UPDATE scans SET seal_manifest_digest = ?", digest);
+  expect(await f.inspect()).toEqual([]);
+  const path = join(f.scanDirectory, "findings.json");
+  const findings = await readJson<FindingsDocument>(path);
+  findings.findings[0]!.summary = "Modified after sealing";
+  await writeJson(path, findings);
+  await reseal(f.scanDirectory);
+  const changed = await f.prepareScan();
+  expect(changed.issues[0]!.description).toContain("Modified after sealing");
+  for (const action of [f.inspect, f.prepare])
+    await expect(action(changed)).rejects.toThrow(
+      "sealed scan manifest changed after completion",
     );
-    databaseRows(
-      fixture,
-      "INSERT INTO finding_triage (occurrence_id, status, close_reason, note, updated_at) VALUES (?, 'closed', 'false_positive', 'synthetic triage note', '2026-08-01T00:00:00Z')",
-      [fixture.publication.issues[0]!.occurrenceId],
+  expect(f.sql("SELECT seal_manifest_digest FROM scans")).toEqual([
+    { seal_manifest_digest: digest },
+  ]);
+});
+
+async function emptyDatabase() {
+  const f = await fixture({ createDatabase: false, count: 1 });
+  await mkdir(f.stateDirectory, { mode: 0o700 });
+  await writeFile(f.databasePath, "");
+  return f;
+}
+
+test("inspection cancellation reaches interpreter discovery and the workbench", async () => {
+  const f = await emptyDatabase();
+  const controller = new AbortController();
+  const reason = new Error("Canceled during inspection");
+  using python = spyOn(runtime, "resolvePluginPython").mockResolvedValue(
+    "unused",
+  );
+  using _workbench = spyOn(runtime, "runWorkbench").mockImplementation(
+    async ({ signal }) => {
+      controller.abort(reason);
+      signal?.throwIfAborted();
+      return {};
+    },
+  );
+  await expect(
+    inspectPublicationStore(f.publication, f.environment, controller.signal),
+  ).rejects.toBe(reason);
+  expect(python.mock.calls[0]?.[0]?.signal).toBe(controller.signal);
+});
+
+test("the workbench must acknowledge the selected occurrence, destination and accepted issue", async () => {
+  const f = await emptyDatabase();
+  const issue = f.issue(0);
+  const receipt = { ...issue, scanId };
+  const destination = { ...f.publication.destination };
+  const response = {
+    scanId,
+    destination,
+    findingCount: 1,
+    receipts: [receipt],
+  };
+  using _runtime = spyOn(runtime, "resolveWorkbenchRuntime").mockResolvedValue([
+    "unused",
+    PLUGIN_ROOT,
+  ]);
+  using workbench = spyOn(runtime, "runWorkbench");
+  const invalid = "invalid persisted Linear publication records";
+  for (const patch of [
+    { scanId: "other-scan" },
+    { findingCount: 2 },
+    { destination: { ...destination, teamId: "other-team" } },
+    { receipts: [{ ...receipt, occurrenceId: "other-occurrence" }] },
+    { receipts: [{ ...receipt, findingId: "other-finding" }] },
+  ]) {
+    workbench.mockResolvedValue({ ...response, ...patch });
+    await expect(f.inspect()).rejects.toThrow(invalid);
+  }
+  for (const receipts of [
+    [],
+    [{ ...receipt, scanId: "other-scan" }],
+    [{ ...receipt, issueIdentifier: "EXAMPLE-2" }],
+    [{ ...receipt, url: "https://linear.app/example/issue/EXAMPLE-2" }],
+  ]) {
+    workbench.mockResolvedValue({ ...response, receipts });
+    await expect(f.record([issue])).rejects.toThrow(invalid);
+  }
+});
+
+test("missing or nonregular history cannot be initialized by publication", async () => {
+  const f = await fixture({ createDatabase: false });
+  const reason = new Error("Already canceled");
+  await expect(
+    inspectPublicationStore(
+      f.publication,
+      f.environment,
+      AbortSignal.abort(reason),
+    ),
+  ).rejects.toBe(reason);
+  for (const action of [f.inspect, f.prepare])
+    await expect(action()).rejects.toThrow(
+      "scan-history database does not exist",
     );
+  expect(existsSync(f.stateDirectory)).toBe(false);
+  await mkdir(f.databasePath, { recursive: true });
+  await expect(f.prepare()).rejects.toThrow("not a regular file");
+});
 
-    const probe = runNodePython(
-      fixture.python,
-      [
-        "-c",
-        `import json, sqlite3, sys
-sys.path.insert(0, sys.argv[1])
-import workbench_db as db
-import workbench_schema as schema
-
-connection = sqlite3.connect(sys.argv[2])
-connection.row_factory = sqlite3.Row
-connection.execute("PRAGMA foreign_keys = ON")
-db.apply_migrations(connection)
-before = list(connection.iterdump())
-next_version = max(version for version, _, _ in schema.MIGRATIONS) + 1
-failing = (next_version, "synthetic failing migration", """
-CREATE TABLE synthetic_migration_probe (value TEXT);
-INSERT INTO synthetic_migration_probe VALUES ('synthetic');
-DELETE FROM finding_triage;
-INSERT INTO synthetic_missing_table VALUES (1);
-""")
-try:
-    schema.apply_migrations(connection, (*schema.MIGRATIONS, failing), db.now, db.backfill_security_targets)
-except sqlite3.OperationalError as error:
-    assert "synthetic_missing_table" in str(error), error
-else:
-    raise AssertionError("The injected migration must fail")
-assert not connection.in_transaction
-assert list(connection.iterdump()) == before, "Failed migration changed committed data or schema"
-db.apply_migrations(connection)
-db.apply_migrations(connection)
-assert list(connection.iterdump()) == before, "Reapplying migrations changed existing history"
-assert list(connection.execute("PRAGMA foreign_key_check")) == []
-assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-print(json.dumps({table: connection.execute("SELECT COUNT(*) FROM " + table).fetchone()[0] for table in ("scans", "finding_occurrences", "finding_triage", "finding_publications")}))
-connection.close()
-`,
-        join(PLUGIN_ROOT, "scripts"),
-        join(fixture.stateDirectory, "workbench.sqlite3"),
-      ],
-      { env: fixture.environment },
-    );
-    expect(probe.status, probe.stderr).toBe(0);
-    expect(JSON.parse(probe.stdout)).toEqual({
-      scans: 1,
-      finding_occurrences: 1,
-      finding_triage: 1,
-      finding_publications: 1,
-    });
-  });
-
-  test("upgrades existing scan history and verifies every completed finding before publication", async () => {
-    const fixture = await publicationFixture();
-    databaseRows(fixture, "DROP TABLE finding_publications");
-    databaseRows(
-      fixture,
-      "DELETE FROM schema_migrations WHERE version IN (?, ?)",
-      [29, 30],
-    );
-
-    await expect(
-      preparePublicationStore(fixture.publication, fixture.environment),
-    ).resolves.toBeUndefined();
-
-    expect(
-      databaseRows(
-        fixture,
-        "SELECT version, name FROM schema_migrations WHERE version BETWEEN ? AND ? ORDER BY version",
-        [29, 30],
-      ),
-    ).toEqual([
-      { version: 29, name: "persist finding publication associations" },
-      {
-        version: 30,
-        name: "preserve team-only finding publication associations",
-      },
-    ]);
-    expect(
-      databaseRows(
-        fixture,
-        "SELECT COUNT(*) AS count FROM finding_publications",
-      ),
-    ).toEqual([{ count: 0 }]);
-  });
-
-  test("upgrades scan history from before stopped-result preservation", async () => {
-    const fixture = await publicationFixture();
-    databaseRows(
-      fixture,
-      "ALTER TABLE scans DROP COLUMN retained_source_digests_json",
-    );
-    databaseRows(
-      fixture,
-      "ALTER TABLE deep_scan_runs DROP COLUMN publication_error_message",
-    );
-    databaseRows(
-      fixture,
-      "DELETE FROM schema_migrations WHERE version BETWEEN ? AND ?",
-      [31, 32],
-    );
-
-    await expect(
-      preparePublicationStore(fixture.publication, fixture.environment),
-    ).resolves.toBeUndefined();
-
-    expect(
-      databaseRows(
-        fixture,
-        "SELECT version, name FROM schema_migrations WHERE version BETWEEN ? AND ? ORDER BY version",
-        [31, 32],
-      ),
-    ).toEqual([
-      { version: 31, name: "freeze stopped scan source digests" },
-      { version: 32, name: "separate deep scan publication failures" },
-    ]);
-    expect(
-      databaseRows(
-        fixture,
-        "SELECT name FROM pragma_table_info('scans') WHERE name = 'retained_source_digests_json'",
-      ),
-    ).toEqual([{ name: "retained_source_digests_json" }]);
-    expect(
-      databaseRows(
-        fixture,
-        "SELECT name FROM pragma_table_info('deep_scan_runs') WHERE name = 'publication_error_message'",
-      ),
-    ).toEqual([{ name: "publication_error_message" }]);
-  });
-
-  test("upgrades existing project-scoped associations without changing recorded issues", async () => {
-    const fixture = await publicationFixture({ count: 1 });
-    const original = publishedIssue(fixture.publication, 0, "EXAMPLE-401");
-    await recordPublishedIssues(
-      fixture.publication,
-      [original],
-      fixture.environment,
-    );
-
-    databaseRows(
-      fixture,
-      "DROP INDEX finding_publications_team_only_occurrence",
-    );
-    databaseRows(
-      fixture,
-      "DROP INDEX finding_publications_team_only_external_issue",
-    );
-    databaseRows(
-      fixture,
-      "DELETE FROM schema_migrations WHERE version = ?",
-      [30],
-    );
-
-    await expect(
-      preparePublicationStore(fixture.publication, fixture.environment),
-    ).resolves.toBeUndefined();
-
-    expect(
-      databaseRows(
-        fixture,
-        "SELECT version, name FROM schema_migrations WHERE version = ?",
-        [30],
-      ),
-    ).toEqual([
-      {
-        version: 30,
-        name: "preserve team-only finding publication associations",
-      },
-    ]);
-    expect(
-      databaseRows(
-        fixture,
-        "SELECT project_id, external_id FROM finding_publications",
-      ),
-    ).toEqual([
-      {
-        project_id: "project-example",
-        external_id: original.issueIdentifier,
-      },
-    ]);
-  });
-
-  test("rejects a missing local scan-history database without creating one", async () => {
-    const fixture = await publicationFixture({ createDatabase: false });
-
-    await expect(
-      preparePublicationStore(fixture.publication, fixture.environment),
-    ).rejects.toThrow(/scan-history database does not exist/u);
-
-    expect(existsSync(fixture.stateDirectory)).toBe(false);
-  });
-
-  test("rejects a scan absent from existing local scan history", async () => {
-    const fixture = await publicationFixture({ seedScan: false });
-
-    await expect(
-      preparePublicationStore(fixture.publication, fixture.environment),
-    ).rejects.toThrow(/scan is not present in the local/u);
-    expect(
-      databaseRows(
-        fixture,
-        "SELECT COUNT(*) AS count FROM finding_publications",
-      ),
-    ).toEqual([{ count: 0 }]);
-  });
-
-  test("rejects an incomplete scan before publication", async () => {
-    const fixture = await publicationFixture();
-    databaseRows(fixture, "UPDATE scans SET status = ? WHERE id = ?", [
-      "running",
-      SCAN_ID,
-    ]);
-
-    await expect(
-      preparePublicationStore(fixture.publication, fixture.environment),
-    ).rejects.toThrow(/Only completed scans/u);
-  });
-
-  test("rejects a selected directory that differs from its recorded scan", async () => {
-    const fixture = await publicationFixture();
-    const anotherDirectory = join(fixture.stateDirectory, "another-scan");
-    await mkdir(anotherDirectory, { mode: 0o700 });
-
-    await expect(
-      preparePublicationStore(
-        { ...fixture.publication, scanDirectory: anotherDirectory },
-        fixture.environment,
-      ),
-    ).rejects.toThrow(/directory does not match/u);
-  });
-
-  test("rejects missing, mismatched, or omitted scan findings before publication", async () => {
-    const fixture = await publicationFixture();
-
-    for (const issues of [
-      [
-        {
-          ...fixture.publication.issues[0]!,
-          occurrenceId: "occurrence-not-in-scan",
-        },
-        fixture.publication.issues[1]!,
-      ],
-      [
-        { ...fixture.publication.issues[0]!, findingId: "finding-not-in-scan" },
-        fixture.publication.issues[1]!,
-      ],
-      [fixture.publication.issues[0]!],
-    ]) {
-      await expect(
-        preparePublicationStore(
-          { ...fixture.publication, issues },
-          fixture.environment,
-        ),
-      ).rejects.toThrow(/finding|occurrence/u);
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+  "preserves permission errors when opening publication history",
+  async () => {
+    const f = await emptyDatabase();
+    await chmod(f.stateDirectory, 0);
+    try {
+      for (const action of [f.inspect, f.prepare, () => f.record([])])
+        await expect(action()).rejects.toMatchObject({
+          code: "EACCES",
+          message: expect.stringContaining("workbench.sqlite3"),
+        });
+    } finally {
+      await chmod(f.stateDirectory, 0o700);
     }
-  });
+  },
+);
 
-  test("rejects a real finding occurrence that belongs to another scan", async () => {
-    const fixture = await publicationFixture({ count: 1 });
-    const anotherDirectory = join(fixture.stateDirectory, "another-scan");
-    await mkdir(anotherDirectory, { mode: 0o700 });
-    const otherScan: PreparedScanPublication = {
-      ...fixture.publication,
-      scanId: OTHER_SCAN_ID,
-      uploadId: OTHER_SCAN_ID,
-      scanDirectory: anotherDirectory,
-      issues: [
-        {
-          ...fixture.publication.issues[0]!,
-          findingId: "finding-other-scan",
-          occurrenceId: "occurrence-other-scan",
-        },
-      ],
-    };
-    seedPublicationScan(fixture, otherScan);
+test("inspecting v7 history without manifest digests or receipt tables is read-only", async () => {
+  const f = await legacyFixture(7);
+  const before = await readFile(f.databasePath);
+  const mode = (await stat(f.databasePath)).mode;
+  const entries = await readdir(f.stateDirectory);
+  expect(await f.inspect()).toEqual([]);
+  expect(await readFile(f.databasePath)).toEqual(before);
+  expect((await stat(f.databasePath)).mode).toBe(mode);
+  expect(await readdir(f.stateDirectory)).toEqual(entries);
+});
 
-    await expect(
-      preparePublicationStore(
-        { ...fixture.publication, issues: otherScan.issues },
-        fixture.environment,
-      ),
-    ).rejects.toThrow(/does not belong to the completed scan/u);
-  });
+test("legacy Linear receipts survive preparation and the upgrade to shared tracking", async () => {
+  const f = await legacyFixture(47);
+  const issue = f.issue(0);
+  f.sql(
+    `INSERT INTO finding_publications
+     (scan_id, finding_id, occurrence_id, destination_type, team_id, project_id, external_id, external_url, created_at)
+     VALUES (?, ?, ?, 'linear', ?, ?, ?, ?, '2026-08-01T00:00:00Z')`,
+    scanId,
+    issue.findingId,
+    issue.occurrenceId,
+    options.teamId,
+    options.projectId,
+    issue.issueIdentifier,
+    issue.url!,
+  );
+  const before = await readFile(f.databasePath);
+  expect(await f.inspect()).toEqual([issue]);
+  expect(await readFile(f.databasePath)).toEqual(before);
+  await f.prepare();
+  expect(await f.inspect()).toEqual([issue]);
+  expect(
+    f.sql(
+      "SELECT operation, external_id, external_url FROM finding_issue_receipts",
+    ),
+  ).toEqual([
+    {
+      operation: "create",
+      external_id: issue.issueIdentifier,
+      external_url: issue.url,
+    },
+  ]);
+  expect(
+    f.sql("SELECT name FROM sqlite_master WHERE name = 'finding_publications'"),
+  ).toEqual([]);
+});
 
-  test("returns only database-backed current results in original finding order", async () => {
-    const fixture = await publicationFixture();
-    const first = publishedIssue(fixture.publication, 0, "EXAMPLE-101");
-    const second = publishedIssue(fixture.publication, 1, "EXAMPLE-102");
+test("preparing v30 history adds the stopped-result columns to the populated database", async () => {
+  const f = await legacyFixture(30);
+  await f.prepare();
+  expect(f.sql("SELECT id, retained_source_digests_json FROM scans")).toEqual([
+    { id: scanId, retained_source_digests_json: null },
+  ]);
+  expect(f.sql("SELECT publication_error_message FROM deep_scan_runs")).toEqual(
+    [],
+  );
+});
 
-    const created = await recordPublishedIssues(
-      fixture.publication,
-      [second, first],
-      fixture.environment,
+test("exact replays have one receipt, and distinct issues stay in history in finding order", async () => {
+  const f = await fixture();
+  const first = f.issue(0);
+  const second = f.issue(1);
+  const replacement = f.issue(0, "EXAMPLE-3");
+  await f.record([first]);
+  for (let attempt = 0; attempt < 2; attempt++)
+    expect(await f.record([second, replacement])).toEqual([
+      replacement,
+      second,
+    ]);
+  expect(await f.inspect()).toEqual([first, second]);
+  expect(
+    await f.inspect({ ...f.publication, issues: [f.publication.issues[0]!] }),
+  ).toEqual([first]);
+  const directory = join(f.stateDirectory, "next-scan");
+  await copyPublicationScan(
+    directory,
+    "33333333-3333-4333-8333-333333333333",
+    2,
+  );
+  const next = await f.prepareScan(directory);
+  await seedPublicationScan(f.databasePath, directory);
+  expect(next.issues[0]!.findingId).toBe(first.findingId);
+  expect(await f.inspect(next)).toEqual([]);
+  const tracked = await f.workbench(
+    ["finding-issues"],
+    JSON.stringify({
+      action: "inspect",
+      scanDirectory: directory,
+      destination: next.destination,
+      findingIds: [first.findingId],
+    }),
+  );
+  expect(tracked["receipts"]).toEqual(
+    [first, replacement].map((issue) => ({
+      ...issue,
+      scanId,
+      operation: "create",
+    })),
+  );
+  expect(f.sql("SELECT COUNT(*) AS count FROM finding_issue_receipts")).toEqual(
+    [{ count: 3 }],
+  );
+});
+
+test("a team-only receipt can reuse a project issue identifier for a different finding", async () => {
+  const f = await fixture();
+  const first = f.issue(0);
+  const second = f.issue(1, first.issueIdentifier);
+  delete second.url;
+  const destination = { type: "linear" as const, teamId: options.teamId };
+  const teamOnly = { ...f.publication, destination };
+  await f.record([first]);
+  await f.prepare(teamOnly);
+  expect(await f.record([second], teamOnly)).toEqual([second]);
+  await f.record([second], teamOnly);
+  expect(await f.inspect()).toEqual([first]);
+  expect(await f.inspect(teamOnly)).toEqual([second]);
+  for (const other of [
+    { ...f.publication.destination, teamId: "another-team" },
+    { ...destination, projectId: "another-project" },
+  ])
+    expect(await f.inspect({ ...f.publication, destination: other })).toEqual(
+      [],
     );
+  expect(
+    f.sql(
+      "SELECT json_extract(destination_key, '$[2]') AS project, external_url AS url FROM finding_issue_receipts WHERE finding_id = ?",
+      second.findingId,
+    ),
+  ).toEqual([{ project: null, url: null }]);
+});
 
-    expect(created).toEqual([first, second]);
-    expect(
-      databaseRows(
-        fixture,
-        "SELECT scan_id, finding_id, occurrence_id, destination_type, team_id, project_id, external_id, external_url FROM finding_publications ORDER BY finding_id",
-      ),
-    ).toEqual([
-      {
-        scan_id: SCAN_ID,
-        finding_id: first.findingId,
-        occurrence_id: first.occurrenceId,
-        destination_type: "linear",
-        team_id: "team-example",
-        project_id: "project-example",
-        external_id: first.issueIdentifier,
-        external_url: first.url,
-      },
-      {
-        scan_id: SCAN_ID,
-        finding_id: second.findingId,
-        occurrence_id: second.occurrenceId,
-        destination_type: "linear",
-        team_id: "team-example",
-        project_id: "project-example",
-        external_id: second.issueIdentifier,
-        external_url: second.url,
-      },
-    ]);
-  });
+test("publication requires the completed scan at its recorded directory", async () => {
+  const f = await fixture({ seedScan: false });
+  await expect(f.prepare()).rejects.toThrow("scan is not present in the local");
+  await seedPublicationScan(f.databasePath, f.scanDirectory);
+  f.sql("UPDATE scans SET status='running'");
+  await expect(f.prepare()).rejects.toThrow("Only completed scans");
+  f.sql("UPDATE scans SET status='complete'");
+  const copy = join(f.stateDirectory, "copy");
+  await cp(f.scanDirectory, copy, { recursive: true });
+  if (process.platform !== "win32") await chmod(copy, 0o700);
+  await expect(
+    f.prepare({ ...f.publication, scanDirectory: copy }),
+  ).rejects.toThrow("directory does not match");
+  await expect(
+    f.prepare({ ...f.publication, scanId: "other-scan" }),
+  ).rejects.toThrow("do not match the selected scan identifier");
+});
 
-  test("records optional issue URLs without inventing one", async () => {
-    const fixture = await publicationFixture({ count: 1 });
-    const issue = publishedIssue(fixture.publication, 0);
-    delete issue.url;
+test("a partial selection still requires every sealed occurrence in local history", async () => {
+  const f = await fixture();
+  const first = f.issue(0);
+  const excluded = f.issue(1);
+  const selected = { ...f.publication, issues: [f.publication.issues[0]!] };
+  const missing = { ...selected.issues[0]!, findingId: "missing" };
+  await expect(f.prepare({ ...selected, issues: [missing] })).rejects.toThrow(
+    "must belong to the sealed scan",
+  );
+  await expect(f.record([first, excluded], selected)).rejects.toThrow(
+    "selected sealed findings",
+  );
+  expect(await f.inspect()).toEqual([]);
+  expect(await f.record([first], selected)).toEqual([first]);
+  expect(await f.inspect(selected)).toEqual([first]);
+  f.sql(
+    "UPDATE finding_occurrences SET id = 'other-occurrence' WHERE id = ?",
+    excluded.occurrenceId,
+  );
+  await expect(f.prepare(selected)).rejects.toThrow(
+    "do not exactly match local",
+  );
+  f.sql("DELETE FROM finding_occurrences WHERE id = 'other-occurrence'");
+  const extra = f.issue(0, "EXAMPLE-NEW");
+  for (const action of [
+    () => f.inspect(selected),
+    () => f.prepare(selected),
+    () => f.record([extra], selected),
+  ])
+    await expect(action()).rejects.toThrow("do not exactly match local");
+  expect(f.sql("SELECT external_id FROM finding_issue_receipts")).toEqual([
+    { external_id: first.issueIdentifier },
+  ]);
+});
 
-    await expect(
-      recordPublishedIssues(fixture.publication, [issue], fixture.environment),
-    ).resolves.toEqual([issue]);
-    expect(
-      databaseRows(fixture, "SELECT external_url FROM finding_publications"),
-    ).toEqual([{ external_url: null }]);
-  });
-
-  test("persists team-only issues with a null project and rejects conflicting associations", async () => {
-    const fixture = await publicationFixture();
-    const publication: PreparedScanPublication = {
-      ...fixture.publication,
-      destination: {
-        type: "linear",
-        teamId: fixture.publication.destination.teamId,
-      },
-    };
-    const first = publishedIssue(publication, 0, "EXAMPLE-411");
-    const second = publishedIssue(publication, 1, "EXAMPLE-412");
-
-    await expect(
-      preparePublicationStore(publication, fixture.environment),
-    ).resolves.toBeUndefined();
-    await expect(
-      recordPublishedIssues(publication, [first], fixture.environment),
-    ).resolves.toEqual([first]);
-    await expect(
-      recordPublishedIssues(publication, [first], fixture.environment),
-    ).resolves.toEqual([first]);
-
-    expect(
-      databaseRows(
-        fixture,
-        "SELECT project_id, external_id FROM finding_publications",
-      ),
-    ).toEqual([{ project_id: null, external_id: first.issueIdentifier }]);
-
-    await expect(
-      recordPublishedIssues(
-        publication,
-        [{ ...second, issueIdentifier: first.issueIdentifier }],
-        fixture.environment,
-      ),
-    ).rejects.toThrow(/already associated with a different finding/u);
-    await expect(
-      recordPublishedIssues(
-        publication,
-        [{ ...first, url: "https://linear.app/example/issue/EXAMPLE-OTHER" }],
-        fixture.environment,
-      ),
-    ).rejects.toThrow(/already associated with a different URL/u);
-
-    await expect(
-      recordPublishedIssues(publication, [first, second], fixture.environment),
-    ).resolves.toEqual([first, second]);
-    expect(
-      databaseRows(
-        fixture,
-        "SELECT project_id, external_id FROM finding_publications ORDER BY id",
-      ),
-    ).toEqual([
-      { project_id: null, external_id: first.issueIdentifier },
-      { project_id: null, external_id: second.issueIdentifier },
-    ]);
-  });
-
-  test("replays exact associations without suppressing distinct issues on republish", async () => {
-    const fixture = await publicationFixture();
-    const original = publishedIssue(fixture.publication, 0, "EXAMPLE-201");
-    const replacement = publishedIssue(fixture.publication, 0, "EXAMPLE-202");
-    const additional = publishedIssue(fixture.publication, 1, "EXAMPLE-203");
-
-    await expect(
-      recordPublishedIssues(
-        fixture.publication,
-        [original],
-        fixture.environment,
-      ),
-    ).resolves.toEqual([original]);
-    await expect(
-      recordPublishedIssues(
-        fixture.publication,
-        [additional, replacement],
-        fixture.environment,
-      ),
-    ).resolves.toEqual([replacement, additional]);
-    await expect(
-      recordPublishedIssues(
-        fixture.publication,
-        [additional, replacement],
-        fixture.environment,
-      ),
-    ).resolves.toEqual([replacement, additional]);
-
-    expect(
-      databaseRows(
-        fixture,
-        "SELECT COUNT(*) AS count FROM finding_publications",
-      ),
-    ).toEqual([{ count: 3 }]);
-    expect(
-      databaseRows(
-        fixture,
-        "SELECT external_id FROM finding_publications WHERE finding_id = ? ORDER BY id",
-        [original.findingId],
-      ),
-    ).toEqual([
-      { external_id: original.issueIdentifier },
-      { external_id: replacement.issueIdentifier },
-    ]);
-  });
-
-  test("rejects swapped occurrences, duplicate mappings, and malformed issue IDs", async () => {
-    const fixture = await publicationFixture();
-    const first = publishedIssue(fixture.publication, 0);
-    const second = publishedIssue(fixture.publication, 1);
-
-    for (const records of [
-      [{ ...first, occurrenceId: second.occurrenceId }],
-      [first, { ...first, issueIdentifier: "EXAMPLE-999" }],
-      [first, { ...second, issueIdentifier: first.issueIdentifier }],
-      [{ ...first, issueIdentifier: "  " }],
-    ]) {
-      await expect(
-        recordPublishedIssues(
-          fixture.publication,
-          records,
-          fixture.environment,
-        ),
-      ).rejects.toThrow(/finding|occurrence|issue|association/u);
-    }
-    expect(
-      databaseRows(
-        fixture,
-        "SELECT COUNT(*) AS count FROM finding_publications",
-      ),
-    ).toEqual([{ count: 0 }]);
-  });
-
-  test("rolls back the entire import when an issue belongs to another finding", async () => {
-    const fixture = await publicationFixture();
-    const existing = publishedIssue(fixture.publication, 0, "EXAMPLE-301");
-    await recordPublishedIssues(
-      fixture.publication,
-      [existing],
-      fixture.environment,
-    );
-
-    await expect(
-      recordPublishedIssues(
-        fixture.publication,
-        [
-          publishedIssue(fixture.publication, 0, "EXAMPLE-302"),
-          publishedIssue(fixture.publication, 1, existing.issueIdentifier),
-        ],
-        fixture.environment,
-      ),
-    ).rejects.toThrow(/already associated with a different finding/u);
-
-    expect(
-      databaseRows(
-        fixture,
-        "SELECT finding_id, external_id FROM finding_publications ORDER BY id",
-      ),
-    ).toEqual([
-      {
-        finding_id: existing.findingId,
-        external_id: existing.issueIdentifier,
-      },
-    ]);
-  });
+test("a conflicting second issue rolls back the first accepted receipt", async () => {
+  const f = await fixture();
+  const first = f.issue(0);
+  const second = f.issue(1);
+  await expect(
+    f.record([{ ...first, occurrenceId: second.occurrenceId }]),
+  ).rejects.toThrow("selected sealed findings");
+  await expect(f.record([{ ...first, issueIdentifier: "  " }])).rejects.toThrow(
+    "missing its source or issue identity",
+  );
+  await expect(
+    f.record([first, { ...second, issueIdentifier: first.issueIdentifier }]),
+  ).rejects.toThrow("already associated with another finding");
+  expect(await f.inspect()).toEqual([]);
 });

@@ -1,25 +1,46 @@
-/** Place the longest measured files first, without omitting new test files. */
-export function shardTestFiles(
+export type TestTimings = Record<
+  string,
+  Partial<Record<NodeJS.Platform, number>>
+>;
+
+export function partitionTests(
   files: readonly string[],
   count: number,
-  durations: Readonly<Record<string, number>> = {},
-) {
+  timings: TestTimings,
+  platform: NodeJS.Platform,
+): string[][] {
+  const ordered = [...files].sort();
+  const known = ordered.flatMap((file) => {
+    const seconds = timings[file]?.[platform];
+    return seconds === undefined ? [] : [seconds];
+  });
+  // Snapshots use tenths of a second. Scale by the sample count so the
+  // average for an unmeasured file also has an exact integer weight.
+  const totalTenths = known.reduce((sum, seconds) => sum + seconds * 10, 0);
+  const exact =
+    Number.isSafeInteger(totalTenths * files.length) &&
+    known.every((seconds) => Number.isSafeInteger(seconds * 10));
+  const fallback = exact
+    ? totalTenths
+    : known.reduce((sum, seconds) => sum + seconds, 0) / known.length;
+  const weight = (file: string) => {
+    const seconds = timings[file]?.[platform];
+    if (seconds === undefined) return fallback;
+    return exact ? seconds * 10 * known.length : seconds;
+  };
   const shards = Array.from({ length: count }, () => ({
     files: [] as string[],
-    seconds: 0,
+    weight: 0,
   }));
-  const duration = (file: string) => durations[file] ?? 1;
-  const ordered = [...files].sort(
-    (left, right) =>
-      duration(right) - duration(left) ||
-      (left < right ? -1 : left > right ? 1 : 0),
-  );
+  ordered.sort((left, right) => weight(right) - weight(left));
   for (const file of ordered) {
-    const shard = shards.reduce((shortest, candidate) =>
-      candidate.seconds < shortest.seconds ? candidate : shortest,
-    );
+    const shard = shards.reduce((least, candidate) => {
+      if (candidate.weight !== least.weight)
+        return candidate.weight < least.weight ? candidate : least;
+      return candidate.files.length < least.files.length ? candidate : least;
+    });
     shard.files.push(file);
-    shard.seconds += duration(file);
+    shard.weight += weight(file);
   }
-  return shards;
+  return shards.map((shard) => shard.files.sort());
 }

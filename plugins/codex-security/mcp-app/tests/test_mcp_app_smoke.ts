@@ -1,185 +1,109 @@
+import { continuumAssessmentVersion } from "../src/standalone-validation.ts";
+import { finding, workerDraft } from "./scan-draft-fixture.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import { gitText } from "../scripts/git.mjs";
 import { assertNoError } from "./assertions.ts";
-import { consumeStreamLines, writeMessage } from "./support/streams.ts";
+import { startRpcServer } from "./support/rpc-server.ts";
 import { readOnlyParentSandboxState } from "./sandbox-state.ts";
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { hash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
   chmod,
   mkdir,
   readFile,
   realpath,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
-const continuationOptions = [
-  {
-    label: "Continue",
-    description: "Continue the current workflow.",
-  },
-  {
-    label: "Cancel",
-    description: "Leave the current workflow paused.",
-  },
-];
+function assertScanTarget(meta: unknown, scanId: string) {
+  assert.deepEqual(meta, {
+    "codex/telemetry": { span: { target_id: scanId } },
+  });
+}
 
-const sourcePluginRoot = path.resolve(import.meta.dirname, "../..");
+const choice = {
+  header: "Continue?",
+  id: "continue_scan",
+  question: "Should Codex Security continue?",
+  options: [
+    { label: "Continue", description: "Resume scan." },
+    { label: "Cancel", description: "Stop scan." },
+  ],
+};
+const continuationQuestion = {
+  name: "request_codex_security_user_input",
+  arguments: { questions: [choice] },
+};
+
+const mcpAppRoot = path.resolve(import.meta.dirname, "..");
+const sdkRoot = path.resolve(mcpAppRoot, "../../../sdk/typescript");
+const includesSdkValidation =
+  existsSync(path.join(sdkRoot, "src/plugin-validation.ts")) &&
+  existsSync(path.join(sdkRoot, "node_modules"));
 const pluginRoot = process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT
   ? path.resolve(process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT)
-  : path.resolve(sourcePluginRoot, "../../sdk/typescript/_bundled_plugin");
-const mcpAppRoot = path.join(sourcePluginRoot, "mcp-app");
-const pluginManifest = await readJson(
-  pluginRoot,
-  ".codex-plugin",
-  "plugin.json",
-);
-const PLUGIN_VERSION = pluginManifest.version;
-assert.equal(typeof PLUGIN_VERSION, "string");
-const parentSandboxState = readOnlyParentSandboxState(pluginRoot);
+  : path.join(sdkRoot, "_bundled_plugin");
 const serverPath = path.join(pluginRoot, "mcp", "server.mjs");
-const mcpConfig = await readJson(pluginRoot, ".mcp.json");
-assert.equal(
-  mcpConfig.mcpServers["codex-security"].command,
-  "./scripts/launch_codex_security_mcp",
-);
-assert.deepEqual(mcpConfig.mcpServers["codex-security"].args, ["--stdio"]);
-assert.equal(mcpConfig.mcpServers["codex-security"].tool_timeout_sec, 349_200);
-assert.deepEqual(
-  mcpConfig.mcpServers["codex-security"].env_vars,
-  [
-    "CODEX_HOME",
-    "CODEX_SQLITE_HOME",
-    "CODEX_API_KEY",
-    "CODEX_SAFETY_IDENTIFIER",
-    "CODEX_BROWSER_USE_NODE_PATH",
-    "CODEX_CLI_PATH",
-    "CODEX_ELECTRON_RESOURCES_PATH",
-    "CODEX_MANAGED_PACKAGE_ROOT",
-    "CODEX_MCP_NODE_PATH",
-    "OPENAI_API_KEY",
-    "OPENROUTER_API_KEY",
-    "FIREWORKS_API_KEY",
-    "AWS_BEARER_TOKEN_BEDROCK",
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "AWS_PROFILE",
-    "AWS_REGION",
-    "AWS_DEFAULT_REGION",
-    "AWS_CONFIG_FILE",
-    "AWS_SHARED_CREDENTIALS_FILE",
-    "AWS_ROLE_ARN",
-    "AWS_ROLE_SESSION_NAME",
-    "AWS_WEB_IDENTITY_TOKEN_FILE",
-    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
-    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
-    "PYTHON",
-    "PYTHONUTF8",
-    "CODEX_SECURITY_GIT",
-    "CODEX_SECURITY_KNOWLEDGE_BASE",
-    "CODEX_SECURITY_CONFIG_PATH",
-    "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
-    "CODEX_SECURITY_SCAN_ROOT",
-    "CODEX_SECURITY_STATE_DIR",
-    "CODEX_SECURITY_SURFACE",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "SSL_CERT_FILE",
-    "REQUESTS_CA_BUNDLE",
-    "NODE_EXTRA_CA_CERTS",
-    "XDG_CACHE_HOME",
-  ],
-  "The MCP process and SDK workers must inherit Codex, external-provider, and Bedrock authentication, AWS credential-chain settings, runtime paths, and enterprise proxy/certificate configuration.",
-);
-const serverSource = await readFile(path.join(mcpAppRoot, "server.ts"), "utf8");
-assert.match(
-  serverSource,
-  /timeout:\s*\[[^\]]*"start-prompt-only-scan"[^\]]*\]\.includes\(args\[0\] \?\? ""\)\s*\?\s*300_000\s*:\s*30_000/,
-  "Prompt-only scan startup must use the same five-minute timeout as other scan starts.",
-);
-const authenticatedArtifactClaimSource = serverSource.match(
-  /if \(\s*handoffClaimToken\s*&&\s*threadId[\s\S]*?authenticatedArtifactClaims\.set\(scanId,[\s\S]*?\n\s*\}/,
-)?.[0];
-assert.ok(
-  authenticatedArtifactClaimSource,
-  "Expected artifact claim authentication to require a handoff token and trusted request thread.",
-);
-assert.match(
-  authenticatedArtifactClaimSource,
-  /scan\?\.handoffStatus === "delivered"/,
-  "Artifact claims must be cached only after durable handoff delivery.",
-);
-assert.match(
-  authenticatedArtifactClaimSource,
-  /scan\.handoffClaimToken === handoffClaimToken/,
-  "Artifact claims must match the current persisted handoff token exactly.",
-);
-assert.match(
-  authenticatedArtifactClaimSource,
-  /scan\.continuationThreadId === threadId/,
-  "Ordinary artifact claims must remain bound to the owning Codex thread.",
-);
-assert.match(
-  authenticatedArtifactClaimSource,
-  /recoveryHandoffClaimTokenSchema\.safeParse\(handoffClaimToken\)\.success/,
-  "Cross-thread artifact recovery must require an exact recovery-token schema match.",
-);
-assert.match(
-  serverSource,
-  /throw new Error\(error\.stderr\.trim\(\),\s*\{\s*cause:\s*error\s*\}\)/,
-  "Workbench failures must preserve subprocess exit, signal, and stderr diagnostics.",
-);
-const target = await temporaryDirectory("codex-security-target-");
-const replacementTarget = await temporaryDirectory(
-  "codex-security-replacement-",
-);
-const gitTarget = await temporaryDirectory("codex-security-git-target-");
-const stateDir = path.join(tmpdir(), randomUUID());
-const scanRoot = await temporaryDirectory("codex-security-scan-root-");
-const resolvedScanRoot = await realpath(scanRoot);
-const launchCwd = await temporaryDirectory("codex-security-launch-cwd-");
-await mkdir(path.join(target, "src"));
-await writeFile(path.join(target, "src/a.py"), "vulnerable\n");
-execFileSync("git", ["init", "-q", gitTarget]);
-await writeFile(path.join(gitTarget, "fixture.txt"), "fixture\n");
-execFileSync("git", ["-C", gitTarget, "add", "fixture.txt"]);
-execFileSync("git", [
-  "-C",
-  gitTarget,
-  "-c",
-  "user.name=Fixture",
-  "-c",
-  "user.email=fixture@example.com",
-  "commit",
-  "-qm",
-  "fixture",
-]);
-const gitBase = gitText(["-C", gitTarget, "rev-parse", "HEAD"]).trim();
-await writeFile(path.join(gitTarget, "fixture.txt"), "fixture\nupdated\n");
-execFileSync("git", ["-C", gitTarget, "add", "fixture.txt"]);
-execFileSync("git", [
-  "-C",
-  gitTarget,
-  "-c",
-  "user.name=Fixture",
-  "-c",
-  "user.email=fixture@example.com",
-  "commit",
-  "-qm",
-  "update fixture",
-]);
-const gitHead = gitText(["-C", gitTarget, "rev-parse", "HEAD"]).trim();
+
+const windows = process.platform === "win32";
+const startDeep = "start_codex_security_deep_scan";
+const startStandard = "start_codex_security_standard_scan";
+const startPromptOnly = "start_codex_security_prompt_only_scan";
+const openWorkspace = "open_codex_security_workspace";
+const submitSetup = "submit_codex_security_setup";
+const startScan = "start_codex_security_scan";
+const claimDelivery = "claim_codex_security_scan_handoff_delivery";
+const attachThread = "attach_codex_security_scan_continuation_thread";
+const getContext = "get_codex_security_scan_context";
+const getScan = "get_codex_security_scan";
+const updateContext = "update_codex_security_scan_context";
+const updateProgress = "update_codex_security_scan_progress";
+const completeScan = "complete_codex_security_scan";
+const cancelScan = "cancel_codex_security_scan";
+const failScan = "fail_codex_security_scan";
+const saveArtifact = "save_codex_security_artifact";
+const note = {
+  storage: "persistent",
+  path: "artifacts/review.txt",
+  content: "Selected scope.\n",
+};
+const triage = "set_codex_security_finding_triage";
+const requestRemediation = "request_codex_security_finding_remediation";
+const setRemediation = "set_codex_security_finding_remediation";
+const listScans = "list_codex_security_scans";
+const listFindings = "list_codex_security_findings";
+const listGlobalFindings = "list_codex_security_global_findings";
+const listRepositories = "list_codex_security_repositories";
+const daybreak = "get_codex_security_daybreak_access";
+const owner = { "openai/threadId": "fixture-thread" };
+const other = { "openai/threadId": "other" };
+const deepOwner = {
+  ...owner,
+  "codex/sandbox-state-meta": readOnlyParentSandboxState(pluginRoot),
+};
+const deniedAccess = {
+  schemaVersion: 1,
+  status: "not_granted",
+  grants: [],
+  stale: false,
+};
+function entitlements(snapshot: object) {
+  return {
+    "openai/entitlementContext": {
+      schemaVersion: 1,
+      entitlements: { cyber_trusted_access: snapshot },
+    },
+  };
+}
 
 function startTestServer({
   args = [serverPath, "--stdio"],
@@ -192,100 +116,679 @@ function startTestServer({
   cwd: string;
   env?: NodeJS.ProcessEnv;
 }) {
-  const childEnvironment = { ...process.env, ...env };
-  for (const [name, value] of Object.entries(env)) {
-    if (value === undefined) {
-      delete childEnvironment[name];
-    }
-  }
-  const childProcess = spawn(command, args, {
-    cwd,
-    env: childEnvironment,
-    stdio: ["pipe", "pipe", "inherit"],
-  });
-  const responses: ReturnType<typeof JSON.parse>[] = [];
-  consumeStreamLines(childProcess.stdout, (line) =>
-    responses.push(JSON.parse(line)),
+  const rpc = startRpcServer(
+    {
+      command,
+      args,
+      cwd,
+      env: { ...process.env, ...env },
+      stderr: "inherit",
+    },
+    { terminateOnStop: true },
   );
-
+  let id = 1; // initialize uses 1
+  const call = (name: string, args: object = {}, _meta?: object) =>
+    rpc.callSuccessfulTool(++id, { name, arguments: args, _meta });
   return {
-    notify(method: string, params = {}) {
-      writeMessage(childProcess, { jsonrpc: "2.0", method, params });
+    ...rpc,
+    call,
+    async listTools() {
+      const response = await rpc.request(++id, "tools/list");
+      assertNoError(response);
+      return response.result.tools;
     },
-    sendRequest(id: number, method: string, params = {}) {
-      writeMessage(childProcess, { jsonrpc: "2.0", id, method, params });
+    async read(name: string, args: object = {}, _meta?: object) {
+      return (await call(name, args, _meta)).structuredContent;
     },
-    sendResponse(id: string, result: unknown) {
-      writeMessage(childProcess, { jsonrpc: "2.0", id, result });
-    },
-    sendError(id: string, code: number, message: string) {
-      writeMessage(childProcess, {
-        jsonrpc: "2.0",
-        id,
-        error: { code, message },
+    async reject(name: string, args: object, pattern: RegExp, _meta?: object) {
+      const response = await rpc.callTool(++id, {
+        name,
+        arguments: args,
+        _meta,
       });
+      assert.equal(response.result.isError, true);
+      assert.match(response.result.content[0].text, pattern);
+      return response.result;
     },
-    async waitForMessage(
-      predicate: (message: ReturnType<typeof JSON.parse>) => boolean,
-      description = "matching JSON-RPC message",
-    ) {
-      const started = Date.now();
-      while (Date.now() - started < 30000) {
-        const message = responses.find(predicate);
-        if (message) return message;
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-      throw new Error(`Timed out waiting for ${description}`);
-    },
-    async requestAndWait(id: number, method: string, params = {}) {
-      writeMessage(childProcess, { jsonrpc: "2.0", id, method, params });
-      const started = Date.now();
-      while (Date.now() - started < 30000) {
-        const response = responses.find((candidate) => candidate.id === id);
-        if (response) return response;
-        if (childProcess.exitCode !== null) {
-          throw new Error(
-            `MCP server exited with code ${childProcess.exitCode} while waiting for JSON-RPC response ${id}`,
-          );
-        }
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-      throw new Error(`Timed out waiting for JSON-RPC response ${id}`);
-    },
-    async stop() {
-      if (childProcess.exitCode != null || childProcess.signalCode != null) {
-        return;
-      }
-      const closed = new Promise((resolve) => {
-        childProcess.once("close", resolve);
-      });
-      childProcess.stdin.end();
-      childProcess.kill();
-      await closed;
+    begin(params: object) {
+      const requestId = ++id;
+      rpc.sendRequest(requestId, "tools/call", params);
+      return requestId;
     },
   };
 }
 
-const testServer = startTestServer({
-  cwd: launchCwd,
-  env: {
-    CODEX_SECURITY_SCAN_ROOT: undefined,
-    CODEX_SECURITY_STATE_DIR: stateDir,
-    TEMP: scanRoot,
-    TMP: scanRoot,
-    TMPDIR: scanRoot,
-  },
-});
-const requestAndWait = testServer.requestAndWait;
+type Options = Partial<Parameters<typeof startTestServer>[0]> & {
+  capabilities?: Record<string, unknown>;
+};
 
-async function assertBundledNodeLauncher() {
-  const emptyPath = await temporaryDirectory("codex-security-empty-path-");
+async function fixture(t: TestContext) {
+  const root = await temporaryDirectory("mcp-smoke-");
+  const stateDir = path.join(root, "state");
+  const servers: ReturnType<typeof startTestServer>[] = [];
+  t.after(async () => {
+    for (const server of servers) await server.stop();
+    await rm(root, { recursive: true, force: true, maxRetries: 10 });
+  });
+  return {
+    root,
+    stateDir,
+    async connect({ env, capabilities, ...options }: Options = {}) {
+      const server = startTestServer({
+        cwd: pluginRoot,
+        ...options,
+        env: {
+          CODEX_SECURITY_SCAN_ROOT: path.join(root, "scans"),
+          CODEX_SECURITY_STATE_DIR: stateDir,
+          ...env,
+        },
+      });
+      servers.push(server);
+      const { result: initialized } = await server.initialize(
+        "codex-security-smoke",
+        capabilities,
+      );
+      return { ...server, initialized };
+    },
+    async repository(name = "target") {
+      const target = path.join(root, name);
+      await mkdir(path.join(target, "src"), { recursive: true });
+      await writeFile(path.join(target, "src/a.py"), "vulnerable\n");
+      return target;
+    },
+  };
+}
+
+function withDatabase<T>(stateDir: string, read: (db: DatabaseSync) => T) {
+  const db = new DatabaseSync(path.join(stateDir, "workbench.sqlite3"));
+  try {
+    db.exec("PRAGMA busy_timeout=5000");
+    return read(db);
+  } finally {
+    db.close();
+  }
+}
+
+const remediationCriteria = Array.from(
+  { length: 40 },
+  (_, index) => `Regression ${index}. ${"Synthetic check. ".repeat(32)}`,
+);
+
+async function recordDraft(
+  server: ReturnType<typeof startTestServer>,
+  scanId: string,
+  handoffClaimToken: string,
+) {
+  const primary = {
+    ...finding("reflected", "src/a.py"),
+    continuumAssessment: { provider: "continuum", verdict: "EXPLOITABLE" },
+    remediationTests: remediationCriteria,
+  };
+  const secondary = {
+    ...finding("informational", "src/info.py"),
+    severity: { level: "informational" },
+  };
+  await server.call("record_codex_security_scan_draft", {
+    ...workerDraft([primary, secondary]),
+    scanId,
+    handoffClaimToken,
+  });
+}
+
+test("the packaged stdio configuration forwards credentials, runtime paths and scan settings", async () => {
+  const config = (await readJson(pluginRoot, ".mcp.json")).mcpServers[
+    "codex-security"
+  ];
+  assert.equal(config.command, "./scripts/launch_codex_security_mcp");
+  assert.deepEqual(config.args, ["--stdio"]);
+  assert.equal(config.tool_timeout_sec, 349_200);
+  const forwardedEnvironment = new Set(config.env_vars);
+  assert.deepEqual(
+    [
+      "CODEX_HOME",
+      "CODEX_SQLITE_HOME",
+      "CODEX_API_KEY",
+      "CODEX_OSS_BASE_URL",
+      "CODEX_OSS_PORT",
+      "CODEX_SAFETY_IDENTIFIER",
+      "CODEX_BROWSER_USE_NODE_PATH",
+      "CODEX_CLI_PATH",
+      "CODEX_ELECTRON_RESOURCES_PATH",
+      "CODEX_MANAGED_PACKAGE_ROOT",
+      "CODEX_MCP_NODE_PATH",
+      "_CODEX_SECURITY_SDK_NODE_SEARCH_PATH",
+      "OPENAI_API_KEY",
+      "OPENROUTER_API_KEY",
+      "FIREWORKS_API_KEY",
+      "GOOGLE_CLOUD_PROJECT",
+      "GOOGLE_CLOUD_LOCATION",
+      "GOOGLE_APPLICATION_CREDENTIALS",
+      "AWS_BEARER_TOKEN_BEDROCK",
+      "AWS_ACCESS_KEY_ID",
+      "AWS_SECRET_ACCESS_KEY",
+      "AWS_SESSION_TOKEN",
+      "AWS_PROFILE",
+      "AWS_REGION",
+      "AWS_DEFAULT_REGION",
+      "AWS_CONFIG_FILE",
+      "AWS_SHARED_CREDENTIALS_FILE",
+      "AWS_ROLE_ARN",
+      "AWS_ROLE_SESSION_NAME",
+      "AWS_WEB_IDENTITY_TOKEN_FILE",
+      "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+      "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+      "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+      "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+      "PYTHON",
+      "PYTHONUTF8",
+      "CODEX_SECURITY_PYTHON_COMMAND",
+      "CODEX_SECURITY_GIT",
+      "CODEX_SECURITY_KNOWLEDGE_BASE",
+      "CODEX_SECURITY_EXCLUDE_PATHS",
+      "CODEX_SECURITY_CONFIG_PATH",
+      "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
+      "CODEX_SECURITY_SCAN_DIR",
+      "CODEX_SECURITY_PLUGIN_ROOT",
+      "CODEX_SECURITY_REPOSITORY",
+      "CODEX_SECURITY_SCAN_ROOT",
+      "CODEX_SECURITY_STATE_DIR",
+      "CODEX_SECURITY_SURFACE",
+      "HTTP_PROXY",
+      "HTTPS_PROXY",
+      "ALL_PROXY",
+      "NO_PROXY",
+      "SSL_CERT_FILE",
+      "REQUESTS_CA_BUNDLE",
+      "NODE_EXTRA_CA_CERTS",
+      "XDG_CACHE_HOME",
+    ].filter((name) => !forwardedEnvironment.has(name)),
+    [],
+    "The MCP process must forward all required environment variables.",
+  );
+});
+
+test("the stdio catalog grants only the intended model and app capabilities", async (t) => {
+  const { stateDir, connect } = await fixture(t);
+  const { initialized, listTools } = await connect();
+  assert.equal(initialized.serverInfo.name, "codex-security");
+  assert.equal(initialized.serverInfo.title, "Codex Security");
+  assert.equal(
+    initialized.serverInfo.version,
+    (await readJson(mcpAppRoot, "package.json")).version,
+  );
+  assert.deepEqual(
+    initialized.capabilities.resources,
+    existsSync(path.join(pluginRoot, "mcp", "local.html"))
+      ? { listChanged: true }
+      : undefined,
+  );
+  assert.deepEqual(
+    initialized.capabilities.experimental["codex/sandbox-state-meta"],
+    {},
+  );
+  assert.deepEqual(initialized.capabilities.extensions["com.openai"], {});
+  assert.deepEqual(initialized.capabilities.logging, {});
+
+  const toolList = await listTools();
+  function tool(name: string) {
+    const entry = toolList.find(
+      (entry: { name: string }) => entry.name === name,
+    );
+    assert.ok(entry, "Missing MCP tool " + name);
+    return entry;
+  }
+  const fields = (name: string) => tool(name).inputSchema.properties;
+  const description = (name: string) => tool(name).description;
+  const roles = {
+    model: [
+      daybreak,
+      startPromptOnly,
+      startStandard,
+      updateContext,
+      startDeep,
+      cancelScan,
+      updateProgress,
+      completeScan,
+      failScan,
+      setRemediation,
+    ],
+    app: [
+      openWorkspace,
+      getScan,
+      "recover_codex_security_scan_results",
+      listScans,
+      listGlobalFindings,
+      listRepositories,
+      "update_codex_security_scan_context_from_app",
+      "rename_codex_security_scan",
+      submitSetup,
+      "inspect_codex_security_target",
+      startScan,
+      "cancel_codex_security_scan_from_app",
+      claimDelivery,
+      "release_codex_security_scan_handoff_delivery",
+      attachThread,
+      "finalize_codex_security_scan_usage",
+      triage,
+      requestRemediation,
+      "request_codex_security_finding_remediation_action",
+      "claim_codex_security_finding_remediation_resend",
+      "release_codex_security_finding_remediation_claim",
+      "mark_codex_security_finding_remediation_delivered",
+      "export_codex_security_findings",
+      listFindings,
+    ],
+  };
+  for (const [role, names] of Object.entries(roles)) {
+    for (const name of names)
+      assert.deepEqual(tool(name)._meta.ui.visibility, [role], name);
+  }
+  assert.deepEqual(tool("inspect_codex_security_setup")._meta.ui.visibility, [
+    "app",
+    "model",
+  ]);
+  assert.ok(tool(getContext)._meta.ui.visibility.includes("model"));
+  const retiredTools = [
+    "await_codex_security_scan_start",
+    "get_codex_security_setup_preference",
+    "disable_codex_security_setup_ui",
+    "open_codex_security_triage_results",
+    "set_codex_security_capability_preflight",
+  ];
+  for (const tool of toolList) {
+    assert.ok(!retiredTools.includes(tool.name), tool.name);
+    if (tool._meta?.ui?.visibility?.includes("model") !== false) {
+      const name = `mcp__codex_security__${tool.name}`;
+      assert.ok(name.length <= 64, name);
+    }
+    assert.equal(tool._meta?.["openai/outputTemplate"], undefined);
+    assert.equal(tool._meta?.["ui/resourceUri"], undefined);
+    if (tool.name === "open_codex_security_local") {
+      assert.deepEqual(tool._meta.ui, {
+        resourceUri: "ui://codex-security/local.html",
+        visibility: ["app"],
+      });
+    } else {
+      assert.equal(tool._meta?.ui?.resourceUri, undefined);
+    }
+  }
+  await assert.rejects(readFile(path.join(stateDir, "workbench.sqlite3")), {
+    code: "ENOENT",
+  });
+
+  for (const name of [
+    listScans,
+    listGlobalFindings,
+    listRepositories,
+    listFindings,
+  ]) {
+    for (const field of ["query", "limit", "offset"])
+      assert.ok(fields(name)[field], name + "." + field);
+  }
+  for (const name of [listGlobalFindings, listFindings])
+    assert.deepEqual(fields(name).status.enum, ["open", "closed"]);
+  assert.deepEqual(fields(listScans).status.enum, [
+    "running",
+    "complete",
+    "failed",
+    "canceled",
+  ]);
+  assert.deepEqual(fields(listRepositories).status.enum, [
+    "scanned",
+    "not_scanned",
+    "open_findings",
+  ]);
+  assert.deepEqual(fields(listGlobalFindings).severity.enum, [
+    "critical",
+    "high",
+    "medium",
+    "low",
+    "informational",
+  ]);
+  assert.equal(fields(listGlobalFindings).limit.maximum, 20);
+  assert.deepEqual(fields(openWorkspace).mode.enum, [
+    "diff",
+    "standard",
+    "deep",
+  ]);
+  assert.deepEqual(fields(setRemediation).state.enum, [
+    "generated",
+    "applied",
+    "verifying",
+    "verified",
+    "failed",
+  ]);
+  for (const name of [
+    startDeep,
+    getContext,
+    updateContext,
+    updateProgress,
+    completeScan,
+    failScan,
+  ])
+    assert.ok(fields(name).handoffClaimToken, name);
+  for (const name of [
+    startStandard,
+    updateContext,
+    "update_codex_security_scan_context_from_app",
+  ])
+    assert.equal(fields(name).userContext.maxLength, undefined, name);
+  assert.deepEqual(
+    tool("update_codex_security_scan_context_from_app").inputSchema.required,
+    ["scanId", "userContext"],
+  );
+  assert.deepEqual(tool(continuationQuestion.name).inputSchema.required, [
+    "questions",
+  ]);
+  assert.deepEqual(tool(startStandard).inputSchema.required, ["targetPath"]);
+  assert.deepEqual(tool(startScan).inputSchema.required, ["sessionId"]);
+  const recover = "recover_codex_security_scan_results";
+  for (const name of [
+    listScans,
+    listGlobalFindings,
+    listRepositories,
+    daybreak,
+  ])
+    assert.equal(tool(name).annotations.readOnlyHint, true, name);
+  for (const name of [getScan, getContext, listFindings, recover])
+    assert.equal(tool(name).annotations.readOnlyHint, false, name);
+  for (const name of [recover, startDeep, cancelScan])
+    assert.equal(tool(name).annotations.idempotentHint, true, name);
+  for (const name of [openWorkspace, startScan, setRemediation])
+    assert.equal(tool(name).annotations.idempotentHint, false, name);
+  for (const name of [recover, cancelScan, failScan])
+    assert.equal(tool(name).annotations.destructiveHint, true, name);
+  for (const name of [startStandard, startPromptOnly, getContext])
+    assert.equal(
+      tool(name)._meta["openai/requestedEntitlements"],
+      undefined,
+      name,
+    );
+  const trustedAccessTool = tool(daybreak);
+  assert.doesNotMatch(
+    JSON.stringify({
+      name: trustedAccessTool.name,
+      title: trustedAccessTool.title,
+      description: trustedAccessTool.description,
+    }),
+    /\btac(?:[123])?\b/i,
+  );
+  assert.deepEqual(trustedAccessTool.inputSchema.properties, {});
+  assert.deepEqual(trustedAccessTool.inputSchema.required ?? [], []);
+  assert.deepEqual(trustedAccessTool._meta["openai/requestedEntitlements"], [
+    "cyber_trusted_access",
+  ]);
+  assert.equal(trustedAccessTool.annotations.destructiveHint, false);
+  assert.equal(trustedAccessTool.annotations.openWorldHint, false);
+  assert.match(trustedAccessTool.description, /ChatGPT account/);
+  assert.match(
+    trustedAccessTool.description,
+    /Skip it for Amazon Bedrock scans/,
+  );
+
+  assert.match(
+    description(startPromptOnly),
+    /Standard and diff scans save progress checkpoints before their final semantic draft/,
+  );
+  const counters = fields(updateProgress);
+  for (const field of ["phaseItemsCompleted", "reviewItemsCompleted"])
+    assert.match(counters[field].description, /only after/i);
+  for (const field of ["phaseItemsTotal", "reviewItemsTotal"])
+    assert.match(
+      counters[field].description,
+      /before .*newly discovered work/i,
+    );
+  assert.match(counters.deepReviewPass.description, /zero completed/i);
+  assert.match(description(completeScan), /Finalization only/);
+  assert.match(
+    description(completeScan),
+    /does not create missing artifacts or run skipped phases/,
+  );
+  assert.match(
+    description(completeScan),
+    /If it fails, surface the exact error and stop the current response/,
+  );
+  assert.match(description(failScan), /terminal/);
+  assert.match(description(failScan), /unrecoverable/);
+  assert.match(description(failScan), /use cancel_codex_security_scan/i);
+});
+test("Daybreak access is derived only from the current host request", async (t) => {
+  const { connect } = await fixture(t);
+  const { call, reject } = await connect();
+  const getDaybreakAccess = (_meta?: object) => call(daybreak, {}, _meta);
+  const checkedAt = "2026-07-13T12:00:00.000Z";
+  const blue = { level: "tac1", source: "project" };
+  const red = { level: "tac3", source: "current_account" };
+  const grantedTrustedAccess = {
+    schemaVersion: 1,
+    status: "granted",
+    checkedAt,
+    stale: false,
+    grants: [blue, red, { level: "tac1", source: "user" }],
+  };
+  const threadId = "host-thread";
+  const untrustedThread = { "openai/threadId": "spoofed" };
+  const access = (changes: object = {}) =>
+    getDaybreakAccess({
+      threadId,
+      ...untrustedThread,
+      ...entitlements({ ...grantedTrustedAccess, ...changes }),
+    });
+  const granted = await access();
+  assert.deepEqual(granted.structuredContent, {
+    schemaVersion: 1,
+    status: "granted",
+    checkedAt,
+    stale: false,
+    programs: ["Daybreak Blue", "Daybreak Red"],
+  });
+  assert.equal(granted._meta, undefined);
+  assert.doesNotMatch(JSON.stringify(granted), /\btac(?:[123])?\b/i);
+  assert.match(granted.content[0].text, /Daybreak Blue/);
+  assert.match(granted.content[0].text, /Daybreak Red/);
+
+  // The same host thread cannot replay a prior grant. A model-supplied
+  // thread ID or entitlement in the tool arguments is not authority.
+  for (const metadata of [
+    { threadId },
+    { threadId: "another-thread" },
+    { ...untrustedThread, ...entitlements(grantedTrustedAccess) },
+  ]) {
+    const reply = await getDaybreakAccess(metadata);
+    const { checkedAt, ...fields } = reply.structuredContent;
+    assert.deepEqual(fields, {
+      schemaVersion: 1,
+      status: "unknown",
+      stale: false,
+      programs: [],
+    });
+    assert.ok(Number.isFinite(Date.parse(checkedAt)));
+    assert.equal(reply._meta, undefined);
+    assert.doesNotMatch(reply.content[0].text, /may not be displayable/);
+  }
+  await reject(
+    daybreak,
+    entitlements(grantedTrustedAccess),
+    /Input validation error/,
+    { threadId },
+  );
+
+  const government = await access({
+    grants: [
+      { level: "government", source: "current_account" },
+      { level: "tac2", source: "user" },
+    ],
+    checkedAt: undefined,
+  });
+  assert.deepEqual(government.structuredContent.programs, [
+    "Daybreak Red",
+    "Daybreak Blue",
+  ]);
+  assert.ok(
+    Number.isFinite(Date.parse(government.structuredContent.checkedAt)),
+  );
+
+  for (const grants of [
+    [],
+    [blue, { level: "tac2", source: "project" }],
+    [blue, { level: "tac2", source: "current_account" }],
+    [blue, { level: "tac3", source: "user" }],
+    [blue, { level: "government", source: "project" }],
+  ]) {
+    const { structuredContent } = await access({ grants });
+    assert.equal(structuredContent.status, "unknown");
+    assert.deepEqual(structuredContent.programs, []);
+  }
+
+  const stale = await access({ stale: true });
+  assert.deepEqual(stale.structuredContent, {
+    schemaVersion: 1,
+    status: "unknown",
+    checkedAt,
+    stale: true,
+    programs: [],
+  });
+  assert.doesNotMatch(stale.content[0].text, /may not be displayable/);
+
+  const enrollmentUrl = "https://chatgpt.com/cyber";
+  const denied = await access({
+    status: "not_granted",
+    grants: [],
+    enrollmentUrl,
+  });
+  assert.deepEqual(denied.structuredContent, {
+    schemaVersion: 1,
+    status: "not_granted",
+    checkedAt,
+    stale: false,
+    enrollmentUrl,
+    programs: [],
+  });
+  assert.equal(denied._meta, undefined);
+  assert.doesNotMatch(JSON.stringify(denied), /\btac(?:[123])?\b/i);
+  assert.match(denied.content[0].text, /may not be displayable/);
+  assert.match(
+    denied.content[0].text,
+    /does not determine Amazon Bedrock model access/,
+  );
+  const replay = await getDaybreakAccess({ threadId });
+  assert.equal(replay.structuredContent.status, "unknown");
+});
+test("form elicitation returns the caller's answers and logs failures without the question", async (t) => {
+  const { connect } = await fixture(t);
+  const server = await connect({ capabilities: { elicitation: { form: {} } } });
+  const seen = new Set();
+  async function ask(questions = [choice]) {
+    const id = server.begin({
+      name: continuationQuestion.name,
+      arguments: { questions },
+    });
+    const prompt = await server.waitForMessage(
+      (message) =>
+        message.method === "elicitation/create" && !seen.has(message.id),
+      "new elicitation request",
+    );
+    seen.add(prompt.id);
+    return {
+      prompt,
+      async result() {
+        const answer = await server.waitForResponse(id);
+        assertNoError(answer);
+        return answer.result.structuredContent;
+      },
+    };
+  }
+  const first = { ...choice, question: "Another scan is running. Continue?" };
+  const second = {
+    header: "Setup",
+    id: "preflight",
+    question: "Fix setup?",
+    options: [
+      { label: "Fix (Recommended)", description: "Apply changes." },
+      { label: "Pause", description: "Keep for later." },
+      { label: "Stop", description: "End review." },
+    ],
+  };
+  const { prompt, result } = await ask([first, second]);
+  assert.equal(prompt.params.mode, "form");
+  assert.equal(
+    prompt.params.message,
+    [
+      "Continue?",
+      "Another scan is running. Continue?",
+      "- Continue: Resume scan.",
+      "- Cancel: Stop scan.",
+      "",
+      "Setup",
+      "Fix setup?",
+      "- Fix (Recommended): Apply changes.",
+      "- Pause: Keep for later.",
+      "- Stop: End review.",
+    ].join("\n"),
+  );
+  const { properties, required } = prompt.params.requestedSchema;
+  assert.deepEqual(required, ["continue_scan", "preflight"]);
+  for (const { id, question, header, options } of [first, second]) {
+    assert.equal(properties[id].title, header);
+    assert.equal(properties[id].description, question);
+    assert.deepEqual(
+      properties[id].oneOf,
+      options.map(({ label }) => ({ const: label, title: label })),
+    );
+  }
+
+  const answers = { continue_scan: "Continue", preflight: "Pause" };
+  server.sendResponse(prompt.id, {
+    action: "accept",
+    content: { ...answers, extra: "Ignored" },
+  });
+  assert.deepEqual(await result(), { status: "accepted", answers });
+  await server.reject(
+    continuationQuestion.name,
+    {
+      questions: [
+        { ...choice, options: [choice.options[0], choice.options[0]] },
+      ],
+    },
+    /label/i,
+  );
+  for (const [reply, status] of [
+    [{ action: "decline" }, "declined"],
+    [{ action: "cancel" }, "cancelled"],
+    [{ action: "accept" }, "unavailable"],
+    [{ action: "accept", content: {} }, "unavailable"],
+    [
+      { action: "accept", content: { continue_scan: "Unknown option" } },
+      "unavailable",
+    ],
+  ]) {
+    const { prompt, result } = await ask();
+    server.sendResponse(prompt.id, reply);
+    assert.deepEqual(await result(), { status });
+  }
+  const failed = await ask();
+  assert.ok(failed.prompt.params.message.startsWith(choice.question));
+  server.sendError(failed.prompt.id, -32603, "Fixture elicitation failure");
+  assert.deepEqual(await failed.result(), { status: "unavailable" });
+  const { params: log } = await server.waitForMessage(
+    (m) =>
+      m.method === "notifications/message" &&
+      m.params.data.error?.message?.includes("Fixture elicitation failure"),
+  );
+  assert.equal(log.data.event, "elicitation_failed");
+  assert.equal(log.level, "warning");
+  assert.equal(log.logger, "codex-security.user-input");
+  assert.match(log.data.error.message, /Fixture elicitation failure/);
+  assert.equal(log.data.error.stack, undefined);
+  assert.ok(!JSON.stringify(log.data).includes(choice.question));
+});
+test("the packaged launcher starts without a system runtime and finds Python installed later", async (t) => {
+  const { root: emptyPath, connect } = await fixture(t);
   const launcherPath = path.join(
     pluginRoot,
     "scripts",
     "launch_codex_security_mcp",
   );
-  const windows = process.platform === "win32";
   if (!windows) {
     const bundledNodePath = path.join(
       emptyPath,
@@ -294,11 +797,11 @@ async function assertBundledNodeLauncher() {
     await mkdir(path.dirname(bundledNodePath), { recursive: true });
     await writeFile(
       bundledNodePath,
-      `#!/bin/sh\nprintf bundled > ${JSON.stringify(path.join(emptyPath, "bundled-node-used"))}\nexec ${JSON.stringify(process.execPath)} "$@"\n`,
+      '#!/bin/sh\nprintf bundled > "$XDG_CACHE_HOME/bundled-node-used"\nexec "$CODEX_SECURITY_TEST_NODE" "$@"\n',
       { mode: 0o755 },
     );
   }
-  const bundledNodeServer = startTestServer({
+  const server = await connect({
     args: windows
       ? ["/d", "/s", "/c", "call", `${launcherPath}.cmd`, "--stdio"]
       : ["--stdio"],
@@ -316,2675 +819,1115 @@ async function assertBundledNodeLauncher() {
       CODEX_CLI_PATH: undefined,
       CODEX_ELECTRON_RESOURCES_PATH: undefined,
       CODEX_MCP_NODE_PATH: windows ? process.execPath : undefined,
-      CODEX_SECURITY_STATE_DIR: stateDir,
+      CODEX_SECURITY_TEST_NODE: process.execPath,
+      PYTHON: undefined,
+      CODEX_SECURITY_PYTHON_COMMAND: undefined,
       PATH: emptyPath,
       XDG_CACHE_HOME: emptyPath,
     },
   });
-  try {
-    assertNoError(
-      await bundledNodeServer.requestAndWait(1, "initialize", {
-        protocolVersion: "2025-11-25",
-        capabilities: {},
-        clientInfo: {
-          name: "codex-security-bundled-node-smoke",
-          version: "0.1.0",
-        },
-      }),
-    );
-    assertNoError(await bundledNodeServer.requestAndWait(2, "tools/list"));
-    if (!windows) {
-      assert.equal(
-        await readFile(path.join(emptyPath, "bundled-node-used"), "utf8"),
-        "bundled",
-      );
-    }
-  } finally {
-    bundledNodeServer.stop();
-    await rm(emptyPath, { recursive: true, force: true });
-  }
-}
-
-async function assertMissingPythonError() {
-  const missingPythonServer = startTestServer({
-    cwd: pluginRoot,
-    env: {
-      CODEX_SECURITY_STATE_DIR: stateDir,
-      PYTHON: path.join(
-        tmpdir(),
-        `codex-security-missing-python-${randomUUID()}`,
-      ),
-    },
-  });
-  try {
-    assertNoError(
-      await missingPythonServer.requestAndWait(1, "initialize", {
-        protocolVersion: "2025-11-25",
-        capabilities: {},
-        clientInfo: {
-          name: "codex-security-missing-python-smoke",
-          version: "0.1.0",
-        },
-      }),
-    );
-    const response = await missingPythonServer.requestAndWait(2, "tools/call", {
-      name: "inspect_codex_security_target",
-      arguments: { targetPath: target },
-    });
-    assert.equal(response.result.isError, true);
-    const errorText = response.result.content
-      .map((item: { text: string }) => item.text)
-      .join(" ");
-    assert.match(errorText, /could not start its Python 3 helper/);
-    assert.match(errorText, /bundled Python runtime/);
-    assert.match(errorText, /set the PYTHON environment variable/);
-    assert.doesNotMatch(
-      errorText,
-      /ENOENT|spawn .*codex-security-missing-python/,
-    );
-  } finally {
-    await missingPythonServer.stop();
-  }
-}
-
-async function assertWorkbenchStdinFailureDoesNotCrashServer() {
-  if (process.platform === "win32") return;
-  const helperRoot = await temporaryDirectory(
-    "codex-security-early-exit-helper-",
+  const input = await server.read(
+    continuationQuestion.name,
+    continuationQuestion.arguments,
   );
-  const helper = path.join(helperRoot, "python");
-  await writeFile(helper, "#!/bin/sh\nexit 2\n");
-  await chmod(helper, 0o755);
-  const server = startTestServer({
-    cwd: pluginRoot,
-    env: { CODEX_SECURITY_STATE_DIR: stateDir, PYTHON: helper },
-  });
-  try {
-    assertNoError(
-      await server.requestAndWait(1, "initialize", {
-        protocolVersion: "2025-11-25",
-        capabilities: {},
-        clientInfo: {
-          name: "codex-security-early-exit-smoke",
-          version: "0.1.0",
-        },
-      }),
-    );
-    const response = await server.requestAndWait(2, "tools/call", {
-      name: "update_codex_security_scan_context",
-      arguments: {
-        scanId: randomUUID(),
-        userContext: "x".repeat(2 * 1024 * 1024),
-      },
-      _meta: { "openai/threadId": "fixture-thread" },
-    });
-    assert.equal(response.result.isError, true);
-    assertNoError(await server.requestAndWait(3, "tools/list"));
-  } finally {
-    server.stop();
-    await rm(helperRoot, { recursive: true, force: true });
-  }
-}
-
-async function assertUnavailableUserInputFallback() {
-  const noElicitationServer = startTestServer({
-    cwd: pluginRoot,
-    env: { CODEX_SECURITY_STATE_DIR: stateDir },
-  });
-  try {
-    assertNoError(
-      await noElicitationServer.requestAndWait(1, "initialize", {
-        protocolVersion: "2025-11-25",
-        capabilities: {},
-        clientInfo: {
-          name: "codex-security-no-elicitation-smoke",
-          version: "0.1.0",
-        },
-      }),
-    );
-    const response = await noElicitationServer.requestAndWait(2, "tools/call", {
-      name: "request_codex_security_user_input",
-      arguments: {
-        questions: [
-          {
-            header: "Continue?",
-            id: "continue_scan",
-            question: "Should Codex Security continue?",
-            options: continuationOptions,
-          },
-        ],
-      },
-    });
-    assertNoError(response);
-    assert.deepEqual(response.result.structuredContent, {
-      status: "unavailable",
-    });
-  } finally {
-    await noElicitationServer.stop();
-  }
-}
-
-async function assertWorkspaceWorksWithoutUiCapability() {
-  const nonUiStateDir = path.join(tmpdir(), randomUUID());
-  const nonUiServer = startTestServer({
-    cwd: pluginRoot,
-    env: { CODEX_SECURITY_STATE_DIR: nonUiStateDir },
-  });
-  try {
-    assertNoError(
-      await nonUiServer.requestAndWait(1, "initialize", {
-        protocolVersion: "2025-11-25",
-        capabilities: {},
-        clientInfo: { name: "codex-security-non-ui-smoke", version: "0.1.0" },
-      }),
-    );
-    const response = await nonUiServer.requestAndWait(2, "tools/call", {
-      name: "open_codex_security_workspace",
-      arguments: { targetPath: target, mode: "standard", scope: "." },
-      _meta: { "openai/threadId": "fixture-non-ui-thread" },
-    });
-    assertNoError(response);
-    const workspace = response.result.structuredContent.workspace;
-    assert.match(workspace.id, /^[0-9a-f-]{36}$/);
-    assert.equal(workspace.targetPath, await realpath(target));
-    assert.equal(workspace.mode, "standard");
-    assert.equal(workspace.scope, ".");
-    assert.equal(workspace.setup.submitted, false);
-    assert.ok(
-      (await readFile(path.join(nonUiStateDir, "workbench.sqlite3"))).length >
-        0,
-    );
-  } finally {
-    await nonUiServer.stop();
-    await rm(nonUiStateDir, { recursive: true, force: true });
-  }
-}
-
-async function assertHeadlessStandardScanWorksWithoutUiCapability() {
-  const headlessStateDir = path.join(tmpdir(), randomUUID());
-  const headlessScanRoot = path.join(tmpdir(), randomUUID());
-  const headlessServer = startTestServer({
-    cwd: pluginRoot,
-    env: {
-      CODEX_SECURITY_SCAN_ROOT: headlessScanRoot,
-      CODEX_SECURITY_STATE_DIR: headlessStateDir,
-    },
-  });
-  const ownerThread = "fixture-headless-standard-thread";
-  const headlessContext =
-    `Review https://example.test/internal. ${"Assess the HTTP boundary. ".repeat(44_000)}`.trim();
-  assert.ok(headlessContext.length > 1_000_000);
-  try {
-    assertNoError(
-      await headlessServer.requestAndWait(1, "initialize", {
-        protocolVersion: "2025-11-25",
-        capabilities: {},
-        clientInfo: { name: "codex-security-headless-smoke", version: "0.1.0" },
-      }),
-    );
-    const withoutOwner = await headlessServer.requestAndWait(2, "tools/call", {
-      name: "start_codex_security_standard_scan",
-      arguments: { targetPath: target },
-    });
-    assert.equal(withoutOwner.result.isError, true);
-    assert.match(
-      withoutOwner.result.content[0].text,
-      /owning Codex thread context/,
-    );
-
-    const started = await headlessServer.requestAndWait(3, "tools/call", {
-      name: "start_codex_security_standard_scan",
-      arguments: {
-        targetPath: target,
-        userContext: headlessContext,
-      },
-      _meta: {
-        "openai/threadId": ownerThread,
-        "x-codex-turn-metadata": {
-          model: "gpt-5.6-sol",
-          reasoning_effort: "high",
-        },
-      },
-    });
-    assertNoError(started);
-    assert.equal(started.result._meta, undefined);
-    const result = started.result.structuredContent;
-    assert.equal(result.startDisposition, "created");
-    assert.match(result.scanId, /^[0-9a-f-]{36}$/);
-    assert.match(result.handoffClaimToken, /^[0-9a-f-]{36}$/);
-    assert.equal(result.scan.scanId, result.scanId);
-    assert.equal(result.scan.scanDir, result.scanDir);
-    assert.equal(result.scan.handoffClaimToken, undefined);
-    assert.equal(result.workspace.results.handoffClaimToken, undefined);
-    assert.equal(result.scan.continuationThreadId, ownerThread);
-    assert.equal(result.scan.progress.phase, "preflight");
-    assert.equal(result.scan.progress.status, "running");
-    assert.equal(result.scan.model, "gpt-5.6-sol");
-    assert.equal(result.scan.reasoningEffort, "high");
-    assert.equal(result.scan.userContext, headlessContext);
-    assert.equal(result.workspace.userContext, headlessContext);
-
-    const joined = await headlessServer.requestAndWait(4, "tools/call", {
-      name: "start_codex_security_standard_scan",
-      arguments: {
-        targetPath: target,
-        userContext: headlessContext,
-      },
-      _meta: { "openai/threadId": ownerThread },
-    });
-    assertNoError(joined);
-    assert.equal(joined.result.structuredContent.startDisposition, "joined");
-    assert.equal(joined.result.structuredContent.scanId, result.scanId);
-    assert.equal(
-      joined.result.structuredContent.handoffClaimToken,
-      result.handoffClaimToken,
-    );
-
-    const wrongThread = await headlessServer.requestAndWait(6, "tools/call", {
-      name: "list_codex_security_review_items",
-      arguments: { scanId: result.scanId },
-      _meta: { "openai/threadId": "fixture-headless-other-thread" },
-    });
-    assert.equal(wrongThread.result.isError, true);
-    assert.match(
-      wrongThread.result.content[0].text,
-      /current continuation claim/,
-    );
-
-    const standardInventory = await headlessServer.requestAndWait(
-      7,
-      "tools/call",
-      {
-        name: "list_codex_security_review_items",
-        arguments: {
-          scanId: result.scanId,
-          handoffClaimToken: result.handoffClaimToken,
-        },
-        _meta: { "openai/threadId": "fixture-headless-delegated-thread" },
-      },
-    );
-    assert.equal(standardInventory.result.isError, true);
-    assert.match(
-      standardInventory.result.content[0].text,
-      /only available for Deep or diff scans/,
-    );
-
-    const progressed = await headlessServer.requestAndWait(8, "tools/call", {
-      name: "update_codex_security_scan_progress",
-      arguments: {
-        scanId: result.scanId,
-        handoffClaimToken: result.handoffClaimToken,
-        preflightChecks: [],
-      },
-      _meta: { "openai/threadId": ownerThread },
-    });
-    assertNoError(progressed);
-
-    const advanced = await headlessServer.requestAndWait(81, "tools/call", {
-      name: "update_codex_security_scan_progress",
-      arguments: {
-        scanId: result.scanId,
-        handoffClaimToken: result.handoffClaimToken,
-        phase: "threat_model",
-      },
-      _meta: { "openai/threadId": ownerThread },
-    });
-    assertNoError(advanced);
-    const rejoinedAfterPreflight = await headlessServer.requestAndWait(
-      82,
-      "tools/call",
-      {
-        name: "start_codex_security_standard_scan",
-        arguments: {
-          targetPath: target,
-          userContext: headlessContext,
-        },
-        _meta: { "openai/threadId": ownerThread },
-      },
-    );
-    assertNoError(rejoinedAfterPreflight);
-    assert.equal(
-      rejoinedAfterPreflight.result.structuredContent.startDisposition,
-      "joined",
-    );
-    assert.equal(
-      rejoinedAfterPreflight.result.structuredContent.scan.progress.phase,
-      "threat_model",
-    );
-
-    await writeCompletedContract(
-      result.scanDir,
-      result.scanId,
-      result.scan.contract.target.requiredSnapshotDigest,
-    );
-    const completed = await headlessServer.requestAndWait(9, "tools/call", {
-      name: "complete_codex_security_scan",
-      arguments: {
-        scanId: result.scanId,
-        handoffClaimToken: result.handoffClaimToken,
-      },
-      _meta: { "openai/threadId": ownerThread },
-    });
-    assertNoError(completed);
-    assert.equal(
-      completed.result.structuredContent.scan.progress.status,
-      "complete",
-    );
-  } finally {
-    await headlessServer.stop();
-    await rm(headlessStateDir, { recursive: true, force: true });
-    await rm(headlessScanRoot, { recursive: true, force: true });
-  }
-}
-
-async function assertDeepScanPersistsRetryableWorkerStartupError() {
-  const fixtureRoot = await temporaryDirectory(
-    "codex-security-deep-inventory-",
+  assert.deepEqual(input, { status: "unavailable" });
+  if (windows) return;
+  assert.equal(
+    await readFile(path.join(emptyPath, "bundled-node-used"), "utf8"),
+    "bundled",
   );
-  const fixtureTarget = path.join(fixtureRoot, "repository");
-  const fixtureState = path.join(fixtureRoot, "state");
-  const fixtureScanRoot = path.join(fixtureRoot, "scans");
-  await mkdir(path.join(fixtureTarget, "app"), { recursive: true });
-  await writeFile(path.join(fixtureTarget, "app", "routes.py"), "route = 1\n");
-
-  const fixtureEnvironment = {
-    CODEX_CLI_PATH: path.join(fixtureRoot, "missing-deep-scan-codex"),
-    CODEX_SECURITY_SCAN_ROOT: fixtureScanRoot,
-    CODEX_SECURITY_STATE_DIR: fixtureState,
-  };
-  const deepServer = startTestServer({
-    cwd: pluginRoot,
-    env: fixtureEnvironment,
-  });
-  try {
-    assertNoError(
-      await deepServer.requestAndWait(1, "initialize", {
-        protocolVersion: "2025-11-25",
-        capabilities: {},
-        clientInfo: {
-          name: "codex-security-deep-inventory-smoke",
-          version: "0.1.0",
-        },
-      }),
-    );
-
-    deepServer.sendRequest(2, "tools/call", {
-      name: "start_codex_security_deep_scan",
-      arguments: { targetPath: fixtureTarget },
-      _meta: {
-        "openai/threadId": "fixture-deep-inventory-thread",
-        "codex/sandbox-state-meta": parentSandboxState,
-      },
-    });
-    let scan;
-    let startupErrorWorker;
-    const pollingStarted = Date.now();
-    for (
-      let requestId = 100;
-      Date.now() - pollingStarted < 30_000;
-      requestId++
-    ) {
-      const listed = await deepServer.requestAndWait(requestId, "tools/call", {
-        name: "list_codex_security_scans",
-        arguments: {},
-      });
-      assertNoError(listed);
-      [scan] = listed.result.structuredContent.scans;
-      if (scan) {
-        assert.equal(listed.result.structuredContent.scans.length, 1);
-        assert.equal(scan.progress.status, "running");
-        const { deepScan } = JSON.parse(
-          execFileSync(
-            process.env.PYTHON?.trim() || "python3",
-            [
-              path.join(pluginRoot, "scripts", "workbench_db.py"),
-              "get-deep-scan",
-              "--scan-id",
-              scan.scanId,
-              "--thread-id",
-              "fixture-deep-inventory-thread",
-            ],
-            {
-              env: { ...process.env, ...fixtureEnvironment },
-              encoding: "utf8",
-            },
-          ),
-        );
-        assert.equal(deepScan.status, "running");
-        startupErrorWorker = deepScan.workers.find(
-          (worker: { status: string; error?: string }) =>
-            worker.error?.includes("missing-deep-scan-codex"),
-        );
-        if (startupErrorWorker) break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    assert.ok(
-      startupErrorWorker,
-      "Expected a persisted retryable startup error",
-    );
-    assert.equal(startupErrorWorker.status, "running");
-
-    const canceled = await deepServer.requestAndWait(3, "tools/call", {
-      name: "cancel_codex_security_scan",
-      arguments: { scanId: scan.scanId },
-      _meta: { "openai/threadId": "fixture-deep-inventory-thread" },
-    });
-    assertNoError(canceled);
-    await deepServer.waitForMessage(
-      (message) => message.id === 2,
-      "Deep Scan start response after cancellation",
-    );
-    await assert.rejects(
-      readFile(
-        path.join(
-          scan.scanDir,
-          "artifacts",
-          "02_discovery",
-          "in_scope_files.txt",
-        ),
-      ),
-      { code: "ENOENT" },
-    );
-
-    const publicationFailure =
-      "Saved result publication failed: fixture retained result publication failure";
-    execFileSync(process.env.PYTHON?.trim() || "python3", [
-      "-c",
-      `import sqlite3, sys
-with sqlite3.connect(sys.argv[1]) as connection:
-    updated = connection.execute("UPDATE deep_scan_runs SET status = 'canceled', phase = 'terminal', cancel_requested = 1, error_message = ? WHERE scan_id = ?", (sys.argv[2], sys.argv[3]))
-    assert updated.rowcount == 1`,
-      path.join(fixtureState, "workbench.sqlite3"),
-      publicationFailure,
-      scan.scanId,
-    ]);
-    const canceledWithPublicationFailure = await deepServer.requestAndWait(
-      4,
-      "tools/call",
-      {
-        name: "start_codex_security_deep_scan",
-        arguments: { scanId: scan.scanId },
-        _meta: {
-          "openai/threadId": "fixture-deep-inventory-thread",
-          "codex/sandbox-state-meta": parentSandboxState,
-        },
-      },
-    );
-    const publicationFailureText = canceledWithPublicationFailure.result.content
-      .map((item: { text: string }) => item.text)
-      .join(" ");
-    assert.equal(canceledWithPublicationFailure.result.isError, true);
-    assert.equal(
-      canceledWithPublicationFailure.result.structuredContent,
-      undefined,
-    );
-    assert.match(
-      publicationFailureText,
-      /fixture retained result publication failure/,
-    );
-  } finally {
-    await deepServer.stop();
-    await rm(fixtureRoot, { recursive: true, force: true });
-  }
-}
-
-async function assertUserInputFailureLogging() {
-  const failingElicitationServer = startTestServer({
-    cwd: pluginRoot,
-    env: { CODEX_SECURITY_STATE_DIR: stateDir },
-  });
-  try {
-    assertNoError(
-      await failingElicitationServer.requestAndWait(1, "initialize", {
-        protocolVersion: "2025-11-25",
-        capabilities: { elicitation: { form: {} } },
-        clientInfo: {
-          name: "codex-security-failing-elicitation-smoke",
-          version: "0.1.0",
-        },
-      }),
-    );
-    failingElicitationServer.sendRequest(2, "tools/call", {
-      name: "request_codex_security_user_input",
-      arguments: {
-        questions: [
-          {
-            header: "Continue?",
-            id: "continue_scan",
-            question: "Should Codex Security continue?",
-            options: continuationOptions,
-          },
-        ],
-      },
-    });
-    const elicitationRequest = await failingElicitationServer.waitForMessage(
-      (message) => message.method === "elicitation/create",
-      "failing Codex Security elicitation request",
-    );
-    failingElicitationServer.sendError(
-      elicitationRequest.id,
-      -32603,
-      "Fixture elicitation failure",
-    );
-    const logMessage = await failingElicitationServer.waitForMessage(
-      (message) => message.method === "notifications/message",
-      "Codex Security elicitation failure log",
-    );
-    assert.equal(logMessage.params.level, "warning");
-    assert.equal(logMessage.params.logger, "codex-security.user-input");
-    assert.equal(logMessage.params.data.event, "elicitation_failed");
-    assert.match(
-      logMessage.params.data.error.message,
-      /Fixture elicitation failure/,
-    );
-    assert.equal(logMessage.params.data.error.stack, undefined);
-    assert.doesNotMatch(
-      JSON.stringify(logMessage.params.data),
-      /Should Codex Security continue/,
-    );
-
-    const response = await failingElicitationServer.waitForMessage(
-      (message) => message.id === 2,
-      "Codex Security unavailable response after elicitation failure",
-    );
-    assertNoError(response);
-    assert.deepEqual(response.result.structuredContent, {
-      status: "unavailable",
-    });
-  } finally {
-    await failingElicitationServer.stop();
-  }
-}
-
-async function assertBundledPythonRuntime() {
-  if (process.platform === "win32") return;
-
-  const runtimeHome = await temporaryDirectory("codex-security-runtime-home-");
   const bundledPythonPath = path.join(
-    runtimeHome,
-    ".cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3",
+    emptyPath,
+    "codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3",
   );
-  const launchMarkerPath = path.join(runtimeHome, "bundled-python-launched");
-  const systemPythonPath = execFileSync(
-    process.env.PYTHON?.trim() || "python3",
-    ["-c", "import sys; print(sys.executable)"],
-    { encoding: "utf8" },
-  ).trim();
+  await mkdir(path.dirname(bundledPythonPath), { recursive: true });
+  await writeFile(
+    bundledPythonPath,
+    "#!/bin/sh\necho late-managed-python >&2\nexit 1\n",
+    { mode: 0o755 },
+  );
+  await server.reject(
+    "inspect_codex_security_target",
+    { targetPath: emptyPath },
+    /late-managed-python/,
+  );
+});
 
-  const bundledPythonServer = startTestServer({
-    cwd: pluginRoot,
-    env: {
-      CODEX_SECURITY_BUNDLED_PYTHON_MARKER: launchMarkerPath,
-      CODEX_SECURITY_STATE_DIR: stateDir,
-      CODEX_SECURITY_TEST_SYSTEM_PYTHON: systemPythonPath,
-      HOME: runtimeHome,
-      PYTHON: undefined,
-    },
+test("Python spawn errors distinguish missing and inaccessible executables and a broken stdin pipe is recoverable", async (t) => {
+  const { root, connect } = await fixture(t);
+  const python = path.join(root, "python");
+  const server = await connect({
+    env: { PYTHON: python, CODEX_SECURITY_PYTHON_COMMAND: undefined },
   });
-  try {
-    assertNoError(
-      await bundledPythonServer.requestAndWait(1, "initialize", {
-        protocolVersion: "2025-11-25",
-        capabilities: {},
-        clientInfo: {
-          name: "codex-security-bundled-python-smoke",
-          version: "0.1.0",
-        },
-      }),
+  const inspect = async (pattern: RegExp) => {
+    const result = await server.reject(
+      "inspect_codex_security_target",
+      { targetPath: root },
+      pattern,
     );
-    // Codex can install the primary runtime after the MCP server has started.
-    // Creating this wrapper after initialization verifies call-time discovery.
-    await mkdir(path.dirname(bundledPythonPath), { recursive: true });
-    await writeFile(
-      bundledPythonPath,
-      `#!/bin/sh
-printf bundled > "$CODEX_SECURITY_BUNDLED_PYTHON_MARKER"
-exec "$CODEX_SECURITY_TEST_SYSTEM_PYTHON" "$@"
-`,
-      { mode: 0o755 },
-    );
-    assertNoError(
-      await bundledPythonServer.requestAndWait(2, "tools/call", {
-        name: "inspect_codex_security_target",
-        arguments: { targetPath: target },
-      }),
-    );
-    assert.equal(await readFile(launchMarkerPath, "utf8"), "bundled");
-  } finally {
-    await bundledPythonServer.stop();
-    await rm(runtimeHome, { recursive: true, force: true });
-  }
-}
-
-async function writeCompletedContract(
-  scanDir: string,
-  scanId: string,
-  snapshotDigest: string,
-) {
-  const targetId = `target_sha256_${hash("sha256", `local-workspace\0${await realpath(target)}`)}`;
-  await writeJson(path.join(scanDir, "findings.json"), {
-    documentType: "codex-security.findings",
-    schemaVersion: "1.0",
-    scanId,
-    findings: [
-      {
-        ruleId: "path-traversal.archive-extraction",
-        identity: { anchor: "archive-entry-write-without-containment" },
-        title: "Fixture finding",
-        summary: "An attacker-controlled path reaches a filesystem write.",
-        severity: { level: "high" },
-        confidence: { level: "high", rationale: "Direct source trace." },
-        taxonomy: { category: "path-traversal", cwe: ["CWE-22"] },
-        locations: [{ path: "src/a.py", startLine: 1 }],
-        remediation: "Reject archive entries that escape the extraction root.",
-        provenance: { source: "local_plugin" },
-      },
-      {
-        ruleId: "fixture.informational",
-        identity: { anchor: "informational-observation" },
-        title: "Fixture informational observation",
-        summary: "A low-risk implementation detail is worth recording.",
-        severity: { level: "informational" },
-        confidence: { level: "high", rationale: "Direct source inspection." },
-        taxonomy: { category: "hardening", cwe: [] },
-        locations: [{ path: "src/info.py", startLine: 2 }],
-        remediation: "Consider hardening this implementation detail.",
-        provenance: { source: "local_plugin" },
-      },
-    ],
-  });
-  await writeJson(path.join(scanDir, "coverage.json"), {
-    documentType: "codex-security.coverage",
-    schemaVersion: "1.0",
-    scanId,
-    mode: "repository",
-    completeness: "complete",
-    inventoryStrategy: "repository",
-    includePaths: ["."],
-    excludePaths: [],
-    surfaces: [
-      {
-        id: "surface_fixture",
-        label: "Fixture surface",
-        disposition: "reported",
-        receiptRefs: [],
-      },
-    ],
-    explicitExclusions: [],
-    deferred: [],
-  });
-  await writeJson(path.join(scanDir, "scan-manifest.json"), {
-    documentType: "codex-security.scan-manifest",
-    schemaVersion: "1.0",
-    scan: {
-      id: scanId,
-      producer: { name: "codex-security-plugin", version: PLUGIN_VERSION },
-      status: "completed",
-      startedAt: "2026-06-02T18:00:00Z",
-      completedAt: "2026-06-02T18:09:00Z",
-      target: {
-        kind: "directory_snapshot",
-        targetId,
-        displayName: path.basename(target),
-        snapshotDigest,
-      },
-      scope: { includePaths: ["."], excludePaths: [] },
-      coverageRef: "coverage.json",
-      findingsRef: "findings.json",
-    },
-  });
-}
-
-try {
-  const initialized = await requestAndWait(1, "initialize", {
-    protocolVersion: "2025-11-25",
-    capabilities: {
-      elicitation: { form: {} },
-    },
-    clientInfo: { name: "codex-security-smoke", version: "0.1.0" },
-  });
-  assertNoError(initialized);
-  assert.deepEqual(
-    initialized.result.capabilities.resources,
-    existsSync(path.join(pluginRoot, "mcp", "local.html"))
-      ? { listChanged: true }
-      : undefined,
-  );
-  assert.deepEqual(
-    initialized.result.capabilities.experimental["codex/sandbox-state-meta"],
-    {},
-  );
-  assert.deepEqual(
-    initialized.result.capabilities.extensions["com.openai"],
-    {},
-  );
-  assert.deepEqual(initialized.result.capabilities.logging, {});
-
-  const trustedAccessToolList = await requestAndWait(9600, "tools/list");
-  assertNoError(trustedAccessToolList);
-  const trustedAccessTool = trustedAccessToolList.result.tools.find(
-    (tool: { name: string }) =>
-      tool.name === "get_codex_security_daybreak_access",
-  );
-  assert.ok(
-    trustedAccessTool,
-    "Expected the plugin-owned Daybreak access tool.",
-  );
-  assert.doesNotMatch(
-    JSON.stringify({
-      name: trustedAccessTool.name,
-      title: trustedAccessTool.title,
-      description: trustedAccessTool.description,
-    }),
-    /\btac(?:[123])?\b/i,
-  );
-  assert.deepEqual(trustedAccessTool.inputSchema.properties, {});
-  assert.deepEqual(trustedAccessTool.inputSchema.required ?? [], []);
-  assert.deepEqual(trustedAccessTool._meta.ui.visibility, ["model"]);
-  assert.deepEqual(trustedAccessTool._meta["openai/requestedEntitlements"], [
-    "cyber_trusted_access",
-  ]);
-  assert.equal(trustedAccessTool.annotations.readOnlyHint, true);
-  assert.equal(trustedAccessTool.annotations.destructiveHint, false);
-  assert.equal(trustedAccessTool.annotations.openWorldHint, false);
-  assert.match(trustedAccessTool.description, /ChatGPT account/);
-  assert.match(
-    trustedAccessTool.description,
-    /Skip it for Amazon Bedrock scans/,
-  );
-
-  const unknownTrustedAccess = await requestAndWait(9601, "tools/call", {
-    name: "get_codex_security_daybreak_access",
-    arguments: {},
-  });
-  assertNoError(unknownTrustedAccess);
-  assert.equal(unknownTrustedAccess.result._meta, undefined);
-  assert.deepEqual(
-    {
-      ...unknownTrustedAccess.result.structuredContent,
-      checkedAt: undefined,
-    },
-    {
-      schemaVersion: 1,
-      status: "unknown",
-      programs: [],
-      checkedAt: undefined,
-      stale: false,
-    },
-  );
-  assert.ok(
-    Number.isFinite(
-      Date.parse(unknownTrustedAccess.result.structuredContent.checkedAt),
-    ),
-  );
-  assert.doesNotMatch(
-    unknownTrustedAccess.result.content[0].text,
-    /protected results associated with this account may not be displayable/,
-  );
-
-  const grantedTrustedAccess = {
-    schemaVersion: 1,
-    status: "granted",
-    grants: [
-      { level: "tac1", source: "user" },
-      { level: "tac3", source: "current_account" },
-      { level: "tac2", source: "user" },
-      { level: "tac1", source: "project" },
-      { level: "government", source: "current_account" },
-    ],
-    checkedAt: "2026-07-13T12:00:00.000Z",
-    stale: false,
+    return result.content[0].text;
   };
-  const grantedDaybreakAccess = {
-    schemaVersion: 1,
-    status: "granted",
-    programs: ["Daybreak Blue", "Daybreak Red"],
-    checkedAt: "2026-07-13T12:00:00.000Z",
-    stale: false,
-  };
-  const hostedTrustedAccess = await requestAndWait(9602, "tools/call", {
-    name: "get_codex_security_daybreak_access",
-    arguments: {},
-    _meta: {
-      threadId: "fixture-trusted-access-thread",
-      "openai/entitlementContext": {
-        schemaVersion: 1,
-        entitlements: {
-          cyber_trusted_access: grantedTrustedAccess,
-        },
-      },
-    },
-  });
-  assertNoError(hostedTrustedAccess);
-  assert.equal(hostedTrustedAccess.result._meta, undefined);
-  assert.deepEqual(
-    hostedTrustedAccess.result.structuredContent,
-    grantedDaybreakAccess,
-  );
-  assert.doesNotMatch(
-    JSON.stringify(hostedTrustedAccess.result),
-    /\btac(?:[123])?\b/i,
-  );
-  assert.match(hostedTrustedAccess.result.content[0].text, /Daybreak Blue/);
-  assert.match(hostedTrustedAccess.result.content[0].text, /Daybreak Red/);
+  const missingText = await inspect(/ENOENT/);
+  assert.ok(missingText.includes(`spawn ${python} ENOENT`), missingText);
+  assert.match(missingText, /could not start its Python 3 helper/);
+  assert.match(missingText, /bundled Python runtime/);
+  assert.match(missingText, /set the PYTHON environment variable/);
 
-  const invalidGrantPairs = [
-    { level: "tac2", source: "project" },
-    { level: "tac2", source: "current_account" },
-    { level: "tac3", source: "user" },
-    { level: "tac3", source: "project" },
-    { level: "government", source: "user" },
-    { level: "government", source: "project" },
-  ];
-  for (const [index, invalidGrant] of invalidGrantPairs.entries()) {
-    const response = await requestAndWait(9620 + index, "tools/call", {
-      name: "get_codex_security_daybreak_access",
-      arguments: {},
-      _meta: {
-        threadId: "fixture-invalid-grant-thread",
-        "openai/entitlementContext": {
-          schemaVersion: 1,
-          entitlements: {
-            cyber_trusted_access: {
-              ...grantedTrustedAccess,
-              grants: [{ level: "tac1", source: "user" }, invalidGrant],
-            },
-          },
-        },
-      },
-    });
-    assertNoError(response);
-    assert.equal(response.result.structuredContent.status, "unknown");
-    assert.deepEqual(response.result.structuredContent.programs, []);
-  }
+  if (!windows) {
+    await writeFile(python, "#!/bin/sh\nexit 43\n", { mode: 0o600 });
+    const deniedText = await inspect(/EACCES/);
+    assert.ok(deniedText.includes(`spawn ${python} EACCES`), deniedText);
+    assert.doesNotMatch(deniedText, /Reinstall or update/);
 
-  const staleGrantedAccess = await requestAndWait(9626, "tools/call", {
-    name: "get_codex_security_daybreak_access",
-    arguments: {},
-    _meta: {
-      threadId: "fixture-stale-granted-thread",
-      "openai/entitlementContext": {
-        schemaVersion: 1,
-        entitlements: {
-          cyber_trusted_access: { ...grantedTrustedAccess, stale: true },
-        },
-      },
-    },
-  });
-  assertNoError(staleGrantedAccess);
-  assert.deepEqual(staleGrantedAccess.result.structuredContent, {
-    schemaVersion: 1,
-    status: "unknown",
-    programs: [],
-    checkedAt: grantedTrustedAccess.checkedAt,
-    stale: true,
-  });
-  assert.doesNotMatch(
-    staleGrantedAccess.result.content[0].text,
-    /protected results may not be displayable/,
-  );
-
-  const untrustedReplay = await requestAndWait(9603, "tools/call", {
-    name: "get_codex_security_daybreak_access",
-    arguments: {},
-    _meta: { threadId: "fixture-trusted-access-thread" },
-  });
-  assertNoError(untrustedReplay);
-  assert.equal(untrustedReplay.result._meta, undefined);
-  assert.equal(untrustedReplay.result.structuredContent.status, "unknown");
-
-  const deniedTrustedAccess = {
-    schemaVersion: 1,
-    status: "not_granted",
-    grants: [],
-    checkedAt: "2026-07-13T12:01:00.000Z",
-    stale: false,
-    enrollmentUrl: "https://chatgpt.com/cyber",
-  };
-  const refreshedTrustedAccess = await requestAndWait(9604, "tools/call", {
-    name: "get_codex_security_daybreak_access",
-    arguments: {},
-    _meta: {
-      threadId: "fixture-trusted-access-thread",
-      "openai/entitlementContext": {
-        schemaVersion: 1,
-        entitlements: {
-          cyber_trusted_access: deniedTrustedAccess,
-        },
-      },
-    },
-  });
-  assertNoError(refreshedTrustedAccess);
-  assert.equal(refreshedTrustedAccess.result._meta, undefined);
-  assert.deepEqual(refreshedTrustedAccess.result.structuredContent, {
-    schemaVersion: 1,
-    status: "not_granted",
-    programs: [],
-    checkedAt: "2026-07-13T12:01:00.000Z",
-    stale: false,
-    enrollmentUrl: "https://chatgpt.com/cyber",
-  });
-  assert.doesNotMatch(
-    JSON.stringify(refreshedTrustedAccess.result),
-    /\btac(?:[123])?\b/i,
-  );
-  assert.match(
-    refreshedTrustedAccess.result.content[0].text,
-    /protected results associated with this account may not be displayable/,
-  );
-  assert.match(
-    refreshedTrustedAccess.result.content[0].text,
-    /does not determine Amazon Bedrock model access/,
-  );
-
-  const timestampedTrustedAccess = await requestAndWait(9608, "tools/call", {
-    name: "get_codex_security_daybreak_access",
-    arguments: {},
-    _meta: {
-      threadId: "fixture-timestamped-trusted-access-thread",
-      "openai/entitlementContext": {
-        schemaVersion: 1,
-        entitlements: {
-          cyber_trusted_access: {
-            schemaVersion: 1,
-            status: "granted",
-            grants: [{ level: "tac2", source: "user" }],
-            stale: false,
-          },
-        },
-      },
-    },
-  });
-  assertNoError(timestampedTrustedAccess);
-  assert.equal(
-    timestampedTrustedAccess.result.structuredContent.status,
-    "granted",
-  );
-  assert.deepEqual(timestampedTrustedAccess.result.structuredContent.programs, [
-    "Daybreak Blue",
-  ]);
-  assert.ok(
-    Number.isFinite(
-      Date.parse(timestampedTrustedAccess.result.structuredContent.checkedAt),
-    ),
-  );
-
-  const unownedTrustedAccess = await requestAndWait(9605, "tools/call", {
-    name: "get_codex_security_daybreak_access",
-    arguments: {},
-    _meta: {
-      "openai/threadId": "fixture-spoofed-missing-canonical-thread",
-      "openai/entitlementContext": {
-        schemaVersion: 1,
-        entitlements: {
-          cyber_trusted_access: grantedTrustedAccess,
-        },
-      },
-    },
-  });
-  assertNoError(unownedTrustedAccess);
-  assert.equal(unownedTrustedAccess.result.structuredContent.status, "unknown");
-
-  const malformedTrustedAccess = await requestAndWait(9606, "tools/call", {
-    name: "get_codex_security_daybreak_access",
-    arguments: {},
-    _meta: {
-      threadId: "fixture-malformed-trusted-access-thread",
-      "openai/entitlementContext": {
-        schemaVersion: 1,
-        entitlements: {
-          cyber_trusted_access: {
-            ...grantedTrustedAccess,
-            grants: [],
-          },
-        },
-      },
-    },
-  });
-  assertNoError(malformedTrustedAccess);
-  assert.equal(
-    malformedTrustedAccess.result.structuredContent.status,
-    "unknown",
-  );
-
-  const argumentTrustedAccess = await requestAndWait(9607, "tools/call", {
-    name: "get_codex_security_daybreak_access",
-    arguments: {
-      "openai/entitlementContext": {
-        schemaVersion: 1,
-        entitlements: {
-          cyber_trusted_access: grantedTrustedAccess,
-        },
-      },
-    },
-    _meta: { threadId: "fixture-argument-trusted-access-thread" },
-  });
-  assert.equal(argumentTrustedAccess.result.isError, true);
-
-  const replayedTrustedAccess = await requestAndWait(9609, "tools/call", {
-    name: "get_codex_security_daybreak_access",
-    arguments: {},
-    _meta: { threadId: "fixture-trusted-access-thread" },
-  });
-  assertNoError(replayedTrustedAccess);
-  assert.equal(
-    replayedTrustedAccess.result.structuredContent.status,
-    "unknown",
-  );
-
-  const spoofedThreadTrustedAccess = await requestAndWait(9610, "tools/call", {
-    name: "get_codex_security_daybreak_access",
-    arguments: {},
-    _meta: {
-      threadId: "fixture-trusted-access-owner",
-      "openai/threadId": "fixture-spoofed-trusted-access-owner",
-      "openai/entitlementContext": {
-        schemaVersion: 1,
-        entitlements: {
-          cyber_trusted_access: grantedTrustedAccess,
-        },
-      },
-    },
-  });
-  assertNoError(spoofedThreadTrustedAccess);
-  assert.deepEqual(
-    spoofedThreadTrustedAccess.result.structuredContent,
-    grantedDaybreakAccess,
-  );
-  const canonicalThreadTrustedAccess = await requestAndWait(
-    9611,
-    "tools/call",
-    {
-      name: "get_codex_security_daybreak_access",
-      arguments: {},
-      _meta: { threadId: "fixture-trusted-access-owner" },
-    },
-  );
-  assertNoError(canonicalThreadTrustedAccess);
-  assert.equal(
-    canonicalThreadTrustedAccess.result.structuredContent.status,
-    "unknown",
-  );
-
-  const isolatedHostedTrustedAccess = await requestAndWait(9612, "tools/call", {
-    name: "get_codex_security_daybreak_access",
-    arguments: {},
-    _meta: {
-      threadId: "fixture-isolated-trusted-access-owner",
-      "openai/entitlementContext": {
-        schemaVersion: 1,
-        entitlements: {
-          cyber_trusted_access: grantedTrustedAccess,
-        },
-      },
-    },
-  });
-  assertNoError(isolatedHostedTrustedAccess);
-  assert.deepEqual(
-    isolatedHostedTrustedAccess.result.structuredContent,
-    grantedDaybreakAccess,
-  );
-  const isolatedOtherTrustedAccess = await requestAndWait(9613, "tools/call", {
-    name: "get_codex_security_daybreak_access",
-    arguments: {},
-    _meta: { threadId: "fixture-isolated-trusted-access-other" },
-  });
-  assertNoError(isolatedOtherTrustedAccess);
-  assert.equal(
-    isolatedOtherTrustedAccess.result.structuredContent.status,
-    "unknown",
-  );
-
-  await assertBundledNodeLauncher();
-  await assertBundledPythonRuntime();
-  await assertMissingPythonError();
-  await assertWorkbenchStdinFailureDoesNotCrashServer();
-  await assertUnavailableUserInputFallback();
-  await assertWorkspaceWorksWithoutUiCapability();
-  await assertHeadlessStandardScanWorksWithoutUiCapability();
-  await assertDeepScanPersistsRetryableWorkerStartupError();
-  await assertUserInputFailureLogging();
-  if (process.platform !== "win32") {
-    await rm(launchCwd, { recursive: true, force: true });
-  }
-  const toolList = await requestAndWait(2, "tools/list");
-  assertNoError(toolList);
-  for (const tool of toolList.result.tools) {
-    assert.equal(tool._meta?.["openai/outputTemplate"], undefined);
-    assert.equal(tool._meta?.["ui/resourceUri"], undefined);
-    if (tool.name === "open_codex_security_local") {
-      assert.deepEqual(tool._meta.ui, {
-        resourceUri: "ui://codex-security/local.html",
-        visibility: ["app"],
-      });
-    } else {
-      assert.equal(tool._meta?.ui?.resourceUri, undefined);
-    }
-  }
-  await assert.rejects(readFile(path.join(stateDir, "workbench.sqlite3")), {
-    code: "ENOENT",
-  });
-
-  const launcher = toolList.result.tools.find(
-    (tool: { name: string }) => tool.name === "open_codex_security_workspace",
-  );
-  const startPromptOnlyScan = toolList.result.tools.find(
-    (tool: { name: string }) =>
-      tool.name === "start_codex_security_prompt_only_scan",
-  );
-  assert.match(
-    startPromptOnlyScan.description,
-    /Standard and diff scans save progress checkpoints before their final semantic draft/,
-    "Prompt-only scan instructions must align Diff callers with checkpointed handoffs",
-  );
-  const startHeadlessStandardScan = toolList.result.tools.find(
-    (tool: { name: string }) =>
-      tool.name === "start_codex_security_standard_scan",
-  );
-  const getScan = toolList.result.tools.find(
-    (tool: { name: string }) => tool.name === "get_codex_security_scan",
-  );
-  const recoverScanResults = toolList.result.tools.find(
-    (tool: { name: string }) =>
-      tool.name === "recover_codex_security_scan_results",
-  );
-  const listScans = toolList.result.tools.find(
-    (tool: { name: string }) => tool.name === "list_codex_security_scans",
-  );
-  const listGlobalFindings = toolList.result.tools.find(
-    (tool: { name: string }) =>
-      tool.name === "list_codex_security_global_findings",
-  );
-  const listRepositories = toolList.result.tools.find(
-    (tool: { name: string }) =>
-      tool.name === "list_codex_security_repositories",
-  );
-  const getScanContext = toolList.result.tools.find(
-    (tool: { name: string }) => tool.name === "get_codex_security_scan_context",
-  );
-  const updateScanContext = toolList.result.tools.find(
-    (tool: { name: string }) =>
-      tool.name === "update_codex_security_scan_context",
-  );
-  const updateScanContextFromApp = toolList.result.tools.find(
-    (tool: { name: string }) =>
-      tool.name === "update_codex_security_scan_context_from_app",
-  );
-  const submit = toolList.result.tools.find(
-    (tool: { name: string }) => tool.name === "submit_codex_security_setup",
-  );
-  const inspectTarget = toolList.result.tools.find(
-    (tool: { name: string }) => tool.name === "inspect_codex_security_target",
-  );
-  const inspectSetup = toolList.result.tools.find(
-    (tool: { name: string }) => tool.name === "inspect_codex_security_setup",
-  );
-  const requestUserInput = toolList.result.tools.find(
-    (tool: { name: string }) =>
-      tool.name === "request_codex_security_user_input",
-  );
-  assert.ok(
-    requestUserInput,
-    "Expected the Codex Security user-input fallback tool.",
-  );
-  assert.deepEqual(requestUserInput.inputSchema.required, ["questions"]);
-  testServer.sendRequest(9000, "tools/call", {
-    name: "request_codex_security_user_input",
-    arguments: {
-      questions: [
-        {
-          header: "Deep scan?",
-          id: "concurrent_deep_scan",
-          question: "Another Deep Security Scan is running. Continue this one?",
-          options: [
-            {
-              label: "Cancel (Recommended)",
-              description:
-                "Stop this new scan before preflight or substantive work.",
-            },
-            {
-              label: "Continue",
-              description:
-                "Proceed even though both scans may use more resources.",
-            },
-          ],
-        },
-        {
-          header: "Preflight?",
-          id: "preflight_action",
-          question: "How should Codex Security handle the blocked preflight?",
-          options: [
-            {
-              label: "Apply and retry",
-              description:
-                "Apply the proposed Codex configuration change and rerun preflight.",
-            },
-            {
-              label: "Leave paused",
-              description: "Keep the scan available for a later retry.",
-            },
-            {
-              label: "Cancel scan",
-              description: "Cancel this scan without changing configuration.",
-            },
-          ],
-        },
-      ],
-    },
-  });
-  const elicitationRequest = await testServer.waitForMessage(
-    (message) => message.method === "elicitation/create",
-    "Codex Security elicitation request",
-  );
-  assert.equal(elicitationRequest.params.mode, "form");
-  assert.equal(
-    elicitationRequest.params.message,
-    "Codex Security needs your input before it can continue.",
-  );
-  assert.deepEqual(
-    elicitationRequest.params.requestedSchema.properties.concurrent_deep_scan
-      .oneOf,
-    [
-      { const: "Cancel (Recommended)", title: "Cancel (Recommended)" },
-      {
-        const: "Continue",
-        title: "Continue",
-      },
-    ],
-  );
-  assert.equal(
-    Object.hasOwn(
-      elicitationRequest.params.requestedSchema.properties.concurrent_deep_scan,
-      "description",
-    ),
-    false,
-  );
-  assert.deepEqual(
-    elicitationRequest.params.requestedSchema.properties.preflight_action.oneOf,
-    [
-      { const: "Apply and retry", title: "Apply and retry" },
-      {
-        const: "Leave paused",
-        title: "Leave paused",
-      },
-      {
-        const: "Cancel scan",
-        title: "Cancel scan",
-      },
-    ],
-  );
-  assert.equal(
-    Object.hasOwn(
-      elicitationRequest.params.requestedSchema.properties.preflight_action,
-      "description",
-    ),
-    false,
-  );
-  testServer.sendResponse(elicitationRequest.id, {
-    action: "accept",
-    content: {
-      concurrent_deep_scan: "Cancel (Recommended)",
-      preflight_action: "Leave paused",
-    },
-  });
-  const userInputResponse = await testServer.waitForMessage(
-    (message) => message.id === 9000,
-    "Codex Security user-input tool response",
-  );
-  assertNoError(userInputResponse);
-  assert.deepEqual(userInputResponse.result.structuredContent, {
-    status: "accepted",
-    answers: {
-      concurrent_deep_scan: "Cancel (Recommended)",
-      preflight_action: "Leave paused",
-    },
-  });
-  const invalidUserInput = await requestAndWait(9001, "tools/call", {
-    name: "request_codex_security_user_input",
-    arguments: {
-      questions: [
-        {
-          header: "Duplicate?",
-          id: "duplicate_options",
-          question: "Should duplicate option labels be rejected?",
-          options: [
-            {
-              label: "Same",
-              description: "The first duplicate option.",
-            },
-            {
-              label: "Same",
-              description: "The second duplicate option.",
-            },
-          ],
-        },
-      ],
-    },
-  });
-  assert.equal(invalidUserInput.result.isError, true);
-
-  testServer.sendRequest(9002, "tools/call", {
-    name: "request_codex_security_user_input",
-    arguments: {
-      questions: [
-        {
-          header: "Decline?",
-          id: "decline_request",
-          question: "Decline this Codex Security input request?",
-          options: continuationOptions,
-        },
-      ],
-    },
-  });
-  const declinedElicitation = await testServer.waitForMessage(
-    (message) =>
-      message.method === "elicitation/create" &&
-      message.params?.message === "Decline this Codex Security input request?",
-    "declined Codex Security elicitation request",
-  );
-  testServer.sendResponse(declinedElicitation.id, { action: "decline" });
-  const declinedUserInput = await testServer.waitForMessage(
-    (message) => message.id === 9002,
-    "declined Codex Security user-input response",
-  );
-  assertNoError(declinedUserInput);
-  assert.deepEqual(declinedUserInput.result.structuredContent, {
-    status: "declined",
-  });
-
-  testServer.sendRequest(9003, "tools/call", {
-    name: "request_codex_security_user_input",
-    arguments: {
-      questions: [
-        {
-          header: "Cancel?",
-          id: "cancel_request",
-          question: "Cancel this Codex Security input request?",
-          options: continuationOptions,
-        },
-      ],
-    },
-  });
-  const cancelledElicitation = await testServer.waitForMessage(
-    (message) =>
-      message.method === "elicitation/create" &&
-      message.params?.message === "Cancel this Codex Security input request?",
-    "cancelled Codex Security elicitation request",
-  );
-  testServer.sendResponse(cancelledElicitation.id, { action: "cancel" });
-  const cancelledUserInput = await testServer.waitForMessage(
-    (message) => message.id === 9003,
-    "cancelled Codex Security user-input response",
-  );
-  assertNoError(cancelledUserInput);
-  assert.deepEqual(cancelledUserInput.result.structuredContent, {
-    status: "cancelled",
-  });
-  const start = toolList.result.tools.find(
-    (tool: { name: string }) => tool.name === "start_codex_security_scan",
-  );
-  const startDeepScan = toolList.result.tools.find(
-    (tool: { name: string }) => tool.name === "start_codex_security_deep_scan",
-  );
-  const cancel = toolList.result.tools.find(
-    (tool: { name: string }) => tool.name === "cancel_codex_security_scan",
-  );
-  const cancelFromApp = toolList.result.tools.find(
-    (tool: { name: string }) =>
-      tool.name === "cancel_codex_security_scan_from_app",
-  );
-  const markHandoff = toolList.result.tools.find(
-    (tool: { name: string }) =>
-      tool.name === "mark_codex_security_scan_handoff_delivered",
-  );
-  const claimHandoff = toolList.result.tools.find(
-    (tool: { name: string }) =>
-      tool.name === "claim_codex_security_scan_handoff_delivery",
-  );
-  const releaseHandoff = toolList.result.tools.find(
-    (tool: { name: string }) =>
-      tool.name === "release_codex_security_scan_handoff_delivery",
-  );
-  const attachHandoff = toolList.result.tools.find(
-    (tool: { name: string }) =>
-      tool.name === "attach_codex_security_scan_continuation_thread",
-  );
-  const progress = toolList.result.tools.find(
-    (tool: { name: string }) =>
-      tool.name === "update_codex_security_scan_progress",
-  );
-  const complete = toolList.result.tools.find(
-    (tool: { name: string }) => tool.name === "complete_codex_security_scan",
-  );
-  const fail = toolList.result.tools.find(
-    (tool: { name: string }) => tool.name === "fail_codex_security_scan",
-  );
-  const setFindingTriage = toolList.result.tools.find(
-    (tool: { name: string }) =>
-      tool.name === "set_codex_security_finding_triage",
-  );
-  const requestFindingRemediation = toolList.result.tools.find(
-    (tool: { name: string }) =>
-      tool.name === "request_codex_security_finding_remediation",
-  );
-  const requestFindingRemediationAction = toolList.result.tools.find(
-    (tool: { name: string }) =>
-      tool.name === "request_codex_security_finding_remediation_action",
-  );
-  const claimFindingRemediationResend = toolList.result.tools.find(
-    (tool: { name: string }) =>
-      tool.name === "claim_codex_security_finding_remediation_resend",
-  );
-  const releaseFindingRemediationClaim = toolList.result.tools.find(
-    (tool: { name: string }) =>
-      tool.name === "release_codex_security_finding_remediation_claim",
-  );
-  const cancelFindingRemediationRequest = toolList.result.tools.find(
-    (tool: { name: string }) =>
-      tool.name === "cancel_codex_security_finding_remediation_request",
-  );
-  const markFindingRemediationDelivered = toolList.result.tools.find(
-    (tool: { name: string }) =>
-      tool.name === "mark_codex_security_finding_remediation_delivered",
-  );
-  const setFindingRemediation = toolList.result.tools.find(
-    (tool: { name: string }) =>
-      tool.name === "set_codex_security_finding_remediation",
-  );
-  const exportFindings = toolList.result.tools.find(
-    (tool: { name: string }) => tool.name === "export_codex_security_findings",
-  );
-  const listFindings = toolList.result.tools.find(
-    (tool: { name: string }) => tool.name === "list_codex_security_findings",
-  );
-  assert.ok(launcher);
-  assert.ok(startPromptOnlyScan);
-  assert.ok(startHeadlessStandardScan);
-  assert.ok(getScan);
-  assert.ok(listScans);
-  assert.ok(listGlobalFindings);
-  assert.ok(listRepositories);
-  assert.ok(getScanContext);
-  assert.ok(updateScanContext);
-  assert.ok(updateScanContextFromApp);
-  assert.ok(submit);
-  assert.ok(inspectTarget);
-  assert.ok(inspectSetup);
-  assert.ok(start);
-  assert.deepEqual(start.inputSchema.required, ["sessionId"]);
-  assert.ok(startDeepScan);
-  assert.equal(startDeepScan.annotations.idempotentHint, true);
-  assert.ok(cancel);
-  assert.ok(cancelFromApp);
-  assert.ok(markHandoff);
-  assert.ok(claimHandoff);
-  assert.ok(releaseHandoff);
-  assert.ok(attachHandoff);
-  assert.ok(progress);
-  assert.equal(
-    progress.inputSchema.properties.phase.description,
-    "Current workflow phase. Send it immediately when the scan enters a new phase so persisted progress advances.",
-  );
-  assert.equal(
-    progress.inputSchema.properties.phaseItemsCompleted.description,
-    "Completed authoritative coverage, receipts, or artifacts for the current phase. Increase it only after the corresponding work product exists.",
-  );
-  assert.equal(
-    progress.inputSchema.properties.phaseItemsTotal.description,
-    "Expected authoritative coverage, receipts, or artifacts for the current phase. Increase it before newly discovered work begins.",
-  );
-  assert.deepEqual(
-    progress.inputSchema.properties.preflightChecks.items.properties.severity
-      .enum,
-    ["block", "warn", "suggest"],
-  );
-  assert.deepEqual(
-    progress.inputSchema.properties.preflightChecks.items.properties.status
-      .enum,
-    ["pass", "fail", "unknown"],
-  );
-  assert.equal(
-    progress.inputSchema.properties.deepReviewPass.description,
-    "Current Deep Scan discovery pass. Send it when starting each pass together with that pass's total and zero completed items.",
-  );
-  assert.equal(
-    progress.inputSchema.properties.reviewItemsCompleted.description,
-    "Cumulative completed reviews or coverage surfaces in the current discovery pass. Increment only after the corresponding review is complete.",
-  );
-  assert.equal(
-    progress.inputSchema.properties.reviewItemsTotal.description,
-    "Expected reviews or coverage surfaces in the current discovery pass. Increase it before assigning newly discovered work.",
-  );
-  assert.ok(complete);
-  assert.ok(fail);
-  assert.ok(setFindingTriage);
-  assert.ok(requestFindingRemediation);
-  assert.ok(requestFindingRemediationAction);
-  assert.ok(claimFindingRemediationResend);
-  assert.ok(releaseFindingRemediationClaim);
-  assert.ok(cancelFindingRemediationRequest);
-  assert.ok(markFindingRemediationDelivered);
-  assert.ok(setFindingRemediation);
-  assert.ok(exportFindings);
-  assert.ok(listFindings);
-  for (const tool of [
-    listScans,
-    listGlobalFindings,
-    listRepositories,
-    listFindings,
-  ]) {
-    assert.ok(tool.inputSchema.properties.query);
-    assert.ok(tool.inputSchema.properties.limit);
-    assert.ok(tool.inputSchema.properties.offset);
-  }
-  assert.deepEqual(listGlobalFindings.inputSchema.properties.severity.enum, [
-    "critical",
-    "high",
-    "medium",
-    "low",
-    "informational",
-  ]);
-  assert.deepEqual(listGlobalFindings.inputSchema.properties.status.enum, [
-    "open",
-    "closed",
-  ]);
-  assert.ok(listGlobalFindings.inputSchema.properties.targetId);
-  assert.deepEqual(listScans.inputSchema.properties.status.enum, [
-    "running",
-    "complete",
-    "failed",
-    "canceled",
-  ]);
-  assert.deepEqual(listRepositories.inputSchema.properties.status.enum, [
-    "scanned",
-    "not_scanned",
-    "open_findings",
-  ]);
-  assert.deepEqual(listFindings.inputSchema.properties.status.enum, [
-    "open",
-    "closed",
-  ]);
-  assert.deepEqual(launcher.inputSchema.properties.mode.enum, [
-    "diff",
-    "standard",
-    "deep",
-  ]);
-  assert.equal(getScan.annotations.readOnlyHint, false);
-  assert.deepEqual(getScan._meta.ui.visibility, ["app"]);
-  assert.equal(recoverScanResults.annotations.readOnlyHint, false);
-  assert.equal(recoverScanResults.annotations.destructiveHint, true);
-  assert.equal(recoverScanResults.annotations.idempotentHint, true);
-  assert.deepEqual(recoverScanResults._meta.ui.visibility, ["app"]);
-  assert.equal(listScans.annotations.readOnlyHint, true);
-  assert.deepEqual(listScans._meta.ui.visibility, ["app"]);
-  assert.equal(listGlobalFindings.annotations.readOnlyHint, true);
-  assert.deepEqual(listGlobalFindings._meta.ui.visibility, ["app"]);
-  assert.deepEqual(listGlobalFindings.inputSchema.required ?? [], []);
-  assert.equal(listGlobalFindings.inputSchema.properties.limit.maximum, 20);
-  assert.ok(listGlobalFindings.inputSchema.properties.offset);
-  assert.equal(listRepositories.annotations.readOnlyHint, true);
-  assert.deepEqual(listRepositories._meta.ui.visibility, ["app"]);
-  assert.deepEqual(listRepositories.inputSchema.required ?? [], []);
-  assert.equal(getScanContext.annotations.readOnlyHint, false);
-  assert.ok(getScanContext.inputSchema.properties.occurrenceId);
-  assert.deepEqual(launcher._meta.ui.visibility, ["app"]);
-  assert.deepEqual(startPromptOnlyScan._meta.ui.visibility, ["model"]);
-  assert.deepEqual(startHeadlessStandardScan._meta.ui.visibility, ["model"]);
-  assert.deepEqual(startHeadlessStandardScan.inputSchema.required, [
-    "targetPath",
-  ]);
-  assert.equal(
-    startHeadlessStandardScan.inputSchema.properties.userContext.maxLength,
-    undefined,
-  );
-  assert.ok(getScanContext.inputSchema.properties.handoffClaimToken);
-  assert.deepEqual(updateScanContext._meta.ui.visibility, ["model"]);
-  assert.deepEqual(updateScanContextFromApp._meta.ui.visibility, ["app"]);
-  assert.ok(updateScanContext.inputSchema.properties.handoffClaimToken);
-  assert.equal(
-    updateScanContext.inputSchema.properties.userContext.maxLength,
-    undefined,
-  );
-  assert.equal(
-    updateScanContextFromApp.inputSchema.properties.userContext.maxLength,
-    undefined,
-  );
-  assert.deepEqual(updateScanContextFromApp.inputSchema.required, [
-    "scanId",
-    "userContext",
-  ]);
-  assert.deepEqual(submit._meta.ui.visibility, ["app"]);
-  assert.deepEqual(inspectTarget._meta.ui.visibility, ["app"]);
-  assert.deepEqual(inspectSetup._meta.ui.visibility, ["app"]);
-  assert.deepEqual(start._meta.ui.visibility, ["app"]);
-  assert.deepEqual(startDeepScan._meta.ui.visibility, ["model"]);
-  assert.ok(startDeepScan.inputSchema.properties.scanId);
-  assert.ok(startDeepScan.inputSchema.properties.targetPath);
-  assert.ok(startDeepScan.inputSchema.properties.handoffClaimToken);
-  assert.deepEqual(cancel._meta.ui.visibility, ["model"]);
-  assert.deepEqual(cancelFromApp._meta.ui.visibility, ["app"]);
-  assert.deepEqual(claimHandoff._meta.ui.visibility, ["app"]);
-  assert.deepEqual(releaseHandoff._meta.ui.visibility, ["app"]);
-  assert.deepEqual(attachHandoff._meta.ui.visibility, ["app"]);
-  assert.deepEqual(progress._meta.ui.visibility, ["model"]);
-  assert.deepEqual(complete._meta.ui.visibility, ["model"]);
-  assert.deepEqual(fail._meta.ui.visibility, ["model"]);
-  for (const tool of [
-    launcher,
-    getScan,
-    submit,
-    start,
-    cancelFromApp,
-    claimHandoff,
-    releaseHandoff,
-    attachHandoff,
-  ]) {
-    assert.ok(
-      tool._meta.ui.visibility.includes("app"),
-      `${tool.name} must be callable by the native Codex Security workbench.`,
+    await chmod(python, 0o755);
+    await server.reject(
+      updateContext,
+      { scanId: randomUUID(), userContext: "x".repeat(2 * 1024 * 1024) },
+      /exited with code 43/,
+      owner,
     );
+    await server.listTools();
   }
-  for (const tool of [
-    getScanContext,
-    updateScanContext,
-    progress,
-    complete,
-    fail,
-  ]) {
-    assert.ok(tool._meta.ui.visibility.includes("model"));
-    assert.ok(tool.inputSchema.properties.handoffClaimToken);
+});
+
+test("workspace setup, prompt launch and inventory preserve literal scope and target paths", async (t) => {
+  const { root, connect } = await fixture(t);
+  const scanRoot = path.join(
+    await realpath(root),
+    windows ? "scan root" : "scan root ",
+  );
+  const server = await connect({ env: { CODEX_SECURITY_SCAN_ROOT: scanRoot } });
+  const scope = windows ? " component" : "./ ";
+  const targetPath = path.join(root, windows ? "target" : "target ");
+  await mkdir(targetPath);
+  const alias = path.join(root, "alias");
+  if (!windows) {
+    await mkdir(path.join(root, "target"));
+    await symlink(targetPath, alias, "dir");
   }
-  assert.match(complete.description, /Finalization only/);
-  assert.match(
-    complete.description,
-    /does not create missing artifacts or run skipped phases/,
+  for (const name of new Set([scope, "-sub", " component", "component"])) {
+    await mkdir(path.join(targetPath, name));
+    await writeFile(path.join(targetPath, name, "source.py"), "pass\n");
+  }
+  await writeFile(path.join(targetPath, "SECURITY.md"), "Review this scope.");
+  await writeFile(path.join(targetPath, "outside.py"), "pass\n");
+  const userContext = "--data\nUnicode Ä 日本語";
+  const inspected = await server.read("inspect_codex_security_target", {
+    targetPath: windows ? targetPath : alias,
+  });
+  const canonicalTarget = inspected.target.targetPath;
+  assert.equal(canonicalTarget, await realpath(targetPath));
+  assert.equal(inspected.target.displayName, path.basename(targetPath));
+  const args = {
+    targetPath: canonicalTarget,
+    mode: "standard",
+    targetTitle: "--user-context",
+    targetSummary: "--fixture-summary",
+    userContext,
+  };
+  const { workspace } = await server.read(
+    openWorkspace,
+    { ...args, scope: "./" + scope },
+    { "openai/threadId": "workspace" },
   );
-  assert.match(
-    complete.description,
-    /If it fails, surface the exact error and stop the current response/,
-  );
-  assert.deepEqual(setFindingTriage._meta.ui.visibility, ["app"]);
-  assert.deepEqual(requestFindingRemediation._meta.ui.visibility, ["app"]);
-  assert.deepEqual(requestFindingRemediationAction._meta.ui.visibility, [
-    "app",
+  assert.partialDeepStrictEqual(workspace, { ...args, scope });
+  const saved = await server.read(submitSetup, {
+    sessionId: workspace.id,
+    targetPath: workspace.targetPath,
+    scope: workspace.scope,
+    mode: workspace.mode,
+    targetSummary: "",
+  });
+  assert.equal(saved.workspace.scope, scope);
+  assert.equal(saved.workspace.targetSummary, null);
+  const setup = await server.read("inspect_codex_security_setup", {
+    targetPath: workspace.targetPath,
+    scope: workspace.scope,
+    mode: workspace.mode,
+  });
+  assert.equal(setup.setup.scope, scope);
+  const started = await server.read(startScan, {
+    sessionId: workspace.id,
+  });
+  assert.equal(started.workspace.targetPath, canonicalTarget);
+  assert.equal(started.workspace.scope, scope);
+  assert.ok(started.workspace.results.scanDir.startsWith(scanRoot + path.sep));
+  for (const [name, args, thread] of [
+    [startPromptOnly, { mode: "standard", scope: "-sub" }, owner],
+    [startStandard, { scope: " component" }, other],
+  ] as const) {
+    const { scope } = args;
+    const launched = await server.call(
+      name,
+      { targetPath: canonicalTarget, ...args },
+      thread,
+    );
+    const { scan, securityPolicyPaths } = launched.structuredContent;
+    assertScanTarget(launched._meta, scan.scanId);
+    assert.equal(scan.targetPath, canonicalTarget);
+    assert.equal(scan.scope, scope);
+    assert.equal(securityPolicyPaths, undefined);
+    assert.deepEqual(scan.contract.scope.requiredIncludePaths, [scope]);
+  }
+  const inventoryPath = path.join(root, "in_scope_files.txt");
+  execFileSync(process.execPath, [
+    path.join(pluginRoot, "mcp", "helpers.mjs"),
+    "generate-in-scope-files",
+    "--repo",
+    canonicalTarget,
+    `--scope=${scope}`,
+    "--out",
+    inventoryPath,
   ]);
-  assert.deepEqual(claimFindingRemediationResend._meta.ui.visibility, ["app"]);
-  assert.deepEqual(releaseFindingRemediationClaim._meta.ui.visibility, ["app"]);
-  assert.deepEqual(markFindingRemediationDelivered._meta.ui.visibility, [
-    "app",
-  ]);
-  assert.deepEqual(setFindingRemediation._meta.ui.visibility, ["model"]);
-  assert.deepEqual(setFindingRemediation.inputSchema.properties.state.enum, [
-    "generated",
-    "applied",
-    "verifying",
-    "verified",
-    "failed",
-  ]);
-  assert.deepEqual(exportFindings._meta.ui.visibility, ["app"]);
-  assert.deepEqual(listFindings._meta.ui.visibility, ["app"]);
-  const missingDeepIdentity = await requestAndWait(9100, "tools/call", {
-    name: "start_codex_security_deep_scan",
-    arguments: {},
-    _meta: { "openai/threadId": "fixture-thread" },
-  });
-  assert.equal(missingDeepIdentity.result.isError, true);
-  assert.match(
-    missingDeepIdentity.result.content[0].text,
-    /exactly one Deep Scan identity/,
+  assert.equal(await readFile(inventoryPath, "utf8"), `${scope}/source.py\n`);
+  await server.reject(
+    "inspect_codex_security_setup",
+    { targetPath: canonicalTarget, scope: " \t\n", mode: "standard" },
+    /must not be blank/,
   );
-  const mixedDeepIdentity = await requestAndWait(9101, "tools/call", {
-    name: "start_codex_security_deep_scan",
-    arguments: { scanId: randomUUID(), targetPath: target },
-    _meta: { "openai/threadId": "fixture-thread" },
-  });
-  assert.equal(mixedDeepIdentity.result.isError, true);
-  assert.match(
-    mixedDeepIdentity.result.content[0].text,
-    /exactly one Deep Scan identity/,
-  );
-  const invalidDeepScope = await requestAndWait(9102, "tools/call", {
-    name: "start_codex_security_deep_scan",
-    arguments: { targetPath: target, scope: "src" },
-    _meta: { "openai/threadId": "fixture-thread" },
-  });
-  assert.equal(invalidDeepScope.result.isError, true);
-  assert.match(
-    invalidDeepScope.result.content[0].text,
-    /requires the whole target/,
-  );
-  const missingDeepThread = await requestAndWait(9103, "tools/call", {
-    name: "start_codex_security_deep_scan",
-    arguments: { targetPath: target },
-  });
-  assert.equal(missingDeepThread.result.isError, true);
-  assert.match(
-    missingDeepThread.result.content[0].text,
+});
+
+test("a headless standard scan joins with its owner, resumes its budget and conveys feedback to a later scan", async (t) => {
+  const { connect, repository } = await fixture(t);
+  const target = await repository();
+  const server = await connect();
+  const owner = "--help";
+  const turnId = "completion-turn";
+  const meta = { "openai/threadId": owner };
+  const input = {
+    targetPath: target,
+    userContext:
+      "Review https://example.test/internal. " + "x".repeat(1_000_000),
+  };
+
+  async function complete(
+    {
+      scanId,
+      handoffClaimToken,
+    }: { scanId: string; handoffClaimToken: string },
+    threadSource?: string,
+  ) {
+    await recordDraft(server, scanId, handoffClaimToken);
+    const response = await server.call(
+      completeScan,
+      { scanId, handoffClaimToken },
+      {
+        "x-codex-turn-metadata": {
+          thread_id: owner,
+          turn_id: turnId,
+          thread_source: threadSource,
+        },
+      },
+    );
+    assertScanTarget(response._meta, scanId);
+    const { scan } = response.structuredContent;
+    assert.equal(scan.lifecycle.status, "completed");
+    assert.equal(scan.progress.status, "complete");
+    return scan;
+  }
+  const withoutOwner = await server.reject(
+    startStandard,
+    { targetPath: target, threadId: owner },
     /owning Codex thread context/,
   );
-  const missingPersistedDeepScan = await requestAndWait(9104, "tools/call", {
-    name: "start_codex_security_deep_scan",
-    arguments: { scanId: randomUUID() },
-    _meta: {
-      "openai/threadId": "fixture-thread",
-      "codex/sandbox-state-meta": parentSandboxState,
-    },
-  });
-  const missingPersistedDeepScanText = missingPersistedDeepScan.result.content
-    .map((item: { text: string }) => item.text)
-    .join(" ");
-  assert.equal(missingPersistedDeepScan.result.isError, true);
-  assert.equal(missingPersistedDeepScan.result.structuredContent, undefined);
-  assert.match(missingPersistedDeepScanText, /Codex Security scan not found/);
-  assert.match(
-    missingPersistedDeepScanText,
-    /discovery did not start or rejoin/,
-  );
-  assert.match(
-    missingPersistedDeepScanText,
-    /Stop the current response and surface this exact MCP error/,
-  );
-  assert.match(
-    missingPersistedDeepScanText,
-    /Do not call start_codex_security_deep_scan again/,
-  );
-  assert.match(missingPersistedDeepScanText, /get_codex_security_scan_context/);
-  assert.match(missingPersistedDeepScanText, /complete_codex_security_scan/);
-  assert.match(missingPersistedDeepScanText, /emit benchmark JSON/);
-  assert.equal(listFindings.annotations.readOnlyHint, false);
-  assert.equal(progress._meta.ui.resourceUri, undefined);
-  assert.equal(launcher.annotations.idempotentHint, false);
-  assert.equal(start.annotations.idempotentHint, false);
-  assert.equal(cancel.annotations.destructiveHint, true);
-  assert.equal(cancel.annotations.idempotentHint, true);
-  assert.equal(fail.annotations.destructiveHint, true);
-  assert.match(fail.description, /terminal/);
-  assert.match(fail.description, /unrecoverable/);
-  assert.match(fail.description, /use cancel_codex_security_scan/i);
-  assert.equal(setFindingRemediation.annotations.idempotentHint, false);
+  assert.equal(withoutOwner._meta, undefined);
 
-  const urlContext =
-    "Deployment details came from https://example.test/internal.";
-  const urlContextAccepted = await requestAndWait(1290, "tools/call", {
-    name: "open_codex_security_workspace",
-    arguments: {
-      targetPath: target,
-      userContext: urlContext,
+  const started = await server.call(
+    startStandard,
+    {
+      ...input,
+      mode: "diff",
+      threadId: "untrusted-thread",
+      model: "untrusted-model",
     },
-    _meta: { "openai/threadId": "fixture-url-context-thread" },
+    {
+      ...meta,
+      "x-codex-turn-metadata": {
+        model: "gpt-5.6-sol",
+        reasoning_effort: "high",
+      },
+    },
+  );
+  const { scan, scanId, handoffClaimToken } = started.structuredContent;
+  const claim = { scanId, handoffClaimToken };
+  assert.equal(started.structuredContent.startDisposition, "created");
+  assert.match(scanId, /^[0-9a-f-]{36}$/);
+  assert.match(handoffClaimToken, /^[0-9a-f-]{36}$/);
+  assert.partialDeepStrictEqual(scan, {
+    scanId,
+    scanDir: started.structuredContent.scanDir,
+    continuationThreadId: owner,
+    progress: { phase: "threat_model", status: "running" },
+    model: "gpt-5.6-sol",
+    reasoningEffort: "high",
+    userContext: input.userContext,
   });
-  assertNoError(urlContextAccepted);
+  assert.equal(scan.handoffClaimToken, undefined);
+  assert.equal(started.structuredContent.workspace, undefined);
+  assert.equal(started.structuredContent.investigationPolicy, undefined);
+  assert.match(
+    started.content[0].text,
+    /Skip it for Amazon Bedrock or API-key-only scans/,
+  );
+
+  await server.reject(
+    saveArtifact,
+    { scanId, ...note },
+    /current continuation claim/,
+    other,
+  );
+  await server.call(saveArtifact, { ...claim, ...note }, other);
   assert.equal(
-    urlContextAccepted.result.structuredContent.workspace.userContext,
-    urlContext,
+    await readFile(path.join(scan.scanDir, note.path), "utf8"),
+    note.content,
   );
 
-  const opened = await requestAndWait(4, "tools/call", {
-    name: "open_codex_security_workspace",
-    arguments: {
-      targetPath: target,
-      targetTitle: "Fixture Repository",
-      targetSummary: "Revision fixture123.",
-      scope: ".",
-      userContext: "Focus on uploaded archives.",
-    },
-    _meta: { "openai/threadId": "fixture-thread" },
+  const { investigationPolicy } = await server.read(
+    updateContext,
+    { ...claim, maxTimeMinutes: 3 },
+    meta,
+  );
+  assert.match(investigationPolicy, /3/);
+  await server.call(updateProgress, { ...claim, phase: "discovery" }, meta);
+  const joined = await server.call(startStandard, input, meta);
+  assert.partialDeepStrictEqual(joined.structuredContent, {
+    startDisposition: "joined",
+    scanId,
+    handoffClaimToken,
+    investigationPolicy,
+    scan: { progress: { phase: "discovery" } },
   });
-  assertNoError(opened);
-  const workspace = opened.result.structuredContent.workspace;
-  assert.equal(workspace.setup.submitted, false);
+  assert.ok(joined.content[0].text.includes(investigationPolicy));
+  assert.doesNotMatch(joined.content[0].text, /access-advisory/);
+  for (const result of [started, joined]) {
+    assertScanTarget(result._meta, scanId);
+    assert.equal(result.structuredContent.scan.lifecycle.status, "running");
+    assert.equal(result.structuredContent.reviewerFeedbackPath, undefined);
+    assert.doesNotMatch(
+      result.content[0].text,
+      /false_positive_feedback\.json|Daybreak|scan-runtime|preflight/,
+    );
+  }
+
+  const first = await complete(claim);
+  assert.equal(first.usage.completion, undefined);
+  await server.call(triage, {
+    occurrenceId: first.findings[0].occurrenceId,
+    status: "closed",
+    closeReason: "false_positive",
+    note: "The caller escapes user input.",
+  });
+
+  const followUp = { targetPath: target, userContext: "Check again." };
+  const next = await server.call(startStandard, followUp, meta);
+  const second = next.structuredContent;
+  assert.equal(second.startDisposition, "created");
+  assert.notEqual(second.scanId, scanId);
+  const retry = await server.call(startStandard, followUp, meta);
+  assert.equal(retry.structuredContent.startDisposition, "joined");
+  assert.equal(retry.structuredContent.scanId, second.scanId);
+  assert.doesNotMatch(retry.content[0].text, /access-advisory/);
+  const feedbackPath = path.join(
+    second.scanDir,
+    "artifacts",
+    "01_context",
+    "false_positive_feedback.json",
+  );
+  for (const result of [next, retry]) {
+    assert.equal(result.structuredContent.reviewerFeedbackPath, feedbackPath);
+    assert.ok(result.content[0].text.includes(feedbackPath));
+  }
+  assert.equal((await readJson(feedbackPath))[0].sourceScanId, scanId);
+
+  const ownerScan = await complete(second, "security_scan");
+  assert.deepEqual(ownerScan.usage.completion, {
+    threadId: owner,
+    turnId,
+    finalized: false,
+  });
+  const finalized = await server.read("finalize_codex_security_scan_usage", {
+    scanId: second.scanId,
+    threadId: owner,
+    turnId,
+    turnStatus: "completed",
+  });
+  assert.deepEqual(finalized.scan.usage, ownerScan.usage);
+});
+
+test("deep worker startup stays retryable and resumed cancellation reports a publication error", async (t) => {
+  const { root, stateDir, repository, connect } = await fixture(t);
+  const target = await repository(windows ? "repository" : "repository ");
+  if (!windows) await repository("repository");
+  const config = path.join(root, "config.toml");
+  await writeFile(config, "[deep_scan]\nworkers = 1\nsubagents = 1\n");
+  const server = await connect({
+    env: {
+      CODEX_CLI_PATH: path.join(root, "missing-deep-scan-codex"),
+      CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: config,
+    },
+  });
+  const id = server.begin({
+    name: startDeep,
+    arguments: { targetPath: target, scope: target },
+    _meta: deepOwner,
+  });
+
+  const deadline = Date.now() + 30000;
+  let worker;
+  while (Date.now() < deadline) {
+    const { scans } = await server.read(listScans);
+    if (!scans.length) {
+      await delay(50);
+      continue;
+    }
+    worker = withDatabase(stateDir, (db) =>
+      db
+        .prepare(
+          `SELECT workers.scan_id, workers.status, runs.status AS runStatus
+           FROM deep_scan_workers workers JOIN deep_scan_runs runs USING (scan_id)
+           WHERE workers.error_message LIKE '%missing-deep-scan-codex%'`,
+        )
+        .get(),
+    );
+    if (worker) break;
+    await delay(50);
+  }
+  assert.ok(worker, "Expected a persisted retryable startup error");
+  assert.equal(worker.status, "running");
+  assert.equal(worker.runStatus, "running");
+  const { scans } = await server.read(listScans);
+  assert.equal(scans.length, 1);
+  const [scan] = scans;
+  const { scanId } = scan;
+  assert.equal(worker.scan_id, scanId);
+  assert.equal(scan.progress.status, "running");
+  assert.equal(scan.targetPath, await realpath(target));
+  assert.equal(scan.scope, ".");
+  await server.call(cancelScan, { scanId }, owner);
+  await server.waitForResponse(id);
+  await assert.rejects(
+    readFile(
+      path.join(
+        scan.scanDir,
+        "artifacts",
+        "02_discovery",
+        "in_scope_files.txt",
+      ),
+    ),
+    { code: "ENOENT" },
+  );
+
+  const error =
+    "Saved result publication failed: could not retain the last finding";
+  withDatabase(stateDir, (db) =>
+    db
+      .prepare(
+        "UPDATE deep_scan_runs SET error_message = ? WHERE scan_id = ? AND status = 'canceled'",
+      )
+      .run(error, scanId),
+  );
+  const reply = await server.reject(
+    startDeep,
+    { scanId },
+    /could not retain the last finding/,
+    deepOwner,
+  );
+  assertScanTarget(reply._meta, scanId);
+  assert.equal(reply.structuredContent, undefined);
+});
+
+test("invalid deep launches stop the caller before discovery", async (t) => {
+  const { repository, connect } = await fixture(t);
+  const target = await repository();
+  const { reject } = await connect();
+  for (const args of [{}, { targetPath: target, scanId: randomUUID() }])
+    await reject(startDeep, args, /exactly one Deep Scan identity/, owner);
+  await reject(
+    startDeep,
+    { targetPath: target, scope: "src" },
+    /requires the whole target/,
+    owner,
+  );
+  await reject(
+    startDeep,
+    { targetPath: target },
+    /owning Codex thread context/,
+  );
+  const missing = await reject(
+    startDeep,
+    { scanId: randomUUID(), userContext: " \t " },
+    /Codex Security scan not found/,
+    deepOwner,
+  );
+  assert.equal(missing._meta, undefined);
+  assert.equal(missing.structuredContent, undefined);
+  for (const instruction of [
+    /discovery did not start or rejoin/,
+    /Stop the current response and surface this exact MCP error/,
+    /Do not call start_codex_security_deep_scan again/,
+    /get_codex_security_scan_context/,
+    /complete_codex_security_scan/,
+    /emit benchmark JSON/,
+  ])
+    assert.match(missing.content[0].text, instruction);
+});
+test("diff setup resolves the commit and rejects a nested checkout as the repository root", async (t) => {
+  const { connect, repository } = await fixture(t);
+  const { read, reject } = await connect();
+  const gitTarget = await repository();
+  const git = (...args: string[]) => gitText(args, { cwd: gitTarget }).trim();
+  git("init", "-q");
+  git("config", "user.name", "Fixture");
+  git("config", "user.email", "fixture@example.com");
+  async function commit(subject: string) {
+    await writeFile(path.join(gitTarget, "fixture.txt"), subject);
+    git("add", "fixture.txt");
+    git("commit", "-qm", subject);
+    return git("rev-parse", "HEAD");
+  }
+  const gitBase = await commit("base");
+  const gitHead = await commit("update fixture");
+
+  const diffTarget = { kind: "commit", headRevision: gitHead };
+  const targetSummary = "Latest commit · fixture";
+  const input = {
+    targetPath: gitTarget,
+    scope: ".",
+    targetSummary,
+    diffTarget,
+  };
+  const { workspace } = await read(openWorkspace, input, owner);
+  assert.equal(workspace.mode, "diff");
+  assert.equal(workspace.targetSummary, targetSummary);
+  assert.equal(workspace.diffTarget.headRevision, gitHead);
+  assert.equal(workspace.setupValidation.valid, true);
+  await reject(
+    openWorkspace,
+    { ...input, mode: "standard" },
+    /requires mode 'diff'/,
+  );
+  const nested = await read(
+    openWorkspace,
+    { ...input, targetPath: path.join(gitTarget, "src") },
+    owner,
+  );
+  assert.equal(nested.workspace.setupValidation.valid, false);
+  assert.match(nested.workspace.setupValidation.error, /repository root/);
+  assert.equal(nested.workspace.targetMetadata.reviewChangesSupported, false);
+  const { setup } = await read("inspect_codex_security_setup", {
+    ...input,
+    mode: "diff",
+    diffTarget: { ...diffTarget, headRevision: "HEAD" },
+  });
+  assert.equal(setup.diffTarget.baseRevision, gitBase);
+  assert.equal(setup.diffTarget.headRevision, gitHead);
+  assert.equal(setup.target.targetMetadata.commitSubject, "update fixture");
+  const saved = await read(submitSetup, {
+    ...input,
+    mode: "diff",
+    sessionId: workspace.id,
+    diffTarget: setup.diffTarget,
+  });
+  assert.deepEqual(saved.workspace.diffTarget, setup.diffTarget);
+});
+test("opening a workspace preserves scope and only its host thread can reopen the saved session", async (t) => {
+  const { root, connect, repository } = await fixture(t);
+  const targetPath = await repository();
+  const replacement = await repository("replacement");
+  const { read, reject } = await connect();
+  const { workspace } = await read(
+    openWorkspace,
+    { targetPath, targetTitle: "Old title", scope: targetPath },
+    owner,
+  );
+  const session = { sessionId: workspace.id };
   assert.equal(workspace.mode, "standard");
-  assert.equal(workspace.userContext, "Focus on uploaded archives.");
+  assert.equal(workspace.scope, ".");
+  assert.equal(workspace.setup.submitted, false);
+  assert.equal(workspace.results, undefined);
   assert.deepEqual(workspace.targetMetadata, {
     hasHead: false,
     isGit: false,
     isWorktree: false,
     reviewChangesSupported: false,
   });
-
-  const sameThreadReopen = await requestAndWait(1162, "tools/call", {
-    name: "open_codex_security_workspace",
-    arguments: { sessionId: workspace.id },
-    _meta: { "openai/threadId": "fixture-thread" },
-  });
-  assertNoError(sameThreadReopen);
   assert.equal(
-    sameThreadReopen.result.structuredContent.workspace.id,
+    (await read(openWorkspace, session, owner)).workspace.id,
     workspace.id,
   );
-
-  const otherThreadOpened = await requestAndWait(1163, "tools/call", {
-    name: "open_codex_security_workspace",
-    arguments: { targetPath: replacementTarget },
-    _meta: { "openai/threadId": "fixture-other-thread" },
-  });
-  assertNoError(otherThreadOpened);
-  assert.notEqual(
-    otherThreadOpened.result.structuredContent.workspace.id,
-    workspace.id,
-  );
-  assert.equal(
-    otherThreadOpened.result.structuredContent.workspace.targetPath,
-    await realpath(replacementTarget),
-  );
-
-  const crossThreadReopen = await requestAndWait(1164, "tools/call", {
-    name: "open_codex_security_workspace",
-    arguments: { sessionId: workspace.id },
-    _meta: { "openai/threadId": "fixture-other-thread" },
-  });
-  assert.equal(crossThreadReopen.result.isError, true);
-  assert.match(
-    crossThreadReopen.result.content[0].text,
+  const another = await read(openWorkspace, { targetPath: replacement }, other);
+  assert.notEqual(another.workspace.id, workspace.id);
+  assert.equal(another.workspace.targetPath, await realpath(replacement));
+  await reject(
+    openWorkspace,
+    session,
     /workspace not found in this thread/,
+    other,
   );
-
-  const metadataFreeReopen = await requestAndWait(1165, "tools/call", {
-    name: "open_codex_security_workspace",
-    arguments: { sessionId: workspace.id },
-  });
-  assert.equal(metadataFreeReopen.result.isError, true);
-  assert.match(
-    metadataFreeReopen.result.content[0].text,
-    /thread metadata is required/i,
+  await reject(openWorkspace, session, /thread metadata is required/i);
+  await reject(
+    openWorkspace,
+    { ...session, scope: "." },
+    /sessionId only reopens/,
   );
-
-  const metadataFreeCreate = await requestAndWait(1166, "tools/call", {
-    name: "open_codex_security_workspace",
-    arguments: { targetPath: target },
+  const deep = await read(openWorkspace, {
+    targetPath,
+    scope: ".",
+    mode: "deep",
   });
-  assertNoError(metadataFreeCreate);
-  assert.match(
-    metadataFreeCreate.result.structuredContent.workspace.id,
-    /^[0-9a-f-]{36}$/,
-  );
-
-  const savedOtherWorkspace = await requestAndWait(2020, "tools/call", {
-    name: "submit_codex_security_setup",
-    arguments: {
-      sessionId: otherThreadOpened.result.structuredContent.workspace.id,
-      targetPath: replacementTarget,
-      scope: ".",
-      mode: "standard",
-    },
-  });
-  assertNoError(savedOtherWorkspace);
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  testServer.notify("notifications/cancelled", {
-    requestId: 2021,
-    reason: "Smoke-test cancellation",
-  });
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  const otherStarted = await requestAndWait(2023, "tools/call", {
-    name: "start_codex_security_scan",
-    arguments: {
-      sessionId: otherThreadOpened.result.structuredContent.workspace.id,
-    },
-  });
-  assertNoError(otherStarted);
-
-  const absoluteScopeOpened = await requestAndWait(150, "tools/call", {
-    name: "open_codex_security_workspace",
-    arguments: { targetPath: target, scope: target, mode: "standard" },
-    _meta: { "openai/threadId": "fixture-aux-thread" },
-  });
-  assertNoError(absoluteScopeOpened);
-  assert.equal(
-    absoluteScopeOpened.result.structuredContent.workspace.scope,
-    ".",
-  );
-
-  const invalidReopen = await requestAndWait(151, "tools/call", {
-    name: "open_codex_security_workspace",
-    arguments: { sessionId: workspace.id, scope: "." },
-  });
-  assert.equal(invalidReopen.result.isError, true);
-  assert.match(invalidReopen.result.content[0].text, /sessionId only reopens/);
-
-  const deepOpened = await requestAndWait(44, "tools/call", {
-    name: "open_codex_security_workspace",
-    arguments: { targetPath: target, scope: ".", mode: "deep" },
-    _meta: { "openai/threadId": "fixture-aux-thread" },
-  });
-  assertNoError(deepOpened);
-  assert.equal(deepOpened.result.structuredContent.workspace.mode, "deep");
-  assert.equal(deepOpened.result.structuredContent.workspace.scope, ".");
-
-  const diffOpened = await requestAndWait(45, "tools/call", {
-    name: "open_codex_security_workspace",
-    arguments: {
-      targetPath: gitTarget,
-      scope: ".",
-      mode: "diff",
-      targetSummary: "Latest commit · fixture",
-      diffTarget: { kind: "commit", headRevision: gitHead },
-    },
-    _meta: { "openai/threadId": "fixture-aux-thread" },
-  });
-  assertNoError(diffOpened);
-  assert.equal(diffOpened.result.structuredContent.workspace.mode, "diff");
-  assert.equal(
-    diffOpened.result.structuredContent.workspace.targetSummary,
-    "Latest commit · fixture",
-  );
-  assert.equal(
-    diffOpened.result.structuredContent.workspace.diffTarget.headRevision,
-    gitHead,
-  );
-  assert.equal(
-    diffOpened.result.structuredContent.workspace.setupValidation.valid,
-    true,
-  );
-
-  const inferredDiffOpened = await requestAndWait(152, "tools/call", {
-    name: "open_codex_security_workspace",
-    arguments: {
-      targetPath: gitTarget,
-      scope: ".",
-      diffTarget: { kind: "commit", headRevision: gitHead },
-    },
-    _meta: { "openai/threadId": "fixture-aux-thread" },
-  });
-  assertNoError(inferredDiffOpened);
-  assert.equal(
-    inferredDiffOpened.result.structuredContent.workspace.mode,
-    "diff",
-  );
-
-  const contradictoryDiffOpened = await requestAndWait(153, "tools/call", {
-    name: "open_codex_security_workspace",
-    arguments: {
-      targetPath: gitTarget,
-      scope: ".",
-      mode: "standard",
-      diffTarget: { kind: "commit", headRevision: gitHead },
-    },
-  });
-  assert.equal(contradictoryDiffOpened.result.isError, true);
-  assert.match(
-    contradictoryDiffOpened.result.content[0].text,
-    /requires mode 'diff'/,
-  );
-
-  const scopedDeepOpened = await requestAndWait(154, "tools/call", {
-    name: "open_codex_security_workspace",
-    arguments: { targetPath: target, scope: "src", mode: "deep" },
-  });
-  assert.equal(scopedDeepOpened.result.isError, true);
-  assert.match(
-    scopedDeepOpened.result.content[0].text,
+  assert.equal(deep.workspace.mode, "deep");
+  assert.equal(deep.workspace.scope, ".");
+  await reject(
+    openWorkspace,
+    { targetPath, scope: "src", mode: "deep" },
     /requires the whole target/,
   );
-
-  const nestedGitTarget = path.join(gitTarget, "nested");
-  await mkdir(nestedGitTarget);
-  const nestedDiffOpened = await requestAndWait(155, "tools/call", {
-    name: "open_codex_security_workspace",
-    arguments: {
-      targetPath: nestedGitTarget,
-      scope: ".",
-      mode: "diff",
-      diffTarget: { kind: "commit", headRevision: gitHead },
-    },
-    _meta: { "openai/threadId": "fixture-aux-thread" },
+  const invalid = await read(openWorkspace, {
+    targetPath: path.join(root, "missing"),
   });
-  assertNoError(nestedDiffOpened);
-  assert.equal(
-    nestedDiffOpened.result.structuredContent.workspace.setupValidation.valid,
-    false,
-  );
-  assert.match(
-    nestedDiffOpened.result.structuredContent.workspace.setupValidation.error,
-    /repository root/,
-  );
-  assert.equal(
-    nestedDiffOpened.result.structuredContent.workspace.targetMetadata
-      .reviewChangesSupported,
-    false,
-  );
-
-  const inspectedSetup = await requestAndWait(46, "tools/call", {
-    name: "inspect_codex_security_setup",
-    arguments: {
-      targetPath: gitTarget,
-      scope: ".",
-      mode: "diff",
-      diffTarget: { kind: "commit", headRevision: "HEAD" },
-    },
+  assert.equal(invalid.workspace.setupValidation.valid, false);
+  assert.equal(invalid.workspace.targetMetadata, undefined);
+  const saved = await read(submitSetup, {
+    ...session,
+    targetPath: replacement,
+    scope: ".",
+    mode: "standard",
   });
-  assertNoError(inspectedSetup);
-  const inspectedCommitTarget =
-    inspectedSetup.result.structuredContent.setup.diffTarget;
-  assert.equal(inspectedCommitTarget.baseRevision, gitBase);
-  assert.equal(
-    inspectedSetup.result.structuredContent.setup.diffTarget.headRevision,
-    gitHead,
-  );
-  assert.equal(
-    inspectedSetup.result.structuredContent.setup.target.targetMetadata
-      .commitSubject,
-    "update fixture",
-  );
-
-  const inspectedCommitOpened = await requestAndWait(2200, "tools/call", {
-    name: "open_codex_security_workspace",
-    arguments: {
-      targetPath: gitTarget,
-      scope: ".",
-      mode: "diff",
-      targetSummary: "Latest commit · fixture",
-      diffTarget: { kind: "commit", headRevision: gitHead },
-    },
-    _meta: { "openai/threadId": "fixture-inspected-commit-thread" },
+  assert.equal(saved.workspace.targetTitle, "replacement");
+});
+async function workspaceServer(t: TestContext) {
+  const data = await fixture(t);
+  const cwd = path.join(data.root, "launch-cwd");
+  await mkdir(cwd);
+  const server = await data.connect({
+    cwd,
+    env: { CODEX_SECURITY_SCAN_ROOT: undefined },
   });
-  assertNoError(inspectedCommitOpened);
+  if (!windows) await rm(cwd, { recursive: true });
+  return { ...data, server, target: await data.repository() };
+}
 
-  const inspectedCommitSaved = await requestAndWait(2201, "tools/call", {
-    name: "submit_codex_security_setup",
-    arguments: {
-      sessionId: inspectedCommitOpened.result.structuredContent.workspace.id,
-      targetPath: gitTarget,
-      scope: ".",
-      mode: "diff",
-      targetSummary: "Latest commit · fixture",
-      diffTarget: inspectedCommitTarget,
-    },
+async function appWorkspace(t: TestContext) {
+  const { server, target, stateDir } = await workspaceServer(t);
+  const args = { targetPath: target, scope: ".", mode: "standard" };
+  const { workspace } = await server.read(openWorkspace, args, owner);
+  const sessionId = workspace.id;
+  const userContext = "Pay attention to the HTTP API.";
+  const response = await server.call(submitSetup, {
+    ...args,
+    sessionId,
+    userContext,
   });
-  assertNoError(inspectedCommitSaved);
-  assert.deepEqual(
-    inspectedCommitSaved.result.structuredContent.workspace.diffTarget,
-    inspectedCommitTarget,
-  );
+  assert.equal(response._meta, undefined);
+  assert.equal(response.structuredContent.workspace.setup.submitted, true);
+  assert.equal(response.structuredContent.workspace.userContext, userContext);
+  return { server, sessionId, target, stateDir };
+}
 
-  const invalidOpened = await requestAndWait(47, "tools/call", {
-    name: "open_codex_security_workspace",
-    arguments: {
-      targetPath: path.join(target, "missing"),
-      scope: ".",
-      mode: "standard",
-    },
-    _meta: { "openai/threadId": "fixture-aux-thread" },
+test("an app handoff reaches the owning thread, tracks progress and completes for the original snapshot", async (t) => {
+  const { server, sessionId, target, stateDir } = await appWorkspace(t);
+  const { call, read, reject } = server;
+  const started = await call(startScan, {
+    model: "gpt-5.6-sol",
+    reasoningEffort: "high",
+    sessionId,
   });
-  assertNoError(invalidOpened);
-  assert.equal(
-    invalidOpened.result.structuredContent.workspace.setupValidation.valid,
-    false,
-  );
-  assert.equal(
-    invalidOpened.result.structuredContent.workspace.targetMetadata,
-    undefined,
-  );
-
-  const inspected = await requestAndWait(40, "tools/call", {
-    name: "inspect_codex_security_target",
-    arguments: { targetPath: target },
+  const initialScan = started.structuredContent.workspace.results;
+  assert.partialDeepStrictEqual(initialScan, {
+    model: "gpt-5.6-sol",
+    reasoningEffort: "high",
+    progress: { phase: "preflight", status: "running" },
+    handoffStatus: "pending",
   });
-  assertNoError(inspected);
-  assert.equal(
-    inspected.result.structuredContent.target.displayName,
-    path.basename(target),
-  );
-  assert.equal(
-    inspected.result.structuredContent.target.targetPath,
-    await realpath(target),
-  );
-  assert.equal(
-    inspected.result.structuredContent.target.targetMetadata
-      .reviewChangesSupported,
-    false,
-  );
-
-  const saved = await requestAndWait(5, "tools/call", {
-    name: "submit_codex_security_setup",
-    arguments: {
-      sessionId: workspace.id,
-      targetPath: target,
-      scope: ".",
-      mode: "standard",
-      userContext: "Pay attention to the HTTP API.",
-    },
-  });
-  assertNoError(saved);
-  assert.equal(saved.result._meta, undefined);
-  const savedWorkspace = saved.result.structuredContent.workspace;
-  assert.equal(savedWorkspace.setup.submitted, true);
-  assert.equal(savedWorkspace.userContext, "Pay attention to the HTTP API.");
-  const started = await requestAndWait(6, "tools/call", {
-    name: "start_codex_security_scan",
-    arguments: {
-      model: "gpt-5.6-sol",
-      reasoningEffort: "high",
-      sessionId: workspace.id,
-    },
-  });
-  assertNoError(started);
-  const startedWorkspace = started.result.structuredContent.workspace;
-  assert.equal(startedWorkspace.results.model, "gpt-5.6-sol");
-  assert.equal(startedWorkspace.results.reasoningEffort, "high");
-
-  const initializedScanDir = startedWorkspace.results.scanDir;
-  assert.equal(
-    initializedScanDir.startsWith(
-      path.join(await realpath(stateDir), "scans") + path.sep,
-    ),
-    true,
-  );
-  assert.equal(
-    initializedScanDir.startsWith(`${resolvedScanRoot}${path.sep}`),
-    false,
-  );
-  const scanId = startedWorkspace.results.scanId;
-  assert.equal(startedWorkspace.results.progress.phase, "preflight");
-  assert.equal(startedWorkspace.results.progress.status, "running");
-  assert.equal(startedWorkspace.results.handoffStatus, "pending");
-  assert.deepEqual(
-    startedWorkspace.results.contract.scope.requiredIncludePaths,
-    ["."],
-  );
-  const snapshotDigest =
-    startedWorkspace.results.contract.target.requiredSnapshotDigest;
+  const { scanId, scanDir } = initialScan;
+  const storedScans = path.join(await realpath(stateDir), "scans");
+  assert.ok(scanDir.startsWith(storedScans + path.sep));
+  assertScanTarget(started._meta, scanId);
+  assert.deepEqual(initialScan.contract.scope.requiredIncludePaths, ["."]);
+  const snapshotDigest = initialScan.contract.target.requiredSnapshotDigest;
   assert.match(
     snapshotDigest,
     /^codex-security-snapshot\/v1:sha256:[a-f0-9]{64}$/,
   );
-  await assert.rejects(
-    readFile(path.join(initializedScanDir, "progress.json"), "utf8"),
-    { code: "ENOENT" },
-  );
-  await assert.rejects(
-    readFile(path.join(initializedScanDir, "events.jsonl"), "utf8"),
-    { code: "ENOENT" },
-  );
+  for (const name of ["progress.json", "events.jsonl"])
+    await assert.rejects(readFile(path.join(scanDir, name)), {
+      code: "ENOENT",
+    });
 
   const handoffClaimToken = randomUUID();
-  const claimedHandoff = await requestAndWait(2002, "tools/call", {
-    name: "claim_codex_security_scan_handoff_delivery",
-    arguments: { claimToken: handoffClaimToken, scanId },
-  });
-  assertNoError(claimedHandoff);
-  assert.equal(
-    claimedHandoff.result.structuredContent.workspace.results.handoffClaimToken,
-    handoffClaimToken,
-  );
-  const attachedHandoff = await requestAndWait(20021, "tools/call", {
-    name: "attach_codex_security_scan_continuation_thread",
-    arguments: {
+  for (const [name, token] of [
+    [claimDelivery, handoffClaimToken],
+    ["release_codex_security_scan_handoff_delivery", null],
+    [claimDelivery, handoffClaimToken],
+  ] as const) {
+    const { workspace } = await read(name, {
+      scanId,
       claimToken: handoffClaimToken,
-      scanId,
-      threadId: "fixture-thread",
-    },
+      threadId: "untrusted-thread",
+    });
+    assert.equal(workspace.results.handoffClaimToken, token);
+  }
+  await call(attachThread, {
+    claimToken: handoffClaimToken,
+    scanId,
+    threadId: "fixture-thread",
   });
-  assertNoError(attachedHandoff);
-  const threadOwnedScan = await requestAndWait(2202, "tools/call", {
-    name: "get_codex_security_scan",
-    arguments: { scanId },
-  });
-  assertNoError(threadOwnedScan);
-  assert.equal(
-    threadOwnedScan.result.structuredContent.scan.continuationThreadId,
-    "fixture-thread",
-  );
 
-  const wrongThreadDelivery = await requestAndWait(2009, "tools/call", {
-    name: "get_codex_security_scan_context",
-    arguments: { handoffClaimToken, scanId },
-    _meta: { "openai/threadId": "fixture-other-thread" },
+  const claim = { handoffClaimToken, scanId };
+  const inspect = await read(getScan, { scanId });
+  assert.equal(inspect.scan.continuationThreadId, "fixture-thread");
+  await reject(getContext, claim, /owning Codex thread/, other);
+  await reject(getContext, { scanId }, /Pass the handoffClaimToken/, owner);
+  const delivered = await call(getContext, claim, {
+    threadId: "fixture-thread",
+    ...entitlements(deniedAccess),
   });
-  assert.equal(wrongThreadDelivery.result.isError, true);
+  const { scan, workspace } = delivered.structuredContent;
+  assert.equal(scan.handoffStatus, "delivered");
+  assert.equal(scan.handoffClaimToken, undefined);
+  assert.equal(workspace.results.handoffClaimToken, undefined);
+  assert.equal(scan.progress.phase, "threat_model");
+  assert.equal(delivered.structuredContent.securityPolicyPaths, undefined);
   assert.match(
-    wrongThreadDelivery.result.content[0].text,
-    /owning Codex thread/,
+    delivered.content[0].text,
+    /Skip it for Amazon Bedrock or API-key-only scans/,
   );
-
-  const missingClaimToken = await requestAndWait(2005, "tools/call", {
-    name: "get_codex_security_scan_context",
-    arguments: { scanId },
-    _meta: { "openai/threadId": "fixture-thread" },
-  });
-  assert.equal(missingClaimToken.result.isError, true);
-  assert.match(
-    missingClaimToken.result.content[0].text,
-    /Pass the handoffClaimToken/,
-  );
-
-  const delivered = await requestAndWait(2003, "tools/call", {
-    name: "get_codex_security_scan_context",
-    arguments: { handoffClaimToken, scanId },
-    _meta: { "openai/threadId": "fixture-thread" },
-  });
-  assertNoError(delivered);
-  assert.equal(
-    delivered.result.structuredContent.scan.handoffStatus,
-    "delivered",
-  );
-  assert.equal(
-    delivered.result.structuredContent.scan.handoffClaimToken,
-    undefined,
-  );
-  assert.equal(
-    delivered.result.structuredContent.workspace.results.handoffClaimToken,
-    undefined,
-  );
-  const reopenedWorkspace = await requestAndWait(2203, "tools/call", {
-    name: "open_codex_security_workspace",
-    arguments: { sessionId: workspace.id },
-    _meta: { "openai/threadId": "fixture-thread" },
-  });
-  assertNoError(reopenedWorkspace);
-  assert.equal(
-    reopenedWorkspace.result.structuredContent.workspace.results
-      .handoffClaimToken,
-    undefined,
-  );
-
-  const supersededClaim = await requestAndWait(2006, "tools/call", {
-    name: "get_codex_security_scan_context",
-    arguments: { handoffClaimToken: randomUUID(), scanId },
-    _meta: { "openai/threadId": "fixture-thread" },
-  });
-  assert.equal(supersededClaim.result.isError, true);
-  assert.match(
-    supersededClaim.result.content[0].text,
+  assert.doesNotMatch(delivered.content[0].text, /lacks Daybreak access/);
+  const reopened = await read(openWorkspace, { sessionId }, owner);
+  assert.equal(reopened.workspace.results.handoffClaimToken, undefined);
+  await reject(
+    getContext,
+    { scanId, handoffClaimToken: randomUUID() },
     /owned by another continuation/,
+    owner,
   );
-
-  const deliveredWithoutToken = await requestAndWait(2007, "tools/call", {
-    name: "get_codex_security_scan_context",
-    arguments: { scanId },
-    _meta: { "openai/threadId": "fixture-thread" },
+  await read(getContext, { scanId }, owner);
+  const longUserContext = `${"Prioritize tenant isolation. ".repeat(120)}Read https://example.test/context.`;
+  const renamedScan = await read("rename_codex_security_scan", {
+    scanId,
+    name: "  - Release audit  ",
   });
-  assertNoError(deliveredWithoutToken);
-
-  const longUserContext = "Prioritize tenant isolation. ".repeat(120).trim();
-  const updatedContext = await requestAndWait(92010, "tools/call", {
-    name: "update_codex_security_scan_context",
-    arguments: { handoffClaimToken, scanId, userContext: longUserContext },
-    _meta: { "openai/threadId": "fixture-thread" },
+  assert.deepEqual(renamedScan, {
+    scanId,
+    name: "- Release audit",
   });
-  assertNoError(updatedContext);
-  assert.equal(
-    updatedContext.result.structuredContent.scan.userContext,
-    longUserContext,
+  const updatedContext = await read(
+    updateContext,
+    { ...claim, userContext: longUserContext },
+    owner,
   );
-  assert.equal(
-    updatedContext.result.structuredContent.workspace.userContext,
-    longUserContext,
-  );
+  assert.equal(updatedContext.scan.userContext, longUserContext);
+  assert.equal(updatedContext.workspace.userContext, longUserContext);
 
+  const budget = await read(
+    updateContext,
+    { ...claim, maxTimeMinutes: 2.5 },
+    owner,
+  );
+  assert.equal(budget.scan.userContext, longUserContext);
+  const policy = budget.investigationPolicy;
+  assert.ok(typeof policy === "string" && policy.includes("2.5"));
+  const resumedBudget = await call(getContext, claim, {
+    threadId: "fixture-thread",
+    ...entitlements({
+      schemaVersion: 1,
+      status: "granted",
+      stale: false,
+      grants: [{ level: "tac1", source: "project" }],
+    }),
+  });
+  assert.ok(resumedBudget.content[0].text.includes(policy));
+
+  assert.doesNotMatch(
+    resumedBudget.content[0].text,
+    /Daybreak|access-advisory/,
+  );
   const appUserContext = "Focus on account recovery. ".repeat(120).trim();
-  const appUpdatedContext = await requestAndWait(92011, "tools/call", {
-    name: "update_codex_security_scan_context_from_app",
-    arguments: { scanId, userContext: appUserContext },
-  });
-  assertNoError(appUpdatedContext);
-  assert.equal(
-    appUpdatedContext.result.structuredContent.scan.userContext,
-    appUserContext,
+  const appUpdatedContext = await read(
+    "update_codex_security_scan_context_from_app",
+    { scanId, userContext: appUserContext },
   );
+  assert.equal(appUpdatedContext.scan.userContext, appUserContext);
 
-  const urlContextUpdate = "Read https://example.test/context.";
-  const updatedContextUrl = await requestAndWait(92012, "tools/call", {
-    name: "update_codex_security_scan_context",
-    arguments: {
-      handoffClaimToken,
-      scanId,
-      userContext: urlContextUpdate,
-    },
-    _meta: { "openai/threadId": "fixture-thread" },
-  });
-  assertNoError(updatedContextUrl);
-  assert.equal(
-    updatedContextUrl.result.structuredContent.scan.userContext,
-    urlContextUpdate,
-  );
-  assert.equal(
-    updatedContextUrl.result.structuredContent.workspace.userContext,
-    urlContextUpdate,
-  );
-
-  const conflictingPreflightCounts = await requestAndWait(90161, "tools/call", {
-    name: "update_codex_security_scan_progress",
-    arguments: {
-      scanId,
-      handoffClaimToken,
-      phaseItemsTotal: 1,
-      preflightChecks: [
-        {
-          capability: "delegated_workers",
-          reason: "Delegated workers are available.",
-          severity: "warn",
-          status: "pass",
-        },
-      ],
-    },
-  });
-  assert.equal(conflictingPreflightCounts.result.isError, true);
-  assert.match(
-    conflictingPreflightCounts.result.content[0].text,
-    /preflightChecks derives/,
-  );
-
-  const successfulPreflightChecks = [
+  const mappingProgress = await read(
+    updateProgress,
     {
-      capability: "delegated_workers",
-      reason: "Delegated workers are available.",
-      severity: "warn",
-      status: "pass",
+      ...claim,
+      phaseItemsTotal: 4,
+      phaseItemsCompleted: 4,
+      phaseProgressUnit: "threat_surfaces",
     },
     {
-      capability: "goal_tools",
-      reason: "Goal tools help long scans preserve completion criteria.",
-      severity: "suggest",
-      status: "pass",
-    },
-    {
-      capability: "goals_enabled",
-      reason: "Goals are enabled.",
-      severity: "suggest",
-      status: "pass",
-    },
-  ];
-  const incompletePreflightProgress = await requestAndWait(
-    90162,
-    "tools/call",
-    {
-      name: "update_codex_security_scan_progress",
-      arguments: {
-        scanId,
-        handoffClaimToken,
-        preflightChecks: [
-          {
-            capability: "usable_worker_slots_6",
-            reason: "The runtime did not report worker capacity.",
-            severity: "block",
-            status: "unknown",
-          },
-          ...successfulPreflightChecks,
-        ],
-      },
-    },
-  );
-  assertNoError(incompletePreflightProgress);
-  assert.equal(
-    incompletePreflightProgress.result.structuredContent.scan.progress
-      .preflightIssues[0].status,
-    "unknown",
-  );
-  assert.deepEqual(
-    incompletePreflightProgress.result.structuredContent.scan.progress
-      .preflightProgress,
-    { completed: 3, total: 4 },
-  );
-
-  const blockedPreflightProgress = await requestAndWait(90163, "tools/call", {
-    name: "update_codex_security_scan_progress",
-    arguments: {
-      scanId,
-      handoffClaimToken,
-      preflightChecks: [
-        {
-          capability: "usable_worker_slots_6",
-          reason: "Only three usable worker slots are available.",
-          severity: "block",
-          status: "fail",
-        },
-        ...successfulPreflightChecks,
-      ],
-    },
-  });
-  assertNoError(blockedPreflightProgress);
-  assert.equal(
-    blockedPreflightProgress.result.structuredContent.scan.progress
-      .preflightIssues[0].capability,
-    "usable_worker_slots_6",
-  );
-  assert.deepEqual(
-    blockedPreflightProgress.result.structuredContent.scan.progress
-      .preflightProgress,
-    { completed: 4, total: 4 },
-  );
-
-  const readyPreflightProgress = await requestAndWait(90164, "tools/call", {
-    name: "update_codex_security_scan_progress",
-    _meta: {
       "openai/threadId": "fixture-thread",
       "x-codex-turn-metadata": {
         model: "gpt-5.6-terra",
         reasoning_effort: "low",
       },
     },
-    arguments: {
-      scanId,
-      handoffClaimToken,
-      preflightChecks: [
-        {
-          capability: "usable_worker_slots_6",
-          reason: "The scan will continue with reduced parallelism.",
-          severity: "warn",
-          status: "fail",
-        },
-        ...successfulPreflightChecks,
-      ],
-    },
-  });
-  assertNoError(readyPreflightProgress);
-  assert.equal(
-    readyPreflightProgress.result.structuredContent.scan.model,
-    "gpt-5.6-terra",
-  );
-  assert.equal(
-    readyPreflightProgress.result.structuredContent.scan.reasoningEffort,
-    "low",
-  );
-  assert.equal(
-    readyPreflightProgress.result.structuredContent.scan.progress
-      .preflightIssues[0].severity,
-    "warn",
-  );
-  assert.deepEqual(
-    readyPreflightProgress.result.structuredContent.scan.progress
-      .preflightProgress,
-    { completed: 4, total: 4 },
-  );
-  assert.equal(
-    readyPreflightProgress.result.structuredContent.scan.userContext,
-    urlContextUpdate,
   );
 
-  const nextPhaseUserContext = "Prioritize password-reset token validation.";
-  const updatedPhaseContext = await requestAndWait(92013, "tools/call", {
-    name: "update_codex_security_scan_context",
-    arguments: {
-      handoffClaimToken,
+  const { scan: savedScan } = await read(getScan, { scanId });
+  assert.equal(savedScan.name, "- Release audit");
+  assert.deepEqual(mappingProgress, {
+    scan: {
       scanId,
-      userContext: nextPhaseUserContext,
+      progress: savedScan.progress,
+      userContext: appUserContext,
     },
-    _meta: { "openai/threadId": "fixture-thread" },
   });
-  assertNoError(updatedPhaseContext);
+  assert.equal(savedScan.model, "gpt-5.6-terra");
+  assert.equal(savedScan.reasoningEffort, "low");
+  assert.deepEqual(savedScan.progress.phaseProgress, {
+    completed: 4,
+    total: 4,
+    unit: "threat_surfaces",
+  });
 
-  const updated = await requestAndWait(8, "tools/call", {
-    name: "update_codex_security_scan_progress",
-    arguments: {
-      scanId,
-      phase: "validation",
-      phaseItemsTotal: 4,
-      phaseItemsCompleted: 1,
-      phaseProgressUnit: "candidate_findings",
-      reviewItemsTotal: 31,
-      reviewItemsCompleted: 22,
-      reportableFindingsCount: 1,
-      handoffClaimToken,
-    },
+  await read(updateContext, { ...claim, userContext: longUserContext }, owner);
+  const updated = await read(updateProgress, {
+    ...claim,
+    phase: "validation",
+    phaseItemsTotal: 4,
+    phaseItemsCompleted: 1,
+    phaseProgressUnit: "candidate_findings",
+    reviewItemsTotal: 31,
+    reviewItemsCompleted: 22,
+    reportableFindingsCount: 1,
   });
-  assertNoError(updated);
-  assert.equal(
-    updated.result.structuredContent.scan.userContext,
-    nextPhaseUserContext,
-  );
-  assert.deepEqual(updated.result.structuredContent.scan.progress.coverage, {
+  assert.equal(updated.scan.userContext, longUserContext);
+  assert.deepEqual(updated.scan.progress.coverage, {
     closedRows: 22,
-    filesTotal: 1,
+    filesTotal: null,
     worklistRows: 31,
   });
-  assert.deepEqual(
-    updated.result.structuredContent.scan.progress.phaseProgress,
-    {
-      completed: 1,
-      total: 4,
-      unit: "candidate_findings",
-    },
-  );
-  assert.equal(
-    updated.result.structuredContent.scan.progress.preflightIssues[0]
-      .capability,
-    "usable_worker_slots_6",
-  );
-  assert.deepEqual(
-    updated.result.structuredContent.scan.progress.preflightProgress,
-    {
-      completed: 4,
-      total: 4,
-    },
-  );
-
-  await writeCompletedContract(initializedScanDir, scanId, snapshotDigest);
-  await writeFile(path.join(target, "src/a.py"), "changed\n");
-  const completed = await requestAndWait(802, "tools/call", {
-    name: "complete_codex_security_scan",
-    arguments: { handoffClaimToken, scanId },
+  assert.deepEqual(updated.scan.progress.phaseProgress, {
+    completed: 1,
+    total: 4,
+    unit: "candidate_findings",
   });
-  assertNoError(completed);
-  assert.deepEqual(completed.result.structuredContent.scan.warnings, [
+  assert.deepEqual(updated.scan.progress.preflightProgress, {
+    completed: 0,
+    total: 0,
+  });
+
+  await recordDraft(server, scanId, handoffClaimToken);
+  await writeFile(path.join(target, "src/a.py"), "changed\n");
+  const completed = await read(completeScan, claim);
+  const historical = await read(getContext, claim);
+  assert.equal(historical.investigationPolicy, undefined);
+  assert.deepEqual(completed.scan.warnings, [
     "Directory contents changed while the scan was running; results were saved for the original snapshot.",
   ]);
-  await writeFile(path.join(target, "src/a.py"), "vulnerable\n");
-  assert.equal(
-    completed.result.structuredContent.scan.progress.status,
-    "complete",
-  );
-  assert.equal(completed.result.structuredContent.scan.findings.length, 2);
-  assert.equal(
-    completed.result.structuredContent.workspace.results.progress.status,
-    "complete",
-  );
-  const refreshed = await requestAndWait(10, "tools/call", {
-    name: "get_codex_security_scan",
-    arguments: { scanId },
-  });
-  assertNoError(refreshed);
-  const results = refreshed.result.structuredContent.scan;
+
+  assert.equal(completed.scan.progress.status, "complete");
+  assert.equal(completed.scan.findings.length, 2);
+  assert.equal(completed.workspace.results.progress.status, "complete");
+  const refreshed = await call(getScan, { scanId: scanId.toUpperCase() });
+  assertScanTarget(refreshed._meta, scanId);
+  const results = refreshed.structuredContent.scan;
   assert.equal(results.findings.length, 2);
-  assert.equal(results.findingCount, 2);
   assert.deepEqual(results.severityCounts, { high: 1, informational: 1 });
-  assert.equal(results.reportAvailable, true);
-  assert.equal(
-    results.artifacts.findings,
-    path.join(initializedScanDir, "findings.json"),
-  );
-  assert.equal(
-    results.artifacts.markdownReport,
-    path.join(initializedScanDir, "report.md"),
-  );
+  assert.partialDeepStrictEqual(results, {
+    findingCount: 2,
+    reportAvailable: true,
+    artifacts: {
+      findings: path.join(scanDir, "findings.json"),
+      markdownReport: path.join(scanDir, "report.md"),
+    },
+  });
   assert.equal(
     results.findings[0].locations[0].absolutePath,
     path.join(await realpath(target), "src/a.py"),
   );
   assert.deepEqual(results.findings[0].triage, { status: "open" });
   assert.deepEqual(results.findings[0].remediationState, { state: "idle" });
-
-  const occurrenceId = results.findings[0].occurrenceId;
-  const remediationRequestId = randomUUID();
-  const closedFinding = await requestAndWait(60, "tools/call", {
-    name: "set_codex_security_finding_triage",
-    arguments: {
-      occurrenceId,
-      status: "closed",
-      closeReason: "false_positive",
-      note: "The archive path is normalized before the write.",
-    },
-  });
-  assertNoError(closedFinding);
-  assert.equal(
-    closedFinding.result.structuredContent.scan.findings[0].triage.status,
-    "closed",
+});
+async function completedScan(t: TestContext) {
+  const data = await workspaceServer(t);
+  const { server, target } = data;
+  const { scanId, handoffClaimToken } = await server.read(
+    startStandard,
+    { targetPath: target },
+    owner,
   );
-  assert.equal(
-    closedFinding.result.structuredContent.scan.findings[0].triage.closeReason,
-    "false_positive",
+  await recordDraft(server, scanId, handoffClaimToken);
+  const { scan } = await server.read(
+    completeScan,
+    { scanId, handoffClaimToken },
+    owner,
   );
-
-  const generationActionToken = randomUUID();
-  const rejectedClosedPatch = await requestAndWait(159, "tools/call", {
-    name: "request_codex_security_finding_remediation",
-    arguments: {
-      actionToken: generationActionToken,
-      occurrenceId,
-      requestId: remediationRequestId,
-    },
-  });
-  assert.equal(rejectedClosedPatch.result.isError, true);
-  assert.match(
-    rejectedClosedPatch.result.content[0].text,
-    /Reopen this finding/,
+  return { ...data, scan };
+}
+test("native indexes filter before paging and exports point to the selected scan", async (t) => {
+  const { target, server, scan, repository } = await completedScan(t);
+  const { scanId, scanDir } = scan;
+  const { read } = server;
+  const [primary, secondary] = scan.findings;
+  const repeat = await read(startStandard, { targetPath: target }, owner);
+  await read(
+    startStandard,
+    { targetPath: await repository("unrelated") },
+    other,
   );
-  const reopenedFinding = await requestAndWait(160, "tools/call", {
-    name: "set_codex_security_finding_triage",
-    arguments: { occurrenceId, status: "open" },
+  const occurrences = (page: { findings: { occurrenceId: string }[] }) =>
+    page.findings.map((f) => f.occurrenceId);
+  const page1 = await read(listGlobalFindings, { limit: 1 });
+  assert.deepEqual(occurrences(page1), [primary.occurrenceId]);
+  assert.equal(page1.limit, 1);
+  assert.equal(page1.nextOffset, 1);
+  const { targetId } = page1.findings[0];
+  assert.match(targetId, /^target_sha256_[0-9a-f]{64}$/);
+  assert.equal(page1.findings[0].occurrenceCount, 1);
+  assert.equal(page1.findings[0].scanId, scanId);
+  const page2 = await read(listGlobalFindings, {
+    offset: page1.nextOffset,
+    limit: 20,
   });
-  assertNoError(reopenedFinding);
-
-  const canceledRequestId = randomUUID();
-  const canceledActionToken = randomUUID();
-  const requestedThenCanceledPatch = await requestAndWait(500, "tools/call", {
-    name: "request_codex_security_finding_remediation",
-    arguments: {
-      actionToken: canceledActionToken,
-      occurrenceId,
-      requestId: canceledRequestId,
-    },
+  assert.deepEqual(occurrences(page2), [secondary.occurrenceId]);
+  assert.partialDeepStrictEqual(page2, {
+    limit: 20,
+    offset: 1,
+    nextOffset: null,
   });
-  assertNoError(requestedThenCanceledPatch);
-  const canceledPatch = await requestAndWait(501, "tools/call", {
-    name: "cancel_codex_security_finding_remediation_request",
-    arguments: {
-      actionToken: canceledActionToken,
-      occurrenceId,
-      requestId: canceledRequestId,
-    },
+  const local = await read(listFindings, { scanId, limit: 1 });
+  assert.deepEqual(occurrences(local.findingsPage), [primary.occurrenceId]);
+  assert.equal(local.findingsPage.total, 2);
+  assert.equal(local.findingsPage.nextOffset, 1);
+  const global = await read(listGlobalFindings, {
+    targetId,
+    repository: "--unrelated",
+    query: "SRC/",
+    status: "open",
+    severity: "informational",
+    limit: 1,
   });
-  assertNoError(canceledPatch);
+  assert.deepEqual(occurrences(global), [secondary.occurrenceId]);
+  assert.equal(global.nextOffset, null);
+  const filtered = await read(listFindings, {
+    scanId,
+    query: "SRC/INFO.PY",
+    limit: 1,
+  });
+  assert.deepEqual(occurrences(filtered.findingsPage), [
+    secondary.occurrenceId,
+  ]);
+  assert.equal(filtered.findingsPage.total, 1);
+  const dash = await read(listScans, { query: "--synthetic-query" });
+  assert.deepEqual(dash.scans, []);
+  const listed = await read(listScans, {
+    query: "MCP-SMOKE-",
+    targetId,
+    mode: "standard",
+    status: "running",
+    limit: 1,
+  });
   assert.deepEqual(
-    canceledPatch.result.structuredContent.scan.findings[0].remediationState,
-    {
-      state: "idle",
-    },
+    listed.scans.map((s: { scanId: string }) => s.scanId),
+    [repeat.scanId],
+  );
+  assert.equal(listed.limit, 1);
+  assert.equal(listed.nextOffset, null);
+  assert.equal(listed.scans[0].progress.status, "running");
+  assert.equal("artifacts" in listed.scans[0], false);
+  assert.equal("findings" in listed.scans[0], false);
+  const { repositories, nextOffset } = await read(listRepositories, {
+    query: "MCP-SMOKE-",
+    status: "open_findings",
+    limit: 1,
+  });
+  assert.equal(repositories.length, 1);
+  assert.equal(nextOffset, null);
+  const [repo] = repositories;
+  assert.equal(repo.targetId, targetId);
+  assert.equal(repo.checkoutAvailable, true);
+  assert.equal(repo.latestScan.scanId, repeat.scanId);
+  assert.equal(repo.openFindingsCount, 2);
+  assert.equal(repo.scanCount, 2);
+  const csvExport = await read("export_codex_security_findings", {
+    scanId,
+    format: "csv",
+  });
+  assert.equal(
+    csvExport.export.path,
+    path.join(scanDir, "exports", "findings.csv"),
+  );
+  assert.match(
+    await readFile(csvExport.export.path, "utf8"),
+    /occurrence_id,finding_id,title/,
   );
 
-  const requestedPatch = await requestAndWait(61, "tools/call", {
-    name: "request_codex_security_finding_remediation",
-    arguments: {
-      actionToken: generationActionToken,
-      occurrenceId,
-      requestId: remediationRequestId,
-    },
+  const sarifExport = await read("export_codex_security_findings", {
+    scanId,
+    format: "sarif",
   });
-  assertNoError(requestedPatch);
   assert.equal(
-    requestedPatch.result.structuredContent.scan.findings[0].remediationState
-      .state,
-    "requested",
+    sarifExport.export.path,
+    path.join(scanDir, "exports", "results.sarif"),
   );
-  const rejectedPendingClose = await requestAndWait(161, "tools/call", {
-    name: "set_codex_security_finding_triage",
-    arguments: { occurrenceId, status: "closed", closeReason: "already_fixed" },
+});
+test("remediation grants one finding, exposes trusted assessment only for generation and verification, and applies the reviewed patch", async (t) => {
+  const { scan: results, target, server, stateDir } = await completedScan(t);
+  const { scanId, scanDir } = results;
+  const { call, read, reject } = server;
+  const request = (occurrenceId: string) => ({
+    occurrenceId,
+    requestId: randomUUID(),
+    actionToken: randomUUID(),
   });
-  assert.equal(rejectedPendingClose.result.isError, true);
-  assert.match(
-    rejectedPendingClose.result.content[0].text,
+  const occurrenceId = results.findings[0].occurrenceId;
+  const generationRequest = request(occurrenceId);
+  const context = (claim: object) =>
+    read(getContext, { scanId, ...claim }, other);
+  async function change(name: string, args: object) {
+    const response = await read(name, args);
+    if (name === setRemediation) {
+      assert.deepEqual(Object.keys(response), ["scan"]);
+      assert.equal(response.scan.findings.length, 1);
+      assert.equal(response.scan.findings[0].occurrenceId, occurrenceId);
+    }
+    return response.scan.findings[0].remediationState;
+  }
+  const untrusted = await readJson(scanDir, "findings.json");
+  assert.equal(
+    untrusted.findings[0].continuumAssessment.verdict,
+    "EXPLOITABLE",
+  );
+  const closed = await read(triage, {
+    occurrenceId,
+    status: "closed",
+    closeReason: "false_positive",
+    note: "--synthetic triage note",
+  });
+  const decision = closed.scan.findings[0].triage;
+  assert.equal(decision.note, "--synthetic triage note");
+  assert.equal(decision.status, "closed");
+  assert.equal(decision.closeReason, "false_positive");
+  await reject(requestRemediation, generationRequest, /Reopen this finding/);
+  await call(triage, { occurrenceId, status: "open" });
+  const canceled = request(occurrenceId);
+  await call(requestRemediation, canceled);
+  assert.deepEqual(
+    await change("cancel_codex_security_finding_remediation_request", canceled),
+    { state: "idle" },
+  );
+  for (const [name, token] of [
+    [requestRemediation, generationRequest.actionToken],
+    ["release_codex_security_finding_remediation_claim", null],
+    [
+      "claim_codex_security_finding_remediation_resend",
+      generationRequest.actionToken,
+    ],
+  ] as const) {
+    const state = await change(name, generationRequest);
+    assert.equal(state.state, "requested");
+    assert.equal(state.actionClaimToken, token);
+  }
+  const generationClaim = {
+    occurrenceId,
+    requestId: generationRequest.requestId.toUpperCase(),
+    actionToken: generationRequest.actionToken.toUpperCase(),
+  };
+  const configFile = path.join(
+    stateDir,
+    "validation-providers",
+    scanId + ".json",
+  );
+  const configuration = {
+    provider: "continuum",
+    continuum: { environment_id: "fixture" },
+  };
+  const assessment = {
+    itemId: occurrenceId,
+    provider: "continuum",
+    findingId: "f",
+    findingArn:
+      "arn:aws:continuum:us-east-1:000000000000:environments/fixture/code-findings/f",
+    submittedAt: "2026-10-01T00:00:00.000Z",
+    verdict: "UNCERTAIN",
+    terminalStatus: "FAILED",
+    claimMatch: "unknown",
+    freshness: { stale: false, reasons: [] },
+    reasons: [],
+  };
+  const projection = path.join(scanDir, "validation.json");
+  const writePrivate = (file: string, value: object) =>
+    writeFile(file, JSON.stringify(value), { mode: 0o600 });
+  const save = (record: object) =>
+    writePrivate(configFile + ".result", {
+      schemaVersion: continuumAssessmentVersion,
+      configuration,
+      repositoryPath: results.targetPath,
+      result: { provider: "continuum" },
+      retry: null,
+      records: {
+        schemaVersion: 1,
+        items: [
+          { ...assessment, itemId: results.findings[1].occurrenceId },
+          record,
+        ],
+      },
+    });
+  await mkdir(path.dirname(configFile), { recursive: true, mode: 0o700 });
+  await writePrivate(configFile, configuration);
+  // Both the draft finding and the scan-local artifact can contain model-authored claims.
+  await writeJson(projection, {
+    schemaVersion: 1,
+    items: [{ ...assessment, verdict: "EXPLOITABLE" }],
+  });
+
+  const baseline = await context(generationClaim);
+  const original = baseline.scan.findings[0];
+  assert.equal(original.occurrenceId, occurrenceId);
+  assert.equal(
+    original.remediationState.actionClaimToken,
+    generationRequest.actionToken,
+  );
+  assert.equal(original.continuumAssessment, undefined);
+  assert.deepEqual(original.remediationTests, remediationCriteria);
+  const modelAssessment = {
+    itemId: occurrenceId,
+    provider: "continuum",
+    verdict: assessment.verdict,
+    terminalStatus: assessment.terminalStatus,
+    claimMatch: "unknown",
+    freshness: { stale: false },
+  };
+  await save(assessment);
+
+  const unauthorized =
+    /no longer owned by the supplied request and action token/;
+  await reject(
+    getContext,
+    {
+      scanId,
+      ...generationClaim,
+      occurrenceId: results.findings[1].occurrenceId,
+    },
+    unauthorized,
+    other,
+  );
+  const scoped = await context(generationClaim);
+  assert.deepEqual(Object.keys(scoped), ["scan"]);
+  assert.deepEqual(Object.keys(scoped.scan).sort(), [
+    "findings",
+    "scanDir",
+    "scanId",
+    "targetPath",
+    "targetRevision",
+  ]);
+  assert.deepEqual(scoped.scan.findings, [
+    includesSdkValidation
+      ? { ...original, continuumAssessment: modelAssessment }
+      : original,
+  ]);
+  await reject(
+    triage,
+    { occurrenceId, status: "closed", closeReason: "already_fixed" },
     /pending remediation operation/,
   );
+
+  const manifestPath = path.join(scanDir, "scan-manifest.json");
+  const sealedManifest = await readFile(manifestPath);
   const remediationPatch = `diff --git a/src/a.py b/src/a.py
 --- a/src/a.py
 +++ b/src/a.py
@@ -2992,715 +1935,309 @@ try {
 -vulnerable
 +fixed
 `;
-  await writeFile(
-    path.join(initializedScanDir, "remediation.patch"),
-    remediationPatch,
-  );
-  const generatedPatch = await requestAndWait(62, "tools/call", {
-    name: "set_codex_security_finding_remediation",
-    arguments: {
-      actionToken: generationActionToken,
-      occurrenceId,
-      requestId: remediationRequestId,
-      expectedVersion: 1,
-      state: "generated",
-      patchPath: "remediation.patch",
-      patchDigest: `sha256:${hash("sha256", remediationPatch)}`,
-      summary: "Contain archive extraction under the output root.",
-    },
-  });
-  assertNoError(generatedPatch);
-  assert.equal(
-    generatedPatch.result.structuredContent.scan.findings[0].remediationState
-      .state,
-    "generated",
-  );
-  assert.equal(
-    generatedPatch.result.structuredContent.scan.findings[0].remediationState
-      .patch,
-    remediationPatch,
-  );
 
-  const applyActionToken = randomUUID();
-  const requestedApply = await requestAndWait(65, "tools/call", {
-    name: "request_codex_security_finding_remediation_action",
-    arguments: {
-      action: "apply",
-      actionToken: applyActionToken,
-      expectedVersion: 2,
-      occurrenceId,
-      requestId: remediationRequestId,
-    },
+  const remediation = await change(setRemediation, {
+    ...generationClaim,
+    expectedVersion: 1,
+    state: "generated",
+    patch: remediationPatch,
+    summary: "Fix the first line.",
   });
-  assertNoError(requestedApply);
+  const savedPatchPath = path.join(scanDir, remediation.patchPath);
+  assert.equal(remediation.state, "generated");
+  assert.equal(remediation.patch, remediationPatch);
   assert.equal(
-    requestedApply.result.structuredContent.scan.findings[0].remediationState
-      .pendingAction,
-    "apply",
+    remediation.patchDigest,
+    `sha256:${hash("sha256", remediationPatch)}`,
   );
-  assert.equal(
-    requestedApply.result.structuredContent.scan.findings[0].remediationState
-      .version,
-    3,
-  );
-  const markedApplyDelivered = await requestAndWait(166, "tools/call", {
-    name: "mark_codex_security_finding_remediation_delivered",
-    arguments: {
-      actionToken: applyActionToken,
-      occurrenceId,
-      requestId: remediationRequestId,
-    },
-  });
-  assertNoError(markedApplyDelivered);
-  assert.ok(
-    markedApplyDelivered.result.structuredContent.scan.findings[0]
-      .remediationState.actionDeliveredAt,
-  );
-  execFileSync(
-    "git",
-    ["apply", "--no-index", path.join(initializedScanDir, "remediation.patch")],
-    {
-      cwd: target,
-    },
-  );
-
-  const appliedPatch = await requestAndWait(66, "tools/call", {
-    name: "set_codex_security_finding_remediation",
-    arguments: {
-      actionToken: applyActionToken,
-      baseRevision: "unversioned",
-      expectedVersion: 3,
-      occurrenceId,
-      requestId: remediationRequestId,
-      state: "applied",
-    },
-  });
-  assertNoError(appliedPatch);
-  assert.equal(
-    appliedPatch.result.structuredContent.scan.findings[0].remediationState
-      .state,
-    "applied",
-  );
-
-  const verifyActionToken = randomUUID();
-  const requestedVerify = await requestAndWait(168, "tools/call", {
-    name: "request_codex_security_finding_remediation_action",
-    arguments: {
-      action: "verify",
-      actionToken: verifyActionToken,
-      expectedVersion: 4,
-      occurrenceId,
-      requestId: remediationRequestId,
-    },
-  });
-  assertNoError(requestedVerify);
-  assert.equal(
-    requestedVerify.result.structuredContent.scan.findings[0].remediationState
-      .pendingAction,
-    "verify",
-  );
-  assert.equal(
-    requestedVerify.result.structuredContent.scan.findings[0].remediationState
-      .version,
-    5,
-  );
-
-  const verifyingPatch = await requestAndWait(169, "tools/call", {
-    name: "set_codex_security_finding_remediation",
-    arguments: {
-      actionToken: verifyActionToken,
-      baseRevision: "unversioned",
-      expectedVersion: 5,
-      occurrenceId,
-      requestId: remediationRequestId,
-      state: "verifying",
-    },
-  });
-  assertNoError(verifyingPatch);
-  assert.equal(
-    verifyingPatch.result.structuredContent.scan.findings[0].remediationState
-      .state,
-    "verifying",
-  );
-  assert.equal(
-    verifyingPatch.result.structuredContent.scan.findings[0].remediationState
-      .pendingAction,
-    "verify",
-  );
-
-  const verifiedPatch = await requestAndWait(170, "tools/call", {
-    name: "set_codex_security_finding_remediation",
-    arguments: {
-      actionToken: verifyActionToken,
-      baseRevision: "unversioned",
-      expectedVersion: 6,
-      occurrenceId,
-      requestId: remediationRequestId,
-      state: "verified",
-      verificationSummary: "Focused remediation checks passed.",
-    },
-  });
-  assertNoError(verifiedPatch);
-  assert.equal(
-    verifiedPatch.result.structuredContent.scan.findings[0].remediationState
-      .state,
-    "verified",
-  );
-  assert.equal(
-    verifiedPatch.result.structuredContent.scan.findings[0].remediationState
-      .pendingAction,
-    null,
-  );
-  assert.equal(
-    verifiedPatch.result.structuredContent.scan.findings[0].remediationState
-      .verificationSummary,
-    "Focused remediation checks passed.",
-  );
-
-  const findingsPage = await requestAndWait(67, "tools/call", {
-    name: "list_codex_security_findings",
-    arguments: { scanId, offset: 0, limit: 1 },
-  });
-  assertNoError(findingsPage);
-  assert.equal(
-    findingsPage.result.structuredContent.findingsPage.findings.length,
-    1,
-  );
-  assert.equal(
-    findingsPage.result.structuredContent.findingsPage.nextOffset,
-    1,
-  );
-  assert.equal(findingsPage.result.structuredContent.findingsPage.total, 2);
-  const filteredFindingsPage = await requestAndWait(94001, "tools/call", {
-    name: "list_codex_security_findings",
-    arguments: {
-      scanId,
-      query: "SRC/A.PY",
-      severity: "high",
-      status: "open",
-      limit: 1,
-    },
-  });
-  assertNoError(filteredFindingsPage);
   assert.deepEqual(
-    filteredFindingsPage.result.structuredContent.findingsPage.findings.map(
-      (finding: { occurrenceId: string }) => finding.occurrenceId,
-    ),
-    [occurrenceId],
+    await readFile(savedPatchPath),
+    Buffer.from(remediationPatch),
   );
+  assert.deepEqual(await readFile(manifestPath), sealedManifest);
   assert.equal(
-    filteredFindingsPage.result.structuredContent.findingsPage.total,
-    1,
+    await readFile(path.join(target, "src/a.py"), "utf8"),
+    "vulnerable\n",
   );
 
-  const csvExport = await requestAndWait(63, "tools/call", {
-    name: "export_codex_security_findings",
-    arguments: { scanId, format: "csv" },
-  });
-  assertNoError(csvExport);
-  assert.equal(
-    csvExport.result.structuredContent.export.path,
-    path.join(initializedScanDir, "exports", "findings.csv"),
+  async function next(action: "apply" | "verify", expectedVersion: number) {
+    const claim = { ...generationRequest, actionToken: randomUUID() };
+    const pending = await change(
+      "request_codex_security_finding_remediation_action",
+      { ...claim, action, expectedVersion },
+    );
+    assert.equal(pending.pendingAction, action);
+    assert.equal(pending.version, expectedVersion + 1);
+    return claim;
+  }
+  const apply = await next("apply", 2);
+  const assigned = (await context(apply)).scan.findings[0];
+  assert.equal(assigned.triage.status, "open");
+  assert.equal(assigned.continuumAssessment, undefined);
+  assert.equal(assigned.remediationState.patch, remediationPatch);
+  const marked = await change(
+    "mark_codex_security_finding_remediation_delivered",
+    apply,
   );
+  assert.ok(marked.actionDeliveredAt);
+  execFileSync("git", ["apply", "--no-index", "-"], {
+    cwd: target,
+    input: await readFile(savedPatchPath),
+  });
   assert.match(
-    await readFile(csvExport.result.structuredContent.export.path, "utf8"),
-    /occurrence_id,finding_id,title/,
+    await readFile(path.join(target, "src/a.py"), "utf8"),
+    /^fixed\r?\n$/,
   );
 
-  const sarifExport = await requestAndWait(64, "tools/call", {
-    name: "export_codex_security_findings",
-    arguments: { scanId, format: "sarif" },
+  const baseRevision = "unversioned";
+  const applied = await change(setRemediation, {
+    ...apply,
+    baseRevision,
+    expectedVersion: 3,
+    state: "applied",
+    patchPath: remediation.patchPath,
   });
-  assertNoError(sarifExport);
-  assert.equal(
-    sarifExport.result.structuredContent.export.path,
-    path.join(initializedScanDir, "exports", "results.sarif"),
+  assert.equal(applied.state, "applied");
+  const verify = await next("verify", 4);
+  const verifying = await change(setRemediation, {
+    ...verify,
+    baseRevision,
+    expectedVersion: 5,
+    state: "verifying",
+  });
+  assert.equal(verifying.state, "verifying");
+  assert.equal(verifying.pendingAction, "verify");
+  await reject(getContext, { scanId, ...generationClaim }, unauthorized, other);
+  const revised = {
+    ...assessment,
+    statusMessage: "Synthetic validation failed during setup.",
+    freshness: { stale: true, reasons: ["Synthetic stale evidence"] },
+  };
+  await save(revised);
+
+  const refreshed = (await context(verify)).scan.findings[0];
+  assert.deepEqual(
+    refreshed.continuumAssessment,
+    includesSdkValidation
+      ? { ...modelAssessment, freshness: { stale: true } }
+      : undefined,
+  );
+  assert.deepEqual(refreshed.remediationTests, remediationCriteria);
+  const verificationSummary = "Focused remediation checks passed.";
+  const verified = await change(setRemediation, {
+    ...verify,
+    baseRevision,
+    expectedVersion: 6,
+    state: "verified",
+    verificationSummary,
+  });
+  assert.equal(verified.state, "verified");
+  assert.equal(verified.pendingAction, null);
+  assert.equal(verified.verificationSummary, verificationSummary);
+  const latin1Source = path.join(target, "src/info.py");
+  await writeFile(latin1Source, "café\n", "latin1");
+  const latin1Patch = Buffer.from(
+    "--- a/src/info.py\n+++ b/src/info.py\n@@ -1 +1 @@\n-café\n+résolu\n",
+    "latin1",
+  );
+  const latin1Request = request(results.findings[1].occurrenceId);
+  await call(requestRemediation, latin1Request);
+  const latin1Generation = {
+    ...latin1Request,
+    expectedVersion: 1,
+    state: "generated",
+  };
+  await reject(
+    setRemediation,
+    { ...latin1Generation, patch: "bad\ud800" },
+    /unpaired Unicode surrogate.*base64/,
   );
 
-  const restarted = await requestAndWait(171, "tools/call", {
-    name: "start_codex_security_scan",
-    arguments: { sessionId: workspace.id },
+  const generatedLatin1 = await read(setRemediation, {
+    ...latin1Generation,
+    patch: { encoding: "base64", content: latin1Patch.toString("base64") },
   });
-  assertNoError(restarted);
-  const canceledScanId =
-    restarted.result.structuredContent.workspace.results.scanId;
-  const unclaimedContext = await requestAndWait(2010, "tools/call", {
-    name: "get_codex_security_scan_context",
-    arguments: { scanId: canceledScanId },
-    _meta: { "openai/threadId": "fixture-thread" },
+  const { patchDigest, patchPath } =
+    generatedLatin1.scan.findings[0].remediationState;
+  const latin1PatchPath = path.join(scanDir, patchPath);
+  assert.equal(patchDigest, `sha256:${hash("sha256", latin1Patch)}`);
+  const savedLatin1Patch = await readFile(latin1PatchPath);
+  assert.deepEqual(savedLatin1Patch, latin1Patch);
+  execFileSync("git", ["apply", "--no-index", "-"], {
+    cwd: target,
+    input: savedLatin1Patch,
   });
-  assert.equal(unclaimedContext.result.isError, true);
-  assert.match(
-    unclaimedContext.result.content[0].text,
+  assert.match(await readFile(latin1Source, "latin1"), /^résolu\r?\n$/);
+});
+test("an unattached handoff requires the claim and canceling an older scan preserves the current workspace", async (t) => {
+  const { server, sessionId } = await appWorkspace(t);
+  const { read, call, reject } = server;
+  const started = await read(startScan, { sessionId });
+  const scanId = started.workspace.results.scanId;
+  const unclaimed = await reject(
+    getContext,
+    { scanId },
     /handoff has not been delivered/,
+    owner,
   );
   assert.match(
-    unclaimedContext.result.content[0].text,
+    unclaimed.content[0].text,
     /Claim the pending Codex Security scan handoff/,
   );
-  const rejectedWrongThreadCancel = await requestAndWait(1169, "tools/call", {
-    name: "cancel_codex_security_scan",
-    arguments: { scanId: canceledScanId },
-    _meta: { "openai/threadId": "fixture-other-thread" },
-  });
-  assert.equal(rejectedWrongThreadCancel.result.isError, true);
-  assert.match(
-    rejectedWrongThreadCancel.result.content[0].text,
-    /owning Codex thread/,
+  const claimToken = randomUUID();
+  await call(claimDelivery, { scanId, claimToken });
+  const { scan } = await read(
+    getContext,
+    { scanId, handoffClaimToken: claimToken },
+    owner,
   );
-  const rejectedMissingThreadCancel = await requestAndWait(1170, "tools/call", {
-    name: "cancel_codex_security_scan",
-    arguments: { scanId: canceledScanId },
-  });
-  assert.equal(rejectedMissingThreadCancel.result.isError, true);
-  assert.match(
-    rejectedMissingThreadCancel.result.content[0].text,
+  assert.equal(scan.handoffStatus, "delivered");
+  assert.equal(scan.continuationThreadId, null);
+  await reject(
+    saveArtifact,
+    { scanId, ...note },
+    /current continuation claim/,
+    owner,
+  );
+  await reject(cancelScan, { scanId }, /owning Codex thread/, other);
+  await reject(
+    cancelScan,
+    { scanId },
     /continuation thread.*Codex Security workbench/,
   );
-  const canceledFromNativeRoute = await requestAndWait(2210, "tools/call", {
-    name: "cancel_codex_security_scan_from_app",
-    arguments: { scanId: canceledScanId },
-  });
-  assertNoError(canceledFromNativeRoute);
-
-  const canceled = await requestAndWait(172, "tools/call", {
-    name: "cancel_codex_security_scan",
-    arguments: { scanId: canceledScanId },
-    _meta: { "openai/threadId": "fixture-thread" },
-  });
-  assertNoError(canceled);
+  const nativeCancel = "cancel_codex_security_scan_from_app";
+  const native = await call(nativeCancel, { scanId });
+  assertScanTarget(native._meta, scanId);
+  const canceled = await call(
+    cancelScan,
+    { scanId: scanId.toUpperCase() },
+    owner,
+  );
+  assertScanTarget(canceled._meta, scanId);
   assert.equal(
-    canceled.result.structuredContent.workspace.results.progress.status,
+    canceled.structuredContent.workspace.results.progress.status,
     "canceled",
   );
   assert.equal(
-    typeof canceled.result.structuredContent.workspace.results.canceledAt,
+    typeof canceled.structuredContent.workspace.results.canceledAt,
     "string",
   );
-
-  const rejectedCanceledProgress = await requestAndWait(173, "tools/call", {
-    name: "update_codex_security_scan_progress",
-    arguments: { scanId: canceledScanId, phase: "discovery" },
-  });
-  assert.equal(rejectedCanceledProgress.result.isError, true);
-  assert.match(
-    rejectedCanceledProgress.result.content[0].text,
+  await reject(
+    updateProgress,
+    { scanId, phase: "discovery" },
     /Only a running scan/,
   );
-
-  const fallbackStarted = await requestAndWait(2011, "tools/call", {
-    name: "start_codex_security_scan",
-    arguments: { sessionId: workspace.id },
-  });
-  assertNoError(fallbackStarted);
-  const fallbackScanId =
-    fallbackStarted.result.structuredContent.workspace.results.scanId;
-  const fallbackClaimToken = `recovery_${randomUUID()}`;
-  const fallbackClaimed = await requestAndWait(2012, "tools/call", {
-    name: "claim_codex_security_scan_handoff_delivery",
-    arguments: {
-      claimToken: fallbackClaimToken,
-      scanId: fallbackScanId,
-      takeOverStale: true,
-    },
-  });
-  assertNoError(fallbackClaimed);
-  assert.equal(
-    fallbackClaimed.result.structuredContent.workspace.results
-      .handoffClaimToken,
-    fallbackClaimToken,
-  );
-  const fallbackAttached = await requestAndWait(2017, "tools/call", {
-    name: "attach_codex_security_scan_continuation_thread",
-    arguments: {
-      claimToken: fallbackClaimToken,
-      scanId: fallbackScanId,
-      threadId: "fixture-recovery-thread",
-    },
-  });
-  assertNoError(fallbackAttached);
-  assert.equal(
-    fallbackAttached.result.structuredContent.workspace.results
-      .continuationThreadId,
-    "fixture-recovery-thread",
-  );
-  const wrongRecoveryContext = await requestAndWait(20171, "tools/call", {
-    name: "get_codex_security_scan_context",
-    arguments: {
-      handoffClaimToken: `recovery_${randomUUID()}`,
-      scanId: fallbackScanId,
-    },
-    _meta: { "openai/threadId": "fixture-replacement-recovery-thread" },
-  });
-  assert.equal(wrongRecoveryContext.result.isError, true);
-  assert.match(
-    wrongRecoveryContext.result.content[0].text,
-    /handoff delivery could not be recorded|owned by another continuation/i,
-  );
-  const fallbackContext = await requestAndWait(2013, "tools/call", {
-    name: "get_codex_security_scan_context",
-    arguments: {
-      handoffClaimToken: fallbackClaimToken,
-      scanId: fallbackScanId,
-    },
-  });
-  assertNoError(fallbackContext);
-  assert.equal(
-    fallbackContext.result.structuredContent.scan.handoffStatus,
-    "delivered",
-  );
-  assert.equal(
-    fallbackContext.result.structuredContent.scan.handoffClaimToken,
-    undefined,
-  );
-  assert.equal(
-    fallbackContext.result.structuredContent.workspace.results
-      .handoffClaimToken,
-    undefined,
-  );
-  const recoveredThreadContext = await requestAndWait(20172, "tools/call", {
-    name: "get_codex_security_scan_context",
-    arguments: {
-      handoffClaimToken: fallbackClaimToken,
-      scanId: fallbackScanId,
-    },
-    _meta: { "openai/threadId": "fixture-replacement-recovery-thread" },
-  });
-  assertNoError(recoveredThreadContext);
-  assert.equal(
-    recoveredThreadContext.result.structuredContent.scan.handoffStatus,
-    "delivered",
-  );
-  assert.equal(
-    recoveredThreadContext.result.structuredContent.scan.continuationThreadId,
-    "fixture-recovery-thread",
-  );
-  assert.equal(
-    recoveredThreadContext.result.structuredContent.scan.handoffClaimToken,
-    undefined,
-  );
-  assert.equal(
-    recoveredThreadContext.result.structuredContent.workspace.results
-      .handoffClaimToken,
-    undefined,
-  );
-  const fallbackAppAcknowledgement = await requestAndWait(2014, "tools/call", {
-    name: "mark_codex_security_scan_handoff_delivered",
-    arguments: { claimToken: fallbackClaimToken, scanId: fallbackScanId },
-  });
-  assertNoError(fallbackAppAcknowledgement);
-  assert.equal(
-    fallbackAppAcknowledgement.result.structuredContent.workspace.results
-      .handoffStatus,
-    "delivered",
-  );
-  const rotatedFallbackClaimToken = `recovery_${randomUUID()}`;
-  execFileSync(process.env.PYTHON?.trim() || "python3", [
-    "-c",
-    `import sqlite3, sys
-with sqlite3.connect(sys.argv[1]) as connection:
-    updated = connection.execute("UPDATE scans SET handoff_status = 'pending', handoff_claim_token = ?, continuation_thread_id = NULL WHERE id = ?", (sys.argv[2], sys.argv[3]))
-    assert updated.rowcount == 1`,
-    path.join(stateDir, "workbench.sqlite3"),
-    rotatedFallbackClaimToken,
-    fallbackScanId,
-  ]);
-  const staleRecoveryContext = await requestAndWait(20173, "tools/call", {
-    name: "get_codex_security_scan_context",
-    arguments: {
-      handoffClaimToken: fallbackClaimToken,
-      scanId: fallbackScanId,
-    },
-    _meta: { "openai/threadId": "fixture-replacement-recovery-thread" },
-  });
-  assert.equal(staleRecoveryContext.result.isError, true);
-  assert.match(
-    staleRecoveryContext.result.content[0].text,
-    /handoff delivery could not be recorded|owned by another continuation/i,
-  );
-  const scanList = await requestAndWait(2212, "tools/call", {
-    name: "list_codex_security_scans",
-    arguments: {},
-  });
-  assertNoError(scanList);
-  const listedFallback = scanList.result.structuredContent.scans.find(
-    (scan: { targetId: string; scanId: string }) =>
-      scan.scanId === fallbackScanId,
-  );
-  assert.equal(listedFallback.progress.status, "running");
-  assert.equal("artifacts" in listedFallback, false);
-  assert.equal("findings" in listedFallback, false);
-  const globalFindings = await requestAndWait(2213, "tools/call", {
-    name: "list_codex_security_global_findings",
-    arguments: { limit: 1 },
-  });
-  assertNoError(globalFindings);
-  const indexedFinding = globalFindings.result.structuredContent.findings.find(
-    (finding: { occurrenceId: string }) =>
-      finding.occurrenceId === occurrenceId,
-  );
-  assert.equal(globalFindings.result.structuredContent.limit, 1);
-  assert.equal(globalFindings.result.structuredContent.nextOffset, 1);
-  assert.equal(indexedFinding.scanId, scanId);
-  assert.equal(indexedFinding.status, "open");
-  assert.equal(indexedFinding.occurrenceCount, 1);
-  assert.match(indexedFinding.targetId, /^target_sha256_[0-9a-f]{64}$/);
-  const globalFindingsNext = await requestAndWait(2215, "tools/call", {
-    name: "list_codex_security_global_findings",
-    arguments: { limit: 20, offset: 1 },
-  });
-  assertNoError(globalFindingsNext);
-  assert.equal(globalFindingsNext.result.structuredContent.findings.length, 1);
-  assert.equal(globalFindingsNext.result.structuredContent.limit, 20);
-  assert.equal(globalFindingsNext.result.structuredContent.offset, 1);
-  assert.equal(globalFindingsNext.result.structuredContent.nextOffset, null);
-  const filteredGlobalFindings = await requestAndWait(94002, "tools/call", {
-    name: "list_codex_security_global_findings",
-    arguments: {
-      limit: 1,
-      query: "SRC/A.PY",
-      severity: "high",
-      status: "open",
-      targetId: indexedFinding.targetId,
-    },
-  });
-  assertNoError(filteredGlobalFindings);
-  assert.deepEqual(
-    filteredGlobalFindings.result.structuredContent.findings.map(
-      (finding: { occurrenceId: string }) => finding.occurrenceId,
-    ),
-    [occurrenceId],
-  );
-  assert.equal(
-    filteredGlobalFindings.result.structuredContent.nextOffset,
-    null,
-  );
-  const repositories = await requestAndWait(2214, "tools/call", {
-    name: "list_codex_security_repositories",
-    arguments: {},
-  });
-  assertNoError(repositories);
-  const indexedRepository =
-    repositories.result.structuredContent.repositories.find(
-      (repository: { targetId: string }) =>
-        repository.targetId === indexedFinding.targetId,
-    );
-  assert.equal(indexedRepository.checkoutAvailable, true);
-  assert.equal(indexedRepository.latestScan.scanId, fallbackScanId);
-  assert.equal(indexedRepository.openFindingsCount, 2);
-  assert.equal(
-    indexedRepository.scanCount,
-    scanList.result.structuredContent.scans.filter(
-      (scan: { targetId: string; scanId: string }) =>
-        scan.targetId === indexedFinding.targetId,
-    ).length,
-  );
-  const filteredScans = await requestAndWait(94003, "tools/call", {
-    name: "list_codex_security_scans",
-    arguments: {
-      limit: 1,
-      mode: "standard",
-      query: indexedFinding.targetPath.toUpperCase(),
-      status: "running",
-      targetId: indexedFinding.targetId,
-    },
-  });
-  assertNoError(filteredScans);
-  assert.equal(
-    filteredScans.result.structuredContent.scans[0].scanId,
-    fallbackScanId,
-  );
-  assert.equal(filteredScans.result.structuredContent.limit, 1);
-  const filteredRepositories = await requestAndWait(94004, "tools/call", {
-    name: "list_codex_security_repositories",
-    arguments: {
-      limit: 1,
-      query: indexedFinding.targetPath.toUpperCase(),
-      status: "open_findings",
-      targetId: indexedFinding.targetId,
-    },
-  });
-  assertNoError(filteredRepositories);
-  assert.deepEqual(
-    filteredRepositories.result.structuredContent.repositories.map(
-      (repository: { targetId: string }) => repository.targetId,
-    ),
-    [indexedFinding.targetId],
-  );
-  const rotatedAttached = await requestAndWait(2030, "tools/call", {
-    name: "attach_codex_security_scan_continuation_thread",
-    arguments: {
-      claimToken: rotatedFallbackClaimToken,
-      scanId: fallbackScanId,
-      threadId: "fixture-rotated-recovery-thread",
-    },
-  });
-  assertNoError(rotatedAttached);
-  const observedRotatedScan = await requestAndWait(2031, "tools/call", {
-    name: "get_codex_security_scan",
-    arguments: { scanId: fallbackScanId },
-  });
-  assertNoError(observedRotatedScan);
-  assert.equal(
-    observedRotatedScan.result.structuredContent.scan.continuationThreadId,
-    "fixture-rotated-recovery-thread",
-  );
-  let rejectedRequestId = 2032;
-  for (const operation of [
-    {
-      name: "update_codex_security_scan_progress",
-      arguments: { phase: "discovery" },
-    },
-    { name: "complete_codex_security_scan", arguments: {} },
-    {
-      name: "fail_codex_security_scan",
-      arguments: { message: "stale continuation" },
-    },
-  ]) {
-    for (const staleClaimToken of [undefined, fallbackClaimToken]) {
-      const rejected = await requestAndWait(rejectedRequestId++, "tools/call", {
-        name: operation.name,
-        arguments: {
-          ...operation.arguments,
-          ...(staleClaimToken == null
-            ? {}
-            : { handoffClaimToken: staleClaimToken }),
-          scanId: fallbackScanId,
-        },
-      });
-      assert.equal(rejected.result.isError, true);
-      assert.match(
-        rejected.result.content[0].text,
-        /owned by another continuation/,
-      );
-    }
-  }
-  const rotatedProgress = await requestAndWait(2038, "tools/call", {
-    name: "update_codex_security_scan_progress",
-    arguments: {
-      handoffClaimToken: rotatedFallbackClaimToken,
-      phase: "discovery",
-      scanId: fallbackScanId,
-    },
-  });
-  assertNoError(rotatedProgress);
-  const rotatedFailure = await requestAndWait(2039, "tools/call", {
-    name: "fail_codex_security_scan",
-    arguments: {
-      handoffClaimToken: rotatedFallbackClaimToken,
-      message: "rotated continuation stopped",
-      scanId: fallbackScanId,
-    },
-  });
-  assertNoError(rotatedFailure);
-  assert.equal(
-    rotatedFailure.result.structuredContent.scan.progress.status,
-    "failed",
-  );
-  const unavailableRecovery = await requestAndWait(2040, "tools/call", {
-    name: "recover_codex_security_scan_results",
-    arguments: { scanId: fallbackScanId },
-  });
-  assert.equal(unavailableRecovery.result.isError, true);
-  assert.match(
-    unavailableRecovery.result.content[0].text,
-    /No saved stopped-scan results were available to recover/,
-  );
-
-  const silentRefresh = await requestAndWait(11, "tools/call", {
-    name: "open_codex_security_workspace",
-    arguments: { sessionId: workspace.id },
-    _meta: { "openai/threadId": "fixture-thread" },
-  });
-  assertNoError(silentRefresh);
-
-  const replacementWorkspaceResponse = await requestAndWait(42, "tools/call", {
-    name: "open_codex_security_workspace",
-    arguments: { targetPath: target, targetTitle: "Old target title" },
-    _meta: { "openai/threadId": "fixture-aux-thread" },
-  });
-  assertNoError(replacementWorkspaceResponse);
-  const replacementWorkspace =
-    replacementWorkspaceResponse.result.structuredContent.workspace;
-  const replacementSaved = await requestAndWait(43, "tools/call", {
-    name: "submit_codex_security_setup",
-    arguments: {
-      sessionId: replacementWorkspace.id,
-      targetPath: replacementTarget,
-      scope: ".",
-      mode: "standard",
-    },
-  });
-  assertNoError(replacementSaved);
-  assert.equal(
-    replacementSaved.result.structuredContent.workspace.targetTitle,
-    path.basename(replacementTarget),
-  );
-
-  const nativeSetupOpen = await requestAndWait(9226, "tools/call", {
-    name: "open_codex_security_workspace",
-    arguments: {
-      targetPath: target,
-      scope: ".",
-      mode: "standard",
-    },
-    _meta: { "openai/threadId": "fixture-native-setup-thread" },
-  });
-  assertNoError(nativeSetupOpen);
-  assert.match(
-    nativeSetupOpen.result.structuredContent.workspace.id,
-    /^[0-9a-f-]{36}$/,
-  );
-  assert.equal(
-    nativeSetupOpen.result.structuredContent.workspace.results,
-    undefined,
-  );
-
-  const invalidScanStarted = await requestAndWait(9401, "tools/call", {
-    name: "start_codex_security_scan",
-    arguments: { sessionId: workspace.id },
-  });
-  assertNoError(invalidScanStarted);
-  const invalidScanId =
-    invalidScanStarted.result.structuredContent.workspace.results.scanId;
-  const invalidScanClaimToken = randomUUID();
-  const invalidScanClaimed = await requestAndWait(9402, "tools/call", {
-    name: "claim_codex_security_scan_handoff_delivery",
-    arguments: { claimToken: invalidScanClaimToken, scanId: invalidScanId },
-  });
-  assertNoError(invalidScanClaimed);
-  const prematureCompletion = await requestAndWait(9403, "tools/call", {
-    name: "complete_codex_security_scan",
-    arguments: {
-      handoffClaimToken: invalidScanClaimToken,
-      scanId: invalidScanId,
-    },
-  });
-  assert.equal(prematureCompletion.result.isError, true);
-  assert.match(
-    prematureCompletion.result.content[0].text,
+  const next = await read(startScan, { sessionId });
+  const replacement = next.workspace.results.scanId;
+  assert.notEqual(replacement, scanId);
+  const old = await call(nativeCancel, { scanId });
+  assert.equal(old.structuredContent.workspace.results.scanId, replacement);
+  assertScanTarget(old._meta, scanId);
+  const modelReplay = await read(cancelScan, { scanId }, owner);
+  assert.equal(modelReplay.workspace.results.scanId, scanId);
+  assert.equal(modelReplay.workspace.results.progress.status, "canceled");
+  await call(claimDelivery, { scanId: replacement, claimToken });
+  await reject(
+    completeScan,
+    { scanId: replacement, handoffClaimToken: claimToken },
     /scan-manifest\.json/,
   );
-  const resumableScan = await requestAndWait(9404, "tools/call", {
-    name: "get_codex_security_scan",
-    arguments: { scanId: invalidScanId },
-  });
-  assertNoError(resumableScan);
   assert.equal(
-    resumableScan.result.structuredContent.scan.progress.status,
+    (await read(getScan, { scanId: replacement })).scan.progress.status,
     "running",
   );
+});
 
-  assert.equal(
-    (await readFile(path.join(stateDir, "workbench.sqlite3"))).length > 0,
-    true,
+test("a replacement thread must present the live recovery token, including after claim rotation", async (t) => {
+  const { server, stateDir, sessionId } = await appWorkspace(t);
+  const { call, read, reject } = server;
+  const { workspace } = await read(startScan, { sessionId });
+  const scanId = workspace.results.scanId;
+  const claimToken = "recovery_" + randomUUID();
+  const recovery = { scanId, claimToken };
+  const claimed = await read(claimDelivery, {
+    ...recovery,
+    takeOverStale: true,
+  });
+  assert.equal(claimed.workspace.results.handoffClaimToken, claimToken);
+  const threadId = owner["openai/threadId"];
+  const attached = await read(attachThread, { ...recovery, threadId });
+  assert.equal(attached.workspace.results.continuationThreadId, threadId);
+  const stale =
+    /handoff delivery could not be recorded|owned by another continuation/i;
+  const rejectToken = (token: string, pattern: RegExp) =>
+    reject(getContext, { scanId, handoffClaimToken: token }, pattern, other);
+  await rejectToken(claimToken + "-extra", /invalid/i);
+  await rejectToken("recovery_" + randomUUID(), stale);
+  async function recover(meta?: object) {
+    const { scan, workspace } = await read(
+      getContext,
+      { scanId, handoffClaimToken: claimToken },
+      meta,
+    );
+    assert.equal(scan.handoffStatus, "delivered");
+    assert.equal(scan.continuationThreadId, threadId);
+    assert.equal(scan.handoffClaimToken, undefined);
+    assert.equal(workspace.results.handoffClaimToken, undefined);
+  }
+  await recover();
+  const input = { scanId, ...note };
+  const destination = path.join(workspace.results.scanDir, note.path);
+  await reject(saveArtifact, input, /current continuation claim/, other);
+  await assert.rejects(readFile(destination), { code: "ENOENT" });
+  await recover(other);
+  await read(getContext, { scanId }, other);
+  await call(saveArtifact, input, other);
+  assert.equal(await readFile(destination, "utf8"), note.content);
+  const ack = await read(
+    "mark_codex_security_scan_handoff_delivered",
+    recovery,
   );
-} finally {
-  await testServer.stop();
-  await rm(target, { recursive: true, force: true });
-  await rm(gitTarget, { recursive: true, force: true });
-  await rm(replacementTarget, { recursive: true, force: true });
-  await rm(stateDir, { recursive: true, force: true });
-  await rm(scanRoot, { recursive: true, force: true });
-  await rm(launchCwd, { recursive: true, force: true });
-}
+  assert.equal(ack.workspace.results.handoffStatus, "delivered");
+  const rotated = "recovery_" + randomUUID();
+  withDatabase(stateDir, (db) =>
+    db
+      .prepare(
+        "UPDATE scans SET handoff_status = 'pending', handoff_claim_token = ?, continuation_thread_id = NULL WHERE id = ?",
+      )
+      .run(rotated, scanId),
+  );
+  await rejectToken(claimToken, stale);
+  const newThread = "rotated-owner";
+  await call(attachThread, {
+    scanId,
+    claimToken: rotated,
+    threadId: newThread,
+  });
+  assert.equal(
+    (await read(getScan, { scanId })).scan.continuationThreadId,
+    newThread,
+  );
+  for (const [name, args] of [
+    [
+      updateProgress,
+      { phase: "discovery", modelThreadId: newThread, claimToken: rotated },
+    ],
+    [completeScan, {}],
+    [failScan, { message: "stale continuation" }],
+  ] as const) {
+    for (const token of [undefined, claimToken])
+      await reject(
+        name,
+        { ...args, scanId, handoffClaimToken: token },
+        /owned by another continuation/,
+      );
+  }
+  const current = { scanId, handoffClaimToken: rotated };
+  await call(updateProgress, { ...current, phase: "discovery" });
+  const message = "--failure\n" + "diagnostic ".repeat(500) + "final cause";
+  const failure = await call(failScan, { ...current, message });
+  assertScanTarget(failure._meta, scanId);
+  assert.equal(failure.structuredContent.scan.failureMessage, message);
+  assert.equal(failure.structuredContent.scan.progress.status, "failed");
+  await reject(
+    "recover_codex_security_scan_results",
+    { scanId },
+    /No saved stopped-scan results were available to recover/,
+  );
+});

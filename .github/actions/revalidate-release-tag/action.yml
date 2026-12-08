@@ -1,0 +1,26 @@
+name: Revalidate release tag
+description: Check that the live npm release tag still points to the triggering commit.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+
+        invalid_tag() {
+          echo "Protected npm release tag must still point to the verified commit." >&2
+          exit 1
+        }
+
+        if [[ "$GITHUB_REF_TYPE" != "tag" ||
+              "$GITHUB_REF" != "refs/tags/$GITHUB_REF_NAME" ]]; then
+          invalid_tag
+        fi
+
+        tag_commit="$(node "$GITHUB_ACTION_PATH/resolve-release-tag.cjs" "$GITHUB_REF_NAME")" || invalid_tag
+        if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+          invalid_tag
+        fi
+        echo "Protected npm release tag matches the verified commit."

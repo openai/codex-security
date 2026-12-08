@@ -2,91 +2,81 @@
 
 import argparse
 import json
+import math
+import os
 import sqlite3
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from deep_scan_workbench import require_current_coordinator
-from workbench.handoff import require_current_continuation
+from deep_scan_workbench import independent_review_progress, require_current_coordinator
+from finalize_scan_contract import open_scan_local_file_descriptor
+from workbench.handoff import (
+    RECOVERY_HANDOFF_TOKEN_PREFIX,
+    require_current_continuation,
+    require_tokenless_scan_owner,
+)
 from workbench_constants import PHASES
 from workbench_validation import optional_text, require_uuid, user_context_argument
-
-MAX_PREFLIGHT_ISSUES = 32
-
-
-def _preflight_issue_text(value: Any, maximum: int, label: str) -> str:
-    if not isinstance(value, str):
-        raise SystemExit(f"Preflight issue {label} must be text.")
-    normalized = value.strip()
-    # Match JavaScript's UTF-16 code-unit length.
-    if not normalized or len(normalized.encode("utf-16-le", errors="surrogatepass")) // 2 > maximum:
-        raise SystemExit(f"Preflight issue {label} must contain 1 to {maximum} characters.")
-    return normalized
-
-
-def preflight_issues_json(value: str | None) -> str | None:
-    if value is None:
-        return None
-    try:
-        payload = json.loads(value)
-    except json.JSONDecodeError as exc:
-        raise SystemExit("Preflight issues must be valid JSON.") from exc
-    if not isinstance(payload, list) or len(payload) > MAX_PREFLIGHT_ISSUES:
-        raise SystemExit(
-            f"Preflight issues must be an array of at most {MAX_PREFLIGHT_ISSUES} objects."
-        )
-    normalized: list[dict[str, str]] = []
-    expected_keys = {"capability", "reason", "severity", "status"}
-    for index, issue in enumerate(payload):
-        label = f"{index + 1}"
-        if not isinstance(issue, dict) or set(issue) != expected_keys:
-            raise SystemExit(
-                f"Preflight issue {label} must contain capability, reason, severity, and status."
-            )
-        severity = issue.get("severity")
-        status = issue.get("status")
-        if severity not in {"block", "warn"} or status not in {"fail", "unknown"}:
-            raise SystemExit(f"Preflight issue {label} has an invalid severity or status.")
-        normalized.append(
-            {
-                "capability": _preflight_issue_text(
-                    issue.get("capability"), 128, f"{label} capability"
-                ),
-                "reason": _preflight_issue_text(issue.get("reason"), 1200, f"{label} reason"),
-                "severity": severity,
-                "status": status,
-            }
-        )
-    return json.dumps(normalized, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
 
 
 def reportable_count(
     current_phase: str, requested_phase: str | None, count: int | None
 ) -> int | None:
+    """Default a missing count to zero on entering validation or a later phase from an earlier phase."""
     if count is None and requested_phase in PHASES[3:] and current_phase in PHASES[:3]:
         return 0
     return count
 
 
+def set_investigation_allowance(
+    connection: sqlite3.Connection, scan: sqlite3.Row, minutes: float
+) -> None:
+    if scan["mode"] not in {"standard", "diff"} or scan["recipe_json"] is not None:
+        raise SystemExit("Only native Standard and diff scans accept an investigation allowance.")
+    if not math.isfinite(minutes) or minutes <= 0:
+        raise SystemExit("max-time-minutes must be a finite positive number of minutes.")
+    started = datetime.now(timezone.utc)
+    try:
+        deadline = started + timedelta(minutes=minutes)
+    except OverflowError as exc:
+        raise SystemExit(
+            "The requested investigation deadline is outside the supported date range."
+        ) from exc
+    if scan["investigation_policy"] is not None:
+        return
+    template = Path(__file__).resolve().parents[1] / "references" / "investigation-time-budget.md"
+    policy = (
+        template.read_text(encoding="utf-8")
+        .replace("{{budgetMinutes}}", str(minutes))
+        .replace("{{startedAt}}", started.isoformat().replace("+00:00", "Z"))
+        .replace("{{deadlineAt}}", deadline.isoformat().replace("+00:00", "Z"))
+    )
+    connection.execute(
+        "UPDATE scans SET investigation_policy = ? WHERE id = ?", (policy, scan["id"])
+    )
+
+
 def update_context(
+    wb: Any,
     connection: sqlite3.Connection,
     args: argparse.Namespace,
-    *,
-    now: Callable[[], str],
-    require_scan: Callable[[sqlite3.Connection, str], sqlite3.Row],
-    require_workspace: Callable[[sqlite3.Connection, str], sqlite3.Row],
-    scan_context: Callable[[sqlite3.Connection, str], dict[str, Any]],
 ) -> dict[str, Any]:
+    """Update user context on a running scan and return the refreshed scan context in the same workbench."""
     scan_id = require_uuid(args.scan_id, "scan-id")
+    minutes = args.max_time_minutes
+    replace_context = args.user_context_stdin or args.user_context is not None
+    if not replace_context and minutes is None:
+        raise SystemExit("Provide a replacement user context or max-time-minutes.")
     context = user_context_argument(args)
     connection.execute("BEGIN IMMEDIATE")
     with connection:
-        scan = require_scan(connection, scan_id)
+        scan = wb.require_scan(connection, scan_id)
         if scan["status"] != "running" or scan["canceled_at"] is not None:
             raise SystemExit("Only a running scan can update context.")
-        workspace = require_workspace(connection, scan["workspace_id"])
+        workspace = wb.require_workspace(connection, scan["workspace_id"])
         if args.workspace_id is not None:
             if args.claim_token is not None:
                 raise SystemExit("claim-token is only valid with thread-id.")
@@ -95,78 +85,211 @@ def update_context(
         else:
             thread_id = optional_text(args.thread_id, maximum=512)
             owning_thread_id = scan["continuation_thread_id"] or workspace["thread_id"]
-            if thread_id is None or thread_id != owning_thread_id:
+            recovery_allowance = (
+                not replace_context
+                and scan["handoff_status"] == "delivered"
+                and (args.claim_token or "").startswith(RECOVERY_HANDOFF_TOKEN_PREFIX)
+            )
+            if thread_id is None or (thread_id != owning_thread_id and not recovery_allowance):
                 raise SystemExit("This scan does not belong to the current Codex thread.")
             require_current_continuation(
                 scan,
                 args.claim_token,
                 error_message="Scan context updates are owned by another continuation.",
             )
-        timestamp = now()
-        connection.execute(
-            "UPDATE scans SET user_context = ?, updated_at = ? WHERE id = ?",
-            (context, timestamp, scan["id"]),
-        )
-        if args.workspace_id is not None:
+        if minutes is not None:
+            set_investigation_allowance(connection, scan, minutes)
+        if replace_context:
+            timestamp = wb.now()
             connection.execute(
-                "UPDATE workspaces SET user_context = ?, updated_at = ? WHERE id = ?",
-                (context, timestamp, workspace["id"]),
+                "UPDATE scans SET user_context = ?, updated_at = ? WHERE id = ?",
+                (context, timestamp, scan["id"]),
             )
-        else:
-            connection.execute(
-                "UPDATE workspaces SET updated_at = ? WHERE id = ?",
-                (timestamp, workspace["id"]),
-            )
-    return scan_context(connection, scan_id)
+            if args.workspace_id is not None:
+                connection.execute(
+                    "UPDATE workspaces SET user_context = ?, updated_at = ? WHERE id = ?",
+                    (context, timestamp, workspace["id"]),
+                )
+            else:
+                connection.execute(
+                    "UPDATE workspaces SET updated_at = ? WHERE id = ?",
+                    (timestamp, workspace["id"]),
+                )
+    return wb.scan_context(connection, scan_id, include_investigation_policy=True)
 
 
-def update(
-    connection: sqlite3.Connection,
-    args: argparse.Namespace,
-    now: Callable[[], str],
-    require_scan: Callable[[sqlite3.Connection, str], sqlite3.Row],
-    require_workspace: Callable[[sqlite3.Connection, str], sqlite3.Row],
-    scan_context: Callable[[sqlite3.Connection, str], dict[str, Any]],
-) -> dict[str, Any]:
-    if args.command == "update-scan-context":
-        return update_context(
-            connection,
-            args,
-            now=now,
-            require_scan=require_scan,
-            require_workspace=require_workspace,
-            scan_context=scan_context,
+def scan_progress_result(
+    connection: sqlite3.Connection, scan: sqlite3.Row
+) -> tuple[dict[str, Any], str]:
+    independent_reviews = (
+        independent_review_progress(
+            connection, scan["id"], parent_running=scan["status"] == "running"
         )
-    return update_progress(
-        connection,
-        args,
-        now=now,
-        require_scan=require_scan,
-        scan_context=scan_context,
+        if scan["mode"] == "deep"
+        else None
     )
+    progress_result = {
+        "candidates": {"reportable": scan["reportable_findings_count"]},
+        "coverage": {
+            "closedRows": scan["review_items_completed"],
+            "filesTotal": scan["scope_file_count"],
+            "worklistRows": scan["review_items_total"],
+        },
+        "phase": scan["phase"],
+        "phaseProgress": {
+            "completed": scan["phase_items_completed"],
+            "total": scan["phase_items_total"],
+            "unit": scan["phase_progress_unit"],
+        },
+        "preflightProgress": {
+            "completed": scan["preflight_checks_completed"],
+            "total": scan["preflight_checks_total"],
+        },
+        "preflightIssues": json.loads(scan["preflight_issues_json"]),
+        "reviewPass": scan["deep_review_pass"],
+        "status": "canceled" if scan["canceled_at"] else scan["status"],
+        "updatedAt": scan["progress_updated_at"],
+    }
+    review_updated_at = ""
+    if independent_reviews is not None:
+        review_updated_at = str(independent_reviews.pop("updatedAt"))
+        progress_result["independentReviews"] = independent_reviews
+    return progress_result, review_updated_at
+
+
+def model_progress(wb: Any, connection: sqlite3.Connection, scan_id: str) -> dict[str, Any]:
+    scan = wb.scan_history.scan_with_progress(connection, scan_id)
+    progress, _ = scan_progress_result(connection, scan)
+    result = {"scanId": scan["id"], "progress": progress, "userContext": scan["user_context"]}
+    if warnings := json.loads(scan["completion_warnings_json"]):
+        result["warnings"] = warnings
+    return result
+
+
+def deep_preflight(scan: sqlite3.Row) -> bool:
+    return scan["mode"] == "deep" and scan["phase"] == "preflight" and scan["canceled_at"] is None
+
+
+def reported_scope_file_count(wb: Any, scan: sqlite3.Row) -> int | None:
+    """Read the scoped helper's optional progress count, independently of scan evidence."""
+    if (
+        scan["mode"] != "standard"
+        or scan["launch_kind"] not in (None, "scan")
+        or not scan["recipe_json"]
+    ):
+        return None
+    try:
+        recipe = json.loads(scan["recipe_json"])
+        target = recipe.get("target") if isinstance(recipe, dict) else None
+        if not isinstance(target, dict) or target.get("kind") != "paths":
+            return None
+        repositories = (scan["target_path"], recipe.get("repository"))
+        largest_count = 2**53 - 1  # The SDK reports this value as a JavaScript safe integer.
+        maximum = (
+            max(
+                len(json.dumps({"scanId": scan["id"], "repository": repo, "count": largest_count}))
+                for repo in repositories
+                if isinstance(repo, str)
+            )
+            + 1
+        )  # The helper includes a trailing newline.
+        scan_dir = wb.require_canonical_scan_directory(Path(scan["scan_dir"]))
+        descriptor = open_scan_local_file_descriptor(
+            scan_dir, "scoped-source-input.receipt.json", "Scoped inventory count"
+        )
+        with os.fdopen(descriptor, "rb") as stream:
+            data = stream.read(maximum + 1)
+        if len(data) > maximum:
+            return None
+        report = json.loads(data)
+        if (
+            isinstance(report, dict)
+            and report.get("scanId") == scan["id"]
+            and isinstance(report.get("repository"), str)
+            and report["repository"] in repositories
+            and type(count := report.get("count")) is int
+            and 0 <= count <= largest_count
+        ):
+            return count
+    except (OSError, ValueError, RecursionError, SystemExit):
+        # An unreadable optional report leaves the stored estimate in place so the scan can continue.
+        pass
+    return None
+
+
+def refresh_scope_file_count(
+    wb: Any, connection: sqlite3.Connection, scan_id: str, claim_token: str | None
+) -> dict[str, int | None]:
+    scan = wb.require_scan(connection, scan_id)
+    if scan["status"] != "running":
+        return {"scopeFileCount": None}
+    ownership_error = "Scan updates are owned by another continuation."
+    require_current_continuation(scan, claim_token, error_message=ownership_error)
+    count = reported_scope_file_count(wb, scan)
+    if count is None:
+        return {"scopeFileCount": None}
+    timeout = int(connection.execute("PRAGMA busy_timeout").fetchone()[0])
+    try:
+        connection.execute("PRAGMA busy_timeout = 0")
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            current = wb.require_scan(connection, scan_id)
+            if current["status"] != "running" or current["scan_dir"] != scan["scan_dir"]:
+                return {"scopeFileCount": None}
+            require_current_continuation(current, claim_token, error_message=ownership_error)
+            connection.execute(
+                "UPDATE scan_progress SET scope_file_count = ?, updated_at = ? WHERE scan_id = ?",
+                (count, wb.now(), scan_id),
+            )
+    except sqlite3.OperationalError as exc:
+        if not wb.sqlite_busy(exc):
+            raise
+        return {"scopeFileCount": None, "retry": True}
+    finally:
+        connection.execute(f"PRAGMA busy_timeout = {timeout}")
+    return {"scopeFileCount": count}
 
 
 def update_progress(
+    wb: Any,
     connection: sqlite3.Connection,
     args: argparse.Namespace,
-    *,
-    now: Callable[[], str],
-    require_scan: Callable[[sqlite3.Connection, str], sqlite3.Row],
-    scan_context: Callable[[sqlite3.Connection, str], dict[str, Any]],
 ) -> dict[str, Any]:
+    """Record phase and review counters for a running scan and return its updated context.
+
+    Check continuation and coordinator ownership where applicable. A new phase
+    starts with fresh phase counters. A new Deep Scan review pass must start
+    with zero completed items. Invalid progress raises SystemExit.
+    """
     scan_id = require_uuid(args.scan_id, "scan-id")
+    if args.refresh_scope_file_count:
+        return refresh_scope_file_count(wb, connection, scan_id, args.claim_token)
     model = optional_text(args.model, maximum=200)
     reasoning_effort = optional_text(args.reasoning_effort, maximum=32)
-    preflight_issues = (
-        sys.stdin.read() if args.preflight_issues_json_stdin else args.preflight_issues_json
-    )
-    serialized_preflight_issues = preflight_issues_json(preflight_issues)
-    connection.execute("BEGIN IMMEDIATE")
     with connection:
-        timestamp = now()
-        scan = require_scan(connection, scan_id)
+        scan = None
+        if args.model_update:
+            connection.execute("BEGIN")
+            scan = wb.require_scan(connection, scan_id)
+            if not deep_preflight(scan):
+                connection.rollback()
+                scan = None
+        if scan is None:
+            # Reread under the writer lock before applying any progress change.
+            wb.begin_immediate_with_retry(connection)
+            scan = wb.require_scan(connection, scan_id)
+        timestamp = wb.now()
+        require_tokenless_scan_owner(connection, scan, getattr(args, "model_thread_id", None))
         if scan["status"] != "running":
             raise SystemExit("Only a running scan can update progress.")
+        if args.model_update and deep_preflight(scan):
+            if scan["handoff_claim_token"] is not None:
+                require_current_continuation(
+                    scan,
+                    args.claim_token,
+                    error_message="Scan updates are owned by another continuation.",
+                )
+            return {"scan": model_progress(wb, connection, scan_id), "deepPreflight": True}
         if scan["mode"] == "deep":
             coordinator = connection.execute(
                 "SELECT * FROM deep_scan_runs WHERE scan_id = ?", (scan_id,)
@@ -184,11 +307,6 @@ def update_progress(
         )
         if args.deep_review_pass is not None and scan["mode"] != "deep":
             raise SystemExit("Only Deep Scan can record a deep review pass.")
-        if serialized_preflight_issues is not None:
-            if scan["mode"] == "deep":
-                raise SystemExit("Deep Scan preflight progress is owned by its coordinator.")
-            if scan["phase"] != "preflight" or args.phase not in {None, "preflight"}:
-                raise SystemExit("Preflight issues can only be updated during preflight.")
         progress = connection.execute(
             "SELECT * FROM scan_progress WHERE scan_id = ?", (scan["id"],)
         ).fetchone()
@@ -236,7 +354,6 @@ def update_progress(
             updates.extend(["preflight_checks_total = ?", "preflight_checks_completed = ?"])
             values.extend([phase_total, phase_completed])
         for column, value in (
-            ("preflight_issues_json", serialized_preflight_issues),
             ("review_items_total", args.review_items_total),
             ("review_items_completed", args.review_items_completed),
             (
@@ -274,7 +391,7 @@ def update_progress(
             completed = progress["review_items_completed"]
         if completed > total:
             raise SystemExit("Completed review items cannot exceed total review items.")
-        updated = connection.execute(
+        connection.execute(
             """
             UPDATE scans
             SET phase = COALESCE(?, phase), model = COALESCE(?, model),
@@ -283,13 +400,13 @@ def update_progress(
             """,
             (args.phase, model, reasoning_effort, timestamp, scan["id"]),
         )
-        if updated.rowcount != 1:
-            raise SystemExit("Only a running scan can update progress.")
         connection.execute(
             f"UPDATE scan_progress SET {', '.join(updates)}, updated_at = ? WHERE scan_id = ?",
             (*values, timestamp, scan["id"]),
         )
-    return scan_context(connection, scan["id"])
+        if args.model_update:
+            return {"scan": model_progress(wb, connection, scan_id)}
+    return wb.scan_context(connection, scan["id"])
 
 
 if __name__ == "__main__":

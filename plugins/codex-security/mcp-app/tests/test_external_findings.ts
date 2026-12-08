@@ -1,0 +1,426 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { hash } from "node:crypto";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { after, test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+import { importSource } from "./import-module.ts";
+import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import type * as External from "../src/workbench/external-findings.ts";
+import type * as Publications from "../src/workbench/external-finding-publications.ts";
+import type * as Migrations from "../src/workbench/migrations.ts";
+
+const { storeExternalFindings, listExternalFindings, listExternalImports } =
+  (await importSource("src/workbench/external-findings.ts")) as typeof External;
+const { applyMigrations } = (await importSource(
+  "src/workbench/migrations.ts",
+)) as typeof Migrations;
+const { recordExternalFindingPublications, listExternalFindingPublications } =
+  (await importSource(
+    "src/workbench/external-finding-publications.ts",
+  )) as typeof Publications;
+const temporary = createTemporaryDirectories(true);
+after(() => temporary.cleanup());
+const repository = join(process.cwd(), "synthetic-repository");
+const created = "2026-01-01T00:00:00.123456Z";
+const updated = "2026-01-02T00:00:00.789012Z";
+
+function open(t: TestContext) {
+  const database = new DatabaseSync(":memory:");
+  t.after(() => database.close());
+  applyMigrations(database);
+  return database;
+}
+
+function batch(): External.ExternalFindingsImport {
+  return {
+    repository,
+    provider: "synthetic-scanner",
+    sourceKey: "project-one",
+    findings: [
+      {
+        source_finding_id: "finding-one",
+        evidence: {
+          title: "Dependency finding",
+          source_data: {
+            retained: { fields: [null, "value"] },
+            title: "Provider title",
+          },
+          commit_sha: "a".repeat(40),
+        },
+      },
+      { source_finding_id: "finding-two", evidence: {} },
+    ],
+  };
+}
+
+test("storing an empty selection validates its envelope without opening a write transaction", async (t) => {
+  const path = join(
+    await temporary.create("external-empty-"),
+    "workbench.sqlite3",
+  );
+  const writer = new DatabaseSync(path);
+  t.after(() => writer.close());
+  applyMigrations(writer);
+  const database = new DatabaseSync(path);
+  t.after(() => database.close());
+  database.exec("PRAGMA busy_timeout = 0");
+  writer.exec("BEGIN IMMEDIATE");
+
+  const empty = { ...batch(), findings: [] };
+  assert.deepEqual(storeExternalFindings(database, empty, updated), {
+    findings: [],
+    counts: { created: 0, updated: 0, unchanged: 0 },
+  });
+  assert.throws(
+    () =>
+      storeExternalFindings(
+        database,
+        { ...empty, repository: "relative" },
+        updated,
+      ),
+    /absolute local path/u,
+  );
+  assert.throws(
+    () => storeExternalFindings(database, empty, "\ud800"),
+    /valid Unicode/u,
+  );
+  assert.throws(
+    () => storeExternalFindings(database, batch(), updated),
+    /database is locked/u,
+  );
+});
+
+test("external imports preserve incomplete evidence without creating assessed findings or scans", (t) => {
+  const database = open(t);
+  const input = batch();
+  const result = storeExternalFindings(database, input, created);
+  assert.deepEqual(result.counts, { created: 2, updated: 0, unchanged: 0 });
+  for (const [index, finding] of result.findings.entries()) {
+    const identity = [
+      repository,
+      input.provider,
+      input.sourceKey,
+      input.findings[index].source_finding_id,
+    ];
+    assert.deepEqual(finding, {
+      id: `ext_${hash("sha256", JSON.stringify(identity))}`,
+      repository,
+      provider: input.provider,
+      sourceKey: input.sourceKey,
+      sourceFindingId: input.findings[index].source_finding_id,
+      evidence: input.findings[index].evidence,
+      assessment: { state: "not_assessed" },
+      version: 1,
+      createdAt: created,
+      updatedAt: created,
+    });
+  }
+  for (const table of ["scans", "findings", "finding_occurrences"])
+    assert.equal(
+      database.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get()!.count,
+      0,
+    );
+});
+
+test("mixed imports retain unchanged evidence bytes, update once and replay in caller order", (t) => {
+  const database = open(t);
+  const input = batch();
+  const [same, changed] = input.findings;
+  changed.evidence = { sequence: 9007199254740992n };
+  const [a, b] = storeExternalFindings(database, input, created).findings;
+  const added = { source_finding_id: "third", evidence: {} };
+  const reordered = {
+    ...same,
+    evidence: Object.fromEntries(Object.entries(same.evidence).reverse()),
+  };
+  const replacement = { ...changed, evidence: { sequence: 9007199254740993n } };
+  const mixed = { ...input, findings: [replacement, reordered, added] };
+  const bytes = () =>
+    database
+      .prepare("SELECT evidence_json FROM external_source_reports WHERE id=?")
+      .get(a.id)!.evidence_json;
+  const original = bytes();
+  const result = storeExternalFindings(database, mixed, updated);
+  assert.deepEqual(result.counts, { created: 1, updated: 1, unchanged: 1 });
+  const [revised, retained, third] = result.findings;
+  assert.deepEqual(revised, {
+    ...b,
+    updatedAt: updated,
+    version: 2,
+    evidence: replacement.evidence,
+  });
+  assert.notEqual(revised.evidence, replacement.evidence);
+  assert.deepEqual(retained, a);
+  assert.deepEqual(Object.keys(retained.evidence), Object.keys(a.evidence));
+  assert.equal(bytes(), original);
+  assert.equal(third.sourceFindingId, "third");
+  assert.equal(third.createdAt, updated);
+  const replay = storeExternalFindings(database, mixed, created);
+  assert.notEqual(replay.importId, result.importId);
+  assert.deepEqual(replay.counts, { created: 0, updated: 0, unchanged: 3 });
+  assert.deepEqual(replay.findings, result.findings);
+  assert.deepEqual(
+    listExternalFindings(database, { repository, importId: replay.importId })
+      .findings,
+    result.findings,
+  );
+});
+
+test("stored selections retain run context, isolate repositories and reject stale evidence or provenance", (t) => {
+  const database = open(t);
+  const input = batch();
+  input.provenance = {
+    sourceRepositories: [{ url: "https://example.com/team/repo" }],
+  };
+  input.read = 3;
+  input.excluded = [
+    { position: 3, source_finding_id: null, reason: "missing ID" },
+  ];
+  input.report = { run: "scanner/run/1" };
+  const first = storeExternalFindings(database, input, created);
+  const expected = first.findings.map((f) => ({
+    ...f,
+    provenance: input.provenance,
+  }));
+  const select = (
+    choice: Omit<External.ExternalFindingSelection, "repository">,
+    checkout = repository,
+  ) => listExternalFindings(database, { repository: checkout, ...choice });
+  const asImport = { importId: first.importId };
+  const refs = first.findings
+    .toReversed()
+    .map(({ id, version }) => ({ id, version }));
+  const asVersions = { findings: refs };
+  assert.deepEqual(select(asImport), {
+    read: 3,
+    excluded: input.excluded,
+    report: input.report,
+    findings: expected,
+  });
+  assert.deepEqual(select(asVersions).findings, expected.toReversed());
+  assert.throws(() => select({ findings: [refs[0], refs[0]] }), /once/u);
+  const foreign = join(repository, "other");
+  assert.throws(() => select(asImport, foreign), /selected repository/u);
+  assert.throws(() => select(asVersions, foreign), /missing/u);
+  assert.deepEqual(
+    listExternalImports(database, { repository: foreign }).imports,
+    [],
+  );
+  const latest = storeExternalFindings(
+    database,
+    { ...input, provenance: undefined },
+    updated,
+  );
+  assert.equal(latest.counts.updated, 2);
+  assert.throws(() => select(asImport), /has changed/u);
+  assert.throws(() => select(asVersions), /has changed/u);
+  assert.deepEqual(
+    listExternalImports(database, { repository }).imports.map((row) => ({
+      ...row,
+    })),
+    [latest, first].map((x) => ({
+      importId: x.importId,
+      createdAt: x.findings[0].updatedAt,
+      provider: input.provider,
+      sourceKey: input.sourceKey,
+      count: 2,
+    })),
+  );
+});
+
+test("repository, provider and source namespaces keep distinct finding identities", (t) => {
+  const database = open(t);
+  const input = batch();
+  input.findings = input.findings.slice(0, 1);
+  const inputs = [
+    input,
+    { ...input, repository: join(repository, "another") },
+    { ...input, provider: "another-scanner" },
+    { ...input, sourceKey: "project-two" },
+  ];
+  const stored = inputs.map(
+    (item) => storeExternalFindings(database, item, created).findings[0],
+  );
+  assert.equal(new Set(stored.map(({ id }) => id)).size, 4);
+  assert.equal(
+    listExternalFindings(database, { repository }).findings.length,
+    3,
+  );
+  assert.deepEqual(
+    listExternalFindings(database, { repository, id: stored[0].id }).findings,
+    [stored[0]],
+  );
+  assert.deepEqual(
+    listExternalFindings(database, { repository, id: stored[1].id }).findings,
+    [],
+  );
+});
+
+test("reordering a scope's repository bindings keeps the same revision", (t) => {
+  const database = open(t);
+  const input = batch();
+  const refs = [
+    { url: "https://example.com/A" },
+    { url: "https://example.com/B" },
+  ];
+  const mappings: [string, string][] = [
+    ["arn:A", refs[0].url],
+    ["arn:B", refs[1].url],
+  ];
+  input.provenance = {
+    sourceRepositories: refs,
+    inspectorProjectMap: mappings,
+  };
+  storeExternalFindings(database, input, created);
+  input.provenance = {
+    sourceRepositories: refs.toReversed(),
+    inspectorProjectMap: mappings.toReversed(),
+  };
+  assert.deepEqual(storeExternalFindings(database, input, updated).counts, {
+    created: 0,
+    updated: 0,
+    unchanged: 2,
+  });
+});
+
+test("invalid batches and failed writes preserve all previously stored evidence", (t) => {
+  const database = open(t);
+  const input = batch();
+  storeExternalFindings(database, input, created);
+  const before = listExternalFindings(database, { repository });
+  const beforeImports = listExternalImports(database, { repository });
+  const duplicate = {
+    ...input,
+    findings: [
+      input.findings[0],
+      { ...input.findings[0], evidence: { changed: true } },
+    ],
+  };
+  assert.throws(
+    () => storeExternalFindings(database, duplicate, updated),
+    /duplicate source_finding_id/u,
+  );
+  assert.deepEqual(listExternalFindings(database, { repository }), before);
+  database.exec(`CREATE TRIGGER fail_external_update AFTER UPDATE ON external_source_reports
+    WHEN OLD.source_finding_id = 'finding-two'
+    BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END;`);
+  const source_finding_id = "finding-two";
+  assert.throws(
+    () =>
+      storeExternalFindings(
+        database,
+        {
+          ...input,
+          findings: [
+            { ...input.findings[0], evidence: { changed: true } },
+            { source_finding_id: "inserted-before-failure", evidence: {} },
+            { source_finding_id, evidence: { changed: true } },
+          ],
+        },
+        updated,
+      ),
+    /synthetic write failure/u,
+  );
+  assert.deepEqual(listExternalFindings(database, { repository }), before);
+  assert.deepEqual(
+    listExternalImports(database, { repository }),
+    beforeImports,
+  );
+});
+
+test("receipt links retain the actually published revision and replay idempotently", (t) => {
+  const database = open(t);
+  const imported = storeExternalFindings(database, batch(), created);
+  const { id, version } = imported.findings[0];
+  const destination = {
+    cloudApiUrl: "https://service.example",
+    accountId: "account",
+    destinationId: "repo-id",
+  };
+  const receipt: Publications.ExternalPublicationLinks["entries"][number] = {
+    id,
+    version,
+    receiptId: "receipt-1",
+    outcome: "created",
+    cloudFindingId: "remote-id",
+  };
+  const record = (
+    ...entries: Publications.ExternalPublicationLinks["entries"]
+  ) =>
+    recordExternalFindingPublications(
+      database,
+      { repository, ...destination, entries },
+      updated,
+    ).recorded;
+  const read = (checkout = repository) =>
+    listExternalFindingPublications(database, { repository: checkout })
+      .publications;
+
+  const replacement = batch();
+  replacement.findings[0].evidence = { title: "New revision while uploading" };
+  storeExternalFindings(database, replacement, updated);
+  assert.throws(
+    () => record(receipt, { ...receipt, version: 99 }),
+    /No finding/u,
+  );
+  assert.deepEqual(read(), []);
+  assert.equal(record(receipt), 1);
+  assert.equal(record(receipt), 0);
+  assert.deepEqual(read(), [
+    { ...receipt, ...destination, createdAt: updated },
+  ]);
+  assert.deepEqual(read(join(repository, "other")), []);
+});
+
+test("a Python database at the preceding schema upgrades in Node and remains readable in Python", async () => {
+  const directory = await temporary.create("external-migration-");
+  const path = join(directory, "workbench.sqlite3");
+  function python(body: string) {
+    return execFileSync(
+      process.env.PYTHON ?? "python",
+      [
+        "-I",
+        "-B",
+        "-X",
+        "utf8",
+        "-c",
+        `
+import json,sqlite3,sys
+sys.path.insert(0,sys.argv[1])
+import workbench_db
+db=sqlite3.connect(sys.argv[2])
+db.row_factory=sqlite3.Row
+${body}
+db.commit()
+`,
+        fileURLToPath(new URL("../../scripts/", import.meta.url)),
+        path,
+      ],
+      { encoding: "utf8" },
+    );
+  }
+  python(
+    "workbench_db.MIGRATIONS=workbench_db.MIGRATIONS[:52]\nworkbench_db.apply_migrations(db)",
+  );
+  const database = new DatabaseSync(path);
+  try {
+    applyMigrations(database);
+    storeExternalFindings(database, batch(), created);
+  } finally {
+    database.close();
+  }
+  const evidence = python(`
+workbench_db.apply_migrations(db)
+print(json.dumps([[row["source_finding_id"],json.loads(row["evidence_json"])]
+  for row in db.execute("SELECT * FROM external_source_reports ORDER BY source_finding_id")]))
+`);
+  assert.deepEqual(
+    JSON.parse(evidence),
+    batch().findings.map(({ source_finding_id, evidence }) => [
+      source_finding_id,
+      evidence,
+    ]),
+  );
+});

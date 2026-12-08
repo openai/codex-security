@@ -1,9 +1,8 @@
+import { Database } from "bun:sqlite";
 import { execFileSync } from "node:child_process";
 import {
   mkdir,
-  mkdtemp,
   readFile,
-  realpath,
   rename,
   rm,
   stat,
@@ -11,52 +10,49 @@ import {
   writeFile,
 } from "node:fs/promises";
 import * as filesystem from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { readJson, writeJson } from "./support/json.js";
+import { basename, join } from "node:path";
 import { afterEach, expect, spyOn, test, mock } from "bun:test";
 import { loadContract } from "../src/contract.js";
-import { ScanInterruptedError } from "../src/errors.js";
-import { importScan, type ImportScanOptions } from "../src/import-scan.js";
+
+import { parseImportedFindings } from "../src/findings-import.js";
+import {
+  importScan,
+  type ImportScanOptions,
+  type ImportScanDependencies,
+} from "../src/import-scan.js";
 import type { FindingsDocument } from "../src/models.js";
 import { ScanResult } from "../src/result.js";
 import { runWorkbench } from "../src/runtime.js";
+import { VERSION } from "../src/version.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { runCommand } from "./support/shell.js";
+import { useTestPython } from "./support/python.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { rejecting } from "./support/errors.js";
+import { TestClient } from "./support/api-client.js";
+
+const pythonExecutable = useTestPython();
 
 const { temporaryDirectories: roots, cleanup } = createApiTestFixtures();
 afterEach(cleanup);
 
 const description =
-  'An imported report with a comma, a "quoted value", and Unicode: café.\n\n' +
-  "The full second paragraph must survive importing and indexing.\n" +
+  'An imported report with a comma, a "quoted value", and Unicode: café �.\n\n' +
   "A final line describes the reported impact.";
 const sourceOccurrenceIds = [
   "occ_000000000000000000000001",
   "occ_000000000000000000000002",
 ];
-const csvColumns = [
-  "occurrence_id",
-  "finding_id",
-  "title",
-  "summary",
-  "severity",
-  "confidence",
-  "status",
-  "close_reason",
-  "note",
-  "remediation",
-  "path",
-  "start_line",
-  "end_line",
-];
+const csvColumns =
+  "occurrence_id,finding_id,title,summary,severity,confidence,status,close_reason,note,remediation,path,start_line,end_line".split(
+    ",",
+  );
 
-function csvSource(): string {
-  const rows = sourceOccurrenceIds.map((occurrenceId, index) => [
-    occurrenceId,
-    `csf_00000000000000000000000${index + 1}`,
+function csvSource(paths = ["src/extract.ts", "src/extract.ts"]): string {
+  const rows = paths.map((path, index) => [
+    `occ_${String(index + 1).padStart(24, "0")}`,
+    `csf_${String(index + 1).padStart(24, "0")}`,
     "Reported archive extraction issue",
     description,
     "high",
@@ -65,7 +61,7 @@ function csvSource(): string {
     "",
     "",
     "Validate archive entry destinations.",
-    "src/extract.ts",
+    path,
     "41",
     "44",
   ]);
@@ -79,11 +75,8 @@ function csvSource(): string {
 }
 
 async function fixture(format: "csv" | "json" = "csv") {
-  const root = await mkdtemp(
-    join(await realpath(tmpdir()), "import-scan-test-"),
-  );
-  roots.track(root);
-  const python = Bun.which("python3") ?? Bun.which("python");
+  const root = await roots.create("import-scan-test-");
+  const python = pythonExecutable();
   expect(python).not.toBeNull();
   const stateDirectory = join(root, "state");
   const environment = {
@@ -94,12 +87,9 @@ async function fixture(format: "csv" | "json" = "csv") {
   };
   let source = csvSource();
   if (format === "json") {
-    const example = JSON.parse(
-      await readFile(
-        join(PLUGIN_ROOT, "examples", "completed-scan", "findings.json"),
-        "utf8",
-      ),
-    ) as FindingsDocument;
+    const example = await readJson<FindingsDocument>(
+      join(PLUGIN_ROOT, "examples", "legacy-completed-scan", "findings.json"),
+    );
     const finding = example.findings[0]!;
     source = JSON.stringify({
       ...example,
@@ -117,232 +107,381 @@ async function fixture(format: "csv" | "json" = "csv") {
     format,
     config: { pluginPath: PLUGIN_ROOT, pythonPath: python! },
   };
+  const workbenchOptions = {
+    python: python!,
+    pluginRoot: PLUGIN_ROOT,
+    environment,
+  };
+  const dependencies = {
+    environment,
+    resolvePluginPython: async () => python!,
+  };
+  const run = (
+    patch: Partial<ImportScanOptions> = {},
+    overrides: ImportScanDependencies = {},
+  ) => importScan({ ...options, ...patch }, { ...dependencies, ...overrides });
+  const save = async (patch: Partial<ImportScanOptions> = {}) =>
+    completed(await run(patch));
+  const saved = async (id: string) =>
+    (await runWorkbench(workbenchOptions, ["get-scan", "--scan-id", id]))[
+      "scan"
+    ];
   return {
     root,
-    stateDirectory,
-    dependencies: {
-      environment,
-      // Import persistence uses real Python; runtime tests cover interpreter discovery.
-      resolvePluginPython: async () => python!,
-    },
-    python: python!,
     source,
+    sourcePath,
     options,
-    workbenchOptions: { python: python!, pluginRoot: PLUGIN_ROOT, environment },
+    workbenchOptions,
+    dependencies,
+    stateDirectory,
+    run,
+    save,
+    saved,
   };
 }
-
 function completed(result: Awaited<ReturnType<typeof importScan>>): ScanResult {
-  expect(result).toBeInstanceOf(ScanResult);
   if (!(result instanceof ScanResult)) throw new Error("Expected a saved scan");
   return result;
 }
 
-async function storedScans(context: Awaited<ReturnType<typeof fixture>>) {
-  const result = await runCommand(
-    context.python,
-    [
-      "-c",
-      [
-        "import json, sqlite3, sys",
-        "connection = sqlite3.connect(sys.argv[1])",
-        "connection.row_factory = sqlite3.Row",
-        'rows = connection.execute("SELECT id, status, target_path, scan_dir, (SELECT COUNT(*) FROM finding_occurrences WHERE scan_id = scans.id) AS occurrence_count FROM scans ORDER BY created_at, id")',
-        'print(json.dumps([dict(row, summaries=[summary for (summary,) in connection.execute("SELECT summary FROM finding_occurrences WHERE scan_id = ?", (row["id"],))]) for row in rows]))',
-      ].join("\n"),
-      join(context.stateDirectory, "workbench.sqlite3"),
-    ],
-    { timeout: 30_000 },
+function storedScans(context: Awaited<ReturnType<typeof fixture>>) {
+  using database = new Database(
+    join(context.stateDirectory, "workbench.sqlite3"),
+    { readwrite: true, create: false },
   );
-  expect(result.status, result.stderr).toBe(0);
-  return JSON.parse(result.stdout) as Array<{
-    id: string;
-    status: string;
-    target_path: string;
-    scan_dir: string;
-    occurrence_count: number;
-    summaries: string[];
-  }>;
+  database.exec("PRAGMA query_only = ON");
+  const scans = database
+    .query<
+      { id: string; status: string; target_path: string; scan_dir: string },
+      []
+    >(
+      "SELECT id, status, target_path, scan_dir FROM scans ORDER BY created_at, id",
+    )
+    .all();
+  const occurrences = database.query<{ summary: string }, [string]>(
+    "SELECT summary FROM finding_occurrences WHERE scan_id = ?",
+  );
+  return scans.map((scan) => {
+    const summaries = occurrences.all(scan.id).map((row) => row.summary);
+    return { ...scan, occurrence_count: summaries.length, summaries };
+  });
 }
+
+const reload = (scanDir: string) =>
+  loadContract(scanDir, { pluginRoot: PLUGIN_ROOT });
+const missing = (path: string) =>
+  expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" });
+const linkDirectory = (path: string, alias: string) =>
+  symlink(path, alias, process.platform === "win32" ? "junction" : "dir");
+const isolated = (name: string) =>
+  runTestInSubprocess(import.meta.path, name, {
+    PYTHON: pythonExecutable() ?? undefined,
+  });
+
+test.each(["completed", "failed", "interrupted", "preview"] as const)(
+  "scratch cleanup failure preserves the %s import outcome",
+  async (outcome) => {
+    if (
+      isolated(
+        `scratch cleanup failure preserves the ${outcome} import outcome`,
+      )
+    )
+      return;
+    const context = await fixture();
+    const controller = new AbortController();
+    const primaryError = new Error(
+      `--import-failure ${"detail ".repeat(20_000)}final cause`,
+    );
+    const warnings: string[] = [];
+    const originalRm = filesystem.rm;
+    using _removing = spyOn(filesystem, "rm").mockImplementation(
+      async (path, options) => {
+        if (basename(String(path)).startsWith("codex-security-import-")) {
+          roots.track(String(path));
+          throw new Error("Synthetic scratch cleanup failure");
+        }
+        return await originalRm(path, options);
+      },
+    );
+    const operation = context.run(
+      {
+        dryRun: outcome === "preview",
+        signal: controller.signal,
+      },
+      {
+        onWarning: async (message) => {
+          warnings.push(message);
+          throw new Error("Synthetic warning observer failure");
+        },
+        runWorkbench: async (options, args, input) => {
+          if (args[0] === "prepare-scan-completion" && outcome === "failed")
+            throw primaryError;
+          const result = await runWorkbench(options, args, input);
+          if (args[0] === "register-cli-scan" && outcome === "interrupted")
+            controller.abort(primaryError);
+          return result;
+        },
+      },
+    );
+    if (outcome === "failed")
+      await expect(operation).rejects.toBe(primaryError);
+    else if (outcome === "interrupted") {
+      await expect(operation).rejects.toMatchObject({
+        name: "ScanInterruptedError",
+        cause: primaryError,
+      });
+    } else if (outcome === "preview") {
+      expect(await operation).toMatchObject({
+        dryRun: true,
+        findingCount: 2,
+      });
+    } else {
+      const result = completed(await operation);
+      expect(result.findings.findings).toHaveLength(2);
+      expect(
+        (await loadContract(result.scanDir, { pluginRoot: PLUGIN_ROOT }))
+          .manifest.scan.id,
+      ).toBe(result.manifest.scan.id);
+    }
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("Synthetic scratch cleanup failure");
+    if (outcome === "preview") {
+      await missing(context.stateDirectory);
+    } else {
+      const scans = storedScans(context);
+      expect(scans).toHaveLength(1);
+      expect(scans[0]!.status).toBe(
+        outcome === "completed" ? "complete" : "failed",
+      );
+      if (outcome === "completed") expect(scans[0]!.occurrence_count).toBe(2);
+      if (outcome === "failed")
+        expect(await context.saved(scans[0]!.id)).toMatchObject({
+          failureMessage: primaryError.message,
+        });
+    }
+  },
+);
 
 test.each(["csv", "json"] as const)(
   "%s import seals every source occurrence and indexes a separate dataset scan",
   async (format) => {
     const context = await fixture(format);
-    const result = completed(
-      await importScan(context.options, context.dependencies),
-    );
-    expect(result.findings.findings).toHaveLength(2);
-    expect(
-      new Set(result.findings.findings.map((finding) => finding.findingId))
-        .size,
-    ).toBe(2);
-    expect(
-      new Set(result.findings.findings.map((finding) => finding.occurrenceId))
-        .size,
-    ).toBe(2);
-    for (const finding of result.findings.findings) {
-      expect(finding.summary).toBe(description);
-      expect(finding.locations[0]).toMatchObject({
-        startLine: 41,
-        endLine: 44,
-      });
-      expect(finding.extensions?.["import"]).toMatchObject({ format });
-    }
-    const expectedFindingIds =
+    const result = await context.save();
+    const sourceRef = `artifacts/import/source.${format}`;
+    const { findings, manifest, review } = await reload(result.scanDir);
+    expect(result.findings).toEqual(findings);
+    const rows = findings.findings;
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.findingId).not.toBe(rows[1]!.findingId);
+    expect(rows[0]!.occurrenceId).not.toBe(rows[1]!.occurrenceId);
+    expect(rows[0]!.locations).toEqual(rows[1]!.locations);
+    const originalIds =
       format === "csv"
         ? ["csf_000000000000000000000001", "csf_000000000000000000000002"]
         : (JSON.parse(context.source) as FindingsDocument).findings.map(
-            (finding) => finding.findingId,
+            (row) => row.findingId,
           );
-    expect(
-      result.findings.findings
-        .map(
-          (finding) =>
-            (finding.extensions?.["import"] as { sourceFindingId: string })
-              .sourceFindingId,
-        )
-        .sort(),
-    ).toEqual(expectedFindingIds.sort());
-    expect(
-      result.findings.findings
-        .map(
-          (finding) =>
-            (finding.extensions?.["import"] as { sourceOccurrenceId: string })
-              .sourceOccurrenceId,
-        )
-        .sort(),
-    ).toEqual(sourceOccurrenceIds);
-    expect(result.findings.findings[0]!.locations).toEqual(
-      result.findings.findings[1]!.locations,
-    );
-    expect(result.manifest.scan.status).toBe("completed");
-    expect(result.manifest.scan.sealedAt).toBeTruthy();
-    expect(result.manifest.scan.target.kind).toBe("directory_snapshot");
-    expect(result.manifest.scan.scope.runtimeStatus).toBe("imported");
-    expect(result.coverage.completeness).toBe("unknown");
+    for (const [index, sourceOccurrenceId] of sourceOccurrenceIds.entries()) {
+      expect(rows).toContainEqual(
+        expect.objectContaining({
+          summary: description,
+          extensions: expect.objectContaining({
+            import: expect.objectContaining({
+              format,
+              sourceFindingId: originalIds[index],
+              sourceOccurrenceId,
+            }),
+          }),
+        }),
+      );
+    }
+    expect(rows[0]!.locations[0]).toMatchObject({ startLine: 41, endLine: 44 });
+    expect(manifest.scan).toMatchObject({
+      id: result.manifest.scan.id,
+      status: "completed",
+      target: { kind: "directory_snapshot" },
+      scope: { runtimeStatus: "imported" },
+      extensions: { import: { format, sourceRef, findingCount: 2 } },
+    });
+    expect(review).toEqual({ excludedPaths: [] });
+    const artifacts = manifest.scan.artifacts.map((a) => a.path);
+    expect(artifacts).not.toContain("coverage.json");
+    expect(artifacts.filter((p) => p === sourceRef)).toHaveLength(1);
     expect(result.turnResult["imported"]).toBe(true);
     expect(result.threadId).toBe("");
     expect(await readFile(result.reportPath, "utf8")).toContain(
       "no security analysis was performed",
     );
-    expect(
-      await loadContract(result.scanDir, { pluginRoot: PLUGIN_ROOT }),
-    ).toEqual({
-      manifest: result.manifest,
-      findings: result.findings,
-      coverage: result.coverage,
+    const id = manifest.scan.id;
+    expect(await context.saved(id)).toMatchObject({
+      lifecycle: {
+        status: "completed",
+        mode: "import",
+        surface: "cli",
+        packageVersion: VERSION,
+      },
     });
-    const sourceRef = `artifacts/import/source.${format}`;
-    expect(result.manifest.scan["extensions"]).toMatchObject({
-      import: { format, sourceRef, findingCount: 2 },
-    });
-    expect(
-      result.manifest.scan.artifacts.some(
-        (artifact) => artifact.path === sourceRef,
-      ),
-    ).toBe(true);
-    expect(await readFile(join(result.scanDir, sourceRef), "utf8")).toBe(
-      context.source,
-    );
-    expect(await readFile(context.options.sourcePath, "utf8")).toBe(
-      context.source,
-    );
-    const [stored] = await storedScans(context);
-    expect(stored).toMatchObject({
-      id: result.manifest.scan.id,
-      status: "complete",
-      occurrence_count: 2,
-      summaries: [description, description],
-    });
-    expect(stored!.target_path).not.toBe(process.cwd());
-    expect(stored!.target_path).not.toBe(context.root);
     const recipe = await runWorkbench(context.workbenchOptions, [
       "get-scan-recipe",
       "--scan-id",
-      result.manifest.scan.id,
+      id,
     ]);
-    const imported = (
+    const retained = (
       recipe["recipe"] as { import: { format: string; sourcePath: string } }
     ).import;
-    expect(imported.format).toBe(format);
-    expect(imported.sourcePath).not.toBe(context.options.sourcePath);
-    expect(await readFile(imported.sourcePath, "utf8")).toBe(context.source);
-  },
-);
-
-test.each(["csv", "json"] as const)(
-  "%s import rejects a symlinked source before persistence",
-  async (format) => {
-    const context = await fixture(format);
-    const linked = join(context.root, `linked.${format}`);
-    await symlink(context.options.sourcePath, linked, "file");
-    for (const dryRun of [false, true]) {
-      await expect(
-        importScan(
-          { ...context.options, sourcePath: linked, dryRun },
-          context.dependencies,
-        ),
-      ).rejects.toThrow("Import source must be a regular file");
-      await expect(stat(context.stateDirectory)).rejects.toMatchObject({
-        code: "ENOENT",
-      });
-    }
-  },
-);
-
-test.each(["csv", "json"] as const)(
-  "%s import rejects directory links before persistence",
-  async (format) => {
-    const context = await fixture(format);
-    const repository = join(context.root, "repository");
-    await mkdir(repository);
-    const linked = join(repository, "reports");
-    await symlink(
-      context.root,
-      linked,
-      process.platform === "win32" ? "junction" : "dir",
+    expect(retained.format).toBe(format);
+    expect(
+      retained.sourcePath.startsWith(join(context.stateDirectory, "imports")),
+    ).toBe(true);
+    const stored = storedScans(context);
+    expect(stored).toMatchObject([
+      { id, status: "complete", summaries: [description, description] },
+    ]);
+    expect(join(stored[0]!.target_path, `source.${format}`)).toBe(
+      retained.sourcePath,
     );
-    for (const dryRun of [false, true]) {
-      await expect(
-        importScan(
-          {
-            ...context.options,
-            sourcePath: join(linked, `findings.${format}`),
-            dryRun,
-          },
-          context.dependencies,
-        ),
-      ).rejects.toThrow("Import source must not traverse directory links");
-      await expect(stat(context.stateDirectory)).rejects.toMatchObject({
-        code: "ENOENT",
-      });
-    }
+    for (const path of [
+      context.sourcePath,
+      join(result.scanDir, sourceRef),
+      retained.sourcePath,
+    ])
+      expect(await readFile(path, "utf8")).toBe(context.source);
   },
 );
-
-test.each(process.platform === "win32" ? ["directory"] : ["directory", "FIFO"])(
-  "import rejects a %s source before persistence",
-  async (kind) => {
-    const context = await fixture();
-    await rm(context.options.sourcePath);
-    if (kind === "directory") await mkdir(context.options.sourcePath);
-    else execFileSync("mkfifo", [context.options.sourcePath]);
-    await expect(
-      importScan(context.options, context.dependencies),
-    ).rejects.toThrow("Import source must be a regular file");
-    await expect(stat(context.stateDirectory)).rejects.toMatchObject({
-      code: "ENOENT",
+test("CSV import retains literal fields without replaying source decisions", async () => {
+  const paths = [
+    "\u00A0",
+    "\u2028",
+    "\u2029",
+    "src/a\u2028b.py",
+    "src/a\u2029b.py",
+  ];
+  const context = await fixture();
+  const source =
+    "\uFEFF" +
+    csvSource(paths)
+      .replaceAll('"title"', '"candidate_id","title"')
+      .replaceAll('"Reported archive extraction issue"', '"\uFEFF","\uFEFF"')
+      .replaceAll('"open","",""', '"closed","false_positive"," \uFEFF "');
+  await writeFile(context.options.sourcePath, source);
+  const { scanDir } = await context.save();
+  const loaded = await reload(scanDir);
+  expect(
+    loaded.findings.findings
+      .map((finding) => finding.locations[0]!.path)
+      .sort(),
+  ).toEqual(paths.sort());
+  for (const finding of loaded.findings.findings) {
+    expect(finding.title).toBe("\uFEFF");
+    expect(finding.extensions?.["candidateId"]).toBe("\uFEFF");
+    expect(finding.validation).toMatchObject({
+      method: "Source-reported CSV import metadata",
+      status: "closed",
+      summary: expect.stringContaining(
+        "Source close reason: false_positive\nSource note:  \uFEFF ",
+      ),
     });
-  },
-);
+  }
+  using database = new Database(
+    join(context.stateDirectory, "workbench.sqlite3"),
+    { readwrite: true, create: false },
+  );
+  database.exec("PRAGMA query_only = ON");
+  expect(
+    database
+      .query(
+        "SELECT (SELECT COUNT(*) FROM finding_decisions) AS decisions, (SELECT COUNT(*) FROM finding_triage) AS triage",
+      )
+      .get(),
+  ).toEqual({ decisions: 0, triage: 0 });
+  expect(await readFile(context.options.sourcePath, "utf8")).toBe(source);
+});
 
+test("an empty import claims no analyzed surface and requires its unchanged sealed source", async () => {
+  const context = await fixture();
+  const source = csvColumns.join(",") + "\n";
+  await writeFile(context.sourcePath, source);
+  const { scanDir, manifestPath, manifest, review, findings } =
+    await context.save();
+  const sourceRef = "artifacts/import/source.csv";
+  expect(manifest.scan).toMatchObject({
+    status: "completed",
+    extensions: { import: { sourceRef, findingCount: 0 } },
+  });
+  expect(findings.findings).toEqual([]);
+  expect(review).toEqual({ excludedPaths: [] });
+  expect(storedScans(context)).toMatchObject([
+    { status: "complete", occurrence_count: 0 },
+  ]);
+  const sourcePath = join(scanDir, sourceRef);
+  const unlisted = structuredClone(manifest);
+  unlisted.scan.artifacts = manifest.scan.artifacts.filter(
+    (a) => a.path !== sourceRef,
+  );
+  await writeJson(manifestPath, unlisted);
+  await expect(reload(scanDir)).rejects.toThrow(
+    "Import source is missing from sealed artifacts",
+  );
+  await writeJson(manifestPath, manifest);
+  expect(await readFile(sourcePath, "utf8")).toBe(source);
+  await reload(scanDir);
+  await writeFile(sourcePath, source + "\n");
+  await expect(reload(scanDir)).rejects.toThrow("sealed artifact changed");
+  await rm(sourcePath);
+  await expect(reload(scanDir)).rejects.toThrow(
+    "expected a file inside the scan directory",
+  );
+});
+
+test("preview validates the actual UTF-8 source before any workbench or Python access", async () => {
+  const { run, source, sourcePath, stateDirectory } = await fixture();
+  const bytes = Buffer.from("\uFEFF" + source);
+  const unexpected = rejecting("Unexpected persistence");
+  const check = (dryRun = true) =>
+    run(
+      { dryRun },
+      { resolvePluginPython: unexpected, runWorkbench: unexpected },
+    );
+  await writeFile(sourcePath, bytes);
+  expect(await check()).toEqual({
+    dryRun: true,
+    inputPath: sourcePath,
+    format: "csv",
+    findingCount: 2,
+  });
+  bytes[bytes.indexOf("café")] = 0xff;
+  await writeFile(sourcePath, bytes);
+  await expect(check(false)).rejects.toThrow(TypeError);
+  expect(await readFile(sourcePath)).toEqual(bytes);
+  await writeFile(sourcePath, "not,a,findings,header\n");
+  await expect(check()).rejects.toThrow("export columns");
+  await missing(stateDirectory);
+});
+
+test("rejects nonregular sources and linked ancestors before persistence", async () => {
+  const { root, run, sourcePath, stateDirectory } = await fixture();
+  const alias = join(root, "alias");
+  await linkDirectory(root, alias);
+  await expect(
+    run({ sourcePath: join(alias, basename(sourcePath)) }),
+  ).rejects.toThrow("must not traverse directory links");
+  const link = join(root, "link");
+  await symlink(sourcePath, link, "file");
+  const nonregular = [link, root];
+  if (process.platform !== "win32") {
+    const pipe = join(root, "pipe");
+    execFileSync("mkfifo", [pipe]);
+    nonregular.push(pipe);
+  }
+  for (const sourcePath of nonregular)
+    await expect(run({ sourcePath })).rejects.toThrow("must be a regular file");
+  await missing(stateDirectory);
+});
 test.each(["regular file", "symbolic link"])(
   "import rejects a source replaced with a %s before reading",
   async (replacement) => {
     if (
-      runTestInSubprocess(
-        import.meta.path,
+      isolated(
         `import rejects a source replaced with a ${replacement} before reading`,
       )
     )
@@ -351,13 +490,11 @@ test.each(["regular file", "symbolic link"])(
     const originalOpen = filesystem.open;
     let replaced = false;
     const observeRead = mock(rejecting("Read a replaced source"));
-    let restoreRead: (() => void) | undefined;
-    const opening = spyOn(filesystem, "open").mockImplementation(
+    using _opening = spyOn(filesystem, "open").mockImplementation(
       async (...args: Parameters<typeof filesystem.open>) => {
         if (String(args[0]) !== context.options.sourcePath) {
           return await originalOpen(...args);
         }
-        opening.mockRestore();
         const previous = join(context.root, "previous.json");
         await rename(context.options.sourcePath, previous);
         if (replacement === "symbolic link") {
@@ -367,164 +504,188 @@ test.each(["regular file", "symbolic link"])(
         }
         replaced = true;
         const file = await originalOpen(...args);
-        const reading = spyOn(file, "readFile").mockImplementation(observeRead);
-        restoreRead = () => reading.mockRestore();
+        spyOn(file, "readFile").mockImplementation(observeRead);
         return file;
       },
     );
-    try {
-      await expect(
-        importScan(context.options, context.dependencies),
-      ).rejects.toThrow();
-      expect(replaced).toBe(true);
-      expect(observeRead).not.toHaveBeenCalled();
-      await expect(stat(context.stateDirectory)).rejects.toMatchObject({
-        code: "ENOENT",
-      });
-    } finally {
-      restoreRead?.();
-      opening.mockRestore();
-    }
+    await expect(context.run()).rejects.toThrow();
+    expect(replaced).toBe(true);
+    expect(observeRead).not.toHaveBeenCalled();
+    await missing(context.stateDirectory);
   },
 );
 
-test("reimporting the retained source preserves finding identities with new scan occurrences", async () => {
-  const context = await fixture();
-  const first = completed(
-    await importScan(context.options, context.dependencies),
-  );
-  const recipe = await runWorkbench(context.workbenchOptions, [
-    "get-scan-recipe",
-    "--scan-id",
-    first.manifest.scan.id,
-  ]);
-  const imported = (recipe["recipe"] as { import: { sourcePath: string } })
-    .import;
-  await rm(context.options.sourcePath);
-  const second = completed(
-    await importScan(
-      {
-        ...context.options,
-        sourcePath: imported.sourcePath,
-        parentScanId: first.manifest.scan.id,
-      },
-      context.dependencies,
-    ),
-  );
-  expect(second.manifest.scan.id).not.toBe(first.manifest.scan.id);
-  expect(second.manifest.scan.target.targetId).toBe(
-    first.manifest.scan.target.targetId,
-  );
-  expect(second.findings.findings.map((finding) => finding.findingId)).toEqual(
-    first.findings.findings.map((finding) => finding.findingId),
-  );
-  const previousOccurrences = new Set(
-    first.findings.findings.map((finding) => finding.occurrenceId),
-  );
-  expect(
-    second.findings.findings.every(
-      (finding) => !previousOccurrences.has(finding.occurrenceId),
-    ),
-  ).toBe(true);
-  expect(
-    (await storedScans(context)).map((scan) => scan.occurrence_count),
-  ).toEqual([2, 2]);
-});
+const evidence = {
+  id: "source",
+  label: "Imported source",
+  path: "src/extract.ts",
+  startLine: 41,
+  code: "extract(entry)",
+  explanation: "The entry reaches archive extraction.",
+};
 
-test("dry run validates source rows without creating database state or invoking the workbench", async () => {
-  const context = await fixture();
-  const unexpected = rejecting("Dry run invoked scan persistence");
-  const result = await importScan(
-    { ...context.options, dryRun: true },
+test.each([
+  ["legacy root cause", { root_cause: "Legacy root cause detail." }],
+  [
+    "dangling evidence reference",
     {
-      ...context.dependencies,
-      runWorkbench: unexpected,
-      resolvePluginPython: unexpected,
-    },
-  );
-  expect(result).toEqual({
-    dryRun: true,
-    inputPath: context.options.sourcePath,
-    format: "csv",
-    findingCount: 2,
-  });
-  await expect(stat(context.stateDirectory)).rejects.toMatchObject({
-    code: "ENOENT",
-  });
-  await writeFile(context.options.sourcePath, "not,a,findings,header\n");
-  await expect(
-    importScan(
-      { ...context.options, dryRun: true },
-      {
-        ...context.dependencies,
-        runWorkbench: unexpected,
+      rootCause: {
+        summary: "Archive entry extraction.",
+        evidenceRefs: ["missing"],
       },
-    ),
-  ).rejects.toThrow();
-  await expect(stat(context.stateDirectory)).rejects.toMatchObject({
-    code: "ENOENT",
-  });
-});
+    },
+  ],
+  ["duplicate evidence ID", { codeEvidence: [evidence, evidence] }],
+  [
+    "unsafe secondary location",
+    {
+      locations: [
+        { path: "src/extract.ts", startLine: 41 },
+        { path: "../outside.ts", startLine: 1 },
+      ],
+    },
+  ],
+  [
+    "unsafe evidence path",
+    { codeEvidence: [{ ...evidence, path: "../outside.ts" }] },
+  ],
+] as const)(
+  "validates %s against the current draft contract before any writes",
+  async (label, details) => {
+    const { root, run, source, sourcePath, stateDirectory } =
+      await fixture("json");
+    const document = JSON.parse(source) as FindingsDocument;
+    Object.assign(document.findings[0]!, details);
+    const input = JSON.stringify(document);
+    await writeFile(sourcePath, input);
+    expect(
+      await parseImportedFindings(input, "json", PLUGIN_ROOT),
+    ).toHaveLength(2);
+    const outputDir = join(root, "output");
+    const unexpected = rejecting("Unexpected persistence");
+    await expect(
+      run(
+        { outputDir, dryRun: label === "legacy root cause" },
+        { resolvePluginPython: unexpected, runWorkbench: unexpected },
+      ),
+    ).rejects.toThrow("current scan-draft finding");
+    await missing(stateDirectory);
+    await missing(outputDir);
+    expect(await readFile(sourcePath, "utf8")).toBe(input);
+  },
+);
 
-test("imports archive prior output without replacing its saved findings", async () => {
-  const context = await fixture();
-  const options = {
-    ...context.options,
-    outputDir: join(context.root, "results"),
-  };
-  const first = completed(await importScan(options, context.dependencies));
-  const originalManifest = await readFile(first.manifestPath, "utf8");
-  await expect(importScan(options, context.dependencies)).rejects.toThrow();
-  expect(await readFile(first.manifestPath, "utf8")).toBe(originalManifest);
-  const second = completed(
-    await importScan(
-      { ...options, archiveExisting: true },
-      context.dependencies,
-    ),
-  );
-  const scans = await storedScans(context);
-  expect(scans).toHaveLength(2);
-  const archived = scans.find((scan) => scan.id === first.manifest.scan.id)!;
-  expect(archived.scan_dir).not.toBe(second.scanDir);
-  expect(archived.occurrence_count).toBe(2);
-  expect(
-    await readFile(join(archived.scan_dir, "scan-manifest.json"), "utf8"),
-  ).toBe(originalManifest);
-  expect(
-    (await loadContract(archived.scan_dir, { pluginRoot: PLUGIN_ROOT }))
-      .findings.findings,
-  ).toHaveLength(2);
-});
-
-test.each(["failure", "abort"] as const)(
-  "an import %s after registration leaves a terminal saved scan",
-  async (mode) => {
+test.each(["root", "child", "linked", "inverse", "aliased", "aliased-child"])(
+  "archival preserves the active workbench at a %s state path",
+  async (layout) => {
     const context = await fixture();
-    const controller = new AbortController();
-    const run: typeof runWorkbench = async (options, args, input) => {
-      if (args[0] === "prepare-scan-completion" && mode === "failure") {
-        throw new Error("Synthetic import completion failure");
-      }
-      const result = await runWorkbench(options, args, input);
-      if (args[0] === "register-cli-scan" && mode === "abort")
-        controller.abort();
-      return result;
-    };
-    const operation = importScan(
-      { ...context.options, signal: controller.signal },
+    const outputDir = join(context.root, "results");
+    await mkdir(outputDir, { mode: 0o700 });
+    let stateDirectory =
+      layout === "root"
+        ? outputDir
+        : layout === "inverse"
+          ? context.stateDirectory
+          : join(outputDir, "state");
+    if (layout === "linked" || layout.startsWith("aliased")) {
+      await mkdir(context.stateDirectory, { mode: 0o700 });
+      await linkDirectory(context.stateDirectory, stateDirectory);
+    }
+    if (layout.startsWith("aliased")) {
+      const alias = join(context.root, "alias");
+      await linkDirectory(context.root, alias);
+      stateDirectory = join(alias, "results", "state");
+      if (layout === "aliased-child")
+        stateDirectory = join(stateDirectory, "child");
+    }
+    if (layout === "inverse") {
+      const inside = join(outputDir, "state");
+      await mkdir(inside, { mode: 0o700 });
+      await linkDirectory(inside, stateDirectory);
+    }
+    context.dependencies.environment.CODEX_SECURITY_STATE_DIR = stateDirectory;
+
+    const first = await context.save({
+      outputDir: join(context.root, "previous"),
+    });
+    const repository = join(context.root, "repository");
+    await mkdir(repository);
+    await writeFile(
+      join(repository, "example.ts"),
+      "export const value = 1;\n",
+    );
+    await using client = new TestClient(context.options.config!, {
+      ...context.dependencies,
+      runWorkbench,
+    });
+    await expect(
+      client.run(repository, { mock: true, outputDir, archiveExisting: true }),
+    ).rejects.toThrow("workbench state or active database");
+    expect(await context.saved(first.manifest.scan.id)).toMatchObject({
+      scanId: first.manifest.scan.id,
+    });
+    expect((await reload(first.scanDir)).findings).toEqual(first.findings);
+  },
+);
+
+test("registration rejects a missing parent and active scan without moving the prior output", async () => {
+  const context = await fixture();
+  const outputDir = join(context.root, "results");
+  const first = await context.save({ outputDir });
+  const options = { outputDir, archiveExisting: true };
+  const manifest = await readFile(first.manifestPath, "utf8");
+  await expect(context.run({ outputDir })).rejects.toThrow("not empty");
+  await expect(
+    context.run({
+      ...options,
+      parentScanId: "00000000-0000-4000-8000-000000000001",
+    }),
+  ).rejects.toThrow("scan not found");
+  {
+    using database = new Database(
+      join(context.stateDirectory, "workbench.sqlite3"),
+    );
+    database.run("UPDATE scans SET status='running'");
+  }
+  await expect(context.run(options)).rejects.toThrow("running scan");
+  expect(await readFile(first.manifestPath, "utf8")).toBe(manifest);
+  expect(storedScans(context)).toMatchObject([{ scan_dir: first.scanDir }]);
+});
+
+test.each([false, true])(
+  "archival preserves the previously indexed findings when registration commits (lost reply=%p)",
+  async (lost) => {
+    const context = await fixture();
+    const outputDir = join(context.root, "results");
+    const first = await context.save({ outputDir });
+    const previous = await readFile(first.manifestPath, "utf8");
+    const error = new Error("Lost registration reply");
+    const operation = context.run(
+      { outputDir, archiveExisting: true },
       {
-        ...context.dependencies,
-        runWorkbench: run,
+        runWorkbench: async (options, args, input) => {
+          const result = await runWorkbench(options, args, input);
+          if (lost && args[0] === "register-cli-scan") throw error;
+          return result;
+        },
       },
     );
-    if (mode === "abort")
-      await expect(operation).rejects.toBeInstanceOf(ScanInterruptedError);
-    else
-      await expect(operation).rejects.toThrow(
-        "Synthetic import completion failure",
-      );
-    const scans = await storedScans(context);
-    expect(scans).toHaveLength(1);
-    expect(scans[0]!.status).toBe("failed");
+    if (lost) {
+      await expect(operation).rejects.toBe(error);
+      await missing(first.manifestPath);
+    } else {
+      const next = completed(await operation);
+      expect(next.scanDir).toBe(first.scanDir);
+      expect(next.manifest.scan.id).not.toBe(first.manifest.scan.id);
+    }
+    const scans = storedScans(context);
+    expect(scans).toHaveLength(2);
+    const archived = scans.find((s) => s.id === first.manifest.scan.id)!;
+    expect(archived.scan_dir).not.toBe(first.scanDir);
+    expect(archived.occurrence_count).toBe(2);
+    expect(
+      await readFile(join(archived.scan_dir, "scan-manifest.json"), "utf8"),
+    ).toBe(previous);
+    expect((await reload(archived.scan_dir)).findings).toEqual(first.findings);
   },
 );

@@ -1,161 +1,101 @@
-import { gitText } from "./support/shell.js";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, expect, test } from "bun:test";
-
-type Change = {
-  title: string;
-  body?: string;
-  labels?: string[];
-  breaking?: boolean;
-  number?: number | null;
-  sha: string;
-  url: string;
-};
-type Section = {
-  generatedHash: string | null;
-  humanOwned: boolean;
-  reset?: boolean;
-};
-type Sections = Record<"highlights" | "upgrades", Section>;
-type History = {
-  baseVersion: string;
-  baseCommit: string;
-  mainSha: string;
-  packageText: string;
-  changes: Change[];
-};
-type Plan = Omit<History, "packageText"> & {
-  version: string;
-  branch: string;
-  title: string;
-  files: Record<string, string | null>;
-  humanOwned: string[];
-  generated: Record<"highlights" | "upgrades", string>;
-};
-type GitRepository = {
-  git: (...args: string[]) => string;
-  ensureCommit: (sha: string) => void;
-  readFile: (sha: string, path: string) => string | null;
-};
-type Body = Record<string, unknown>;
-type GitHubClient = {
-  repository: string;
-  owner: string;
-  repositoryUrl: string;
-  request: (method: string, path: string, body?: Body) => Promise<unknown>;
-  list: (path: string) => Promise<unknown[]>;
-};
-type Fetcher = (url: string, options: RequestInit) => Promise<Response>;
-type Pull = {
-  number: number;
-  title: string;
-  body: string;
-  state: "open" | "closed";
-  draft: boolean;
-  merged_at: string | null;
-  head: { ref: string; sha: string; repo: { full_name: string } };
-  base: { ref: string };
-  html_url: string;
-  labels: { name: string }[];
-};
-
-const script = new URL("../scripts/release-pr.mjs", import.meta.url);
-const {
-  packagePath,
-  notesPath,
-  statePath,
+import {
   isBreakingChange,
   nextReleaseVersion,
   createReleasePlan,
+  updateReleaseNotes,
   createGitRepository,
   createGitHubClient,
-  readReleaseHistory,
   reconcileReleasePullRequest,
-} = (await import(script.href)) as {
-  packagePath: string;
-  notesPath: string;
-  statePath: string;
-  isBreakingChange: (change: Change) => boolean;
-  nextReleaseVersion: (version: string, changes: Change[]) => string;
-  createReleasePlan: (
-    history: History,
-    previous?: {
-      notes: string | null;
-      state: Pick<History, "baseVersion" | "baseCommit"> & {
-        sections: Sections;
-      };
-    } | null,
-  ) => Plan;
-  createGitRepository: (directory: string) => GitRepository;
-  createGitHubClient: (
-    repository: string,
-    token: string,
-    fetcher?: Fetcher,
-  ) => GitHubClient;
-  readReleaseHistory: (
-    repo: GitRepository,
-    sha: string,
-    github: GitHubClient,
-  ) => Promise<History>;
-  reconcileReleasePullRequest: (options: {
-    repo: GitRepository;
-    github: GitHubClient;
-    dryRun?: boolean;
-  }) => Promise<{
-    action: string;
-    reason?: string;
-    headSha?: string;
-    pull?: number;
-    reviewRequested?: boolean;
-    plan: Plan;
-  }>;
+} from "../scripts/release-pr.mjs";
+import { parseReviewedReleaseNotes } from "../scripts/release-automation.mjs";
+import type { setTimeout as delay } from "node:timers/promises";
+import { expression, interpolate, workflow } from "./support/workflow.js";
+import { gitText, nodeCommand, runCommand } from "./support/shell.js";
+import { cpSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { check } from "prettier";
+import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
+
+type Fetcher = (url: string, options: RequestInit) => Promise<Response>;
+const script = new URL("../scripts/release-pr.mjs", import.meta.url);
+const packagePath = "sdk/typescript/package.json";
+const actionPackagePath = "github-action/package.json";
+const actionLockPath = "github-action/package-lock.json";
+const citationPath = "CITATION.cff";
+const exampleWorkflowPath = "examples/github-actions/codex-security.yml";
+const notesPath = ".github/release-notes.md";
+type Sleep = (ms: number) => Promise<void>;
+type Proposal = {
+  action: string;
+  reason?: string;
+  headSha?: string;
+  pull?: number;
+  reviewRequested?: boolean;
+  plan: ReturnType<typeof createReleasePlan>;
 };
-const releaseAutomation = new URL(
-  "../scripts/release-automation.mjs",
-  import.meta.url,
-);
-const { parseReviewedReleaseNotes, composeReleaseNotes } = (await import(
-  releaseAutomation.href
-)) as {
-  parseReviewedReleaseNotes: (version: string, notes: string) => string;
-  composeReleaseNotes: (inventory: string, summary: string) => string;
-};
+function testClient(fetcher: Fetcher, sleep?: Sleep) {
+  return createGitHubClient(
+    repository,
+    token,
+    fetcher as typeof fetch,
+    sleep as typeof delay | undefined,
+  );
+}
 const template = readFileSync(
   new URL("../../../.github/PULL_REQUEST_TEMPLATE.md", import.meta.url),
   "utf8",
 );
-const workflow = readFileSync(
-  new URL("../../../.github/workflows/node-release-pr.yml", import.meta.url),
-  "utf8",
-);
-const directories: string[] = [];
-afterEach(() => {
-  for (const directory of directories.splice(0))
-    rmSync(directory, { recursive: true, force: true });
-});
+const directories = createTemporaryDirectoriesSync(true);
+afterEach(directories.cleanup);
+const templates = createTemporaryDirectoriesSync();
+afterAll(templates.cleanup);
+let baseRepository: string | undefined;
 
 function packageText(version = "0.1.23", dependencies = {}) {
   return `${JSON.stringify({ name: "@openai/codex-security", version, dependencies }, null, 2)}\n`;
 }
 
-function change(
-  title: string,
-  number = 1,
-  extra: Partial<Change> = {},
-): Change {
-  const result = {
-    title,
-    sha: String(number).padStart(40, "0"),
-    number,
-    url: `https://github.com/example/release-fixture/pull/${number}`,
-    ...extra,
-  };
-  return { ...result, breaking: isBreakingChange(result) };
+function exampleWorkflowText(version = "0.1.23", name = "Code scan") {
+  return `name: ${name}\r\nenv:\r\n  CODEX_SECURITY_VERSION: '${version}' # CLI\r\n  OTHER_VERSION: '0.1.23'\r\n`;
 }
 
-function history(changes: Change[]): History {
+const runtimePath = "github-action/runtime/package.json";
+function releaseMetadata(
+  version: string,
+  dependency = "1.2.3",
+  name = "Code scan",
+) {
+  const manifest = {
+    name: "codex-security-action",
+    version,
+    dependencies: { example: dependency },
+  };
+  const lock = {
+    version,
+    lockfileVersion: 3,
+    packages: { "": manifest, "node_modules/example": { version: dependency } },
+  };
+  return {
+    [actionPackagePath]: JSON.stringify(manifest) + "\n",
+    [actionLockPath]: JSON.stringify(lock, null, 2) + "\n",
+    [runtimePath]: '{"dependencies":{"@openai/codex-security":"0.1.23"}}',
+    [exampleWorkflowPath]: exampleWorkflowText(version, name),
+    [citationPath]: `cff-version: 1.2.0\ntitle: ${name}\nversion: "${version}" # Software release\nreferences:\n  - version: "0.1.23"\n`,
+  };
+}
+
+function change(title: string, number = 1) {
+  return {
+    title,
+    number,
+    breaking: isBreakingChange({ title }),
+    url: `https://github.com/${repository}/pull/${number}`,
+  };
+}
+
+function history(changes: ReturnType<typeof change>[]) {
   return {
     baseVersion: "0.1.23",
     baseCommit: "a".repeat(40),
@@ -165,30 +105,49 @@ function history(changes: Change[]): History {
   };
 }
 
-function updatePlan(
-  previous: Plan,
-  changes: Change[],
-  notes: string | null = previous.files[notesPath] ?? null,
-) {
-  return createReleasePlan(history(changes), {
-    notes,
-    state: JSON.parse(previous.files[statePath]!),
-  });
-}
-
-function apiError(status: number) {
-  return Object.assign(new Error(`HTTP ${status}`), { status });
-}
-
 class Fixture {
-  readonly directory = mkdtempSync(join(tmpdir(), "release pr test "));
-  readonly repo = createGitRepository(this.directory);
+  private static initialPull?: ReturnType<typeof Fixture.createInitialPull>;
+
+  private static async createInitialPull() {
+    const fixture = new Fixture();
+    fixture.merge("feat: initial feature", releaseMetadata("0.1.23"));
+    const first = await fixture.run();
+    const directory = templates.create("initial release proposal ");
+    cpSync(fixture.directory, directory, { recursive: true });
+    return { directory, first, pulls: fixture.github.pulls };
+  }
+
+  static async withInitialPull() {
+    Fixture.initialPull ??= Fixture.createInitialPull();
+    const { directory, first, pulls } = structuredClone(
+      await Fixture.initialPull,
+    );
+    const fixture = new Fixture(directory);
+    fixture.github.pulls.push(...pulls);
+    const pull = fixture.github.pull(first.pull);
+    return { fixture, first, pull };
+  }
+
+  readonly directory = directories.create("release pr test ");
+  readonly environment: NodeJS.ProcessEnv = {
+    PATH: process.env["PATH"],
+    SystemRoot: process.env["SystemRoot"],
+    ComSpec: process.env["ComSpec"],
+    PATHEXT: process.env["PATHEXT"],
+    HOME: this.directory,
+    USERPROFILE: this.directory,
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
+  readonly repo = createGitRepository(this.directory, this.environment);
   readonly github = new FakeGitHub(this);
   readonly git = this.repo.git;
 
-  constructor() {
-    directories.push(this.directory);
-    this.git("init", "-b", "main");
+  constructor(repositoryTemplate = baseRepository) {
+    if (repositoryTemplate !== undefined) {
+      cpSync(repositoryTemplate, this.directory, { recursive: true });
+      return;
+    }
+    this.git("init", "--template=", "-b", "main");
     this.git("config", "user.name", "Release Test");
     this.git("config", "user.email", "release-test@example.invalid");
     this.git("config", "commit.gpgsign", "false");
@@ -203,6 +162,8 @@ class Fixture {
       },
       "release: bump to 0.1.23",
     );
+    baseRepository = templates.create("release pr template ");
+    cpSync(this.directory, baseRepository, { recursive: true });
   }
 
   head(branch = "main") {
@@ -214,18 +175,28 @@ class Fixture {
   }
 
   tree(base: string | null, files: Record<string, string | null>) {
+    const entries = Object.entries(files);
+    if (base !== null && entries.length === 0)
+      return this.git("rev-parse", `${base}^{tree}`).trim();
+
     this.git("read-tree", base ?? "--empty");
-    for (const [path, content] of Object.entries(files)) {
+    const edits: string[] = [];
+    for (const [path, content] of entries) {
       if (content === null) {
-        this.git("update-index", "--force-remove", "--", path);
+        edits.push(`./${path}`);
       } else {
         const blob = gitText(["hash-object", "-w", "--stdin"], {
           cwd: this.directory,
+          env: this.environment,
           input: content,
           stdio: ["pipe", "pipe", "pipe"],
         }).trim();
-        this.git("update-index", "--add", "--cacheinfo", "100644", blob, path);
+        edits.push("--cacheinfo", "100644", blob, path);
       }
+    }
+    if (edits.length > 0) {
+      // --cacheinfo stages blobs; --force-remove applies to plain path arguments.
+      this.git("update-index", "--add", "--force-remove", ...edits);
     }
     return this.git("write-tree").trim();
   }
@@ -237,15 +208,19 @@ class Fixture {
     from = this.head(branch),
   ) {
     const tree = this.tree(from, files);
-    const sha = this.git(
+    const sha = this.commitTree(tree, from ? [from] : [], message);
+    this.git("update-ref", `refs/heads/${branch}`, sha);
+    return sha;
+  }
+
+  commitTree(tree: string, parents: string[], message: string) {
+    return this.git(
       "commit-tree",
       tree,
-      ...(from ? ["-p", from] : []),
+      ...parents.flatMap((p) => ["-p", p]),
       "-m",
       message,
     ).trim();
-    this.git("update-ref", `refs/heads/${branch}`, sha);
-    return sha;
   }
 
   merge(
@@ -264,469 +239,467 @@ class Fixture {
     pull.merged_at = "2026-01-01T00:00:00Z";
     pull.body = body;
     pull.labels = labels.map((name) => ({ name }));
-    this.github.commitPulls.set(sha, [pull]);
     return sha;
   }
 
-  run(dryRun = false) {
+  run(dryRun = false, waitForHead?: Sleep): Promise<Proposal> {
     return reconcileReleasePullRequest({
       repo: this.repo,
-      github: this.github,
+      github: this.github.client,
       dryRun,
+      ...(waitForHead && { waitForHead: waitForHead as typeof delay }),
     });
   }
 }
 
+const apiRoot = "https://api.github.com/";
+const repository = "example/release-fixture";
+const token = "synthetic-release-token";
+
+function newPull(number: number, ref: string, title: string, sha: string) {
+  return {
+    number,
+    title,
+    body: "",
+    state: "open",
+    draft: false,
+    merged_at: null as string | null,
+    head: { ref, sha, repo: { full_name: repository } },
+    base: { ref: "main" },
+    html_url: `https://github.com/${repository}/pull/${number}`,
+    labels: [] as { name: string }[],
+    commits: [sha],
+    comments: [] as { body: string }[],
+  };
+}
+
 class FakeGitHub {
-  readonly repository = "example/release-fixture";
-  readonly owner = "example";
-  readonly repositoryUrl = "https://github.com/example/release-fixture";
-  readonly pulls: Pull[] = [];
-  readonly commitPulls = new Map<string, Pull[]>();
-  readonly comments = new Map<number, { body: string }[]>();
-  readonly writes: { method: string; path: string; body: Body }[] = [];
-  beforeRefWrite: (() => void) | undefined;
-  afterCommit: (() => void) | undefined;
-  failPullCreation = false;
+  readonly pulls: ReturnType<typeof newPull>[] = [];
+  readonly writes: string[] = [];
+  readonly after = new Map<string, () => void>();
+  stale = false;
+  reviewPage?: (after: string | null, openAfter: string | null) => object;
+  readonly client = testClient(async (url, options) => {
+    if (new Headers(options.headers).get("Authorization") !== "Bearer " + token)
+      return new Response(null, { status: 401 });
+    const method = options.method!;
+    const body = String(options.body ?? "{}");
+    if (url === apiRoot + "graphql" && method === "POST") {
+      const { after, openAfter, number, ref } = JSON.parse(body).variables;
+      expect(ref).toBe("refs/heads/" + this.pull(number).head.ref);
+      return Response.json({
+        data: { repository: this.reviewPage!(after, openAfter) },
+      });
+    }
+    const root = apiRoot + "repos/" + repository + "/";
+    if (!url.startsWith(root)) throw new Error("Unexpected repository " + url);
+    const path = url.slice(root.length).split("?")[0]!;
+    const route = `${method} ${path}`;
+    if (method !== "GET") this.writes.push(route);
+    const response = this.respond(
+      method,
+      path,
+      new URL(url).searchParams,
+      body,
+    );
+    const hook = this.after.get(route);
+    this.after.delete(route);
+    hook?.();
+    return response;
+  });
 
   constructor(readonly fixture: Fixture) {}
 
-  addPull(branch: string, title: string, sha: string): Pull {
-    const number = this.pulls.length + 1;
-    const pull: Pull = {
-      number,
-      title,
-      body: "",
-      state: "open",
-      draft: false,
-      merged_at: null,
-      head: { ref: branch, sha, repo: { full_name: this.repository } },
-      base: { ref: "main" },
-      html_url: `${this.repositoryUrl}/pull/${number}`,
-      labels: [],
-    };
+  pull(number: number | undefined) {
+    const pull = this.pulls.find((p) => p.number === number);
+    if (!pull) throw new Error("Unexpected PR #" + number);
+    return pull;
+  }
+
+  get open() {
+    return this.pulls.filter((p) => p.state === "open");
+  }
+
+  addPull(branch: string, title: string, sha: string) {
+    const pull = newPull(this.pulls.length + 1, branch, title, sha);
     this.pulls.push(pull);
     return pull;
   }
 
-  async list(path: string) {
-    if (path.startsWith("commits/"))
-      return this.commitPulls.get(path.split("/")[1]!) ?? [];
-    if (path.startsWith("pulls?")) {
-      const query = new URLSearchParams(path.split("?")[1]);
-      const head = query.get("head")?.slice(`${this.owner}:`.length);
-      const base = query.get("base");
-      return this.pulls.filter(
-        (pull) =>
-          pull.state === query.get("state") &&
-          (!head || pull.head.ref === head) &&
-          (!base || pull.base.ref === base),
-      );
-    }
-    if (path.startsWith("issues/"))
-      return this.comments.get(Number(path.split("/")[1])) ?? [];
-    throw new Error(`Unexpected list: ${path}`);
-  }
-
-  async request(
+  private respond(
     method: string,
     path: string,
-    body: Body = {},
-  ): Promise<unknown> {
-    if (method !== "GET") this.writes.push({ method, path, body });
+    query: URLSearchParams,
+    json: string,
+  ): Response {
+    const body = JSON.parse(json);
+    const [resource, id, subresource] = path.split("/");
+    if (resource === "issues" && subresource === "comments") {
+      const { comments } = this.pull(Number(id));
+      if (method === "GET") return Response.json(comments);
+      if (method === "POST") {
+        comments.push({ body: body.body });
+        return Response.json({});
+      }
+    }
+    if (resource === "pulls" && id) {
+      const pull = this.pull(Number(id));
+      if (method === "PATCH") Object.assign(pull, body);
+      if (method === "PATCH" || method === "GET") {
+        const sha = this.stale
+          ? pull.head.sha
+          : this.fixture.head(pull.head.ref);
+        return Response.json({ ...pull, head: { ...pull.head, sha } });
+      }
+    }
     if (method === "GET" && path.startsWith("git/ref/heads/")) {
       const sha = this.fixture.head(path.slice("git/ref/heads/".length));
-      if (!sha) throw apiError(404);
-      return { object: { sha } };
+      return sha
+        ? Response.json({ object: { sha } })
+        : new Response(null, { status: 404 });
     }
-    if (path === "git/trees") {
-      const entries = body["tree"] as {
-        path: string;
-        content?: string;
-        sha?: null;
-      }[];
-      return {
-        sha: this.fixture.tree(
-          body["base_tree"] as string,
-          Object.fromEntries(
-            entries.map((entry) => [entry.path, entry.content ?? null]),
-          ),
+    if (method === "GET" && resource === "commits" && subresource === "pulls") {
+      return Response.json(this.pulls.filter((p) => p.commits.includes(id!)));
+    }
+    if (method === "GET" && path === "pulls") {
+      const head = query.get("head");
+      const base = query.get("base");
+      return Response.json(
+        this.pulls.filter(
+          (p) =>
+            p.state === (query.get("state") ?? "open") &&
+            (!head ||
+              head ===
+                `${p.head.repo.full_name.split("/")[0]}:${p.head.ref}`) &&
+            (!base || p.base.ref === base),
         ),
-      };
-    }
-    if (path === "git/commits") {
-      const parents = body["parents"] as string[];
-      const sha = this.fixture
-        .git(
-          "commit-tree",
-          body["tree"] as string,
-          ...parents.flatMap((parent) => ["-p", parent]),
-          "-m",
-          body["message"] as string,
-        )
-        .trim();
-      const callback = this.afterCommit;
-      this.afterCommit = undefined;
-      callback?.();
-      return { sha };
-    }
-    if (path === "git/refs" || path.startsWith("git/refs/heads/")) {
-      const callback = this.beforeRefWrite;
-      this.beforeRefWrite = undefined;
-      callback?.();
-      const branch =
-        path === "git/refs"
-          ? (body["ref"] as string).slice("refs/heads/".length)
-          : path.slice("git/refs/heads/".length);
-      const current = this.fixture.head(branch);
-      const next = body["sha"] as string;
-      if (method === "POST" && current) throw apiError(422);
-      if (current) {
-        expect(body["force"]).toBe(false);
-        try {
-          this.fixture.git("merge-base", "--is-ancestor", current, next);
-        } catch {
-          throw apiError(422);
-        }
-      }
-      this.fixture.git(
-        "update-ref",
-        `refs/heads/${branch}`,
-        next,
-        current ?? "0".repeat(40),
       );
-      return { object: { sha: next } };
     }
+    const invalid = () => new Response(null, { status: 422 });
     if (method === "POST" && path === "pulls") {
-      if (this.failPullCreation) throw apiError(500);
-      const branch = body["head"] as string;
-      const pull = this.addPull(
-        branch,
-        body["title"] as string,
-        this.fixture.head(branch)!,
-      );
-      pull.body = body["body"] as string;
-      pull.draft = body["draft"] as boolean;
-      return pull;
+      const sha = this.fixture.head(body.head);
+      if (!sha || !this.fixture.head(body.base)) return invalid();
+      const pull = this.addPull(body.head, body.title, sha);
+      pull.base.ref = body.base;
+      pull.body = body.body;
+      pull.draft = body.draft ?? false;
+      return Response.json(pull);
     }
-    if (path.startsWith("pulls/")) {
-      const pull = this.pulls.find(
-        (candidate) => candidate.number === Number(path.split("/")[1]),
-      )!;
-      if (method === "PATCH") Object.assign(pull, body);
-      return {
-        ...pull,
-        head: {
-          ...pull.head,
-          sha: this.fixture.head(pull.head.ref) ?? pull.head.sha,
-        },
-      };
+    if (method === "POST" && path === "git/trees") {
+      const files: Record<string, string | null> = {};
+      for (const { path, sha, content, mode, type } of body.tree) {
+        if (mode !== "100644" || type !== "blob") return invalid();
+        if (sha === null) files[path] = null;
+        else if (typeof content === "string") files[path] = content;
+        else return invalid();
+      }
+      return Response.json({ sha: this.fixture.tree(body.base_tree, files) });
     }
-    if (method === "POST" && path.startsWith("issues/")) {
-      const number = Number(path.split("/")[1]);
-      const comments = this.comments.get(number) ?? [];
-      comments.push({ body: body["body"] as string });
-      this.comments.set(number, comments);
-      return {};
+    if (method === "POST" && path === "git/commits") {
+      return Response.json({
+        sha: this.fixture.commitTree(body.tree, body.parents, body.message),
+      });
     }
-    throw new Error(`Unexpected request: ${method} ${path}`);
+    if (
+      (method === "POST" && path === "git/refs") ||
+      (method === "PATCH" && path.startsWith("git/refs/heads/"))
+    ) {
+      const ref = method === "POST" ? body.ref : path.slice(4);
+      const current = this.fixture.head(ref.slice("refs/heads/".length));
+      if (method === "POST" && current) return invalid();
+      try {
+        if (method === "PATCH" && !body.force)
+          this.fixture.git("merge-base", "--is-ancestor", current!, body.sha);
+        this.fixture.git("update-ref", ref, body.sha);
+      } catch {
+        return invalid();
+      }
+      return Response.json({ object: { sha: body.sha } });
+    }
+    throw new Error("Unexpected request " + method + " " + path);
   }
 }
 
+// The REST listing still shows the original pull head after the fake ref moves.
+async function laggingPull(title: string) {
+  const { fixture, first, pull } = await Fixture.withInitialPull();
+  const main = fixture.merge(title);
+  const { github } = fixture;
+  github.stale = true;
+  const { comments } = pull;
+  const page = () => {
+    const branch = fixture.head(first.plan.branch)!;
+    const last = { hasNextPage: false, endCursor: null as string | null };
+    return {
+      main: { target: { oid: main } },
+      branch: { target: { oid: branch } as { oid: string } | null },
+      open: {
+        nodes: github.open.map((p) => ({
+          number: p.number,
+          title: p.title,
+          baseRefName: p.base.ref,
+          headRefName: p.head.ref,
+          headRefOid: p.head.sha,
+          headRepository: { nameWithOwner: p.head.repo.full_name },
+        })),
+        pageInfo: last,
+      },
+      pullRequest: {
+        state: "OPEN",
+        baseRefName: pull.base.ref,
+        headRefName: pull.head.ref,
+        headRefOid: branch,
+        headRepository: { nameWithOwner: repository },
+        comments: {
+          nodes: comments.map(({ body }, i) => ({ id: String(i + 1), body })),
+          pageInfo: last,
+        },
+      },
+    };
+  };
+  return { fixture, first, pull, comments, page };
+}
+
 describe("GitHub request transport", () => {
-  test("recovers from an errored response body without duplicating paginated results", async () => {
-    const pages: number[] = [];
-    const github = createGitHubClient(
-      "example/release-fixture",
-      "synthetic-release-token",
-      async (url, options) => {
-        expect(options.method).toBe("GET");
-        const page = Number(new URL(url).searchParams.get("page"));
-        pages.push(page);
-        if (pages.length === 2) {
-          const body = new ReadableStream({
-            start(controller) {
-              controller.error(new Error("Synthetic response body failure"));
-            },
-          });
-          return new Response(body, { status: 500 });
-        }
-        return Response.json([{ number: page }], {
-          headers:
-            page === 1
-              ? {
-                  link: '<https://api.github.com/repos/example/release-fixture/pulls?per_page=1&page=2>; rel="next"',
-                }
-              : {},
-        });
+  function retryClient(fetcher: Fetcher) {
+    const calls = { requests: 0, delays: [] as number[] };
+    const github = testClient(
+      (url, options) => {
+        calls.requests++;
+        return fetcher(url, options);
+      },
+      async (ms) => {
+        calls.delays.push(ms);
       },
     );
-    expect(await github.list("pulls?per_page=1")).toEqual([
-      { number: 1 },
-      { number: 2 },
-    ]);
-    expect(pages).toEqual([1, 2, 2]);
+    return { github, calls };
+  }
+  test("retries the read-only review query with both cursors and rejects partial results", async () => {
+    const { github, calls } = retryClient(async (url, options) => {
+      expect(url).toBe("https://api.github.com/graphql");
+      expect(options.method).toBe("POST");
+      const { query, variables } = JSON.parse(String(options.body));
+      expect(query).toMatch(/^\s*query\b/u);
+      expect(variables).toEqual({
+        owner: "example",
+        name: "release-fixture",
+        number: 42,
+        ref: "refs/heads/release/next",
+        after: "page-2",
+        openAfter: "open-3",
+      });
+      if (calls.requests === 1) return new Response(null, { status: 503 });
+      return Response.json({
+        data: { repository: { pullRequest: null } },
+        errors: [{ message: "Review page unavailable" }],
+      });
+    });
+    await expect(
+      github.releaseReviewPage(42, "release/next", "page-2", "open-3"),
+    ).rejects.toThrow("Review page unavailable");
+    expect(calls).toEqual({ requests: 2, delays: [1000] });
   });
 
-  test("reports a persistent server error after bounded read retries", async () => {
-    let requests = 0;
-    const github = createGitHubClient(
-      "example/release-fixture",
-      "synthetic-release-token",
-      async () => {
-        requests++;
-        return Response.json({ message: "Unavailable" }, { status: 503 });
+  const interruptedJsonResponse = (error: Error, status = 200) =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('[{"number":'));
+        },
+        pull(controller) {
+          controller.error(error);
+        },
+      }),
+      { status },
+    );
+
+  test("waits before retrying only the interrupted page and preserves the original query", async () => {
+    const pages: string[] = [];
+    const waiting = Promise.withResolvers<number>();
+    const resume = Promise.withResolvers<void>();
+    const error = new TypeError("terminated");
+    const first = "?state=open&per_page=30&page=1";
+    const second = "?state=open&per_page=30&page=2";
+    const github = testClient(
+      async (url, options) => {
+        expect(options.method).toBe("GET");
+        pages.push(new URL(url).search);
+        if (pages.length === 1) {
+          return Response.json([{ number: 14 }], {
+            headers: { link: `<${new URL(second, url)}>; rel="next"` },
+          });
+        }
+        if (pages.length === 2) return interruptedJsonResponse(error, 500);
+        if (pages.length === 3) return interruptedJsonResponse(error);
+        return Response.json([{ number: 27 }]);
+      },
+      (delay) => {
+        waiting.resolve(delay);
+        return resume.promise;
       },
     );
-    await expect(
-      github.request("GET", "git/ref/heads/main"),
-    ).rejects.toMatchObject({
-      status: 503,
-      message: "GitHub GET git/ref/heads/main failed with HTTP 503.",
+    const result = github.list("pulls?state=open&per_page=30");
+    expect(await Promise.race([waiting.promise, result])).toBe(1000);
+    expect(pages).toEqual([first, second]);
+    resume.resolve();
+    expect(await result).toEqual([{ number: 14 }, { number: 27 }]);
+    expect(pages).toEqual([first, second, second, second]);
+  });
+
+  test("exhausts a single retry budget across HTTP, fetch and body errors", async () => {
+    const final = new TypeError("connection closed");
+    const { github, calls } = retryClient(async () => {
+      if (calls.requests === 1) return new Response(null, { status: 503 });
+      if (calls.requests === 2) throw new TypeError("fetch failed");
+      return interruptedJsonResponse(final);
     });
-    expect(requests).toBe(3);
+    await expect(github.request("GET", "pulls")).rejects.toBe(final);
+    expect(calls).toEqual({ requests: 3, delays: [1000, 2000] });
+  });
+
+  test("does not replay a PATCH after losing the response body", async () => {
+    const error = new TypeError("response interrupted");
+    const { github, calls } = retryClient(async () =>
+      interruptedJsonResponse(error),
+    );
+    await expect(github.request("PATCH", "pulls/1")).rejects.toBe(error);
+    expect(calls.requests).toBe(1);
+  });
+
+  test("does not retry malformed JSON in a successful response", async () => {
+    const { github, calls } = retryClient(async () => new Response("{"));
+    await expect(github.list("pulls")).rejects.toBeInstanceOf(SyntaxError);
+    expect(calls.requests).toBe(1);
   });
 
   test.each([
-    ["POST", 500],
-    ["PATCH", 503],
-    ["GET", 403],
-    ["GET", 404],
-    ["GET", 422],
-  ])(
-    "does not replay a %s request that fails with HTTP %i",
-    async (method, status) => {
-      let requests = 0;
-      const github = createGitHubClient(
-        "example/release-fixture",
-        "synthetic-release-token",
-        async () => {
-          requests++;
-          return Response.json({ message: "Failed request" }, { status });
-        },
+    ["GET", 503, "1", [1000, 2000]],
+    ["GET", 503, "120", []],
+    ["GET", 503, "Fri, 01 Jan 2100 00:00:00 GMT", []],
+    ["GET", 403, "", []],
+    ["GET", 404, "", []],
+    ["POST", 500, "", []],
+  ] as const)(
+    "respects the retry limit for %s HTTP %d (Retry-After %j)",
+    async (method, status, retry, delays) => {
+      const { github, calls } = retryClient(
+        async () =>
+          new Response(null, {
+            status,
+            headers: retry ? { "Retry-After": retry } : {},
+          }),
       );
       await expect(github.request(method, "pulls")).rejects.toMatchObject({
         status,
+        message: expect.stringContaining(
+          retry
+            ? "Retry-After: " + retry
+            : `${method} pulls failed with HTTP ${status}`,
+        ),
       });
-      expect(requests).toBe(1);
-    },
-  );
-
-  test("creates and updates a release PR through serialized requests, including a concurrent commit conflict", async () => {
-    const fixture = new Fixture();
-    fixture.merge("feat: initial feature");
-    let conflicts = 0;
-    const github = createGitHubClient(
-      fixture.github.repository,
-      "synthetic-release-token",
-      async (url, options) => {
-        const endpoint = new URL(url);
-        expect(endpoint.origin).toBe("https://api.github.com");
-        expect(new Headers(options.headers).get("Authorization")).toBe(
-          "Bearer synthetic-release-token",
-        );
-        const path =
-          endpoint.pathname.slice(
-            `/repos/${fixture.github.repository}/`.length,
-          ) + endpoint.search;
-        const method = options.method!;
-        try {
-          const value =
-            method === "GET" &&
-            (path.startsWith("commits/") ||
-              path.startsWith("pulls?") ||
-              path.startsWith("issues/"))
-              ? await fixture.github.list(path)
-              : await fixture.github.request(
-                  method,
-                  path,
-                  options.body ? JSON.parse(String(options.body)) : undefined,
-                );
-          return Response.json(value, {
-            status: method === "POST" ? 201 : 200,
-          });
-        } catch (error) {
-          const status = (error as { status?: number }).status;
-          if (status === undefined) throw error;
-          if (status === 422) conflicts++;
-          return Response.json(
-            { message: "Synthetic GitHub failure" },
-            { status },
-          );
-        }
-      },
-    );
-    const run = (dryRun = false) =>
-      reconcileReleasePullRequest({ repo: fixture.repo, github, dryRun });
-    expect((await run(true)).action).toBe("would-create");
-    expect(fixture.github.writes).toHaveLength(0);
-    const first = await run();
-    fixture.merge("fix: later fix");
-    fixture.github.beforeRefWrite = () => {
-      const notes = fixture.repo.readFile(
-        fixture.head(first.plan.branch)!,
-        notesPath,
-      )!;
-      fixture.commit(
-        first.plan.branch,
-        {
-          [notesPath]: notes.replace(
-            "initial feature",
-            "Human-reviewed release note",
-          ),
-        },
-        "docs: review release notes",
-      );
-    };
-    const updated = await run();
-    expect(conflicts).toBe(1);
-    expect(updated.pull).toBe(first.pull);
-    expect(updated.plan.humanOwned).toEqual(["highlights"]);
-    expect(updated.plan.files[notesPath]).toContain(
-      "Human-reviewed release note",
-    );
-    expect(updated.reviewRequested).toBe(true);
-    fixture.git(
-      "merge-base",
-      "--is-ancestor",
-      first.headSha!,
-      updated.headSha!,
-    );
-  });
-
-  test.each([30, 100])(
-    "follows %i-item pages without losing the original query",
-    async (pageSize) => {
-      const pages: number[] = [];
-      const github = createGitHubClient(
-        "example/release-fixture",
-        "synthetic-release-token",
-        async (url, options) => {
-          const endpoint = new URL(url);
-          expect(options.method).toBe("GET");
-          expect(endpoint.searchParams.get("state")).toBe("open");
-          expect(endpoint.searchParams.get("per_page")).toBe(String(pageSize));
-          const page = Number(endpoint.searchParams.get("page"));
-          pages.push(page);
-          endpoint.searchParams.set("page", "2");
-          return Response.json(
-            page === 1
-              ? Array.from({ length: pageSize }, (_, index) => ({
-                  number: index + 1,
-                }))
-              : [{ number: pageSize + 1 }],
-            {
-              headers:
-                page === 1 ? { link: `<${endpoint.href}>; rel="next"` } : {},
-            },
-          );
-        },
-      );
-      const pulls = await github.list(`pulls?state=open&per_page=${pageSize}`);
-      expect(pulls).toHaveLength(pageSize + 1);
-      expect(pulls.at(-1)).toEqual({ number: pageSize + 1 });
-      expect(pages).toEqual([1, 2]);
+      expect(calls).toEqual({
+        requests: delays.length + 1,
+        delays: [...delays],
+      });
     },
   );
 });
 
 describe("release workflow controls", () => {
-  const { permissions, jobs } = Bun.YAML.parse(workflow) as {
-    permissions: Record<string, string>;
-    jobs: Record<
-      string,
-      {
-        if: string;
-        permissions?: Record<string, string>;
-        env: { RELEASE_PR_DRY_RUN: string };
-        steps: { id?: string; if?: string }[];
-      }
-    >;
-  };
+  const { permissions, jobs, concurrency } = workflow("node-release-pr");
 
-  test.each([
-    { dryRun: "false", clientId: "", createsAppToken: false },
-    { dryRun: "false", clientId: "synthetic-app-id", createsAppToken: true },
-    { dryRun: "true", clientId: "", createsAppToken: false },
-    { dryRun: "true", clientId: "synthetic-app-id", createsAppToken: false },
-  ])(
-    "selects authentication for dry_run=$dryRun with client ID '$clientId'",
-    ({ dryRun, clientId, createsAppToken }) => {
-      const job = Object.values(jobs).find(
-        ({ env }) => env.RELEASE_PR_DRY_RUN === dryRun,
+  test("manual release runs keep their place during a burst of main pushes", () => {
+    const slot = (event_name: string, run_id: number) =>
+      interpolate(concurrency!.group, { github: { event_name, run_id } });
+    const push = slot("push", 10);
+    expect(slot("push", 11)).toBe(push);
+    const slots = [
+      push,
+      slot("workflow_dispatch", 12),
+      slot("workflow_dispatch", 13),
+    ];
+    expect(new Set(slots).size).toBe(slots.length);
+    expect(concurrency!["cancel-in-progress"]).toBe(false);
+    expect(slots).not.toContain(jobs["reconcile"]?.concurrency?.group);
+    expect(jobs["reconcile"]?.concurrency).toEqual({
+      group: "node-release-pr",
+      queue: "max",
+    });
+    expect(jobs["preview"]?.concurrency).toEqual(
+      jobs["reconcile"]?.concurrency,
+    );
+  });
+
+  test("keeps preview permissions read-only and enables the writer's app token when configured", () => {
+    const preview = jobs["preview"]!;
+    const writer = jobs["reconcile"]!;
+    expect(preview.permissions ?? permissions).toEqual({
+      contents: "read",
+      "pull-requests": "read",
+    });
+    expect(preview.steps!.some((step) => step.id === "app-token")).toBe(false);
+    expect(writer.permissions).toEqual({
+      contents: "write",
+      "pull-requests": "write",
+    });
+    const token = writer.steps!.find((step) => step.id === "app-token")!;
+    for (const clientId of ["", "configured"]) {
+      const context = {
+        vars: { RELEASE_APP_CLIENT_ID: clientId },
+        github: {
+          token: "workflow-token",
+          repository_owner: "org",
+          event: { repository: { name: "sdk" } },
+        },
+        steps: {
+          "app-token": { outputs: { token: clientId ? "app-token" : "" } },
+        },
+      };
+      expect(expression(token.if!, context)).toBe(!!clientId);
+      const reconcile = writer.steps!.find((step) =>
+        step.run?.includes("scripts/release-pr.mjs"),
       )!;
-      const appToken = job.steps.find((step) => step.id === "app-token");
-      const evaluate = new Function(
-        "vars",
-        `return (${appToken?.if ?? "false"});`,
+      expect(interpolate(String(reconcile.env?.["GH_TOKEN"]), context)).toBe(
+        clientId ? "app-token" : "workflow-token",
       );
-      expect(evaluate({ RELEASE_APP_CLIENT_ID: clientId })).toBe(
-        createsAppToken,
+      expect(interpolate(String(token.with?.["repositories"]), context)).toBe(
+        "sdk",
       );
-      const access = dryRun === "true" ? "read" : "write";
-      expect(job.permissions ?? permissions).toEqual({
-        contents: access,
-        "pull-requests": access,
-      });
-    },
-  );
+      expect(interpolate(String(token.with?.["owner"]), context)).toBe("org");
+    }
+  });
 
+  const source = {
+    repository: "openai/codex-security",
+    ref: "refs/heads/main",
+  };
   test.each([
-    { event: "push", enabled: undefined, dryRun: undefined, expected: true },
-    { event: "push", enabled: "false", dryRun: undefined, expected: true },
-    { event: "push", enabled: "true", dryRun: undefined, expected: false },
-    {
-      event: "workflow_dispatch",
-      enabled: undefined,
-      dryRun: true,
-      expected: true,
-    },
-    {
-      event: "workflow_dispatch",
-      enabled: undefined,
-      dryRun: false,
-      expected: false,
-    },
-    {
-      event: "workflow_dispatch",
-      enabled: "false",
-      dryRun: false,
-      expected: false,
-    },
-    {
-      event: "workflow_dispatch",
-      enabled: "true",
-      dryRun: true,
-      expected: true,
-    },
-    {
-      event: "workflow_dispatch",
-      enabled: "true",
-      dryRun: false,
-      expected: false,
-    },
-  ])(
-    "selects preview mode for $event with enabled=$enabled and dry_run=$dryRun",
-    ({ event, enabled, dryRun, expected }) => {
-      const selectedJobs = Object.values(jobs).filter((job) => {
-        const evaluate = new Function(
-          "github",
-          "inputs",
-          "vars",
-          `return (${job.if});`,
-        );
-        return evaluate(
-          {
-            event_name: event,
-            repository: "openai/codex-security",
-            ref: "refs/heads/main",
-          },
-          { dry_run: dryRun },
-          { RELEASE_PR_ENABLED: enabled },
-        );
-      });
-      expect(selectedJobs.map((job) => job.env.RELEASE_PR_DRY_RUN)).toEqual([
-        String(expected),
+    ["push", undefined, undefined, source, ["true"]],
+    ["push", "false", undefined, source, ["true"]],
+    ["push", "true", undefined, source, ["false"]],
+    ["workflow_dispatch", "true", true, source, ["true"]],
+    ["workflow_dispatch", "false", false, source, ["false"]],
+    ["push", "true", undefined, { ...source, repository: "example/fork" }, []],
+    [
+      "workflow_dispatch",
+      "true",
+      false,
+      { ...source, ref: "refs/tags/main" },
+      [],
+    ],
+  ] as const)(
+    "chooses the release mode for %s enabled=%s preview=%s %j",
+    (event, enabled, preview, origin, expected) => {
+      const context = {
+        github: { event_name: event, ...origin },
+        inputs: { dry_run: preview },
+        vars: { RELEASE_PR_ENABLED: enabled },
+      };
+      const selected = Object.values(jobs).filter((job) =>
+        expression(job.if!, context),
+      );
+      expect(selected.map((job) => job.env?.["RELEASE_PR_DRY_RUN"])).toEqual([
+        ...expected,
       ]);
     },
   );
@@ -734,45 +707,29 @@ describe("release workflow controls", () => {
 
 describe("pre-1.0 release policy", () => {
   test.each([
-    "fix: repair output",
-    "feat(sdk): add an option",
-    "chore(deps): update a dependency",
-    "docs: clarify setup",
-    "test: add coverage",
-  ])("uses a patch for %s", (title) => {
-    expect(nextReleaseVersion("0.1.23", [change(title)])).toBe("0.1.24");
-  });
-
-  test.each([
-    change("feat(sdk)!: remove an option"),
-    change("fix: correct behavior", 1, {
-      body: "Details.\n\nBREAKING CHANGE: old options were removed",
-    }),
-    change("chore: update behavior", 1, {
-      body: "BREAKING-CHANGE: configuration changed",
-    }),
-    change("fix: correct behavior", 1, {
-      labels: ["breaking-change", "skip-release-notes"],
-    }),
-  ])("uses a minor for a breaking change (%#): $title", (breaking) => {
+    { title: "feat(sdk)!: remove an option" },
+    {
+      title: "fix: correct behavior",
+      body: "Details.\n\nBREAKING CHANGE: old option removed",
+    },
+    {
+      title: "chore: update behavior",
+      body: "BREAKING-CHANGE: config changed",
+    },
+  ])("bumps the minor for %j", (breaking) => {
     expect(
-      nextReleaseVersion("0.1.23", [change("fix: first fix"), breaking]),
+      nextReleaseVersion("0.1.23", [{ title: "fix: first fix" }, breaking]),
     ).toBe("0.2.0");
   });
 
-  test("recomputes the whole cycle, including hidden changes, without incrementing on reruns", () => {
-    const changes = [
-      change("feat: an addition"),
-      change("fix!: incompatible behavior", 2, {
-        labels: ["skip-release-notes"],
-      }),
-    ];
-    const first = createReleasePlan(history(changes));
-    const next = updatePlan(first, [...changes, change("fix: another fix", 3)]);
-    expect(first.version).toBe("0.2.0");
-    expect(next.version).toBe("0.2.0");
-    expect(next.branch).toBe(first.branch);
-    expect(next.files[notesPath]).not.toContain("incompatible behavior");
+  test("generates formatted release notes", async () => {
+    for (const changes of [
+      [],
+      [change("fix: repair behavior"), change("fix!: change behavior", 2)],
+    ]) {
+      const notes = createReleasePlan(history(changes)).files[notesPath]!;
+      expect(await check(notes, { parser: "markdown" })).toBe(true);
+    }
   });
 
   test("leaves an empty cycle at the merged version and does not invent a 1.x policy", () => {
@@ -800,390 +757,448 @@ describe("pre-1.0 release policy", () => {
     expect(plan.generated.highlights).not.toContain("extend coverage");
     expect(plan.generated.highlights).toContain("update dependencies");
     expect(plan.generated.highlights).toContain("explain publishing");
-    expect(plan.generated.highlights).toContain("require migration");
+    expect(plan.generated.highlights).not.toContain("require migration");
     expect(plan.generated.upgrades).toContain("require migration");
   });
 
+  test("changes only the package's top-level version after a nested and escaped version", () => {
+    const text =
+      '{"config":{"version":"legacy \\"0.1.23\\""}, "version": "0.1.23"}\n';
+    const plan = createReleasePlan({
+      ...history([change("fix: repair output")]),
+      packageText: text,
+    });
+    expect(plan.files[packagePath]).toBe(
+      '{"config":{"version":"legacy \\"0.1.23\\""}, "version": "0.1.24"}\n',
+    );
+  });
+
+  test("updates only the CLI version pin in the shipped workflow", () => {
+    const source = readFileSync(
+      new URL(`../../../${exampleWorkflowPath}`, import.meta.url),
+      "utf8",
+    );
+    const plan = createReleasePlan({
+      ...history([change("fix: repair output")]),
+      exampleWorkflowText: source,
+    });
+    const pin = 'CODEX_SECURITY_VERSION: "0.1.24"';
+    const workflow = (plan.files as Record<string, string>)[
+      exampleWorkflowPath
+    ];
+    expect(workflow).toContain(pin);
+    expect(workflow).toBe(
+      source.replace(/CODEX_SECURITY_VERSION: "[^"]+"/u, pin),
+    );
+  });
+
   test.each([
-    { format: "compact", indent: undefined },
-    { format: "indented", indent: 2 },
-  ])(
-    "updates only the top-level package version with $format formatting",
-    ({ indent }) => {
-      const metadata = {
-        config: { version: 'legacy "1.2.3"' },
-        name: "@openai/codex-security",
-        version: "0.1.23",
-        dependencies: { example: "1.0.0" },
-      };
-      const text = `${JSON.stringify(metadata, null, indent)}\n`;
-      const plan = createReleasePlan({
+    "name: No CLI pin\n",
+    'env:\n  CODEX_SECURITY_VERSION: "latest"\n',
+    exampleWorkflowText() + exampleWorkflowText(),
+  ])("rejects an example without one exact CLI pin (%#)", (source) => {
+    expect(() =>
+      createReleasePlan({
         ...history([change("fix: repair output")]),
-        packageText: text,
-      });
-      expect(JSON.parse(plan.files[packagePath]!)).toEqual({
-        ...metadata,
-        version: "0.1.24",
-      });
-      expect(plan.files[packagePath]).toBe(
-        text.replace('"0.1.23"', '"0.1.24"'),
-      );
-      const empty = createReleasePlan({ ...history([]), packageText: text });
-      expect(empty.files[packagePath]).toBe(text);
-    },
-  );
+        exampleWorkflowText: source,
+      }),
+    ).toThrow("Unable to update only the GitHub Actions example CLI version");
+  });
 });
 
 describe("human note ownership", () => {
-  test("keeps edited sections sticky while updating other sections and the header", () => {
-    const first = createReleasePlan(history([change("feat: initial feature")]));
-    const edited = first.files[notesPath]!.replace(
-      "initial feature",
-      "A reviewed explanation with [documentation](https://example.com/v0.1.24).",
+  // Upgrade section and saved ownership metadata at release 0.8.1 (1f2f96d562).
+  const migration =
+    "No additional migration steps are documented for this release.";
+  const original = `<!-- release-section: upgrades:start -->
+
+## Upgrade notes
+
+${migration}
+
+<!-- release-section: upgrades:end -->`;
+  const upgrades = {
+    generatedHash:
+      "f0e089f37da057fc30882ef40dfe50f6b52abdc17018bf2d70c34afb22c66fe2",
+    humanOwned: false,
+  };
+  const suggestion = "Set up the new token";
+  const refresh = (notes: string, sections: object) =>
+    updateReleaseNotes(
+      "0.9.0",
+      { highlights: "Feature", upgrades: suggestion },
+      notes,
+      sections,
     );
-    const changes = [
-      change("feat: initial feature"),
-      change("fix!: new incompatible change", 2),
-    ];
-    const second = updatePlan(first, changes, edited);
-    const third = updatePlan(second, [
-      ...changes,
-      change("feat: later feature", 3),
-    ]);
-    expect(third.version).toBe("0.2.0");
-    expect(third.files[notesPath]).toContain("<!-- release-version: 0.2.0 -->");
-    expect(third.files[notesPath]).toContain("A reviewed explanation");
-    expect(third.files[notesPath]).toContain("https://example.com/v0.1.24");
-    expect(third.files[notesPath]).not.toContain("later feature");
-    expect(third.files[notesPath]).toContain("new incompatible change");
-    expect(third.humanOwned).toEqual(["highlights"]);
-    expect(third.generated.highlights).toContain("later feature");
-    const originalBlock = first.files[notesPath]!.match(
-      /<!-- release-section: highlights:start -->[\s\S]*?<!-- release-section: highlights:end -->/u,
-    )![0];
-    const restored = third.files[notesPath]!.replace(
-      /<!-- release-section: highlights:start -->[\s\S]*?<!-- release-section: highlights:end -->/u,
-      originalBlock,
-    );
-    const stillOwned = updatePlan(third, third.changes, restored);
-    expect(stillOwned.humanOwned).toEqual(["highlights"]);
-    expect(stillOwned.files[notesPath]).not.toContain("later feature");
+  const link = "[Guide](https://example.com/v0.8.1)";
+  const header = "<!-- release-version: 0.9.0 -->\n\n";
+
+  test("refreshes a generated section from 0.8.1 while retaining the reviewed link", () => {
+    const previous =
+      "<!-- release-version: 0.8.1 -->\n\n" + link + "\n" + original;
+    const updated = refresh(previous, { upgrades });
+    const summary = parseReviewedReleaseNotes("0.9.0", updated.notes);
+    expect(summary).toContain(link);
+    expect(summary).toContain(suggestion);
+    expect(summary).not.toContain(migration);
   });
 
-  test("preserves deletion, custom prose, and an explicit reset", () => {
-    const first = createReleasePlan(history([change("feat: initial feature")]));
-    const deleted = first.files[notesPath]!.replace(
-      /<!-- release-section: upgrades:start -->[\s\S]*?<!-- release-section: upgrades:end -->/u,
-      "A custom migration explanation.",
-    );
-    const second = updatePlan(
-      first,
-      [change("feat!: new interface", 2)],
-      deleted,
-    );
-    const third = updatePlan(second, [
-      change("feat!: new interface", 2),
-      change("fix: later fix", 3),
-    ]);
-    expect(third.files[notesPath]).toContain("A custom migration explanation.");
-    expect(third.files[notesPath]).not.toContain(
-      "release-section: upgrades:start",
-    );
-    expect(third.humanOwned).toEqual(["upgrades"]);
-    const state = JSON.parse(third.files[statePath]!);
-    state.sections.upgrades.reset = true;
-    const reset = createReleasePlan(history(third.changes), {
-      notes: third.files[notesPath]!,
-      state,
-    });
-    expect(reset.files[notesPath]).toContain("A custom migration explanation.");
-    expect(reset.files[notesPath]).toContain("release-section: upgrades:start");
-    expect(reset.humanOwned).toEqual([]);
+  test("keeps a human edit sticky even when the writer restores the original text", () => {
+    const edited = original.replace(migration, "Use token A.");
+    const first = refresh(edited, { upgrades });
+    expect(first.notes).toBe(header + edited);
+    const restored = refresh(original, first.sections);
+    expect(restored.notes).toBe(header + original);
   });
 
-  test("does not recreate a deleted notes file or overwrite a section with edited markers", () => {
-    const first = createReleasePlan(history([change("fix: initial fix")]));
-    const deleted = updatePlan(first, [change("feat: new feature", 2)], null);
-    expect(deleted.files[notesPath]).toBeNull();
-    expect(
-      updatePlan(deleted, [change("fix!: breaking fix", 3)]).files[notesPath],
-    ).toBeNull();
-    const edited = first.files[notesPath]!.replace(
-      "release-section: highlights:start",
-      "edited section boundary",
-    );
-    const preserved = updatePlan(
-      first,
-      [change("feat: new feature", 2)],
-      edited,
-    );
-    expect(preserved.files[notesPath]).toContain("edited section boundary");
-    expect(preserved.files[notesPath]).toContain("initial fix");
-    expect(preserved.files[notesPath]).not.toContain("new feature");
-  });
-
-  test("preserves existing prose when a section loses its ownership metadata until explicitly reset", () => {
-    const first = createReleasePlan(history([change("feat: initial feature")]));
-    const notes = first.files[notesPath]!.replace(
-      "initial feature",
-      "Human-reviewed notes",
-    );
-    const state = JSON.parse(first.files[statePath]!);
-    delete state.sections.highlights;
-    const changes = [change("feat: later feature", 2)];
-    const preserved = createReleasePlan(history(changes), { notes, state });
-    expect(preserved.humanOwned).toEqual(["highlights"]);
-    expect(preserved.files[notesPath]).toContain("Human-reviewed notes");
-    expect(preserved.files[notesPath]).not.toContain("later feature");
-    const nextState = JSON.parse(preserved.files[statePath]!);
-    nextState.sections.highlights.reset = true;
-    const reset = createReleasePlan(history(changes), {
-      notes: preserved.files[notesPath] ?? null,
-      state: nextState,
-    });
-    expect(reset.humanOwned).toEqual([]);
-    expect(reset.files[notesPath]).toContain("later feature");
-  });
-
-  test("feeds the preserved canonical notes into the existing publisher", () => {
-    const first = createReleasePlan(history([change("feat: initial feature")]));
-    const edited = first.files[notesPath]!.replace(
-      "initial feature",
-      "Reviewed release behavior",
-    );
-    const updated = updatePlan(
-      first,
-      [change("fix!: breaking fix", 2)],
-      edited,
-    );
-    const summary = parseReviewedReleaseNotes(
-      updated.version,
-      updated.files[notesPath]!,
-    );
-    const published = composeReleaseNotes(
-      "Generated change inventory",
-      summary,
-    );
-    expect(published).toContain("Reviewed release behavior");
-    expect(published).toContain("Generated change inventory");
-    expect(published).not.toContain("release-version:");
+  test.each([
+    ["deleted section", link, { upgrades }],
+    [
+      "edited end marker",
+      original.replace("upgrades:end", "upgrades:stop"),
+      { upgrades },
+    ],
+    ["missing section metadata", original, {}],
+  ] as const)("preserves %s until an explicit reset", (_, text, state) => {
+    const kept = refresh(text, state);
+    expect(kept.notes).toBe(header + text);
+    const reset = refresh(text, { upgrades: { reset: true } });
+    expect(reset.notes).toContain(suggestion);
+    if (text === link) expect(reset.notes).toContain(link);
+    expect(reset.sections).toMatchObject({ upgrades: { humanOwned: false } });
   });
 });
 
-describe("rolling release reconciliation", () => {
-  test.each([true, false])(
-    "leaves an empty release cycle unchanged with dryRun=%p",
-    async (dryRun) => {
-      const fixture = new Fixture();
-      const result = await fixture.run(dryRun);
-      expect(result.action).toBe("unchanged");
-      expect(result.plan.changes).toHaveLength(0);
-      expect(result.pull).toBeUndefined();
-      expect(fixture.head(result.plan.branch)).toBeNull();
-      expect(fixture.github.writes).toHaveLength(0);
-      expect(fixture.github.pulls).toHaveLength(0);
+test("defaults the maintainer CLI to preview without writing to Git or GitHub", async () => {
+  const fixture = new Fixture();
+  const main = fixture.merge("feat: initial feature");
+  const refs = fixture.git("show-ref");
+  const preload = join(fixture.directory, "github-reads.mjs");
+  writeFileSync(
+    preload,
+    `
+    globalThis.fetch = async (url, { method }) => {
+      if (method !== "GET") throw new Error("Unexpected GitHub write: " + method);
+      const path = new URL(url).pathname;
+      if (path.endsWith("/git/ref/heads/main")) return Response.json({ object: { sha: ${JSON.stringify(main)} } });
+      if (path.includes("/git/ref/heads/")) return new Response(null, { status: 404 });
+      if (path.endsWith("/pulls")) return Response.json([]);
+      throw new Error("Unexpected GitHub read: " + path);
+    };
+  `,
+  );
+  const result = await runCommand(
+    nodeCommand().command,
+    ["--import", pathToFileURL(preload).href, fileURLToPath(script)],
+    {
+      env: {
+        ...fixture.environment,
+        GH_TOKEN: token,
+        GITHUB_REPOSITORY: repository,
+        GIT_DIR: join(fixture.directory, ".git"),
+        GIT_WORK_TREE: fixture.directory,
+      },
+      timeout: 30_000,
     },
   );
+  expect(result.status, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    action: "would-create",
+    dryRun: true,
+    plan: { version: "0.1.24", title: "chore(release): 0.1.24" },
+  });
+  expect(fixture.git("show-ref")).toBe(refs);
+});
 
-  test("previews without writes and then creates one ready PR, refreshes it, and reuses its branch", async () => {
+describe("rolling release reconciliation", () => {
+  test("opens a ready PR and refreshes its pins from main while preserving the maintainer's description and draft", async () => {
     const fixture = new Fixture();
-    fixture.merge("feat: initial feature", {
-      "plugins/codex-security/skills/example/SKILL.md":
-        "Example plugin instructions.\n",
-    });
-    const preview = await fixture.run(true);
-    expect(preview.action).toBe("would-create");
-    expect(preview.plan.version).toBe("0.1.24");
-    expect(preview.plan.title).toBe("chore(release): 0.1.24");
-    expect(fixture.github.writes).toHaveLength(0);
+    fixture.merge("feat: initial feature");
+    fixture.git("branch", "maintenance", "main");
     const first = await fixture.run();
-    expect(first.action).toBe("created");
-    expect(first.reviewRequested).toBe(true);
-    const pull = fixture.github.pulls.find(
-      (candidate) => candidate.number === first.pull,
-    )!;
-    expect(pull.draft).toBe(false);
-    expect(pull.title).toBe("chore(release): 0.1.24");
-    expect(
-      fixture.git("show", "-s", "--format=%s", first.headSha!).trim(),
-    ).toBe("chore(release): 0.1.24");
+    const pull = fixture.github.pull(first.pull);
+    expect(first).toMatchObject({ action: "created", reviewRequested: true });
+    expect(pull).toMatchObject({
+      draft: false,
+      title: "chore(release): 0.1.24",
+      head: { ref: "release/next-0.1.23" },
+      base: { ref: "main" },
+    });
     expect(pull.body).toContain("- [ ]");
-    pull.body += "\nMaintainer review and test results.\n";
-    const humanBody = pull.body;
-    fixture.merge("fix!: new interface", {
-      "sdk/typescript/src/example.ts": "export const next = true;\n",
+    expect(pull.body).toContain("current commit");
+    pull.body = "Reviewed by a maintainer.";
+    pull.draft = true;
+
+    fixture.merge("feat: add examples", releaseMetadata("0.1.23"));
+    const added = await fixture.run();
+    for (const [path, text] of Object.entries(releaseMetadata("0.1.24")))
+      expect(fixture.repo.readFile(added.headSha!, path)).toBe(text);
+
+    fixture.merge(
+      "fix: internal change",
+      releaseMetadata("0.1.23", "0.1.23", "Daily scan"),
+      "",
+      ["breaking-change", "skip-release-notes"],
+    );
+    const updated = await fixture.run();
+    expect(updated).toMatchObject({
+      action: "updated",
+      pull: first.pull,
+      plan: { version: "0.2.0" },
     });
-    const second = await fixture.run();
-    expect(second.action).toBe("updated");
-    expect(second.pull).toBe(first.pull);
-    expect(second.plan.version).toBe("0.2.0");
-    expect(pull.title).toBe("chore(release): 0.2.0");
-    expect(
-      fixture.git("show", "-s", "--format=%s", second.headSha!).trim(),
-    ).toBe("chore(release): 0.2.0");
-    expect(second.plan.branch).toBe(first.plan.branch);
-    expect(pull.body).toBe(humanBody);
-    expect(
-      fixture.repo.readFile(second.headSha!, "sdk/typescript/src/example.ts"),
-    ).toContain("next");
-    expect(
-      fixture.github.pulls.filter((candidate) => candidate.state === "open"),
-    ).toHaveLength(1);
-    expect(
-      fixture.github.writes
-        .filter(
-          (write) =>
-            write.path === `pulls/${pull.number}` && write.method === "PATCH",
-        )
-        .every((write) => Object.keys(write.body).join() === "title"),
-    ).toBe(true);
-    fixture.git("merge-base", "--is-ancestor", first.headSha!, second.headSha!);
-    const writes = fixture.github.writes.length;
-    expect((await fixture.run()).action).toBe("unchanged");
-    expect(fixture.github.writes).toHaveLength(writes);
+    expect(fixture.github.open).toHaveLength(1);
+    expect(pull).toMatchObject({
+      title: "chore(release): 0.2.0",
+      body: "Reviewed by a maintainer.",
+      draft: true,
+    });
+    const head = fixture.head("release/next-0.1.23")!;
+    expect(fixture.git("show", "-s", "--format=%s", head).trim()).toBe(
+      "chore(release): 0.2.0",
+    );
+    fixture.git("merge-base", "--is-ancestor", first.headSha!, head);
+    const notes = parseReviewedReleaseNotes(
+      "0.2.0",
+      fixture.repo.readFile(head, notesPath)!,
+    );
+    expect(notes).toContain("initial feature");
+    expect(notes).not.toContain("internal change");
+    expect(fixture.repo.readFile(head, packagePath)).toBe(packageText("0.2.0"));
+    for (const [path, text] of Object.entries(
+      releaseMetadata("0.2.0", "0.1.23", "Daily scan"),
+    ))
+      expect(fixture.repo.readFile(head, path)).toBe(text);
   });
 
-  test("retitles an existing release PR without changing an up-to-date branch", async () => {
-    const fixture = new Fixture();
-    fixture.merge("fix: initial fix");
-    const first = await fixture.run();
-    const pull = fixture.github.pulls.find(
-      (candidate) => candidate.number === first.pull,
-    )!;
-    pull.title = "release: prepare the next Codex Security release";
-    const body = pull.body;
-    const writes = fixture.github.writes.length;
-    const preview = await fixture.run(true);
-    expect(preview.action).toBe("would-update");
-    expect(fixture.github.writes).toHaveLength(writes);
-    const updated = await fixture.run();
-    expect(updated.action).toBe("updated");
-    expect(updated.headSha).toBe(first.headSha);
+  test("previews a title update then applies it without a new commit", async () => {
+    const { fixture, first, pull } = await Fixture.withInitialPull();
+    pull.title = "release: proposal";
+    expect(await fixture.run(true)).toMatchObject({
+      action: "would-update",
+      plan: { title: "chore(release): 0.1.24" },
+    });
+    expect(fixture.github.writes).toEqual([]);
+    expect(await fixture.run()).toMatchObject({
+      action: "updated",
+      headSha: first.headSha,
+    });
     expect(pull.title).toBe("chore(release): 0.1.24");
-    expect(pull.body).toBe(body);
-    expect(fixture.github.writes.slice(writes)).toEqual([
-      {
-        method: "PATCH",
-        path: `pulls/${pull.number}`,
-        body: { title: "chore(release): 0.1.24" },
-      },
-    ]);
+    expect(fixture.github.writes).toEqual(["PATCH pulls/" + pull.number]);
   });
 
-  test("incorporates main-only changes without another proposal review or repeated commits", async () => {
-    const fixture = new Fixture();
-    fixture.merge("feat: initial feature");
-    const first = await fixture.run();
-    fixture.merge("test: add coverage", {
-      "sdk/typescript/tests-ts/example.test.ts": "// Additional coverage.\n",
+  test("incorporates main-only changes without another review or repeated commits", async () => {
+    const { fixture, pull } = await Fixture.withInitialPull();
+    const path = "tests/example.test.ts";
+    const main = fixture.merge("test: add coverage", {
+      [path]: "// Additional coverage.\n",
     });
     const updated = await fixture.run();
-    expect(updated.action).toBe("updated");
-    expect(updated.headSha).not.toBe(first.headSha);
-    expect(updated.plan.files[packagePath]).toBe(first.plan.files[packagePath]);
-    expect(updated.plan.files[notesPath]).toBe(first.plan.files[notesPath]);
-    expect(updated.reviewRequested).toBe(false);
-    expect(fixture.github.comments.get(first.pull!)).toHaveLength(1);
-    expect(
-      fixture.repo.readFile(
-        updated.headSha!,
-        "sdk/typescript/tests-ts/example.test.ts",
-      ),
-    ).toBe("// Additional coverage.\n");
-    fixture.git(
-      "merge-base",
-      "--is-ancestor",
-      fixture.head()!,
-      updated.headSha!,
+    expect(updated).toMatchObject({
+      action: "updated",
+      reviewRequested: false,
+    });
+    expect(pull.comments).toHaveLength(1);
+    expect(fixture.repo.readFile(updated.headSha!, path)).toBe(
+      "// Additional coverage.\n",
     );
-    const writes = fixture.github.writes.length;
-    const rerun = await fixture.run();
-    expect(rerun.action).toBe("unchanged");
-    expect(rerun.headSha).toBe(updated.headSha);
-    expect(rerun.reviewRequested).toBe(false);
-    expect(fixture.github.writes).toHaveLength(writes);
+    fixture.git("merge-base", "--is-ancestor", main, updated.headSha!);
+    const count = fixture.github.writes.length;
+    expect(await fixture.run()).toMatchObject({
+      action: "unchanged",
+      reviewRequested: false,
+    });
+    expect(fixture.github.writes).toHaveLength(count);
   });
 
-  test("posts new suggestions for human-owned notes without repeating an unchanged proposal review", async () => {
-    const fixture = new Fixture();
-    fixture.merge("feat: initial feature");
-    const first = await fixture.run();
-    fixture.commit(
-      first.plan.branch,
-      {
-        [notesPath]: first.plan.files[notesPath]!.replace(
-          "initial feature",
-          "Human-reviewed notes",
-        ),
-      },
-      "docs: review release notes",
-    );
-    const reviewed = await fixture.run();
-    const commentCount = fixture.github.comments.get(first.pull!)!.length;
-    fixture.merge("feat: another feature");
+  test("keeps a concurrent edit, requests review of it once and posts later suggestions separately", async () => {
+    const { fixture, first, pull } = await Fixture.withInitialPull();
+    fixture.merge("fix: later fix");
+    let humanSha = "";
+    fixture.github.after.set("POST git/commits", () => {
+      const notes = first.plan.files[notesPath];
+      humanSha = fixture.commit(
+        first.plan.branch,
+        {
+          [notesPath]: notes.replace(
+            "initial feature",
+            "Human-reviewed release note",
+          ),
+        },
+        "docs: review release notes",
+      );
+    });
     const updated = await fixture.run();
-    expect(updated.plan.files).toEqual(reviewed.plan.files);
-    expect(updated.reviewRequested).toBe(false);
-    const comments = fixture.github.comments.get(first.pull!)!;
-    expect(comments).toHaveLength(commentCount + 1);
-    expect(comments.at(-1)!.body).toContain("another feature");
-    expect(comments.at(-1)!.body).not.toContain("@codex review");
-    const rerun = await fixture.run();
-    expect(rerun.action).toBe("unchanged");
-    expect(comments).toHaveLength(commentCount + 1);
+    expect(updated.pull).toBe(first.pull);
+    expect(updated.plan.humanOwned).toEqual(["highlights"]);
+    expect(fixture.repo.readFile(updated.headSha!, notesPath)).toContain(
+      "Human-reviewed release note",
+    );
+    expect(updated.reviewRequested).toBe(true);
+    fixture.git("merge-base", "--is-ancestor", humanSha, updated.headSha!);
+    const reviewed = pull.comments.at(-1)!.body;
+    expect(reviewed).toContain("later fix");
+    expect(reviewed).toContain(
+      "@codex review the current head " + updated.headSha,
+    );
+    fixture.merge("feat: another feature");
+    const next = await fixture.run();
+    expect(next.reviewRequested).toBe(false);
+    expect(fixture.repo.readFile(next.headSha!, notesPath)).toContain(
+      "Human-reviewed release note",
+    );
+    const suggestion = pull.comments.at(-1)!.body;
+    expect(suggestion).toContain("another feature");
+    expect(suggestion).not.toContain("@codex review");
+    expect(pull.comments).toHaveLength(3);
   });
 
-  test("recovers a failed review comment without another release commit", async () => {
+  test("resumes after losing the response to each committed write without duplicating the branch, PR or review", async () => {
     const fixture = new Fixture();
     fixture.merge("feat: initial feature");
-    const request = fixture.github.request.bind(fixture.github);
-    let failComment = true;
-    fixture.github.request = async (method, path, body) => {
-      if (failComment && method === "POST" && path.startsWith("issues/")) {
-        failComment = false;
-        throw apiError(500);
-      }
-      return request(method, path, body);
-    };
-    await expect(fixture.run()).rejects.toThrow("HTTP 500");
-    const head = fixture.head("release/next-0.1.23");
-    const recovered = await fixture.run();
-    expect(recovered.headSha).toBe(head!);
-    expect(recovered.reviewRequested).toBe(true);
-    expect(fixture.github.comments.get(recovered.pull!)).toHaveLength(1);
+    const { github } = fixture;
+    const writes = ["POST git/refs", "POST pulls", "POST issues/2/comments"];
+    for (const route of writes) {
+      const lost = new TypeError("connection lost after " + route);
+      github.after.set(route, () => {
+        throw lost;
+      });
+      await expect(fixture.run()).rejects.toBe(lost);
+    }
+    const result = await fixture.run();
+    expect(github.open).toHaveLength(1);
+    const pull = github.pull(result.pull);
+    expect(result.headSha).toBe(pull.head.sha);
+    expect(pull.comments).toHaveLength(1);
+    expect(pull.comments[0]!.body).toContain(
+      "@codex review the current head " + result.headSha,
+    );
+    expect(result.reviewRequested).toBe(true);
+    for (const route of [...writes, "POST git/commits"])
+      expect(github.writes.filter((write) => write === route)).toHaveLength(1);
   });
 
   test("recovers review on a manual rerun after GitHub exposes the updated head", async () => {
-    const fixture = new Fixture();
-    fixture.merge("feat: initial feature");
-    const first = await fixture.run();
-    fixture.merge("fix: later fix");
-    const request = fixture.github.request.bind(fixture.github);
-    let headLagged = true;
-    fixture.github.request = async (method, path, body) => {
-      const result = structuredClone(await request(method, path, body));
-      if (headLagged && method === "GET" && path === `pulls/${first.pull}`) {
-        (result as Pull).head.sha = first.headSha!;
-      }
-      return result;
+    const { fixture, first, pull, page, comments } =
+      await laggingPull("fix!: later fix");
+    fixture.github.reviewPage = () => {
+      const snapshot = page();
+      snapshot.pullRequest.headRefOid = first.headSha!;
+      return snapshot;
     };
-    const pending = await fixture.run();
+    const delays: number[] = [];
+    const pending = await fixture.run(false, async (ms) => {
+      expect(pull.title).toBe("chore(release): 0.2.0");
+      delays.push(ms);
+    });
     expect(pending.reviewRequested).toBe(false);
     expect(pending.reason).toContain("Rerun");
-    expect(fixture.github.comments.get(first.pull!)).toHaveLength(1);
-    headLagged = false;
+    expect(delays).toEqual([1000, 2000, 4000]);
+    expect(comments).toHaveLength(1);
+    const count = fixture.github.writes.length;
+    expect((await fixture.run()).reviewRequested).toBe(false); // No new ref write to wait for.
+    expect(fixture.github.writes).toHaveLength(count);
+    fixture.github.stale = false;
     const recovered = await fixture.run();
     expect(recovered.action).toBe("unchanged");
     expect(recovered.headSha).toBe(pending.headSha);
     expect(recovered.reviewRequested).toBe(true);
-    expect(fixture.github.comments.get(first.pull!)).toHaveLength(2);
+    expect(comments).toHaveLength(2);
   });
 
+  test("requests review using the latest comment across both paginated connections when the PR catches up", async () => {
+    const { fixture, first, comments, page } = await laggingPull(
+      "test: more coverage",
+    );
+    const initial = comments[0]!.body;
+    const newer = initial.replace(
+      /release-pr-proposal: [a-f0-9]+/,
+      `release-pr-proposal: ${"0".repeat(64)}`,
+    );
+    const cursors: [string | null, string | null][] = [];
+    let visible = false;
+    fixture.github.reviewPage = (after, openAfter) => {
+      const snapshot = page();
+      if (!visible) {
+        snapshot.pullRequest.headRefOid = first.headSha!;
+        return snapshot;
+      }
+      cursors.push([after, openAfter]);
+      const connection = snapshot.pullRequest.comments;
+      if (!after)
+        connection.pageInfo = { hasNextPage: true, endCursor: "older" };
+      if (openAfter !== "last") {
+        snapshot.open.pageInfo = {
+          hasNextPage: true,
+          endCursor: openAfter ? "last" : "more",
+        };
+      } else {
+        // A new comment arrived on the final read. Number would round these IDs to equality.
+        connection.nodes = [
+          { id: "9007199254740993", body: newer },
+          { id: "9007199254740992", body: initial },
+        ];
+      }
+      return snapshot;
+    };
+    const result = await fixture.run(false, async () => {
+      visible = true;
+    });
+    expect(cursors).toEqual([
+      [null, null],
+      ["older", "more"],
+      ["older", "last"],
+    ]);
+    expect(result.reviewRequested).toBe(true);
+    expect(comments).toHaveLength(2);
+    expect(comments[1]!.body).toContain(
+      `@codex review the current head ${result.headSha}.`,
+    );
+  });
+
+  test.each([
+    "release moved",
+    "main moved",
+    "retargeted",
+    "competing PR",
+    "competing head",
+  ])(
+    "holds an updated proposal if GitHub reports %s on the final page",
+    async (change) => {
+      const { fixture, first, comments, page } = await laggingPull(
+        "fix!: change the interface",
+      );
+      fixture.github.reviewPage = (after) => {
+        if (after && change === "competing PR")
+          fixture.github.addPull(
+            "manual",
+            "release: alternate",
+            first.headSha!,
+          );
+        const snapshot = page();
+        if (!after)
+          snapshot.pullRequest.comments.pageInfo = {
+            hasNextPage: true,
+            endCursor: "more",
+          };
+        else if (change === "release moved") snapshot.branch.target = null;
+        else if (change === "main moved")
+          snapshot.main.target.oid = first.headSha!;
+        else if (change === "retargeted")
+          snapshot.pullRequest.baseRefName = "maintenance";
+        else if (change === "competing head")
+          snapshot.open.nodes[0]!.headRefOid = "c".repeat(40);
+        return snapshot;
+      };
+      const result = await fixture.run();
+      expect(result.action).toBe("held");
+      expect(result.reviewRequested).toBe(false);
+      expect(comments).toHaveLength(1);
+    },
+  );
+
   test("requests review when the proposal changes back to previously reviewed content", async () => {
-    const fixture = new Fixture();
-    const merged = fixture.merge("feat: initial feature");
-    const first = await fixture.run();
-    const mergedPull = fixture.github.commitPulls.get(merged)![0]!;
+    const { fixture, first } = await Fixture.withInitialPull();
+    const mergedPull = fixture.github.pull(1);
     mergedPull.title = "feat: reworded feature";
     expect((await fixture.run()).reviewRequested).toBe(true);
     mergedPull.title = "feat: initial feature";
@@ -1191,125 +1206,60 @@ describe("rolling release reconciliation", () => {
     expect(restored.plan.files).toEqual(first.plan.files);
     expect(restored.headSha).not.toBe(first.headSha);
     expect(restored.reviewRequested).toBe(true);
-    expect(fixture.github.comments.get(first.pull!)).toHaveLength(3);
-  });
-
-  test("retries a concurrent human commit without dropping its notes or history", async () => {
-    const fixture = new Fixture();
-    fixture.merge("feat: initial feature");
-    const first = await fixture.run();
-    fixture.merge("fix: later fix");
-    let humanSha = "";
-    fixture.github.beforeRefWrite = () => {
-      const notes = fixture.repo.readFile(
-        fixture.head(first.plan.branch)!,
-        notesPath,
-      )!;
-      humanSha = fixture.commit(
-        first.plan.branch,
-        {
-          [notesPath]: notes.replace(
-            "initial feature",
-            "Human migration details",
-          ),
-        },
-        "docs: review release notes",
-      );
-    };
-    const result = await fixture.run();
-    expect(result.plan.humanOwned).toEqual(["highlights"]);
-    expect(result.plan.files[notesPath]).toContain("Human migration details");
-    fixture.git("merge-base", "--is-ancestor", humanSha, result.headSha!);
-    expect(fixture.github.comments.get(result.pull!)!.at(-1)!.body).toContain(
-      "later fix",
-    );
+    expect(fixture.github.pull(first.pull!).comments).toHaveLength(3);
   });
 
   test("recomputes when main moves during the update", async () => {
     const fixture = new Fixture();
     fixture.merge("feat: initial feature");
-    fixture.github.afterCommit = () => {
+    fixture.github.after.set("POST git/commits", () => {
       fixture.merge("fix!: concurrent breaking change");
-    };
+    });
     const result = await fixture.run();
     expect(result.plan.version).toBe("0.2.0");
     expect(result.plan.mainSha).toBe(fixture.head()!);
-    expect(
-      fixture.github.pulls.filter((pull) => pull.state === "open"),
-    ).toHaveLength(1);
+    expect(fixture.github.open).toHaveLength(1);
   });
 
   test.each(["closed", "retargeted"])(
     "does not request review after a PR is %s during its final checks",
     async (change) => {
-      const fixture = new Fixture();
-      fixture.merge("feat: initial feature");
-      const first = await fixture.run();
-      const pull = fixture.github.pulls.find(
-        (candidate) => candidate.number === first.pull,
-      )!;
-      const commentCount = fixture.github.comments.get(pull.number)!.length;
+      const { fixture, pull } = await Fixture.withInitialPull();
+      const commentCount = pull.comments.length;
       fixture.merge("fix: another fix");
-      const request = fixture.github.request.bind(fixture.github);
-      let reads = 0;
-      fixture.github.request = async (method, path, body) => {
-        const result = structuredClone(await request(method, path, body));
-        if (
-          method === "GET" &&
-          path === `pulls/${pull.number}` &&
-          ++reads === 1
-        ) {
-          if (change === "closed") pull.state = "closed";
-          else pull.base.ref = "maintenance";
-        }
-        return result;
-      };
+      fixture.github.after.set("GET pulls/" + pull.number, () => {
+        if (change === "closed") pull.state = "closed";
+        else pull.base.ref = "maintenance";
+      });
       const held = await fixture.run();
       expect(held.action).toBe("held");
       expect(held.reason).toContain("closed or retargeted");
-      expect(fixture.github.comments.get(pull.number)).toHaveLength(
-        commentCount,
-      );
+      expect(pull.comments).toHaveLength(commentCount);
     },
   );
 
-  test("waits for a new change after a release is squash-merged before opening the next ready PR", async () => {
-    const fixture = new Fixture();
-    fixture.merge("feat: initial feature");
-    const first = await fixture.run();
-    const pull = fixture.github.pulls.find(
-      (candidate) => candidate.number === first.pull,
-    )!;
-    fixture.merge("fix: another change before release");
-    const updated = await fixture.run();
-    expect(updated.headSha).not.toBe(first.headSha);
-    fixture.merge(updated.plan.title, updated.plan.files);
+  test("waits for changes after a squash merge and starts a fresh release cycle", async () => {
+    const { fixture, first, pull } = await Fixture.withInitialPull();
+    fixture.merge(first.plan.title, first.plan.files);
     pull.state = "closed";
     pull.merged_at = "2026-01-01T00:00:00Z";
-    const writes = fixture.github.writes.length;
-    const second = await fixture.run();
-    expect(second.action).toBe("unchanged");
-    expect(second.pull).toBeUndefined();
-    expect(second.plan.branch).not.toBe(first.plan.branch);
-    expect(second.plan.baseVersion).toBe("0.1.24");
-    expect(second.plan.version).toBe("0.1.24");
-    expect(second.plan.changes).toHaveLength(0);
-    expect(fixture.head(second.plan.branch)).toBeNull();
-    expect(fixture.github.writes).toHaveLength(writes);
+    expect(await fixture.run()).toMatchObject({
+      action: "unchanged",
+      plan: { version: "0.1.24", changes: [] },
+    });
+    expect(fixture.github.writes).toEqual([]);
     fixture.merge("feat: next feature");
-    const third = await fixture.run();
-    expect(third.action).toBe("created");
-    expect(third.pull).not.toBe(first.pull);
-    expect(third.plan.branch).toBe(second.plan.branch);
-    expect(third.plan.version).toBe("0.1.25");
-    expect(
-      fixture.github.pulls.find((candidate) => candidate.number === third.pull)
-        ?.draft,
-    ).toBe(false);
+    const next = await fixture.run();
+    expect(next.action).toBe("created");
+    expect(fixture.github.open).toHaveLength(1);
+    expect(fixture.github.pull(next.pull)).toMatchObject({
+      title: "chore(release): 0.1.25",
+      head: { ref: "release/next-0.1.24" },
+    });
   });
 
   test.each(["chore(release): 0.1.24", "release: prepare a release"])(
-    "does not touch another %s PR or recreate an intentionally closed proposal",
+    "does not touch another %s PR",
     async (title) => {
       const fixture = new Fixture();
       fixture.merge("feat: initial feature");
@@ -1322,186 +1272,156 @@ describe("rolling release reconciliation", () => {
       expect(held.action).toBe("held");
       expect(held.reason).toContain(`#${manual.number}`);
       expect(fixture.github.writes).toHaveLength(0);
-      manual.state = "closed";
-      const created = await fixture.run();
-      const pull = fixture.github.pulls.find(
-        (candidate) => candidate.number === created.pull,
-      )!;
-      pull.state = "closed";
-      const writes = fixture.github.writes.length;
-      expect((await fixture.run()).action).toBe("held");
-      expect(fixture.github.writes).toHaveLength(writes);
-      pull.state = "open";
-      expect((await fixture.run()).pull).toBe(pull.number);
     },
   );
 
   test("does not create a duplicate when a manual release PR opens during preparation", async () => {
     const fixture = new Fixture();
     fixture.merge("feat: initial feature");
-    fixture.github.beforeRefWrite = () => {
+    fixture.github.after.set("POST git/refs", () => {
       fixture.github.addPull(
         "manual-release",
         "release: prepare a manual release",
         fixture.head()!,
       );
-    };
+    });
     expect((await fixture.run()).action).toBe("held");
-    expect(
-      fixture.github.pulls.filter((pull) => pull.state === "open"),
-    ).toHaveLength(1);
+    expect(fixture.github.open).toHaveLength(1);
   });
 
-  test("preserves a deleted notes file on the remote branch", async () => {
-    const fixture = new Fixture();
-    fixture.merge("feat: initial feature");
-    const first = await fixture.run();
+  test("respects deletions of notes on the proposal and optional metadata on main", async () => {
+    const { fixture, first } = await Fixture.withInitialPull();
     fixture.commit(
       first.plan.branch,
       { [notesPath]: null },
       "docs: remove draft notes",
     );
-    fixture.merge("fix: another fix");
+    fixture.merge("docs: remove example", { [exampleWorkflowPath]: null });
     const next = await fixture.run();
+    expect(
+      fixture.repo.readFile(next.headSha!, exampleWorkflowPath),
+    ).toBeNull();
     expect(fixture.repo.readFile(next.headSha!, notesPath)).toBeNull();
     expect(next.plan.humanOwned).toEqual(["highlights", "upgrades"]);
   });
+});
 
-  test.each([
-    { "sdk/typescript/src/example.ts": "Human implementation changes.\n" },
-    { [packagePath]: packageText("0.1.24", { example: "1.0.0" }) },
-  ])("pauses instead of losing unrelated human edits (%#)", async (files) => {
-    const fixture = new Fixture();
-    fixture.merge("feat: initial feature");
-    const first = await fixture.run();
-    const humanSha = fixture.commit(
-      first.plan.branch,
-      files,
-      "fix: additional human changes",
-    );
-    const writes = fixture.github.writes.length;
-    for (const title of [
-      "fix: first fix",
-      "fix: second fix",
-      "fix: third fix",
-    ]) {
-      fixture.merge(title);
-      const held = await fixture.run();
-      expect(held.action).toBe("held");
-      expect(held.reason).toContain("edits");
-      expect(fixture.head(first.plan.branch)).toBe(humanSha);
-      expect(fixture.github.writes).toHaveLength(writes);
-    }
-  });
-
-  test("recovers a branch whose PR creation failed without another commit or a duplicate PR", async () => {
-    const fixture = new Fixture();
-    fixture.merge("feat: initial feature");
-    fixture.github.failPullCreation = true;
-    await expect(fixture.run()).rejects.toThrow("HTTP 500");
-    const head = fixture.head("release/next-0.1.23");
-    fixture.github.failPullCreation = false;
-    const result = await fixture.run();
-    expect(result.action).toBe("created");
-    expect(result.headSha).toBe(head!);
-    expect(
-      fixture.github.pulls.filter((pull) => pull.state === "open"),
-    ).toHaveLength(1);
-  });
-
+describe("read-only release previews and Git history", () => {
   test("deduplicates rebased PRs and recognizes breaking direct commits", async () => {
     const fixture = new Fixture();
-    const first = fixture.merge("feat: a rebased feature");
-    const second = fixture.commit("main", {}, "feat: follow-up commit");
-    fixture.github.commitPulls.set(
-      second,
-      fixture.github.commitPulls.get(first)!,
-    );
-    fixture.commit(
+    const first = fixture.merge("feat: use <key> and [origin]");
+    const pull = fixture.github.pull(1);
+    const second = fixture.commit(
       "main",
       {},
-      "fix: direct commit\n\nBREAKING CHANGE: configuration changes",
+      "fix: amend\n\nBREAKING CHANGE: config changes",
     );
-    const releaseHistory = await readReleaseHistory(
-      fixture.repo,
-      fixture.head()!,
-      fixture.github,
+    pull.commits.push(second);
+    const direct = fixture.commit(
+      "main",
+      {},
+      "fix: direct commit\n\nBREAKING CHANGE: runtime changes",
     );
-    expect(releaseHistory.changes).toHaveLength(2);
-    expect(
-      nextReleaseVersion(releaseHistory.baseVersion, releaseHistory.changes),
-    ).toBe("0.2.0");
-    expect(JSON.stringify(releaseHistory.changes)).not.toContain(
-      "BREAKING CHANGE:",
+    const { plan } = await fixture.run(true);
+    expect(plan.changes).toMatchObject([
+      { sha: first, number: pull.number, breaking: true },
+      { sha: direct, number: null, breaking: true },
+    ]);
+    expect(plan.generated.upgrades).toContain(
+      "use \\<key\\> and \\[origin\\] ([#1](" + pull.html_url + "))",
     );
+    expect(plan.generated.upgrades).toContain(
+      `([${direct.slice(0, 7)}](https://github.com/${repository}/commit/${direct}))`,
+    );
+    expect(JSON.stringify(plan.changes)).not.toContain("BREAKING CHANGE:");
   });
 
   test("uses the merge commit as the boundary for a release merged without squashing", async () => {
-    const fixture = new Fixture();
-    fixture.merge("feat: initial feature");
-    const first = await fixture.run();
+    const { fixture, first } = await Fixture.withInitialPull();
     const releaseTree = fixture
       .git("rev-parse", `${first.headSha}^{tree}`)
       .trim();
-    const merged = fixture
-      .git(
-        "commit-tree",
-        releaseTree,
-        "-p",
-        fixture.head()!,
-        "-p",
-        first.headSha!,
-        "-m",
-        first.plan.title,
-      )
-      .trim();
+    const merged = fixture.commitTree(
+      releaseTree,
+      [fixture.head()!, first.headSha!],
+      first.plan.title,
+    );
     fixture.git("update-ref", "refs/heads/main", merged);
     fixture.merge("fix: next change");
-    const releaseHistory = await readReleaseHistory(
-      fixture.repo,
-      fixture.head()!,
-      fixture.github,
-    );
-    expect(releaseHistory.baseCommit).toBe(merged);
-    expect(releaseHistory.baseVersion).toBe("0.1.24");
-    expect(releaseHistory.changes).toHaveLength(1);
-    expect(
-      nextReleaseVersion(releaseHistory.baseVersion, releaseHistory.changes),
-    ).toBe("0.1.25");
+    const { plan } = await fixture.run(true);
+    expect(plan).toMatchObject({
+      baseCommit: merged,
+      baseVersion: "0.1.24",
+      changes: [{ title: "fix: next change" }],
+      version: "0.1.25",
+    });
   });
 });
 
 describe("release proposal pauses", () => {
-  test.each(["open", "closed"] as const)(
-    "keeps a retargeted %s proposal paused across workflow runs",
-    async (state) => {
-      const fixture = new Fixture();
-      fixture.merge("feat: initial feature");
-      const first = await fixture.run();
-      const pull = fixture.github.pulls.find(
-        (candidate) => candidate.number === first.pull,
-      )!;
-      pull.base.ref = "maintenance";
+  const edited = releaseMetadata("0.1.24", "2.0.0", "Human title");
+  test.each([
+    ["src/main.ts", "Human implementation", "other file edits"],
+    [packagePath, packageText("0.1.24", { example: "2.0.0" }), "package edits"],
+    [actionPackagePath, edited[actionPackagePath], "package edits"],
+    [actionLockPath, edited[actionLockPath], "package edits"],
+    [actionLockPath, null, "package edits"],
+    [citationPath, edited[citationPath], "citation edits"],
+    [
+      exampleWorkflowPath,
+      exampleWorkflowText("0.1.24").replace("'0.1.24'", '"0.1.24"'),
+      "example edits",
+    ],
+    [exampleWorkflowPath, null, "example edits"],
+  ] as const)(
+    "pauses when a maintainer changes %s beyond its generated pin (%#)",
+    async (path, text, reason) => {
+      const { fixture, first } = await Fixture.withInitialPull();
+      const human = fixture.commit(
+        first.plan.branch,
+        { [path]: text },
+        "fix: human edit",
+      );
+      const result = await fixture.run();
+      expect(result.action).toBe("held");
+      expect(result.reason).toContain(reason);
+      expect(fixture.head(first.plan.branch)).toBe(human);
+      expect(fixture.github.writes).toEqual([]);
+    },
+  );
+
+  test("protects manually edited notes if the saved ownership state is deleted", async () => {
+    const { fixture, first } = await Fixture.withInitialPull();
+    fixture.commit(
+      first.plan.branch,
+      {
+        [notesPath]: "Manually entered migration",
+        ".github/release-pr-state.json": null,
+      },
+      "docs: edit notes",
+    );
+    await expect(fixture.run()).rejects.toThrow("no note ownership state");
+    expect(fixture.github.writes).toEqual([]);
+  });
+
+  test("only resumes after a retargeted, then closed proposal is reopened on main", async () => {
+    const { fixture, first, pull } = await Fixture.withInitialPull();
+    fixture.merge("fix: later fix");
+    pull.base.ref = "maintenance";
+    for (const state of ["open", "closed"]) {
       pull.state = state;
-      fixture.merge("fix: later fix");
-      const writes = fixture.github.writes.length;
       const held = await fixture.run();
       expect(held.action).toBe("held");
       expect(held.reason).toContain(state === "open" ? "retargeted" : "closed");
-      expect(fixture.head(first.plan.branch)).toBe(first.headSha!);
-      expect(fixture.github.writes).toHaveLength(writes);
-      expect(
-        fixture.github.pulls.filter(
-          (candidate) => candidate.head.ref === first.plan.branch,
-        ),
-      ).toHaveLength(1);
-      pull.base.ref = "main";
-      pull.state = "open";
-      const resumed = await fixture.run();
-      expect(resumed.action).toBe("updated");
-      expect(resumed.pull).toBe(first.pull);
-    },
-  );
+      expect(fixture.github.writes).toEqual([]);
+    }
+    pull.base.ref = "main";
+    pull.state = "open";
+    expect(await fixture.run()).toMatchObject({
+      action: "updated",
+      pull: first.pull,
+    });
+  });
 
   test("does not pause for an unrelated release targeting another base", async () => {
     const fixture = new Fixture();
@@ -1521,20 +1441,21 @@ describe("release proposal pauses", () => {
   test("pauses recovery when the orphan branch gains a PR targeting another base", async () => {
     const fixture = new Fixture();
     fixture.merge("feat: initial feature");
-    fixture.github.failPullCreation = true;
-    await expect(fixture.run()).rejects.toThrow("HTTP 500");
-    fixture.github.failPullCreation = false;
+    fixture.github.after.set("POST git/refs", () => {
+      throw new Error("lost response");
+    });
+    await expect(fixture.run()).rejects.toThrow("lost response");
     const branch = "release/next-0.1.23";
     const previousHead = fixture.head(branch)!;
     fixture.merge("fix: later fix");
-    fixture.github.afterCommit = () => {
+    fixture.github.after.set("POST git/commits", () => {
       const pull = fixture.github.addPull(
         branch,
         "release: review the existing proposal",
         previousHead,
       );
       pull.base.ref = "maintenance";
-    };
+    });
     const held = await fixture.run();
     expect(held.action).toBe("held");
     expect(held.reason).toContain("retargeted");
@@ -1544,42 +1465,12 @@ describe("release proposal pauses", () => {
     ).toHaveLength(1);
   });
 
-  test.each([false, true])(
-    "updates an existing proposal with draft=%p",
-    async (draft) => {
-      const fixture = new Fixture();
-      fixture.merge("feat: initial feature");
-      const first = await fixture.run();
-      const pull = fixture.github.pulls.find(
-        (candidate) => candidate.number === first.pull,
-      )!;
-      pull.draft = draft;
-      pull.body += "\nMaintainer review notes.\n";
-      const reviewedBody = pull.body;
-      const reviewedHead = fixture.head(first.plan.branch);
-      fixture.merge("feat!: later breaking change");
-      const updated = await fixture.run();
-      expect(updated.action).toBe("updated");
-      expect(updated.pull).toBe(first.pull);
-      expect(updated.plan.version).toBe("0.2.0");
-      expect(fixture.head(first.plan.branch)).not.toBe(reviewedHead);
-      expect(pull.title).toBe(updated.plan.title);
-      expect(pull.body).toBe(reviewedBody);
-      expect(pull.draft).toBe(draft);
-    },
-  );
-
   test("does not advance a proposal closed during preparation", async () => {
-    const fixture = new Fixture();
-    fixture.merge("feat: initial feature");
-    const first = await fixture.run();
-    const pull = fixture.github.pulls.find(
-      (candidate) => candidate.number === first.pull,
-    )!;
+    const { fixture, first, pull } = await Fixture.withInitialPull();
     fixture.merge("fix: later fix");
-    fixture.github.afterCommit = () => {
+    fixture.github.after.set("POST git/commits", () => {
       pull.state = "closed";
-    };
+    });
     const held = await fixture.run();
     expect(held.action).toBe("held");
     expect(fixture.head(first.plan.branch)).toBe(first.headSha!);
@@ -1595,20 +1486,18 @@ describe("release proposal pauses", () => {
       if (first) fixture.merge("fix: later fix");
       const branch = first?.plan.branch ?? "release/next-0.1.23";
       const previousHead = fixture.head(branch);
-      fixture.github.afterCommit = () => {
+      fixture.github.after.set("POST git/commits", () => {
         fixture.github.addPull(
           "manual-release",
           "release: prepare a manual release",
           fixture.head()!,
         );
-      };
+      });
       const held = await fixture.run();
       expect(held.action).toBe("held");
       expect(held.reason).toContain("Another release PR");
       expect(fixture.head(branch)).toBe(previousHead);
-      expect(
-        fixture.github.pulls.filter((candidate) => candidate.state === "open"),
-      ).toHaveLength(hasPull ? 2 : 1);
+      expect(fixture.github.open).toHaveLength(hasPull ? 2 : 1);
     },
   );
 });

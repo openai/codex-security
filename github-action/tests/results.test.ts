@@ -1,0 +1,268 @@
+import { test, type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { chmod, readFile, writeFile, rm, symlink, link, rename } from 'node:fs/promises';
+import { join, relative } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { analyzeResults, readReportFile, type ResultOptions } from '../src/results.ts';
+import { collectReports } from '../src/artifacts.ts';
+import { testDirectory, copyCompletedScan } from './fixtures.ts';
+
+const scannedSha = 'a'.repeat(40);
+
+async function fixture(t: TestContext) {
+  const root = await testDirectory(t);
+  const value = await copyCompletedScan(root, scannedSha);
+  const analyze = (overrides: Partial<ResultOptions> = {}) => analyzeResults({
+    resultsDirectory: root, scannedSha, exitCode: 0, publishable: true,
+    stdout: JSON.stringify(value), ...overrides,
+  });
+  return {root, value, analyze};
+}
+
+test('usage and estimated cost are independent measurements', async t => {
+  const {value, analyze} = await fixture(t);
+  const usage = {input_tokens: 1200, cached_input_tokens: 200, output_tokens: 50};
+  const range = {min: 0.125, max: 0.25, context: 'unknown'};
+  Object.assign(value, {turn: {usage}, cost: {estimatedUsd: 0.125, estimatedUsdRange: range}});
+  const priced = await analyze();
+  assert.deepEqual(priced.usage, usage);
+  assert.equal(priced.estimatedCost, 0.125);
+  assert.deepEqual(priced.estimatedCostRange, range);
+
+  const zero = {input_tokens: 0, cached_input_tokens: 0, output_tokens: 0};
+  for (const measurement of [usage, zero, null]) {
+    Object.assign(value, {turn: {usage: measurement}, cost: null});
+    const unpriced = await analyze();
+    assert.equal(unpriced.scanStatus, 'completed');
+    assert.deepEqual(unpriced.usage, measurement ?? undefined);
+    assert.equal(unpriced.estimatedCost, undefined);
+  }
+});
+
+test('annotations use the CLI finding and prefer its root control over an earlier entry point', async t => {
+  const {value, analyze} = await fixture(t);
+  const finding = value.findings.findings[0];
+  finding.title = 'Title from the CLI result';
+  finding.locations = [
+    {role: 'entrypoint', path: 'src/route.ts', startLine: 7},
+    {role: 'root_control', path: 'src/validation.ts', startLine: 30, endLine: 32},
+  ];
+  const {findings: [annotation]} = await analyze();
+  assert.equal(annotation.title, 'Title from the CLI result');
+  assert.equal(annotation.path, 'src/validation.ts');
+  assert.equal(annotation.startLine, 30);
+  assert.equal(annotation.endLine, 32);
+});
+
+test('a diff report must match the requested head even if its revision matches', async t => {
+  const {value, analyze} = await fixture(t);
+  value.manifest.scan.target = {kind: 'git_diff', revision: scannedSha, headRevision: 'b'.repeat(40)};
+  const result = await analyze();
+  assert.equal(result.scanStatus, 'failed');
+  assert.equal(result.paths.jsonPath, '');
+  assert.equal(result.sarifUploadReady, false);
+  assert.match(result.errors.join('\n'), /revision does not match/);
+
+  value.manifest.scan.target = {kind: 'git_diff', headRevision: scannedSha};
+  assert.equal((await analyze()).scanStatus, 'completed');
+});
+
+test('report collection preserves credential-shaped diagnostic bytes', async t => {
+  const {root, value, analyze} = await fixture(t);
+  const report = structuredClone(value.findings);
+  report.findings[0].summary = 'Synthetic diagnostic: sk-test/secret+value';
+  const bytes = Buffer.from(JSON.stringify(report));
+  await writeFile(join(root, 'findings.json'), bytes);
+  assert.deepEqual((await collectReports(await analyze())).get('findings.json'), bytes);
+});
+
+test('termination without a success or policy exit retains findings but blocks publication', async t => {
+  const {value, analyze} = await fixture(t);
+  const [finding] = value.findings.findings;
+  value.findings.findings = ['high', 'low', 'high'].map((level, i) =>
+    ({...finding, occurrenceId: `occ-${i}`, severity: {...finding.severity, level}}));
+  for (const exitCode of [130, null]) {
+    const result = await analyze({exitCode});
+    assert.equal(result.policyStatus, 'not-evaluated');
+    assert.equal(result.sarifUploadReady, false);
+    assert.deepEqual(result.counts, {critical: 0, high: 2, medium: 0, low: 1, informational: 0});
+  }
+});
+
+test('a failure envelope takes precedence over retained fields even at exit zero', async t => {
+  const {value, analyze} = await fixture(t);
+  Object.assign(value, {status: 'failed', message: 'Synthetic runtime failure.'});
+  const result = await analyze();
+  assert.equal(result.scanStatus, 'failed');
+  assert.equal(result.sarifUploadReady, false);
+  assert.equal(result.paths.jsonPath, '');
+  assert.deepEqual(result.errors, ['Synthetic runtime failure.']);
+});
+
+test('missing advertised SARIF leaves a completed scan with partial reports', async t => {
+  const {value, analyze} = await fixture(t);
+  await rm(value.sarifPath);
+  const result = await analyze();
+  assert.equal(result.scanStatus, 'completed');
+  assert.equal(result.reportStatus, 'partial');
+  assert.equal(result.sarifUploadReady, false);
+});
+
+test('non-publishable checkouts retain reports without enabling upload', async t => {
+  const {analyze} = await fixture(t);
+  const result = await analyze({publishable: false});
+  assert.equal(result.reportStatus, 'ready');
+  assert.equal(result.sarifUploadReady, false);
+});
+
+test('unusable CLI output cannot publish counts from leftover reports', async t => {
+  const {value, analyze} = await fixture(t);
+  for (const stdout of [
+    '', 'null',
+    JSON.stringify({...value, findings: {findings: null}}),
+    JSON.stringify({...value, findings: {findings: [{locations: [], severity: null}]}}),
+    JSON.stringify({...value, coverage: null}),
+    JSON.stringify({...value, manifest: {scan: null}}),
+    JSON.stringify({...value, scanDir: join(value.scanDir, '..')}),
+  ]) {
+    const result = await analyze({stdout});
+    assert.equal(result.scanStatus, 'failed');
+    assert.equal(result.policyStatus, 'not-evaluated');
+    assert.equal(result.sarifUploadReady, false);
+    assert.equal(result.counts, undefined);
+    assert.ok(result.errors.length > 0);
+  }
+});
+
+test('a valid SARIF file outside the private report directory cannot be published', async t => {
+  const {value, analyze} = await fixture(t);
+  value.sarifPath = (await fixture(t)).value.sarifPath;
+  assert.equal((await analyze()).paths.sarifPath, '');
+});
+
+test('unsafe source locations cannot reach annotations or published results', async t => {
+  const {value, analyze} = await fixture(t);
+  for (const path of ['../secret', '/etc/passwd', 'https://example.com/source', 'a\\b', 'C:/source.ts', 'C:source.ts']) {
+    value.findings.findings[0].locations[0].path = path;
+    const result = await analyze();
+    assert.equal(result.scanStatus, 'failed', path);
+    assert.equal(result.sarifUploadReady, false);
+    assert.equal(result.findings[0]?.path, undefined);
+  }
+});
+
+test('safe reader rejects linked and special files and traversal to existing reports', async t => {
+  const {root} = await fixture(t);
+  const outside = await fixture(t);
+  const path = join(root, 'findings.json');
+  const target = join(outside.root, 'findings.json');
+  await assert.rejects(readReportFile(root, relative(root, target)));
+  for (const create of [symlink, link]) {
+    await rm(path);
+    await create(target, path);
+    await assert.rejects(readReportFile(root, 'findings.json'));
+  }
+  await rm(path);
+  execFileSync('mkfifo', [path]);
+  await assert.rejects(readReportFile(root, 'findings.json'));
+  await rm(join(root, 'exports'), {recursive: true});
+  await symlink(join(outside.root, 'exports'), join(root, 'exports'));
+  await assert.rejects(readReportFile(root, 'exports/results.sarif'));
+});
+
+test('safe reader accepts regular reports larger than the removed Action-only limit', async t => {
+  const {root} = await fixture(t);
+  const bytes = Buffer.alloc(16 * 1024 * 1024 + 1, ' ');
+  await writeFile(join(root, 'findings.json'), bytes);
+  assert.equal((await readReportFile(root, 'findings.json')).length, bytes.length);
+});
+
+function location(uri: string) {
+  return {physicalLocation: {artifactLocation: {uri}}};
+}
+
+test('SARIF publication rejects external references and encoded traversal paths', async t => {
+  const {value, analyze} = await fixture(t);
+  for (const run of [
+    {results: [{relatedLocations: [location('%2e%2e/secret')]}]},
+    {results: [{locations: [location('https://example.invalid/source')]}]},
+    {results: [{locations: [location('file:/etc/passwd')]}]},
+    {results: [{locations: [location('C%3A/source.ts')]}]},
+    {externalPropertyFileReferences: {}},
+  ]) {
+    await writeFile(value.sarifPath, JSON.stringify({runs: [run]}));
+    const result = await analyze();
+    assert.equal(result.scanStatus, 'completed');
+    assert.equal(result.reportStatus, 'partial');
+    assert.equal(result.paths.sarifPath, '');
+    assert.equal(result.sarifUploadReady, false);
+  }
+});
+
+test('accepted relative path spellings preserve findings and SARIF', async t => {
+  const {value, analyze} = await fixture(t);
+  for (const path of ['./src/extract.py', 'src//extract.py', 'module:handler.ts']) {
+    value.findings.findings[0].locations[0].path = path;
+    const locations = [location(path.replaceAll(':', '%3A'))];
+    await writeFile(value.sarifPath, JSON.stringify({runs: [{results: [{locations}]}]}));
+    const result = await analyze();
+    assert.equal(result.findings[0]?.path, path);
+    assert.equal(result.sarifUploadReady, true);
+  }
+});
+
+test('SARIF preparation migrates legacy scan IDs and preserves current exports', async t => {
+  const {value, analyze} = await fixture(t);
+  const expected = JSON.parse(await readFile(value.sarifPath, 'utf8'));
+  assert.ok(expected.runs[0].automationDetails.id);
+  for (const run of expected.runs) {
+    run.properties.codexSecurityScanId = run.automationDetails.id;
+    delete run.automationDetails;
+  }
+  const result = await analyze();
+  const bytes = await readFile(result.paths.sarifPath);
+  assert.deepEqual(JSON.parse(bytes.toString()), expected);
+  assert.deepEqual((await collectReports(result)).get('exports/results.sarif'), bytes);
+  const current = JSON.stringify(expected, null, 2);
+  // Reprocessing a categorized export must preserve the original scan ID.
+  expected.runs[0].automationDetails = {id: 'workflow-category/'};
+  await writeFile(value.sarifPath, JSON.stringify(expected));
+  assert.equal((await analyze()).sarifUploadReady, true);
+  assert.deepEqual(await readFile(value.sarifPath), bytes);
+  await writeFile(value.sarifPath, current);
+  await chmod(value.sarifPath, 0o400);
+  assert.equal((await analyze()).sarifUploadReady, true);
+  assert.equal(await readFile(value.sarifPath, 'utf8'), current);
+});
+
+test('SARIF preparation never rewrites linked report files', async t => {
+  const {root, value, analyze} = await fixture(t);
+  const path = value.sarifPath;
+  const target = join(root, 'original.sarif');
+  const before = await readFile(path);
+  await rename(path, target);
+  for (const create of [symlink, link]) {
+    await create(target, path);
+    assert.equal((await analyze()).sarifUploadReady, false);
+    assert.deepEqual(await readFile(target), before);
+    await rm(path);
+  }
+});
+
+test('review-based reports preserve manifest status and findings without a coverage file', async t => {
+  const {value, root, analyze} = await fixture(t);
+  await rm(join(root, 'coverage.json'));
+  delete value.coverage;
+  delete value.manifest.scan.coverageRef;
+  Object.assign(value, {review: {excludedPaths: []}});
+  for (const status of ['completed', 'failed', 'interrupted', 'canceled']) {
+    value.manifest.scan.status = status;
+    const result = await analyze();
+    assert.equal(result.paths.coveragePath, '');
+    assert.equal(result.paths.manifestPath, join(root, 'scan-manifest.json'));
+    assert.equal(result.findings.length, 1);
+    assert.equal(result.scanStatus, status === 'completed' ? 'completed' : 'failed');
+    assert.equal(result.policyStatus, status === 'completed' ? 'passed' : 'not-evaluated');
+    assert.equal(result.sarifUploadReady, status === 'completed');
+  }
+});

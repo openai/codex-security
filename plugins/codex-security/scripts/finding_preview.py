@@ -6,41 +6,53 @@ import argparse
 import json
 import re
 import sys
-from bisect import bisect_right
-from itertools import chain
+from collections.abc import Iterator
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from report_projection import merged_root_cause
+from report_projection import code_evidence_rows, merged_root_cause
 from workbench_constants import (
     FINDING_ATTACK_PATH_PREVIEW_BYTES,
-    FINDING_CODE_EVIDENCE_LIMIT,
+    FINDING_CODE_EVIDENCE_RESERVED_ROWS,
     FINDING_CODE_EVIDENCE_SNIPPET_BYTES,
     FINDING_DETAILS_PREVIEW_BYTES,
     FINDING_EVIDENCE_EXCERPT_BYTES,
+    FINDING_LEVEL_BYTES,
     FINDING_ROOT_CAUSE_PREVIEW_BYTES,
+    FINDING_SUMMARY_BYTES,
     FINDING_VALIDATION_PREVIEW_BYTES,
 )
 
+_COMPACT_JSON = json.JSONEncoder(separators=(",", ":"))
+
 
 def bounded_finding_details(value: Any) -> dict[str, Any]:
+    """Build the workbench preview of a stored finding, returning an empty dict for non-object input.
+
+    Budget for writeup text, diagnostics, and guidance alongside code evidence so a
+    large snippet cannot consume the whole preview.
+    """
     if not isinstance(value, dict):
         return {}
-    prepared: dict[str, Any] = {}
-    for aliases, maximum_bytes, priority_keys, reserved_fields in (
+    core: dict[str, Any] = {}
+    writeup = value.get("writeup")
+    if isinstance(writeup, dict) and isinstance(writeup.get("reportPath"), str):
+        core["writeup"] = {"reportPath": writeup["reportPath"]}
+
+    root_key, root_cause = merged_root_cause(value)
+    for key, maximum_bytes, priority_keys, reserved_fields in (
         (
-            ("rootCause", "root_cause"),
+            root_key,
             FINDING_ROOT_CAUSE_PREVIEW_BYTES,
             (
-                "summary",
                 "description",
                 "detail",
                 "cause",
                 "rationale",
                 "why",
                 "explanation",
-                "evidenceRefs",
                 "evidence_refs",
             ),
             (
@@ -49,24 +61,16 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
             ),
         ),
         (
-            ("validation",),
+            "validation",
             FINDING_VALIDATION_PREVIEW_BYTES,
             (
-                "summary",
                 "conclusion",
-                "method",
-                "status",
                 "disposition",
                 "result",
                 "rationale",
                 "evidenceRef",
                 "evidence_ref",
-                "evidenceRefs",
                 "evidence_refs",
-                "assertions",
-                "evidence",
-                "counterEvidence",
-                "limitations",
             ),
             (
                 (("summary", "conclusion", "rationale", "detail", "disposition"), 800),
@@ -80,26 +84,17 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
             ),
         ),
         (
-            ("attackPath",),
+            "attackPath",
             FINDING_ATTACK_PATH_PREVIEW_BYTES,
             (
-                "narrative",
                 "summary",
                 "description",
-                "dataFlow",
                 "data_flow",
                 "dataflow",
                 "path",
-                "reachability",
-                "steps",
-                "authScope",
                 "auth_scope",
-                "vector",
-                "preconditions",
-                "assumptions",
                 "impact",
                 "likelihood",
-                "evidenceRefs",
                 "evidence_refs",
             ),
             (
@@ -115,123 +110,89 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
             ),
         ),
     ):
-        if aliases == ("rootCause", "root_cause"):
-            key, section = merged_root_cause(value)
-        else:
-            key = next((alias for alias in aliases if alias in value), None)
-            section = value[key] if key is not None else None
-        if key is not None:
-            if key == "attackPath" and isinstance(section, dict):
-                section = dict(section)
-                for assessment in ("impact", "likelihood"):
-                    if isinstance(section.get(assessment), str):
-                        assessment_value = section[assessment]
-                        assessment_key = (
-                            "level"
-                            if re.fullmatch(
-                                r"critical|high|medium|low|informational|ignore|unknown",
-                                assessment_value,
-                                flags=re.IGNORECASE,
-                            )
-                            else "rationale"
+        if key is None or key not in value:
+            continue
+        section = root_cause if key == root_key else value[key]
+        if key == "attackPath" and isinstance(section, dict):
+            section = dict(section)
+            for assessment in ("impact", "likelihood"):
+                if isinstance(section.get(assessment), str):
+                    assessment_value = section[assessment]
+                    assessment_key = (
+                        "level"
+                        if re.fullmatch(
+                            r"critical|high|medium|low|informational|ignore|unknown",
+                            assessment_value,
+                            flags=re.IGNORECASE,
                         )
-                        section[assessment] = {assessment_key: assessment_value}
-            prepared[key] = bounded_finding_section(
-                section,
-                maximum_bytes,
-                priority_keys,
-                reserved_fields,
-            )
+                        else "rationale"
+                    )
+                    section[assessment] = {assessment_key: assessment_value}
+        core[key] = bounded_finding_section(section, maximum_bytes, priority_keys, reserved_fields)
 
-    writeup = value.get("writeup")
-    if isinstance(writeup, dict) and isinstance(writeup.get("reportPath"), str):
-        prepared["writeup"] = {"reportPath": bounded_json_text(writeup["reportPath"], 512)[0]}
-
-    evidence_key, evidence = merged_bounded_code_evidence(value)
-    if evidence_key is not None:
-        prepared[evidence_key] = evidence
-
-    for key in (
-        "confidence",
-        "detectedAt",
-        "evidence",
-        "evidenceExcerpt",
-        "identity",
-        "provenance",
-        "ruleId",
-        "severity",
-        "status",
-        "taxonomy",
-        "preventiveControls",
-        "remediationTests",
-    ):
+    for key in ("codeEvidence", "code_evidence", "provenance", "evidence", "evidenceExcerpt"):
         if key in value:
-            prepared[key] = (
-                bounded_json_text(value[key], FINDING_EVIDENCE_EXCERPT_BYTES)[0]
-                if key == "evidenceExcerpt" and isinstance(value[key], str)
-                else value[key]
-            )
+            core[key] = value[key]
+    evidence_key, more = reserve_code_evidence(core)
+    if isinstance(core.get("evidenceExcerpt"), str):
+        core["evidenceExcerpt"] = bounded_json_text(
+            core["evidenceExcerpt"], FINDING_EVIDENCE_EXCERPT_BYTES
+        )
 
-    guidance = {
-        key: prepared[key]
-        for key in ("remediationTests", "preventiveControls")
-        if key in prepared and isinstance(prepared[key], list)
-    }
-    diagnostics = (
-        "rootCause",
-        "root_cause",
-        "validation",
-        "attackPath",
-        "codeEvidence",
-        "code_evidence",
-    )
-    core_keys = (
-        "writeup",
-        *diagnostics,
-        "confidence",
-        "detectedAt",
-        "identity",
-        "provenance",
-        "ruleId",
-        "severity",
-        "status",
-        "taxonomy",
-        "evidence",
-        "evidenceExcerpt",
-    )
-    core = {key: prepared[key] for key in core_keys if key in prepared}
-    extras = {
-        key: item for key, item in prepared.items() if key not in core and key not in guidance
+    metadata = {}
+    for key in ("ruleId", "status", "detectedAt", "identity", "taxonomy", "severity", "confidence"):
+        if key not in value:
+            continue
+        item = value[key]
+        if key in ("severity", "confidence"):
+            item = bounded_finding_section(
+                item, FINDING_SUMMARY_BYTES, ("level",), ((("level",), FINDING_LEVEL_BYTES),)
+            )
+        elif key == "taxonomy":
+            item = bounded_finding_section(item, FINDING_SUMMARY_BYTES, ("cwe",), ())
+        metadata[key] = bounded_json_value(item, FINDING_SUMMARY_BYTES)
+    metadata = dict(sorted(metadata.items(), key=lambda item: json_size(item[1])))
+    metadata_budget = FINDING_SUMMARY_BYTES - 2 - sum(json_size(key) + 2 for key in metadata)
+    for index, (key, item) in enumerate(metadata.items()):
+        metadata[key] = bounded_json_value(item, metadata_budget // (len(metadata) - index))
+        metadata_budget -= json_size(metadata[key])
+
+    guidance_keys = ("remediationTests", "preventiveControls")
+    guidance = {key: value[key] for key in guidance_keys if isinstance(value.get(key), list)}
+    # Non-list guidance comes last, with controls before tests.
+    non_list_guidance = {
+        key: value[key] for key in reversed(guidance_keys) if key in value and key not in guidance
     }
     complete_guidance = {key: items[:1] for key, items in guidance.items()}
     minimum_guidance = {
         key: [items[0][:1]] if items and isinstance(items[0], str) else []
         for key, items in guidance.items()
     }
-    projected_core = {}
     for selected_guidance in (complete_guidance, minimum_guidance):
-        # Keep raw guidance inline to preserve its JSON-encoding recursion boundary.
-        reserved = (
-            len(json.dumps(selected_guidance, separators=(",", ":"))) - 1
-            if selected_guidance
-            else 0
-        )
-        if reserved >= FINDING_DETAILS_PREVIEW_BYTES:
-            continue
-        projected_core = bounded_json_value(
-            core,
-            [FINDING_DETAILS_PREVIEW_BYTES - reserved],
-            max_depth=5,
-        )
-        if all(key in projected_core for key in core):
+        fixed = {**metadata, **selected_guidance}
+        reserved = json_size(fixed) - 1 if fixed else 0
+        budget = FINDING_DETAILS_PREVIEW_BYTES - reserved
+        projected_core = bounded_json_value(core, budget, max_depth=5) or {}
+        if projected_core.keys() == core.keys() and projected_core.get("writeup") == core.get(
+            "writeup"
+        ):
             break
     ordered_guidance = dict(sorted(guidance.items(), key=lambda entry: bool(entry[1])))
-    bounded = bounded_json_value(
-        {**projected_core, **ordered_guidance, **extras},
-        [FINDING_DETAILS_PREVIEW_BYTES],
+    preview = bounded_json_value(
+        {**metadata, **projected_core, **ordered_guidance, **non_list_guidance},
+        FINDING_DETAILS_PREVIEW_BYTES,
         max_depth=5,
     )
-    return bounded if isinstance(bounded, dict) else {}
+    # Fill spare space with complete evidence rows after budgeting all other fields.
+    selected = preview.get(evidence_key)
+    if isinstance(selected, list) and len(selected) == FINDING_CODE_EVIDENCE_RESERVED_ROWS:
+        remaining = FINDING_DETAILS_PREVIEW_BYTES - json_size(preview)
+        for row in more:
+            if bounded_json_value(row, remaining - 1, max_depth=3) != row:
+                break
+            selected.append(row)
+            remaining -= json_size(row) + 1
+    return preview
 
 
 def bounded_finding_section(
@@ -240,139 +201,101 @@ def bounded_finding_section(
     priority_keys: tuple[str, ...],
     reserved_fields: tuple[tuple[tuple[str, ...], int], ...],
 ) -> Any:
+    """Apply each field group’s size cap before selecting fields in priority order under the section cap."""
     if not isinstance(value, dict):
-        return bounded_json_value(value, [maximum_bytes])
+        return bounded_json_value(value, maximum_bytes)
     ordered: dict[str, Any] = {}
     for aliases, field_bytes in reserved_fields:
         key = next((alias for alias in aliases if alias in value), None)
         if key is not None:
-            ordered[key] = bounded_json_value(value[key], [field_bytes])
+            ordered[key] = bounded_json_value(value[key], field_bytes)
+    # Reserved fields already come first. Order the remaining aliases and fields next.
     for key in (*priority_keys, *value):
         if key in value and key not in ordered:
             ordered[key] = value[key]
-    evidence_key, evidence = merged_bounded_code_evidence(ordered)
-    if evidence_key is not None:
-        ordered[evidence_key] = evidence
-        ordered.pop("code_evidence" if evidence_key == "codeEvidence" else "codeEvidence", None)
-    return bounded_json_value(ordered, [maximum_bytes])
+    reserve_code_evidence(ordered)
+    return bounded_json_value(ordered, maximum_bytes)
 
 
-def merged_bounded_code_evidence(value: dict[str, Any]) -> tuple[str | None, Any]:
-    evidence_keys = [key for key in ("codeEvidence", "code_evidence") if key in value]
-    if not evidence_keys:
-        return None, None
-    catalogs = [value[key] for key in evidence_keys if isinstance(value[key], list)]
-    if not catalogs:
-        return evidence_keys[0], value[evidence_keys[0]]
-    bounded = {}
-    for item in chain.from_iterable(catalogs):
-        if not (
-            isinstance(item, dict)
-            and isinstance(item.get("id"), str)
-            and bool(item["id"].strip())
-            and isinstance(item.get("code"), str)
-            and bool(item["code"].strip())
-        ):
+def reserve_code_evidence(fields: dict[str, Any]) -> tuple[str, Iterator[dict[str, Any]]]:
+    """Store the first four merged snippets and return their field name and remaining rows."""
+    key = "codeEvidence" if "codeEvidence" in fields else "code_evidence"
+    primary = fields.get(key)
+    alias = fields.pop("code_evidence", None) if key == "codeEvidence" else None
+    rows = _preview_evidence_rows(primary, alias)
+    if isinstance(primary, list) or isinstance(alias, list):
+        fields[key] = list(islice(rows, FINDING_CODE_EVIDENCE_RESERVED_ROWS))
+    return key, rows
+
+
+def _preview_evidence_rows(primary: Any, alias: Any) -> Iterator[dict[str, Any]]:
+    seen = set()
+    for item in code_evidence_rows(primary, alias):
+        key = item.get("id")
+        if not isinstance(key, str) or not key.strip() or key in seen:
             continue
-        if item["id"] in bounded:
+        seen.add(key)
+        code = bounded_json_text(item["code"], FINDING_CODE_EVIDENCE_SNIPPET_BYTES)
+        if len(seen) > FINDING_CODE_EVIDENCE_RESERVED_ROWS and code != item["code"]:
             continue
-        if len(bounded) >= FINDING_CODE_EVIDENCE_LIMIT:
-            return evidence_keys[0], list(bounded.values())
-        evidence = dict(item)
-        for field in ("explanation", "label", "language", "path"):
-            if field in evidence and not isinstance(evidence[field], str):
-                evidence.pop(field)
-        if (
-            "role" in evidence
-            and evidence["role"] is not None
-            and not isinstance(evidence["role"], str)
-        ):
-            evidence.pop("role")
-        start_line = evidence.get("startLine")
-        if "startLine" in evidence and (
-            not isinstance(start_line, int) or isinstance(start_line, bool) or start_line < 1
-        ):
-            evidence.pop("startLine")
-        end_line = evidence.get("endLine")
-        if (
-            "endLine" in evidence
-            and end_line is not None
-            and (not isinstance(end_line, int) or isinstance(end_line, bool) or end_line < 1)
-        ):
-            evidence.pop("endLine")
-        evidence["code"] = bounded_json_text(
-            evidence["code"],
-            FINDING_CODE_EVIDENCE_SNIPPET_BYTES,
-        )[0]
-        bounded[item["id"]] = evidence
-    return evidence_keys[0], list(bounded.values())
+        evidence = {**item, "code": code}
+        for field in ("explanation", "label", "language", "path", "role"):
+            text = evidence.get(field)
+            if not isinstance(text, str) and not (field == "role" and text is None):
+                evidence.pop(field, None)
+        for field in ("startLine", "endLine"):
+            line = evidence.get(field)
+            if field == "endLine" and line is None:
+                continue
+            if not isinstance(line, int) or isinstance(line, bool) or line < 1:
+                evidence.pop(field, None)
+        yield evidence
 
 
 def json_size(value: Any) -> int:
-    # ASCII output gives byte length; strings can use the cached default encoder.
-    return len(json.dumps(value, separators=None if isinstance(value, str) else (",", ":")))
+    """Return the byte count of the compact, ASCII-escaped JSON representation."""
+    return len(_COMPACT_JSON.encode(value))
 
 
 def bounded_json_value(
     value: Any,
-    budget: list[int],
+    budget: int,
     *,
     depth: int = 0,
     max_depth: int = 4,
 ) -> Any:
-    if budget[0] <= 0:
-        return None
-    if depth >= max_depth:
-        consume_json_budget(budget, 4)
+    """Bound each child independently and charge its final JSON size to the parent."""
+    if budget <= 0 or depth >= max_depth:
         return None
     if isinstance(value, str):
-        bounded, size = bounded_json_text(value, budget[0])
-        consume_json_budget(budget, size)
-        return bounded
+        return bounded_json_text(value, budget)
     if value is None or isinstance(value, (bool, int, float)):
-        consume_json_budget(budget, json_size(value))
         return value
+
+    # Reserve both delimiters and, after each entry, the comma before the next one.
+    remaining = budget - 2
     if isinstance(value, list):
-        if not consume_json_budget(budget, 2):
-            return []
         result = []
         for item in value:
-            remaining = budget[0]
-            separator = 0 if not result else 1
-            if not consume_json_budget(budget, separator):
+            if remaining <= 0:
                 break
-            bounded_item = bounded_json_value(
-                item,
-                budget,
-                depth=depth + 1,
-                max_depth=max_depth,
-            )
+            bounded_item = bounded_json_value(item, remaining, depth=depth + 1, max_depth=max_depth)
             size = json_size(bounded_item)
-            if separator + size > remaining or (
-                isinstance(item, str) and item and bounded_item == ""
-            ):
-                budget[0] = remaining
+            if size > remaining or (isinstance(item, str) and item and bounded_item == ""):
                 break
-            budget[0] = remaining - separator - size
+            remaining -= size + 1
             result.append(bounded_item)
         return result
     if isinstance(value, dict):
-        if not consume_json_budget(budget, 2):
-            return {}
         result = {}
-        for key, item in list(value.items())[:20]:
-            if budget[0] <= 0 or not isinstance(key, str):
+        for key, item in islice(value.items(), 20):
+            if remaining <= 0 or not isinstance(key, str):
                 break
-            remaining = budget[0]
-            separator = 0 if not result else 1
-            if not consume_json_budget(budget, separator):
-                budget[0] = remaining
-                break
-            bounded_key, key_size = bounded_json_text(key, min(budget[0], 512))
-            if not consume_json_budget(budget, key_size + 1):
-                budget[0] = remaining
-                break
-            item_budget = budget
+            key_size = json_size(key[:512])
+            if key_size > 512 or key_size + 1 >= remaining:
+                continue
+            remaining -= key_size + 1
+            item_budget = remaining
             if depth == 0 and key == "remediationTests":
                 controls = value.get("preventiveControls")
                 if (
@@ -388,38 +311,41 @@ def bounded_json_value(
                     minimum_tests = json_size([item[0][0]])
                     for control in (controls[0], controls[0][0]):
                         reserved = json_size({"preventiveControls": [control]}) - 1
-                        if budget[0] >= minimum_tests + reserved:
-                            item_budget = [budget[0] - reserved]
+                        if remaining >= minimum_tests + reserved:
+                            item_budget = remaining - reserved
                             break
             bounded_item = bounded_json_value(
-                item,
-                item_budget,
-                depth=depth + 1,
-                max_depth=max_depth,
+                item, item_budget, depth=depth + 1, max_depth=max_depth
             )
-            size = separator + key_size + 1 + json_size(bounded_item)
+            size = json_size(bounded_item)
             if size > remaining or (isinstance(item, str) and item and bounded_item == ""):
-                budget[0] = remaining
                 break
-            budget[0] = remaining - size
-            result[bounded_key] = bounded_item
+            remaining -= size + 1
+            result[key] = bounded_item
         return result
-    consume_json_budget(budget, 4)
     return None
 
 
-def consume_json_budget(budget: list[int], size: int) -> bool:
-    if budget[0] < size:
-        budget[0] = 0
-        return False
-    budget[0] -= size
-    return True
-
-
-def bounded_json_text(value: str, maximum_bytes: int) -> tuple[str, int]:
-    length = bisect_right(range(len(value) + 1), maximum_bytes, key=lambda n: json_size(value[:n]))
-    selected = value[: max(0, length - 1)]
-    return selected, json_size(selected)
+def bounded_json_text(value: str, maximum_bytes: int) -> str:
+    """Find the longest prefix that fits, counting quotes and JSON escapes. Default to empty."""
+    remaining = maximum_bytes - 2  # Exclude the surrounding quotes.
+    # ASCII controls use one Unicode escape, supplementary characters use two.
+    widest = 6 if value.isascii() else 12
+    accepted = 0
+    limit = min(len(value), remaining)
+    end = limit
+    while accepted < limit:
+        if widest * (limit - accepted) <= remaining:
+            return value[:limit]
+        size = json_size(value[accepted:end]) - 2
+        if size <= remaining:
+            accepted = end
+            remaining -= size
+        else:
+            # Discard at least ceil(excess / widest) characters before bisecting.
+            limit = end - (size - remaining + widest - 1) // widest
+        end = (accepted + limit + 1) // 2
+    return value[:accepted]
 
 
 if __name__ == "__main__":

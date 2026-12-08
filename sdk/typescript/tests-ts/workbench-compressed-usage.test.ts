@@ -1,0 +1,300 @@
+import { Database } from "bun:sqlite";
+import { afterEach, expect, test, onTestFinished } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+import { PLUGIN_ROOT } from "./plugin-root.js";
+import { buildNodeModule } from "./support/test-subprocess.js";
+import { useTestPython } from "./support/python.js";
+import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { appendRecords, legacyUsageRecord } from "./support/usage-rollout.js";
+import {
+  workbenchCommand,
+  scanRegistrationArguments,
+} from "./support/workbench-command.js";
+
+const python = useTestPython();
+const { temporaryDirectory, cleanup } = createApiTestFixtures(
+  "workbench-compressed-usage-",
+);
+afterEach(cleanup);
+
+// Native level-3 frames keep these integration cases available on Node 22.13,
+// which has no compressor. The first two frames report cumulative 12 then 34.
+const firstFrame = Buffer.from(
+  "KLUv/WBoAP0FAOLLIx1wp9UB1jFCE/GD0iiS1GouFgZXn8F8ajAPQAM9JkSMMZ5i0uGYS1VHXM7C/DLEICXjA0stF1Mg68Ln2A+lMBnU5qaAYy5eB3Mld4LcQ1ta94KfhIjR6wc38hcCU10cUCBjAApDKAyhcMwx8mtq9Y2ti42rHnktl5EN5gTZUGk4qOditW/JJVO9GvnvsE4CEQB4BKBhOOxn96XiBlC+dhIAT6kAapxW/0yReiGCZpZh8h7GAax3Vt2PgTMD",
+  "base64",
+);
+const laterFrame = Buffer.from(
+  "KLUv/SD/zQQA8kgdHmA1bgPwywwJHq2g6RyLxSJlTFGwGID4zQMiAIZcDoL33jsQKmXXckttjo52rL2aAaUSBUASOcJBemvHdv1JVyWbU0s282HX0XsdI2o1gPtJT5IXJ9nRlcaoXhXQpytz+ugGIyEWCiQKJAgGGk9nTHZTZvWfDAB4BKBhOOxn96XiBlC+dhIAT6ngxOrnaEDdoKCIYODy",
+  "base64",
+);
+const workerFrames = {
+  first:
+    "KLUv/WBuADUGADJMJR5gZ9sGBqGhvdpM+qNbLXaX7jcEObew2na8jABwIXjFe+8hB5PCFltObT9Iu9VeDZFSogMq1Q8e6NyOYUuVZJcO2dtbYOvnzdyqxNSwrfCSmimBHk3x3pUW6NFVNbf8cwFEZIAQAwhoENAAOPA4OrNksy6rf97U0BZhNLdVOHqy3qAnuYdEMj/P1iWxXczKR1cm0W8CEQB4BKBhOOxn96XiBlC+dhIAT6kAapxW/0zxeiGCZlZi8irGIav12lWPyMtFAQ==",
+  child:
+    "KLUv/WBvAQUIAOKOKx5gR9wGQQuHRBuJ4LvoY7FlzhiCXM3Jv4oDEQAeCRiEw+HZuTRmlyGQzgcpRJkuY7ofo99mM9copI5MFq6fgHTu15QhyE8t2NtbUPbz1rdLaSprnFD3sh02K4WxEWYM0kA4nGh2rKBa02HTBhurA9Ml3ZoIFjzO5d7yzwmKhNBAgYgCEQAGMp7eGGxOhvXPj4Uli3CpuG2efrAb0g/c5QDbz7GTUbqMOfnp2Q76hh8AgynE7UMYhsN+dl8qbgDlC2TXTvlxUK/QRn6w1D9rA3ToQGxmSfcFyGPG0lwPmoWkyaCCIdPckA6E8YXpwHJDAzrdzNz0Wk6E9cjVnQE=",
+  boundary:
+    "KLUv/WB0AFUGAJJMJh9gSdsGCHYYtH22+2PTLPZb5n+KgmUM2I0hUBHkEjgBhffew2MwIbuWWyq7wdOOtRdDpHTogUp1g3jQWztllyLZXDpkc7PBrpv3OlZp1cCNtCT1KoIaicJ7V5qgR1fFHLebEyAGACDEgYPFwULAQOPoSpLdNFl9c6YGxohiYXms44KjH+sJ9CP5sKRy82xN0vJqTdvRVVn6iREAegTgYTgMqE5JxQ2gfO0kgJ6yAnw47fsZSPaCBc1WxaRgjK+sVmFXPSgvFwU=",
+};
+
+async function setup(owner: string, kind?: "discovery" | "dedup") {
+  const root = await temporaryDirectory();
+  const repository = join(root, "repository");
+  const scanDir = join(root, "scan");
+  const state = join(root, "state");
+  const native = join(root, "native.sqlite");
+  const env = {
+    ...process.env,
+    CODEX_STATE_DB: native,
+    CODEX_HOME: join(root, "home"),
+    CODEX_SECURITY_STATE_DIR: state,
+    CODEX_MCP_NODE_PATH: Bun.which("node")!,
+  };
+  await mkdir(repository);
+  await mkdir(scanDir, { mode: 0o700 });
+  const command = workbenchCommand(python()!, () => env);
+  const registered = await command(
+    scanRegistrationArguments(repository, scanDir, kind ? "deep" : "standard"),
+  );
+  const scanId = registered["scanId"] as string;
+  const args = ["--scan-id", scanId, "--thread-id", owner];
+  const artifacts = join(scanDir, "artifacts");
+  const workerDir = join(artifacts, "worker");
+  if (kind) {
+    await command(["begin-deep-scan", ...args]);
+    await mkdir(workerDir, { recursive: true });
+    const prompt = join(workerDir, "prompt.md");
+    await writeFile(prompt, "Review the fixture");
+    await command([
+      "upsert-deep-scan-worker",
+      "--scan-id",
+      scanId,
+      "--worker-id",
+      randomUUID(),
+      "--kind",
+      "discovery",
+      "--status",
+      "running",
+      "--sdk-thread-id",
+      "current-worker",
+      "--prompt-path",
+      prompt,
+      "--artifact-dir",
+      workerDir,
+    ]);
+  }
+  using db = new Database(join(state, "workbench.sqlite3"));
+  db.query(
+    "UPDATE scans SET started_at='2026-01-01T00:00:00.500123Z' WHERE id=?",
+  ).run(scanId);
+  if (kind)
+    db.query(
+      "UPDATE deep_scan_workers SET kind=?,attempt=2,started_at='2026-01-01T00:00:01Z' WHERE scan_id=?",
+    ).run(kind, scanId);
+  const readArgs = ["read-scan-usage", ...args];
+  const read = () => command(readArgs);
+  return {
+    root,
+    native,
+    read,
+    readArgs,
+    env,
+    cwd: kind === "dedup" ? artifacts : workerDir,
+  };
+}
+const counts = (
+  inputTokens: number,
+  outputTokens: number,
+  threadCount = 1,
+) => ({
+  inputTokens,
+  outputTokens,
+  totalTokens: inputTokens + outputTokens,
+  threadCount,
+});
+const complete = {
+  coverage: "complete",
+  source: "codex_rollout",
+  cachedInputTokens: 0,
+  cacheWriteInputTokens: 0,
+  reasoningOutputTokens: 0,
+};
+
+type Thread = [id: string, path: string, cwd?: string, createdAt?: number];
+
+function indexRollouts(
+  database: string,
+  threads: Thread[],
+  edges: [string, string][] = [],
+) {
+  using db = new Database(database, { create: true });
+  db.run(
+    "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, created_at INTEGER)",
+  );
+  db.run(
+    "CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT)",
+  );
+  const insert = db.query("INSERT INTO threads VALUES (?,?,?,?)");
+  for (const [id, path, cwd, created] of threads)
+    insert.run(id, path, cwd ?? null, created ?? null);
+  const link = db.query("INSERT INTO thread_spawn_edges VALUES (?,?)");
+  for (const [parent, child] of edges) link.run(parent, child);
+}
+
+async function nodeReader({
+  root,
+  env,
+  readArgs,
+}: Awaited<ReturnType<typeof setup>>) {
+  const dir = await mkdtemp(join(import.meta.dir, ".usage-reader-"));
+  onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  const runtime = await buildNodeModule(
+    join(import.meta.dir, "../src/runtime.ts"),
+    dir,
+  );
+  const scripts = join(root, "scripts");
+  await mkdir(scripts);
+  // Observe the selected executable in Python even when it provides its own zstd decoder.
+  await writeFile(
+    join(scripts, "workbench_db.py"),
+    `import os, runpy, sys
+assert os.environ["CODEX_MCP_NODE_PATH"] == os.environ["EXPECTED_RUNTIME"]
+sys.path.insert(0, ${JSON.stringify(join(PLUGIN_ROOT, "scripts"))})
+runpy.run_module("workbench_db", run_name="__main__")
+`,
+  );
+  const script = `
+import { basename, dirname, sep } from "node:path";
+import { runWorkbench } from ${JSON.stringify(pathToFileURL(runtime).href)};
+const [python, pluginRoot, mode, ...args] = process.argv.slice(1);
+const node = process.execPath;
+const selected = mode === "configured" ? dirname(node) + sep + "." + sep + basename(node) : undefined;
+const environment = { ...process.env, EXPECTED_RUNTIME: selected ?? node };
+if (selected) environment.CODEX_MCP_NODE_PATH = selected;
+const usage = await runWorkbench({ python, pluginRoot, environment: Object.freeze(environment) }, args);
+console.log(JSON.stringify(usage));`;
+  const node = env.CODEX_MCP_NODE_PATH;
+  const childEnv: NodeJS.ProcessEnv = { ...env, PATH: "" };
+  for (const key of Object.keys(childEnv)) {
+    if (key.toUpperCase() === "CODEX_MCP_NODE_PATH") delete childEnv[key];
+    if (key.toUpperCase() === "PATH") childEnv[key] = "";
+  }
+  const invoke = ["--input-type=module", "--eval", script, python()!, root];
+  return async (mode: "automatic" | "configured") => {
+    const { stdout } = await promisify(execFile)(
+      node,
+      [...invoke, mode, ...readArgs],
+      { env: childEnv },
+    );
+    return JSON.parse(stdout);
+  };
+}
+
+test("reads complete compressed frames without PATH using the current or configured Node", async () => {
+  const scan = await setup("compressed");
+  const path = join(scan.root, "compressed.jsonl.zst");
+  indexRollouts(scan.native, [["compressed", path]]);
+  const readInNode = await nodeReader(scan);
+  for (const [mode, bytes, expected] of [
+    ["automatic", firstFrame.subarray(0, -3), null],
+    ["automatic", firstFrame, counts(10, 2)],
+    [
+      "configured",
+      Buffer.concat([firstFrame, laterFrame.subarray(0, -3)]),
+      null,
+    ],
+    ["configured", Buffer.concat([firstFrame, laterFrame]), counts(30, 4)],
+  ] as const) {
+    await writeFile(path, bytes);
+    const usage = await readInNode(mode);
+    if (expected) expect(usage).toMatchObject({ ...complete, ...expected });
+    else {
+      expect(usage).toMatchObject({
+        coverage: "unavailable",
+        warnings: expect.arrayContaining(["rollout_unavailable"]),
+      });
+      expect(usage).not.toHaveProperty("totalTokens");
+    }
+  }
+}, 30000);
+
+const jan1 = 1767225600;
+const earlier = jan1 - 86400;
+const later = Math.floor(Date.now() / 1000) + 86400;
+function token(input_tokens: number, output_tokens: number) {
+  return {
+    timestamp: "2026-01-01T00:00:02Z",
+    ...legacyUsageRecord({
+      input_tokens,
+      output_tokens,
+      total_tokens: input_tokens + output_tokens,
+    }),
+  };
+}
+
+test.each(["discovery", "dedup"] as const)(
+  "includes replaced %s workers and children from compressed sessions inside the scan window",
+  async (kind) => {
+    const { root, cwd, native, read } = await setup("scan-parent", kind);
+    const threads: Thread[] = [];
+    for (const [id, frame] of [
+      ["first-worker", workerFrames.first],
+      ["worker-child", workerFrames.child],
+      ["boundary-worker", workerFrames.boundary],
+    ] as const) {
+      const path = join(root, id + ".jsonl.zst");
+      await writeFile(path, Buffer.from(frame, "base64"));
+      threads.push([
+        id,
+        path,
+        id === "worker-child" ? join(root, "child") : cwd,
+        jan1,
+      ]);
+    }
+    for (const [id, dir, created, receipts] of [
+      ["scan-parent", cwd, jan1, [token(10, 3)]],
+      ["current-worker", cwd, earlier, [token(20, 5), token(30, 8)]],
+      ["other-worker", join(root, "other-scan"), jan1, [token(80000, 20000)]],
+      ["archived-worker", cwd, earlier, [token(100, 10)]],
+      ["later-worker", cwd, later, [token(300, 30)]],
+    ] as const) {
+      const path = join(root, id + ".jsonl");
+      await appendRecords(path, [
+        {
+          type: "session_meta",
+          payload: { id, timestamp: "2025-12-31T00:00:00Z", source: "exec" },
+        },
+        ...receipts,
+      ]);
+      threads.push([id, path, dir, created]);
+    }
+    threads.push(
+      ["boundary-child", join(root, "boundary-child.jsonl"), undefined, jan1],
+      ["archived-missing", join(root, "archived-missing.jsonl"), cwd, earlier],
+      ["later-missing", join(root, "later-missing.jsonl"), cwd, later],
+    );
+    indexRollouts(native, threads, [
+      ["first-worker", "worker-child"],
+      ["boundary-worker", "boundary-child"],
+    ]);
+    expect(await read()).toMatchObject({
+      ...complete,
+      ...counts(67, 18, 4),
+      coverageScope: [
+        "thread:current-worker",
+        "thread:first-worker",
+        "thread:scan-parent",
+        "thread:worker-child",
+      ],
+      byRole: {
+        parent: counts(10, 3),
+        workers: counts(57, 15, 3),
+      },
+    });
+  },
+  30000,
+);

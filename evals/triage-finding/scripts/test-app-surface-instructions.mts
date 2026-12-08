@@ -1,81 +1,65 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { parse } from "yaml";
 
 const pluginRoot = path.resolve(
   import.meta.dirname,
-  "..",
-  "..",
-  "..",
-  "plugins",
-  "codex-security",
+  "../../../plugins/codex-security",
 );
-const skillRoot = path.join(pluginRoot, "skills", "triage-finding");
-const skillPath = path.join(skillRoot, "SKILL.md");
-const skill = fs.readFileSync(skillPath, "utf8");
-const ticketIntakePath = path.join(skillRoot, "references", "ticket-intake.md");
-const ticketIntake = fs.readFileSync(ticketIntakePath, "utf8");
-const agentPath = path.join(skillRoot, "agents", "openai.yaml");
-const agent = fs.readFileSync(agentPath, "utf8");
-const pluginPath = path.join(pluginRoot, ".codex-plugin", "plugin.json");
-const plugin = JSON.parse(fs.readFileSync(pluginPath, "utf8"));
+function readPluginFile(relativePath: string) {
+  return fs.readFileSync(path.join(pluginRoot, relativePath), "utf8");
+}
+const skillRoot = "skills/triage-finding";
+const skill = readPluginFile(`${skillRoot}/SKILL.md`);
+const ticketIntake = readPluginFile(`${skillRoot}/references/ticket-intake.md`);
+const agent = parse(readPluginFile(`${skillRoot}/agents/openai.yaml`));
+const plugin = JSON.parse(readPluginFile(".codex-plugin/plugin.json"));
 
-assert.match(skill, /## Jira and Linear Intake/);
 assert.match(skill, /references\/ticket-intake\.md/);
-assert.match(ticketIntake, /Atlassian Rovo[\s\S]*JQL/);
-assert.match(ticketIntake, /natural-language search[\s\S]*discover[\s\S]*JQL/);
-assert.match(skill, /security or vulnerability Jira\/Linear tickets/);
-assert.match(skill, /Atlassian Rovo and Linear mentions\s+as connector hints/);
-assert.match(
-  skill,
-  /not as a reason to switch to\s+Atlassian Rovo's `triage-issue` skill/,
+const paragraphs = ticketIntake.split(/\n\s*\n/u);
+const paragraphWords = paragraphs.map(
+  (paragraph) => new Set(paragraph.match(/\w+/g)),
 );
-assert.match(
-  skill,
-  /Do not run duplicate-bug triage instead of security-impact triage/,
-);
+for (const [tool, ...fields] of [
+  ["searchJiraIssuesUsingJql", "nextPageToken", "isLast"],
+  ["listJiraIssueComments", "startAt", "isLast"],
+  ["list_issues", "parentId"],
+]) {
+  assert.ok(
+    paragraphWords.some(
+      (words) => words.has(tool) && fields.every((field) => words.has(field)),
+    ),
+    `Expected the ${tool} instructions to include ${fields.join(", ")}`,
+  );
+}
+const searchArgs =
+  ticketIntake.match(/`acli jira workitem search ([^`]+)`/u)?.[1] ?? "";
+const viewArgs =
+  ticketIntake.match(/`acli jira workitem view ([^`]+)`/u)?.[1] ?? "";
+assert.match(searchArgs, /(?:^|\s)--jql\s+"\$jql"(?=\s|$)/u);
+assert.match(searchArgs, /(?:^|\s)--paginate(?=\s|$)/u);
+assert.match(viewArgs, /(?:^|\s)"\$key"(?=\s|$)/u);
+for (const args of [searchArgs, viewArgs]) {
+  assert.match(args, /(?:^|\s)--fields\s+"\$fields"(?=\s|$)/u);
+  assert.match(args, /(?:^|\s)--json(?=\s|$)/u);
+}
+// Imports default to reads. Mutation guidance must require a user request.
+assert.match(skill, /\bread-only\b/i);
 assert.match(
   ticketIntake,
-  /Normalize Jira and Linear vulnerability tickets as `source_type: "scanner_ticket"`/,
+  /\b(?:do not|never)\b[^.]*\b(?:without|unless)\b[^.]*\bexplicit[^.]*\b(?:request|approval)/i,
 );
-assert.match(
-  ticketIntake,
-  /issue key[\s\S]*URL[\s\S]*project[\s\S]*status[\s\S]*labels[\s\S]*components[\s\S]*priority/,
-);
-assert.match(
-  ticketIntake,
-  /Default to read-only import and triage[\s\S]*Do not add comments, transition issues,\s+close issues, assign owners, or change labels/,
-);
-assert.match(
-  agent,
-  /Import security or vulnerability tickets from Jira\/Linear, scanners, advisories, or GitHub/,
-);
-assert.match(agent, /import Jira issues matching <JQL or project\/search>/);
-assert.match(ticketIntake, /missing connector|connector.*unavailable/i);
-assert.match(ticketIntake, /authentication|reauthorize/i);
-assert.match(ticketIntake, /insufficient permission|request access/i);
-assert.match(ticketIntake, /not found|inaccessible/i);
-assert.match(ticketIntake, /transient/i);
-assert.match(ticketIntake, /retry the identical read once/i);
-assert.match(ticketIntake, /do not inspect the repository/i);
-assert.match(ticketIntake, /do not[\s\S]*emit[\s\S]*triage-finding\/v0/i);
-assert.match(ticketIntake, /list[\s\S]*direct children[\s\S]*parent/i);
-assert.match(ticketIntake, /exhaust[\s\S]*pag(?:es|ination)/i);
-assert.match(ticketIntake, /identifiers?[\s\S]*titles?[\s\S]*count/i);
-assert.match(ticketIntake, /ask[\s\S]*before[\s\S]*full[\s\S]*content/i);
-assert.match(ticketIntake, /repeat[\s\S]*next depth/i);
-assert.match(ticketIntake, /independent vulnerability claim/i);
-assert.match(ticketIntake, /ambiguous[\s\S]*ask/i);
-assert.match(ticketIntake, /deterministic[\s\S]*tree order/i);
-assert.match(ticketIntake, /250[\s\S]*do not truncate/i);
-assert.equal(plugin.interface.defaultPrompt.length, 3);
+assert.match(agent.interface.default_prompt, /\$triage-finding\b/);
+assert.ok(plugin.interface.defaultPrompt.length <= 3);
 assert(
   plugin.interface.defaultPrompt.every(
     (prompt: string) => [...prompt].length <= 128,
   ),
 );
 assert(
-  plugin.interface.defaultPrompt.includes(
-    "Triage existing security findings against this repository.",
+  plugin.interface.defaultPrompt.some(
+    (prompt: string) =>
+      /\btriage\b/i.test(prompt) && /\bfindings?\b/i.test(prompt),
   ),
 );

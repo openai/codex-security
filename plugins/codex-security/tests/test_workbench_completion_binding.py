@@ -1,58 +1,135 @@
+"""Bind CLI scan counts, final artifacts, and recovered coverage to the registered target."""
+
 from __future__ import annotations
 
 import copy
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
 from workbench_test_support import (
     create_saved_workspace,
+    create_workspace,
+    empty_target_paths,
     empty_target_scan,
+    get_scan,
+    git_in,
     initialize_git_repository,
+    load_script,
     mark_deep_coordinator_succeeded,
+    read_review_state,
+    register_scan,
+    repository_recipe,
+    resume_deep_scan,
     run_workbench,
+    save_workspace,
+    scan_command,
     source_plugin_version,
-    stable_target_id,
     start_delivered_scan,
     start_workspace_scan,
+    workspace_command,
     write_checkpoint,
     write_completed_contract,
 )
 
 
-def _start_scan_with_draft_findings(tmp_path: Path) -> tuple[Path, str, Path]:
-    state_dir, target, scan_id, scan_dir = empty_target_scan(tmp_path)
-    write_completed_contract(scan_dir, scan_id, target)
-    return state_dir, scan_id, scan_dir
+@dataclass
+class Draft:
+    state: Path
+    scan_id: str
+    directory: Path
+
+    def run(self, command="complete-scan", *args):
+        return scan_command(self.state, command, self.scan_id, *args)["scan"]
+
+    def reject(self, message, command="complete-scan"):
+        result = scan_command(self.state, command, self.scan_id, check=False)
+        assert result["returncode"] != 0
+        assert message in result["stderr"]
+
+    def reject_without_writes(self, message, command="complete-scan"):
+        original = self.artifacts()
+        self.reject(message, command)
+        assert self.run("get-scan")["progress"]["status"] == "running"
+        assert self.artifacts() == original
+
+    def stop(self):
+        return self.run("fail-scan", "--message", "Scan interrupted.")
+
+    def read(self, name):
+        return json.loads((self.directory / f"{name}.json").read_text())
+
+    def write(self, name, document):
+        (self.directory / f"{name}.json").write_text(json.dumps(document))
+
+    def manifest(self):
+        return self.read("scan-manifest")["scan"]
+
+    def findings(self):
+        return self.read("findings")["findings"]
+
+    def set_findings(self, *findings):
+        self.write("findings", {**self.read("findings"), "findings": findings})
+
+    def coverage(self):
+        return read_review_state(self.state, self.directory)
+
+    def artifacts(self):
+        names = (
+            "scan-manifest.json",
+            "findings.json",
+            "report.md",
+            "coverage.json",
+            "exports/results.sarif",
+        )
+        return {
+            name: (self.directory / name).read_bytes()
+            for name in names
+            if (self.directory / name).is_file()
+        }
+
+    def db(self):
+        return sqlite3.connect(self.state / "workbench.sqlite3")
 
 
-def _start_deep_scan_with_draft_findings(tmp_path: Path) -> tuple[Path, str, Path]:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
+@pytest.fixture
+def draft(tmp_path, request):
+    if getattr(request, "param", None) == "deep":
+        return _deep_draft(tmp_path)
+    state, target, scan_id, directory = empty_target_scan(tmp_path)
+    write_completed_contract(directory, scan_id, target)
+    return Draft(state, scan_id, directory)
+
+
+@pytest.fixture
+def deep_draft(tmp_path):
+    return _deep_draft(tmp_path)
+
+
+def _deep_draft(tmp_path):
+    state_dir, target = empty_target_paths(tmp_path)
     saved = create_saved_workspace(
         state_dir, target, thread_id="thread-completion-binding", mode="deep"
     )
     scan_id, scan_dir = start_workspace_scan(state_dir, str(saved["id"]), tmp_path / "scans")
-    run_workbench(
+    resume_deep_scan(
         state_dir,
-        "begin-deep-scan",
-        "--scan-id",
         scan_id,
-        "--thread-id",
         "thread-completion-binding",
         environment={"CODEX_HOME": str(tmp_path / "codex-home")},
     )
     mark_deep_coordinator_succeeded(state_dir, scan_id, scan_dir)
     write_completed_contract(scan_dir, scan_id, target, coverage_mode="deep_repository")
-    return state_dir, scan_id, scan_dir
+    return Draft(state_dir, scan_id, scan_dir)
 
 
 def register_cli_scan(
@@ -61,43 +138,243 @@ def register_cli_scan(
     scan_dir: Path,
     *,
     scan_target: dict[str, Any] | None = None,
+    recipe_fields: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     scan_dir.mkdir(mode=0o700)
-    return run_workbench(
-        state_dir,
-        "register-cli-scan",
-        "--repository",
-        str(target),
-        "--scan-dir",
-        str(scan_dir),
-        "--recipe-json",
-        json.dumps(
-            {
-                "config": {},
-                "mode": "standard",
-                "repository": str(target),
-                "target": scan_target or {"kind": "repository", "paths": []},
-            }
-        ),
+    recipe = {**(recipe_fields or {}), **repository_recipe(target)}
+    if scan_target:
+        recipe["target"] = scan_target
+    return register_scan(state_dir, target, scan_dir, recipe=recipe)
+
+
+@pytest.mark.parametrize(
+    ("recipe_fields", "phase"),
+    [({}, "threat_model"), ({"mock": True}, "preflight"), ({"import": {}}, "preflight")],
+    ids=["scan", "mock", "import"],
+)
+def test_cli_registration_returns_stored_phase(
+    tmp_path: Path, recipe_fields: dict[str, Any], phase: str
+) -> None:
+    repo = tmp_path / "repo"
+    initialize_git_repository(repo)
+    state = tmp_path / "state"
+    registration = register_cli_scan(state, repo, tmp_path / "scan", recipe_fields=recipe_fields)
+    context = scan_command(state, "get-scan", registration["scanId"])
+    assert registration["phase"] == context["scan"]["progress"]["phase"] == phase
+
+
+@pytest.fixture
+def running_directory_scope(tmp_path: Path) -> tuple[Path, str, Path]:
+    state, repo, scan = tmp_path / "state", tmp_path / "repo", tmp_path / "scan"
+    src = repo / "src"
+    src.mkdir(parents=True)
+    (repo / ".ignore").write_text("ignored.py\n")
+    for name in ("a.py", "b.py", "ignored.py"):
+        (src / name).touch()
+    registered = register_cli_scan(
+        state, repo, scan, scan_target={"kind": "paths", "paths": ["src"]}
+    )
+    return state, registered["scanId"], scan / "scoped-source-input.receipt.json"
+
+
+def write_scoped_count(report: Path, scan_id: str, repository: Path, count: int) -> None:
+    report.write_text(
+        json.dumps({"scanId": scan_id, "repository": str(repository), "count": count})
     )
 
 
-def _start_diff_scan_with_draft(tmp_path: Path, kind: str) -> tuple[Path, Path, dict[str, Any]]:
+def test_refresh_scope_count_retries_after_writer_releases_lock(
+    running_directory_scope, tmp_path: Path
+) -> None:
+    state, scan_id, report = running_directory_scope
+    write_scoped_count(report, scan_id, tmp_path / "repo", 0)
+    with sqlite3.connect(state / "workbench.sqlite3") as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        pending = scan_command(state, "update-progress", scan_id, "--refresh-scope-file-count")
+        assert pending == {"scopeFileCount": None, "retry": True}
+
+    refreshed = scan_command(state, "update-progress", scan_id, "--refresh-scope-file-count")
+    assert refreshed == {"scopeFileCount": 0}
+    assert get_scan(state, scan_id)["scan"]["progress"]["coverage"]["filesTotal"] == 0
+
+
+def test_refresh_scope_count_preserves_reported_count_for_invalid_reports(
+    running_directory_scope, tmp_path: Path
+) -> None:
+    state, scan_id, report = running_directory_scope
+    write_scoped_count(report, scan_id, tmp_path / "repo", 3)
+    assert scan_command(state, "update-progress", scan_id, "--refresh-scope-file-count") == {
+        "scopeFileCount": 3
+    }
+
+    def assert_ignored() -> None:
+        assert scan_command(state, "update-progress", scan_id, "--refresh-scope-file-count") == {
+            "scopeFileCount": None
+        }
+        assert get_scan(state, scan_id)["scan"]["progress"]["coverage"]["filesTotal"] == 3
+
+    report.write_text("{")
+    assert_ignored()
+    write_scoped_count(report, scan_id, tmp_path / "repo", 1)
+    with report.open("a") as stream:
+        stream.write(" " * 2048)
+    assert_ignored()
+    for candidate_id, repository, count in [
+        (str(uuid.uuid4()), tmp_path / "repo", 1),
+        (scan_id, tmp_path / "other", 1),
+        (scan_id, tmp_path / "repo", 2**53),
+    ]:
+        write_scoped_count(report, candidate_id, repository, count)
+        assert_ignored()
+
+
+@pytest.mark.parametrize(
+    "command", ["fail-scan", "cancel-scan", "prepare-scan-completion", "complete-scan"]
+)
+def test_scan_transition_records_reported_scope_count(
+    running_directory_scope, tmp_path: Path, command: str
+) -> None:
+    state, scan_id, report = running_directory_scope
+    repo = tmp_path / "repo"
+    completes = command in ("prepare-scan-completion", "complete-scan")
+    if completes:
+        write_completed_contract(
+            report.parent, scan_id, repo, include_paths=["src"], coverage_mode="scoped_path"
+        )
+    reported_count = 5000
+    write_scoped_count(report, scan_id, repo, reported_count)
+    args = ("--message", "Stopped.") if command == "fail-scan" else ()
+    scan_command(state, command, scan_id, *args)
+    assert get_scan(state, scan_id)["scan"]["progress"]["coverage"]["filesTotal"] == reported_count
+
+
+def test_cancel_succeeds_when_scoped_scan_directory_is_a_link_loop(running_directory_scope) -> None:
+    state, scan_id, report = running_directory_scope
+    scan_dir = report.parent
+    scan_dir.rename(scan_dir.with_suffix(".moved"))
+    try:
+        scan_dir.symlink_to(scan_dir, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"fixture needs symlink support: {exc}")
+    result = scan_command(state, "cancel-scan", scan_id)
+    assert result["canceledScanId"] == scan_id
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("missing_object", ["head_blob", "base_blob", "base_tree"])
+def test_diff_registration_does_not_fetch_missing_local_objects(
+    tmp_path: Path, missing_object: str
+) -> None:
+    target = tmp_path / "target"
+    base = initialize_git_repository(target)
+    (target / "changed.py").write_text("changed = True\n")
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", "-C", str(target), *args], text=True).strip()
+
+    (target / "README.md").unlink()
+    git("add", "-A")
+    git("commit", "-qm", "Add changed file")
+    oid = git(
+        "rev-parse",
+        {
+            "head_blob": "HEAD:changed.py",
+            "base_blob": f"{base}:README.md",
+            "base_tree": f"{base}^{{tree}}",
+        }[missing_object],
+    )
+    remote = tmp_path / "remote.git"
+    git("clone", "--bare", "--no-local", str(target), str(remote))
+    git("-C", str(remote), "config", "uploadpack.allowFilter", "true")
+    git("remote", "add", "origin", remote.as_uri())
+    git("config", "remote.origin.promisor", "true")
+    git("config", "remote.origin.partialCloneFilter", "blob:none")
+    missing = target / ".git" / "objects" / oid[:2] / oid[2:]
+    missing.chmod(0o600)  # Git marks loose objects read-only on Windows.
+    missing.unlink()
+
+    register_cli_scan(
+        tmp_path / "state",
+        target,
+        tmp_path / "scan",
+        scan_target={"kind": "refs", "paths": [], "base": base, "head": "HEAD"},
+    )
+    assert (
+        subprocess.run(
+            ["git", "-C", str(target), "cat-file", "-e", oid],
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
+        ).returncode
+        != 0
+    )
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("entry_point", ["register-cli-scan", "start-scan"])
+def test_working_tree_change_during_preparation_prevents_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry_point: str
+) -> None:
+    state_dir, target = tmp_path / "state", tmp_path / "target"
+    head = initialize_git_repository(target)
+    source = target / "README.md"
+    source.write_text("selected version\n")
+    monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(state_dir))
+    db = load_script("workbench_db")
+    capture_scopes = db.capture_source_scopes
+
+    def capture_then_change(*args, **kwargs):
+        scopes = capture_scopes(*args, **kwargs)
+        source.write_text("changed during registration\n")
+        return scopes
+
+    monkeypatch.setattr(db, "capture_source_scopes", capture_then_change)
+    if entry_point == "register-cli-scan":
+        scan_dir = tmp_path / "scan"
+        scan_dir.mkdir(mode=0o700)
+        recipe = {
+            "repository": str(target),
+            "config": {},
+            "mode": "standard",
+            "target": {"kind": "working_tree", "base": head, "head": head, "paths": []},
+        }
+        options = [
+            "--repository",
+            str(target),
+            "--scan-dir",
+            str(scan_dir),
+            "--recipe-json",
+            json.dumps(recipe),
+        ]
+    else:
+        workspace_id = str(uuid.uuid4())
+        create_workspace(state_dir, workspace_id)
+        save_workspace(
+            state_dir, workspace_id, str(target), ".", "diff", "--diff-target-kind", "working_tree"
+        )
+        options = ["--workspace-id", workspace_id, "--scan-root", str(tmp_path / "scans")]
+    monkeypatch.setattr(sys, "argv", ["workbench_db.py", entry_point, *options])
+    args = db.parse_args(db.__doc__)
+    with db.connect() as connection:
+        start = db.register_cli_scan if entry_point == "register-cli-scan" else db.start_scan
+        with pytest.raises(SystemExit, match="changed"):
+            start(connection, args)
+        assert connection.execute("SELECT count(*) FROM scans").fetchone()[0] == 0
+
+
+def _diff_draft(tmp_path, kind):
     state_dir = tmp_path / "state"
     target = tmp_path / "target"
     base = initialize_git_repository(target)
     (target / "README.md").write_text("changed fixture\n")
-    subprocess.run(["git", "commit", "-qam", "Update fixture"], cwd=target, check=True)
+    git_in(target, "commit", "-qam", "Update fixture")
     head = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=target, check=True, capture_output=True, text=True
     ).stdout.strip()
     if kind == "commit":
         workspace_id = str(uuid.uuid4())
         for command in ("create-workspace", "save-workspace"):
-            run_workbench(
+            workspace_command(
                 state_dir,
                 command,
-                "--workspace-id",
                 workspace_id,
                 "--target-path",
                 str(target),
@@ -112,11 +389,10 @@ def _start_diff_scan_with_draft(tmp_path: Path, kind: str) -> tuple[Path, Path, 
             )
         registered = start_delivered_scan(
             state_dir,
-            "--workspace-id",
             workspace_id,
             "--scan-root",
             str(tmp_path / "scans"),
-        )["results"]
+        )
     else:
         if kind == "working_tree":
             (target / "README.md").write_text("uncommitted fixture\n")
@@ -145,7 +421,7 @@ def _start_diff_scan_with_draft(tmp_path: Path, kind: str) -> tuple[Path, Path, 
         coverage_mode="branch_diff" if kind == "range" else kind,
         inventory_strategy="diff",
     )
-    return state_dir, target, registered
+    return Draft(state_dir, registered["scanId"], Path(registered["scanDir"])), diff_target
 
 
 def _seal_draft(scan_dir: Path, target: Path) -> None:
@@ -164,1401 +440,786 @@ def _seal_draft(scan_dir: Path, target: Path) -> None:
     )
 
 
-def _sealed_artifacts(scan_dir: Path) -> dict[str, bytes]:
-    return {
-        name: (scan_dir / name).read_bytes()
-        for name in ("scan-manifest.json", "findings.json", "coverage.json", "report.md")
-    }
-
-
 @pytest.mark.parametrize("kind", ["commit", "range", "working_tree"])
-@pytest.mark.parametrize("draft_digest", [None, "incorrect-draft-digest"])
-def test_completion_binds_diff_snapshot_digest(
-    tmp_path: Path, kind: str, draft_digest: str | None
-) -> None:
-    state_dir, _, registered = _start_diff_scan_with_draft(tmp_path, kind)
-    scan_id, scan_dir = registered["scanId"], Path(registered["scanDir"])
-    diff_target = registered["contract"]["diffTarget"]
-    manifest_path = scan_dir / "scan-manifest.json"
-    manifest = json.loads(manifest_path.read_text())
-    if draft_digest is None:
-        manifest["scan"]["target"].pop("snapshotDigest")
-    else:
-        manifest["scan"]["target"]["snapshotDigest"] = draft_digest
-    manifest_path.write_text(json.dumps(manifest))
-
-    prepared = run_workbench(state_dir, "prepare-scan-completion", "--scan-id", scan_id)
-
-    assert prepared["scan"]["progress"]["status"] == "running"
+def test_completion_binds_diff_snapshot_digest(tmp_path, kind):
+    draft, diff = _diff_draft(tmp_path, kind)
+    manifest = draft.read("scan-manifest")
+    if kind == "range":
+        manifest["scan"]["target"]["kind"] = "git_worktree"
+        del manifest["scan"]["target"]["baseRevision"]
+        del manifest["scan"]["target"]["headRevision"]
+    elif kind == "commit":
+        manifest["scan"]["target"].update(baseRevision="wrong", revision="stale")
+        del manifest["scan"]["target"]["snapshotDigest"]
+    draft.write("scan-manifest", manifest)
+    assert draft.run("prepare-scan-completion")["progress"]["status"] == "running"
+    target = draft.manifest()["target"]
+    assert "revision" not in target
+    assert (target["kind"], target["baseRevision"], target["headRevision"]) == (
+        "git_diff",
+        diff["baseRevision"],
+        diff["headRevision"],
+    )
     if kind == "working_tree":
-        expected = diff_target["contentDigest"]
+        assert target["snapshotDigest"] == diff["contentDigest"]
     else:
-        digest = hashlib.sha256(
-            f"codex-security-diff/v1\0{kind}\0{diff_target['baseRevision']}\0"
-            f"{diff_target['headRevision']}".encode()
-        ).hexdigest()
-        expected = f"codex-security-snapshot/v1:sha256:{digest}"
-    sealed_manifest = json.loads(manifest_path.read_text())
-    assert sealed_manifest["scan"]["target"]["snapshotDigest"] == expected
-    assert sealed_manifest["scan"]["sealedAt"]
-    sealed_artifacts = _sealed_artifacts(scan_dir)
-    for _ in range(2):
-        completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-        assert completed["scan"]["progress"]["status"] == "complete"
-        assert _sealed_artifacts(scan_dir) == sealed_artifacts
-
-
-@pytest.mark.parametrize("kind", ["commit", "range"])
-def test_completion_preserves_legacy_sealed_diff_snapshot_digest(tmp_path: Path, kind: str) -> None:
-    state_dir, target, registered = _start_diff_scan_with_draft(tmp_path, kind)
-    scan_id, scan_dir = registered["scanId"], Path(registered["scanDir"])
-    _seal_draft(scan_dir, target)
-    sealed_artifacts = _sealed_artifacts(scan_dir)
-    for command in ("prepare-scan-completion", "complete-scan", "complete-scan"):
-        run_workbench(state_dir, command, "--scan-id", scan_id)
-        assert _sealed_artifacts(scan_dir) == sealed_artifacts
-
-
-@pytest.mark.parametrize("kind", ["commit", "range"])
-def test_stopped_recovery_preserves_legacy_diff_snapshot(tmp_path: Path, kind: str) -> None:
-    state_dir, target, registered = _start_diff_scan_with_draft(tmp_path, kind)
-    scan_id, scan_dir = registered["scanId"], Path(registered["scanDir"])
-    legacy_digest = f"codex-security-snapshot/v1:sha256:{'a' * 64}"
-    manifest_path = scan_dir / "scan-manifest.json"
-    manifest = json.loads(manifest_path.read_text())
-    manifest["scan"]["status"] = "failed"
-    manifest_path.write_text(json.dumps(manifest))
-    _seal_draft(scan_dir, target)
-    original_findings = json.loads((scan_dir / "findings.json").read_text())["findings"]
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE scans SET status = 'failed', completed_at = ?, failure_message = ? WHERE id = ?",
-            (manifest["scan"]["completedAt"], "Scan stopped.", scan_id),
+        # The external diff identity binds both commits and the selection kind.
+        identity = f"codex-security-diff/v1\0{kind}\0{diff['baseRevision']}\0{diff['headRevision']}"
+        assert (
+            target["snapshotDigest"]
+            == f"codex-security-snapshot/v1:sha256:{hashlib.sha256(identity.encode()).hexdigest()}"
         )
+    assert draft.manifest()["artifacts"]
+    sealed = draft.artifacts()
+    assert draft.run()["progress"]["status"] == "complete"
+    assert draft.artifacts() == sealed
 
-    recovered = run_workbench(state_dir, "recover-scan-results", "--scan-id", scan_id)
 
-    assert recovered["scan"]["progress"]["status"] == "failed"
-    manifest = json.loads(manifest_path.read_text())
-    assert manifest["scan"]["target"]["snapshotDigest"] == legacy_digest
-    assert manifest["scan"]["preservedSources"]
-    assert json.loads((scan_dir / "findings.json").read_text())["findings"] == original_findings
-    sealed_artifacts = _sealed_artifacts(scan_dir)
-    run_workbench(state_dir, "recover-scan-results", "--scan-id", scan_id)
-    assert _sealed_artifacts(scan_dir) == sealed_artifacts
+def test_completion_preserves_legacy_sealed_diff_snapshot_digest(tmp_path):
+    draft, _ = _diff_draft(tmp_path, "range")
+    _seal_draft(draft.directory, tmp_path / "target")
+    sealed = draft.artifacts()
+    for command in ("prepare-scan-completion", "complete-scan", "complete-scan"):
+        draft.run(command)
+        assert draft.artifacts() == sealed
 
+
+def test_stopped_recovery_preserves_legacy_diff_snapshot(tmp_path):
+    draft, _ = _diff_draft(tmp_path, "commit")
+    manifest = draft.read("scan-manifest")
+    manifest["scan"]["status"] = "failed"
+    draft.write("scan-manifest", manifest)
+    _seal_draft(draft.directory, tmp_path / "target")
+    findings = draft.findings()
+    with draft.db() as db:
+        db.execute(
+            "UPDATE scans SET status='failed', completed_at=?, failure_message='Stopped.' WHERE id=?",
+            (manifest["scan"]["completedAt"], draft.scan_id),
+        )
+    assert draft.run("recover-scan-results")["progress"]["status"] == "failed"
+    assert draft.manifest()["preservedSources"]
     late_review = {"id": "late-review", "reason": "Review remains pending.", "paths": ["README.md"]}
     write_checkpoint(
-        scan_dir / "checkpoints",
-        {"scanId": scan_id, "findings": [], "coverage": {"deferred": [late_review]}},
+        draft.directory / "checkpoints",
+        {"scanId": draft.scan_id, "findings": [], "coverage": {"deferred": [late_review]}},
     )
-    run_workbench(state_dir, "recover-scan-results", "--scan-id", scan_id)
+    draft.run("recover-scan-results")
+    assert (
+        draft.manifest()["target"]["snapshotDigest"]
+        == f"codex-security-snapshot/v1:sha256:{'a' * 64}"
+    )
+    assert draft.findings() == findings
+    assert late_review in draft.coverage()["deferred"]
+    sealed = draft.artifacts()
+    draft.run("recover-scan-results")
+    assert draft.artifacts() == sealed
 
-    manifest = json.loads(manifest_path.read_text())
-    assert manifest["scan"]["target"]["snapshotDigest"] == legacy_digest
-    assert json.loads((scan_dir / "findings.json").read_text())["findings"] == original_findings
-    assert late_review in json.loads((scan_dir / "coverage.json").read_text())["deferred"]
-    sealed_artifacts = _sealed_artifacts(scan_dir)
-    run_workbench(state_dir, "recover-scan-results", "--scan-id", scan_id)
-    assert _sealed_artifacts(scan_dir) == sealed_artifacts
 
-
-def test_cli_registration_returns_authoritative_target_contract(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-
-    for name, dirty in (("clean", False), ("dirty", True)):
-        target = tmp_path / name
-        revision = initialize_git_repository(target)
-        if dirty:
-            (target / "README.md").write_text("changed after commit\n")
-
-        scan_dir = tmp_path / f"{name}-scan"
-        registered = register_cli_scan(state_dir, target, scan_dir)
-
-        target_contract = registered["contract"]["target"]
-        assert target_contract["allowedKinds"] == ["git_worktree" if dirty else "git_revision"]
-        assert target_contract["targetId"] == registered["targetId"]
-        assert target_contract["displayName"] == name
-        assert registered["targetRevision"] == revision
-        if dirty:
-            with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-                (snapshot_digest,) = connection.execute(
-                    "SELECT target_snapshot_digest FROM scans WHERE id = ?",
-                    (registered["scanId"],),
-                ).fetchone()
-            assert target_contract["requiredSnapshotDigest"] == snapshot_digest
+@pytest.mark.parametrize(
+    ("kind", "authored", "scoped"),
+    [
+        ("directory_snapshot", None, True),
+        ("git_revision", {}, True),
+        ("git_revision", {"kind": "git_worktree"}, False),
+        ("git_worktree", {"kind": "git_revision"}, False),
+    ],
+)
+def test_completion_uses_the_registered_target_and_scope(tmp_path, kind, authored, scoped):
+    state, repo, directory = tmp_path / "state", tmp_path / "repo", tmp_path / "scan"
+    revision = None
+    if kind == "directory_snapshot":
+        repo.mkdir()
+    else:
+        revision = initialize_git_repository(repo)
+        if kind == "git_worktree":
+            (repo / "README.md").write_text("dirty")
         else:
-            assert "requiredSnapshotDigest" not in target_contract
-
-
-@pytest.mark.parametrize("target_kind", ["directory_snapshot", "git_revision", "git_worktree"])
-@pytest.mark.parametrize("omit_target", [True, False])
-def test_cli_scan_completes_when_draft_omits_registered_target(
-    tmp_path: Path, target_kind: str, omit_target: bool
-) -> None:
-    state_dir = tmp_path / "state"
-    repository = tmp_path / "repository"
-    if target_kind == "directory_snapshot":
-        repository.mkdir()
-    else:
-        initialize_git_repository(repository)
-        if target_kind == "git_worktree":
-            (repository / "README.md").write_text("Changed source\n")
-    scan_dir = tmp_path / "scan"
-    registered = register_cli_scan(state_dir, repository, scan_dir)
-    scan_id = registered["scanId"]
-    registered_target = registered["contract"]["target"]
-    write_completed_contract(scan_dir, scan_id, repository)
-    manifest_path = scan_dir / "scan-manifest.json"
-    draft = json.loads(manifest_path.read_text())
-    del draft["scan"]["target"]
-    if not omit_target:
-        draft["scan"]["target"] = {}
-    manifest_path.write_text(json.dumps(draft))
-    (scan_dir / "report.md").unlink()
-
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-
-    assert completed["scan"]["progress"]["status"] == "complete"
-    assert completed["scan"]["findingCount"] == 1
-    assert completed["scan"]["reportAvailable"] is True
-    manifest = json.loads(manifest_path.read_text())
-    target = manifest["scan"]["target"]
-    assert target["kind"] == target_kind
-    assert target["targetId"] == registered_target["targetId"]
-    assert target["displayName"] == registered_target["displayName"]
-    if target_kind == "git_revision":
-        assert "snapshotDigest" not in target
-    else:
-        assert target["snapshotDigest"] == registered_target["requiredSnapshotDigest"]
-    if target_kind != "directory_snapshot":
-        assert target["revision"] == registered["targetRevision"]
-    assert manifest["scan"]["sealedAt"]
-    assert (scan_dir / "report.md").is_file()
-
-
-@pytest.mark.parametrize("omit_scope", [True, False])
-def test_cli_scan_completes_when_draft_omits_registered_scope(
-    tmp_path: Path, omit_scope: bool
-) -> None:
-    state_dir = tmp_path / "state"
-    repository = tmp_path / "repository"
-    repository.mkdir()
-    for path in ("src", "tests"):
-        (repository / path).mkdir()
-    scan_dir = tmp_path / "scan"
+            git_in(repo, "checkout", "--detach", revision)
+    for name in ("src", "tests"):
+        (repo / name).mkdir()
+    paths = ["src", "tests"] if scoped else ["."]
     registered = register_cli_scan(
-        state_dir,
-        repository,
-        scan_dir,
-        scan_target={"kind": "paths", "paths": ["src", "tests"]},
+        state, repo, directory, scan_target={"kind": "paths", "paths": paths} if scoped else None
     )
-    scan_id = registered["scanId"]
-    write_completed_contract(scan_dir, scan_id, repository)
-    manifest_path = scan_dir / "scan-manifest.json"
-    draft = json.loads(manifest_path.read_text())
-    del draft["scan"]["scope"]
-    if not omit_scope:
-        draft["scan"]["scope"] = {}
-    manifest_path.write_text(json.dumps(draft))
-    (scan_dir / "report.md").unlink()
+    contract = registered["contract"]["target"]
+    assert contract["allowedKinds"] == [kind]
+    assert contract["targetId"] == registered["targetId"]
+    assert contract["displayName"] == repo.name
+    expected = {"kind": kind, "targetId": registered["targetId"], "displayName": repo.name}
+    if revision:
+        assert registered["targetRevision"] == revision
+        expected["revision"] = revision
+    if kind == "git_revision":
+        assert "requiredSnapshotDigest" not in contract
+    else:
+        expected["snapshotDigest"] = contract["requiredSnapshotDigest"]
 
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-
-    assert completed["scan"]["progress"]["status"] == "complete"
-    assert completed["scan"]["findingCount"] == 1
-    assert completed["scan"]["reportAvailable"] is True
-    manifest = json.loads(manifest_path.read_text())
-    coverage = json.loads((scan_dir / "coverage.json").read_text())
-    expected_scope = {"includePaths": ["src", "tests"], "excludePaths": []}
-    assert manifest["scan"]["scope"] == expected_scope
-    assert coverage["includePaths"] == expected_scope["includePaths"]
-    assert coverage["excludePaths"] == expected_scope["excludePaths"]
-    assert coverage["mode"] == "scoped_path"
-    assert manifest["scan"]["sealedAt"]
-    assert (scan_dir / "report.md").is_file()
-
-
-def test_prepared_completion_does_not_publish_scan_before_acceptance(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    scan_dir = tmp_path / "scan"
-    registered = register_cli_scan(state_dir, target, scan_dir)
-    scan_id = str(registered["scanId"])
-    write_completed_contract(scan_dir, scan_id, target)
-
-    prepared = run_workbench(
-        state_dir,
-        "prepare-scan-completion",
-        "--scan-id",
-        scan_id,
+    draft = Draft(state, registered["scanId"], directory)
+    documents = write_completed_contract(
+        directory,
+        draft.scan_id,
+        repo,
+        write_report=False,
+        coverage_mode="repository" if scoped else "scoped_path",
     )
+    manifest = documents["manifest"]
+    if authored is None:
+        del manifest["scan"]["target"]
+        del manifest["scan"]["scope"]
+    elif not authored:
+        manifest["scan"].update(target={}, scope={})
+    else:
+        manifest["scan"]["target"].update(authored, revision=revision)
+    draft.write("scan-manifest", manifest)
+    result = draft.run()
+    assert result["progress"]["status"] == "complete"
+    assert result["findingCount"] == 1
+    assert result["reportAvailable"]
+    assert (directory / "report.md").is_file()
+    assert draft.manifest()["target"] == expected
+    assert draft.manifest()["scope"] == {"includePaths": paths, "excludePaths": []}
+    coverage = draft.coverage()
+    assert coverage["mode"] == ("scoped_path" if scoped else "repository")
+    assert (coverage["includePaths"], coverage["excludePaths"]) == (paths, [])
 
-    assert prepared["scan"]["progress"]["status"] == "running"
-    manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-    assert manifest["scan"]["sealedAt"]
-    assert (scan_dir / "report.md").is_file()
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute(
-            "SELECT status, seal_manifest_digest FROM scans WHERE id = ?", (scan_id,)
-        ).fetchone() == ("running", None)
 
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-
-    assert completed["scan"]["progress"]["status"] == "complete"
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute(
-            "SELECT status, completed_at FROM scans WHERE id = ?", (scan_id,)
-        ).fetchone() == ("complete", manifest["scan"]["completedAt"])
-
-
-def test_incompatible_sealed_deep_scan_remains_recoverable(tmp_path: Path) -> None:
-    state_dir, scan_id, scan_dir = _start_deep_scan_with_draft_findings(tmp_path)
-    run_workbench(state_dir, "prepare-scan-completion", "--scan-id", scan_id)
-    manifest_path = scan_dir / "scan-manifest.json"
-    manifest = json.loads(manifest_path.read_text())
-    manifest["schemaVersion"] = "999.0"
-    manifest_path.write_text(json.dumps(manifest))
-    artifacts = {
-        name: (scan_dir / name).read_bytes()
-        for name in ("scan-manifest.json", "findings.json", "coverage.json", "report.md")
-    }
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        before = connection.execute("SELECT * FROM scans WHERE id = ?", (scan_id,)).fetchone()
-
-    rejected = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id, check=False)
-
-    assert rejected["returncode"] != 0
-    assert "schemaVersion" in str(rejected["stderr"])
-    assert {name: (scan_dir / name).read_bytes() for name in artifacts} == artifacts
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert (
-            connection.execute("SELECT * FROM scans WHERE id = ?", (scan_id,)).fetchone() == before
+def test_prepared_completion_does_not_publish_scan_before_acceptance(draft):
+    assert draft.run("prepare-scan-completion")["progress"]["status"] == "running"
+    manifest = draft.manifest()
+    assert manifest["artifacts"]
+    with draft.db() as db:
+        assert db.execute("SELECT status, seal_manifest_digest FROM scans").fetchone() == (
+            "running",
+            None,
+        )
+    assert draft.run()["progress"]["status"] == "complete"
+    with draft.db() as db:
+        assert db.execute("SELECT status, completed_at FROM scans").fetchone() == (
+            "complete",
+            manifest["completedAt"],
         )
 
 
-def test_rejected_prepared_completion_can_be_marked_failed(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    scan_dir = tmp_path / "scan"
-    registered = register_cli_scan(state_dir, target, scan_dir)
-    scan_id = str(registered["scanId"])
-    write_completed_contract(scan_dir, scan_id, target)
-    run_workbench(
-        state_dir,
-        "prepare-scan-completion",
-        "--scan-id",
-        scan_id,
-    )
-    (scan_dir / "findings.json").write_text("corrupted\n")
-
-    failed = run_workbench(
-        state_dir,
-        "fail-scan",
-        "--scan-id",
-        scan_id,
-        "--message",
-        "Sealed scan could not be accepted.",
-    )
-
-    assert failed["scan"]["progress"]["status"] == "failed"
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute(
-            "SELECT status FROM scans WHERE id = ?", (scan_id,)
-        ).fetchone() == ("failed",)
-
-
-def test_cli_completion_accepts_sealed_clean_git_revision_without_snapshot_digest(
-    tmp_path: Path,
-) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    revision = initialize_git_repository(target)
-    scan_dir = tmp_path / "scan"
-    registered = register_cli_scan(state_dir, target, scan_dir)
-    scan_id = str(registered["scanId"])
-    write_completed_contract(
-        scan_dir,
-        scan_id,
-        target,
+@pytest.mark.parametrize(
+    "timestamp", ["2026-10-08T03:00:00.123456+02:00", "2026-10-08T01:00:00.123Z"]
+)
+def test_sealed_revision_indexes_findings_with_literal_timestamp(tmp_path, timestamp):
+    state, repo, directory = tmp_path / "state", tmp_path / "repo", tmp_path / "scan"
+    revision = initialize_git_repository(repo)
+    registered = register_cli_scan(state, repo, directory)
+    draft = Draft(state, registered["scanId"], directory)
+    docs = write_completed_contract(
+        directory,
+        draft.scan_id,
+        repo,
         relative_path="README.md",
         target_kind="git_revision",
         target_revision=revision,
     )
-    manifest_path = scan_dir / "scan-manifest.json"
-    manifest = json.loads(manifest_path.read_text())
-    manifest["scan"]["target"].pop("snapshotDigest")
-    manifest_path.write_text(json.dumps(manifest))
-    _seal_draft(scan_dir, target)
-
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-
-    assert completed["scan"]["progress"]["status"] == "complete"
-    sealed_manifest = json.loads(manifest_path.read_text())
-    assert sealed_manifest["scan"]["target"]["kind"] == "git_revision"
-    assert sealed_manifest["scan"]["target"]["revision"] == revision
-    assert "snapshotDigest" not in sealed_manifest["scan"]["target"]
-
-
-def test_completion_populates_coverage_mode_from_selected_scan_mode(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    cases = [
-        ("standard", ".", "repository", "scoped_path"),
-        ("standard", "src", "scoped_path", "repository"),
-        ("deep", ".", "deep_repository", "repository"),
-    ]
-    for index, (mode, scope, expected, wrong) in enumerate(cases):
-        target = tmp_path / f"target-{index}"
-        (target / "src").mkdir(parents=True)
-        workspace_id = str(uuid.uuid4())
-        run_workbench(
-            state_dir,
-            "create-workspace",
-            "--workspace-id",
-            workspace_id,
-            "--thread-id",
-            "thread-completion-binding",
-            "--target-path",
-            str(target),
-        )
-        run_workbench(
-            state_dir,
-            "save-workspace",
-            "--workspace-id",
-            workspace_id,
-            "--target-path",
-            str(target),
-            "--scope",
-            scope,
-            "--mode",
-            mode,
-        )
-        scan_id, scan_dir = start_workspace_scan(state_dir, workspace_id, tmp_path / "scans")
-        if mode == "deep":
-            run_workbench(
-                state_dir,
-                "begin-deep-scan",
-                "--scan-id",
-                scan_id,
-                "--thread-id",
-                "thread-completion-binding",
-                environment={"CODEX_HOME": str(codex_home)},
-            )
-            coordinator_manifest = scan_dir / "coordinator-manifest.json"
-            coordinator_manifest.write_text("{}\n")
-            with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-                connection.execute(
-                    """
-                    UPDATE deep_scan_runs
-                    SET status = 'succeeded', phase = 'terminal',
-                        terminal_reason = 'capped', manifest_path = ?,
-                        completed_at = updated_at
-                    WHERE scan_id = ?
-                    """,
-                    (str(coordinator_manifest), scan_id),
-                )
-        write_completed_contract(
-            scan_dir,
-            scan_id,
-            target,
-            include_paths=[scope],
-            coverage_mode=wrong,
-        )
-        completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-        assert completed["scan"]["progress"]["status"] == "complete"
-        coverage = json.loads((scan_dir / "coverage.json").read_text())
-        assert coverage["mode"] == expected
+    manifest = docs["manifest"]
+    manifest["scan"]["completedAt"] = timestamp
+    del manifest["scan"]["target"]["snapshotDigest"]
+    draft.write("scan-manifest", manifest)
+    _seal_draft(directory, repo)
+    sealed = draft.artifacts()
+    assert draft.run()["progress"]["status"] == "complete"
+    assert draft.artifacts() == sealed
+    with draft.db() as db:
+        assert db.execute("SELECT created_at,updated_at FROM findings").fetchall() == [
+            (timestamp, timestamp)
+        ]
 
 
-@pytest.mark.parametrize("omit_metadata", [True, False])
-def test_completion_populates_workbench_owned_unsealed_envelope(
-    tmp_path: Path, omit_metadata: bool
-) -> None:
-    state_dir, target, scan_id, scan_dir = empty_target_scan(tmp_path)
-    write_completed_contract(scan_dir, scan_id, target)
-    manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-    findings = json.loads((scan_dir / "findings.json").read_text())
-    coverage = json.loads((scan_dir / "coverage.json").read_text())
-    manifest["documentType"] = "wrong.manifest"
-    manifest["schemaVersion"] = "wrong"
-    manifest["scan"]["id"] = "wrong-scan"
-    manifest["scan"]["status"] = "running"
-    manifest["scan"]["producer"] = {"name": "wrong-producer", "version": "wrong-version"}
-    manifest["scan"]["startedAt"] = "wrong"
-    manifest["scan"]["completedAt"] = "wrong"
-    manifest["scan"]["coverageRef"] = "wrong-coverage.json"
-    manifest["scan"]["findingsRef"] = "wrong-findings.json"
-    manifest["scan"]["target"]["targetId"] = "wrong-target"
-    manifest["scan"]["target"]["displayName"] = "wrong-name"
-    manifest["scan"]["target"]["snapshotDigest"] = (
-        "codex-security-snapshot/v1:sha256:"
-        "1111111111111111111111111111111111111111111111111111111111111111"
-    )
-    manifest["scan"]["target"]["baseRevision"] = "stale-base"
-    manifest["scan"]["target"]["headRevision"] = "stale-head"
-    manifest["scan"]["scope"]["includePaths"] = ["wrong/"]
-    manifest["scan"]["scope"]["excludePaths"] = ["wrong/"]
-    findings["documentType"] = "wrong.findings"
-    findings["schemaVersion"] = "wrong"
-    findings["scanId"] = "wrong-scan"
-    findings["findings"][0]["findingId"] = "csf_wrong"
-    findings["findings"][0]["occurrenceId"] = "occ_wrong"
-    findings["findings"][0]["fingerprints"] = {
-        "algorithm": "codex-security/v0",
-        "primary": "codex-security/v0:sha256:wrong",
-    }
-    coverage["documentType"] = "wrong.coverage"
-    coverage["schemaVersion"] = "wrong"
-    coverage["scanId"] = "wrong-scan"
-    coverage["mode"] = "scoped_path"
-    coverage["includePaths"] = ["wrong/"]
-    coverage["excludePaths"] = ["wrong/"]
-    if omit_metadata:
-        for document in (manifest, findings, coverage):
-            for field in ("documentType", "schemaVersion", "scanId"):
+def test_incompatible_sealed_deep_scan_remains_recoverable(deep_draft):
+    deep_draft.run("prepare-scan-completion")
+    path = deep_draft.directory / "scan-manifest.json"
+    original = path.read_bytes()
+    deep_draft.write("scan-manifest", {**json.loads(original), "schemaVersion": "999.0"})
+    deep_draft.reject_without_writes("schemaVersion")
+    path.write_bytes(original)
+    assert deep_draft.run()["progress"]["status"] == "complete"
+
+
+def test_rejected_prepared_completion_can_be_marked_failed(draft):
+    draft.run("prepare-scan-completion")
+    (draft.directory / "findings.json").write_text("corrupted\n")
+    draft.reject("findings.json")
+    draft.stop()
+    assert draft.run("get-scan")["progress"]["status"] == "failed"
+
+
+@pytest.mark.parametrize("missing", [False, True], ids=["stale", "omitted"])
+def test_completion_populates_workbench_owned_unsealed_envelope(draft, tmp_path, missing):
+    manifest = draft.read("scan-manifest")
+    summary = manifest["scan"]
+    findings = draft.read("findings")
+    coverage = draft.coverage()
+
+    def corrupt(document, *fields):
+        for field in fields:
+            if missing:
                 document.pop(field, None)
-        for field in (
-            "id",
-            "producer",
-            "status",
-            "startedAt",
-            "completedAt",
-            "target",
-            "scope",
-            "coverageRef",
-            "findingsRef",
-        ):
-            del manifest["scan"][field]
-        for field in ("findingId", "occurrenceId", "fingerprints"):
-            del findings["findings"][0][field]
-        for field in ("mode", "includePaths", "excludePaths"):
-            del coverage[field]
-    (scan_dir / "scan-manifest.json").write_text(json.dumps(manifest))
-    (scan_dir / "findings.json").write_text(json.dumps(findings))
-    (scan_dir / "coverage.json").write_text(json.dumps(coverage))
+            else:
+                document[field] = "stale"
 
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-
-    assert completed["scan"]["progress"]["status"] == "complete"
-    sealed_manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-    sealed_findings = json.loads((scan_dir / "findings.json").read_text())
-    sealed_coverage = json.loads((scan_dir / "coverage.json").read_text())
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        stored_started_at, stored_completed_at = connection.execute(
-            "SELECT started_at, completed_at FROM scans WHERE id = ?", (scan_id,)
-        ).fetchone()
-    assert sealed_manifest["documentType"] == "codex-security.scan-manifest"
-    assert sealed_manifest["schemaVersion"] == "1.0"
-    assert sealed_manifest["scan"]["id"] == scan_id
-    assert sealed_manifest["scan"]["status"] == "completed"
-    assert sealed_manifest["scan"]["producer"] == {
+    for document in (manifest, findings, coverage):
+        corrupt(document, "documentType", "schemaVersion")
+    corrupt(
+        summary,
+        "id",
+        "producer",
+        "status",
+        "startedAt",
+        "completedAt",
+        "coverageRef",
+        "findingsRef",
+    )
+    corrupt(
+        summary["target"],
+        "targetId",
+        "displayName",
+        "snapshotDigest",
+        "baseRevision",
+        "headRevision",
+    )
+    corrupt(summary["scope"], "includePaths", "excludePaths")
+    corrupt(findings, "scanId")
+    corrupt(findings["findings"][0], "findingId", "occurrenceId", "fingerprints")
+    corrupt(coverage, "scanId", "mode", "includePaths", "excludePaths")
+    draft.write("scan-manifest", manifest)
+    draft.write("findings", findings)
+    draft.write("coverage", coverage)
+    draft.run()
+    summary, findings, coverage = draft.manifest(), draft.read("findings"), draft.coverage()
+    for name, document in [
+        ("scan-manifest", draft.read("scan-manifest")),
+        ("findings", findings),
+        ("coverage", coverage),
+    ]:
+        assert document["documentType"] == f"codex-security.{name}"
+        assert document["schemaVersion"] == "1.0"
+    assert summary["id"] == findings["scanId"] == coverage["scanId"] == draft.scan_id
+    assert summary["producer"] == {
         "name": "codex-security-plugin",
         "version": source_plugin_version(),
     }
-    assert sealed_manifest["scan"]["startedAt"] == stored_started_at
-    assert sealed_manifest["scan"]["completedAt"] == stored_completed_at
-    assert sealed_manifest["scan"]["sealedAt"] == stored_completed_at
-    assert sealed_manifest["scan"]["coverageRef"] == "coverage.json"
-    assert sealed_manifest["scan"]["findingsRef"] == "findings.json"
-    assert sealed_manifest["scan"]["target"]["targetId"] == stable_target_id(target)
-    assert sealed_manifest["scan"]["target"]["displayName"] == target.name
-    assert "baseRevision" not in sealed_manifest["scan"]["target"]
-    assert "headRevision" not in sealed_manifest["scan"]["target"]
-    assert sealed_manifest["scan"]["scope"] == {"includePaths": ["."], "excludePaths": []}
-    assert sealed_findings["documentType"] == "codex-security.findings"
-    assert sealed_findings["schemaVersion"] == "1.0"
-    assert sealed_findings["scanId"] == scan_id
-    assert sealed_findings["findings"][0]["findingId"].startswith("csf_")
-    assert sealed_findings["findings"][0]["occurrenceId"].startswith("occ_")
-    assert sealed_findings["findings"][0]["fingerprints"]["algorithm"] == "codex-security/v1"
-    assert sealed_coverage["documentType"] == "codex-security.coverage"
-    assert sealed_coverage["schemaVersion"] == "1.0"
-    assert sealed_coverage["scanId"] == scan_id
-    assert sealed_coverage["mode"] == "repository"
-    assert sealed_coverage["includePaths"] == ["."]
-    assert sealed_coverage["excludePaths"] == []
+    with draft.db() as db:
+        started, completed = db.execute("SELECT started_at,completed_at FROM scans").fetchone()
+    assert summary["startedAt"] == started
+    assert summary["completedAt"] == completed
+    assert summary["status"] == "completed"
+    assert summary["findingsRef"] == "findings.json"
+    assert "coverageRef" not in summary
+    assert not (draft.directory / "coverage.json").exists()
+    assert not {"baseRevision", "headRevision"}.intersection(summary["target"])
+    (finding,) = findings["findings"]
+    assert finding["findingId"].startswith("csf_")
+    assert finding["occurrenceId"].startswith("occ_")
+    assert finding["fingerprints"]["algorithm"] == "codex-security/v1"
 
 
-def test_completion_keeps_invalid_prewrite_drafts_resumable(
-    tmp_path: Path,
-) -> None:
-    state_dir, scan_id, scan_dir = _start_scan_with_draft_findings(tmp_path)
-    manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-    target_kind = manifest["scan"]["target"]["kind"]
-    manifest["scan"]["target"]["kind"] = "git_worktree"
-    (scan_dir / "scan-manifest.json").write_text(json.dumps(manifest))
-
-    failed = run_workbench(
-        state_dir,
-        "complete-scan",
-        "--scan-id",
-        scan_id,
-        check=False,
-    )
-
-    assert failed["returncode"] != 0
-    assert "target.kind" in str(failed["stderr"])
-    pending = run_workbench(state_dir, "get-scan", "--scan-id", scan_id)["scan"]
-    assert pending["progress"]["status"] == "running"
-    manifest["scan"]["target"]["kind"] = target_kind
-    (scan_dir / "scan-manifest.json").write_text(json.dumps(manifest))
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)["scan"]
-    assert completed["progress"]["status"] == "complete"
-    assert completed["findingCount"] == 1
-
-
-@pytest.mark.parametrize("invalid_inventory", [None, "", "invalid_strategy", 42])
-def test_completion_keeps_recoverable_prewrite_failures_resumable(
-    tmp_path: Path,
-    invalid_inventory: str | int | None,
-) -> None:
-    state_dir, scan_id, scan_dir = _start_scan_with_draft_findings(tmp_path)
-    coverage_path = scan_dir / "coverage.json"
-    coverage = json.loads(coverage_path.read_text())
-    inventory_strategy = coverage["inventoryStrategy"]
-    if invalid_inventory is None:
-        coverage.pop("inventoryStrategy")
+@pytest.mark.parametrize("strategy", [None, "unknown", 42])
+def test_bad_inventory_can_be_corrected_before_sealing(draft, strategy):
+    coverage = draft.coverage()
+    if strategy is None:
+        del coverage["inventoryStrategy"]
     else:
-        coverage["inventoryStrategy"] = invalid_inventory
-    coverage_path.write_text(json.dumps(coverage))
-
-    failed = run_workbench(
-        state_dir,
-        "complete-scan",
-        "--scan-id",
-        scan_id,
-        check=False,
-    )
-
-    assert failed["returncode"] != 0
-    assert "inventoryStrategy" in str(failed["stderr"])
-    assert not (scan_dir / "checkpoint-head.json").exists()
-    pending = run_workbench(state_dir, "get-scan", "--scan-id", scan_id)["scan"]
-    assert pending["progress"]["status"] == "running"
-    coverage["inventoryStrategy"] = inventory_strategy
-    coverage_path.write_text(json.dumps(coverage))
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)["scan"]
-    assert completed["progress"]["status"] == "complete"
-    assert completed["findingCount"] == 1
+        coverage["inventoryStrategy"] = strategy
+    draft.write("coverage", coverage)
+    draft.reject_without_writes("inventoryStrategy")
+    assert not (draft.directory / "checkpoint-head.json").exists()
+    coverage["inventoryStrategy"] = "repository"
+    draft.write("coverage", coverage)
+    assert draft.run()["findingCount"] == 1
 
 
-def test_completion_keeps_empty_coverage_defaults(tmp_path: Path) -> None:
-    state_dir, scan_id, scan_dir = _start_scan_with_draft_findings(tmp_path)
-    coverage_path = scan_dir / "coverage.json"
-    coverage_path.write_text("{}")
-
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)["scan"]
-
-    assert completed["progress"]["status"] == "complete"
-    assert completed["findingCount"] == 1
-    coverage = json.loads(coverage_path.read_text())
-    assert coverage["inventoryStrategy"] == "repository"
-    assert coverage["completeness"] == "partial"
+def test_empty_coverage_uses_repository_inventory(draft):
+    draft.write("coverage", {})
+    assert draft.run()["findingCount"] == 1
+    assert draft.coverage()["inventoryStrategy"] == "repository"
 
 
-@pytest.mark.parametrize("command", ["complete-scan", "prepare-scan-completion"])
-@pytest.mark.parametrize("defect", ["target", "unicode"])
-@pytest.mark.parametrize("existing_head", [False, True])
+def test_rejected_completion_preserves_independent_checkpoint(publication_scan, monkeypatch):
+    scan = publication_scan(mode="standard")
+    deferred = [{"id": "another-review", "reason": "Independent work."}]
+
+    def reject(*args, **kwargs):
+        scan.checkpoint(scan.scan_dir, deferred=deferred)
+        raise OSError("Preparation failed")
+
+    completion = scan.api["complete_scan_locked"]
+    monkeypatch.setitem(completion.__globals__, "_prepare_scan_finalization", reject)
+    with pytest.raises(OSError, match="Preparation failed"):
+        scan.complete()
+
+    [checkpoint] = (scan.scan_dir / "checkpoints").glob("*.json")
+    assert json.loads(checkpoint.read_text())["coverage"]["deferred"] == deferred
+
+
+@pytest.mark.parametrize(
+    ("command", "defect", "existing_head"),
+    [
+        ("complete-scan", "target", False),
+        ("prepare-scan-completion", "unicode", False),
+        ("prepare-scan-completion", "target", True),
+        ("complete-scan", "unicode", True),
+    ],
+)
 def test_rejected_completion_restores_parent_head_before_corrected_retry(
-    tmp_path: Path, workbench_api, command: str, defect: str, existing_head: bool
+    draft, workbench_api, command: str, defect: str, existing_head: bool
 ) -> None:
-    state_dir, scan_id, scan_dir = _start_scan_with_draft_findings(tmp_path)
+    state_dir, scan_id, scan_dir = draft.state, draft.scan_id, draft.directory
     saved_results = workbench_api["saved_results"]
     manifest_path = scan_dir / "scan-manifest.json"
     findings_path = scan_dir / "findings.json"
     coverage_path = scan_dir / "coverage.json"
     manifest = json.loads(manifest_path.read_text())
     findings = json.loads(findings_path.read_text())
-    coverage = json.loads(coverage_path.read_text())
-    coverage["completeness"] = "partial"
+    coverage = read_review_state(state_dir, scan_dir)
+
     coverage["deferred"] = [{"id": "review", "reason": "Review remains."}]
-    independent = write_checkpoint(
+    write_checkpoint(
         scan_dir / "checkpoints",
         {
             "scanId": scan_id,
             "complete": False,
             "findings": [],
             "coverage": {
-                "completeness": "partial",
                 "deferred": [{"id": "other-review", "reason": "Independent earlier review."}],
             },
         },
+        mtime_ns=50,
     )
-    os.utime(independent, ns=(50, 50))
     head_path = scan_dir / "checkpoint-head.json"
     if existing_head:
         checkpoint = write_checkpoint(
             scan_dir / "checkpoints",
             saved_results._parent_scan_draft(scan_id, manifest["scan"], findings, coverage),
+            mtime_ns=100,
         )
-        os.utime(checkpoint, ns=(100, 100))
         head_path.write_text(json.dumps({"checkpoint": checkpoint.name}, indent=3))
         os.utime(head_path, ns=(100, 100))
         saved_results._capture_saved_source(scan_dir, "checkpoint-head.json", scan_id)
 
-    def head_state():
-        head = (
-            (head_path.read_bytes(), head_path.stat().st_mtime_ns) if head_path.exists() else None
-        )
-        snapshots = {
-            path.name: (path.read_bytes(), path.stat().st_mtime_ns)
-            for path in (scan_dir / "checkpoint-heads").glob("*.json")
-        }
-        return head, snapshots
-
-    previous_head = head_state()
-    previous_checkpoints = {
-        path.name: (path.read_bytes(), path.stat().st_mtime_ns)
-        for path in (scan_dir / "checkpoints").glob("*.json")
-    }
-    target_kind = manifest["scan"]["target"]["kind"]
     if defect == "target":
-        manifest["scan"]["target"]["kind"] = "unsupported_target"
+        # The workbench binding never owns the remote, so this stays a draft error.
+        manifest["scan"]["target"]["remote"] = "not-a-url"
     else:
         coverage["deferred"][0]["reason"] = "Invalid review: \ud800"
     manifest_path.write_text(json.dumps(manifest))
     coverage_path.write_text(json.dumps(coverage))
     for path in (manifest_path, findings_path, coverage_path):
         os.utime(path, ns=(200, 200))
-    original_documents = {
-        path: path.read_bytes() for path in (manifest_path, findings_path, coverage_path)
-    }
 
-    failed = run_workbench(state_dir, command, "--scan-id", scan_id, check=False)
+    def saved_files():
+        return {
+            path: (path.read_bytes(), path.stat().st_mtime_ns) for path in scan_dir.rglob("*.json")
+        }
 
-    assert failed["returncode"] != 0
-    assert ("target.kind" if defect == "target" else "coverage") in failed["stderr"]
-    assert head_state() == previous_head
-    assert {
-        path.name: (path.read_bytes(), path.stat().st_mtime_ns)
-        for path in (scan_dir / "checkpoints").glob("*.json")
-    } == previous_checkpoints
-    assert all(path.read_bytes() == contents for path, contents in original_documents.items())
+    original = saved_files()
+    draft.reject("target.remote" if defect == "target" else "coverage", command)
+    assert draft.run("get-scan")["progress"]["status"] == "running"
+    assert saved_files() == original
     # Correct the rejected documents without rewriting unchanged findings.
     if defect == "target":
-        manifest["scan"]["target"]["kind"] = target_kind
+        del manifest["scan"]["target"]["remote"]
         manifest_path.write_text(json.dumps(manifest))
         os.utime(manifest_path, ns=(300, 300))
     coverage["deferred"] = []
     coverage["resolvedDeferred"] = [{"id": "review", "reason": "Review completed."}]
-    coverage["completeness"] = "complete"
+
     coverage_path.write_text(json.dumps(coverage))
     os.utime(coverage_path, ns=(300, 300))
     assert findings_path.stat().st_mtime_ns == 200
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)["scan"]
+    completed = scan_command(state_dir, "complete-scan", scan_id)["scan"]
 
     assert completed["progress"]["status"] == "complete"
     assert completed["findingCount"] == 1
-    final_coverage = json.loads(coverage_path.read_text())
+    final_coverage = read_review_state(state_dir, scan_dir)
     assert final_coverage["deferred"] == []
     assert final_coverage["resolvedDeferred"] == coverage["resolvedDeferred"]
 
 
-def test_deep_completion_derives_inventory_without_downgrading_coverage(
-    tmp_path: Path,
-) -> None:
-    for index, inventory in enumerate((None, "", "invalid_strategy")):
-        case_dir = tmp_path / f"case-{index}"
-        case_dir.mkdir()
-        state_dir, scan_id, scan_dir = _start_deep_scan_with_draft_findings(case_dir)
-        coverage_path = scan_dir / "coverage.json"
-        coverage = json.loads(coverage_path.read_text())
-        if inventory is None:
-            coverage.pop("inventoryStrategy")
-        else:
-            coverage["inventoryStrategy"] = inventory
-        coverage_path.write_text(json.dumps(coverage))
-
-        completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-
-        assert completed["scan"]["progress"]["status"] == "complete"
-        assert completed["scan"]["findingCount"] == 1
-        assert completed["scan"]["warnings"] == []
-        sealed_coverage = json.loads(coverage_path.read_text())
-        assert sealed_coverage["mode"] == "deep_repository"
-        assert sealed_coverage["inventoryStrategy"] == "repository"
-        assert sealed_coverage["completeness"] == "complete"
-        assert len(json.loads((scan_dir / "findings.json").read_text())["findings"]) == 1
-        assert (scan_dir / "report.md").is_file()
-
-
-def test_deep_completion_rejects_invalid_target_even_with_recoverable_inventory(
-    tmp_path: Path,
-) -> None:
-    state_dir, scan_id, scan_dir = _start_deep_scan_with_draft_findings(tmp_path)
-    manifest_path = scan_dir / "scan-manifest.json"
-    manifest = json.loads(manifest_path.read_text())
-    manifest["scan"]["target"]["kind"] = "git_worktree"
-    manifest_path.write_text(json.dumps(manifest))
-    coverage_path = scan_dir / "coverage.json"
-    coverage = json.loads(coverage_path.read_text())
-    coverage["inventoryStrategy"] = ""
-    coverage_path.write_text(json.dumps(coverage))
-
-    failed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id, check=False)
-
-    assert failed["returncode"] != 0
-    assert "target.kind" in str(failed["stderr"])
-    recorded = run_workbench(state_dir, "get-scan", "--scan-id", scan_id)["scan"]
-    assert recorded["progress"]["status"] == "failed"
-    assert recorded["resultsRecoveryNeeded"] is True
-    assert json.loads(coverage_path.read_text())["inventoryStrategy"] == ""
-
-    recovered = run_workbench(state_dir, "recover-scan-results", "--scan-id", scan_id)["scan"]
-
-    assert recovered["resultsRecoveryNeeded"] is False
-    preserved_coverage = json.loads(coverage_path.read_text())
-    assert preserved_coverage["inventoryStrategy"] == "repository"
-    assert preserved_coverage["completeness"] == "partial"
-    assert len(json.loads((scan_dir / "findings.json").read_text())["findings"]) == 1
-
-
-def test_deep_completion_preserves_running_scan_after_transient_report_failure(
-    tmp_path: Path,
-) -> None:
-    state_dir, scan_id, scan_dir = _start_deep_scan_with_draft_findings(tmp_path)
-    hook_dir = tmp_path / "report-failure-hook"
-    hook_dir.mkdir()
-    (hook_dir / "sitecustomize.py").write_text(
-        "import importlib.util\n"
-        "original_spec = importlib.util.spec_from_file_location\n"
-        "def injected_spec(name, *args, **kwargs):\n"
-        "    spec = original_spec(name, *args, **kwargs)\n"
-        "    if name == 'codex_security_report_projection':\n"
-        "        original_load = spec.loader.exec_module\n"
-        "        def injected_load(module):\n"
-        "            original_load(module)\n"
-        "            def unavailable(*args, **kwargs):\n"
-        "                raise OSError('fixture report projection temporarily unavailable')\n"
-        "            module.generate_report_markdown = unavailable\n"
-        "        spec.loader.exec_module = injected_load\n"
-        "    return spec\n"
-        "importlib.util.spec_from_file_location = injected_spec\n"
-    )
-    before = {
-        name: (scan_dir / name).read_bytes()
-        for name in ("scan-manifest.json", "findings.json", "coverage.json", "report.md")
-    }
-
-    failed = run_workbench(
-        state_dir,
-        "complete-scan",
-        "--scan-id",
-        scan_id,
-        check=False,
-        environment={"PYTHONPATH": str(hook_dir)},
-    )
-
-    assert failed["returncode"] != 0
-    assert "fixture report projection temporarily unavailable" in str(failed["stderr"])
-    preserved = run_workbench(state_dir, "get-scan", "--scan-id", scan_id)["scan"]
-    assert preserved["progress"]["status"] == "running"
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute(
-            "SELECT status FROM deep_scan_runs WHERE scan_id = ?", (scan_id,)
-        ).fetchone() == ("succeeded",)
-    assert {
-        name: (scan_dir / name).read_bytes()
-        for name in ("scan-manifest.json", "findings.json", "coverage.json", "report.md")
-    } == before
-
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-
-    assert completed["scan"]["progress"]["status"] == "complete"
-    assert completed["scan"]["findingCount"] == 1
-
-
-def test_deep_completion_retries_transient_report_failure_within_one_invocation(
-    tmp_path: Path,
-) -> None:
-    state_dir, scan_id, scan_dir = _start_deep_scan_with_draft_findings(tmp_path)
-    hook_dir = tmp_path / "report-failure-hook"
-    hook_dir.mkdir()
-    marker_path = hook_dir / "first-projection-attempt"
-    (hook_dir / "sitecustomize.py").write_text(
-        "import importlib.util\n"
-        "from pathlib import Path\n"
-        f"marker = Path({str(marker_path)!r})\n"
-        "original_spec = importlib.util.spec_from_file_location\n"
-        "def injected_spec(name, *args, **kwargs):\n"
-        "    spec = original_spec(name, *args, **kwargs)\n"
-        "    if name == 'codex_security_report_projection':\n"
-        "        original_load = spec.loader.exec_module\n"
-        "        def injected_load(module):\n"
-        "            original_load(module)\n"
-        "            original_report = module.generate_report_markdown\n"
-        "            def unavailable_once(*args, **kwargs):\n"
-        "                if not marker.exists():\n"
-        "                    marker.touch()\n"
-        "                    raise OSError('fixture report projection temporarily unavailable')\n"
-        "                return original_report(*args, **kwargs)\n"
-        "            module.generate_report_markdown = unavailable_once\n"
-        "        spec.loader.exec_module = injected_load\n"
-        "    return spec\n"
-        "importlib.util.spec_from_file_location = injected_spec\n"
-    )
-
-    completed = run_workbench(
-        state_dir,
-        "complete-scan",
-        "--scan-id",
-        scan_id,
-        environment={"PYTHONPATH": str(hook_dir)},
-    )
-
-    assert marker_path.is_file()
-    assert completed["scan"]["progress"]["status"] == "complete"
-    assert completed["scan"]["findingCount"] == 1
-    assert (scan_dir / "report.md").is_file()
-
-
-@pytest.mark.parametrize("mode", ["standard", "deep"])
-@pytest.mark.parametrize("already_completed", [False, True])
-def test_completion_persists_optional_model_projection_warnings(
-    tmp_path: Path, mode: str, already_completed: bool
-) -> None:
-    start = (
-        _start_deep_scan_with_draft_findings if mode == "deep" else _start_scan_with_draft_findings
-    )
-    state_dir, scan_id, scan_dir = start(tmp_path)
-    manifest_path = scan_dir / "scan-manifest.json"
-    manifest = json.loads(manifest_path.read_text())
-    model = {"summary": "Queue producers and consumers cross a service boundary."}
-    manifest["scan"]["threatModel"] = model
-    manifest_path.write_text(json.dumps(manifest))
-    document = scan_dir / "threatmodel.md"
-    if already_completed:
-        completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)["scan"]
-        assert completed["warnings"] == []
+@pytest.mark.parametrize("strategy", [None, "unknown", "deep_repository_repeated_discovery"])
+def test_deep_completion_derives_inventory_without_downgrading_coverage(deep_draft, strategy):
+    coverage = deep_draft.coverage()
+    coverage["mode"] = "repository"
+    if strategy is None:
+        del coverage["inventoryStrategy"]
     else:
-        document.write_text("# Provisional model\n")
-    before = {
-        name: (scan_dir / name).read_bytes()
-        for name in ("scan-manifest.json", "findings.json", "coverage.json")
-    }
-    document.unlink()
+        coverage["inventoryStrategy"] = strategy
+    deep_draft.write("coverage", coverage)
+    result = deep_draft.run()
+    assert result["findingCount"] == 1
+    assert result["warnings"] == []
+    saved = deep_draft.coverage()
+    assert (saved["mode"], saved["inventoryStrategy"]) == ("deep_repository", "repository")
+
+
+def test_deep_completion_rejects_invalid_target_even_with_recoverable_inventory(deep_draft):
+    manifest = deep_draft.read("scan-manifest")
+    manifest["scan"]["target"]["remote"] = "not-a-url"
+    deep_draft.write("scan-manifest", manifest)
+    deep_draft.write("coverage", {**deep_draft.coverage(), "inventoryStrategy": ""})
+    deep_draft.reject("target.remote")
+    stopped = deep_draft.run("get-scan")
+    assert stopped["progress"]["status"] == "failed"
+    assert stopped["resultsRecoveryNeeded"]
+    assert deep_draft.coverage()["inventoryStrategy"] == ""
+    assert not deep_draft.run("recover-scan-results")["resultsRecoveryNeeded"]
+    assert deep_draft.manifest()["target"]["kind"] == "directory_snapshot"
+    assert deep_draft.coverage()["inventoryStrategy"] == "repository"
+    assert len(deep_draft.findings()) == 1
+
+
+@pytest.mark.parametrize(
+    ("draft", "completed"), [("deep", False), ("standard", True)], indirect=["draft"]
+)
+def test_optional_model_projection_warning_stays_local(draft, completed):
+    manifest = draft.read("scan-manifest")
+    model = {"summary": "The queue crosses a service boundary."}
+    manifest["scan"]["threatModel"] = model
+    draft.write("scan-manifest", manifest)
+    document = draft.directory / "threatmodel.md"
+    if completed:
+        assert draft.run()["warnings"] == []
+        document.unlink()
+    before = draft.artifacts()
     document.mkdir()
+    result = draft.run()
+    assert result["progress"]["status"] == "complete"
+    assert result["threatModelAvailable"]
+    assert "threatModelPath" not in result
+    assert "threatModel" not in result["artifacts"]
+    (warning,) = result["warnings"]
+    assert warning.startswith("Automatic threat model save failed:")
+    assert draft.manifest()["threatModel"] == model
+    assert "warnings" not in draft.manifest()
+    if completed:
+        assert draft.artifacts() == before
+    assert draft.run("get-scan")["warnings"] == draft.run()["warnings"] == [warning]
 
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)["scan"]
 
-    assert completed["progress"]["status"] == "complete"
-    assert completed["findingCount"] == 1
-    assert completed["threatModelAvailable"] is True
-    assert "threatModelPath" not in completed
-    assert "threatModel" not in completed["artifacts"]
-    warnings = completed["warnings"]
-    assert len(warnings) == 1
-    assert warnings[0].startswith("Automatic threat model save failed:")
-    assert json.loads(manifest_path.read_text())["scan"]["threatModel"] == model
-    if already_completed:
-        assert {name: (scan_dir / name).read_bytes() for name in before} == before
-    assert (
-        run_workbench(state_dir, "get-scan", "--scan-id", scan_id)["scan"]["warnings"] == warnings
+@pytest.mark.parametrize(
+    ("part", "field", "value", "error"),
+    [
+        (None, "ruleId", "Bad Slug", "stable lowercase"),
+        ("identity", "anchor", "Bad Slug", "stable lowercase"),
+        ("identity", "instance", "Bad Slug", "stable lowercase"),
+        (None, "identity", None, "identity"),
+        (None, "summary", "", "summary"),
+        ("severity", "changeConditions", ["\ud800"], "well-formed Unicode"),
+    ],
+)
+def test_invalid_finding_leaves_draft_resumable(draft, part, field, value, error):
+    (finding,) = draft.findings()
+    owner = finding[part] if part else finding
+    if value is None:
+        del owner[field]
+    else:
+        owner[field] = value
+    draft.set_findings(finding)
+    draft.reject_without_writes(error)
+
+
+def test_stopped_recovery_keeps_valid_findings_and_drops_malformed_optional_evidence(draft):
+    (valid,) = draft.findings()
+
+    def row(anchor, **fields):
+        return {**valid, "identity": {**valid["identity"], "anchor": anchor}, **fields}
+
+    evidence_id = "src/extract.py:41"
+    root_cause = {"summary": "Write before containment check.", "evidenceRefs": [evidence_id]}
+    draft.set_findings(
+        valid,
+        row("missing-summary", summary=""),
+        row("unsafe-location", locations=[{**valid["locations"][0], "path": "../outside.py"}]),
+        row("missing-identity", identity={}),
+        row(
+            "repairable",
+            codeEvidence=[{**valid["codeEvidence"][0], "id": evidence_id}],
+            rootCause=root_cause,
+        ),
+        None,
     )
-    assert (
-        run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)["scan"]["warnings"]
-        == warnings
-    )
-
-
-def test_completion_recovers_malformed_finding_identity(tmp_path: Path) -> None:
-    state_dir, scan_id, scan_dir = _start_scan_with_draft_findings(tmp_path)
-    findings = json.loads((scan_dir / "findings.json").read_text())
-    findings["findings"][0]["ruleId"] = "Path Traversal: Archive Extraction"
-    findings["findings"][0]["identity"]["anchor"] = "Archive Entry Write Without Containment"
-    findings["findings"][0]["identity"]["instance"] = "User Input #1"
-    (scan_dir / "findings.json").write_text(json.dumps(findings))
-
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-
-    assert completed["scan"]["progress"]["status"] == "complete"
-    assert completed["scan"]["findingCount"] == 1
-    assert completed["scan"]["warnings"] == [
-        "Recovered finding 1: normalized rule identifier, semantic anchor, instance."
+    draft.reject_without_writes("invalid findings")
+    draft.stop()
+    retained = {f["identity"]["anchor"]: f for f in draft.findings()}
+    assert set(retained) == {valid["identity"]["anchor"], "repairable"}
+    clean = retained[valid["identity"]["anchor"]]
+    assert clean["summary"] == valid["summary"]
+    assert clean["codeEvidence"] == valid["codeEvidence"]
+    repaired = retained["repairable"]
+    assert "codeEvidence" not in repaired
+    assert repaired["locations"] == valid["locations"]
+    assert repaired["rootCause"] == {**root_cause, "evidenceRefs": []}
+    assert draft.manifest()["status"] == "failed"
+    warnings = draft.manifest()["warnings"]
+    assert any("Skipped malformed codeEvidence" in w for w in warnings)
+    sarif = json.loads((draft.directory / "exports/results.sarif").read_text())
+    (invocation,) = sarif["runs"][0]["invocations"]
+    assert invocation["executionSuccessful"] is False
+    texts = [
+        n["message"]["text"]
+        for n in invocation["toolExecutionNotifications"]
+        if n["level"] == "warning"
     ]
-    sealed_findings = json.loads((scan_dir / "findings.json").read_text())
-    assert sealed_findings["findings"][0]["ruleId"] == "path-traversal-archive-extraction"
-    assert sealed_findings["findings"][0]["identity"] == {
-        "anchor": "archive-entry-write-without-containment",
-        "instance": "user-input-1",
-    }
-    assert (
-        run_workbench(state_dir, "get-scan", "--scan-id", scan_id)["scan"]["warnings"]
-        == (completed["scan"]["warnings"])
-    )
+    assert set(warnings) <= set(texts)
 
 
-def test_completion_keeps_valid_findings_and_warns_about_bad_ones(tmp_path: Path) -> None:
-    state_dir, scan_id, scan_dir = _start_scan_with_draft_findings(tmp_path)
-    findings = json.loads((scan_dir / "findings.json").read_text())
-    valid = findings["findings"][0]
-    missing_summary = copy.deepcopy(valid)
-    missing_summary["identity"]["anchor"] = "missing-summary"
-    missing_summary["summary"] = ""
-    unsafe_location = copy.deepcopy(valid)
-    unsafe_location["identity"]["anchor"] = "unsafe-location"
-    unsafe_location["locations"][0]["path"] = "../outside.py"
-    missing_identity = copy.deepcopy(valid)
-    missing_identity.pop("identity")
-    invalid_evidence_id = copy.deepcopy(valid)
-    invalid_evidence_id["identity"]["anchor"] = "invalid-evidence-id"
-    invalid_evidence_id["codeEvidence"][0]["id"] = "src/extract.py:41"
-    invalid_evidence_id["rootCause"] = {
-        "summary": "The write occurs before containment is checked.",
-        "evidenceRefs": ["src/extract.py:41"],
-    }
-    findings["findings"].extend(
-        [
-            missing_summary,
-            unsafe_location,
-            missing_identity,
-            invalid_evidence_id,
-            copy.deepcopy(valid),
-            None,
-        ]
-    )
-    (scan_dir / "findings.json").write_text(json.dumps(findings))
-
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-
-    assert completed["scan"]["progress"]["status"] == "complete"
-    assert completed["scan"]["findingCount"] == 1
-    warnings = completed["scan"]["warnings"]
-    assert len(warnings) == 6
-    assert all(warning.startswith("Skipped malformed finding") for warning in warnings)
-    assert any("summary" in warning for warning in warnings)
-    assert any("safe repository-relative" in warning for warning in warnings)
-    assert any("identity" in warning for warning in warnings)
-    assert any("codeEvidence[0].id" in warning for warning in warnings)
-    assert any("duplicate logical finding" in warning for warning in warnings)
-    assert any("expected an object" in warning for warning in warnings)
-    assert len(json.loads((scan_dir / "findings.json").read_text())["findings"]) == 1
-    coverage = json.loads((scan_dir / "coverage.json").read_text())
-    assert coverage["completeness"] == "partial"
-    assert coverage["surfaces"][0]["disposition"] == "needs_follow_up"
-    assert len(coverage["deferred"]) == 5
-    assert (scan_dir / "report.md").is_file()
-
-
-def test_completion_recovers_unknown_optional_root_cause_evidence_reference(
-    tmp_path: Path,
-) -> None:
-    state_dir, scan_id, scan_dir = _start_scan_with_draft_findings(tmp_path)
-    findings_path = scan_dir / "findings.json"
-    document = json.loads(findings_path.read_text())
-    finding = document["findings"][0]
+def test_stopped_recovery_filters_unknown_root_cause_references(draft):
+    (finding,) = draft.findings()
     evidence_id = finding["codeEvidence"][0]["id"]
-    finding["rootCause"] = {
-        "summary": "The destination is not constrained to the extraction root.",
-        "evidenceRefs": [evidence_id, "missing-evidence"],
-    }
-    findings_path.write_text(json.dumps(document))
-
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)["scan"]
-
-    assert completed["progress"]["status"] == "complete"
-    assert completed["findingCount"] == 1
-    recovered = json.loads(findings_path.read_text())["findings"][0]
-    assert recovered["rootCause"] == {
-        "summary": "The destination is not constrained to the extraction root.",
+    valid = {
+        "summary": "The destination leaves the extraction root.",
         "evidenceRefs": [evidence_id],
     }
+    finding["rootCause"] = {**valid, "evidenceRefs": [evidence_id, "missing-evidence"]}
+    draft.set_findings(finding)
+    draft.reject_without_writes("unknown code-evidence ids: missing-evidence")
+    draft.stop()
+    (recovered,) = draft.findings()
+    assert recovered["rootCause"] == valid
     assert recovered["codeEvidence"] == finding["codeEvidence"]
 
 
-def test_completion_retains_strongest_duplicate_finding_regardless_of_order(
-    tmp_path: Path,
-) -> None:
-    cases = (
-        (
-            "severity-ascending",
-            (("informational", "high", 1), ("critical", "high", 1)),
-            ("critical", "high", 1),
-        ),
-        (
-            "severity-descending",
-            (("critical", "high", 1), ("informational", "high", 1)),
-            ("critical", "high", 1),
-        ),
-        (
-            "confidence-ascending",
-            (("critical", "low", 1), ("critical", "high", 1)),
-            ("critical", "high", 1),
-        ),
-        (
-            "confidence-descending",
-            (("critical", "high", 1), ("critical", "low", 1)),
-            ("critical", "high", 1),
-        ),
-        (
-            "evidence-ascending",
-            (("critical", "high", 1), ("critical", "high", 2)),
-            ("critical", "high", 2),
-        ),
-        (
-            "evidence-descending",
-            (("critical", "high", 2), ("critical", "high", 1)),
-            ("critical", "high", 2),
-        ),
-    )
-    for case, candidates, expected in cases:
-        case_dir = tmp_path / case
-        case_dir.mkdir()
-        state_dir, scan_id, scan_dir = _start_scan_with_draft_findings(case_dir)
-        findings_path = scan_dir / "findings.json"
-        findings = json.loads(findings_path.read_text())
-        baseline = findings["findings"][0]
-        findings["findings"] = []
-        for severity, confidence, evidence_count in candidates:
-            finding = copy.deepcopy(baseline)
-            finding["severity"]["level"] = severity
-            finding["confidence"]["level"] = confidence
-            if evidence_count == 2:
-                evidence = copy.deepcopy(finding["codeEvidence"][0])
-                evidence["id"] = "additional-evidence"
-                finding["codeEvidence"].append(evidence)
-            findings["findings"].append(finding)
-        findings_path.write_text(json.dumps(findings))
+def test_stopped_recovery_keeps_strongest_duplicates_and_their_history(draft):
+    (template,) = draft.findings()
 
-        completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-
-        assert completed["scan"]["progress"]["status"] == "complete", case
-        assert completed["scan"]["findingCount"] == 1, case
-        assert len(completed["scan"]["warnings"]) == 1, case
-        assert "duplicate logical finding" in completed["scan"]["warnings"][0], case
-        recovered = json.loads(findings_path.read_text())["findings"][0]
-        assert (
-            recovered["severity"]["level"],
-            recovered["confidence"]["level"],
-            len(recovered["codeEvidence"]),
-        ) == expected, case
-        weaker = next(candidate for candidate in candidates if candidate != expected)
-        assert any(
-            (
-                original["severity"]["level"],
-                original["confidence"]["level"],
-                len(original["codeEvidence"]),
-            )
-            == weaker
-            for original in recovered["provenance"].get("previousFindings", [])
-        ), case
-        coverage = json.loads((scan_dir / "coverage.json").read_text())
-        assert coverage["completeness"] == "complete", case
-        assert "### No findings" not in (scan_dir / "report.md").read_text(), case
-        sarif = json.loads((scan_dir / "exports/results.sarif").read_text())
-        assert sarif["runs"][0]["results"][0]["properties"]["severity"] == "critical", case
-
-
-def test_completion_preserves_findings_with_invalid_or_duplicate_writeups(
-    tmp_path: Path,
-) -> None:
-    state_dir, scan_id, scan_dir = _start_scan_with_draft_findings(tmp_path)
-    findings_path = scan_dir / "findings.json"
-    findings = json.loads(findings_path.read_text())
-    valid = findings["findings"][0]
-    linked_report = "findings/linked-writeup/linked-writeup.md"
-    linked_path = scan_dir / linked_report
-    linked_path.parent.mkdir(parents=True)
-    linked_path.write_text("# Verified finding\n")
-    symlink_report = "findings/symlink-writeup/symlink-writeup.md"
-    symlink_path = scan_dir / symlink_report
-    symlink_path.parent.mkdir(parents=True)
-    symlink_path.symlink_to(linked_path)
-
-    for anchor, writeup in (
-        ("linked-writeup", {"reportPath": linked_report}),
-        ("duplicate-writeup", {"reportPath": linked_report}),
-        ("missing-writeup", {"reportPath": "findings/missing-writeup/missing-writeup.md"}),
-        ("symlink-writeup", {"reportPath": symlink_report}),
-        ("unsafe-writeup", {"reportPath": "../outside.md"}),
-        ("invalid-writeup", "not an object"),
-    ):
-        finding = copy.deepcopy(valid)
+    def candidate(anchor, severity, confidence, count):
+        finding = copy.deepcopy(template)
         finding["identity"]["anchor"] = anchor
-        finding["writeup"] = writeup
-        findings["findings"].append(finding)
-    findings_path.write_text(json.dumps(findings))
+        finding["title"] = f"Archive extraction: {anchor}"
+        finding["severity"]["level"] = severity
+        finding["confidence"]["level"] = confidence
+        if count == 2:
+            finding["codeEvidence"].append(
+                {**finding["codeEvidence"][0], "id": "additional-evidence"}
+            )
+        return finding
 
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
+    def strength(row):
+        return row["severity"]["level"], row["confidence"]["level"], len(row["codeEvidence"])
 
-    assert completed["scan"]["progress"]["status"] == "complete"
-    assert completed["scan"]["findingCount"] == 7
-    warnings = completed["scan"]["warnings"]
-    assert len(warnings) == 5
-    assert all(warning.startswith("Skipped malformed writeup for finding") for warning in warnings)
-    assert any("duplicate report path" in warning for warning in warnings)
-    assert any("inside the scan directory" in warning for warning in warnings)
-    assert any("non-symlink" in warning for warning in warnings)
-    assert any("schema pattern" in warning for warning in warnings)
-    assert any("schema type" in warning for warning in warnings)
-    assert "../outside.md" not in " ".join(warnings)
-    recovered = {
-        finding["identity"]["anchor"]: finding
-        for finding in json.loads(findings_path.read_text())["findings"]
+    pairs = {
+        "severity": (("critical", "low", 1), ("high", "high", 2)),
+        "confidence": (("critical", "high", 1), ("critical", "low", 2)),
+        "evidence": (("critical", "high", 2), ("critical", "high", 1)),
     }
-    assert recovered["linked-writeup"]["writeup"] == {"reportPath": linked_report}
-    for anchor in (
-        "duplicate-writeup",
-        "missing-writeup",
-        "symlink-writeup",
-        "unsafe-writeup",
-        "invalid-writeup",
-    ):
-        assert "writeup" not in recovered[anchor]
-    assert (scan_dir / "report.md").is_file()
-
-
-def test_valid_checkpoint_survives_malformed_replacement_finding(tmp_path: Path) -> None:
-    state_dir, scan_id, scan_dir = _start_scan_with_draft_findings(tmp_path)
-    findings = json.loads((scan_dir / "findings.json").read_text())
-    checkpoint = {
-        "scanId": scan_id,
-        "findings": copy.deepcopy(findings["findings"]),
-        "coverage": json.loads((scan_dir / "coverage.json").read_text()),
+    candidates = []
+    for anchor, (winner, loser) in pairs.items():
+        versions = (winner, winner, loser) if anchor == "confidence" else (loser, winner)
+        candidates.extend(candidate(anchor, *version) for version in versions)
+    draft.set_findings(*candidates)
+    draft.reject_without_writes("duplicate occurrence identity")
+    candidates[0]["provenance"]["previousFindings"] = None
+    candidates[1]["provenance"]["previousFindings"] = "malformed optional history"
+    draft.set_findings(*candidates)
+    draft.stop()
+    stopped = draft.run("get-scan")
+    assert stopped["findingCount"] == len(pairs)
+    duplicates = len(candidates) - len(pairs)
+    assert sum("duplicate logical finding" in w for w in stopped["warnings"]) == duplicates
+    recovered = {row["identity"]["anchor"]: row for row in draft.findings()}
+    report = (draft.directory / "report.md").read_text()
+    for anchor, (winner, loser) in pairs.items():
+        selected = recovered[anchor]
+        assert strength(selected) == winner
+        (previous,) = selected["provenance"]["previousFindings"]
+        assert strength(previous) == loser
+        assert f"[Archive extraction: {anchor}](#finding-" in report
+    results = json.loads((draft.directory / "exports/results.sarif").read_text())["runs"][0][
+        "results"
+    ]
+    assert len(results) == len(pairs)
+    assert {(r["properties"]["findingId"], r["properties"]["severity"]) for r in results} == {
+        (r["findingId"], "critical") for r in recovered.values()
     }
-    (scan_dir / "checkpoints").mkdir()
-    (scan_dir / "checkpoints" / ("a" * 64 + ".json")).write_text(json.dumps(checkpoint))
-    findings["findings"][0]["summary"] = ""
-    (scan_dir / "findings.json").write_text(json.dumps(findings))
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)["scan"]
-    assert completed["findingCount"] == 1
-    assert completed["findings"][0]["summary"] == checkpoint["findings"][0]["summary"]
 
 
-def test_duplicate_finding_with_malformed_history_does_not_block_valid_results(
-    tmp_path: Path,
-) -> None:
-    state_dir, scan_id, scan_dir = _start_scan_with_draft_findings(tmp_path)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
-    weak = document["findings"][0]
-    weak["provenance"]["previousFindings"] = None
-    strong = copy.deepcopy(weak)
-    strong["severity"]["level"] = "critical"
-    strong["provenance"]["previousFindings"] = "malformed optional history"
-    document["findings"].append(strong)
-    path.write_text(json.dumps(document))
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)["scan"]
-    assert completed["findingCount"] == 1
-    finding = json.loads(path.read_text())["findings"][0]
-    assert finding["severity"]["level"] == "critical"
-    assert any(
-        original["severity"]["level"] == "high"
-        for original in finding["provenance"]["previousFindings"]
-    )
-
-
-def test_completion_succeeds_when_all_findings_are_malformed(tmp_path: Path) -> None:
-    state_dir, scan_id, scan_dir = _start_scan_with_draft_findings(tmp_path)
-    findings = json.loads((scan_dir / "findings.json").read_text())
-    findings["findings"][0]["summary"] = ""
-    (scan_dir / "findings.json").write_text(json.dumps(findings))
-
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-
-    assert completed["scan"]["progress"]["status"] == "complete"
-    assert completed["scan"]["findingCount"] == 0
-    assert len(completed["scan"]["warnings"]) == 1
-    assert "summary" in completed["scan"]["warnings"][0]
-    assert json.loads((scan_dir / "findings.json").read_text())["findings"] == []
-    coverage = json.loads((scan_dir / "coverage.json").read_text())
-    assert coverage["completeness"] == "partial"
-    assert coverage["surfaces"][0]["disposition"] == "needs_follow_up"
-    assert coverage["deferred"] == [
-        {
-            "id": "discarded-finding-1",
-            "reason": completed["scan"]["warnings"][0],
-        }
-    ]
-    report = (scan_dir / "report.md").read_text()
-    assert "| Coverage | partial |" in report
-    assert "Skipped malformed finding 1" in report
-    sarif = json.loads((scan_dir / "exports/results.sarif").read_text())
-    run = sarif["runs"][0]
-    assert run["properties"]["codexSecurityCoverageCompleteness"] == "partial"
-    assert run["invocations"][0]["executionSuccessful"] is True
-    assert run["invocations"][0]["toolExecutionNotifications"] == [
-        {
-            "level": "warning",
-            "message": {"text": completed["scan"]["warnings"][0]},
-        }
-    ]
-
-
-def test_completion_recovers_lone_surrogate_in_malformed_finding(tmp_path: Path) -> None:
-    state_dir, scan_id, scan_dir = _start_scan_with_draft_findings(tmp_path)
-    findings_path = scan_dir / "findings.json"
-    findings = json.loads(findings_path.read_text())
-    findings["findings"][0]["severity"]["changeConditions"] = ["\ud800"]
-    findings_path.write_text(json.dumps(findings))
-
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-
-    assert completed["scan"]["progress"]["status"] == "complete"
-    assert completed["scan"]["findingCount"] == 0
-    assert "severity.changeConditions" in completed["scan"]["warnings"][0]
-
-
-def test_completion_keeps_verified_receipts_and_downgrades_invalid_coverage(
-    tmp_path: Path,
-) -> None:
-    state_dir, scan_id, scan_dir = _start_scan_with_draft_findings(tmp_path)
-    receipt_ref = "artifacts/02_discovery/work_ledger.jsonl"
-    receipt_path = scan_dir / receipt_ref
-    receipt_path.parent.mkdir(parents=True)
-    receipt_path.write_text('{"status":"reviewed"}\n')
-    symlink_ref = "artifacts/02_discovery/aliased_work_ledger.jsonl"
-    (scan_dir / symlink_ref).symlink_to(receipt_path)
-    coverage_path = scan_dir / "coverage.json"
-    coverage = json.loads(coverage_path.read_text())
-    coverage["surfaces"][0]["receiptRefs"] = [
-        receipt_ref,
-        "report.md",
-        "../outside.json",
-        "artifacts/02_discovery/missing.jsonl",
-        None,
-        symlink_ref,
-    ]
-    coverage_path.write_text(json.dumps(coverage))
-
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-
-    assert completed["scan"]["progress"]["status"] == "complete"
-    assert completed["scan"]["findingCount"] == 1
-    warnings = completed["scan"]["warnings"]
-    assert len(warnings) == 5
-    assert all(warning.startswith("Skipped malformed coverage receipt") for warning in warnings)
-    assert any("under artifacts/" in warning for warning in warnings)
-    assert any("safe repository-relative" in warning for warning in warnings)
-    assert any("inside the scan directory" in warning for warning in warnings)
-    assert any("expected a string" in warning for warning in warnings)
-    assert any("non-symlink" in warning for warning in warnings)
-    assert "../outside.json" not in " ".join(warnings)
-    sealed_coverage = json.loads(coverage_path.read_text())
-    assert sealed_coverage["completeness"] == "partial"
-    assert sealed_coverage["surfaces"][0]["disposition"] == "needs_follow_up"
-    assert sealed_coverage["surfaces"][0]["receiptRefs"] == [receipt_ref]
-    sealed_manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-    assert receipt_ref in {artifact["path"] for artifact in sealed_manifest["scan"]["artifacts"]}
-    assert run_workbench(state_dir, "get-scan", "--scan-id", scan_id)["scan"]["warnings"] == (
-        warnings
-    )
-    assert (scan_dir / "report.md").is_file()
-
-
-def test_completion_recovers_malformed_coverage_rows(tmp_path: Path) -> None:
-    state_dir, scan_id, scan_dir = _start_scan_with_draft_findings(tmp_path)
-    coverage_path = scan_dir / "coverage.json"
-    coverage = json.loads(coverage_path.read_text())
-    surface = coverage["surfaces"][0]
-    surface["disposition"] = "checked"
-    coverage["surfaces"].extend(
-        [
-            copy.deepcopy(surface),
-            None,
-            {
-                "id": "surface_invalid_risk_area",
-                "label": "Invalid risk area",
-                "disposition": "reported",
-                "receiptRefs": [],
-                "riskArea": "",
-            },
+def test_stopped_recovery_keeps_findings_but_removes_invalid_writeups(draft):
+    (base,) = draft.findings()
+    published = "findings/linked/linked.md"
+    symlink = "findings/alias/alias.md"
+    path = draft.directory / published
+    path.parent.mkdir(parents=True)
+    path.write_text("# Verified finding\n")
+    alias = draft.directory / symlink
+    alias.parent.mkdir()
+    alias.symlink_to(path)
+    reports = {
+        "linked": {"reportPath": published},
+        "duplicate": {"reportPath": published},
+        "missing": {"reportPath": "findings/missing/missing.md"},
+        "alias": {"reportPath": symlink},
+        "unsafe": {"reportPath": "../outside.md"},
+        "invalid": "not an object",
+    }
+    draft.set_findings(
+        *[
+            {**base, "identity": {**base["identity"], "anchor": key}, "writeup": writeup}
+            for key, writeup in reports.items()
         ]
     )
-    coverage["explicitExclusions"] = [
-        {"pattern": "docs/", "reason": "Documentation only."},
-        {"pattern": "vendor/"},
-    ]
-    coverage["deferred"] = [
-        {
-            "id": "deferred_archive_review",
-            "reason": "Archive extraction requires a follow-up review.",
-            "surfaceIds": [surface["id"]],
-        },
-        {"id": "deferred_missing_reason"},
-    ]
-    coverage_path.write_text(json.dumps(coverage))
+    draft.reject_without_writes("writeup")
+    draft.stop()
+    warnings = draft.run("get-scan")["warnings"]
+    assert len(warnings) == 5
+    assert all(w.startswith("Skipped malformed writeup") for w in warnings)
+    assert "../outside.md" not in " ".join(warnings)
+    kept = {f["identity"]["anchor"]: f for f in draft.findings()}
+    assert kept.keys() == reports.keys()
+    linked = kept.pop("linked")
+    assert linked["writeup"] == {"reportPath": published}
+    assert all("writeup" not in f for f in kept.values())
 
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
 
-    assert completed["scan"]["progress"]["status"] == "complete"
-    assert completed["scan"]["findingCount"] == 1
-    warnings = completed["scan"]["warnings"]
-    assert any("review disposition could not be verified" in warning for warning in warnings)
-    assert any("duplicate surface id" in warning for warning in warnings)
-    assert any("expected an object" in warning for warning in warnings)
-    assert any("riskArea" in warning for warning in warnings)
-    assert any("coverage exclusion" in warning for warning in warnings)
-    assert any("deferred coverage item" in warning for warning in warnings)
-    assert any("deferred review work" in warning for warning in warnings)
-    sealed_coverage = json.loads(coverage_path.read_text())
-    assert sealed_coverage["completeness"] == "partial"
-    assert len(sealed_coverage["surfaces"]) == 1
-    assert sealed_coverage["surfaces"][0]["disposition"] == "needs_follow_up"
-    assert sealed_coverage["explicitExclusions"] == [
-        {"pattern": "docs/", "reason": "Documentation only."}
-    ]
-    assert sealed_coverage["deferred"] == [
+@pytest.mark.cross_platform
+@pytest.mark.parametrize(
+    ("draft", "prepare"), [("deep", False), ("standard", True)], indirect=["draft"]
+)
+def test_missing_writeup_warning_survives_failed_commit_and_portable_export(
+    draft, tmp_path, prepare
+):
+    (finding,) = draft.findings()
+    draft.set_findings({**finding, "writeup": {"reportPath": "findings/missing/missing.md"}})
+    if prepare:
+        assert draft.run("prepare-scan-completion")["warnings"]
+    with draft.db() as db:
+        db.execute(
+            "CREATE TRIGGER reject_completion BEFORE UPDATE OF status ON scans "
+            "WHEN NEW.status='complete' BEGIN SELECT RAISE(ABORT, 'commit failed'); END"
+        )
+    draft.reject("commit failed")
+    pending = draft.run("get-scan")
+    assert pending["progress"]["status"] == "running"
+    assert draft.manifest()["artifacts"]
+    (saved,) = draft.findings()
+    assert "writeup" not in saved and saved["summary"] == finding["summary"]
+    (warning,) = pending["warnings"]
+    assert warning.startswith("Skipped missing writeup for finding 1:")
+    sealed = draft.artifacts()
+    with draft.db() as db:
+        db.execute("DROP TRIGGER reject_completion")
+    complete = draft.run()
+    assert complete["progress"]["status"] == "complete"
+    assert complete["findingCount"] == 1
+    assert complete["warnings"] == draft.run()["warnings"] == [warning]
+    (history,) = run_workbench(draft.state, "list-scans")["scans"]
+    assert history["warnings"] == draft.manifest()["warnings"] == [warning]
+    assert draft.coverage()["deferred"] == []
+    assert draft.artifacts() == sealed
+    portable = tmp_path / "portable"
+    shutil.copytree(draft.directory, portable)
+    finalizer = load_script("finalize_scan_contract", module_name="warnings_finalizer")
+    invocations = finalizer.build_sarif_projection(portable)["runs"][0]["invocations"]
+    assert invocations == [
         {
-            "id": "deferred_archive_review",
-            "reason": "Archive extraction requires a follow-up review.",
-            "surfaceIds": [surface["id"]],
+            "executionSuccessful": True,
+            "toolExecutionNotifications": [{"level": "warning", "message": {"text": warning}}],
         }
     ]
 
 
-def test_completion_recovers_malformed_coverage_collections(tmp_path: Path) -> None:
-    state_dir, scan_id, scan_dir = _start_scan_with_draft_findings(tmp_path)
-    coverage_path = scan_dir / "coverage.json"
-    coverage = json.loads(coverage_path.read_text())
-    coverage["completeness"] = "finished"
-    coverage["surfaces"] = {"id": "not-an-array"}
-    coverage["explicitExclusions"] = None
-    coverage["deferred"] = "later"
-    coverage_path.write_text(json.dumps(coverage))
-
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-
-    assert completed["scan"]["progress"]["status"] == "complete"
-    assert completed["scan"]["findingCount"] == 1
-    assert len(completed["scan"]["warnings"]) == 4
-    sealed_coverage = json.loads(coverage_path.read_text())
-    assert sealed_coverage["completeness"] == "partial"
-    assert sealed_coverage["surfaces"] == []
-    assert sealed_coverage["explicitExclusions"] == []
-    assert sealed_coverage["deferred"] == []
-    assert (scan_dir / "report.md").is_file()
+def test_valid_checkpoint_survives_rejected_malformed_replacement_finding(draft):
+    (original,) = draft.findings()
+    write_checkpoint(
+        draft.directory / "checkpoints",
+        {"scanId": draft.scan_id, "findings": [original], "coverage": draft.coverage()},
+    )
+    draft.set_findings({**original, "summary": ""})
+    draft.reject_without_writes("invalid findings")
+    draft.stop()
+    (recovered,) = draft.run("get-scan")["findings"]
+    assert recovered["summary"] == original["summary"]
 
 
-def test_completion_recovers_malformed_hardening_portfolios(tmp_path: Path) -> None:
-    for case, hardening in (
-        ("invalid-object", "not an object"),
-        ("unsafe-path", {"portfolioPath": "../outside.md"}),
-        ("missing-file", {"portfolioPath": "hardening/hardening.md"}),
-        ("symlink", {"portfolioPath": "hardening/hardening.md"}),
+def test_completion_keeps_verified_receipts_and_downgrades_invalid_coverage(draft):
+    ref = "artifacts/02_discovery/ledger.jsonl"
+    receipt = draft.directory / ref
+    receipt.parent.mkdir(parents=True)
+    receipt.write_text('{"status":"reviewed"}\n')
+    alias = "artifacts/02_discovery/alias.jsonl"
+    (draft.directory / alias).symlink_to(receipt)
+    coverage = draft.coverage()
+    coverage["surfaces"][0]["receiptRefs"] = [
+        ref,
+        "report.md",
+        "../outside.json",
+        "artifacts/missing.jsonl",
+        None,
+        alias,
+    ]
+    draft.write("coverage", coverage)
+    warnings = draft.run()["warnings"]
+    assert len(warnings) == 5
+    assert all(w.startswith("Skipped malformed coverage receipt") for w in warnings)
+    assert "../outside.json" not in " ".join(warnings)
+    (surface,) = draft.coverage()["surfaces"]
+    assert (surface["disposition"], surface["receiptRefs"]) == ("needs_follow_up", [ref])
+    assert ref in {a["path"] for a in draft.manifest()["artifacts"]}
+    assert draft.run("get-scan")["warnings"] == warnings
+
+
+def test_completion_keeps_valid_rows_from_malformed_coverage(draft):
+    coverage = draft.coverage()
+    (surface,) = coverage["surfaces"]
+    surface["disposition"] = "checked"
+    exclude = {"pattern": "docs/", "reason": "Documentation only."}
+    defer = {"id": "archive", "reason": "Follow-up required.", "surfaceIds": [surface["id"]]}
+    coverage.update(
+        surfaces=[surface, surface, None, {**surface, "id": "invalid", "riskArea": ""}],
+        explicitExclusions=[exclude, {"pattern": "vendor/"}],
+        deferred=[defer, {"id": "missing-reason"}],
+    )
+    draft.write("coverage", coverage)
+    warnings = draft.run()["warnings"]
+    for diagnostic in (
+        "disposition could not be verified",
+        "duplicate surface id",
+        "expected an object",
+        "riskArea",
+        "coverage exclusion",
+        "deferred coverage item",
     ):
-        case_dir = tmp_path / case
-        case_dir.mkdir()
-        state_dir, scan_id, scan_dir = _start_scan_with_draft_findings(case_dir)
-        manifest_path = scan_dir / "scan-manifest.json"
-        manifest = json.loads(manifest_path.read_text())
-        manifest["scan"]["hardening"] = hardening
-        manifest_path.write_text(json.dumps(manifest))
-        if case == "symlink":
-            portfolio = scan_dir / "hardening/hardening.md"
-            portfolio.parent.mkdir(parents=True)
-            portfolio.symlink_to(scan_dir / "report.md")
+        assert any(diagnostic in w for w in warnings)
+    sealed = draft.coverage()
+    (retained,) = sealed["surfaces"]
+    assert retained["id"] == surface["id"]
+    assert retained["disposition"] == "needs_follow_up"
+    assert sealed["explicitExclusions"] == [exclude]
+    assert sealed["deferred"] == [defer]
 
-        completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
 
-        assert completed["scan"]["progress"]["status"] == "complete", case
-        assert completed["scan"]["findingCount"] == 1, case
-        warnings = completed["scan"]["warnings"]
-        assert len(warnings) == 1, case
-        assert warnings[0].startswith("Skipped malformed hardening portfolio:"), case
-        assert "../outside.md" not in warnings[0], case
-        assert "hardening" not in json.loads(manifest_path.read_text())["scan"], case
-        assert (scan_dir / "report.md").is_file(), case
+def test_completion_recovers_malformed_coverage_collections(draft):
+    malformed = {"surfaces": {}, "explicitExclusions": None, "deferred": "later"}
+    draft.write("coverage", {**draft.coverage(), **malformed})
+    assert len(draft.run()["warnings"]) == 3
+    sealed = draft.coverage()
+    for collection in malformed:
+        assert sealed[collection] == []
+
+
+@pytest.mark.parametrize(
+    "hardening",
+    [
+        "not an object",
+        {"portfolioPath": "../outside.md"},
+        {"portfolioPath": "hardening/hardening.md"},
+        "symlink",
+    ],
+)
+def test_completion_recovers_malformed_hardening_portfolios(draft, hardening):
+    manifest = draft.read("scan-manifest")
+    manifest["scan"]["hardening"] = (
+        {"portfolioPath": "hardening/hardening.md"} if hardening == "symlink" else hardening
+    )
+    draft.write("scan-manifest", manifest)
+    if hardening == "symlink":
+        alias = draft.directory / "hardening/hardening.md"
+        alias.parent.mkdir()
+        alias.symlink_to(draft.directory / "report.md")
+    (warning,) = draft.run()["warnings"]
+    assert warning.startswith("Skipped malformed hardening portfolio:")
+    assert "../outside.md" not in warning
+    assert "hardening" not in draft.manifest()

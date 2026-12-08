@@ -1,23 +1,24 @@
-import { createHash } from "node:crypto";
-
-const MAX_PERSISTED_ERROR_LENGTH = 2_400;
+import { asRecord } from "../record.js";
+import type { DeepScanRunState } from "./types.js";
 
 const STALE_COORDINATOR_GENERATION_MESSAGE =
   "Deep Scan coordinator lease belongs to a newer generation.";
 
 // The SDK currently exposes only the message for turn errors. Match known
-// refusal messages exactly so repository output embedded in another error
-// cannot be mistaken for a refusal.
+// terminal messages exactly so repository output embedded in another error
+// cannot be mistaken for a permanent failure.
 const CYBERSECURITY_POLICY_REFUSAL_MESSAGES = new Set([
   "Request blocked by cyberPolicy.",
   "Request blocked by a safety policy violation.",
   "This content was flagged for possible cybersecurity risk.",
+  "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. To get authorized for security work, join the Trusted Access for Cyber program: https://chatgpt.com/cyber",
   "This content was flagged for potentially high-risk cyber activity.",
   "This request has been flagged for possible cybersecurity risk.",
   "This request has been flagged for potentially high-risk cyber activity.",
+  "This request was blocked due to a misalignment policy violation.",
 ]);
 
-/** Explicitly opt a confirmed scan-wide prerequisite failure out of retries. */
+/** A confirmed terminal worker failure that stops the scan without retries. */
 export class DeepScanNonRetryableError extends Error {
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);
@@ -25,49 +26,59 @@ export class DeepScanNonRetryableError extends Error {
   }
 }
 
-/** Keep SQLite's bounded diagnostic useful while the manifest retains the full error. */
-export function boundedDeepScanErrorMessage(error: unknown): string {
-  return boundedDeepScanErrorText(
-    deepScanErrorMessage(error),
-    MAX_PERSISTED_ERROR_LENGTH,
-  );
+const USAGE_LIMIT_MESSAGES = new Set([
+  "Quota exceeded. Check your plan and billing details.",
+  "To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.",
+  "Your workspace is out of credits. Add credits to continue.",
+  "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.",
+  "You hit your spend cap set in your workspace. Increase your spend cap to continue.",
+  "You hit your spend cap set by the owner of your workspace. Ask an owner to increase your spend cap to continue.",
+]);
+
+// Classify only terminal turn failures; diagnostics can contain arbitrary output.
+export function codexWorkerTurnError(message: string): Error {
+  const reason = message.replace(/^Error running remote compact task: /, "");
+  if (
+    CYBERSECURITY_POLICY_REFUSAL_MESSAGES.has(message) ||
+    USAGE_LIMIT_MESSAGES.has(reason) ||
+    reason.startsWith("You’ve hit your usage limit.") ||
+    reason.startsWith("You’ve hit your usage limit for ")
+  ) {
+    return new DeepScanNonRetryableError(message);
+  }
+  return new Error(message);
 }
 
-export function boundedDeepScanErrorPair(
-  primary: unknown,
-  separator: string,
-  secondary: unknown,
-): string {
-  const primaryMessage = deepScanErrorMessage(primary);
-  const secondaryMessage = deepScanErrorMessage(secondary);
-  const available = MAX_PERSISTED_ERROR_LENGTH - separator.length;
-  const balancedBudget = Math.floor(available / 2);
-  let primaryBudget = Math.min(primaryMessage.length, balancedBudget);
-  const secondaryBudget = Math.min(
-    secondaryMessage.length,
-    available - primaryBudget,
-  );
-  primaryBudget = Math.min(primaryMessage.length, available - secondaryBudget);
-  return [
-    boundedDeepScanErrorText(primaryMessage, primaryBudget),
-    separator,
-    boundedDeepScanErrorText(secondaryMessage, secondaryBudget),
-  ].join("");
+/** A store read confirmed that this coordinator no longer owns the scan. */
+export class DeepScanOwnershipChangedError extends Error {
+  constructor(
+    readonly run: DeepScanRunState,
+    cause: unknown,
+  ) {
+    super(errorMessage(cause), { cause });
+    this.name = "DeepScanOwnershipChangedError";
+  }
 }
 
-function deepScanErrorMessage(error: unknown): string {
+/** Only a store-confirmed state for this scan establishes ownership loss. */
+export function confirmedOwnershipChange(
+  error: unknown,
+  scanId: string,
+): DeepScanOwnershipChangedError | undefined {
+  for (let cause = error; cause instanceof Error; cause = cause.cause) {
+    if (
+      cause instanceof DeepScanOwnershipChangedError &&
+      cause.run.scanId === scanId
+    )
+      return cause;
+  }
+}
+
+export function deepScanErrorMessage(error: unknown): string {
   return (
     (error instanceof Error ? error.message : String(error)).trim() ||
     "Codex Security Deep Scan failed."
   );
-}
-
-function boundedDeepScanErrorText(message: string, maxLength: number): string {
-  if (message.length <= maxLength) return message;
-  const digest = createHash("sha256").update(message).digest("hex");
-  const suffix = `\n...[truncated; sha256:${digest}]`;
-  if (suffix.length >= maxLength) return message.slice(0, maxLength);
-  return `${message.slice(0, maxLength - suffix.length)}${suffix}`;
 }
 
 export function isStaleCoordinatorGenerationError(error: unknown): boolean {
@@ -78,16 +89,10 @@ export function isStaleCoordinatorGenerationError(error: unknown): boolean {
   return false;
 }
 
-/** A safety refusal retires the refused thread; it is not a broken scan. */
-export function isCodexCybersecurityPolicyRefusal(error: unknown): boolean {
-  return CYBERSECURITY_POLICY_REFUSAL_MESSAGES.has(errorMessage(error));
-}
-
 export function classifyCodexWorkerError(error: unknown): Error {
   // OS error codes alone do not establish a permanent failure, and SDK errors
   // can contain arbitrary command output. Leave both on the normal retry path
-  // unless a producer explicitly identifies the failure as nonretryable. The
-  // worker runner handles exact policy refusals without failing the scan.
+  // unless a producer explicitly identifies the failure as nonretryable.
   return error instanceof Error ? error : new Error(String(error));
 }
 
@@ -99,6 +104,19 @@ export function abortError(reason?: unknown): Error {
 
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+export function exceedsContext(error: unknown) {
+  if (asRecord(error)?.code === "context_length_exceeded") return true;
+  const message = errorMessage(error);
+  return (
+    /\binput exceeds the maximum length of \d+(?:,\d{3})* characters\b/i.test(
+      message,
+    ) ||
+    /\b(?:context_length_exceeded|context (?:length|window) exceeded|maximum context length is|exceeds? (?:the |this model's |the model's )?context (?:length|window)|(?:ran out of room in|exceeded) (?:the |this model's |the model's )?context window)\b/i.test(
+      message,
+    )
+  );
 }
 
 export function errorNameWithCode(error: Error): string {

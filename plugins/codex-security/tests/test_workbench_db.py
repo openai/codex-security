@@ -1,31 +1,59 @@
+"""Exercise persisted workbench operations, including scan budgets, finding state, and patch identity."""
+
 from __future__ import annotations
 
 import hashlib
 import json
 import os
-import runpy
+import shutil
 import sqlite3
 import subprocess
 import sys
-import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pytest
 from workbench_test_support import (
-    SCRIPT,
-    create_saved_git_workspace,
+    BUDGET_COST,
+    RemediationRequest,
+    begin_deep_scan,
+    close_finding,
     create_saved_workspace,
+    create_workspace,
+    empty_target_paths,
     empty_target_scan,
+    fail_scan,
+    get_scan,
+    git_head,
+    git_in,
     initialize_git_repository,
+    load_script,
+    mark_deep_coordinator_succeeded,
+    mark_handoff_delivered,
+    read_review_state,
+    register_scan,
+    reject,
+    repository_recipe,
+    review_surface,
     run_workbench,
+    save_commit_diff,
+    save_workspace,
+    scan_claim_command,
+    scan_command,
+    set_triage,
     stable_target_id,
     start_delivered_scan,
     start_saved_scan,
+    start_scan_command,
     start_workspace_scan,
+    update_progress,
+    workspace_command,
     write_completed_contract,
+    write_deep_contract,
+    write_remediation_patch,
 )
 
 HEAD_CHANGED_WARNING = (
@@ -40,99 +68,66 @@ DIRECTORY_CHANGED_WARNING = (
     "Directory contents changed while the scan was running; "
     "results were saved for the original snapshot."
 )
-TARGET_UNAVAILABLE_WARNING = (
-    "The scan target became unavailable while the scan was running; "
-    "results were saved for the original revision or snapshot."
-)
 GIT_UNAVAILABLE_WARNING = (
     "The scanned Git repository became unavailable while the scan was running; "
     "results were saved for the original revision."
 )
-BUDGET_COST = {
-    "model": "gpt-5.6-sol",
-    "inputTokens": 1250,
-    "cachedInputTokens": 200,
-    "cacheWriteInputTokens": 0,
-    "outputTokens": 30,
-    "estimatedUsd": 0.00625,
-}
+DEFERRED_REASON = "Validation was deferred because the scan reached its cost limit."
 BUDGET_WARNING = "Scan stopped: estimated cost $0.00625 exceeded the $0.005 cost limit."
 
-EXPECTED_TABLES = {
-    "deep_scan_dedup_inputs",
-    "deep_scan_runs",
-    "deep_scan_workers",
-    "finding_decisions",
-    "finding_dedupe_group_members",
-    "finding_dedupe_groups",
-    "finding_embeddings",
-    "finding_locations",
-    "finding_occurrences",
-    "finding_publications",
-    "finding_remediation_attempts",
-    "finding_repositories",
-    "finding_triage",
-    "finding_workflow_reviews",
-    "finding_severity_assessments",
-    "scan_severity_classifications",
-    "finding_workflows",
-    "findings",
-    "scan_artifacts",
-    "scan_comparison_matches",
-    "scan_comparisons",
-    "scan_progress",
-    "scans",
-    "schema_migrations",
-    "security_targets",
-    "setup_preferences",
-    "triage_results",
-    "workspaces",
-}
+
+def budget_candidate(path: str = "app.py", **fields: Any) -> dict[str, Any]:
+    return {
+        "candidate_id": "candidate-1",
+        "cwe_ids": ["CWE-89"],
+        "locations": [{"path": path, "start_line": 1, "end_line": 1, "role": "sink"}],
+        "summary": "User input reaches a SQL statement",
+        "evidence": "request.args['value'] reaches execute() without parameter binding",
+        **fields,
+    }
+
+
+def test_cli_registration_records_exclusions_with_an_unknown_file_count(tmp_path):
+    state, target = empty_target_paths(tmp_path)
+    (target / "examples").mkdir()
+    (target / "examples/vulnerable.py").touch()
+    (target / "app.py").touch()
+    directory = tmp_path / "scan"
+    directory.mkdir(mode=0o700)
+    registered = register_scan(
+        state,
+        target,
+        directory,
+        recipe={**repository_recipe(target, "deep"), "excludePaths": ["examples"]},
+    )
+    assert registered["contract"]["scope"]["requiredExcludePaths"] == ["examples"]
+    assert registered["scopeFileCount"] is None
 
 
 def budget_scan_fixture(
     tmp_path: Path,
     *,
     candidates: list[dict[str, Any]] | None = None,
-    mode: str = "deep",
-    paths: list[str] | None = None,
-    terminal: bool = True,
-    terminal_reason: str = "saturated",
+    source_name: str = "app.py",
+    scoped: bool = False,
+    terminal: str | None = "saturated",
 ) -> tuple[Path, Path, Path, str, Path]:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    (target / "app.py").write_text("value = request.args['value']\n")
+    state_dir, target = empty_target_paths(tmp_path)
+    (target / source_name).write_text("value = request.args['value']\n")
     scan_dir = tmp_path / "scan"
     scan_dir.mkdir(mode=0o700)
-    registered = run_workbench(
+    registered = register_scan(
         state_dir,
-        "register-cli-scan",
-        "--scan-dir",
-        str(scan_dir),
-        "--repository",
-        str(target),
-        "--recipe-json",
-        json.dumps(
-            {
-                "config": {},
-                "mode": mode,
-                "repository": str(target),
-                "target": {
-                    "kind": "paths" if paths else "repository",
-                    "paths": paths or [],
-                },
-                "maxCostUsd": 0.005,
-            }
-        ),
+        target,
+        scan_dir,
+        recipe={
+            **repository_recipe(target, "deep", [source_name] if scoped else None),
+            "maxCostUsd": 0.005,
+        },
     )
     scan_id = str(registered["scanId"])
-    if mode != "deep":
-        return state_dir, target, scan_dir, scan_id, scan_dir / "candidate_ledger.jsonl"
-    run_workbench(
+    begin_deep_scan(
         state_dir,
-        "begin-deep-scan",
-        "--thread-id",
         "sdk-thread",
         "--scan-id",
         scan_id,
@@ -140,749 +135,353 @@ def budget_scan_fixture(
     )
     discovery = scan_dir / "artifacts" / "02_discovery"
     discovery.mkdir(parents=True, exist_ok=True)
-    (discovery / "in_scope_files.txt").write_text("app.py\n")
+    (discovery / "in_scope_files.txt").write_bytes(f"././{source_name}\r\n".encode())
     ledger = discovery / "candidate_ledger.jsonl"
-    rows = (
-        candidates
-        if candidates is not None
-        else [
-            {
-                "candidate_id": "candidate-1",
-                "cwe_ids": ["CWE-89"],
-                "locations": [{"path": "app.py", "start_line": 1, "end_line": 1, "role": "sink"}],
-                "summary": "User input reaches a SQL statement",
-                "evidence": "request.args['value'] reaches execute() without parameter binding",
-            }
-        ]
-    )
+    rows = [budget_candidate()] if candidates is None else candidates
     ledger.write_text("".join(f"{json.dumps(row)}\n" for row in rows))
     if terminal:
-        manifest = scan_dir / "artifacts" / "deep_discovery" / "coordinator-manifest.json"
-        manifest.parent.mkdir(parents=True, exist_ok=True)
-        manifest.write_text('{"status":"succeeded"}\n')
-        with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-            connection.execute(
-                """
-                UPDATE deep_scan_runs
-                SET status = 'succeeded', phase = 'terminal', terminal_reason = ?,
-                    manifest_path = ?, completed_at = updated_at
-                WHERE scan_id = ?
-                """,
-                (terminal_reason, str(manifest), scan_id),
-            )
+        mark_deep_coordinator_succeeded(state_dir, scan_id, scan_dir)
+        if terminal != "saturated":
+            with sqlite3.connect(state_dir / "workbench.sqlite3") as db:
+                db.execute("UPDATE deep_scan_runs SET terminal_reason = ?", (terminal,))
     return state_dir, target, scan_dir, scan_id, ledger
 
 
-def complete_budget_scan(state_dir: Path, scan_id: str, *, check: bool = True) -> dict[str, object]:
-    return run_workbench(
+def complete_budget_scan(
+    state_dir, scan_id, cost=BUDGET_COST, *, warning=BUDGET_WARNING, check=True
+):
+    return scan_command(
         state_dir,
         "complete-budget-exhausted-scan",
-        "--scan-id",
         scan_id,
         "--cost-json",
-        json.dumps(BUDGET_COST),
+        json.dumps(cost),
         "--message",
-        BUDGET_WARNING,
+        warning,
         check=check,
     )
 
 
-def test_cost_limit_increases_are_saved_without_replacing_the_scan_recipe(
-    tmp_path: Path,
-) -> None:
-    state_dir, _, _, scan_id, _ = budget_scan_fixture(tmp_path)
-    original = run_workbench(state_dir, "get-scan-recipe", "--scan-id", scan_id)["recipe"]
-    for limit in (0.0055, 0.006):
-        run_workbench(
-            state_dir,
-            "set-scan-cost-limit",
-            "--scan-id",
-            scan_id,
-            "--max-cost-usd",
-            str(limit),
-        )
-    saved = run_workbench(state_dir, "get-scan-recipe", "--scan-id", scan_id)["recipe"]
+def test_running_scan_can_only_raise_its_cost_limit(tmp_path):
+    state, _, _, scan_id, _ = budget_scan_fixture(tmp_path)
+    update = partial(scan_command, state, "set-scan-cost-limit", scan_id, "--max-cost-usd")
+    original = scan_command(state, "get-scan-recipe", scan_id)["recipe"]
+    update("0.006")
+    reject("exceed the current limit", update, "0.006")
+    reject("exceed the current limit", update, "0.0055")
+    for bad in ("0", "nan", "inf"):
+        reject("positive finite", update, bad)
+    saved = scan_command(state, "get-scan-recipe", scan_id)["recipe"]
     assert saved == {**original, "maxCostUsd": 0.006}
-    assert complete_budget_scan(state_dir, scan_id)["scan"]["progress"]["status"] == "complete"
-    stopped = run_workbench(
-        state_dir,
-        "set-scan-cost-limit",
-        "--scan-id",
-        scan_id,
-        "--max-cost-usd",
-        "1",
-        check=False,
+    measured = {**BUDGET_COST, "estimatedUsd": 0.006}
+    reject(
+        "has not exceeded its configured cost limit", complete_budget_scan, state, scan_id, measured
     )
-    assert stopped["returncode"] != 0
+    assert complete_budget_scan(state, scan_id)["scan"]["progress"]["status"] == "complete"
+    reject("running CLI scan", update, "1")
 
 
-@pytest.mark.parametrize("limit", ["0", "-1", "nan", "inf", "0.004", "0.005"])
-def test_cost_limit_rejects_invalid_or_nonincreasing_totals(tmp_path: Path, limit: str) -> None:
-    state_dir, _, _, scan_id, _ = budget_scan_fixture(tmp_path, mode="standard")
-    result = run_workbench(
-        state_dir,
-        "set-scan-cost-limit",
-        "--scan-id",
-        scan_id,
-        "--max-cost-usd",
-        limit,
-        check=False,
+def test_budget_exhaustion_defers_scoped_discovery_and_supporting_paths(tmp_path):
+    warning = BUDGET_WARNING + "\n" + "Diagnostic detail.\n" * 150 + "Final diagnostic."
+    path = "dir\u2028name.py"
+    candidate = budget_candidate(path)
+    candidate["locations"].insert(
+        0, {"path": "shared/control.py", "start_line": 9, "end_line": 9, "role": "root_control"}
     )
-    assert result["returncode"] != 0
-    assert (
-        run_workbench(state_dir, "get-scan-recipe", "--scan-id", scan_id)["recipe"]["maxCostUsd"]
-        == 0.005
+    state_dir, target, scan_dir, scan_id, ledger = budget_scan_fixture(
+        tmp_path, candidates=[candidate], scoped=True, terminal="capped", source_name=path
     )
-
-
-def test_budget_exhaustion_preserves_unvalidated_discovery_as_deferred_work(
-    tmp_path: Path,
-) -> None:
-    state_dir, target, scan_dir, scan_id, ledger = budget_scan_fixture(tmp_path)
     original_ledger = ledger.read_bytes()
 
-    completed = complete_budget_scan(state_dir, scan_id)["scan"]
+    completed = complete_budget_scan(state_dir, scan_id, warning=warning)["scan"]
 
     assert completed["progress"]["status"] == "complete"
     assert completed["findings"] == []
     assert completed["cost"] == BUDGET_COST
-    assert completed["warnings"] == [BUDGET_WARNING]
+    assert completed["warnings"] == [warning]
+    assert get_scan(state_dir, scan_id)["scan"]["warnings"] == [warning]
     assert ledger.read_bytes() == original_ledger
     manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
     assert manifest["scan"]["target"]["displayName"] == target.name
     assert manifest["scan"]["target"]["targetId"] == stable_target_id(target)
-    assert manifest["scan"]["sealedAt"]
-    coverage = json.loads((scan_dir / "coverage.json").read_text())
-    assert coverage["mode"] == "deep_repository"
-    assert coverage["completeness"] == "partial"
-    assert coverage["deferred"][0]["id"] == "candidate-1"
-    assert coverage["deferred"][0]["paths"] == ["app.py"]
-    assert "cost limit" in coverage["deferred"][0]["reason"]
-    assert "User input reaches a SQL statement" in coverage["deferred"][0]["reason"]
+    assert manifest["scan"]["artifacts"]
+    assert warning in manifest["scan"]["scope"]["limitations"]
+    coverage = read_review_state(state_dir, scan_dir)
+    assert coverage["mode"] == coverage["inventoryStrategy"] == "scoped_path"
+    assert coverage["includePaths"] == [path]
+    [task] = coverage["deferred"]
+    assert task["id"] == "candidate-1"
+    assert task["paths"] == ["shared/control.py", path]
+    assert "cost limit" in task["reason"]
+    assert "User input reaches a SQL statement" in task["reason"]
     assert coverage["surfaces"][0]["disposition"] == "needs_follow_up"
     report = (scan_dir / "report.md").read_text()
-    assert "No findings were validated before the scan reached its cost limit" in report
-    assert "User input reaches a SQL statement" in report
+    assert "No findings were reported." in report
+    assert DEFERRED_REASON in report
 
 
-def test_budget_exhaustion_preserves_authored_validated_findings(tmp_path: Path) -> None:
-    state_dir, target, scan_dir, scan_id, _ = budget_scan_fixture(tmp_path)
-    write_completed_contract(
-        scan_dir,
-        scan_id,
-        target,
-        relative_path="app.py",
-        coverage_mode="deep_repository",
+def test_budget_exhaustion_preserves_reported_deferred_and_dismissed_candidates(tmp_path):
+    candidates = [
+        budget_candidate(),
+        budget_candidate(candidate_id="published"),
+        budget_candidate(candidate_id="waiting"),
+        budget_candidate(candidate_id="dismissed", validation={"disposition": "suppressed"}),
+    ]
+    state, target, scan, scan_id, _ = budget_scan_fixture(tmp_path, candidates=candidates)
+    docs = write_deep_contract(scan, scan_id, target, relative_path="app.py")
+    prior = "The deployment configuration was unavailable."
+    docs["manifest"]["scan"]["scope"]["limitations"] = [prior]
+    docs["findings"]["findings"][0]["provenance"]["candidateId"] = "published"
+    waiting = {"id": "missing-proof", "candidateId": "waiting", "reason": "Missing environment."}
+    docs["coverage"]["deferred"].append(waiting)
+    docs["coverage"]["surfaces"].append(
+        review_surface("candidate-dismissed", "Already dismissed", "rejected")
     )
+    manifest = scan / "scan-manifest.json"
+    manifest.write_text(json.dumps(docs["manifest"]))
+    (scan / "coverage.json").write_text(json.dumps(docs["coverage"]))
+    (scan / "findings.json").write_text(json.dumps(docs["findings"]))
 
-    completed = complete_budget_scan(state_dir, scan_id)["scan"]
-
-    assert completed["progress"]["status"] == "complete"
-    assert completed["findingCount"] == 1
-    assert "Unsafe archive extraction" in completed["findings"][0]["title"]
-    coverage = json.loads((scan_dir / "coverage.json").read_text())
-    assert coverage["completeness"] == "partial"
-    assert coverage["deferred"][0]["id"] == "candidate-1"
-
-
-@pytest.mark.parametrize(
-    ("validation", "attack_path", "surface_disposition", "deferred"),
-    [
-        ("suppressed", None, "rejected", False),
-        ("reportable", "ignore", "rejected", False),
-        ("suppressed", "ignore", "rejected", False),
-        ("not_applicable", None, "not_applicable", False),
-        ("not_applicable", "ignore", "not_applicable", False),
-        ("deferred", "ignore", "needs_follow_up", True),
-        ("suppressed", "deferred", "needs_follow_up", True),
-        ("not_applicable", "deferred", "needs_follow_up", True),
-        ("reportable", None, "needs_follow_up", True),
-        ("reportable", "reportable", "needs_follow_up", True),
-        (None, None, "needs_follow_up", True),
-    ],
-)
-def test_budget_exhaustion_preserves_existing_candidate_decisions(
-    tmp_path: Path,
-    validation: str | None,
-    attack_path: str | None,
-    surface_disposition: str,
-    deferred: bool,
-) -> None:
-    state_dir, _, scan_dir, scan_id, ledger = budget_scan_fixture(tmp_path)
-    candidate = json.loads(ledger.read_text())
-    if validation is not None:
-        candidate["validation"] = {"disposition": validation}
-    if attack_path is not None:
-        candidate["attack_path"] = {"decision": attack_path}
-    ledger.write_text(f"{json.dumps(candidate)}\n")
-
-    completed = complete_budget_scan(state_dir, scan_id)["scan"]
-
-    assert completed["progress"]["status"] == "complete"
-    assert completed["findings"] == []
-    coverage = json.loads((scan_dir / "coverage.json").read_text())
-    assert coverage["completeness"] == "partial"
-    assert coverage["surfaces"][0]["disposition"] == surface_disposition
-    assert any(row["id"] == "candidate-1" for row in coverage["deferred"]) is deferred
-    if not deferred:
-        assert coverage["deferred"][0]["id"] == "scan-cost-limit"
+    completed = complete_budget_scan(state, scan_id)["scan"]
+    [finding] = completed["findings"]
+    assert "Unsafe archive extraction" in finding["title"]
+    coverage = read_review_state(state, scan)
+    existing, new = coverage["deferred"]
+    assert existing == waiting
+    assert new["id"] == "candidate-1"
+    [saved] = [s for s in coverage["surfaces"] if s["id"] == "candidate-dismissed"]
+    assert (saved["label"], saved["disposition"]) == ("Already dismissed", "rejected")
+    assert json.loads(manifest.read_text())["scan"]["scope"]["limitations"] == [
+        prior,
+        DEFERRED_REASON,
+    ]
+    assert DEFERRED_REASON in (scan / "report.md").read_text()
 
 
-def test_budget_exhaustion_preserves_existing_terminal_surface(tmp_path: Path) -> None:
-    state_dir, target, scan_dir, scan_id, ledger = budget_scan_fixture(tmp_path)
-    candidate = json.loads(ledger.read_text())
-    candidate["validation"] = {"disposition": "suppressed"}
-    ledger.write_text(f"{json.dumps(candidate)}\n")
-    write_completed_contract(
-        scan_dir,
-        scan_id,
-        target,
-        relative_path="app.py",
-        coverage_mode="deep_repository",
-    )
-    coverage_path = scan_dir / "coverage.json"
-    coverage = json.loads(coverage_path.read_text())
-    coverage["surfaces"].append(
-        {
-            "id": "candidate-candidate-1",
-            "label": "Already dismissed candidate",
-            "disposition": "rejected",
-            "receiptRefs": [],
-        }
-    )
-    coverage_path.write_text(json.dumps(coverage))
-
-    completed = complete_budget_scan(state_dir, scan_id)["scan"]
-
-    assert completed["findingCount"] == 1
-    preserved = json.loads(coverage_path.read_text())
-    assert sum(row["id"] == "candidate-candidate-1" for row in preserved["surfaces"]) == 1
-    assert preserved["surfaces"][1]["disposition"] == "rejected"
-    assert not any(row["id"] == "candidate-1" for row in preserved["deferred"])
+def test_budget_exhaustion_prioritizes_deferred_and_terminal_candidate_decisions(tmp_path):
+    cases = {
+        "suppressed": ("suppressed", None, "rejected"),
+        "ignored": ("reportable", "ignore", "rejected"),
+        "inapplicable": ("not_applicable", "ignore", "not_applicable"),
+        "pending-validation": ("deferred", "ignore", "needs_follow_up"),
+        "pending-attack": ("suppressed", "deferred", "needs_follow_up"),
+        "open-attack": ("not_applicable", "deferred", "needs_follow_up"),
+        "unpublished": ("reportable", "reportable", "needs_follow_up"),
+    }
+    candidates = []
+    for name, (validation, attack, _) in cases.items():
+        candidate = budget_candidate(candidate_id=name, validation={"disposition": validation})
+        if attack:
+            candidate["attack_path"] = {"decision": attack}
+        candidates.append(candidate)
+    state, _, scan, scan_id, _ = budget_scan_fixture(tmp_path, candidates=candidates)
+    assert complete_budget_scan(state, scan_id)["scan"]["findings"] == []
+    coverage = read_review_state(state, scan)
+    assert coverage["mode"] == "deep_repository"
+    assert {s["id"]: s["disposition"] for s in coverage["surfaces"]} == {
+        f"candidate-{name}": disposition for name, (_, _, disposition) in cases.items()
+    }
+    assert {r["id"] for r in coverage["deferred"]} == {
+        "pending-validation",
+        "pending-attack",
+        "open-attack",
+        "unpublished",
+    }
 
 
 @pytest.mark.parametrize(
     ("reason", "marker_added"),
     [
-        ("Upstream validation dependency was unavailable.", True),
+        (None, True),
         ("Validation was deferred because the scan reached its cost limit unexpectedly.", True),
-        ("Validation was deferred because the scan reached its cost limit.", False),
+        (DEFERRED_REASON, False),
         (
             "Validation was deferred because the scan reached its cost limit: existing proof gap.",
             False,
         ),
     ],
 )
-def test_budget_exhaustion_preserves_existing_deferred_work_with_one_trusted_marker(
-    tmp_path: Path,
-    reason: str,
-    marker_added: bool,
-) -> None:
-    state_dir, target, scan_dir, scan_id, _ = budget_scan_fixture(tmp_path, candidates=[])
-    write_completed_contract(scan_dir, scan_id, target, coverage_mode="deep_repository")
-    findings_path = scan_dir / "findings.json"
-    findings = json.loads(findings_path.read_text())
-    findings["findings"] = []
-    findings_path.write_text(json.dumps(findings))
-    coverage_path = scan_dir / "coverage.json"
-    coverage = json.loads(coverage_path.read_text())
-    existing = {"id": "existing-proof-gap", "reason": reason, "paths": ["app.py"]}
-    coverage["deferred"] = [existing]
-    coverage_path.write_text(json.dumps(coverage))
-
-    completed = complete_budget_scan(state_dir, scan_id)["scan"]
-
-    assert completed["progress"]["status"] == "complete"
-    preserved = json.loads(coverage_path.read_text())
-    assert preserved["deferred"][0] == existing
-    assert len(preserved["deferred"]) == 1 + marker_added
+def test_budget_exhaustion_includes_one_trusted_reason_without_candidates(
+    tmp_path, reason, marker_added
+):
+    state, target, scan, scan_id, _ = budget_scan_fixture(tmp_path, candidates=[])
+    expected = []
+    if reason is not None:
+        docs = write_completed_contract(scan, scan_id, target, coverage_mode="deep_repository")
+        expected.append({"id": "existing-proof-gap", "reason": reason, "paths": ["app.py"]})
+        docs["coverage"]["deferred"] = expected
+        docs["findings"]["findings"] = []
+        for key in ("findings", "coverage"):
+            (scan / f"{key}.json").write_text(json.dumps(docs[key]))
     if marker_added:
-        assert preserved["deferred"][1] == {
-            "id": "scan-cost-limit",
-            "reason": "Validation was deferred because the scan reached its cost limit.",
-        }
-    assert (
-        "No findings were validated before the scan reached its cost limit"
-        in (scan_dir / "report.md").read_text()
-    )
+        expected.append({"id": "scan-cost-limit", "reason": DEFERRED_REASON})
 
-
-def test_budget_exhaustion_preserves_capped_discovery(tmp_path: Path) -> None:
-    state_dir, _, scan_dir, scan_id, _ = budget_scan_fixture(tmp_path, terminal_reason="capped")
-
-    completed = complete_budget_scan(state_dir, scan_id)["scan"]
-
-    assert completed["progress"]["status"] == "complete"
-    assert (
-        json.loads((scan_dir / "coverage.json").read_text())["deferred"][0]["id"] == "candidate-1"
-    )
-
-
-def test_budget_exhaustion_with_no_candidates_is_honestly_partial(tmp_path: Path) -> None:
-    state_dir, _, scan_dir, scan_id, _ = budget_scan_fixture(tmp_path, candidates=[])
-
-    completed = complete_budget_scan(state_dir, scan_id)["scan"]
-
+    completed = complete_budget_scan(state, scan_id)["scan"]
     assert completed["progress"]["status"] == "complete"
     assert completed["findings"] == []
-    coverage = json.loads((scan_dir / "coverage.json").read_text())
-    assert coverage["completeness"] == "partial"
-    assert coverage["deferred"] == [
-        {
-            "id": "scan-cost-limit",
-            "reason": "Validation was deferred because the scan reached its cost limit.",
-        }
-    ]
+    assert read_review_state(state, scan)["deferred"] == expected
+    assert "No findings were reported." in (scan / "report.md").read_text()
 
 
-def test_budget_exhaustion_preserves_scoped_path_inventory(tmp_path: Path) -> None:
-    state_dir, _, scan_dir, scan_id, _ = budget_scan_fixture(tmp_path, paths=["app.py"])
-
-    completed = complete_budget_scan(state_dir, scan_id)["scan"]
-
-    assert completed["progress"]["status"] == "complete"
-    coverage = json.loads((scan_dir / "coverage.json").read_text())
-    assert coverage["mode"] == "scoped_path"
-    assert coverage["inventoryStrategy"] == "scoped_path"
-    assert coverage["includePaths"] == ["app.py"]
+def test_budget_exhaustion_rejects_standard_scan(tmp_path):
+    state, target = empty_target_paths(tmp_path)
+    scan = tmp_path / "scan"
+    scan.mkdir(mode=0o700)
+    recipe = {**repository_recipe(target), "maxCostUsd": 0.005}
+    registered = register_scan(state, target, scan, recipe=recipe)
+    reject("Only a running CLI Deep Scan", complete_budget_scan, state, registered["scanId"])
 
 
-def test_budget_exhaustion_rejects_scan_below_configured_limit(tmp_path: Path) -> None:
-    state_dir, _, _, scan_id, _ = budget_scan_fixture(tmp_path)
-    cost = {**BUDGET_COST, "estimatedUsd": 0.005}
-
-    rejected = run_workbench(
-        state_dir,
-        "complete-budget-exhausted-scan",
-        "--scan-id",
-        scan_id,
-        "--cost-json",
-        json.dumps(cost),
-        check=False,
-    )
-
-    assert rejected["returncode"] != 0
-    assert "has not exceeded its configured cost limit" in str(rejected["stderr"])
-
-
-def test_budget_exhaustion_rejects_incomplete_discovery(tmp_path: Path) -> None:
-    state_dir, _, _, scan_id, _ = budget_scan_fixture(tmp_path, terminal=False)
-
-    rejected = complete_budget_scan(state_dir, scan_id, check=False)
-
-    assert rejected["returncode"] != 0
-    assert "requires successfully completed Deep Scan discovery" in str(rejected["stderr"])
-    assert (
-        run_workbench(state_dir, "get-scan", "--scan-id", scan_id)["scan"]["progress"]["status"]
-        == "running"
-    )
+def test_budget_completion_requires_finished_discovery_and_safe_ledger_before_publication(tmp_path):
+    state, _, scan, scan_id, ledger = budget_scan_fixture(tmp_path, terminal=None)
+    finish = partial(complete_budget_scan, state, scan_id)
+    reject("requires successfully completed Deep Scan discovery", finish)
+    assert get_scan(state, scan_id)["scan"]["progress"]["status"] == "running"
+    mark_deep_coordinator_succeeded(state, scan_id, scan)
+    valid = ledger.read_text()
+    unsafe = "candidate location must be repository-relative"
+    for candidate, error in [
+        ({"candidate_id": "incomplete"}, "invalid candidate"),
+        (budget_candidate(), "invalid candidate"),  # Duplicate ID from the valid first row.
+        (budget_candidate("../outside.py", candidate_id="relative"), unsafe),
+        (budget_candidate("C:/outside.py", candidate_id="drive"), unsafe),
+        (
+            budget_candidate("outside-scope.py", candidate_id="unknown"),
+            "must include a location in its in-scope inventory",
+        ),
+    ]:
+        ledger.write_text(valid + json.dumps(candidate) + "\n")
+        reject(error, finish)
+        assert not (scan / "findings.json").exists()
+    ledger.write_text(valid)
+    assert finish()["scan"]["progress"]["status"] == "complete"
 
 
-def test_budget_exhaustion_rejects_standard_scan(tmp_path: Path) -> None:
-    state_dir, _, _, scan_id, _ = budget_scan_fixture(tmp_path, mode="standard")
-
-    rejected = complete_budget_scan(state_dir, scan_id, check=False)
-
-    assert rejected["returncode"] != 0
-    assert "Only a running CLI Deep Scan" in str(rejected["stderr"])
-
-
-def test_budget_exhaustion_rejects_invalid_candidate_ledger(tmp_path: Path) -> None:
-    state_dir, _, _, scan_id, ledger = budget_scan_fixture(tmp_path)
-    ledger.write_text('{"candidate_id":"candidate-1"}\n')
-
-    rejected = complete_budget_scan(state_dir, scan_id, check=False)
-
-    assert rejected["returncode"] != 0
-    assert "contains an invalid candidate" in str(rejected["stderr"])
-
-
-def test_budget_exhaustion_rejects_unsafe_candidate_path(tmp_path: Path) -> None:
-    state_dir, _, _, scan_id, ledger = budget_scan_fixture(tmp_path)
-    candidate = json.loads(ledger.read_text())
-    candidate["locations"][0]["path"] = "../outside.py"
-    ledger.write_text(f"{json.dumps(candidate)}\n")
-
-    rejected = complete_budget_scan(state_dir, scan_id, check=False)
-
-    assert rejected["returncode"] != 0
-    assert "candidate location must be repository-relative" in str(rejected["stderr"])
-
-
-def test_budget_exhaustion_rejects_candidate_outside_inventory(tmp_path: Path) -> None:
-    state_dir, _, _, scan_id, ledger = budget_scan_fixture(tmp_path)
-    candidate = json.loads(ledger.read_text())
-    candidate["locations"][0]["path"] = "outside-scope.py"
-    ledger.write_text(f"{json.dumps(candidate)}\n")
-
-    rejected = complete_budget_scan(state_dir, scan_id, check=False)
-
-    assert rejected["returncode"] != 0
-    assert "must include a location in its in-scope inventory" in str(rejected["stderr"])
-
-
-def test_budget_exhaustion_rejects_windows_drive_candidate_path(tmp_path: Path) -> None:
-    state_dir, _, _, scan_id, ledger = budget_scan_fixture(tmp_path)
-    candidate = json.loads(ledger.read_text())
-    candidate["locations"][0]["path"] = "C:/outside.py"
-    ledger.write_text(f"{json.dumps(candidate)}\n")
-
-    rejected = complete_budget_scan(state_dir, scan_id, check=False)
-
-    assert rejected["returncode"] != 0
-    assert "candidate location must be repository-relative" in str(rejected["stderr"])
-
-
-def test_budget_exhaustion_preserves_out_of_scope_supporting_evidence(tmp_path: Path) -> None:
-    state_dir, _, scan_dir, scan_id, ledger = budget_scan_fixture(tmp_path)
-    candidate = json.loads(ledger.read_text())
-    candidate["locations"].append(
-        {"path": "shared/control.py", "start_line": 9, "end_line": 9, "role": "root_control"}
-    )
-    ledger.write_text(f"{json.dumps(candidate)}\n")
-
-    completed = complete_budget_scan(state_dir, scan_id)["scan"]
-
-    assert completed["progress"]["status"] == "complete"
-    coverage = json.loads((scan_dir / "coverage.json").read_text())
-    assert coverage["deferred"][0]["paths"] == ["app.py", "shared/control.py"]
-
-
-def test_budget_exhaustion_preserves_unicode_line_separator_inventory(tmp_path: Path) -> None:
-    candidate = {
-        "candidate_id": "candidate-1",
-        "cwe_ids": ["CWE-89"],
-        "locations": [{"path": "dir\u2028name.py", "start_line": 1, "end_line": 1, "role": "sink"}],
-        "summary": "Candidate in a Unicode filename",
-        "evidence": "The source contains an untrusted SQL expression.",
-    }
-    state_dir, target, scan_dir, scan_id, _ = budget_scan_fixture(tmp_path, candidates=[candidate])
-    (target / "dir\u2028name.py").write_text("query = value\n")
-    (scan_dir / "artifacts" / "02_discovery" / "in_scope_files.txt").write_text(
-        "dir\u2028name.py\n"
-    )
-
-    completed = complete_budget_scan(state_dir, scan_id)["scan"]
-
-    assert completed["progress"]["status"] == "complete"
-    coverage = json.loads((scan_dir / "coverage.json").read_text())
-    assert coverage["deferred"][0]["paths"] == ["dir\u2028name.py"]
-
-
-def test_budget_exhaustion_rejects_symlink_candidate_ledger(tmp_path: Path) -> None:
-    state_dir, _, _, scan_id, ledger = budget_scan_fixture(tmp_path)
+def test_budget_exhaustion_rejects_symlink_candidate_ledger(tmp_path):
+    state, _, _, scan_id, ledger = budget_scan_fixture(tmp_path)
     outside = tmp_path / "outside.jsonl"
-    outside.write_text(ledger.read_text())
-    ledger.unlink()
+    ledger.rename(outside)
     ledger.symlink_to(outside)
-
-    rejected = complete_budget_scan(state_dir, scan_id, check=False)
-
+    rejected = complete_budget_scan(state, scan_id, check=False)
     assert rejected["returncode"] != 0
-    assert "candidate ledger path" in str(rejected["stderr"]).casefold()
+    assert "candidate ledger path" in rejected["stderr"].casefold()
 
 
-def test_workbench_reopens_workspace_only_from_owning_thread(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    workspace = create_saved_workspace(state_dir, target, thread_id="thread-a")
-
-    reopened = run_workbench(
-        state_dir,
-        "get-workspace",
-        "--workspace-id",
-        str(workspace["id"]),
-        "--thread-id",
-        "thread-a",
-    )
-    assert reopened["id"] == workspace["id"]
-
-    rejected = run_workbench(
-        state_dir,
-        "get-workspace",
-        "--workspace-id",
-        str(workspace["id"]),
-        "--thread-id",
-        "thread-b",
-        check=False,
-    )
-    assert rejected["returncode"] != 0
-    assert "workspace not found in this thread" in str(rejected["stderr"])
+def test_workbench_reopens_workspace_only_from_owning_thread(tmp_path):
+    state, target = empty_target_paths(tmp_path)
+    workspace = create_saved_workspace(state, target, thread_id="owner")
+    reopen = partial(workspace_command, state, "get-workspace", workspace["id"], "--thread-id")
+    assert reopen("owner")["id"] == workspace["id"]
+    reject("workspace not found in this thread", reopen, "other")
 
 
-def test_completion_normalizes_unsealed_deep_inventory_strategy_alias(
-    tmp_path: Path,
-) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    (target / "src").mkdir(parents=True)
-    workspace_id = str(uuid.uuid4())
-    run_workbench(
-        state_dir,
-        "create-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--thread-id",
-        "thread-i",
-        "--target-path",
-        str(target),
-    )
-    run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--mode",
-        "deep",
-    )
-    scan_id, scan_dir = start_workspace_scan(state_dir, workspace_id, tmp_path / "scans")
-    run_workbench(
-        state_dir,
-        "begin-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--thread-id",
-        "thread-i",
-        environment={"CODEX_HOME": str(codex_home)},
-    )
-    manifest_path = scan_dir / "coordinator-manifest.json"
-    manifest_path.write_text("{}\n")
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            """
-            UPDATE deep_scan_runs
-            SET status = 'succeeded', phase = 'terminal',
-                terminal_reason = 'capped', manifest_path = ?,
-                completed_at = updated_at
-            WHERE scan_id = ?
-            """,
-            (str(manifest_path), scan_id),
-        )
-    write_completed_contract(
-        scan_dir,
-        scan_id,
-        target,
-        inventory_strategy="deep_repository_repeated_discovery",
-    )
-
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-
-    assert completed["scan"]["progress"]["status"] == "complete"
-    coverage = json.loads((scan_dir / "coverage.json").read_text())
-    assert coverage["mode"] == "deep_repository"
-    assert coverage["inventoryStrategy"] == "repository"
-
-
-def test_completion_warns_after_plain_directory_changes(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
+@pytest.mark.parametrize("moved", [False, True])
+def test_completion_warns_and_preserves_scanned_snapshot_after_directory_changes(tmp_path, moved):
+    state, target = empty_target_paths(tmp_path)
     source = target / "app.py"
     source.write_text("version = 1\n")
-    saved = create_saved_workspace(state_dir, target)
-    started = start_delivered_scan(
-        state_dir,
-        "--workspace-id",
-        str(saved["id"]),
-        "--scan-root",
-        str(tmp_path / "scans"),
-    )
-    scan_id = str(started["results"]["scanId"])
-    scan_dir = Path(str(started["results"]["scanDir"]))
-    write_completed_contract(scan_dir, scan_id, target, relative_path="app.py")
-    original_digest = started["results"]["contract"]["target"]["requiredSnapshotDigest"]
-    source.write_text("version = 2\n")
+    scan = start_delivered_scan(state, create_saved_workspace(state, target)["id"])
+    scan_id, directory = scan["scanId"], Path(scan["scanDir"])
+    digest = scan["contract"]["target"]["requiredSnapshotDigest"]
+    write_completed_contract(directory, scan_id, target, relative_path="app.py")
+    if moved:
+        target.rename(tmp_path / "moved")
+    else:
+        source.write_text("version = 2\n")
 
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-
-    assert completed["scan"]["progress"]["status"] == "complete"
-    assert completed["scan"]["warnings"] == [DIRECTORY_CHANGED_WARNING]
-    assert completed["targetWarnings"] == [DIRECTORY_CHANGED_WARNING]
-    manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-    assert manifest["scan"]["target"]["snapshotDigest"] == original_digest
+    completed = scan_command(state, "complete-scan", scan_id)
+    result = completed["scan"]
+    assert result["progress"]["status"] == "complete"
     assert (
-        run_workbench(state_dir, "get-scan", "--scan-id", scan_id)["scan"]["warnings"]
-        == completed["scan"]["warnings"]
+        result["warnings"]
+        == completed["targetWarnings"]
+        == get_scan(state, scan_id)["scan"]["warnings"]
     )
+    [warning] = result["warnings"]
+    if moved:
+        assert "selected checkout is no longer accessible" in warning
+        assert "results were saved" in warning
+        assert result["remediationAvailable"] is False
+    else:
+        assert warning == DIRECTORY_CHANGED_WARNING
+    assert result["findingCount"] == 1
+    assert (directory / "report.md").is_file()
+    manifest = json.loads((directory / "scan-manifest.json").read_text())
+    assert manifest["scan"]["target"]["snapshotDigest"] == digest
 
 
-def test_completion_warns_when_scanned_directory_becomes_unavailable(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    (target / "app.py").write_text("version = 1\n")
-    scan_id, scan_dir = start_saved_scan(state_dir, target, tmp_path / "scans")
-    write_completed_contract(scan_dir, scan_id, target, relative_path="app.py")
-    target.rename(tmp_path / "moved-target")
-
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-
-    assert completed["scan"]["progress"]["status"] == "complete"
-    assert completed["scan"]["warnings"] == [TARGET_UNAVAILABLE_WARNING]
-    assert completed["targetWarnings"] == [TARGET_UNAVAILABLE_WARNING]
-    assert completed["scan"]["findingCount"] == 1
-    assert completed["scan"]["remediationAvailable"] is False
-    assert (scan_dir / "report.md").is_file()
-
-
-def test_scan_start_rejects_artifact_root_inside_target(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    saved = create_saved_workspace(state_dir, target)
-
-    failed = run_workbench(
-        state_dir,
-        "start-scan",
-        "--workspace-id",
-        str(saved["id"]),
-        "--scan-root",
-        str(target / "scan-artifacts"),
-        check=False,
-    )
-
-    assert failed["returncode"] != 0
-    assert "scan artifact directory must be outside" in str(failed["stderr"])
-
-
-def test_workbench_serializes_concurrent_scan_completion(tmp_path: Path) -> None:
-    state_dir, target, scan_id, scan_dir = empty_target_scan(tmp_path)
-    write_completed_contract(scan_dir, scan_id, target)
-
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        results = list(
-            executor.map(
-                lambda _: run_workbench(
-                    state_dir,
-                    "complete-scan",
-                    "--scan-id",
-                    scan_id,
-                ),
-                range(2),
-            )
-        )
-
-    assert all(result["scan"]["progress"]["status"] == "complete" for result in results)
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert (
-            connection.execute("SELECT seal_manifest_digest FROM scans WHERE id = ?", (scan_id,))
-            .fetchone()[0]
-            .startswith("sha256:")
-        )
-        assert connection.execute(
-            "SELECT COUNT(*) FROM finding_occurrences WHERE scan_id = ?", (scan_id,)
-        ).fetchone() == (1,)
-
-
-def test_workbench_persists_scan_model_and_updates_it_from_progress(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    saved = create_saved_workspace(state_dir, target)
+def test_running_scan_tracks_its_model_and_monotonic_progress(tmp_path):
+    state, target = empty_target_paths(tmp_path)
+    workspace = create_saved_workspace(state, target)
     started = start_delivered_scan(
-        state_dir,
-        "--workspace-id",
-        str(saved["id"]),
-        "--model",
-        "gpt-5.6-sol",
-        "--reasoning-effort",
-        "high",
+        state, workspace["id"], "--model", "gpt-5.6-sol", "--reasoning-effort", "high"
     )
-    scan = started["results"]
-    scan_id = str(scan["scanId"])
-    assert scan["model"] == "gpt-5.6-sol"
-    assert scan["reasoningEffort"] == "high"
-
-    listed = run_workbench(state_dir, "list-scans")["scans"]
-    assert listed[0]["model"] == "gpt-5.6-sol"
-    assert listed[0]["reasoningEffort"] == "high"
-
-    updated = run_workbench(
-        state_dir,
-        "update-progress",
-        "--scan-id",
-        scan_id,
+    scan_id = started["scanId"]
+    [listed] = run_workbench(state, "list-scans")["scans"]
+    for row in (started, listed):
+        assert (row["model"], row["reasoningEffort"]) == ("gpt-5.6-sol", "high")
+    update = partial(update_progress, state, scan_id)
+    changed = update(
         "--phase",
-        "discovery",
+        "validation",
+        "--review-items-total",
+        "10",
+        "--review-items-completed",
+        "6",
         "--model",
         "gpt-5.6-terra",
         "--reasoning-effort",
         "low",
     )["scan"]
-    assert updated["model"] == "gpt-5.6-terra"
-    assert updated["reasoningEffort"] == "low"
+    assert changed["progress"]["updatedAt"] > started["progress"]["updatedAt"]
+    preserved = update("--phase", "validation")["scan"]
+    reject("earlier phase", update, "--phase", "discovery")
+    reject("cannot decrease", update, "--review-items-completed", "5")
+    reject("cannot exceed", update, "--review-items-completed", "11")
+    reject("Only Deep Scan", update, "--deep-review-pass", "1")
+    for row in (changed, preserved, get_scan(state, scan_id)["scan"]):
+        assert (row["model"], row["reasoningEffort"]) == ("gpt-5.6-terra", "low")
+        assert row["progress"]["phase"] == "validation"
+        assert row["progress"]["coverage"] == {
+            "closedRows": 6,
+            "filesTotal": None,
+            "worklistRows": 10,
+        }
+    stopped = fail_scan(state, scan_id, "Stopped.")["scan"]
+    assert stopped["progress"]["updatedAt"] > preserved["progress"]["updatedAt"]
 
-    preserved = run_workbench(
-        state_dir,
-        "update-progress",
-        "--scan-id",
-        scan_id,
-        "--phase",
-        "discovery",
-    )["scan"]
-    assert preserved["model"] == "gpt-5.6-terra"
-    assert preserved["reasoningEffort"] == "low"
 
-
-def test_workbench_persists_progress_and_indexes_completed_findings(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    saved = create_saved_workspace(state_dir, target)
-    workspace_id = str(saved["id"])
-    assert saved["userContext"] == "Pay attention to uploaded archives."
-
-    started = run_workbench(
-        state_dir,
-        "start-scan",
-        "--workspace-id",
-        workspace_id,
+def test_workbench_persists_progress_and_indexes_completed_findings(tmp_path):
+    state, target = empty_target_paths(tmp_path)
+    saved = create_saved_workspace(
+        state, target, user_context="Pay attention to uploaded archives."
+    )
+    root = target / "scan-artifacts"
+    reject(
+        "scan artifact directory must be outside",
+        start_scan_command,
+        state,
+        saved["id"],
         "--scan-root",
-        str(tmp_path / "scans"),
+        str(root),
     )
-    results = started["results"]
-    assert isinstance(results, dict)
-    assert results["userContext"] == "Pay attention to uploaded archives."
-    scan_id = str(results["scanId"])
-    scan_dir = Path(str(results["scanDir"]))
-    assert results["progress"]["phase"] == "preflight"
-    assert results["handoffStatus"] == "pending"
-    assert results["contract"]["target"]["targetId"] == stable_target_id(target)
-    assert results["contract"]["scope"]["requiredIncludePaths"] == ["."]
-    assert results["contract"]["scope"]["requiredExcludePaths"] == []
-    assert not (scan_dir / "progress.json").exists()
-    assert not (scan_dir / "events.jsonl").exists()
-
-    claim_token = str(uuid.uuid4())
-    claimed = run_workbench(
-        state_dir, "claim-handoff-delivery", "--scan-id", scan_id, "--claim-token", claim_token
-    )
-    assert claimed["results"]["handoffClaimedAt"] is not None
-    assert claimed["results"]["handoffClaimToken"] == claim_token
-    released = run_workbench(
-        state_dir, "release-handoff-delivery", "--scan-id", scan_id, "--claim-token", claim_token
-    )
-    assert released["results"]["handoffClaimedAt"] is None
-    claimed_again = run_workbench(
-        state_dir, "claim-handoff-delivery", "--scan-id", scan_id, "--claim-token", claim_token
-    )
-    assert claimed_again["results"]["handoffClaimedAt"] is not None
-    delivered = run_workbench(
-        state_dir, "mark-handoff-delivered", "--scan-id", scan_id, "--claim-token", claim_token
-    )
-    assert delivered["results"]["handoffStatus"] == "delivered"
-    assert delivered["results"]["handoffClaimedAt"] is None
-
-    updated = run_workbench(
-        state_dir,
-        "update-progress",
-        "--scan-id",
+    assert not root.exists()
+    scan = start_scan_command(state, saved["id"])["results"]
+    reject("already has a scan", save_workspace, state, saved["id"], str(target), ".", "standard")
+    assert scan["userContext"] == "Pay attention to uploaded archives."
+    directory = Path(scan["scanDir"])
+    assert directory.is_relative_to(state / "scans")
+    scan_id = scan["scanId"]
+    assert scan["progress"]["phase"] == "preflight"
+    assert scan["handoffStatus"] == "pending"
+    assert scan["contract"]["target"]["targetId"] == stable_target_id(target)
+    assert scan["contract"]["scope"]["requiredIncludePaths"] == ["."]
+    assert scan["contract"]["scope"]["requiredExcludePaths"] == []
+    token = str(uuid.uuid4())
+    scan_claim_command(state, "claim-handoff-delivery", scan_id, token)
+    mark_handoff_delivered(state, scan_id, token)
+    update_progress(
+        state,
         scan_id,
         "--phase",
         "validation",
@@ -893,753 +492,302 @@ def test_workbench_persists_progress_and_indexes_completed_findings(tmp_path: Pa
         "--reportable-findings-count",
         "1",
         "--claim-token",
-        claim_token,
+        token,
     )
-    assert updated["scan"]["progress"]["coverage"] == {
-        "closedRows": 22,
-        "filesTotal": 0,
-        "worklistRows": 31,
-    }
-    assert updated["scan"]["progress"]["candidates"] == {"reportable": 1}
+    progress = get_scan(state, scan_id)["scan"]["progress"]
+    assert progress["coverage"] == {"closedRows": 22, "filesTotal": None, "worklistRows": 31}
+    assert progress["candidates"] == {"reportable": 1}
+    docs = write_completed_contract(directory, scan_id, target)
+    (authored,) = docs["findings"]["findings"]
+    scan_claim_command(state, "complete-scan", scan_id, token)
+    reopened = workspace_command(state, "get-workspace", saved["id"])["results"]
+    assert reopened["progress"]["status"] == "complete"
+    assert reopened["artifacts"]["findings"] == str(directory / "findings.json")
+    (finding,) = reopened["findings"]
+    assert finding["findingId"].startswith("csf_")
+    assert finding["occurrenceId"].startswith("occ_")
+    for key in (
+        "severity",
+        "validation",
+        "rootCause",
+        "codeEvidence",
+        "attackPath",
+        "preventiveControls",
+        "remediationTests",
+    ):
+        assert finding[key] == authored[key], key
+    assert finding["evidenceExcerpt"] == authored["codeEvidence"][0]["code"]
+    assert finding["locations"][0]["absolutePath"] == str(target / "src/extract.py")
 
-    write_completed_contract(scan_dir, scan_id, target)
-    completed = run_workbench(
-        state_dir, "complete-scan", "--scan-id", scan_id, "--claim-token", claim_token
-    )
-    completed_scan = completed["scan"]
-    assert completed_scan["progress"]["status"] == "complete"
-    assert completed_scan["findingCount"] == 1
-    assert completed_scan["severityCounts"] == {"high": 1}
-    assert completed_scan["reportAvailable"] is True
-    assert completed_scan["artifacts"]["findings"] == str(
-        Path(str(completed_scan["scanDir"])) / "findings.json"
-    )
-    finding = completed_scan["findings"][0]
-    assert finding["severity"] == {
-        "level": "high",
-        "rationale": "The reachable write can escape the extraction root.",
-    }
-    assert finding["validation"]["summary"] == (
-        "A crafted entry wrote outside the extraction root."
-    )
-    assert finding["validation"]["assertions"] == [
-        "The archive entry controls the destination path."
-    ]
-    assert finding["rootCause"]["summary"] == (
-        "The archive destination is written before containment is enforced."
-    )
-    assert finding["rootCause"]["evidenceRefs"] == ["archive-write"]
-    assert finding["codeEvidence"][0]["id"] == "archive-write"
-    assert finding["codeEvidence"][0]["code"] == "destination.write_bytes(entry.read())"
-    assert finding["validation"]["evidenceRefs"] == ["archive-write"]
-    assert finding["evidenceExcerpt"] == "destination.write_bytes(entry.read())"
-    assert finding["attackPath"]["dataFlow"] == (
-        "archive entry -> destination path -> filesystem write"
-    )
-    assert finding["attackPath"]["impact"]["level"] == "high"
-    assert finding["attackPath"]["evidenceRefs"] == ["archive-write"]
-    assert finding["preventiveControls"] == ["Use a containment-checking extraction helper."]
-    assert finding["remediationTests"] == ["Reject traversal entries during extraction."]
-    assert finding["locations"][0]["absolutePath"] == str(target / "src" / "extract.py")
 
-    reopened = run_workbench(state_dir, "get-workspace", "--workspace-id", workspace_id)
-    assert reopened["results"]["findings"][0]["findingId"].startswith("csf_")
-    assert reopened["results"]["findings"][0]["occurrenceId"].startswith("occ_")
-    assert reopened["results"]["findings"][0]["attackPath"]["reachability"] == (
-        "An archive uploader can supply the crafted entry."
-    )
-    assert reopened["results"]["findings"][0]["validation"]["limitations"] == [
-        "The test used a temporary extraction directory."
-    ]
+def test_finding_details_survive_legacy_aliases_and_missing_backfill(tmp_path):
+    state, target, scan_id, directory = empty_target_scan(tmp_path)
+    write_completed_contract(directory, scan_id, target)
+    (finding,) = scan_command(state, "complete-scan", scan_id)["scan"]["findings"]
+    set_triage(state, finding["occurrenceId"], "closed", "--close-reason", "already_fixed")
 
-    database = state_dir / "workbench.sqlite3"
-    occurrence_id = reopened["results"]["findings"][0]["occurrenceId"]
-    with sqlite3.connect(database) as connection:
-        connection.execute(
-            "UPDATE finding_occurrences SET details_json = ? WHERE id = ?",
-            (
-                json.dumps(
-                    {
-                        "rootCause": {"code": "destination.write_bytes(entry.read())"},
-                        "root_cause": {
-                            "evidence_refs": ["archive-write"],
-                            "summary": "Legacy containment details remain visible.",
-                        },
-                    }
-                ),
-                occurrence_id,
-            ),
-        )
-    aliased = run_workbench(state_dir, "get-scan", "--scan-id", scan_id)
-    assert aliased["scan"]["findings"][0]["rootCause"] == {
-        "code": "destination.write_bytes(entry.read())",
+    def read_legacy(details):
+        with sqlite3.connect(state / "workbench.sqlite3") as db:
+            db.execute("UPDATE finding_occurrences SET details_json=?", (details,))
+        (recovered,) = get_scan(state, scan_id)["scan"]["findings"]
+        assert recovered["title"] == finding["title"]
+        assert recovered["triage"]["status"] == "closed"
+        return recovered
+
+    mixed = read_legacy(
+        '{"rootCause":{"code":"write(data)"},"root_cause":{"evidence_refs":["archive-write"],"summary":"Legacy details."}}'
+    )
+    assert mixed["rootCause"] == {
+        "code": "write(data)",
         "evidenceRefs": ["archive-write"],
-        "summary": "Legacy containment details remain visible.",
+        "summary": "Legacy details.",
     }
+    assert read_legacy("{}")["attackPath"]["impact"]["level"] == "high"
+    assert "attackPath" not in read_legacy('{"attackPath":{"likelihood":NaN}}')
 
-    run_workbench(
-        state_dir,
-        "set-finding-triage",
-        "--occurrence-id",
-        occurrence_id,
-        "--status",
-        "closed",
-        "--close-reason",
-        "already_fixed",
-    )
-    with sqlite3.connect(database) as connection:
-        connection.execute(
-            "UPDATE finding_occurrences SET details_json = '{}' WHERE id = ?",
-            (occurrence_id,),
-        )
-    backfilled = run_workbench(state_dir, "get-workspace", "--workspace-id", workspace_id)
-    assert backfilled["results"]["findings"][0]["attackPath"]["impact"]["level"] == "high"
-    assert backfilled["results"]["findings"][0]["triage"]["status"] == "closed"
 
-    with sqlite3.connect(database) as connection:
-        connection.execute(
-            """
-            UPDATE finding_occurrences
-            SET details_json = '{"attackPath":{"likelihood":NaN}}'
-            WHERE id = ?
-            """,
-            (occurrence_id,),
-        )
-    poisoned = run_workbench(state_dir, "get-scan", "--scan-id", scan_id)
-    assert "attackPath" not in poisoned["scan"]["findings"][0]
-    assert poisoned["scan"]["findings"][0]["title"] == finding["title"]
-
-    with sqlite3.connect(database) as connection:
-        tables = {
-            row[0]
-            for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
-            )
+def test_completed_findings_are_summarized_and_sorted_by_severity(tmp_path):
+    state, target, scan_id, directory = empty_target_scan(tmp_path)
+    document = write_completed_contract(directory, scan_id, target)["findings"]
+    (template,) = document["findings"]
+    document["findings"] = [
+        {
+            **template,
+            "identity": {"anchor": anchor},
+            "title": anchor,
+            "severity": {"level": severity},
         }
-        assert tables == EXPECTED_TABLES
-        assert connection.execute("SELECT COUNT(*) FROM schema_migrations").fetchone() == (41,)
-        assert connection.execute("SELECT COUNT(*) FROM findings").fetchone() == (1,)
-        assert connection.execute("SELECT COUNT(*) FROM finding_locations").fetchone() == (1,)
-
-
-def test_completed_findings_are_summarized_and_sorted_by_severity(tmp_path: Path) -> None:
-    state_dir, target, scan_id, scan_dir = empty_target_scan(tmp_path)
-    write_completed_contract(scan_dir, scan_id, target)
-
-    findings_path = scan_dir / "findings.json"
-    document = json.loads(findings_path.read_text())
-    high = document["findings"][0]
-    low = {
-        **high,
-        "ruleId": "fixture.low",
-        "identity": {"anchor": "low"},
-        "title": "Low priority finding",
-        "severity": {"level": "low"},
-    }
-    critical = {
-        **high,
-        "ruleId": "fixture.critical",
-        "identity": {"anchor": "critical"},
-        "title": "Critical priority finding",
-        "severity": {"level": "critical"},
-    }
-    informational = {
-        **high,
-        "ruleId": "fixture.informational",
-        "identity": {"anchor": "informational"},
-        "title": "Informational finding",
-        "severity": {"level": "informational"},
-    }
-    document["findings"] = [informational, low, high, critical]
-    findings_path.write_text(json.dumps(document))
-
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)["scan"]
-    assert completed["severityCounts"] == {
-        "critical": 1,
-        "high": 1,
-        "informational": 1,
-        "low": 1,
-    }
-    assert [finding["title"] for finding in completed["findings"]] == [
-        "Critical priority finding",
-        "Unsafe archive extraction can escape the output directory",
-        "Low priority finding",
-        "Informational finding",
+        for anchor, severity in [
+            ("trace", "informational"),
+            ("minor", "low"),
+            ("urgent", "high"),
+            ("blocker", "critical"),
+            ("other", "low"),
+        ]
     ]
+    (directory / "findings.json").write_text(json.dumps(document))
+    completed = scan_command(state, "complete-scan", scan_id)["scan"]
+    assert completed["severityCounts"] == {"critical": 1, "high": 1, "low": 2, "informational": 1}
+    titles = [f["title"] for f in completed["findings"]]
+    assert titles[:2] == ["blocker", "urgent"]
+    assert set(titles[2:4]) == {"minor", "other"}
+    assert titles[4:] == ["trace"]
 
 
-@pytest.mark.parametrize("line_ending", ["\n", "\r\n"], ids=["lf", "crlf"])
-def test_completed_finding_triage_and_remediation_persist(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line_ending: str
-) -> None:
+@pytest.fixture
+def git_autocrlf(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.autocrlf")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", "true")
-    state_dir = tmp_path / "state"
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize(
+    ("line_ending", "patch_name"),
+    [(b"\n", "remediation.patch"), (b"\r\n", " remediation.patch")],
+    ids=["lf", "crlf-leading-space"],
+)
+def test_reviewed_patch_matches_unversioned_checkout_bytes(
+    workbench_api, tmp_path: Path, git_autocrlf, line_ending: bytes, patch_name: str
+) -> None:
     target = tmp_path / "target"
     target.mkdir()
     source = target / "source.txt"
-    source.write_bytes(f"vulnerable{line_ending}".encode())
-    scan_id, scan_dir = start_saved_scan(state_dir, target, tmp_path / "scans")
-    write_completed_contract(scan_dir, scan_id, target, relative_path=source.name)
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)["scan"]
-    scan_dir = Path(str(completed["scanDir"]))
-    occurrence_id = str(completed["findings"][0]["occurrenceId"])
-    assert completed["findings"][0]["triage"] == {"status": "open"}
-    assert completed["findings"][0]["remediationState"] == {"state": "idle"}
-
-    closed = run_workbench(
-        state_dir,
-        "set-finding-triage",
-        "--occurrence-id",
-        occurrence_id,
-        "--status",
-        "closed",
-        "--close-reason",
-        "already_fixed",
-        "--note",
-        "Patched before this scan completed.",
-    )["scan"]
-    assert closed["findings"][0]["triage"] | {"updatedAt": None} == {
-        "closeReason": "already_fixed",
-        "note": "Patched before this scan completed.",
-        "status": "closed",
-        "updatedAt": None,
+    source.write_bytes(b"vulnerable" + line_ending)
+    scan_dir = tmp_path / "scan"
+    scan_dir.mkdir(mode=0o700)
+    revision, original, _device, inode = workbench_api["scan_target_identity"](target, None)
+    assert revision == "unversioned"
+    scan = {
+        "target_path": str(target),
+        "target_inode": inode,
+        "target_revision": revision,
+        "scan_dir": str(scan_dir),
     }
-    run_workbench(
-        state_dir,
-        "set-finding-triage",
-        "--occurrence-id",
-        occurrence_id,
-        "--status",
-        "closed",
-        "--close-reason",
-        "already_fixed",
-        "--note",
-        "Patched before this scan completed.",
-    )
+    patch = scan_dir / patch_name
+    write_remediation_patch(patch, newline="\n")
+    if patch_name.startswith(" "):
+        (scan_dir / patch_name.strip()).write_text("different patch contents\n")
+    remediation = {
+        "base_revision": revision,
+        "base_content_digest": original,
+        "patch_digest": f"sha256:{hashlib.sha256(patch.read_bytes()).hexdigest()}",
+    }
+    assert workbench_api["require_scan_relative_file"](scan, patch_name) == patch_name
+    git_in(target, "apply", "--no-index", str(patch))
+    _, applied = workbench_api["remediation_checkout_snapshot"](scan)
+    assert applied != original
+    assert workbench_api["require_reviewed_patch_applied"](scan, remediation, patch_name) == applied
+    assert workbench_api["remediation_checkout_snapshot"](scan)[1] == applied
+    (target / "unrelated.txt").write_bytes(b"unrelated\n")
+    with pytest.raises(SystemExit, match="changes outside the reviewed patch"):
+        workbench_api["require_reviewed_patch_applied"](scan, remediation, patch_name)
 
-    request_id = str(uuid.uuid4())
-    generation_token = str(uuid.uuid4())
-    closed_request = run_workbench(
-        state_dir,
-        "request-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        generation_token,
-        check=False,
+
+def test_finding_decisions_and_remediation_claims_survive_retries(tmp_path, git_autocrlf):
+    state, target = empty_target_paths(tmp_path)
+    source = target / "source.txt"
+    source.write_bytes(b"vulnerable\r\n")
+    create_workspace(state, str(uuid.uuid4()), "--target-path", str(tmp_path / "missing-target"))
+    scan_id, scan_dir = start_saved_scan(state, target, tmp_path / "scans")
+    write_completed_contract(scan_dir, scan_id, target, relative_path=source.name)
+    (finding,) = scan_command(state, "complete-scan", scan_id)["scan"]["findings"]
+    occ = finding["occurrenceId"]
+    assert finding["triage"] == {"status": "open"}
+    assert finding["remediationState"] == {"state": "idle"}
+    database = state / "workbench.sqlite3"
+    triage = partial(set_triage, state, occ)
+    close = partial(triage, "closed", "--close-reason", "already_fixed")
+    note = "Patched before this scan completed."
+    for _ in range(2):
+        closed = close_finding(state, occ, "already_fixed", note)["scan"]["findings"][0]["triage"]
+        assert (closed["status"], closed["closeReason"], closed["note"]) == (
+            "closed",
+            "already_fixed",
+            note,
+        )
+    request = RemediationRequest(state, occ)
+    generate, apply, resend, retry, recover, verify, finish = [str(uuid.uuid4()) for _ in range(7)]
+    reject("Reopen this finding", request.start, generate)
+    triage("open")
+    with sqlite3.connect(database) as db:
+        decisions = db.execute(
+            "SELECT status,close_reason,note FROM finding_decisions WHERE occurrence_id=? ORDER BY created_at,rowid",
+            (occ,),
+        ).fetchall()
+    assert decisions == [("closed", "already_fixed", note), ("open", None, None)]
+
+    def operation(result):
+        return result["scan"]["findings"][0]["remediationState"]
+
+    def expire():
+        with sqlite3.connect(database) as db:
+            db.execute(
+                "UPDATE finding_remediation_attempts SET pending_action_claimed_at='2000-01-01T00:00:00Z', "
+                "pending_action_delivered_at=CASE WHEN pending_action_delivered_at IS NOT NULL THEN '2000-01-01T00:00:00Z' END "
+                "WHERE request_id=?",
+                (request.id,),
+            )
+
+    pending = operation(request.start(generate))
+    assert (pending["state"], pending["pendingAction"], pending["actionClaimToken"]) == (
+        "requested",
+        "generate",
+        generate,
     )
-    assert "Reopen this finding" in str(closed_request["stderr"])
-    run_workbench(
-        state_dir,
-        "set-finding-triage",
-        "--occurrence-id",
-        occurrence_id,
-        "--status",
-        "open",
-    )
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute(
-            """
-            SELECT status, close_reason, note
-            FROM finding_decisions
-            WHERE occurrence_id = ?
-            ORDER BY created_at, rowid
-            """,
-            (occurrence_id,),
-        ).fetchall() == [
-            ("closed", "already_fixed", "Patched before this scan completed."),
-            ("open", None, None),
-        ]
-    requested = run_workbench(
-        state_dir,
-        "request-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        generation_token,
-    )["scan"]
-    assert requested["findings"][0]["remediationState"]["state"] == "requested"
-    assert requested["findings"][0]["remediationState"]["pendingAction"] == "generate"
-    assert requested["findings"][0]["remediationState"]["actionClaimToken"] == generation_token
-    pending_close = run_workbench(
-        state_dir,
-        "set-finding-triage",
-        "--occurrence-id",
-        occurrence_id,
-        "--status",
-        "closed",
-        "--close-reason",
-        "already_fixed",
-        check=False,
-    )
-    assert "pending remediation operation" in str(pending_close["stderr"])
-    patch_path = scan_dir / "remediation.patch"
-    patch_path.write_text(
-        "diff --git a/source.txt b/source.txt\n"
-        "--- a/source.txt\n"
-        "+++ b/source.txt\n"
-        "@@ -1 +1 @@\n"
-        "-vulnerable\n"
-        "+fixed\n",
-        newline="\n",
-    )
-    generated = run_workbench(
-        state_dir,
-        "set-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        generation_token,
-        "--expected-version",
-        "1",
-        "--state",
-        "generated",
-        "--patch-path",
-        patch_path.name,
-        "--patch-digest",
-        f"sha256:{hashlib.sha256(patch_path.read_bytes()).hexdigest()}",
-        "--summary",
-        "Contained archive extraction under the selected output directory.",
-    )["scan"]
-    assert generated["findings"][0]["remediationState"]["state"] == "generated"
-    assert generated["findings"][0]["remediationState"]["pendingAction"] is None
-    assert generated["findings"][0]["remediationState"]["patchPath"] == patch_path.name
-    assert generated["findings"][0]["remediationState"]["patch"] == patch_path.read_bytes().decode()
-    assert generated["findings"][0]["remediationState"]["patchStats"] == {
+    reject("pending remediation operation", close)
+    patch = scan_dir / " remediation.patch"
+    write_remediation_patch(patch, newline="\n")
+    other = scan_dir / "remediation.patch"
+    other.write_text("different content\n")
+    summary = "Contained archive extraction."
+    source.write_bytes(b"changed before generation\r\n")
+    reject("Working-tree contents changed", request.generate, generate, patch)
+    source.write_bytes(b"vulnerable\r\n")
+    generated = request.generate(generate, patch, "--summary", summary)
+    saved = operation(generated)
+    assert saved["state"] == "generated" and saved["pendingAction"] is None
+    assert saved["summary"] == summary
+    assert (saved["patchPath"], saved["patch"]) == (patch.name, patch.read_bytes().decode())
+    assert saved["patchStats"] == {
         "additions": 1,
         "deletions": 1,
         "fileCount": 1,
         "previewTruncated": False,
     }
-    assert generated["findings"][0]["remediationState"]["summary"] == (
-        "Contained archive extraction under the selected output directory."
-    )
-    apply_token = str(uuid.uuid4())
-    apply_requested = run_workbench(
-        state_dir,
-        "request-finding-remediation-action",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--expected-version",
-        "2",
-        "--action",
-        "apply",
-        "--action-token",
-        apply_token,
-    )["scan"]
-    assert apply_requested["findings"][0]["remediationState"]["pendingAction"] == "apply"
-    assert apply_requested["findings"][0]["remediationState"]["actionClaimToken"] == apply_token
-    assert apply_requested["findings"][0]["remediationState"]["version"] == 3
-    apply_retried = run_workbench(
-        state_dir,
-        "request-finding-remediation-action",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--expected-version",
-        "2",
-        "--action",
-        "apply",
-        "--action-token",
-        apply_token,
-    )["scan"]
-    assert apply_retried["findings"][0]["remediationState"]["version"] == 3
-    wrong_apply = run_workbench(
-        state_dir,
-        "request-finding-remediation-action",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--expected-version",
-        "2",
-        "--action",
-        "apply",
-        "--action-token",
-        generation_token,
-        check=False,
-    )
-    assert "operation is already pending" in str(wrong_apply["stderr"])
-    live_resend = run_workbench(
-        state_dir,
-        "claim-finding-remediation-resend",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        str(uuid.uuid4()),
-        check=False,
-    )
-    assert "still owned by another panel" in str(live_resend["stderr"])
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            """
-            UPDATE finding_remediation_attempts
-            SET pending_action_claimed_at = ?
-            WHERE request_id = ?
-            """,
-            ("2000-01-01T00:00:00Z", request_id),
-        )
-    resend_token = str(uuid.uuid4())
-    stale_resend = run_workbench(
-        state_dir,
-        "claim-finding-remediation-resend",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        resend_token,
-    )["scan"]
-    assert stale_resend["findings"][0]["remediationState"]["actionClaimToken"] == resend_token
-    wrong_release = run_workbench(
-        state_dir,
-        "release-finding-remediation-claim",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        str(uuid.uuid4()),
-    )["scan"]
-    assert wrong_release["findings"][0]["remediationState"]["actionClaimToken"] == resend_token
-    released = run_workbench(
-        state_dir,
-        "release-finding-remediation-claim",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        resend_token,
-    )["scan"]
-    assert released["findings"][0]["remediationState"]["actionClaimToken"] is None
-    unowned_apply = run_workbench(
-        state_dir,
-        "set-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        resend_token,
-        "--expected-version",
-        "3",
-        "--state",
-        "applied",
-        "--base-revision",
-        "unversioned",
-        check=False,
-    )
-    assert "does not have an owned pending host request" in str(unowned_apply["stderr"])
-    retry_token = str(uuid.uuid4())
-    reclaimed = run_workbench(
-        state_dir,
-        "claim-finding-remediation-resend",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        retry_token,
-    )["scan"]
-    assert reclaimed["findings"][0]["remediationState"]["actionClaimToken"] == retry_token
-    delivered = run_workbench(
-        state_dir,
-        "mark-finding-remediation-delivered",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        retry_token,
-    )["scan"]
-    assert delivered["findings"][0]["remediationState"]["actionDeliveredAt"]
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            """
-            UPDATE finding_remediation_attempts
-            SET pending_action_claimed_at = ?, pending_action_delivered_at = ?
-            WHERE request_id = ?
-            """,
-            ("2000-01-01T00:00:00Z", "2000-01-01T00:00:00Z", request_id),
-        )
-    recovery_token = str(uuid.uuid4())
-    recovered_delivery = run_workbench(
-        state_dir,
-        "claim-finding-remediation-resend",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        recovery_token,
-    )["scan"]
+    selected = get_scan(state, scan_id, "--occurrence-id", f" {occ}\t")
     assert (
-        recovered_delivery["findings"][0]["remediationState"]["actionClaimToken"] == recovery_token
+        selected["scan"]["findings"]
+        == selected["workspace"]["results"]["findings"]
+        == generated["scan"]["findings"]
     )
-    assert recovered_delivery["findings"][0]["remediationState"]["actionDeliveredAt"] is None
-    run_workbench(
-        state_dir,
-        "mark-finding-remediation-delivered",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        recovery_token,
+
+    source.write_bytes(b"changed before apply\r\n")
+    reject("Working-tree contents changed", request.request_action, "2", "apply", apply)
+    source.write_bytes(b"vulnerable\r\n")
+    for _ in range(2):
+        pending = operation(request.request_action("2", "apply", apply))
+        assert (pending["version"], pending["pendingAction"], pending["actionClaimToken"]) == (
+            3,
+            "apply",
+            apply,
+        )
+    reject("operation is already pending", request.request_action, "2", "apply", generate)
+    reject("still owned by another panel", request.claim_resend, resend)
+    expire()
+    request.claim_resend(resend)
+    assert operation(request.release_claim(apply))["actionClaimToken"] == resend
+    assert operation(request.release_claim(resend))["actionClaimToken"] is None
+    base = ("--base-revision", "unversioned")
+    reject(
+        "does not have an owned pending host request", request.update, resend, "3", "applied", *base
     )
-    replacement_path = scan_dir / "replacement.patch"
-    replacement_path.write_text("diff --git a/src/other.py b/src/other.py\n")
-    replaced_patch = run_workbench(
-        state_dir,
-        "set-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        recovery_token,
-        "--expected-version",
-        "3",
-        "--state",
-        "applied",
-        "--base-revision",
-        "unversioned",
+    request.claim_resend(retry)
+    assert operation(request.mark_delivered(retry))["actionDeliveredAt"]
+    expire()
+    reclaimed = operation(request.claim_resend(recover))
+    assert reclaimed["actionClaimToken"] == recover and reclaimed["actionDeliveredAt"] is None
+    request.mark_delivered(recover)
+    acknowledge = partial(request.update, recover, "3", "applied", *base)
+    reject(
+        "cannot replace its reviewed patch path",
+        acknowledge,
         "--patch-path",
-        replacement_path.name,
+        other.name,
         "--patch-digest",
-        f"sha256:{hashlib.sha256(replacement_path.read_bytes()).hexdigest()}",
-        check=False,
+        f"sha256:{hashlib.sha256(other.read_bytes()).hexdigest()}",
     )
-    assert "cannot replace its reviewed patch path" in str(replaced_patch["stderr"])
-    unchanged_apply = run_workbench(
-        state_dir,
-        "set-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        recovery_token,
-        "--expected-version",
-        "3",
-        "--state",
-        "applied",
-        "--base-revision",
-        "unversioned",
-        check=False,
-    )
-    assert "checkout is unchanged" in str(unchanged_apply["stderr"])
-    subprocess.run(
-        ["git", "apply", "--no-index", str(patch_path)],
-        cwd=target,
-        check=True,
-    )
-    applied_source = source.read_bytes()
-    unrelated = target / "unrelated.txt"
-    unrelated.write_text("not part of the reviewed patch\n")
-    extra_changes = run_workbench(
-        state_dir,
-        "set-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        recovery_token,
-        "--expected-version",
-        "3",
-        "--state",
-        "applied",
-        "--base-revision",
-        "unversioned",
-        check=False,
-    )
-    assert "changes outside the reviewed patch" in str(extra_changes["stderr"])
+    reject("checkout is unchanged", acknowledge)
+    git_in(target, "apply", "--no-index", str(patch))
+    applied_bytes = source.read_bytes()
+    unrelated = target / "unrelated"
+    unrelated.touch()
+    reject("changes outside the reviewed patch", acknowledge)
     unrelated.unlink()
-    applied = run_workbench(
-        state_dir,
-        "set-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        recovery_token,
-        "--expected-version",
-        "3",
-        "--state",
-        "applied",
-        "--base-revision",
-        "unversioned",
-    )["scan"]
-    assert applied["findings"][0]["remediationState"]["state"] == "applied"
-    verify_token = str(uuid.uuid4())
-    verify_requested = run_workbench(
-        state_dir,
-        "request-finding-remediation-action",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--expected-version",
-        "4",
-        "--action",
+    assert operation(acknowledge("--patch-path", patch.name))["state"] == "applied"
+
+    request.request_action("4", "verify", verify)
+    verifying = operation(request.update(verify, "5", "verifying", *base))
+    assert (verifying["state"], verifying["pendingAction"], verifying["actionClaimToken"]) == (
+        "verifying",
         "verify",
-        "--action-token",
-        verify_token,
-    )["scan"]
-    assert verify_requested["findings"][0]["remediationState"]["pendingAction"] == "verify"
-    verifying = run_workbench(
-        state_dir,
-        "set-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        verify_token,
-        "--expected-version",
-        "5",
-        "--state",
-        "verifying",
-        "--base-revision",
-        "unversioned",
-    )["scan"]
-    assert verifying["findings"][0]["remediationState"]["state"] == "verifying"
-    assert verifying["findings"][0]["remediationState"]["pendingAction"] == "verify"
-    assert verifying["findings"][0]["remediationState"]["actionClaimToken"] == verify_token
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            """
-            UPDATE finding_remediation_attempts
-            SET pending_action_claimed_at = ?
-            WHERE request_id = ?
-            """,
-            ("2000-01-01T00:00:00Z", request_id),
-        )
-    recovery_token = str(uuid.uuid4())
-    recovered = run_workbench(
-        state_dir,
-        "claim-finding-remediation-resend",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        recovery_token,
-    )["scan"]
-    assert recovered["findings"][0]["remediationState"]["actionClaimToken"] == recovery_token
-    verifying_again = run_workbench(
-        state_dir,
-        "set-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        recovery_token,
-        "--expected-version",
-        "6",
-        "--state",
-        "verifying",
-        "--base-revision",
-        "unversioned",
-    )["scan"]
-    assert verifying_again["findings"][0]["remediationState"]["pendingAction"] == "verify"
-    verified = run_workbench(
-        state_dir,
-        "set-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        recovery_token,
-        "--expected-version",
-        "7",
-        "--state",
-        "verified",
-        "--base-revision",
-        "unversioned",
-        "--verification-summary",
-        "Focused regression tests passed.",
-    )["scan"]
-    assert verified["findings"][0]["remediationState"]["state"] == "verified"
-
-    source.write_text("drifted after verification\n")
-    stale_close = run_workbench(
-        state_dir,
-        "set-finding-triage",
-        "--occurrence-id",
-        occurrence_id,
-        "--status",
-        "closed",
-        "--close-reason",
-        "already_fixed",
-        check=False,
+        verify,
     )
-    assert "Working-tree contents changed" in str(stale_close["stderr"])
-    source.write_bytes(applied_source)
-    run_workbench(
-        state_dir,
-        "set-finding-triage",
-        "--occurrence-id",
-        occurrence_id,
-        "--status",
-        "closed",
-        "--close-reason",
-        "already_fixed",
-    )
-
-    reopened = run_workbench(
-        state_dir,
-        "set-finding-triage",
-        "--occurrence-id",
-        occurrence_id,
-        "--status",
-        "open",
-    )["scan"]
-    assert reopened["findings"][0]["triage"]["status"] == "open"
-    assert reopened["findings"][0]["triage"]["closeReason"] is None
-
-
-def test_filesystem_identity_serialization_supports_windows_stat_values() -> None:
-    namespace = runpy.run_path(str(SCRIPT), run_name="codex_security_workbench_db")
-    serialize_identity = namespace["serialize_filesystem_identity"]
-    identity_matches = namespace["stored_filesystem_identity_matches"]
-    windows_device_id = (1 << 64) - 1
-    windows_inode_id = (1 << 128) - 1
-
-    with sqlite3.connect(":memory:") as connection:
-        connection.execute("CREATE TABLE scan (device INTEGER, inode INTEGER)")
-        connection.execute(
-            "INSERT INTO scan (device, inode) VALUES (?, ?)",
-            (serialize_identity(windows_device_id), serialize_identity(windows_inode_id)),
+    expire()
+    request.claim_resend(finish)
+    assert operation(request.update(finish, "6", "verifying", *base))["pendingAction"] == "verify"
+    verified = operation(
+        request.update(
+            finish, "7", "verified", *base, "--verification-summary", "Regression tests passed."
         )
-        stored_device, stored_inode, device_type, inode_type = connection.execute(
-            "SELECT device, inode, typeof(device), typeof(inode) FROM scan"
-        ).fetchone()
+    )
+    assert verified["state"] == "verified"
+    source.write_text("changed after verification\n")
+    reject("Working-tree contents changed", close)
+    source.write_bytes(applied_bytes)
+    close()
+    reopened = triage("open")["scan"]["findings"][0]["triage"]
+    assert reopened["status"] == "open" and reopened["closeReason"] is None
 
-    assert device_type == inode_type == "text"
-    assert identity_matches(stored_device, windows_device_id)
-    assert identity_matches(stored_inode, windows_inode_id)
-    assert identity_matches(42, 42)  # Scans created before this fix stored SQLite integers.
-    assert serialize_identity(42) == 42
-    assert not identity_matches(stored_device, windows_device_id - 1)
+
+def test_filesystem_identity_reads_saved_windows_hex_and_legacy_integer_values():
+    identity = load_script("filesystem_identity")
+    with sqlite3.connect(":memory:") as db:
+        db.execute("CREATE TABLE scan(value INTEGER)")
+        for value, persisted in [
+            (42, 42),
+            ((1 << 63) - 1, (1 << 63) - 1),
+            (1 << 63, "stat:8000000000000000"),
+            ((1 << 64) - 1, "stat:ffffffffffffffff"),
+            ((1 << 128) - 1, "stat:ffffffffffffffffffffffffffffffff"),
+        ]:
+            db.execute("DELETE FROM scan")
+            db.execute(
+                "INSERT INTO scan VALUES(?)", (identity.serialize_filesystem_identity(value),)
+            )
+            assert db.execute("SELECT value FROM scan").fetchone()[0] == persisted
+            assert identity.stored_filesystem_identity_matches(persisted, value)
+            assert not identity.stored_filesystem_identity_matches(persisted, value - 1)
 
 
 def test_completed_scan_disables_remediation_after_checkout_revision_changes(
@@ -1648,7 +796,7 @@ def test_completed_scan_disables_remediation_after_checkout_revision_changes(
     state_dir = tmp_path / "state"
     target = tmp_path / "target"
     revision = initialize_git_repository(target)
-    saved = create_saved_git_workspace(state_dir, target)
+    saved = create_saved_workspace(state_dir, target)
     scan_id, scan_dir = start_workspace_scan(state_dir, str(saved["id"]), tmp_path / "scans")
     write_completed_contract(
         scan_dir,
@@ -1658,262 +806,107 @@ def test_completed_scan_disables_remediation_after_checkout_revision_changes(
         target_kind="git_revision",
         target_revision=revision,
     )
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)["scan"]
+    completed = scan_command(state_dir, "complete-scan", scan_id)["scan"]
     assert completed["remediationAvailable"] is True
 
     with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE scans SET target_device = target_device + 1 WHERE id = ?",
+        changed = connection.execute(
+            "UPDATE scans SET target_device = target_device + 1 WHERE id = ? AND target_device IS NOT NULL",
             (scan_id,),
         )
-    remounted = run_workbench(state_dir, "get-scan", "--scan-id", scan_id)["scan"]
+        assert changed.rowcount == 1
+    remounted = get_scan(state_dir, scan_id)["scan"]
     assert remounted["remediationAvailable"] is True
     assert remounted["findings"][0]["locations"][0]["absolutePath"] == str(target / "README.md")
 
     (target / "README.md").write_text("new revision\n")
-    subprocess.run(["git", "add", "README.md"], cwd=target, check=True)
-    subprocess.run(["git", "commit", "-qm", "Advance checkout"], cwd=target, check=True)
-    refreshed = run_workbench(state_dir, "get-scan", "--scan-id", scan_id)["scan"]
+    git_in(target, "add", "README.md")
+    git_in(target, "commit", "-qm", "Advance checkout")
+    refreshed = get_scan(state_dir, scan_id)["scan"]
 
     assert refreshed["remediationAvailable"] is False
     assert "not at the revision that was scanned" in refreshed["remediationUnavailableReason"]
 
 
-def assert_completed_scan_disables_remediation_after_checkout_path_is_replaced(
+@pytest.mark.parametrize("replacement_kind", ["directory", "symlink"])
+def test_completed_scan_disables_remediation_after_checkout_path_is_replaced(
     tmp_path: Path, *, replacement_kind: str
 ) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
+    state_dir, target = empty_target_paths(tmp_path)
     (target / "source.txt").write_text("vulnerable\n")
     scan_id, scan_dir = start_saved_scan(state_dir, target, tmp_path / "scans")
     write_completed_contract(scan_dir, scan_id, target, relative_path="source.txt")
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)["scan"]
+    completed = scan_command(state_dir, "complete-scan", scan_id)["scan"]
     occurrence_id = str(completed["findings"][0]["occurrenceId"])
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        identity = connection.execute(
-            "SELECT target_device, target_inode FROM scans WHERE id = ?", (scan_id,)
-        ).fetchone()
-    assert identity is not None and all(value is not None for value in identity)
-
-    original = tmp_path / "original-target"
-    target.rename(original)
+    assert completed["remediationAvailable"] is True
+    assert completed["findings"][0]["locations"][0]["absolutePath"] == str(target / "source.txt")
+    original = target.rename(tmp_path / "original")
     if replacement_kind == "symlink":
-        replacement = tmp_path / "replacement-target"
-        replacement.mkdir()
-        (replacement / "source.txt").write_text("vulnerable\n")
-        target.symlink_to(replacement, target_is_directory=True)
+        target.symlink_to(original, target_is_directory=True)
     else:
-        target.mkdir()
-        (target / "source.txt").write_text("vulnerable\n")
+        shutil.copytree(original, target)
 
-    refreshed = run_workbench(state_dir, "get-scan", "--scan-id", scan_id)["scan"]
+    refreshed = get_scan(state_dir, scan_id)["scan"]
     assert refreshed["remediationAvailable"] is False
     assert "checkout path was replaced" in refreshed["remediationUnavailableReason"]
     assert "absolutePath" not in refreshed["findings"][0]["locations"][0]
-    rejected = run_workbench(
-        state_dir,
-        "request-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
+    reject(
+        "checkout path was replaced",
+        RemediationRequest(state_dir, occurrence_id).start,
         str(uuid.uuid4()),
-        "--action-token",
-        str(uuid.uuid4()),
-        check=False,
-    )
-    assert "checkout path was replaced" in str(rejected["stderr"])
-
-
-def test_completed_scan_disables_remediation_after_checkout_directory_is_replaced(
-    tmp_path: Path,
-) -> None:
-    assert_completed_scan_disables_remediation_after_checkout_path_is_replaced(
-        tmp_path, replacement_kind="directory"
     )
 
 
-def test_completed_scan_disables_remediation_after_checkout_symlink_is_replaced(
-    tmp_path: Path,
-) -> None:
-    assert_completed_scan_disables_remediation_after_checkout_path_is_replaced(
-        tmp_path, replacement_kind="symlink"
-    )
-
-
-def test_finding_management_rejects_invalid_state_transitions(tmp_path: Path) -> None:
-    state_dir, target, scan_id, scan_dir = empty_target_scan(tmp_path)
-    write_completed_contract(scan_dir, scan_id, target)
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)["scan"]
-    scan_dir = Path(str(completed["scanDir"]))
-    occurrence_id = str(completed["findings"][0]["occurrenceId"])
-
-    missing_reason = run_workbench(
-        state_dir,
-        "set-finding-triage",
-        "--occurrence-id",
-        occurrence_id,
-        "--status",
-        "closed",
-        check=False,
-    )
-    assert "Choose why this finding is being closed." in str(missing_reason["stderr"])
-
-    missing_wont_fix_rationale = run_workbench(
-        state_dir,
-        "set-finding-triage",
-        "--occurrence-id",
-        occurrence_id,
-        "--status",
-        "closed",
-        "--close-reason",
-        "wont_fix",
-        check=False,
-    )
-    assert "Explain why this finding will not be fixed." in str(
-        missing_wont_fix_rationale["stderr"]
-    )
-
-    invalid_transition = run_workbench(
-        state_dir,
-        "set-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        str(uuid.uuid4()),
-        "--action-token",
-        str(uuid.uuid4()),
-        "--expected-version",
+def test_finding_management_rejects_invalid_and_superseded_transitions(tmp_path):
+    state, target, scan_id, directory = empty_target_scan(tmp_path)
+    write_completed_contract(directory, scan_id, target)
+    occ = scan_command(state, "complete-scan", scan_id)["scan"]["findings"][0]["occurrenceId"]
+    close = partial(set_triage, state, occ, "closed")
+    reject("Choose why", close)
+    reject("Explain why", close, "--close-reason", "wont_fix")
+    request = RemediationRequest(state, occ)
+    token = str(uuid.uuid4())
+    reject("remediation request not found", request.update, token, "1", "verified")
+    request.start(token)
+    reject("active remediation operation", RemediationRequest(state, occ).start, str(uuid.uuid4()))
+    patch = directory / "remediation.patch"
+    write_remediation_patch(patch)
+    reject(
+        "Patch digest does not match",
+        request.update,
+        token,
         "1",
-        "--state",
-        "verified",
-        check=False,
-    )
-    assert "remediation request not found" in str(invalid_transition["stderr"])
-
-    request_id = str(uuid.uuid4())
-    generation_token = str(uuid.uuid4())
-    run_workbench(
-        state_dir,
-        "request-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        generation_token,
-    )
-    overlapping_request = run_workbench(
-        state_dir,
-        "request-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        str(uuid.uuid4()),
-        "--action-token",
-        str(uuid.uuid4()),
-        check=False,
-    )
-    assert "active remediation operation" in str(overlapping_request["stderr"])
-    patch_path = scan_dir / "remediation.patch"
-    patch_path.write_text("diff --git a/src/extract.py b/src/extract.py\n")
-    digest_mismatch = run_workbench(
-        state_dir,
-        "set-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        generation_token,
-        "--expected-version",
-        "1",
-        "--state",
         "generated",
         "--patch-path",
-        patch_path.name,
+        patch.name,
         "--patch-digest",
-        f"sha256:{'0' * 64}",
-        check=False,
+        "sha256:" + "0" * 64,
     )
-    assert "Patch digest does not match" in str(digest_mismatch["stderr"])
+    request.generate(token, patch)
+    reject("does not have an owned pending host request", request.update, token, "2", "generated")
+    patch.write_text("tampered after review\n")
+    (finding,) = get_scan(state, scan_id)["scan"]["findings"]
+    assert finding["remediationState"]["patch"] is None
+    reject("Patch digest does not match", request.request_action, "2", "apply", str(uuid.uuid4()))
+    reject("changed. Refresh it", request.update, token, "1", "failed")
 
-    patch_path.write_bytes(
-        b"diff --git a/src/extract.py b/src/extract.py\n+" + b"x" * (2 * 1024 * 1024)
-    )
-    run_workbench(
-        state_dir,
-        "set-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        generation_token,
-        "--expected-version",
-        "1",
-        "--state",
-        "generated",
-        "--patch-path",
-        patch_path.name,
-        "--patch-digest",
-        f"sha256:{hashlib.sha256(patch_path.read_bytes()).hexdigest()}",
-    )
-    generated = run_workbench(state_dir, "get-scan", "--scan-id", scan_id)["scan"]
-    remediation = generated["findings"][0]["remediationState"]
-    assert remediation["patch"].endswith("... patch preview truncated ...")
-    assert remediation["patchStats"]["previewTruncated"] is True
-    replayed_generation = run_workbench(
-        state_dir,
-        "set-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        generation_token,
-        "--expected-version",
+    write_remediation_patch(patch)
+    next_request = RemediationRequest(state, occ)
+    next_request.start(str(uuid.uuid4()))
+    reject(
+        "changed. Refresh it",
+        request.update,
+        token,
         "2",
-        "--state",
-        "generated",
-        check=False,
+        "applied",
+        "--base-revision",
+        "unversioned",
     )
-    assert "does not have an owned pending host request" in str(replayed_generation["stderr"])
-    patch_path.write_text("tampered after review\n")
-    refreshed = run_workbench(state_dir, "get-scan", "--scan-id", scan_id)["scan"]
-    assert refreshed["findings"][0]["remediationState"]["patch"] is None
-    tampered_apply = run_workbench(
-        state_dir,
-        "request-finding-remediation-action",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--expected-version",
-        "2",
-        "--action",
-        "apply",
-        "--action-token",
-        str(uuid.uuid4()),
-        check=False,
-    )
-    assert "Patch digest does not match" in str(tampered_apply["stderr"])
-    stale_replay = run_workbench(
-        state_dir,
-        "set-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        generation_token,
-        "--expected-version",
-        "1",
-        "--state",
-        "failed",
-        check=False,
-    )
-    assert "changed. Refresh it" in str(stale_replay["stderr"])
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        assert db.execute(
+            "SELECT state,version FROM finding_remediation_attempts WHERE request_id=?",
+            (request.id,),
+        ).fetchone() == ("superseded", 3)
 
 
 def test_finding_remediation_rejects_apply_after_checkout_changes(tmp_path: Path) -> None:
@@ -1923,48 +916,20 @@ def test_finding_remediation_rejects_apply_after_checkout_changes(tmp_path: Path
     target = repository / "nested-target"
     target.mkdir()
     (target / "README.md").write_text("fixture\n")
-    subprocess.run(["git", "add", "nested-target/README.md"], cwd=repository, check=True)
-    subprocess.run(
-        ["git", "commit", "-m", "add nested target"],
-        cwd=repository,
-        check=True,
-        capture_output=True,
-    )
-    revision = subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], cwd=repository, text=True
-    ).strip()
+    git_in(repository, "add", "nested-target/README.md")
+    git_in(repository, "commit", "-qm", "add nested target")
+    revision = git_head(repository)
     nested_repository = target / "untracked-repository"
     initialize_git_repository(nested_repository)
-    workspace_id = str(uuid.uuid4())
-    run_workbench(
-        state_dir,
-        "create-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-    )
-    run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--mode",
-        "standard",
-    )
+    workspace_id = str(create_saved_workspace(state_dir, target)["id"])
     started = start_delivered_scan(
         state_dir,
-        "--workspace-id",
         workspace_id,
         "--scan-root",
         str(tmp_path / "scans"),
     )
-    scan_id = str(started["results"]["scanId"])
-    scan_dir = Path(str(started["results"]["scanDir"]))
+    scan_id = str(started["scanId"])
+    scan_dir = Path(str(started["scanDir"]))
     write_completed_contract(
         scan_dir,
         scan_id,
@@ -1972,23 +937,14 @@ def test_finding_remediation_rejects_apply_after_checkout_changes(tmp_path: Path
         relative_path="README.md",
         target_kind="git_worktree",
         target_revision=revision,
-        snapshot_digest=str(started["results"]["contract"]["target"]["requiredSnapshotDigest"]),
+        snapshot_digest=str(started["contract"]["target"]["requiredSnapshotDigest"]),
     )
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)["scan"]
+    completed = scan_command(state_dir, "complete-scan", scan_id)["scan"]
     scan_dir = Path(str(completed["scanDir"]))
     occurrence_id = str(completed["findings"][0]["occurrenceId"])
-    request_id = str(uuid.uuid4())
+    request = RemediationRequest(state_dir, occurrence_id)
     generation_token = str(uuid.uuid4())
-    run_workbench(
-        state_dir,
-        "request-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        generation_token,
-    )
+    request.start(generation_token)
     patch_path = scan_dir / "remediation.patch"
     patch_path.write_text(
         "diff --git a/README.md b/README.md\n"
@@ -1999,84 +955,18 @@ def test_finding_remediation_rejects_apply_after_checkout_changes(tmp_path: Path
         "+fixed\n"
     )
     (target / "README.md").write_text("changed while generating\n")
-    stale_generation = run_workbench(
-        state_dir,
-        "set-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        generation_token,
-        "--expected-version",
-        "1",
-        "--state",
-        "generated",
-        "--patch-path",
-        patch_path.name,
-        "--patch-digest",
-        f"sha256:{hashlib.sha256(patch_path.read_bytes()).hexdigest()}",
-        check=False,
-    )
+    stale_generation = request.generate(generation_token, patch_path, check=False)
     assert "Working-tree contents changed" in str(stale_generation["stderr"])
     (target / "README.md").write_text("fixture\n")
-    run_workbench(
-        state_dir,
-        "set-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        generation_token,
-        "--expected-version",
-        "1",
-        "--state",
-        "generated",
-        "--patch-path",
-        patch_path.name,
-        "--patch-digest",
-        f"sha256:{hashlib.sha256(patch_path.read_bytes()).hexdigest()}",
-    )
+    request.generate(generation_token, patch_path)
     (target / "README.md").write_text("changed after patch generation\n")
-    stale_checkout = run_workbench(
-        state_dir,
-        "request-finding-remediation-action",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--expected-version",
-        "2",
-        "--action",
-        "apply",
-        "--action-token",
-        str(uuid.uuid4()),
-        check=False,
-    )
+    stale_checkout = request.request_action("2", "apply", str(uuid.uuid4()), check=False)
     assert stale_checkout["returncode"] != 0
     assert "Working-tree contents changed" in str(stale_checkout["stderr"])
     (target / "README.md").write_text("fixture\n")
     apply_token = str(uuid.uuid4())
-    run_workbench(
-        state_dir,
-        "request-finding-remediation-action",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--expected-version",
-        "2",
-        "--action",
-        "apply",
-        "--action-token",
-        apply_token,
-    )
-    subprocess.run(
-        ["git", "apply", "--directory=nested-target", str(patch_path)],
-        cwd=repository,
-        check=True,
-    )
+    request.request_action("2", "apply", apply_token)
+    git_in(repository, "apply", "--directory=nested-target", str(patch_path))
     ignored = target / "ignored-cache"
     ignored.mkdir()
     with (repository / ".git" / "info" / "exclude").open("a") as exclude:
@@ -2088,307 +978,32 @@ def test_finding_remediation_rejects_apply_after_checkout_changes(tmp_path: Path
         ignored_entry.write_text("ignored runtime data\n")
     unrelated = target / "unrelated.txt"
     unrelated.write_text("not reviewed\n")
-    extra_changes = run_workbench(
-        state_dir,
-        "set-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        apply_token,
-        "--expected-version",
-        "3",
-        "--state",
-        "applied",
-        "--base-revision",
-        revision,
-        check=False,
+    extra_changes = request.update(
+        apply_token, "3", "applied", "--base-revision", revision, check=False
     )
     assert "changes outside the reviewed patch" in str(extra_changes["stderr"])
     unrelated.unlink()
-    applied = run_workbench(
-        state_dir,
-        "set-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        apply_token,
-        "--expected-version",
-        "3",
-        "--state",
-        "applied",
-        "--base-revision",
-        revision,
-    )
+    applied = request.update(apply_token, "3", "applied", "--base-revision", revision)
     assert applied["scan"]["findings"][0]["remediationState"]["state"] == "applied"
 
 
-def test_finding_remediation_rejects_delayed_update_after_superseding_patch(tmp_path: Path) -> None:
-    state_dir, target, scan_id, scan_dir = empty_target_scan(tmp_path)
-    write_completed_contract(scan_dir, scan_id, target)
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)["scan"]
-    scan_dir = Path(str(completed["scanDir"]))
-    occurrence_id = str(completed["findings"][0]["occurrenceId"])
-    first_request_id = str(uuid.uuid4())
-    first_generation_token = str(uuid.uuid4())
-    run_workbench(
-        state_dir,
-        "request-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        first_request_id,
-        "--action-token",
-        first_generation_token,
-    )
-    patch_path = scan_dir / "remediation.patch"
-    patch_path.write_text("diff --git a/src/extract.py b/src/extract.py\n")
-    run_workbench(
-        state_dir,
-        "set-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        first_request_id,
-        "--action-token",
-        first_generation_token,
-        "--expected-version",
-        "1",
-        "--state",
-        "generated",
-        "--patch-path",
-        patch_path.name,
-        "--patch-digest",
-        f"sha256:{hashlib.sha256(patch_path.read_bytes()).hexdigest()}",
-    )
-    run_workbench(
-        state_dir,
-        "request-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        str(uuid.uuid4()),
-        "--action-token",
-        str(uuid.uuid4()),
-    )
-    delayed = run_workbench(
-        state_dir,
-        "set-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        first_request_id,
-        "--action-token",
-        first_generation_token,
-        "--expected-version",
-        "2",
-        "--state",
-        "applied",
-        "--base-revision",
-        "unversioned",
-        check=False,
-    )
-    assert "changed. Refresh it" in str(delayed["stderr"])
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute(
-            "SELECT state, version FROM finding_remediation_attempts WHERE request_id = ?",
-            (first_request_id,),
-        ).fetchone() == ("superseded", 3)
-
-
-def test_finding_remediation_rejects_unversioned_directory_changes(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    source = target / "source.txt"
-    source.write_text("original\n")
-    scan_id, scan_dir = start_saved_scan(state_dir, target, tmp_path / "scans")
-    write_completed_contract(scan_dir, scan_id, target, relative_path=source.name)
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)["scan"]
-    scan_dir = Path(str(completed["scanDir"]))
-    occurrence_id = str(completed["findings"][0]["occurrenceId"])
-    request_id = str(uuid.uuid4())
-    generation_token = str(uuid.uuid4())
-    run_workbench(
-        state_dir,
-        "request-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        generation_token,
-    )
-    patch_path = scan_dir / "remediation.patch"
-    patch_path.write_text("diff --git a/source.txt b/source.txt\n")
-    source.write_text("changed while generating\n")
-    stale_generation = run_workbench(
-        state_dir,
-        "set-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        generation_token,
-        "--expected-version",
-        "1",
-        "--state",
-        "generated",
-        "--patch-path",
-        patch_path.name,
-        "--patch-digest",
-        f"sha256:{hashlib.sha256(patch_path.read_bytes()).hexdigest()}",
-        check=False,
-    )
-    assert "Working-tree contents changed" in str(stale_generation["stderr"])
-    source.write_text("original\n")
-    run_workbench(
-        state_dir,
-        "set-finding-remediation",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--action-token",
-        generation_token,
-        "--expected-version",
-        "1",
-        "--state",
-        "generated",
-        "--patch-path",
-        patch_path.name,
-        "--patch-digest",
-        f"sha256:{hashlib.sha256(patch_path.read_bytes()).hexdigest()}",
-    )
-    source.write_text("changed before apply\n")
-    stale_apply = run_workbench(
-        state_dir,
-        "request-finding-remediation-action",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request_id,
-        "--expected-version",
-        "2",
-        "--action",
-        "apply",
-        "--action-token",
-        str(uuid.uuid4()),
-        check=False,
-    )
-    assert "Working-tree contents changed" in str(stale_apply["stderr"])
-
-
-def test_workbench_defaults_scan_artifacts_to_persistent_state_dir(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    saved = create_saved_workspace(state_dir, target)
-    started = run_workbench(state_dir, "start-scan", "--workspace-id", str(saved["id"]))
-    scan_dir = Path(str(started["results"]["scanDir"]))
-    assert scan_dir.is_relative_to(state_dir / "scans")
-
-
-def test_workbench_serializes_concurrent_scan_starts(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    saved = create_saved_workspace(state_dir, target)
-    workspace_id = str(saved["id"])
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        results = list(
-            executor.map(
-                lambda _: run_workbench(
-                    state_dir,
-                    "start-scan",
-                    "--workspace-id",
-                    workspace_id,
-                    "--scan-root",
-                    str(tmp_path / "scans"),
-                ),
+def test_concurrent_callers_seal_one_scan(tmp_path):
+    state, target, scan_id, directory = empty_target_scan(tmp_path)
+    write_completed_contract(directory, scan_id, target)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        sealed = list(
+            pool.map(
+                lambda _: scan_command(state, "complete-scan", scan_id)["scan"],
                 range(2),
             )
         )
-    assert results[0]["results"]["scanId"] == results[1]["results"]["scanId"]
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute(
-            "SELECT COUNT(*) FROM scans WHERE status = 'running'"
-        ).fetchone() == (1,)
-
-
-def test_workbench_rejects_setup_changes_after_scan_starts(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    saved = create_saved_workspace(state_dir, target)
-    run_workbench(state_dir, "start-scan", "--workspace-id", str(saved["id"]))
-
-    failed = run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        str(saved["id"]),
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--mode",
-        "standard",
-        check=False,
-    )
-
-    assert failed["returncode"] != 0
-    assert "already has a scan" in str(failed["stderr"])
-
-
-def test_workbench_rejects_scoped_deep_scan(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    workspace_id = str(uuid.uuid4())
-    run_workbench(state_dir, "create-workspace", "--workspace-id", workspace_id)
-    failed = run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--scope",
-        "src",
-        "--mode",
-        "deep",
-        check=False,
-    )
-    assert failed["returncode"] != 0
-    assert "repository-wide" in str(failed["stderr"])
-
-
-def test_workbench_rejects_diff_scan_for_non_git_target(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    workspace_id = str(uuid.uuid4())
-    run_workbench(state_dir, "create-workspace", "--workspace-id", workspace_id)
-    failed = run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--mode",
-        "diff",
-        check=False,
-    )
-    assert failed["returncode"] != 0
-    assert "non-bare Git worktree" in str(failed["stderr"])
+    assert [s["progress"]["status"] for s in sealed] == ["complete", "complete"]
+    manifest = (directory / "scan-manifest.json").read_bytes()
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        assert db.execute("SELECT id,seal_manifest_digest FROM scans").fetchall() == [
+            (scan_id, "sha256:" + hashlib.sha256(manifest).hexdigest())
+        ]
+        assert db.execute("SELECT scan_id FROM finding_occurrences").fetchall() == [(scan_id,)]
 
 
 def test_workbench_derives_git_branch_revision_and_detached_head(tmp_path: Path) -> None:
@@ -2396,14 +1011,7 @@ def test_workbench_derives_git_branch_revision_and_detached_head(tmp_path: Path)
     target = tmp_path / "target"
     revision = initialize_git_repository(target)
     workspace_id = str(uuid.uuid4())
-    created = run_workbench(
-        state_dir,
-        "create-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-    )
+    created = create_workspace(state_dir, workspace_id, "--target-path", str(target))
     assert created["targetMetadata"] == {
         "branch": "main",
         "commitSubject": "Initial commit",
@@ -2416,51 +1024,26 @@ def test_workbench_derives_git_branch_revision_and_detached_head(tmp_path: Path)
         "shortRevision": revision[:7],
     }
 
-    saved = run_workbench(
+    reject(
+        "Choose which Git changes",
+        save_workspace,
         state_dir,
-        "save-workspace",
-        "--workspace-id",
         workspace_id,
-        "--target-path",
         str(target),
-        "--scope",
         ".",
-        "--mode",
         "diff",
-        "--target-summary",
-        "Latest commit",
-        "--diff-target-kind",
-        "commit",
-        "--diff-head-revision",
-        revision,
     )
+    saved = save_commit_diff(state_dir, workspace_id, target, revision, summary="Latest commit")
     assert saved["mode"] == "diff"
     assert saved["targetSummary"] == "Latest commit"
     assert saved["diffTarget"]["kind"] == "commit"
     assert saved["diffTarget"]["headRevision"] == revision
 
-    relabeled = run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--mode",
-        "diff",
-        "--target-summary",
-        "",
-        "--diff-target-kind",
-        "commit",
-        "--diff-head-revision",
-        revision,
-    )
+    relabeled = save_commit_diff(state_dir, workspace_id, target, revision, summary="")
     assert relabeled["targetSummary"] == f"Commit {revision[:7]}"
 
-    subprocess.run(["git", "checkout", "-q", "--detach", "HEAD"], cwd=target, check=True)
-    detached = run_workbench(state_dir, "get-workspace", "--workspace-id", workspace_id)
+    git_in(target, "checkout", "-q", "--detach", "HEAD")
+    detached = workspace_command(state_dir, "get-workspace", workspace_id)
     assert detached["targetMetadata"]["branch"] is None
     assert detached["targetMetadata"]["detachedHead"] is True
     assert detached["targetMetadata"]["shortRevision"] == revision[:7]
@@ -2474,7 +1057,7 @@ def test_workbench_git_inspection_ignores_repository_environment(tmp_path: Path)
     nested_target.mkdir()
     foreign = tmp_path / "foreign"
     initialize_git_repository(foreign)
-    subprocess.run(["git", "branch", "-M", "foreign"], cwd=foreign, check=True)
+    git_in(foreign, "branch", "-M", "foreign")
 
     inspected = run_workbench(
         state_dir,
@@ -2490,168 +1073,110 @@ def test_workbench_git_inspection_ignores_repository_environment(tmp_path: Path)
 
     assert inspected["targetMetadata"]["branch"] == "main"
     assert inspected["targetMetadata"]["revision"] == target_revision
-
-
-def test_workbench_rejects_nested_git_target_for_review_changes(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    revision = initialize_git_repository(target)
-    nested_target = target / "nested"
-    nested_target.mkdir()
-    workspace_id = str(uuid.uuid4())
-    run_workbench(state_dir, "create-workspace", "--workspace-id", workspace_id)
-
-    failed = run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(nested_target),
-        "--scope",
-        ".",
-        "--mode",
-        "diff",
-        "--diff-target-kind",
-        "commit",
-        "--diff-head-revision",
-        revision,
-        check=False,
-    )
-
-    assert failed["returncode"] != 0
-    assert "repository root" in str(failed["stderr"])
-
-
-def test_workbench_inspects_target_without_submitting_workspace(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "inspected-target"
-    revision = initialize_git_repository(target)
-    inspected = run_workbench(state_dir, "inspect-target", "--target-path", str(target))
-    assert inspected["displayName"] == "inspected-target"
-    assert inspected["targetPath"] == str(target.resolve())
-    assert inspected["targetMetadata"]["reviewChangesSupported"] is True
-    assert inspected["targetMetadata"]["revision"] == revision
+    assert inspected["displayName"] == "nested"
+    assert inspected["targetPath"] == str(nested_target.resolve())
+    assert inspected["targetMetadata"]["isWorktree"]
+    assert inspected["targetMetadata"]["hasHead"]
+    assert not inspected["targetMetadata"]["reviewChangesSupported"]
     assert not (state_dir / "workbench.sqlite3").exists()
-
-    workspace_id = str(uuid.uuid4())
-    workspace = run_workbench(
+    workspace = create_workspace(state_dir, str(uuid.uuid4()), "--target-path", str(nested_target))
+    assert not workspace["setup"]["submitted"]
+    reject(
+        "repository root",
+        save_commit_diff,
         state_dir,
-        "create-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
+        workspace["id"],
+        nested_target,
+        target_revision,
     )
-    assert workspace["setup"] == {"submitted": False}
 
 
-def assert_unversioned_codebase_scan_starts(
-    state_dir: Path,
-    target: Path,
-    *,
-    environment: dict[str, str] | None = None,
-) -> dict[str, Any]:
+@pytest.mark.parametrize("unborn", [True, False], ids=["unborn", "git-unavailable"])
+def test_codebase_without_a_git_revision_can_be_scanned_as_a_directory(tmp_path, unborn):
+    state, target = empty_target_paths(tmp_path)
+    (target / "app.py").write_text("print('fixture')\n")
+    environment = {}
+    if unborn:
+        git_in(target, "init", "-q")
+    else:
+        environment = {"PATH": str(tmp_path / "empty-bin")}
     inspected = run_workbench(
-        state_dir,
-        "inspect-target",
-        "--target-path",
-        str(target),
-        environment=environment,
+        state, "inspect-target", "--target-path", str(target), environment=environment
     )
-    workspace_id = str(uuid.uuid4())
-    run_workbench(
-        state_dir,
-        "create-workspace",
-        "--workspace-id",
-        workspace_id,
-        environment=environment,
-    )
-    saved = run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--mode",
-        "standard",
-        environment=environment,
-    )
-    started = run_workbench(
-        state_dir,
-        "start-scan",
-        "--workspace-id",
-        workspace_id,
-        environment=environment,
-    )
-
-    assert saved["setup"] == {"submitted": True}
-    assert started["results"]["targetRevision"] == "unversioned"
-    assert started["results"]["contract"]["target"]["allowedKinds"] == ["directory_snapshot"]
     metadata = inspected["targetMetadata"]
-    assert isinstance(metadata, dict)
-    return metadata
-
-
-def test_workbench_scans_codebase_without_git_on_path(tmp_path: Path) -> None:
-    target = tmp_path / "target"
-    target.mkdir()
-    (target / "app.py").write_text("print('fixture')\n")
-
-    metadata = assert_unversioned_codebase_scan_starts(
-        tmp_path / "state",
-        target,
-        environment={"PATH": str(tmp_path / "empty-bin")},
+    assert (metadata["isGit"], metadata["isWorktree"]) == (unborn, unborn)
+    assert metadata["hasHead"] is metadata["reviewChangesSupported"] is False
+    workspace = str(uuid.uuid4())
+    draft = create_workspace(
+        state, workspace, "--target-path", str(target), environment=environment
     )
-
-    assert metadata == {
-        "hasHead": False,
-        "isGit": False,
-        "isWorktree": False,
-        "reviewChangesSupported": False,
-    }
-
-
-def test_workbench_scans_unborn_git_repository_as_codebase(tmp_path: Path) -> None:
-    target = tmp_path / "target"
-    target.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=target, check=True)
-    (target / "app.py").write_text("print('fixture')\n")
-
-    metadata = assert_unversioned_codebase_scan_starts(tmp_path / "state", target)
-
-    assert metadata["isGit"] is True
-    assert metadata["isWorktree"] is True
-    assert metadata["hasHead"] is False
-    assert metadata["reviewChangesSupported"] is False
+    assert draft["setup"] == {"submitted": False}
+    save = partial(save_workspace, state, workspace, str(target), ".", environment=environment)
+    reject("non-bare Git worktree", save, "diff")
+    assert save("standard")["setup"] == {"submitted": True}
+    started = start_scan_command(state, workspace, environment=environment)["results"]
+    assert started["targetRevision"] == "unversioned"
+    assert started["contract"]["target"]["allowedKinds"] == ["directory_snapshot"]
 
 
-def test_workbench_marks_nested_git_paths_as_review_changes_unsupported(tmp_path: Path) -> None:
+@pytest.mark.parametrize("scope", [" component", "component ", "./ "])
+def test_workbench_roundtrips_literal_target_and_scope(tmp_path: Path, scope: str) -> None:
+    if os.name == "nt" and scope.endswith(" "):
+        pytest.skip("Windows removes trailing spaces from directory names.")
     state_dir = tmp_path / "state"
-    target = tmp_path / "inspected-target"
-    initialize_git_repository(target)
-    nested = target / "nested"
-    nested.mkdir()
+    target = tmp_path / ("target" if os.name == "nt" else "target ")
+    target.mkdir()
+    if target.name.endswith(" "):
+        (tmp_path / "target").mkdir()
+    (target / scope).mkdir()
+    if scope != scope.strip() and scope.strip() != "./":
+        (target / scope.strip()).mkdir()
+    inspected = run_workbench(state_dir, "inspect-target", "--target-path", str(target))
+    workspace_id = str(uuid.uuid4())
+    created = create_workspace(
+        state_dir, workspace_id, "--target-path", inspected["targetPath"], "--scope", scope
+    )
+    assert created["targetPath"] == str(target)
+    assert created["scope"] == scope
+    saved = save_workspace(
+        state_dir, workspace_id, created["targetPath"], created["scope"], "standard"
+    )
+    assert saved["targetPath"] == str(target)
+    assert saved["scope"] == scope
+    started = start_scan_command(state_dir, workspace_id, "--scan-root", str(tmp_path / "scans"))
+    scan = get_scan(state_dir, started["results"]["scanId"])["scan"]
+    assert scan["targetPath"] == str(target)
+    assert scan["scope"] == scope
+    assert scan["contract"]["scope"]["requiredIncludePaths"] == [scope]
 
-    inspected = run_workbench(state_dir, "inspect-target", "--target-path", str(nested))
 
-    assert inspected["targetMetadata"]["isGit"] is True
-    assert inspected["targetMetadata"]["isWorktree"] is True
-    assert inspected["targetMetadata"]["hasHead"] is True
-    assert inspected["targetMetadata"]["reviewChangesSupported"] is False
+def test_blank_workspace_paths_use_defaults_before_length_validation(tmp_path):
+    blank = " \t\n" * 1400
+    state, target = empty_target_paths(tmp_path)
+    workspace_id = str(uuid.uuid4())
+    created = create_workspace(state, workspace_id, "--target-path", blank, "--scope", blank)
+    assert (created["targetPath"], created["scope"]) == (None, ".")
+    assert save_workspace(state, workspace_id, str(target), blank, "standard")["scope"] == "."
+
+
+def test_workspace_enforces_length_of_literal_paths(tmp_path):
+    state = tmp_path / "state"
+    create = partial(workspace_command, state, "create-workspace", str(uuid.uuid4()))
+    reject("no longer than 4096", create, "--target-path", "src" + " " * 4094)
+    scope = " " * 4093 + "src"
+    reject("no longer than 4096", create, "--scope", " " + scope)
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        assert db.execute("SELECT id FROM workspaces").fetchall() == []
+    assert create("--scope", scope)["scope"] == scope
 
 
 def test_workbench_opens_invalid_target_for_correction(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     missing = tmp_path / "missing"
-    workspace = run_workbench(
+    workspace_id = str(uuid.uuid4())
+    workspace = create_workspace(
         state_dir,
-        "create-workspace",
-        "--workspace-id",
-        str(uuid.uuid4()),
+        workspace_id,
         "--target-path",
         str(missing),
         "--user-context",
@@ -2662,624 +1187,304 @@ def test_workbench_opens_invalid_target_for_correction(tmp_path: Path) -> None:
     assert workspace["setupValidation"]["valid"] is False
     assert "readable local directory" in workspace["setupValidation"]["error"]
     assert workspace["userContext"] == "Focus on authentication and uploaded archives."
+    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+        connection.execute("DROP INDEX scans_by_target")
+    run_workbench(state_dir, "get-workspace", "--workspace-id", workspace_id)
+    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+        assert connection.execute(
+            "SELECT target_id, target_path_unvalidated FROM workspaces WHERE id = ?",
+            (workspace_id,),
+        ).fetchone() == (None, 1)
+        assert connection.execute("SELECT COUNT(*) FROM security_targets").fetchone() == (0,)
+
+    missing.mkdir()
+    invalid_scope = save_workspace(
+        state_dir, workspace_id, str(missing), "missing-scope", "standard", check=False
+    )
+    assert invalid_scope["returncode"] != 0
+    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+        assert connection.execute(
+            "SELECT target_id, target_path_unvalidated FROM workspaces WHERE id = ?",
+            (workspace_id,),
+        ).fetchone() == (None, 1)
+
+    saved = save_workspace(state_dir, workspace_id, str(missing), ".", "standard")
+    assert saved["setupValidation"]["valid"] is True
+    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+        assert connection.execute(
+            "SELECT target_id, target_path_unvalidated FROM workspaces WHERE id = ?",
+            (workspace_id,),
+        ).fetchone() == (stable_target_id(missing), 0)
 
 
-def test_workbench_preserves_long_user_context(tmp_path: Path) -> None:
+@pytest.mark.skipif(os.name == "nt", reason="uses a POSIX executable shim")
+@pytest.mark.parametrize(
+    ("relative", "legacy", "corrected"),
+    [(False, False, False), (True, False, True), (True, True, False), (False, True, True)],
+)
+def test_rejected_workspace_cannot_supply_git_to_later_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: bool, legacy: bool, corrected: bool
+) -> None:
+    state = tmp_path / "state"
+    requested, rejected = tmp_path / "requested", tmp_path / "rejected"
+    initialize_git_repository(requested)
+    initialize_git_repository(rejected)
+    create_workspace(state, str(uuid.uuid4()), "--target-path", str(requested))
+    monkeypatch.chdir(rejected)
+    value = "." if relative else str(rejected / "missing")
+    workspace_id = str(uuid.uuid4())
+    workspace = create_workspace(state, workspace_id, "--target-path", value)
+    assert workspace["targetPath"] == value
+    assert workspace["setupValidation"]["valid"] is False
+
+    if legacy:
+        with sqlite3.connect(state / "workbench.sqlite3") as connection:
+            connection.execute("UPDATE workspaces SET rejected_checkout_roots_json = NULL")
+    (rejected / ".git").rename(tmp_path / "removed-git")
+    monkeypatch.chdir(requested)
+    if corrected:
+        saved = save_workspace(state, workspace_id, str(requested), ".", "standard")
+        assert saved["setupValidation"]["valid"] is True
+    monkeypatch.delenv("CODEX_SECURITY_GIT", raising=False)
+    trusted = tmp_path / "trusted"
+    trusted.mkdir()
+    host_git = shutil.which("git")
+    assert host_git
+    monkeypatch.setenv("WORKBENCH_HOST_GIT", host_git)
+    monkeypatch.setenv("PATH", os.pathsep.join(map(str, (rejected, trusted))))
+    for directory in (rejected, trusted):
+        shim = directory / "git"
+        shim.write_text('#!/bin/sh\nprintf invoked > "$0.ran"\nexec "$WORKBENCH_HOST_GIT" "$@"\n')
+        shim.chmod(0o700)
+    run_workbench(state, "list-scans", "--repository", str(requested))
+    assert not (rejected / "git.ran").exists()
+    assert (trusted / "git.ran").exists() is not legacy
+
+
+def test_long_context_and_urls_survive_workspace_transitions(tmp_path):
+    state, target = empty_target_paths(tmp_path)
+    workspace = str(uuid.uuid4())
+    original = "Repository: https://github.com/example/security-review\n" + "x" * 10000
+    created = create_workspace(
+        state, workspace, "--target-path", str(target), "--user-context", original
+    )
+    assert created["userContext"] == original
+    assert workspace_command(state, "get-workspace", workspace)["userContext"] == original
+    saved = "Updated guidance " + "y" * 10000
+    save_workspace(state, workspace, str(target), ".", "standard", "--user-context", saved)
+    started = start_delivered_scan(state, workspace)
+    assert started["userContext"] == saved
+    scan_id = started["scanId"]
+    update = partial(scan_command, state, "update-scan-context", scan_id, "--workspace-id")
+    url = "OAuth issuer: https://accounts.example.test/oauth/authorize"
+    result = update(workspace, "--user-context", url)
+    assert result["workspace"]["userContext"] == result["scan"]["userContext"] == url
+    reject("selected workspace", update, str(uuid.uuid4()), "--user-context", "Wrong owner")
+    fail_scan(state, scan_id, "Stopped.")
+    reject("Only a running scan", update, workspace, "--user-context", "Too late")
+    assert get_scan(state, scan_id)["scan"]["userContext"] == url
+
+
+@pytest.mark.parametrize("is_git", [False, True])
+def test_workbench_marks_invalid_initial_scope_for_correction(tmp_path: Path, is_git: bool) -> None:
     state_dir = tmp_path / "state"
     target = tmp_path / "target"
-    initialize_git_repository(target)
-    workspace_id = str(uuid.uuid4())
-    created_context = "Initial guidance " + "x" * 10_000
-    created = run_workbench(
-        state_dir,
-        "create-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--user-context",
-        created_context,
+    if is_git:
+        initialize_git_repository(target)
+    else:
+        target.mkdir()
+    workspace = create_workspace(
+        state_dir, str(uuid.uuid4()), "--target-path", str(target), "--scope", "missing"
     )
-    assert created["userContext"] == created_context
+    assert workspace["targetMetadata"]["isGit"] is is_git
+    assert workspace["scope"] == "missing"
+    assert workspace["setupValidation"]["valid"] is False
+    assert "existing directory" in workspace["setupValidation"]["error"]
+    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+        assert connection.execute(
+            "SELECT target_id, target_path_unvalidated FROM workspaces WHERE id = ?",
+            (workspace["id"],),
+        ).fetchone() == (stable_target_id(target), 0)
 
-    saved_context = "Updated guidance " + "y" * 10_000
-    saved = run_workbench(
+
+def inspect_commit_diff(
+    state_dir: Path, target: Path, head: str, *, base: str | None = None, check: bool = True
+) -> dict[str, object]:
+    return run_workbench(
         state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
+        "inspect-setup",
         "--target-path",
         str(target),
         "--scope",
         ".",
         "--mode",
-        "standard",
-        "--user-context",
-        saved_context,
+        "diff",
+        "--diff-target-kind",
+        "commit",
+        *(["--diff-base-revision", base] if base is not None else []),
+        "--diff-head-revision",
+        head,
+        check=check,
     )
-    assert saved["userContext"] == saved_context
-
-
-def test_workbench_preserves_url_user_context_on_workspace_creation(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    user_context = (
-        "Repository: https://github.com/example/security-review\n"
-        "OAuth callback: https://accounts.example.test/oauth/callback"
-    )
-    workspace = run_workbench(
-        state_dir,
-        "create-workspace",
-        "--workspace-id",
-        str(uuid.uuid4()),
-        "--target-path",
-        str(target),
-        "--user-context",
-        user_context,
-    )
-    assert workspace["userContext"] == user_context
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute("SELECT user_context FROM workspaces").fetchone() == (
-            user_context,
-        )
-
-
-def test_workbench_replaces_context_only_for_running_owned_scan(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    workspace = create_saved_workspace(state_dir, target)
-    started = start_delivered_scan(state_dir, "--workspace-id", str(workspace["id"]))
-    scan_id = str(started["results"]["scanId"])
-
-    updated = run_workbench(
-        state_dir,
-        "update-scan-context",
-        "--scan-id",
-        scan_id,
-        "--workspace-id",
-        str(workspace["id"]),
-        "--user-context",
-        "Prioritize tenant isolation.",
-    )
-    assert updated["scan"]["userContext"] == "Prioritize tenant isolation."
-    assert updated["workspace"]["userContext"] == "Prioritize tenant isolation."
-
-    rejected_workspace = run_workbench(
-        state_dir,
-        "update-scan-context",
-        "--scan-id",
-        scan_id,
-        "--workspace-id",
-        str(uuid.uuid4()),
-        "--user-context",
-        "Wrong owner.",
-        check=False,
-    )
-    assert rejected_workspace["returncode"] != 0
-    assert "selected workspace" in str(rejected_workspace["stderr"])
-
-    url_context = "OAuth issuer: https://accounts.example.test/oauth/authorize"
-    updated_url = run_workbench(
-        state_dir,
-        "update-scan-context",
-        "--scan-id",
-        scan_id,
-        "--workspace-id",
-        str(workspace["id"]),
-        "--user-context",
-        url_context,
-    )
-    assert updated_url["scan"]["userContext"] == url_context
-    assert updated_url["workspace"]["userContext"] == url_context
-
-    run_workbench(state_dir, "fail-scan", "--scan-id", scan_id, "--message", "fixture")
-    rejected_terminal = run_workbench(
-        state_dir,
-        "update-scan-context",
-        "--scan-id",
-        scan_id,
-        "--workspace-id",
-        str(workspace["id"]),
-        "--user-context",
-        "Too late.",
-        check=False,
-    )
-    assert rejected_terminal["returncode"] != 0
-    assert "Only a running scan" in str(rejected_terminal["stderr"])
-
-
-def test_workbench_marks_invalid_initial_scope_for_correction(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    workspace = run_workbench(
-        state_dir,
-        "create-workspace",
-        "--workspace-id",
-        str(uuid.uuid4()),
-        "--target-path",
-        str(target),
-        "--scope",
-        "missing",
-    )
-    assert workspace["targetMetadata"]["isGit"] is False
-    assert workspace["scope"] == "missing"
-    assert workspace["setupValidation"]["valid"] is False
-    assert "existing directory" in workspace["setupValidation"]["error"]
 
 
 def test_workbench_resolves_structured_diff_target(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     target = tmp_path / "target"
     revision = initialize_git_repository(target)
-    inspected = run_workbench(
-        state_dir,
-        "inspect-setup",
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--mode",
-        "diff",
-        "--diff-target-kind",
-        "commit",
-        "--diff-head-revision",
-        "HEAD",
-    )
+    inspected = inspect_commit_diff(state_dir, target, "HEAD")
     assert inspected["diffTarget"]["kind"] == "commit"
     assert inspected["diffTarget"]["headRevision"] == revision
     assert inspected["diffTarget"]["baseRevision"]
 
-    inspected_again = run_workbench(
+    inspected_again = inspect_commit_diff(
         state_dir,
-        "inspect-setup",
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--mode",
-        "diff",
-        "--diff-target-kind",
-        "commit",
-        "--diff-base-revision",
-        inspected["diffTarget"]["baseRevision"],
-        "--diff-head-revision",
+        target,
         inspected["diffTarget"]["headRevision"],
+        base=inspected["diffTarget"]["baseRevision"],
     )
     assert inspected_again["diffTarget"] == inspected["diffTarget"]
 
-    rejected = run_workbench(
-        state_dir,
-        "inspect-setup",
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--mode",
-        "diff",
-        "--diff-target-kind",
-        "commit",
-        "--diff-base-revision",
-        revision,
-        "--diff-head-revision",
-        revision,
-        check=False,
-    )
+    rejected = inspect_commit_diff(state_dir, target, revision, base=revision, check=False)
     assert rejected["returncode"] == 1
     assert "must match the selected commit's parent" in rejected["stderr"]
 
 
-def create_saved_working_tree_workspace(
-    state_dir: Path,
-    target: Path,
-    workspace_id: str,
-    revision: str,
-    *,
-    head_revision: str | None = None,
-) -> dict[str, object]:
-    diff_arguments = (
-        "--mode",
-        "diff",
-        "--diff-target-kind",
-        "working_tree",
-        "--diff-base-revision",
-        revision,
-        *(["--diff-head-revision", head_revision] if head_revision is not None else []),
+def select_working_tree(state, target, revision, *, confirm_digest=False):
+    workspace = str(uuid.uuid4())
+    args = ["--diff-target-kind", "working_tree", "--diff-base-revision", revision]
+    selected = create_workspace(
+        state, workspace, "--target-path", str(target), "--mode", "diff", *args
     )
-    run_workbench(
-        state_dir,
-        "create-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        *diff_arguments,
-    )
-    return run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        *diff_arguments,
-    )
-
-
-def test_workbench_rejects_working_tree_target_after_head_moves(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    revision = initialize_git_repository(target)
-    workspace_id = str(uuid.uuid4())
-    saved = create_saved_working_tree_workspace(
-        state_dir, target, workspace_id, revision, head_revision=revision
-    )
-    assert saved["targetSummary"] == "Uncommitted changes"
-
-    (target / "README.md").write_text("second commit\n")
-    subprocess.run(["git", "add", "README.md"], cwd=target, check=True)
-    subprocess.run(["git", "commit", "-qm", "Second commit"], cwd=target, check=True)
-
-    failed = run_workbench(
-        state_dir,
-        "start-scan",
-        "--workspace-id",
-        workspace_id,
-        check=False,
-    )
-    assert failed["returncode"] != 0
-    assert "HEAD changed" in str(failed["stderr"])
-
-
-def test_workbench_rejects_working_tree_target_after_contents_change(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    revision = initialize_git_repository(target)
-    workspace_id = str(uuid.uuid4())
-    saved = create_saved_working_tree_workspace(state_dir, target, workspace_id, revision)
-    assert str(saved["diffTarget"]["contentDigest"]).startswith(
-        "codex-security-snapshot/v1:sha256:"
-    )
-    (target / "new-file.txt").write_text("new untracked content\n")
-
-    failed = run_workbench(
-        state_dir,
-        "start-scan",
-        "--workspace-id",
-        workspace_id,
-        check=False,
-    )
-    assert failed["returncode"] != 0
-    assert "contents changed" in str(failed["stderr"])
-
-
-def test_workbench_warns_after_working_tree_changes(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    revision = initialize_git_repository(target)
-    (target / "new-file.txt").write_text("selected content\n")
-    workspace_id = str(uuid.uuid4())
-    create_saved_working_tree_workspace(state_dir, target, workspace_id, revision)
-    started = start_delivered_scan(
-        state_dir,
-        "--workspace-id",
-        workspace_id,
-        "--scan-root",
-        str(tmp_path / "scans"),
-    )
-    scan_id = str(started["results"]["scanId"])
-    scan_dir = Path(str(started["results"]["scanDir"]))
-    snapshot_digest = str(started["results"]["diffTarget"]["contentDigest"])
-    write_completed_contract(
-        scan_dir,
-        scan_id,
-        target,
-        target_kind="git_diff",
-        diff_base_revision=revision,
-        diff_head_revision=revision,
-        snapshot_digest=snapshot_digest,
-        coverage_mode="working_tree",
-    )
-    (target / "new-file.txt").write_text("changed during scan\n")
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-    assert completed["scan"]["progress"]["status"] == "complete"
-    assert completed["scan"]["warnings"] == [WORKTREE_CHANGED_WARNING]
-    manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-    assert manifest["scan"]["target"]["snapshotDigest"] == snapshot_digest
-    assert json.loads((scan_dir / "coverage.json").read_text())["completeness"] == "complete"
-
-
-def test_workbench_warns_after_working_tree_head_changes(
-    tmp_path: Path,
-) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    revision = initialize_git_repository(target)
-    workspace_id = str(uuid.uuid4())
-    create_saved_working_tree_workspace(state_dir, target, workspace_id, revision)
-    started = start_delivered_scan(
-        state_dir,
-        "--workspace-id",
-        workspace_id,
-        "--scan-root",
-        str(tmp_path / "scans"),
-    )
-    scan_id = str(started["results"]["scanId"])
-    scan_dir = Path(str(started["results"]["scanDir"]))
-    snapshot_digest = str(started["results"]["diffTarget"]["contentDigest"])
-    write_completed_contract(
-        scan_dir,
-        scan_id,
-        target,
-        target_kind="git_diff",
-        diff_base_revision=revision,
-        diff_head_revision=revision,
-        snapshot_digest=snapshot_digest,
-        coverage_mode="working_tree",
-    )
-
-    (target / "new-file.txt").write_text("new committed content\n")
-    subprocess.run(["git", "add", "new-file.txt"], cwd=target, check=True)
-    subprocess.run(["git", "commit", "-qm", "Move HEAD"], cwd=target, check=True)
-
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-    assert completed["scan"]["progress"]["status"] == "complete"
-    assert completed["scan"]["warnings"] == [HEAD_CHANGED_WARNING]
-    manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-    assert manifest["scan"]["target"]["headRevision"] == revision
-    assert manifest["scan"]["target"]["snapshotDigest"] == snapshot_digest
-
-
-def test_workbench_can_validate_legacy_nested_working_tree_scan(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    revision = initialize_git_repository(target)
-    nested_target = target / "nested"
-    nested_target.mkdir()
-    workspace_id = str(uuid.uuid4())
-    create_saved_working_tree_workspace(state_dir, target, workspace_id, revision)
-    started = start_delivered_scan(
-        state_dir,
-        "--workspace-id",
-        workspace_id,
-        "--scan-root",
-        str(tmp_path / "scans"),
-    )
-    scan_id = str(started["results"]["scanId"])
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE scans SET target_path = ? WHERE id = ?",
-            (str(nested_target.resolve()), scan_id),
+    if confirm_digest:
+        args.extend(
+            [
+                "--diff-head-revision",
+                revision,
+                "--diff-content-digest",
+                selected["diffTarget"]["contentDigest"],
+            ]
         )
-
-    failed = run_workbench(
-        state_dir,
-        "complete-scan",
-        "--scan-id",
-        scan_id,
-        check=False,
-    )
-    assert failed["returncode"] != 0
-    assert "repository root" not in str(failed["stderr"])
-    assert "scan-manifest.json" in str(failed["stderr"])
+    return save_workspace(state, workspace, str(target), ".", "diff", *args)
 
 
-def test_workbench_populates_manifest_with_working_tree_digest(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    revision = initialize_git_repository(target)
-    (target / "new-file.txt").write_text("selected content\n")
-    workspace_id = str(uuid.uuid4())
-    created = run_workbench(
-        state_dir,
-        "create-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--mode",
-        "diff",
-        "--diff-target-kind",
-        "working_tree",
-        "--diff-base-revision",
-        revision,
-    )
-    diff_target = created["diffTarget"]
-    run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--mode",
-        "diff",
-        "--diff-target-kind",
-        "working_tree",
-        "--diff-base-revision",
-        str(diff_target["baseRevision"]),
-        "--diff-head-revision",
-        str(diff_target["headRevision"]),
-        "--diff-content-digest",
-        str(diff_target["contentDigest"]),
-    )
-    scan_id, scan_dir = start_workspace_scan(state_dir, workspace_id, tmp_path / "scans")
+@pytest.mark.parametrize(
+    ("commit", "error", "warning"),
+    [
+        (True, "HEAD changed", HEAD_CHANGED_WARNING),
+        (False, "contents changed", WORKTREE_CHANGED_WARNING),
+    ],
+)
+def test_working_tree_drift_blocks_start_but_preserves_an_already_running_scan(
+    tmp_path, commit, error, warning
+):
+    state, target = tmp_path / "state", tmp_path / "target"
+    revision = commit_source_fixture(target, b"committed source\n" * 50)
+    (target / "README.md").write_text("scanned source\n" * 50)
+    extra = target / "new-file.txt"
+    original = "selected content\n"
+    extra.write_text(original)
+    workspace = select_working_tree(state, target, revision, confirm_digest=True)
+    assert workspace["targetSummary"] == "Uncommitted changes"
+    digest = workspace["diffTarget"]["contentDigest"]
+    assert digest.startswith("codex-security-snapshot/v1:sha256:")
+
+    def change():
+        extra.write_text("changed content\n")
+        if commit:
+            git_in(target, "add", extra.name)
+            git_in(target, "commit", "-qm", "Move HEAD")
+
+    change()
+    reject(error, start_scan_command, state, workspace["id"])
+    if commit:
+        git_in(target, "reset", "--mixed", revision)
+    extra.write_text(original)
+    scan_id, directory = start_workspace_scan(state, workspace["id"], tmp_path / "scans")
     write_completed_contract(
-        scan_dir,
+        directory,
         scan_id,
         target,
+        relative_path="README.md",
         target_kind="git_diff",
-        diff_base_revision=str(diff_target["baseRevision"]),
-        diff_head_revision=str(diff_target["headRevision"]),
+        diff_base_revision=revision,
+        diff_head_revision=revision,
         coverage_mode="repository",
     )
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-    assert completed["scan"]["progress"]["status"] == "complete"
-    manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-    coverage = json.loads((scan_dir / "coverage.json").read_text())
-    assert manifest["scan"]["target"]["snapshotDigest"] == diff_target["contentDigest"]
-    assert manifest["scan"]["scope"] == {"includePaths": ["."], "excludePaths": []}
-    assert coverage["mode"] == "working_tree"
-    assert coverage["includePaths"] == ["."]
-    assert coverage["excludePaths"] == []
+    change()
+    completed = scan_command(state, "complete-scan", scan_id)["scan"]
+    assert completed["warnings"] == [warning]
+    (finding,) = completed["findings"]
+    assert finding["locations"][0]["path"] == "README.md"
+    assert "sourceExcerpt" not in finding
+    scan = json.loads((directory / "scan-manifest.json").read_text())["scan"]
+    assert (scan["target"]["headRevision"], scan["target"]["snapshotDigest"]) == (revision, digest)
+    assert scan["scope"] == {"includePaths": ["."], "excludePaths": []}
+    coverage = read_review_state(state, directory)
+    assert (coverage["mode"], coverage["includePaths"], coverage["excludePaths"]) == (
+        "working_tree",
+        ["."],
+        [],
+    )
+
+
+def test_legacy_nested_working_tree_scan_can_complete_after_missing_draft(tmp_path):
+    state, target = tmp_path / "state", tmp_path / "repo"
+    revision = initialize_git_repository(target)
+    nested = target / "nested"
+    nested.mkdir()
+    workspace = select_working_tree(state, target, revision)
+    scan_id, directory = start_workspace_scan(state, workspace["id"], tmp_path / "scans")
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        db.execute("UPDATE scans SET target_path=? WHERE id=?", (str(nested.resolve()), scan_id))
+    reject("scan-manifest.json", scan_command, state, "complete-scan", scan_id)
+    write_completed_contract(
+        directory,
+        scan_id,
+        nested,
+        target_kind="git_diff",
+        diff_base_revision=revision,
+        diff_head_revision=revision,
+    )
+    assert scan_command(state, "complete-scan", scan_id)["scan"]["progress"]["status"] == "complete"
 
 
 def test_workbench_rejects_commit_with_missing_shallow_parent(tmp_path: Path) -> None:
     source = tmp_path / "source"
     initialize_git_repository(source)
     (source / "README.md").write_text("second commit\n")
-    subprocess.run(["git", "add", "README.md"], cwd=source, check=True)
-    subprocess.run(["git", "commit", "-qm", "Second commit"], cwd=source, check=True)
+    git_in(source, "add", "README.md")
+    git_in(source, "commit", "-qm", "Second commit")
     shallow = tmp_path / "shallow"
     subprocess.run(
         ["git", "clone", "-q", "--depth", "1", source.as_uri(), str(shallow)],
         check=True,
     )
 
-    failed = run_workbench(
-        tmp_path / "state",
-        "inspect-setup",
-        "--target-path",
-        str(shallow),
-        "--scope",
-        ".",
-        "--mode",
-        "diff",
-        "--diff-target-kind",
-        "commit",
-        "--diff-head-revision",
-        "HEAD",
-        check=False,
-    )
+    failed = inspect_commit_diff(tmp_path / "state", shallow, "HEAD", check=False)
     assert failed["returncode"] != 0
     assert "Commit parent does not resolve" in str(failed["stderr"])
 
 
-def test_workbench_populates_completed_manifest_with_exact_diff_target(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    revision = initialize_git_repository(target)
-    workspace_id = str(uuid.uuid4())
-    run_workbench(
-        state_dir,
-        "create-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--mode",
-        "diff",
-        "--diff-target-kind",
-        "commit",
-        "--diff-head-revision",
-        revision,
-    )
-    saved = run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--mode",
-        "diff",
-        "--diff-target-kind",
-        "commit",
-        "--diff-head-revision",
-        revision,
-    )
-    diff_target = saved["diffTarget"]
-    scan_id, scan_dir = start_workspace_scan(state_dir, workspace_id, tmp_path / "scans")
-    write_completed_contract(
-        scan_dir,
-        scan_id,
-        target,
-        target_kind="git_diff",
-        diff_base_revision="wrong-base",
-        diff_head_revision=str(diff_target["headRevision"]),
-    )
-    draft_manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-    draft_target = draft_manifest["scan"]["target"]
-    draft_target["revision"] = "stale-revision"
-    (scan_dir / "scan-manifest.json").write_text(json.dumps(draft_manifest))
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-    assert completed["scan"]["progress"]["status"] == "complete"
-    manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-    assert "revision" not in manifest["scan"]["target"]
-    assert manifest["scan"]["target"]["baseRevision"] == diff_target["baseRevision"]
-    assert manifest["scan"]["target"]["headRevision"] == diff_target["headRevision"]
-    expected_digest = hashlib.sha256(
-        f"codex-security-diff/v1\0commit\0{diff_target['baseRevision']}\0"
-        f"{diff_target['headRevision']}".encode()
-    ).hexdigest()
-    assert (
-        manifest["scan"]["target"]["snapshotDigest"]
-        == f"codex-security-snapshot/v1:sha256:{expected_digest}"
-    )
-    assert manifest["scan"]["scope"] == {"includePaths": ["."], "excludePaths": []}
-
-
-def test_workbench_preserves_invalid_requested_initial_deep_scope(
-    tmp_path: Path,
-) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
+def test_deep_scope_can_be_corrected_to_repository_root(tmp_path):
+    state, target = empty_target_paths(tmp_path)
     (target / "src").mkdir()
-    workspace = run_workbench(
-        state_dir,
-        "create-workspace",
-        "--workspace-id",
-        str(uuid.uuid4()),
-        "--target-path",
-        str(target),
-        "--scope",
-        "src",
-        "--mode",
-        "deep",
+    workspace = create_workspace(
+        state, str(uuid.uuid4()), "--target-path", str(target), "--scope", "src", "--mode", "deep"
     )
-    assert workspace["mode"] == "deep"
-    assert workspace["scope"] == "src"
-    assert workspace["setupValidation"]["valid"] is False
-    assert "repository-wide" in str(workspace["setupValidation"]["error"])
-
-    workspace = run_workbench(
-        state_dir,
-        "create-workspace",
-        "--workspace-id",
-        str(uuid.uuid4()),
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--mode",
-        "deep",
-    )
-    assert workspace["mode"] == "deep"
-    assert workspace["scope"] == "."
+    assert (workspace["mode"], workspace["scope"]) == ("deep", "src")
+    assert not workspace["setupValidation"]["valid"]
+    assert "repository-wide" in workspace["setupValidation"]["error"]
+    save = partial(save_workspace, state, workspace["id"], str(target))
+    reject("repository-wide", save, "src", "deep")
+    corrected = save(str(target), "deep")
+    assert (corrected["mode"], corrected["scope"]) == ("deep", ".")
+    assert corrected["setupValidation"]["valid"]
 
 
-def test_workbench_discards_diff_target_for_non_diff_mode(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    workspace = run_workbench(
-        state_dir,
-        "create-workspace",
-        "--workspace-id",
-        str(uuid.uuid4()),
-        "--target-path",
-        str(target),
-        "--mode",
-        "standard",
+def test_workspace_discards_stale_initial_diff_but_rejects_an_explicit_mode_conflict(tmp_path):
+    state, target = empty_target_paths(tmp_path)
+    diff = (
         "--diff-target-kind",
         "range",
         "--diff-base-revision",
@@ -3289,145 +1494,53 @@ def test_workbench_discards_diff_target_for_non_diff_mode(tmp_path: Path) -> Non
         "--diff-content-digest",
         "digest",
     )
-    assert workspace["diffTarget"] is None
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute(
-            """
-            SELECT diff_target_kind, diff_base_revision, diff_head_revision, diff_content_digest
-            FROM workspaces WHERE id = ?
-            """,
-            (workspace["id"],),
-        ).fetchone() == (None, None, None, None)
-
-
-def test_workbench_rejects_diff_target_when_saving_non_diff_mode(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    workspace_id = str(uuid.uuid4())
-    run_workbench(state_dir, "create-workspace", "--workspace-id", workspace_id)
-
-    failed = run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--mode",
-        "standard",
-        "--diff-target-kind",
-        "range",
-        "--diff-base-revision",
-        "base",
-        "--diff-head-revision",
-        "head",
-        check=False,
+    initial = create_workspace(
+        state, str(uuid.uuid4()), "--target-path", str(target), "--mode", "standard", *diff
     )
-
-    assert failed["returncode"] != 0
-    assert "requires Review changes mode" in str(failed["stderr"])
-
-
-def test_workbench_requires_exact_diff_target(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    initialize_git_repository(target)
-    workspace_id = str(uuid.uuid4())
-    run_workbench(state_dir, "create-workspace", "--workspace-id", workspace_id)
-    failed = run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--mode",
-        "diff",
-        check=False,
-    )
-    assert failed["returncode"] != 0
-    assert "Choose which Git changes" in str(failed["stderr"])
+    assert initial["diffTarget"] is None
+    save = partial(save_workspace, state, initial["id"], str(target), ".")
+    reject("requires Review changes mode", save, "standard", *diff)
+    reject("non-bare Git worktree", save, "diff")
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        assert (
+            db.execute(
+                "SELECT diff_target_kind,diff_base_revision,diff_head_revision,diff_content_digest FROM workspaces"
+            ).fetchone()
+            == (None,) * 4
+        )
 
 
-def test_workbench_starts_diff_without_presentation_label(tmp_path: Path) -> None:
+@pytest.mark.parametrize("summary", ["Authentication callback changes", None])
+def test_started_diff_keeps_its_selected_label_or_uses_commit_when_missing(tmp_path, summary):
     state_dir = tmp_path / "state"
     target = tmp_path / "target"
     revision = initialize_git_repository(target)
+    (target / "checkout-only.py").write_text("untracked = True\n")
     workspace_id = str(uuid.uuid4())
-    run_workbench(state_dir, "create-workspace", "--workspace-id", workspace_id)
-    run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--mode",
-        "diff",
-        "--target-summary",
-        "Latest commit",
-        "--diff-target-kind",
-        "commit",
-        "--diff-head-revision",
-        revision,
+    create_workspace(state_dir, workspace_id)
+    save_commit_diff(
+        state_dir, workspace_id, target, revision, summary="Authentication callback changes"
     )
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE workspaces SET target_summary = NULL WHERE id = ?", (workspace_id,)
-        )
-    started = run_workbench(
-        state_dir,
-        "start-scan",
-        "--workspace-id",
-        workspace_id,
-        "--scan-root",
-        str(tmp_path / "scans"),
-    )
+    if summary is None:
+        with sqlite3.connect(state_dir / "workbench.sqlite3") as db:
+            db.execute("UPDATE workspaces SET target_summary=NULL")
+    started = start_scan_command(state_dir, workspace_id, "--scan-root", str(tmp_path / "scans"))
     assert started["results"]["diffTarget"]["headRevision"] == revision
-    assert started["results"]["targetSummary"] == f"Commit {revision[:7]}"
-
-
-def test_workbench_rejects_bare_repository_for_audit(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "bare.git"
-    subprocess.run(["git", "init", "-q", "--bare", str(target)], check=True)
-    workspace_id = str(uuid.uuid4())
-    run_workbench(state_dir, "create-workspace", "--workspace-id", workspace_id)
-    failed = run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--mode",
-        "standard",
-        check=False,
-    )
-    assert failed["returncode"] != 0
-    assert "checked-out worktree" in str(failed["stderr"])
+    expected = summary or f"Commit {revision[:7]}"
+    assert started["results"]["targetSummary"] == expected
+    assert get_scan(state_dir, started["results"]["scanId"])["scan"]["targetSummary"] == expected
 
 
 def test_workbench_target_inspection_requires_absolute_directory(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
-    failed = run_workbench(
+    reject(
+        "absolute local directory",
+        run_workbench,
         state_dir,
         "inspect-target",
         "--target-path",
         "relative-target",
-        check=False,
     )
-    assert failed["returncode"] != 0
-    assert "absolute local directory" in str(failed["stderr"])
 
 
 def test_workbench_refreshes_title_only_when_target_changes(tmp_path: Path) -> None:
@@ -3437,10 +1550,8 @@ def test_workbench_refreshes_title_only_when_target_changes(tmp_path: Path) -> N
     original.mkdir()
     replacement.mkdir()
     workspace_id = str(uuid.uuid4())
-    run_workbench(
+    create_workspace(
         state_dir,
-        "create-workspace",
-        "--workspace-id",
         workspace_id,
         "--target-path",
         str(original),
@@ -3449,280 +1560,68 @@ def test_workbench_refreshes_title_only_when_target_changes(tmp_path: Path) -> N
         "--target-summary",
         "Original repository context.",
     )
-    unchanged = run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(original),
-        "--scope",
-        ".",
-        "--mode",
-        "standard",
-    )
+    unchanged = save_workspace(state_dir, workspace_id, str(original), ".", "standard")
     assert unchanged["targetTitle"] == "Friendly title"
     assert unchanged["targetSummary"] == "Original repository context."
-    changed = run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(replacement),
-        "--scope",
-        ".",
-        "--mode",
-        "standard",
-    )
+    changed = save_workspace(state_dir, workspace_id, str(replacement), ".", "standard")
     assert changed["targetTitle"] == "replacement"
     assert changed["targetSummary"] is None
 
 
-def test_review_changes_rejects_unborn_and_bare_git_repositories(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    unborn = tmp_path / "unborn"
-    unborn.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=unborn, check=True)
-    bare = tmp_path / "bare.git"
-    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
-
-    for index, target in enumerate((unborn, bare)):
-        inspected = run_workbench(state_dir, "inspect-target", "--target-path", str(target))
-        assert inspected["targetMetadata"]["reviewChangesSupported"] is False
-        workspace_id = str(uuid.uuid4())
-        run_workbench(state_dir, "create-workspace", "--workspace-id", workspace_id)
-        failed = run_workbench(
-            state_dir,
-            "save-workspace",
-            "--workspace-id",
-            workspace_id,
-            "--target-path",
-            str(target),
-            "--scope",
-            ".",
-            "--mode",
-            "diff",
-            check=False,
-        )
-        assert failed["returncode"] != 0, index
-        expected = "non-bare Git worktree" if target == unborn else "checked-out worktree"
-        assert expected in str(failed["stderr"])
+def test_bare_repository_rejects_both_scan_modes(tmp_path):
+    state, target = empty_target_paths(tmp_path)
+    git_in(target, "init", "-q", "--bare")
+    inspected = run_workbench(state, "inspect-target", "--target-path", str(target))
+    assert inspected["targetMetadata"]["reviewChangesSupported"] is False
+    workspace = str(uuid.uuid4())
+    create_workspace(state, workspace)
+    for mode in ("diff", "standard"):
+        reject("checked-out worktree", save_workspace, state, workspace, str(target), ".", mode)
 
 
-def test_workbench_rejects_missing_or_file_scope(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    (target / "file.py").write_text("print('fixture')\n")
-    workspace_id = str(uuid.uuid4())
-    run_workbench(state_dir, "create-workspace", "--workspace-id", workspace_id)
-
-    for scope in ("missing", "file.py"):
-        failed = run_workbench(
-            state_dir,
-            "save-workspace",
-            "--workspace-id",
-            workspace_id,
-            "--target-path",
-            str(target),
-            "--scope",
-            scope,
-            "--mode",
-            "standard",
-            check=False,
-        )
-        assert failed["returncode"] != 0
-        assert "existing directory" in str(failed["stderr"])
+def test_saved_scope_requires_an_existing_directory_inside_target(tmp_path):
+    state, target = empty_target_paths(tmp_path)
+    (target / "file.py").touch()
+    sub = target / "src"
+    sub.mkdir()
+    workspace = create_workspace(state, str(uuid.uuid4()))
+    save = partial(save_workspace, state, workspace["id"], str(target))
+    reject("existing directory", save, "missing", "standard")
+    reject("existing directory", save, "file.py", "standard")
+    reject("stay inside", save, "..", "standard")
+    (target / "linked").symlink_to(tmp_path, target_is_directory=True)
+    reject("stay inside", save, "linked", "standard")
+    assert save(str(sub), "standard")["scope"] == "src"
 
 
-def test_workbench_normalizes_absolute_scope_inside_target(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    scoped = target / "src"
-    scoped.mkdir(parents=True)
-    workspace_id = str(uuid.uuid4())
-    run_workbench(state_dir, "create-workspace", "--workspace-id", workspace_id)
-
-    workspace = run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--scope",
-        str(scoped),
-        "--mode",
-        "standard",
-    )
-    assert workspace["scope"] == "src"
-
-    workspace = run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--scope",
-        str(target),
-        "--mode",
-        "standard",
-    )
-    assert workspace["scope"] == "."
-
-
-def test_workbench_rejects_scope_escape(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    workspace_id = str(uuid.uuid4())
-    run_workbench(state_dir, "create-workspace", "--workspace-id", workspace_id)
-    failed = run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--scope",
-        "../outside",
-        "--mode",
-        "standard",
-        check=False,
-    )
-    assert failed["returncode"] != 0
-    assert "stay inside" in str(failed["stderr"])
-
-
-def test_workbench_rejects_symlinked_scope_escape(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    outside = tmp_path / "outside"
-    target.mkdir()
-    outside.mkdir()
-    (target / "linked").symlink_to(outside, target_is_directory=True)
-    workspace_id = str(uuid.uuid4())
-    run_workbench(state_dir, "create-workspace", "--workspace-id", workspace_id)
-    failed = run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--scope",
-        "linked",
-        "--mode",
-        "standard",
-        check=False,
-    )
-    assert failed["returncode"] != 0
-    assert "stay inside" in str(failed["stderr"])
-
-
-def test_workbench_rejects_progress_completed_above_total(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    saved = create_saved_workspace(state_dir, target)
-    started = start_delivered_scan(state_dir, "--workspace-id", str(saved["id"]))
-    failed = run_workbench(
-        state_dir,
-        "update-progress",
-        "--scan-id",
-        str(started["results"]["scanId"]),
-        "--review-items-total",
-        "2",
-        "--review-items-completed",
-        "3",
-        check=False,
-    )
-    assert failed["returncode"] != 0
-    assert "cannot exceed" in str(failed["stderr"])
-
-
-def test_workbench_rejects_regressive_progress(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    saved = create_saved_workspace(state_dir, target)
-    started = start_delivered_scan(state_dir, "--workspace-id", str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    run_workbench(
-        state_dir,
-        "update-progress",
-        "--scan-id",
-        scan_id,
-        "--phase",
-        "validation",
-        "--review-items-total",
-        "10",
-        "--review-items-completed",
-        "6",
-    )
-
-    phase_failed = run_workbench(
-        state_dir,
-        "update-progress",
-        "--scan-id",
-        scan_id,
-        "--phase",
-        "discovery",
-        check=False,
-    )
-    assert phase_failed["returncode"] != 0
-    assert "earlier phase" in str(phase_failed["stderr"])
-
-    coverage_failed = run_workbench(
-        state_dir,
-        "update-progress",
-        "--scan-id",
-        scan_id,
-        "--review-items-completed",
-        "5",
-        check=False,
-    )
-    assert coverage_failed["returncode"] != 0
-    assert "cannot decrease" in str(coverage_failed["stderr"])
+@pytest.mark.cross_platform
+def test_workbench_requires_posix_relative_scope_within_target(
+    workbench_api, tmp_path: Path
+) -> None:
+    target = tmp_path.resolve() / "target"
+    (target / "src/nested").mkdir(parents=True)
+    require_scope = workbench_api["require_scope"]
+    assert require_scope(str(target / "src/nested"), "standard", target) == "src/nested"
+    assert require_scope(str(target), "deep", target) == "."
+    assert require_scope("src/nested", "standard", target) == "src/nested"
+    with pytest.raises(SystemExit, match="POSIX paths"):
+        require_scope(r"src\nested", "standard", target)
+    for scope in [str(target.parent), str(target / "src" / "..")]:
+        with pytest.raises(SystemExit, match="stay inside"):
+            require_scope(scope, "standard", target)
+    with pytest.raises(SystemExit, match="repository-wide"):
+        require_scope("src", "deep", target)
 
 
 def test_workbench_tracks_review_pass_for_deep_scan_only(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    workspace_id = str(uuid.uuid4())
-    run_workbench(
-        state_dir,
-        "create-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--mode",
-        "deep",
-    )
-    saved = run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--mode",
-        "deep",
-    )
-    started = start_delivered_scan(state_dir, "--workspace-id", str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    assert started["results"]["progress"]["reviewPass"] is None
+    state_dir, target = empty_target_paths(tmp_path)
+    saved = create_saved_workspace(state_dir, target, mode="deep")
+    started = start_delivered_scan(state_dir, str(saved["id"]))
+    scan_id = str(started["scanId"])
+    assert started["progress"]["reviewPass"] is None
 
-    run_workbench(
+    update_progress(
         state_dir,
-        "update-progress",
-        "--scan-id",
         scan_id,
         "--phase",
         "discovery",
@@ -3733,341 +1632,178 @@ def test_workbench_tracks_review_pass_for_deep_scan_only(tmp_path: Path) -> None
         "--review-items-completed",
         "0",
     )
-    updated = run_workbench(
-        state_dir,
-        "update-progress",
-        "--scan-id",
-        scan_id,
-        "--review-items-completed",
-        "22",
-    )
+    updated = update_progress(state_dir, scan_id, "--review-items-completed", "22")
     assert updated["scan"]["progress"]["reviewPass"] == 2
     assert updated["scan"]["progress"]["coverage"] == {
         "closedRows": 22,
-        "filesTotal": 0,
+        "filesTotal": None,
         "worklistRows": 31,
     }
 
-    standard_target = tmp_path / "standard-target"
-    standard_target.mkdir()
-    standard = create_saved_workspace(state_dir, standard_target)
-    standard_scan = start_delivered_scan(
-        state_dir,
-        "--workspace-id",
-        str(standard["id"]),
-    )
-    failed = run_workbench(
-        state_dir,
-        "update-progress",
-        "--scan-id",
-        str(standard_scan["results"]["scanId"]),
-        "--deep-review-pass",
-        "1",
-        check=False,
-    )
-    assert failed["returncode"] != 0
-    assert "Only Deep Scan" in str(failed["stderr"])
 
-
-def test_workbench_updates_progress_timestamp_for_phase_and_failure(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    saved = create_saved_workspace(state_dir, target)
-    started = start_delivered_scan(state_dir, "--workspace-id", str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    started_at = str(started["results"]["progress"]["updatedAt"])
-    time.sleep(0.001)
-    updated = run_workbench(
-        state_dir,
-        "update-progress",
-        "--scan-id",
-        scan_id,
-        "--phase",
-        "validation",
-    )
-    updated_at = str(updated["scan"]["progress"]["updatedAt"])
-    assert updated_at > started_at
-    time.sleep(0.001)
-    failed = run_workbench(state_dir, "fail-scan", "--scan-id", scan_id, "--message", "Stopped.")
-    assert str(failed["scan"]["progress"]["updatedAt"]) > updated_at
-
-
-def test_workbench_preserves_scan_when_git_revision_cannot_be_rechecked(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    saved = create_saved_workspace(state_dir, target)
-    started = start_delivered_scan(state_dir, "--workspace-id", str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute("UPDATE scans SET target_revision = 'deadbeef' WHERE id = ?", (scan_id,))
-        connection.commit()
-    scan_dir = Path(str(started["results"]["scanDir"]))
+def test_removing_git_metadata_keeps_original_revision_and_warns(tmp_path):
+    state, target = tmp_path / "state", tmp_path / "target"
+    rev = initialize_git_repository(target)
+    workspace = create_saved_workspace(state, target)
+    scan_id, directory = start_workspace_scan(state, workspace["id"], tmp_path / "scans")
     write_completed_contract(
-        scan_dir,
-        scan_id,
-        target,
-        target_kind="git_worktree",
+        directory, scan_id, target, target_kind="git_revision", target_revision=rev
     )
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
+    (target / ".git").rename(tmp_path / "metadata")
+    result = scan_command(state, "complete-scan", scan_id)
+    assert result["scan"]["progress"]["status"] == "complete"
+    assert result["scan"]["warnings"] == [GIT_UNAVAILABLE_WARNING]
+    manifest = json.loads((directory / "scan-manifest.json").read_text())
+    assert manifest["scan"]["target"]["revision"] == rev
 
-    assert completed["scan"]["progress"]["status"] == "complete"
-    assert completed["scan"]["warnings"] == [GIT_UNAVAILABLE_WARNING]
-    manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-    assert manifest["scan"]["target"]["revision"] == "deadbeef"
 
-
-@pytest.mark.parametrize(
-    "non_utf8_artifact",
-    [
-        False,
-        pytest.param(
-            True,
-            marks=pytest.mark.skipif(
-                os.name == "nt" or sys.platform == "darwin",
-                reason="Windows and macOS filesystems cannot retain arbitrary non-UTF-8 bytes",
-            ),
-        ),
-    ],
-)
-def test_completed_finding_projects_writeup_and_poc_artifact_paths(
-    tmp_path: Path, non_utf8_artifact: bool
-) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    saved = create_saved_workspace(state_dir, target)
-    started = start_delivered_scan(state_dir, "--workspace-id", str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    scan_dir = Path(str(started["results"]["scanDir"]))
-    write_completed_contract(scan_dir, scan_id, target)
-
+def test_writeup_and_poc_projection_keeps_safe_artifacts_and_omits_escaped_source(tmp_path):
+    state, target = empty_target_paths(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    source = outside / "extract.py"
+    source.write_text("outside target\n" * 50)
+    (target / "src").symlink_to(outside, target_is_directory=True)
+    scan_id, scan_dir = start_saved_scan(state, target, tmp_path / "scans")
+    findings = write_completed_contract(scan_dir, scan_id, target)["findings"]
     slug = "unsafe-archive-extraction"
     report_path = f"findings/{slug}/{slug}.md"
-    findings_path = scan_dir / "findings.json"
-    findings = json.loads(findings_path.read_text())
     findings["findings"][0]["writeup"] = {"reportPath": report_path}
     findings["findings"][0]["artifactPaths"] = ["../outside.txt"]
-    findings_path.write_text(json.dumps(findings))
+    (scan_dir / "findings.json").write_text(json.dumps(findings))
 
     report = scan_dir / report_path
     poc = report.parent / "poc"
-    fixtures = poc / "fixtures"
-    fixtures.mkdir(parents=True)
+    samples = poc / "fixtures" / "samples"
+    samples.mkdir(parents=True)
+    (poc / "scripts").mkdir()
     report.write_text("# Unsafe archive extraction\n")
     (poc / "README.md").write_text("Run the reproduction in a disposable directory.\n")
-    (poc / "reproduce.py").write_text("print('reproduced')\n")
-    (fixtures / "payload.txt").write_text("../outside\n")
-    outside = tmp_path / "outside.txt"
-    outside.write_text("must not be projected\n")
-    (poc / "outside-link.txt").symlink_to(outside)
+    (poc / "scripts" / "reproduce.py").write_text("print('reproduced')\n")
+    for index in range(40):
+        (samples / f"{index:02}.txt").write_text("../outside\n")
+    (scan_dir.parent / "outside.txt").write_text("untrusted")
+    (poc / "outside-link.txt").symlink_to(source)
 
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-    if non_utf8_artifact:
-        (poc / os.fsdecode(b"caf\xe9.txt")).write_text("Supplemental fixture.\n")
-        completed = run_workbench(state_dir, "get-scan", "--scan-id", scan_id)
-    assert completed["scan"]["findings"][0]["artifactPaths"] == [
+    [finding] = scan_command(state, "complete-scan", scan_id)["scan"]["findings"]
+    assert finding["locations"][0]["path"] == "src/extract.py"
+    assert "absolutePath" not in finding["locations"][0]
+    expected = [
         report_path,
         f"findings/{slug}/poc/README.md",
-        f"findings/{slug}/poc/reproduce.py",
-        f"findings/{slug}/poc/fixtures/payload.txt",
-    ]
+        f"findings/{slug}/poc/scripts/reproduce.py",
+        *(f"findings/{slug}/poc/fixtures/samples/{index:02}.txt" for index in range(40)),
+    ][:40]
+    assert finding["artifactPaths"] == expected
+    if os.name != "nt" and sys.platform != "darwin":
+        # A supplemental file with a non-UTF-8 name cannot be served through JSON.
+        (poc / os.fsdecode(b"caf\xe9.txt")).write_text("Supplemental fixture.\n")
+        assert get_scan(state, scan_id)["scan"]["findings"][0]["artifactPaths"] == expected
 
 
-def test_workbench_populates_clean_git_scan_revision_with_large_source_excerpt(
-    tmp_path: Path,
-) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    initialize_git_repository(target)
-    (target / "README.md").write_text(
-        "\n".join(f"source line {line_number}" for line_number in range(1, 51))
-        + "\n"
-        + "x" * (1024 * 1024)
-    )
-    subprocess.run(["git", "add", "README.md"], cwd=target, check=True)
-    subprocess.run(["git", "commit", "-qm", "Add source fixture"], cwd=target, check=True)
-    revision = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=target,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    saved = create_saved_git_workspace(state_dir, target)
-    started = start_delivered_scan(state_dir, "--workspace-id", str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    assert started["results"]["contract"]["target"]["allowedKinds"] == ["git_revision"]
-    assert "requiredSnapshotDigest" not in started["results"]["contract"]["target"]
-    write_completed_contract(
-        Path(str(started["results"]["scanDir"])),
+# The 2048-byte display limit cuts through the first multibyte character,
+# making the displayed path the name of a different file in the same tree.
+PATH_PREFIX = ("segment" + "a" * 178 + "/") * 11 + "x"
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    [
+        "README.md",
+        pytest.param(
+            PATH_PREFIX + "東京.md",
+            marks=pytest.mark.skipif(
+                sys.platform == "darwin", reason="macOS limits paths to 1024 bytes"
+            ),
+            id="path-over-2048-bytes",
+        ),
+    ],
+)
+def test_nested_source_excerpt_reads_the_scanned_git_revision_when_path_is_intact(
+    tmp_path, relative_path
+):
+    state, repository = tmp_path / "state", tmp_path / "repo"
+    initialize_git_repository(repository)
+    (repository / "README.md").write_text("different root source\n" * 50)
+    target = repository / "nested"
+    source = target / relative_path
+    source.parent.mkdir(parents=True)
+    if relative_path != "README.md":
+        (target / PATH_PREFIX).write_text("another file\n" * 50)
+    source.write_text("".join(f"source line {n}\n" for n in range(1, 51)) + "x" * (1024 * 1024))
+    git_in(repository, "-c", "core.longpaths=true", "add", ".")
+    git_in(repository, "commit", "-qm", "Add source fixture")
+    revision = git_head(repository)
+    started = start_delivered_scan(state, create_saved_workspace(state, target)["id"])
+    scan_id, directory = started["scanId"], Path(started["scanDir"])
+    assert started["contract"]["target"]["allowedKinds"] == ["git_revision"]
+    assert "requiredSnapshotDigest" not in started["contract"]["target"]
+    documents = write_completed_contract(
+        directory,
         scan_id,
         target,
-        relative_path="README.md",
+        relative_path=relative_path,
         target_kind="git_revision",
         target_revision="wrong-revision",
     )
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-    assert completed["scan"]["progress"]["status"] == "complete"
-    manifest = json.loads(
-        (Path(str(started["results"]["scanDir"])) / "scan-manifest.json").read_text()
+    # The preferred citation resolves to the same file, beyond its last line.
+    documents["findings"]["findings"][0]["locations"].append(
+        {"path": relative_path, "startLine": 99, "role": "root_control"}
     )
-    assert manifest["scan"]["target"]["revision"] == revision
-    assert "snapshotDigest" not in manifest["scan"]["target"]
-    excerpt = completed["scan"]["findings"][0]["sourceExcerpt"]
-    assert excerpt.startswith("38  source line 38")
-    assert "41  source line 41" in excerpt
-    assert excerpt.endswith("47  source line 47")
+    (directory / "findings.json").write_text(json.dumps(documents["findings"]))
+    completed = scan_command(state, "complete-scan", scan_id)
+    assert completed["scan"]["progress"]["status"] == "complete"
+    scanned = json.loads((directory / "scan-manifest.json").read_text())["scan"]["target"]
+    assert scanned["revision"] == revision
+    assert "snapshotDigest" not in scanned
+    [raw] = json.loads((directory / "findings.json").read_text())["findings"]
+    assert raw["locations"][0]["path"] == relative_path
 
-    (target / "README.md").write_text("replacement source\n")
-    subprocess.run(["git", "add", "README.md"], cwd=target, check=True)
-    subprocess.run(["git", "commit", "-qm", "Replace source fixture"], cwd=target, check=True)
-    refreshed = run_workbench(state_dir, "get-scan", "--scan-id", scan_id)
-    assert refreshed["scan"]["findings"][0]["sourceExcerpt"] == excerpt
+    source.write_text("replacement source\n" * 50)
+    git_in(target, "-c", "core.longpaths=true", "add", "--", relative_path)
+    git_in(target, "commit", "-qm", "Replace source fixture")
+    for result in [completed, get_scan(state, scan_id)]:
+        [finding] = result["scan"]["findings"]
+        projected = finding["locations"][0]["path"]
+        if relative_path == "README.md":
+            assert projected == relative_path
+            assert finding["sourceExcerpt"] == "\n".join(
+                f"{n}  source line {n}" for n in range(38, 48)
+            )
+        else:
+            assert projected == PATH_PREFIX
+            assert "sourceExcerpt" not in finding
 
 
 def commit_source_fixture(target: Path, source: bytes) -> str:
     initialize_git_repository(target)
     (target / "README.md").write_bytes(source)
     # Stage the bytes verbatim so hosts that enable core.autocrlf keep the fixture line endings.
-    subprocess.run(["git", "-c", "core.autocrlf=false", "add", "README.md"], cwd=target, check=True)
-    subprocess.run(["git", "commit", "-qm", "Add source fixture"], cwd=target, check=True)
-    return subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=target,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
+    git_in(target, "-c", "core.autocrlf=false", "add", "README.md")
+    git_in(target, "commit", "-qm", "Add source fixture")
+    return git_head(target)
 
 
 @pytest.mark.parametrize(
-    "separator", ["\f", "\v", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
-)
-def test_source_excerpt_breaks_lines_only_at_newlines(tmp_path: Path, separator: str) -> None:
-    namespace = runpy.run_path(str(SCRIPT), run_name="codex_security_workbench_db")
-    finding_source_excerpt = namespace["finding_source_excerpt"]
-    target = tmp_path / "target"
-    revision = commit_source_fixture(
-        target,
-        "".join(
-            f"source line {line_number}{separator if line_number == 2 else ''}\n"
-            for line_number in range(1, 11)
-        ).encode(),
-    )
-
-    excerpt = finding_source_excerpt(
-        {"target_revision": revision, "target_snapshot_digest": None},
-        target,
-        [{"path": "README.md", "startLine": 5, "endLine": 5}],
-    )
-
-    assert excerpt == "\n".join(
-        f"{line_number}  source line {line_number}{separator if line_number == 2 else ''}"
-        for line_number in range(2, 9)
-    )
-
-
-@pytest.mark.parametrize("line_ending", ["\n", "\r\n", "\r"])
-def test_source_excerpt_numbers_standard_line_endings(tmp_path: Path, line_ending: str) -> None:
-    namespace = runpy.run_path(str(SCRIPT), run_name="codex_security_workbench_db")
-    finding_source_excerpt = namespace["finding_source_excerpt"]
-    target = tmp_path / "target"
-    revision = commit_source_fixture(
-        target,
-        "".join(f"source line {line_number}{line_ending}" for line_number in range(1, 11)).encode(),
-    )
-
-    excerpt = finding_source_excerpt(
-        {"target_revision": revision, "target_snapshot_digest": None},
-        target,
-        [{"path": "README.md", "startLine": 5, "endLine": 5}],
-    )
-
-    assert excerpt == "\n".join(
-        f"{line_number}  source line {line_number}" for line_number in range(2, 9)
-    )
-
-
-@pytest.mark.parametrize(
-    ("source", "expected_lines"),
+    ("source", "expected", "last"),
     [
-        (b"first\nsecond", ["first", "second"]),
-        (b"first\nsecond\n", ["first", "second"]),
-        (b"first\rsecond\r", ["first", "second"]),
-        (b"first\r\nsecond\r\n", ["first", "second"]),
-        (b"first\r\nsecond\rthird\nfourth", ["first", "second", "third", "fourth"]),
-        (b"first\n\n", ["first", ""]),
-        (b"first\r\r\n", ["first", ""]),
-        (b"\r\n", [""]),
+        (
+            "one\r\ntwo\v\f\x1c\x1d\x1e\x85\u2028\u2029\rthree\nfour",
+            "1  one\n2  two\v\f\x1c\x1d\x1e\x85\u2028\u2029\n3  three\n4  four",
+            4,
+        ),
+        ("first\r\r\n", "1  first\n2  ", 2),
+        ("\r\n", "1  ", 1),
+        pytest.param("é" * 8_000 + "\nnearby\ncited", "2  nearby\n3  cited", 3, id="large-context"),
     ],
 )
-def test_source_excerpt_preserves_final_lines(
-    tmp_path: Path, source: bytes, expected_lines: list[str]
-) -> None:
-    namespace = runpy.run_path(str(SCRIPT), run_name="codex_security_workbench_db")
-    finding_source_excerpt = namespace["finding_source_excerpt"]
+def test_source_excerpt_at_last_source_line(tmp_path, workbench_api, source, expected, last):
     target = tmp_path / "target"
-    revision = commit_source_fixture(target, source)
-    scan = {"target_revision": revision, "target_snapshot_digest": None}
-
-    excerpt = finding_source_excerpt(
-        scan,
-        target,
-        [{"path": "README.md", "startLine": len(expected_lines)}],
-    )
-
-    assert excerpt == "\n".join(
-        f"{line_number}  {line}" for line_number, line in enumerate(expected_lines, start=1)
-    )
-    assert (
-        finding_source_excerpt(
-            scan,
-            target,
-            [{"path": "README.md", "startLine": len(expected_lines) + 1}],
-        )
-        is None
-    )
-
-
-def test_workbench_preserves_in_flight_git_scan_during_migration_normalization(
-    tmp_path: Path,
-) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    revision = initialize_git_repository(target)
-    saved = create_saved_git_workspace(state_dir, target)
-    started = start_delivered_scan(state_dir, "--workspace-id", str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    allowed_kinds = started["results"]["contract"]["target"]["allowedKinds"]
-    database = state_dir / "workbench.sqlite3"
-    with sqlite3.connect(database) as connection:
-        connection.execute("DELETE FROM schema_migrations WHERE version = 2")
-        connection.execute(
-            "UPDATE schema_migrations SET version = -version WHERE version BETWEEN 3 AND 5"
-        )
-        connection.execute("UPDATE schema_migrations SET version = 2 WHERE version = -3")
-        connection.execute("UPDATE schema_migrations SET version = 3 WHERE version = -4")
-        connection.execute("UPDATE schema_migrations SET version = 4 WHERE version = -5")
-        connection.execute(
-            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
-            (5, "scan target snapshot digests", "2026-06-01T00:00:00Z"),
-        )
-        connection.execute("ALTER TABLE workspaces DROP COLUMN capability_preflight_json")
-
-    run_workbench(state_dir, "database-info")
-    migrated = run_workbench(state_dir, "get-scan", "--scan-id", scan_id)
-    assert migrated["scan"]["contract"]["target"]["allowedKinds"] == allowed_kinds
-    write_completed_contract(
-        Path(str(started["results"]["scanDir"])),
-        scan_id,
-        target,
-        target_kind="git_revision",
-        target_revision=revision,
-    )
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-    assert completed["scan"]["progress"]["status"] == "complete"
+    revision = commit_source_fixture(target, source.encode())
+    scan = {"target_revision": revision, "target_snapshot_digest": None, "diff_target_kind": None}
+    excerpt = partial(workbench_api["finding_source_excerpt"], scan, target, scopes=["."])
+    assert excerpt([{"path": "README.md", "startLine": last}]) == expected
+    assert excerpt([{"path": "README.md", "startLine": last + 1}]) is None
 
 
 def test_workbench_preserves_dirty_git_scan_after_worktree_changes(tmp_path: Path) -> None:
@@ -4076,38 +1812,15 @@ def test_workbench_preserves_dirty_git_scan_after_worktree_changes(tmp_path: Pat
     revision = initialize_git_repository(target)
     dirty_content = "fixture\nlocal change\n"
     (target / "README.md").write_text(dirty_content)
-    saved = create_saved_git_workspace(state_dir, target)
-    started = start_delivered_scan(state_dir, "--workspace-id", str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    contract = started["results"]["contract"]["target"]
+    saved = create_saved_workspace(state_dir, target)
+    started = start_delivered_scan(state_dir, str(saved["id"]))
+    scan_id = str(started["scanId"])
+    contract = started["contract"]["target"]
     assert contract["allowedKinds"] == ["git_worktree"]
-    write_completed_contract(
-        Path(str(started["results"]["scanDir"])),
-        scan_id,
-        target,
-        target_kind="git_revision",
-        target_revision=revision,
-    )
-    failed = run_workbench(
-        state_dir,
-        "complete-scan",
-        "--scan-id",
-        scan_id,
-        check=False,
-    )
-    assert failed["returncode"] != 0
-    assert "scan.target.kind" in str(failed["stderr"])
-    assert (
-        run_workbench(state_dir, "get-scan", "--scan-id", scan_id)["scan"]["progress"]["status"]
-        == "running"
-    )
-
-    started = start_delivered_scan(state_dir, "--workspace-id", str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    snapshot_digest = str(started["results"]["contract"]["target"]["requiredSnapshotDigest"])
+    snapshot_digest = str(started["contract"]["target"]["requiredSnapshotDigest"])
 
     write_completed_contract(
-        Path(str(started["results"]["scanDir"])),
+        Path(str(started["scanDir"])),
         scan_id,
         target,
         target_kind="git_worktree",
@@ -4115,64 +1828,96 @@ def test_workbench_preserves_dirty_git_scan_after_worktree_changes(tmp_path: Pat
         snapshot_digest=snapshot_digest,
     )
     (target / "README.md").write_text(f"{dirty_content}changed during scan\n")
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
+    completed = scan_command(state_dir, "complete-scan", scan_id)
     assert completed["scan"]["progress"]["status"] == "complete"
     assert completed["scan"]["warnings"] == [WORKTREE_CHANGED_WARNING]
-    manifest = json.loads(
-        (Path(str(started["results"]["scanDir"])) / "scan-manifest.json").read_text()
-    )
+    manifest = json.loads((Path(str(started["scanDir"])) / "scan-manifest.json").read_text())
     assert manifest["scan"]["target"]["revision"] == revision
     assert manifest["scan"]["target"]["snapshotDigest"] == snapshot_digest
 
 
-def test_workbench_generates_reports_during_completion(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    saved = create_saved_workspace(state_dir, target)
-    started = start_delivered_scan(state_dir, "--workspace-id", str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    scan_dir = Path(str(started["results"]["scanDir"]))
-    write_completed_contract(scan_dir, scan_id, target)
-    (scan_dir / "report.html").write_text("<p>Stale HTML report</p>")
-    (scan_dir / "report.md").write_text("# Untrusted report\n")
-
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-
-    assert completed["scan"]["progress"]["status"] == "complete"
-    assert not (scan_dir / "report.html").exists()
-    assert "Untrusted report" not in (scan_dir / "report.md").read_text()
+def test_completion_regenerates_report_and_reopen_tracks_availability(tmp_path):
+    state, target, scan_id, directory = empty_target_scan(tmp_path)
+    write_completed_contract(directory, scan_id, target)
+    html, markdown = directory / "report.html", directory / "report.md"
+    html.write_text("stale")
+    markdown.write_text("Untrusted draft report")
+    result = scan_command(state, "complete-scan", scan_id)["scan"]
+    assert result["reportAvailable"]
+    assert not html.exists()
+    assert result["findings"][0]["title"] in markdown.read_text()
+    assert "Untrusted draft report" not in markdown.read_text()
+    markdown.unlink()
+    reopened = get_scan(state, scan_id)["scan"]
+    assert not reopened["reportAvailable"]
+    assert "markdownReport" not in reopened["artifacts"]
 
 
-def test_workbench_omits_unsafe_symlink_source_path_without_hiding_finding(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    outside = tmp_path / "outside"
-    target.mkdir()
-    outside.mkdir()
-    (target / "src").symlink_to(outside, target_is_directory=True)
-    saved = create_saved_workspace(state_dir, target)
-    started = start_delivered_scan(state_dir, "--workspace-id", str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    write_completed_contract(Path(str(started["results"]["scanDir"])), scan_id, target)
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-    location = completed["scan"]["findings"][0]["locations"][0]
-    assert location["path"] == "src/extract.py"
-    assert "absolutePath" not in location
+@pytest.mark.skipif(os.name != "posix", reason="changes permissions on an open patch")
+def test_patch_digest_accepts_file_becoming_read_only(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "reviewed.patch"
+    patch = b"reviewed content\n"
+    path.write_bytes(patch)
+    path.chmod(0o600)
+    db = load_script("workbench_db")
+    with db.open_scan_local_file(tmp_path, path.name) as source:
+        read = source.read
+
+        def read_and_protect(size):
+            chunk = read(size)
+            os.fchmod(source.fileno(), 0o400)
+            return chunk
+
+        monkeypatch.setattr(source, "read", read_and_protect)
+        monkeypatch.setattr(db, "open_scan_local_file", lambda *_: source)
+        db.require_matching_patch_digest(
+            {"scan_dir": str(tmp_path)}, path.name, "sha256:" + hashlib.sha256(patch).hexdigest()
+        )
+    assert path.stat().st_mode & 0o777 == 0o400
 
 
-def test_workbench_hides_missing_artifact_on_reopen(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    target.mkdir()
-    saved = create_saved_workspace(state_dir, target)
-    started = start_delivered_scan(state_dir, "--workspace-id", str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    scan_dir = Path(str(started["results"]["scanDir"]))
-    write_completed_contract(scan_dir, scan_id, target)
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)
-    assert completed["scan"]["reportAvailable"] is True
-    (scan_dir / "report.md").unlink()
-    reopened = run_workbench(state_dir, "get-scan", "--scan-id", scan_id)
-    assert reopened["scan"]["reportAvailable"] is False
-    assert "markdownReport" not in reopened["scan"]["artifacts"]
+@pytest.mark.cross_platform
+@pytest.mark.parametrize(
+    ("suffix", "expected"),
+    [
+        ("a€".encode(), "a"),
+        ("🧪".encode(), ""),
+        ("€".encode(), "€"),
+        ("€!".encode(), "€"),
+        (b"a\xe2", "a�"),
+        (b"\xffabc", "�ab"),
+    ],
+)
+def test_patch_preview_utf8_boundary(tmp_path, workbench_api, suffix, expected):
+    prefix = "x" * (workbench_api["remediation_state"].PATCH_PREVIEW_BYTES - 3)
+    patch = prefix.encode() + suffix
+    truncated = len(suffix) > 3
+    (tmp_path / "remediation.patch").write_bytes(patch)
+    digest = f"sha256:{hashlib.sha256(patch).hexdigest()}"
+    preview, stats = workbench_api["patch_artifact_preview"](tmp_path, "remediation.patch", digest)
+    assert stats["previewTruncated"] is truncated
+    assert preview == prefix + expected + ("\n... patch preview truncated ..." if truncated else "")
+
+
+@pytest.mark.cross_platform
+def test_large_patch_preview_preserves_digest_checks(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str], workbench_api
+) -> None:
+    namespace = workbench_api
+    patch = b"diff --git a/src.ts b/src.ts\n+" + b"x" * (2 * 1024 * 1024) + b"\n"
+    (tmp_path / "remediation.patch").write_bytes(patch)
+    digest = f"sha256:{hashlib.sha256(patch).hexdigest()}"
+    scan = {"scan_dir": str(tmp_path)}
+    namespace["require_matching_patch_digest"](scan, "remediation.patch", digest)
+    preview, stats = namespace["patch_artifact_preview"](tmp_path, "remediation.patch", digest)
+    assert preview.startswith("diff --git a/src.ts b/src.ts\n+")
+    assert preview.endswith("... patch preview truncated ...")
+    assert stats["additions"] == 1
+    assert stats["fileCount"] == 1
+    assert stats["previewTruncated"] is True
+    with pytest.raises(SystemExit) as mismatch:
+        namespace["require_matching_patch_digest"](scan, "remediation.patch", f"sha256:{'0' * 64}")
+    assert str(mismatch.value) == "Patch digest does not match the scan-local patch file."
+    captured = capfd.readouterr()
+    assert captured.out.removeprefix("\ufeff").strip(" \t\r\n") == ""
+    assert captured.err.removeprefix("\ufeff") == ""

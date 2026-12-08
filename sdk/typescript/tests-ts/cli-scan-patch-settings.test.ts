@@ -1,226 +1,311 @@
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { describe, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { main, runCodexSkillCommand } from "../src/cli.js";
-import { dependencies, fakePreflight, fakeResult } from "./cli-fixtures.js";
+import {
+  inlineToml,
+  type JsonObject,
+  writeCodexConfig,
+} from "../src/config.js";
+import {
+  capture,
+  dependencies,
+  fakePreflight,
+  resultWithFindings,
+  completePatch,
+} from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
-import { temporaryDirectory } from "./support/temporary-directories.js";
+import {
+  nativeSkillArgs,
+  nativeSkillEnvironment,
+} from "./support/native-skill.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
-const childSource = `
-import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { createInterface } from "node:readline";
-let homeConfig = "";
-try { homeConfig = readFileSync(join(process.env.CODEX_HOME, "config.toml"), "utf8"); }
-catch (error) { if (error.code !== "ENOENT") throw error; }
-const receipt = { argv: process.argv.slice(2), homeTier: homeConfig.match(/^service_tier\\s*=\\s*(.*)$/m)?.[1] ?? null };
-const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
-for await (const line of createInterface({ input: process.stdin })) {
-  const request = JSON.parse(line);
-  if (request.method === "account/login/start") receipt.loginType = request.params.type;
-  if (request.method === "thread/start") {
-    receipt.approvalPolicy = request.params.approvalPolicy;
-    receipt.sandbox = request.params.sandbox;
-    send({ id: request.id, result: { thread: { id: "synthetic-thread" }, sandbox: { type: "workspaceWrite" } } });
-  } else if (request.method === "command/exec") {
-    receipt.preflightSandbox = request.params.sandboxPolicy.type;
-    send({ id: request.id, result: { exitCode: 0 } });
-  } else if (request.method === "turn/start") {
-    writeFileSync(process.env.SYNTHETIC_PATCH_RECEIPT, JSON.stringify(receipt));
-    send({ id: request.id, result: { turn: { id: "synthetic-turn" } } });
-    send({ method: "item/completed", params: { threadId: "synthetic-thread", turnId: "synthetic-turn", item: { type: "agentMessage", text: JSON.stringify({ patches: [{ occurrenceId: "occ_1", status: "no_change", files: [], verification: "Synthetic child-process fixture completed." }] }) } } });
-    send({ method: "turn/completed", params: { threadId: "synthetic-thread", turn: { id: "synthetic-turn", status: "completed" } } });
-  } else if (request.id !== undefined) send({ id: request.id, result: {} });
-}
-`;
-
-interface ChildReceipt {
-  argv: string[];
-  homeTier: string | null;
-  loginType: string;
-  approvalPolicy: string;
-  sandbox: string;
-  preflightSandbox: string;
-}
-
-async function inlinePatch(
-  settings: string[],
-  beforeChild?: () => Promise<void>,
-  homeConfig?: string,
-): Promise<ChildReceipt> {
-  const root = await temporaryDirectory("inline-patch-settings-");
-  const repository = join(root, "repository");
-  const child = join(root, "child.mjs");
-  const receipt = join(root, "receipt.json");
-  try {
-    await mkdir(repository);
-    await writeFile(join(repository, "app.ts"), "const value = 1;\n");
-    await writeFile(child, childSource);
-    const result = fakeResult(["high"]);
-    Object.assign(result.findings.findings[0]!, {
-      occurrenceId: "occ_1",
-      findingId: "csf_1",
-      title: "Synthetic finding",
-      locations: [{ path: "app.ts", startLine: 1 }],
-    });
-    const environment = {
-      ...Object.fromEntries(
-        Object.entries(process.env).filter(([name]) =>
-          /^(path|systemroot|comspec|temp|tmp|tmpdir)$/iu.test(name),
-        ),
-      ),
-      OPENAI_API_KEY: "SYNTHETIC_LOCAL_KEY",
-      CODEX_HOME: join(root, "home"),
-      CODEX_SECURITY_STATE_DIR: join(root, "state"),
-      SYNTHETIC_PATCH_RECEIPT: receipt,
-    };
-    if (homeConfig !== undefined) {
-      await mkdir(environment.CODEX_HOME, { recursive: true });
-      await writeFile(join(environment.CODEX_HOME, "config.toml"), homeConfig);
-    }
-    const { stderr, runCli } = createCliTest(main);
-    const status = await runCli(
-      [
-        "scan",
-        repository,
-        "--patch",
-        "--auth",
-        "api-key",
-        "--model",
-        "gpt-6.1-sol",
-        "--effort",
-        "low",
-        "--codex",
-        "features.goals=false",
-        ...settings,
-        "--json",
-      ],
-      dependencies({
-        currentDirectory: repository,
-        environment,
-        result,
-        preflight: {
-          ...fakePreflight(repository),
-          model: "gpt-6.1-sol",
-          reasoningEffort: "low",
-        },
-        onCodex: async (args, output, selectedEnvironment) => {
-          await beforeChild?.();
-          return runCodexSkillCommand(
-            [child, ...args],
-            output,
-            { command: process.execPath },
-            selectedEnvironment,
-          );
-        },
-      }),
-    );
-    expect(status, stderr.text()).toBe(0);
-    expect(await readFile(join(repository, "app.ts"), "utf8")).toBe(
-      "const value = 1;\n",
-    );
-    return JSON.parse(await readFile(receipt, "utf8")) as ChildReceipt;
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-}
-
-describe("inline patch service tier", () => {
-  test.each([
-    ["explicit fast", ["--codex", 'service_tier="fast"'], "fast"],
+async function patchSettings(
+  overrides: JsonObject,
+  options: {
+    home?: JsonObject;
+    standalone?: boolean;
+    flags?: string[];
+    scanProgram?: ReturnType<
+      typeof resultWithFindings
+    >["requestedCyberAccessProgram"];
+    onValidate?: NonNullable<Parameters<typeof dependencies>[0]>["onValidate"];
+    beforeChild?: () => Promise<void>;
+  } = {},
+) {
+  await using temp = await scopedTemporaryDirectory("patch-settings-");
+  const repository = join(temp.path, "repository");
+  await mkdir(repository);
+  const environment = {
+    ...nativeSkillEnvironment(temp.path),
+    OPENAI_API_KEY: "SYNTHETIC_LOCAL_KEY",
+    FIREWORKS_API_KEY: "SYNTHETIC_FIREWORKS_KEY",
+    SYNTHETIC_ROOT_KEY: "SYNTHETIC_ROOT_VALUE",
+    SYNTHETIC_PROVIDER_KEY: "SYNTHETIC_PROVIDER_VALUE",
+    SYNTHETIC_PROVIDER_HEADER: "SYNTHETIC_HEADER_VALUE",
+  };
+  const configPath = join(environment.CODEX_HOME, "config.toml");
+  await writeCodexConfig(configPath, options.home ?? {});
+  const homeBefore = await readFile(configPath, "utf8");
+  await writeFile(join(repository, "app.ts"), "const value = 1;\n");
+  const result = Object.assign(resultWithFindings(["high"]), {
+    scanDir: temp.path,
+    requestedCyberAccessProgram: options.scanProgram,
+  });
+  result.findings.findings[0]!.locations[0]!.path = "app.ts";
+  const { stderr, stdout, runCli } = createCliTest(main);
+  const receipt = capture();
+  const status = await runCli(
     [
-      "selected profile fast",
-      [
-        "--mode",
-        "deep",
+      ...(options.standalone
+        ? ["patch", "Synthetic finding"]
+        : ["scan", repository, "--patch"]),
+      "--auth",
+      "api-key",
+      "--model",
+      "gpt-test",
+      "--effort",
+      "low",
+      "--json",
+      ...Object.entries(overrides).flatMap(([key, value]) => [
         "--codex",
-        'service_tier="standard"',
-        "--codex",
-        'profile="synthetic"',
-        "--codex",
-        'profiles.synthetic.service_tier="fast"',
-      ],
-      "fast",
+        `${key}=${inlineToml(value)}`,
+      ]),
+      ...(options.flags ?? []),
     ],
-    [
-      "selected profile standard",
-      [
-        "--codex",
-        'service_tier="fast"',
-        "--codex",
-        'profile="synthetic"',
-        "--codex",
-        'profiles.synthetic.service_tier="standard"',
-      ],
-      "standard",
-    ],
-    ["native default", [], "default"],
-  ] as const)(
-    "preserves %s at the child-process boundary",
-    async (_, settings, tier) => {
-      const child = await inlinePatch([...settings]);
-      expect(
-        child.argv.filter((value) => value.startsWith("service_tier=")),
-      ).toEqual([`service_tier=${JSON.stringify(tier)}`]);
-      expect(child.argv).toContain('model="gpt-6.1-sol"');
-      expect(child.argv).toContain('model_reasoning_effort="low"');
-      expect(child.argv).not.toContain("features.goals=false");
-      expect(child.homeTier).toBeNull();
-      expect(child.loginType).toBe("apiKey");
-      expect(child.approvalPolicy).toBe("never");
-      expect(child.sandbox).toBe("workspace-write");
-      expect(child.preflightSandbox).toBe("workspaceWrite");
+    dependencies({
+      onValidate: options.onValidate,
+      currentDirectory: repository,
+      environment,
+      result,
+      preflight: {
+        ...fakePreflight(repository),
+        model: "gpt-test",
+        reasoningEffort: "low",
+      },
+      onCodex: async (args, output, env) => {
+        await options.beforeChild?.();
+        const status = await runCodexSkillCommand(
+          [...nativeSkillArgs, ...args],
+          { ...output!, stdout: receipt.stream },
+          { command: process.execPath },
+          env,
+        );
+        if (status === 0) {
+          if (options.standalone) output!.stdout.write("Patch complete.");
+          else completePatch(output, { status: "no_change", files: [] });
+        }
+        return status;
+      },
+    }),
+  );
+  expect(status, stderr.text() + stdout.text()).toBe(0);
+  expect(await readFile(configPath, "utf8")).toBe(homeBefore);
+  const child = JSON.parse(receipt.text());
+  return { ...child, daybreakEnabled: child.thread.daybreakEnabled ?? null };
+}
+
+test("validation and patching reuse the scan’s selected program", async () => {
+  const validationPrograms: Array<string | undefined> = [];
+  const child = await patchSettings(
+    {},
+    {
+      flags: ["--validate"],
+      scanProgram: "daybreak_blue",
+      onValidate: async (validation) => {
+        validationPrograms.push(validation.cyberAccessProgram);
+        return {
+          disposition: "deferred",
+          report: "Additional evidence needed.",
+          threadId: "validation-thread",
+          outputDir: "evidence",
+        };
+      },
     },
   );
+  expect(validationPrograms).toEqual(["daybreak_blue"]);
+  expect(child.program).toBe("daybreakBlue");
+});
 
-  test("preserves the scan native default over an ambient fast tier", async () => {
-    const child = await inlinePatch([], undefined, 'service_tier = "fast"\n');
-    expect(child.argv).toContain('service_tier="default"');
-    expect(child.homeTier).toBe('"fast"');
-    expect(child.loginType).toBe("apiKey");
-    expect(child.approvalPolicy).toBe("never");
-    expect(child.sandbox).toBe("workspace-write");
+const gates = (enabled: boolean) => ({
+  cli_daybreak: enabled,
+  api_key_cyber_access_programs: enabled,
+  api_key_model_discovery: enabled,
+});
+
+test("inline patch uses the scan's selected profile over root and native defaults", async () => {
+  const child = await patchSettings(
+    {
+      service_tier: "standard",
+      daybreak: false,
+      features: { goals: false, ...gates(false) },
+      profile: "selected",
+      "profiles.selected.service_tier": "fast",
+      "profiles.selected.daybreak": true,
+      "profiles.selected.features": gates(true),
+    },
+    {
+      flags: ["--mode", "deep"],
+      home: {
+        service_tier: "standard",
+        daybreak: false,
+        features: { goals: true, ...gates(false) },
+      },
+    },
+  );
+  expect(child).toMatchObject({
+    config: {
+      model: "gpt-test",
+      model_reasoning_effort: "low",
+      service_tier: "fast",
+      daybreak: true,
+      features: { goals: true, ...gates(true) },
+    },
+    program: "daybreakBlue",
+    daybreakEnabled: true,
+    thread: { approvalPolicy: "never", sandbox: "workspace-write" },
   });
+});
 
-  test("keeps overlapping scan tiers isolated", async () => {
-    let arrivals = 0;
-    let release!: () => void;
-    const ready = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const beforeChild = async () => {
-      if (++arrivals === 2) release();
-      await ready;
-    };
-    const children = await Promise.all([
-      inlinePatch(
-        ["--codex", 'service_tier="fast"'],
-        beforeChild,
-        'service_tier = "standard"\n',
-      ),
-      inlinePatch([], beforeChild, 'service_tier = "fast"\n'),
-    ]);
-    expect(children[0]!.argv).toContain('service_tier="fast"');
-    expect(children[1]!.argv).toContain('service_tier="default"');
-    expect(children.map((child) => child.homeTier)).toEqual([
-      '"standard"',
-      '"fast"',
-    ]);
+test("inline patch takes scan defaults when the home enables fast Daybreak", async () => {
+  const child = await patchSettings(
+    {},
+    { home: { service_tier: "fast", daybreak: true, features: gates(false) } },
+  );
+  expect(child).toMatchObject({
+    config: { service_tier: "default", daybreak: false, features: gates(true) },
+    program: "standard",
+    daybreakEnabled: null,
   });
+});
 
-  test("retains standalone patch override compatibility", async () => {
-    let invoked = false;
-    const { runCli } = createCliTest(main);
-    const status = await runCli(
-      ["patch", "Synthetic issue", "--codex", 'service_tier="fast"', "--json"],
-      dependencies({
-        onCodex: () => {
-          invoked = true;
-          return 0;
-        },
-      }),
+test("inline patch honors disabled profile gates", async () => {
+  const child = await patchSettings({
+    daybreak: true,
+    features: gates(true),
+    profile: "selected",
+    "profiles.selected.daybreak": false,
+    "profiles.selected.features": gates(false),
+  });
+  expect(child).toMatchObject({
+    config: { daybreak: false, features: gates(false) },
+    program: null,
+    daybreakEnabled: null,
+  });
+});
+
+test.each([
+  ["standard", true, "standard"],
+  ["daybreak_blue", false, "daybreakBlue"],
+  ["daybreak_red", false, "daybreakRed"],
+] as const)(
+  "explicit %s takes priority over disabled native selection",
+  async (program, daybreak, expected) => {
+    const child = await patchSettings(
+      { daybreak, "features.cli_daybreak": false },
+      { flags: ["--cyber-access-program", program] },
     );
-    expect(status).toBe(2);
-    expect(invoked).toBe(false);
+    expect(child).toMatchObject({
+      program: expected,
+      daybreakEnabled: daybreak ? true : null,
+    });
+  },
+);
+
+test.each([
+  [{}, { daybreak: true }, "daybreakBlue", true],
+  [{ daybreak: false }, { daybreak: true }, "standard", null],
+  [{ daybreak: true }, { features: { cli_daybreak: false } }, null, true],
+] as const)(
+  "standalone patch resolves %o against home %o",
+  async (overrides, home, program, daybreakEnabled) => {
+    const child = await patchSettings(overrides, { standalone: true, home });
+    expect(child).toMatchObject({ program, daybreakEnabled });
+  },
+);
+
+test("standalone patch rejects a scan-only service tier", async () => {
+  const { stderr, runCli } = createCliTest(main);
+  expect(
+    await runCli(
+      ["patch", "issue", "--codex", 'service_tier="fast"'],
+      dependencies(),
+    ),
+  ).toBe(2);
+  expect(stderr.text()).toContain("Skill commands only support");
+});
+
+test("concurrent scan profiles keep their merged providers and tiers separate", async () => {
+  const provider = {
+    name: "Gateway",
+    base_url: "http://127.0.0.1:9/root",
+    wire_api: "responses",
+    env_key: "SYNTHETIC_ROOT_KEY",
+    http_headers: { "X-Root": "retained", "X-Selected": "root" },
+  };
+  const selected = {
+    base_url: "http://127.0.0.1:9/selected",
+    env_key: "SYNTHETIC_PROVIDER_KEY",
+    http_headers: { "X-Selected": "profile" },
+    env_http_headers: { "X-Synthetic": "SYNTHETIC_PROVIDER_HEADER" },
+  };
+  let arrivals = 0;
+  const { promise: ready, resolve: release } = Promise.withResolvers<void>();
+  const beforeChild = async () => {
+    if (++arrivals === 2) release();
+    await ready;
+  };
+  const root = {
+    model_provider: "gateway",
+    "model_providers.gateway": provider,
+    "profiles.selected.model_providers.gateway": selected,
+    service_tier: "fast",
+    "profiles.selected.service_tier": "standard",
+  };
+  const [inactive, active] = await Promise.all([
+    patchSettings(root, { beforeChild }),
+    patchSettings({ ...root, profile: "selected" }, { beforeChild }),
+  ]);
+  expect(inactive).toMatchObject({
+    modelProvider: "gateway",
+    config: { service_tier: "fast", model_providers: { gateway: provider } },
+  });
+  expect(active).toMatchObject({
+    modelProvider: "gateway",
+    config: {
+      service_tier: "standard",
+      model_providers: {
+        gateway: {
+          ...provider,
+          ...selected,
+          http_headers: { "X-Root": "retained", "X-Selected": "profile" },
+        },
+      },
+    },
+    providerKey: "SYNTHETIC_PROVIDER_VALUE",
+    providerHeader: "SYNTHETIC_HEADER_VALUE",
+  });
+});
+
+test("a profile-only external provider retains its defaults with partial overrides", async () => {
+  const header = { "X-Selected": "profile" };
+  const child = await patchSettings({
+    profile: "selected",
+    "profiles.selected.model_provider": "fireworks",
+    "profiles.selected.model_providers.fireworks.http_headers": header,
+  });
+  expect(child).toMatchObject({
+    modelProvider: "fireworks",
+    config: {
+      model_providers: {
+        fireworks: {
+          base_url: "https://api.fireworks.ai/inference/v1",
+          env_key: "FIREWORKS_API_KEY",
+          wire_api: "responses",
+          http_headers: header,
+        },
+      },
+    },
   });
 });

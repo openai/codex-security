@@ -1,0 +1,829 @@
+"""Recover selected checkpoint records when sibling captures fail or a previous recovery was interrupted."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+from argparse import Namespace
+from pathlib import Path
+
+import pytest
+from publication_fixtures import date_parent, empty_parent, interrupt_retry
+from workbench_test_support import (
+    interrupt_publication,
+    read_review_state,
+    review_surface,
+    saved_draft,
+    select_checkpoint,
+    write_checkpoint,
+    write_result_draft,
+    write_selected_checkpoint,
+)
+
+
+def empty_head(scan, owner):
+    (scan.scan_dir / "findings.json").write_text('{"findings": []}')
+    date_parent(scan, 0)
+    directory = scan.scan_dir if owner == "root" else scan.add_worker(status="canceled").parent
+    draft = saved_draft(scan.scan_id, complete=True)
+    draft["coverage"] = {**scan.coverage, **draft["coverage"]}
+    checkpoint = write_checkpoint(directory / "checkpoints", draft, mtime_ns=50)
+    head = select_checkpoint(directory, checkpoint, mtime_ns=100)
+    return directory, draft, checkpoint, head
+
+
+def fail_snapshot(patch, directory):
+    from workbench import saved_sources
+
+    write = saved_sources.write_scan_local_bytes
+
+    def fail(root, relative, contents):
+        if Path(relative).parent == directory:
+            raise OSError("Synthetic snapshot failure")
+        return write(root, relative, contents)
+
+    patch.setattr(saved_sources, "write_scan_local_bytes", fail)
+
+
+def parent_model(scan):
+    manifest_path = scan.scan_dir / "scan-manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    model = {"summary": "Original canonical model"}
+    manifest["scan"].update(complete=True, threatModel=model)
+    manifest_path.write_text(json.dumps(manifest))
+    date_parent(scan, 150)
+    return manifest_path, manifest, model
+
+
+def select_modelless_parent(scan):
+    saved = scan.api["saved_results"]
+    _, canonical = saved._read_saved_parent_result(scan.scan_dir, scan.scan_id)
+    payload = {k: v for k, v in canonical.items() if k != "threatModel"}
+    write_selected_checkpoint(scan.scan_dir, payload, mtime_ns=50, head_mtime_ns=200)
+    return scan.scan_dir / "checkpoints" / f"{saved._digest(canonical)}.json"
+
+
+def late_model(manifest_path, manifest):
+    late = copy.deepcopy(manifest)
+    late["scan"]["threatModel"] = {"summary": "Late unselected model"}
+    manifest_path.write_text(json.dumps(late))
+
+
+@pytest.mark.parametrize(
+    ("mode", "owner"), [("standard", "root"), ("deep", "root"), ("deep", "worker")]
+)
+def test_published_raw_head_compatibility_converts_before_later_selection(
+    workbench_api, publication_scan, monkeypatch, mode, owner
+):
+    scan = publication_scan(mode=mode)
+    saved = workbench_api["saved_results"]
+    directory, initial, _, head = empty_head(scan, owner)
+    capture = saved._capture_saved_source
+
+    def legacy_capture(root, relative, scan_id, *, checkpoint_heads=None, **kwargs):
+        if Path(relative).name == "checkpoint-head.json" and checkpoint_heads is not None:
+            checkpoint_heads[Path(relative).parent.as_posix()] = relative
+        return capture(root, relative, scan_id, **{**kwargs, "snapshot_head": False})
+
+    with monkeypatch.context() as patch:
+        patch.setattr("workbench.retained_coverage._capture_saved_source", legacy_capture)
+        scan.fail()
+    original = (scan.scan_dir / "scan-manifest.json").read_bytes()
+    assert (
+        head.relative_to(scan.scan_dir).as_posix()
+        in json.loads(original)["scan"]["preservedSources"]
+    )
+    interrupt_retry(monkeypatch, scan, scan.preserve)
+    assert (scan.scan_dir / "scan-manifest.json").read_bytes() == original
+    result = scan.preserve()
+    assert not result["resultsRecoveryNeeded"]
+    normalized = json.loads((scan.scan_dir / "scan-manifest.json").read_text())["scan"]
+    assert not any(
+        Path(path).name == "checkpoint-head.json" for path in normalized["preservedSources"]
+    )
+    write_selected_checkpoint(directory, {**initial, "findings": scan.findings}, head_mtime_ns=200)
+    recovered = scan.recover()
+    assert recovered["findingCount"] == 1
+    assert not recovered["resultsRecoveryNeeded"]
+
+
+def test_early_head_error_keeps_captured_records_during_sibling_capture(
+    workbench_api, publication_scan, monkeypatch
+):
+    scan = publication_scan()
+    saved = workbench_api["saved_results"]
+    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    first, second = sorted(scan.add_worker(status="canceled").parent for _ in range(2))
+    original = None
+    for directory, anchor in [(first, "before"), (second, "second")]:
+        finding = copy.deepcopy(scan.findings[0])
+        finding["identity"]["anchor"] = anchor
+        checkpoint = scan.checkpoint(directory, complete=True, findings=[finding])
+        head = select_checkpoint(directory, checkpoint, mtime_ns=100)
+        if directory == first:
+            original = head.read_bytes()
+    write = saved.write_scan_local_bytes
+    changed = False
+
+    def capture_sibling(root, relative, contents):
+        nonlocal changed
+        path = Path(relative)
+        if path.parent == first.relative_to(scan.scan_dir) / "checkpoint-heads":
+            raise OSError("Synthetic first head failure")
+        if path.parent == second.relative_to(scan.scan_dir) / "checkpoint-heads" and not changed:
+            changed = True
+            finding = copy.deepcopy(scan.findings[0])
+            finding["identity"]["anchor"] = "after"
+            checkpoint = scan.checkpoint(first, complete=True, findings=[finding])
+            select_checkpoint(first, checkpoint, mtime_ns=200)
+        return write(root, relative, contents)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("workbench.saved_sources.write_scan_local_bytes", capture_sibling)
+        scan.fail()
+    assert changed
+    with pytest.raises(
+        saved.ContractError, match="Frozen stopped-scan checkpoint set is incomplete"
+    ):
+        scan.preserve()
+    head = first / "checkpoint-head.json"
+    later = head.read_bytes()
+    head.write_bytes(original)
+    os.utime(head, ns=(100, 100))
+    scan.preserve()
+    _, findings, _ = saved.finalize_scan(scan.scan_dir)
+    assert {row["identity"]["anchor"] for row in findings["findings"]} == {"before", "second"}
+    head.write_bytes(later)
+    os.utime(head, ns=(200, 200))
+    scan.recover()
+    _, findings, _ = saved.finalize_scan(scan.scan_dir)
+    assert "after" in {row["identity"]["anchor"] for row in findings["findings"]}
+
+
+@pytest.mark.parametrize("restore_capture", [False, True])
+def test_frozen_model_capture_keeps_earlier_worker_finding(
+    workbench_api, publication_scan, monkeypatch, restore_capture
+):
+    scan = publication_scan()
+    saved = workbench_api["saved_results"]
+    model = {"summary": "Retained scan model."}
+    manifest_path = scan.scan_dir / "scan-manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["scan"]["threatModel"] = model
+    manifest_path.write_text(json.dumps(manifest))
+    (scan.scan_dir / "findings.json").unlink()
+    result = scan.add_worker(status="succeeded")
+    worker_draft = saved_draft(scan.scan_id, findings=scan.findings, complete=True)
+    result.write_text(json.dumps(worker_draft))
+    partial = saved_draft(scan.scan_id, complete=False)
+    checkpoint = write_checkpoint(scan.scan_dir / "checkpoints", partial)
+    head = select_checkpoint(scan.scan_dir, checkpoint)
+    for path, timestamp in ((result, 100_000), (manifest_path, 150_000), (head, 200_000)):
+        os.utime(path, ns=(timestamp, timestamp))
+    model_draft = saved._parent_scan_draft(
+        scan.scan_id, {"threatModel": model}, {"findings": []}, {}
+    )
+    model_path = f"checkpoints/{saved._digest(model_draft)}.json"
+    initial = []
+    write = saved.write_scan_local_bytes
+
+    def interrupt_capture(root, relative, content):
+        if relative == model_path:
+            raise OSError("Synthetic model capture failure.")
+        return write(root, relative, content)
+
+    def interrupt(prepared, **kwargs):
+        initial.append(prepared.findings["findings"])
+        interrupt_publication()
+
+    with monkeypatch.context() as patch:
+        if restore_capture:
+            patch.setattr("workbench.retained_coverage.write_scan_local_bytes", interrupt_capture)
+        else:
+            patch.setattr(saved, "_write_prepared_scan_finalization", interrupt)
+        scan.fail()
+    if not restore_capture:
+        assert len(initial) == len(initial[0]) == 1
+    retained = json.loads(scan.scan_row()["retained_source_digests_json"])
+    capture = scan.scan_dir / retained["threatModelSource"]
+    assert retained["threatModelSource"] == model_path
+    assert capture.exists() is not restore_capture
+    scan.preserve()
+    final_manifest, findings, _ = saved.finalize_scan(scan.scan_dir)
+    assert final_manifest["scan"]["threatModel"] == model
+    assert len(findings["findings"]) == 1
+    assert findings["findings"][0]["identity"] == scan.findings[0]["identity"]
+    if not restore_capture:
+        assert findings["findings"] == initial[0]
+    assert capture.read_bytes() == saved._encoded(model_draft)
+
+
+@pytest.mark.parametrize(
+    ("mode", "failure"), [("deep", "source-order"), ("standard", "publication")]
+)
+def test_frozen_model_ignores_unselected_live_manifest_changes(
+    workbench_api, workbench_db, publication_scan, monkeypatch, mode, failure
+):
+    scan = publication_scan(mode=mode)
+    saved = workbench_api["saved_results"]
+    context = workbench_api["_WORKBENCH_DB_CONTEXT"]
+    manifest_path, manifest, model = parent_model(scan)
+    snapshot = select_modelless_parent(scan)
+    with monkeypatch.context() as patch:
+        if failure == "source-order":
+            fail_snapshot(patch, Path("source-order"))
+        else:
+            patch.setattr(saved, "_write_prepared_scan_finalization", interrupt_publication)
+        saved.cancel_scan(
+            context,
+            workbench_db,
+            Namespace(scan_id=scan.scan_id, thread_id=None, claim_token=None),
+        )
+    retained = json.loads(scan.scan_row()["retained_source_digests_json"])
+    assert retained["sources"][snapshot.relative_to(scan.scan_dir).as_posix()] == snapshot.stem
+    late_model(manifest_path, manifest)
+    replayed = scan.preserve()
+    published, findings, _ = saved.finalize_scan(scan.scan_dir)
+    assert published["scan"]["threatModel"] == model
+    assert len(findings["findings"]) == replayed["findingCount"] == 1
+    assert not replayed["resultsRecoveryNeeded"]
+    assert "Late unselected model" not in (scan.scan_dir / "threatmodel.md").read_text()
+
+
+@pytest.mark.parametrize(
+    ("mode", "failure", "model_choice"),
+    [
+        ("standard", "none", "accepted"),
+        ("standard", "root-head", "canonical"),
+        ("deep", "root-head", "selected"),
+        ("deep", "root-head", "accepted"),
+        ("deep", "worker-head", "accepted"),
+        ("deep", "worker-head", "canonical"),
+        ("deep", "source-order", "selected"),
+        ("deep", "source-order", "canonical"),
+    ],
+)
+def test_early_head_failure_keeps_frozen_model_choice(
+    workbench_api,
+    publication_scan,
+    monkeypatch,
+    mode,
+    failure,
+    model_choice,
+):
+    scan = publication_scan(mode=mode)
+    saved = workbench_api["saved_results"]
+    manifest_path = scan.scan_dir / "scan-manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["scan"]["threatModel"] = {"summary": "Canonical model"}
+    manifest_path.write_text(json.dumps(manifest))
+    for name in ("scan-manifest.json", "coverage.json", "findings.json"):
+        os.utime(scan.scan_dir / name, ns=(150, 150))
+    draft = saved_draft(scan.scan_id, complete=True, findings=scan.findings)
+    draft["coverage"] = {**scan.coverage, **draft["coverage"]}
+    for label, observed in [
+        ("Accepted model", 180 if model_choice == "accepted" else 100),
+        ("Selected model" if model_choice == "selected" else None, 200),
+    ]:
+        payload = {**draft, **({"threatModel": {"summary": label}} if label else {})}
+        write_selected_checkpoint(scan.scan_dir, payload, mtime_ns=50, head_mtime_ns=observed)
+        if label == "Accepted model":
+            saved._capture_saved_source(scan.scan_dir, "checkpoint-head.json", scan.scan_id)
+    with monkeypatch.context() as patch:
+        if failure == "worker-head":
+            directory = scan.add_worker(status="canceled").parent
+            worker_checkpoint = scan.checkpoint(directory, complete=True)
+            select_checkpoint(directory, worker_checkpoint, mtime_ns=200)
+            fail_snapshot(patch, directory.relative_to(scan.scan_dir) / "checkpoint-heads")
+        elif failure == "source-order":
+            fail_snapshot(patch, Path("source-order"))
+        elif failure == "root-head":
+            fail_snapshot(patch, Path("checkpoint-heads"))
+        scan.fail()
+    if failure != "none":
+        coverage_path = scan.scan_dir / "coverage.json"
+        coverage = json.loads(coverage_path.read_text())
+        coverage["openQuestions"] = [{"question": "Late coverage update"}]
+        coverage_path.write_text(json.dumps(coverage))
+        late_model(manifest_path, manifest)
+    result = scan.preserve()
+    published, findings, _ = saved.finalize_scan(scan.scan_dir)
+    expected = {
+        "canonical": "Canonical model",
+        "accepted": "Accepted model",
+        "selected": "Selected model",
+    }[model_choice]
+    assert published["scan"]["threatModel"] == {"summary": expected}
+    assert result["findingCount"] == len(findings["findings"]) == 1
+    assert not result["resultsRecoveryNeeded"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "owner", "change", "resume"),
+    [
+        ("standard", "root", "head", "preserve"),
+        ("standard", "root", "timestamp", "recover"),
+        ("deep", "root", "payload", "recover"),
+        ("deep", "root", "timestamp", "preserve"),
+        ("deep", "worker", "head", "recover"),
+        ("deep", "worker", "payload", "preserve"),
+        ("deep", "worker", "timestamp", "recover"),
+    ],
+)
+def test_failed_head_fallback_rejects_changes_before_resume(
+    workbench_api, publication_scan, monkeypatch, mode, owner, change, resume
+):
+    scan = publication_scan(mode=mode)
+    saved = workbench_api["saved_results"]
+    directory, initial, checkpoint, head = empty_head(scan, owner)
+    original_checkpoint = checkpoint.read_bytes()
+    relative = directory.relative_to(scan.scan_dir)
+    original_head = head.read_bytes()
+    original_outputs = {
+        name: (scan.scan_dir / name).read_bytes()
+        for name in ("scan-manifest.json", "findings.json", "coverage.json")
+        if (scan.scan_dir / name).exists()
+    }
+    with monkeypatch.context() as patch:
+        fail_snapshot(patch, relative / "checkpoint-heads")
+        scan.fail()
+    if change == "head":
+        later = write_selected_checkpoint(
+            directory, {**initial, "findings": scan.findings}, head_mtime_ns=100
+        )
+    elif change == "timestamp":
+        os.utime(head, ns=(200, 200))
+    else:
+        checkpoint.write_text(json.dumps({**initial, "findings": scan.findings}))
+    retry = scan.preserve if resume == "preserve" else scan.recover
+    with pytest.raises(
+        saved.ContractError,
+        match="changed after the scan stopped|Frozen stopped-scan checkpoint set is incomplete",
+    ):
+        retry()
+    assert all(
+        (scan.scan_dir / name).read_bytes() == value for name, value in original_outputs.items()
+    )
+    head.write_bytes(original_head)
+    os.utime(head, ns=(100, 100))
+    checkpoint.write_bytes(original_checkpoint)
+    os.utime(checkpoint, ns=(50, 50))
+    if change == "head":
+        later.unlink()
+    interrupt_retry(monkeypatch, scan, retry)
+    result = scan.preserve()
+    assert result["findingCount"] == 0
+    assert not result["resultsRecoveryNeeded"]
+    manifest = json.loads((scan.scan_dir / "scan-manifest.json").read_text())["scan"]
+    observation = manifest["preservedCheckpointHeads"][relative.as_posix()]
+    assert json.loads((scan.scan_dir / observation).read_text()) == {
+        "checkpoint": checkpoint.name,
+        "observedAtNs": "100",
+    }
+    assert head.read_bytes() == original_head
+
+    write_selected_checkpoint(
+        directory, {**initial, "findings": scan.findings}, mtime_ns=50, head_mtime_ns=200
+    )
+    recovered = scan.recover()
+    assert recovered["findingCount"] == 1
+    assert not recovered["resultsRecoveryNeeded"]
+    published, findings, _ = saved.finalize_scan(scan.scan_dir)
+    assert observation in published["scan"]["preservedSources"]
+    assert len(findings["findings"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("mode", "model_format", "replacement"),
+    [
+        ("standard", "structured", "omitted"),
+        ("deep", "markdown", "omitted"),
+        ("standard", "markdown", "valid"),
+        ("deep", "structured", "valid"),
+        ("deep", "markdown", "invalid"),
+        ("standard", "structured", "invalid"),
+    ],
+)
+def test_rejected_historical_model_does_not_poison_recovery(
+    workbench_api,
+    publication_scan,
+    monkeypatch,
+    mode,
+    model_format,
+    replacement,
+):
+    scan = publication_scan(mode=mode)
+    saved = workbench_api["saved_results"]
+    manifest_path, _, model = parent_model(scan)
+    invalid = (
+        {"summary": 42} if model_format == "structured" else {"format": "markdown", "content": " "}
+    )
+    draft = saved_draft(scan.scan_id, complete=True)
+    draft.update(findings=scan.findings, coverage={**scan.coverage, **draft["coverage"]})
+
+    def select(value, observed):
+        path = write_selected_checkpoint(scan.scan_dir, value, mtime_ns=50, head_mtime_ns=observed)
+        return path.relative_to(scan.scan_dir).as_posix()
+
+    _, canonical = saved._read_saved_parent_result(scan.scan_dir, scan.scan_id)
+    canonical_source = f"checkpoints/{saved._digest(canonical)}.json"
+    select({**draft, "threatModel": {"summary": "Older accepted model"}}, 100)
+    saved._capture_saved_source(scan.scan_dir, "checkpoint-head.json", scan.scan_id)
+    invalid_source = select({**draft, "threatModel": invalid}, 200)
+    stopped = scan.fail()
+    assert stopped["findingCount"] == 1
+    assert any("Skipped malformed saved threat model" in warning for warning in stopped["warnings"])
+    assert json.loads(manifest_path.read_text())["scan"]["threatModel"] == model
+    chosen = (
+        draft
+        if replacement == "omitted"
+        else {
+            **draft,
+            "threatModel": invalid
+            if replacement == "invalid"
+            else {"summary": "Replacement model"},
+        }
+    )
+    selected_source = select(chosen, 300)
+
+    interrupt_retry(monkeypatch, scan, scan.recover)
+    replayed = scan.preserve()
+    published, findings, _ = saved.finalize_scan(scan.scan_dir)
+    assert published["scan"]["threatModel"] == (
+        {"summary": "Replacement model"} if replacement == "valid" else model
+    )
+    retained = scan.scan_row()["retained_source_digests_json"]
+    assert json.loads(retained)["threatModelSource"] == (
+        selected_source if replacement == "valid" else canonical_source
+    )
+    assert invalid_source in published["scan"]["preservedSources"]
+    assert len(findings["findings"]) == replayed["findingCount"] == 1
+    assert not replayed["resultsRecoveryNeeded"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "owner", "registered", "partial_time", "repeated_terminal"),
+    [
+        ("standard", "root", False, 150, False),
+        ("standard", "root", False, 300, True),
+        ("deep", "root", False, 150, True),
+        ("deep", "root", False, 300, False),
+        ("deep", "worker", False, 150, True),
+        ("deep", "worker", False, 300, True),
+        ("deep", "worker", True, 150, True),
+        ("deep", "worker", True, 300, False),
+    ],
+)
+def test_partial_head_retains_previous_terminal_coverage_boundary(
+    workbench_api,
+    workbench_db,
+    publication_scan,
+    monkeypatch,
+    mode,
+    owner,
+    registered,
+    partial_time,
+    repeated_terminal,
+):
+    scan = publication_scan(mode=mode)
+    directory, coverage = empty_parent(scan, owner)
+    saved = workbench_api["saved_results"]
+    for label, observed in [("Obsolete", 100), ("Replacement", 200), ("Partial", partial_time)]:
+        draft = saved_draft(scan.scan_id, complete=label != "Partial")
+        draft["coverage"] = {**coverage, **draft["coverage"]}
+        if label != "Partial":
+            draft["coverage"].update(
+                surfaces=[review_surface(label, label, "no_issue_found")],
+                explicitExclusions=[{"pattern": label + "/**", "reason": label}],
+                openQuestions=[{"question": label}],
+            )
+        checkpoint = write_checkpoint(directory / "checkpoints", draft, mtime_ns=50)
+        head = select_checkpoint(directory, checkpoint, mtime_ns=observed)
+        if label == "Replacement" and registered:
+            with workbench_db:
+                workbench_db.execute(
+                    "UPDATE deep_scan_workers SET result_manifest_path = ? WHERE id = ?",
+                    (str(checkpoint), directory.name),
+                )
+        if label == "Obsolete":
+            scan.fail()
+        elif label == "Replacement":
+            scan.recover()
+            if repeated_terminal:
+                os.utime(head, ns=(400, 400))
+                saved._capture_saved_source(
+                    scan.scan_dir, head.relative_to(scan.scan_dir).as_posix(), scan.scan_id
+                )
+        else:
+            interrupt_retry(monkeypatch, scan, scan.recover)
+    replayed = scan.preserve()
+    saved.finalize_scan(scan.scan_dir)
+    coverage = read_review_state(workbench_db, scan.scan_dir)
+    expected = {"Replacement"} if partial_time == 300 or registered else {"Obsolete", "Replacement"}
+    assert {row["label"] for row in coverage["surfaces"]} == expected
+    assert {row["pattern"] for row in coverage["explicitExclusions"]} == {
+        label + "/**" for label in expected
+    }
+    assert {row["question"] for row in coverage["openQuestions"]} == expected
+    assert not replayed["resultsRecoveryNeeded"]
+
+
+@pytest.mark.parametrize("head_time", [100_000, 200_000], ids=["older", "tied"])
+def test_retry_keeps_canonical_finding_when_its_checkpoint_copy_is_unreadable(
+    workbench_api, publication_scan, monkeypatch, head_time
+):
+    scan = publication_scan(mode="standard")
+    saved = workbench_api["saved_results"]
+    manifest_path = scan.scan_dir / "scan-manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    model = {"summary": "Canonical model"}
+    manifest["scan"].update(complete=True, threatModel=model)
+    manifest_path.write_text(json.dumps(manifest))
+    for name in ("scan-manifest.json", "findings.json", "coverage.json"):
+        os.utime(scan.scan_dir / name, ns=(200_000, 200_000))
+    _, canonical = saved._read_saved_parent_result(scan.scan_dir, scan.scan_id)
+    empty = {key: value for key, value in canonical.items() if key != "threatModel"}
+    checkpoint = write_checkpoint(scan.scan_dir / "checkpoints", {**empty, "findings": []})
+    broken = checkpoint.parent / f"{saved._digest(canonical)}.json"
+    broken.write_bytes(b"{")
+    select_checkpoint(scan.scan_dir, checkpoint, mtime_ns=head_time)
+
+    attempted = []
+
+    def interrupt(prepared, **kwargs):
+        attempted.append(
+            (prepared.findings["findings"][0]["title"], prepared.manifest["scan"]["threatModel"])
+        )
+        raise OSError("Synthetic publication interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(saved, "_write_prepared_scan_finalization", interrupt)
+        scan.fail()
+    assert attempted == [(scan.findings[0]["title"], model)]
+    with pytest.raises(
+        saved.ContractError, match="Frozen stopped-scan checkpoint set is incomplete"
+    ):
+        scan.preserve()
+    assert broken.read_bytes() == b"{"
+    assert "artifacts" not in json.loads(manifest_path.read_text())["scan"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "failed_capture", "replay"),
+    [
+        ("standard", True, "preserve"),
+        ("deep", True, "recover"),
+        ("standard", False, "recover"),
+        ("deep", False, "preserve"),
+    ],
+)
+def test_inherited_model_capture_is_bound_before_publication_retry(
+    workbench_api,
+    publication_scan,
+    monkeypatch,
+    mode,
+    failed_capture,
+    replay,
+):
+    scan = publication_scan(mode=mode)
+    saved = workbench_api["saved_results"]
+    manifest_path, manifest, model = parent_model(scan)
+    broken = select_modelless_parent(scan)
+    broken.write_text("{")
+    model_draft = saved._parent_scan_draft(
+        scan.scan_id, {"threatModel": model}, {"findings": []}, {}
+    )
+    model_source = f"checkpoints/{saved._digest(model_draft)}.json"
+    write = saved.write_scan_local_bytes
+
+    def fail_capture(root, relative, contents):
+        if relative == model_source:
+            raise OSError("Synthetic model capture failure")
+        return write(root, relative, contents)
+
+    with monkeypatch.context() as patch:
+        if failed_capture:
+            patch.setattr("workbench.retained_coverage.write_scan_local_bytes", fail_capture)
+        else:
+            patch.setattr(saved, "_write_prepared_scan_finalization", interrupt_publication)
+        scan.fail()
+    row = scan.scan_row()
+    retained = json.loads(row["retained_source_digests_json"])
+    assert retained["sources"][model_source] == saved._digest(model_draft)
+    assert (scan.scan_dir / model_source).exists() is not failed_capture
+    assert any(
+        "Preserved unreadable checkpoint" in warning
+        for warning in json.loads(row["completion_warnings_json"])
+    )
+    retry = scan.preserve if replay == "preserve" else scan.recover
+    late_model(manifest_path, manifest)
+    if failed_capture:
+        with pytest.raises(
+            saved.ContractError, match="Frozen stopped-scan checkpoint set is incomplete"
+        ):
+            retry()
+        assert "artifacts" not in json.loads(manifest_path.read_text())["scan"]
+        manifest_path.write_text(json.dumps(manifest))
+    result = retry()
+    published, findings, _ = saved.finalize_scan(scan.scan_dir)
+    assert published["scan"]["threatModel"] == model
+    assert len(findings["findings"]) == result["findingCount"] == 1
+    assert not result["resultsRecoveryNeeded"]
+    assert broken.read_text() == "{"
+    assert (
+        saved._frozen_source_times(
+            scan.scan_dir, scan.scan_id, published["scan"]["preservedSources"]
+        )[model_source]
+        == 150
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "owner"), [("standard", "root"), ("deep", "root"), ("deep", "worker")]
+)
+def test_restored_terminal_keeps_surfaces_for_surviving_deferred_work(
+    workbench_api, workbench_db, publication_scan, monkeypatch, mode, owner
+):
+    scan = publication_scan(mode=mode)
+    directory, coverage = empty_parent(scan, owner)
+    saved = workbench_api["saved_results"]
+    terminal = saved_draft(scan.scan_id, complete=True)
+    terminal["coverage"] = {**coverage, **terminal["coverage"]}
+    linked = {"id": "linked", "reason": "Linked work", "surfaceIds": ["api"]}
+    unlinked = {"id": "unlinked", "reason": "Independent work"}
+    closed_task = {"id": "closed", "reason": "Resolved work", "surfaceIds": ["resolved"]}
+    api = review_surface("api", "Unfinished authorization review")
+    done = review_surface("resolved", "Resolved boundary")
+    extra = review_surface("extra", "Unlinked boundary")
+    partial = saved_draft(
+        scan.scan_id, surfaces=[api, done, extra], deferred=[linked, closed_task, unlinked]
+    )
+    partial["coverage"] = {**coverage, **partial["coverage"]}
+    closed = copy.deepcopy(terminal)
+    closed["coverage"]["resolvedDeferred"] = [
+        {"id": closed_task["id"], "reason": "Review completed."}
+    ]
+
+    def select(draft, observed):
+        write_selected_checkpoint(directory, draft, mtime_ns=50, head_mtime_ns=observed)
+
+    select(terminal, 100)
+    scan.fail()
+    select(partial, 200)
+    scan.recover()
+    select(closed, 300)
+    scan.recover()
+    select(terminal, 100)
+    interrupt_retry(monkeypatch, scan, scan.recover)
+    replayed = scan.preserve()
+    saved.finalize_scan(scan.scan_dir)
+    coverage = read_review_state(workbench_db, scan.scan_dir)
+    (surface,) = coverage["surfaces"]
+    assert surface["label"] == api["label"]
+    pending = {row["reason"]: row for row in coverage["deferred"] if row["id"] != "scan-stopped"}
+    assert set(pending) == {"Linked work", "Independent work"}
+    assert pending["Linked work"]["surfaceIds"] == [surface["id"]]
+    if owner == "worker":
+        assert surface["workerId"] == directory.name
+        assert pending["Linked work"]["workerId"] == directory.name
+    assert surface["label"] not in (scan.scan_dir / "report.md").read_text()
+    assert not replayed["resultsRecoveryNeeded"]
+
+
+def test_source_order_failure_retains_accepted_parent_input(
+    workbench_api, publication_scan, monkeypatch
+):
+
+    scan = publication_scan()
+    saved = workbench_api["saved_results"]
+    scan_dir = scan.scan_dir
+    manifest = scan_dir / "scan-manifest.json"
+    contents = json.loads(manifest.read_text())
+    contents["scan"]["complete"] = True
+    manifest.write_text(json.dumps(contents))
+    _, projected = saved._read_saved_parent_result(scan_dir, scan.scan_id)
+    checkpoints = scan_dir / "checkpoints"
+    publication = {"previousCheckpoint": None, "previousInputCheckpoint": None}
+    accepted = write_checkpoint(
+        checkpoints,
+        {
+            **saved_draft(scan.scan_id, findings=scan.findings, complete=True),
+            "publication": publication,
+        },
+    )
+    selected = write_checkpoint(checkpoints, projected)
+    abandoned = write_checkpoint(
+        checkpoints, {**saved_draft(scan.scan_id, complete=True), "publication": publication}
+    )
+    head = scan_dir / "checkpoint-head.json"
+    head.write_text(json.dumps({"checkpoint": selected.name, "inputCheckpoint": accepted.name}))
+    for path in (
+        accepted,
+        selected,
+        head,
+        manifest,
+        scan_dir / "findings.json",
+        scan_dir / "coverage.json",
+    ):
+        os.utime(path, ns=(200, 200))
+    os.utime(abandoned, ns=(300, 300))
+
+    with monkeypatch.context() as patch:
+        fail_snapshot(patch, Path("source-order"))
+        scan.fail()
+    assert "artifacts" not in json.loads(manifest.read_text())["scan"]
+    head.write_text(json.dumps({"checkpoint": abandoned.name, "inputCheckpoint": abandoned.name}))
+    os.utime(head, ns=(400, 400))
+    scan.preserve()
+    _, findings, _ = saved.finalize_scan(scan_dir)
+    assert [finding["title"] for finding in findings["findings"]] == [scan.findings[0]["title"]]
+
+
+def test_headless_canonical_snapshot_failure(workbench_api, publication_scan, monkeypatch):
+
+    scan = publication_scan()
+    saved = workbench_api["saved_results"]
+    original = scan.findings[0]["title"]
+    head = scan.scan_dir / "checkpoint-head.json"
+    assert not head.exists()
+
+    with monkeypatch.context() as patch:
+        fail_snapshot(patch, Path("checkpoint-heads"))
+        scan.fail()
+    assert not head.exists()
+    assert "artifacts" not in json.loads((scan.scan_dir / "scan-manifest.json").read_text())["scan"]
+    raw = write_checkpoint(
+        scan.scan_dir / "checkpoints",
+        {
+            **saved_draft(scan.scan_id, complete=True),
+            "publication": {"previousCheckpoint": None, "previousInputCheckpoint": None},
+        },
+    )
+    head.write_text(json.dumps({"checkpoint": raw.name, "inputCheckpoint": raw.name}))
+    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan.preserve()
+    manifest, findings, _ = saved.finalize_scan(scan.scan_dir)
+    assert [f["title"] for f in findings["findings"]] == [original]
+    assert "." not in manifest["scan"]["preservedCheckpointHeads"]
+
+
+@pytest.mark.parametrize(
+    ("retry", "selection"),
+    [
+        ("preserve", "first"),
+        ("recover", "first"),
+        ("recover", "old-journal"),
+        ("recover", "frozen"),
+    ],
+)
+def test_interrupted_recovery_keeps_frozen_parent_reconciliation(
+    workbench_api, workbench_db, publication_scan, monkeypatch, retry, selection
+):
+    scan = publication_scan(mode="deep")
+    saved = workbench_api["saved_results"]
+    with workbench_db:
+        workbench_db.execute(
+            "UPDATE scans SET status = 'failed', completed_at = started_at WHERE id = ?",
+            (scan.scan_id,),
+        )
+    worker = scan.add_worker(status="canceled")
+    draft = saved_draft(scan.scan_id, complete=True)
+    write_result_draft(worker, {**draft, "findings": scan.findings}, mtime_ns=100_000)
+    write_checkpoint(scan.scan_dir / "checkpoints", draft, mtime_ns=250_000)
+    manifest = scan.scan_dir / "scan-manifest.json"
+    contents = json.loads(manifest.read_text())
+    contents["scan"]["complete"] = True
+    manifest.write_text(json.dumps(contents))
+    findings_file = scan.scan_dir / "findings.json"
+    findings_file.write_text(json.dumps({"findings": []}))
+    for path in (manifest, findings_file, scan.scan_dir / "coverage.json"):
+        os.utime(path, ns=(300_000, 300_000))
+
+    expected = [] if selection == "frozen" else [scan.findings[0]["title"]]
+
+    def interrupt(prepared, **kwargs):
+        assert [row["title"] for row in prepared.findings["findings"]] == expected
+        interrupt_publication()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(saved, "_write_prepared_scan_finalization", interrupt)
+        if selection == "frozen":
+            with pytest.raises(OSError, match="Synthetic publication interruption"):
+                scan.preserve()
+        with pytest.raises(OSError, match="Synthetic publication interruption"):
+            scan.recover()
+    if selection == "old-journal":
+        retained = json.loads(scan.scan_row()["retained_checkpoint_heads_json"])
+        del retained["legacyParent"]
+        with workbench_db:
+            workbench_db.execute(
+                "UPDATE scans SET retained_checkpoint_heads_json = ? WHERE id = ?",
+                (json.dumps(retained), scan.scan_id),
+            )
+    findings_file.write_text(
+        json.dumps({"findings": [{**scan.findings[0], "title": "Late unselected report"}]})
+    )
+    result = scan.preserve() if retry == "preserve" else scan.recover()
+    assert result["findingCount"] == len(expected)
+    assert [row["title"] for row in json.loads(findings_file.read_text())["findings"]] == expected

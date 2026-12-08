@@ -1,0 +1,193 @@
+import { lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { constants } from "node:os";
+import { basename, join } from "node:path";
+import {
+  githubResource,
+  resolveReleaseTag,
+  runCommand,
+} from "../../../.github/actions/revalidate-release-tag/resolve-release-tag.cjs";
+import {
+  composeReleaseNotes,
+  releaseHistory,
+  resolveReleaseSummary,
+  verifyGitHubRelease,
+} from "./release-automation.mjs";
+
+function output(result) {
+  if (result.error) {
+    console.error(result.error.message);
+    throw { status: result.error.code === "ENOENT" ? 127 : 126 };
+  }
+  if (result.status !== 0) {
+    throw { status: result.status ?? 128 + constants.signals[result.signal] };
+  }
+  return result.stdout;
+}
+/** @param {Function} run */
+export function publishGitHubRelease(env, workspace, run = runCommand) {
+  const {
+    GITHUB_REPOSITORY: repository,
+    RELEASE_TAG: tag,
+    RELEASE_VERSION: version,
+    RELEASE_SHA: sha,
+    RELEASE_ARCHIVE: archive,
+  } = env;
+  const base = `repos/${repository}`;
+  const npmVersions = output(
+    run("npm", [
+      "view",
+      "@openai/codex-security",
+      "versions",
+      "--json",
+      "--registry=https://registry.npmjs.org/",
+    ]),
+  );
+  const publishedTags = output(
+    run("gh", [
+      "api",
+      "--paginate",
+      `${base}/releases?per_page=100`,
+      "--jq",
+      ".[] | select(.draft == false and .prerelease == false) | .tag_name",
+    ]),
+  );
+  const parent = `${sha}^`;
+  let reachableTags = [];
+  if (run("git", ["rev-parse", parent], "ignore", "ignore").status === 0) {
+    reachableTags = output(
+      run("git", ["tag", "--merged", parent, "--list", "npm-v*"]),
+    ).split("\n");
+  }
+  const { previousTag, makeLatest } = releaseHistory(tag, {
+    registryVersions: JSON.parse(npmVersions),
+    githubReleaseTags: publishedTags.split("\n"),
+    reachableTags,
+  });
+  const release = (action, args, assets = []) => {
+    const result = run(
+      "gh",
+      ["release", action, tag, ...assets, "--repo", repository, ...args],
+      "inherit",
+      "inherit",
+    );
+    output(result);
+  };
+  const verifyTag = () => {
+    const live = resolveReleaseTag(run, base, tag);
+    if (live !== sha) {
+      console.error(
+        "GitHub release tag must still point to the verified commit.",
+      );
+      throw { status: 1 };
+    }
+  };
+  const missingRelease = ({ status }) =>
+    status === undefined || status === 404 || status === "404";
+  const existing = githubResource(
+    run,
+    `${base}/releases/tags/${tag}`,
+    "Unable to resolve the existing GitHub Release.",
+    missingRelease,
+  );
+  if (existing !== undefined) {
+    const assetName = basename(archive);
+    const destination = join(workspace, "downloaded-assets");
+    mkdirSync(destination);
+    release("download", ["--pattern", assetName, "--dir", destination]);
+    const downloaded = join(destination, assetName);
+    if (!lstatSync(downloaded, { throwIfNoEntry: false })?.isFile()) {
+      console.error("Expected the exact existing GitHub release asset.");
+      throw { status: 1 };
+    }
+    const verified = verifyGitHubRelease(
+      existing,
+      readFileSync(archive),
+      tag,
+      assetName,
+      readFileSync(downloaded),
+    );
+    console.log(JSON.stringify(verified));
+  }
+  if (existing?.body != null && typeof existing.body !== "string")
+    throw new Error("Existing release notes must be a string.");
+  const existingNotes = (existing?.body ?? "").replace(/(?:\r?\n)+$/u, "");
+  const notesArgs = [
+    "api",
+    "--method",
+    "POST",
+    `${base}/releases/generate-notes`,
+    "-f",
+    `tag_name=${tag}`,
+    "-f",
+    `target_commitish=${sha}`,
+  ];
+  if (
+    run("git", ["cat-file", "-e", `${sha}:.github/release.yml`], "ignore")
+      .status === 0
+  )
+    notesArgs.push("-f", "configuration_file_path=.github/release.yml");
+  if (previousTag) notesArgs.push("-f", `previous_tag_name=${previousTag}`);
+  const generatedResult = run("gh", notesArgs);
+  const generated = JSON.parse(output(generatedResult));
+  if (typeof generated.body !== "string")
+    throw new Error("Generated GitHub release notes must be a string.");
+  const tagged = run(
+    "git",
+    ["show", `${sha}:.github/release-notes.md`],
+    "ignore",
+  );
+  const generatedNotes = generated.body.replace(/(?:\r?\n)+$/u, "");
+  if (generatedNotes.length === 0)
+    throw new Error("Generated GitHub release notes must not be empty.");
+  const notes = composeReleaseNotes(
+    generatedNotes,
+    resolveReleaseSummary(
+      version,
+      tagged.status === 0 ? tagged.stdout : undefined,
+      existingNotes,
+    ),
+  );
+  const notesFile = join(workspace, "published-notes.md");
+  writeFileSync(notesFile, notes);
+  if (existing !== undefined) {
+    const latest = githubResource(
+      run,
+      `${base}/releases/latest`,
+      "Unable to resolve the current Latest GitHub Release.",
+      missingRelease,
+    );
+    if (
+      latest !== undefined &&
+      (typeof latest.tag_name !== "string" || latest.tag_name.length === 0)
+    )
+      throw new Error("Unable to resolve the current Latest GitHub Release.");
+    const currentlyLatest = latest?.tag_name === tag;
+    const notesChanged = !Buffer.from(existingNotes).equals(Buffer.from(notes));
+    if (notesChanged || currentlyLatest !== makeLatest) {
+      const args = [`--latest=${makeLatest}`];
+      if (notesChanged) args.push("--notes-file", notesFile);
+      verifyTag();
+      release("edit", args);
+      if (notesChanged)
+        console.log(
+          "Updated existing GitHub Release with reviewed and generated notes.",
+        );
+      if (currentlyLatest !== makeLatest)
+        console.log("Updated existing GitHub Release Latest status.");
+    } else console.log("The verified GitHub Release already exists.");
+    return;
+  }
+  verifyTag();
+  release(
+    "create",
+    [
+      "--title",
+      `Codex Security ${version}`,
+      "--verify-tag",
+      "--notes-file",
+      notesFile,
+      `--latest=${makeLatest}`,
+    ],
+    [archive],
+  );
+}

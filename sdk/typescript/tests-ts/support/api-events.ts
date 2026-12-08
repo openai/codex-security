@@ -1,4 +1,10 @@
-import type { CodexOptions, ThreadEvent } from "@openai/codex-sdk";
+import { join } from "node:path";
+import type {
+  CodexOptions,
+  ThreadEvent,
+  TurnCompletedEvent,
+  Usage,
+} from "@openai/codex-sdk";
 import { CodexSecurity, runScanEvents } from "../../src/api.js";
 import type { ScanOptions } from "../../src/index.js";
 import { PLUGIN_ROOT, copyCompletedScan } from "../plugin-root.js";
@@ -6,7 +12,9 @@ import { PLUGIN_ROOT, copyCompletedScan } from "../plugin-root.js";
 type PreparedRuntime = Awaited<
   ReturnType<
     NonNullable<
-      ConstructorParameters<typeof CodexSecurity>[1]["prepareRuntime"]
+      NonNullable<
+        ConstructorParameters<typeof CodexSecurity>[1]
+      >["prepareRuntime"]
     >
   >
 >;
@@ -17,6 +25,7 @@ export function preparedRuntime(
 ): PreparedRuntime {
   return {
     codexHome,
+    deepScanConfigPath: join(codexHome, "deep-scan.toml"),
     plugin: {
       pluginRoot: PLUGIN_ROOT,
       marketplaceRoot,
@@ -48,25 +57,40 @@ type ScanEventOptions = Omit<
   "thread" | "events" | "signal" | "scanDir" | "pluginRoot" | "expectation"
 > & { abortController?: AbortController };
 
+export function completedTurn(
+  usage: Pick<Usage, "input_tokens" | "output_tokens"> & Partial<Usage> = {
+    input_tokens: 10,
+    output_tokens: 3,
+    cached_input_tokens: 2,
+    reasoning_output_tokens: 1,
+  },
+): TurnCompletedEvent {
+  return {
+    type: "turn.completed",
+    usage: {
+      input_tokens: usage.input_tokens,
+      cached_input_tokens: usage.cached_input_tokens ?? 0,
+      cache_write_input_tokens: usage.cache_write_input_tokens ?? 0,
+      output_tokens: usage.output_tokens,
+      reasoning_output_tokens: usage.reasoning_output_tokens ?? 0,
+    },
+  };
+}
+
 export async function* completedEvents(
   threadId = "thread-1",
+  events?: AsyncIterable<ThreadEvent>,
 ): AsyncGenerator<ThreadEvent> {
   yield { type: "thread.started", thread_id: threadId };
   yield { type: "turn.started" };
-  yield {
-    type: "item.completed",
-    item: { id: "message-1", type: "agent_message", text: "scan complete" },
-  };
-  yield {
-    type: "turn.completed",
-    usage: {
-      input_tokens: 10,
-      cached_input_tokens: 2,
-      cache_write_input_tokens: 0,
-      output_tokens: 3,
-      reasoning_output_tokens: 1,
-    },
-  };
+  if (events) yield* events;
+  else {
+    yield {
+      type: "item.completed",
+      item: { id: "message-1", type: "agent_message", text: "scan complete" },
+    };
+  }
+  yield completedTurn();
 }
 
 export function runEvents(
@@ -93,23 +117,18 @@ export function runEvents(
   });
 }
 
-export async function* failedEvents(): AsyncGenerator<ThreadEvent> {
-  yield {
-    type: "turn.failed",
-    error: { message: "Could not draft fixes." },
-  };
+export async function* failedEvents(
+  message = "Could not draft fixes.",
+): AsyncGenerator<ThreadEvent> {
+  yield { type: "turn.failed", error: { message } };
 }
 
 export function completedCodex(root: string, threadId: string | null = null) {
-  return (_options: CodexOptions) => ({
-    startThread: () => ({
-      id: threadId,
-      async runStreamed() {
-        await copyCompletedScan(root);
-        return { events: completedEvents() };
-      },
-    }),
-  });
+  return (_options: CodexOptions) =>
+    codexWithStream(async () => {
+      await copyCompletedScan(root);
+      return { events: completedEvents() };
+    }, threadId);
 }
 
 export function collectObserverErrors(errors: [ScanObserverName, string][]) {
@@ -118,10 +137,18 @@ export function collectObserverErrors(errors: [ScanObserverName, string][]) {
   };
 }
 
-export function codexFactory<Run>(runStreamed: Run) {
-  return () => ({
-    startThread: () => ({ id: null, runStreamed }),
-  });
+export function codexWithStream<Run>(
+  runStreamed: Run,
+  threadId: string | null = null,
+) {
+  return { startThread: () => ({ id: threadId, runStreamed }) };
+}
+
+export function codexFactory<Run>(
+  runStreamed: Run,
+  threadId: string | null = null,
+) {
+  return () => codexWithStream(runStreamed, threadId);
 }
 
 export const failedPostScanEvents = failedEvents;

@@ -1,0 +1,179 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { summarizeRuns } from "./summary.mts";
+import { createFixture } from "./fixtures.mts";
+import { gradeResult } from "./grade.mts";
+import type { CompletedRunRecord, RunReport, Variant } from "./experiment.mts";
+
+function attempt(pair: number, variant: Variant) {
+  return {
+    pair,
+    variant,
+    elapsedMs: 100,
+    startedAt: "2026-01-01T00:00:00.000Z",
+    advisoryBudgetMinutes: null,
+    promptSha256: null,
+    usage: null,
+  };
+}
+
+const emptyReport = gradeResult({ findings: [] }, createFixture());
+
+function completed(
+  pair: number,
+  variant: Variant,
+  overrides: Partial<RunReport> = {},
+): CompletedRunRecord {
+  return {
+    ...attempt(pair, variant),
+    status: "completed",
+    usage: { input_tokens: 100, cached_input_tokens: 40, output_tokens: 20 },
+    report: {
+      ...emptyReport,
+      expectedCount: 2,
+      ...overrides,
+    },
+  };
+}
+
+test("treatment deltas include only completed pairs, while arm totals include orphans", () => {
+  const matched = { recall: 1, foundCount: 2 };
+  const unknown = {
+    findingIndex: 0,
+    title: "unmatched",
+    reason: "unknown source",
+  };
+  const { arms, paired } = summarizeRuns([
+    completed(2, "time-aware", matched),
+    completed(3, "baseline", matched),
+    completed(1, "baseline", { recall: 0.5, foundCount: 1 }),
+    completed(2, "baseline"),
+    {
+      ...completed(1, "time-aware", {
+        safeControlFindings: 3,
+        unmatchedFindings: [unknown],
+        evidenceErrors: [
+          { reason: "bad source" },
+          { reason: "missing evidence" },
+        ],
+      }),
+      elapsedMs: 300,
+      usage: { input_tokens: 180, cached_input_tokens: 60, output_tokens: 60 },
+    },
+  ]);
+  assert.equal(arms.baseline.foundCount, 3);
+  assert.partialDeepStrictEqual(arms["time-aware"], {
+    attempted: 2,
+    successRate: 1,
+    meanElapsedMs: 200,
+    meanRecall: 0.5,
+    foundCount: 2,
+    expectedCount: 4,
+    safeControlFindings: 3,
+    unmatchedFindings: 1,
+    evidenceErrors: 2,
+    usage: {
+      input_tokens: 280,
+      cached_input_tokens: 100,
+      output_tokens: 80,
+      total_tokens: 360,
+      missingUsageRuns: 0,
+    },
+  });
+  assert.partialDeepStrictEqual(paired, {
+    totalPairs: 3,
+    completedPairs: 2,
+    excludedPairs: 1,
+    meanDelta: {
+      recall: 0.25,
+      elapsedMs: 100,
+      foundCount: 0.5,
+      safeControlFindings: 1.5,
+      unmatchedFindings: 0.5,
+      evidenceErrors: 1,
+      input_tokens: 40,
+      cached_input_tokens: 10,
+      output_tokens: 20,
+      total_tokens: 60,
+    },
+  });
+});
+
+test("a failed run contributes known tokens and latency, and an unmetered success contributes recall", () => {
+  const { arms, paired } = summarizeRuns([
+    completed(1, "baseline"),
+    {
+      ...completed(1, "time-aware", { recall: 1, foundCount: 2 }),
+      usage: null,
+    },
+    completed(2, "baseline", { recall: 0.5, foundCount: 1 }),
+    completed(2, "time-aware"),
+    {
+      ...attempt(3, "baseline"),
+      status: "failed",
+      error: "scan failed",
+      elapsedMs: 700,
+      usage: { input_tokens: 10, output_tokens: 5 },
+    },
+    completed(3, "time-aware"),
+  ]);
+  assert.partialDeepStrictEqual(arms.baseline, {
+    attempted: 3,
+    completed: 2,
+    failed: 1,
+    successRate: 2 / 3,
+    meanElapsedMs: 300,
+    meanRecall: 0.25,
+    expectedCount: 4,
+    usage: {
+      input_tokens: 210,
+      cached_input_tokens: null,
+      output_tokens: 45,
+      total_tokens: 255,
+      missingUsageRuns: 1,
+    },
+  });
+  assert.deepEqual(arms["time-aware"].usage, {
+    input_tokens: null,
+    cached_input_tokens: null,
+    output_tokens: null,
+    total_tokens: null,
+    missingUsageRuns: 1,
+  });
+  assert.partialDeepStrictEqual(paired, {
+    completedPairs: 2,
+    excludedPairs: 1,
+    meanDelta: { recall: 0.25, elapsedMs: 0, total_tokens: null },
+  });
+});
+
+test("an empty arm and an entirely failed arm have distinct success rates and no measured quality", () => {
+  const { arms, paired } = summarizeRuns([
+    { ...attempt(1, "time-aware"), status: "failed", error: "scan failed" },
+  ]);
+  assert.partialDeepStrictEqual(arms.baseline, {
+    attempted: 0,
+    successRate: null,
+    meanElapsedMs: null,
+    usage: { total_tokens: null },
+  });
+  assert.partialDeepStrictEqual(arms["time-aware"], {
+    successRate: 0,
+    meanRecall: null,
+    safeControlFindings: null,
+    usage: { total_tokens: null, missingUsageRuns: 1 },
+  });
+  assert.partialDeepStrictEqual(paired, {
+    completedPairs: 0,
+    excludedPairs: 1,
+    meanDelta: { recall: null, elapsedMs: null },
+  });
+  assert.equal(summarizeRuns([]).paired.totalPairs, 0);
+});
+
+test("duplicate arms cannot silently bias results", () => {
+  assert.throws(
+    () => summarizeRuns([completed(1, "baseline"), completed(1, "baseline")]),
+    /Duplicate run for pair 1\/baseline/,
+  );
+});

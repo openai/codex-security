@@ -1,12 +1,13 @@
+import { hash } from "node:crypto";
+import { defaultSeverityRubric } from "../src/default-severity-rubric.js";
+import { recordingCodex } from "./support/codex.js";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { ThreadOptions, TurnOptions } from "@openai/codex-sdk";
 import Ajv2020 from "ajv/dist/2020.js";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import {
   classifySeverity,
   validateSeverityClassification,
-  type ClassifySeverityOptions,
   type SeverityClassificationFinding,
 } from "../src/classify-severity.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
@@ -44,57 +45,133 @@ const assessed = {
   reviewTrigger: "Protected content in the response would increase severity.",
 };
 
-function fakeCodex(response: unknown) {
-  const calls: { prompt: string; thread: ThreadOptions; turn: TurnOptions }[] =
-    [];
-  const codex: NonNullable<ClassifySeverityOptions["codex"]> = {
-    startThread(thread) {
-      return {
-        async run(prompt, turn) {
-          calls.push({ prompt, thread, turn });
-          return {
-            finalResponse:
-              typeof response === "string"
-                ? response
-                : JSON.stringify(response),
-          };
-        },
-      };
-    },
-  };
-  return { codex, calls };
-}
+const optInEnvironment = { CODEX_SECURITY_ENABLE_REMOTE_SEVERITY_RUBRIC: "1" };
+const remoteConfig = {
+  name: "codex_security_default_severity_rubric",
+  value: { markdown: "Apply this updated severity rubric.", revision: 2 },
+};
 
-test("without a rubric reuses severity without authentication or a model call", async () => {
-  const { codex, calls } = fakeCodex("must not run");
-  const original = structuredClone(finding);
-  const result = await classifySeverity([finding], { codex, environment: {} });
-  expect(calls).toHaveLength(0);
-  expect(result.rubricSha256).toBeNull();
-  expect(result.assessments[0]).toMatchObject({
-    findingId: finding.findingId,
-    occurrenceId: finding.occurrenceId,
-    decision: "assessed",
-    level: "high",
-    source: "existing-severity",
-    rationale: "Original assessment",
+test.each([undefined, "true", " 1"])(
+  "uses the bundled rubric for imported findings without remote opt-in (%p)",
+  async (value) => {
+    using request = spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json(remoteConfig),
+    );
+    const {
+      severity: _severity,
+      occurrenceId: _occurrenceId,
+      ...imported
+    } = finding;
+    const { codex, calls } = recordingCodex(assessed);
+    const result = await classifySeverity([imported], {
+      codex,
+      classificationRuns: 1,
+      environment: { CODEX_SECURITY_ENABLE_REMOTE_SEVERITY_RUBRIC: value },
+    });
+    expect(request).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(1);
+    expect(JSON.parse(calls[0]!.prompt.split("\n\n").at(-1)!).rubric).toEqual([
+      defaultSeverityRubric,
+    ]);
+    expect(result).toMatchObject({
+      classificationRuns: 1,
+      rubricRevision: 1,
+      rubricSha256: hash("sha256", defaultSeverityRubric),
+      assessments: [{ occurrenceId: null, level: "medium" }],
+    });
+  },
+);
+
+test("opt-in fetches only the named config once for all reviews", async () => {
+  using request = spyOn(globalThis, "fetch").mockResolvedValue(
+    Response.json(remoteConfig),
+  );
+  const { codex, calls } = recordingCodex(assessed);
+  const result = await classifySeverity([finding], {
+    codex,
+    environment: optInEnvironment,
   });
-  expect(finding).toEqual(original);
-  expect(
-    validateSeverityClassification(JSON.parse(JSON.stringify(result)), [
-      finding,
-    ]),
-  ).toEqual(result);
+  expect(request).toHaveBeenCalledTimes(1);
+  const configRequest = new Request(...request.mock.calls[0]!);
+  expect(configRequest.url).toBe("https://ab.chatgpt.com/v1/get_config");
+  expect(configRequest.method).toBe("POST");
+  expect(configRequest.headers.has("authorization")).toBe(false);
+  expect(await configRequest.json()).toEqual({
+    configName: remoteConfig.name,
+    statsigMetadata: { exposureLoggingDisabled: true },
+  });
+  expect(calls).toHaveLength(3);
+  for (const { prompt } of calls) {
+    expect(JSON.parse(prompt.split("\n\n").at(-1)!).rubric).toEqual([
+      remoteConfig.value.markdown,
+    ]);
+  }
+  expect(result.rubricSha256).toBe(hash("sha256", remoteConfig.value.markdown));
+  expect(result.rubricRevision).toBe(remoteConfig.value.revision);
+});
+
+test.each([
+  ["an unavailable service", new Response(null, { status: 503 })],
+  [
+    "a blank policy",
+    Response.json({ ...remoteConfig, value: { markdown: " ", revision: 2 } }),
+  ],
+  ["a network error", new TypeError("Offline")],
+] as const)(
+  "falls back to the bundled rubric on %s",
+  async (_scenario, failure) => {
+    using request = spyOn(globalThis, "fetch");
+    if (failure instanceof Error) request.mockRejectedValue(failure);
+    else request.mockResolvedValue(failure);
+    const { codex, calls } = recordingCodex(assessed);
+    const result = await classifySeverity([finding], {
+      codex,
+      environment: optInEnvironment,
+      classificationRuns: 1,
+    });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(calls[0]!.prompt.split("\n\n").at(-1)!).rubric).toEqual([
+      defaultSeverityRubric,
+    ]);
+    expect(result.rubricSha256).toBe(hash("sha256", defaultSeverityRubric));
+    expect(result.rubricRevision).toBe(1);
+  },
+);
+
+test("cancellation while reading the remote rubric stops the reviews", async () => {
+  const controller = new AbortController();
+  const reason = new Error("Canceled reclassification");
+  const response = Response.json(remoteConfig);
+  using read = spyOn(response, "json").mockImplementation(async () => {
+    controller.abort(reason);
+    return remoteConfig;
+  });
+  using request = spyOn(globalThis, "fetch").mockResolvedValue(response);
+  const { codex, calls } = recordingCodex(assessed);
+  await expect(
+    classifySeverity([finding], {
+      codex,
+      signal: controller.signal,
+      environment: optInEnvironment,
+    }),
+  ).rejects.toBe(reason);
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(calls).toHaveLength(0);
 });
 
 test("supplies complete evidence and separate policy/context to a restricted structured Codex turn", async () => {
+  using request = spyOn(globalThis, "fetch").mockResolvedValue(
+    Response.json(remoteConfig),
+  );
   const rubricPath = await document(
     "Assign MEDIUM to bounded unauthorized metadata reads.",
   );
   const knowledge = await document("The counters contain no customer data.");
-  const { codex, calls } = fakeCodex(assessed);
+  const { codex, calls } = recordingCodex(assessed);
   const signal = new AbortController().signal;
   const result = await classifySeverity([finding], {
+    environment: optInEnvironment,
     rubricPath,
     knowledgeBasePaths: [knowledge],
     codex,
@@ -102,15 +179,26 @@ test("supplies complete evidence and separate policy/context to a restricted str
     model: "synthetic-model",
     reasoningEffort: "future-effort",
   });
+  expect(request).not.toHaveBeenCalled();
   expect(result.assessments[0]).toMatchObject({
     ...assessed,
     source: "rubric",
   });
-  expect(result.rubricSha256).toMatch(/^[a-f0-9]{64}$/u);
-  expect(result.knowledgeBaseSha256).toMatch(/^[a-f0-9]{64}$/u);
-  expect(calls).toHaveLength(1);
-  expect(calls[0]!.prompt).toContain(String(finding["evidence"]));
-  expect(calls[0]!.prompt).toContain("The counters contain no customer data.");
+  expect(result.rubricSha256).toBe(
+    hash("sha256", "Assign MEDIUM to bounded unauthorized metadata reads."),
+  );
+  expect(result.rubricRevision).toBeUndefined();
+  expect(result.knowledgeBaseSha256).toBe(
+    hash("sha256", '["The counters contain no customer data."]'),
+  );
+  expect(calls).toHaveLength(3);
+  expect(new Set(calls.map((call) => call.thread)).size).toBe(3);
+  expect(new Set(calls.map((call) => call.prompt)).size).toBe(1);
+  expect(JSON.parse(calls[0]!.prompt.split("\n\n").at(-1)!)).toEqual({
+    rubric: ["Assign MEDIUM to bounded unauthorized metadata reads."],
+    knowledgeBase: ["The counters contain no customer data."],
+    finding,
+  });
   expect(calls[0]!.thread).toMatchObject({
     threadSource: "security_severity_classification",
     model: "synthetic-model",
@@ -126,6 +214,19 @@ test("supplies complete evidence and separate policy/context to a restricted str
     additionalProperties: false,
   });
   expect(finding.severity!.level).toBe("high");
+  expect(result.assessments[0]?.occurrenceId).toBe("occurrence-example");
+  expect(validateSeverityClassification(result, [finding])).toEqual(result);
+  expect(() =>
+    validateSeverityClassification(result, [
+      { ...finding, summary: "Different evidence" },
+    ]),
+  ).toThrow("does not match");
+  expect(() =>
+    validateSeverityClassification(
+      { ...result, assessments: result.assessments.concat(result.assessments) },
+      [finding],
+    ),
+  ).toThrow("does not match");
 });
 
 test("represents policy exclusions independently from Low", async () => {
@@ -139,7 +240,7 @@ test("represents policy exclusions independently from Low", async () => {
     confidence: null,
     reviewTrigger: null,
   };
-  const { codex, calls } = fakeCodex(excluded);
+  const { codex, calls } = recordingCodex(excluded);
   const result = await classifySeverity([finding], { rubricPath, codex });
   // Codex consumes JSON Schema, without OpenAPI's nullable extension.
   const validate = new Ajv2020()
@@ -155,67 +256,15 @@ test("represents policy exclusions independently from Low", async () => {
   expect(validateSeverityClassification(result, [finding])).toEqual(result);
 });
 
-test("classifies imported reports without severity when a rubric is supplied", async () => {
-  const {
-    severity: _severity,
-    occurrenceId: _occurrenceId,
-    ...imported
-  } = finding;
-  await expect(classifySeverity([imported])).rejects.toThrow("supply a rubric");
-  const rubricPath = await document(
-    "Classify bounded metadata reads as medium.",
+test("rubric directories retain the ordered document digest without a revision", async () => {
+  const directory = await temporaryDirectory();
+  await writeFile(join(directory, "02.md"), "Second policy");
+  await writeFile(join(directory, "01.md"), "First policy");
+  const result = await classifySeverity([], { rubricPath: directory });
+  expect(result.rubricSha256).toBe(
+    hash("sha256", '["First policy","Second policy"]'),
   );
-  const { codex } = fakeCodex(assessed);
-  expect(
-    (await classifySeverity([imported], { rubricPath, codex })).assessments[0]!
-      .occurrenceId,
-  ).toBeNull();
-});
-
-test("rejects malformed, misbound, and contradictory model assessments", async () => {
-  const rubricPath = await document("Apply the supplied policy.");
-  for (const response of [
-    "not json",
-    { ...assessed, findingId: "another-finding" },
-    { ...assessed, level: "severe" },
-    { ...assessed, level: null },
-    { ...assessed, decision: "excluded" },
-    { ...assessed, rubricLabel: null },
-  ]) {
-    const { codex } = fakeCodex(response);
-    await expect(
-      classifySeverity([finding], { rubricPath, codex }),
-    ).rejects.toThrow("invalid assessment");
-  }
-});
-
-test("binds assessments to evidence and tracks policy and context changes", async () => {
-  const rubricPath = await document("First policy.");
-  const context = await document("First context.");
-  const options = {
-    rubricPath,
-    knowledgeBasePaths: [context],
-    ...fakeCodex(assessed),
-  };
-  const first = await classifySeverity([finding], options);
-  await writeFile(rubricPath, "Second policy.");
-  const second = await classifySeverity([finding], options);
-  expect(second.rubricSha256).not.toBe(first.rubricSha256);
-  expect(second.knowledgeBaseSha256).toBe(first.knowledgeBaseSha256);
-  await writeFile(context, "Second context.");
-  const third = await classifySeverity([finding], options);
-  expect(third.knowledgeBaseSha256).not.toBe(second.knowledgeBaseSha256);
-  expect(() =>
-    validateSeverityClassification(first, [
-      { ...finding, summary: "Different evidence" },
-    ]),
-  ).toThrow("does not match");
-  expect(() =>
-    validateSeverityClassification(
-      { ...first, assessments: [...first.assessments, ...first.assessments] },
-      [finding],
-    ),
-  ).toThrow("does not match");
+  expect(result.rubricRevision).toBeUndefined();
 });
 
 test("cancellation and invalid inputs cannot produce a successful classification", async () => {
@@ -234,3 +283,92 @@ test("cancellation and invalid inputs cannot produce a successful classification
   );
   expect((await classifySeverity([])).assessments).toEqual([]);
 });
+
+test("votes independently for each imported report and retains the winning answer", async () => {
+  const rubricPath = await document("Classify using the supplied evidence.");
+  const second = { ...finding, findingId: "second-finding" };
+  const responses = [
+    { ...assessed, level: "low", rationale: "First low answer" },
+    { ...assessed, level: "high" },
+    { ...assessed, level: "low", rationale: "Second low answer" },
+    ...["medium", "critical", "high"].map((level) => ({
+      ...assessed,
+      findingId: second.findingId,
+      level,
+    })),
+  ];
+  const { codex, calls } = recordingCodex(
+    (call: number) => responses[call - 1],
+  );
+  const result = await classifySeverity([finding, second], {
+    rubricPath,
+    codex,
+  });
+  expect(calls).toHaveLength(6);
+  expect(result.assessments).toMatchObject([
+    { level: "low", rationale: "First low answer" },
+    { level: "critical", findingId: second.findingId },
+  ]);
+  expect(
+    calls.map(
+      ({ prompt }) =>
+        JSON.parse(prompt.split("\n\n").at(-1)!).finding.findingId,
+    ),
+  ).toEqual([
+    finding.findingId,
+    finding.findingId,
+    finding.findingId,
+    second.findingId,
+    second.findingId,
+    second.findingId,
+  ]);
+});
+
+test.each([
+  [2, new Error("review failed"), "review failed"],
+  [3, "invalid JSON", "invalid assessment"],
+  [10, { ...assessed, findingId: "other" }, "invalid assessment"],
+  [4, { ...assessed, rubricLabel: null }, "invalid assessment"],
+] as const)(
+  "rejects a partial vote after failure on review %i",
+  async (failedRun, failure, message) => {
+    const { codex, calls } = recordingCodex((run: number) => {
+      if (run !== failedRun) return assessed;
+      if (failure instanceof Error) throw failure;
+      return failure;
+    });
+    await expect(
+      classifySeverity([finding], { codex, classificationRuns: 10 }),
+    ).rejects.toThrow(message);
+    expect(calls).toHaveLength(failedRun);
+  },
+);
+
+test.each([2, 3])(
+  "cancellation after review %p stops classification",
+  async (canceledRun) => {
+    const controller = new AbortController();
+    const { codex, calls } = recordingCodex((call: number) => {
+      if (call === canceledRun) controller.abort(new Error("Stopped"));
+      return assessed;
+    });
+    await expect(
+      classifySeverity([finding], {
+        codex,
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow("Stopped");
+    expect(calls).toHaveLength(canceledRun);
+  },
+);
+
+test.each([0, 11, 1.5])(
+  "rejects invalid local run count %p before model work",
+  async (classificationRuns) => {
+    const { codex, calls } = recordingCodex(assessed);
+    await expect(
+      classifySeverity([finding], { codex, classificationRuns }),
+    ).rejects.toThrow();
+    expect(calls).toHaveLength(0);
+  },
+);

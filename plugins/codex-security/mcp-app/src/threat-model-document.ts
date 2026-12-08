@@ -1,12 +1,11 @@
-import { spawn } from "node:child_process";
-import { join } from "node:path";
 import type { ArtifactContext } from "./artifact-context.js";
 import {
   artifactDestination,
   readArtifactJsonObject,
   replaceArtifactText,
 } from "./artifact-io.js";
-import { resolvePythonCommand } from "./python_command.js";
+import { asRecord } from "./record.js";
+import { renderThreatModel } from "./threat-model-render.js";
 
 const pendingDocuments = new Map<string, Promise<void>>();
 
@@ -40,31 +39,33 @@ async function writeCurrentThreatModelDocument(
       [context.layout === "scan" ? "scan-manifest.json" : "result.json"],
       "saved threat model",
     );
-    const document = context.layout === "scan" ? source.scan : source;
-    const threatModel =
-      document && typeof document === "object" && !Array.isArray(document)
-        ? (document as Record<string, unknown>).threatModel
-        : undefined;
+    const document = asRecord(context.layout === "scan" ? source.scan : source);
+    const threatModel = document?.threatModel;
     if (threatModel === undefined) return;
     const destination = await artifactDestination(
       context,
       ["threatmodel.md"],
       "threat model document",
     );
-    const python = context.pythonCommand ?? (await resolvePythonCommand());
-    const markdown = await renderThreatModel(python, context.pluginRoot!, {
+    const target = asRecord(document?.target);
+    const snapshotDigest =
+      target?.snapshotDigest ??
+      asRecord(context.targetContract?.target)?.requiredSnapshotDigest;
+    const { scope, excludePaths } = context;
+    const includePaths =
+      context.includePaths ?? (scope === undefined ? undefined : [scope]);
+    const markdown = renderThreatModel({
       threatModel,
       provenance: {
         source: context.layout,
         scanId: context.scanId,
         target: context.repoRoot,
         revision: context.targetRevision,
-        snapshotDigest: context.targetContract?.requiredSnapshotDigest,
+        snapshotDigest:
+          typeof snapshotDigest === "string" ? snapshotDigest : undefined,
         status: context.status ?? "running",
         provisional: context.status !== "complete",
-        ...(context.scope === undefined
-          ? {}
-          : { scanScope: { includePaths: [context.scope] } }),
+        scanScope: includePaths && { includePaths, excludePaths },
       },
     });
     await replaceArtifactText(destination, markdown);
@@ -72,45 +73,4 @@ async function writeCurrentThreatModelDocument(
     const reason = error instanceof Error ? error.message : String(error);
     return `The threat model was saved, but threatmodel.md could not be written: ${reason}`;
   }
-}
-
-function renderThreatModel(
-  python: string,
-  pluginRoot: string,
-  input: Record<string, unknown>,
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(
-      python,
-      [
-        "-I",
-        "-X",
-        "utf8",
-        join(pluginRoot, "scripts", "threat_model_projection.py"),
-        "--input-json-stdin",
-      ],
-      { stdio: ["pipe", "pipe", "pipe"], windowsHide: true },
-    );
-    const output: string[] = [];
-    const errors: string[] = [];
-    child.stdout
-      .setEncoding("utf8")
-      .on("data", (chunk: string) => output.push(chunk));
-    child.stderr
-      .setEncoding("utf8")
-      .on("data", (chunk: string) => errors.push(chunk));
-    child.on("error", reject);
-    child.stdin.on("error", reject);
-    child.on("close", (code, signal) => {
-      if (code === 0) resolve(output.join(""));
-      else
-        reject(
-          new Error(
-            errors.join("").trim() ||
-              `Threat-model renderer exited with ${signal ?? code}.`,
-          ),
-        );
-    });
-    child.stdin.end(JSON.stringify(input));
-  });
 }

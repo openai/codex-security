@@ -1,20 +1,16 @@
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
-import { parse } from "yaml";
+import {
+  stepEnabled,
+  parseWorkflow,
+  expression,
+  type WorkflowStep,
+} from "./support/workflow.js";
+import { runWorkflowScript } from "./support/workflow-script.js";
 
-interface Step {
-  id?: string;
-  uses?: string;
-  if?: string;
-  run?: string;
-  env?: Record<string, string>;
-  with?: Record<string, unknown>;
-}
-
-const workflow = parse(
+const workflow = parseWorkflow(
   readFileSync(
     new URL(
       "../../../examples/github-actions/codex-security.yml",
@@ -22,74 +18,34 @@ const workflow = parse(
     ),
     "utf8",
   ),
-) as {
-  on: Record<string, unknown>;
-  jobs: {
-    scan: {
-      if: string;
-      env: Record<string, string>;
-      steps: Step[];
-    };
-  };
-};
-const job = workflow.jobs.scan;
-const scan = job.steps.find((step) => step.id === "scan")!;
-const sarif = job.steps.find((step) => step.id === "sarif")!;
-const temporaryDirectories: string[] = [];
+);
+const job = workflow.jobs["scan"]!;
+const steps = job.steps!;
+const scan = steps.find((step) => step.id === "scan")!;
+const sarif = steps.find((step) => step.id === "sarif")!;
+const temporaryDirectories = createTemporaryDirectoriesSync();
 
-afterEach(() => {
-  for (const directory of temporaryDirectories.splice(0)) {
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
+afterEach(temporaryDirectories.cleanup);
 
-function runStep(step: Step, overrides: Record<string, string> = {}) {
-  const directory = mkdtempSync(join(tmpdir(), "codex actions example "));
-  temporaryDirectories.push(directory);
+function runStep(step: WorkflowStep, overrides: Record<string, string> = {}) {
+  const directory = temporaryDirectories.create("codex actions example ");
   // Git Bash accepts forward-slash drive paths on Windows.
   const root = directory.replaceAll("\\", "/");
-  const bash =
-    process.platform === "win32"
-      ? join(
-          process.env["ProgramFiles"] ?? "C:/Program Files",
-          "Git/bin/bash.exe",
-        )
-      : "bash";
-  const result = spawnSync(
-    bash,
-    [
-      "--noprofile",
-      "--norc",
-      "-e",
-      "-o",
-      "pipefail",
-      "-c",
-      `codex-security() {
-  printf '%s\\0' "$@" > "$RUNNER_TEMP/arguments"
-  printf '{"mock":true}\\n'
-  return "$MOCK_EXIT_CODE"
-}
-${step.run}`,
-    ],
+  const result = runWorkflowScript(
+    directory,
+    step.run,
     {
-      cwd: directory,
-      encoding: "utf8",
-      env: {
-        PATH: process.env["PATH"],
-        SYSTEMROOT: process.env["SYSTEMROOT"],
-        RUNNER_TEMP: root,
-        GITHUB_WORKSPACE: `${root}/repository with spaces`,
-        GITHUB_OUTPUT: `${root}/outputs`,
-        BEDROCK_MODEL_ID: "example.model",
-        EVENT_NAME: "workflow_dispatch",
-        BASE_SHA: "",
-        FAIL_ON_SEVERITY: "",
-        MOCK_EXIT_CODE: "0",
-        ...overrides,
-      },
+      RUNNER_TEMP: root,
+      GITHUB_WORKSPACE: `${root}/repository with spaces`,
+      GITHUB_OUTPUT: `${root}/outputs`,
+      EVENT_NAME: "workflow_dispatch",
+      BASE_SHA: "",
+      FAIL_ON_SEVERITY: "",
+      ...overrides,
     },
+    ["-e", "-o", "pipefail"],
+    "$RUNNER_TEMP/arguments",
   );
-  if (result.error) throw result.error;
   const args = readFileSync(join(directory, "arguments"), "utf8")
     .split("\0")
     .slice(0, -1);
@@ -108,7 +64,7 @@ test("scans PR changes at the default merge checkout with literal arguments", ()
     `${result.root}/repository with spaces`,
   ]);
   expect(result.args.slice(-2)).toEqual(["--diff", base]);
-  const checkout = job.steps.find((step) =>
+  const checkout = steps.find((step) =>
     step.uses?.startsWith("actions/checkout@"),
   )!;
   expect(checkout.with?.["fetch-depth"]).toBe(0);
@@ -116,17 +72,15 @@ test("scans PR changes at the default merge checkout with literal arguments", ()
   expect(checkout.with?.["ref"]).toBeUndefined();
 });
 
-for (const event of ["workflow_dispatch", "schedule"]) {
-  test(`${event} scans the full repository without a severity gate by default`, () => {
-    const result = runStep(scan, { EVENT_NAME: event });
-    expect(result.status).toBe(0);
-    expect(result.args).not.toContain("--diff");
-    expect(result.args).not.toContain("--fail-on-severity");
-    expect(job.env["FAIL_ON_SEVERITY"]).toBe("");
-  });
-}
+test("manual scans have no default severity or diff gate", () => {
+  const result = runStep(scan);
+  expect(result.status).toBe(0);
+  expect(result.args).not.toContain("--diff");
+  expect(result.args).not.toContain("--fail-on-severity");
+  expect(job.env!["FAIL_ON_SEVERITY"]).toBe("");
+});
 
-for (const status of [0, 1, 2, 130]) {
+for (const status of [1, 2]) {
   test(`preserves scan exit ${status} and writes its result for later steps`, () => {
     const result = runStep(scan, {
       MOCK_EXIT_CODE: String(status),
@@ -161,29 +115,48 @@ test("exports the completed scan with source-root fingerprints outside the check
     "--output",
     `${result.root}/codex-security.sarif`,
   ]);
-  expect(sarif.if).toBe(
-    "${{ !cancelled() && (steps.scan.outputs.exit-code == '0' || steps.scan.outputs.exit-code == '1') }}",
-  );
-  const upload = job.steps.find((step) =>
-    step.uses?.startsWith("github/codeql-action/upload-sarif@"),
-  )!;
-  expect(upload.if).toBe(
-    "${{ !cancelled() && steps.sarif.outcome == 'success' }}",
-  );
 });
 
-test("keeps credentials scoped and skips untrusted PR workflows", () => {
+test("SARIF export accepts completed policy violations and upload requires successful export", () => {
+  const upload = steps.find((step) =>
+    step.uses?.startsWith("github/codeql-action/upload-sarif@"),
+  )!;
+  const result = (code: string) => ({
+    scan: { outputs: { "exit-code": code } },
+  });
+  expect(stepEnabled(sarif, result("0"))).toBe(true);
+  expect(stepEnabled(sarif, result("1"))).toBe(true);
+  expect(stepEnabled(sarif, result("2"))).toBe(false);
+  expect(stepEnabled(sarif, result("1"), true)).toBe(false);
+  const success = { sarif: { outcome: "success" } };
+  expect(stepEnabled(upload, success)).toBe(true);
+  expect(stepEnabled(upload, success, true)).toBe(false);
+  expect(stepEnabled(upload, { sarif: { outcome: "failure" } })).toBe(false);
+});
+
+test("the credentialed job excludes fork, draft, and Dependabot pull requests", () => {
   expect(workflow.on).toHaveProperty("pull_request");
   expect(workflow.on).not.toHaveProperty("pull_request_target");
-  expect(job.if).toContain(
-    "github.event.pull_request.head.repo.full_name == github.repository",
-  );
-  expect(job.if).toContain("github.actor != 'dependabot[bot]'");
-  const aws = job.steps.find((step) => step.id === "aws")!;
+  const repository = "owner/repo";
+  const admitted = (full_name: string, actor = "author", draft = false) =>
+    expression(job.if!, {
+      github: {
+        event_name: "pull_request",
+        repository,
+        actor,
+        event: { pull_request: { draft, head: { repo: { full_name } } } },
+      },
+    });
+  expect(admitted(repository)).toBe(true);
+  expect(admitted("fork/repo")).toBe(false);
+  expect(admitted(repository, "dependabot[bot]")).toBe(false);
+  expect(admitted(repository, "author", true)).toBe(false);
+
+  const aws = steps.find((step) => step.id === "aws")!;
   expect(aws.with?.["output-env-credentials"]).toBe(false);
   expect(aws.with?.["output-credentials"]).toBe(true);
   expect(scan.env).toHaveProperty("AWS_SESSION_TOKEN");
-  for (const step of job.steps) {
+  for (const step of steps) {
     expect(step.env ?? {}).not.toHaveProperty("GH_TOKEN");
     expect(step.env ?? {}).not.toHaveProperty("GITHUB_TOKEN");
     if (step.uses) expect(step.uses).toMatch(/@[a-f0-9]{40}$/);

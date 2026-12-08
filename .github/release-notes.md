@@ -1,31 +1,19 @@
-<!-- release-version: 0.1.32 -->
+<!-- release-version: 0.12.1 -->
 
 <!-- release-section: highlights:start -->
+
 ## Highlights
 
-- return the Deep Scan ID in structured output ([#1026](https://github.com/openai/codex-security/pull/1026))
-- keep Deep Scan guidance in structured output ([#1029](https://github.com/openai/codex-security/pull/1029))
-- bump the third-party group across 2 directories with 4 updates ([#1032](https://github.com/openai/codex-security/pull/1032))
-- bump ruff from 0.16.7 to 0.16.8 in /plugins/codex-security ([#1022](https://github.com/openai/codex-security/pull/1022))
-- bump the codex group across 3 directories with 2 updates ([#1033](https://github.com/openai/codex-security/pull/1033))
-- patch vulnerable development dependencies ([#1034](https://github.com/openai/codex-security/pull/1034))
-- include Solidity sources in scan inventories ([#1021](https://github.com/openai/codex-security/pull/1021))
-- include Svelte components in scan inventories ([#1028](https://github.com/openai/codex-security/pull/1028))
-- propagate wizard cancellation to prompts ([#540](https://github.com/openai/codex-security/pull/540))
-- preserve explicit virtualenv launchers ([#227](https://github.com/openai/codex-security/pull/227))
-- upgrade Codex CLI and SDK to 0.157.1 ([#1041](https://github.com/openai/codex-security/pull/1041))
-- honor the requested output format when rerunning a scan ([#203](https://github.com/openai/codex-security/pull/203))
-- calculate diff digests at completion ([#1040](https://github.com/openai/codex-security/pull/1040))
-- preserve trusted Git selection in workbench helpers ([#140](https://github.com/openai/codex-security/pull/140))
-- create private scan output directories ([#987](https://github.com/openai/codex-security/pull/987))
-- require verification for no-change patches ([#1020](https://github.com/openai/codex-security/pull/1020))
-- bump the third-party group across 3 directories with 3 updates ([#1070](https://github.com/openai/codex-security/pull/1070))
-- bump the codex group across 3 directories with 2 updates ([#1076](https://github.com/openai/codex-security/pull/1076))
-- default CLI and SDK to GPT-6 Sol xhigh ([#1078](https://github.com/openai/codex-security/pull/1078))
+- New OpenAI scans again default to `gpt-5.6-sol` with `xhigh` reasoning effort in the CLI, SDK, and GitHub Action. To keep the 0.12.0 settings, pass `--model gpt-6.1-sol --effort high` or set the equivalent SDK or Action inputs. [#2928](https://github.com/openai/codex-security/pull/2928)
+- Hosted scans attach to the executor thread before saving draft findings. [#2919](https://github.com/openai/codex-security/pull/2919)
+
 <!-- release-section: highlights:end -->
 
 <!-- release-section: upgrades:start -->
+
 ## Upgrade notes
 
-Review compatibility and document any required migration steps before releasing.
+- **Experimental dependency investigations have breaking changes.** Start new investigations from raw v2 stack captures with `cs exploitability run init --analyzer-input stacks=PATH`. The standalone `--dependency-trace` mode, saved stack packets, and old SDK endpoint types have been removed. Use `run record-observations` to add captures and `run draft` to inspect an investigation before finalization. Report readers should use `analyses[].coverage.observations` and match each `assessmentId` to a finding or disposition's `conclusionClaim.id`. [#2925](https://github.com/openai/codex-security/pull/2925) · [Investigation guide](https://github.com/openai/codex-security/blob/npm-v0.12.1/sdk/typescript/docs/dependency-exploitability.md)
+- Check model and effort when resuming a scan launched with a file profile on 0.12.0. The scanner no longer restores the original defaults for settings omitted by the profile.
+
 <!-- release-section: upgrades:end -->

@@ -1,3 +1,8 @@
+import assert from "node:assert/strict";
+import { EventEmitter, getEventListeners } from "node:events";
+import { Writable } from "node:stream";
+import { setImmediate } from "node:timers/promises";
+import type { BulkScanPrompt } from "../../src/bulk-scan-discovery.js";
 import type { main as cliMain } from "../../src/cli.js";
 import { capture } from "../cli-fixtures.js";
 
@@ -40,4 +45,63 @@ export function runCapturedCli(
   dependencies: Parameters<Main>[3],
 ) {
   return main(args, capture().stream, capture().stream, dependencies);
+}
+
+export function selectionPrompt(
+  select: BulkScanPrompt["select"],
+  isInteractive = () => true,
+) {
+  return { isInteractive, select };
+}
+
+export function failingOutput(kind: "sync" | "async") {
+  let wrote = false;
+  const failure = new Error("Output stream failed.");
+  const stream =
+    kind === "sync"
+      ? Object.assign(new EventEmitter(), {
+          write(chunk: string) {
+            if (chunk.length) wrote = true;
+            throw failure;
+          },
+        })
+      : new Writable({
+          write(chunk, _encoding, callback) {
+            if (chunk.length) wrote = true;
+            queueMicrotask(() => callback(failure));
+          },
+        });
+  return {
+    stream,
+    async check() {
+      await setImmediate();
+      assert.ok(wrote, "The diagnostic stream received no output");
+      assert.equal(getEventListeners(stream, "error").length, 0);
+    },
+  };
+}
+
+export function delayedError(marker: string) {
+  const error = new Error("Disconnected terminal.");
+  let failWrite: (() => void) | undefined;
+  const stream = new Writable({
+    autoDestroy: false,
+    write(chunk, _, done) {
+      if (chunk.toString().includes(marker)) failWrite = () => done(error);
+      else done();
+    },
+  });
+  let protectedAtFailure = false;
+  stream.once("error", (failure) => {
+    protectedAtFailure = failure === error && stream.listenerCount("error") > 0;
+  });
+  async function check() {
+    assert.ok(failWrite, marker);
+    await setImmediate();
+    failWrite();
+    await setImmediate();
+    assert.equal(protectedAtFailure, true, marker);
+    assert.equal(stream.listenerCount("error"), 0, marker);
+  }
+  return { stream, check };
 }

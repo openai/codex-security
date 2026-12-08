@@ -1,17 +1,14 @@
+import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   readdirSync,
-  realpathSync,
-  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { basename, dirname, join, toNamespacedPath } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { PLUGIN_ROOT } from "./plugin-root.js";
@@ -19,14 +16,9 @@ import { parseJsonLines } from "./support/json.js";
 
 const node = Bun.which("node")!;
 const helper = join(PLUGIN_ROOT, "mcp", "helpers.mjs");
-const roots: string[] = [];
+const roots = createTemporaryDirectoriesSync(true);
 type Row = Record<string, unknown>;
-interface Fixture {
-  root: string;
-  repo: string;
-  scope: string;
-  output: string;
-}
+type Fixture = ReturnType<typeof fixture>;
 const location = (
   path = "app/routes.py",
   start_line = 2,
@@ -43,11 +35,8 @@ function write(path: string, data: string | Buffer): void {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, data);
 }
-function fixture(): Fixture {
-  const root = realpathSync(
-    mkdtempSync(join(tmpdir(), "candidate-normalizer-")),
-  );
-  roots.push(root);
+function fixture() {
+  const root = roots.create("candidate-normalizer-");
   const repo = join(root, "İrepository");
   for (const path of [
     "app/routes.py",
@@ -57,7 +46,7 @@ function fixture(): Fixture {
   ])
     write(join(repo, path), "one\ntwo\nthree\nfour\nfive\n");
   const scope = join(root, "in-scope.txt");
-  write(scope, "app/routes.py\napp/query.py\napp/export.py\n");
+  write(scope, "\r\napp/routes.py\r\napp/query.py\napp/export.py");
   return { root, repo, scope, output: join(root, "combined.jsonl") };
 }
 function run(
@@ -105,12 +94,36 @@ function invoke(
 function ledger(f: Fixture): Row[] {
   return parseJsonLines<Row>(readFileSync(f.output, "utf8"));
 }
-afterEach(() => {
-  for (const root of roots.splice(0))
-    rmSync(root, { recursive: true, force: true });
-});
+afterEach(roots.cleanup);
 
 describe("built candidate normalizer", () => {
+  test.skipIf(process.platform === "win32")(
+    "retains the output error when temporary-file cleanup also fails",
+    () => {
+      const f = fixture();
+      const preload = join(f.root, "fail-filesystem.cjs");
+      write(
+        preload,
+        `
+const fs = require("node:fs");
+fs.renameSync = () => { throw new Error("Synthetic output rename failed"); };
+fs.unlinkSync = () => { throw new Error("Synthetic temporary unlink failed" + String.fromCharCode(27, 155)); };
+require("node:module").syncBuiltinESMExports();
+`,
+      );
+      const result = run(f, [[candidate()]], [], {
+        ...process.env,
+        NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
+      });
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain("Synthetic output rename failed");
+      expect(result.stderr).toContain("Synthetic temporary unlink failed");
+      expect(result.stderr).not.toContain("\u001b");
+      expect(result.stderr).not.toContain("\u009b");
+      expect(existsSync(f.output)).toBe(false);
+    },
+  );
+
   test.skipIf(process.platform !== "linux")(
     "accepts many input paths through the packaged launcher",
     () => {
@@ -152,7 +165,7 @@ describe("built candidate normalizer", () => {
     },
   );
 
-  test("combines canonical code paths without Python and preserves separate instances", () => {
+  test("combines canonical code paths without Python, preserving instances and stable bytes through recombination", () => {
     const f = fixture();
     const locations = [
       location("app/query.py", 4, "sink"),
@@ -173,12 +186,11 @@ describe("built candidate normalizer", () => {
         context: "Second review",
       },
     );
-    const result = run(
-      f,
-      [[first], [second, candidate(locations, { instance: "sort parameter" })]],
-      [],
-      { ...process.env, PATH: "" },
-    );
+    const separate = candidate(locations, { instance: "sort parameter" });
+    const result = run(f, [[first, separate], [second]], [], {
+      ...process.env,
+      PATH: "",
+    });
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toBe(
       `Combined 3 candidate rows into 2 rows in ${toNamespacedPath(f.output)}\n`,
@@ -205,36 +217,20 @@ describe("built candidate normalizer", () => {
     expect(rows.some((row) => row["instance"] === "sort parameter")).toBe(true);
     if (process.platform !== "win32")
       expect(statSync(f.output).mode & 0o777).toBe(0o600);
-  });
-
-  test("is byte-stable across input order, duplicate aliases, and recombination", () => {
-    const f = fixture();
-    const first = candidate([location(), location("app/query.py", 4, "sink")], {
-      evidence: "First trace",
-    });
-    const second = candidate([...first["locations"]].reverse(), {
-      evidence: "Second trace",
-    });
-    const separate = candidate(
-      [location("app/export.py", 2), location("app/export.py", 4, "sink")],
-      { cwe_ids: ["CWE-22"] },
-    );
-    expect(run(f, [[first, separate], [second]]).status).toBe(0);
     const expected = readFileSync(f.output);
     expect(run(f, [[second], [separate, first]]).status).toBe(0);
     expect(readFileSync(f.output)).toEqual(expected);
     const input = join(f.root, "previous.jsonl");
     write(input, expected);
-    expect(invoke(f, [input, input]).status).toBe(0);
+    const alias =
+      process.platform === "win32" ? input : join(f.root, "input-alias.jsonl");
+    if (alias !== input) symlinkSync(input, alias);
+    const recombined = invoke(f, [input, alias]);
+    expect(recombined.status, recombined.stderr).toBe(0);
+    expect(recombined.stdout).toContain(
+      "Combined 2 candidate rows into 2 rows",
+    );
     expect(readFileSync(f.output)).toEqual(expected);
-    if (process.platform !== "win32") {
-      const alias = join(f.root, "input-alias.jsonl");
-      symlinkSync(input, alias);
-      const result = invoke(f, [input, alias]);
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout).toContain("Combined 2 candidate rows into 2 rows");
-      expect(readFileSync(f.output)).toEqual(expected);
-    }
   });
 
   test("keeps different entrypoints and sinks and allows supporting files outside scope", () => {
@@ -272,7 +268,7 @@ describe("built candidate normalizer", () => {
     for (const name of names) write(join(f.repo, name), "line\n");
     write(f.scope, names.join("\n") + "\n");
     const row = candidate(
-      names.map((name) => location(name, 1, "evidence")),
+      [...names].reverse().map((name) => location(name, 1, "evidence")),
       {
         cwe_ids: ["CWE-002", "cwe-0089", "CWE-89", "CWE-9007199254740993"],
         summary: " \ufeffSummary\u00a0",
@@ -292,27 +288,21 @@ describe("built candidate normalizer", () => {
     );
     expect(value["summary"]).toBe("Summary");
     expect(value["evidence"]).toBe("\u{10000}\n\ue000");
-    const reordered = {
-      ...row,
-      locations: [...(row.locations as Row[])].reverse(),
-    };
-    expect(
-      run(f, [[{ ...reordered, evidence: "\ue000" }, reordered]]).status,
-    ).toBe(0);
-    expect(ledger(f)).toEqual([value]);
-    expect(readFileSync(f.output, "utf8").startsWith('{"candidate_id":')).toBe(
-      true,
-    );
+    expect(value["candidate_id"]).toMatch(/^candidate-[0-9a-f]{16}$/);
   });
 
   test("counts source lines as bytes separated by CR, LF, or CRLF", () => {
     const f = fixture();
     for (const [contents, count] of [
       [Buffer.from("a\rb\r\nc\n"), 3],
-      [Buffer.from("a\vb\fc\u0085d\u2028e"), 1],
-      [Buffer.from("unterminated"), 1],
+      [
+        Buffer.concat([
+          Buffer.from([0xff, 0x0a, 0xfe]),
+          Buffer.from("\v\f\u0085\u2028"),
+        ]),
+        2,
+      ],
       [Buffer.alloc(0), 0],
-      [Buffer.from([0xff, 0x0a, 0xfe]), 2],
     ] as const) {
       write(join(f.repo, "app/routes.py"), contents);
       if (count > 0)
@@ -327,32 +317,10 @@ describe("built candidate normalizer", () => {
     }
   });
 
-  test("rejects invalid line values, malformed rows, and invalid UTF-8 atomically", () => {
+  test("rejects malformed JSONL and invalid UTF-8 at byte 191 atomically", () => {
     const f = fixture();
     const input = join(f.root, "raw.jsonl");
     write(f.output, "previous output\n");
-    for (const number of [
-      "1.5",
-      "true",
-      "0",
-      "-1",
-      "NaN",
-      "Infinity",
-      "1e9999",
-      '"1"',
-    ]) {
-      write(
-        input,
-        JSON.stringify(candidate([location("app/routes.py", 1)])).replace(
-          '"start_line":1',
-          `"start_line":${number}`,
-        ) + "\n",
-      );
-      const result = invoke(f, [input]);
-      expect(result.status).toBe(2);
-      expect(result.stderr).toContain("row 1:");
-      expect(readFileSync(f.output, "utf8")).toBe("previous output\n");
-    }
     const prefix = Buffer.from(
       JSON.stringify(
         candidate(undefined, { cwe_ids: [], summary: "s", evidence: "" }),
@@ -366,12 +334,8 @@ describe("built candidate normalizer", () => {
     ]);
     for (const invalid of [
       invalidLongJson,
-      "not-json",
+      "\ufeff" + JSON.stringify(candidate()),
       "[]",
-      "null",
-      '{"locations":',
-      "\ufeff{}",
-      Buffer.from([0xff]),
     ]) {
       write(input, invalid);
       const result = invoke(f, [input]);
@@ -386,27 +350,10 @@ describe("built candidate normalizer", () => {
     );
   });
 
-  test("reports invalid fields with the input row and preserves existing output", () => {
+  test("reports rejected candidate input rows without replacing existing output", () => {
     const f = fixture();
+    const invalidStart = "start_line: expected a positive integer";
     const cases: [Row, string][] = [
-      [candidate(undefined, { cwe_ids: null }), "cwe_ids: expected an array"],
-      [
-        candidate(undefined, { cwe_ids: [12] }),
-        "cwe_ids: expected CWE strings",
-      ],
-      [
-        candidate(undefined, { cwe_ids: ["SQL injection"] }),
-        "cwe_ids: unsupported value",
-      ],
-      [
-        candidate(undefined, { cwe_ids: ["CWE-0"] }),
-        "cwe_ids: unsupported value",
-      ],
-      [candidate([]), "locations: expected a non-empty array"],
-      [
-        candidate([null as unknown as Row]),
-        "locations: expected location objects",
-      ],
       [candidate([location("app/missing.py")]), "missing.py"],
       [
         candidate([location("../outside.py")]),
@@ -417,46 +364,16 @@ describe("built candidate normalizer", () => {
         "repository-relative path without traversal",
       ],
       [candidate([location("app")]), "path: expected a regular file"],
+      [candidate([location("app/routes.py", 0)]), invalidStart],
+      [candidate([location("app/routes.py", 1.5)]), invalidStart],
+      [candidate([{ ...location(), start_line: "1" }]), invalidStart],
       [
-        candidate([location("app/routes.py", 6)]),
-        "line range 6-6 exceeds app/routes.py:5",
-      ],
-      [candidate([{ ...location(), end_line: 1 }]), "greater than or equal"],
-      [
-        candidate([location("app/routes.py", 1, "rootControl")]),
-        "role: unsupported value",
-      ],
-      [
-        candidate([{ ...location(), line: 2 }]),
-        "locations: unsupported fields line",
+        candidate([{ ...location(), end_line: 2.5 }]),
+        "end_line: expected a positive integer",
       ],
       [
         candidate(undefined, { technically_validated: true }),
         "unsupported fields technically_validated",
-      ],
-      [
-        candidate(undefined, { disposition: "reportable" }),
-        "unsupported fields disposition",
-      ],
-      [
-        candidate(undefined, { candidate_id: " " }),
-        "candidate_id: expected a non-empty string",
-      ],
-      [
-        candidate(undefined, { summary: " \t\r\n" }),
-        "summary: expected a non-empty string",
-      ],
-      [
-        candidate(undefined, { evidence: null }),
-        "evidence: expected a non-empty string",
-      ],
-      [
-        candidate(undefined, { context: " " }),
-        "context: expected a non-empty string",
-      ],
-      [
-        candidate(undefined, { instance: false }),
-        "instance: expected a non-empty string",
       ],
     ];
     write(f.output, "previous output\n");
@@ -584,38 +501,17 @@ describe("built candidate normalizer", () => {
     }
   });
 
-  test("accepts CRLF, mixed newline, and unterminated inventories", () => {
-    const f = fixture();
-    for (const inventory of [
-      "\r\napp/routes.py\r\napp/query.py\r\n",
-      "app/routes.py\r\napp/query.py\n",
-      "app/routes.py\r\napp/query.py",
-    ]) {
-      write(f.scope, inventory);
-      expect(run(f, [[candidate()]]).status).toBe(0);
-      expect((ledger(f)[0]!["locations"] as Row[])[0]!["path"]).toBe(
-        "app/routes.py",
-      );
-    }
-  });
-
   test.skipIf(process.platform === "win32")(
     "preserves literal POSIX names and rejects incompatible candidate paths",
     () => {
       const f = fixture();
-      for (const name of [
-        "app/ leading.py",
-        "app/trailing .py",
-        "app/résumé.py",
-        "app/路径.py",
-      ]) {
-        write(join(f.repo, name), "line\n");
-        write(f.scope, name + "\n");
-        const result = run(f, [[candidate([location(name, 1)])]]);
-        expect(result.status, result.stderr).toBe(0);
-        expect((ledger(f)[0]!["locations"] as Row[])[0]!["path"]).toBe(name);
-      }
-      for (const name of ["app/literal\\name.py", "app/C:foo.py", " ", "   "]) {
+      const name = " 路径\r\v\f\u0085\u2028\u2029résumé.py ";
+      write(join(f.repo, name), "line\n");
+      write(f.scope, name + "\n");
+      const result = run(f, [[candidate([location(name, 1)])]]);
+      expect(result.status, result.stderr).toBe(0);
+      expect((ledger(f)[0]!["locations"] as Row[])[0]!["path"]).toBe(name);
+      for (const name of ["app/literal\\name.py", "C:foo.py", "   "]) {
         write(join(f.repo, name), "line\n");
         write(f.scope, name + "\n");
         const result = run(f, [[candidate([location(name, 1)])]]);

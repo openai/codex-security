@@ -1,0 +1,173 @@
+import { expect, mock, test } from "bun:test";
+import {
+  importGitHubAdvisories,
+  type GitHubAdvisoryImportOptions,
+} from "../src/github-advisories.js";
+import { main } from "../src/cli.js";
+import { dependencies, FakeSignals } from "./cli-fixtures.js";
+import { createCliTest } from "./support/cli-run.js";
+import {
+  importedAdvisory,
+  githubClient,
+} from "./support/github-import-fixtures.js";
+
+const repository = "example/project";
+const defaultAdvisory = importedAdvisory();
+const id = defaultAdvisory.ghsaId;
+const path = "/repos/example/project/security-advisories";
+const argv = ["import", "github-advisories", repository];
+function collect(
+  respond: (url: URL) => Response,
+  options: Partial<GitHubAdvisoryImportOptions> = {},
+) {
+  return importGitHubAdvisories(
+    { repository, ...options },
+    { environment: {}, createGitHub: async () => githubClient(respond) },
+  );
+}
+
+test.each([
+  [403, "GitHub denied security advisory access"],
+  [404, "GitHub repository or security advisory was not found"],
+] as const)(
+  "reports advisory guidance for HTTP %i",
+  async (status, message) => {
+    await expect(collect(() => Response.json({}, { status }))).rejects.toThrow(
+      message,
+    );
+  },
+);
+
+test("carries only the next cursor onto the authenticated repository route", async () => {
+  const second = {
+    ...defaultAdvisory.advisory,
+    ghsa_id: "GHSA-2222-3333-4444",
+  };
+  const pages = (last: () => Response) =>
+    collect((url) => {
+      expect(url.origin + url.pathname).toBe("https://api.github.com" + path);
+      expect(url.searchParams.get("state")).toBe("published");
+      if (!url.searchParams.has("after"))
+        return Response.json([defaultAdvisory.advisory], {
+          headers: {
+            link: '<https://elsewhere.test/other?after=cursor-2&state=draft>; rel="next"',
+          },
+        });
+      expect(url.searchParams.get("after")).toBe("cursor-2");
+      return last();
+    });
+  const rows = await pages(() => Response.json([second]));
+  expect(rows.map((row) => row.advisory)).toEqual([
+    defaultAdvisory.advisory,
+    second,
+  ]);
+  await expect(pages(() => Response.json({}, { status: 429 }))).rejects.toThrow(
+    "rate limited",
+  );
+});
+
+test("an explicit repository ID can retrieve a private draft", async () => {
+  const draft = { ...defaultAdvisory.advisory, state: "draft" as const };
+  const rows = await collect(
+    (url) => {
+      expect(url.pathname).toBe(path + "/" + id);
+      expect(url.searchParams.has("state")).toBe(false);
+      return Response.json(draft);
+    },
+    { advisoryIds: [id] },
+  );
+  expect(rows[0]!.advisory).toEqual(draft);
+});
+
+test("global crawl and misleading exact-ID state filters fail before GitHub authentication", async () => {
+  const createGitHub = mock(async () => githubClient(() => Response.json([])));
+  await expect(
+    importGitHubAdvisories(
+      { repository, source: "global" },
+      { environment: {}, createGitHub },
+    ),
+  ).rejects.toThrow("explicit GHSA IDs");
+  await expect(
+    importGitHubAdvisories(
+      {
+        repository,
+        advisoryIds: [id],
+        state: "draft",
+      },
+      { environment: {}, createGitHub },
+    ),
+  ).rejects.toThrow("only filters repository lists");
+  expect(createGitHub).not.toHaveBeenCalled();
+});
+
+test("advisory CLI selects each exact public ID once", async () => {
+  const expected = importedAdvisory("global");
+  const { runCli, stdout } = createCliTest(main);
+  const requests: string[] = [];
+  const flags = [
+    "--github-advisory-source",
+    "global",
+    "--github-advisory",
+    id,
+    "--github-advisory",
+    id.toLowerCase(),
+    "--json",
+  ];
+  const sdk = dependencies({
+    importGitHubAdvisories: (options) =>
+      collect((url) => {
+        requests.push(url.pathname);
+        return Response.json(expected.advisory);
+      }, options),
+  });
+  expect(await runCli([...argv, ...flags], sdk)).toBe(0);
+  expect(requests).toEqual(["/advisories/" + id]);
+  expect(JSON.parse(stdout.text())).toEqual([expected]);
+});
+
+test("advisory CLI documents repository list defaults", async () => {
+  const { runCli, stdout } = createCliTest(main);
+  expect(
+    await runCli(
+      ["import", "github-advisories", "--schema", "--json"],
+      dependencies(),
+    ),
+  ).toBe(0);
+  expect(JSON.parse(stdout.text()).options.properties).toMatchObject({
+    githubAdvisorySource: { default: "repository" },
+    githubState: { default: "published" },
+  });
+});
+
+test.each([
+  ["advisory request failed", 2, ["--json", "--full-output"]],
+  ["SIGTERM", 143, ["--format", "jsonl", "--full-output"]],
+  ["SIGINT", 130, []],
+] as const)(
+  "advisory CLI reports %s and releases signal handlers",
+  async (message, code, flags) => {
+    const signals = new FakeSignals();
+    const { stdout, stderr, runCli } = createCliTest(main);
+    const sdk = dependencies({
+      signals,
+      importGitHubAdvisories: async ({ signal }) => {
+        if (message === "SIGTERM" || message === "SIGINT") {
+          signals.emit(message);
+          signal!.throwIfAborted();
+          return [];
+        }
+        throw new Error(message);
+      },
+    });
+    expect(await runCli([...argv, ...flags], sdk)).toBe(code);
+    if (message === "SIGINT")
+      expect(stderr.text()).toContain("GitHub advisory import canceled");
+    else
+      expect(JSON.parse(stdout.text())).toMatchObject({
+        ok: false,
+        error: { code: "GITHUB_IMPORT_FAILED", message },
+      });
+    expect(signals.listeners.get("SIGINT")?.size).toBe(0);
+    expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
+  },
+);

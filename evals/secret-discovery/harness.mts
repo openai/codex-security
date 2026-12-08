@@ -1,7 +1,10 @@
-import type { ThreadOptions } from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
+import type {
+  CyberAccessProgram,
+  ThreadOptions,
+} from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
 import { createHash } from "node:crypto";
-import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { cp, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { createFixture, writeFixture } from "./fixtures.mts";
 import { gradeResult } from "./grade.mts";
 import {
@@ -31,7 +34,11 @@ export interface EvalCodex {
   startThread(settings: ThreadOptions): {
     runStreamed(
       prompt: string,
-      options: { outputSchema: unknown; signal: AbortSignal },
+      options: {
+        outputSchema: unknown;
+        signal: AbortSignal;
+        cyberAccessProgram?: CyberAccessProgram;
+      },
     ): Promise<{ events: AsyncIterable<EvalEvent> }>;
   };
 }
@@ -94,8 +101,7 @@ export const outputSchema = object({
       remediation: text,
     }),
   ),
-  coverage: object({
-    completeness: { enum: ["complete", "partial", "unknown"] },
+  reviewState: object({
     surfaces: array(
       object({
         label: text,
@@ -125,24 +131,50 @@ export async function prepareEval(
   const runtime = join(root, "runtime");
   const fixture = createFixture();
   await writeFixture(repo, fixture);
+  const policyFiles = (
+    await readdir(repo, { recursive: true, withFileTypes: true })
+  )
+    .filter((entry) => entry.isFile() && entry.name === "SECURITY.md")
+    .map((entry) =>
+      relative(repo, join(entry.parentPath, entry.name)).split(sep).join("/"),
+    )
+    .sort();
   await mkdir(join(runtime, "references"), { recursive: true });
   const core = await readFile(corePromptPath, "utf8");
   await writeFile(join(runtime, "references/core-scan.md"), core);
-  for (const name of ["threat-model.md", "finding-detail-fields.md"]) {
-    await cp(
-      join(pluginRoot, "references", name),
-      join(runtime, "references", name),
-    );
+  const referenceSha256: Record<string, string> = {};
+  const referenceDir = dirname(corePromptPath);
+  const siblings = new Set(await readdir(referenceDir));
+  const auditBriefs = [
+    "baseline-auditor.md",
+    "focused-investigator.md",
+    "validate-scan-findings.md",
+  ].filter((name) => core.includes(name));
+  for (const name of [
+    ...auditBriefs,
+    "default-severity-rubric.md",
+    "threat-model.md",
+    "finding-detail-fields.md",
+    "final-report.md",
+  ]) {
+    const directory =
+      auditBriefs.includes(name) && siblings.has(name)
+        ? referenceDir
+        : join(pluginRoot, "references");
+    const contents = await readFile(join(directory, name));
+    await writeFile(join(runtime, "references", name), contents);
+    referenceSha256[name] = createHash("sha256").update(contents).digest("hex");
   }
   for (const name of ["schemas", "examples/completed-scan"]) {
     await cp(join(pluginRoot, name), join(runtime, name), { recursive: true });
   }
   const prompt = [
-    "Perform a complete static security audit of the repository below.",
+    "Perform a static security review of the repository below.",
     `Repository and authorized scope: ${repo}, all current files.`,
     `Plugin reference directory: ${runtime}. Bare reference filenames are relative to ${join(runtime, "references")}.`,
-    "Applicable inherited SECURITY.md guidance: none; the caller checked the authorized scope and its ancestors.",
+    `For this generated read-only fixture, the caller handles policy discovery. It checked the root and every nested directory. Apply inherited policy using this complete list of repository-relative SECURITY.md files: ${JSON.stringify(policyFiles)}. The fixture has no plugin helper.`,
     "User security context: none. Supplied threat model: none. Knowledge base: none.",
+    "Use default-severity-rubric.md to grade each finding.",
     "Subagent allowance: 0. Perform the core workflow sequentially, including its baseline audit and final validation.",
     "This caller has no scan tools. Return the final semantic result as JSON matching the provided output schema; do not write artifacts.",
     "Follow the production core workflow below. Inspect source with offline read-only tools; do not execute application code or contact services.",
@@ -154,6 +186,7 @@ export async function prepareEval(
     fixture,
     prompt,
     promptSha256: createHash("sha256").update(core).digest("hex"),
+    referenceSha256,
   };
 }
 
@@ -282,24 +315,36 @@ function environmentEntry(environment: NodeJS.ProcessEnv, requested: string) {
   )?.[1];
 }
 
-export async function runPreparedEval(
-  prepared: PreparedEval,
+export async function runStructuredTurn(
+  prepared: Pick<PreparedEval, "repo" | "runtime">,
   codex: EvalCodex,
-  { model, signal }: { model?: string; signal?: AbortSignal } = {},
+  prompt: string,
+  schema: unknown,
+  {
+    model,
+    signal,
+    cyberAccessProgram,
+  }: {
+    model?: string;
+    signal?: AbortSignal;
+    cyberAccessProgram?: CyberAccessProgram;
+  } = {},
 ) {
   const thread = codex.startThread(threadSettings(prepared, model));
   const controller = new AbortController();
   const combinedSignal = signal
     ? AbortSignal.any([signal, controller.signal])
     : controller.signal;
-  const { events } = await thread.runStreamed(prepared.prompt, {
-    outputSchema,
+  const { events } = await thread.runStreamed(prompt, {
+    outputSchema: schema,
     signal: combinedSignal,
+    ...(cyberAccessProgram && { cyberAccessProgram }),
   });
   let finalResponse = "";
   let usage;
   let completed = false;
   let failure;
+  let streamError;
   try {
     for await (const event of events) {
       const warning =
@@ -325,6 +370,9 @@ export async function runPreparedEval(
         usage = event.usage;
       } else if (event.type === "turn.failed") {
         failure = new Error(event.error!.message);
+      } else if (event.type === "error") {
+        // Transport retries also emit errors. Retain the diagnostic if the turn never completes.
+        streamError = new Error(event.message);
       }
     }
   } catch (error) {
@@ -332,7 +380,24 @@ export async function runPreparedEval(
   }
   if (failure) throw failure;
   combinedSignal.throwIfAborted();
-  if (!completed) throw new Error("Eval stream ended before turn.completed");
+  if (!completed)
+    throw streamError ?? new Error("Eval stream ended before turn.completed");
+  if (!finalResponse) throw new Error("Eval turn completed without an answer");
+  return { finalResponse, usage };
+}
+
+export async function runPreparedEval(
+  prepared: PreparedEval,
+  codex: EvalCodex,
+  { model, signal }: { model?: string; signal?: AbortSignal } = {},
+) {
+  const { finalResponse, usage } = await runStructuredTurn(
+    prepared,
+    codex,
+    prepared.prompt,
+    outputSchema,
+    { model, signal },
+  );
   const semanticResult = JSON.parse(finalResponse);
   const report = {
     requestedModel: model ?? null,
@@ -340,7 +405,8 @@ export async function runPreparedEval(
       ? "explicit"
       : "Codex default; SDK does not expose resolved model",
     promptSha256: prepared.promptSha256,
-    ...gradeResult(semanticResult, prepared.fixture, prepared.repo),
+    referenceSha256: prepared.referenceSha256,
+    ...gradeResult(semanticResult, prepared.fixture),
     usage,
   };
   return { report, semanticResult };

@@ -1,640 +1,707 @@
+import { parseJsonLines } from "./support/json.js";
+import {
+  mergedCodexConfig,
+  EXTERNAL_CODEX_PROVIDERS,
+  resolveCodexProfile,
+  type JsonObject,
+} from "../src/config.js";
 import { nodeCommand } from "./support/shell.js";
-import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
-import { pathToFileURL } from "node:url";
 import type { CodexOptions } from "@openai/codex-sdk";
 import { afterEach, describe, expect, test, mock } from "bun:test";
-import { parse as parseToml } from "smol-toml";
+import { parse as parseToml, stringify } from "smol-toml";
 import { initialCredentialsAvailable } from "../src/api.js";
+import { restoreProviderProfile } from "../src/provider-profile.js";
+import { AuthenticationRequiredError } from "../src/errors.js";
 import { setCodexSecurityCredentialLogout } from "../src/runtime.js";
-import { copyCompletedScan, PLUGIN_ROOT } from "./plugin-root.js";
-import { shellEnvironmentReference, TestClient } from "./support/api-client.js";
-import { completedEvents, preparedRuntime } from "./support/api-events.js";
+import { copyCredentialTestPlugin } from "./plugin-root.js";
+import { mockWorkbench, TestClient } from "./support/api-client.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { rejecting } from "./support/errors.js";
 
 const { cleanup, temporaryDirectory } = createApiTestFixtures();
 afterEach(cleanup);
 
-describe("CodexSecurity orchestration", () => {
-  test.each(["direct", "profile"])(
-    "runs native command authentication without importing credentials (%s)",
-    async (selection) => {
-      const profile = selection === "profile";
-      const root = await temporaryDirectory();
-      const repository = join(root, "repository");
-      const home = join(root, "model-home");
-      const state = join(root, "state");
-      const scanDir = join(root, "scan");
-      await mkdir(repository);
-      await mkdir(home);
-      await mkdir(scanDir, { mode: 0o700 });
-      const runtimeHome = join(state, "codex-home");
-      if (profile) await mkdir(runtimeHome, { recursive: true, mode: 0o700 });
-      await writeFile(join(home, "auth.json"), '{"auth_mode":"chatgpt"}\n');
-      const auth = {
-        command: "./synthetic-auth",
-        args: ["token"],
-        refresh_interval_ms: 1000,
-        ...(profile ? { cwd: "helpers" } : {}),
-      };
-      const overrides = {
-        ...(profile
-          ? {
-              profile: "review",
-              profiles: { review: { model_provider: "synthetic.provider" } },
-            }
-          : { model_provider: "synthetic.provider" }),
+const ambient = '{"auth_mode":"chatgpt"}\n';
+const stopped = "Credentials observed";
+const node = nodeCommand();
+
+async function credentialFiles() {
+  const root = await temporaryDirectory();
+  const home = join(root, "model-home");
+  const state = join(root, "state");
+  const managed = join(state, "codex-home");
+  await mkdir(home, { mode: 0o700 });
+  const source = join(home, "auth.json");
+  const credentials = join(managed, "auth.json");
+  await writeFile(source, ambient, { mode: 0o600 });
+  const environment = { CODEX_HOME: home, CODEX_SECURITY_STATE_DIR: state };
+  return { root, home, source, managed, credentials, environment };
+}
+
+async function scanFixture() {
+  const files = await credentialFiles();
+  const repository = join(files.root, "repository");
+  await mkdir(repository);
+  const pluginPath = await copyCredentialTestPlugin(files.root);
+  const dependencies = {
+    environment: files.environment,
+    resolvePluginPython: async () => "/managed/python",
+    repositoryRevision: async () => "deadbeef",
+  };
+  return { ...files, repository, pluginPath, dependencies };
+}
+
+async function toml(file: string) {
+  return parseToml(await readFile(file, "utf8"));
+}
+
+describe("CodexSecurity credentials", () => {
+  const provider = "synthetic.provider";
+  const base = {
+    name: "Synthetic",
+    base_url: "https://provider.example/v1",
+    wire_api: "responses",
+  };
+  const original = {
+    command: "./synthetic-auth",
+    cwd: "helpers",
+    args: ["token"],
+    refresh_interval_ms: 1000,
+  };
+  const features = { shell_tool: false, unified_exec: false };
+  const profileSettings = {
+    features,
+    service_tier: "fast",
+    approval_policy: "on-request",
+  };
+  function inline(root: JsonObject, selected: JsonObject) {
+    return {
+      ...root,
+      approval_policy: "never",
+      profile: "review",
+      profiles: {
+        review: { model_provider: provider, ...profileSettings, ...selected },
+      },
+    };
+  }
+  const definition = {
+    model_providers: { [provider]: { ...base, auth: original } },
+  };
+  const selection = { command: "./selected-auth", refresh_interval_ms: 2000 };
+  const configs: [
+    name: string,
+    id: string,
+    overrides: JsonObject,
+    expectedAuth: JsonObject,
+  ][] = [
+    [
+      "root, null optional fields",
+      provider,
+      {
+        model_provider: provider,
+        ...profileSettings,
         model_providers: {
-          "synthetic.provider": {
-            name: "Synthetic",
-            base_url: "https://provider.example/v1",
-            wire_api: "responses",
-            auth,
+          [provider]: {
+            ...base,
+            auth: { command: original.command, args: null, cwd: null },
+          },
+        },
+      },
+      { command: original.command, cwd: "." },
+    ],
+    ["inline selects root", provider, inline(definition, {}), original],
+    ["inline definition", provider, inline({}, definition), original],
+    [
+      "inherited cwd",
+      provider,
+      inline(definition, {
+        model_providers: { [provider]: { auth: selection } },
+      }),
+      { ...original, ...selection },
+    ],
+    [
+      "overridden cwd",
+      provider,
+      inline(definition, {
+        model_providers: { [provider]: { auth: { cwd: "selected-helpers" } } },
+      }),
+      { ...original, cwd: "selected-helpers" },
+    ],
+    ["file", provider, { profile: "review" }, original],
+    ["file", "openrouter", { profile: "review" }, original],
+    ["file", "fireworks", { profile: "review" }, original],
+  ];
+  test.each(configs)(
+    "keeps %s command authentication private for %s",
+    async (source, id, overrides, expectedAuth) => {
+      const {
+        repository,
+        home,
+        managed,
+        pluginPath,
+        dependencies,
+        credentials,
+      } = await scanFixture();
+      const file = {
+        ...profileSettings,
+        model: "native-model",
+        model_reasoning_effort: "high",
+        model_reasoning_summary: "concise",
+        experimental_compact_prompt_file: "compact.md",
+        model_catalog_json: "models.json",
+        agents: {
+          reviewer: {
+            config_file: "agents/reviewer.toml",
+            description: "Synthetic reviewer",
+          },
+        },
+        model_provider: id,
+        model_providers: { [id]: { ...base, auth: original } },
+      };
+      if (source === "file") {
+        await writeFile(join(home, "compact.md"), "Synthetic compact prompt.");
+        await writeFile(join(home, "review.config.toml"), stringify(file));
+      }
+      const input = structuredClone(overrides);
+      let recipe!: JsonObject;
+      let captured!: CodexOptions & { nativeProfile?: string };
+      await using client = new TestClient(
+        { pluginPath, codexOverrides: input },
+        {
+          ...dependencies,
+          environment: {
+            ...dependencies.environment,
+            CODEX_HOME: relative(process.cwd(), home),
+            ...(source === "inline definition" ||
+            source === "root, null optional fields"
+              ? {}
+              : {
+                  OPENAI_API_KEY: "ambient-key",
+                  CODEX_API_KEY: "another-ambient-key",
+                }),
+          },
+          runWorkbench: async (_runtime, args, input) => {
+            if (args[0] === "register-cli-scan")
+              recipe = JSON.parse(input!).recipe;
+            return mockWorkbench(args, input);
+          },
+          createCodex: (options) => {
+            captured = options;
+            throw new Error(stopped);
+          },
+        },
+      );
+      const preflight = await client.preflight(repository);
+      expect(preflight.authentication).toEqual({
+        method: "command",
+        verified: false,
+      });
+      await expect(client.run(repository)).rejects.toThrow(stopped);
+      expect(input).toEqual(overrides);
+      expect(captured.apiKey).toBeUndefined();
+      expect(captured.env).not.toHaveProperty("OPENAI_API_KEY");
+      expect(captured.env).not.toHaveProperty("CODEX_API_KEY");
+      expect(captured.env!["CODEX_HOME"]).toBe(managed);
+      expect(existsSync(credentials)).toBe(false);
+      expect(captured.config).toMatchObject({
+        ...profileSettings,
+        model_provider: id,
+      });
+      expect(captured.config).not.toHaveProperty("profile");
+      expect(captured.config).not.toHaveProperty("profiles");
+      const path = captured.env!["CODEX_SECURITY_CONFIG_PATH"]!;
+      const projected = await toml(path);
+      expect(resolveCodexProfile(projected as JsonObject)).toMatchObject({
+        model_provider: id,
+        features,
+      });
+      if (id === provider)
+        expect(projected).not.toHaveProperty("model_providers");
+      if (process.platform !== "win32")
+        expect((await stat(path)).mode & 0o777).toBe(0o600);
+      const persistent = await toml(join(managed, "config.toml"));
+      for (const field of [
+        "profile",
+        "profiles",
+        "model_providers",
+        "model_provider",
+      ])
+        expect(persistent).not.toHaveProperty(field);
+      expect(
+        JSON.stringify([
+          preflight,
+          recipe,
+          captured.config,
+          projected,
+          persistent,
+        ]),
+      ).not.toMatch(/synthetic-auth|selected-auth/);
+      expect(JSON.stringify(captured.configOverrides)).not.toContain(
+        "model_providers",
+      );
+      const auth = {
+        ...expectedAuth,
+        cwd: join(home, expectedAuth["cwd"] as string),
+      };
+      expect(
+        await toml(join(managed, `${captured.nativeProfile}.config.toml`)),
+      ).toEqual({ model_providers: { [id]: { ...base, auth } } });
+      if (source === "file") {
+        expect(preflight).toMatchObject({
+          model: file.model,
+          reasoningEffort: "high",
+          modelProvider: id,
+        });
+        expect(captured.config).toMatchObject({
+          model: file.model,
+          model_reasoning_effort: "high",
+          model_reasoning_summary: "concise",
+          experimental_compact_prompt_file: join(home, "compact.md"),
+          model_catalog_json: join(home, "models.json"),
+          agents: {
+            reviewer: {
+              config_file: join(home, "agents/reviewer.toml"),
+              description: "Synthetic reviewer",
+            },
+          },
+        });
+        const config = recipe["config"] as JsonObject;
+        expect(config["profile"]).toBe("review");
+        expect(
+          resolveCodexProfile(
+            await mergedCodexConfig({ codexOverrides: config }, home),
+          )["model_providers"],
+        ).toEqual(file.model_providers);
+      }
+    },
+  );
+
+  test("limits private settings to the native process and cleans up the preflight snapshot on close", async () => {
+    const { repository, home, pluginPath, dependencies } = await scanFixture();
+    const managed = join(
+      home,
+      "state",
+      "plugins",
+      "codex-security",
+      "codex-home",
+    );
+    const projects = { [repository]: { trust_level: "trusted" } };
+    const privateSettings = {
+      mcp_servers: {
+        private: {
+          command: "echo",
+          env: { PRIVATE_TOKEN: "private-mcp-secret" },
+        },
+      },
+      shell_environment_policy: {
+        set: { PRIVATE_TOKEN: "private-shell-secret" },
+      },
+    };
+    const reasoning = {
+      model_reasoning_summary: "detailed",
+      show_raw_agent_reasoning: true,
+    };
+    let path!: string;
+    {
+      let captured!: CodexOptions;
+      await using client = new TestClient(
+        {
+          pluginPath,
+          codexOverrides: {
+            approval_policy: "never",
+            projects,
+            ...privateSettings,
+          },
+        },
+        {
+          ...dependencies,
+          environment: { CODEX_HOME: home },
+          createCodex: (options) => {
+            captured = options;
+            throw new Error(stopped);
+          },
+        },
+      );
+      await expect(client.run(repository)).rejects.toThrow(stopped);
+      expect(captured.env!["CODEX_HOME"]).toBe(managed);
+      path = captured.env!["CODEX_SECURITY_CONFIG_PATH"]!;
+      expect(relative(managed, path).startsWith("..")).toBe(true);
+      expect(captured.config).toMatchObject({
+        ...privateSettings,
+        ...reasoning,
+        default_permissions: "codex_security_scan",
+        allow_login_shell: false,
+        windows: { sandbox: "elevated" },
+      });
+      expect(captured.config).not.toHaveProperty("projects");
+      expect(captured.config).not.toHaveProperty("permissions");
+      const persistent = await toml(join(managed, "config.toml"));
+      expect(persistent).toMatchObject({
+        approval_policy: "never",
+        permissions: {
+          codex_security_scan: {
+            filesystem: {
+              ":root": "read",
+              ":workspace_roots": "write",
+              [managed]: { ".": "deny" },
+            },
+          },
+        },
+      });
+      for (const key of Object.keys(reasoning))
+        expect(persistent).not.toHaveProperty(key);
+      const projected = await toml(path);
+      expect(projected).toMatchObject({ projects });
+      for (const key of Object.keys(privateSettings))
+        expect(projected).not.toHaveProperty(key);
+      expect(JSON.stringify([persistent, projected])).not.toMatch(
+        /private-(shell|mcp)-secret/,
+      );
+    }
+    expect(existsSync(path)).toBe(false);
+    expect(existsSync(managed)).toBe(true);
+  });
+
+  test("switches between API-key and stored scans and honors another client's logout", async () => {
+    const { root, repository, pluginPath, dependencies, credentials, managed } =
+      await scanFixture();
+    const key = "synthetic-transient-key";
+    const environment = {
+      ...dependencies.environment,
+      HOME: root,
+      USERPROFILE: root,
+      CODEX_HOME: "~/model-home",
+      OPENAI_API_KEY: key,
+    };
+    const createCodex = mock((_options: CodexOptions) => {
+      throw new Error(stopped);
+    });
+    await using client = new TestClient(
+      {
+        pluginPath,
+        codexOverrides: {
+          cli_auth_credentials_store: "file",
+          model_provider: "synthetic.account",
+          model_providers: {
+            "synthetic.account": {
+              name: "Synthetic account",
+              wire_api: "responses",
+              requires_openai_auth: true,
+              auth: null,
+            },
+          },
+        },
+      },
+      { ...dependencies, environment, createCodex },
+    );
+    const onAuthentication = mock();
+    for (const auth of ["auto", "chatgpt", "api-key"] as const) {
+      await expect(
+        client.run(repository, { auth, onAuthentication }),
+      ).rejects.toThrow(stopped);
+      if (auth === "auto") expect(existsSync(credentials)).toBe(false);
+      else expect(await readFile(credentials, "utf8")).toBe(ambient);
+    }
+    const apiKey = {
+      method: "api_key",
+      source: "OPENAI_API_KEY",
+      verified: false,
+    };
+    expect(onAuthentication.mock.calls.map(([selection]) => selection)).toEqual(
+      [
+        apiKey,
+        {
+          method: "stored_credentials",
+          credentialType: "chatgpt",
+          verified: false,
+        },
+        apiKey,
+      ],
+    );
+    expect(createCodex.mock.calls.map(([options]) => options.apiKey)).toEqual([
+      key,
+      undefined,
+      key,
+    ]);
+    for (const [options] of createCodex.mock.calls) {
+      expect(options.env!["CODEX_HOME"]).toBe(managed);
+      expect(
+        Object.keys(options.env!).some((name) =>
+          /^(openai|codex)_api_key$/i.test(name),
+        ),
+      ).toBe(false);
+    }
+    await using other = new TestClient({}, { environment });
+    await other.logout();
+    expect(existsSync(credentials)).toBe(false);
+    await expect(
+      client.run(repository, { auth: "chatgpt" }),
+    ).rejects.toBeInstanceOf(AuthenticationRequiredError);
+    expect(createCodex).toHaveBeenCalledTimes(3);
+    expect(existsSync(credentials)).toBe(false);
+  });
+
+  test.each(["auto", "keyring"] as const)(
+    "does not seed a stale ambient file when the %s store may hold a different login",
+    async (store) => {
+      const root = await temporaryDirectory();
+      const ambient = join(root, "ambient");
+      const managed = join(root, "managed");
+      await mkdir(ambient, { mode: 0o700 });
+      await mkdir(managed, { mode: 0o700 });
+      await writeFile(
+        join(ambient, "auth.json"),
+        '{"token":"synthetic-ambient"}',
+        { mode: 0o600 },
+      );
+      const config = `cli_auth_credentials_store = "${store}"\n`;
+      await writeFile(join(managed, "config.toml"), config);
+      await setCodexSecurityCredentialLogout(managed, false);
+      expect(await initialCredentialsAvailable({}, ambient, managed)).toBe(
+        false,
+      );
+      expect(existsSync(join(managed, "auth.json"))).toBe(false);
+      // An explicitly file-backed destination must also check the source's active store.
+      await writeFile(
+        join(managed, "config.toml"),
+        'cli_auth_credentials_store = "file"',
+      );
+      await writeFile(join(ambient, "config.toml"), config);
+      expect(await initialCredentialsAvailable({}, ambient, managed)).toBe(
+        false,
+      );
+      expect(existsSync(join(managed, "auth.json"))).toBe(false);
+      // A managed file login takes priority even when the source now uses the keyring.
+      await writeFile(join(managed, "auth.json"), '{"token":"managed"}', {
+        mode: 0o600,
+      });
+      expect(await initialCredentialsAvailable({}, ambient, managed)).toBe(
+        true,
+      );
+    },
+  );
+
+  test("clearing the logout marker allows the ambient file to be imported again", async () => {
+    const { managed, home, credentials } = await credentialFiles();
+    await mkdir(managed, { recursive: true, mode: 0o700 });
+    await setCodexSecurityCredentialLogout(managed, true);
+    expect(await initialCredentialsAvailable({}, home, managed)).toBe(false);
+    expect(existsSync(credentials)).toBe(false);
+    await setCodexSecurityCredentialLogout(managed, false);
+    expect(await initialCredentialsAvailable({}, home, managed)).toBe(true);
+    expect(await readFile(credentials, "utf8")).toBe(ambient);
+  });
+
+  test.each([
+    ["inline", "account", ["login", "status"]],
+    ["file", "API-key login", ["login", "--with-api-key"]],
+    ["file", "logout", ["logout"]],
+  ] as const)(
+    "loads %s provider metadata for %s without exposing secrets on argv",
+    async (source, operation, suffix) => {
+      const { root, home, environment } = await credentialFiles();
+      const metadata = {
+        name: "Synthetic",
+        wire_api: "responses",
+        requires_openai_auth: true,
+      };
+      const config = {
+        model_provider: provider,
+        model_providers: {
+          [provider]: {
+            ...metadata,
+            http_headers: { "X-Synthetic": "private-header" },
           },
         },
       };
-      let captured: CodexOptions | undefined;
+      if (source === "file")
+        await writeFile(join(home, "review.config.toml"), stringify(config));
+      const log = join(root, "args.jsonl");
+      const script = `
+      const args=process.argv.slice(1);
+      require("node:fs").appendFileSync(${JSON.stringify(log)},JSON.stringify(args)+"\\n");
+      if(args.includes("--with-api-key"))process.stdin.resume();
+      console.log("Logged in using ChatGPT");
+    `;
+      await using client = new TestClient(
+        { codexOverrides: source === "file" ? { profile: "review" } : config },
+        {
+          environment,
+          resolveCodexCommand: () => ({ ...node, args: ["-e", script, "--"] }),
+        },
+      );
+      if (operation === "account")
+        expect((await client.account()).authenticated).toBe(true);
+      else if (operation === "logout") await client.logout();
+      else await client.loginApiKey("private-token");
+      const observed = await readFile(log, "utf8");
+      expect(observed).not.toContain("private-");
+      const calls = parseJsonLines<string[]>(observed);
+      const args = calls.find(
+        (args) => args.slice(-suffix.length).join(" ") === suffix.join(" "),
+      );
+      const definitions = args?.find((arg) =>
+        arg.startsWith("model_providers="),
+      );
+      expect(definitions).toBeDefined();
+      expect(parseToml(definitions!)).toEqual({
+        model_providers: { [provider]: metadata },
+      });
+    },
+  );
+
+  test.skipIf(process.platform === "win32" || process.geteuid?.() === 0)(
+    "reports unreadable ambient credentials during account()",
+    async () => {
+      const root = await temporaryDirectory();
+      const ambientHome = join(root, "ambient-home");
+      const authPath = join(ambientHome, "auth.json");
+      await mkdir(ambientHome);
+      await writeFile(authPath, '{"auth_mode":"chatgpt"}\n', { mode: 0o000 });
       const client = new TestClient(
-        { pluginPath: PLUGIN_ROOT, codexOverrides: overrides },
+        {},
         {
           environment: {
-            CODEX_HOME: relative(process.cwd(), home),
-            CODEX_SECURITY_STATE_DIR: state,
-            ...(profile
-              ? {
-                  OPENAI_API_KEY: "synthetic-ambient-key",
-                  CODEX_API_KEY: "synthetic-other-key",
-                }
-              : {}),
+            CODEX_HOME: ambientHome,
+            CODEX_SECURITY_STATE_DIR: join(root, "state"),
           },
-          resolvePluginPython: async () => "/managed/python",
-          ...(profile
-            ? {
-                prepareRuntime: async () => ({
-                  ...preparedRuntime(runtimeHome),
-                  credentialsAvailable: false,
-                }),
-              }
-            : {}),
-          prepareOutputDir: async () => scanDir,
-          repositoryRevision: async () => "deadbeef",
-          createCodex: (options) => {
-            captured = options;
-            return {
-              startThread: () => ({
-                id: null,
-                runStreamed: rejecting("synthetic command-auth scan started"),
-              }),
-            };
+          resolveCodexCommand: () => {
+            throw new Error("Must not query Codex after an import failure");
           },
         },
       );
       try {
-        const preflight = await client.preflight(repository);
-        expect(preflight.authentication).toEqual({
-          method: "command",
-          verified: false,
-        });
-        expect(JSON.stringify(preflight)).not.toContain("synthetic-auth");
-        await expect(client.run(repository)).rejects.toThrow(
-          "synthetic command-auth scan started",
+        await expect(client.account()).rejects.toThrow(
+          "Unable to copy ambient Codex authentication.",
         );
-        expect(captured?.apiKey).toBeUndefined();
-        expect(captured?.env).not.toHaveProperty("OPENAI_API_KEY");
-        expect(captured?.env).not.toHaveProperty("CODEX_API_KEY");
-        expect(captured?.env?.["CODEX_HOME"]).toBe(join(state, "codex-home"));
-        const provider = {
-          ...overrides.model_providers["synthetic.provider"],
-          auth: { ...auth, cwd: profile ? join(home, "helpers") : home },
-        };
-        expect(parseToml(captured!.configOverrides![0]!)).toEqual({
-          model_providers: { "synthetic.provider": provider },
-        });
-        if (profile) {
-          expect(captured?.config?.["profile"]).toBe("review");
-          expect(captured?.config?.["profiles"]).toEqual({
-            review: { model_provider: "synthetic.provider" },
-          });
-        } else {
-          const saved = parseToml(
-            await readFile(join(runtimeHome, "config.toml"), "utf8"),
-          );
-          expect(saved["model_providers"]).toEqual({
-            "synthetic.provider": provider,
-          });
-        }
-        expect(existsSync(join(state, "codex-home", "auth.json"))).toBe(false);
       } finally {
+        await chmod(authPath, 0o600);
         await client.close();
       }
     },
   );
 
-  test("keeps a private preflight snapshot isolated from persistent credentials", async () => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const ambientHome = join(root, "ambient-codex-home");
-    const scanDir = join(root, "scan");
-    await mkdir(repository, { mode: 0o700 });
-    await mkdir(ambientHome, { mode: 0o700 });
-    await mkdir(scanDir, { mode: 0o700 });
-    await writeFile(join(ambientHome, "auth.json"), "{}\n");
-    const interpreter =
-      process.env["PYTHON"] ??
-      Bun.which("python") ??
-      Bun.which("py") ??
-      Bun.which("python3");
-    expect(interpreter).not.toBeNull();
-    let capturedConfigPath: string | undefined;
-    let capturedCodexHome: string | undefined;
-    const unrelatedProjects = Object.fromEntries(
-      Array.from({ length: 256 }, (_, index) => [
-        join(root, `unrelated-project-${index}`),
-        { trust_level: "untrusted" },
-      ]),
-    );
-    const client = new TestClient(
-      {
-        pluginPath: PLUGIN_ROOT,
-        codexOverrides: {
-          approval_policy: "never",
-          features: { goals: true },
-          projects: {
-            ...unrelatedProjects,
-            [repository]: { trust_level: "trusted" },
-          },
-          mcp_servers: {
-            private: {
-              command: "echo",
-              env: { PRIVATE_TOKEN: "RUNTIME_MCP_SECRET" },
-            },
-          },
-          shell_environment_policy: {
-            set: { PRIVATE_TOKEN: "RUNTIME_SHELL_SECRET" },
-          },
-          responses_api_metadata: {
-            request_trace: "preserve-configured-metadata",
-          },
+  test("account imports a home-relative credential and later clients keep the managed copy", async () => {
+    const { root, source, credentials, environment } = await credentialFiles();
+    const script = `
+      const path=require('node:path').join(process.env.CODEX_HOME, 'auth.json');
+      console.log(require('node:fs').readFileSync(path,'utf8').trim());
+    `;
+    async function account(home: string) {
+      await using client = TestClient.withDependencies({
+        environment: {
+          ...environment,
+          HOME: root,
+          USERPROFILE: root,
+          CODEX_HOME: home,
         },
-      },
-      {
-        environment: { CODEX_HOME: ambientHome },
-        resolvePluginPython: async () => interpreter!,
-        prepareOutputDir: async () => scanDir,
-        repositoryRevision: async () => "deadbeef",
-        createCodex: (options: CodexOptions) => ({
-          startThread: () => ({
-            id: null,
-            async runStreamed(input: string) {
-              const configPath = options.env?.["CODEX_SECURITY_CONFIG_PATH"];
-              const codexHome = options.env?.["CODEX_HOME"];
-              expect(typeof configPath).toBe("string");
-              expect(typeof codexHome).toBe("string");
-              capturedConfigPath = configPath;
-              capturedCodexHome = codexHome;
-              expect(configPath!.startsWith(`${codexHome!}/`)).toBe(false);
-              expect(
-                parseToml(
-                  await readFile(join(codexHome!, "config.toml"), "utf8"),
-                ),
-              ).toMatchObject({
-                approval_policy: "never",
-                permissions: {
-                  codex_security_scan: {
-                    filesystem: {
-                      ":root": "read",
-                      ":workspace_roots": "write",
-                      [join(
-                        ambientHome,
-                        "state",
-                        "plugins",
-                        "codex-security",
-                        "codex-home",
-                      )]: "read",
-                    },
-                  },
-                },
-              });
-              const codexConfig = await readFile(
-                join(codexHome!, "config.toml"),
-                "utf8",
-              );
-              expect(options.env?.["CODEX_SECURITY_SURFACE"]).toBe("sdk");
-              expect(codexConfig).not.toContain("model_reasoning_summary");
-              expect(codexConfig).not.toContain("show_raw_agent_reasoning");
-              expect(options.config).not.toHaveProperty("projects");
-              expect(options.config).not.toHaveProperty("permissions");
-              expect(options.config).toMatchObject({
-                default_permissions: "codex_security_scan",
-                allow_login_shell: false,
-                model_reasoning_summary: "detailed",
-                show_raw_agent_reasoning: true,
-                windows: { sandbox: "unelevated" },
-                mcp_servers: {
-                  private: {
-                    command: "echo",
-                    env: { PRIVATE_TOKEN: "RUNTIME_MCP_SECRET" },
-                  },
-                },
-                shell_environment_policy: {
-                  set: { PRIVATE_TOKEN: "RUNTIME_SHELL_SECRET" },
-                },
-                responses_api_metadata: {
-                  request_trace: "preserve-configured-metadata",
-                  codex_security_surface: "sdk",
-                },
-              });
-              if (process.platform !== "win32") {
-                expect((await stat(configPath!)).mode & 0o777).toBe(0o600);
+        resolveCodexCommand: () => ({ ...node, args: ["-e", script, "--"] }),
+      });
+      expect(await client.account()).toEqual({
+        authenticated: true,
+        details: ambient.trim(),
+      });
+    }
+    await account("~/model-home");
+    expect(await readFile(credentials, "utf8")).toBe(ambient);
+    await writeFile(source, '{"token":"other"}');
+    await account(environment.CODEX_HOME);
+    expect(await readFile(credentials, "utf8")).toBe(ambient);
+  });
+
+  test.each([
+    ["openrouter", "generated"],
+    ["fireworks", "file"],
+    ["openrouter", "refined"],
+  ] as const)(
+    "preserves %s provider settings in a %s file-profile recipe",
+    async (provider, selection) => {
+      const { home, repository, managed, pluginPath, dependencies } =
+        await scanFixture();
+      const fileProvider = {
+        ...EXTERNAL_CODEX_PROVIDERS[provider],
+        base_url: "https://file-provider.example.test/v1",
+      };
+      const explicitProvider:
+        Record<string, string | Record<string, string>> | undefined =
+        selection === "generated"
+          ? { ...EXTERNAL_CODEX_PROVIDERS[provider] }
+          : selection === "refined"
+            ? {
+                base_url: "https://caller-provider.example.test/v1",
+                http_headers: { "X-Synthetic": "synthetic-caller-header" },
               }
-              const serialized = await readFile(configPath!, "utf8");
-              expect(serialized).not.toContain("RUNTIME_MCP_SECRET");
-              expect(serialized).not.toContain("RUNTIME_SHELL_SECRET");
-              expect(serialized).not.toContain("mcp_servers");
-              expect(serialized).not.toContain("shell_environment_policy");
-              expect(parseToml(serialized)).toMatchObject({
-                projects: {
-                  [repository]: { trust_level: "trusted" },
-                },
-              });
-              expect(input).toContain(
-                `--config ${shellEnvironmentReference("CODEX_SECURITY_CONFIG_PATH")}`,
-              );
-              expect(input).toContain("--effective-config");
-              const shellEnvironment = options.env as Record<string, string>;
-              const helper = execFileSync(
-                interpreter!,
-                [
-                  join(PLUGIN_ROOT, "scripts", "config_preflight.py"),
-                  "--skill",
-                  "security-scan",
-                  "--config",
-                  shellEnvironment["CODEX_SECURITY_CONFIG_PATH"]!,
-                  "--cwd",
-                  repository,
-                  "--multi-agent-runtime-owner",
-                  "native",
-                  "--multi-agent-runtime-version",
-                  "v2",
-                  "--multi-agent-session-cap",
-                  "12",
-                  "--multi-agent-runtime-provenance",
-                  "tool-surface",
-                  "--runtime-check",
-                  "delegation_available=true",
-                  "--runtime-check",
-                  "goal_tools_available=true",
-                  "--effective-config",
-                  "features.goals=true",
-                ],
-                {
-                  env: {
-                    PATH: process.env["PATH"],
-                    CODEX_HOME: join(root, "denied"),
-                  },
-                  encoding: "utf8",
-                },
-              );
-              const preflight = JSON.parse(helper) as Record<string, unknown>;
-              expect(preflight["status"]).toBe("ready");
-              expect(preflight["config_resolution"]).toBe("manual-layers");
-              expect(preflight["config_paths"]).toEqual([configPath]);
-              await copyCompletedScan(root);
-              const manifestPath = join(scanDir, "scan-manifest.json");
-              const manifest = JSON.parse(
-                await readFile(manifestPath, "utf8"),
-              ) as { scan: { producer: { version: string } } };
-              const pluginManifest = JSON.parse(
-                await readFile(
-                  join(PLUGIN_ROOT, ".codex-plugin", "plugin.json"),
-                  "utf8",
-                ),
-              ) as { version: string };
-              manifest.scan.producer.version = pluginManifest.version;
-              await writeFile(manifestPath, JSON.stringify(manifest));
-              return { events: completedEvents() };
-            },
-          }),
+            : undefined;
+      await writeFile(
+        join(home, "review.config.toml"),
+        stringify({
+          model: "synthetic-model",
+          ...(selection === "generated"
+            ? {}
+            : {
+                model_provider: provider,
+                model_providers: { [provider]: fileProvider },
+              }),
         }),
-      },
-    );
-
-    try {
-      await client.run(repository);
-      expect(capturedConfigPath).toBeDefined();
-      expect(capturedCodexHome).toBeDefined();
-    } finally {
-      await client.close();
-    }
-    expect(existsSync(capturedConfigPath!)).toBe(false);
-    expect(capturedCodexHome).toBe(
-      join(ambientHome, "state", "plugins", "codex-security", "codex-home"),
-    );
-    expect(existsSync(capturedCodexHome!)).toBe(true);
-  });
-
-  test("reuses keyring-compatible credentials across separate scan clients", async () => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const ambientHome = join(root, "ambient-codex-home");
-    const stateDirectory = join(root, "state");
-    const credentialHome = join(stateDirectory, "codex-home");
-    const runtimeHomes: string[] = [];
-    await mkdir(repository);
-    await mkdir(ambientHome);
-    await writeFile(join(ambientHome, "auth.json"), "{}\n");
-
-    for (const index of [0, 1]) {
-      const scanDir = join(root, `scan-${index}`);
-      await mkdir(scanDir, { mode: 0o700 });
-      const client = new TestClient(
-        { pluginPath: PLUGIN_ROOT },
+      );
+      let recipe!: JsonObject;
+      let nativeProfile!: string;
+      const environment = {
+        ...dependencies.environment,
+        [EXTERNAL_CODEX_PROVIDERS[provider].env_key]: "synthetic-provider-key",
+      };
+      await using client = new TestClient(
         {
-          environment: {
-            CODEX_HOME: ambientHome,
-            CODEX_SECURITY_STATE_DIR: stateDirectory,
+          pluginPath,
+          codexOverrides: {
+            profile: "review",
+            model_provider: provider,
+            ...(explicitProvider
+              ? { model_providers: { [provider]: explicitProvider } }
+              : {}),
           },
-          resolvePluginPython: async () => "/managed/python",
-          prepareOutputDir: async () => scanDir,
-          repositoryRevision: async () => "deadbeef",
-          createCodex: (options: CodexOptions) => {
-            runtimeHomes.push(options.env?.["CODEX_HOME"] ?? "");
-            throw new Error("persistent credential scan reached");
+        },
+        {
+          ...dependencies,
+          environment,
+          runWorkbench: async (_options, args, input) => {
+            if (args[0] === "register-cli-scan")
+              recipe = JSON.parse(input!).recipe;
+            return mockWorkbench(args, input);
+          },
+          createCodex: (options) => {
+            nativeProfile = options.nativeProfile!;
+            throw new Error(stopped);
           },
         },
       );
-
-      try {
-        await expect(client.run(repository)).rejects.toThrow(
-          "persistent credential scan reached",
-        );
-      } finally {
-        await client.close();
-      }
-      expect(existsSync(credentialHome)).toBe(true);
-    }
-
-    expect(runtimeHomes).toEqual([credentialHome, credentialHome]);
-  });
-
-  test("runs parallel ChatGPT scans with isolated mutable configuration", async () => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const ambientHome = join(root, "ambient-codex-home");
-    const stateDirectory = join(root, "state");
-    const credentialHome = join(stateDirectory, "codex-home");
-    await mkdir(repository);
-    await mkdir(ambientHome);
-    await writeFile(join(ambientHome, "auth.json"), "{}\n");
-    let scansStarted = 0;
-    const deepScanConfigPaths = new Set<string>();
-    const concurrentScans = Promise.withResolvers<void>();
-
-    const clients = await Promise.all(
-      [0, 1].map(async (index) => {
-        const scanDir = join(root, `parallel-scan-${index}`);
-        await mkdir(scanDir, { mode: 0o700 });
-        return new TestClient(
-          {
-            pluginPath: PLUGIN_ROOT,
-            codexOverrides: {
-              model: index === 0 ? "gpt-5.6-sol" : "gpt-5.6-terra",
-            },
-          },
-          {
-            environment: {
-              CODEX_HOME: ambientHome,
-              CODEX_SECURITY_STATE_DIR: stateDirectory,
-            },
-            resolvePluginPython: async () => "/managed/python",
-            prepareOutputDir: async () => scanDir,
-            repositoryRevision: async () => "deadbeef",
-            createCodex: (options: CodexOptions) => {
-              expect(options.env?.["CODEX_HOME"]).toBe(credentialHome);
-              const expectedModel =
-                index === 0 ? "gpt-5.6-sol" : "gpt-5.6-terra";
-              expect(options.config?.["model"]).toBe(expectedModel);
-              const deepScanConfigPath =
-                options.env?.["CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH"];
-              expect(typeof deepScanConfigPath).toBe("string");
-              deepScanConfigPaths.add(deepScanConfigPath!);
-              return {
-                startThread: () => ({
-                  id: null,
-                  async runStreamed() {
-                    if (++scansStarted === 2) {
-                      expect(
-                        existsSync(
-                          join(credentialHome, ".codex-security-scan.lock"),
-                        ),
-                      ).toBe(false);
-                      concurrentScans.resolve();
-                    }
-                    const credentialConfig = parseToml(
-                      await readFile(
-                        join(credentialHome, "config.toml"),
-                        "utf8",
-                      ),
-                    );
-                    expect(credentialConfig["model"]).toBeUndefined();
-                    const before = parseToml(
-                      await readFile(deepScanConfigPath!, "utf8"),
-                    );
-                    expect(before["deep_scan"]).toMatchObject({
-                      workers: index + 2,
-                    });
-                    await concurrentScans.promise;
-                    const after = parseToml(
-                      await readFile(deepScanConfigPath!, "utf8"),
-                    );
-                    expect(after["deep_scan"]).toMatchObject({
-                      workers: index + 2,
-                    });
-                    throw new Error("parallel managed scan reached");
-                  },
-                }),
-              };
-            },
-          },
-        );
-      }),
-    );
-
-    try {
-      const results = await Promise.allSettled(
-        clients.map((client, index) =>
-          client
-            .run(repository, { mode: "deep", workers: index + 2 })
-            .finally(concurrentScans.resolve),
-        ),
+      await expect(client.run(repository)).rejects.toThrow(stopped);
+      const config = recipe["config"] as JsonObject;
+      expect(config["profile"]).toBe("review");
+      expect(JSON.stringify(recipe)).not.toContain("synthetic-caller-header");
+      const codexOverrides = await restoreProviderProfile(
+        config,
+        recipe["providerProfile"],
+        environment,
       );
-      for (const result of results) {
-        expect(result).toMatchObject({
-          status: "rejected",
-          reason: expect.objectContaining({
-            message: "parallel managed scan reached",
-          }),
-        });
-      }
-      expect(existsSync(credentialHome)).toBe(true);
-      expect(scansStarted).toBe(2);
-      expect(deepScanConfigPaths.size).toBe(2);
-      const pluginConfiguration = JSON.parse(
-        await readFile(join(PLUGIN_ROOT, ".mcp.json"), "utf8"),
-      ) as { mcpServers: Record<string, { env_vars: string[] }> };
+      const replay = resolveCodexProfile(
+        await mergedCodexConfig({ codexOverrides }, home),
+      );
+      expect(replay["model_provider"]).toBe(provider);
+      const providers = {
+        [provider]:
+          selection === "generated"
+            ? explicitProvider!
+            : { ...fileProvider, ...explicitProvider },
+      };
+      expect(replay["model_providers"]).toEqual(providers);
       expect(
-        pluginConfiguration.mcpServers["codex-security"]?.env_vars.includes(
-          "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
-        ),
-      ).toBe(true);
-    } finally {
-      concurrentScans.resolve();
-      await Promise.all(clients.map(async (client) => await client.close()));
-    }
-  });
-
-  test("reuses the managed runtime when scan authentication changes", async () => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const ambientHome = join(root, "ambient-codex-home");
-    const stateDirectory = join(root, "state");
-    const dedicatedHome = join(stateDirectory, "codex-home");
-    const scanDir = join(root, "scan");
-    const ambientAuthentication = '{"auth_mode":"chatgpt"}\n';
-    await mkdir(repository);
-    await mkdir(ambientHome);
-    await mkdir(scanDir, { mode: 0o700 });
-    await writeFile(join(ambientHome, "auth.json"), ambientAuthentication);
-    const runs: Array<{ home: string; apiKey?: string }> = [];
-    const client = new TestClient(
-      { pluginPath: PLUGIN_ROOT },
-      {
-        environment: {
-          CODEX_HOME: ambientHome,
-          CODEX_SECURITY_STATE_DIR: stateDirectory,
-          OPENAI_API_KEY: "synthetic-transient-key",
-        },
-        resolvePluginPython: async () => "/managed/python",
-        prepareOutputDir: async () => scanDir,
-        repositoryRevision: async () => "deadbeef",
-        createCodex: (options: CodexOptions) => {
-          runs.push({
-            home: options.env?.["CODEX_HOME"] ?? "",
-            ...(options.apiKey === undefined ? {} : { apiKey: options.apiKey }),
-          });
-          throw new Error("authentication-selected scan reached");
-        },
-      },
-    );
-
-    try {
-      await expect(client.run(repository, { auth: "api-key" })).rejects.toThrow(
-        "authentication-selected scan reached",
-      );
-      expect(runs[0]?.home).toBe(dedicatedHome);
-      expect(runs[0]?.apiKey).toBe("synthetic-transient-key");
-      expect(existsSync(join(dedicatedHome, "auth.json"))).toBe(false);
-
-      await expect(client.run(repository, { auth: "chatgpt" })).rejects.toThrow(
-        "authentication-selected scan reached",
-      );
-      expect(runs[1]).toEqual({ home: dedicatedHome });
-      expect(await readFile(join(dedicatedHome, "auth.json"), "utf8")).toBe(
-        ambientAuthentication,
-      );
-      await expect(client.run(repository, { auth: "api-key" })).rejects.toThrow(
-        "authentication-selected scan reached",
-      );
-      expect(runs[2]?.home).toBe(dedicatedHome);
-      expect(runs[2]?.apiKey).toBe("synthetic-transient-key");
-      expect(await readFile(join(dedicatedHome, "auth.json"), "utf8")).toBe(
-        ambientAuthentication,
-      );
-    } finally {
-      await client.close();
-    }
-    expect(existsSync(dedicatedHome)).toBe(true);
-  });
-
-  test("does not reimport ambient credentials after an explicit logout", async () => {
-    const root = await temporaryDirectory();
-    const ambientHome = join(root, "ambient-home");
-    const credentialHome = join(root, "credential-home");
-    await mkdir(ambientHome);
-    await mkdir(credentialHome, { mode: 0o700 });
-    await writeFile(join(ambientHome, "auth.json"), '{"token":"ambient"}\n');
-    await setCodexSecurityCredentialLogout(credentialHome, true);
-    const imported = mock((Promise.resolve<boolean>).bind(Promise, true));
-
-    await expect(
-      initialCredentialsAvailable({}, ambientHome, credentialHome, imported),
-    ).resolves.toBe(false);
-    expect(imported).not.toHaveBeenCalled();
-
-    await setCodexSecurityCredentialLogout(credentialHome, false);
-    await expect(
-      initialCredentialsAvailable(
-        {},
-        ambientHome,
-        credentialHome,
-        async () => true,
-      ),
-    ).resolves.toBe(true);
-  });
-
-  test("recognizes ambient credentials during account() on a fresh instance", async () => {
-    const root = await temporaryDirectory();
-    const ambientHome = join(root, "ambient-home");
-    const stateDir = join(root, "state");
-    const script = join(root, "codex.mjs");
-    await mkdir(ambientHome);
-    await mkdir(stateDir, { mode: 0o700 });
-    await writeFile(
-      join(ambientHome, "auth.json"),
-      '{"auth_mode":"chatgpt"}\n',
-    );
-    await writeFile(
-      script,
-      `
-import { existsSync } from "node:fs";
-import { basename, join } from "node:path";
-
-const args = [basename(process.argv[1]), ...process.argv.slice(2)];
-if (args.join(" ") === "login status") {
-  const codexHome = process.env.CODEX_HOME;
-  if (codexHome && existsSync(join(codexHome, "auth.json"))) {
-    console.log("Logged in using ChatGPT");
-    process.exitCode = 0;
-  } else {
-    console.log("Not logged in");
-    process.exitCode = 1;
-  }
-}
-process.exit(process.exitCode ?? 0);
-`,
-    );
-    const client = new TestClient(
-      { pluginPath: PLUGIN_ROOT },
-      {
-        environment: {
-          PATH: process.env["PATH"],
-          NODE_OPTIONS: `--import=${pathToFileURL(script).href}`,
-          CODEX_HOME: ambientHome,
-          CODEX_SECURITY_STATE_DIR: stateDir,
-        },
-        resolveCodexCommand: nodeCommand,
-      },
-    );
-    try {
-      const status = await client.account();
-      expect(status.authenticated).toBe(true);
-      expect(status.details).toContain("Logged in using ChatGPT");
-      expect(existsSync(join(stateDir, "codex-home", "auth.json"))).toBe(true);
-    } finally {
-      await client.close();
-    }
-  });
+        (await toml(join(managed, `${nativeProfile}.config.toml`)))[
+          "model_providers"
+        ],
+      ).toEqual(providers);
+    },
+  );
 });

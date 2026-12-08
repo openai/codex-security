@@ -1,26 +1,55 @@
+"""Exercise deep scan registration, coordinator claims, iteration ordering, and terminal state transitions."""
+
 from __future__ import annotations
 
-import hashlib
+import argparse
 import json
 import os
-import signal
 import sqlite3
-import subprocess
-import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
+from test_workbench_setup_and_migrations import historical_database
 from workbench_test_support import (
+    begin_deep_scan,
+    cancel_scan,
     create_saved_workspace,
+    create_workspace,
+    empty_target_paths,
+    finish_deep_scan,
+    get_deep_scan,
+    get_scan,
+    load_script,
     mark_deep_coordinator_succeeded,
+    read_review_state,
+    register_scan,
+    reject,
+    repository_recipe,
+    resume_deep_scan,
     run_workbench,
+    save_workspace,
+    saved_draft,
+    scan_command,
+    seal_legacy_reducer,
+    seed_legacy_reducer,
+    sqlite_transaction,
     stable_target_id,
     start_delivered_scan,
+    start_scan_command,
+    upsert_deep_worker,
+    workbench_transaction,
     worker_paths,
+    write_checkpoint,
     write_completed_contract,
+    write_deep_contract,
+    write_draft_checkpoint,
 )
 
 
@@ -40,13 +69,15 @@ def begin_target_scan(
     codex_home: Path,
     target: Path,
     scan_root: Path,
-    *,
+    *extra: str,
     thread_id: str = "thread-deep-scan",
+    user_context: str | None = None,
+    service_tier: str | None = None,
+    confirmed_concurrent_scans: tuple[str, ...] = (),
+    check: bool = True,
 ) -> dict[str, object]:
-    return run_workbench(
+    return begin_deep_scan(
         state_dir,
-        "begin-deep-scan",
-        "--thread-id",
         thread_id,
         "--target-path",
         str(target),
@@ -54,44 +85,108 @@ def begin_target_scan(
         ".",
         "--scan-root",
         str(scan_root),
-        "--available-parallelism",
-        "16",
-        environment=deep_environment(codex_home),
-    )
-
-
-def claim_deep_scan_coordinator(
-    state_dir: Path,
-    codex_home: Path,
-    scan_id: str,
-    *,
-    thread_id: str = "thread-deep-scan",
-    handoff_claim_token: str | None = None,
-    coordinator_generation: int | None = None,
-) -> dict[str, object]:
-    return run_workbench(
-        state_dir,
-        "claim-deep-scan-coordinator",
-        "--scan-id",
-        scan_id,
-        "--thread-id",
-        thread_id,
-        *(("--claim-token", handoff_claim_token) if handoff_claim_token is not None else ()),
+        *extra,
+        *(("--user-context-stdin",) if user_context is not None else ()),
+        *(("--service-tier", service_tier) if service_tier is not None else ()),
         *(
-            ("--coordinator-generation", str(coordinator_generation))
-            if coordinator_generation
-            else ()
+            arg
+            for scan_id in confirmed_concurrent_scans
+            for arg in ("--confirmed-concurrent-scan-id", scan_id)
         ),
         environment=deep_environment(codex_home),
+        input_text=user_context,
+        check=check,
     )
 
 
-def expire_deep_scan_coordinator(state_dir: Path, scan_id: str) -> None:
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE deep_scan_runs SET updated_at = ? WHERE scan_id = ?",
-            ("2000-01-01T00:00:00Z", scan_id),
+def target_request(tmp_path: Path):
+    target = tmp_path / "target"
+    target.mkdir(exist_ok=True)
+    return partial(
+        begin_target_scan, tmp_path / "state", tmp_path / "codex-home", target, tmp_path / "scans"
+    )
+
+
+def start_target_scan(tmp_path: Path, *, config: str | None = None) -> DeepScan:
+    home = tmp_path / "codex-home"
+    if config is not None:
+        write_deep_config(home, config)
+    begin = target_request(tmp_path)
+    run = begin()["deepScan"]
+    return DeepScan(tmp_path / "state", home, run["scanId"], Path(run["scanDir"]))
+
+
+def complete_target_scan(state, run):
+    scan_id, directory = run["scanId"], Path(run["scanDir"])
+    mark_deep_coordinator_succeeded(state, scan_id, directory)
+    write_deep_contract(directory, scan_id, Path(run["targetPath"]), relative_path="source.py")
+    return scan_command(state, "complete-scan", scan_id)["scan"]
+
+
+@pytest.mark.cross_platform
+def test_target_admission_stops_at_the_first_non_directory_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admission = load_script("check_deep_scan_target")
+    events = []
+
+    class FileEntry:
+        def is_dir(self, *, follow_symlinks):
+            assert not follow_symlinks
+            return False
+
+    def entries():
+        events.append("read")
+        yield FileEntry()
+        pytest.fail("admission read a second directory entry")
+
+    @contextmanager
+    def scandir(path):
+        assert Path(path) == tmp_path
+        try:
+            yield entries()
+        finally:
+            events.append("closed")
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    admission.check_selected_targets(tmp_path, ["."], [])
+    assert events == ["read", "closed"]
+
+
+def restore_v53_schema(state_dir: Path) -> None:
+    database = state_dir / "workbench.sqlite3"
+    with historical_database(54) as snapshot:
+        snapshot.execute("ATTACH DATABASE ? AS current", (str(database),))
+        snapshot.execute("BEGIN")
+        snapshot.execute("PRAGMA defer_foreign_keys = ON")
+        # Copy thread history before worker inserts trigger an INSERT OR IGNORE into it.
+        tables = snapshot.execute(
+            "SELECT name FROM main.sqlite_master WHERE type='table'"
+            " AND name NOT IN ('schema_migrations', 'sqlite_sequence')"
+            " ORDER BY name = 'deep_scan_workers'"
         )
+        for (table,) in tables:
+            columns = ", ".join(
+                row["name"] for row in snapshot.execute(f"PRAGMA main.table_info({table})")
+            )
+            snapshot.execute(
+                f"INSERT INTO main.{table} ({columns}) SELECT {columns} FROM current.{table}"
+            )
+        snapshot.commit()
+        snapshot.execute("DETACH DATABASE current")
+        with closing(sqlite3.connect(database)) as destination:
+            snapshot.backup(destination)
+
+
+def save_app_workspace(state, target, thread):
+    return create_saved_workspace(state, target, mode="deep", thread_id=thread)["id"]
+
+
+def start_app_scan(tmp_path):
+    state, target = empty_target_paths(tmp_path)
+    workspace = save_app_workspace(state, target, "workspace-thread")
+    result = start_scan_command(state, workspace, "--scan-root", str(tmp_path / "scans"))["results"]
+    return DeepScan(state, tmp_path / "codex-home", result["scanId"], Path(result["scanDir"]))
 
 
 def write_canonical_artifacts(scan_dir: Path) -> dict[str, Path]:
@@ -106,670 +201,537 @@ def write_canonical_artifacts(scan_dir: Path) -> dict[str, Path]:
     return paths
 
 
-def upsert_worker(
-    state_dir: Path,
-    codex_home: Path,
-    *,
-    scan_id: str,
-    worker_id: str,
-    kind: str,
-    status: str,
-    prompt_path: Path,
-    artifact_dir: Path,
-    result_path: Path | None = None,
-    attempt: int | None = None,
-    thread_id: str | None = None,
-    error: str | None = None,
-    replaceable_failure_kind: str | None = None,
-    coordinator_generation: int | None = None,
-) -> dict[str, object]:
-    return run_workbench(
-        state_dir,
-        "upsert-deep-scan-worker",
-        "--scan-id",
-        scan_id,
-        "--worker-id",
-        worker_id,
-        "--kind",
-        kind,
-        "--status",
-        status,
-        "--prompt-path",
-        str(prompt_path),
-        "--artifact-dir",
-        str(artifact_dir),
-        *(("--result-manifest-path", str(result_path)) if result_path is not None else ()),
-        *(("--attempt", str(attempt)) if attempt is not None else ()),
-        *(("--sdk-thread-id", thread_id) if thread_id is not None else ()),
-        *(("--error-message", error) if error is not None else ()),
-        *(
-            ("--replaceable-failure-kind", replaceable_failure_kind)
-            if replaceable_failure_kind is not None
-            else ()
-        ),
-        *(
-            ("--coordinator-generation", str(coordinator_generation))
-            if coordinator_generation is not None
-            else ()
-        ),
-        environment=deep_environment(codex_home),
-    )
+class Worker(NamedTuple):
+    id: str
+    prompt: Path
+    artifacts: Path
+    result: Path
 
 
-def dispatch_discovery_worker(
-    state_dir: Path,
-    codex_home: Path,
-    *,
-    scan_id: str,
-    scan_dir: Path,
-    name: str,
-    succeed: bool = True,
-    coordinator_generation: int | None = None,
-) -> tuple[str, Path, Path, Path]:
-    worker_id = str(uuid.uuid4())
-    prompt_path, artifact_dir, result_path = worker_paths(scan_dir, name)
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=worker_id,
-        kind="discovery",
-        status="running",
-        prompt_path=prompt_path,
-        artifact_dir=artifact_dir,
-        attempt=1,
-        coordinator_generation=coordinator_generation,
-    )
-    if succeed:
-        result_path.write_text("{}\n")
-        upsert_worker(
-            state_dir,
-            codex_home,
-            scan_id=scan_id,
-            worker_id=worker_id,
-            kind="discovery",
-            status="succeeded",
-            prompt_path=prompt_path,
-            artifact_dir=artifact_dir,
-            result_path=result_path,
-            attempt=1,
-            coordinator_generation=coordinator_generation,
+def new_worker(directory: Path, name: str) -> Worker:
+    return Worker(str(uuid.uuid4()), *worker_paths(directory, name))
+
+
+@dataclass(frozen=True)
+class DeepScan:
+    """Keep a test scan ID, state directory, and Codex home together when issuing worker and coordinator commands."""
+
+    state_dir: Path
+    codex_home: Path
+    id: str
+    directory: Path
+
+    def command(self, command: str, *args: str, check: bool = True) -> dict[str, object]:
+        return scan_command(
+            self.state_dir,
+            command,
+            self.id,
+            *args,
+            environment=deep_environment(self.codex_home),
+            check=check,
         )
-    return worker_id, prompt_path, artifact_dir, result_path
+
+    def seed_success(self, reason, manifest=None):
+        with self.db() as db:
+            db.execute(
+                "UPDATE deep_scan_runs SET status = 'succeeded', phase = 'terminal', "
+                "terminal_reason = ?, manifest_path = ?, completed_at = updated_at WHERE scan_id = ?",
+                (reason, str(manifest) if manifest else None, self.id),
+            )
+
+    def contract(self):
+        return {
+            name: (self.directory / name).read_bytes()
+            for name in ("scan-manifest.json", "findings.json", "coverage.json")
+        }
+
+    def manifest(self):
+        manifest = self.directory / "coordinator-manifest.json"
+        manifest.write_text("{}")
+        return manifest
+
+    def age(self, elapsed):
+        with self.db() as db:
+            db.execute(
+                "UPDATE deep_scan_runs SET created_at = ? WHERE scan_id = ?",
+                ((datetime.now(timezone.utc) - elapsed).isoformat(), self.id),
+            )
+
+    def db(self):
+        return sqlite3.connect(self.state_dir / "workbench.sqlite3")
+
+    def claim(self, *args, thread="thread-deep-scan", check=True):
+        return self.command(
+            "claim-deep-scan-coordinator", "--thread-id", thread, *args, check=check
+        )
+
+    def expire(self, seconds=180):
+        updated_at = datetime.now(timezone.utc) - timedelta(seconds=seconds)
+        with self.db() as db:
+            db.execute(
+                "UPDATE deep_scan_runs SET updated_at=? WHERE scan_id=?",
+                (updated_at.isoformat(), self.id),
+            )
+
+    def read(self, thread_id: str = "thread-deep-scan") -> dict[str, object]:
+        return get_deep_scan(
+            self.state_dir, self.id, thread_id, environment=deep_environment(self.codex_home)
+        )["deepScan"]
+
+    def upsert_worker(
+        self,
+        worker: Worker,
+        *,
+        kind: str = "discovery",
+        status: str = "running",
+        result_path: Path | None = None,
+        attempt: int | None = 1,
+        thread_id: str | None = None,
+        error: str | None = None,
+        replaceable_failure_kind: str | None = None,
+        terminal_failure: bool = False,
+        coordinator_generation: int | None = None,
+        check: bool = True,
+    ) -> dict[str, object]:
+        args = ["--terminal-failure"] if terminal_failure else []
+        for flag, value in [
+            ("--result-manifest-path", result_path),
+            ("--attempt", attempt),
+            ("--sdk-thread-id", thread_id),
+            ("--error-message", error),
+            ("--replaceable-failure-kind", replaceable_failure_kind),
+            ("--coordinator-generation", coordinator_generation),
+        ]:
+            if value is not None:
+                args.extend([flag, str(value)])
+        return upsert_deep_worker(
+            self.state_dir,
+            self.id,
+            worker.id,
+            kind,
+            status,
+            str(worker.prompt),
+            str(worker.artifacts),
+            *args,
+            environment=deep_environment(self.codex_home),
+            check=check,
+        )
+
+    def dispatch_discovery_worker(
+        self,
+        name: str,
+        *,
+        succeed: bool = True,
+        coordinator_generation: int | None = None,
+    ) -> Worker:
+        worker = new_worker(self.directory, name)
+        self.upsert_worker(worker, coordinator_generation=coordinator_generation)
+        if succeed:
+            worker.result.write_text("{}\n")
+            self.upsert_worker(
+                worker,
+                status="succeeded",
+                result_path=worker.result,
+                coordinator_generation=coordinator_generation,
+            )
+        return worker
+
+    def seed_legacy_reducer(
+        self,
+        worker: Worker,
+        input_worker_ids: list[str],
+    ) -> None:
+        seed_legacy_reducer(
+            self.state_dir,
+            self.id,
+            worker.id,
+            str(worker.prompt),
+            str(worker.artifacts),
+            *input_worker_ids,
+        )
+
+    def finish(
+        self, reason: str, manifest: Path | str, *extra: str, check: bool = True
+    ) -> dict[str, object]:
+        return finish_deep_scan(
+            self.state_dir,
+            self.id,
+            reason,
+            str(manifest),
+            *extra,
+            environment=deep_environment(self.codex_home),
+            check=check,
+        )
+
+    def prepare_reducer(self) -> Worker:
+        reducer = new_worker(self.directory, "reducer")
+        reducer.result.write_text(json.dumps({"scanId": self.id, "findings": []}))
+        write_canonical_artifacts(self.directory)
+        return reducer
+
+    def record_iteration(
+        self,
+        input_worker_ids: list[str],
+        no_new_streak: int = 0,
+        *,
+        errors: int = 0,
+        reducer: Worker | None = None,
+        coordinator_generation: int | None = None,
+        check: bool = True,
+    ) -> dict[str, object]:
+        reducer = reducer or self.prepare_reducer()
+        return self.command(
+            "record-deep-scan-iteration",
+            "--worker-id",
+            reducer.id,
+            "--result-manifest-path",
+            str(reducer.result),
+            "--no-new-streak",
+            str(no_new_streak),
+            "--consecutive-errors",
+            str(errors),
+            *(arg for source in input_worker_ids for arg in ("--input-worker-id", source)),
+            *(
+                ("--coordinator-generation", str(coordinator_generation))
+                if coordinator_generation is not None
+                else ()
+            ),
+            check=check,
+        )
 
 
-def commit_reducer(
-    state_dir: Path,
-    codex_home: Path,
-    *,
-    scan_id: str,
-    scan_dir: Path,
-    name: str,
-    input_worker_ids: list[str],
-    new_findings_count: int,
-    coordinator_generation: int | None = None,
-) -> dict[str, object]:
-    worker_id = str(uuid.uuid4())
-    prompt_path, artifact_dir, result_path = worker_paths(scan_dir, name)
-    run_workbench(
-        state_dir,
-        "claim-deep-scan-dedup",
-        "--scan-id",
-        scan_id,
-        "--worker-id",
-        worker_id,
-        "--prompt-path",
-        str(prompt_path),
-        "--artifact-dir",
-        str(artifact_dir),
-        *(item for input_id in input_worker_ids for item in ("--input-worker-id", input_id)),
-        *(
-            ("--coordinator-generation", str(coordinator_generation))
-            if coordinator_generation is not None
-            else ()
-        ),
-        environment=deep_environment(codex_home),
-    )
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=worker_id,
-        kind="dedup",
-        status="running",
-        prompt_path=prompt_path,
-        artifact_dir=artifact_dir,
-        attempt=1,
-        coordinator_generation=coordinator_generation,
-    )
-    write_canonical_artifacts(scan_dir)
-    result_path.write_text("{}\n")
-    committed = run_workbench(
-        state_dir,
-        "commit-deep-scan-dedup",
-        "--scan-id",
-        scan_id,
-        "--worker-id",
-        worker_id,
-        "--result-manifest-path",
-        str(result_path),
-        "--new-findings-count",
-        str(new_findings_count),
-        *(
-            ("--coordinator-generation", str(coordinator_generation))
-            if coordinator_generation is not None
-            else ()
-        ),
-        environment=deep_environment(codex_home),
-    )["deepScan"]
-    return committed
+def test_iteration_rolls_back_partial_merge_then_replays_only_its_original_inputs(tmp_path):
+    deep = start_target_scan(tmp_path)
+    # Save in the opposite order to launch and worker ID order.
+    workers = sorted(new_worker(deep.directory, name) for name in ("first", "second"))
+    for worker in workers:
+        deep.upsert_worker(worker)
+        worker.result.write_text("{}")
+        deep.upsert_worker(worker, status="succeeded", result_path=worker.result)
+    first, second = [worker.id for worker in workers]
+    reducer = deep.prepare_reducer()
+    save = partial(deep.record_iteration, reducer=reducer, no_new_streak=1, errors=2)
+    reject("unmerged completed scan", save, [second, str(uuid.uuid4())])
+    before = deep.read()
+    assert before["dedupInputs"] == []
+    assert {w["id"]: w["mergeState"] for w in before["workers"]} == {
+        first: "buffered",
+        second: "buffered",
+    }
+    committed = save([second, first])["deepScan"]
+    assert (committed["noNewStreak"], committed["consecutiveErrors"]) == (1, 2)
+    assert [i["discoveryWorkerId"] for i in committed["dedupInputs"]] == [second, first]
+    assert [w["id"] for w in committed["workers"] if w["kind"] == "dedup"] == [reducer.id]
+    # A replay returns the original counters, even when sent after recomputing them.
+    replay = save([second, first], no_new_streak=5, errors=3)["deepScan"]
+    assert replay == committed
+    reject("other completed scans", save, [first, second])
 
 
-def test_existing_generation_safely_claims_and_reclaims_without_schema_migration(
-    tmp_path: Path,
+@pytest.mark.parametrize("legacy_archive", [False, True])
+def test_archived_deep_scan_keeps_its_discovery_and_checkpoint_paths(
+    tmp_path: Path, legacy_archive: bool
 ) -> None:
-    state_dir, codex_home, target = tmp_path / "state", tmp_path / "codex-home", tmp_path / "target"
-    target.mkdir()
-    scan_id = str(
-        begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")["deepScan"]["scanId"]
-    )
+    deep = start_target_scan(tmp_path)
+    worker = deep.dispatch_discovery_worker("discovery-0001").id
+    deep.record_iteration([worker], no_new_streak=0)
+    manifest = deep.directory / "coordinator.json"
+    manifest.write_text("{}")
+    before = deep.command(
+        "fail-deep-scan", "--message", "Stopped", "--manifest-path", str(manifest)
+    )["deepScan"]
 
-    def claim() -> dict[str, object]:
-        return claim_deep_scan_coordinator(state_dir, codex_home, scan_id)
-
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (41,)
-    assert claim()["deepScan"]["coordinatorGeneration"] == 2
-    assert claim()["coordinatorDisposition"] == "observing"
-    expire_deep_scan_coordinator(state_dir, scan_id)
-    renewed = claim_deep_scan_coordinator(state_dir, codex_home, scan_id, coordinator_generation=2)
-    assert renewed["deepScan"]["coordinatorGeneration"] == 2
-    assert claim()["coordinatorDisposition"] == "observing"
-    expire_deep_scan_coordinator(state_dir, scan_id)
-    heartbeat = (
-        Path(str(renewed["deepScan"]["scanDir"]))
-        / "artifacts"
-        / "deep_discovery"
-        / "coordinator-heartbeat-2.json"
+    target = tmp_path / "target"
+    registration = register_scan(
+        deep.state_dir,
+        target,
+        deep.directory,
+        "--archive-existing",
+        recipe=repository_recipe(target, "deep"),
+        environment=deep_environment(deep.codex_home),
     )
+    archived = Path(registration["archivedScanDir"])
+    if legacy_archive:
+        with deep.db() as connection:
+            connection.execute(
+                "UPDATE deep_scan_runs SET manifest_path = ? WHERE scan_id = ?",
+                (str(manifest), deep.id),
+            )
+            connection.executemany(
+                "UPDATE deep_scan_workers SET prompt_path = ?, artifact_dir = ?, "
+                "result_manifest_path = ? WHERE id = ?",
+                [
+                    (row["promptPath"], row["artifactDir"], row["resultManifestPath"], row["id"])
+                    for row in before["workers"]
+                ],
+            )
+    after = deep.read()
+    assert Path(after["manifestPath"]) == archived / manifest.name
+    for old, current in zip(before["workers"], after["workers"], strict=True):
+        assert old["id"] == current["id"]
+        for field in ("promptPath", "artifactDir", "resultManifestPath"):
+            path = Path(current[field])
+            assert path == archived / Path(old[field]).relative_to(deep.directory)
+            assert path.exists()
+    replay = deep.command(
+        "fail-deep-scan", "--message", "Stopped", "--manifest-path", after["manifestPath"]
+    )
+    assert replay["deepScan"]["manifestPath"] == after["manifestPath"]
+    worker_output = Path(
+        next(row["artifactDir"] for row in after["workers"] if row["id"] == worker)
+    )
+    checkpoint = write_draft_checkpoint(worker_output, deep.id)
+    assert deep.command("get-scan")["scan"]["resultsRecoveryNeeded"]
+    deep.command("recover-scan-results")
+    saved = json.loads((archived / "scan-manifest.json").read_text())
+    assert checkpoint.relative_to(archived).as_posix() in saved["scan"]["preservedSources"]
+
+
+def test_heartbeat_protects_only_its_generation_from_competing_coordinators(tmp_path):
+    deep = start_target_scan(tmp_path)
+    claimed = deep.claim()["deepScan"]
+    assert (claimed["phase"], claimed["coordinatorGeneration"]) == ("setup", 2)
+    assert deep.claim()["coordinatorDisposition"] == "observing"
+    deep.expire()
+    assert deep.claim("--coordinator-generation", "2")["deepScan"]["coordinatorGeneration"] == 2
+    assert deep.claim()["coordinatorDisposition"] == "observing"
+    deep.expire()
+    heartbeat = deep.directory / "artifacts" / "deep_discovery" / "coordinator-heartbeat-2.json"
     heartbeat.parent.mkdir(parents=True, exist_ok=True)
-    heartbeat.write_text(
-        json.dumps(
-            {"coordinatorGeneration": 2, "updatedAt": datetime.now(timezone.utc).isoformat()}
-        )
-    )
-    assert claim()["coordinatorDisposition"] == "observing"
-    heartbeat.write_text(
-        json.dumps(
-            {"coordinatorGeneration": 3, "updatedAt": datetime.now(timezone.utc).isoformat()}
-        )
-    )
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        results = list(executor.map(lambda _: claim(), range(4)))
-
-    assert sum(result["coordinatorDisposition"] == "adopted" for result in results) == 1
-    assert sum(result["coordinatorDisposition"] == "observing" for result in results) == 3
-    assert {result["deepScan"]["coordinatorGeneration"] for result in results} == {3}
+    now = datetime.now(timezone.utc).isoformat()
+    heartbeat.write_text(json.dumps({"coordinatorGeneration": 2, "updatedAt": now}))
+    assert deep.claim()["coordinatorDisposition"] == "observing"
+    heartbeat.write_text(json.dumps({"coordinatorGeneration": 3, "updatedAt": now}))
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(lambda _: deep.claim(), range(2)))
+    assert sorted(r["coordinatorDisposition"] for r in results) == ["adopted", "observing"]
+    for result in results:
+        assert result["deepScan"]["coordinatorGeneration"] == 3
+        assert result["deepScan"]["phase"] == "setup"
+    assert not (deep.directory / "artifacts/02_discovery/in_scope_files.txt").exists()
 
 
 def test_legacy_generation_with_active_worker_observes_grace_then_adopts(tmp_path: Path) -> None:
-    state_dir, codex_home, target = tmp_path / "state", tmp_path / "codex-home", tmp_path / "target"
-    target.mkdir()
-    run = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")["deepScan"]
-    scan_id, scan_dir = str(run["scanId"]), Path(str(run["scanDir"]))
-    dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="legacy-active",
-        succeed=False,
-    )
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE deep_scan_runs SET updated_at = ? WHERE scan_id = ?",
-            ((datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat(), scan_id),
-        )
-
-    observed = claim_deep_scan_coordinator(state_dir, codex_home, scan_id)
+    deep = start_target_scan(tmp_path)
+    deep.dispatch_discovery_worker("legacy-active", succeed=False)
+    deep.expire(60)
+    observed = deep.claim()
     assert observed["coordinatorDisposition"] == "observing"
     assert observed["deepScan"]["coordinatorGeneration"] == 1
     assert observed["deepScan"]["workers"][0]["status"] == "running"
 
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE deep_scan_runs SET updated_at = ? WHERE scan_id = ?",
-            ((datetime.now(timezone.utc) - timedelta(seconds=121)).isoformat(), scan_id),
-        )
-    adopted = claim_deep_scan_coordinator(state_dir, codex_home, scan_id)
+    deep.expire(121)
+    adopted = deep.claim()
     assert adopted["coordinatorDisposition"] == "adopted"
     assert adopted["deepScan"]["coordinatorGeneration"] == 2
     assert adopted["deepScan"]["workers"][0]["status"] == "canceled"
     assert adopted["deepScan"]["dispatchedCount"] == 0
+    assert adopted["deepScan"]["discoveryStarted"] is True
 
 
-def test_expired_coordinator_preserves_incomplete_setup(tmp_path: Path) -> None:
-    state_dir, codex_home, target = tmp_path / "state", tmp_path / "codex-home", tmp_path / "target"
-    target.mkdir()
-    run = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")["deepScan"]
-    scan_id = str(run["scanId"])
-    inventory = Path(str(run["scanDir"])) / "artifacts" / "02_discovery" / "in_scope_files.txt"
-
-    claimed = claim_deep_scan_coordinator(state_dir, codex_home, scan_id)["deepScan"]
-    assert (claimed["phase"], claimed["coordinatorGeneration"]) == ("setup", 2)
-    assert not inventory.exists()
-
-    expire_deep_scan_coordinator(state_dir, scan_id)
-    recovered = claim_deep_scan_coordinator(state_dir, codex_home, scan_id)["deepScan"]
-    assert (recovered["phase"], recovered["coordinatorGeneration"]) == ("setup", 3)
-    assert not inventory.exists()
-
-
-def test_paused_discovery_resumes_after_restart_with_original_handoff_claim(
+def test_observer_and_successor_see_discovery_progress_before_first_dispatch(
     tmp_path: Path,
 ) -> None:
-    state_dir, codex_home, target = tmp_path / "state", tmp_path / "codex-home", tmp_path / "target"
-    target.mkdir()
-    write_deep_config(
-        codex_home,
-        "[deep_scan]\nworkers = 1\nsubagents = 0\nstop_after_no_new = 2\nmax_discovery_runs = 2\n",
-    )
-    thread_id, handoff_claim_token = "track-c-continuation", str(uuid.uuid4())
-    saved = create_saved_workspace(state_dir, target, thread_id="workspace-thread", mode="deep")
-    started = run_workbench(
-        state_dir,
-        "start-scan",
-        "--workspace-id",
-        str(saved["id"]),
-        "--scan-root",
-        str(tmp_path / "scans"),
-        environment=deep_environment(codex_home),
-    )
-    scan_id = str(started["results"]["scanId"])
-    for command, arguments in (
-        ("claim-handoff-delivery", ("--claim-token", handoff_claim_token)),
-        (
-            "attach-scan-continuation-thread",
-            ("--claim-token", handoff_claim_token, "--thread-id", thread_id),
-        ),
-        (
-            "mark-handoff-delivered",
-            ("--claim-token", handoff_claim_token, "--thread-id", thread_id),
-        ),
-    ):
-        run_workbench(state_dir, command, "--scan-id", scan_id, *arguments)
-    begun = run_workbench(
-        state_dir,
-        "begin-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--thread-id",
-        thread_id,
-        "--claim-token",
-        handoff_claim_token,
-        environment=deep_environment(codex_home),
-    )
-    scan_dir = Path(str(begun["deepScan"]["scanDir"]))
-    assert begun["deepScan"]["coordinatorGeneration"] == 1
-    run_workbench(
-        state_dir,
+    deep = start_target_scan(tmp_path)
+    owner = deep.claim()["deepScan"]
+    assert owner["discoveryStarted"] is False
+
+    deep.command(
         "update-progress",
-        "--scan-id",
-        scan_id,
         "--phase",
         "discovery",
-        "--claim-token",
-        handoff_claim_token,
-        environment=deep_environment(codex_home),
+        "--coordinator-generation",
+        str(owner["coordinatorGeneration"]),
     )
-    completed_worker = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="track-c-completed-discovery",
-    )[0]
-    paused = run_workbench(state_dir, "get-scan", "--scan-id", scan_id)["scan"]
-    assert (paused["progress"]["status"], paused["progress"]["phase"]) == ("running", "discovery")
+    before = deep.read()
+    observed = deep.claim()
+    assert observed["coordinatorDisposition"] == "observing"
+    assert observed["deepScan"]["updatedAt"] == before["updatedAt"]
+
+    deep.expire()
+    adopted = deep.claim()
+    assert adopted["coordinatorDisposition"] == "adopted"
+    for run in (before, observed["deepScan"], adopted["deepScan"]):
+        assert run["phase"] == "setup"
+        assert run["discoveryStarted"] is True
+        assert run["dispatchedCount"] == 0
+        assert run["workers"] == []
+
+
+@pytest.mark.cross_platform
+def test_paused_discovery_resumes_after_restart_with_original_handoff_claim(tmp_path, monkeypatch):
+    home = tmp_path / "codex-home"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    write_deep_config(
+        home,
+        "[deep_scan]\nworkers = 1\nsubagents = 0\nstop_after_no_new = 2\nmax_discovery_runs = 2\n",
+    )
+    deep = start_app_scan(tmp_path)
+    thread = "continuation"
+    token = ("--claim-token", str(uuid.uuid4()))
+    deep.command("claim-handoff-delivery", *token)
+    deep.command("attach-scan-continuation-thread", *token, "--thread-id", thread)
+    deep.command("mark-handoff-delivered", *token, "--thread-id", thread)
+    begin = partial(
+        resume_deep_scan, deep.state_dir, deep.id, thread, environment=deep_environment(home)
+    )
+    progress = partial(deep.command, "update-progress", *token, "--phase")
+    claim = partial(deep.claim, thread=thread)
+
+    assert begin(*token)["deepScan"]["coordinatorGeneration"] == 1
+    progress("discovery")
+    first = deep.dispatch_discovery_worker("initial").id
+    paused = deep.command("get-scan")["scan"]
+    assert paused["progress"]["phase"] == "discovery"
     assert paused["progress"]["independentReviews"] == {
         "completed": 1,
         "active": 0,
         "maximum": 2,
-        "consolidating": False,
+        "consolidating": True,
     }
-    assert (paused["reportAvailable"], paused["findingCount"], paused["artifacts"]) == (
-        False,
-        0,
-        {},
-    )
-    manifest = scan_dir / "artifacts" / "deep_discovery" / "coordinator-manifest.json"
-    assert not manifest.exists()
+    assert not paused["reportAvailable"] and not paused["artifacts"]
+    deep.expire()
 
-    expire_deep_scan_coordinator(state_dir, scan_id)
-    missing_claim = run_workbench(
-        state_dir,
-        "begin-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--thread-id",
-        thread_id,
-        check=False,
-        environment=deep_environment(codex_home),
-    )
-    assert "owned by another continuation" in str(missing_claim["stderr"])
-    resumed = run_workbench(
-        state_dir,
-        "begin-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--thread-id",
-        thread_id,
-        "--claim-token",
-        handoff_claim_token,
-        environment=deep_environment(codex_home),
-    )
-    assert resumed["startDisposition"] == "joined"
-    adopted = claim_deep_scan_coordinator(
-        state_dir,
-        codex_home,
-        scan_id,
-        thread_id=thread_id,
-        handoff_claim_token=handoff_claim_token,
-    )
+    reject("owned by another continuation", begin)
+    assert begin(*token)["startDisposition"] == "joined"
+    reject("another continuation", claim)
+    adopted = claim(*token)
     assert adopted["coordinatorDisposition"] == "adopted"
+    assert claim(*token)["coordinatorDisposition"] == "observing"
+    reject("newer generation", progress, "discovery", "--coordinator-generation", "1")
     recovered = adopted["deepScan"]
-    assert (recovered["status"], recovered["phase"], recovered["coordinatorGeneration"]) == (
-        "running",
-        "discovery",
-        2,
-    )
-    assert [worker["id"] for worker in recovered["workers"]] == [completed_worker]
+    assert (recovered["phase"], recovered["coordinatorGeneration"]) == ("discovery", 2)
+    assert [worker["id"] for worker in recovered["workers"]] == [first]
 
-    replacement_worker = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="track-c-resumed-discovery",
-        coordinator_generation=2,
-    )[0]
-    reduced = commit_reducer(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="track-c-recovered-reducer",
-        input_worker_ids=[completed_worker, replacement_worker],
-        new_findings_count=0,
+    second = deep.dispatch_discovery_worker("resumed", coordinator_generation=2).id
+    deep.record_iteration(
+        [first, second],
+        no_new_streak=2,
         coordinator_generation=2,
     )
-    assert reduced["noNewStreak"] == 2
+    manifest = deep.directory / "artifacts/deep_discovery/coordinator-manifest.json"
+    assert not manifest.exists()
     manifest.write_text('{"status":"succeeded"}\n')
-    finished = run_workbench(
-        state_dir,
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
-        "saturated",
-        "--manifest-path",
-        str(manifest),
-        "--coordinator-generation",
-        "2",
-        environment=deep_environment(codex_home),
-    )["deepScan"]
-    assert (finished["status"], finished["phase"], finished["manifestPath"]) == (
-        "succeeded",
-        "terminal",
-        str(manifest),
-    )
-    assert len([worker for worker in finished["workers"] if worker["kind"] == "discovery"]) == 2
-    parent = run_workbench(
-        state_dir,
-        "update-progress",
-        "--scan-id",
-        scan_id,
-        "--phase",
-        "validation",
-        "--claim-token",
-        handoff_claim_token,
-        environment=deep_environment(codex_home),
-    )["scan"]
-    assert (
-        parent["progress"]["status"],
-        parent["progress"]["phase"],
-        parent["failureMessage"],
-    ) == (
-        "running",
-        "validation",
-        None,
-    )
+    finished = deep.finish("saturated", manifest, "--coordinator-generation", "2")["deepScan"]
+    assert finished["status"] == "succeeded"
+    assert finished["manifestPath"] == str(manifest)
+    parent = progress("validation")["scan"]
+    assert parent["lifecycle"] == paused["lifecycle"]
+    assert (parent["progress"]["status"], parent["progress"]["phase"]) == ("running", "validation")
+    assert parent["failureMessage"] is None
 
 
 @pytest.mark.parametrize(
-    "crash_point",
-    ["before_commit_with_baseline", "before_commit_without_baseline", "after_commit"],
+    "installed, backup, committed, expected",
+    [
+        ("hardlink", b"previous", False, b"previous"),
+        pytest.param(b"draft", b"previous", False, b"previous", marks=pytest.mark.cross_platform),
+        pytest.param(b"draft", None, False, None, marks=pytest.mark.cross_platform),
+        pytest.param(b"draft", b"previous", True, b"draft", marks=pytest.mark.cross_platform),
+        pytest.param(
+            None,
+            b"previous",
+            False,
+            b"previous",
+            marks=pytest.mark.cross_platform,
+            id="missing-ledger",
+        ),
+        pytest.param(
+            b"other", None, False, b"other", marks=pytest.mark.cross_platform, id="different-bytes"
+        ),
+    ],
 )
-@pytest.mark.parametrize("copy_publication", [False, True])
-def test_expired_coordinator_recovers_reducer_publication_after_process_death(
-    tmp_path: Path, crash_point: str, copy_publication: bool
-) -> None:
-    state_dir, codex_home, target = tmp_path / "state", tmp_path / "codex-home", tmp_path / "target"
-    target.mkdir()
-    run = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")["deepScan"]
-    scan_id, scan_dir = str(run["scanId"]), Path(str(run["scanDir"]))
-    claim_deep_scan_coordinator(state_dir, codex_home, scan_id)
-    accepted = [
-        dispatch_discovery_worker(
-            state_dir,
-            codex_home,
-            scan_id=scan_id,
-            scan_dir=scan_dir,
-            name=f"accepted-before-crash-{index}",
-            coordinator_generation=2,
-        )[0]
-        for index in range(2)
-    ]
-    reducer_id = str(uuid.uuid4())
-    prompt, artifact_dir, result = worker_paths(scan_dir, "crashed-reducer")
-    run_workbench(
-        state_dir,
-        "claim-deep-scan-dedup",
-        "--scan-id",
-        scan_id,
-        "--worker-id",
-        reducer_id,
-        "--prompt-path",
-        str(prompt),
-        "--artifact-dir",
-        str(artifact_dir),
-        *(argument for worker_id in accepted for argument in ("--input-worker-id", worker_id)),
-        "--coordinator-generation",
-        "2",
-        environment=deep_environment(codex_home),
-    )
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=reducer_id,
-        kind="dedup",
-        status="running",
-        prompt_path=prompt,
-        artifact_dir=artifact_dir,
-        attempt=1,
-        coordinator_generation=2,
-    )
-    canonical = write_canonical_artifacts(scan_dir)["candidateLedgerPath"]
-    canonical.write_text('{"candidate":"previously committed"}\n')
-    if crash_point == "before_commit_without_baseline":
-        canonical.unlink()
-    staged = artifact_dir / "canonical" / canonical.name
-    staged.parent.mkdir()
-    staged.write_text('{"candidate":"newly published"}\n')
-    result.write_text("{}\n")
-    hook = "finish_staged_file" if crash_point == "after_commit" else "promote_staged_file"
-    call_original = "    original(*args, **kwargs)\n" if hook == "promote_staged_file" else ""
-    copy_override = (
-        "deep_scan_workbench.create_publication_copy = shutil.copy2\n" if copy_publication else ""
-    )
-    wrapper = tmp_path / "crash_reducer.py"
-    wrapper.write_text(
-        "import os, shutil, signal, sys\n"
-        f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / 'scripts')!r})\n"
-        "import deep_scan_workbench\n"
-        f"{copy_override}"
-        f"original = deep_scan_workbench.{hook}\n"
-        "def crash(*args, **kwargs):\n"
-        f"{call_original}"
-        "    os.kill(os.getpid(), signal.SIGKILL)\n"
-        f"deep_scan_workbench.{hook} = crash\n"
-        "import workbench_db\n"
-        "workbench_db.main()\n"
-    )
-    crashed = subprocess.run(
-        [
-            sys.executable,
-            str(wrapper),
-            "commit-deep-scan-dedup",
-            "--scan-id",
-            scan_id,
-            "--worker-id",
-            reducer_id,
-            "--result-manifest-path",
-            str(result),
-            "--candidate-ledger-path",
-            str(staged),
-            "--new-findings-count",
-            "1",
-            "--coordinator-generation",
-            "2",
-        ],
-        env={
-            **os.environ,
-            "CODEX_SECURITY_STATE_DIR": str(state_dir),
-            **deep_environment(codex_home),
-        },
-        capture_output=True,
-        text=True,
-    )
-    assert crashed.returncode == -signal.SIGKILL, crashed.stderr
-
-    expire_deep_scan_coordinator(state_dir, scan_id)
-    recovered = claim_deep_scan_coordinator(state_dir, codex_home, scan_id)["deepScan"]
-    reducer = next(worker for worker in recovered["workers"] if worker["id"] == reducer_id)
-    if crash_point == "after_commit":
-        assert reducer["status"] == "succeeded"
-        assert canonical.read_text() == staged.read_text()
-    elif crash_point == "before_commit_with_baseline":
-        assert reducer["status"] == "canceled"
-        assert canonical.read_text() == '{"candidate":"previously committed"}\n'
+def test_adoption_recovers_the_ledger_selected_before_a_reducer_crash(
+    tmp_path, installed, backup, committed, expected
+):
+    deep = start_target_scan(tmp_path)
+    deep.claim()
+    source = deep.dispatch_discovery_worker("accepted", coordinator_generation=2)
+    reducer = new_worker(deep.directory, "crashed-reducer")
+    deep.seed_legacy_reducer(reducer, [source.id])
+    deep.upsert_worker(reducer, kind="dedup", coordinator_generation=2)
+    ledger = deep.directory / "artifacts/02_discovery/candidate_ledger.jsonl"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    snapshot = reducer.artifacts / "canonical" / ledger.name
+    snapshot.parent.mkdir()
+    snapshot.write_bytes(b"draft")
+    backup_path = ledger.with_name(f".{ledger.name}.old.backup")
+    if backup is not None:
+        backup_path.write_bytes(backup)
+    if installed == "hardlink":
+        os.link(snapshot, ledger)
+    elif installed is not None:
+        ledger.write_bytes(installed)
+    if committed:
+        reducer.result.write_text("{}")
+        seal_legacy_reducer(deep.state_dir, deep.id, reducer.id, str(reducer.result), 1)
+    deep.expire()
+    recovered = deep.claim()["deepScan"]
+    workers = {w["id"]: w for w in recovered["workers"]}
+    assert workers[reducer.id]["status"] == ("succeeded" if committed else "canceled")
+    assert workers[source.id]["mergeState"] == ("merged" if committed else "buffered")
+    if expected is None:
+        assert not ledger.exists()
     else:
-        assert reducer["status"] == "canceled"
-        assert not canonical.exists()
-    assert list(canonical.parent.glob(f".{canonical.name}.*.backup")) == []
+        assert ledger.read_bytes() == expected
+    assert not backup_path.exists()
 
 
 @pytest.mark.parametrize(
     ("reducer_status", "replace_all_inputs", "should_finish"),
     (("running", True, True), ("failed", True, True), ("failed", False, False)),
 )
+@pytest.mark.cross_platform
 def test_expired_generation_preserves_receipts_and_recovers_abandoned_workers(
     tmp_path: Path, reducer_status: str, replace_all_inputs: bool, should_finish: bool
 ) -> None:
-    state_dir, codex_home, target = tmp_path / "state", tmp_path / "codex-home", tmp_path / "target"
-    write_deep_config(
-        codex_home,
-        "[deep_scan]\nworkers = 3\nsubagents = 0\nstop_after_no_new = 1\nmax_discovery_runs = 4\n",
+    deep = start_target_scan(
+        tmp_path,
+        config="[deep_scan]\nworkers = 3\nsubagents = 0\nstop_after_no_new = 1\nmax_discovery_runs = 4\n",
     )
-    target.mkdir()
-    run = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")["deepScan"]
-    scan_id, scan_dir = str(run["scanId"]), Path(str(run["scanDir"]))
-    claim_deep_scan_coordinator(state_dir, codex_home, scan_id)
+    deep.claim()
     accepted = [
-        dispatch_discovery_worker(
-            state_dir,
-            codex_home,
-            scan_id=scan_id,
-            scan_dir=scan_dir,
-            name=f"accepted-{index}",
+        deep.dispatch_discovery_worker(
+            f"accepted-{index}",
             coordinator_generation=2,
-        )[0]
+        ).id
         for index in range(3)
     ]
-    active = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="abandoned-discovery",
+    active = deep.dispatch_discovery_worker(
+        "abandoned-discovery",
         succeed=False,
         coordinator_generation=2,
-    )[0]
-    reducer = str(uuid.uuid4())
-    prompt, artifacts, _ = worker_paths(scan_dir, "abandoned-reducer")
-    run_workbench(
-        state_dir,
-        "claim-deep-scan-dedup",
-        "--scan-id",
-        scan_id,
-        "--worker-id",
-        reducer,
-        "--prompt-path",
-        str(prompt),
-        "--artifact-dir",
-        str(artifacts),
-        *(item for worker in accepted for item in ("--input-worker-id", worker)),
-        "--coordinator-generation",
-        "2",
-        environment=deep_environment(codex_home),
-    )
+    ).id
+    dedup = new_worker(deep.directory, "abandoned-reducer")
+    deep.seed_legacy_reducer(dedup, accepted)
     if reducer_status == "failed":
-        upsert_worker(
-            state_dir,
-            codex_home,
-            scan_id=scan_id,
-            worker_id=reducer,
+        deep.upsert_worker(
+            dedup,
             kind="dedup",
             status="failed",
-            prompt_path=prompt,
-            artifact_dir=artifacts,
-            attempt=1,
             error="fixture reducer failure",
             coordinator_generation=2,
         )
-    expire_deep_scan_coordinator(state_dir, scan_id)
-    recovered = claim_deep_scan_coordinator(state_dir, codex_home, scan_id)["deepScan"]
+    deep.expire()
+    recovered = deep.claim()["deepScan"]
     by_id = {worker["id"]: worker for worker in recovered["workers"]}
 
     assert (recovered["status"], recovered["dispatchedCount"]) == ("running", 3)
     assert all(by_id[worker]["status"] == "succeeded" for worker in accepted)
     assert all(by_id[worker]["mergeState"] == "buffered" for worker in accepted)
     assert by_id[active]["status"] == "canceled"
-    assert by_id[reducer]["status"] == ("canceled" if reducer_status == "running" else "failed")
+    assert by_id[dedup.id]["status"] == ("canceled" if reducer_status == "running" else "failed")
     replacement_inputs = accepted if replace_all_inputs else accepted[:-1]
-    resumed = commit_reducer(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="recovered-reducer",
-        input_worker_ids=replacement_inputs,
-        new_findings_count=0,
+    resumed = deep.record_iteration(
+        replacement_inputs,
+        no_new_streak=len(replacement_inputs),
         coordinator_generation=3,
-    )
+    )["deepScan"]
     assert resumed["status"] == "running"
-    manifest = scan_dir / "coordinator-manifest.json"
-    manifest.write_text("{}\n")
-    result = run_workbench(
-        state_dir,
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
+    manifest = deep.manifest()
+    result = deep.finish(
         "saturated",
-        "--manifest-path",
-        str(manifest),
+        manifest,
         "--coordinator-generation",
         "3",
         *(
@@ -777,7 +739,6 @@ def test_expired_generation_preserves_receipts_and_recovers_abandoned_workers(
             for worker in accepted[len(replacement_inputs) :]
             for item in ("--omitted-worker-id", worker)
         ),
-        environment=deep_environment(codex_home),
         check=should_finish,
     )
     if not should_finish:
@@ -791,498 +752,136 @@ def test_expired_generation_preserves_receipts_and_recovers_abandoned_workers(
 def test_expired_generation_refunds_shutdown_canceled_discovery(
     tmp_path: Path, legacy: bool
 ) -> None:
-    state_dir, codex_home, target = tmp_path / "state", tmp_path / "codex-home", tmp_path / "target"
-    target.mkdir()
-    run = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")["deepScan"]
-    scan_id, scan_dir = str(run["scanId"]), Path(str(run["scanDir"]))
+    deep = start_target_scan(tmp_path)
     coordinator_generation = None if legacy else 2
     if not legacy:
-        claim_deep_scan_coordinator(state_dir, codex_home, scan_id)
-    dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="accepted-before-shutdown",
+        deep.claim()
+    deep.dispatch_discovery_worker(
+        "accepted-before-shutdown",
         coordinator_generation=coordinator_generation,
     )
-    worker_id, prompt, artifacts, _ = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="canceled-by-shutdown",
-        succeed=False,
-        coordinator_generation=coordinator_generation,
+    discovery = deep.dispatch_discovery_worker(
+        "canceled-by-shutdown", succeed=False, coordinator_generation=coordinator_generation
     )
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=worker_id,
-        kind="discovery",
+    deep.upsert_worker(
+        discovery,
         status="canceled",
-        prompt_path=prompt,
-        artifact_dir=artifacts,
-        attempt=1,
         error=None if legacy else "coordinator_shutdown: mcp_transport_closed",
         coordinator_generation=coordinator_generation,
     )
-    expire_deep_scan_coordinator(state_dir, scan_id)
+    deep.expire()
 
-    recovered = claim_deep_scan_coordinator(state_dir, codex_home, scan_id)["deepScan"]
+    recovered = deep.claim()["deepScan"]
     assert recovered["dispatchedCount"] == 1
-    assert next(worker for worker in recovered["workers"] if worker["id"] == worker_id)[
+    assert next(worker for worker in recovered["workers"] if worker["id"] == discovery.id)[
         "error"
     ].startswith("coordinator_shutdown_recovered:")
-    expire_deep_scan_coordinator(state_dir, scan_id)
-    assert (
-        claim_deep_scan_coordinator(state_dir, codex_home, scan_id)["deepScan"]["dispatchedCount"]
-        == 1
-    )
+    deep.expire()
+    assert deep.claim()["deepScan"]["dispatchedCount"] == 1
 
 
-@pytest.mark.parametrize(
-    "mutation", ("worker", "progress", "failure", "dedup", "commit", "finish", "renewal")
-)
-def test_expired_generation_cannot_mutate_recovered_scan(tmp_path: Path, mutation: str) -> None:
-    state_dir, codex_home, target = tmp_path / "state", tmp_path / "codex-home", tmp_path / "target"
-    target.mkdir()
-    run = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")["deepScan"]
-    scan_id, scan_dir = str(run["scanId"]), Path(str(run["scanDir"]))
-    claim_deep_scan_coordinator(state_dir, codex_home, scan_id)
-    worker, prompt, artifacts, result = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="stale-discovery",
-        succeed=False,
-        coordinator_generation=2,
+@pytest.mark.parametrize("terminal,cancel", [(False, False), (True, False), (True, True)])
+def test_worker_failure_diagnostic_survives_coordinator_adoption(
+    tmp_path: Path, terminal: bool, cancel: bool
+) -> None:
+    deep = start_target_scan(tmp_path)
+    claim = deep.claim()
+    generation = claim["deepScan"]["coordinatorGeneration"]
+    discovery = deep.dispatch_discovery_worker(
+        "discovery-1", succeed=False, coordinator_generation=generation
     )
-    result.write_text("{}\n")
-    expire_deep_scan_coordinator(state_dir, scan_id)
-    assert (
-        claim_deep_scan_coordinator(state_dir, codex_home, scan_id)["deepScan"][
-            "coordinatorGeneration"
+    message = "Worker stopped by policy."
+    failed = deep.upsert_worker(
+        discovery,
+        status="failed",
+        error=message,
+        terminal_failure=terminal,
+        coordinator_generation=generation,
+    )["deepScan"]
+    expected = message if terminal else None
+    assert (failed["status"], failed["error"]) == ("running", expected)
+    assert failed["workers"][0]["error"] == message
+
+    deep.expire()
+    adopted = deep.claim()
+    assert adopted["coordinatorDisposition"] == "adopted"
+    assert adopted["deepScan"]["error"] == expected
+    generation = ("--coordinator-generation", str(adopted["deepScan"]["coordinatorGeneration"]))
+    manifest = deep.directory / "finish.json"
+    manifest.write_text("{}")
+    if terminal:
+        assert message in deep.finish("capped", manifest, *generation, check=False)["stderr"]
+    if cancel:
+        deep.command("cancel-scan", "--thread-id", "thread-deep-scan")
+        final = deep.read()
+        assert (final["status"], final["error"]) == ("canceled", None)
+    else:
+        final = deep.command("fail-deep-scan", "--message", "Cleanup failed.", *generation)[
+            "deepScan"
         ]
-        == 3
+        assert final["error"] == (expected or "Cleanup failed.")
+    assert final["workers"][0]["error"] == message
+
+
+@pytest.mark.cross_platform
+def test_expired_generation_cannot_mutate_recovered_scan(tmp_path: Path) -> None:
+    deep = start_target_scan(tmp_path, config="[deep_scan]\nstop_after_no_new = 1\n")
+    deep.claim()
+    source = deep.dispatch_discovery_worker("accepted", coordinator_generation=2)
+    deep.expire()
+    recovered = deep.claim()["deepScan"]
+    assert (recovered["status"], recovered["coordinatorGeneration"]) == ("running", 3)
+    worker = new_worker(deep.directory, "setup")
+    record = partial(
+        deep.record_iteration, [source.id], no_new_streak=1, reducer=deep.prepare_reducer()
     )
-    operations = {
-        "worker": (
-            "upsert-deep-scan-worker",
-            "--worker-id",
-            worker,
-            "--kind",
-            "discovery",
-            "--status",
-            "succeeded",
-            "--prompt-path",
-            str(prompt),
-            "--artifact-dir",
-            str(artifacts),
-            "--result-manifest-path",
-            str(result),
-        ),
-        "progress": ("update-progress", "--phase", "discovery"),
-        "failure": ("fail-deep-scan", "--message", "stale coordinator"),
-        "dedup": (
-            "claim-deep-scan-dedup",
-            "--worker-id",
-            str(uuid.uuid4()),
-            "--prompt-path",
-            str(prompt),
-            "--artifact-dir",
-            str(artifacts),
-            "--input-worker-id",
-            worker,
-        ),
-        "commit": (
-            "commit-deep-scan-dedup",
-            "--worker-id",
-            worker,
-            "--result-manifest-path",
-            str(result),
-            "--new-findings-count",
-            "0",
-        ),
-        "finish": (
-            "finish-deep-scan",
-            "--terminal-reason",
-            "capped",
-            "--manifest-path",
-            str(result),
-        ),
-        "renewal": ("claim-deep-scan-coordinator", "--thread-id", "thread-deep-scan"),
-    }
-    command, *arguments = operations[mutation]
-    rejected = run_workbench(
-        state_dir,
-        command,
-        "--scan-id",
-        scan_id,
-        *arguments,
-        "--coordinator-generation",
-        "2",
-        check=False,
-        environment=deep_environment(codex_home),
-    )
-
-    assert rejected["returncode"] != 0
-    assert "coordinator" in str(rejected["stderr"]).lower()
-    persisted = run_workbench(
-        state_dir,
-        "get-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--thread-id",
-        "thread-deep-scan",
-        environment=deep_environment(codex_home),
-    )["deepScan"]
-    assert (persisted["status"], persisted["coordinatorGeneration"]) == ("running", 3)
+    phase = deep.command("get-scan")["scan"]["progress"]["phase"]
+    error = "lease belongs to a newer generation"
+    stale = ("--coordinator-generation", "2")
+    reject(error, deep.claim, *stale)
+    reject(error, deep.upsert_worker, worker, kind="setup", coordinator_generation=2)
+    reject(error, deep.command, "update-progress", "--phase", "validation", *stale)
+    reject(error, deep.command, "fail-deep-scan", "--message", "late failure", *stale)
+    reject(error, record, coordinator_generation=2)
+    assert deep.read() == recovered
+    assert deep.command("get-scan")["scan"]["progress"]["phase"] == phase
+    committed = record(coordinator_generation=3)["deepScan"]
+    finish = partial(deep.finish, "saturated", deep.manifest(), "--coordinator-generation")
+    reject(error, finish, "2")
+    assert deep.read() == committed
+    assert finish("3")["deepScan"]["status"] == "succeeded"
 
 
-@pytest.mark.parametrize(
-    ("artifact_name", "failure_kind", "expected_error"),
-    [
-        (
-            "inScopeFilesPath",
-            "missing",
-            "Canonical in-scope inventory path must be an existing path inside the scan directory.",
-        ),
-        (
-            "candidateLedgerPath",
-            "missing",
-            None,
-        ),
-        (
-            "inScopeFilesPath",
-            "symlink",
-            "Canonical in-scope inventory path must be a canonical non-symlink path.",
-        ),
-        (
-            "candidateLedgerPath",
-            "symlink",
-            "Canonical candidate ledger path must be a canonical non-symlink path.",
-        ),
-    ],
-)
-def test_reducer_commit_requires_safe_standard_canonical_artifacts(
-    tmp_path: Path, artifact_name: str, failure_kind: str, expected_error: str | None
-) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    scan_id = str(begun["deepScan"]["scanId"])
-    scan_dir = Path(str(begun["deepScan"]["scanDir"]))
-    input_worker_ids = [
-        dispatch_discovery_worker(
-            state_dir,
-            codex_home,
-            scan_id=scan_id,
-            scan_dir=scan_dir,
-            name=f"canonical-input-{index}",
-        )[0]
-        for index in range(2)
-    ]
+def test_review_counts_follow_worker_status_until_reducer_commits(tmp_path):
+    deep = start_target_scan(tmp_path)
 
-    reducer_id = str(uuid.uuid4())
-    prompt_path, artifact_dir, result_path = worker_paths(scan_dir, "canonical-reducer")
-    run_workbench(
-        state_dir,
-        "claim-deep-scan-dedup",
-        "--scan-id",
-        scan_id,
-        "--worker-id",
-        reducer_id,
-        "--prompt-path",
-        str(prompt_path),
-        "--artifact-dir",
-        str(artifact_dir),
-        *(item for input_id in input_worker_ids for item in ("--input-worker-id", input_id)),
-        environment=deep_environment(codex_home),
-    )
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=reducer_id,
-        kind="dedup",
-        status="running",
-        prompt_path=prompt_path,
-        artifact_dir=artifact_dir,
-        attempt=1,
-    )
-
-    canonical = write_canonical_artifacts(scan_dir)
-    artifact = canonical[artifact_name]
-    artifact.unlink()
-    if failure_kind == "symlink":
-        replacement = artifact_dir / f"replacement-{artifact_name}.txt"
-        replacement.write_text("")
-        artifact.symlink_to(replacement)
-    result_path.write_text("{}\n")
-    staged_ledger = artifact_dir / "staged-candidate-ledger.jsonl"
-    staged_ledger.write_text("")
-    commit_args = (
-        "commit-deep-scan-dedup",
-        "--scan-id",
-        scan_id,
-        "--worker-id",
-        reducer_id,
-        "--result-manifest-path",
-        str(result_path),
-        "--candidate-ledger-path",
-        str(staged_ledger),
-        "--new-findings-count",
-        "0",
-    )
-    if expected_error is None:
-        committed = run_workbench(
-            state_dir,
-            *commit_args,
-            environment=deep_environment(codex_home),
-        )["deepScan"]
-        assert committed["canonicalArtifacts"] is None
-        assert artifact.read_text() == staged_ledger.read_text()
-        return
-    rejected = run_workbench(
-        state_dir,
-        *commit_args,
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-    assert expected_error in str(rejected["stderr"])
-
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute(
-            "SELECT status FROM deep_scan_workers WHERE id = ?", (reducer_id,)
-        ).fetchone() == ("running",)
-        assert connection.execute(
-            """
-            SELECT merge_state FROM deep_scan_workers
-            WHERE scan_id = ? AND kind = 'discovery'
-            ORDER BY completion_sequence
-            """,
-            (scan_id,),
-        ).fetchall() == [("merging",), ("merging",)]
-        assert (
-            connection.execute(
-                """
-            SELECT canonical_inventory_path, canonical_finding_report_path,
-                canonical_candidates_path, dedupe_report_path, seed_research_path,
-                work_ledger_path, raw_candidates_path, coverage_ledger_path, findings_dir
-            FROM deep_scan_runs
-            WHERE scan_id = ?
-            """,
-                (scan_id,),
-            ).fetchone()
-            == (None,) * 9
-        )
-
-    if failure_kind == "symlink":
-        artifact.unlink()
-    artifact.write_text("")
-    committed = run_workbench(
-        state_dir,
-        *commit_args,
-        environment=deep_environment(codex_home),
-    )["deepScan"]
-    assert committed["canonicalArtifacts"] is None
-
-
-def test_scan_progress_projects_active_and_completed_independent_reviews(
-    tmp_path: Path,
-) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
-    started = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    scan_id = str(started["deepScan"]["scanId"])
-    scan_dir = Path(str(started["deepScan"]["scanDir"]))
-
-    def independent_reviews() -> dict[str, int | bool]:
-        context = run_workbench(state_dir, "get-scan", "--scan-id", scan_id)
-        return context["scan"]["progress"]["independentReviews"]
-
-    assert independent_reviews() == {
-        "active": 0,
-        "completed": 0,
-        "maximum": 40,
-        "consolidating": False,
-    }
-
-    first_prompt, first_artifacts, first_result = worker_paths(scan_dir, "discovery-1")
-    second_prompt, second_artifacts, _ = worker_paths(scan_dir, "discovery-2")
-    first_worker_id = str(uuid.uuid4())
-    second_worker_id = str(uuid.uuid4())
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=first_worker_id,
-        kind="discovery",
-        status="running",
-        prompt_path=first_prompt,
-        artifact_dir=first_artifacts,
-        attempt=1,
-    )
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=second_worker_id,
-        kind="discovery",
-        status="running",
-        prompt_path=second_prompt,
-        artifact_dir=second_artifacts,
-        attempt=1,
-    )
-    assert independent_reviews() == {
-        "active": 2,
-        "completed": 0,
-        "maximum": 40,
-        "consolidating": False,
-    }
-
-    first_result.write_text("{}\n")
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=first_worker_id,
-        kind="discovery",
-        status="succeeded",
-        prompt_path=first_prompt,
-        artifact_dir=first_artifacts,
-        result_path=first_result,
-        attempt=1,
-    )
-    assert independent_reviews() == {
-        "active": 1,
-        "completed": 1,
-        "maximum": 40,
-        "consolidating": False,
-    }
-
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=second_worker_id,
-        kind="discovery",
-        status="canceled",
-        prompt_path=second_prompt,
-        artifact_dir=second_artifacts,
-        attempt=1,
-    )
-    assert independent_reviews() == {
-        "active": 0,
-        "completed": 1,
-        "maximum": 40,
-        "consolidating": False,
-    }
-
-
-def test_reducer_claim_updates_review_pass_once_and_projects_consolidation(
-    tmp_path: Path,
-) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
-    started = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    scan_id = str(started["deepScan"]["scanId"])
-    scan_dir = Path(str(started["deepScan"]["scanDir"]))
-    first_worker_id, _, _, _ = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="discovery-1",
-    )
-    second_worker_id, _, _, _ = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="discovery-2",
-    )
-    reducer_id = str(uuid.uuid4())
-    prompt_path, artifact_dir, _ = worker_paths(scan_dir, "dedup-1")
-    claim_args = (
-        "claim-deep-scan-dedup",
-        "--scan-id",
-        scan_id,
-        "--worker-id",
-        reducer_id,
-        "--prompt-path",
-        str(prompt_path),
-        "--artifact-dir",
-        str(artifact_dir),
-        "--input-worker-id",
-        first_worker_id,
-        "--input-worker-id",
-        second_worker_id,
-    )
-
-    for _ in range(2):
-        run_workbench(state_dir, *claim_args, environment=deep_environment(codex_home))
-        progress = run_workbench(state_dir, "get-scan", "--scan-id", scan_id)["scan"]["progress"]
-        assert progress["reviewPass"] == 1
+    def check(active, completed, consolidating):
+        progress = deep.command("get-scan")["scan"]["progress"]
+        assert deep.command("get-scan", "--progress-only") == {"scan": {"progress": progress}}
         assert progress["independentReviews"] == {
-            "active": 0,
-            "completed": 2,
+            "active": active,
+            "completed": completed,
             "maximum": 40,
-            "consolidating": True,
+            "consolidating": consolidating,
         }
 
+    check(0, 0, False)
+    first = deep.dispatch_discovery_worker("first", succeed=False)
+    second = deep.dispatch_discovery_worker("second", succeed=False)
+    check(2, 0, False)
+    first.result.write_text("{}")
+    deep.upsert_worker(first, status="succeeded", result_path=first.result)
+    check(1, 1, False)
+    deep.upsert_worker(second, status="canceled")
+    check(0, 1, True)
+    deep.record_iteration([first.id], no_new_streak=1)
+    check(0, 1, False)
 
-@pytest.mark.parametrize(
-    ("workers_configuration", "available_parallelism", "expected_workers"),
-    [
-        (None, 1, 4),
-        (None, 16, 4),
-        ('workers = "auto"\n', 1, 4),
-        ('workers = "auto"\n', 16, 4),
-        ("workers = 1\n", 16, 1),
-        ("workers = 6\n", 1, 6),
-    ],
-)
-def test_deep_scan_worker_defaults_do_not_depend_on_available_parallelism(
-    tmp_path: Path,
-    workers_configuration: str | None,
-    available_parallelism: int,
-    expected_workers: int,
-) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    if workers_configuration is not None:
-        write_deep_config(codex_home, "[deep_scan]\n" + workers_configuration)
-    target = tmp_path / "target"
-    target.mkdir()
 
-    deep_scan = run_workbench(
-        state_dir,
-        "begin-deep-scan",
-        "--thread-id",
-        "thread-deep-scan",
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--scan-root",
-        str(tmp_path / "scans"),
-        "--available-parallelism",
-        str(available_parallelism),
-        environment=deep_environment(codex_home),
-    )["deepScan"]
-
-    assert deep_scan["config"] == {
-        "workers": expected_workers,
+def test_default_deep_config_with_limited_parallelism(tmp_path):
+    begin = target_request(tmp_path)
+    assert begin("--available-parallelism", "1")["deepScan"]["config"] == {
+        "workers": 4,
         "subagents": 3,
         "stopAfterNoNew": 4,
         "stopAfterConsecutiveErrors": 3,
@@ -1291,124 +890,80 @@ def test_deep_scan_worker_defaults_do_not_depend_on_available_parallelism(
     }
 
 
-def test_deep_scan_prefers_explicit_config_path(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    write_deep_config(codex_home, "[deep_scan]\nworkers = 2\n")
-    isolated_config_path = tmp_path / "isolated-deep-scan.toml"
-    isolated_config_path.write_text("[deep_scan]\nworkers = 7\n")
-    target = tmp_path / "target"
-    target.mkdir()
+def test_explicit_config_allows_retry_after_invalid_home_config(tmp_path, monkeypatch):
+    begin = target_request(tmp_path)
+    write_deep_config(tmp_path / "codex-home", "[deep_scan]\nsubagents = -1\n")
+    reject("deep_scan.subagents must be a non-negative integer", begin)
+    with workbench_transaction(tmp_path / "state") as db:
+        assert not db.execute("SELECT 1 FROM scans").fetchone()
 
-    deep_scan = run_workbench(
-        state_dir,
-        "begin-deep-scan",
-        "--thread-id",
-        "thread-deep-scan",
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--scan-root",
-        str(tmp_path / "scans"),
-        "--available-parallelism",
-        "16",
-        environment={
-            **deep_environment(codex_home),
-            "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH": str(isolated_config_path),
-        },
-    )["deepScan"]
-
-    assert deep_scan["config"]["workers"] == 7
+    config = tmp_path / "explicit.toml"
+    config.write_text("[deep_scan]\nworkers = 7\nstop_after_consecutive_errors = 2\n")
+    monkeypatch.setenv("CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH", str(config))
+    retry = begin("--available-parallelism", "1")
+    assert retry["startDisposition"] == "created"
+    assert retry["deepScan"]["config"]["workers"] == 7
+    assert retry["deepScan"]["config"]["stopAfterConsecutiveErrors"] == 2
+    assert retry["deepScan"]["consecutiveErrors"] == 0
 
 
-def test_target_begin_is_atomic_idempotent_and_snapshots_config(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    config_path = write_deep_config(
-        codex_home,
-        "[deep_scan]\n"
-        'workers = "auto"\n'
-        "subagents = 2\n"
-        "stop_after_no_new = 4\n"
-        "max_discovery_runs = 12\n"
-        "max_time_hours = 2.5\n",
+def test_concurrent_target_requests_share_one_scan_and_its_original_config(tmp_path):
+    state, target = empty_target_paths(tmp_path)
+    (target / "source.py").touch()
+    config = write_deep_config(
+        tmp_path / "codex-home",
+        '[deep_scan]\nworkers = "auto"\nsubagents = 2\nstop_after_no_new = 9\nmax_discovery_runs = 12\nmax_time_hours = 2.5\n',
     )
-    target = tmp_path / "target"
-    target.mkdir()
-    (target / "source.py").write_text("print('fixture')\n")
-    scan_root = tmp_path / "scans"
+    context = "Repository: https://github.com/example/security-review"
+    begin = partial(target_request(tmp_path), "--available-parallelism", "16", user_context=context)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(lambda _: begin(service_tier="default"), range(2)))
+    assert {r["startDisposition"] for r in results} == {"created", "joined"}
+    run = results[0]["deepScan"]
+    scan_id = run["scanId"]
+    config.write_text("[deep_scan]\nworkers = 1\nmax_time_hours = 8\n")
+    later = begin(service_tier="priority")
+    assert later["startDisposition"] == "joined"
+    for response in [*results, later]:
+        saved = response["deepScan"]
+        assert (saved["scanId"], saved["status"], saved["phase"]) == (scan_id, "running", "setup")
+        assert (saved["userContext"], saved["serviceTier"]) == (context, "default")
+        assert saved["config"] == {
+            "workers": 4,
+            "subagents": 2,
+            "stopAfterNoNew": 9,
+            "stopAfterConsecutiveErrors": 3,
+            "maxDiscoveryRuns": 12,
+            "maxTimeHours": 2.5,
+        }
+        assert saved["workers"] == []
+        assert saved["canonicalArtifacts"] is None
 
-    first = begin_target_scan(state_dir, codex_home, target, scan_root)
-    assert first["startDisposition"] == "created"
-    deep_scan = first["deepScan"]
-    assert deep_scan["status"] == "running"
-    assert deep_scan["phase"] == "setup"
-    assert deep_scan["config"] == {
-        "workers": 4,
-        "subagents": 2,
-        "stopAfterNoNew": 4,
-        "stopAfterConsecutiveErrors": 3,
-        "maxDiscoveryRuns": 12,
-        "maxTimeHours": 2.5,
-    }
-    assert deep_scan["workers"] == []
-    scan_id = str(deep_scan["scanId"])
-    scan_dir = Path(str(deep_scan["scanDir"]))
-    scan = run_workbench(state_dir, "get-scan", "--scan-id", scan_id)["scan"]
-    assert scan["contract"]["target"]["targetId"] == stable_target_id(target)
-    assert scan["progress"]["coverage"]["filesTotal"] == 1
-    assert deep_scan["canonicalArtifacts"] is None
-
-    config_path.write_text("[deep_scan]\nworkers = 1\nmax_time_hours = 8\n")
-    second = begin_target_scan(state_dir, codex_home, target, scan_root)
-    assert second["startDisposition"] == "joined"
-    assert second["deepScan"]["scanId"] == deep_scan["scanId"]
-    assert second["deepScan"]["config"] == deep_scan["config"]
-
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute("SELECT COUNT(*) FROM workspaces").fetchone() == (1,)
-        assert connection.execute("SELECT COUNT(*) FROM scans").fetchone() == (1,)
-        assert connection.execute("SELECT COUNT(*) FROM deep_scan_runs").fetchone() == (1,)
-        assert connection.execute("SELECT max_time_hours FROM deep_scan_runs").fetchone() == (2.5,)
-        assert (
-            connection.execute(
-                """
-            SELECT canonical_inventory_path, canonical_finding_report_path,
-                canonical_candidates_path, dedupe_report_path, seed_research_path,
-                work_ledger_path, raw_candidates_path, coverage_ledger_path, findings_dir
-            FROM deep_scan_runs
-            """
-            ).fetchone()
-            == (None,) * 9
-        )
-        assert connection.execute("SELECT handoff_status FROM scans").fetchone() == ("delivered",)
-        assert connection.execute("SELECT target_id FROM scans").fetchone() == (
-            stable_target_id(target),
-        )
-        assert connection.execute("SELECT target_id FROM workspaces").fetchone() == (
-            stable_target_id(target),
-        )
-        with pytest.raises(sqlite3.IntegrityError):
-            connection.execute("UPDATE deep_scan_runs SET canonical_inventory_path = 'partial'")
-
-    mark_deep_coordinator_succeeded(state_dir, scan_id, scan_dir)
-    write_completed_contract(
-        scan_dir,
+    reject(
+        "orchestration must finish and persist its manifest",
+        scan_command,
+        state,
+        "complete-scan",
         scan_id,
-        target,
-        relative_path="source.py",
-        coverage_mode="deep_repository",
     )
-    completed = run_workbench(state_dir, "complete-scan", "--scan-id", scan_id)["scan"]
-    assert completed["progress"]["status"] == "complete"
+    scan = get_scan(state, scan_id)["scan"]
+    assert scan["contract"]["target"]["targetId"] == stable_target_id(target)
+    assert scan["progress"]["coverage"]["filesTotal"] is None
+    with workbench_transaction(state) as db:
+        for table in ("scans", "workspaces"):
+            assert db.execute(f"SELECT target_id, user_context FROM {table}").fetchall() == [
+                (stable_target_id(target), context)
+            ]
+        assert db.execute("SELECT handoff_status FROM scans").fetchone() == ("delivered",)
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("UPDATE deep_scan_runs SET canonical_inventory_path = 'partial'")
+    assert get_deep_scan(state, scan_id, "thread-deep-scan")["deepScan"]["status"] == "running"
+    assert complete_target_scan(state, run)["progress"]["status"] == "complete"
 
 
 def test_sdk_scan_begin_claims_its_existing_scan(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
     codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
+    state_dir, target = empty_target_paths(tmp_path)
     (target / "source.py").write_text("print('fixture')\n")
     scan_dir = tmp_path / "scan"
     scan_dir.mkdir(mode=0o700)
@@ -1423,760 +978,325 @@ def test_sdk_scan_begin_claims_its_existing_scan(tmp_path: Path) -> None:
         "--registration-json-stdin",
         input_text=json.dumps(
             {
-                "recipe": {
-                    "config": {},
-                    "mode": "deep",
-                    "repository": str(target),
-                    "target": {"kind": "repository", "paths": []},
-                },
+                "recipe": repository_recipe(target, "deep"),
                 "userContext": user_context,
             }
         ),
     )
-    scan_id = str(registered["scanId"])
-
-    premature = run_workbench(
+    scan_id = registered["scanId"]
+    reject(
+        "orchestration must finish and persist its manifest",
+        scan_command,
         state_dir,
         "complete-scan",
-        "--scan-id",
         scan_id,
-        environment=deep_environment(codex_home),
-        check=False,
     )
-    assert "orchestration must finish and persist its manifest" in str(premature["stderr"])
-
-    begun = run_workbench(
-        state_dir,
-        "begin-deep-scan",
-        "--thread-id",
-        "sdk-thread",
-        "--scan-id",
-        scan_id,
-        environment=deep_environment(codex_home),
-    )
-
-    assert begun["deepScan"]["scanId"] == scan_id
-    assert begun["deepScan"]["scanDir"] == str(scan_dir)
-    assert begun["deepScan"]["userContext"] == user_context
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    resume = partial(resume_deep_scan, state_dir, scan_id, environment=deep_environment(codex_home))
+    other = partial(resume, "other-thread", "--model-thread-id", "other-thread")
+    reject("awaiting its owning Codex thread", other)
+    scan_command(state_dir, "set-scan-thread", scan_id, "--thread-id", "sdk-thread")
+    reject("requires its owning Codex thread", other)
+    begun = resume("sdk-thread", "--model-thread-id", "sdk-thread", "--service-tier", "priority")[
+        "deepScan"
+    ]
+    assert begun["serviceTier"] == "priority"
+    assert begun["scanId"] == scan_id
+    assert begun["scanDir"] == str(scan_dir)
+    assert begun["userContext"] == user_context
+    scan = DeepScan(state_dir, codex_home, scan_id, scan_dir)
+    scan.upsert_worker(new_worker(scan_dir, "worker"), thread_id="worker-thread")
+    restore_v53_schema(state_dir)
+    # An existing run from a host without tier metadata keeps using its config.
+    resumed = resume("sdk-thread", "--service-tier", "default")["deepScan"]
+    assert resumed["serviceTier"] is None
+    assert resumed["workers"][0]["sdkThreadId"] == "worker-thread"
+    reject("owning Codex thread", resume, "another-thread")
+    with workbench_transaction(state_dir) as connection:
         assert connection.execute("SELECT COUNT(*) FROM scans").fetchone() == (1,)
         assert connection.execute("SELECT thread_id FROM workspaces").fetchone() == ("sdk-thread",)
+        assert connection.execute(
+            "SELECT pending_target_project_path FROM deep_scan_runs"
+        ).fetchone() == (None,)
         assert connection.execute("SELECT deep_scan_owner_thread_id FROM scans").fetchone() == (
             "sdk-thread",
         )
 
-    rejected = run_workbench(
-        state_dir,
-        "begin-deep-scan",
-        "--thread-id",
-        "another-thread",
-        "--scan-id",
-        scan_id,
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-    assert "owning Codex thread" in str(rejected["stderr"])
 
-
-def test_sdk_scan_rejects_invalid_handoff_before_claiming_ownership(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("claim_kind", ("ordinary", "recovery", "legacy"))
+def test_sdk_scan_joins_only_with_current_delivered_handoff(
+    tmp_path: Path, claim_kind: str, workbench_api
+) -> None:
+    state_dir, target = empty_target_paths(tmp_path)
     scan_dir = tmp_path / "scan"
     scan_dir.mkdir(mode=0o700)
-    registered = run_workbench(
-        state_dir,
-        "register-cli-scan",
-        "--scan-dir",
-        str(scan_dir),
-        "--repository",
-        str(target),
-        "--recipe-json",
-        json.dumps(
-            {
-                "config": {},
-                "mode": "deep",
-                "repository": str(target),
-                "target": {"kind": "repository", "paths": []},
-            }
-        ),
+    registered = register_scan(
+        state_dir, target, scan_dir, recipe=repository_recipe(target, "deep")
     )
     scan_id = str(registered["scanId"])
-    claim_token = str(uuid.uuid4())
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE scans SET handoff_claim_token = ? WHERE id = ?",
-            (claim_token, scan_id),
+    environment = deep_environment(tmp_path / "codex-home")
+    resume_deep_scan(state_dir, scan_id, "former-owner", environment=environment)
+    token = str(uuid.uuid4())
+    stored = {"legacy": None, "ordinary": token, "recovery": f"recovery_{token}"}[claim_kind]
+    database = state_dir / "workbench.sqlite3"
+    with sqlite_transaction(database) as db:
+        db.execute(
+            "UPDATE scans SET deep_scan_owner_thread_id = NULL, handoff_claim_token = ?", (stored,)
+        )
+        db.execute("UPDATE workspaces SET thread_id = NULL")
+
+    def claim(supplied: str | None, *, check: bool = False) -> dict[str, object]:
+        return resume_deep_scan(
+            state_dir,
+            scan_id,
+            "requester",
+            *(("--claim-token", supplied) if supplied else ()),
+            environment=environment,
+            check=check,
         )
 
-    rejected = run_workbench(
-        state_dir,
-        "begin-deep-scan",
-        "--thread-id",
-        "unauthorized-thread",
-        "--scan-id",
-        scan_id,
-        environment=deep_environment(codex_home),
-        check=False,
-    )
+    with closing(sqlite3.connect(database)) as db:
+        db.row_factory = sqlite3.Row
 
-    assert "owned by another continuation" in str(rejected["stderr"])
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute("SELECT thread_id FROM workspaces").fetchone() == (None,)
-        assert connection.execute("SELECT deep_scan_owner_thread_id FROM scans").fetchone() == (
-            None,
-        )
+        def ownership():
+            row = db.execute(
+                "SELECT deep_scan_owner_thread_id, workspaces.thread_id, handoff_claim_token, handoff_status, "
+                "scans.updated_at, workspaces.updated_at FROM scans JOIN workspaces ON workspace_id=workspaces.id"
+            ).fetchone()
+            return tuple(row)
 
-    begun = run_workbench(
-        state_dir,
-        "begin-deep-scan",
-        "--thread-id",
-        "authorized-thread",
-        "--scan-id",
-        scan_id,
-        "--claim-token",
-        claim_token,
-        environment=deep_environment(codex_home),
-    )
-    assert begun["deepScan"]["scanId"] == scan_id
+        before = ownership()
+        assert before[:4] == (None, None, stored, "delivered")
+        wrong = str(uuid.uuid4())
+        if claim_kind == "legacy":
+            assert "claim-token" in claim("malformed")["stderr"]
+            assert ownership() == before
+        assert "owned by another continuation" in claim(wrong)["stderr"]
+        assert ownership() == before
+        if claim_kind == "ordinary":
+            assert "owned by another continuation" in claim(None)["stderr"]
+            assert ownership() == before
+            deep = load_script("deep_scan_workbench")
+            deep.configure(workbench_api["_WORKBENCH_DB_CONTEXT"])
+            args = argparse.Namespace(claim_token=stored)
+            for change in (f"handoff_claim_token = '{wrong}'", "handoff_status = 'pending'"):
+                db.execute(
+                    "CREATE TEMP TRIGGER replace_claim BEFORE UPDATE OF thread_id ON workspaces "
+                    f"BEGIN UPDATE scans SET {change} WHERE workspace_id=NEW.id; END"
+                )
+                with pytest.raises(SystemExit, match="owning Codex thread"):
+                    deep.begin_deep_scan_for_scan(db, scan_id, "requester", args)
+                # A failed claim must roll back before its caller closes the connection.
+                assert ownership() == before
+                db.execute("DROP TRIGGER replace_claim")
 
-
-def test_target_begin_preserves_url_user_context(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
-    (target / "source.py").write_text("print('fixture')\n")
-    user_context = "Repository: https://github.com/example/security-review"
-    begun = run_workbench(
-        state_dir,
-        "begin-deep-scan",
-        "--thread-id",
-        "thread-deep-url-context",
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--user-context",
-        user_context,
-        "--scan-root",
-        str(tmp_path / "scans"),
-        environment=deep_environment(codex_home),
-    )
-    assert begun["deepScan"]["userContext"] == user_context
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute("SELECT user_context FROM workspaces").fetchone() == (
-            user_context,
-        )
-        assert connection.execute("SELECT user_context FROM scans").fetchone() == (user_context,)
-
-
-@pytest.mark.parametrize(
-    ("configuration", "expected_no_new", "expected_errors"),
-    [
-        ("[deep_scan]\n", 4, 3),
-        ("[deep_scan]\nstop_after_no_new = 9\n", 9, 3),
-        ("[deep_scan]\nstop_after_consecutive_errors = 3\n", 4, 3),
-        (
-            "[deep_scan]\nstop_after_no_new = 7\nstop_after_consecutive_errors = 2\n",
-            7,
-            2,
-        ),
-    ],
-)
-def test_discovery_error_threshold_defaults_to_three_independently_of_no_new_threshold(
-    tmp_path: Path,
-    configuration: str,
-    expected_no_new: int,
-    expected_errors: int,
-) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    write_deep_config(codex_home, configuration)
-    target = tmp_path / "target"
-    target.mkdir()
-
-    deep_scan = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")["deepScan"]
-
-    assert deep_scan["config"]["stopAfterNoNew"] == expected_no_new
-    assert deep_scan["config"]["stopAfterConsecutiveErrors"] == expected_errors
-    assert deep_scan["consecutiveErrors"] == 0
-
-
-@pytest.mark.parametrize(("configured_hours", "expected_hours"), ((None, 96), (0.5, 0.5), (96, 96)))
-def test_deep_scan_snapshots_configured_discovery_time_limit(
-    tmp_path: Path, configured_hours: int | float | None, expected_hours: int | float
-) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    write_deep_config(
-        codex_home,
-        "[deep_scan]\n"
-        + ("" if configured_hours is None else f"max_time_hours = {configured_hours}\n"),
-    )
-    target = tmp_path / "target"
-    target.mkdir()
-
-    deep_scan = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")["deepScan"]
-
-    assert deep_scan["config"]["maxTimeHours"] == expected_hours
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute("SELECT max_time_hours FROM deep_scan_runs").fetchone() == (
-            expected_hours,
-        )
+        assert claim(stored, check=True)["startDisposition"] == "joined"
+        assert ownership()[:4] == ("requester", "requester", stored, "delivered")
 
 
 def test_replaceable_discovery_failures_count_once_and_reset_on_success(
     tmp_path: Path,
 ) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    scan_id = str(begun["deepScan"]["scanId"])
-    scan_dir = Path(str(begun["deepScan"]["scanDir"]))
-    failed_id = str(uuid.uuid4())
-    prompt, artifact_dir, _ = worker_paths(scan_dir, "refused-discovery")
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=failed_id,
-        kind="discovery",
-        status="running",
-        prompt_path=prompt,
-        artifact_dir=artifact_dir,
-        attempt=1,
-    )
+    deep = start_target_scan(tmp_path)
+    canceled = deep.dispatch_discovery_worker("user-canceled", succeed=False)
+    assert deep.upsert_worker(canceled, status="canceled")["deepScan"]["consecutiveErrors"] == 0
+    refused = new_worker(deep.directory, "refused-discovery")
+    deep.upsert_worker(refused)
 
     for _ in range(2):
-        result = upsert_worker(
-            state_dir,
-            codex_home,
-            scan_id=scan_id,
-            worker_id=failed_id,
-            kind="discovery",
+        result = deep.upsert_worker(
+            refused,
             status="canceled",
-            prompt_path=prompt,
-            artifact_dir=artifact_dir,
-            attempt=1,
             error="policy_refusal: request refused by cybersecurity policy",
             replaceable_failure_kind="policy_refusal",
         )["deepScan"]
         assert result["consecutiveErrors"] == 1
 
-    failed_worker = next(worker for worker in result["workers"] if worker["id"] == failed_id)
+    failed_worker = next(worker for worker in result["workers"] if worker["id"] == refused.id)
     assert failed_worker["status"] == "canceled"
     assert "policy_refusal" in str(failed_worker["error"])
 
-    successful_id, _, _, _ = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="successful-replacement",
-    )
-    recovered = run_workbench(
-        state_dir,
-        "get-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--thread-id",
-        "thread-deep-scan",
-        environment=deep_environment(codex_home),
-    )["deepScan"]
+    successful_id = deep.dispatch_discovery_worker("successful-replacement").id
+    recovered = deep.read()
     assert recovered["consecutiveErrors"] == 0
-    assert recovered["dispatchedCount"] == 2
+    assert recovered["dispatchedCount"] == 3
     replacement = next(worker for worker in recovered["workers"] if worker["id"] == successful_id)
     assert replacement["status"] == "succeeded"
 
 
-def test_failed_reducer_rebuffers_claimed_inputs_for_same_generation_replacement(
-    tmp_path: Path,
-) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    write_deep_config(
-        codex_home,
-        "[deep_scan]\nworkers = 3\nsubagents = 0\nstop_after_no_new = 6\nmax_discovery_runs = 6\n",
-    )
-    target = tmp_path / "target"
-    target.mkdir()
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")["deepScan"]
-    scan_id = str(begun["scanId"])
-    scan_dir = Path(str(begun["scanDir"]))
-    claim_deep_scan_coordinator(state_dir, codex_home, scan_id)
+def test_target_continuation_reuses_only_the_same_snapshot_across_threads(tmp_path):
+    state, target = empty_target_paths(tmp_path)
+    source = target / "source.py"
+    source.write_text("scanned\n")
+    context = "Review authentication only."
+    begin = partial(target_request(tmp_path), user_context=context)
+    first = begin(thread_id="owner")["deepScan"]
+    scan_id = first["scanId"]
+    manifest = mark_deep_coordinator_succeeded(state, scan_id, Path(first["scanDir"]))
+    invalid = write_deep_config(tmp_path / "codex-home", "[deep_scan]\nsubagents = -1\n")
 
-    previously_merged = [
-        dispatch_discovery_worker(
-            state_dir,
-            codex_home,
-            scan_id=scan_id,
-            scan_dir=scan_dir,
-            name=f"previously-merged-{index}",
-            coordinator_generation=2,
-        )[0]
-        for index in range(2)
-    ]
-    commit_reducer(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="previous-reducer",
-        input_worker_ids=previously_merged,
-        new_findings_count=1,
-        coordinator_generation=2,
-    )
-    canonical_ledger = scan_dir / "artifacts" / "02_discovery" / "candidate_ledger.jsonl"
-    canonical_ledger.write_text('{"candidate":"previously committed"}\n')
-
-    claimed_inputs = [
-        dispatch_discovery_worker(
-            state_dir,
-            codex_home,
-            scan_id=scan_id,
-            scan_dir=scan_dir,
-            name=f"claimed-{index}",
-            coordinator_generation=2,
-        )[0]
-        for index in range(2)
-    ]
-    unclaimed_input = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="unclaimed-discovery",
-        coordinator_generation=2,
-    )[0]
-    discovery_failure, discovery_prompt, discovery_dir, _ = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="failed-discovery",
-        succeed=False,
-        coordinator_generation=2,
-    )
-    counter_before_failure = upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=discovery_failure,
-        kind="discovery",
-        status="canceled",
-        prompt_path=discovery_prompt,
-        artifact_dir=discovery_dir,
-        attempt=1,
-        error="transient_error: fixture discovery failure",
-        replaceable_failure_kind="transient_error",
-        coordinator_generation=2,
-    )["deepScan"]["consecutiveErrors"]
-    assert counter_before_failure == 1
-
-    failed_reducer = str(uuid.uuid4())
-    failed_prompt, failed_dir, _ = worker_paths(scan_dir, "failed-reducer")
-    run_workbench(
-        state_dir,
-        "claim-deep-scan-dedup",
-        "--scan-id",
+    retry = begin(thread_id="next")
+    assert retry["startDisposition"] == "joined"
+    continued = retry["deepScan"]
+    assert (continued["scanId"], continued["manifestPath"], continued["userContext"]) == (
         scan_id,
-        "--worker-id",
-        failed_reducer,
-        "--prompt-path",
-        str(failed_prompt),
-        "--artifact-dir",
-        str(failed_dir),
-        *(item for worker in claimed_inputs for item in ("--input-worker-id", worker)),
-        "--coordinator-generation",
-        "2",
-        environment=deep_environment(codex_home),
-    )
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=failed_reducer,
-        kind="dedup",
-        status="running",
-        prompt_path=failed_prompt,
-        artifact_dir=failed_dir,
-        attempt=1,
-        coordinator_generation=2,
-    )
-
-    failed = upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=failed_reducer,
-        kind="dedup",
-        status="failed",
-        prompt_path=failed_prompt,
-        artifact_dir=failed_dir,
-        attempt=1,
-        error="fixture reducer exhausted its attempts",
-        coordinator_generation=2,
-    )["deepScan"]
-    failed_workers = {worker["id"]: worker for worker in failed["workers"]}
-    assert failed["phase"] == "discovery"
-    assert failed["consecutiveErrors"] == counter_before_failure
-    assert all(failed_workers[worker]["mergeState"] == "merged" for worker in previously_merged)
-    assert all(failed_workers[worker]["mergeState"] == "buffered" for worker in claimed_inputs)
-    assert failed_workers[unclaimed_input]["mergeState"] == "buffered"
-    assert failed_workers[failed_reducer]["status"] == "failed"
-    assert failed_workers[failed_reducer]["error"] == "fixture reducer exhausted its attempts"
-    assert canonical_ledger.read_text() == '{"candidate":"previously committed"}\n'
-
-    replacement_reducer = str(uuid.uuid4())
-    replacement_prompt, replacement_dir, replacement_result = worker_paths(
-        scan_dir, "replacement-reducer"
-    )
-    replacement_inputs = [*claimed_inputs, unclaimed_input]
-    claimed = run_workbench(
-        state_dir,
-        "claim-deep-scan-dedup",
-        "--scan-id",
-        scan_id,
-        "--worker-id",
-        replacement_reducer,
-        "--prompt-path",
-        str(replacement_prompt),
-        "--artifact-dir",
-        str(replacement_dir),
-        *(item for worker in replacement_inputs for item in ("--input-worker-id", worker)),
-        "--coordinator-generation",
-        "2",
-        environment=deep_environment(codex_home),
-    )["deepScan"]
-    assert claimed["phase"] == "reducing"
-
-    replayed = upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=failed_reducer,
-        kind="dedup",
-        status="failed",
-        prompt_path=failed_prompt,
-        artifact_dir=failed_dir,
-        attempt=1,
-        error="fixture reducer exhausted its attempts",
-        coordinator_generation=2,
-    )["deepScan"]
-    replayed_workers = {worker["id"]: worker for worker in replayed["workers"]}
-    assert replayed["phase"] == "reducing"
-    assert replayed["consecutiveErrors"] == counter_before_failure
-    assert all(replayed_workers[worker]["mergeState"] == "merging" for worker in replacement_inputs)
-
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=replacement_reducer,
-        kind="dedup",
-        status="running",
-        prompt_path=replacement_prompt,
-        artifact_dir=replacement_dir,
-        attempt=1,
-        coordinator_generation=2,
-    )
-    replacement_result.write_text("{}\n")
-    committed = run_workbench(
-        state_dir,
-        "commit-deep-scan-dedup",
-        "--scan-id",
-        scan_id,
-        "--worker-id",
-        replacement_reducer,
-        "--result-manifest-path",
-        str(replacement_result),
-        "--new-findings-count",
-        "0",
-        "--coordinator-generation",
-        "2",
-        environment=deep_environment(codex_home),
-    )["deepScan"]
-    committed_workers = {worker["id"]: worker for worker in committed["workers"]}
-    assert committed["consecutiveErrors"] == counter_before_failure
-    assert all(
-        committed_workers[worker]["mergeState"] == "merged"
-        for worker in [*previously_merged, *replacement_inputs]
-    )
-    assert committed_workers[failed_reducer]["status"] == "failed"
-    assert canonical_ledger.read_text() == '{"candidate":"previously committed"}\n'
-
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        receipts = connection.execute(
-            "SELECT discovery_worker_id FROM deep_scan_dedup_inputs "
-            "WHERE dedup_worker_id = ? ORDER BY input_order",
-            (failed_reducer,),
-        ).fetchall()
-    assert [worker for (worker,) in receipts] == claimed_inputs
-
-    manifest = scan_dir / "coordinator-manifest.json"
-    manifest.write_text("{}\n")
-    finished = run_workbench(
-        state_dir,
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
-        "capped",
-        "--manifest-path",
         str(manifest),
-        "--coordinator-generation",
-        "2",
-        environment=deep_environment(codex_home),
-    )["deepScan"]
-    assert finished["status"] == "succeeded"
-    assert finished["consecutiveErrors"] == counter_before_failure
-
-
-def test_ordinary_discovery_cancellation_does_not_increment_failure_streak(
-    tmp_path: Path,
-) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    scan_id = str(begun["deepScan"]["scanId"])
-    scan_dir = Path(str(begun["deepScan"]["scanDir"]))
-    worker_id = str(uuid.uuid4())
-    prompt, artifact_dir, _ = worker_paths(scan_dir, "user-canceled-discovery")
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=worker_id,
-        kind="discovery",
-        status="running",
-        prompt_path=prompt,
-        artifact_dir=artifact_dir,
-        attempt=1,
+        context,
     )
+    assert get_scan(state, scan_id)["scan"]["progress"]["independentReviews"] == {
+        "active": 0,
+        "completed": 0,
+        "maximum": 40,
+        "consolidating": True,
+    }
+    with workbench_transaction(state) as db:
+        assert db.execute("SELECT deep_scan_owner_thread_id FROM scans").fetchall() == [("owner",)]
+        assert db.execute("SELECT scan_id FROM deep_scan_runs").fetchall() == [(scan_id,)]
+        assert db.execute("SELECT COUNT(*) FROM workspaces").fetchone() == (1,)
 
-    result = upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=worker_id,
-        kind="discovery",
-        status="canceled",
-        prompt_path=prompt,
-        artifact_dir=artifact_dir,
-        attempt=1,
-    )["deepScan"]
-
-    assert result["consecutiveErrors"] == 0
-
-
-@pytest.mark.parametrize("invalid_threshold", ("0", "-1", "true", '"2"'))
-def test_invalid_discovery_error_threshold_fails_before_scan_creation(
-    tmp_path: Path, invalid_threshold: str
-) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    write_deep_config(
-        codex_home, f"[deep_scan]\nstop_after_consecutive_errors = {invalid_threshold}\n"
-    )
-    target = tmp_path / "target"
-    target.mkdir()
-
-    failed = run_workbench(
-        state_dir,
-        "begin-deep-scan",
-        "--thread-id",
-        "thread-deep-scan",
-        "--target-path",
-        str(target),
-        "--available-parallelism",
-        "8",
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-
-    assert "deep_scan.stop_after_consecutive_errors must be a positive integer" in str(
-        failed["stderr"]
-    )
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute("SELECT COUNT(*) FROM scans").fetchone() == (0,)
-
-
-@pytest.mark.parametrize("invalid_hours", ("0", "-0.5", "true", '"2"', "nan", "inf", "96.5"))
-def test_invalid_discovery_time_limit_fails_before_scan_creation(
-    tmp_path: Path, invalid_hours: str
-) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    write_deep_config(codex_home, f"[deep_scan]\nmax_time_hours = {invalid_hours}\n")
-    target = tmp_path / "target"
-    target.mkdir()
-
-    failed = run_workbench(
-        state_dir,
-        "begin-deep-scan",
-        "--thread-id",
-        "thread-deep-scan",
-        "--target-path",
-        str(target),
-        "--available-parallelism",
-        "8",
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-
-    assert "deep_scan.max_time_hours must be a positive finite number no greater than 96" in str(
-        failed["stderr"]
-    )
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute("SELECT COUNT(*) FROM scans").fetchone() == (0,)
-
-
-def test_target_continuation_reuses_terminal_coordinator_across_threads(
-    tmp_path: Path,
-) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
-    (target / "fixture.py").write_text("print('stable snapshot')\n")
-    scan_root = tmp_path / "scans"
-
-    first = begin_target_scan(
-        state_dir,
-        codex_home,
-        target,
-        scan_root,
-        thread_id="thread-before-continuation",
-    )
-    scan_id = str(first["deepScan"]["scanId"])
-    scan_dir = Path(str(first["deepScan"]["scanDir"]))
-    manifest = mark_deep_coordinator_succeeded(state_dir, scan_id, scan_dir)
-    write_deep_config(codex_home, "[deep_scan]\nsubagents = -1\n")
-
-    continued = begin_target_scan(
-        state_dir,
-        codex_home,
-        target,
-        scan_root,
-        thread_id="thread-after-continuation",
-    )
-    assert continued["startDisposition"] == "joined"
-    assert continued["deepScan"]["scanId"] == scan_id
-    assert continued["deepScan"]["manifestPath"] == str(manifest)
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute("SELECT COUNT(*) FROM workspaces").fetchone() == (1,)
-        assert connection.execute("SELECT COUNT(*) FROM scans").fetchone() == (1,)
-        assert connection.execute("SELECT COUNT(*) FROM deep_scan_runs").fetchone() == (1,)
-        assert connection.execute(
-            "SELECT deep_scan_owner_thread_id FROM scans WHERE id = ?", (scan_id,)
-        ).fetchone() == ("thread-before-continuation",)
-
-
-def test_target_continuation_does_not_reuse_a_different_snapshot(
-    tmp_path: Path,
-) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
-    fixture = target / "fixture.py"
-    fixture.write_text("print('first snapshot')\n")
-    scan_root = tmp_path / "scans"
-
-    first = begin_target_scan(
-        state_dir,
-        codex_home,
-        target,
-        scan_root,
-        thread_id="thread-first-snapshot",
-    )
-    first_scan_id = str(first["deepScan"]["scanId"])
-    first_scan_dir = Path(str(first["deepScan"]["scanDir"]))
-    mark_deep_coordinator_succeeded(state_dir, first_scan_id, first_scan_dir)
-
-    fixture.write_text("print('changed snapshot')\n")
-    changed = begin_target_scan(
-        state_dir,
-        codex_home,
-        target,
-        scan_root,
-        thread_id="thread-changed-snapshot",
-    )
+    source.write_text("changed\n")
+    invalid.unlink()
+    changed = begin(thread_id="next", confirmed_concurrent_scans=(scan_id,))
     assert changed["startDisposition"] == "created"
-    assert changed["deepScan"]["scanId"] != first_scan_id
+    assert changed["deepScan"]["scanId"] != scan_id
 
 
+def test_sealed_target_result_replays_only_the_pending_request(tmp_path: Path) -> None:
+    state_dir, target = tmp_path / "state", tmp_path / "target"
+    target.mkdir()
+    source = target / "source.py"
+    source.write_text("print('source')\n")
+    project = tmp_path / "selected.yaml"
+    project.write_text("scan: {max_time_minutes: 30}\n")
+    selected = "../selected.yaml"
+    owner, context = "owner-thread", "Review authentication."
+
+    request = target_request(tmp_path)
+
+    def begin(thread, focus=context, selection=selected, *extra):
+        return request(
+            "--project-config-path", selection, "--user-context", focus, *extra, thread_id=thread
+        )
+
+    launched = begin(
+        owner,
+        context,
+        selected,
+        "--deep-scan-project-json",
+        json.dumps(
+            {
+                "path": str(project),
+                "settings": {"maxTimeHours": 0.5},
+            }
+        ),
+    )["deepScan"]
+    scan_id = launched["scanId"]
+    assert complete_target_scan(state_dir, launched)["reportAvailable"]
+    progress = get_scan(state_dir, scan_id, "--progress-only")["scan"]["progress"]
+    assert progress["independentReviews"]["consolidating"] is False
+    project.unlink()
+
+    # A probe neither reopens the selected file nor consumes the result.
+    for thread in [owner, "continuation-thread"]:
+        replay = begin(thread, context, selected, "--join-only")
+        assert replay["startDisposition"] == "joined"
+        assert replay["deepScan"]["scanId"] == scan_id
+        assert replay["deepScan"]["config"]["maxTimeHours"] == 0.5
+    new_target = {"newScanTarget": str(target)}
+    assert begin(owner, "Other context", selected, "--join-only") == new_target
+    assert begin(owner, context, "../other.yaml", "--join-only") == new_target
+    source.write_text("print('changed')\n")
+    assert begin(owner, context, selected, "--join-only") == new_target
+    source.write_text("print('source')\n")
+    assert begin(owner, context, selected, "--join-only")["deepScan"]["scanId"] == scan_id
+    scan_command(state_dir, "acknowledge-deep-scan-result", scan_id)
+    assert begin(owner, context, selected, "--join-only") == new_target
+
+
+@pytest.mark.parametrize("already_complete", (False, True))
+def test_v53_headless_target_recovers_its_unfinished_result_after_upgrade(
+    tmp_path: Path, already_complete: bool
+) -> None:
+    state_dir, target = tmp_path / "state", tmp_path / "target"
+    target.mkdir()
+    (target / "source.py").write_text("print('source')\n")
+    begin = target_request(tmp_path)
+    run = begin()["deepScan"]
+    scan_id = run["scanId"]
+    if already_complete:
+        completed = complete_target_scan(state_dir, run)
+        assert completed["reportAvailable"]
+        [finding] = completed["findings"]
+    restore_v53_schema(state_dir)
+    if already_complete:
+        assert begin()["startDisposition"] == "created"
+        assert get_scan(state_dir, scan_id)["scan"]["findings"] == [finding]
+        return
+
+    assert begin()["deepScan"]["scanId"] == scan_id
+    assert complete_target_scan(state_dir, run)["reportAvailable"]
+    different = begin(
+        "--project-config-path", "another.yaml", "--join-only", thread_id="replacement-thread"
+    )
+    assert different == {"newScanTarget": str(target)}
+    replay = begin(thread_id="replacement-thread")
+    assert replay["startDisposition"] == "joined"
+    assert replay["deepScan"]["scanId"] == scan_id
+    scan_command(state_dir, "acknowledge-deep-scan-result", scan_id)
+    assert begin()["startDisposition"] == "created"
+
+
+def test_sealed_target_prefers_its_own_pending_scan(tmp_path: Path) -> None:
+    state, target = empty_target_paths(tmp_path)
+    (target / "source.py").touch()
+    begin = target_request(tmp_path)
+    first = begin(thread_id="first")["deepScan"]
+    second = begin(thread_id="second", confirmed_concurrent_scans=(first["scanId"],))["deepScan"]
+    assert first["scanId"] != second["scanId"]
+    for run in (first, second):
+        complete_target_scan(state, run)
+    assert begin(thread_id="first")["deepScan"]["scanId"] == first["scanId"]
+    assert begin(thread_id="second")["deepScan"]["scanId"] == second["scanId"]
+
+
+@pytest.mark.parametrize("sealed", (False, True))
 def test_target_continuation_does_not_reuse_another_threads_app_scan(
     tmp_path: Path,
+    sealed: bool,
 ) -> None:
-    state_dir = tmp_path / "state"
     codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
+    state_dir, target = empty_target_paths(tmp_path)
     (target / "fixture.py").write_text("print('app scan')\n")
     scan_root = tmp_path / "scans"
-    workspace_id = str(uuid.uuid4())
-    run_workbench(
-        state_dir,
-        "create-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--thread-id",
-        "app-thread",
-        "--target-path",
-        str(target),
-        "--mode",
-        "deep",
-        environment=deep_environment(codex_home),
-    )
-    run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--mode",
-        "deep",
-        environment=deep_environment(codex_home),
-    )
+    workspace_id = save_app_workspace(state_dir, target, "app-thread")
     started = start_delivered_scan(
         state_dir,
-        "--workspace-id",
         workspace_id,
         "--scan-root",
         str(scan_root),
         environment=deep_environment(codex_home),
     )
-    app_scan_id = str(started["results"]["scanId"])
-    begun = run_workbench(
-        state_dir,
-        "begin-deep-scan",
-        "--thread-id",
-        "app-thread",
-        "--scan-id",
-        app_scan_id,
-        environment=deep_environment(codex_home),
+    app_scan_id = str(started["scanId"])
+    begun = begin_deep_scan(
+        state_dir, "app-thread", "--scan-id", app_scan_id, environment=deep_environment(codex_home)
     )
     scan_dir = Path(str(begun["deepScan"]["scanDir"]))
     mark_deep_coordinator_succeeded(state_dir, app_scan_id, scan_dir)
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            """
-            UPDATE scans
-            SET handoff_status = 'delivered', handoff_claim_token = ?
-            WHERE id = ?
-            """,
-            (str(uuid.uuid4()), app_scan_id),
-        )
+    if sealed:
+        # A tokenless desktop run remains ineligible through the upgrade and automatic sealing.
+        restore_v53_schema(state_dir)
+        write_deep_contract(scan_dir, app_scan_id, target, relative_path="fixture.py")
+        scan_command(state_dir, "complete-scan", app_scan_id)
+    else:
+        with workbench_transaction(state_dir) as connection:
+            connection.execute(
+                """
+                UPDATE scans
+                SET handoff_status = 'delivered', handoff_claim_token = ?
+                WHERE id = ?
+                """,
+                (str(uuid.uuid4()), app_scan_id),
+            )
 
     headless = begin_target_scan(
         state_dir,
@@ -2184,1210 +1304,353 @@ def test_target_continuation_does_not_reuse_another_threads_app_scan(
         target,
         scan_root,
         thread_id="headless-thread",
+        confirmed_concurrent_scans=() if sealed else (app_scan_id,),
     )
     assert headless["startDisposition"] == "created"
     assert headless["deepScan"]["scanId"] != app_scan_id
 
 
-def test_parent_scan_cannot_complete_before_deep_orchestration_manifest(
-    tmp_path: Path,
-) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
+def test_idle_preflight_stops_requiring_consent_and_can_still_be_rejoined(tmp_path: Path) -> None:
+    first = start_target_scan(tmp_path)
+    generation = first.claim()["deepScan"]["coordinatorGeneration"]
+    target = tmp_path / "second"
     target.mkdir()
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    scan_id = str(begun["deepScan"]["scanId"])
-
-    rejected = run_workbench(
-        state_dir,
-        "complete-scan",
-        "--scan-id",
-        scan_id,
-        environment=deep_environment(codex_home),
-        check=False,
+    launch = partial(
+        begin_target_scan,
+        first.state_dir,
+        first.codex_home,
+        target,
+        tmp_path / "scans",
+        thread_id="second",
     )
-    assert "orchestration must finish and persist its manifest" in str(rejected["stderr"])
-    persisted = run_workbench(
-        state_dir,
-        "get-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--thread-id",
-        "thread-deep-scan",
-        environment=deep_environment(codex_home),
-    )["deepScan"]
-    assert persisted["status"] == "running"
+
+    def assert_warns_about_first():
+        pending = launch()
+        assert pending["confirmationRequired"]
+        assert [scan["scanId"] for scan in pending["otherRunningDeepScans"]] == [first.id]
+
+    with workbench_transaction(first.state_dir) as db:
+        old = "2000-01-01T00:00:00Z"
+        db.execute(
+            "UPDATE scans SET started_at = ?, updated_at = ? WHERE id = ?", (old, old, first.id)
+        )
+    first.expire(seconds=95 * 3600)
+    assert_warns_about_first()
+
+    first.expire(seconds=97 * 3600)
+    heartbeat = (
+        first.directory / f"artifacts/deep_discovery/coordinator-heartbeat-{generation}.json"
+    )
+    heartbeat.parent.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(timezone.utc).isoformat()
+    heartbeat.write_text(json.dumps({"coordinatorGeneration": generation, "updatedAt": now}))
+    assert_warns_about_first()
+
+    heartbeat.unlink()
+    result = launch()
+    assert not result.get("confirmationRequired")
+    assert result["startDisposition"] == "created"
+    assert result["deepScan"]["targetPath"] == str(target.resolve())
+    rejoined = target_request(tmp_path)()
+    assert rejoined["startDisposition"] == "joined"
+    assert rejoined["deepScan"]["scanId"] == first.id
 
 
-def test_concurrent_target_begin_creates_one_scan(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
-    scan_root = tmp_path / "scans"
+def test_competing_native_launches_require_consent_for_the_current_scans(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    root = tmp_path / "scans"
+    targets = [tmp_path / name for name in ("first", "second", "third")]
+    for target in targets:
+        target.mkdir()
 
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        results = list(
-            executor.map(
-                lambda _: begin_target_scan(state_dir, codex_home, target, scan_root),
-                range(2),
-            )
+    def launch(target: Path, *confirmed: str):
+        return begin_target_scan(
+            state,
+            tmp_path / "home",
+            target,
+            root,
+            thread_id=target.name,
+            confirmed_concurrent_scans=confirmed,
         )
 
-    assert {result["deepScan"]["scanId"] for result in results} == {
-        results[0]["deepScan"]["scanId"]
-    }
-    assert {result["startDisposition"] for result in results} == {"created", "joined"}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(launch, targets[:2]))
+    (created,) = (result for result in results if "deepScan" in result)
+    (pending,) = (result for result in results if result.get("confirmationRequired"))
+    first = created["deepScan"]["scanId"]
+    assert [scan["scanId"] for scan in pending["otherRunningDeepScans"]] == [first]
+    waiting = targets[results.index(pending)]
+    assert not (root / waiting.name).exists()
+    with workbench_transaction(state) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM scans").fetchone() == (1,)
+        assert connection.execute("SELECT COUNT(*) FROM workspaces").fetchone() == (1,)
 
-
-def test_app_workspaces_cannot_start_duplicate_owned_target_scans(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
-    workspace_ids = [str(uuid.uuid4()), str(uuid.uuid4())]
-    for workspace_id in workspace_ids:
-        run_workbench(
-            state_dir,
-            "create-workspace",
-            "--workspace-id",
-            workspace_id,
-            "--thread-id",
-            "thread-owner",
-            "--target-path",
-            str(target),
-            "--mode",
-            "deep",
-            environment=deep_environment(codex_home),
-        )
-        run_workbench(
-            state_dir,
-            "save-workspace",
-            "--workspace-id",
-            workspace_id,
-            "--target-path",
-            str(target),
-            "--scope",
-            ".",
-            "--mode",
-            "deep",
-            environment=deep_environment(codex_home),
-        )
-
-    first = run_workbench(
-        state_dir,
-        "start-scan",
-        "--workspace-id",
-        workspace_ids[0],
-        "--scan-root",
-        str(tmp_path / "scans"),
-        environment=deep_environment(codex_home),
-    )
-    duplicate = run_workbench(
-        state_dir,
-        "start-scan",
-        "--workspace-id",
-        workspace_ids[1],
-        "--scan-root",
-        str(tmp_path / "scans"),
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-    assert "already has an active Deep Scan" in str(duplicate["stderr"])
-
-    run_workbench(
-        state_dir,
-        "cancel-scan",
-        "--scan-id",
-        str(first["results"]["scanId"]),
-        "--thread-id",
-        "thread-owner",
-        environment=deep_environment(codex_home),
-    )
-    second = run_workbench(
-        state_dir,
-        "start-scan",
-        "--workspace-id",
-        workspace_ids[1],
-        "--scan-root",
-        str(tmp_path / "scans"),
-        environment=deep_environment(codex_home),
-    )
-    assert second["results"]["scanId"] != first["results"]["scanId"]
-
-
-def test_app_scan_begin_validates_mode_and_owner(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
     workspace_id = str(uuid.uuid4())
-    run_workbench(
-        state_dir,
-        "create-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--thread-id",
-        "thread-owner",
-        "--target-path",
-        str(target),
-        "--mode",
-        "deep",
-        environment=deep_environment(codex_home),
-    )
-    run_workbench(
-        state_dir,
-        "save-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--mode",
-        "deep",
-        environment=deep_environment(codex_home),
-    )
-    started = run_workbench(
-        state_dir,
-        "start-scan",
-        "--workspace-id",
-        workspace_id,
-        "--scan-root",
-        str(tmp_path / "scans"),
-        environment=deep_environment(codex_home),
-    )
-    scan_id = str(started["results"]["scanId"])
-    claim_token = str(uuid.uuid4())
-    run_workbench(
-        state_dir, "claim-handoff-delivery", "--scan-id", scan_id, "--claim-token", claim_token
-    )
-    attached = run_workbench(
-        state_dir,
-        "attach-scan-continuation-thread",
-        "--scan-id",
-        scan_id,
-        "--claim-token",
-        claim_token,
-        "--thread-id",
-        "thread-continuation",
-    )
-    assert attached["results"]["continuationThreadId"] == "thread-continuation"
+    create_workspace(state, workspace_id, "--thread-id", "app-thread")
+    save_workspace(state, workspace_id, str(targets[2]), ".", "deep")
 
-    wrong_owner = run_workbench(
-        state_dir,
-        "begin-deep-scan",
-        "--thread-id",
-        "thread-owner",
-        "--scan-id",
-        scan_id,
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-    assert "owning Codex thread" in str(wrong_owner["stderr"])
+    def launch_app(*confirmed: str, version: str | None = None):
+        return start_scan_command(
+            state,
+            workspace_id,
+            "--scan-root",
+            str(root),
+            *(("--workspace-version", version) if version else ()),
+            *(arg for scan_id in confirmed for arg in ("--confirmed-concurrent-scan-id", scan_id)),
+        )
 
-    begun = run_workbench(
-        state_dir,
-        "begin-deep-scan",
-        "--thread-id",
-        "thread-continuation",
-        "--scan-id",
-        scan_id,
-        "--claim-token",
-        claim_token,
-        "--available-parallelism",
-        "8",
-        environment=deep_environment(codex_home),
-    )
-    assert begun["startDisposition"] == "created"
-    assert begun["deepScan"]["config"]["workers"] == 4
-    scan_dir = Path(str(begun["deepScan"]["scanDir"]))
-    prompt, artifact_dir, _ = worker_paths(scan_dir, "setup-worker")
-    worker_id = str(uuid.uuid4())
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=worker_id,
-        kind="setup",
-        status="running",
-        prompt_path=prompt,
-        artifact_dir=artifact_dir,
-    )
-    setup_complete = upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=worker_id,
-        kind="setup",
-        status="succeeded",
-        prompt_path=prompt,
-        artifact_dir=artifact_dir,
-    )
-    assert setup_complete["deepScan"]["workers"][0]["status"] == "succeeded"
+    pending = launch_app()
+    assert [scan["scanId"] for scan in pending["otherRunningDeepScans"]] == [first]
+    assert not (root / targets[2].name).exists()
+    second = launch(waiting, first)["deepScan"]["scanId"]
+    assert launch(waiting)["startDisposition"] == "joined"
+    stale = launch_app(first, version=pending["workspaceVersion"])
+    assert stale["confirmationRequired"]
+    assert {scan["scanId"] for scan in stale["otherRunningDeepScans"]} == {first, second}
+    app_scan_id = launch_app(first, second, version=stale["workspaceVersion"])["results"]["scanId"]
+    assert launch_app()["results"]["scanId"] == app_scan_id
+    retry = launch_app(first, second, version=stale["workspaceVersion"])
+    assert retry["results"]["scanId"] == app_scan_id
+
+
+def test_app_workspaces_cannot_start_duplicate_owned_target_scans(tmp_path):
+    state, target = empty_target_paths(tmp_path)
+    first, second = [save_app_workspace(state, target, "owner") for _ in range(2)]
+    launch = partial(start_scan_command, state)
+    destination = ("--scan-root", str(tmp_path / "scans"))
+    scan_id = launch(first, *destination)["results"]["scanId"]
+    reject("already has an active Deep Scan", launch, second, *destination)
+    cancel_scan(state, scan_id, "owner")
+    assert launch(second, *destination)["results"]["scanId"] != scan_id
 
 
 @pytest.mark.parametrize("handoff_action", ("release", "takeover"))
-def test_stale_deep_continuation_cannot_begin_after_handoff_transfer(
-    tmp_path: Path, handoff_action: str
-) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
-    saved = create_saved_workspace(state_dir, target, thread_id="workspace-thread", mode="deep")
-    started = run_workbench(
-        state_dir,
-        "start-scan",
-        "--workspace-id",
-        str(saved["id"]),
-        "--scan-root",
-        str(tmp_path / "scans"),
-        environment=deep_environment(codex_home),
-    )
-    scan_id = str(started["results"]["scanId"])
-    stale_token = str(uuid.uuid4())
-    replacement_token = str(uuid.uuid4())
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            """
-            UPDATE scans
-            SET handoff_claimed_at = ?, handoff_claim_token = ?,
-                continuation_thread_id = ?, deep_scan_owner_thread_id = ?
-            WHERE id = ?
-            """,
-            (
-                "2000-01-01T00:00:00Z",
-                stale_token,
-                "stale-deep-continuation",
-                "stale-deep-continuation",
-                scan_id,
-            ),
+def test_stale_deep_continuation_cannot_begin_after_handoff_transfer(tmp_path, handoff_action):
+    deep = start_app_scan(tmp_path)
+    old, new = ("--claim-token", str(uuid.uuid4())), ("--claim-token", str(uuid.uuid4()))
+    deep.command("claim-handoff-delivery", *old)
+    deep.command("attach-scan-continuation-thread", *old, "--thread-id", "previous")
+    with deep.db() as db:
+        db.execute(
+            "UPDATE scans SET handoff_claimed_at = '2000-01-01T00:00:00Z', deep_scan_owner_thread_id = 'previous'"
         )
     if handoff_action == "release":
-        run_workbench(
-            state_dir,
-            "release-handoff-delivery",
-            "--scan-id",
-            scan_id,
-            "--claim-token",
-            stale_token,
-        )
-    run_workbench(
-        state_dir,
-        "claim-handoff-delivery",
-        "--scan-id",
-        scan_id,
-        "--claim-token",
-        replacement_token,
-        *(("--take-over-stale",) if handoff_action == "takeover" else ()),
-    )
-
-    stale_thread = run_workbench(
-        state_dir,
-        "begin-deep-scan",
-        "--thread-id",
-        "stale-deep-continuation",
-        "--scan-id",
-        scan_id,
-        "--claim-token",
-        stale_token,
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-    original_thread = run_workbench(
-        state_dir,
-        "begin-deep-scan",
-        "--thread-id",
-        "workspace-thread",
-        "--scan-id",
-        scan_id,
-        "--claim-token",
-        stale_token,
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-    tokenless_original_thread = run_workbench(
-        state_dir,
-        "begin-deep-scan",
-        "--thread-id",
-        "workspace-thread",
-        "--scan-id",
-        scan_id,
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-
-    assert "owning Codex thread" in str(stale_thread["stderr"])
-    assert "owned by another continuation" in str(original_thread["stderr"])
-    assert "owned by another continuation" in str(tokenless_original_thread["stderr"])
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        owner, coordinator_count = connection.execute(
-            """
-            SELECT deep_scan_owner_thread_id,
-                (SELECT COUNT(*) FROM deep_scan_runs WHERE scan_id = scans.id)
-            FROM scans
-            WHERE id = ?
-            """,
-            (scan_id,),
-        ).fetchone()
-        assert (owner, coordinator_count) == (None, 0)
-
-    run_workbench(
-        state_dir,
-        "attach-scan-continuation-thread",
-        "--scan-id",
-        scan_id,
-        "--claim-token",
-        replacement_token,
-        "--thread-id",
-        "replacement-deep-continuation",
-    )
-    begun = run_workbench(
-        state_dir,
-        "begin-deep-scan",
-        "--thread-id",
-        "replacement-deep-continuation",
-        "--scan-id",
-        scan_id,
-        "--claim-token",
-        replacement_token,
-        environment=deep_environment(codex_home),
-    )
-
-    assert begun["startDisposition"] == "created"
+        deep.command("release-handoff-delivery", *old)
+        deep.command("claim-handoff-delivery", *new)
+    else:
+        deep.command("claim-handoff-delivery", *new, "--take-over-stale")
+    begin = partial(resume_deep_scan, deep.state_dir, deep.id)
+    reject("owning Codex thread", begin, "previous", *old)
+    reject("owned by another continuation", begin, "workspace-thread", *old)
+    reject("owned by another continuation", begin, "workspace-thread")
+    with deep.db() as db:
+        assert db.execute("SELECT deep_scan_owner_thread_id FROM scans").fetchone() == (None,)
+        assert not db.execute("SELECT 1 FROM deep_scan_runs").fetchone()
+    deep.command("attach-scan-continuation-thread", *new, "--thread-id", "successor")
+    reject("owning Codex thread", begin, "workspace-thread")
+    assert begin("successor", *new)["startDisposition"] == "created"
+    setup = new_worker(deep.directory, "setup-worker")
+    update = partial(deep.upsert_worker, setup, kind="setup", attempt=None)
+    update()
+    assert update(status="succeeded")["deepScan"]["workers"][0]["status"] == "succeeded"
 
 
 def test_pending_app_workspace_does_not_block_target_bootstrap(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
-    workspace_id = str(uuid.uuid4())
-    run_workbench(
-        state_dir,
-        "create-workspace",
-        "--workspace-id",
-        workspace_id,
-        "--thread-id",
-        "thread-deep-scan",
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--mode",
-        "deep",
-        environment=deep_environment(codex_home),
+    state, target = empty_target_paths(tmp_path)
+    draft = str(uuid.uuid4())
+    create_workspace(
+        state, draft, "--thread-id", "owner", "--target-path", str(target), "--mode", "deep"
     )
-
-    started = begin_target_scan(
-        state_dir,
-        codex_home,
-        target,
-        tmp_path / "scans",
-    )
+    begin = target_request(tmp_path)
+    started = begin(thread_id="owner")
     assert started["startDisposition"] == "created"
     assert started["deepScan"]["status"] == "running"
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute("SELECT COUNT(*) FROM workspaces").fetchone() == (2,)
+    with workbench_transaction(state) as db:
+        [owner] = db.execute("SELECT workspace_id FROM scans").fetchone()
+        assert owner != draft
+        assert {row[0] for row in db.execute("SELECT id FROM workspaces")} == {owner, draft}
 
 
-def test_maximum_one_discovery_run_allows_hard_cap_singleton_reducer(
-    tmp_path: Path,
-) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    write_deep_config(codex_home, "[deep_scan]\nworkers = 1\nmax_discovery_runs = 1\n")
-    target = tmp_path / "target"
-    target.mkdir()
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    deep_scan = begun["deepScan"]
-    assert deep_scan["config"]["maxDiscoveryRuns"] == 1
-    scan_id = str(deep_scan["scanId"])
-    scan_dir = Path(str(deep_scan["scanDir"]))
-    worker_id = str(uuid.uuid4())
-    prompt, artifact_dir, result = worker_paths(scan_dir, "singleton-worker")
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=worker_id,
-        kind="discovery",
-        status="running",
-        prompt_path=prompt,
-        artifact_dir=artifact_dir,
-        attempt=1,
-    )
-    result.write_text("{}\n")
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=worker_id,
-        kind="discovery",
-        status="succeeded",
-        prompt_path=prompt,
-        artifact_dir=artifact_dir,
-        result_path=result,
-        attempt=1,
-    )
-    reducer_id = str(uuid.uuid4())
-    reducer_prompt, reducer_dir, reducer_result = worker_paths(scan_dir, "singleton-reducer")
-    claimed = run_workbench(
-        state_dir,
-        "claim-deep-scan-dedup",
-        "--scan-id",
-        scan_id,
-        "--worker-id",
-        reducer_id,
-        "--prompt-path",
-        str(reducer_prompt),
-        "--artifact-dir",
-        str(reducer_dir),
-        "--input-worker-id",
-        worker_id,
-        environment=deep_environment(codex_home),
-    )["deepScan"]
-    assert claimed["phase"] == "reducing"
-    persisted_worker = next(worker for worker in claimed["workers"] if worker["id"] == worker_id)
-    assert persisted_worker["mergeState"] == "merging"
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=reducer_id,
-        kind="dedup",
-        status="running",
-        prompt_path=reducer_prompt,
-        artifact_dir=reducer_dir,
-        attempt=1,
-    )
-    write_canonical_artifacts(scan_dir)
-    reducer_result.write_text("{}\n")
-    committed = run_workbench(
-        state_dir,
-        "commit-deep-scan-dedup",
-        "--scan-id",
-        scan_id,
-        "--worker-id",
-        reducer_id,
-        "--result-manifest-path",
-        str(reducer_result),
-        "--new-findings-count",
-        "1",
-        environment=deep_environment(codex_home),
-    )["deepScan"]
+def test_singleton_iteration_finishes_only_at_cap(tmp_path):
+    deep = start_target_scan(tmp_path, config="[deep_scan]\nworkers = 1\nmax_discovery_runs = 1\n")
+    manifest = deep.manifest()
+    worker = deep.dispatch_discovery_worker("singleton")
+    reject("without canonical discovery artifacts", deep.finish, "capped", manifest)
+    committed = deep.record_iteration([worker.id], no_new_streak=0)["deepScan"]
     assert committed["status"] == "running"
-    manifest = scan_dir / "coordinator-manifest.json"
-    manifest.write_text("{}\n")
-    below_threshold = run_workbench(
-        state_dir,
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
-        "saturated",
-        "--manifest-path",
-        str(manifest),
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-    assert "before reaching its no-new-findings threshold" in str(below_threshold["stderr"])
-    failed_setup_id = str(uuid.uuid4())
-    failed_setup_prompt, failed_setup_dir, _ = worker_paths(scan_dir, "failed-setup")
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=failed_setup_id,
-        kind="setup",
-        status="running",
-        prompt_path=failed_setup_prompt,
-        artifact_dir=failed_setup_dir,
-        attempt=1,
-    )
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=failed_setup_id,
-        kind="setup",
-        status="failed",
-        prompt_path=failed_setup_prompt,
-        artifact_dir=failed_setup_dir,
-        attempt=1,
-        error="Setup failed.",
-    )
-    rejected = run_workbench(
-        state_dir,
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
+    assert committed["workers"][0]["mergeState"] == "merged"
+    reject("before reaching its no-new-findings threshold", deep.finish, "saturated", manifest)
+    capped = deep.finish("capped", manifest)["deepScan"]
+    assert (capped["status"], capped["terminalReason"], capped["manifestPath"]) == (
+        "succeeded",
         "capped",
-        "--manifest-path",
         str(manifest),
-        environment=deep_environment(codex_home),
-        check=False,
     )
-    assert "after a worker has failed" in str(rejected["stderr"])
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute("DELETE FROM deep_scan_workers WHERE id = ?", (failed_setup_id,))
-    capped = run_workbench(
-        state_dir,
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
+
+
+@pytest.mark.parametrize("limit", [None, 2.5])
+def test_discovery_deadline_caps_after_one_completed_scan(tmp_path, limit):
+    config = "[deep_scan]\nworkers = 1\nmax_discovery_runs = 3\n"
+    if limit is not None:
+        config += f"max_time_hours = {limit}\n"
+    deep = start_target_scan(tmp_path, config=config)
+    worker = deep.dispatch_discovery_worker("deadline-discovery")
+    manifest = deep.manifest()
+    duration = timedelta(hours=limit or 96)
+    deep.age(duration - timedelta(minutes=1))
+    reject("before reaching its configured maximum", deep.finish, "capped", manifest)
+    deep.age(duration)
+    reject("without canonical discovery artifacts", deep.finish, "capped", manifest)
+    deep.record_iteration([worker.id], no_new_streak=0)
+    ledger = deep.directory / "artifacts/02_discovery/candidate_ledger.jsonl"
+    existing = b'{"title": "Finding recorded before the deadline"}\n'
+    ledger.write_bytes(existing)
+    capped = deep.finish("capped", manifest)["deepScan"]
+    assert (capped["status"], capped["terminalReason"]) == ("succeeded", "capped")
+    assert ledger.read_bytes() == existing
+
+
+@pytest.mark.parametrize(("hours", "cancel"), [(0.5, True), (1e-12, False)])
+def test_discovery_deadline_caps_without_a_completed_discovery(tmp_path, hours, cancel):
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "source.py").write_text("print('fixture')\n")
+    deep = start_target_scan(tmp_path, config=f"[deep_scan]\nmax_time_hours = {hours}\n")
+    canonical = write_canonical_artifacts(deep.directory)
+    canonical["inScopeFilesPath"].write_text("source.py\n")
+    ledger = canonical["candidateLedgerPath"]
+    manifest = deep.manifest()
+    if cancel:
+        discovery = deep.dispatch_discovery_worker("canceled", succeed=False)
+        deep.upsert_worker(discovery, status="canceled")
+        reject("before reaching its configured maximum", deep.finish, "capped", manifest)
+        deep.age(timedelta(hours=hours))
+    pending = '{"candidate_id":"unvalidated"}\n' if cancel else "\n"
+    ledger.write_text(pending)
+    reject("without a saved iteration", deep.finish, "capped", manifest)
+    assert ledger.read_text() == pending
+    running = deep.read()
+    assert (running["status"], running["canonicalArtifacts"]) == ("running", None)
+    ledger.write_text("")
+    capped = deep.finish("capped", manifest)["deepScan"]
+    assert (capped["status"], capped["terminalReason"], capped["completionSequence"]) == (
+        "succeeded",
         "capped",
-        "--manifest-path",
-        str(manifest),
-        environment=deep_environment(codex_home),
-    )["deepScan"]
-    assert capped["status"] == "succeeded"
-    assert capped["terminalReason"] == "capped"
+        0,
+    )
     assert capped["manifestPath"] == str(manifest)
-
-
-@pytest.mark.parametrize(
-    ("configured_hours", "elapsed", "deadline_reached"),
-    (
-        (None, timedelta(hours=95, minutes=59), False),
-        (None, timedelta(hours=96), True),
-        (2.5, timedelta(hours=2, minutes=29), False),
-        (2.5, timedelta(hours=2, minutes=30), True),
-        (96, timedelta(hours=95, minutes=59), False),
-        (96, timedelta(hours=96), True),
-    ),
-)
-def test_discovery_deadline_caps_after_reducing_a_single_discovery_result(
-    tmp_path: Path,
-    configured_hours: int | float | None,
-    elapsed: timedelta,
-    deadline_reached: bool,
-) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    write_deep_config(
-        codex_home,
-        "[deep_scan]\nworkers = 1\nmax_discovery_runs = 3\n"
-        + ("" if configured_hours is None else f"max_time_hours = {configured_hours}\n"),
+    assert (
+        deep.read()["canonicalArtifacts"]
+        == capped["canonicalArtifacts"]
+        == {k: str(v) for k, v in canonical.items()}
     )
-    target = tmp_path / "target"
-    target.mkdir()
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    assert begun["deepScan"]["config"]["maxTimeHours"] == (
-        96 if configured_hours is None else configured_hours
+    assert canonical["inScopeFilesPath"].read_text() == "source.py\n"
+    assert ledger.read_bytes() == b""
+    assert [w["status"] for w in capped["workers"]] == (["canceled"] if cancel else [])
+
+
+def prepare_failure_capped_deep_scan(tmp_path: Path, cap: int = 2) -> DeepScan:
+    deep = start_target_scan(
+        tmp_path,
+        config=f"[deep_scan]\nworkers = 1\nstop_after_no_new = 1\nmax_discovery_runs = {cap}\n",
     )
-    scan_id = str(begun["deepScan"]["scanId"])
-    scan_dir = Path(str(begun["deepScan"]["scanDir"]))
-    worker_id, *_ = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="deadline-discovery",
+    worker = deep.dispatch_discovery_worker("accepted")
+    deep.record_iteration([worker.id], no_new_streak=1)
+    write_completed_contract(
+        deep.directory, deep.id, tmp_path / "target", coverage_mode="deep_repository"
     )
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE deep_scan_runs SET created_at = ? WHERE scan_id = ?",
-            ((datetime.now(timezone.utc) - elapsed).isoformat(), scan_id),
-        )
-
-    manifest = scan_dir / "coordinator-manifest.json"
-    manifest.write_text("{}\n")
-    premature_completion = run_workbench(
-        state_dir,
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
-        "capped",
-        "--manifest-path",
-        str(manifest),
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-    if not deadline_reached:
-        assert "before reaching its configured maximum" in str(premature_completion["stderr"])
-        reducer_prompt, reducer_dir, _ = worker_paths(scan_dir, "premature-reducer")
-        premature_reducer = run_workbench(
-            state_dir,
-            "claim-deep-scan-dedup",
-            "--scan-id",
-            scan_id,
-            "--worker-id",
-            str(uuid.uuid4()),
-            "--prompt-path",
-            str(reducer_prompt),
-            "--artifact-dir",
-            str(reducer_dir),
-            "--input-worker-id",
-            worker_id,
-            environment=deep_environment(codex_home),
-            check=False,
-        )
-        assert "requires two buffered discovery results" in str(premature_reducer["stderr"])
-        return
-
-    assert "without canonical discovery artifacts" in str(premature_completion["stderr"])
-    reduced = commit_reducer(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="deadline-reducer",
-        input_worker_ids=[worker_id],
-        new_findings_count=1,
-    )
-    assert reduced["dispatchedCount"] == 1
-    assert reduced["config"]["maxDiscoveryRuns"] == 3
-    ledger_path = scan_dir / "artifacts" / "02_discovery" / "candidate_ledger.jsonl"
-    existing_finding = '{"title": "Finding recorded before the deadline"}\n'
-    ledger_path.write_text(existing_finding)
-
-    capped = run_workbench(
-        state_dir,
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
-        "capped",
-        "--manifest-path",
-        str(manifest),
-        environment=deep_environment(codex_home),
-    )["deepScan"]
-    assert capped["status"] == "succeeded"
-    assert capped["terminalReason"] == "capped"
-    assert capped["manifestPath"] == str(manifest)
-    assert ledger_path.read_text() == existing_finding
-
-
-@pytest.mark.parametrize(
-    ("configured_hours", "cancel_discovery"),
-    ((0.5, False), (0.5, True), (1e-12, False)),
-)
-def test_discovery_deadline_caps_without_a_completed_discovery(
-    tmp_path: Path,
-    configured_hours: float,
-    cancel_discovery: bool,
-) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    write_deep_config(
-        codex_home,
-        f"[deep_scan]\nworkers = 1\nmax_discovery_runs = 3\nmax_time_hours = {configured_hours}\n",
-    )
-    target = tmp_path / "target"
-    target.mkdir()
-    (target / "fixture.py").write_text("print('fixture')\n")
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    scan_id = str(begun["deepScan"]["scanId"])
-    scan_dir = Path(str(begun["deepScan"]["scanDir"]))
-    canonical = write_canonical_artifacts(scan_dir)
-    canonical["inScopeFilesPath"].write_text("fixture.py\n")
-    manifest = scan_dir / "coordinator-manifest.json"
-    manifest.write_text("{}\n")
-
-    if cancel_discovery:
-        worker_id, prompt, artifact_dir, _ = dispatch_discovery_worker(
-            state_dir,
-            codex_home,
-            scan_id=scan_id,
-            scan_dir=scan_dir,
-            name="deadline-canceled-discovery",
-            succeed=False,
-        )
-        upsert_worker(
-            state_dir,
-            codex_home,
-            scan_id=scan_id,
-            worker_id=worker_id,
-            kind="discovery",
-            status="canceled",
-            prompt_path=prompt,
-            artifact_dir=artifact_dir,
-            attempt=1,
-        )
-
-    running = run_workbench(
-        state_dir,
-        "get-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--thread-id",
-        "thread-deep-scan",
-        environment=deep_environment(codex_home),
-    )["deepScan"]
-    assert running["status"] == "running"
-    assert running["canonicalArtifacts"] is None
-    if configured_hours > 1e-12:
-        premature = run_workbench(
-            state_dir,
-            "finish-deep-scan",
-            "--scan-id",
-            scan_id,
-            "--terminal-reason",
-            "capped",
-            "--manifest-path",
-            str(manifest),
-            environment=deep_environment(codex_home),
-            check=False,
-        )
-        assert "before reaching its configured maximum" in str(premature["stderr"])
-
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE deep_scan_runs SET created_at = ? WHERE scan_id = ?",
-            (
-                (
-                    datetime.now(timezone.utc)
-                    - timedelta(hours=configured_hours)
-                    - timedelta(seconds=1)
-                ).isoformat(),
-                scan_id,
-            ),
-        )
-
-    capped = run_workbench(
-        state_dir,
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
-        "capped",
-        "--manifest-path",
-        str(manifest),
-        environment=deep_environment(codex_home),
-    )["deepScan"]
-    assert capped["status"] == "succeeded"
-    assert capped["terminalReason"] == "capped"
-    assert capped["completionSequence"] == 0
-    assert capped["manifestPath"] == str(manifest)
-    assert capped["canonicalArtifacts"] == {name: str(path) for name, path in canonical.items()}
-    assert canonical["candidateLedgerPath"].read_text() == ""
-    assert canonical["inScopeFilesPath"].read_text() == "fixture.py\n"
-    assert [worker["status"] for worker in capped["workers"]] == (
-        ["canceled"] if cancel_discovery else []
-    )
-
-    persisted = run_workbench(
-        state_dir,
-        "get-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--thread-id",
-        "thread-deep-scan",
-        environment=deep_environment(codex_home),
-    )["deepScan"]
-    assert persisted["canonicalArtifacts"] == capped["canonicalArtifacts"]
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute(
-            "SELECT COUNT(*) FROM deep_scan_workers WHERE scan_id = ? AND kind = 'dedup'",
-            (scan_id,),
-        ).fetchone() == (0,)
-
-
-@pytest.mark.parametrize("candidate_ledger", ('{"candidate_id":"unvalidated"}\n', "\n"))
-def test_zero_discovery_deadline_rejects_nonempty_candidate_ledger(
-    tmp_path: Path,
-    candidate_ledger: str,
-) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    write_deep_config(
-        codex_home, "[deep_scan]\nworkers = 1\nmax_discovery_runs = 3\nmax_time_hours = 0.5\n"
-    )
-    target = tmp_path / "target"
-    target.mkdir()
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    scan_id = str(begun["deepScan"]["scanId"])
-    scan_dir = Path(str(begun["deepScan"]["scanDir"]))
-    canonical = write_canonical_artifacts(scan_dir)
-    canonical["candidateLedgerPath"].write_text(candidate_ledger)
-    manifest = scan_dir / "coordinator-manifest.json"
-    manifest.write_text("{}\n")
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE deep_scan_runs SET created_at = ? WHERE scan_id = ?",
-            ((datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(), scan_id),
-        )
-
-    rejected = run_workbench(
-        state_dir,
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
-        "capped",
-        "--manifest-path",
-        str(manifest),
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-    assert "without a successful dedup worker" in str(rejected["stderr"])
-    assert canonical["candidateLedgerPath"].read_text() == candidate_ledger
-    running = run_workbench(
-        state_dir,
-        "get-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--thread-id",
-        "thread-deep-scan",
-        environment=deep_environment(codex_home),
-    )["deepScan"]
-    assert running["status"] == "running"
-    assert running["canonicalArtifacts"] is None
-
-
-def test_capped_completion_requires_canonical_artifacts(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    write_deep_config(codex_home, "[deep_scan]\nworkers = 1\nmax_discovery_runs = 1\n")
-    target = tmp_path / "target"
-    target.mkdir()
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    scan_id = str(begun["deepScan"]["scanId"])
-    scan_dir = Path(str(begun["deepScan"]["scanDir"]))
-    worker_id = str(uuid.uuid4())
-    prompt, artifact_dir, _ = worker_paths(scan_dir, "failed-discovery")
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=worker_id,
-        kind="discovery",
-        status="running",
-        prompt_path=prompt,
-        artifact_dir=artifact_dir,
-        attempt=1,
-    )
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=worker_id,
-        kind="discovery",
-        status="failed",
-        prompt_path=prompt,
-        artifact_dir=artifact_dir,
-        attempt=1,
-        error="Retries exhausted.",
-    )
-    manifest = scan_dir / "coordinator-manifest.json"
-    manifest.write_text("{}\n")
-
-    rejected = run_workbench(
-        state_dir,
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
-        "capped",
-        "--manifest-path",
-        str(manifest),
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-    assert "without canonical discovery artifacts" in str(rejected["stderr"])
-
-
-def test_capped_completion_rejects_buffered_workers_and_omissions(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    write_deep_config(
-        codex_home, "[deep_scan]\nworkers = 2\nstop_after_no_new = 10\nmax_discovery_runs = 3\n"
-    )
-    target = tmp_path / "target"
-    target.mkdir()
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    scan_id = str(begun["deepScan"]["scanId"])
-    scan_dir = Path(str(begun["deepScan"]["scanDir"]))
-    first_id, *_ = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="first",
-    )
-    second_id, *_ = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="second",
-    )
-    committed = commit_reducer(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="first-reducer",
-        input_worker_ids=[first_id, second_id],
-        new_findings_count=1,
-    )
-    assert committed["status"] == "running"
-    buffered_id, *_ = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="buffered-at-cap",
-    )
-    manifest = scan_dir / "coordinator-manifest.json"
-    manifest.write_text("{}\n")
-
-    buffered_rejected = run_workbench(
-        state_dir,
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
-        "capped",
-        "--manifest-path",
-        str(manifest),
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-    assert "while discovery output remains buffered" in str(buffered_rejected["stderr"])
-
-    omitted_rejected = run_workbench(
-        state_dir,
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
-        "capped",
-        "--manifest-path",
-        str(manifest),
-        "--omitted-worker-id",
-        buffered_id,
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-    assert "cannot declare omitted buffered workers" in str(omitted_rejected["stderr"])
-
-
-def prepare_failure_capped_deep_scan(
-    tmp_path: Path,
-) -> tuple[Path, Path, Path, str]:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    write_deep_config(codex_home, "[deep_scan]\nworkers = 2\nmax_discovery_runs = 10\n")
-    target = tmp_path / "target"
-    target.mkdir()
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    scan_id = str(begun["deepScan"]["scanId"])
-    scan_dir = Path(str(begun["deepScan"]["scanDir"]))
-    first_id, *_ = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="first-accepted",
-    )
-    second_id, *_ = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="second-accepted",
-    )
-    commit_reducer(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="committed-aggregate",
-        input_worker_ids=[first_id, second_id],
-        new_findings_count=1,
-    )
-    write_completed_contract(scan_dir, scan_id, target, coverage_mode="deep_repository")
-    coverage_path = scan_dir / "coverage.json"
+    coverage_path = deep.directory / "coverage.json"
     coverage = json.loads(coverage_path.read_text())
-    coverage["completeness"] = "partial"
     coverage["deferred"].append(
         {"reason": "Deep Scan stopped before completion: reducer retries were exhausted"}
     )
     coverage_path.write_text(json.dumps(coverage))
-    return state_dir, codex_home, scan_dir, scan_id
+    return deep
 
 
-def test_failure_capped_completion_preserves_partial_results_and_exact_omissions(
-    tmp_path: Path,
-) -> None:
-    state_dir, codex_home, scan_dir, scan_id = prepare_failure_capped_deep_scan(tmp_path)
-    buffered_id, *_ = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="buffered-after-aggregate",
-    )
-    failed_id, failed_prompt, failed_dir, _ = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="terminal-failure",
-        succeed=False,
-    )
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=failed_id,
-        kind="discovery",
-        status="failed",
-        prompt_path=failed_prompt,
-        artifact_dir=failed_dir,
-        attempt=1,
-        error="Worker retries exhausted.",
-    )
-    finish_args = (
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
-        "capped",
-        "--manifest-path",
-        str(scan_dir / "scan-manifest.json"),
-    )
+@pytest.mark.parametrize("kind", ("setup", "discovery", "dedup"))
+def test_coordinator_and_parent_reject_capped_scan_with_failed_worker(tmp_path, kind):
+    deep = prepare_failure_capped_deep_scan(tmp_path, cap=1 if kind == "setup" else 2)
+    worker = new_worker(deep.directory, "failed")
+    if kind == "dedup":
+        discovery = deep.dispatch_discovery_worker("buffered")
+        deep.seed_legacy_reducer(worker, [discovery.id])
+    deep.upsert_worker(worker, kind=kind)
+    deep.upsert_worker(worker, kind=kind, status="failed", error="Worker retries exhausted.")
+    artifacts = deep.contract()
+    manifest = deep.directory / "scan-manifest.json"
+    reject("cannot finish after a worker has failed", deep.finish, "capped", manifest)
+    assert deep.read()["status"] == "running"
+    assert deep.contract() == artifacts
+    deep.seed_success("capped", manifest)
+    reject("cannot finish after a worker has failed", deep.command, "complete-scan")
+    assert deep.read()["status"] == "succeeded"
+    assert deep.contract() == artifacts
+    stopped = deep.command("fail-scan", "--message", "Worker retries exhausted.")["scan"]
+    assert stopped["progress"]["status"] == "failed"
+    assert stopped["findingCount"] == 1
+    assert json.loads(manifest.read_text())["scan"]["status"] == "failed"
 
-    without_omission = run_workbench(
-        state_dir, *finish_args, environment=deep_environment(codex_home), check=False
-    )
-    assert "exactly identify all buffered discovery workers" in str(without_omission["stderr"])
 
-    finished = run_workbench(
-        state_dir,
-        *finish_args,
-        "--omitted-worker-id",
-        buffered_id,
-        environment=deep_environment(codex_home),
-    )["deepScan"]
-    assert finished["status"] == "succeeded"
-    assert finished["terminalReason"] == "capped"
-    assert finished["config"]["maxDiscoveryRuns"] == 10
-    assert finished["dispatchedCount"] == 4
-    assert json.loads((scan_dir / "coverage.json").read_text())["completeness"] == "partial"
-    assert len(json.loads((scan_dir / "findings.json").read_text())["findings"]) == 1
-    assert (
-        next(worker for worker in finished["workers"] if worker["id"] == failed_id)["status"]
-        == "failed"
-    )
-    assert (
-        next(worker for worker in finished["workers"] if worker["id"] == buffered_id)["mergeState"]
-        == "buffered"
-    )
-
-    replayed = run_workbench(
-        state_dir,
-        *finish_args,
-        "--omitted-worker-id",
-        buffered_id,
-        environment=deep_environment(codex_home),
-    )["deepScan"]
-    assert replayed == finished
+def test_only_legacy_terminal_replay_can_omit_buffered_discovery(tmp_path):
+    deep = prepare_failure_capped_deep_scan(tmp_path)
+    worker = deep.dispatch_discovery_worker("omitted")
+    manifest = deep.directory / "scan-manifest.json"
+    finish = partial(deep.finish, "capped", manifest)
+    omission = ("--omitted-worker-id", worker.id)
+    artifacts = deep.contract()
+    reject("while discovery output remains buffered", finish)
+    reject("cannot declare omitted buffered workers", finish, *omission)
+    deep.seed_success("capped", manifest)
+    assert finish(*omission)["deepScan"]["status"] == "succeeded"
+    reject("terminal state is immutable", finish)
+    reject("while discovery output remains buffered", deep.command, "complete-scan")
+    assert deep.contract() == artifacts
 
 
 def test_late_worker_rejection_supersedes_stopped_checkpoint_finding(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    scan_id = str(begun["deepScan"]["scanId"])
-    scan_dir = Path(str(begun["deepScan"]["scanDir"]))
-    write_completed_contract(scan_dir, scan_id, target, coverage_mode="deep_repository")
-    findings_path = scan_dir / "findings.json"
-    findings = json.loads(findings_path.read_text())
-    provisional = findings["findings"].pop()
-    provisional["extensions"] = {"candidateId": "candidate-late-rejection"}
-    findings_path.write_text(json.dumps(findings))
-    coverage_path = scan_dir / "coverage.json"
-    coverage = json.loads(coverage_path.read_text())
-    coverage["completeness"] = "partial"
-    coverage["surfaces"] = []
-    coverage_path.write_text(json.dumps(coverage))
-
-    worker_id = str(uuid.uuid4())
-    prompt_path, artifact_dir, result_path = worker_paths(scan_dir, "late-rejection")
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=worker_id,
-        kind="discovery",
-        status="running",
-        prompt_path=prompt_path,
-        artifact_dir=artifact_dir,
-        attempt=1,
+    deep = start_target_scan(tmp_path)
+    documents = write_completed_contract(
+        deep.directory, deep.id, tmp_path / "target", coverage_mode="deep_repository"
     )
-    checkpoint = {
-        "scanId": scan_id,
-        "complete": False,
-        "findings": [provisional],
-        "coverage": {
-            "completeness": "partial",
-            "surfaces": [],
-            "explicitExclusions": [],
-            "deferred": [],
-        },
-    }
-    encoded = json.dumps(checkpoint).encode()
-    checkpoint_dir = artifact_dir / "checkpoints"
-    checkpoint_dir.mkdir()
-    (checkpoint_dir / f"{hashlib.sha256(encoded).hexdigest()}.json").write_bytes(encoded)
+    findings_path = deep.directory / "findings.json"
+    provisional = documents["findings"]["findings"].pop()
+    provisional["extensions"] = {"candidateId": "candidate-late-rejection"}
+    findings_path.write_text(json.dumps(documents["findings"]))
+    documents["coverage"]["surfaces"] = []
+    (deep.directory / "coverage.json").write_text(json.dumps(documents["coverage"]))
 
-    stopped = run_workbench(
-        state_dir,
-        "fail-scan",
-        "--scan-id",
-        scan_id,
-        "--message",
-        "Stopped after the provisional checkpoint.",
-        environment=deep_environment(codex_home),
-    )["scan"]
+    discovery = deep.dispatch_discovery_worker("late-rejection", succeed=False)
+    write_checkpoint(
+        discovery.artifacts / "checkpoints", saved_draft(deep.id, findings=[provisional])
+    )
+    stopped = deep.command("fail-scan", "--message", "Stopped after the provisional checkpoint.")[
+        "scan"
+    ]
     assert stopped["findingCount"] == 1
 
-    result_path.write_text(
+    discovery.result.write_text(
         json.dumps(
-            {
-                "scanId": scan_id,
-                "complete": True,
-                "findings": [],
-                "coverage": {
-                    "completeness": "complete",
-                    "surfaces": [
-                        {
-                            "candidateId": "candidate-late-rejection",
-                            "label": "Late worker disposition",
-                            "disposition": "rejected",
-                            "receiptRefs": [],
-                        }
-                    ],
-                    "explicitExclusions": [],
-                    "deferred": [],
-                },
-            }
+            saved_draft(
+                deep.id,
+                surfaces=[
+                    {
+                        "candidateId": "candidate-late-rejection",
+                        "label": "Late worker disposition",
+                        "disposition": "rejected",
+                        "receiptRefs": [],
+                    }
+                ],
+                complete=True,
+            )
         )
     )
 
-    recovery_needed = run_workbench(
-        state_dir, "get-scan", "--scan-id", scan_id, environment=deep_environment(codex_home)
-    )["scan"]
+    recovery_needed = deep.command("get-scan")["scan"]
     assert recovery_needed["resultsRecoveryNeeded"] is True
-    recovered = run_workbench(
-        state_dir,
-        "recover-scan-results",
-        "--scan-id",
-        scan_id,
-        environment=deep_environment(codex_home),
-    )["scan"]
+    recovered = deep.command("recover-scan-results")["scan"]
     final_findings = json.loads(findings_path.read_text())["findings"]
-    final_coverage = json.loads(coverage_path.read_text())
+    final_coverage = read_review_state(deep.state_dir, deep.directory)
     assert recovered["findingCount"] == len(final_findings) == 0
     assert any(
         item.get("candidateId") == "candidate-late-rejection"
@@ -3396,632 +1659,56 @@ def test_late_worker_rejection_supersedes_stopped_checkpoint_finding(tmp_path: P
     )
 
 
-def test_failure_capped_completion_recovers_canceled_reducer_inputs(tmp_path: Path) -> None:
-    state_dir, codex_home, scan_dir, scan_id = prepare_failure_capped_deep_scan(tmp_path)
-    buffered_id, *_ = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="claimed-before-failure",
-    )
-    reducer_id = str(uuid.uuid4())
-    reducer_prompt, reducer_dir, _ = worker_paths(scan_dir, "canceled-reducer")
-    run_workbench(
-        state_dir,
-        "claim-deep-scan-dedup",
-        "--scan-id",
-        scan_id,
-        "--worker-id",
-        reducer_id,
-        "--prompt-path",
-        str(reducer_prompt),
-        "--artifact-dir",
-        str(reducer_dir),
-        "--input-worker-id",
-        buffered_id,
-        environment=deep_environment(codex_home),
-    )
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=reducer_id,
-        kind="dedup",
-        status="running",
-        prompt_path=reducer_prompt,
-        artifact_dir=reducer_dir,
-        attempt=1,
-    )
-    finish_args = (
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
-        "capped",
-        "--manifest-path",
-        str(scan_dir / "scan-manifest.json"),
-        "--omitted-worker-id",
-        buffered_id,
-    )
-    active_rejected = run_workbench(
-        state_dir, *finish_args, environment=deep_environment(codex_home), check=False
-    )
-    assert "while workers are active" in str(active_rejected["stderr"])
-
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=reducer_id,
-        kind="dedup",
-        status="canceled",
-        prompt_path=reducer_prompt,
-        artifact_dir=reducer_dir,
-        attempt=1,
-    )
-    finished = run_workbench(state_dir, *finish_args, environment=deep_environment(codex_home))[
-        "deepScan"
-    ]
-    assert finished["status"] == "succeeded"
-    assert (
-        next(worker for worker in finished["workers"] if worker["id"] == reducer_id)["status"]
-        == "canceled"
-    )
-    assert (
-        next(worker for worker in finished["workers"] if worker["id"] == buffered_id)["mergeState"]
-        == "buffered"
-    )
+def test_finish_cannot_discard_canceled_reducer_inputs(tmp_path):
+    deep = prepare_failure_capped_deep_scan(tmp_path)
+    manifest = deep.directory / "scan-manifest.json"
+    reject("before reaching its configured maximum", deep.finish, "capped", manifest)
+    worker = deep.dispatch_discovery_worker("claimed-before-failure")
+    reducer = new_worker(deep.directory, "canceled-reducer")
+    deep.seed_legacy_reducer(reducer, [worker.id])
+    deep.upsert_worker(reducer, kind="dedup")
+    finish = partial(deep.finish, "capped", manifest, "--omitted-worker-id", worker.id)
+    reject("while workers are active", finish)
+    deep.upsert_worker(reducer, kind="dedup", status="canceled")
+    reject("while discovery output is merging", finish)
+    reject("while discovery output is merging", deep.finish, "saturated", manifest)
+    run = deep.read()
+    assert run["status"] == "running"
+    saved = next(w for w in run["workers"] if w["id"] == worker.id)
+    assert saved["mergeState"] == "merging"
+    deep.seed_success("capped", manifest)
+    reject("while discovery output is merging", deep.command, "complete-scan")
 
 
-@pytest.mark.parametrize("invalid_case", ["ordinary_partial", "complete", "missing_coverage"])
-def test_failure_capped_completion_rejects_unmarked_or_missing_canonical_coverage(
-    tmp_path: Path, invalid_case: str
-) -> None:
-    state_dir, codex_home, scan_dir, scan_id = prepare_failure_capped_deep_scan(tmp_path)
-    coverage_path = scan_dir / "coverage.json"
-    coverage = json.loads(coverage_path.read_text())
-    if invalid_case == "ordinary_partial":
-        coverage["deferred"] = [{"reason": "Some source files were not reviewed."}]
-    elif invalid_case == "complete":
-        coverage["completeness"] = "complete"
-    else:
-        coverage_path.unlink()
-    if invalid_case != "missing_coverage":
-        coverage_path.write_text(json.dumps(coverage))
-
-    rejected = run_workbench(
-        state_dir,
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
-        "capped",
-        "--manifest-path",
-        str(scan_dir / "scan-manifest.json"),
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-    assert (
-        "Canonical parent coverage.json must be an existing path"
-        if invalid_case == "missing_coverage"
-        else "cannot finish capped before reaching its configured maximum"
-    ) in str(rejected["stderr"])
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute(
-            "SELECT status, manifest_path FROM deep_scan_runs WHERE scan_id = ?", (scan_id,)
-        ).fetchone() == ("running", None)
-
-
-def test_saturated_completion_rejects_merging_workers(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    write_deep_config(
-        codex_home, "[deep_scan]\nworkers = 2\nstop_after_no_new = 2\nmax_discovery_runs = 3\n"
-    )
-    target = tmp_path / "target"
-    target.mkdir()
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    scan_id = str(begun["deepScan"]["scanId"])
-    scan_dir = Path(str(begun["deepScan"]["scanDir"]))
-    first_id, *_ = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="first",
-    )
-    second_id, *_ = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="second",
-    )
-    committed = commit_reducer(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="first-reducer",
-        input_worker_ids=[first_id, second_id],
-        new_findings_count=0,
-    )
-    assert committed["noNewStreak"] == 2
-    merging_id, *_ = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="merging-input",
-    )
-    reducer_id = str(uuid.uuid4())
-    reducer_prompt, reducer_dir, _ = worker_paths(scan_dir, "abandoned-reducer")
-    run_workbench(
-        state_dir,
-        "claim-deep-scan-dedup",
-        "--scan-id",
-        scan_id,
-        "--worker-id",
-        reducer_id,
-        "--prompt-path",
-        str(reducer_prompt),
-        "--artifact-dir",
-        str(reducer_dir),
-        "--input-worker-id",
-        merging_id,
-        environment=deep_environment(codex_home),
-    )
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=reducer_id,
-        kind="dedup",
-        status="canceled",
-        prompt_path=reducer_prompt,
-        artifact_dir=reducer_dir,
-    )
-    manifest = scan_dir / "coordinator-manifest.json"
-    manifest.write_text("{}\n")
-
-    rejected = run_workbench(
-        state_dir,
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
-        "saturated",
-        "--manifest-path",
-        str(manifest),
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-    assert "while discovery output is merging" in str(rejected["stderr"])
-
-
-def test_running_worker_updates_preserve_identity_and_dispatch_count(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    scan_id = str(begun["deepScan"]["scanId"])
-    scan_dir = Path(str(begun["deepScan"]["scanDir"]))
-    worker_id = str(uuid.uuid4())
-    prompt, artifact_dir, _ = worker_paths(scan_dir, "running-worker")
-    update = {
-        "scan_id": scan_id,
-        "worker_id": worker_id,
-        "kind": "discovery",
-        "status": "running",
-        "prompt_path": prompt,
-        "artifact_dir": artifact_dir,
-        "attempt": 1,
-    }
-
-    initial = upsert_worker(state_dir, codex_home, **update)["deepScan"]
-    initial_worker = next(worker for worker in initial["workers"] if worker["id"] == worker_id)
-    repeated = upsert_worker(state_dir, codex_home, **update)["deepScan"]
-    repeated_worker = next(worker for worker in repeated["workers"] if worker["id"] == worker_id)
-
-    assert initial["dispatchedCount"] == repeated["dispatchedCount"] == 1
-    assert repeated_worker["startedAt"] == initial_worker["startedAt"]
-    assert repeated_worker["attempt"] == initial_worker["attempt"] == 1
-    assert repeated_worker["sdkThreadId"] is None
-
-    started = upsert_worker(state_dir, codex_home, **update, thread_id="thread-worker")["deepScan"]
-    replayed = upsert_worker(state_dir, codex_home, **update, thread_id="thread-worker")["deepScan"]
-    started_worker = next(worker for worker in started["workers"] if worker["id"] == worker_id)
-    replayed_worker = next(worker for worker in replayed["workers"] if worker["id"] == worker_id)
-
-    assert started["dispatchedCount"] == replayed["dispatchedCount"] == 1
-    assert replayed_worker["sdkThreadId"] == started_worker["sdkThreadId"] == "thread-worker"
-    assert replayed_worker["startedAt"] == initial_worker["startedAt"]
-
-
-def test_terminal_worker_updates_are_exact_idempotent_replays(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    scan_id = str(begun["deepScan"]["scanId"])
-    scan_dir = Path(str(begun["deepScan"]["scanDir"]))
-    worker_id = str(uuid.uuid4())
-    prompt, artifact_dir, result = worker_paths(scan_dir, "terminal-worker")
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=worker_id,
-        kind="discovery",
-        status="running",
-        prompt_path=prompt,
-        artifact_dir=artifact_dir,
-        attempt=1,
-    )
-    result.write_text("{}\n")
-    accepted = upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=worker_id,
-        kind="discovery",
-        status="succeeded",
-        prompt_path=prompt,
-        artifact_dir=artifact_dir,
-        result_path=result,
-        attempt=1,
-    )["deepScan"]
-    accepted_worker = next(worker for worker in accepted["workers"] if worker["id"] == worker_id)
-    replayed = upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=worker_id,
-        kind="discovery",
-        status="succeeded",
-        prompt_path=prompt,
-        artifact_dir=artifact_dir,
-        result_path=result,
-        attempt=1,
-    )["deepScan"]
-    replayed_worker = next(worker for worker in replayed["workers"] if worker["id"] == worker_id)
-    assert replayed_worker == accepted_worker
-
-    replacement_result = artifact_dir / "replacement-result.json"
-    replacement_result.write_text("{}\n")
-    replacement = run_workbench(
-        state_dir,
-        "upsert-deep-scan-worker",
-        "--scan-id",
-        scan_id,
-        "--worker-id",
-        worker_id,
-        "--kind",
-        "discovery",
-        "--status",
-        "succeeded",
-        "--prompt-path",
-        str(prompt),
-        "--artifact-dir",
-        str(artifact_dir),
-        "--result-manifest-path",
-        str(replacement_result),
-        "--attempt",
-        "1",
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-    assert "terminal state is immutable" in str(replacement["stderr"])
-    later_attempt = run_workbench(
-        state_dir,
-        "upsert-deep-scan-worker",
-        "--scan-id",
-        scan_id,
-        "--worker-id",
-        worker_id,
-        "--kind",
-        "discovery",
-        "--status",
-        "succeeded",
-        "--prompt-path",
-        str(prompt),
-        "--artifact-dir",
-        str(artifact_dir),
-        "--result-manifest-path",
-        str(result),
-        "--attempt",
-        "2",
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-    assert later_attempt["returncode"] != 0
-    assert "terminal state is immutable" in str(later_attempt["stderr"])
-
-
-def test_discovery_buffer_prefix_dedup_and_saturation_are_transactional(
-    tmp_path: Path,
-) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    write_deep_config(
-        codex_home, "[deep_scan]\nworkers = 2\nstop_after_no_new = 3\nmax_discovery_runs = 4\n"
-    )
-    target = tmp_path / "target"
-    target.mkdir()
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    deep_scan = begun["deepScan"]
-    scan_id = str(deep_scan["scanId"])
-    scan_dir = Path(str(deep_scan["scanDir"]))
-    for index in range(3):
-        worker_id = str(uuid.uuid4())
-        prompt, artifact_dir, result = worker_paths(scan_dir, f"worker-{index}")
-        upsert_worker(
-            state_dir,
-            codex_home,
-            scan_id=scan_id,
-            worker_id=worker_id,
-            kind="discovery",
-            status="running",
-            prompt_path=prompt,
-            artifact_dir=artifact_dir,
-            attempt=1,
+def test_worker_updates_preserve_identity_and_only_accept_exact_terminal_replays(tmp_path):
+    deep = start_target_scan(tmp_path)
+    worker = new_worker(deep.directory, "worker")
+    update = partial(deep.upsert_worker, worker)
+    started_at = update()["deepScan"]["workers"][0]["startedAt"]
+    for thread in (None, "worker-thread", "worker-thread"):
+        run = update(thread_id=thread)["deepScan"]
+        assert run["dispatchedCount"] == 1
+        (saved,) = run["workers"]
+        assert (saved["id"], saved["startedAt"], saved["attempt"], saved["sdkThreadId"]) == (
+            worker.id,
+            started_at,
+            1,
+            thread,
         )
-        result.write_text("{}\n")
-        accepted = upsert_worker(
-            state_dir,
-            codex_home,
-            scan_id=scan_id,
-            worker_id=worker_id,
-            kind="discovery",
-            status="succeeded",
-            prompt_path=prompt,
-            artifact_dir=artifact_dir,
-            result_path=result,
-            attempt=1,
-        )
-        assert accepted["deepScan"]["workers"][-1]["mergeState"] == "buffered"
-
-    ordered_workers = sorted(
-        (worker for worker in accepted["deepScan"]["workers"] if worker["kind"] == "discovery"),
-        key=lambda worker: worker["completionSequence"],
-    )
-    assert [worker["completionSequence"] for worker in ordered_workers] == [1, 2, 3]
-    reducer_id = str(uuid.uuid4())
-    reducer_prompt, reducer_dir, reducer_result = worker_paths(scan_dir, "reducer")
-    claimed = run_workbench(
-        state_dir,
-        "claim-deep-scan-dedup",
-        "--scan-id",
-        scan_id,
-        "--worker-id",
-        reducer_id,
-        "--prompt-path",
-        str(reducer_prompt),
-        "--artifact-dir",
-        str(reducer_dir),
-        *(item for worker in ordered_workers[:2] for item in ("--input-worker-id", worker["id"])),
-        environment=deep_environment(codex_home),
-    )
-    assert claimed["deepScan"]["phase"] == "reducing"
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=reducer_id,
-        kind="dedup",
-        status="running",
-        prompt_path=reducer_prompt,
-        artifact_dir=reducer_dir,
-        attempt=1,
-        error="Transient reducer failure.",
-    )
-    write_canonical_artifacts(scan_dir)
-    reducer_result.write_text("{}\n")
-    committed = run_workbench(
-        state_dir,
-        "commit-deep-scan-dedup",
-        "--scan-id",
-        scan_id,
-        "--worker-id",
-        reducer_id,
-        "--result-manifest-path",
-        str(reducer_result),
-        "--new-findings-count",
-        "0",
-        environment=deep_environment(codex_home),
-    )
-    assert committed["deepScan"]["status"] == "running"
-    assert committed["deepScan"]["terminalReason"] is None
-    assert committed["deepScan"]["noNewStreak"] == 2
-    assert committed["deepScan"]["canonicalArtifacts"] is None
-    committed_reducer = next(
-        worker for worker in committed["deepScan"]["workers"] if worker["id"] == reducer_id
-    )
-    assert committed_reducer["error"] is None
-    omitted = next(
-        worker
-        for worker in committed["deepScan"]["workers"]
-        if worker["id"] == ordered_workers[2]["id"]
-    )
-    assert omitted["status"] == "succeeded"
-    assert omitted["mergeState"] == "buffered"
-    second_reducer_id = str(uuid.uuid4())
-    second_prompt, second_dir, second_result = worker_paths(scan_dir, "second-reducer")
-    run_workbench(
-        state_dir,
-        "claim-deep-scan-dedup",
-        "--scan-id",
-        scan_id,
-        "--worker-id",
-        second_reducer_id,
-        "--prompt-path",
-        str(second_prompt),
-        "--artifact-dir",
-        str(second_dir),
-        "--input-worker-id",
-        str(omitted["id"]),
-        environment=deep_environment(codex_home),
-    )
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=second_reducer_id,
-        kind="dedup",
-        status="running",
-        prompt_path=second_prompt,
-        artifact_dir=second_dir,
-        attempt=1,
-    )
-    second_result.write_text("{}\n")
-    late_worker_id, late_prompt, late_dir, late_result = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="late-worker",
-        succeed=False,
-    )
-    saturated_reduction = run_workbench(
-        state_dir,
-        "commit-deep-scan-dedup",
-        "--scan-id",
-        scan_id,
-        "--worker-id",
-        second_reducer_id,
-        "--result-manifest-path",
-        str(second_result),
-        "--new-findings-count",
-        "0",
-        environment=deep_environment(codex_home),
-    )
-    assert saturated_reduction["deepScan"]["status"] == "running"
-    assert saturated_reduction["deepScan"]["phase"] == "discovery"
-    assert saturated_reduction["deepScan"]["terminalReason"] is None
-    assert saturated_reduction["deepScan"]["completedAt"] is None
-    assert saturated_reduction["deepScan"]["noNewStreak"] == 3
-    late_worker = next(
-        worker
-        for worker in saturated_reduction["deepScan"]["workers"]
-        if worker["id"] == late_worker_id
-    )
-    assert late_worker["status"] == "running"
-    manifest = scan_dir / "artifacts" / "deep_discovery" / "coordinator-manifest.json"
-    manifest.write_text("{}\n")
-
-    late_result.write_text("{}\n")
-    accepted_late = upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=late_worker_id,
-        kind="discovery",
-        status="succeeded",
-        prompt_path=late_prompt,
-        artifact_dir=late_dir,
-        result_path=late_result,
-        attempt=1,
-    )["deepScan"]
-    accepted_late_worker = next(
-        worker for worker in accepted_late["workers"] if worker["id"] == late_worker_id
-    )
-    assert accepted_late_worker["mergeState"] == "buffered"
-
-    omitted_rejected = run_workbench(
-        state_dir,
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
-        "saturated",
-        "--manifest-path",
-        str(manifest),
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-    assert "exactly identify all buffered discovery workers" in str(omitted_rejected["stderr"])
-    finished = run_workbench(
-        state_dir,
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
-        "saturated",
-        "--manifest-path",
-        str(manifest),
-        "--omitted-worker-id",
-        late_worker_id,
-        environment=deep_environment(codex_home),
-    )
-    assert finished["deepScan"]["status"] == "succeeded"
-    assert finished["deepScan"]["terminalReason"] == "saturated"
-    assert finished["deepScan"]["manifestPath"] == str(manifest)
-    replayed = run_workbench(
-        state_dir,
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
-        "saturated",
-        "--manifest-path",
-        str(manifest),
-        "--omitted-worker-id",
-        late_worker_id,
-        environment=deep_environment(codex_home),
-    )
-    assert replayed == finished
-    mismatched_replay = run_workbench(
-        state_dir,
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
-        "saturated",
-        "--manifest-path",
-        str(manifest),
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-    assert "terminal state is immutable" in str(mismatched_replay["stderr"])
+    finish = partial(update, status="succeeded", thread_id="worker-thread")
+    worker.result.write_text("{}")
+    accepted = finish(result_path=worker.result)["deepScan"]["workers"]
+    assert finish(result_path=worker.result)["deepScan"]["workers"] == accepted
+    replacement = worker.artifacts / "replacement-result.json"
+    replacement.write_text("{}")
+    reject("terminal state is immutable", finish, result_path=replacement)
+    reject("terminal state is immutable", finish, result_path=worker.result, attempt=2)
+    assert deep.read()["workers"] == accepted
 
 
-def test_get_deep_scan_does_not_invent_compact_artifacts_for_legacy_success(
-    tmp_path: Path,
-) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    scan_id = str(begun["deepScan"]["scanId"])
-    scan_dir = Path(str(begun["deepScan"]["scanDir"]))
-    committed = commit_reducer(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="legacy-reducer",
-        input_worker_ids=[
-            dispatch_discovery_worker(
-                state_dir,
-                codex_home,
-                scan_id=scan_id,
-                scan_dir=scan_dir,
-                name=f"legacy-discovery-{index}",
-            )[0]
-            for index in range(2)
-        ],
-        new_findings_count=0,
-    )
-    compact_files = write_canonical_artifacts(scan_dir)
-    assert committed["canonicalArtifacts"] is None
-    for path in compact_files.values():
-        path.unlink()
-
-    legacy_dir = scan_dir / "artifacts" / "legacy-discovery"
+def test_legacy_success_does_not_advertise_stale_compact_artifacts(tmp_path):
+    deep = start_target_scan(tmp_path)
+    legacy_dir = deep.directory / "artifacts/legacy-discovery"
     legacy_dir.mkdir(parents=True)
     legacy_files = {
         "canonical_inventory_path": legacy_dir / "canonical_inventory.md",
@@ -4041,13 +1728,8 @@ def test_get_deep_scan_does_not_invent_compact_artifacts_for_legacy_success(
             path.write_text("")
     manifest = legacy_dir / "coordinator-manifest.json"
     manifest.write_text('{"status":"succeeded"}\n')
-    legacy_columns = ", ".join(legacy_files)
     legacy_updates = ", ".join(f"{name} = ?" for name in legacy_files)
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute(
-            f"SELECT {legacy_columns} FROM deep_scan_runs WHERE scan_id = ?",
-            (scan_id,),
-        ).fetchone() == (None,) * len(legacy_files)
+    with deep.db() as connection:
         connection.execute(
             f"""
             UPDATE deep_scan_runs
@@ -4055,461 +1737,144 @@ def test_get_deep_scan_does_not_invent_compact_artifacts_for_legacy_success(
                 terminal_reason = 'saturated', manifest_path = ?, completed_at = updated_at
             WHERE scan_id = ?
             """,
-            (*map(str, legacy_files.values()), str(manifest), scan_id),
+            (*map(str, legacy_files.values()), str(manifest), deep.id),
         )
 
-    persisted = run_workbench(
-        state_dir,
-        "get-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--thread-id",
-        "thread-deep-scan",
-        environment=deep_environment(codex_home),
-    )["deepScan"]
+    persisted = deep.read()
     assert persisted["status"] == "succeeded"
     assert persisted["manifestPath"] == str(manifest)
     assert persisted["canonicalArtifacts"] is None
     assert all(path.exists() for path in legacy_files.values())
-    assert not any(path.exists() for path in compact_files.values())
+    assert not (deep.directory / "artifacts/02_discovery").exists()
+    stale = write_canonical_artifacts(deep.directory)
+    stale["candidateLedgerPath"].write_text("stale work\n")
+    assert deep.read()["canonicalArtifacts"] is None
+    assert stale["candidateLedgerPath"].read_text() == "stale work\n"
 
 
-def test_finish_preserves_legacy_succeeded_without_manifest_compatibility(
-    tmp_path: Path,
-) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    scan_id = str(begun["deepScan"]["scanId"])
-    scan_dir = Path(str(begun["deepScan"]["scanDir"]))
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            """
-            UPDATE deep_scan_runs
-            SET status = 'succeeded', phase = 'terminal', terminal_reason = 'saturated',
-                completed_at = updated_at
-            WHERE scan_id = ?
-            """,
-            (scan_id,),
+def test_legacy_finish_records_missing_manifest_and_locks_terminal_state(tmp_path):
+    deep = start_target_scan(tmp_path)
+    deep.seed_success("saturated")
+    manifest = deep.manifest()
+    finish = partial(deep.finish, "saturated")
+    saved = finish(manifest)["deepScan"]
+    assert saved["manifestPath"] == str(manifest)
+    assert saved["status"] == "succeeded"
+    assert finish(manifest)["deepScan"] == saved
+    replacement = deep.directory / "replacement.json"
+    replacement.write_text("{}")
+    reject("terminal state is immutable", finish, replacement)
+    for status in ("failed", "interrupted"):
+        reject(
+            "Only a running Deep Scan",
+            deep.command,
+            "fail-deep-scan",
+            "--deep-status",
+            status,
+            "--message",
+            "Late failure.",
         )
-    manifest = scan_dir / "legacy-coordinator-manifest.json"
-    manifest.write_text("{}\n")
+    assert deep.read() == saved
 
-    finished = run_workbench(
-        state_dir,
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
-        "saturated",
-        "--manifest-path",
-        str(manifest),
-        environment=deep_environment(codex_home),
+    write_deep_contract(deep.directory, deep.id, tmp_path / "target", relative_path="source.py")
+    assert deep.command("complete-scan")["scan"]["progress"]["status"] == "complete"
+    reject(
+        "Only a running scan can be canceled",
+        deep.command,
+        "cancel-scan",
+        "--thread-id",
+        "thread-deep-scan",
     )
-    assert finished["deepScan"]["manifestPath"] == str(manifest)
-    replayed = run_workbench(
-        state_dir,
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
-        "saturated",
-        "--manifest-path",
-        str(manifest),
-        environment=deep_environment(codex_home),
-    )
-    assert replayed == finished
-
-    replacement = scan_dir / "replacement-manifest.json"
-    replacement.write_text("{}\n")
-    mismatched = run_workbench(
-        state_dir,
-        "finish-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--terminal-reason",
-        "saturated",
-        "--manifest-path",
-        str(replacement),
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-    assert "terminal state is immutable" in str(mismatched["stderr"])
+    persisted = deep.read()
+    assert (persisted["status"], persisted["manifestPath"]) == ("succeeded", str(manifest))
+    assert persisted["cancelRequested"] is False
 
 
 def test_cancel_scan_cancels_coordinator_and_active_workers(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    deep_scan = begun["deepScan"]
-    scan_id = str(deep_scan["scanId"])
-    scan_dir = Path(str(deep_scan["scanDir"]))
-    worker_id = str(uuid.uuid4())
-    prompt, artifact_dir, _ = worker_paths(scan_dir, "worker")
-    upsert_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        worker_id=worker_id,
-        kind="discovery",
-        status="running",
-        prompt_path=prompt,
-        artifact_dir=artifact_dir,
-        attempt=1,
-    )
+    deep = start_target_scan(tmp_path)
+    discovery = new_worker(deep.directory, "worker")
+    deep.upsert_worker(discovery)
 
-    run_workbench(
-        state_dir,
-        "cancel-scan",
-        "--scan-id",
-        scan_id,
-        "--thread-id",
-        "thread-deep-scan",
-        environment=deep_environment(codex_home),
+    cancel_scan(
+        deep.state_dir, deep.id, "thread-deep-scan", environment=deep_environment(deep.codex_home)
     )
-    canceled = run_workbench(
-        state_dir,
-        "get-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--thread-id",
-        "thread-deep-scan",
-        environment=deep_environment(codex_home),
-    )["deepScan"]
+    canceled = deep.read()
     assert canceled["status"] == "canceled"
     assert canceled["phase"] == "terminal"
     assert canceled["cancelRequested"] is True
     assert canceled["workers"][0]["status"] == "canceled"
 
 
-def test_failure_manifest_is_confined_persisted_and_exactly_replayable(
-    tmp_path: Path,
-) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    scan_id = str(begun["deepScan"]["scanId"])
-    scan_dir = Path(str(begun["deepScan"]["scanDir"]))
-    worker_id, *_ = dispatch_discovery_worker(
-        state_dir,
-        codex_home,
-        scan_id=scan_id,
-        scan_dir=scan_dir,
-        name="active-worker",
-        succeed=False,
-    )
-    outside_manifest = tmp_path / "outside-failure-manifest.json"
-    outside_manifest.write_text("{}\n")
-    confined = run_workbench(
-        state_dir,
-        "fail-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--message",
-        "Coordinator failed.",
-        "--manifest-path",
-        str(outside_manifest),
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-    assert "inside the scan directory" in str(confined["stderr"])
+def test_failure_manifest_is_confined_persisted_and_exactly_replayable(tmp_path):
+    deep = start_target_scan(tmp_path)
+    deep.dispatch_discovery_worker("active", succeed=False)
+    manifest = deep.manifest()
+    message = "Coordinator failed."
 
-    manifest = scan_dir / "failure-manifest.json"
-    manifest.write_text("{}\n")
-    failed = run_workbench(
-        state_dir,
-        "fail-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--message",
-        "Coordinator failed.",
-        "--manifest-path",
-        str(manifest),
-        environment=deep_environment(codex_home),
-    )
-    deep_scan = failed["deepScan"]
-    assert deep_scan["status"] == "failed"
-    assert deep_scan["manifestPath"] == str(manifest)
-    assert (
-        next(worker for worker in deep_scan["workers"] if worker["id"] == worker_id)["status"]
-        == "canceled"
-    )
-    parent = run_workbench(
-        state_dir,
-        "get-scan",
-        "--scan-id",
-        scan_id,
-        environment=deep_environment(codex_home),
-    )["scan"]
-    assert parent["progress"]["status"] == "failed"
-    assert parent["failureMessage"] == "Coordinator failed."
-
-    replayed = run_workbench(
-        state_dir,
-        "fail-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--message",
-        "Coordinator failed.",
-        "--manifest-path",
-        str(manifest),
-        environment=deep_environment(codex_home),
-    )
-    assert replayed == failed
-
-    replacement = scan_dir / "replacement-failure-manifest.json"
-    replacement.write_text("{}\n")
-    for extra_args in (
-        ("--message", "Different failure.", "--manifest-path", str(manifest)),
-        ("--message", "Coordinator failed.", "--manifest-path", str(replacement)),
-        (
-            "--deep-status",
-            "interrupted",
-            "--message",
-            "Coordinator failed.",
-            "--manifest-path",
-            str(manifest),
-        ),
-    ):
-        mismatched = run_workbench(
-            state_dir,
+    def fail(path=manifest, reason=message, status="failed", check=True):
+        return deep.command(
             "fail-deep-scan",
-            "--scan-id",
-            scan_id,
-            *extra_args,
-            environment=deep_environment(codex_home),
-            check=False,
+            "--message",
+            reason,
+            "--deep-status",
+            status,
+            "--manifest-path",
+            str(path),
+            check=check,
         )
-        assert "terminal failure state is immutable" in str(mismatched["stderr"])
 
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE scans SET failure_message = 'Diverged parent failure.' WHERE id = ?",
-            (scan_id,),
-        )
-    incoherent_parent = run_workbench(
-        state_dir,
-        "fail-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--message",
-        "Coordinator failed.",
-        "--manifest-path",
-        str(manifest),
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-    assert "parent failure must exactly match" in str(incoherent_parent["stderr"])
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}")
+    reject("inside the scan directory", fail, outside)
+    failed = fail()["deepScan"]
+    assert (failed["status"], failed["manifestPath"]) == ("failed", str(manifest))
+    assert failed["workers"][0]["status"] == "canceled"
+    parent = deep.command("get-scan")["scan"]
+    assert (parent["progress"]["status"], parent["failureMessage"]) == ("failed", message)
+    assert fail()["deepScan"] == failed
+    replacement = deep.directory / "other.json"
+    replacement.write_text("{}")
+    reject("terminal failure state is immutable", fail, path=replacement)
+    reject("terminal failure state is immutable", fail, reason="Different failure.")
+    reject("terminal failure state is immutable", fail, status="interrupted")
+    with deep.db() as db:
+        db.execute("UPDATE scans SET failure_message = 'Diverged parent failure.'")
+    reject("parent failure must exactly match", fail)
 
 
 @pytest.mark.parametrize("with_manifest", [False, True])
 def test_cancel_scan_overrides_succeeded_deep_run_during_parent_tail(
     tmp_path: Path, with_manifest: bool
 ) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    deep_scan = begun["deepScan"]
-    scan_id = str(deep_scan["scanId"])
-    manifest = Path(str(deep_scan["scanDir"])) / "coordinator-manifest.json"
+    deep = start_target_scan(tmp_path)
+    manifest = deep.directory / "coordinator-manifest.json"
     if with_manifest:
         manifest.write_text("{}\n")
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            """
-            UPDATE deep_scan_runs
-            SET status = 'succeeded', phase = 'terminal', terminal_reason = 'saturated',
-                manifest_path = ?, completed_at = updated_at
-            WHERE scan_id = ?
-            """,
-            (str(manifest) if with_manifest else None, scan_id),
-        )
-
-    run_workbench(
-        state_dir,
-        "cancel-scan",
-        "--scan-id",
-        scan_id,
-        "--thread-id",
-        "thread-deep-scan",
-        environment=deep_environment(codex_home),
-    )
-    canceled = run_workbench(
-        state_dir,
-        "get-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--thread-id",
-        "thread-deep-scan",
-        environment=deep_environment(codex_home),
-    )["deepScan"]
+    deep.seed_success("saturated", manifest if with_manifest else None)
+    deep.command("cancel-scan", "--thread-id", "thread-deep-scan")
+    canceled = deep.read()
     assert canceled["status"] == "canceled"
     assert canceled["cancelRequested"] is True
     assert canceled["manifestPath"] == (str(manifest) if with_manifest else None)
-    scan = run_workbench(
-        state_dir,
-        "get-scan",
-        "--scan-id",
-        scan_id,
-        environment=deep_environment(codex_home),
-    )["scan"]
+    scan = deep.command("get-scan")["scan"]
     assert scan["progress"]["status"] == "canceled"
+    assert scan["progress"]["independentReviews"]["consolidating"] is False
 
 
 @pytest.mark.parametrize("deep_status", ["failed", "interrupted"])
 def test_saturated_run_without_manifest_can_be_marked_failed_or_interrupted(
     tmp_path: Path, deep_status: str
 ) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    scan_id = str(begun["deepScan"]["scanId"])
-    database = state_dir / "workbench.sqlite3"
-    with sqlite3.connect(database) as connection:
-        connection.execute(
-            """
-            UPDATE deep_scan_runs
-            SET status = 'succeeded', phase = 'terminal', terminal_reason = 'saturated',
-                completed_at = updated_at
-            WHERE scan_id = ?
-            """,
-            (scan_id,),
-        )
-
+    deep = start_target_scan(tmp_path)
+    deep.seed_success("saturated")
     message = f"The coordinator {deep_status} before its manifest was persisted."
-    terminal = run_workbench(
-        state_dir,
-        "fail-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--deep-status",
-        deep_status,
-        "--message",
-        message,
-        environment=deep_environment(codex_home),
-    )["deepScan"]
+    terminal = deep.command("fail-deep-scan", "--deep-status", deep_status, "--message", message)[
+        "deepScan"
+    ]
     assert terminal["status"] == deep_status
     assert terminal["error"] == message
-    scan = run_workbench(
-        state_dir,
-        "get-scan",
-        "--scan-id",
-        scan_id,
-        environment=deep_environment(codex_home),
-    )["scan"]
+    scan = deep.command("get-scan")["scan"]
     assert scan["progress"]["status"] == "failed"
+    assert scan["progress"]["independentReviews"]["consolidating"] is False
     assert scan["failureMessage"] == terminal["error"]
-
-
-def test_succeeded_run_with_manifest_cannot_be_marked_interrupted(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    target = tmp_path / "target"
-    target.mkdir()
-    begun = begin_target_scan(state_dir, codex_home, target, tmp_path / "scans")
-    deep_scan = begun["deepScan"]
-    scan_id = str(deep_scan["scanId"])
-    manifest = Path(str(deep_scan["scanDir"])) / "coordinator-manifest.json"
-    manifest.write_text("{}\n")
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            """
-            UPDATE deep_scan_runs
-            SET status = 'succeeded', phase = 'terminal', terminal_reason = 'saturated',
-                manifest_path = ?, completed_at = updated_at
-            WHERE scan_id = ?
-            """,
-            (str(manifest), scan_id),
-        )
-
-    for deep_status in ("failed", "interrupted"):
-        rejected = run_workbench(
-            state_dir,
-            "fail-deep-scan",
-            "--scan-id",
-            scan_id,
-            "--deep-status",
-            deep_status,
-            "--message",
-            "Must remain successful.",
-            environment=deep_environment(codex_home),
-            check=False,
-        )
-        assert "Only a running Deep Scan" in str(rejected["stderr"])
-    persisted = run_workbench(
-        state_dir,
-        "get-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--thread-id",
-        "thread-deep-scan",
-        environment=deep_environment(codex_home),
-    )["deepScan"]
-    assert persisted["status"] == "succeeded"
-    assert persisted["manifestPath"] == str(manifest)
-
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            """
-            UPDATE scans
-            SET status = 'complete', completed_at = updated_at
-            WHERE id = ?
-            """,
-            (scan_id,),
-        )
-    completed_cancel = run_workbench(
-        state_dir,
-        "cancel-scan",
-        "--scan-id",
-        scan_id,
-        "--thread-id",
-        "thread-deep-scan",
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-    assert "Only a running scan can be canceled" in str(completed_cancel["stderr"])
-    unchanged = run_workbench(
-        state_dir,
-        "get-deep-scan",
-        "--scan-id",
-        scan_id,
-        "--thread-id",
-        "thread-deep-scan",
-        environment=deep_environment(codex_home),
-    )["deepScan"]
-    assert unchanged["status"] == "succeeded"
-    assert unchanged["manifestPath"] == str(manifest)
-
-
-def test_invalid_user_configuration_fails_before_scan_creation(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    codex_home = tmp_path / "codex-home"
-    write_deep_config(codex_home, "[deep_scan]\nsubagents = -1\n")
-    target = tmp_path / "target"
-    target.mkdir()
-
-    failed = run_workbench(
-        state_dir,
-        "begin-deep-scan",
-        "--thread-id",
-        "thread-deep-scan",
-        "--target-path",
-        str(target),
-        "--available-parallelism",
-        "8",
-        environment=deep_environment(codex_home),
-        check=False,
-    )
-    assert "deep_scan.subagents must be a non-negative integer" in str(failed["stderr"])
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute("SELECT COUNT(*) FROM scans").fetchone() == (0,)
+    assert scan["logCompletedAt"] == terminal["completedAt"]

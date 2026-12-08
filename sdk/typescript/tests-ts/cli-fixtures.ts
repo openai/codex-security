@@ -1,8 +1,13 @@
+import type { FindingPatch } from "../src/remediation.js";
+import { join, resolve } from "node:path";
+import { writeJson } from "./support/json.js";
+import { mkdir, realpath, writeFile } from "node:fs/promises";
 import type { main } from "../src/cli.js";
 import type {
   CodexSecurity,
   CodexSecurityConfig,
   CoverageDocument,
+  Finding,
   FindingsDocument,
   JsonObject,
   ScanActivity,
@@ -13,6 +18,8 @@ import type {
   ScanProgress,
   ScanWorkerStatus,
   SeverityLevel,
+  ValidationOptions,
+  ValidationResult,
 } from "../src/index.js";
 import { CodexSecurityError, ScanResult } from "../src/index.js";
 import type { UpdateNotice } from "../src/version.js";
@@ -76,6 +83,19 @@ export const SYNTHETIC_CREDENTIALS = [
   "https://example.test/?redirect_uri=https%3A%2F%2Finner.test%2Fcb%3Frefresh_token%3DSYNTHETIC_NESTED_REFRESH_123%26password%3DSYNTHETIC_NESTED_PASSWORD_123%26safe%3D1",
 ].join(" ");
 
+export async function installStaleSkill(dataHome: string, name: string) {
+  const path = join(dataHome, "skills", name);
+  const manifest = join(dataHome, "incur");
+  await mkdir(manifest, { recursive: true });
+  await mkdir(path, { recursive: true });
+  await writeFile(join(path, "SKILL.md"), "Previously installed skill.");
+  await writeJson(join(manifest, "codex-security.json"), {
+    hash: "previous-command-hash",
+    skills: [name],
+    paths: [path],
+  });
+}
+
 export function capture(isTTY: boolean | null = false): {
   stream: Pick<NodeJS.WriteStream, "write"> &
     Partial<Pick<NodeJS.WriteStream, "isTTY">>;
@@ -112,6 +132,7 @@ export const savedRecipe = (
   config: JsonObject = {},
   target: JsonObject = { kind: "repository", paths: [] },
 ) => ({
+  scanId: "scan-original",
   recipe: {
     repository: "/original/repository",
     target,
@@ -122,7 +143,7 @@ export const savedRecipe = (
 
 export function fakeResult(
   severityLevels: readonly SeverityLevel[] = [],
-  completeness: CoverageDocument["completeness"] = "complete",
+  completeness?: "complete" | "partial" | "unknown",
   usage: unknown = null,
 ): ScanResult {
   const manifest = {
@@ -134,7 +155,6 @@ export function fakeResult(
       status: "completed",
       startedAt: "2026-01-01T00:00:00Z",
       completedAt: "2026-01-01T00:00:01Z",
-      sealedAt: "2026-01-01T00:00:01Z",
       target: {
         kind: "directory_snapshot",
         targetId: "id",
@@ -159,7 +179,7 @@ export function fakeResult(
     schemaVersion: "1.0",
     scanId: "scan",
     mode: "repository",
-    completeness,
+    ...(completeness === undefined ? {} : { completeness }),
     inventoryStrategy: "repository",
     includePaths: ["."],
     excludePaths: [],
@@ -207,18 +227,20 @@ export function dependencies(
     onRun?: () => void;
     onInterrupt?: () => void;
     onClose?: () => void | Promise<void>;
+    onValidate?: (options: ValidationOptions) => Promise<ValidationResult>;
     onCodex?: OnCodex;
     linearClient?: MainDependencies["linearClient"];
     importGitHubAlerts?: MainDependencies["importGitHubAlerts"];
+    importGitHubAdvisories?: MainDependencies["importGitHubAdvisories"];
     onRepositoryCommand?: (
       ...arguments_: Parameters<MainDependencies["runRepositoryCommand"]>
     ) => string | Promise<string>;
-    bulkScan?: MainDependencies["bulkScan"];
     onWorkbench?: (
       args: readonly string[],
       input?: string,
       signal?: AbortSignal,
     ) => JsonObject | Promise<JsonObject>;
+    readSavedFindings?: MainDependencies["readSavedFindings"];
     onMatch?: MainDependencies["matchFindings"];
     onUpdateCheck?: (signal: AbortSignal) => Promise<UpdateNotice | undefined>;
     currentDirectory?: string;
@@ -234,8 +256,10 @@ export function dependencies(
 ): MainDependencies {
   const signals = options.signals ?? new FakeSignals();
   const result = options.result ?? fakeResult();
+  let scannedRepository: string | undefined;
   const security = {
     run: async (repository: string, runOptions: ScanOptions) => {
+      scannedRepository = repository;
       options.onTurn?.(repository, runOptions);
       const signal = runOptions.signal;
       signal?.addEventListener("abort", () => options.onInterrupt?.(), {
@@ -259,10 +283,20 @@ export function dependencies(
       }
       return result;
     },
-    preflight: async (repository: string) =>
-      options.preflight ?? fakePreflight(repository),
+    preflight: async (repository: string, { maxCostUsd }: ScanOptions = {}) =>
+      options.preflight ?? {
+        ...fakePreflight(repository),
+        ...(maxCostUsd === undefined ? {} : { maxCostUsd }),
+      },
+    validate: async (validationOptions: ValidationOptions) =>
+      options.onValidate?.(validationOptions) ?? {
+        disposition: "deferred",
+        report: "Additional evidence is needed.",
+        outputDir: "/tmp/validation",
+        threadId: "validation-thread",
+      },
     close: async () => await options.onClose?.(),
-  } as Pick<CodexSecurity, "run" | "preflight" | "close">;
+  } as Pick<CodexSecurity, "run" | "preflight" | "validate" | "close">;
   return {
     createSecurity: (config) => {
       options.onConfig?.(config);
@@ -287,15 +321,24 @@ export function dependencies(
         repository,
         commandOptions,
       )) ?? (args.includes("--name-only") ? "src/finding-1.ts\0" : ""),
-    ...(options.bulkScan === undefined ? {} : { bulkScan: options.bulkScan }),
     ...(options.linearClient === undefined
       ? {}
       : { linearClient: options.linearClient }),
+    ...(options.importGitHubAdvisories === undefined
+      ? {}
+      : { importGitHubAdvisories: options.importGitHubAdvisories }),
     ...(options.importGitHubAlerts === undefined
       ? {}
       : { importGitHubAlerts: options.importGitHubAlerts }),
     runWorkbench: async (args, input, signal) =>
-      (await options.onWorkbench?.(args, input, signal)) ?? { scans: [] },
+      (await options.onWorkbench?.(args, input, signal)) ??
+      (args[0] === "get-scan" &&
+      args.includes("--check-target") &&
+      scannedRepository !== undefined
+        ? { scan: { targetPath: await realpath(scannedRepository) } }
+        : { scans: [] }),
+    readSavedFindings:
+      options.readSavedFindings ?? (async () => result.findings.findings),
     matchFindings: async (input, comparisonOptions) =>
       (await options.onMatch?.(input, comparisonOptions)) ?? {
         matches: [],
@@ -315,7 +358,11 @@ export function dependencies(
 export const mustNotInitializeCodex = throwing("must not initialize Codex");
 
 export function fakeSecurity(run: CodexSecurity["run"]) {
-  return { run, preflight: async () => fakePreflight(), close: async () => {} };
+  return {
+    ...dependencies().createSecurity({}),
+    run,
+    preflight: async () => fakePreflight(),
+  };
 }
 
 export function failingSecurity(message: string) {
@@ -336,3 +383,60 @@ export const warningResult =
     else options?.onWarning?.(message);
     return fakeResult();
   };
+
+export function resultWithFindings(severities: readonly SeverityLevel[]) {
+  const result = fakeResult(severities);
+  result.findings.findings.forEach((finding, index) => {
+    Object.assign(finding, {
+      findingId: `csf_${index + 1}`,
+      occurrenceId: `occ_${index + 1}`,
+      title: `Finding ${index + 1}`,
+      summary: `Summary ${index + 1}`,
+      locations: [
+        { path: `src/finding-${index + 1}.ts`, startLine: index + 1 },
+      ],
+    });
+  });
+  return result;
+}
+
+export function savedScan(
+  result: ScanResult,
+  scanId = "scan-1",
+  targetPath = resolve("/saved/repository"),
+): JsonObject {
+  return {
+    scan: {
+      scanId,
+      targetPath,
+      findings: result.findings.findings as unknown as JsonObject[],
+    },
+  };
+}
+
+/** Answer one saved-finding patch task and return the input the model actually received. */
+export function completePatch(
+  output: Parameters<OnCodex>[1],
+  patch: Partial<FindingPatch> = {},
+): Finding {
+  const findings: Finding[] = JSON.parse(
+    output!.appServer!.prompt.split("\n").at(-1)!,
+  );
+  if (findings.length !== 1)
+    throw new Error("Expected one finding in each patch task");
+  const finding = findings[0]!;
+  output!.stdout.write(
+    JSON.stringify({
+      patches: [
+        {
+          occurrenceId: finding.occurrenceId,
+          status: "verified",
+          files: [finding.locations[0]!.path],
+          verification: "Focused checks pass.",
+          ...patch,
+        },
+      ],
+    }),
+  );
+  return finding;
+}

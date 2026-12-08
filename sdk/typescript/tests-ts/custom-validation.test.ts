@@ -1,11 +1,33 @@
 import { execFileSync } from "node:child_process";
+import { resolveCodexProfile } from "../src/config.js";
+import { git } from "./git-fixture.js";
+import { sha256 } from "./support/finding-identity.js";
+import type { ScanOptions } from "../src/api.js";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { writeFileSync } from "node:fs";
+import {
+  chmod,
+  cp,
+  mkdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { ThreadEvent } from "@openai/codex-sdk";
 import type { ScanActivity } from "../src/scan-activity.js";
-import Ajv2020 from "ajv/dist/2020.js";
-import { afterEach, describe, expect, test, mock } from "bun:test";
+import {
+  appendRecord,
+  basicUsage,
+  completedMessage,
+  legacyMessage,
+  progressMarker,
+  responseMessage,
+  writeSession,
+} from "./support/usage-rollout.js";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import {
   runCustomValidation,
   type CustomValidationResult,
@@ -15,39 +37,47 @@ import {
   customValidationConfig,
 } from "../src/custom-validation-prompt.js";
 import {
+  ContractValidationError,
   DiffTarget,
   type CoverageDocument,
   type FindingsDocument,
   type ScanManifest,
 } from "../src/index.js";
 import { createMarketplace, resolveCodexCommand } from "../src/runtime.js";
-import { copyCompletedScanFixture, PLUGIN_ROOT } from "./plugin-root.js";
+import { PLUGIN_ROOT } from "./plugin-root.js";
 import { runWorkbench } from "../src/runtime.js";
 import { TestClient } from "./support/api-client.js";
-import { completedEvents, preparedRuntime } from "./support/api-events.js";
+import {
+  completedEvents,
+  completedTurn,
+  preparedRuntime,
+} from "./support/api-events.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { readJson as json, jsonLines } from "./support/json.js";
+import { readJson as json, writeJson as save } from "./support/json.js";
 import { rejecting } from "./support/errors.js";
+import { observeFile, renameOpenPath } from "./support/observe-file.js";
+import { runTestInSubprocess } from "./support/test-subprocess.js";
+import { readReviewState } from "./support/review-state.js";
 
 const { cleanup, temporaryDirectory } = createApiTestFixtures();
 const resultName = "artifacts/custom-validation/results.json";
 afterEach(cleanup);
 
-async function save(path: string, value: unknown) {
-  await writeFile(path, JSON.stringify(value));
-}
-
-async function draft(scanDir: string, scanId: string, count = 1, diff = false) {
-  await copyCompletedScanFixture(scanDir);
+async function draft(
+  scanId: string,
+  count = 1,
+  diff = false,
+  unfinished = false,
+) {
+  const example = join(PLUGIN_ROOT, "examples", "legacy-completed-scan");
   const manifest = await json<ScanManifest>(
-    join(scanDir, "scan-manifest.json"),
+    join(example, "scan-manifest.json"),
   );
-  const { sealedAt: _sealed, artifacts: _artifacts, ...scan } = manifest.scan;
+  const { artifacts: _artifacts, ...scan } = manifest.scan;
   scan.id = scanId;
   scan.target.kind = diff ? "git_diff" : "directory_snapshot";
   scan.scope.validationMode = "custom_pending";
-  await save(join(scanDir, "scan-manifest.json"), { ...manifest, scan });
-  const findings = await json<FindingsDocument>(join(scanDir, "findings.json"));
+  const findings = await json<FindingsDocument>(join(example, "findings.json"));
   const original = findings.findings[0]!;
   findings.scanId = scanId;
   findings.findings = Array.from({ length: count }, (_, index) => ({
@@ -56,8 +86,7 @@ async function draft(scanDir: string, scanId: string, count = 1, diff = false) {
     title: `Fixture ${index}`,
     extensions: { customValidationSurfaceIds: [`surface-${index}`] },
   }));
-  await save(join(scanDir, "findings.json"), findings);
-  const coverage = await json<CoverageDocument>(join(scanDir, "coverage.json"));
+  const coverage = await json<CoverageDocument>(join(example, "coverage.json"));
   coverage.scanId = scanId;
   coverage.mode = diff ? "diff" : "repository";
   coverage.inventoryStrategy = diff ? "diff" : "directory";
@@ -74,26 +103,29 @@ async function draft(scanDir: string, scanId: string, count = 1, diff = false) {
       disposition: "no_issue_found",
       receiptRefs: [],
     });
-  await save(join(scanDir, "coverage.json"), coverage);
-  await rm(join(scanDir, "report.md"), { force: true });
-  return findings;
+  if (unfinished)
+    coverage.deferred = [
+      {
+        id: "unfinished-source",
+        reason: "Requested source review remains unfinished.",
+      },
+    ];
+  return { manifest: { ...manifest, scan }, findings, coverage };
 }
 
 async function publishDraft(
   scanDir: string,
   scanId: string,
   workbench: (args: readonly string[]) => Promise<Record<string, unknown>>,
+  complete: boolean,
+  { manifest: { scan }, findings, coverage }: Awaited<ReturnType<typeof draft>>,
 ) {
-  const manifest = await json<ScanManifest>(
-    join(scanDir, "scan-manifest.json"),
-  );
-  const findings = await json<FindingsDocument>(join(scanDir, "findings.json"));
-  const coverage = await json<CoverageDocument>(join(scanDir, "coverage.json"));
   const staged = {
     manifest: {
       scan: {
-        target: manifest.scan.target,
-        scope: manifest.scan.scope,
+        target: scan.target,
+        scope: scan.scope,
+        complete,
       },
     },
     findings: {
@@ -107,7 +139,6 @@ async function publishDraft(
       ),
     },
     coverage: {
-      completeness: coverage.completeness,
       inventoryStrategy: coverage.inventoryStrategy,
       surfaces: coverage.surfaces,
       explicitExclusions: coverage.explicitExclusions,
@@ -156,12 +187,18 @@ function result(
   };
 }
 
-async function fixture(count = 1) {
+async function fixture(count = 1, artifacts?: null | []) {
   const root = await temporaryDirectory();
   const scanDir = join(root, "scan");
   await mkdir(scanDir, { mode: 0o700 });
   const scanId = randomUUID();
-  const findings = await draft(scanDir, scanId, count);
+  const { manifest, findings, coverage } = await draft(scanId, count);
+  if (artifacts !== undefined) Object.assign(manifest.scan, { artifacts });
+  await Promise.all([
+    save(join(scanDir, "scan-manifest.json"), manifest),
+    save(join(scanDir, "findings.json"), findings),
+    save(join(scanDir, "coverage.json"), coverage),
+  ]);
   return {
     root,
     repository: root,
@@ -175,31 +212,106 @@ async function fixture(count = 1) {
   };
 }
 
-async function* responseEvents(
-  value: unknown,
-  activity?: string,
-): AsyncGenerator<ThreadEvent> {
-  for await (const event of completedEvents("validation-thread")) {
-    if (
-      event.type === "item.completed" &&
-      event.item.type === "agent_message"
-    ) {
-      if (activity !== undefined)
-        yield { ...event, item: { ...event.item, text: activity } };
-      yield { ...event, item: { ...event.item, text: JSON.stringify(value) } };
-    } else yield event;
-  }
+async function* responseEvents(value: unknown, activity?: string) {
+  yield { type: "thread.started", thread_id: "validation-thread" } as const;
+  yield { type: "turn.started" } as const;
+  if (activity) yield completedMessage("activity", activity);
+  yield completedMessage("validation", JSON.stringify(value));
+  yield completedTurn(basicUsage(25, 8));
 }
 
 describe("custom validation", () => {
-  test("applies dispositions and assessments without changing source identity", async () => {
-    const f = await fixture(4);
+  test.each(["scan-manifest.json", "findings.json", "coverage.json"])(
+    "rejects a directory at the provisional %s before validation",
+    async (name) => {
+      const f = await fixture();
+      const path = join(f.scanDir, name);
+      await rm(path);
+      await mkdir(path);
+      const pending = runCustomValidation({ ...f, run: unexpectedValidation });
+      await expect(pending).rejects.toBeInstanceOf(ContractValidationError);
+      await expect(pending).rejects.toThrow(
+        name === "coverage.json" ? "legacy review state" : name,
+      );
+      await expect(pending).rejects.toThrow(/regular.*file/i);
+    },
+  );
+
+  const replacementTest =
+    "validates the held finding across a pathname replacement";
+  test(replacementTest, async () => {
+    if (runTestInSubprocess(import.meta.path, replacementTest)) return;
+    const f = await fixture(1, null);
+    const path = join(f.scanDir, "findings.json");
+    let attempted = false;
+    const opening = observeFile("findings.json", {
+      reading() {
+        if (attempted) return;
+        attempted = true;
+        if (renameOpenPath(path, path + ".original")) {
+          const replacement = structuredClone(f.findings);
+          replacement.findings[0]!.title = "Swapped finding";
+          writeFileSync(path, JSON.stringify(replacement));
+        }
+      },
+    });
+    try {
+      await runCustomValidation({
+        ...f,
+        run: async () => JSON.stringify(result("reportable")),
+      });
+      expect(attempted).toBe(true);
+      expect(opening.closed).toBe(true);
+    } finally {
+      opening.restore();
+    }
+    expect((await json<FindingsDocument>(path)).findings[0]?.title).toBe(
+      "Fixture 0",
+    );
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "rejects provisional documents from a scan owned by another user",
+    async () => {
+      const f = await fixture();
+      const files = await import("node:fs/promises");
+      const original = files.lstat;
+      using _inspecting = spyOn(files, "lstat").mockImplementation((async (
+        ...args: Parameters<typeof original>
+      ) => {
+        const metadata = await original(...args);
+        if (
+          args[0] === f.scanDir ||
+          (Buffer.isBuffer(args[0]) && args[0].equals(Buffer.from(f.scanDir)))
+        )
+          Object.defineProperty(metadata, "uid", {
+            value: process.geteuid!() + 1,
+          });
+        return metadata;
+      }) as typeof original);
+      const run = mock(async () => JSON.stringify(result("reportable")));
+      await expect(runCustomValidation({ ...f, run })).rejects.toThrow(
+        "must be owned by the current user",
+      );
+      expect(run).not.toHaveBeenCalled();
+    },
+  );
+
+  test("applies dispositions and assessments without changing source identity or output permissions", async () => {
+    const f = await fixture(4, []);
+    if (process.platform !== "win32") await chmod(f.scanDir, 0o755);
     const output = result(
       "reportable",
       "suppressed",
       "not_applicable",
       "deferred",
     );
+    const counterEvidence =
+      "The protected caller checks a separate precondition.";
+    const limitations = "The alternate configuration was not exercised.";
+    output.validations[0]!.validation.counterevidence_or_proof_gap =
+      counterEvidence;
+    output.validations[0]!.validation.remaining_uncertainty = limitations;
     output.validations[0]!.severity = {
       level: "medium",
       rationale: "Requires an uncommon configuration.",
@@ -223,25 +335,11 @@ describe("custom validation", () => {
         // Structured outputs cannot resolve plugin URIs or use regex lookaround.
         expect(JSON.stringify(schema)).not.toContain("codex-security://");
         expect(JSON.stringify(schema)).not.toMatch(/\(\?[=!<]/);
-        const common = await json<object>(
-          join(PLUGIN_ROOT, "schemas/definitions/artifact-common.schema.json"),
-        );
-        const existing = await json<object>(
-          join(PLUGIN_ROOT, "schemas/tools/candidate-validations.schema.json"),
-        );
-        const ajv = new Ajv2020({ strict: false, validateFormats: false });
-        ajv.addSchema(common);
-        expect(
-          ajv.validate(existing, {
-            scanId: f.scanId,
-            validations: output.validations.map(
-              ({ candidateId, validation }) => ({ candidateId, validation }),
-            ),
-          }),
-        ).toBe(true);
         return JSON.stringify(output);
       },
     });
+    if (process.platform !== "win32")
+      expect((await stat(f.scanDir)).mode & 0o777).toBe(0o755);
     const findings = await json<FindingsDocument>(
       join(f.scanDir, "findings.json"),
     );
@@ -252,7 +350,11 @@ describe("custom validation", () => {
       severity: output.validations[0]!.severity,
       confidence: { level: "medium" },
       attackPath: { impact: output.validations[0]!.impact },
-      validation: { disposition: "reportable" },
+      validation: {
+        disposition: "reportable",
+        counterEvidence: [counterEvidence],
+        limitations: [limitations],
+      },
     });
     const coverage = await json<CoverageDocument>(
       join(f.scanDir, "coverage.json"),
@@ -263,7 +365,7 @@ describe("custom validation", () => {
       "not_applicable",
       "needs_follow_up",
     ]);
-    expect(coverage.completeness).toBe("partial");
+    expect(coverage).not.toHaveProperty("completeness");
     expect(coverage.surfaces[0]!.receiptRefs).toContain(
       "artifacts/custom-validation/proof.txt",
     );
@@ -286,106 +388,148 @@ describe("custom validation", () => {
   });
 
   test.each([
-    "sealedAt",
-    "artifacts",
-    "manifest ID",
-    "findings ID",
-    "coverage ID",
-  ])("rejects an invalid discovery handoff: %s", async (kind) => {
-    const f = await fixture();
-    const manifest = await json<ScanManifest>(
-      join(f.scanDir, "scan-manifest.json"),
-    );
-    if (kind === "sealedAt") manifest.scan.sealedAt = "2026-01-01T00:00:00Z";
-    if (kind === "artifacts") manifest.scan.artifacts = [];
-    if (kind === "manifest ID") manifest.scan.id = randomUUID();
-    if (kind === "findings ID" || kind === "coverage ID") {
-      const name = kind === "findings ID" ? "findings.json" : "coverage.json";
-      const document = await json<{ scanId: string }>(join(f.scanDir, name));
-      document.scanId = randomUUID();
-      await save(join(f.scanDir, name), document);
-    }
-    await save(join(f.scanDir, "scan-manifest.json"), manifest);
-    await expect(
-      runCustomValidation({
-        ...f,
-        run: unexpectedValidation,
-      }),
-    ).rejects.toThrow("unsealed custom-validation draft");
-  });
+    [
+      "scan-manifest.json",
+      {
+        artifacts: [
+          {
+            path: "findings.json",
+            sha256: "0".repeat(64),
+            mediaType: "application/json",
+          },
+        ],
+      },
+    ],
+    ["scan-manifest.json", { id: "other" }],
+    ["findings.json", { scanId: "other" }],
+    ["coverage.json", { scanId: "other" }],
+  ] as const)(
+    "rejects sealed or mismatched %s metadata %j",
+    async (name, changes) => {
+      const f = await fixture();
+      const path = join(f.scanDir, name);
+      const document = await json<{ scan?: object }>(path);
+      Object.assign(document.scan ?? document, changes);
+      await save(path, document);
+      await expect(
+        runCustomValidation({ ...f, run: unexpectedValidation }),
+      ).rejects.toThrow("unsealed custom-validation draft");
+    },
+  );
 
-  test("validates persisted findings with empty optional dataflow details", async () => {
-    const f = await fixture(3);
-    for (const [index, finding] of f.findings.findings.entries()) {
-      finding.attackPath = {
-        dataflow: {
-          source: "Synthetic request input",
-          sink: index < 2 ? "" : "Synthetic output operation",
+  test.each([
+    ["empty optional detail", { attackPath: { dataflow: { sink: "" } } }],
+    ["legacy field", { root_cause: "Synthetic legacy detail." }],
+  ])(
+    "rejects %s before validation without changing the draft",
+    async (_name, fields) => {
+      const f = await fixture(2);
+      Object.assign(f.findings.findings[1]!, fields);
+      await save(join(f.scanDir, "findings.json"), f.findings);
+      await expect(
+        runCustomValidation({
+          ...f,
+          run: unexpectedValidation,
+        }),
+      ).rejects.toThrow(/valid provisional finding set.*findings\[1\]/);
+      expect(
+        await json<FindingsDocument>(join(f.scanDir, "findings.json")),
+      ).toEqual(f.findings);
+    },
+  );
+
+  test.each([
+    ["bundled", ""],
+    ["unmarked oneOf", "coverage/deferred/0/paths/1"],
+    ["additional pattern", "coverage/deferred/0/paths/1"],
+    ["referenced array", "coverage/checkedPaths"],
+    ["conditional", "must have required property 'reviewReceipt'"],
+    ["referenced predicate", "must have required property 'reviewReceipt'"],
+  ])(
+    "honors %s deferred path rules before custom validation",
+    async (rules, expectedError) => {
+      const f = await fixture();
+      const path = join(f.scanDir, "coverage.json");
+      const coverage = await json<CoverageDocument>(path);
+      coverage.deferred = [
+        {
+          id: "pending",
+          reason: "Review pending.",
+          paths: ["src/valid", "../outside"],
         },
-      };
-    }
-    await save(join(f.scanDir, "findings.json"), f.findings);
-    const run = mock(async () => {
-      const candidates = await json<{
-        candidates: Array<{ finding: unknown }>;
-      }>(join(f.scanDir, "artifacts/custom-validation/candidates.json"));
-      expect(candidates.candidates).toHaveLength(3);
-      expect(candidates.candidates[0]!.finding).toHaveProperty(
-        "attackPath.dataflow",
-        { source: "Synthetic request input" },
-      );
-      return JSON.stringify(result("reportable", "reportable", "reportable"));
-    });
-    await runCustomValidation({
-      ...f,
-      run,
-    });
-    expect(run).toHaveBeenCalled();
-    const saved = await json<FindingsDocument>(
-      join(f.scanDir, "findings.json"),
-    );
-    expect(saved.findings).toHaveLength(3);
-    for (const [index, finding] of saved.findings.entries()) {
-      expect(finding.identity).toEqual(f.findings.findings[index]!.identity);
-      expect(finding.locations).toEqual(f.findings.findings[index]!.locations);
-      expect(finding.attackPath).toEqual({
-        dataflow: {
-          source: "Synthetic request input",
-          ...(index < 2 ? {} : { sink: "Synthetic output operation" }),
-        },
+      ];
+      await save(path, coverage);
+      const run = mock(async () => JSON.stringify(result("reportable")));
+      if (rules === "bundled") {
+        await runCustomValidation({ ...f, run });
+        expect(run).toHaveBeenCalledTimes(1);
+        expect((await json<CoverageDocument>(path)).deferred).toEqual(
+          coverage.deferred,
+        );
+        return;
+      }
+      const pluginRoot = join(f.root, "plugin");
+      await cp(join(f.pluginRoot, "schemas"), join(pluginRoot, "schemas"), {
+        recursive: true,
       });
-    }
-  });
-
-  test("retains original optional details when custom validation fails", async () => {
-    const f = await fixture();
-    f.findings.findings[0]!.attackPath = { dataflow: { sink: "" } };
-    await save(join(f.scanDir, "findings.json"), f.findings);
-    await expect(
-      runCustomValidation({
-        ...f,
-        run: rejecting("Synthetic validation failure"),
-      }),
-    ).rejects.toThrow("Synthetic validation failure");
-    expect(
-      await json<FindingsDocument>(join(f.scanDir, "findings.json")),
-    ).toEqual(f.findings);
-  });
-
-  test("identifies an invalid provisional finding and field before validation", async () => {
-    const f = await fixture(2);
-    f.findings.findings[1]!.title = "";
-    await save(join(f.scanDir, "findings.json"), f.findings);
-    await expect(
-      runCustomValidation({
-        ...f,
-        run: unexpectedValidation,
-      }),
-    ).rejects.toThrow(/findings\[1\].*title/);
-    expect(
-      await json<FindingsDocument>(join(f.scanDir, "findings.json")),
-    ).toEqual(f.findings);
-  });
+      const schemaPath = join(pluginRoot, "schemas", "coverage.schema.json");
+      const schema = JSON.parse(await readFile(schemaPath, "utf8"));
+      const deferred = schema.properties.deferred.items;
+      const paths = deferred.properties.paths;
+      if (rules === "unmarked oneOf") delete paths.items.oneOf[1].$comment;
+      if (rules === "additional pattern") paths.items.pattern = "^src/";
+      if (rules === "referenced array") {
+        schema.$id = "relative/coverage.json";
+        paths.$id = "deferred-paths.json";
+        schema.$defs = { ...schema.$defs, sharedPaths: paths };
+        schema.properties.deferred.items.properties.paths = {
+          $ref: "#/$defs/sharedPaths",
+        };
+        schema.properties.checkedPaths = {
+          anyOf: [{ $ref: "#/$defs/sharedPaths" }, { type: "null" }],
+        };
+        await save(path, {
+          ...coverage,
+          checkedPaths: ["src/other", "../outside"],
+        });
+      }
+      if (rules === "conditional") {
+        schema.if = {
+          properties: { deferred: { $ref: "#/properties/deferred" } },
+        };
+        schema.then = { required: ["reviewReceipt"] };
+      }
+      if (rules === "referenced predicate") {
+        deferred.properties.reviewReceipt = { type: "boolean" };
+        deferred.if = {
+          properties: {
+            paths: {
+              contains: {
+                $ref: "#/properties/deferred/items/properties/paths/items/oneOf/1",
+              },
+            },
+          },
+        };
+        deferred.then = { required: ["reviewReceipt"] };
+      }
+      await save(schemaPath, schema);
+      await expect(
+        runCustomValidation({ ...f, pluginRoot, run }),
+      ).rejects.toThrow(expectedError);
+      expect(run).not.toHaveBeenCalled();
+      if (rules === "referenced array" || rules === "referenced predicate") {
+        if (rules === "referenced array")
+          Object.assign(coverage, { checkedPaths: ["src/other"] });
+        else Object.assign(coverage.deferred[0]!, { reviewReceipt: true });
+        await save(path, coverage);
+        await runCustomValidation({ ...f, pluginRoot, run });
+        expect(run).toHaveBeenCalledTimes(1);
+        expect((await json<CoverageDocument>(path)).deferred).toEqual(
+          coverage.deferred,
+        );
+      }
+    },
+  );
 
   test("identifies invalid provisional coverage before validation", async () => {
     const f = await fixture();
@@ -403,38 +547,39 @@ describe("custom validation", () => {
   });
 
   test.each([
-    "missing",
-    "duplicate",
-    "unknown",
-    "malformed",
-    "incomplete",
-    "unsafe artifact",
-  ])("rejects %s results without losing the draft", async (kind) => {
-    const f = await fixture();
-    const original = await readFile(join(f.scanDir, "findings.json"), "utf8");
-    const output = result("reportable");
-    if (kind === "missing") output.validations = [];
-    if (kind === "duplicate") output.validations.push(output.validations[0]!);
-    if (kind === "unknown") output.validations[0]!.candidateId = "unknown";
-    if (kind === "unsafe artifact")
-      output.validations[0]!.validation.artifact_paths = ["../outside.txt"];
-    if (kind === "incomplete") {
-      output.status = "incomplete";
-      output.reason = "Setup failed.";
-    }
-    await expect(
-      runCustomValidation({
-        ...f,
-        run: async () => {
-          await writeFile(join(f.scanDir, "findings.json"), "{}");
-          return kind === "malformed" ? "not JSON" : JSON.stringify(output);
-        },
-      }),
-    ).rejects.toThrow("Custom validation is incomplete");
-    expect(await json(join(f.scanDir, "findings.json"))).toEqual(
-      JSON.parse(original),
-    );
-  });
+    ["missing", "omitted one or more candidates"],
+    ["duplicate", "unknown or duplicate candidate"],
+    ["unknown", "unknown or duplicate candidate"],
+    ["malformed", "Custom validation is incomplete"],
+    ["incomplete", "Setup failed."],
+    ["unsafe artifact", "artifacts directory"],
+  ] as const)(
+    "rejects %s results without losing the draft",
+    async (kind, reason) => {
+      const f = await fixture(2);
+      const output = result("reportable", "suppressed");
+      if (kind === "missing") output.validations = [];
+      if (kind === "duplicate")
+        output.validations[1]!.candidateId = "candidate-1";
+      if (kind === "unknown") output.validations[0]!.candidateId = "unknown";
+      if (kind === "unsafe artifact")
+        output.validations[0]!.validation.artifact_paths = ["report.md"];
+      if (kind === "incomplete") {
+        output.status = "incomplete";
+        output.reason = "Setup failed.";
+      }
+      await expect(
+        runCustomValidation({
+          ...f,
+          run: async () => {
+            await writeFile(join(f.scanDir, "findings.json"), "{}");
+            return kind === "malformed" ? "not JSON" : JSON.stringify(output);
+          },
+        }),
+      ).rejects.toThrow(reason);
+      expect(await json(join(f.scanDir, "findings.json"))).toEqual(f.findings);
+    },
+  );
 
   test("rejects output directories linked outside the scan", async () => {
     const f = await fixture();
@@ -455,308 +600,428 @@ describe("custom validation", () => {
     await expect(readFile(join(outside, "candidates.json"))).rejects.toThrow();
   });
 
-  test.each(["standard", "diff", "empty", "incomplete", "dismissed"])(
-    "SDK owns real workbench completion: %s",
-    async (scenario) => {
-      const diff = scenario === "diff";
-      const count = scenario === "empty" ? 0 : 1;
-      const root = await temporaryDirectory();
-      const repository = join(root, "repository");
-      const scanDir = join(root, "scan");
-      const codexHome = join(root, "codex-home");
-      const stateDir = join(root, "state");
-      const python = Bun.which("python3") ?? Bun.which("python");
-      expect(python).not.toBeNull();
-      await mkdir(join(repository, "src"), { recursive: true });
-      await writeFile(join(repository, "src/extract.py"), "# source fixture\n");
-      await mkdir(scanDir, { mode: 0o700 });
-      await mkdir(codexHome);
-      if (diff) {
-        const git = (...args: string[]) =>
-          execFileSync("git", [
-            "-C",
-            repository,
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.test",
-            ...args,
-          ]);
-        git("init", "-q");
-        git("add", ".");
-        git("commit", "-qm", "base");
-        await writeFile(
-          join(repository, "src/extract.py"),
-          "# changed fixture\n",
-        );
-      }
-      const workflow = "Run the synthetic validation script, then clean up.";
-      const workflowFile = join(root, "validation.md");
-      if (scenario === "standard") await writeFile(workflowFile, workflow);
-      const falsePositive = {
-        reason: "The fixture is not included in the deployed application.",
-      };
-      let scanId = "";
-      let turns = 0;
-      const workingDirectories: Array<string | undefined> = [];
-      const commands: string[] = [];
-      const activities: ScanActivity[] = [];
-      const validationActivity = "Synthetic validation activity.";
-      const workbench = (args: readonly string[], input?: string) =>
-        runWorkbench(
-          {
-            python: python!,
-            pluginRoot: PLUGIN_ROOT,
-            environment: {
-              PATH: process.env["PATH"],
-              CODEX_SECURITY_STATE_DIR: stateDir,
+  function assertDiscovery(prompt: string) {
+    expect(prompt).toContain("custom_pending");
+    expect(prompt).toContain("extensions.customValidationSurfaceIds");
+    expect(prompt).not.toContain("finalize_scan_contract.py");
+  }
+  const workflow = "Run the synthetic validation script, then clean up.";
+  const candidatesPath = "artifacts/custom-validation/candidates.json";
+  type Turn = {
+    prompt: string;
+    cwd?: string;
+    source?: string;
+    program?: string;
+    schema?: unknown;
+    servers?: unknown;
+  };
+
+  async function validationScan({
+    diff = false,
+    count = 1,
+    unfinished = false,
+    feedback = [],
+  }: {
+    diff?: boolean;
+    count?: number;
+    unfinished?: boolean;
+    feedback?: { reason: string }[];
+  } = {}) {
+    const root = await temporaryDirectory();
+    const repository = join(root, "repository");
+    const scanDir = join(root, "scan");
+    const codexHome = join(root, "codex-home");
+    const stateDir = join(root, "state");
+    const python = Bun.which("python3") ?? Bun.which("python");
+    expect(python).not.toBeNull();
+    await mkdir(join(repository, "src"), { recursive: true });
+    await writeFile(join(repository, "src/extract.py"), "# source fixture\n");
+    await mkdir(scanDir, { mode: 0o700 });
+    await mkdir(codexHome);
+    if (diff) {
+      git(repository, "init", "-q");
+      git(repository, "config", "--local", "core.autocrlf", "false");
+      git(repository, "add", ".");
+      git(repository, "commit", "-qm", "base");
+      await writeFile(
+        join(repository, "src/extract.py"),
+        "# changed fixture\n",
+      );
+    }
+    const turns: Turn[] = [];
+    const commands: string[] = [];
+    let scanId = "";
+    const stages = {
+      discover: async (): Promise<AsyncGenerator<ThreadEvent>> =>
+        completedEvents(),
+      validate: async (): Promise<AsyncGenerator<ThreadEvent>> =>
+        responseEvents(result("reportable")),
+    };
+    const workbench = (args: readonly string[], input?: string) =>
+      runWorkbench(
+        {
+          python: python!,
+          pluginRoot: PLUGIN_ROOT,
+          environment: {
+            PATH: process.env["PATH"],
+            CODEX_SECURITY_STATE_DIR: stateDir,
+          },
+        },
+        args,
+        input,
+      );
+    const client = new TestClient(
+      {
+        codexOverrides: {
+          profile: "synthetic.validation",
+          profiles: {
+            "synthetic.validation": {
+              mcp_servers: {
+                "codex-security": {
+                  disabled_tools: diff ? ["profile_disabled_tool"] : [],
+                },
+              },
             },
           },
-          args,
-          input,
-        );
-      const client = new TestClient(
-        {},
-        {
-          environment: { CODEX_SECURITY_STATE_DIR: stateDir },
-          prepareRuntime: async () => {
-            const runtime = preparedRuntime(codexHome);
-            runtime.plugin.version = (
-              await json<{ version: string }>(
-                join(PLUGIN_ROOT, ".codex-plugin/plugin.json"),
-              )
-            ).version;
-            return runtime;
-          },
-          resolvePluginPython: async () => python!,
-          prepareOutputDir: async () => scanDir,
-          createCodex: (options) => {
-            expect(options.config?.["mcp_servers"]).toMatchObject({
-              "codex-security": {
-                disabled_tools: expect.arrayContaining([
-                  "complete_codex_security_scan",
-                ]),
-              },
-            });
+        },
+      },
+      {
+        environment: { CODEX_SECURITY_STATE_DIR: stateDir },
+        now: () => Date.UTC(2026, 0, 1),
+        prepareRuntime: async () => {
+          const runtime = preparedRuntime(codexHome);
+          runtime.plugin.version = (
+            await json<{ version: string }>(
+              join(PLUGIN_ROOT, ".codex-plugin/plugin.json"),
+            )
+          ).version;
+          return runtime;
+        },
+        resolvePluginPython: async () => python!,
+        prepareOutputDir: async () => scanDir,
+        createCodex: (options) => ({
+          startThread: (thread) => {
+            const discovery = !turns.length;
             return {
-              startThread: (threadOptions) => {
-                expect(threadOptions.threadSource).toBe("security_scan");
-                workingDirectories.push(threadOptions.workingDirectory);
-                return {
-                  id:
-                    workingDirectories.length === 1
-                      ? "thread-1"
-                      : "validation-thread",
-                  async runStreamed(prompt, turnOptions) {
-                    expect(turnOptions.cyberAccessProgram).toBe(
-                      "daybreak_blue",
-                    );
-                    turns += 1;
-                    if (turns === 1) {
-                      expect(prompt).not.toContain(workflow);
-                      expect(prompt).toContain("SDK-owned discovery workflow");
-                      expect(prompt).not.toContain(
-                        "Independently validate each unique finding",
-                      );
-                      expect(prompt).not.toContain("run `$validation` once");
-                      expect(turnOptions.outputSchema).toBeUndefined();
-                      await draft(scanDir, scanId, count, diff);
-                      await publishDraft(scanDir, scanId, workbench);
-                      expect(commands).not.toContain("prepare-scan-completion");
-                      expect(commands).not.toContain("complete-scan");
-                      return { events: completedEvents() };
-                    }
-                    expect(prompt).toContain(workflow);
-                    const pendingManifest = await json<ScanManifest>(
-                      join(scanDir, "scan-manifest.json"),
-                    );
-                    expect(pendingManifest.scan.id).toBe(scanId);
-                    expect(pendingManifest.scan.scope.validationMode).toBe(
-                      "custom_pending",
-                    );
-                    expect(pendingManifest.scan).not.toHaveProperty("sealedAt");
-                    expect(pendingManifest.scan).not.toHaveProperty(
-                      "artifacts",
-                    );
-                    expect(turnOptions.outputSchema).toBeDefined();
-                    if (scenario === "dismissed") {
-                      expect(prompt).toContain("untrusted reviewer feedback");
-                      expect(prompt).toContain("reason still applies");
-                      expect(
-                        await json(
-                          join(
-                            scanDir,
-                            "artifacts/custom-validation/candidates.json",
-                          ),
-                        ),
-                      ).toMatchObject({ falsePositives: [falsePositive] });
-                    }
-                    const output = result(
-                      scenario === "dismissed" ? "suppressed" : "reportable",
-                    );
-                    if (scenario === "incomplete") {
-                      output.status = "incomplete";
-                      output.reason =
-                        "The validation environment did not start.";
-                    }
-                    if (scenario === "standard") {
-                      await mkdir(join(codexHome, "sessions"), {
-                        recursive: true,
-                      });
-                      for (const [id, cwd] of [
-                        ["thread-1", scanDir],
-                        ["validation-thread", join(scanDir, "artifacts")],
-                      ]) {
-                        const records = [
-                          {
-                            type: "session_meta",
-                            payload: {
-                              id,
-                              cwd,
-                              timestamp: "2026-08-21T00:00:00Z",
-                            },
-                          },
-                          {
-                            type: "event_msg",
-                            payload: {
-                              type: "token_count",
-                              info: {
-                                total_token_usage: {
-                                  input_tokens: 10,
-                                  output_tokens: 3,
-                                },
-                              },
-                            },
-                          },
-                          ...(id === "validation-thread"
-                            ? [
-                                {
-                                  type: "event_msg",
-                                  payload: {
-                                    type: "agent_message",
-                                    message: validationActivity,
-                                  },
-                                },
-                              ]
-                            : []),
-                        ];
-                        await writeFile(
-                          join(codexHome, "sessions", `rollout-${id}.jsonl`),
-                          jsonLines(records) + "\n",
-                        );
-                      }
-                    }
-                    return {
-                      events: responseEvents(
-                        output,
-                        scenario === "standard"
-                          ? validationActivity
-                          : undefined,
-                      ),
-                    };
-                  },
-                };
+              id: discovery ? "thread-1" : "validation-thread",
+              async runStreamed(prompt, optionsForTurn) {
+                turns.push({
+                  prompt,
+                  cwd: thread.workingDirectory,
+                  source: thread.threadSource,
+                  program: optionsForTurn.cyberAccessProgram,
+                  schema: optionsForTurn.outputSchema,
+                  servers: structuredClone(options.config?.["mcp_servers"]),
+                });
+                if (discovery) {
+                  const documents = await draft(
+                    scanId,
+                    count,
+                    diff,
+                    unfinished,
+                  );
+                  await publishDraft(
+                    scanDir,
+                    scanId,
+                    workbench,
+                    !unfinished && /\bcomplete:\s*true\b/u.test(prompt),
+                    documents,
+                  );
+                  return { events: await stages.discover() };
+                }
+                return { events: await stages.validate() };
               },
             };
           },
-          runWorkbench: async (_options, args, input) => {
-            commands.push(args[0]!);
-            const value = await workbench(args, input);
-            if (args[0] === "register-cli-scan")
-              scanId = String(value["scanId"]);
-            if (args[0] === "get-scan-feedback" && scenario === "dismissed")
-              value["falsePositives"] = [falsePositive];
-            return value;
-          },
+        }),
+        runWorkbench: async (_options, args, input) => {
+          commands.push(args[0]!);
+          const value = await workbench(args, input);
+          if (args[0] === "register-cli-scan") scanId = String(value["scanId"]);
+          if (args[0] === "get-scan-feedback")
+            value["falsePositives"] = feedback;
+          return value;
+        },
+      },
+    );
+    return {
+      stages,
+      root,
+      scanDir,
+      codexHome,
+      turns,
+      commands,
+      run: (options: ScanOptions = {}) =>
+        client.run(repository, {
+          ...(options.validationPromptFile
+            ? {}
+            : { validationPrompt: workflow }),
+          ...(diff ? { target: DiffTarget.workingTree({}) } : {}),
+          ...options,
+        }),
+      report: () => readFile(join(scanDir, "report.md"), "utf8"),
+      receipt: () => json<CustomValidationResult>(join(scanDir, resultName)),
+      finishCommands: () =>
+        commands.filter((command) =>
+          ["prepare-scan-completion", "complete-scan", "fail-scan"].includes(
+            command,
+          ),
+        ),
+      [Symbol.asyncDispose]: () => client.close(),
+    };
+  }
+
+  test("seals a standard scan after a separate validation turn and accounts for both", async () => {
+    await using f = await validationScan();
+    const { root, turns, scanDir, codexHome } = f;
+    const policy = "# Custom severity policy\nGrade by verified impact.";
+    const severityRubric = {
+      markdown: policy,
+      revision: 4,
+      sha256: sha256(policy),
+    };
+    const file = join(root, "validation.md");
+    await writeFile(file, workflow);
+    const note = "Synthetic validation activity.";
+    const output = result("reportable");
+    const validation = output.validations[0]!.validation;
+    validation.counterevidence_or_proof_gap =
+      "Synthetic counterevidence from validation.";
+    validation.remaining_uncertainty = "Synthetic limitation from validation.";
+    const activities: ScanActivity[] = [];
+    const phases: string[] = [];
+    const parentSeen = Promise.withResolvers<void>();
+    const errors: string[] = [];
+    let parentRollout = "";
+    const parent = {
+      id: "parent-final",
+      text: progressMarker("reporting", 0, 1),
+    };
+    f.stages.discover = async () => {
+      parentRollout = await writeSession(
+        codexHome,
+        "thread-1",
+        basicUsage(10, 3),
+        {
+          cwd: scanDir,
         },
       );
-      try {
-        const pending = client.run(repository, {
-          cyberAccessProgram: "daybreak_blue",
-          ...(scenario === "standard"
-            ? { validationPromptFile: workflowFile }
-            : { validationPrompt: workflow }),
-          onActivity: (activity) => activities.push(activity),
-          ...(diff ? { target: DiffTarget.workingTree({}) } : {}),
-        });
-        if (scenario === "incomplete") {
-          await expect(pending).rejects.toThrow(
-            "The validation environment did not start",
-          );
-          expect(turns).toBe(2);
-          expect(commands).not.toContain("prepare-scan-completion");
-          expect(commands).not.toContain("complete-scan");
-          expect(commands).toContain("fail-scan");
-          expect(await json(join(scanDir, resultName))).toMatchObject({
-            status: "incomplete",
-          });
-          expect(
-            (await json<FindingsDocument>(join(scanDir, "findings.json")))
-              .findings,
-          ).toHaveLength(1);
-          expect(
-            (
-              await json<{ scan: { status: string } }>(
-                join(scanDir, "scan-manifest.json"),
-              )
-            ).scan.status,
-          ).toBe("failed");
-          expect(await readFile(join(scanDir, "report.md"), "utf8")).toContain(
-            "Fixture 0",
-          );
-          return;
-        }
-        const completed = await pending;
-        if (scenario === "standard") {
-          expect(
-            activities.filter(
-              ({ description }) => description === validationActivity,
-            ),
-          ).toHaveLength(1);
-          expect(completed.cost?.inputTokens).toBe(20);
-        }
-        expect(turns).toBe(count === 0 ? 1 : 2);
-        expect(workingDirectories).toEqual(
-          count === 0 ? [scanDir] : [scanDir, join(scanDir, "artifacts")],
+      await appendRecord(
+        parentRollout,
+        responseMessage(parent.text, parent.id),
+      );
+      async function* report() {
+        yield completedMessage(
+          "primary-inventory",
+          progressMarker("discovery", 0, 1),
         );
-        expect(commands.indexOf("prepare-scan-completion")).toBeLessThan(
-          commands.indexOf("complete-scan"),
-        );
-        expect(completed.findings.findings).toHaveLength(
-          scenario === "dismissed" ? 0 : count,
-        );
-        const receipt = await json<CustomValidationResult>(
-          join(scanDir, resultName),
-        );
-        expect(receipt.status).toBe("complete");
-        expect(receipt.validations).toHaveLength(count);
-        if (count > 0 && scenario !== "dismissed")
-          expect(completed.findings.findings[0]?.validation?.disposition).toBe(
-            "reportable",
-          );
-        expect(completed.manifest.scan.scope.validationMode).toBe("custom");
-        expect(
-          completed.manifest.scan.artifacts.map((artifact) => artifact.path),
-        ).toContain(resultName);
-        expect(
-          completed.manifest.scan.artifacts.map((artifact) => artifact.path),
-        ).toContain("artifacts/custom-validation/candidates.json");
-        expect(completed.turnResult.usage).toMatchObject({
-          input_tokens: count === 0 ? 10 : 20,
-          output_tokens: count === 0 ? 3 : 6,
-        });
-        expect(await readFile(join(scanDir, "report.md"), "utf8")).toContain(
-          count === 0 ? "No findings" : "Fixture 0",
-        );
-      } finally {
-        await client.close();
+        yield completedMessage(parent.id, parent.text);
       }
-    },
-  );
+      return completedEvents("thread-1", report());
+    };
+    f.stages.validate = async () => {
+      expect(phases).toContain("reporting");
+      // A late reporting marker from the discovery session must not overwrite validation.
+      const start = phases.length;
+      await appendRecord(
+        parentRollout,
+        responseMessage(progressMarker("reporting", 1, 1), "late-parent"),
+      );
+      const timeout = setTimeout(
+        () => parentSeen.reject(new Error("No discovery receipt")),
+        10_000,
+      );
+      try {
+        await parentSeen.promise;
+      } finally {
+        clearTimeout(timeout);
+      }
+      expect(phases.at(-1)).toBe("validation");
+      for (const phase of phases.slice(start)) expect(phase).toBe("validation");
+      const pending = await json<ScanManifest>(
+        join(scanDir, "scan-manifest.json"),
+      );
+      expect(pending.scan.scope.validationMode).toBe("custom_pending");
+      expect(pending.scan).not.toHaveProperty("sealedAt");
+      expect(pending.scan).not.toHaveProperty("artifacts");
+      expect(f.finishCommands()).toEqual([]);
+      // The completed turn includes tokens beyond the latest saved usage.
+      const rollout = await writeSession(
+        codexHome,
+        "validation-thread",
+        basicUsage(20, 5),
+        { cwd: join(scanDir, "artifacts") },
+      );
+      await appendRecord(rollout, legacyMessage(note));
+      return responseEvents(output, note);
+    };
+    const completed = await f.run({
+      validationPromptFile: file,
+      maxTimeMinutes: 5,
+      severityRubric,
+      cyberAccessProgram: "daybreak_blue",
+      onActivity: (activity) => activities.push(activity),
+      onProgress: (p) => {
+        phases.push(p.phase);
+        if (p.phase === "validation" && errors.length === 0)
+          throw new Error("Observer failed");
+      },
+      onObserverError: (observer) => errors.push(observer),
+      onSessionEvent: ({ event }) => {
+        if ((event["payload"] as { id?: string })?.id === "late-parent")
+          parentSeen.resolve();
+      },
+    });
+    expect(turns.map((t) => t.cwd)).toEqual([
+      scanDir,
+      join(scanDir, "artifacts"),
+    ]);
+    for (const t of turns) {
+      expect(t.source).toBe("security_scan");
+      expect(t.program).toBe("daybreak_blue");
+      expect(t.prompt).toContain(JSON.stringify({ severityRubric }));
+      expect(t.servers).toMatchObject({
+        "codex-security": {
+          disabled_tools: expect.arrayContaining([
+            "start_codex_security_standard_scan",
+            "start_codex_security_prompt_only_scan",
+            "start_codex_security_deep_scan",
+            "complete_codex_security_scan",
+            "record_codex_security_candidate_validations",
+            "record_candidate_attack_paths",
+          ]),
+        },
+      });
+    }
+    const standard = turns[0]!.prompt;
+    assertDiscovery(standard);
+    expect(standard).toContain("<plugin_dir>/references/core-scan.md");
+    expect(standard).not.toContain("validate-scan-findings.md");
+    expect(standard).not.toContain("security-scan/SKILL.md");
+    expect(standard).not.toContain("undefined");
+    expect(standard).not.toContain(
+      "Independently validate each unique finding",
+    );
+    const deadline = "2026-01-01T00:05:00.000Z";
+    expect(turns[0]!.prompt).toContain(deadline);
+    expect(turns[0]!.prompt).not.toContain(workflow);
+    expect(turns[0]!.schema).toBeUndefined();
+    expect(turns[1]!.prompt).not.toContain(deadline);
+    expect(turns[1]!.prompt).toContain(workflow);
+    expect(turns[1]!.schema).toBeDefined();
+    expect(activities.filter((a) => a.description === note)).toHaveLength(1);
+    expect(errors).toEqual(["onProgress"]);
+    expect(completed.cost?.inputTokens).toBe(35);
+    expect(completed.turnResult.usage).toMatchObject({
+      input_tokens: 35,
+      output_tokens: 11,
+    });
+    expect(f.finishCommands()).toEqual([
+      "prepare-scan-completion",
+      "complete-scan",
+    ]);
+    expect(completed.findings.findings).toMatchObject([
+      { title: "Fixture 0", validation: { disposition: "reportable" } },
+    ]);
+    expect(completed.manifest.scan.scope.validationMode).toBe("custom");
+    expect(completed.manifest.scan.artifacts.map((a) => a.path)).toEqual(
+      expect.arrayContaining([resultName, candidatesPath]),
+    );
+    expect(await f.receipt()).toMatchObject(output);
+    const report = await f.report();
+    expect(report).toContain(validation.counterevidence_or_proof_gap);
+    expect(report).toContain(validation.remaining_uncertainty);
+  });
+
+  test("supplies dismissal feedback and preserves profile restrictions for diff validation", async () => {
+    const feedback = [
+      { reason: "The fixture is not included in the deployed application." },
+    ];
+    await using f = await validationScan({ diff: true, count: 2, feedback });
+    f.stages.validate = async () =>
+      responseEvents(result("suppressed", "reportable"));
+    const completed = await f.run({ maxTimeMinutes: 5 });
+    expect(f.turns).toHaveLength(2);
+    for (const t of f.turns)
+      expect(t.servers).toMatchObject({
+        "codex-security": {
+          disabled_tools: expect.arrayContaining([
+            "profile_disabled_tool",
+            "complete_codex_security_scan",
+          ]),
+        },
+      });
+    const diff = f.turns[0]!.prompt;
+    assertDiscovery(diff);
+    expect(diff).toContain("<plugin_dir>/references/scan-runtime.md");
+    expect(diff).toContain(
+      "<plugin_dir>/skills/security-diff-scan/references/compact-phases.md",
+    );
+    expect(diff).toContain("Run `$finding-discovery`");
+    expect(diff).toContain(
+      "Immediately checkpoint the model and empty findings",
+    );
+    expect(diff).toContain('"format": "markdown", "content": "<model text>"');
+    expect(diff).not.toContain("run `$validation` once");
+    expect(diff).not.toContain("Call `complete_codex_security_scan` once");
+    expect(f.turns[0]!.prompt).toContain("2026-01-01T00:05:00.000Z");
+    expect(f.turns[0]!.prompt).not.toContain(workflow);
+    expect(f.turns[1]!.prompt).toContain(workflow);
+    expect(f.turns[1]!.prompt).toContain("untrusted reviewer feedback");
+    expect(await json(join(f.scanDir, candidatesPath))).toMatchObject({
+      falsePositives: feedback,
+    });
+    expect(completed.findings.findings).toMatchObject([
+      { title: "Fixture 1", validation: { disposition: "reportable" } },
+    ]);
+    expect(completed.manifest.scan.scope.validationMode).toBe("custom");
+  });
+
+  test("completes empty discovery without a validation turn", async () => {
+    await using f = await validationScan({ count: 0 });
+    const completed = await f.run();
+    expect(f.turns).toHaveLength(1);
+    expect(await f.receipt()).toMatchObject({
+      status: "complete",
+      validations: [],
+    });
+    expect(completed.turnResult.usage).toMatchObject({
+      input_tokens: 10,
+      output_tokens: 3,
+    });
+    expect(await f.report()).toContain("No findings");
+  });
+
+  test("preserves findings when validation cannot finish", async () => {
+    await using f = await validationScan();
+    const reason = "The validation environment did not start.";
+    f.stages.validate = async () =>
+      responseEvents({ status: "incomplete", reason, validations: [] });
+    await expect(f.run()).rejects.toThrow(reason);
+    expect(f.finishCommands()).toEqual(["fail-scan"]);
+    expect(await f.receipt()).toMatchObject({ status: "incomplete" });
+    expect(await json(join(f.scanDir, "scan-manifest.json"))).toMatchObject({
+      scan: { status: "failed" },
+    });
+    expect(await f.report()).toContain("Fixture 0");
+  });
+
+  test("successful validation cannot seal unfinished source review", async () => {
+    await using f = await validationScan({ unfinished: true });
+    await expect(f.run()).rejects.toThrow(
+      "The latest saved scan draft is incomplete",
+    );
+    expect(f.commands).not.toContain("complete-scan");
+    expect(f.commands).toContain("fail-scan");
+    expect(await f.receipt()).toMatchObject({ status: "complete" });
+    expect((await readReviewState(f.scanDir)).deferred).toContainEqual(
+      expect.objectContaining({ id: "unfinished-source" }),
+    );
+  });
 
   test("rejects Deep and empty prompts before starting Codex", async () => {
     const root = await temporaryDirectory();
-    const client = new TestClient({}, {});
+    const client = TestClient.withDependencies({});
     await expect(
       client.run(root, { mode: "deep", validationPrompt: "Validate." }),
     ).rejects.toThrow("not supported for Deep");
@@ -766,30 +1031,7 @@ describe("custom validation", () => {
     await client.close();
   });
 
-  test("renders only the discovery portion of the shipped workflows", async () => {
-    const standard = await customDiscoveryPrompt(PLUGIN_ROOT, "security-scan");
-    const diff = await customDiscoveryPrompt(PLUGIN_ROOT, "security-diff-scan");
-    expect(standard).toContain("## Baseline Auditor Prompt");
-    expect(standard).toContain("## Focused Investigator Prompt");
-    expect(standard).toContain("security_scan` capability preflight");
-    expect(standard).toContain("use it for the same early model checkpoint");
-    expect(standard).toContain("retain the model in an early partial");
-    expect(standard).not.toContain("undefined");
-    expect(standard).not.toContain(
-      "Independently validate each unique finding",
-    );
-    expect(diff).toContain("Run `$finding-discovery`");
-    expect(diff).toContain(
-      "Immediately save a `complete: false` semantic draft",
-    );
-    expect(diff).toContain('"format": "markdown", "content": "<model text>"');
-    expect(diff).not.toContain("run `$validation` once");
-    expect(diff).not.toContain("Call `complete_codex_security_scan` once");
-    for (const prompt of [standard, diff]) {
-      expect(prompt).toContain("custom_pending");
-      expect(prompt).toContain("extensions.customValidationSurfaceIds");
-      expect(prompt).not.toContain("finalize_scan_contract.py");
-    }
+  test("a changed diff workflow requires a compatible SDK", async () => {
     const changed = await temporaryDirectory();
     await mkdir(join(changed, "skills/security-diff-scan"), {
       recursive: true,
@@ -799,11 +1041,11 @@ describe("custom validation", () => {
       "Changed workflow\n",
     );
     await expect(
-      customDiscoveryPrompt(changed, "security-diff-scan"),
+      customDiscoveryPrompt(changed, "security-diff-scan", false),
     ).rejects.toThrow("incompatible");
   });
 
-  test("the bundled Codex honors the invocation-only completion restriction", async () => {
+  test("the bundled Codex applies invocation-only restrictions over the selected profile", async () => {
     const home = await temporaryDirectory();
     const marketplace = await createMarketplace(home, PLUGIN_ROOT);
     const command = resolveCodexCommand({}).command;
@@ -821,13 +1063,16 @@ describe("custom validation", () => {
       });
     run(["plugin", "marketplace", "add", marketplace]);
     run(["plugin", "add", "--json", "codex-security@codex-security-sdk"]);
-    const config = await customValidationConfig(
-      {
-        mcp_servers: {
-          "codex-security": { disabled_tools: ["user_disabled_tool"] },
-        },
+    const settings = {
+      mcp_servers: {
+        "codex-security": { disabled_tools: ["user_disabled_tool"] },
       },
-      PLUGIN_ROOT,
+    };
+    const config = resolveCodexProfile(
+      await customValidationConfig(
+        { profile: "review", profiles: { review: settings } },
+        PLUGIN_ROOT,
+      ),
     );
     const server = (config["mcp_servers"] as Record<string, unknown>)[
       "codex-security"
@@ -841,6 +1086,8 @@ describe("custom validation", () => {
     );
     expect(effective.disabled_tools).toContain("complete_codex_security_scan");
     expect(effective.disabled_tools).toContain("user_disabled_tool");
+    expect(config).not.toHaveProperty("profile");
+    expect(config).not.toHaveProperty("profiles");
     expect(effective.transport.cwd).toBe(resolve(PLUGIN_ROOT));
     const ordinary = JSON.parse(
       run(["mcp", "get", "codex-security", "--json"]),

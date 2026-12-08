@@ -1,8 +1,10 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import { Octokit } from "@octokit/core";
+import { githubRepositoryParts } from "./github-identifiers.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { resolveTrustedExecutable } from "./trusted-executable.js";
+import { isGitHubCloudHost } from "./git-remote.js";
 
 const execFile = promisify(execFileCallback);
 type GitHubAlert = Awaited<ReturnType<typeof fetchGitHubAlert>>;
@@ -15,7 +17,15 @@ export const GITHUB_ALERT_STATES = [
   "all",
 ] as const;
 
-export interface GitHubCodeScanningImportOptions {
+export interface GitHubImportConnectionOptions {
+  /** Defaults to GH_HOST or github.com. */
+  githubHost?: string;
+  /** Omit to use the authenticated GitHub CLI, including its token environment. */
+  githubToken?: string;
+  signal?: AbortSignal;
+}
+
+export interface GitHubCodeScanningImportOptions extends GitHubImportConnectionOptions {
   /** GitHub repository in OWNER/REPO form. */
   repository: string;
   /** Exact alert numbers, regardless of state. Omit to list matching alerts. */
@@ -24,11 +34,6 @@ export interface GitHubCodeScanningImportOptions {
   state?: (typeof GITHUB_ALERT_STATES)[number];
   /** Git reference to inspect; omitted lists the default branch. */
   ref?: string;
-  /** Defaults to GH_HOST or github.com. */
-  githubHost?: string;
-  /** Omit to use the authenticated GitHub CLI, including its token environment. */
-  githubToken?: string;
-  signal?: AbortSignal;
 }
 
 export interface ImportedGitHubCodeScanningAlert {
@@ -40,7 +45,7 @@ export interface ImportedGitHubCodeScanningAlert {
   alert: GitHubAlert;
 }
 
-interface GitHubImportDependencies {
+export interface GitHubImportDependencies {
   environment?: NodeJS.ProcessEnv;
   currentDirectory?: string;
   createGitHub?: (host: string, signal?: AbortSignal) => Promise<Octokit>;
@@ -56,6 +61,7 @@ export async function createAuthenticatedGitHub(
   } = {},
 ): Promise<Octokit> {
   options.signal?.throwIfAborted();
+  host = host.toLowerCase();
   let token = options.token;
   if (token === undefined) {
     const trusted = await resolveTrustedExecutable(
@@ -87,8 +93,80 @@ export async function createAuthenticatedGitHub(
   }
   return new Octokit({
     auth: token,
-    ...(host === "github.com" ? {} : { baseUrl: `https://${host}/api/v3` }),
+    baseUrl: isGitHubCloudHost(host)
+      ? `https://api.${host}`
+      : `https://${host}/api/v3`,
   });
+}
+
+function repositoryParams(owner: string, repo: string, signal?: AbortSignal) {
+  return { owner, repo, request: { signal, redirect: "error" as const } };
+}
+
+export function githubImportRepository(options: {
+  repository: string;
+  signal?: AbortSignal;
+}) {
+  const repository = options.repository.trim();
+  const parts = githubRepositoryParts(repository);
+  if (!parts)
+    throw new CodexSecurityError("GitHub repository must be OWNER/REPO.");
+  const [owner, repo] = parts;
+  return {
+    repository,
+    requestParams: () => repositoryParams(owner, repo, options.signal),
+  };
+}
+
+export type GitHubRepositoryParams = ReturnType<typeof repositoryParams>;
+
+export async function connectGitHubImport(
+  options: GitHubImportConnectionOptions,
+  dependencies: GitHubImportDependencies,
+) {
+  const environment = dependencies.environment ?? process.env;
+  const host =
+    options.githubHost?.trim() ??
+    (environment["GH_HOST"]?.trim() || "github.com");
+  if (!host) throw new CodexSecurityError("GitHub host must not be empty.");
+  const github = dependencies.createGitHub
+    ? await dependencies.createGitHub(host, options.signal)
+    : await createAuthenticatedGitHub(host, {
+        token: options.githubToken,
+        environment,
+        currentDirectory: dependencies.currentDirectory,
+        signal: options.signal,
+      });
+  return { host, github };
+}
+
+export function githubImportError(
+  error: unknown,
+  signal: AbortSignal | undefined,
+  messages: { operation: string; denied: string; notFound: string },
+): CodexSecurityError {
+  signal?.throwIfAborted();
+  if (error instanceof CodexSecurityError) return error;
+  const status =
+    typeof error === "object" && error !== null && "status" in error
+      ? error.status
+      : undefined;
+  switch (status) {
+    case 401:
+      return new CodexSecurityError("GitHub authentication failed.");
+    case 403:
+      return new CodexSecurityError(messages.denied);
+    case 404:
+      return new CodexSecurityError(messages.notFound);
+    case 429:
+      return new CodexSecurityError(
+        "GitHub request was rate limited. Wait and retry.",
+      );
+    default:
+      return new CodexSecurityError(
+        `GitHub ${messages.operation} request failed${typeof status === "number" ? ` (HTTP ${status})` : ""}: ${errorMessage(error)}`,
+      );
+  }
 }
 
 export async function importGitHubCodeScanningAlerts(
@@ -96,27 +174,19 @@ export async function importGitHubCodeScanningAlerts(
   dependencies: GitHubImportDependencies = {},
 ): Promise<ImportedGitHubCodeScanningAlert[]> {
   options.signal?.throwIfAborted();
-  const repository = options.repository.trim();
-  const parts = /^([a-z0-9_.-]+)\/([a-z0-9_.-]+)$/iu.exec(repository);
-  if (
-    parts === null ||
-    parts.slice(1).some((part) => /^\.{1,2}$/u.test(part))
-  ) {
-    throw new CodexSecurityError("GitHub repository must be OWNER/REPO.");
-  }
-  const owner = parts[1]!;
-  const repo = parts[2]!;
-  const numbers = [...new Set(options.alertNumbers ?? [])];
-  if (numbers.some((number) => !Number.isSafeInteger(number) || number < 1)) {
-    throw new CodexSecurityError(
-      "GitHub alert numbers must be positive integers.",
-    );
+  const { repository, requestParams } = githubImportRepository(options);
+  const numbers = new Set(options.alertNumbers ?? []);
+  for (const number of numbers) {
+    if (!Number.isSafeInteger(number) || number < 1)
+      throw new CodexSecurityError(
+        "GitHub alert numbers must be positive integers.",
+      );
   }
   const state = options.state ?? "open";
   if (!GITHUB_ALERT_STATES.includes(state)) {
     throw new CodexSecurityError("GitHub alert state is invalid.");
   }
-  if (numbers.length > 0 && state !== "open") {
+  if (numbers.size > 0 && state !== "open") {
     throw new CodexSecurityError(
       "--github-state only filters lists; use it without --github-alert.",
     );
@@ -125,25 +195,10 @@ export async function importGitHubCodeScanningAlerts(
   if (ref === "") {
     throw new CodexSecurityError("GitHub reference must not be empty.");
   }
-  const environment = dependencies.environment ?? process.env;
-  const host =
-    options.githubHost?.trim() ??
-    (environment["GH_HOST"]?.trim() || "github.com");
-  if (host.length === 0) {
-    throw new CodexSecurityError("GitHub host must not be empty.");
-  }
-
   try {
-    const github = dependencies.createGitHub
-      ? await dependencies.createGitHub(host, options.signal)
-      : await createAuthenticatedGitHub(host, {
-          token: options.githubToken,
-          environment,
-          currentDirectory: dependencies.currentDirectory,
-          signal: options.signal,
-        });
+    const { github } = await connectGitHubImport(options, dependencies);
     const selected = new Map<number, GitHubAlert["most_recent_instance"]>();
-    if (numbers.length === 0 || ref !== undefined) {
+    if (numbers.size === 0 || ref !== undefined) {
       let page = 1;
       while (true) {
         options.signal?.throwIfAborted();
@@ -153,42 +208,34 @@ export async function importGitHubCodeScanningAlerts(
         >({
           method: "GET",
           url: "/repos/{owner}/{repo}/code-scanning/alerts",
-          owner,
-          repo,
+          ...requestParams(),
           per_page: 100,
           page,
           ref,
-          state: numbers.length > 0 || state === "all" ? undefined : state,
-          request: { signal: options.signal, redirect: "error" },
+          state: numbers.size > 0 || state === "all" ? undefined : state,
         });
         for (const alert of response.data) {
-          if (numbers.length === 0 || numbers.includes(alert.number)) {
+          if (numbers.size === 0 || numbers.has(alert.number)) {
             selected.set(alert.number, alert.most_recent_instance);
           }
         }
         if (
           !response.headers.link?.includes('rel="next"') ||
-          (numbers.length > 0 && selected.size === numbers.length)
+          (numbers.size > 0 && selected.size === numbers.size)
         )
           break;
         page += 1;
       }
-      if (numbers.some((number) => !selected.has(number))) {
+      if (selected.size < numbers.size) {
         throw new CodexSecurityError(
           "One or more selected GitHub alerts were not found on the requested reference.",
         );
       }
     }
     const alerts: ImportedGitHubCodeScanningAlert[] = [];
-    for (const number of numbers.length > 0 ? numbers : selected.keys()) {
+    for (const number of numbers.size > 0 ? numbers : selected.keys()) {
       options.signal?.throwIfAborted();
-      const alert = await fetchGitHubAlert(
-        github,
-        owner,
-        repo,
-        number,
-        options.signal,
-      );
+      const alert = await fetchGitHubAlert(github, requestParams(), number);
       // Detail requests use the default branch; retain the listed ref's evidence.
       const instance = selected.get(number);
       alerts.push({
@@ -204,49 +251,24 @@ export async function importGitHubCodeScanningAlerts(
     }
     return alerts;
   } catch (error) {
-    options.signal?.throwIfAborted();
-    if (error instanceof CodexSecurityError) throw error;
-    const status =
-      typeof error === "object" && error !== null && "status" in error
-        ? error.status
-        : undefined;
-    if (status === 401)
-      throw new CodexSecurityError("GitHub authentication failed.");
-    if (status === 403) {
-      throw new CodexSecurityError(
+    throw githubImportError(error, options.signal, {
+      operation: "code scanning",
+      denied:
         "GitHub denied code scanning access. Check repository permissions, code scanning availability, and API rate limits.",
-      );
-    }
-    if (status === 404) {
-      throw new CodexSecurityError(
+      notFound:
         "GitHub repository or code scanning alert was not found or is not accessible.",
-      );
-    }
-    if (status === 429)
-      throw new CodexSecurityError(
-        "GitHub request was rate limited. Wait and retry.",
-      );
-    throw new CodexSecurityError(
-      `GitHub code scanning request failed${typeof status === "number" ? ` (HTTP ${status})` : ""}: ${errorMessage(error)}`,
-    );
+    });
   }
 }
 
 async function fetchGitHubAlert(
   github: Octokit,
-  owner: string,
-  repo: string,
+  params: GitHubRepositoryParams,
   alertNumber: number,
-  signal?: AbortSignal,
 ) {
   const response = await github.request(
     "GET /repos/{owner}/{repo}/code-scanning/alerts/{alert_number}",
-    {
-      owner,
-      repo,
-      alert_number: alertNumber,
-      request: { signal, redirect: "error" },
-    },
+    { ...params, alert_number: alertNumber },
   );
   return response.data;
 }

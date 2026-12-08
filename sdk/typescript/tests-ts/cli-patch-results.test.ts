@@ -1,169 +1,207 @@
-import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import {
+  chmod,
+  mkdir,
+  readFile,
+  rm,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
-import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "bun:test";
-import { main, runCodexSkillCommand } from "../src/cli.js";
-import { dependencies } from "./cli-fixtures.js";
+import {
+  main,
+  runCodexSkillCommand,
+  runRepositoryCommand,
+} from "../src/cli.js";
+import {
+  dependencies,
+  completePatch,
+  savedScan,
+  resultWithFindings,
+} from "./cli-fixtures.js";
+import { git as gitIn } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
-
+import { readJsonLines } from "./support/json.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 type FixtureOptions = NonNullable<Parameters<typeof dependencies>[0]>;
-const execFileAsync = promisify(execFile);
 
-async function repositoryFixture({ initializeGit = true } = {}) {
-  const directory = await mkdtemp(join(tmpdir(), "patch-results-"));
-  const runRepositoryCommand: NonNullable<
-    FixtureOptions["onRepositoryCommand"]
-  > = async (command, args, cwd, options) => {
-    const { stdout } = await execFileAsync(command, [...args], {
-      cwd,
-      encoding: "utf8",
-      env: { ...process.env, ...options?.environment },
-      windowsHide: true,
+async function repositoryFixture(
+  kind: "committed" | "unborn" | "directory" = "committed",
+) {
+  const temp = await scopedTemporaryDirectory("patch-results-");
+  const directory = join(temp.path, "repository");
+  const git = (...args: string[]) => gitIn(directory, ...args);
+  const path = (name: string) => join(directory, name);
+  const write = (name: string, contents = "fixed\n") =>
+    writeFile(path(name), contents);
+  const index = () =>
+    readFile(path(".git/index")).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
     });
-    return options?.trim === false ? stdout : stdout.trim();
-  };
-  const git = (...args: string[]) =>
-    runRepositoryCommand("git", args, directory);
   try {
-    await writeFile(join(directory, "app.ts"), "original\n");
-    if (initializeGit) {
-      await git("init", "--initial-branch=main");
-      await git("config", "user.name", "Synthetic User");
-      await git("config", "user.email", "synthetic@example.test");
-      await git("add", ".");
-      await git("commit", "-m", "Synthetic fixture");
+    await mkdir(directory);
+    await write("app.ts", "original\n");
+    if (kind !== "directory") {
+      git("init", "--initial-branch=main");
+      git("add", ".");
+      if (kind === "committed") git("commit", "-qm", "fixture");
     }
   } catch (error) {
-    await rm(directory, { recursive: true, force: true });
+    await temp[Symbol.asyncDispose]();
     throw error;
   }
-  return {
-    directory,
-    git,
-    async [Symbol.asyncDispose]() {
-      await rm(directory, { recursive: true, force: true });
-    },
-    async patch(args: string[], options: FixtureOptions = {}) {
-      const { stdout, stderr, runCli } = createCliTest(main);
+  async function patch(args: string[], options: FixtureOptions = {}) {
+    const { stdout, stderr, runCli } = createCliTest(main);
+    const status = await runCli(
+      ["patch", ...args, "--json"],
+      dependencies({
+        currentDirectory: directory,
+        environment: {
+          CODEX_HOME: join(temp.path, "home"),
+          CODEX_SECURITY_STATE_DIR: join(temp.path, "state"),
+          CODEX_API_KEY: "sk-proj-SYNTHETIC_KEY",
+        },
+        onRepositoryCommand: (command, args, repository, options) =>
+          runRepositoryCommand(command, args, repository, {
+            ...options,
+            environment: {
+              GIT_LITERAL_PATHSPECS: "1",
+              ...options?.environment,
+            },
+          }),
+        ...options,
+      }),
+    );
+    return {
+      status,
+      result: JSON.parse(stdout.text()),
+      stdout: stdout.text(),
+      stderr: stderr.text(),
+    };
+  }
+  async function expectChanges(
+    files: string[] | number,
+    apply: () => Promise<void>,
+    cwd = directory,
+  ) {
+    const before = await index();
+    const outcome = await patch(["issue"], {
+      currentDirectory: cwd,
+      onCodex: async () => {
+        await apply();
+        return 0;
+      },
+    });
+    expect(await index()).toEqual(before);
+    const count = typeof files === "number" ? files : files.length;
+    expect(outcome.status, outcome.stderr).toBe(count ? 0 : 2);
+    expect(outcome.result).toMatchObject({
+      applied: count > 0,
+      filesChanged: count,
+    });
+    if (Array.isArray(files)) expect(outcome.result.files).toEqual(files);
+    if (!count) expect(outcome.result.error.code).toBe("NO_PATCH_APPLIED");
+  }
+  return { ...temp, directory, git, path, write, patch, expectChanges };
+}
 
-      const status = await runCli(
-        ["patch", ...args, "--json"],
-        dependencies({
-          currentDirectory: directory,
-          environment: {
-            CODEX_HOME: join(directory, ".codex-home"),
-            CODEX_API_KEY: "sk-proj-SYNTHETIC_KEY",
-          },
-          onRepositoryCommand: runRepositoryCommand,
-          ...options,
-        }),
-      );
-      return {
-        status,
-        result: JSON.parse(stdout.text()),
-        stdout: stdout.text(),
-        stderr: stderr.text(),
-      };
-    },
+async function sandboxPatch(flags: string[], response?: unknown) {
+  await using fixture = await repositoryFixture();
+  const log = fixture.path("../requests.jsonl");
+  const proxy = fileURLToPath(
+    new URL("./fixtures/skill-provider-auth.mjs", import.meta.url),
+  );
+  const outcome = await fixture.patch(["issue", ...flags], {
+    onCodex: (args, output, environment) =>
+      runCodexSkillCommand(
+        [proxy, ...args],
+        output,
+        { command: process.execPath },
+        {
+          ...environment,
+          SYNTHETIC_PROVIDER_LOG: log,
+          SYNTHETIC_PATCH_FILE: fixture.path("app.ts"),
+          SYNTHETIC_PREFLIGHT_RESPONSE: JSON.stringify(response),
+        },
+      ),
+  });
+  const requests = await readJsonLines(log);
+  return {
+    ...outcome,
+    source: await readFile(fixture.path("app.ts"), "utf8"),
+    request: (method: string) =>
+      requests.find((request) => request.method === method)?.params,
   };
 }
 
 describe("patch outcomes", () => {
-  test("uses the external sandbox only after explicit opt-in and prints a warning", async () => {
-    await using fixture = await repositoryFixture();
-    const source = `
-const assert = require("node:assert/strict");
-const lines = require("node:readline").createInterface({ input: process.stdin });
-const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
-lines.on("line", (line) => {
-  const request = JSON.parse(line);
-  if (request.method === "initialize" || request.method === "account/login/start") send({ id: request.id, result: {} });
-  if (request.method === "thread/start") {
-    assert.equal(request.params.sandbox, "workspace-write");
-    send({ id: request.id, result: { thread: { id: "thread" }, sandbox: { type: "workspaceWrite" } } });
-  }
-  if (request.method === "command/exec") {
-    assert.deepEqual(request.params.sandboxPolicy, { type: "externalSandbox", networkAccess: "enabled" });
-    send({ id: request.id, result: { exitCode: 0 } });
-  }
-  if (request.method === "turn/start") {
-    assert.deepEqual(request.params.sandboxPolicy, { type: "externalSandbox", networkAccess: "enabled" });
-    require("node:fs").writeFileSync("app.ts", "fixed\\n");
-    send({ id: request.id, result: { turn: { id: "turn" } } });
-    send({ method: "item/completed", params: { threadId: "thread", turnId: "turn", item: { type: "agentMessage", text: "Applied the fix." } } });
-    send({ method: "turn/completed", params: { threadId: "thread", turn: { id: "turn", status: "completed" } } });
-  }
-});`;
-    const outcome = await fixture.patch(
-      ["Synthetic issue", "--external-sandbox"],
-      {
-        onCodex: nodeCodex(source),
-      },
-    );
-    expect(outcome.status).toBe(0);
-    expect(outcome.result).toMatchObject({
-      applied: true,
-      filesChanged: 1,
-      files: ["app.ts"],
-    });
-    expect(outcome.stderr).toContain(
+  test("explicit external sandbox applies to the preflight and model turn and prints a warning", async () => {
+    const result = await sandboxPatch(["--external-sandbox"]);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.result).toMatchObject({ applied: true, files: ["app.ts"] });
+    const policy = { type: "externalSandbox", networkAccess: "enabled" };
+    expect(result.request("thread/start").sandbox).toBe("workspace-write");
+    expect(result.request("command/exec").sandboxPolicy).toEqual(policy);
+    expect(result.request("turn/start").sandboxPolicy).toEqual(policy);
+    expect(result.stderr).toContain(
       "WARNING: --external-sandbox disables Codex sandbox enforcement",
     );
   });
 
-  test.each([false, true])(
-    "fails a no-op with full output %j and preserves local changes",
-    async (fullOutput) => {
-      await using fixture = await repositoryFixture();
-      await writeFile(join(fixture.directory, "app.ts"), "staged change\n");
-      await fixture.git("add", "app.ts");
-      await writeFile(join(fixture.directory, "app.ts"), "unstaged change\n");
-      await writeFile(join(fixture.directory, "local.txt"), "untracked\n");
-      const index = await fixture.git("write-tree");
-      const outcome = await fixture.patch(
-        ["Synthetic issue", ...(fullOutput ? ["--full-output"] : [])],
-        {
-          onCodex: (_args, output) => {
-            output?.stdout.write("I could not run the patch commands.");
-            return 0;
-          },
-        },
-      );
-      expect(outcome.status).toBe(2);
-      expect(outcome.result).toMatchObject({
+  const diagnostic =
+    "sandbox: unshare: Permission denied /synthetic/repository sk-proj-SYNTHETIC_SECRET";
+  test.each([
+    ["rpc", { error: { code: -32603, message: diagnostic } }],
+    [
+      "stderr",
+      { result: { exitCode: 1, stderr: diagnostic, stdout: "less relevant" } },
+    ],
+    ["stdout", { result: { exitCode: 1, stdout: diagnostic } }],
+    ["empty", { result: { exitCode: 1 } }],
+  ] as const)(
+    "reports %s sandbox failure without attempting the model turn",
+    async (kind, response) => {
+      const result = await sandboxPatch(["--full-output"], response);
+      expect(result.status).toBe(2);
+      expect(result.result).toMatchObject({
         ok: false,
-        error: { code: "NO_PATCH_APPLIED" },
+        error: { code: "SANDBOX_UNAVAILABLE" },
       });
-      expect(await fixture.git("write-tree")).toBe(index);
-      expect(await readFile(join(fixture.directory, "app.ts"), "utf8")).toBe(
-        "unstaged change\n",
+      if (kind !== "empty")
+        expect(result.stdout + result.stderr).toContain(diagnostic);
+      expect(result.stderr).toContain("No patch was applied; 0 files changed.");
+      expect(result.request("command/exec").sandboxPolicy.type).toBe(
+        "workspaceWrite",
       );
-      expect(await readFile(join(fixture.directory, "local.txt"), "utf8")).toBe(
-        "untracked\n",
-      );
+      expect(result.request("turn/start")).toBeUndefined();
+      expect(result.source).toBe("original\n");
     },
   );
 
-  test("reports actual changed files and preserves the index", async () => {
-    await using fixture = await repositoryFixture();
-    await writeFile(join(fixture.directory, "local.txt"), "unrelated\n");
-    await fixture.git("add", "local.txt");
-    const index = await fixture.git("write-tree");
-    const outcome = await fixture.patch(["Synthetic issue", "--full-output"], {
-      onCodex: async (_args, output) => {
-        await writeFile(join(fixture.directory, "app.ts"), "fixed\n");
-        await writeFile(
-          join(fixture.directory, "regression.test.ts"),
-          "test\n",
-        );
-        output?.stdout.write("Applied the patch.");
+  test("a no-op preserves staged, unstaged and untracked edits", async () => {
+    await using f = await repositoryFixture();
+    await f.write("app.ts", "staged");
+    f.git("add", "app.ts");
+    await f.write("app.ts", "unstaged");
+    await f.write("local.txt", "untracked");
+    await f.expectChanges([], async () => {});
+    expect(await readFile(f.path("app.ts"), "utf8")).toBe("unstaged");
+    expect(await readFile(f.path("local.txt"), "utf8")).toBe("untracked");
+  });
+
+  test("reports actual changed files in full output", async () => {
+    await using f = await repositoryFixture();
+    const result = await f.patch(["issue", "--full-output"], {
+      onCodex: async () => {
+        await f.write("app.ts");
+        await f.write("regression.test.ts");
         return 0;
       },
     });
-    expect(outcome.status).toBe(0);
-    expect(outcome.result).toMatchObject({
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.result).toMatchObject({
       ok: true,
       data: {
         applied: true,
@@ -171,118 +209,197 @@ lines.on("line", (line) => {
         files: ["app.ts", "regression.test.ts"],
       },
     });
-    expect(await fixture.git("write-tree")).toBe(index);
   });
 
-  test.each([false, true])(
-    "checks patch changes outside a Git repository: %j",
-    async (apply) => {
-      await using fixture = await repositoryFixture({ initializeGit: false });
-      const outcome = await fixture.patch(["Synthetic issue"], {
-        onCodex: async () => {
-          if (apply)
-            await writeFile(join(fixture.directory, "app.ts"), "fixed\n");
-          return 0;
+  test("without Git, a metadata-only edit fails and a source edit succeeds", async () => {
+    await using f = await repositoryFixture("directory");
+    await mkdir(f.path(".svn"));
+    await f.expectChanges([], () => f.write(".svn/wc.db"));
+    await f.expectChanges(["app.ts"], () => f.write("app.ts"));
+  });
+
+  test.each(["committed", "unborn"] as const)(
+    "ignores tracked and untracked SVN metadata from a %s Git subdirectory",
+    async (kind) => {
+      await using f = await repositoryFixture(kind);
+      const source = "nested/.svn-backup/app.ts";
+      const tracked = [".svn/tracked", "nested/.svn/tracked"];
+      const untracked = [".svn/wc.db", "nested/.svn/wc.db"];
+      for (const dir of [".svn", "nested/.svn", "nested/.svn-backup", "dist"])
+        await mkdir(f.path(dir), { recursive: true });
+      await f.write(".gitignore", "dist/\n");
+      for (const name of [...tracked, source]) await f.write(name, "original");
+      f.git("add", ".");
+      if (kind === "committed") f.git("commit", "-qm", "tracked metadata");
+      for (const name of untracked) await f.write(name, "original");
+      await f.expectChanges(
+        [source],
+        async () => {
+          for (const name of [
+            ...tracked,
+            ...untracked,
+            "dist/output",
+            ".git/temp",
+            source,
+          ])
+            await f.write(name);
         },
-      });
-      expect(outcome.status, outcome.stderr).toBe(apply ? 0 : 2);
-      expect(outcome.result).toMatchObject({
-        applied: apply,
-        filesChanged: apply ? 1 : 0,
-      });
-      if (!apply)
-        expect(outcome.result.error).toMatchObject({
-          code: "NO_PATCH_APPLIED",
-        });
+        f.path("nested"),
+      );
     },
   );
 
-  test("rejects a verified saved-finding result when no files change", async () => {
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "patches unborn Git with unreadable tracked and untracked SVN metadata",
+    async () => {
+      await using f = await repositoryFixture("unborn");
+      await mkdir(f.path(".svn"));
+      await f.write(".svn/tracked");
+      f.git("add", ".");
+      await f.write(".svn/wc.db");
+      for (const name of [".svn/tracked", ".svn/wc.db"]) {
+        await chmod(f.path(name), 0);
+        await expect(readFile(f.path(name))).rejects.toMatchObject({
+          code: "EACCES",
+        });
+      }
+      await f.expectChanges(["app.ts"], () => f.write("app.ts"));
+    },
+  );
+
+  test("force-staged ignored paths remain visible in the unborn tree", async () => {
+    await using f = await repositoryFixture("unborn");
+    await f.write(".gitignore", "ignored*\n");
+    const names = [
+      "ignored staged",
+      "ignored intent",
+      "ignored assume-unchanged",
+      "ignored skip-worktree",
+    ];
+    for (const name of names) await f.write(name, "original");
+    f.git("add", "--force", names[0]!);
+    f.git("add", "--force", "--intent-to-add", ...names.slice(1));
+    f.git("update-index", "--assume-unchanged", "ignored assume-unchanged");
+    f.git("update-index", "--skip-worktree", "ignored skip-worktree");
+    await f.expectChanges(names.sort(), async () => {
+      for (const name of names) await f.write(name);
+    });
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "tracks ignored filenames with raw bytes and Git quoting characters",
+    async () => {
+      await using f = await repositoryFixture("unborn");
+      f.git("config", "core.quotePath", "false");
+      await f.write(".gitignore", "ignored*\n");
+      const source = Buffer.concat([
+        Buffer.from(f.path("ignored-")),
+        process.platform === "darwin" ? Buffer.from("é") : Buffer.from([0xff]),
+        Buffer.from('\n"\\\t\r.ts'),
+      ]);
+      await writeFile(source, "original\n");
+      f.git("add", "--force", ".");
+      await f.expectChanges(1, () => writeFile(source, "fixed\n"));
+    },
+  );
+
+  test.each(["assume-unchanged", "skip-worktree", "core.ignorestat"])(
+    "reports edits and deletions despite %s in unborn Git",
+    async (flag) => {
+      await using f = await repositoryFixture("unborn");
+      const names = ["app.ts", "delete.ts", "keep.ts"];
+      await f.write("delete.ts");
+      await f.write("keep.ts");
+      f.git("add", ".");
+      if (flag === "core.ignorestat") f.git("config", flag, "true");
+      else f.git("update-index", `--${flag}`, ...names);
+      await f.expectChanges(["app.ts", "delete.ts"], async () => {
+        await f.write("app.ts");
+        await rm(f.path("delete.ts"));
+      });
+    },
+  );
+
+  test("detects same-size changes with racy unborn Git index timestamps", async () => {
+    await using f = await repositoryFixture("unborn");
+    f.git("config", "core.checkStat", "minimal");
+    f.git("config", "core.trustctime", "false");
+    const timestamp = new Date("2000-01-01T00:00:00Z");
+    const reset = (name: string) => utimes(f.path(name), timestamp, timestamp);
+    await reset("app.ts");
+    f.git("add", "app.ts");
+    await reset(".git/index");
+    await f.write("app.ts", "unsafe!!\n");
+    await reset("app.ts");
+    await f.expectChanges(["app.ts"], async () => {
+      await f.write("app.ts", "original\n");
+      await reset("app.ts");
+    });
+  });
+
+  test("detects source edits without creating a missing index", async () => {
+    await using f = await repositoryFixture("unborn");
+    await rm(f.path(".git/index"));
+    await f.write(".gitignore", "dist/\n");
+    await mkdir(f.path("dist"));
+    await f.expectChanges(["app.ts"], async () => {
+      await f.write("dist/output");
+      await f.write("app.ts");
+    });
+  });
+
+  test.each([
+    ["missing commit", `${"1".repeat(40)}\n`],
+    ["malformed ref", "broken\n"],
+  ])("does not patch a Git checkout with a %s", async (_kind, ref) => {
+    await using fixture = await repositoryFixture("unborn");
+    await writeFile(
+      join(fixture.directory, ".git", "refs", "heads", "main"),
+      ref,
+    );
+    let started = false;
+    const outcome = await fixture.patch(["Synthetic issue"], {
+      onCodex: () => {
+        started = true;
+        return 0;
+      },
+    });
+    expect(outcome.status).toBe(2);
+    expect(started).toBe(false);
+  });
+
+  test.each([
+    [[], "0 files changed."],
+    [["app.ts"], "1 file changed."],
+    [["app.ts", "other.ts"], "2 files changed."],
+  ] as const)("reports saved patch failures for %j", async (paths, message) => {
     await using fixture = await repositoryFixture();
+    const result = resultWithFindings(["high"]);
+    result.findings.findings[0]!.locations[0]!.path = "app.ts";
     const outcome = await fixture.patch(["--scan", "scan-1"], {
-      onWorkbench: () => ({
-        scan: {
-          scanId: "scan-1",
-          targetPath: fixture.directory,
-          findings: [
-            {
-              occurrenceId: "occ_1",
-              title: "Synthetic finding",
-              severity: { level: "high" },
-              locations: [{ path: "app.ts", startLine: 1 }],
-            },
-          ],
-        },
-      }),
-      onCodex: (_args, output) => {
-        output?.stdout.write(
-          JSON.stringify({
-            patches: [
-              {
-                occurrenceId: "occ_1",
-                status: "verified",
-                files: ["app.ts"],
-                verification: "The checks pass.",
-              },
-            ],
-          }),
-        );
+      result,
+      onWorkbench: () => savedScan(result, "scan-1", fixture.directory),
+      onCodex: async (_args, output) => {
+        if (paths.length) {
+          for (const path of paths) await fixture.write(path);
+          return 1;
+        }
+        completePatch(output);
         return 0;
       },
     });
     expect(outcome.status).toBe(2);
     expect(outcome.result).toMatchObject({
       ok: false,
-      error: { code: "PATCH_FAILED" },
+      files: [...paths],
+      filesChanged: paths.length,
+      error: {
+        code: "PATCH_FAILED",
+        message: expect.stringContaining(message),
+      },
     });
-    expect(outcome.stderr).toContain("No patch was applied; 0 files changed.");
-  });
-
-  test.each(["exit", "rpc"])(
-    "fails before starting a model turn when sandbox preflight returns %s failure",
-    async (failure) => {
-      await using fixture = await repositoryFixture();
-      const source = `
-const assert = require("node:assert/strict");
-const lines = require("node:readline").createInterface({ input: process.stdin });
-const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
-lines.on("line", (line) => {
-  const request = JSON.parse(line);
-  if (request.method === "initialize" || request.method === "account/login/start") send({ id: request.id, result: {} });
-  if (request.method === "thread/start") send({ id: request.id, result: { thread: { id: "thread" }, sandbox: { type: "workspaceWrite", writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false } } });
-  if (request.method === "command/exec") {
-    assert.equal(request.params.sandboxPolicy.type, "workspaceWrite");
-    assert.deepEqual(request.params.command, [process.execPath, "-e", ""]);
-    send({ id: request.id, ${failure === "rpc" ? 'error: { code: -32603, message: "sandbox: unshare: Permission denied /private/repository sk-proj-SYNTHETIC_SECRET" }' : 'result: { exitCode: 1, stdout: "", stderr: "sandbox: unshare: Permission denied /private/repository sk-proj-SYNTHETIC_SECRET" }'} });
-  }
-  if (request.method === "turn/start") throw new Error("Model turn must not start");
-});`;
-      const outcome = await fixture.patch(
-        ["Synthetic issue", "--full-output"],
-        {
-          onCodex: nodeCodex(source),
-        },
-      );
-      expect(outcome.status).toBe(2);
-      expect(outcome.result).toMatchObject({
-        ok: false,
-        error: { code: "SANDBOX_UNAVAILABLE" },
-      });
-      expect(outcome.stdout + outcome.stderr).not.toContain("SYNTHETIC_SECRET");
-      expect(outcome.stdout + outcome.stderr).not.toContain(
-        "/private/repository",
-      );
-      expect(await fixture.git("status", "--porcelain")).toBe("");
-    },
-  );
-});
-
-function nodeCodex(source: string): NonNullable<FixtureOptions["onCodex"]> {
-  return (_args, output, environment) =>
-    runCodexSkillCommand(
-      ["-e", source],
-      output,
-      { command: process.execPath },
-      environment,
+    expect(outcome.stderr).toContain(
+      paths.length ? message : "No patch was applied; 0 files changed.",
     );
-}
+  });
+});

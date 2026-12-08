@@ -1,7 +1,10 @@
-import { mkdir, writeFile } from "node:fs/promises";
-import { spawnSync } from "node:child_process";
+import { appendFile, mkdir, writeFile } from "node:fs/promises";
+import type { ScanProgress } from "../../src/worker-progress.js";
+import { jsonLines } from "./json.js";
+import { runNodePython } from "./python-probe.js";
 import { join } from "node:path";
-import { expect } from "bun:test";
+import type { ThreadEvent } from "@openai/codex-sdk";
+import assert from "node:assert/strict";
 
 export const scanThreadId = "scan-thread";
 export const lowerUuid7Turn = "019f9e4d-b3ba-7000-8000-000000000001";
@@ -24,6 +27,138 @@ export const ownedPythonUsage = {
   reasoningOutputTokens: 0,
   totalTokens: 110,
 };
+
+export function appendRecord(path: string, row: unknown) {
+  return appendFile(path, JSON.stringify(row) + "\n");
+}
+
+export function appendRecords(path: string, rows: readonly unknown[]) {
+  return appendFile(path, jsonLines(rows) + "\n");
+}
+
+export function customToolOutput(output: string, callId?: string) {
+  return {
+    type: "response_item",
+    payload: {
+      type: "custom_tool_call_output",
+      ...(callId === undefined ? {} : { call_id: callId }),
+      output,
+    },
+  };
+}
+
+export function nativeMessage(
+  content: string | readonly string[],
+  id?: string,
+) {
+  const parts = typeof content === "string" ? [content] : content;
+  return {
+    type: "event_msg",
+    payload: {
+      type: "item_completed",
+      item: {
+        type: "AgentMessage",
+        ...(id === undefined ? {} : { id }),
+        content: parts.map((text) => ({ type: "Text", text })),
+      },
+    },
+  };
+}
+
+export function responseMessage(
+  content: string | readonly string[],
+  id?: string,
+) {
+  const parts = typeof content === "string" ? [content] : content;
+  return {
+    type: "response_item",
+    payload: {
+      type: "message",
+      ...(id === undefined ? {} : { id }),
+      role: "assistant",
+      content: parts.map((text) => ({ type: "output_text", text })),
+    },
+  };
+}
+
+export function legacyMessage(message: string) {
+  return { type: "event_msg", payload: { type: "agent_message", message } };
+}
+
+export function completedMessage(id: string, text: string): ThreadEvent {
+  return { type: "item.completed", item: { type: "agent_message", id, text } };
+}
+
+export function scanProgress(
+  phase: ScanProgress["phase"],
+  filesCompleted: number,
+  filesTotal: number,
+): ScanProgress {
+  return { phase, filesCompleted, filesTotal };
+}
+
+export function basicUsage(input_tokens: number, output_tokens: number) {
+  return { input_tokens, output_tokens };
+}
+
+export function legacyUsageRecord(usage: Record<string, number>) {
+  return {
+    type: "event_msg",
+    payload: { type: "token_count", info: { total_token_usage: usage } },
+  };
+}
+
+export function progressMarker(
+  phase: string,
+  filesCompleted: number,
+  filesTotal: number,
+): string {
+  return `CODEX_SECURITY_SCAN_PROGRESS ${JSON.stringify({ phase, filesCompleted, filesTotal })}`;
+}
+
+// Exact ASCII fixture for the pinned native 64 KiB persistence representation.
+export const commandHead = "h".repeat(32_743);
+export const commandTail = "t".repeat(32_743);
+export const persistedCommandOutput = `${commandHead}\n... command output truncated for persistence ...\n${commandTail}`;
+export const commandOutput = (middle: string) =>
+  `${commandHead}\n${middle}\n${commandTail}`;
+
+export function nativeCommand(
+  command: string | readonly string[],
+  output: string,
+  id?: string,
+) {
+  return {
+    type: "event_msg",
+    payload: {
+      type: "item_completed",
+      item: {
+        type: "CommandExecution",
+        ...(id === undefined ? {} : { id }),
+        command: typeof command === "string" ? [command] : command,
+        aggregated_output: output,
+      },
+    },
+  };
+}
+
+export function completedCommand(
+  command: string,
+  output: string,
+  id = command,
+): ThreadEvent {
+  return {
+    type: "item.completed",
+    item: {
+      type: "command_execution",
+      id,
+      command,
+      aggregated_output: output,
+      status: "completed",
+      exit_code: 0,
+    },
+  };
+}
 
 function uuid7TaskStarted(turnId: string): Record<string, unknown> {
   return {
@@ -84,6 +219,11 @@ export function ownershipRollout(
     uuid7TokenSnapshot(1_000, 100),
     uuid7TaskStarted(higherUuid7Turn),
     uuid7TokenSnapshot(1_100, 110),
+    {
+      type: "event_msg",
+      timestamp: uuid7EventTimestamp,
+      payload: { type: "task_complete" },
+    },
   ];
 }
 
@@ -92,7 +232,7 @@ export function readPythonRolloutUsage(
   rolloutPath: string,
 ): unknown {
   const python = Bun.which("python3") ?? Bun.which("python");
-  expect(python).not.toBeNull();
+  assert.notEqual(python, null);
   const probe = [
     "import json, sys",
     "from datetime import datetime, timezone",
@@ -100,39 +240,28 @@ export function readPythonRolloutUsage(
     "sys.path.insert(0, sys.argv[1])",
     "import workbench_scan_usage",
     "session = workbench_scan_usage.RolloutSession(sys.argv[3], sys.argv[4], Path(sys.argv[2]))",
-    "usage, warnings = workbench_scan_usage._read_rollout_usage(",
+    "usage = workbench_scan_usage._read_rollout_usage(",
     "    session,",
     "    started_at=datetime(2026, 7, 26, 12, tzinfo=timezone.utc),",
     "    completed_at=None,",
     ")",
-    "print(json.dumps({'usage': usage, 'warnings': sorted(warnings)}, sort_keys=True))",
+    "print(json.dumps({'usage': usage.tokens, 'warnings': sorted(usage.warnings)}, sort_keys=True))",
   ].join("\n");
-  const result = spawnSync(
-    python!,
-    [
-      "-I",
-      "-B",
-      "-c",
-      probe,
-      join(pluginRoot, "scripts"),
-      rolloutPath,
-      childUuid7Thread,
-      scanThreadId,
-    ],
-    { encoding: "utf8" },
-  );
+  const result = runNodePython(python!, [
+    "-c",
+    probe,
+    join(pluginRoot, "scripts"),
+    rolloutPath,
+    childUuid7Thread,
+    scanThreadId,
+  ]);
 
-  expect(result.error).toBeUndefined();
-  expect(result.status, result.stderr).toBe(0);
+  assert.equal(result.error, undefined);
+  assert.equal(result.status, 0, result.stderr);
   return JSON.parse(result.stdout) as unknown;
 }
 
-export const parentFields = [
-  "source",
-  "parent_thread_id",
-  "forked_from_id",
-] as const;
-type SessionParentField = (typeof parentFields)[number];
+type SessionParentField = "source" | "parent_thread_id" | "forked_from_id";
 
 export function parentMetadata(
   parentThreadId: string,
@@ -147,46 +276,74 @@ export function parentMetadata(
     : { [field]: parentThreadId };
 }
 
-export async function writeSession(
+export async function writeRollout(
   home: string,
   threadId: string,
-  usage: Record<string, number>,
+  rows: readonly unknown[],
+  archived = false,
+) {
+  const directory = join(
+    home,
+    archived ? "archived_sessions" : "sessions",
+    "2026",
+    "07",
+    "26",
+  );
+  await mkdir(directory, { recursive: true });
+  const path = join(directory, `rollout-${threadId}.jsonl`);
+  await writeFile(path, jsonLines(rows) + "\n");
+  return path;
+}
+
+type SessionMetadata = {
+  parent?: string;
+  cwd?: string;
+  timestamp?: string;
+  parentField?: SessionParentField;
+  archived?: boolean;
+};
+
+export function writeSessionEvents(
+  home: string,
+  threadId: string,
+  events: readonly unknown[] = [],
   {
     parent,
     cwd,
     timestamp,
     parentField = "source",
-  }: {
-    parent?: string;
-    cwd?: string;
-    timestamp?: string;
-    parentField?: SessionParentField;
-  } = {},
+    archived,
+  }: SessionMetadata = {},
 ): Promise<string> {
-  const directory = join(home, "sessions", "2026", "07", "26");
-  await mkdir(directory, { recursive: true });
-  const path = join(directory, `rollout-${threadId}.jsonl`);
-  await writeFile(
-    path,
+  return writeRollout(
+    home,
+    threadId,
     [
-      JSON.stringify({
+      {
         type: "session_meta",
         payload: {
           id: threadId,
-          ...(cwd === undefined ? {} : { cwd }),
-          ...(timestamp === undefined ? {} : { timestamp }),
+          cwd,
+          timestamp,
           ...(parent === undefined ? {} : parentMetadata(parent, parentField)),
         },
-      }),
-      JSON.stringify({
-        type: "event_msg",
-        payload: {
-          type: "token_count",
-          info: { total_token_usage: usage },
-        },
-      }),
-      "",
-    ].join("\n"),
+      },
+      ...events,
+    ],
+    archived,
   );
-  return path;
+}
+
+export function writeSession(
+  home: string,
+  threadId: string,
+  usage: Record<string, number>,
+  metadata?: SessionMetadata,
+): Promise<string> {
+  return writeSessionEvents(
+    home,
+    threadId,
+    [legacyUsageRecord(usage)],
+    metadata,
+  );
 }

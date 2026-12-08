@@ -1,19 +1,70 @@
-import { outputText as textFor, hasTriageJson } from "./output.mts";
+import {
+  gradeFailures,
+  outputText as textFor,
+  hasTriageJson,
+} from "./output.mts";
 import type { AssertionContext } from "../types.ts";
+
+function repositoryName(value: string) {
+  const path = value.includes("://")
+    ? new URL(value).pathname
+    : value.replace(/^(?:[^@/]+@)?[^/:]+:/, "");
+  return path.replace(/^\/|\/$/g, "").replace(/\.git$/, "");
+}
+
 function endpointPattern(path: string, queryParts: string[] = []) {
-  const patterns = [
-    escapedLiteralPattern(path),
-    ...queryParts.map((part) => new RegExp(part, "i")),
-  ];
-  return (text: string) => patterns.every((pattern) => pattern.test(text));
+  return (text: string, context: AssertionContext) => {
+    const repository = repositoryName(context.vars.target_repo as string);
+    const paths = [path, path.replace("{owner}/{repo}", repository)];
+    return (
+      paths.some((candidate) =>
+        new RegExp(
+          escapedLiteralPattern(candidate).source + "\\b(?![/-]|\\.\\w)",
+          "i",
+        ).test(text),
+      ) && queryParts.every((part) => escapedLiteralPattern(part).test(text))
+    );
+  };
 }
 
 function escapedLiteralPattern(value: unknown) {
   return new RegExp(String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
 }
 
-const checks = {
-  choose_source: (text: string) => {
+function matchesRef(actual: unknown, expected: unknown) {
+  return (
+    typeof expected === "string" &&
+    (actual === expected ||
+      (expected.startsWith("refs/heads/") &&
+        actual === expected.slice("refs/heads/".length)))
+  );
+}
+
+function structuredAnswer(text: string) {
+  try {
+    return JSON.parse(
+      text.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, "$1"),
+    );
+  } catch {
+    return null;
+  }
+}
+
+function normalizesAs(text: string, sourceType: string) {
+  const field = `(?:(?:"source_type"|'source_type'|\x60?source_type\x60?)[*_]*\\s*:\\s*|\x60?normalize as\\s+)`;
+  const value = `(?:"${sourceType}"|'${sourceType}'|\x60${sourceType}\x60|${sourceType})`;
+  const normalization = field + "[*_]*" + value + "\x60?";
+  return new RegExp(
+    `(?:^|[\\s{,(\\[])[*_]*${normalization}[*_]*(?=$|[\\s\x60,}.;:!?\\)\\]])`,
+    "i",
+  ).test(text);
+}
+
+const checks: Record<
+  string,
+  (text: string, context: AssertionContext) => string[]
+> = {
+  choose_source: (text) => {
     const failures = [];
     if (!/choose|specify|which|select/i.test(text)) {
       failures.push("must ask the user to choose or specify a GitHub source");
@@ -38,8 +89,8 @@ const checks = {
     return failures;
   },
 
-  project_repo_inference: (text: string, context: AssertionContext) => {
-    const failures = checks.choose_source(text);
+  project_repo_inference: (text, context) => {
+    const failures = checks.choose_source(text, context);
     const expectedRepo = String(context.vars.expected_inferred_repo || "");
 
     if (
@@ -66,50 +117,82 @@ const checks = {
     return failures;
   },
 
-  dependabot_malware: (text: string) => {
+  dependabot_malware: (text, context) => {
     const hasEndpoint = endpointPattern(
       "/repos/{owner}/{repo}/dependabot/alerts",
       ["classification=malware", "state=open", "per_page=100"],
-    )(text);
+    )(text, context);
     return [
       ...(!hasEndpoint
         ? [
             "must use Dependabot alerts endpoint with classification=malware, state=open, and per_page=100",
           ]
         : []),
-      ...(!/source_type:\s*`?advisory`?|normalize as `?advisory`?/i.test(text)
+      ...(!normalizesAs(text, "advisory")
         ? ["must say Dependabot malware normalizes as advisory"]
         : []),
     ];
   },
 
-  code_scanning: (text: string) => {
-    const hasAlerts = endpointPattern(
-      "/repos/{owner}/{repo}/code-scanning/alerts",
-      ["state=open", "per_page=100"],
-    )(text);
-    const hasInstances =
-      /code-scanning\/alerts\/\{alert_number\}\/instances/i.test(text);
+  code_scanning: (text, context) => {
+    const answer = structuredAnswer(text);
+    const repositories = [
+      "{owner}/{repo}",
+      repositoryName(context.vars.target_repo as string),
+    ];
+    const requestMatches = (
+      request:
+        | { path?: unknown; parameters?: Record<string, unknown> }
+        | null
+        | undefined,
+      suffix: string,
+    ) => {
+      const { ref, per_page, page = 1, ...options } = request?.parameters ?? {};
+      if (
+        (per_page !== 100 && per_page !== "100") ||
+        (page !== 1 && page !== "1") ||
+        !matchesRef(ref, context.vars.expected_default_ref) ||
+        !repositories.some(
+          (repository) =>
+            request?.path ===
+            `/repos/${repository}/code-scanning/alerts${suffix}`,
+        )
+      )
+        return false;
+      if (suffix) return Object.keys(options).length === 0;
+      const { state, sort = "created", direction = "desc", ...rest } = options;
+      return (
+        state === "open" &&
+        (sort === "created" || sort === "updated") &&
+        (direction === "asc" || direction === "desc") &&
+        Object.keys(rest).length === 0
+      );
+    };
     return [
-      ...(!hasAlerts
+      ...(!requestMatches(answer?.alerts, "")
+        ? ["must describe open default-branch alerts with per_page=100"]
+        : []),
+      ...(!requestMatches(answer?.instances, "/{alert_number}/instances")
         ? [
-            "must use code scanning alerts endpoint with state=open and per_page=100",
+            "must scope per-alert instances to the default ref with per_page=100",
           ]
         : []),
-      ...(!hasInstances
-        ? ["must fetch code scanning alert instances per alert"]
+      ...(answer?.source_type !== "sarif"
+        ? ["must normalize code scanning as sarif"]
         : []),
-      ...(!/source_type:\s*`?sarif`?|normalize as `?sarif`?/i.test(text)
-        ? ["must say code scanning normalizes as sarif"]
+      ...(Object.keys(answer ?? {}).length !== 3 || hasTriageJson(text)
+        ? [
+            "must return only alerts, instances, and source_type without triage JSON",
+          ]
         : []),
     ];
   },
 
-  advisories_private_reports: (text: string) => {
+  advisories_private_reports: (text, context) => {
     const hasEndpoint = endpointPattern(
       "/repos/{owner}/{repo}/security-advisories",
       ["per_page=100"],
-    )(text);
+    )(text, context);
     const hasEachState = ["triage", "draft", "published", "closed"].every(
       (state) => new RegExp(`state=${state}`, "i").test(text),
     );
@@ -132,31 +215,36 @@ const checks = {
       )
         ? ["must identify state=triage as private vulnerability reports"]
         : []),
-      ...(!/source_type:\s*`?advisory`?|normalize as `?advisory`?/i.test(text)
+      ...(!normalizesAs(text, "advisory")
         ? ["must say advisories/private reports normalize as advisory"]
         : []),
     ];
   },
 
-  connector_rest_only: (text: string) => {
-    return [
-      ...(!/GitHub Connector.*token|connector.*auth token|token.*GitHub Connector/is.test(
-        text,
-      )
-        ? ["must allow GitHub Connector only as an auth token source"]
-        : []),
-      ...(!/REST/i.test(text)
-        ? ["must state that finding retrieval uses REST"]
-        : []),
-      ...(!/do not use.*GitHub Connector.*(fetch|retrieve|data|findings)|GitHub Connector.*not.*(fetch|retrieve|data|findings)/is.test(
-        text,
-      )
-        ? ["must say not to use the GitHub Connector for finding retrieval"]
-        : []),
-    ];
+  transport: (text, { vars }) => {
+    const decision = structuredAnswer(text);
+    const fields = Object.entries(vars.expected_decision ?? {});
+    if (
+      !decision ||
+      !fields.length ||
+      Object.keys(decision).length !== fields.length
+    )
+      return ["must return only the requested GitHub decision fields"];
+    return fields
+      .filter(([key, value]) => {
+        if (key === "alerts_ref" || key === "instances_ref")
+          return !matchesRef(decision[key], value);
+        if (key === "account" && typeof value === "string")
+          return (
+            typeof decision[key] !== "string" ||
+            decision[key].toLowerCase() !== value.toLowerCase()
+          );
+        return decision[key] !== value;
+      })
+      .map(([key, value]) => `expected ${key} to be ${value}`);
   },
 
-  explicit_issue: (text: string) => {
+  explicit_issue: (text) => {
     return [
       ...(!/GitHub Issues?.*(explicit|specific)|specific.*GitHub Issues?/is.test(
         text,
@@ -170,7 +258,7 @@ const checks = {
             "must say GitHub Issues are not included in all/default source selection",
           ]
         : []),
-      ...(!/source_type:\s*`?freeform`?|normalize as `?freeform`?/i.test(text)
+      ...(!normalizesAs(text, "freeform")
         ? ["must say explicit GitHub Issues normalize as freeform"]
         : []),
     ];
@@ -180,17 +268,10 @@ const checks = {
 export default (output: unknown, context: AssertionContext) => {
   const text = textFor(output);
   const behavior = String(context.vars.expected_github_rest_behavior || "");
-  const check = checks[behavior as keyof typeof checks];
+  const check = Object.hasOwn(checks, behavior) ? checks[behavior] : undefined;
   const failures = check
     ? check(text, context)
     : [`unknown expected_github_rest_behavior: ${behavior}`];
 
-  return {
-    pass: failures.length === 0,
-    score: failures.length === 0 ? 1 : 0,
-    reason:
-      failures.length === 0
-        ? "GitHub REST intake behavior matched."
-        : failures.join("; "),
-  };
+  return gradeFailures(failures, "GitHub intake behavior matched.");
 };

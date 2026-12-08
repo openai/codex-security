@@ -1,7 +1,44 @@
+import {
+  CodexSdkWorkerExecutor,
+  resolveCodexPath,
+  snapshotWorkerEnvironment,
+  appendItemDiagnostic,
+  parseDeepScan,
+  temporaryDirectories,
+  fakeCodexFixture,
+  workerRequest,
+  assertReadOnlyWorkerPolicy,
+  assertWorkerPermissionProfile,
+  captureWorkerLaunches,
+  workerPermissionProfileOverride,
+  assertWorkerSubagentPolicy,
+} from "./deep_scan_executor_fixture.ts";
+import {
+  mockWorkerSpawn,
+  testWorkerCancellation,
+} from "./deep_scan_cancellation_cases.ts";
+import {
+  workerGitEnvironment,
+  workerRuntimeEnvironment,
+  workerScanEnvironment,
+  restoreEnv,
+  replaceEnvironment,
+} from "./support/fake-codex-source.ts";
+import {
+  deniedWorkerPermissionProfile,
+  emptyWorkerPermissionProfile,
+  trustedParentSandbox,
+  trustedParentSandboxWithDenials,
+} from "./support/fake-codex-fixture.ts";
 import { readJson, writeJson } from "./support/json.ts";
-import { assertFlagPair } from "./assertions.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
-import { mock } from "node:test";
+import { randomUUID } from "node:crypto";
+import {
+  assertConfigOverrides,
+  assertFlagPair,
+  nativeConfigOverrides,
+} from "./assertions.ts";
+import { mock, test, type TestContext } from "node:test";
+import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import assert from "node:assert/strict";
 import childProcess, {
   spawnSync,
@@ -9,8 +46,8 @@ import childProcess, {
   type ChildProcess,
 } from "node:child_process";
 import {
-  chmod,
   copyFile,
+  mkdtemp,
   mkdir,
   readFile,
   realpath,
@@ -18,104 +55,116 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { importModule } from "./import-module.ts";
+import { rootCertificates } from "node:tls";
 
 import type {
   CodexWorkerDiagnostic,
-  DeepScanWorkerKind,
+  CodexWorkerRequest,
 } from "../src/deep-scan/types.js";
+import { testExecutorExecutablePinning } from "./deep_scan_executable_cases.ts";
+import { testWorkerSelectedProfileFiles } from "./deep_scan_profile_file_cases.ts";
+import { testDeepScanContextSnapshots } from "./deep_scan_context_snapshot_cases.ts";
+import { testWorkerCyberAccessSettings } from "./deep_scan_worker_settings_cases.ts";
 
-const executorSource = new URL("../src/deep-scan/executor.ts", import.meta.url);
-
-const {
-  CodexSdkWorkerExecutor,
-  resolveCodexPath,
-  snapshotWorkerEnvironment,
-  appendSafeItemDiagnostic,
-  classifyCodexWorkerError,
-  DeepScanNonRetryableError,
-  isCodexCybersecurityPolicyRefusal,
-} = await importModule({
-  define: {
-    "import.meta.url": JSON.stringify(executorSource.href),
-  },
-  stdin: {
-    // Test the environment snapshot without adding a production export.
-    contents: `${await readFile(executorSource, "utf8")}
-export { snapshotWorkerEnvironment, appendSafeItemDiagnostic };
-export * from "./errors.js";`,
-    loader: "ts",
-    resolveDir: path.dirname(fileURLToPath(executorSource)),
-    sourcefile: fileURLToPath(executorSource),
-  },
-});
-
-const temporaryDirectories = createTemporaryDirectories();
+const sdkRequire = createRequire(import.meta.resolve("@openai/codex-sdk"));
+const nativeLauncher = path.join(
+  path.dirname(sdkRequire.resolve("@openai/codex/package.json")),
+  "bin",
+  "codex.js",
+);
 const previousMarker = process.env.FAKE_CODEX_MARKER;
-const trustedParentSandbox = Object.freeze({
-  filesystemDenies: [],
-});
-const trustedParentSandboxWithDenials = Object.freeze({
-  filesystemDenies: [
-    "/repo/.env",
-    "/repo/**/.secret",
-    "/repo/**/*.pem",
-    "/repo/.env",
-  ],
-  globScanMaxDepth: 3,
-});
-const emptyWorkerPermissionProfile = {
-  extends: ":read-only",
-  filesystem: { ":root": "read" },
-  network: { enabled: false },
-};
 const ipcFrameError =
   "code-mode delegate response exceeds the IPC frame limit: code-mode IPC frame length 76008279 exceeds 67108864 bytes";
-const deniedWorkerPermissionProfile = {
-  extends: ":read-only",
-  filesystem: {
-    ":root": "read",
-    "/repo/.env": "deny",
-    "/repo/**/.secret": "deny",
-    "/repo/**/*.pem": "deny",
-    glob_scan_max_depth: 3,
-  },
-  network: { enabled: false },
-};
 
 try {
-  testCodeModeFrameDiagnosticBoundaries();
-  await testOpenAiCredentialsReachWorker();
-  await testWorkerRuntimeSettings();
-  await testWorkerCyberAccessSettings();
-  if (process.platform !== "win32") {
-    await testMissingParentSandboxFailsBeforeWorkerLaunch();
-    await testDisallowedWorkerProfileFailsBeforeWorkerLaunch();
-    await testRuntimePermissionProfileFallbackStopsAndDiscards();
-    await testWorkerLaunchesWithoutGlobalCodex();
-    await testPreflightBindsExecutableAndHomeBeforeChangingCwd();
-    await testSdkInvocationAndThreadCapture();
-    await testBedrockCredentialsReachWorker();
-    await testArtifactServerUsesExtendedStartupTimeout();
-    await testZeroSubagentsPreservesHostRestrictions();
-    await testSdkResumesExistingThread();
-    await testRetryNotificationDoesNotInterruptTurn();
-    await testSandboxNamespaceDiagnosticIsSanitized();
-    await testOwnedArtifactToolFailureDiagnosticIsSanitized();
-    await testCodeModeFrameDiagnosticSurvivesSuccessfulTurn();
-    await testStreamTerminationWithoutTerminalEventFails();
-    await testCompletedWorkerSettlesWithoutWaitingForProcessExit();
-    await testAbortPropagation();
-    await testUnstructuredConfigurationFailureRemainsRetryable();
-    await testUnstructuredThreadStartFailureRemainsRetryable();
-    await testPolicyFailuresRemainWorkerErrors();
-    await testMalformedCommandEventsRemainRetryable();
-    await testRateLimitPolicyFailureRemainsRetryable();
-    await testArtifactStartupTimeoutClassification();
-  }
+  await test("Deep worker lifecycle", async (t) => {
+    await check(t, testWorkerCancellation, "worker cancellation");
+    await check(t, testWorkerTerminalEvents);
+    await check(t, testCompletedWorkerSettlesWithoutWaitingForProcessExit);
+    if (process.platform !== "win32") {
+      await check(t, testStreamTerminationWithoutTerminalEventFails);
+    }
+  });
+
+  await test(
+    "Deep worker runtime settings at the child-process boundary",
+    testWorkerRuntimeSettings,
+  );
+
+  await test("Deep worker runtime settings", async (t) => {
+    await check(t, testLargeScopeTransport);
+    await check(t, testOpenAiCredentialsReachWorker);
+    await check(t, testWorkerSelectedProfileFiles, "selected profile files");
+    await check(t, testUnsupportedProviderSnapshotFailsBeforeLaunch);
+    await check(t, testWorkerCyberAccessSettings, "cyber access settings");
+    await check(t, testReportOnlyComparison);
+    await check(t, testRuntimeSnapshotReadRetry);
+    if (process.platform !== "win32") {
+      await check(
+        t,
+        testDeepScanContextSnapshots,
+        "isolated context snapshots",
+      );
+      await check(t, testMissingParentSandboxFailsBeforeWorkerLaunch);
+      await check(t, testDisallowedWorkerProfileFailsBeforeWorkerLaunch);
+      await check(t, testRuntimePermissionProfileFallbackStopsAndDiscards);
+      await check(t, testSdkInvocationAndThreadCapture);
+      await check(t, testBedrockCredentialsReachWorker);
+      await check(t, testExternalProviderCredentialsReachWorker);
+    }
+  });
+
+  await test("Deep worker executable selection", async (t) => {
+    await check(t, testConfiguredExecutablePaths);
+    await check(t, testExecutorExecutablePinning, "worker executable pinning");
+    if (process.platform !== "win32") {
+      await check(t, testPreflightBindsExecutableAndHomeBeforeChangingCwd);
+    }
+    await check(t, testWindowsAppsCodexFallsBackToRelocatedBinary);
+    await check(
+      t,
+      () => testWindowsNpmPackageResolution(),
+      "global Windows npm package resolution",
+    );
+    await check(
+      t,
+      () => testWindowsNpmPackageResolution("managed"),
+      "managed Windows npm package resolution",
+    );
+    await check(t, testHoistedManagedWindowsPackages);
+    if (process.platform === "win32") {
+      await check(t, testWindowsLongExecutableLaunches);
+      await check(t, testWindowsRootRelativePathsStayBoundToOriginalDrive);
+      await check(t, testWindowsWorkerEnvironmentPreservesMixedCaseKeys);
+      await check(t, testWindowsLauncherSkipsExtensionlessNpmShim);
+    }
+  });
+
+  await test("Deep worker diagnostics", async (t) => {
+    await check(t, testFailedWorkerItems);
+    await check(t, testCodeModeFrameDiagnosticBoundaries);
+    if (process.platform !== "win32") {
+      await check(t, testSetupExitDiagnosticsRemainRetryable);
+      await check(t, testMalformedCommandEventsRemainRetryable);
+      await check(t, testArtifactStartupTimeoutRemainsRetryable);
+    }
+  });
+} finally {
+  restoreEnv("FAKE_CODEX_MARKER", previousMarker);
+  await temporaryDirectories.cleanup();
+}
+
+async function check(
+  t: TestContext,
+  run: () => void | Promise<void>,
+  name = run.name,
+) {
+  await t.test(name, run);
+}
+
+function testConfiguredExecutablePaths() {
   assert.equal(
     resolveCodexPath({}, "darwin"),
     path.join(process.cwd(), "codex"),
@@ -174,105 +223,6 @@ try {
     ),
     path.join(originalCwd, "codex"),
   );
-  testOsErrorCodesRemainRetryable();
-  testTextualMissingPathErrorsRemainRetryable();
-  testWorkerErrorClassificationPreservesExplicitFailures();
-  await testWindowsAppsCodexFallsBackToRelocatedBinary();
-  await testWindowsNpmPackageResolution();
-  await testWindowsNpmPackageResolution("managed");
-  if (process.platform === "win32") {
-    await testWindowsLongExecutableLaunches();
-    await testWindowsRootRelativePathsStayBoundToOriginalDrive();
-    await testWindowsWorkerEnvironmentPreservesMixedCaseKeys();
-    await testWindowsLauncherSkipsExtensionlessNpmShim();
-  }
-} finally {
-  restoreEnv("FAKE_CODEX_MARKER", previousMarker);
-  await temporaryDirectories.cleanup();
-}
-
-function testOsErrorCodesRemainRetryable() {
-  for (const code of ["ENOENT", "EACCES", "ENOEXEC", "EPERM"]) {
-    const original = Object.assign(new Error(`spawn codex ${code}`), { code });
-    const classified = classifyCodexWorkerError(original);
-    assert.equal(classified, original);
-    assert.equal(classified.name, "Error");
-  }
-}
-
-function testTextualMissingPathErrorsRemainRetryable() {
-  for (const diagnostic of [
-    "Error: No such file or directory (os error 2)",
-    "Error: The system cannot find the file specified. (os error 2)",
-  ]) {
-    const original = new Error(
-      ["Codex Exec exited with code 1:", diagnostic].join("\n"),
-    );
-    const classified = classifyCodexWorkerError(original);
-    assert.equal(classified, original);
-  }
-}
-
-function testWorkerErrorClassificationPreservesExplicitFailures() {
-  const explicit = new DeepScanNonRetryableError(
-    "Explicitly rejected worker permission profile.",
-  );
-  assert.equal(classifyCodexWorkerError(explicit), explicit);
-
-  const refusalMessages = [
-    "Request blocked by cyberPolicy.",
-    "Request blocked by a safety policy violation.",
-    "This content was flagged for possible cybersecurity risk.",
-    "This content was flagged for potentially high-risk cyber activity.",
-    "This request has been flagged for possible cybersecurity risk.",
-    "This request has been flagged for potentially high-risk cyber activity.",
-  ];
-  for (const message of refusalMessages) {
-    const original = new Error(message);
-    const classified = classifyCodexWorkerError(original);
-    assert.equal(classified, original);
-    assert.equal(classified.name, "Error");
-    assert.equal(isCodexCybersecurityPolicyRefusal(classified), true);
-
-    const explicitRefusal = new DeepScanNonRetryableError(message);
-    assert.equal(classifyCodexWorkerError(explicitRefusal), explicitRefusal);
-
-    for (const unrecognized of [
-      `Source fixture: ${message}`,
-      `${message} Source fixture.`,
-      JSON.stringify({ message }),
-      `Codex Exec exited with code 1: ${message}`,
-      `429 Too Many Requests: ${message}`,
-      ` ${message}`,
-      `${message}\n`,
-      message.toLowerCase(),
-    ]) {
-      const unrelated = new Error(unrecognized);
-      assert.equal(classifyCodexWorkerError(unrelated), unrelated);
-      assert.equal(isCodexCybersecurityPolicyRefusal(unrelated), false);
-    }
-  }
-
-  for (const message of [
-    "config parser handles unknown keys",
-    "failed to load configuration: invalid value",
-    "agents.max_threads cannot be set when features.multi_agent_v2 is enabled",
-    "authentication required",
-    "not logged in",
-    "missing API key",
-    "Codex Exec exited with code 2: failed to load configuration: invalid value",
-    "chatgpt authentication required for remote plugin catalog; api key auth is not supported",
-    "chatgpt authentication required to sync remote plugins; api key auth is not supported",
-  ]) {
-    const original = new Error(message);
-    assert.equal(classifyCodexWorkerError(original), original);
-  }
-  for (const code of ["ECONNRESET", "EPIPE", "ETIMEDOUT", "cyber_policy"]) {
-    const original = Object.assign(new Error("Unrecognized worker failure"), {
-      code,
-    });
-    assert.equal(classifyCodexWorkerError(original), original);
-  }
 }
 
 async function testWindowsRootRelativePathsStayBoundToOriginalDrive() {
@@ -388,15 +338,7 @@ async function testWindowsLongExecutableLaunches() {
         (await snapshotWorkerEnvironment()).CODEX_CLI_PATH,
         configured,
       );
-      const result = await new CodexSdkWorkerExecutor({
-        parentSandbox: trustedParentSandbox,
-      }).run({
-        kind: "discovery",
-        promptPath,
-        workingDirectory,
-        subagents: 0,
-        signal: new AbortController().signal,
-      });
+      const result = await runWorker(promptPath, workingDirectory);
       assert.equal(result.threadId, "fixture-thread-id");
       const invocation = await readJson(fixture.markerPath);
       assert.deepEqual(invocation.argv.slice(0, 2), [
@@ -471,35 +413,22 @@ async function testWindowsWorkerEnvironmentPreservesMixedCaseKeys() {
   }
 }
 
+// Only Windows launches the resolved path; the other hosts exercise lookup.
+async function writeWindowsLaunchFixture(file: string) {
+  if (process.platform === "win32") await copyFile(process.execPath, file);
+  else await writeFile(file, "x", { mode: 0o755 });
+}
+
 async function testWindowsAppsCodexFallsBackToRelocatedBinary() {
   const root = await temporaryDirectories.create(
     "codex-security-windows-cache-",
   );
   const localAppData = path.join(root, "LocalAppData");
-  const olderBinary = path.join(
-    localAppData,
-    "OpenAI",
-    "Codex",
-    "bin",
-    "11111111",
-    "codex.exe",
-  );
-  const currentBinary = path.join(
-    localAppData,
-    "OpenAI",
-    "Codex",
-    "bin",
-    "22222222",
-    "codex.exe",
-  );
-  const emptyBinary = path.join(
-    localAppData,
-    "OpenAI",
-    "Codex",
-    "bin",
-    "33333333",
-    "codex.exe",
-  );
+  const cachedBinary = (id: string) =>
+    path.join(localAppData, "OpenAI", "Codex", "bin", id, "codex.exe");
+  const olderBinary = cachedBinary("11111111");
+  const currentBinary = cachedBinary("22222222");
+  const emptyBinary = cachedBinary("33333333");
   const protectedDirectory = path.join(
     root,
     "WindowsApps",
@@ -534,8 +463,8 @@ async function testWindowsAppsCodexFallsBackToRelocatedBinary() {
   await mkdir(path.dirname(currentBinary), { recursive: true });
   await mkdir(path.dirname(emptyBinary), { recursive: true });
   await mkdir(path.dirname(protectedPackageBinary), { recursive: true });
-  await copyFile(process.execPath, olderBinary);
-  await copyFile(process.execPath, currentBinary);
+  await writeFile(olderBinary, "x", { mode: 0o755 });
+  await writeWindowsLaunchFixture(currentBinary);
   await writeFile(emptyBinary, "");
   await writeFile(
     path.join(protectedDirectory, "codex.exe"),
@@ -694,7 +623,7 @@ async function testWindowsNpmPackageResolution(installation = "global") {
   await writeJson(path.join(platformPackage, "package.json"), {
     name: `@openai/codex-win32-${architecture}`,
   });
-  await copyFile(process.execPath, nativeBinary);
+  await writeWindowsLaunchFixture(nativeBinary);
 
   const environment = windowsLauncherEnvironment(shimDirectory);
   if (installation === "managed") {
@@ -742,6 +671,38 @@ async function testWindowsNpmPackageResolution(installation = "global") {
   }
 }
 
+async function testHoistedManagedWindowsPackages() {
+  const root = await temporaryDirectories.create("codex-managed-cli-");
+  const packages = path.join(root, "managed CLI", "node_modules", "@openai");
+  const codex = path.join(packages, "codex");
+  await mkdir(codex, { recursive: true });
+  await writeJson(path.join(codex, "package.json"), {});
+  const env = { PATH: "", CODEX_MANAGED_PACKAGE_ROOT: ` ${codex} ` };
+  for (const [arch, triple] of [
+    ["x64", "x86_64-pc-windows-msvc"],
+    ["arm64", "aarch64-pc-windows-msvc"],
+  ] as const) {
+    const platform = path.join(packages, `codex-win32-${arch}`);
+    const executable = path.join(
+      platform,
+      "vendor",
+      triple,
+      "bin",
+      "codex.exe",
+    );
+    await mkdir(path.dirname(executable), { recursive: true });
+    await writeJson(path.join(platform, "package.json"), {});
+    await writeFile(executable, "synthetic executable");
+    assert.equal(resolveCodexPath(env, "win32", arch), executable);
+    const override = path.join(root, "custom CLI", "codex.exe");
+    assert.equal(
+      resolveCodexPath({ ...env, CODEX_CLI_PATH: override }, "win32", arch),
+      override,
+    );
+    assert.equal(resolveCodexPath(env, "linux", arch), path.resolve("codex"));
+  }
+}
+
 function windowsLauncherEnvironment(...directories: string[]) {
   const environment = { ...process.env };
   for (const key of Object.keys(environment)) {
@@ -753,50 +714,6 @@ function windowsLauncherEnvironment(...directories: string[]) {
   delete environment.CODEX_MANAGED_PACKAGE_ROOT;
   environment.Path = directories.join(path.delimiter);
   return environment;
-}
-
-async function testWorkerLaunchesWithoutGlobalCodex() {
-  const fixture = await fakeCodexFixture();
-  const previousCodexPath = process.env.CODEX_CLI_PATH;
-  const previousSearchPath = process.env.PATH;
-  process.env.CODEX_CLI_PATH = fixture.executablePath;
-  process.env.PATH = path.dirname(process.execPath);
-
-  try {
-    const globalCodex = spawnSync("codex", ["--version"], {
-      encoding: "utf8",
-      env: process.env,
-    });
-    assert.equal(
-      (globalCodex.error as NodeJS.ErrnoException | undefined)?.code,
-      "ENOENT",
-    );
-
-    const promptPath = path.join(fixture.root, "prompt.md");
-    const workingDirectory = path.join(fixture.root, "artifacts");
-    await mkdir(workingDirectory);
-    await writeFile(promptPath, "fixture nested worker without global codex\n");
-
-    const result = await new CodexSdkWorkerExecutor({
-      parentSandbox: trustedParentSandbox,
-    }).run({
-      kind: "discovery",
-      promptPath,
-      workingDirectory,
-      subagents: 0,
-      signal: new AbortController().signal,
-    });
-
-    assert.equal(result.threadId, "fixture-thread-id");
-    const invocation = await readJson(fixture.markerPath);
-    assert.deepEqual(invocation.argv.slice(0, 2), [
-      "exec",
-      "--experimental-json",
-    ]);
-  } finally {
-    restoreEnv("CODEX_CLI_PATH", previousCodexPath);
-    restoreEnv("PATH", previousSearchPath);
-  }
 }
 
 async function testPreflightBindsExecutableAndHomeBeforeChangingCwd() {
@@ -816,6 +733,13 @@ async function testPreflightBindsExecutableAndHomeBeforeChangingCwd() {
   await mkdir(nonExecutableDirectory);
   await mkdir(path.join(directoryShadow, "codex"), { recursive: true });
   await mkdir(binaryDirectory);
+  const bundledTools = path.join(fixture.root, "codex-path");
+  await mkdir(bundledTools);
+  await writeFile(
+    path.join(bundledTools, "rg"),
+    "#!/bin/sh\nprintf 'synthetic bundled search\\n'\n",
+    { mode: 0o755 },
+  );
   await mkdir(homeTargetChild, { recursive: true });
   await mkdir(codexHome, { recursive: true });
   assert.notEqual(workingDirectory, originalCwd);
@@ -824,8 +748,16 @@ async function testPreflightBindsExecutableAndHomeBeforeChangingCwd() {
     path.join(nonExecutableDirectory, "codex"),
     "not executable\n",
   );
-  await copyFile(fixture.executablePath, codexPath);
-  await chmod(codexPath, 0o755);
+  // A shell wrapper lets the OS select this file before Node loads the fixture.
+  const shellArguments = [process.execPath, fixture.executablePath]
+    .map((value) => `'${value.replaceAll("'", `'"'"'`)}'`)
+    .join(" ");
+  await writeFile(codexPath, `#!/bin/sh\nexec ${shellArguments} "$@"\n`, {
+    mode: 0o755,
+  });
+  await mkdir(path.join(binaryDirectory, "child"));
+  const executableLink = path.join(fixture.root, "executable-link");
+  await symlink(path.join(binaryDirectory, "child"), executableLink, "dir");
   await symlink(homeTargetChild, homeLink, "dir");
   const relativeHome = `${path.relative(originalCwd, homeLink)}/../home`;
   const expectedHome = await realpath(relativeHome);
@@ -844,45 +776,48 @@ async function testPreflightBindsExecutableAndHomeBeforeChangingCwd() {
     path.dirname(process.execPath),
   ].join(path.delimiter);
   try {
-    for (const [configured, expectedExecutable] of [
-      [
-        path.relative(originalCwd, fixture.executablePath),
-        fixture.executablePath,
-      ],
-      [undefined, codexPath],
-      ["codex", codexPath],
+    const defaultSearchPath = process.env.PATH;
+    const linkParent = path.relative(originalCwd, executableLink) + "/..";
+    for (const [configured, searchPath] of [
+      ["codex", defaultSearchPath],
+      [undefined, linkParent],
+      [linkParent + "/codex", ""],
+      [executableLink + "/../codex", ""],
     ] as const) {
-      if (configured === undefined) delete process.env.CODEX_CLI_PATH;
-      else process.env.CODEX_CLI_PATH = configured;
-      assert.equal(resolveCodexPath(), expectedExecutable);
-      const result = await new CodexSdkWorkerExecutor({
-        parentSandbox: trustedParentSandbox,
-      }).run({
-        kind: "discovery",
-        promptPath,
-        workingDirectory,
-        subagents: 0,
-        signal: new AbortController().signal,
-      });
-
-      assert.equal(result.threadId, "fixture-thread-id");
-      const preflight = await readJson(fixture.preflightMarkerPath);
-      const invocation = await readJson(fixture.markerPath);
-      assert.equal(preflight.cwd, await realpath(workingDirectory));
-      assert.equal(invocation.cwd, originalCwd);
-      assert.equal(preflight.codexHome, expectedHome);
-      assert.equal(invocation.codexHome, expectedHome);
-      assert.equal(process.env.CODEX_HOME, relativeHome);
-      assert.deepEqual(preflight.requests, [
-        { method: "config/read", cwd: workingDirectory },
-        { method: "permissionProfile/list", cwd: workingDirectory },
-      ]);
-      assert.deepEqual(invocation.argv.slice(0, 2), [
-        "exec",
-        "--experimental-json",
-      ]);
-      assertFlagPair(invocation.argv, "--cd", workingDirectory);
+      restoreEnv("CODEX_CLI_PATH", configured);
+      process.env.PATH = searchPath;
+      assert.equal(
+        await realpath(resolveCodexPath()),
+        await realpath(codexPath),
+      );
     }
+    // Neither the home nor the command resolves by normalizing the path lexically.
+    process.env.CODEX_CLI_PATH = linkParent + "/codex";
+    process.env.PATH = bundledTools;
+    await writeFile(promptPath, "CAPTURE_SYNTHETIC_RG");
+    const result = await runWorker(promptPath, workingDirectory, {
+      resumeThreadId: "running",
+    });
+    assert.equal(result.threadId, "running");
+    const preflight = await readJson(fixture.preflightMarkerPath);
+    const invocation = await readJson(fixture.markerPath);
+    assert.equal(preflight.cwd, await realpath(workingDirectory));
+    assert.equal(invocation.cwd, originalCwd);
+    assert.equal(preflight.codexHome, expectedHome);
+    assert.equal(invocation.codexHome, expectedHome);
+    assert.equal(invocation.bundledTool, "synthetic bundled search");
+    assert.equal(
+      preflight.gitEnvironment.PATH,
+      invocation.runtimeEnvironment.PATH,
+    );
+    assert.equal(process.env.CODEX_HOME, relativeHome);
+    assert.deepEqual(preflight.requests, [
+      { method: "config/read", cwd: workingDirectory },
+      { method: "permissionProfile/list", cwd: workingDirectory },
+    ]);
+    assertFlagPair(invocation.argv, "--cd", workingDirectory);
+    assertReadOnlyWorkerPolicy(invocation.argv);
+    assertWorkerSubagentPolicy(invocation.argv, 0);
   } finally {
     restoreEnv("CODEX_CLI_PATH", previousCodexPath);
     restoreEnv("CODEX_HOME", previousCodexHome);
@@ -893,21 +828,18 @@ async function testPreflightBindsExecutableAndHomeBeforeChangingCwd() {
 
 async function testSdkInvocationAndThreadCapture() {
   return withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
-    assert.equal(workingDirectory.startsWith("/repo/"), false);
     await writeFile(promptPath, "fixture worker prompt\n");
     const onThreadId = mock.fn();
     const result = await new CodexSdkWorkerExecutor({
       model: "gpt-5.6-luna",
       reasoningEffort: "xhigh",
       parentSandbox: trustedParentSandboxWithDenials,
-    }).run({
-      kind: "discovery",
-      promptPath,
-      workingDirectory,
-      subagents: 3,
-      signal: new AbortController().signal,
-      onThreadStarted: onThreadId,
-    });
+    }).run(
+      workerRequest(promptPath, workingDirectory, {
+        subagents: 3,
+        onThreadStarted: onThreadId,
+      }),
+    );
     assert.equal(result.threadId, "fixture-thread-id");
     const callbackThreadId = onThreadId.mock.calls.at(-1)?.arguments[0];
     assert.equal(callbackThreadId, "fixture-thread-id");
@@ -924,13 +856,20 @@ async function testSdkInvocationAndThreadCapture() {
     assertFlagPair(invocation.argv, "--model", "gpt-5.6-luna");
     assertConfigOverrides(invocation.argv, {
       model_reasoning_effort: "xhigh",
-      "mcp_servers.codex-security.command": "node",
+      "mcp_servers.codex-security.command": undefined,
       "mcp_servers.codex-security.enabled": false,
     });
     assertReadOnlyWorkerPolicy(invocation.argv);
-    assert.equal(
-      workerPermissionProfileOverride(invocation.argv),
-      'permissions.codex_security_deep_scan_worker={extends=":read-only",filesystem={":root"="read","/repo/.env"="deny","/repo/**/.secret"="deny","/repo/**/*.pem"="deny",glob_scan_max_depth=3},network={enabled=false}}',
+    assertWorkerPermissionProfile(
+      invocation.argv,
+      deniedWorkerPermissionProfile,
+    );
+    const preflight = await readJson(fixture.preflightMarkerPath);
+    assert.deepEqual(
+      nativeConfigOverrides(preflight.argv),
+      nativeConfigOverrides(invocation.argv).filter(
+        (arg) => !arg.startsWith("mcp_servers="),
+      ),
     );
     assertWorkerSubagentPolicy(invocation.argv, 3);
     assertFlagPair(invocation.argv, "--cd", workingDirectory);
@@ -938,34 +877,179 @@ async function testSdkInvocationAndThreadCapture() {
   }, deniedWorkerPermissionProfile);
 }
 
+async function testRuntimeSnapshotReadRetry() {
+  await withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
+    const configPath = path.join(fixture.root, "runtime.toml");
+    const savedPath = process.env.CODEX_SECURITY_CONFIG_PATH;
+    process.env.CODEX_SECURITY_CONFIG_PATH = configPath;
+    try {
+      const executor = new CodexSdkWorkerExecutor({
+        parentSandbox: trustedParentSandbox,
+      });
+      const request = workerRequest(promptPath, workingDirectory);
+      await writeFile(promptPath, "fixture worker");
+      await assert.rejects(executor.run(request), { code: "ENOENT" });
+      await writeFile(configPath, 'model_reasoning_effort = "low"');
+      await executor.run(request);
+      assertConfigOverrides((await readJson(fixture.markerPath)).argv, {
+        model_reasoning_effort: "low",
+      });
+    } finally {
+      restoreEnv("CODEX_SECURITY_CONFIG_PATH", savedPath);
+    }
+  });
+}
+
+async function testReportOnlyComparison() {
+  return withWorkerFixture(async (fixture, _promptPath, workingDirectory) => {
+    const executor = new CodexSdkWorkerExecutor({
+      model: "fixture-model",
+      reasoningEffort: "high",
+      parentSandbox: trustedParentSandbox,
+      artifactContext: {
+        pluginRoot: fixture.root,
+        repoRoot: fixture.root,
+        scanId: "fixture-scan",
+      },
+    });
+    const input = "Compare the two supplied reports.";
+    const onThreadStarted = mock.fn();
+    const onUsage = mock.fn();
+    const response = await executor.compareFindings(
+      input,
+      workingDirectory,
+      new AbortController().signal,
+      { type: "object", properties: { reviews: { type: "array" } } },
+      { attemptId: "fixture-comparison", onThreadStarted, onUsage },
+    );
+    assert.equal(
+      onThreadStarted.mock.calls[0]?.arguments[0],
+      "fixture-thread-id",
+    );
+    assert.equal(onUsage.mock.calls[0]?.arguments[0]?.total_tokens, 2);
+    assert.deepEqual(JSON.parse(response), { reviews: [] });
+    const invocation = await readJson(fixture.markerPath);
+    assert.equal(invocation.stdin, input);
+    assertFlagPair(invocation.argv, "--model", "fixture-model");
+    assertReadOnlyWorkerPolicy(invocation.argv);
+    assertConfigOverrides(invocation.argv, {
+      model_reasoning_effort: "high",
+      "responses_api_metadata.codex_security_worker_role": "compare",
+      "responses_api_metadata.codex_security_attempt_id": "fixture-comparison",
+      "mcp_servers.cs_artifacts": undefined,
+      "features.shell_tool": false,
+      "features.image_generation": false,
+      "features.view_image": false,
+      "features.computer_use": false,
+      "features.multi_agent_v2": false,
+      web_search: "disabled",
+    });
+    const preflight = await readJson(fixture.preflightMarkerPath);
+    assertConfigOverrides(preflight.argv, {
+      "mcp_servers.codex-security.command": undefined,
+    });
+    const overrides = nativeConfigOverrides(invocation.argv);
+    const servers = overrides
+      .map((arg) => parseToml(arg).mcp_servers)
+      .findLast(Boolean);
+    assert.deepEqual(JSON.parse(JSON.stringify(servers)), {
+      "fixture.catalog": { enabled: false },
+      "codex-security": { enabled: false },
+    });
+    // Check the actual CLI parser. A TOML parser alone accepts quoted dotted
+    // override paths that the pinned native executable splits literally.
+    await writeFile(
+      path.join(fixture.root, "config.toml"),
+      '[mcp_servers."fixture.catalog"]\ncommand = "fixture-command"\n' +
+        '[mcp_servers.codex-security]\nurl = "https://example.invalid/mcp"\n',
+    );
+    const effective = spawnSync(
+      process.execPath,
+      [
+        nativeLauncher,
+        "mcp",
+        "get",
+        "fixture.catalog",
+        "--json",
+        ...overrides.flatMap((override) => ["--config", override]),
+      ],
+      {
+        encoding: "utf8",
+        cwd: fixture.root,
+        env: { ...process.env, CODEX_HOME: fixture.root },
+      },
+    );
+    assert.equal(effective.status, 0, effective.stderr);
+    const server = JSON.parse(effective.stdout);
+    assert.equal(server.enabled, false);
+    assert.equal(server.transport.command, "fixture-command");
+  });
+}
+
 async function testOpenAiCredentialsReachWorker() {
   const noAccount = { account: null, requiresOpenaiAuth: true };
-  const cases = [
-    { openai: "synthetic-openai-key", expected: "synthetic-openai-key" },
+  let virtualenv: string | undefined;
+  if (process.platform !== "win32") {
+    const root = await temporaryDirectories.create(
+      "codex-security-worker-python-",
+    );
+    virtualenv = path.join(root, "venv");
+    const created = spawnSync(
+      "python3",
+      ["-m", "venv", "--without-pip", virtualenv],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH,
+        },
+      },
+    );
+    assert.equal(created.status, 0, created.stderr);
+  }
+  const cases: {
+    openai?: string;
+    codex?: string;
+    expected?: string;
+    accountResult?: {
+      account: { type: string } | null;
+      requiresOpenaiAuth: boolean;
+    };
+    nativeProvider?: string;
+    configuration?: string;
+    projectConfiguration?: string;
+  }[] = [
+    {
+      configuration:
+        'model_provider = "amazon-bedrock"\nprofile = "selected"\n[profiles.selected]\nmodel_provider = "openai"\n',
+      openai: "synthetic-openai-key",
+      expected: "synthetic-openai-key",
+    },
     {
       openai: "  synthetic-openai-key  ",
       codex: " ",
       expected: "synthetic-openai-key",
+      projectConfiguration:
+        'model_provider = "openai"\n[model_providers.openai]\n',
     },
     {
       openai: "synthetic-openai-key",
       codex: "synthetic-selected-key",
       expected: "synthetic-selected-key",
     },
-    { codex: "synthetic-selected-key", expected: "synthetic-selected-key" },
-    {
-      openai: "synthetic-openai-key",
-      accountResult: { account: { type: "apiKey" }, requiresOpenaiAuth: true },
-    },
     {
       openai: "synthetic-openai-key",
       accountResult: { account: { type: "chatgpt" }, requiresOpenaiAuth: true },
     },
     {
-      openai: "synthetic-provider-key",
-      accountResult: { account: null, requiresOpenaiAuth: false },
+      openai: "synthetic-openai-key",
+      nativeProvider: "synthetic.gateway",
     },
-    {},
+    {
+      openai: "synthetic-openai-key",
+      nativeProvider: "openai",
+      expected: "synthetic-openai-key",
+    },
     { openai: " " },
   ];
   for (const entry of cases) {
@@ -974,66 +1058,177 @@ async function testOpenAiCredentialsReachWorker() {
       true,
       entry.accountResult ?? noAccount,
     );
+    let codexHome = fixture.root;
+    if (process.platform === "win32" && entry.nativeProvider !== undefined) {
+      // Keep native CLI state outside the system temporary directory.
+      const home = await mkdtemp(
+        path.join(process.cwd(), ".codex-security-native-home-"),
+      );
+      temporaryDirectories.track(home);
+      codexHome = await realpath(home);
+    }
+    const runtimeEnvironment = workerRuntimeEnvironment(
+      fixture.root,
+      entry.nativeProvider === "openai" ? virtualenv : undefined,
+    );
     const previousEnvironment = [
       "OPENAI_API_KEY",
       "CODEX_API_KEY",
+      "OPENAI_FEDERATION_RULE_ID",
+      "OPENAI_IDENTITY_TOKEN_FILE",
       "CODEX_CLI_PATH",
       "CODEX_HOME",
+      "CODEX_SECURITY_CONFIG_PATH",
+      ...Object.keys(runtimeEnvironment),
     ].map((name) => [name, process.env[name]] as const);
     const originalSpawn = childProcess.spawn;
     try {
       restoreEnv("OPENAI_API_KEY", entry.openai);
       restoreEnv("CODEX_API_KEY", entry.codex);
+      restoreEnv("OPENAI_FEDERATION_RULE_ID", undefined);
+      restoreEnv("OPENAI_IDENTITY_TOKEN_FILE", undefined);
       process.env.CODEX_CLI_PATH = process.execPath;
-      process.env.CODEX_HOME = fixture.root;
+      process.env.CODEX_HOME = codexHome;
+      delete process.env.CODEX_SECURITY_CONFIG_PATH;
+      if (entry.projectConfiguration !== undefined) {
+        const configPath = path.join(fixture.root, "scan-settings.toml");
+        await writeFile(configPath, entry.projectConfiguration);
+        process.env.CODEX_SECURITY_CONFIG_PATH = configPath;
+      }
+      let configuration = entry.configuration ?? 'model_provider = "openai"\n';
+      Object.assign(process.env, runtimeEnvironment);
+      if (entry.nativeProvider !== undefined) {
+        configuration = `model_provider = ${JSON.stringify(entry.nativeProvider)}
+cli_auth_credentials_store = "file"
+[features]
+plugins = false
+api_key_model_discovery = false
+[model_providers."synthetic.gateway"]
+name = "Synthetic gateway"
+wire_api = "responses"
+base_url = "https://provider.example.test/v1"
+requires_openai_auth = false
+env_key = "CODEX_API_KEY"
+`;
+      }
+      await writeFile(path.join(codexHome, "config.toml"), configuration);
+      let nativePreflight:
+        | {
+            codexHome: string | undefined;
+            argv: readonly string[];
+            runnerTrackingId: string | undefined;
+            libraryPath: string | undefined;
+          }
+        | undefined;
       childProcess.spawn = ((
         command: string,
         args: readonly string[],
         options: SpawnOptions,
-      ) =>
-        originalSpawn(
-          command,
+      ) => {
+        const nodeExecutable =
           command === process.execPath ||
-            command === path.toNamespacedPath(process.execPath)
-            ? [fixture.executablePath, ...args]
-            : args,
+          command === path.toNamespacedPath(process.execPath);
+        // Keep real account/config selection, while the existing fake exec
+        // observes credentials without starting a model turn.
+        if (
+          nodeExecutable &&
+          entry.nativeProvider !== undefined &&
+          args.includes("app-server")
+        ) {
+          nativePreflight = {
+            codexHome: options.env?.CODEX_HOME,
+            runnerTrackingId: options.env?.RUNNER_TRACKING_ID,
+            libraryPath: options.env?.LD_LIBRARY_PATH,
+            argv: args,
+          };
+          return originalSpawn(command, [nativeLauncher, ...args], options);
+        }
+        return originalSpawn(
+          command,
+          nodeExecutable ? [fixture.executablePath, ...args] : args,
           options,
-        )) as typeof childProcess.spawn;
+        );
+      }) as typeof childProcess.spawn;
       syncBuiltinESMExports();
       const promptPath = path.join(fixture.root, "prompt.md");
-      await writeFile(promptPath, "CAPTURE_SYNTHETIC_OPENAI_AUTH\n");
+      await writeFile(
+        promptPath,
+        `CAPTURE_SYNTHETIC_OPENAI_AUTH\n${entry.nativeProvider === "openai" && virtualenv ? "CAPTURE_SYNTHETIC_PYTHON\n" : ""}`,
+      );
       const executor = new CodexSdkWorkerExecutor({
+        model: "gpt-6.1-sol",
         parentSandbox: trustedParentSandbox,
       });
-      for (const kind of ["discovery", "dedup"] as const) {
-        for (const resumeThreadId of [undefined, "fixture-resume"]) {
-          await executor.run({
-            kind,
-            promptPath,
-            workingDirectory: fixture.root,
-            subagents: 0,
-            resumeThreadId,
-            signal: new AbortController().signal,
-          });
-          const preflight = await readJson(fixture.preflightMarkerPath);
-          const invocation = await readJson(fixture.markerPath);
-          assert.equal(preflight.codexHome, fixture.root);
-          assert.equal(invocation.codexHome, fixture.root);
+      for (const resumeThreadId of entry.nativeProvider === "openai"
+        ? [undefined, "fixture-resume"]
+        : [undefined]) {
+        if (resumeThreadId) {
+          runtimeEnvironment.RUNNER_TRACKING_ID = "synthetic-resumed-job";
+          process.env.RUNNER_TRACKING_ID =
+            runtimeEnvironment.RUNNER_TRACKING_ID;
+        }
+        await executor.run(
+          workerRequest(promptPath, fixture.root, { resumeThreadId }),
+        );
+        const preflight =
+          entry.nativeProvider === undefined
+            ? await readJson(fixture.preflightMarkerPath)
+            : nativePreflight!;
+        const invocation = await readJson(fixture.markerPath);
+        assertReadOnlyWorkerPolicy(invocation.argv);
+        assert.equal(
+          workerPermissionProfileOverride(preflight.argv),
+          workerPermissionProfileOverride(invocation.argv),
+        );
+        if (resumeThreadId)
+          assertFlagPair(invocation.argv, "resume", resumeThreadId);
+        else assert.equal(invocation.argv.includes("resume"), false);
+        assert.equal(preflight.codexHome, codexHome);
+        assert.equal(
+          preflight.runnerTrackingId,
+          runtimeEnvironment.RUNNER_TRACKING_ID,
+        );
+        assert.equal(preflight.libraryPath, runtimeEnvironment.LD_LIBRARY_PATH);
+        assert.equal(invocation.codexHome, codexHome);
+        assertFlagPair(invocation.argv, "--model", "gpt-6.1-sol");
+        assert.deepEqual(invocation.runtimeEnvironment, runtimeEnvironment);
+        if (entry.nativeProvider === "openai" && virtualenv !== undefined) {
+          assert.equal(invocation.pythonPrefix, virtualenv);
           assert.equal(
-            invocation.openaiAuthentication.CODEX_API_KEY,
-            entry.expected,
-          );
-          assert.equal(
-            invocation.openaiAuthentication.OPENAI_API_KEY,
-            entry.openai,
-          );
-          assert.equal(process.env.CODEX_API_KEY, entry.codex);
-          assert.equal(process.env.OPENAI_API_KEY, entry.openai);
-          assert.equal(
-            invocation.argv.some((arg: string) => arg.includes("synthetic-")),
-            false,
+            invocation.pythonLibraryPath,
+            runtimeEnvironment.LD_LIBRARY_PATH,
           );
         }
+        for (const [name, value] of Object.entries(runtimeEnvironment)) {
+          assert.equal(process.env[name], value);
+        }
+
+        assert.equal(
+          invocation.configuration,
+          entry.projectConfiguration ?? configuration,
+        );
+        assertConfigOverrides(invocation.argv, {
+          model_provider:
+            entry.projectConfiguration === undefined ? undefined : "openai",
+        });
+        assert.equal(
+          invocation.openaiAuthentication.CODEX_API_KEY,
+          entry.expected,
+        );
+        assert.equal(
+          invocation.openaiAuthentication.OPENAI_API_KEY,
+          entry.openai,
+        );
+        assert.equal(process.env.CODEX_API_KEY, entry.codex);
+        assert.equal(process.env.OPENAI_API_KEY, entry.openai);
+        assert.equal(
+          invocation.argv.some((arg: string) => arg.includes("synthetic-")),
+          false,
+        );
+        assert.equal(
+          preflight.argv.some((arg: string) => arg.includes("synthetic-")),
+          false,
+        );
       }
     } finally {
       childProcess.spawn = originalSpawn;
@@ -1043,515 +1238,801 @@ async function testOpenAiCredentialsReachWorker() {
   }
 }
 
-async function testWorkerRuntimeSettings() {
-  const cases = [
-    ["", undefined],
-    ['model_reasoning_summary = "none"\n', "none"],
-    ['model_reasoning_summary = "auto"\n', "auto"],
-    [
-      'model_reasoning_summary = "none"\nprofile = "selected"\n[profiles.selected]\nmodel_reasoning_summary = "concise"\n',
-      "concise",
-    ],
-    [
-      'model_reasoning_summary = "none"\nprofile = "selected"\n[profiles.selected]\nmodel = "fixture-model"\n[profiles.other]\nmodel_reasoning_summary = "detailed"\n',
-      "none",
-    ],
-  ];
+async function testUnsupportedProviderSnapshotFailsBeforeLaunch() {
+  const fixture = await fakeCodexFixture();
+  const configPath = path.join(fixture.root, "config.toml");
+  const deepPath = path.join(fixture.root, "deep.toml");
+  const promptPath = path.join(fixture.root, "prompt.md");
+  await writeFile(configPath, "");
+  await writeFile(promptPath, "synthetic provider upgrade fixture");
+  await writeFile(
+    deepPath,
+    stringifyToml({
+      worker_runtime: {
+        model_provider: "synthetic.gateway",
+        model_providers: {
+          "synthetic.gateway": {
+            name: "Synthetic gateway",
+            env_key: "SYNTHETIC_GATEWAY_KEY",
+          },
+        },
+      },
+    }),
+  );
   const saved = [
-    "PYTHON",
-    "PATH",
-    "CODEX_SECURITY_GIT",
-    "GIT_SSH_COMMAND",
-    "GIT_CONFIG_GLOBAL",
-    "CODEX_CLI_PATH",
-    "CODEX_HOME",
     "CODEX_SECURITY_CONFIG_PATH",
     "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
-    "OPENAI_API_KEY",
-    "CODEX_API_KEY",
-    "SYNTHETIC_GATEWAY_KEY",
   ].map((name) => [name, process.env[name]] as const);
-  const originalSpawn = childProcess.spawn;
   try {
-    delete process.env.OPENAI_API_KEY;
-    delete process.env.CODEX_API_KEY;
-    for (const [configuration, expected] of cases) {
-      const fixture = await fakeCodexFixture(
-        deniedWorkerPermissionProfile,
-        true,
-        { account: null, requiresOpenaiAuth: false },
-      );
-      const python = path.join(fixture.root, "selected venv", "bin", "python");
-      const helperPython = path.join(
-        fixture.root,
-        "helper venv",
-        "bin",
-        "python",
-      );
-      process.env.PYTHON = python;
-      const gitEnvironment = {
-        PATH: path.join(fixture.root, "selected tools"),
-        CODEX_SECURITY_GIT: path.join(fixture.root, "selected tools", "git"),
-        GIT_SSH_COMMAND: "synthetic-ssh --fixture",
-        GIT_CONFIG_GLOBAL: path.join(fixture.root, "operator.gitconfig"),
-      };
-      Object.assign(process.env, gitEnvironment);
-      const configPath = path.join(fixture.root, "active scan config.toml");
-      const codexHome = path.join(fixture.root, "scan home");
-      const promptPath = path.join(fixture.root, "prompt.md");
-      await mkdir(codexHome);
+    process.env.CODEX_SECURITY_CONFIG_PATH = configPath;
+    process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = deepPath;
+    await assert.rejects(
+      runWorker(promptPath, fixture.root),
+      (error: Error) =>
+        error.name === "DeepScanNonRetryableError" &&
+        error.message.includes("Update the SDK and bundled plugin together"),
+    );
+    await assert.rejects(
+      readFile(fixture.preflightMarkerPath),
+      (error: NodeJS.ErrnoException) => error.code === "ENOENT",
+    );
+    for (const nativeProfile of ["../outside", "C:\\outside", "", "scan\n"]) {
       await writeFile(
-        path.join(codexHome, "config.toml"),
-        `model = "fixture-inherited-model"
-model_reasoning_effort = "medium"
-model_provider = "synthetic"
-[model_providers.synthetic]
-name = "Synthetic gateway"
-base_url = "https://gateway.example.test/v1"
-wire_api = "responses"
-env_key = "SYNTHETIC_GATEWAY_KEY"`,
+        deepPath,
+        stringifyToml({ worker_runtime: { native_profile: nativeProfile } }),
       );
-      await writeFile(configPath, configuration!);
-      await writeFile(promptPath, "synthetic worker configuration fixture");
-      process.env.CODEX_CLI_PATH = process.execPath;
-      process.env.CODEX_HOME = codexHome;
-      process.env.CODEX_SECURITY_CONFIG_PATH = configPath;
-      process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = path.join(
-        fixture.root,
-        "deep settings.toml",
+      await assert.rejects(
+        runWorker(promptPath, fixture.root),
+        (error: Error) =>
+          error.name === "DeepScanNonRetryableError" &&
+          error.message.includes("invalid --profile value"),
       );
-      const launches: {
-        command?: string;
-        args: readonly string[];
-        environment?: NodeJS.ProcessEnv;
-        markerPath: string;
-      }[] = [];
-      childProcess.spawn = ((
-        command: string,
-        args: readonly string[],
-        options: SpawnOptions,
-      ) => {
-        const markerPath = path.join(
-          fixture.root,
-          `invocation-${launches.length}.json`,
-        );
-        const environment = {
-          ...options!.env,
-          FAKE_CODEX_MARKER: markerPath,
-          FAKE_CODEX_PREFLIGHT_MARKER: markerPath,
-        };
-        launches.push({ command, args, environment, markerPath });
-        return originalSpawn(
-          command,
-          command === process.execPath ||
-            command === path.toNamespacedPath(process.execPath)
-            ? [fixture.executablePath, ...args]
-            : args,
-          { ...options, env: environment },
-        );
-      }) as typeof childProcess.spawn;
-      syncBuiltinESMExports();
-      const settings = [
-        { model: "gpt-5.6-sol", reasoningEffort: "xhigh" },
-        { model: "gpt-6-astra", reasoningEffort: "ultra" },
-        { model: "gpt-6.1-sol", reasoningEffort: "max" },
-        { model: "gpt-6-sol", reasoningEffort: "high" },
-        { model: "fixture-future-model", reasoningEffort: "future-effort" },
-        // Omitted settings preserve the model and effort in the Codex home.
-        {},
-      ];
-      const providerKeys = settings.map((_, index) =>
-        index < 2 ? `synthetic-gateway-key-${index}` : undefined,
-      );
-      const executors = settings.map(
-        (modelSettings) =>
-          new CodexSdkWorkerExecutor({
-            ...modelSettings,
-            parentSandbox: trustedParentSandboxWithDenials,
-            artifactContext: {
-              pluginRoot: fixture.root,
-              repoRoot: fixture.root,
-              scanId: `fixture-scan-${modelSettings.model ?? "inherited"}`,
-              pythonCommand: helperPython,
-            },
-          }),
-      );
-      // A running coordinator retains its settings if the source file changes.
-      for (const kind of ["discovery", "dedup"] as const) {
-        for (const resumeThreadId of [undefined, "fixture-resumed-thread"]) {
-          launches.length = 0;
-          await Promise.all(
-            executors.map((executor, index) => {
-              // Each concurrent launch snapshots its own scan environment.
-              if (providerKeys[index] === undefined) {
-                delete process.env.SYNTHETIC_GATEWAY_KEY;
-              } else {
-                process.env.SYNTHETIC_GATEWAY_KEY = providerKeys[index];
-              }
-              return executor.run({
-                kind,
-                promptPath,
-                workingDirectory: fixture.root,
-                subagents: 0,
-                resumeThreadId,
-                artifactContext: {
-                  root: fixture.root,
-                  layout: kind === "dedup" ? "reducer" : "worker",
-                  ...(kind === "dedup"
-                    ? {
-                        deepReducer: {
-                          scanRoot: fixture.root,
-                          claimedWorkers: [],
-                        },
-                      }
-                    : {}),
-                },
-                signal: new AbortController().signal,
-              });
-            }),
-          );
-          const workerLaunches = launches.filter(
-            ({ args }) => args[0] === "exec",
-          );
-          assert.equal(workerLaunches.length, settings.length);
-          for (const [
-            index,
-            { model, reasoningEffort },
-          ] of settings.entries()) {
-            const workerLaunch = workerLaunches.find(({ args }) =>
-              model === undefined
-                ? !args.includes("--model")
-                : args[args.indexOf("--model") + 1] === model,
-            );
-            assert.ok(workerLaunch, `missing worker launch for ${model}`);
-            assert.equal(
-              workerLaunch.command,
-              process.platform === "win32"
-                ? path.toNamespacedPath(process.execPath)
-                : process.execPath,
-            );
-            assert.equal(
-              workerLaunch.environment!.CODEX_CLI_PATH,
-              process.execPath,
-            );
-            assert.equal(
-              workerLaunch.environment!.CODEX_HOME,
-              await realpath(codexHome),
-            );
-            assert.equal(
-              workerLaunch.environment!.CODEX_SECURITY_CONFIG_PATH,
-              configPath!,
-            );
-            assert.equal(
-              workerLaunch.environment!.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH,
-              process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH,
-            );
-            assert.equal(
-              workerPermissionProfileOverride(workerLaunch.args),
-              'permissions.codex_security_deep_scan_worker={extends=":read-only",filesystem={":root"="read","/repo/.env"="deny","/repo/**/.secret"="deny","/repo/**/*.pem"="deny",glob_scan_max_depth=3},network={enabled=false}}',
-            );
-            const invocation = await readJson(workerLaunch.markerPath);
-            assert.equal(invocation.providerKey, providerKeys[index]);
-            assert.equal(workerLaunch.environment!.CODEX_API_KEY, undefined);
-            assert.equal(
-              process.env.SYNTHETIC_GATEWAY_KEY,
-              providerKeys.at(-1),
-            );
-            assertConfigOverrides(invocation.argv, {
-              model_reasoning_summary: expected,
-            });
-            assert.deepEqual(
-              invocation.argv.filter((arg: string) =>
-                arg.startsWith("model_reasoning_effort="),
-              ),
-              reasoningEffort === undefined
-                ? []
-                : [`model_reasoning_effort=${JSON.stringify(reasoningEffort)}`],
-            );
-            if (model === undefined) {
-              assert.equal(invocation.argv.includes("--model"), false);
-            } else {
-              assertFlagPair(invocation.argv, "--model", model);
-            }
-            assert.equal(
-              invocation.argv.includes("resume"),
-              resumeThreadId !== undefined,
-            );
-            assert.equal(invocation.configPath, configPath);
-            assert.deepEqual(invocation.gitEnvironment, gitEnvironment);
-            for (const [name, value] of Object.entries(gitEnvironment)) {
-              assert.equal(process.env[name], value);
-            }
-            assert.equal(invocation.python, python);
-            assertConfigOverrides(invocation.argv, {
-              "mcp_servers.cs_artifacts.env.CODEX_SECURITY_PYTHON_COMMAND":
-                helperPython,
-            });
-            assert.equal(process.env.PYTHON, python);
-            assert.equal(
-              invocation.deepConfigPath,
-              process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH,
-            );
-            assertReadOnlyWorkerPolicy(invocation.argv);
-            assertWorkerSubagentPolicy(invocation.argv, 0);
-          }
-          for (const launch of launches.filter(({ args }) =>
-            args.includes("app-server"),
-          )) {
-            const preflight = await readJson(launch.markerPath);
-            assert.deepEqual(preflight.gitEnvironment, gitEnvironment);
-            assert.equal(
-              workerPermissionProfileOverride(launch.args),
-              workerPermissionProfileOverride(workerLaunches[0].args),
-            );
-          }
-          await writeFile(configPath, 'model_reasoning_summary = "detailed"\n');
-        }
-      }
     }
+    await assert.rejects(
+      readFile(fixture.preflightMarkerPath),
+      (error: NodeJS.ErrnoException) => error.code === "ENOENT",
+    );
   } finally {
-    childProcess.spawn = originalSpawn;
-    syncBuiltinESMExports();
     for (const [name, value] of saved) restoreEnv(name, value);
   }
 }
 
-async function testWorkerCyberAccessSettings() {
-  const cases: {
-    name: string;
-    configuration: string;
-    program?: string;
-    serviceTier?: string;
-    features?: Record<string, boolean>;
-    configPath?: string;
-    executor?: import("../src/deep-scan/executor.js").CodexSdkWorkerExecutor;
-  }[] = [
-    { name: "unset", configuration: "" },
-    {
-      name: "blue",
-      configuration:
-        'service_tier = "fast"\n[codex_security]\ncyber_access_program = "daybreak_blue"\n[features]\napi_key_cyber_access_programs = true\napi_key_model_discovery = true\n',
-      serviceTier: "fast",
-      program: "daybreak_blue",
-      features: {
-        api_key_cyber_access_programs: true,
-        api_key_model_discovery: true,
-      },
+function plainToml(text: string) {
+  return JSON.parse(JSON.stringify(parseToml(text)));
+}
+
+async function configureScan(root: string, mode: "inherited" | "snapshot") {
+  const explicit = mode === "snapshot";
+  const dir = path.join(root, mode);
+  const home = path.join(
+    dir,
+    process.platform === "win32" ? "[home]" : "[home] ",
+  );
+  const config = path.join(dir, "[scan].toml");
+  const deep = path.join(dir, "[worker].toml");
+  const plugin = path.join(dir, "plugin");
+  const knowledge = path.join(dir, "knowledge");
+  const cache = path.join(dir, "cache ");
+  const tools = path.join(dir, "host tools");
+  const temp = path.join(dir, "temp");
+  const tmp = path.join(dir, "tmp");
+  const node = path.join(tools, "node");
+  const libs = path.join(dir, "libraries");
+  const version = explicit ? "9.9.1" : "9.9.0";
+  const model = explicit ? 'scan-"future"\\模型' : undefined;
+  const reasoningEffort = explicit ? 'future-"effort"\\強度\u007f' : undefined;
+  const workerUsageDirectory = path.join(
+    explicit ? dir : home,
+    "worker-usage",
+    mode,
+  );
+  const python = explicit ? path.join(dir, "worker python ") : "python3";
+  const scope = explicit ? ["api", "background jobs"] : undefined;
+  const files = explicit ? ["background jobs"] : [];
+  const literal = '/repo/key"\\雪\u007f';
+  const source = path.join(dir, "source [files]");
+  const parentSandbox = {
+    ...trustedParentSandboxWithDenials,
+    sourceReadRoot: source,
+    pluginReadRoot: explicit ? plugin : undefined,
+    literalFilesystemDenies: [
+      ...trustedParentSandboxWithDenials.literalFilesystemDenies,
+      deep,
+      home,
+      literal,
+    ],
+  };
+  const profile = {
+    ...deniedWorkerPermissionProfile,
+    filesystem: {
+      ...deniedWorkerPermissionProfile.filesystem,
+      [source]: { ".": "read" },
+      [literal]: "deny",
+      [deep]: { ".": "deny" },
+      [home]: { ".": "deny" },
+      ...(explicit && { [plugin]: { ".": "read" } }),
+      ...((explicit || process.platform !== "linux") && {
+        [workerUsageDirectory]: { ".": "deny" },
+      }),
     },
-    {
-      name: "explicit-false",
-      configuration:
-        'service_tier = "flex"\n[codex_security]\ncyber_access_program = "daybreak_blue"\n[features]\napi_key_cyber_access_programs = false\napi_key_model_discovery = false\n',
-      serviceTier: "flex",
-      program: "daybreak_blue",
-      features: {
-        api_key_cyber_access_programs: false,
-        api_key_model_discovery: false,
-      },
+  };
+  const git = workerGitEnvironment(dir);
+  const headerKey = "OPENROUTER_API_KEY";
+  const credentials = {
+    SYNTHETIC_GATEWAY_KEY: " private-input-key ",
+    SYNTHETIC_HEADER_VALUE: "private-input-header\t",
+    [headerKey]: " private-input-header2 ",
+  };
+  const provider = "synthetic.gateway";
+  const providerConfig = {
+    name: mode,
+    wire_api: "responses",
+    requires_openai_auth: false,
+    base_url: "https://gateway.example.test/v1",
+    env_key: "SYNTHETIC_GATEWAY_KEY",
+    env_http_headers: {
+      "X-Test": "SYNTHETIC_HEADER_VALUE",
+      "X-Api-Key": headerKey,
     },
-    {
-      name: "other-program",
-      configuration:
-        'service_tier = "flex"\nprofile = "cloud.production"\n[profiles."cloud.production"]\nservice_tier = "fast"\n[codex_security]\ncyber_access_program = "standard"\n[features]\napi_key_cyber_access_programs = true\napi_key_model_discovery = false\n',
-      serviceTier: "fast",
-      program: "standard",
-      features: {
-        api_key_cyber_access_programs: true,
-        api_key_model_discovery: false,
-      },
+    aws: { region: "us-east-2", profile: mode },
+    experimental_bearer_token: "private-input-bearer",
+    auth: {
+      type: "command",
+      command: "fake-auth",
+      cwd: dir,
+      args: ["arg"],
+      env: { CLIENT_SECRET: "private-input-secret" },
     },
-    {
-      name: "features-only",
-      configuration:
-        'service_tier = "fast"\nprofile = "selected"\n[profiles.selected]\nmodel = "fixture-model"\n[features]\napi_key_cyber_access_programs = false\napi_key_model_discovery = true\n',
-      serviceTier: "fast",
-      features: {
-        api_key_cyber_access_programs: false,
-        api_key_model_discovery: true,
-      },
-    },
-  ];
-  const saved = [
-    "CODEX_CLI_PATH",
-    "CODEX_HOME",
-    "CODEX_SECURITY_CONFIG_PATH",
-    "OPENAI_API_KEY",
-    "CODEX_API_KEY",
-  ].map((name) => [name, process.env[name]] as const);
-  const originalSpawn = childProcess.spawn;
-  const fixture = await fakeCodexFixture();
-  const promptPath = path.join(fixture.root, "prompt.md");
-  const launches: { args: readonly string[]; markerPath: string }[] = [];
-  try {
-    delete process.env.OPENAI_API_KEY;
-    process.env.CODEX_API_KEY = "synthetic-worker-api-key";
-    process.env.CODEX_CLI_PATH = process.execPath;
-    process.env.CODEX_HOME = fixture.root;
-    await writeFile(promptPath, "CAPTURE_SYNTHETIC_OPENAI_AUTH");
-    childProcess.spawn = ((
-      command: string,
-      args: readonly string[],
-      options: SpawnOptions,
-    ) => {
-      const markerPath = path.join(
-        fixture.root,
-        `cyber-${launches.length}.json`,
-      );
-      const environment = {
-        ...options!.env,
-        FAKE_CODEX_MARKER: markerPath,
-        FAKE_CODEX_PREFLIGHT_MARKER: markerPath,
-      };
-      launches.push({ args, markerPath });
-      return originalSpawn(command, [fixture.executablePath, ...args], {
-        ...options,
-        env: environment,
-      });
-    }) as typeof childProcess.spawn;
-    syncBuiltinESMExports();
-    for (const testCase of cases) {
-      testCase.configPath = path.join(fixture.root, `${testCase.name}.toml`);
-      await writeFile(testCase.configPath, testCase.configuration);
-      testCase.executor = new CodexSdkWorkerExecutor({
-        model: testCase.name,
-        parentSandbox: trustedParentSandbox,
-      });
-    }
-    for (const kind of ["discovery", "dedup"] as const) {
-      for (const resumeThreadId of [undefined, "fixture-resumed-thread"]) {
-        launches.length = 0;
-        await Promise.all(
-          cases.map((testCase) => {
-            // Each scan captures its own config before its asynchronous launch.
-            process.env.CODEX_SECURITY_CONFIG_PATH = testCase.configPath;
-            return testCase.executor!.run({
-              kind,
-              resumeThreadId,
-              promptPath,
-              workingDirectory: fixture.root,
-              subagents: 0,
-              signal: new AbortController().signal,
-            });
-          }),
-        );
-        const workerLaunches = launches.filter(
-          ({ args }) => args[0] === "exec",
-        );
-        assert.equal(workerLaunches.length, cases.length);
-        for (const { name, program, serviceTier, features = {} } of cases) {
-          const launch = workerLaunches.find(
-            ({ args }) => args[args.indexOf("--model") + 1] === name,
-          );
-          const invocation = await readJson(launch!.markerPath);
-          assert.deepEqual(
-            invocation.argv.filter((arg: string) =>
-              arg.startsWith("service_tier="),
-            ),
-            serviceTier === undefined
-              ? []
-              : [`service_tier=${JSON.stringify(serviceTier)}`],
-          );
-          if (program === undefined) {
-            assert.equal(
-              invocation.argv.includes("--cyber-access-program"),
-              false,
-            );
-          } else {
-            assertFlagPair(invocation.argv, "--cyber-access-program", program);
-          }
-          for (const feature of [
-            "api_key_cyber_access_programs",
-            "api_key_model_discovery",
-          ]) {
-            assert.deepEqual(
-              invocation.argv.filter((arg: string) =>
-                arg.startsWith(`features.${feature}=`),
-              ),
-              features[feature] === undefined
-                ? []
-                : [`features.${feature}=${features[feature]}`],
-            );
-          }
-          assert.equal(
-            invocation.openaiAuthentication.CODEX_API_KEY,
-            "synthetic-worker-api-key",
-          );
-          assert.equal(
-            invocation.argv.includes("resume"),
-            resumeThreadId !== undefined,
-          );
-          assertReadOnlyWorkerPolicy(invocation.argv);
-          assertWorkerSubagentPolicy(invocation.argv, 0);
-        }
-        // Running coordinators and their resumed workers retain their own settings.
-        for (const { configPath } of cases) {
-          await writeFile(
-            configPath!,
-            '[codex_security]\ncyber_access_program = "daybreak_red"\n[features]\napi_key_cyber_access_programs = false\napi_key_model_discovery = false\n',
-          );
-        }
+  };
+  const selectedGit = explicit ? workerScanEnvironment(dir) : undefined;
+  const selectedEnv = selectedGit
+    ? {
+        ...selectedGit,
+        ...credentials,
+        TMP: temp,
+        CODEX_BROWSER_USE_NODE_PATH: path.join(dir, "selected browser"),
+        CODEX_SQLITE_HOME: path.join(dir, "sqlite home"),
       }
+    : undefined;
+  const ambient = {
+    ...git,
+    CODEX_CLI_PATH: process.execPath,
+    CODEX_HOME: home,
+    CODEX_SECURITY_CONFIG_PATH: config,
+    CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: explicit ? deep : undefined,
+    OPENAI_API_KEY: undefined,
+    CODEX_API_KEY: undefined,
+    CODEX_SQLITE_HOME: undefined,
+    SYNTHETIC_GATEWAY_KEY: undefined,
+    SYNTHETIC_HEADER_VALUE: undefined,
+    OPENROUTER_API_KEY: undefined,
+    FIREWORKS_API_KEY: undefined,
+    CODEX_SECURITY_PLUGIN_ROOT: path.join(root, "host plugin"),
+    CODEX_MCP_NODE_PATH: node,
+    _CODEX_SECURITY_SDK_NODE_SEARCH_PATH: tools,
+    CODEX_BROWSER_USE_NODE_PATH: path.join(dir, "host browser"),
+    CODEX_SECURITY_KNOWLEDGE_BASE: knowledge,
+    CODEX_SECURITY_STATE_DIR: path.join(dir, "state"),
+    XDG_CACHE_HOME: cache,
+    TEMP: temp,
+    TMP: tmp,
+    LD_LIBRARY_PATH: libs,
+    DYLD_LIBRARY_PATH: libs,
+    DYLD_FALLBACK_LIBRARY_PATH: libs,
+    PYTHON: "host-python",
+    PYTHONIOENCODING: explicit ? "utf-8-sig" : "utf-16-le",
+    CODEX_SECURITY_PYTHON_COMMAND: "stale-ambient-python",
+  };
+  const parent = {
+    model_reasoning_summary: "none",
+    service_tier: "flex",
+    sqlite_home: path.join(dir, "sqlite"),
+    experimental_compact_prompt_file: path.join(dir, "prompt.md"),
+    skills: {
+      config: [{ path: path.join(dir, "parent", "SKILL.md"), enabled: false }],
+    },
+    analytics: { enabled: true },
+    otel: {
+      environment: "root",
+      log_user_prompt: false,
+      exporter: {
+        "otlp-http": {
+          endpoint: "http://localhost:4317",
+          headers: { "X-Scan": "root" },
+        },
+      },
+    },
+    responses_api_metadata: { root_only: "native-root", custom_tag: "root" },
+  };
+  const selected = {
+    ...(explicit ? {} : { model_reasoning_summary: "concise" }),
+    service_tier: "fast",
+    skills: {
+      config: [{ path: path.join(dir, "profile", "SKILL.md"), enabled: true }],
+    },
+    analytics: {},
+    otel: {
+      environment: "profile",
+      exporter: { "otlp-http": { endpoint: "http://localhost:4318" } },
+    },
+    responses_api_metadata: {
+      profile_only: "selected-profile",
+      custom_tag: "selected",
+    },
+  };
+  const sdk = {
+    model_provider: provider,
+    openai_base_url:
+      "https://user:password@worker.example.test/v1?token=sample",
+    cli_auth_credentials_store: "ephemeral",
+    forced_login_method: "chatgpt",
+    forced_chatgpt_workspace_id: "workspace",
+    model_catalog_json: path.join(dir, "model catalog.json"),
+    model_instructions_file: path.join(dir, "instructions.md"),
+    model_verbosity: "high",
+    model_context_window: 64000,
+    model_auto_compact_token_limit: 48000,
+    web_search: "cached",
+    sqlite_home: path.join(dir, "worker.sqlite"),
+    experimental_compact_prompt_file: path.join(dir, "compact.md"),
+    skills: {
+      config: [
+        { path: path.join(dir, "disabled skill", "SKILL.md"), enabled: false },
+        { path: path.join(dir, "enabled skill", "SKILL.md"), enabled: true },
+      ],
+    },
+    windows: { sandbox: "unelevated" },
+    shell_environment_policy: {
+      inherit: "none",
+      include_only: ["PATH"],
+      exclude: ["EXCLUDED"],
+      set: { SHELL_MARKER: mode },
+    },
+    features: {
+      goals: true,
+      shell_tool: false,
+      unified_exec: false,
+      view_image: true,
+      multi_agent_v2: { enabled: true, max_concurrent_threads_per_session: 6 },
+      enable_fanout: true,
+    },
+    agents: {
+      max_depth: 3,
+      reviewer: {
+        description: "reviewer",
+        config_file: path.join(dir, "reviewer.toml"),
+      },
+    },
+    analytics: { enabled: false },
+    otel: {
+      environment: "sdk",
+      exporter: {
+        "otlp-http": {
+          endpoint: "http://localhost:4319",
+          tls: {
+            "ca-certificate": path.join(dir, "ca.pem"),
+            "client-certificate": path.join(dir, "client.pem"),
+            "client-private-key": path.join(dir, "client.key"),
+          },
+        },
+      },
+    },
+    responses_api_metadata: {
+      codex_security_surface: "sdk",
+      codex_security_integration: "github_action",
+      codex_security_provider: "custom",
+      codex_security_operation_id: "operation",
+      codex_security_attempt_id: "parent",
+      codex_security_plugin_version: "0.2",
+      custom_tag: "sdk",
+      'literal.key"\\雪\u007f': 'value"\\雪\u007f',
+    },
+  };
+  const forbidden = {
+    approval_policy: "on-request",
+    sandbox_mode: "danger-full-access",
+    sandbox_workspace_write: { network_access: true },
+    projects: { [root]: { trust_level: "trusted" } },
+    default_permissions: "parent",
+    permissions: { parent: { filesystem: { ":root": "write" } } },
+    mcp_servers: { parent: { command: "foreign" } },
+  };
+  const pluginInfo = path.join(plugin, ".codex-plugin");
+  for (const directory of [home, knowledge, temp, tmp, pluginInfo])
+    await mkdir(directory, { recursive: true });
+  await writeJson(path.join(pluginInfo, "plugin.json"), { version });
+  await writeFile(path.join(knowledge, "1-architecture.md.txt"), mode);
+  await writeFile(git.NODE_EXTRA_CA_CERTS, rootCertificates[0]!);
+  await writeFile(
+    path.join(home, "config.toml"),
+    'model = "inherited-model"\nmodel_reasoning_effort = "medium"\n',
+  );
+  await writeFile(
+    config,
+    stringifyToml({
+      ...parent,
+      ...forbidden,
+      profile: "selected",
+      profiles: {
+        selected,
+        unselected: { model_reasoning_summary: "detailed" },
+      },
+    }),
+  );
+  if (selectedEnv) {
+    await writeFile(selectedEnv.NODE_EXTRA_CA_CERTS, rootCertificates[0]!);
+    await writeFile(
+      path.join(home, mode + ".config.toml"),
+      stringifyToml({
+        model_provider: provider,
+        model_providers: { [provider]: providerConfig },
+      }),
+    );
+    await writeFile(
+      deep,
+      stringifyToml({
+        worker_runtime: {
+          ...sdk,
+          ...forbidden,
+          environment: selectedEnv,
+          native_profile: mode,
+        },
+      }),
+    );
+  }
+  const limit = explicit ? 2 : 1;
+  const executor = new CodexSdkWorkerExecutor({
+    model,
+    reasoningEffort,
+    parentSandbox,
+    deepScanConfig: {
+      workers: limit,
+      subagents: limit,
+      stopAfterNoNew: 2,
+      stopAfterConsecutiveErrors: 3,
+      maxDiscoveryRuns: 9,
+      maxTimeHours: limit - 0.5,
+    },
+    artifactContext: {
+      pluginRoot: plugin,
+      repoRoot: dir,
+      scanId: mode,
+      includePaths: scope,
+      filePaths: files,
+      pythonCommand: python,
+    },
+  });
+  const board = { root: path.join(dir, "board"), author: "discovery-" + mode };
+  const prompt = path.join(dir, "worker.md");
+  await writeFile(
+    prompt,
+    "original prompt: synthetic worker configuration fixture",
+  );
+  function run(resumed: boolean) {
+    return executor.run(
+      workerRequest(prompt, dir, {
+        attemptId: mode + (resumed ? "-retry" : "-start"),
+        workerUsageDirectory,
+        subagents: 3,
+        ...(resumed && {
+          resumeThreadId: mode,
+          continuationPrompt:
+            "continuation prompt: synthetic worker configuration fixture",
+        }),
+        artifactContext: { root: dir, layout: "worker", discoveryBoard: board },
+      }),
+    );
+  }
+  type Launch = ReturnType<typeof captureWorkerLaunches>[number];
+  async function checkLaunch(launches: Launch[], resumed: boolean) {
+    const launch = launches.find(
+      (l) =>
+        l.args[0] === "exec" &&
+        l.environment.CODEX_SECURITY_CONFIG_PATH === config,
+    );
+    assert.ok(launch, "missing worker for " + mode);
+    assert.equal(launch.command, path.toNamespacedPath(process.execPath));
+    assert.equal(launch.environment.CODEX_CLI_PATH, process.execPath);
+    if (model === undefined) assert.ok(!launch.args.includes("--model"));
+    else assertFlagPair(launch.args, "--model", model);
+    const check = launches.find(
+      (l) =>
+        l.args.includes("app-server") &&
+        l.environment.CODEX_SECURITY_CONFIG_PATH === config,
+    );
+    assert.ok(check, "missing preflight for " + mode);
+    const preflight = await readJson(check.markerPath);
+    const worker = await readJson(launch.markerPath);
+    assert.equal(preflight.cwd, await realpath(dir));
+    assertFlagPair(worker.argv, "--cd", dir);
+    const env = { ...ambient, ...selectedEnv };
+    for (const child of [worker, preflight]) {
+      assert.deepEqual(child.gitEnvironment, {
+        ...git,
+        CODEX_MCP_NODE_PATH: node,
+        ...selectedGit,
+      });
+      assert.equal(child.codexHome, await realpath(home));
+      assert.equal(child.configPath, config);
+      assert.deepEqual(child.temporaryEnvironment, {
+        TEMP: temp,
+        TMP: env.TMP,
+      });
+      assert.equal(child.cacheDirectory, cache);
+      assert.equal(child.providerKey, env.SYNTHETIC_GATEWAY_KEY);
+      assert.deepEqual(
+        child.providerHeaders,
+        explicit
+          ? {
+              SYNTHETIC_HEADER_VALUE: credentials.SYNTHETIC_HEADER_VALUE,
+              [headerKey]: credentials[headerKey],
+            }
+          : {},
+      );
+      assert.doesNotMatch(JSON.stringify(child.argv), /private-input-/);
     }
+    assert.equal(preflight.stateDirectory, ambient.CODEX_SECURITY_STATE_DIR);
+    for (const key of [
+      "LD_LIBRARY_PATH",
+      "DYLD_LIBRARY_PATH",
+      "DYLD_FALLBACK_LIBRARY_PATH",
+      "PYTHONIOENCODING",
+      "CODEX_SECURITY_STATE_DIR",
+      "CODEX_BROWSER_USE_NODE_PATH",
+    ] as const)
+      assert.equal(worker.runtimeEnvironment[key], env[key], key);
+    assert.equal(
+      launch.environment.CODEX_SECURITY_PLUGIN_ROOT,
+      explicit ? plugin : ambient.CODEX_SECURITY_PLUGIN_ROOT,
+    );
+    assert.equal(
+      launch.environment._CODEX_SECURITY_SDK_NODE_SEARCH_PATH,
+      tools,
+    );
+    assert.equal(launch.environment.CODEX_API_KEY, undefined);
+    assert.equal(launch.environment.CODEX_SQLITE_HOME, env.CODEX_SQLITE_HOME);
+    assert.equal(worker.python, ambient.PYTHON);
+    assert.deepEqual(worker.knowledgeDocuments, {
+      "1-architecture.md.txt": mode,
+    });
+    assert.deepEqual(plainToml(worker.deepConfig).deep_scan, {
+      workers: limit,
+      subagents: limit,
+      stop_after_no_new: 2,
+      stop_after_consecutive_errors: 3,
+      max_discovery_runs: 9,
+      max_time_hours: limit - 0.5,
+    });
+    assert.ok(path.isAbsolute(worker.deepConfigPath));
+    assert.notEqual(worker.deepConfigPath, deep);
+    await assert.rejects(readFile(worker.deepConfigPath), { code: "ENOENT" });
+    if (resumed) assertFlagPair(worker.argv, "resume", mode);
+    else assert.ok(!worker.argv.includes("resume"));
+    assert.ok(
+      worker.stdin.includes(JSON.stringify(path.join(plugin, "skills"))),
+    );
+    assert.ok(
+      worker.stdin.includes(
+        resumed ? "continuation prompt" : "original prompt",
+      ),
+    );
+    assertReadOnlyWorkerPolicy(worker.argv);
+    assertWorkerPermissionProfile(worker.argv, profile);
+    const overrides = (args: string[]) =>
+      plainToml(
+        nativeConfigOverrides(args)
+          .filter((arg) => !arg.startsWith("agents.max_threads="))
+          .join("\n"),
+      );
+    assertConfigOverrides(worker.argv, { "agents.max_threads": 3 });
+    assertConfigOverrides(preflight.argv, { "agents.max_threads": 3 });
+    const { model_providers, ...before } = overrides(preflight.argv);
+    const { mcp_servers, ...runtime } = overrides(worker.argv);
+    assert.deepEqual(before, runtime);
+    if (explicit) {
+      assert.deepEqual(model_providers, {
+        [provider]: {
+          name: mode,
+          wire_api: "responses",
+          requires_openai_auth: false,
+        },
+      });
+      assertFlagPair(worker.argv, "--profile", mode);
+      assert.deepEqual(plainToml(worker.profileContents).model_providers, {
+        [provider]: providerConfig,
+      });
+    } else assert.equal(model_providers, undefined);
+    const input = explicit ? sdk : {};
+    const metadata = explicit
+      ? sdk.responses_api_metadata
+      : {
+          ...parent.responses_api_metadata,
+          ...selected.responses_api_metadata,
+        };
+    const expected = {
+      ...parent,
+      ...selected,
+      analytics: parent.analytics,
+      otel: {
+        ...parent.otel,
+        environment: "profile",
+        exporter: {
+          "otlp-http": {
+            endpoint: "http://localhost:4318",
+            headers: { "X-Scan": "root" },
+          },
+        },
+      },
+      projects: undefined,
+      profile: undefined,
+      model_catalog_json: undefined,
+      model_instructions_file: undefined,
+      sandbox_mode: undefined,
+      model_provider: undefined,
+      model_reasoning_effort: reasoningEffort,
+      ...input,
+      features: {
+        ...(explicit && sdk.features),
+        multi_agent_v2: {
+          enabled: false,
+          max_concurrent_threads_per_session: 4,
+        },
+      },
+      agents: explicit ? sdk.agents : undefined,
+      responses_api_metadata: {
+        codex_security_surface: "plugin",
+        codex_security_plugin_version: version,
+        codex_security_operation_id: mode,
+        codex_security_scan_mode: "deep",
+        codex_security_command: "scan",
+        ...metadata,
+        codex_security_attempt_id: mode + (resumed ? "-retry" : "-start"),
+        ...(explicit && { codex_security_parent_attempt_id: "parent" }),
+        codex_security_worker_role: "discovery",
+      },
+    };
+    for (const [name, value] of Object.entries(expected))
+      assert.deepEqual(runtime[name], value, mode + " " + name);
+    assert.deepEqual(Object.keys(mcp_servers).sort(), [
+      "codex-security",
+      "cs_artifacts",
+    ]);
+    assert.equal(mcp_servers["codex-security"].enabled, false);
+    const writer = mcp_servers.cs_artifacts;
+    assert.equal(writer.command, process.execPath);
+    assert.deepEqual(writer.args, [
+      path.join(plugin, "mcp", "server.mjs"),
+      "--artifact-writer",
+      "--stdio",
+    ]);
+    assert.equal(writer.required, true);
+    assert.equal(writer.startup_timeout_sec, 180);
+    assert.equal(writer.tool_timeout_sec, 86400);
+    assert.equal(writer.env.CODEX_SECURITY_PYTHON_COMMAND, python);
+    assert.equal(writer.env.CODEX_SECURITY_PLUGIN_ROOT, plugin);
+    assert.equal(writer.env.CODEX_SECURITY_ARTIFACT_LAYOUT, "worker");
+    assert.equal(writer.env.CODEX_SECURITY_DISCOVERY_BOARD_ROOT, board.root);
+    assert.equal(writer.env.CODEX_SECURITY_DISCOVERY_WORKER, board.author);
+    assert.equal(writer.env.CODEX_SECURITY_INCLUDE_PATHS_JSON, undefined);
+    const file = writer.env.CODEX_SECURITY_INCLUDE_PATHS_FILE;
+    if (scope) {
+      assert.ok(path.isAbsolute(file));
+      assert.deepEqual(worker.scopeInput.paths, scope);
+      assert.deepEqual(worker.scopeInput.filePaths, files);
+      await assert.rejects(readFile(file), { code: "ENOENT" });
+    } else assert.equal(file, undefined);
+  }
+  return {
+    ambient,
+    run,
+    checkLaunch,
+    profile,
+    config,
+    async compare(launches: Launch[]) {
+      await executor.compareFindings(
+        "Compare the supplied reports.",
+        dir,
+        new AbortController().signal,
+        { type: "object" },
+        { workerUsageDirectory },
+      );
+      const launch = launches.find((l) => l.args[0] === "exec");
+      assert.ok(launch);
+      const overrides = nativeConfigOverrides(
+        (await readJson(launch.markerPath)).argv,
+      );
+      const selected = plainToml(overrides.join("\n"));
+      for (const name of [
+        "analytics",
+        "cli_auth_credentials_store",
+        "forced_login_method",
+        "forced_chatgpt_workspace_id",
+        "openai_base_url",
+        "shell_environment_policy",
+        "otel",
+        "skills",
+        "model_catalog_json",
+      ] as const)
+        assert.deepEqual(selected[name], sdk[name], name);
+      assert.deepEqual(selected.agents.reviewer, sdk.agents.reviewer);
+    },
+    async changeConfig() {
+      await writeFile(config, 'service_tier = "changed"\n');
+      await writeFile(deep, '[worker_runtime]\nmodel_provider = "changed"\n');
+    },
+  };
+}
+
+async function testWorkerRuntimeSettings() {
+  const fixture = await fakeCodexFixture(deniedWorkerPermissionProfile, true, {
+    account: null,
+    requiresOpenaiAuth: false,
+  });
+  const scans = [
+    await configureScan(fixture.root, "inherited"),
+    await configureScan(fixture.root, "snapshot"),
+  ];
+  const original = childProcess.spawn;
+  const launches = captureWorkerLaunches(
+    original,
+    fixture,
+    (config) => scans.find((scan) => scan.config === config)!.profile,
+  );
+  const restore = replaceEnvironment(scans[0].ambient);
+  try {
+    for (const resumed of [false, true]) {
+      launches.length = 0;
+      await Promise.all(
+        scans.map((scan) => {
+          // Each launch captures its own process environment before its first await.
+          for (const [name, value] of Object.entries(scan.ambient))
+            restoreEnv(name, value);
+          return scan.run(resumed);
+        }),
+      );
+      for (const scan of scans) await scan.checkLaunch(launches, resumed);
+      for (const [name, value] of Object.entries(scans[1].ambient))
+        assert.equal(process.env[name], value, name);
+      if (!resumed) await Promise.all(scans.map((scan) => scan.changeConfig()));
+    }
+    launches.length = 0;
+    await scans[1].compare(launches);
   } finally {
-    childProcess.spawn = originalSpawn;
+    childProcess.spawn = original;
     syncBuiltinESMExports();
-    for (const [name, value] of saved) restoreEnv(name, value);
+    restore();
   }
 }
 
 async function testBedrockCredentialsReachWorker() {
   const fixture = await fakeCodexFixture();
   const mcpConfig = await readJson(import.meta.dirname, "../../.mcp.json");
-  const awsEnvironment = Object.fromEntries(
-    mcpConfig.mcpServers["codex-security"].env_vars
-      .filter((name: string) => name.startsWith("AWS_"))
-      .map((name: string) => [name, `synthetic-bedrock-${name.toLowerCase()}`]),
+  const awsNames: string[] = mcpConfig.mcpServers[
+    "codex-security"
+  ].env_vars.filter((name: string) => name.startsWith("AWS_"));
+  const oidcNames = [
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_REGION",
+  ];
+  for (const name of [
+    ...oidcNames,
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_PROFILE",
+    "AWS_ROLE_ARN",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+  ])
+    assert.ok(awsNames.includes(name), name);
+  const codexHome = path.join(fixture.root, "private profile home");
+  const nativeProfile = "bedrock";
+  const providerConfig = {
+    aws: {
+      region: "eu-west-1",
+      profile: "synthetic-bedrock",
+    },
+  };
+  await mkdir(codexHome);
+  await writeFile(
+    path.join(codexHome, `${nativeProfile}.config.toml`),
+    stringifyToml({
+      mcp_servers: {
+        "profile.catalog": { url: "https://fixture.invalid/mcp" },
+      },
+      model_providers: { "amazon-bedrock": providerConfig },
+    }),
   );
-  assert.ok(awsEnvironment.AWS_BEARER_TOKEN_BEDROCK);
-  assert.ok(awsEnvironment.AWS_ACCESS_KEY_ID);
-  assert.ok(awsEnvironment.AWS_SECRET_ACCESS_KEY);
+  const configPath = path.join(fixture.root, "bedrock.toml");
+  await writeFile(
+    configPath,
+    'model_provider = "amazon-bedrock"\nmodel_reasoning_summary = "none"\n',
+  );
+  const deepConfigPath = path.join(fixture.root, "bedrock-workers.toml");
+  await writeFile(
+    deepConfigPath,
+    stringifyToml({
+      worker_runtime: {
+        model_provider: "amazon-bedrock",
+        model_reasoning_summary: "none",
+        native_profile: nativeProfile,
+      },
+    }),
+  );
   const environment = {
-    ...awsEnvironment,
+    ...Object.fromEntries(awsNames.map((name) => [name, undefined])),
+    OPENAI_API_KEY: undefined,
+    CODEX_API_KEY: undefined,
+    CODEX_HOME: codexHome,
+    CODEX_SECURITY_CONFIG_PATH: configPath,
+    CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: deepConfigPath,
     CODEX_CLI_PATH: fixture.executablePath,
-    FAKE_CODEX_BEDROCK_ENV_KEYS: JSON.stringify(Object.keys(awsEnvironment)),
+    FAKE_CODEX_BEDROCK_ENV_KEYS: JSON.stringify(awsNames),
   };
   const previousEnvironment = Object.keys(environment).map(
     (name) => [name, process.env[name]] as const,
   );
-  Object.assign(process.env, environment);
+  for (const [name, value] of Object.entries(environment))
+    restoreEnv(name, value);
 
   try {
     const promptPath = path.join(fixture.root, "prompt.md");
     const workingDirectory = path.join(fixture.root, "artifacts");
     await mkdir(workingDirectory);
-    await writeFile(promptPath, "CAPTURE_SYNTHETIC_BEDROCK_AUTH\n");
+    await writeFile(
+      promptPath,
+      "CAPTURE_SYNTHETIC_BEDROCK_AUTH\nCAPTURE_SYNTHETIC_OPENAI_AUTH\n",
+    );
     const executor = new CodexSdkWorkerExecutor({
       parentSandbox: trustedParentSandbox,
     });
-    for (const kind of ["discovery", "dedup"] as const) {
-      for (const resumeThreadId of [undefined, "fixture-bedrock-resume"]) {
-        const result = await executor.run({
-          kind,
-          promptPath,
-          workingDirectory,
-          subagents: 0,
-          resumeThreadId,
-          signal: new AbortController().signal,
-        });
-        assert.equal(result.threadId, resumeThreadId ?? "fixture-thread-id");
-        const invocation = await readJson(fixture.markerPath);
-        assert.deepEqual(invocation.bedrockAuthentication, awsEnvironment);
-        assert.equal(
-          invocation.argv.includes("resume"),
-          resumeThreadId !== undefined,
-        );
-        assert.ok(
-          invocation.argv.some((arg: string) =>
-            arg.includes("mcp_servers.codex-security.enabled=false"),
-          ),
-        );
-      }
+    for (const resumeThreadId of [undefined, "fixture-bedrock-resume"]) {
+      // Start with session credentials and add the other manifest sources on resume.
+      const names = resumeThreadId ? awsNames : oidcNames;
+      const awsEnvironment = Object.fromEntries(
+        names.map((name) => [
+          name,
+          `synthetic-${name}-${resumeThreadId ?? "initial"}`,
+        ]),
+      );
+      Object.assign(process.env, awsEnvironment);
+      const result = await executor.run(
+        workerRequest(promptPath, workingDirectory, { resumeThreadId }),
+      );
+      assert.equal(result.threadId, resumeThreadId ?? "fixture-thread-id");
+      const invocation = await readJson(fixture.markerPath);
+      assert.deepEqual(invocation.bedrockAuthentication, awsEnvironment);
+      assert.deepEqual(invocation.openaiAuthentication, {});
+      assertFlagPair(invocation.argv, "--profile", nativeProfile);
+      assert.deepEqual(
+        JSON.parse(
+          JSON.stringify(parseToml(invocation.profileContents).model_providers),
+        ),
+        { "amazon-bedrock": providerConfig },
+      );
+      assert.equal(
+        invocation.argv.includes("resume"),
+        resumeThreadId !== undefined,
+      );
+      assertConfigOverrides(invocation.argv, {
+        "mcp_servers.codex-security.enabled": false,
+        model_provider: "amazon-bedrock",
+        model_reasoning_summary: "none",
+      });
     }
+    await executor.compareFindings(
+      "Compare the supplied reports.",
+      workingDirectory,
+      new AbortController().signal,
+      { type: "object", properties: { reviews: { type: "array" } } },
+    );
+    const comparison = await readJson(fixture.markerPath);
+    const servers = nativeConfigOverrides(comparison.argv)
+      .map((arg) => parseToml(arg).mcp_servers)
+      .findLast(Boolean);
+    assert.deepEqual(JSON.parse(JSON.stringify(servers))["profile.catalog"], {
+      enabled: false,
+    });
   } finally {
     for (const [name, value] of previousEnvironment) {
       restoreEnv(name, value);
@@ -1559,180 +2040,226 @@ async function testBedrockCredentialsReachWorker() {
   }
 }
 
-async function testZeroSubagentsPreservesHostRestrictions() {
-  for (const model of ["gpt-5.6-luna", "gpt-5.6-sol"]) {
-    await withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
-      await writeFile(promptPath, "fixture zero-subagent worker prompt\n");
-      const result = await new CodexSdkWorkerExecutor({
-        model,
-        parentSandbox: trustedParentSandbox,
-      }).run({
-        kind: "discovery",
-        promptPath,
-        workingDirectory,
-        subagents: 0,
-        signal: new AbortController().signal,
-      });
-      assert.equal(result.threadId, "fixture-thread-id");
-      const invocation = await readJson(fixture.markerPath);
-      assertFlagPair(invocation.argv, "--model", model);
-      assertWorkerSubagentPolicy(invocation.argv, 0);
-      assertReadOnlyWorkerPolicy(invocation.argv);
+async function testExternalProviderCredentialsReachWorker() {
+  for (const [provider, key, headerKey] of [
+    ["openrouter", "OPENROUTER_API_KEY", "CODEX_API_KEY"],
+    ["fireworks", "FIREWORKS_API_KEY", "OPENAI_API_KEY"],
+  ] as const) {
+    const verifyCredentials: Parameters<typeof withWorkerFixture>[0] = async (
+      fixture,
+      promptPath,
+      workingDirectory,
+    ) => {
+      const configPath = path.join(fixture.root, "provider.toml");
+      const deepPath = path.join(fixture.root, "workers.toml");
+      const profile = `scan-${provider}`;
+      const selectedKey = `synthetic-${provider}-scan-key`;
+      const accountHeaders = { [headerKey]: "private-scan-header" };
+      const settings = {
+        model_provider: provider,
+        native_profile: profile,
+        environment: { [key]: selectedKey, ...accountHeaders },
+      };
+      await writeFile(configPath, stringifyToml({ model_provider: provider }));
+      await writeFile(deepPath, stringifyToml({ worker_runtime: settings }));
+      await writeFile(
+        path.join(fixture.root, `${profile}.config.toml`),
+        stringifyToml({
+          model_provider: provider,
+          model_providers: {
+            [provider]: {
+              name: provider,
+              base_url: `https://${provider}.example.test/v1`,
+              wire_api: "responses",
+              env_key: key,
+              ...(headerKey === "OPENAI_API_KEY"
+                ? { requires_openai_auth: true }
+                : {}),
+              env_http_headers: { "X-Scan-Header": headerKey },
+            },
+          },
+        }),
+      );
+      const prompt = "CAPTURE_SYNTHETIC_OPENAI_AUTH";
+      await writeFile(promptPath, prompt);
+      const environment = {
+        CODEX_HOME: fixture.root,
+        CODEX_SECURITY_CONFIG_PATH: configPath,
+        CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: deepPath,
+        OPENAI_API_KEY: undefined,
+        CODEX_API_KEY: undefined,
+        OPENROUTER_API_KEY: undefined,
+        FIREWORKS_API_KEY: undefined,
+        SYNTHETIC_GATEWAY_KEY: undefined,
+      };
+      const saved = Object.keys(environment).map(
+        (name) => [name, process.env[name]] as const,
+      );
+      try {
+        for (const [name, value] of Object.entries(environment))
+          restoreEnv(name, value);
+        const executor = new CodexSdkWorkerExecutor({
+          parentSandbox: trustedParentSandbox,
+        });
+        for (const turn of ["fresh", "compare"]) {
+          process.env[key] = "changed-ambient-key";
+          process.env[headerKey] = "changed-ambient-header";
+          if (turn === "compare") {
+            await executor.compareFindings(
+              prompt,
+              workingDirectory,
+              new AbortController().signal,
+              { type: "object" },
+            );
+          } else {
+            await executor.run(workerRequest(promptPath, workingDirectory));
+          }
+          const invocation = await readJson(fixture.markerPath);
+          assert.equal(
+            invocation.providerKey ?? invocation.providerHeaders[key],
+            selectedKey,
+          );
+          assert.deepEqual(invocation.openaiAuthentication, accountHeaders);
+          assertFlagPair(invocation.argv, "--profile", profile);
+          assertConfigOverrides(invocation.argv, {
+            model_provider: provider,
+            "mcp_servers.codex-security.enabled": false,
+            "responses_api_metadata.codex_security_worker_role":
+              turn === "compare" ? "compare" : "discovery",
+          });
+
+          await writeFile(
+            deepPath,
+            stringifyToml({
+              worker_runtime: {
+                ...settings,
+                environment: { [key]: "changed-snapshot-key" },
+              },
+            }),
+          );
+        }
+      } finally {
+        for (const [name, value] of saved) restoreEnv(name, value);
+      }
+    };
+    await withWorkerFixture(verifyCredentials, undefined, true, {
+      account: null,
+      requiresOpenaiAuth: headerKey === "OPENAI_API_KEY",
     });
   }
 }
 
-async function testArtifactServerUsesExtendedStartupTimeout() {
-  return withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
-    await writeFile(promptPath, "fixture artifact worker prompt\n");
-    const result = await new CodexSdkWorkerExecutor({
+async function testLargeScopeTransport() {
+  return withWorkerFixture(async (fixture, prompt, output) => {
+    const paths = Array.from(
+      { length: 16384 },
+      (_, i) => "background jobs/café-" + i + "-" + "a".repeat(110),
+    );
+    const files = paths.filter((_, i) => i % 2 === 0);
+    const excluded = ["examples"];
+    const { scanId, scope, includePaths, filePaths, excludePaths } =
+      parseDeepScan({
+        deepScan: {
+          scanId: randomUUID(),
+          status: "running",
+          scope: ".",
+          scanDir: fixture.root,
+          targetPath: fixture.root,
+          includePaths: paths,
+          filePaths: files,
+          excludePaths: excluded,
+          dispatchedCount: 0,
+          noNewStreak: 0,
+          config: {
+            workers: 1,
+            subagents: 0,
+            stopAfterNoNew: 1,
+            maxDiscoveryRuns: 1,
+          },
+        },
+      });
+    const executor = new CodexSdkWorkerExecutor({
       parentSandbox: trustedParentSandbox,
       artifactContext: {
         pluginRoot: fixture.root,
         repoRoot: fixture.root,
-        scanId: "fixture-scan-id",
+        scope,
+        scanId,
+        includePaths,
+        filePaths,
+        excludePaths,
       },
-    }).run({
-      kind: "discovery",
-      promptPath,
-      workingDirectory,
-      subagents: 0,
-      signal: new AbortController().signal,
-      artifactContext: { root: workingDirectory, layout: "worker" },
     });
-    assert.equal(result.threadId, "fixture-thread-id");
-    const invocation = await readJson(fixture.markerPath);
-    assertConfigOverrides(invocation.argv, {
-      "mcp_servers.cs_artifacts.startup_timeout_sec": 180,
-      "mcp_servers.cs_artifacts.required": true,
-      "mcp_servers.cs_artifacts.tool_timeout_sec": 86400,
-    });
-  });
-}
-
-async function testSdkResumesExistingThread() {
-  return withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
-    await writeFile(promptPath, "original worker prompt\n");
-    const result = await new CodexSdkWorkerExecutor({
-      model: "gpt-5.6-sol",
-      reasoningEffort: "ultra",
-      parentSandbox: trustedParentSandbox,
-    }).run({
-      kind: "discovery",
-      promptPath,
-      workingDirectory,
-      subagents: 3,
-      signal: new AbortController().signal,
-      resumeThreadId: "fixture-existing-thread",
-      continuationPrompt: "continue the existing worker\n",
-    });
-    assert.equal(result.threadId, "fixture-existing-thread");
-    const invocation = await readJson(fixture.markerPath);
-    const resumeIndex = invocation.argv.indexOf("resume");
-    assert.notEqual(resumeIndex, -1);
-    assert.equal(invocation.argv[resumeIndex + 1], "fixture-existing-thread");
-    assertFlagPair(invocation.argv, "--model", "gpt-5.6-sol");
-    assertConfigOverrides(invocation.argv, { model_reasoning_effort: "ultra" });
-    assertReadOnlyWorkerPolicy(invocation.argv);
-    assertWorkerSubagentPolicy(invocation.argv, 3);
-    assert.equal(invocation.stdin, "continue the existing worker\n");
-  });
-}
-
-async function testRetryNotificationDoesNotInterruptTurn() {
-  return withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
-    await writeFile(promptPath, "RETRYABLE_STREAM_ERROR\n");
-    const result = await new CodexSdkWorkerExecutor({
-      parentSandbox: trustedParentSandbox,
-    }).run({
-      kind: "discovery",
-      promptPath,
-      workingDirectory,
-      subagents: 3,
-      signal: new AbortController().signal,
-    });
-    assert.equal(result.threadId, "fixture-thread-id");
-    const invocation = await readJson(fixture.markerPath);
-    assert.equal(invocation.argv.includes("--model"), false);
-    assertConfigOverrides(invocation.argv, {
-      model_reasoning_effort: undefined,
-    });
-  });
-}
-
-async function testSandboxNamespaceDiagnosticIsSanitized() {
-  const result = await runFixtureWorker(
-    "BWRAP_NAMESPACE_FAILURE",
-    "discovery",
-    3,
-  );
-  assert.deepEqual(result.diagnostics, [
-    {
-      code: "sandbox_namespace_exhausted",
-      message: "Codex worker sandbox namespace creation failed (bwrap ENOSPC).",
-    },
-  ]);
-  const serialized = JSON.stringify(result);
-  assert.doesNotMatch(serialized, /super-secret-command|private source text/);
-}
-
-async function testOwnedArtifactToolFailureDiagnosticIsSanitized() {
-  for (const { prompt, tool, reason } of [
-    {
-      prompt: "OWNED_ARTIFACT_TOOL_REJECTED",
-      tool: "record_codex_security_deep_reduction",
-      reason: "returned an error",
-    },
-    {
-      prompt: "OWNED_ARTIFACT_TOOL_TRANSPORT_FAILED",
-      tool: "record_codex_security_deep_reduction",
-      reason: "transport failed",
-    },
-    {
-      prompt: "OWNED_ARTIFACT_TOOL_UNCLASSIFIED_FAILURE",
-      tool: "record_codex_security_deep_reduction",
-      reason: "failed",
-    },
-    {
-      prompt: "LEGACY_OWNED_ARTIFACT_TOOL_REJECTED",
-      tool: "record_codex_security_deep_reduction",
-      reason: "returned an error",
-    },
-    {
-      prompt: "DISCOVERY_OWNED_ARTIFACT_TOOL_TRANSPORT_FAILED",
-      tool: "record_codex_security_discovery_candidates",
-      reason: "transport failed",
-    },
-    { prompt: "FOREIGN_ARTIFACT_TOOL_REJECTED" },
-    {
-      prompt: "ADDITIONAL_OWNED_ARTIFACT_TOOL_TRANSPORT_FAILED",
-      tool: "additional_codex_security_worker_tool",
-      reason: "transport failed",
-    },
-  ]) {
-    const result = await runFixtureWorker(prompt);
-    if (tool) {
-      assert.deepEqual(result.diagnostics, [
-        {
-          code: "artifact_tool_failed",
-          message: `Codex worker artifact tool ${tool} ${reason}.`,
-        },
-      ]);
-    } else {
-      assert.equal(result.diagnostics, undefined);
-    }
-    assert.doesNotMatch(
-      JSON.stringify(result),
-      /synthetic-secret|private source|private output|private\/customer\/path/i,
+    await writeFile(prompt, "Read scope");
+    await executor.run(
+      workerRequest(prompt, output, {
+        resumeThreadId: "scope",
+        artifactContext: { root: output, layout: "worker" },
+      }),
     );
+    const { scopeInput, scanExclusions, argv } = await readJson(
+      fixture.markerPath,
+    );
+    assert.deepEqual(scopeInput.paths, paths);
+    assert.deepEqual(scopeInput.filePaths, files);
+    assert.deepEqual(scopeInput.excludePaths, excluded);
+    assert.deepEqual(JSON.parse(scanExclusions), excluded);
+    assert.doesNotMatch(argv.join(" "), /background jobs\/café-/);
+    assert.ok(path.isAbsolute(scopeInput.file));
+    await assert.rejects(readFile(scopeInput.file), { code: "ENOENT" });
+  });
+}
+
+function testFailedWorkerItems() {
+  const diagnostics: CodexWorkerDiagnostic[] = [];
+  for (const [server, tool, error, result, expected] of [
+    [
+      "cs_artifacts",
+      "record_codex_security_scan_draft",
+      null,
+      { isError: true, content: [{ type: "text", text: "provider detail" }] },
+      "provider detail",
+    ],
+    [
+      "cs_artifacts",
+      "additional_codex_security_worker_tool",
+      { message: "transport failure" },
+      null,
+      "transport failure",
+    ],
+    [
+      "codex_security_artifacts",
+      "record_codex_security_discovery_candidates",
+      null,
+      null,
+      "Codex worker artifact tool record_codex_security_discovery_candidates failed.",
+    ],
+  ] as const) {
+    appendItemDiagnostic(diagnostics, {
+      type: "mcp_tool_call",
+      status: "failed",
+      server,
+      tool,
+      error,
+      result,
+      arguments: { token: "synthetic-input-only" },
+    });
+    assert.deepEqual(diagnostics.pop(), {
+      code: "artifact_tool_failed",
+      message: expected,
+    });
   }
+  appendItemDiagnostic(diagnostics, { type: "file_change", status: "failed" });
+  assert.deepEqual(diagnostics, [
+    { code: "file_change_failed", message: "Codex worker file change failed." },
+  ]);
 }
 
 function testCodeModeFrameDiagnosticBoundaries() {
   const failedArtifactTool = {
     type: "mcp_tool_call",
     server: "cs_artifacts",
-    tool: "get_codex_security_deep_reducer_inputs",
+    tool: "record_codex_security_scan_draft",
     status: "failed",
   };
   const resultWithText = (text: string) => ({
@@ -1741,13 +2268,23 @@ function testCodeModeFrameDiagnosticBoundaries() {
   for (const item of [
     { type: "error", message: ipcFrameError },
     { ...failedArtifactTool, error: { message: ipcFrameError } },
+    {
+      ...failedArtifactTool,
+      server: "foreign_server",
+      error: { message: ipcFrameError },
+    },
     { ...failedArtifactTool, result: resultWithText(ipcFrameError) },
   ]) {
     const diagnostics: CodexWorkerDiagnostic[] = [];
-    appendSafeItemDiagnostic(diagnostics, failedArtifactTool);
-    appendSafeItemDiagnostic(diagnostics, item);
-    appendSafeItemDiagnostic(diagnostics, failedArtifactTool);
+    appendItemDiagnostic(diagnostics, failedArtifactTool);
+    appendItemDiagnostic(diagnostics, item);
+    appendItemDiagnostic(diagnostics, failedArtifactTool);
     assert.deepEqual(diagnostics, [
+      {
+        code: "artifact_tool_failed",
+        message:
+          "Codex worker artifact tool record_codex_security_scan_draft failed.",
+      },
       { code: "artifact_tool_failed", message: ipcFrameError },
     ]);
   }
@@ -1760,17 +2297,14 @@ function testCodeModeFrameDiagnosticBoundaries() {
     "private path /customer/repo: IPC frame limit exceeded",
   ]) {
     const diagnostics: CodexWorkerDiagnostic[] = [];
-    appendSafeItemDiagnostic(diagnostics, { type: "error", message });
-    appendSafeItemDiagnostic(diagnostics, {
+    appendItemDiagnostic(diagnostics, { type: "error", message });
+    appendItemDiagnostic(diagnostics, {
       ...failedArtifactTool,
       result: resultWithText(message),
     });
     assert.deepEqual(diagnostics, [
-      {
-        code: "artifact_tool_failed",
-        message:
-          "Codex worker artifact tool get_codex_security_deep_reducer_inputs returned an error.",
-      },
+      { code: "worker_error", message },
+      { code: "artifact_tool_failed", message },
     ]);
   }
   for (const item of [
@@ -1778,6 +2312,11 @@ function testCodeModeFrameDiagnosticBoundaries() {
       ...failedArtifactTool,
       server: "foreign_server",
       result: resultWithText(ipcFrameError),
+    },
+    {
+      ...failedArtifactTool,
+      server: "foreign_server",
+      error: { message: "Synthetic unrelated transport failure" },
     },
     {
       type: "command_execution",
@@ -1788,243 +2327,123 @@ function testCodeModeFrameDiagnosticBoundaries() {
     { type: "unknown", status: "failed", error: { message: ipcFrameError } },
   ]) {
     const diagnostics: CodexWorkerDiagnostic[] = [];
-    appendSafeItemDiagnostic(diagnostics, item);
+    appendItemDiagnostic(diagnostics, item);
     assert.deepEqual(diagnostics, []);
   }
 }
 
-async function testCodeModeFrameDiagnosticSurvivesSuccessfulTurn() {
-  return withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
-    for (const event of [
-      { type: "error", message: ipcFrameError },
-      {
-        type: "item.completed",
-        item: { id: "error-1", type: "error", message: ipcFrameError },
-      },
-    ]) {
-      await writeFile(
-        promptPath,
-        `IPC_DIAGNOSTIC_EVENT\n${JSON.stringify(event)}\n`,
-      );
-      const result = await new CodexSdkWorkerExecutor({
-        parentSandbox: trustedParentSandbox,
-      }).run({
-        kind: "dedup",
-        promptPath,
-        workingDirectory,
-        subagents: 0,
-        signal: new AbortController().signal,
-      });
-      assert.equal(result.threadId, "fixture-thread-id");
-      assert.deepEqual(result.diagnostics, [
-        { code: "artifact_tool_failed", message: ipcFrameError },
-      ]);
-    }
-  });
-}
-
 async function testStreamTerminationWithoutTerminalEventFails() {
   await assert.rejects(
-    runFixtureWorker("INCOMPLETE_STREAM", "discovery", 3),
+    runFixtureWorker("INCOMPLETE_STREAM", 3),
     /before turn\.completed.*fixture stream interrupted/i,
   );
 }
 
-async function testAbortPropagation() {
-  return withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
-    await writeFile(promptPath, "BLOCK_AFTER_START\n");
-    const abortController = new AbortController();
-    const execution = new CodexSdkWorkerExecutor({
-      parentSandbox: trustedParentSandbox,
-    }).run({
-      kind: "discovery",
-      promptPath,
-      workingDirectory,
-      subagents: 0,
-      signal: abortController.signal,
-      onThreadStarted: () => abortController.abort("fixture cancellation"),
-    });
-    await assert.rejects(
-      execution,
-      (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
-        error?.name === "AbortError" ||
-        /abort|SIGTERM/i.test(error?.message ?? ""),
-    );
-  });
-}
-
 async function testCompletedWorkerSettlesWithoutWaitingForProcessExit() {
   const fixture = await fakeCodexFixture();
-  const previousPath = process.env.CODEX_CLI_PATH;
-  process.env.CODEX_CLI_PATH = fixture.executablePath;
+  const deep = path.join(fixture.root, "worker.toml");
+  await writeFile(
+    deep,
+    '[worker_runtime]\nnative_profile = "completion_fixture"\n',
+  );
+  await writeFile(
+    path.join(fixture.root, "completion_fixture.config.toml"),
+    'model_provider = "openai"\n',
+  );
+  const prompt = path.join(fixture.root, "prompt.md");
+  await writeFile(prompt, "COMPLETE_THEN_HANG_IGNORE_TERMINATION");
+  const restore = replaceEnvironment({
+    CODEX_HOME: fixture.root,
+    CODEX_SECURITY_CONFIG_PATH: path.join(fixture.root, "config.toml"),
+    CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: deep,
+  });
+  let worker: ChildProcess | undefined;
+  const restoreSpawn = mockWorkerSpawn(fixture.executablePath, (child) => {
+    worker = child;
+  });
+  const deadline = Promise.withResolvers<never>();
+  const timer = setTimeout(
+    () =>
+      deadline.reject(
+        new Error("profiled worker did not settle after turn.completed"),
+      ),
+    10_000,
+  );
   const controller = new AbortController();
-  const unexpectedErrors: unknown[] = [];
-  const captureUnexpectedError = (error: NodeJS.ErrnoException) =>
-    unexpectedErrors.push(error);
-  let execution;
-  let timeout;
-  let childPid!: number;
-
-  process.on("uncaughtException", captureUnexpectedError);
+  const execution = runWorker(prompt, fixture.root, {
+    resumeThreadId: "resumed",
+    signal: controller.signal,
+  });
   try {
-    const promptPath = path.join(fixture.root, "prompt.md");
-    const workingDirectory = path.join(fixture.root, "artifacts");
-    await mkdir(workingDirectory);
-    await writeFile(promptPath, "COMPLETE_THEN_HANG\n");
-    execution = new CodexSdkWorkerExecutor({
-      parentSandbox: trustedParentSandbox,
-    }).run({
-      kind: "discovery",
-      promptPath,
-      workingDirectory,
-      subagents: 0,
-      signal: controller.signal,
-    });
-
-    const result = await Promise.race([
-      execution,
-      new Promise((_, reject) => {
-        timeout = setTimeout(() => {
-          controller.abort("completed worker fixture timed out");
-          reject(
-            new Error("completed worker did not settle after turn.completed"),
-          );
-        }, 1_000);
-      }),
-    ]);
-    clearTimeout(timeout);
-    assert.equal(result.threadId, "fixture-thread-id");
-    childPid = (await readJson(fixture.markerPath)).pid;
-
-    controller.abort("coordinator immediately canceled its remaining workers");
-    await new Promise((resolve) => setTimeout(resolve, 250));
-
-    assert.deepEqual(unexpectedErrors, []);
-    assert.throws(() => process.kill(childPid, 0), { code: "ESRCH" });
+    const result = await Promise.race([execution, deadline.promise]);
+    controller.abort("canceled siblings");
+    assert.equal(result.threadId, "resumed");
+    assert.equal(result.usage?.cache_write_input_tokens, 0);
+    assert.equal(result.usage?.cache_write_input_tokens_reported, false);
+    assert.equal(result.usage?.input_tokens, 2);
+    assert.equal(result.usage?.total_tokens, 4);
+    assertFlagPair(
+      (await readJson(fixture.markerPath)).argv,
+      "--profile",
+      "completion_fixture",
+    );
   } finally {
-    clearTimeout(timeout);
-    controller.abort("completed worker fixture cleanup");
-    await execution?.catch(() => {});
-    if (childPid) {
-      try {
-        process.kill(childPid, "SIGKILL");
-      } catch {}
-    }
-    process.removeListener("uncaughtException", captureUnexpectedError);
-    restoreEnv("CODEX_CLI_PATH", previousPath);
+    clearTimeout(timer);
+    controller.abort();
+    worker?.kill("SIGKILL");
+    await execution.catch(() => {});
+    restoreSpawn();
+    restore();
   }
 }
 
-async function testUnstructuredConfigurationFailureRemainsRetryable() {
+async function testArtifactStartupTimeoutRemainsRetryable() {
   await assert.rejects(
-    runFixtureWorker("CONFIG_ERROR", "setup"),
-    (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
-      error?.name === "Error" &&
-      error.message.startsWith("Codex Exec exited with code 2:"),
+    runFixtureWorker("ARTIFACT_MCP_STARTUP_TIMEOUT"),
+    (error: Error) =>
+      error.name === "Error" &&
+      error.message.includes("cs_artifacts: request timed out"),
   );
 }
 
-async function testUnstructuredThreadStartFailureRemainsRetryable() {
-  await assert.rejects(
-    runFixtureWorker("THREAD_START_CONFIG_ERROR", "setup"),
-    (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
-      error?.name === "Error" &&
-      error.message.startsWith("Codex Exec exited with code 1:"),
-  );
-}
-
-async function testPolicyFailuresRemainWorkerErrors() {
-  for (const prompt of [
-    "CYBER_POLICY_ERROR",
-    "SAFETY_POLICY_ERROR",
-    "CYBERSECURITY_RISK_ERROR",
-    "HIGH_RISK_CYBER_ACTIVITY_ERROR",
-    "UPSTREAM_CYBERSECURITY_RISK_ERROR",
-    "UPSTREAM_HIGH_RISK_CYBER_ACTIVITY_ERROR",
-  ]) {
+async function testSetupExitDiagnosticsRemainRetryable() {
+  for (const [prompt, code] of [
+    ["CONFIG_ERROR", 2],
+    ["THREAD_START_CONFIG_ERROR", 1],
+  ] as const) {
     await assert.rejects(
       runFixtureWorker(prompt),
-      (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
-        error?.name === "Error" && isCodexCybersecurityPolicyRefusal(error),
+      (error: Error) =>
+        error.name === "Error" &&
+        error.message.startsWith(`Codex Exec exited with code ${code}:`),
+      prompt,
     );
   }
-}
-
-async function testRateLimitPolicyFailureRemainsRetryable() {
-  await assert.rejects(
-    runFixtureWorker("RATE_LIMIT_CYBER_POLICY_ERROR"),
-    (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
-      error?.name === "Error" &&
-      /429 Too Many Requests/.test(error?.message ?? ""),
-  );
 }
 
 async function testMalformedCommandEventsRemainRetryable() {
-  for (const output of [
-    "ordinary source text",
-    "config parser handles unknown keys",
-    "authentication required",
-    "Request blocked by cyberPolicy.",
-    "This request has been flagged for possible cybersecurity risk.",
-  ]) {
-    await withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
-      await writeFile(
-        promptPath,
-        `MALFORMED_COMMAND_EVENT\n${JSON.stringify(output)}\n`,
-      );
-      const onThreadId = mock.fn();
-      await assert.rejects(
-        new CodexSdkWorkerExecutor({
-          parentSandbox: trustedParentSandbox,
-        }).run({
-          kind: "discovery",
-          promptPath,
-          workingDirectory,
-          subagents: 0,
-          signal: new AbortController().signal,
-          onThreadStarted: onThreadId,
-        }),
-        (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
-          error?.name === "Error" &&
-          error.cause instanceof SyntaxError &&
-          error.message.startsWith("Failed to parse item: ") &&
-          error.message.includes('"id":"fixture-command"') &&
-          error.message.includes(JSON.stringify(output)),
-        `Malformed command output must remain retryable: ${output}`,
-      );
-      const threadId = onThreadId.mock.calls.at(-1)?.arguments[0];
-      assert.equal(threadId, "fixture-thread-id");
-    });
-  }
-}
-
-async function testArtifactStartupTimeoutClassification() {
-  for (const prompt of [
-    "ARTIFACT_MCP_STARTUP_TIMEOUT",
-    "LEGACY_ARTIFACT_MCP_STARTUP_TIMEOUT",
-    "ARTIFACT_MCP_STARTUP_TIMEOUT_REQUEST_TIMED_OUT",
-    "ARTIFACT_MCP_STARTUP_TIMEOUT_SYNC_AUTH_WARNING",
-    "LEGACY_ARTIFACT_MCP_STARTUP_TIMEOUT_SYNC_AUTH_WARNING",
-    "ARTIFACT_MCP_STARTUP_TIMEOUT_BOTH_AUTH_WARNINGS",
-    "LEGACY_ARTIFACT_MCP_STARTUP_TIMEOUT_BOTH_AUTH_WARNINGS",
-    "ARTIFACT_MCP_STARTUP_TIMEOUT_REQUEST_TIMED_OUT_SYNC_AUTH_WARNING",
-    "ARTIFACT_MCP_STARTUP_TIMEOUT_REQUEST_TIMED_OUT_BOTH_AUTH_WARNINGS",
-    "ARTIFACT_MCP_STARTUP_TIMEOUT_WITH_MISSING_API_KEY",
-    "ARTIFACT_MCP_STARTUP_TIMEOUT_WITH_POLICY_REFUSAL",
-    "ARTIFACT_MCP_STARTUP_TIMEOUT_REQUEST_TIMED_OUT_SYNC_AUTH_WARNING_WITH_MISSING_API_KEY",
-    "ARTIFACT_MCP_STARTUP_TIMEOUT_REQUEST_TIMED_OUT_BOTH_AUTH_WARNINGS_WITH_POLICY_REFUSAL",
-    "OTHER_MCP_STARTUP_TIMEOUT",
-    "OTHER_MCP_STARTUP_TIMEOUT_REQUEST_TIMED_OUT_SYNC_AUTH_WARNING",
-    "CATALOG_AUTH_ONLY",
-    "SYNC_AUTH_ONLY",
-  ]) {
-    await assert.rejects(
-      runFixtureWorker(prompt),
-      (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
-        error?.name === "Error",
-      `${prompt} should remain retryable`,
+  const output = "Request blocked by cyberPolicy.";
+  await withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
+    await writeFile(
+      promptPath,
+      `MALFORMED_COMMAND_EVENT\n${JSON.stringify(output)}\n`,
     );
-  }
+    const onThreadId = mock.fn();
+    await assert.rejects(
+      runWorker(promptPath, workingDirectory, {
+        onThreadStarted: onThreadId,
+      }),
+      (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
+        error?.name === "Error" &&
+        error.cause instanceof SyntaxError &&
+        error.message.startsWith("Failed to parse item: ") &&
+        error.message.includes('"id":"fixture-command"') &&
+        error.message.includes(JSON.stringify(output)),
+      `Malformed command output must remain retryable: ${output}`,
+    );
+    const threadId = onThreadId.mock.calls.at(-1)?.arguments[0];
+    assert.equal(threadId, "fixture-thread-id");
+  });
 }
 
 async function testMissingParentSandboxFailsBeforeWorkerLaunch() {
@@ -2033,13 +2452,12 @@ async function testMissingParentSandboxFailsBeforeWorkerLaunch() {
   process.env.CODEX_CLI_PATH = fixture.executablePath;
   try {
     await assert.rejects(
-      new CodexSdkWorkerExecutor().run({
-        kind: "discovery",
-        promptPath: path.join(fixture.root, "missing-prompt.md"),
-        workingDirectory: path.join(fixture.root, "artifacts"),
-        subagents: 0,
-        signal: new AbortController().signal,
-      }),
+      new CodexSdkWorkerExecutor().run(
+        workerRequest(
+          path.join(fixture.root, "missing-prompt.md"),
+          path.join(fixture.root, "artifacts"),
+        ),
+      ),
       (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
         error?.name === "DeepScanNonRetryableError" &&
         /verified parent sandbox metadata/i.test(error.message),
@@ -2060,15 +2478,7 @@ async function testDisallowedWorkerProfileFailsBeforeWorkerLaunch() {
       await writeFile(promptPath, "fixture blocked worker prompt\n");
 
       await assert.rejects(
-        new CodexSdkWorkerExecutor({
-          parentSandbox: trustedParentSandbox,
-        }).run({
-          kind: "discovery",
-          promptPath,
-          workingDirectory,
-          subagents: 0,
-          signal: new AbortController().signal,
-        }),
+        runWorker(promptPath, workingDirectory),
         (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
           error?.name === "DeepScanNonRetryableError" &&
           error.message.includes("codex_security_deep_scan_worker") &&
@@ -2096,15 +2506,7 @@ async function testRuntimePermissionProfileFallbackStopsAndDiscards() {
       await writeFile(promptPath, `${marker}\n`);
 
       await assert.rejects(
-        new CodexSdkWorkerExecutor({
-          parentSandbox: trustedParentSandbox,
-        }).run({
-          kind: "discovery",
-          promptPath,
-          workingDirectory,
-          subagents: 0,
-          signal: new AbortController().signal,
-        }),
+        runWorker(promptPath, workingDirectory),
         (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
           error?.name === "DeepScanNonRetryableError" &&
           error.message.includes("worker was stopped") &&
@@ -2117,220 +2519,21 @@ async function testRuntimePermissionProfileFallbackStopsAndDiscards() {
   }
 }
 
-async function runFixtureWorker(
-  prompt: string,
-  kind: DeepScanWorkerKind = "discovery",
-  subagents = 0,
+function runWorker(
+  promptPath: string,
+  workingDirectory: string,
+  options: Partial<CodexWorkerRequest> = {},
 ) {
+  return new CodexSdkWorkerExecutor({
+    parentSandbox: trustedParentSandbox,
+  }).run(workerRequest(promptPath, workingDirectory, options));
+}
+
+async function runFixtureWorker(prompt: string, subagents = 0) {
   return withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
     await writeFile(promptPath, `${prompt}\n`);
-    return await new CodexSdkWorkerExecutor({
-      parentSandbox: trustedParentSandbox,
-    }).run({
-      kind,
-      promptPath,
-      workingDirectory,
-      subagents,
-      signal: new AbortController().signal,
-    });
+    return await runWorker(promptPath, workingDirectory, { subagents });
   });
-}
-
-async function fakeCodexFixture(
-  preflightProfile = emptyWorkerPermissionProfile,
-  preflightAllowed = true,
-  accountResult: {
-    account: { type: string } | null;
-    requiresOpenaiAuth: boolean;
-  } = { account: { type: "apiKey" }, requiresOpenaiAuth: true },
-) {
-  const root = await temporaryDirectories.create(
-    "codex-security-sdk-executor-",
-  );
-  const markerPath = path.join(root, "invocation.json");
-  const preflightMarkerPath = path.join(root, "preflight.json");
-  const scriptPath = path.join(root, "fake-codex.mjs");
-  await writeFile(
-    scriptPath,
-    `#!/usr/bin/env node
-import { writeFileSync } from "node:fs";
-const preflightProfile = ${JSON.stringify(preflightProfile)};
-const preflightAllowed = ${JSON.stringify(preflightAllowed)};
-const accountResult = ${JSON.stringify(accountResult)};
-const preflightMarkerPath = process.env.FAKE_CODEX_PREFLIGHT_MARKER ?? ${JSON.stringify(preflightMarkerPath)};
-if (process.argv.includes('app-server')) {
-  const preflight = { cwd: process.cwd(), codexHome: process.env.CODEX_HOME, gitEnvironment: Object.fromEntries(['PATH', 'CODEX_SECURITY_GIT', 'GIT_SSH_COMMAND', 'GIT_CONFIG_GLOBAL'].map(name => [name, process.env[name]])), requests: [] };
-  writeFileSync(preflightMarkerPath, JSON.stringify(preflight));
-  let buffer = '';
-  process.stdin.setEncoding('utf8');
-  process.stdin.on('data', (chunk) => {
-    buffer += chunk;
-    while (true) {
-      const newline = buffer.indexOf('\\n');
-      if (newline < 0) return;
-      const line = buffer.slice(0, newline).trim();
-      buffer = buffer.slice(newline + 1);
-      if (!line) continue;
-      const message = JSON.parse(line);
-      if (message.method === 'initialized') continue;
-      if (message.method === 'config/read' || message.method === 'permissionProfile/list') {
-        preflight.requests.push({ method: message.method, cwd: message.params?.cwd });
-        writeFileSync(preflightMarkerPath, JSON.stringify(preflight));
-      }
-      let result;
-      if (message.method === 'initialize') {
-        result = { userAgent: 'fixture', codexHome: '/fixture', platformFamily: 'unix', platformOs: 'macos' };
-      } else if (message.method === 'config/read') {
-        result = { config: { default_permissions: 'codex_security_deep_scan_worker', permissions: { codex_security_deep_scan_worker: preflightProfile } }, origins: {}, layers: null };
-      } else if (message.method === 'permissionProfile/list') {
-        result = { data: [{ id: 'codex_security_deep_scan_worker', description: null, allowed: preflightAllowed }], nextCursor: null };
-      } else if (message.method === 'account/read') {
-        result = accountResult;
-      } else if (message.method === 'configRequirements/read') {
-        result = { requirements: { allowedPermissionProfiles: { existing_profile: true } } };
-      } else {
-        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } }) + '\\n');
-        continue;
-      }
-      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + '\\n');
-    }
-  });
-  process.stdin.on('end', () => process.exit(0));
-} else {
-const stdin = (await process.stdin.toArray()).join('');
-const openaiAuthentication = stdin.includes('CAPTURE_SYNTHETIC_OPENAI_AUTH') ? { OPENAI_API_KEY: process.env.OPENAI_API_KEY, CODEX_API_KEY: process.env.CODEX_API_KEY } : undefined;
-const bedrockAuthentication = stdin.includes('CAPTURE_SYNTHETIC_BEDROCK_AUTH') ? Object.fromEntries(JSON.parse(process.env.FAKE_CODEX_BEDROCK_ENV_KEYS).map((name) => [name, process.env[name]])) : undefined;
-writeFileSync(process.env.FAKE_CODEX_MARKER, JSON.stringify({ argv: process.argv.slice(2), stdin, cwd: process.cwd(), codexHome: process.env.CODEX_HOME, gitEnvironment: Object.fromEntries(['PATH', 'CODEX_SECURITY_GIT', 'GIT_SSH_COMMAND', 'GIT_CONFIG_GLOBAL'].map(name => [name, process.env[name]])), configPath: process.env.CODEX_SECURITY_CONFIG_PATH, deepConfigPath: process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH, python: process.env.PYTHON, providerKey: process.env.SYNTHETIC_GATEWAY_KEY, originator: process.env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE, ...(stdin.includes('COMPLETE_THEN_HANG') ? { pid: process.pid } : {}), ...(openaiAuthentication ? { openaiAuthentication } : {}), ...(bedrockAuthentication ? { bedrockAuthentication } : {}) }));
-if (stdin.includes('COMPLETE_THEN_HANG')) process.on('SIGTERM', () => setTimeout(() => process.exit(0), 100));
-if (stdin.includes('THREAD_START_CONFIG_ERROR')) { console.error('Error: thread/start: thread/start failed: agents.max_threads cannot be set when features.multi_agent_v2 is enabled (code -32600)'); process.exit(1); }
-if (stdin.includes('CONFIG_ERROR')) { console.error('failed to load configuration: invalid value'); process.exit(2); }
-if (stdin.includes('MCP_STARTUP_TIMEOUT') || stdin.includes('CATALOG_AUTH_ONLY') || stdin.includes('SYNC_AUTH_ONLY')) {
-  const syncWarning = stdin.includes('SYNC_AUTH_WARNING') || stdin.includes('SYNC_AUTH_ONLY');
-  const bothWarnings = stdin.includes('BOTH_AUTH_WARNINGS');
-  if (!syncWarning || bothWarnings) console.error('chatgpt authentication required for remote plugin catalog; api key auth is not supported');
-  if (syncWarning || bothWarnings) console.error('chatgpt authentication required to sync remote plugins; api key auth is not supported');
-  if (!stdin.includes('CATALOG_AUTH_ONLY') && !stdin.includes('SYNC_AUTH_ONLY')) {
-    const serverName = stdin.includes('OTHER_MCP_STARTUP_TIMEOUT') ? 'other_server' : stdin.includes('LEGACY_ARTIFACT_MCP_STARTUP_TIMEOUT') ? 'codex_security_artifacts' : 'cs_artifacts';
-    const timeout = stdin.includes('REQUEST_TIMED_OUT') ? 'request timed out' : 'timed out handshaking with MCP server after 30s';
-    console.error('required MCP servers failed to initialize: ' + serverName + ': ' + timeout);
-  }
-  if (stdin.includes('WITH_MISSING_API_KEY')) console.error('missing API key');
-  if (stdin.includes('WITH_POLICY_REFUSAL')) console.error('Request blocked by cyberPolicy.');
-  process.exit(1);
-}
-const resumeIndex = process.argv.indexOf('resume');
-const threadId = resumeIndex === -1 ? 'fixture-thread-id' : process.argv[resumeIndex + 1];
-console.log(JSON.stringify({ type: 'thread.started', thread_id: threadId }));
-if (stdin.includes('IPC_DIAGNOSTIC_EVENT')) console.log(stdin.split('\\n')[1]);
-if (stdin.includes('MALFORMED_COMMAND_EVENT')) {
-  const output = JSON.parse(stdin.split('\\n')[1]);
-  const event = { type: 'item.completed', item: { id: 'fixture-command', type: 'command_execution', command: 'cat example.ts', aggregated_output: output, exit_code: 0, status: 'completed' } };
-  console.log(JSON.stringify(event).slice(0, -1));
-  process.exit(0);
-}
-const permissionProfileFallbackWarning = 'Configured value for \`permission_profile\` is disallowed by requirements; falling back from \`codex_security_deep_scan_worker\` to required value \`:read-only\`.';
-if (stdin.includes('PERMISSION_PROFILE_FALLBACK_ITEM')) console.log(JSON.stringify({ type: 'item.completed', item: { id: 'warning-1', type: 'error', message: permissionProfileFallbackWarning } }));
-if (stdin.includes('PERMISSION_PROFILE_FALLBACK_EVENT')) console.log(JSON.stringify({ type: 'error', message: permissionProfileFallbackWarning }));
-if (stdin.includes('BLOCK_AFTER_START')) await new Promise(() => {});
-if (stdin.includes('RATE_LIMIT_CYBER_POLICY_ERROR')) { console.log(JSON.stringify({ type: 'turn.failed', error: { message: '429 Too Many Requests: Request blocked by cyberPolicy.' } })); process.exit(0); }
-if (stdin.includes('CYBER_POLICY_ERROR')) { console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'Request blocked by cyberPolicy.' } })); process.exit(0); }
-if (stdin.includes('SAFETY_POLICY_ERROR')) { console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'Request blocked by a safety policy violation.' } })); process.exit(0); }
-if (stdin.includes('UPSTREAM_CYBERSECURITY_RISK_ERROR')) { console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'This request has been flagged for possible cybersecurity risk.' } })); process.exit(0); }
-if (stdin.includes('UPSTREAM_HIGH_RISK_CYBER_ACTIVITY_ERROR')) { console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'This request has been flagged for potentially high-risk cyber activity.' } })); process.exit(0); }
-if (stdin.includes('CYBERSECURITY_RISK_ERROR')) { console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'This content was flagged for possible cybersecurity risk.' } })); process.exit(0); }
-if (stdin.includes('HIGH_RISK_CYBER_ACTIVITY_ERROR')) { console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'This content was flagged for potentially high-risk cyber activity.' } })); process.exit(0); }
-if (stdin.includes('RETRYABLE_STREAM_ERROR')) console.log(JSON.stringify({ type: 'error', message: 'Reconnecting... 2/5 (stream disconnected before completion: websocket closed by server before response.completed)' }));
-if (stdin.includes('INCOMPLETE_STREAM')) { console.log(JSON.stringify({ type: 'error', message: 'fixture stream interrupted' })); process.exit(0); }
-if (stdin.includes('BWRAP_NAMESPACE_FAILURE')) console.log(JSON.stringify({ type: 'item.completed', item: { id: 'command-1', type: 'command_execution', command: 'super-secret-command', aggregated_output: 'private source text\\nbwrap: Creating new namespace failed: nesting depth or /proc/sys/user/max_user_namespaces exceeded (ENOSPC)', exit_code: 1, status: 'failed' } }));
-if (stdin.includes('ARTIFACT_TOOL_')) {
-  const server = stdin.includes('FOREIGN_ARTIFACT_TOOL_') ? 'untrusted_server' : stdin.includes('LEGACY_OWNED_ARTIFACT_TOOL_') ? 'codex_security_artifacts' : 'cs_artifacts';
-  const tool = stdin.includes('ADDITIONAL_OWNED_ARTIFACT_TOOL_') ? 'additional_codex_security_worker_tool' : stdin.includes('DISCOVERY_OWNED_ARTIFACT_TOOL_') ? 'record_codex_security_discovery_candidates' : 'record_codex_security_deep_reduction';
-  const item = { id: 'mcp-1', type: 'mcp_tool_call', server, tool, arguments: { secret: 'Bearer synthetic-secret', source: 'private source text' }, result: stdin.includes('REJECTED') ? { content: [{ type: 'text', text: 'private output sk-proj-synthetic-secret' }] } : null, error: stdin.includes('TRANSPORT_FAILED') ? { message: 'transport closed sk-proj-synthetic-secret /private/customer/path' } : null, status: 'failed' };
-  console.log(JSON.stringify({ type: 'item.completed', item }));
-}
-console.log(JSON.stringify({ type: 'item.completed', item: { id: 'message-1', type: 'agent_message', text: 'fixture final response' } }));
-console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 } }));
-if (stdin.includes('COMPLETE_THEN_HANG')) { setInterval(() => {}, 1_000); await new Promise(() => {}); }
-}
-`,
-  );
-  await chmod(scriptPath, 0o755);
-  process.env.FAKE_CODEX_MARKER = markerPath;
-  return { root, markerPath, preflightMarkerPath, executablePath: scriptPath };
-}
-
-function assertReadOnlyWorkerPolicy(args: readonly string[]) {
-  assert.equal(args.includes("--sandbox"), false);
-  assert.equal(args.includes("--add-dir"), false);
-  assert.deepEqual(
-    args.filter((arg: string) => arg.startsWith("approval_policy=")),
-    ['approval_policy="never"'],
-  );
-  assert.equal(
-    args.some((arg: string) => arg.includes("network_access")),
-    false,
-  );
-  const override = workerPermissionProfileOverride(args);
-  assert.equal(override.includes('extends=":read-only"'), true);
-  assert.equal(override.includes('":root"="read"'), true);
-  assert.equal(override.includes("network={enabled=false}"), true);
-  assert.equal(override.includes('"write"'), false);
-}
-
-function workerPermissionProfileOverride(args: readonly string[]) {
-  assert.deepEqual(
-    args.filter((arg: string) => arg.startsWith("default_permissions=")),
-    ['default_permissions="codex_security_deep_scan_worker"'],
-  );
-  const overrides = args.filter((arg: string) =>
-    arg.startsWith("permissions.codex_security_deep_scan_worker="),
-  );
-  assert.equal(overrides.length, 1);
-  return overrides[0];
-}
-
-function assertWorkerSubagentPolicy(
-  args: readonly string[],
-  subagents: number,
-) {
-  assertConfigOverrides(args, {
-    "features.multi_agent_v2.enabled": false,
-    "features.multi_agent_v2.max_concurrent_threads_per_session": subagents + 1,
-    "features.multi_agent": undefined,
-    "features.code_mode.excluded_tool_namespaces": undefined,
-    ...(subagents === 0
-      ? {
-          "agents.max_threads": undefined,
-          "features.enable_fanout": false,
-          "features.code_mode.enabled": undefined,
-        }
-      : {
-          "agents.max_threads": subagents,
-          "features.enable_fanout": undefined,
-        }),
-  });
-  assert.equal(args.includes("features.multi_agent_v2.enabled=true"), false);
-}
-
-function restoreEnv(name: string, value: string | undefined) {
-  if (value === undefined) delete process.env[name];
-  else process.env[name] = value;
-}
-
-function assertConfigOverrides(
-  args: readonly string[],
-  values: Record<string, string | number | boolean | undefined>,
-) {
-  for (const [key, value] of Object.entries(values)) {
-    if (value === undefined) {
-      assert.equal(
-        args.some((arg) => arg.startsWith(`${key}=`)),
-        false,
-      );
-    } else {
-      assert.equal(args.includes(`${key}=${JSON.stringify(value)}`), true);
-    }
-  }
 }
 
 async function withWorkerFixture<Result>(
@@ -2342,14 +2545,97 @@ async function withWorkerFixture<Result>(
   ...options: Parameters<typeof fakeCodexFixture>
 ) {
   const fixture = await fakeCodexFixture(...options);
-  const previousPath = process.env.CODEX_CLI_PATH;
-  process.env.CODEX_CLI_PATH = fixture.executablePath;
+  const restoreSpawn = mockWorkerSpawn(fixture.executablePath);
   try {
     const promptPath = path.join(fixture.root, "prompt.md");
     const workingDirectory = path.join(fixture.root, "artifacts");
     await mkdir(workingDirectory);
     return await action(fixture, promptPath, workingDirectory);
   } finally {
-    restoreEnv("CODEX_CLI_PATH", previousPath);
+    restoreSpawn();
   }
+}
+
+async function testWorkerTerminalEvents() {
+  const quota = "Quota exceeded. Check your plan and billing details.";
+  const policy = "Request blocked by cyberPolicy.";
+  const namespace =
+    "private source\nbwrap: Creating new namespace failed: nesting depth or /proc/sys/user/max_user_namespaces exceeded (ENOSPC)";
+  const retry = "Reconnecting... 2/5 (stream disconnected before completion)";
+  const onNonRetryableError = mock.fn();
+  const item = (id: string, fields: Record<string, unknown>) => ({
+    type: "item.completed",
+    item: { id, ...fields },
+  });
+  const tool = (server: string) =>
+    item(server, {
+      type: "mcp_tool_call",
+      status: "failed",
+      server,
+      tool: "record_codex_security_scan_draft",
+      arguments: { secret: "private token" },
+      result: null,
+      error: { message: server + " disconnected" },
+    });
+  await withWorkerFixture(async (_fixture, prompt, output) => {
+    const events = [
+      { type: "error", message: retry },
+      { type: "error", message: quota },
+      item("reply", { type: "agent_message", text: policy }),
+      item("command", {
+        type: "command_execution",
+        status: "failed",
+        command: "private command",
+        exit_code: 1,
+        aggregated_output: namespace,
+      }),
+      tool("cs_artifacts"),
+      tool("foreign"),
+      { type: "error", message: ipcFrameError },
+      item("nested", {
+        type: "error",
+        message: ipcFrameError.replace("76008279", "76008280"),
+      }),
+    ];
+    await writeFile(
+      prompt,
+      "STREAM_EVENTS NULL_USAGE\n" + JSON.stringify(events),
+    );
+    const result = await runWorker(prompt, output, { onNonRetryableError });
+    assert.equal(onNonRetryableError.mock.callCount(), 0);
+    assert.equal(result.threadId, "fixture-thread-id");
+    assert.deepEqual(result.diagnostics, [
+      { code: "worker_error", message: retry },
+      { code: "worker_error", message: quota },
+      { code: "sandbox_namespace_exhausted", message: namespace },
+      { code: "artifact_tool_failed", message: "cs_artifacts disconnected" },
+      { code: "artifact_tool_failed", message: ipcFrameError },
+      {
+        code: "artifact_tool_failed",
+        message: ipcFrameError.replace("76008279", "76008280"),
+      },
+    ]);
+    for (const [message, permanent, resumeThreadId] of [
+      [policy, true, undefined],
+      ["Error running remote compact task: " + quota, true, "prior"],
+      ["429 Too Many Requests: " + policy, false, "prior"],
+    ] as const) {
+      await writeFile(
+        prompt,
+        "STREAM_EVENTS\n" +
+          JSON.stringify([{ type: "turn.failed", error: { message } }]),
+      );
+      onNonRetryableError.mock.resetCalls();
+      await assert.rejects(
+        runWorker(prompt, output, { onNonRetryableError, resumeThreadId }),
+        { name: permanent ? "DeepScanNonRetryableError" : "Error", message },
+      );
+      assert.deepEqual(
+        onNonRetryableError.mock.calls.map(
+          ({ arguments: [error] }) => error.message,
+        ),
+        permanent ? [message] : [],
+      );
+    }
+  });
 }

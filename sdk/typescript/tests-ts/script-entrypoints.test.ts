@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { symlink, writeFile } from "node:fs/promises";
+import { createTemporaryDirectories } from "./support/temporary-directories.js";
+import { buildNodeModule } from "./support/test-subprocess.js";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { runCommand } from "./support/shell.js";
@@ -8,19 +9,38 @@ import { runCommand } from "./support/shell.js";
 const repository = fileURLToPath(new URL("../../..", import.meta.url));
 let root: string;
 let linkedRepository: string;
-let compiled: string;
+const directories = createTemporaryDirectories(true);
+afterAll(directories.cleanup);
 let preload: string;
+let environment: NodeJS.ProcessEnv;
 
 beforeAll(async () => {
-  root = await mkdtemp(join(tmpdir(), "script entrypoints "));
+  root = await directories.create("script entrypoints ");
   linkedRepository = join(root, "linked checkout");
-  compiled = join(root, "compiled");
+
   preload = join(root, "stop-main.mjs");
-  await mkdir(compiled);
+  environment = {
+    ...process.env,
+    GH_TOKEN: undefined,
+    EVENT_NAME: "pull_request",
+    BASE_CHANGED: "false",
+    CI_RESULTS: "{}",
+    GITHUB_EVENT_NAME: "workflow_dispatch",
+    GITHUB_EVENT_PATH: join(root, "event.json"),
+    GITHUB_REPOSITORY: "example/project",
+    GITHUB_SHA: "1".repeat(40),
+    GITHUB_OUTPUT: join(root, "output"),
+    GITHUB_STEP_SUMMARY: "",
+    PR_NUMBER: undefined,
+  };
   await symlink(repository, linkedRepository, "junction");
   await writeFile(
     join(root, "package.json"),
-    JSON.stringify({ name: "@openai/codex-security", version: "99.1.2" }),
+    JSON.stringify({
+      name: "@openai/codex-security",
+      version: "99.1.2",
+      type: "module",
+    }),
   );
   await writeFile(join(root, "event.json"), "{}");
   await writeFile(
@@ -42,90 +62,93 @@ beforeAll(async () => {
     syncBuiltinESMExports();
   `,
   );
-  const build = await runCommand(
-    "node",
-    ["--run", "build:examples", "--", "--outDir", compiled],
-    {
-      cwd: join(repository, "sdk", "typescript"),
-      timeout: 30_000,
-    },
+  const compiled = await buildNodeModule(
+    join(repository, "examples/custom-validation/app.mts"),
+    root,
   );
-  expect(build.status, build.stderr).toBe(0);
-  await symlink(
-    join(compiled, "app.mjs"),
-    join(root, "linked app.mjs"),
-    "file",
-  );
+  await symlink(compiled, join(root, "app.mjs"), "file");
 });
 
-afterAll(async () => {
-  await rm(root, { recursive: true, force: true });
-});
-
-test.each([
-  "sdk/typescript/scripts/release-automation.mjs",
+const version = "sdk/typescript/scripts/release-automation.mjs";
+const target = ".github/scripts/invoice-desk-target.mjs";
+const ciGate = ".github/scripts/check-ci-results.mjs";
+const mcp = "plugins/codex-security/mcp-app/scripts/build_mcp_app.mjs";
+const standalone = [mcp, "app.mjs"];
+const scripts = [
+  version,
   "sdk/typescript/scripts/release-pr.mjs",
   "sdk/typescript/scripts/check-plugin-source.mjs",
   "sdk/typescript/scripts/build-plugin.mjs",
   "sdk/typescript/scripts/smoke-published-package.mjs",
   ".github/scripts/invoice-desk-source.mjs",
-  ".github/scripts/invoice-desk-target.mjs",
-  "app.mjs",
-])("runs %s through symlinks and stays inert when imported", async (script) => {
-  const direct =
-    script === "app.mjs" ? join(compiled, script) : join(repository, script);
-  const linked =
-    script === "app.mjs"
-      ? join(root, "linked app.mjs")
-      : join(linkedRepository, script);
-  const version = script.endsWith("release-automation.mjs");
-  const target = script.endsWith("invoice-desk-target.mjs");
-  const args = version ? ["version", join(root, "package.json")] : [];
-  const environment = {
-    ...process.env,
-    GITHUB_EVENT_NAME: "workflow_dispatch",
-    GITHUB_EVENT_PATH: join(root, "event.json"),
-    GITHUB_REPOSITORY: "example/project",
-    GITHUB_SHA: "1".repeat(40),
-    GITHUB_OUTPUT: join(root, "output"),
-    GITHUB_STEP_SUMMARY: "",
-    PR_NUMBER: undefined,
-  };
-  for (const invocation of [
-    [direct],
-    [linked],
-    ["--preserve-symlinks-main", linked],
-  ]) {
-    const result = await runCommand(
-      "node",
-      ["--import", pathToFileURL(preload).href, ...invocation, ...args],
-      {
-        env: environment,
-        timeout: 30_000,
-      },
-    );
-    expect(result.status, result.stderr).toBe(version || target ? 0 : 1);
-    if (version) expect(result.stdout).toBe("99.1.2\n");
-    else if (target)
-      expect(result.stdout).toContain(
-        `Main baseline at ${environment.GITHUB_SHA}`,
-      );
-    else expect(result.stderr).toContain("SCRIPT_MAIN_REACHED");
-  }
-  for (const argument of [[], ["unrelated argument"]]) {
-    const result = await runCommand(
-      "node",
-      [
-        "--import",
-        pathToFileURL(preload).href,
-        "--input-type=module",
-        "--eval",
-        `await import(${JSON.stringify(pathToFileURL(linked).href)})`,
-        ...argument,
-      ],
-      { env: environment, timeout: 30_000 },
+  ".github/scripts/select-ci-checks.mjs",
+  ".github/scripts/verify-pr-source.mjs",
+  ciGate,
+  target,
+  ...standalone,
+];
+
+function linked(script: string) {
+  return join(script.includes("/") ? linkedRepository : root, script);
+}
+
+function run(args: string[], input?: string, command = "node") {
+  const path = command === "node" ? pathToFileURL(preload).href : preload;
+  return runCommand(command, ["--import", path, ...args], {
+    env: environment,
+    input,
+    timeout: 30_000,
+  });
+}
+
+test("imports maintainer scripts from stdin and eval with virtual entrypoint paths", async () => {
+  const urls = scripts.map((script) => pathToFileURL(linked(script)).href);
+  const source = `for (const url of ${JSON.stringify(urls)}) await import(url); console.log("all imported");`;
+  for (const mode of [["-"], ["--eval", source, "missing file"]]) {
+    const result = await run(
+      ["--input-type=module", ...mode],
+      mode[0] === "-" ? source : undefined,
     );
     expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout + result.stderr).toBe("");
+    expect(result.stdout).toBe("all imported\n");
+  }
+});
+
+test.each(scripts)("runs %s via a symlink", async (script) => {
+  const args =
+    script === version ? ["version", join(root, "package.json")] : [];
+  // Standalone scripts have their own guards. The rest share the version command's guard.
+  const modes = [[] as string[]];
+  if (script === version || standalone.includes(script))
+    modes.push(["--preserve-symlinks-main"]);
+  const flags = script === mcp ? ["-predictable", "-expose-gc"] : [];
+  for (const mode of modes) {
+    const result = await run([...flags, ...mode, linked(script), ...args]);
+    if (script === version) expect(result.stdout).toBe("99.1.2\n");
+    else if (script === target)
+      expect(result.stdout).toContain(
+        `Main baseline at ${environment["GITHUB_SHA"]}`,
+      );
+    else if (script === mcp)
+      expect(result.stderr).toContain("Usage: node scripts/build_mcp_app.mjs");
+    else if (script === ciGate)
+      expect(result.stderr).toContain("classify-changes (missing result)");
+    else expect(result.stderr).toContain("SCRIPT_MAIN_REACHED");
+    expect(result.status).toBe(script === version || script === target ? 0 : 1);
+  }
+});
+
+test("imports the MCP build script under eval with a matching positional path", async () => {
+  const file = linked(mcp);
+  const expression = `void import(${JSON.stringify(pathToFileURL(file).href)})`;
+  for (const [command, mode, stdout] of [
+    ["node", ["--eval", expression], ""],
+    ["node", ["-pe", expression], "undefined\n"],
+    [process.execPath, [`-e${expression}`], ""],
+    [process.execPath, [`-p${expression}`], "undefined\n"],
+  ] as const) {
+    const result = await run([...mode, file], undefined, command);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toBe(stdout);
   }
 });

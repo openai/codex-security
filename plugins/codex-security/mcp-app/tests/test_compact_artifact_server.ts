@@ -1,14 +1,32 @@
-import { readJson, snapshotScanDraft, writeJson } from "./support/json.ts";
-import { finding } from "./scan-draft-fixture.ts";
+import Ajv2020 from "ajv/dist/2020.js";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { gitText } from "../scripts/git.mjs";
-import { temporaryDirectory } from "./support/temporary-directories.ts";
-import type { TextContent } from "@modelcontextprotocol/sdk/types.js";
+import {
+  artifactFixture,
+  owner,
+  pluginRoot,
+  type ArtifactClient,
+  type ScanClaim,
+} from "./artifact-server-fixture.ts";
+import { finding, workerDraft } from "./scan-draft-fixture.ts";
+import { readJson, snapshotScanDraft } from "./support/json.ts";
+
+type WorkspaceResult = {
+  workspace: { id: string; results: { scanId: string; scanDir: string } };
+};
 type CompletedResult = {
   scanId: string;
   manifest: {
     scan: {
       status: string;
-      sealedAt: string;
+      mode: string;
+      scope: { includePaths: string[]; excludePaths: string[] };
       artifacts: unknown[];
       target: Record<string, unknown> & { snapshotDigest: string };
     };
@@ -19,11 +37,7 @@ type CompletedResult = {
       fingerprints: { primary: string };
     })[];
   };
-  coverage: Record<string, unknown> & { surfaces: { disposition: string }[] };
-};
-type ToolResponse = Awaited<ReturnType<Client["callTool"]>>;
-type WorkspaceResult = {
-  workspace: { id: string; results: { scanId: string; scanDir: string } };
+  review: { excludedPaths: string[] };
 };
 type ScanResult = {
   scan: {
@@ -33,74 +47,472 @@ type ScanResult = {
     handoffClaimToken?: string;
   };
 };
-import { readOnlyParentSandboxState } from "./sandbox-state.ts";
-import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import {
-  mkdtemp,
-  mkdir,
-  readFile,
-  realpath,
-  rm,
-  writeFile,
-} from "node:fs/promises";
-import path from "node:path";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
-import { applicationRoot, buildServer } from "./build-server.ts";
+const recordDraft = "record_codex_security_scan_draft";
+const getContext = "get_codex_security_scan_context";
+const complete = "complete_codex_security_scan";
+const getCompleted = "get_codex_security_completed_scan";
+const prepareItems = "prepare_codex_security_review_items";
+const listItems = "list_codex_security_review_items";
+const recordCandidates = "record_codex_security_discovery_candidates";
+const listCandidates = "list_codex_security_candidates";
+const validate = "record_codex_security_candidate_validations";
+const assess = "record_candidate_attack_paths";
+const updateProgress = "update_codex_security_scan_progress";
+const invalid = /Input validation error/;
+const missingClaim = /requires its current continuation claim/;
+const fixtureFile = "src/fixture.py";
 
-const pluginRoot = path.resolve(applicationRoot, "..");
-const bundledPluginRoot = process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT
-  ? path.resolve(process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT)
-  : path.resolve(applicationRoot, "../../../sdk/typescript/_bundled_plugin");
-const temporaryRoot = await temporaryDirectory("codex-security-artifact-mcp-");
+function workerEnvironment(repo: string, scanId: string, output: string) {
+  return {
+    CODEX_SECURITY_ARTIFACT_ROOT: output,
+    CODEX_SECURITY_REPO_ROOT: repo,
+    CODEX_SECURITY_ARTIFACT_LAYOUT: "worker",
+    CODEX_SECURITY_SCAN_ID: scanId,
+    CODEX_SECURITY_PLUGIN_ROOT: pluginRoot,
+  };
+}
 
-try {
-  const runtimeBundle = path.join(temporaryRoot, "server.cjs");
-  await buildServer(runtimeBundle, {
-    define: {
-      __dirname: JSON.stringify(path.join(bundledPluginRoot, "mcp")),
-      "import.meta.url": "__filename",
+async function startAppScan(
+  tools: ArtifactClient,
+  selection: Record<string, unknown>,
+) {
+  const { workspace } = await tools.call<WorkspaceResult>(
+    "open_codex_security_workspace",
+    selection,
+    null,
+  );
+  const sessionId = workspace.id;
+  await tools.call(
+    "submit_codex_security_setup",
+    { ...selection, sessionId },
+    null,
+  );
+  const started = await tools.call<WorkspaceResult>(
+    "start_codex_security_scan",
+    { sessionId },
+    null,
+  );
+  const { scanId, scanDir } = started.workspace.results;
+  const claimToken = randomUUID();
+  await tools.call(
+    "claim_codex_security_scan_handoff_delivery",
+    { scanId, claimToken },
+    null,
+  );
+  await tools.call(
+    "attach_codex_security_scan_continuation_thread",
+    { scanId, claimToken, threadId: owner },
+    null,
+  );
+  return { scanDir, claim: { scanId, handoffClaimToken: claimToken } };
+}
+
+async function writeLargeCheckpoint(
+  tools: ArtifactClient,
+  scanId: string,
+  dir: string,
+  layout: "parent" | "worker",
+) {
+  // The SDK's default 10 MiB line limit applies across fields as well as to a single excerpt.
+  const fields = layout === "worker" ? [6, 6] : [11];
+  const findings = fields.map((mib, index) => ({
+    ...finding(String(index), fixtureFile),
+    evidenceExcerpt: String(index).repeat(mib * 1024 * 1024),
+  }));
+  const result = await tools.call(recordDraft, {
+    ...workerDraft(findings),
+    scanId,
+    complete: false,
+  });
+  assert.equal(result.status, "draft_written");
+  assert.equal(result.findingCount, fields.length);
+  const head = await readJson(dir, "checkpoint-head.json");
+  const checkpoint = await readJson(dir, "checkpoints", head.checkpoint);
+  assert.equal(checkpoint.complete, false);
+  const current = await readJson(
+    dir,
+    layout === "worker" ? "result.json" : "findings.json",
+  );
+  for (const saved of [current, checkpoint]) {
+    assert.equal(saved.scanId, scanId);
+    assert.equal(saved.findings.length, fields.length);
+    for (const { ruleId, evidenceExcerpt } of findings) {
+      const entry = saved.findings.find(
+        (row: { ruleId: string }) => row.ruleId === ruleId,
+      );
+      assert.ok(
+        entry?.evidenceExcerpt === evidenceExcerpt,
+        ruleId + " evidence changed",
+      );
+    }
+  }
+}
+function assertNoArtifactDestination(tool: Tool) {
+  for (const forbidden of [
+    "path",
+    "artifactPath",
+    "outputPath",
+    "root",
+    "operation",
+  ]) {
+    assert.equal(
+      Object.hasOwn(tool.inputSchema.properties ?? {}, forbidden),
+      false,
+      `${tool.name} must not accept a model-selected artifact destination (${forbidden}).`,
+    );
+  }
+}
+
+type FieldSchema = { properties: Record<string, unknown> };
+function assertSemanticInputProperties(schema: Tool["inputSchema"]) {
+  const { scope, findings, reviewState } = schema.properties as {
+    scope: FieldSchema;
+    findings: { items: FieldSchema };
+    reviewState: FieldSchema;
+  };
+  const ajv = new Ajv2020({ strict: false, validateFormats: false });
+  function checkFields(shape: FieldSchema, valid: object, reserved: string[]) {
+    const accepts = ajv.compile(shape);
+    assert.ok(
+      accepts({ ...valid, custom: "authored" }),
+      ajv.errorsText(accepts.errors),
+    );
+    for (const key of reserved) {
+      assert.ok(!Object.hasOwn(shape.properties, key), key + " is advertised");
+      assert.ok(
+        !accepts({ ...valid, [key]: "host-provided" }),
+        key + " is accepted",
+      );
+    }
+  }
+  checkFields(scope, {}, ["includePaths", "excludePaths"]);
+  checkFields(findings.items, finding("fixture", fixtureFile), [
+    "findingId",
+    "occurrenceId",
+    "fingerprints",
+  ]);
+  checkFields(reviewState, workerDraft([]).reviewState, [
+    "documentType",
+    "schemaVersion",
+    "scanId",
+    "mode",
+    "inventoryStrategy",
+    "includePaths",
+    "excludePaths",
+    "receiptRefs",
+  ]);
+  assert.ok(!Object.hasOwn(reviewState.properties, "completeness"));
+}
+test("the parent binds artifact tools to a scan and hides worker-only operations", async (t) => {
+  const { connect } = await artifactFixture(t);
+  const client = await connect();
+  const tools = await client.list();
+  const names = new Set(tools.map((tool) => tool.name));
+  for (const name of [
+    "record_codex_security_worker_threat_model",
+    "get_codex_security_deep_reducer_inputs",
+    "record_codex_security_deep_reduction",
+  ])
+    assert.ok(!names.has(name), name);
+  for (const name of [
+    "get_codex_security_finding_issues",
+    "record_codex_security_finding_issues",
+  ])
+    assert.ok(names.has(name), name);
+  for (const name of [
+    prepareItems,
+    listItems,
+    recordCandidates,
+    listCandidates,
+    validate,
+    assess,
+    recordDraft,
+    getCompleted,
+  ]) {
+    const tool = tools.find((item) => item.name === name);
+    assert.ok(tool, name);
+    assert.ok(tool.inputSchema.required?.includes("scanId"), name);
+    assertNoArtifactDestination(tool);
+    if (name === recordDraft) assertSemanticInputProperties(tool.inputSchema);
+  }
+  const deep = "start_codex_security_deep_scan";
+  const context = tools.find((t) => t.name === deep)?.inputSchema.properties
+    ?.userContext as { minLength?: number; maxLength?: number };
+  assert.equal(context.minLength, undefined);
+  assert.equal(context.maxLength, undefined);
+  await client.reject(
+    deep,
+    { targetPath: pluginRoot, userContext: "" },
+    /owning Codex thread context/,
+    null,
+  );
+  await client.reject(
+    deep,
+    { scanId: randomUUID(), userContext: "replacement" },
+    /persisted scan is authoritative/,
+  );
+});
+test("a desktop retry rejoins its large prompt-only checkpoint", async (t) => {
+  const { repo, connect } = await artifactFixture(t);
+  const tools = await connect();
+  const { text } = await tools.reply("get_codex_security_skill_instructions", {
+    topic: "standard-scan",
+    clientSurface: "desktop",
+  });
+  const launch = /`(start_codex_security_\w+_scan)`/.exec(text)?.[1];
+  assert.ok(launch);
+  const selection = {
+    targetPath: repo,
+    scope: ".",
+    mode: "standard",
+    userContext: "Review the fixture",
+  };
+  type Started = WorkspaceResult & { startDisposition: string };
+  const first = await tools.reply<Started>(launch, selection);
+  assert.equal(first.value.startDisposition, "created");
+  assert.match(first.text, /Skip it for Amazon Bedrock or API-key-only scans/);
+  const { scanId, scanDir } = first.value.workspace.results;
+  await writeLargeCheckpoint(tools, scanId, scanDir, "parent");
+  const head = path.join(scanDir, "checkpoint-head.json");
+  const before = await readFile(head);
+  const next = await tools.reply<Started>(launch, selection);
+  assert.doesNotMatch(next.text, /access-advisory/);
+  assert.equal(next.value.startDisposition, "joined");
+  assert.equal(next.value.workspace.results.scanId, scanId);
+  assert.deepEqual(await readFile(head), before);
+  const { scans } = await tools.call<{ scans: { scanId: string }[] }>(
+    "list_codex_security_scans",
+    { status: "running" },
+  );
+  assert.deepEqual(
+    scans.map((s) => s.scanId),
+    [scanId],
+  );
+});
+test("a worker accepts a checkpoint over the aggregate input limit and stays connected", async (t) => {
+  const { root, repo, connect } = await artifactFixture(t);
+  const output = path.join(root, "output");
+  const scanId = randomUUID();
+  await mkdir(output);
+  const client = await connect(workerEnvironment(repo, scanId, output));
+  await writeLargeCheckpoint(client, scanId, output, "worker");
+  const retry = await client.call(recordDraft, {
+    ...workerDraft([]),
+    scanId,
+    complete: false,
+  });
+  assert.equal(retry.findingCount, 2);
+});
+test("a restarted worker resolves retained review tasks", async (t) => {
+  const { root, repo, connect } = await artifactFixture(t);
+  const output = path.join(root, "output");
+  const scanId = randomUUID();
+  await mkdir(output);
+  const env = workerEnvironment(repo, scanId, output);
+  const client = await connect(env);
+  const tools = await client.list();
+  assert.deepEqual(
+    client.capabilities()?.experimental?.["codex/sandbox-state-meta"],
+    {},
+  );
+  assert.deepEqual(
+    tools.map((t) => t.name),
+    [recordDraft],
+  );
+  const [tool] = tools;
+  assertSemanticInputProperties(tool.inputSchema);
+  assert.deepEqual(tool.inputSchema.required, [
+    "scanId",
+    "findings",
+    "reviewState",
+  ]);
+  assert.equal(tool.inputSchema.additionalProperties, false);
+  assertNoArtifactDestination(tool);
+
+  const followUp = {
+    id: "uploads",
+    label: "Uploads",
+    disposition: "needs_follow_up",
+    notes: "Check the upload handler.",
+  };
+  const input = {
+    scanId,
+    findings: [],
+    reviewState: {
+      ...workerDraft([]).reviewState,
+      surfaces: [{ label: "API", disposition: "no_issue_found" }, followUp],
+      explicitExclusions: [
+        { pattern: "vendor/**", reason: "Third-party source." },
+      ],
+      deferred: [
+        {
+          id: "runtime-check",
+          reason: "Runtime confirmation remains unavailable.",
+        },
+      ],
     },
-    logOverride: { "empty-import-meta": "silent" },
-    target: "node20",
+  };
+
+  const resultPath = path.join(output, "result.json");
+  for (const forbiddenInput of [
+    { ...input, scope: { includePaths: ["src"] } },
+    { ...input, reviewState: { ...input.reviewState, mode: "repository" } },
+    {
+      ...input,
+      findings: [
+        { ...finding("fixture", "src/fixture.py"), findingId: "host-owned" },
+      ],
+    },
+  ]) {
+    await client.reject(recordDraft, forbiddenInput, invalid);
+  }
+  await client.reject(
+    recordDraft,
+    { ...input, scanId: randomUUID() },
+    /scanId does not match/,
+  );
+  await assert.rejects(readFile(resultPath), { code: "ENOENT" });
+  const result = await client.reply(recordDraft, input);
+  const saved = await readJson(resultPath);
+  const savedSurface = saved.reviewState.surfaces[0];
+  assert.equal(typeof savedSurface.id, "string");
+  assert.deepEqual(result.value, {
+    scanId,
+    findingCount: 0,
+    surfaceCount: 2,
+    deferredCount: 1,
+    assignedSurfaces: [{ index: 0, id: savedSurface.id }],
+    operation: "replace",
+    status: "draft_written",
+  });
+  assert.deepEqual(JSON.parse(result.text), result.value);
+  assert.deepEqual(saved, {
+    ...input,
+    reviewState: {
+      ...input.reviewState,
+      surfaces: [
+        {
+          ...input.reviewState.surfaces[0],
+          id: savedSurface.id,
+          receiptRefs: [],
+        },
+        { ...followUp, receiptRefs: [] },
+      ],
+    },
   });
 
-  for (const [bundle, runtimeLabel] of [
-    [runtimeBundle, "source"],
-    [path.join(bundledPluginRoot, "mcp", "server.mjs"), "shipped"],
-  ]) {
-    await testParentToolList(bundle);
-    await testClaimedParentArtifactOperations(bundle, runtimeLabel);
-    await testSemanticScanDraftCompletion(bundle, runtimeLabel);
-    await testCompactDiffScanCompletion(bundle, runtimeLabel);
-    await testDiscoveryWorkerToolList(bundle);
-    await testReducerWorkerToolList(bundle);
-  }
-} finally {
-  await rm(temporaryRoot, { recursive: true, force: true });
-}
-
-async function createScanFixture(label: string) {
-  const fixtureRoot = path.join(temporaryRoot, label);
-  const repoRoot = path.join(fixtureRoot, "repository");
-  const environment = {
-    CODEX_SECURITY_SCAN_ROOT: path.join(fixtureRoot, "scans"),
-    CODEX_SECURITY_STATE_DIR: path.join(fixtureRoot, "state"),
-  };
-  await mkdir(path.join(repoRoot, "src"), { recursive: true });
-  return { repoRoot, environment };
-}
-
-async function testCompactDiffScanCompletion(
-  bundle: string,
-  runtimeLabel: string,
-) {
-  const { repoRoot, environment } = await createScanFixture(
-    `compact-diff-${runtimeLabel}`,
+  await client.close();
+  const attempts = path.join(root, "attempts");
+  await mkdir(attempts);
+  await rename(output, path.join(attempts, "attempt-1"));
+  await mkdir(output);
+  const resumed = await connect(env);
+  const next = await resumed.call<{ retainedDeferred: { id: string }[] }>(
+    recordDraft,
+    {
+      ...input,
+      reviewState: { ...input.reviewState, surfaces: [], deferred: [] },
+    },
   );
+  assert.deepEqual(next, {
+    scanId,
+    findingCount: 0,
+    surfaceCount: 2,
+    deferredCount: 1,
+    retainedDeferred: input.reviewState.deferred,
+    retainedSurfaces: [{ ...followUp, receiptRefs: [] }],
+    operation: "replace",
+    status: "draft_written",
+  });
+  assert.deepEqual((await readJson(resultPath)).reviewState, saved.reviewState);
+
+  const closed = await resumed.call(recordDraft, {
+    ...input,
+    complete: true,
+    reviewState: {
+      ...input.reviewState,
+      surfaces: [{ ...followUp, disposition: "no_issue_found" }],
+      deferred: [],
+      resolvedDeferred: [
+        {
+          id: next.retainedDeferred[0].id,
+          reason: "Checked the runtime behavior.",
+        },
+      ],
+    },
+  });
+  assert.equal(closed.deferredCount, 0);
+  assert.equal(closed.retainedDeferred, undefined);
+  assert.equal(closed.retainedSurfaces, undefined);
+  for (const canonicalName of [
+    "scan-manifest.json",
+    "findings.json",
+    "coverage.json",
+  ]) {
+    await assert.rejects(readFile(path.join(output, canonicalName)), {
+      code: "ENOENT",
+    });
+  }
+  const final = await readJson(resultPath);
+  assert.deepEqual(final.reviewState.deferred, []);
+  assert.equal(
+    final.reviewState.surfaces.find((s: { id: string }) => s.id === "uploads")
+      .disposition,
+    "no_issue_found",
+  );
+});
+test("worker notes identify each author and remain visible only within their board after restart", async (t) => {
+  const { root, repo, connect } = await artifactFixture(t);
+  const scanId = randomUUID();
+  async function worker(id: string, author: string) {
+    const board = path.join(root, id);
+    const output = path.join(board, "workers", author, "output");
+    await mkdir(output, { recursive: true });
+    return connect({
+      ...workerEnvironment(repo, id, output),
+      CODEX_SECURITY_PLUGIN_ROOT: undefined,
+      CODEX_SECURITY_DISCOVERY_BOARD_ROOT: board,
+      CODEX_SECURITY_DISCOVERY_WORKER: author,
+    });
+  }
+  const first = await worker(scanId, "discovery-0001");
+  const second = await worker(scanId, "discovery-0002");
+  const post = "post_deep_scan_peer_note";
+  const read = "read_deep_scan_peer_notes";
+  const lead = { message: "Check the caller at api.ts:16." };
+  const [{ threadId }, another] = await Promise.all([
+    first.call(post, lead),
+    second.call(post, lead),
+  ]);
+  assert.notEqual(threadId, another.threadId);
+  assert.deepEqual(await first.call(post, lead), { id: threadId, threadId });
+  const reply = {
+    threadId,
+    message: "The caller checks the permission at api.ts:12.",
+  };
+  const { id } = await second.call(post, reply);
+  await second.reject(post, { ...reply, author: "discovery-0001" }, invalid);
+  await first.close();
+  const resumed = await worker(scanId, "discovery-0001");
+  const { notes } = await resumed.call<{ notes: { id: string }[] }>(read, {});
+  assert.deepEqual(
+    notes.map((n) => n.id).sort(),
+    [threadId, another.threadId].sort(),
+  );
+  assert.deepEqual(await resumed.call(read, { threadId }), {
+    notes: [
+      { ...lead, id: threadId, threadId, author: "discovery-0001" },
+      { ...reply, id, author: "discovery-0002" },
+    ],
+  });
+  const other = await worker(randomUUID(), "discovery-0001");
+  assert.deepEqual(await other.call(read, {}), { notes: [] });
+  await other.reject(post, reply, /ENOENT|not found|does not exist/);
+});
+test("a diff retains the selected changes and reads sealed artifacts after the checkout moves", async (t) => {
+  const { repo: repoRoot, connect } = await artifactFixture(t);
+  const tools = await connect();
   const git = (...arguments_: string[]) =>
     gitText(
       [
@@ -124,1556 +536,521 @@ async function testCompactDiffScanCompletion(
   git("commit", "-qm", "selected changes");
   const headRevision = git("rev-parse", "HEAD");
 
-  const client = await startClient(bundle, environment);
-  const ownerThread = `compact-diff-owner-${runtimeLabel}`;
-  const call = toolCaller(client, ownerThread);
-
-  try {
-    const selection = {
-      targetPath: repoRoot,
-      scope: ".",
-      mode: "diff",
-      diffTarget: { kind: "range", baseRevision, headRevision },
-    };
-    const { scanId, handoffClaimToken } = await startScan(
-      call,
-      ownerThread,
-      selection,
-      {
-        workspace: `${runtimeLabel}: open compact diff workspace`,
-        setup: `${runtimeLabel}: submit compact diff setup`,
-        scan: `${runtimeLabel}: start compact diff scan`,
-        claim: `${runtimeLabel}: claim compact diff scan`,
-        owner: `${runtimeLabel}: attach compact diff owner`,
-      },
-    );
-    requireSuccessfulTool<ScanResult>(
-      await call("get_codex_security_scan_context", {
-        scanId,
-        handoffClaimToken,
-      }),
-      `${runtimeLabel}: authenticate compact diff owner`,
-    );
-
-    for (const reserved of [
-      "artifacts/02_discovery/candidate_ledger.jsonl",
-      "artifacts/02_discovery/in_scope_files.txt",
-      "artifacts/01_context/false_positive_feedback.json",
-    ]) {
-      const rejected = await call("save_codex_security_artifact", {
-        scanId,
-        handoffClaimToken,
-        storage: "persistent",
-        path: `${reserved}/note.txt`,
-        content: "must not block typed writers",
-      });
-      assert.equal(
-        rejected.isError,
-        true,
-        `${runtimeLabel}: reject a canonical file used as a directory`,
-      );
-    }
-
-    const inventory = requireSuccessfulTool(
-      await call("prepare_codex_security_review_items", {
-        scanId,
-        handoffClaimToken,
-      }),
-      `${runtimeLabel}: prepare exact compact diff inventory`,
-    );
-    assert.equal(inventory.reviewItemsTotal, 2);
-    const reviewItems = requireSuccessfulTool(
-      await call("list_codex_security_review_items", {
-        scanId,
-        handoffClaimToken,
-      }),
-      `${runtimeLabel}: list compact diff inventory`,
-    );
-    assert.deepEqual(reviewItems.items, [
-      { path: "src/guard.py" },
-      { path: "src/handler.py" },
-    ]);
-
-    requireSuccessfulTool(
-      await call("record_codex_security_discovery_candidates", {
-        scanId,
-        candidates: [
-          {
-            cwe_ids: [],
-            locations: [
-              { path: "src/handler.py", start_line: 1, role: "root_control" },
-            ],
-            summary: "The changed handler may rely on the removed guard.",
-            evidence: "The selected change removes a neighboring guard.",
-          },
-        ],
-      }),
-      `${runtimeLabel}: record a diff candidate alongside a deleted file`,
-    );
-    const candidates = requireSuccessfulTool<{
-      rows: { candidate_id: string }[];
-    }>(
-      await call("list_codex_security_candidates", { scanId }),
-      `${runtimeLabel}: read compact diff candidates`,
-    );
-    requireSuccessfulTool(
-      await call("record_codex_security_candidate_validations", {
-        scanId,
-        validations: [
-          {
-            candidateId: candidates.rows[0].candidate_id,
-            validation: {
-              disposition: "suppressed",
-              method: "Static review of the changed handler.",
-              confidence: "high",
-              confidence_rationale:
-                "The changed handler has no security-sensitive operation.",
-              rubric: [
-                "The changed assignment does not cross a trust boundary.",
-              ],
-              evidence: ["value = 2"],
-              counterevidence_or_proof_gap:
-                "No attacker-controlled operation is present.",
-              remaining_uncertainty: "",
-            },
-          },
-        ],
-      }),
-      `${runtimeLabel}: record the compact diff validation`,
-    );
-    requireSuccessfulTool(
-      await call("record_candidate_attack_paths", {
-        scanId,
-        attackPaths: [],
-      }),
-      `${runtimeLabel}: close the empty compact diff attack-path phase`,
-    );
-    requireSuccessfulTool(
-      await call("record_codex_security_scan_draft", {
-        scanId,
-        handoffClaimToken,
-        findings: [],
-        coverage: {
-          completeness: "complete",
-          surfaces: [
-            {
-              label: "Changed handler and removed guard",
-              disposition: "rejected",
-            },
-          ],
-          explicitExclusions: [],
-          deferred: [],
-        },
-      }),
-      `${runtimeLabel}: record compact diff canonical semantics`,
-    );
-    requireSuccessfulTool<ScanResult>(
-      await call("complete_codex_security_scan", { scanId, handoffClaimToken }),
-      `${runtimeLabel}: complete compact diff scan`,
-    );
-    const completed = requireSuccessfulTool<CompletedResult>(
-      await call("get_codex_security_completed_scan", {
-        scanId,
-        handoffClaimToken,
-      }),
-      `${runtimeLabel}: read completed compact diff scan`,
-    );
-    assert.equal(completed.manifest.scan.target.baseRevision, baseRevision);
-    assert.equal(completed.manifest.scan.target.headRevision, headRevision);
-    assert.match(
-      completed.manifest.scan.target.snapshotDigest,
-      /^codex-security-snapshot\/v1:sha256:[a-f0-9]{64}$/u,
-    );
-    assert.equal(completed.coverage.inventoryStrategy, "diff");
-    assert.equal(completed.findings.findings.length, 0);
-  } finally {
-    await client.close();
-  }
-}
-
-async function testSemanticScanDraftCompletion(
-  bundle: string,
-  runtimeLabel: string,
-) {
-  const { repoRoot, environment } = await createScanFixture(
-    `semantic-draft-${runtimeLabel}`,
+  const { scanDir, claim } = await startAppScan(tools, {
+    targetPath: repoRoot,
+    scope: ".",
+    mode: "diff",
+    diffTarget: { kind: "range", baseRevision, headRevision },
+  });
+  const { scanId } = claim;
+  await tools.call(getContext, claim);
+  for (const [name, page] of [
+    [listItems, { cursor: "-1" }],
+    [listCandidates, { cursor: "01" }],
+    [listItems, { limit: 0 }],
+    [listCandidates, { limit: 1001 }],
+  ] as const)
+    await tools.reject(name, { scanId, ...page }, invalid);
+  const inventory = await tools.call(prepareItems, claim);
+  assert.equal(inventory.reviewItemsTotal, 2);
+  const gone = await tools.call(listItems, { scanId, limit: 1 });
+  assert.deepEqual(gone.items, [{ path: "src/guard.py" }]);
+  assert.ok(gone.nextCursor);
+  const modified = await tools.call(listItems, {
+    scanId,
+    cursor: gone.nextCursor,
+  });
+  assert.deepEqual(modified.items, [{ path: "src/handler.py" }]);
+  assert.equal(modified.nextCursor, undefined);
+  const candidateInput = {
+    cwe_ids: [],
+    locations: [
+      { path: "src/handler.py", start_line: 1, role: "root_control" },
+    ],
+    summary: "The changed handler may rely on the removed guard.",
+    evidence: "The selected change removes a neighboring guard.",
+  };
+  await tools.call(recordCandidates, {
+    scanId,
+    candidates: [candidateInput],
+  });
+  const ledger = path.join(
+    scanDir,
+    "artifacts/02_discovery/candidate_ledger.jsonl",
   );
-  const sourceLine = "    return connection.execute(query)";
-  await writeFile(
-    path.join(repoRoot, "src", "fixture.py"),
-    `def execute(query):\n${sourceLine}\n`,
-  );
-
-  const client = await startClient(bundle, environment);
-  const ownerThread = `semantic-draft-owner-${runtimeLabel}`;
-  const call = toolCaller(client, ownerThread);
-
-  try {
-    const {
+  const before = await readFile(ledger, "utf8");
+  await tools.reject(
+    recordCandidates,
+    {
       scanId,
-      scanDir: scanDirectory,
-      handoffClaimToken,
-    } = await startScan(
-      call,
-      ownerThread,
-      { targetPath: repoRoot, scope: ".", mode: "standard" },
+      candidates: [
+        { ...candidateInput, summary: "Updated evidence." },
+        { ...candidateInput, evidence: "  " },
+      ],
+    },
+    /Input validation error/,
+  );
+  assert.equal(await readFile(ledger, "utf8"), before);
+  const candidates = await tools.call<{
+    rows: { candidate_id: string }[];
+  }>(listCandidates, { scanId });
+  await tools.call(validate, {
+    scanId,
+    validations: [
       {
-        workspace: `${runtimeLabel}: open semantic-draft workspace`,
-        setup: `${runtimeLabel}: submit semantic-draft setup`,
-        scan: `${runtimeLabel}: start semantic-draft scan`,
-        claim: `${runtimeLabel}: claim semantic-draft scan`,
-        owner: `${runtimeLabel}: attach semantic-draft owner`,
-      },
-    );
-    requireSuccessfulTool<ScanResult>(
-      await call("get_codex_security_scan_context", {
-        scanId,
-        handoffClaimToken,
-      }),
-      `${runtimeLabel}: authenticate semantic-draft owner`,
-    );
-
-    for (const [name, arguments_] of [
-      ["list_codex_security_review_items", { scanId, handoffClaimToken }],
-      ["list_codex_security_candidates", { scanId }],
-      [
-        "record_codex_security_candidate_validations",
-        {
-          scanId,
-          validations: [],
+        candidateId: candidates.rows[0].candidate_id,
+        validation: {
+          disposition: "suppressed",
+          method: "Static review of the changed handler.",
+          confidence: "high",
+          confidence_rationale:
+            "The changed handler has no security-sensitive operation.",
+          rubric: ["The changed assignment does not cross a trust boundary."],
+          evidence: ["value = 2"],
+          counterevidence_or_proof_gap:
+            "No attacker-controlled operation is present.",
+          remaining_uncertainty: "",
         },
-      ],
-      [
-        "record_candidate_attack_paths",
-        {
-          scanId,
-          attackPaths: [],
-        },
-      ],
-    ] as const) {
-      requireToolError(
-        await call(name, arguments_),
-        /only available for Deep or diff scans/,
-        `${runtimeLabel}: ${name} must reject a Standard scan`,
-      );
-    }
+      },
+    ],
+  });
 
-    const candidate = {
-      candidate_id: "candidate-0123456789abcdef",
-      cwe_ids: ["CWE-89"],
-    };
-    await assert.rejects(
-      readFile(
-        path.join(
-          scanDirectory,
-          "artifacts",
-          "02_discovery",
-          "in_scope_files.txt",
-        ),
-      ),
-      { code: "ENOENT" },
-    );
-    await assert.rejects(
-      readFile(
-        path.join(
-          scanDirectory,
-          "artifacts",
-          "02_discovery",
-          "candidate_ledger.jsonl",
-        ),
-      ),
-      { code: "ENOENT" },
-    );
-
-    const codeEvidence = {
-      id: "fixture-sql-sink",
-      label: "SQL execution sink",
-      path: "src/fixture.py",
-      startLine: 2,
-      code: sourceLine,
-      explanation:
-        "The reviewed query argument is passed directly to SQL execution.",
-    };
-    const finding = {
-      ruleId: "sql-injection.query-execution",
-      title: "Untrusted query text reaches SQL execution",
-      summary:
-        "The execution helper passes a query argument directly to its SQL sink.",
-      severity: { level: "high" },
-      confidence: {
-        level: "high",
-        rationale:
-          "The vulnerable sink is directly visible in the reviewed source.",
-      },
-      taxonomy: { category: "sql-injection", cwe: candidate.cwe_ids },
-      locations: [{ path: "src/fixture.py", startLine: 2, endLine: 2 }],
-      codeEvidence: [codeEvidence],
-      rootCause: {
-        summary: "The query is not parameterized before SQL execution.",
-        evidenceRefs: [codeEvidence.id],
-      },
-      remediation: "Use a parameterized SQL statement.",
-      remediationTests: [
-        "Verify an attacker-controlled query remains a bound parameter.",
-      ],
-      preventiveControls: ["Require the shared parameterized-query helper."],
-      provenance: {
-        source: "local_plugin",
-        candidateId: candidate.candidate_id,
-      },
-      extensions: { candidateId: candidate.candidate_id },
-    };
-    const reasonOnlyDeferred = {
-      reason: "A neighboring SQL adapter could not be exercised.",
-      paths: ["src/fixture.py"],
-      surfaceIds: ["surface_sql-execution"],
-      source: "preserve-reason-only-metadata",
-    };
-    const explicitCollisionDeferred = {
-      reason: "An unavailable adapter requires explicit follow-up ownership.",
-    };
-    const candidateCollisionDeferred = {
-      reason: "An unavailable adapter belongs to an existing candidate.",
-    };
-    const explicitCollisionDeferredId = "explicit-adapter-review";
-    const candidateCollisionDeferredId = "candidate-adapter-review";
-    const coverage = {
-      completeness: "partial",
+  await tools.call(assess, { scanId, attackPaths: [] });
+  const draft = workerDraft([]);
+  await tools.call(recordDraft, {
+    ...draft,
+    ...claim,
+    reviewState: {
+      ...draft.reviewState,
       surfaces: [
-        {
-          id: "surface_sql-execution",
-          label: "SQL execution",
-          disposition: "reported",
-          notes:
-            "Reviewed the execution helper and its unparameterized SQL sink.",
-        },
+        { label: "Changed handler and removed guard", disposition: "rejected" },
       ],
-      explicitExclusions: [],
-      deferred: [
-        {
-          candidateId: "candidate-deferred-query",
-          reason: "A neighboring SQL execution mode remains unavailable.",
-          paths: ["src/fixture.py"],
-          source: "preserve-candidate-metadata",
-        },
-        {
-          candidateId: "candidate-reserved-query",
-          reason: "A neighboring query sink needs a follow-up trace.",
-        },
-        {
-          id: "candidate-reserved-query",
-          candidateId: "candidate-explicit-query",
-          reason: "Retain the explicitly supplied deferred identity.",
-          surfaceIds: ["surface_sql-execution"],
-        },
-        {
-          candidateId: "candidate-deferred-query",
-          reason: "Another query sink requires a unique deferred identity.",
-        },
-        {
-          candidateId: "candidate-reserved-query",
-          reason: "Use the next available identity for the reserved query.",
-        },
-        reasonOnlyDeferred,
-        { ...reasonOnlyDeferred },
-        explicitCollisionDeferred,
-        candidateCollisionDeferred,
-        {
-          id: explicitCollisionDeferredId,
-          candidateId: "candidate-explicit-reason-only-query",
-          reason: "The later explicit identity must retain its owned base.",
-        },
-        {
-          candidateId: candidateCollisionDeferredId,
-          reason: "The later candidate identity must retain its owned base.",
-        },
-      ],
-      openQuestions: [
-        "  Can a neighboring query API bypass parameterization?  ",
-        {
-          question: "Does authorization restrict the query endpoint?",
-          followUpPrompt: "Trace the endpoint authorization boundary.",
-          source: "preserve-question-metadata",
-        },
-      ],
-    };
-
-    const originalDraft = await snapshotScanDraft(scanDirectory);
-    const malformed = {
-      scanId,
-      handoffClaimToken,
-      scope: { includePaths: ["."] },
-      findings: [
-        {
-          ...finding,
-          ruleId: "CWE-89",
-          taxonomy: { category: "sql-injection", cweIds: candidate.cwe_ids },
-          provenance: { candidateId: candidate.candidate_id },
-          codeEvidence: [{ ...codeEvidence, code: "" }],
-        },
-      ],
-      coverage: {
-        ...coverage,
-        mode: "repository",
-        inventoryStrategy: "repository",
-        includePaths: ["."],
-        excludePaths: [],
-        receiptRefs: [],
-        surfaces: [{ surface: "SQL execution", outcome: "reported" }],
-      },
-    };
-
-    let rejected;
-    try {
-      rejected = await call("record_codex_security_scan_draft", malformed);
-    } catch (error) {
-      assert.equal(
-        (error as { code: number }).code,
-        -32602,
-        `${runtimeLabel}: malformed draft must fail before handler execution`,
-      );
-    }
-    if (rejected !== undefined) {
-      assert.equal(
-        rejected.isError,
-        true,
-        `${runtimeLabel}: a malformed draft must not be accepted`,
-      );
-    }
-    assert.deepEqual(
-      await snapshotScanDraft(scanDirectory),
-      originalDraft,
-      `${runtimeLabel}: input rejection must not write any canonical artifact`,
-    );
-
-    for (const [description, invalidCoverage] of [
-      [
-        "a whitespace-only deferred candidate identity",
-        {
-          ...coverage,
-          deferred: [{ candidateId: "  ", reason: "An identity is required." }],
-        },
-      ],
-      [
-        "a whitespace-only open question",
-        { ...coverage, openQuestions: ["  \t  "] },
-      ],
-      [
-        "an open-question object without its question",
-        {
-          ...coverage,
-          openQuestions: [{ followUpPrompt: "Trace the SQL entrypoint." }],
-        },
-      ],
-      ...[
-        ["a path-traversal candidate identity", ".."],
-        ["a forward-slash candidate identity", "candidate/nested"],
-        ["a backslash candidate identity", "candidate\\nested"],
-        ["a control-character candidate identity", "candidate\u0001nested"],
-        ["an oversized candidate identity", "a".repeat(513)],
-      ].flatMap(([description, candidateId]) => [
-        [
-          description,
-          {
-            ...coverage,
-            deferred: [
-              {
-                candidateId,
-                reason: "The candidate identity must remain safe.",
-              },
-            ],
-          },
-        ],
-        [
-          `${description} alongside an explicit deferred identity`,
-          {
-            ...coverage,
-            deferred: [
-              {
-                id: "explicit-safe-deferred",
-                candidateId,
-                reason:
-                  "An explicit identity must not bypass candidate validation.",
-              },
-            ],
-          },
-        ],
-      ]),
-    ] as const) {
-      let invalid;
-      try {
-        invalid = await call("record_codex_security_scan_draft", {
-          scanId,
-          handoffClaimToken,
-          findings: [finding],
-          coverage: invalidCoverage,
-        });
-      } catch (error) {
-        assert.equal(
-          (error as { code: number }).code,
-          -32602,
-          `${runtimeLabel}: ${description} must fail input validation`,
-        );
-      }
-      if (invalid !== undefined) {
-        assert.equal(
-          invalid.isError,
-          true,
-          `${runtimeLabel}: ${description} must not be accepted`,
-        );
-      }
-      assert.deepEqual(
-        await snapshotScanDraft(scanDirectory),
-        originalDraft,
-        `${runtimeLabel}: rejecting ${description} must not write canonical artifacts`,
-      );
-    }
-
-    const progress = async () =>
-      requireSuccessfulTool<ScanResult>(
-        await call("get_codex_security_scan_context", {
-          scanId,
-          handoffClaimToken,
-        }),
-      ).scan.progress;
-    assert.equal((await progress()).phase, "preflight");
-    requireSuccessfulTool(
-      await call("update_codex_security_scan_progress", {
-        scanId,
-        handoffClaimToken,
-        phaseItemsTotal: 1,
-        phaseItemsCompleted: 1,
-        phaseProgressUnit: "checks",
-      }),
-    );
-    const checkpoint = {
-      scanId,
-      handoffClaimToken,
-      complete: false,
-      findings: [finding],
-      coverage: { ...coverage, completeness: "partial" },
-    };
-    requireSuccessfulTool(
-      await call("record_codex_security_scan_draft", checkpoint),
-    );
-    const checkpointDeferred = (await readJson(scanDirectory, "coverage.json"))
-      .deferred;
-    const generatedIds = checkpointDeferred
-      .slice(5, 9)
-      .map(({ id }: { id: string }) => id);
-    assert.ok(generatedIds.every((id: string) => typeof id === "string"));
-    assert.equal(new Set(generatedIds).size, generatedIds.length);
-    const discovery = await progress();
-    assert.equal(discovery.status, "running");
-    assert.equal(discovery.phase, "discovery");
-    assert.deepEqual(discovery.phaseProgress, {
-      completed: 0,
-      total: 0,
-      unit: null,
-    });
-
-    requireSuccessfulTool(
-      await call("update_codex_security_scan_progress", {
-        scanId,
-        handoffClaimToken,
-        phase: "validation",
-        phaseItemsTotal: 2,
-        phaseItemsCompleted: 1,
-        phaseProgressUnit: "candidate_findings",
-      }),
-    );
-    requireSuccessfulTool(
-      await call("record_codex_security_scan_draft", checkpoint),
-    );
-    const validation = await progress();
-    assert.equal(validation.phase, "validation");
-    assert.deepEqual(validation.phaseProgress, {
-      completed: 1,
-      total: 2,
-      unit: "candidate_findings",
-    });
-
-    const drafted = requireSuccessfulTool(
-      await call("record_codex_security_scan_draft", {
-        scanId,
-        handoffClaimToken,
-        findings: [finding],
-        coverage,
-      }),
-      `${runtimeLabel}: correct the same scan and accept exactly one draft`,
-    );
-    const {
-      documentType,
-      schemaVersion,
-      scanId: coverageScanId,
-      ...savedCoverage
-    } = await readJson(scanDirectory, "coverage.json");
-    assert.equal(documentType, "codex-security.coverage");
-    assert.equal(schemaVersion, "1.0");
-    assert.equal(coverageScanId, scanId);
-    assert.deepEqual(drafted, {
-      scanId,
-      findingCount: 1,
-      surfaceCount: 1,
-      coverage: savedCoverage,
-      operation: "replace",
-      status: "draft_written",
-    });
-    const reporting = await progress();
-    assert.equal(reporting.phase, "reporting");
-    assert.equal(reporting.status, "running");
-    assert.deepEqual(reporting.phaseProgress, {
-      completed: 0,
-      total: 0,
-      unit: null,
-    });
-
-    const completed = requireSuccessfulTool<ScanResult>(
-      await call("complete_codex_security_scan", { scanId, handoffClaimToken }),
-      `${runtimeLabel}: finalize the accepted draft exactly once`,
-    );
-    assert.equal(completed.scan.progress.status, "complete");
-    assert.equal(completed.scan.reportAvailable, true);
-
-    const results = requireSuccessfulTool<CompletedResult>(
-      await call("get_codex_security_completed_scan", {
-        scanId,
-        handoffClaimToken,
-      }),
-      `${runtimeLabel}: read the actually sealed completed scan`,
-    );
-    assert.equal(results.scanId, scanId);
-    assert.equal(results.manifest.scan.status, "completed");
-    assert.ok(results.manifest.scan.sealedAt);
-    assert.ok(results.manifest.scan.artifacts.length > 0);
-    assert.equal(results.findings.findings.length, 1);
-    assert.equal(results.findings.findings[0].ruleId, finding.ruleId);
-    assert.deepEqual(results.findings.findings[0].taxonomy, finding.taxonomy);
-    assert.deepEqual(
-      results.findings.findings[0].provenance,
-      finding.provenance,
-    );
-    assert.equal(results.findings.findings[0].remediation, finding.remediation);
-    assert.deepEqual(
-      results.findings.findings[0].remediationTests,
-      finding.remediationTests,
-    );
-    assert.deepEqual(
-      results.findings.findings[0].preventiveControls,
-      finding.preventiveControls,
-    );
-    assert.equal(
-      results.findings.findings[0].extensions.candidateId,
-      candidate.candidate_id,
-    );
-    assert.ok(results.findings.findings[0].findingId);
-    assert.ok(results.findings.findings[0].occurrenceId);
-    assert.ok(results.findings.findings[0].fingerprints.primary);
-    assert.equal(results.manifest.scan.target.kind, "directory_snapshot");
-    assert.equal(results.coverage.inventoryStrategy, "directory");
-    assert.equal(results.coverage.completeness, "partial");
-    assert.deepEqual(results.coverage.includePaths, ["."]);
-    assert.deepEqual(results.coverage.excludePaths, []);
-    assert.equal(results.coverage.surfaces[0].disposition, "reported");
-    assert.deepEqual(results.coverage.deferred, [
-      {
-        ...coverage.deferred[0],
-        id: "candidate-deferred-query",
-      },
-      {
-        ...coverage.deferred[1],
-        id: "candidate-reserved-query-2",
-      },
-      coverage.deferred[2],
-      {
-        ...coverage.deferred[3],
-        id: "candidate-deferred-query-2",
-      },
-      {
-        ...coverage.deferred[4],
-        id: "candidate-reserved-query-3",
-      },
-      {
-        ...reasonOnlyDeferred,
-        id: generatedIds[0],
-      },
-      {
-        ...reasonOnlyDeferred,
-        id: generatedIds[1],
-      },
-      {
-        ...explicitCollisionDeferred,
-        id: generatedIds[2],
-      },
-      {
-        ...candidateCollisionDeferred,
-        id: generatedIds[3],
-      },
-      coverage.deferred[9],
-      {
-        ...coverage.deferred[10],
-        id: candidateCollisionDeferredId,
-      },
-    ]);
-    assert.deepEqual(results.coverage.openQuestions, [
-      { question: "Can a neighboring query API bypass parameterization?" },
-      coverage.openQuestions[1],
-    ]);
-    assert.ok(
-      (await readFile(path.join(scanDirectory, "report.md"), "utf8")).length >
-        0,
-    );
-  } finally {
-    await client.close();
-  }
-}
-
-async function testClaimedParentArtifactOperations(
-  bundle: string,
-  runtimeLabel: string,
-) {
-  const { repoRoot, environment } = await createScanFixture(
-    `claimed-parent-${runtimeLabel}`,
+    },
+  });
+  const note = {
+    ...claim,
+    storage: "persistent",
+    path: "artifacts/review-note.md",
+  };
+  const content = "Saved with the scan.\n";
+  await tools.call("save_codex_security_artifact", { ...note, content });
+  await tools.call(complete, claim);
+  const manifest = path.join(scanDir, "scan-manifest.json");
+  const sealed = await readFile(manifest);
+  await tools.call(complete, claim);
+  assert.deepEqual(await readFile(manifest), sealed);
+  await tools.reject(
+    complete,
+    { scanId },
+    /owned by another continuation/,
+    "previous-thread",
   );
+  await rename(repoRoot, repoRoot + "-moved");
+  assert.equal(
+    (await tools.call("read_codex_security_artifact", note)).content,
+    content,
+  );
+  const completed = await tools.call<CompletedResult>(getCompleted, claim);
+  const { target, mode } = completed.manifest.scan;
+  assert.equal(target.baseRevision, baseRevision);
+  assert.equal(target.headRevision, headRevision);
+  assert.match(
+    target.snapshotDigest,
+    /^codex-security-snapshot\/v1:sha256:[a-f0-9]{64}$/,
+  );
+  assert.equal(mode, "branch_diff");
+  assert.deepEqual(completed.findings.findings, []);
+});
+
+type PhaseCall = [string, Record<string, unknown>];
+const standardDenied: PhaseCall[] = [
+  [listItems, {}],
+  [listCandidates, {}],
+  [validate, { validations: [] }],
+  [assess, { attackPaths: [] }],
+];
+test("standard checkpoints assign and retain task identities through phase changes and sealing", async (t) => {
+  const { repo, connect } = await artifactFixture(t);
+  const tools = await connect();
   await writeFile(
-    path.join(repoRoot, "src", "fixture.py"),
-    "print('fixture')\n",
+    path.join(repo, fixtureFile),
+    "def execute(query):\n    return connection.execute(query)\n",
   );
+  const { scanDir, scanId, handoffClaimToken } = await tools.call<ScanClaim>(
+    "start_codex_security_standard_scan",
+    { targetPath: repo },
+  );
+  const claim = { scanId, handoffClaimToken };
+  for (const [name, args] of standardDenied) {
+    await tools.reject(
+      name,
+      { scanId, ...args },
+      /only available for Deep or diff scans/,
+    );
+  }
+  for (const name of ["in_scope_files.txt", "candidate_ledger.jsonl"])
+    await assert.rejects(
+      readFile(path.join(scanDir, "artifacts", "02_discovery", name)),
+      { code: "ENOENT" },
+    );
 
-  const client = await startClient(bundle, environment);
-  const ownerThread = `compact-artifact-owner-${runtimeLabel}`;
-  const otherThread = `compact-artifact-other-${runtimeLabel}`;
-  const call = toolCaller(client, ownerThread);
-
-  try {
-    const {
-      scanId,
-      scanDir: scanDirectory,
-      handoffClaimToken: claimToken,
-    } = await startScan(
-      call,
-      ownerThread,
-      { targetPath: repoRoot, scope: ".", mode: "deep" },
+  const candidateId = "candidate-0123456789abcdef";
+  const semanticFinding = {
+    ...finding("query", "src/fixture.py"),
+    ruleId: "sql-injection.query-execution",
+    title: "Untrusted SQL",
+    summary: "Untrusted input reaches execute().",
+    taxonomy: { category: "sql-injection", cwe: ["CWE-89"] },
+    remediation: "Use bound parameters.",
+    remediationTests: ["Check that query input remains a parameter."],
+    preventiveControls: ["Use the shared query helper."],
+    provenance: { source: "local_plugin", candidateId },
+    extensions: { candidateId },
+  };
+  const adapter = { reason: "Check adapter.", paths: ["src/fixture.py"] };
+  const pending = { candidateId: "query", reason: "Trace query." };
+  const owned = {
+    id: "query",
+    candidateId: "caller",
+    reason: "Check caller.",
+  };
+  const reviewState = {
+    surfaces: [
       {
-        workspace: "open claimed parent workspace",
-        setup: "submit claimed parent setup",
-        scan: "start claimed parent scan",
-        claim: "claim parent scan handoff",
-        owner: "attach parent scan owner",
+        id: "surface_sql-execution",
+        label: "SQL execution",
+        disposition: "reported",
+        notes:
+          "Reviewed the execution helper and its unparameterized SQL sink.",
       },
-    );
-    const inventoryPath = path.join(
-      scanDirectory,
-      "artifacts",
-      "02_discovery",
-      "in_scope_files.txt",
-    );
-    const ledgerPath = path.join(
-      scanDirectory,
-      "artifacts",
-      "02_discovery",
-      "candidate_ledger.jsonl",
-    );
-    const phaseCalls: [string, Record<string, unknown>][] = [
-      ["list_codex_security_review_items", { scanId }],
-      ["list_codex_security_candidates", { scanId }],
-      [
-        "record_codex_security_candidate_validations",
-        { scanId, validations: [] },
-      ],
-      ["record_candidate_attack_paths", { scanId, attackPaths: [] }],
-    ];
-    for (const [name, arguments_] of phaseCalls) {
-      requireToolError(
-        await call(name, arguments_),
-        /requires its current continuation claim/,
-        `${name} before authenticated scan context`,
-      );
-    }
+    ],
+    explicitExclusions: [],
+    deferred: [adapter, owned, pending],
+    openQuestions: [
+      "  Is the query authorized?  ",
+      { question: "Who calls it?", source: "fixture" },
+    ],
+  };
 
-    const delivered = requireSuccessfulTool<ScanResult>(
-      await call("get_codex_security_scan_context", {
-        scanId,
-        handoffClaimToken: claimToken,
-      }),
-      "authenticate parent scan owner",
-    );
-    assert.equal(delivered.scan.continuationThreadId, ownerThread);
-    assert.equal(delivered.scan.handoffClaimToken, undefined);
+  const draft = { ...claim, findings: [semanticFinding], reviewState };
+  const originalDraft = await snapshotScanDraft(scanDir);
+  await tools.reject(
+    recordDraft,
+    {
+      ...draft,
+      reviewState: {
+        ...reviewState,
+        deferred: [{ ...owned, candidateId: ".." }],
+      },
+    },
+    /Input validation error/,
+  );
+  assert.deepEqual(await snapshotScanDraft(scanDir), originalDraft);
 
-    for (const [name, arguments_] of [
-      ["prepare_codex_security_review_items", { scanId }],
-      [
-        "record_codex_security_discovery_candidates",
-        { scanId, candidates: [] },
-      ],
-    ] as const) {
-      requireToolError(
-        await call(name, arguments_),
-        /only available for diff scans/,
-        `${name} must not replace Deep discovery artifacts`,
-      );
-    }
+  const progress = async () =>
+    (await tools.call<ScanResult>(getContext, claim)).scan.progress;
+  const empty = { completed: 0, total: 0, unit: null };
+  assert.equal((await progress()).phase, "threat_model");
+  await tools.call(updateProgress, {
+    ...claim,
+    phaseItemsTotal: 1,
+    phaseItemsCompleted: 1,
+    phaseProgressUnit: "threat_surfaces",
+  });
+  const checkpoint = { ...draft, complete: false };
+  const initial = await tools.call<{
+    assignedDeferred: { index: number; id: string }[];
+  }>(recordDraft, checkpoint);
+  const generated = { ...adapter, id: initial.assignedDeferred[0].id };
+  assert.equal(typeof generated.id, "string");
+  const remaining = [owned, { ...pending, id: "query-2" }];
+  const assignments = [
+    { index: 0, id: generated.id },
+    { index: 2, id: "query-2" },
+  ];
+  assert.deepEqual(initial.assignedDeferred, assignments);
+  const resumed = await tools.call(recordDraft, {
+    ...checkpoint,
+    reviewState: { ...reviewState, deferred: [generated] },
+  });
+  assert.equal(resumed.deferredCount, 3);
+  assert.deepEqual(resumed.retainedDeferred, remaining);
 
-    for (const [name, arguments_] of phaseCalls) {
-      requireToolError(
-        await call(name, arguments_, null),
-        /requires its current continuation claim/,
-        `${name} without continuation-thread metadata`,
-      );
-      requireToolError(
-        await call(name, arguments_, otherThread),
-        /requires its current continuation claim/,
-        `${name} from a different continuation thread before discovery artifacts exist`,
-      );
-    }
-    await assert.rejects(readFile(inventoryPath, "utf8"), { code: "ENOENT" });
-    await assert.rejects(readFile(ledgerPath, "utf8"), { code: "ENOENT" });
+  assert.partialDeepStrictEqual(await progress(), {
+    status: "running",
+    phase: "discovery",
+    phaseProgress: empty,
+  });
+  await tools.call(updateProgress, {
+    ...claim,
+    phase: "validation",
+    phaseItemsTotal: 2,
+    phaseItemsCompleted: 1,
+    phaseProgressUnit: "candidate_findings",
+  });
+  await tools.call(recordDraft, checkpoint);
 
-    await mkdir(path.dirname(inventoryPath), { recursive: true });
-    await writeFile(inventoryPath, "./src/fixture.py\n");
-    const seededCandidate = {
-      candidate_id: "candidate-0123456789abcdef",
-      cwe_ids: ["CWE-89"],
-      locations: [
+  assert.partialDeepStrictEqual(await progress(), {
+    phase: "validation",
+    phaseProgress: { completed: 1, total: 2, unit: "candidate_findings" },
+  });
+  const drafted = await tools.call(recordDraft, draft);
+  const savedManifest = await readJson(scanDir, "scan-manifest.json");
+  assert.equal(savedManifest.scan.id, scanId);
+  assert.deepEqual(savedManifest.scan.reviewState.deferred, [
+    generated,
+    ...remaining,
+  ]);
+  assert.deepEqual(drafted, {
+    scanId,
+    findingCount: 1,
+    surfaceCount: 1,
+    deferredCount: 3,
+    assignedDeferred: assignments,
+    operation: "replace",
+    status: "draft_written",
+  });
+
+  assert.partialDeepStrictEqual(await progress(), {
+    status: "running",
+    phase: "reporting",
+    phaseProgress: empty,
+  });
+  const { scan } = await tools.call<ScanResult>(complete, claim);
+  assert.equal(scan.progress.status, "complete");
+  assert.equal(scan.reportAvailable, true);
+  const results = await tools.call<CompletedResult>(getCompleted, claim);
+  assert.equal(results.scanId, scanId);
+  const manifest = results.manifest.scan;
+  assert.equal(manifest.status, "completed");
+  assert.equal("sealedAt" in manifest, false);
+  assert.ok(manifest.artifacts.length);
+  assert.equal(manifest.target.kind, "directory_snapshot");
+  assert.equal(manifest.mode, "repository");
+  assert.deepEqual(manifest.scope.includePaths, ["."]);
+  assert.deepEqual(manifest.scope.excludePaths, []);
+  assert.deepEqual(results.review, { excludedPaths: [] });
+  const findings = results.findings.findings;
+  assert.equal(findings.length, 1);
+  const [saved] = findings;
+  for (const field of [
+    "ruleId",
+    "remediation",
+    "taxonomy",
+    "provenance",
+    "remediationTests",
+    "preventiveControls",
+  ] as const) {
+    assert.deepEqual(saved[field], semanticFinding[field]);
+  }
+  assert.equal(saved.extensions.candidateId, candidateId);
+  assert.ok(saved.findingId);
+  assert.ok(saved.occurrenceId);
+  assert.ok(saved.fingerprints.primary);
+  const head = await readJson(scanDir, "checkpoint-head.json");
+  const retained = (await readJson(scanDir, "checkpoints", head.checkpoint))
+    .reviewState;
+  assert.equal(retained.surfaces[0].disposition, "reported");
+  assert.deepEqual(retained.deferred, [generated, ...remaining]);
+  assert.deepEqual(retained.openQuestions, [
+    { question: "Is the query authorized?" },
+    reviewState.openQuestions[1],
+  ]);
+
+  assert.match(
+    await readFile(path.join(scanDir, "report.md"), "utf8"),
+    /Untrusted SQL/,
+  );
+});
+test("only the live continuation can read and update a deep scan's saved inventory and candidates", async (t) => {
+  const { repo, connect, state } = await artifactFixture(t);
+  const tools = await connect();
+  const { claim, scanDir } = await startAppScan(tools, {
+    targetPath: repo,
+    scope: ".",
+    mode: "deep",
+  });
+  const { scanId } = claim;
+  const discovery = path.join(scanDir, "artifacts", "02_discovery");
+  const inventory = path.join(discovery, "in_scope_files.txt");
+  const ledger = path.join(discovery, "candidate_ledger.jsonl");
+  const seededCandidate = {
+    candidate_id: "candidate-0123456789abcdef",
+    cwe_ids: ["CWE-89"],
+    locations: [
+      {
+        path: "src/fixture.py",
+        start_line: 1,
+        end_line: 1,
+        role: "sink",
+      },
+    ],
+    summary: "The fixture provides a reachable SQL sink.",
+    evidence: "The first source line contains the reviewed sink.",
+  };
+
+  const candidateId = seededCandidate.candidate_id;
+  const second = { ...seededCandidate, candidate_id: "candidate-valid" };
+  const originalLedger = [seededCandidate, second]
+    .map((row) => JSON.stringify(row) + "\n")
+    .join("");
+  const originalInventory = "./src/fixture.py\n";
+  await mkdir(discovery, { recursive: true });
+  await writeFile(inventory, originalInventory);
+  await writeFile(ledger, originalLedger);
+  const validation = {
+    disposition: "reportable",
+    method: "Static source-to-sink trace.",
+    confidence: "high",
+    confidence_rationale: "The vulnerable code path is directly visible.",
+    rubric: ["The source is attacker-controlled."],
+    evidence: ["The source line directly reaches the sink."],
+    counterevidence_or_proof_gap: "No effective control was found.",
+    remaining_uncertainty: "",
+  };
+  const attackPath = {
+    decision: "reportable",
+    dataflow: "Request input reaches the SQL sink.",
+    reachability: "The handler is reachable.",
+    counterevidence: "No effective control was found.",
+    impact: "high",
+    likelihood: "medium",
+    severity: "high",
+    severity_rationale: "The sink accepts attacker-controlled input.",
+    change_conditions: "Parameterized queries remove the issue.",
+  };
+  const suppressed = { ...validation, disposition: "suppressed" };
+  const approved = {
+    scanId,
+    validations: [
+      { candidateId, validation },
+      { candidateId: second.candidate_id, validation: suppressed },
+    ],
+  };
+  const assessed = { scanId, attackPaths: [{ candidateId, attackPath }] };
+  await tools.reject(listItems, { scanId }, missingClaim);
+  await tools.reject(validate, approved, missingClaim);
+  const delivered = await tools.call<ScanResult>(getContext, claim);
+  assert.equal(delivered.scan.continuationThreadId, owner);
+  assert.equal(delivered.scan.handoffClaimToken, undefined);
+  await tools.call(updateProgress, { ...claim, phase: "preflight" });
+  await tools.reject(prepareItems, { scanId }, /only available for diff scans/);
+  await tools.reject(
+    recordCandidates,
+    { scanId, candidates: [] },
+    /only available for diff scans/,
+  );
+  const items = [{ path: "./src/fixture.py" }];
+  assert.deepEqual((await tools.call(listItems, { scanId })).items, items);
+  assert.deepEqual(
+    (await tools.call(listItems, claim, "delegate")).items,
+    items,
+  );
+  type Page = { rows: { candidate_id: string }[]; nextCursor?: string };
+  const first = await tools.call<Page>(listCandidates, { scanId, limit: 1 });
+  assert.deepEqual(
+    first.rows.map((c) => c.candidate_id),
+    [candidateId],
+  );
+  assert.ok(first.nextCursor);
+  const next = await tools.call<Page>(listCandidates, {
+    scanId,
+    cursor: first.nextCursor,
+  });
+  assert.deepEqual(
+    next.rows.map((c) => c.candidate_id),
+    [second.candidate_id],
+  );
+  assert.equal(next.nextCursor, undefined);
+  await tools.reject(listCandidates, { scanId }, missingClaim, null);
+  await tools.reject(validate, approved, missingClaim, "other");
+  await tools.reject(
+    validate,
+    {
+      scanId,
+      validations: [
+        { candidateId, validation },
         {
-          path: "src/fixture.py",
-          start_line: 1,
-          end_line: 1,
-          role: "sink",
+          candidateId: second.candidate_id,
+          validation: { ...validation, confidence: "certain" },
         },
       ],
-      summary: "The fixture provides a reachable SQL sink.",
-      evidence: "The first source line contains the reviewed sink.",
-    };
-    await writeFile(ledgerPath, `${JSON.stringify(seededCandidate)}\n`);
-
-    const reviewItems = requireSuccessfulTool(
-      await call("list_codex_security_review_items", { scanId }),
-      "read claimed parent inventory without a model-visible claim",
-    );
-    assert.deepEqual(reviewItems.items, [{ path: "./src/fixture.py" }]);
-
-    const explicitlyListed = requireSuccessfulTool(
-      await call("list_codex_security_review_items", {
-        scanId,
-        handoffClaimToken: claimToken,
-      }),
-      "read claimed parent inventory with an explicit continuation claim",
-    );
-    assert.deepEqual(explicitlyListed.items, [{ path: "./src/fixture.py" }]);
-
-    const originalInventory = await readFile(inventoryPath, "utf8");
-    const listed = requireSuccessfulTool<{ rows: { candidate_id: string }[] }>(
-      await call("list_codex_security_candidates", {
-        scanId,
-      }),
-      "read Deep discovery candidates without a model-visible claim",
-    );
-    assert.equal(listed.rows.length, 1);
-    const candidateId = listed.rows[0].candidate_id;
-
-    const validated = requireSuccessfulTool(
-      await call("record_codex_security_candidate_validations", {
-        scanId,
-        validations: [
-          {
-            candidateId,
-            validation: {
-              disposition: "reportable",
-              method: "Static source-to-sink trace.",
-              confidence: "high",
-              confidence_rationale:
-                "The vulnerable code path is directly visible.",
-              rubric: ["The source is attacker-controlled."],
-              evidence: ["The source line directly reaches the sink."],
-              counterevidence_or_proof_gap: "No effective control was found.",
-              remaining_uncertainty: "",
-            },
-          },
-        ],
-      }),
-      "validate claimed parent candidates without a model-visible claim",
-    );
-    assert.deepEqual(validated, {
-      kind: "candidate_validations",
-      operation: "replace",
-      rowsWritten: 1,
-    });
-
-    const attacked = requireSuccessfulTool(
-      await call("record_candidate_attack_paths", {
+    },
+    /confidence/,
+  );
+  assert.equal(await readFile(ledger, "utf8"), originalLedger);
+  assert.deepEqual(await tools.call(validate, approved), {
+    kind: "candidate_validations",
+    operation: "replace",
+    rowsWritten: 2,
+  });
+  const afterValidation = await readFile(ledger, "utf8");
+  for (const fields of [
+    { severity: "moderate" },
+    { decision: "ignore" },
+    { decision: "deferred" },
+    { severity_rationale: "  " },
+  ]) {
+    await tools.reject(
+      assess,
+      {
         scanId,
         attackPaths: [
-          {
-            candidateId,
-            attackPath: {
-              decision: "reportable",
-              dataflow: "Request input reaches the SQL sink.",
-              reachability: "The handler is reachable.",
-              counterevidence: "No effective control was found.",
-              impact: "high",
-              likelihood: "medium",
-              severity: "high",
-              severity_rationale: "The sink accepts attacker-controlled input.",
-              change_conditions: "Parameterized queries remove the issue.",
-            },
-          },
+          { candidateId, attackPath: { ...attackPath, ...fields } },
         ],
-      }),
-      "record claimed parent attack paths without a model-visible claim",
+      },
+      invalid,
     );
-    assert.deepEqual(attacked, {
-      kind: "candidate_attack_paths",
-      operation: "replace",
-      rowsWritten: 1,
-    });
+  }
+  assert.equal(await readFile(ledger, "utf8"), afterValidation);
+  assert.deepEqual(await tools.call(assess, assessed), {
+    kind: "candidate_attack_paths",
+    operation: "replace",
+    rowsWritten: 1,
+  });
+  const saved = await readFile(ledger, "utf8");
+  const rows = saved
+    .trimEnd()
+    .split("\n")
+    .map((s) => JSON.parse(s));
+  assert.equal(rows.length, 2);
+  assert.partialDeepStrictEqual(rows[0], {
+    candidate_id: candidateId,
+    validation,
+    attack_path: attackPath,
+  });
+  assert.deepEqual(rows[1], { ...second, validation: suppressed });
 
-    const originalLedger = await readFile(ledgerPath, "utf8");
-    for (const [name, arguments_] of phaseCalls) {
-      requireToolError(
-        await call(name, arguments_, otherThread),
-        /requires its current continuation claim/,
-        `${name} from a different continuation thread`,
-      );
-      assert.equal(await readFile(ledgerPath, "utf8"), originalLedger);
-      assert.equal(await readFile(inventoryPath, "utf8"), originalInventory);
-    }
-
-    execFileSync(process.env.PYTHON ?? "python3", [
-      "-c",
-      "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); " +
-        "c.execute('UPDATE scans SET handoff_claim_token = ? WHERE id = ?', " +
-        "(sys.argv[2],sys.argv[3])); c.commit(); c.close()",
-      path.join(environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
+  const db = new DatabaseSync(path.join(state, "workbench.sqlite3"));
+  try {
+    db.prepare("UPDATE scans SET handoff_claim_token = ? WHERE id = ?").run(
       randomUUID(),
       scanId,
-    ]);
-    for (const [name, arguments_] of phaseCalls) {
-      requireToolError(
-        await call(name, arguments_),
-        /owned by a different continuation/,
-        `${name} after continuation claim rotation`,
-      );
-      assert.equal(await readFile(ledgerPath, "utf8"), originalLedger);
-      assert.equal(await readFile(inventoryPath, "utf8"), originalInventory);
-    }
-  } finally {
-    await client.close();
-  }
-}
-
-function requireSuccessfulTool<Result = Record<string, unknown>>(
-  result: ToolResponse,
-  label?: string,
-): Result {
-  assert.notEqual(
-    result.isError,
-    true,
-    `${label}: ${(result.content as TextContent[] | undefined)?.[0]?.text ?? "tool failed"}`,
-  );
-  assert.ok(result.structuredContent, `${label}: missing structured result`);
-  return result.structuredContent as Result;
-}
-
-function requireToolError(
-  result: ToolResponse,
-  expected: RegExp,
-  label: string,
-) {
-  assert.equal(result.isError, true, `${label}: unexpectedly succeeded`);
-  assert.match(
-    (result.content as TextContent[] | undefined)?.[0]?.text ?? "",
-    expected,
-    label,
-  );
-}
-
-async function testParentToolList(bundle: string) {
-  const client = await startClient(bundle, {
-    CODEX_SECURITY_STATE_DIR: path.join(temporaryRoot, randomUUID()),
-  });
-  try {
-    assert.deepEqual(
-      client.getServerCapabilities()?.experimental?.[
-        "codex/sandbox-state-meta"
-      ],
-      {},
-      "The parent MCP must advertise actual parent sandbox-state metadata.",
-    );
-    const tools = (await client.listTools()).tools;
-    for (const tool of tools) {
-      if (
-        (
-          tool._meta?.ui as { visibility?: string[] } | undefined
-        )?.visibility?.includes("model") === false
-      )
-        continue;
-      const projectedName = `mcp__codex_security__${tool.name}`;
-      assert.ok(
-        projectedName.length <= 64,
-        `Model-visible MCP tool ${projectedName} exceeds Codex's 64-character limit.`,
-      );
-    }
-    const names = new Set(tools.map((tool) => tool.name));
-    assert.equal(
-      names.has("record_codex_security_worker_threat_model"),
-      false,
-      "The parent MCP must not expose a bound discovery worker's threat-model tool.",
-    );
-    for (const name of [
-      "prepare_codex_security_review_items",
-      "list_codex_security_review_items",
-      "record_codex_security_discovery_candidates",
-      "list_codex_security_candidates",
-      "record_codex_security_candidate_validations",
-      "record_candidate_attack_paths",
-      "record_codex_security_scan_draft",
-      "get_codex_security_completed_scan",
-      "complete_codex_security_scan",
-    ]) {
-      assert.equal(names.has(name), true, `Missing parent MCP tool ${name}.`);
-    }
-
-    for (const name of [
-      "get_codex_security_deep_reducer_inputs",
-      "record_codex_security_deep_reduction",
-    ]) {
-      assert.equal(
-        names.has(name),
-        false,
-        `Parent MCP must not expose ${name}.`,
-      );
-    }
-
-    for (const tool of tools.filter((entry) =>
-      [
-        "prepare_codex_security_review_items",
-        "list_codex_security_review_items",
-        "record_codex_security_discovery_candidates",
-        "list_codex_security_candidates",
-        "record_codex_security_candidate_validations",
-        "record_candidate_attack_paths",
-        "record_codex_security_scan_draft",
-        "get_codex_security_completed_scan",
-      ].includes(entry.name),
-    )) {
-      assert.equal(
-        tool.inputSchema.required?.includes("scanId"),
-        true,
-        `${tool.name} must require the authoritative workbench scan identity.`,
-      );
-      for (const forbidden of [
-        "path",
-        "artifactPath",
-        "outputPath",
-        "root",
-        "operation",
-      ]) {
-        assert.equal(
-          Object.hasOwn(tool.inputSchema.properties ?? {}, forbidden),
-          false,
-          `${tool.name} must not accept a model-selected artifact destination.`,
-        );
-      }
-    }
-
-    const deepScanTool = tools.find(
-      (tool) => tool.name === "start_codex_security_deep_scan",
-    );
-    assert.ok(
-      deepScanTool,
-      "The parent MCP must expose Deep Scan initialization.",
-    );
-    const contextSchema = deepScanTool.inputSchema.properties!.userContext as {
-      minLength?: number;
-      maxLength?: number;
-    };
-    assert.equal(contextSchema.minLength, undefined);
-    assert.equal(contextSchema.maxLength, undefined);
-
-    const sandboxState = readOnlyParentSandboxState(pluginRoot);
-    for (const userContext of ["", "   "]) {
-      requireToolError(
-        await client.callTool({
-          name: deepScanTool.name,
-          arguments: { targetPath: pluginRoot, userContext },
-        }),
-        /owning Codex thread context/,
-        "Empty optional Deep Scan context must not fail schema validation.",
-      );
-      requireToolError(
-        await client.callTool({
-          name: deepScanTool.name,
-          arguments: { scanId: randomUUID(), userContext },
-          _meta: {
-            "openai/threadId": "fixture-thread",
-            "codex/sandbox-state-meta": sandboxState,
-          },
-        }),
-        /Codex Security scan not found/,
-        "Empty optional Deep Scan context must not override persisted scan authority.",
-      );
-    }
-    requireToolError(
-      await client.callTool({
-        name: deepScanTool.name,
-        arguments: {
-          scanId: randomUUID(),
-          userContext: "replace persisted context",
-        },
-        _meta: { "openai/threadId": "fixture-thread" },
-      }),
-      /persisted scan is authoritative/,
-      "Nonempty user context must not override an existing Deep Scan.",
     );
   } finally {
-    await client.close();
+    db.close();
   }
-}
-
-async function testDiscoveryWorkerToolList(bundle: string) {
-  const repoRoot = path.join(temporaryRoot, "discovery-repository");
-  const artifactRoot = await mkdtemp(
-    path.join(temporaryRoot, "discovery-output-"),
-  );
-  const scanId = randomUUID();
-  const resultPath = path.join(artifactRoot, "result.json");
-  await mkdir(path.join(repoRoot, "src"), { recursive: true });
-  await writeFile(
-    path.join(repoRoot, "src", "fixture.py"),
-    "print('fixture')\n",
-  );
-
-  const client = await startClient(bundle, {
-    CODEX_SECURITY_ARTIFACT_ROOT: artifactRoot,
-    CODEX_SECURITY_REPO_ROOT: repoRoot,
-    CODEX_SECURITY_ARTIFACT_LAYOUT: "worker",
-    CODEX_SECURITY_SCAN_ID: scanId,
-    CODEX_SECURITY_PLUGIN_ROOT: bundledPluginRoot,
-  });
-  try {
-    assert.deepEqual(
-      client.getServerCapabilities()?.experimental?.[
-        "codex/sandbox-state-meta"
-      ],
-      {},
-      "The discovery worker MCP must advertise actual parent sandbox-state metadata.",
-    );
-    const tools = (await client.listTools()).tools;
-    assert.deepEqual(
-      tools.map((tool) => tool.name),
-      ["record_codex_security_scan_draft"],
-    );
-
-    const [tool] = tools;
-    assert.deepEqual(tool.inputSchema.required, [
-      "scanId",
-      "findings",
-      "coverage",
-    ]);
-    assert.equal(tool.inputSchema.additionalProperties, false);
-    for (const forbidden of [
-      "path",
-      "artifactPath",
-      "outputPath",
-      "root",
-      "operation",
-    ]) {
-      assert.equal(
-        Object.hasOwn(tool.inputSchema.properties ?? {}, forbidden),
-        false,
-        `${tool.name} must not accept a model-selected ${forbidden}.`,
-      );
-    }
-
-    const input = {
-      scanId,
-      findings: [],
-      coverage: {
-        completeness: "complete",
-        surfaces: [],
-        explicitExclusions: [],
-        deferred: [],
+  for (const [name, args] of [
+    [listItems, { scanId }],
+    [listCandidates, { scanId }],
+    [
+      validate,
+      {
+        scanId,
+        validations: [{ candidateId: second.candidate_id, validation }],
       },
-    };
-
-    requireToolError(
-      await client.callTool({
-        name: tool.name,
-        arguments: { ...input, scanId: randomUUID() },
-      }),
-      /scanId does not match/,
-      "The Standard worker draft must use the coordinator-bound scan identity.",
-    );
-    await assert.rejects(readFile(resultPath), { code: "ENOENT" });
-
-    requireToolError(
-      await client.callTool({
-        name: tool.name,
-        arguments: {
-          ...input,
-          coverage: {
-            ...input.coverage,
-            deferred: [{ reason: "Review remains incomplete." }],
-          },
-        },
-      }),
-      /complete coverage cannot contain deferred/,
-      "The Standard worker must reject invalid coverage before writing its checkpoint.",
-    );
-    await assert.rejects(readFile(resultPath), { code: "ENOENT" });
-
-    const result = await client.callTool({ name: tool.name, arguments: input });
-    assert.deepEqual(result.structuredContent, {
-      scanId,
-      findingCount: 0,
-      surfaceCount: 0,
-      coverage: (await readJson(resultPath)).coverage,
-      operation: "replace",
-      status: "draft_written",
-    });
-    assert.deepEqual(await readJson(resultPath), input);
-    for (const canonicalName of [
-      "scan-manifest.json",
-      "findings.json",
-      "coverage.json",
-    ]) {
-      await assert.rejects(readFile(path.join(artifactRoot, canonicalName)), {
-        code: "ENOENT",
-      });
-    }
-  } finally {
-    await client.close();
-  }
-}
-
-async function testReducerWorkerToolList(bundle: string) {
-  const repoRoot = path.join(temporaryRoot, "reducer-repository");
-  const scanRoot = await realpath(
-    await mkdtemp(path.join(temporaryRoot, "reducer-scan-")),
-  );
-  const scanId = randomUUID();
-  const workerId = "worker-paging-fixture";
-  const workerRoot = path.join(
-    scanRoot,
-    "artifacts",
-    "deep_discovery",
-    "workers",
-    "discovery-0001",
-    "output",
-  );
-  const previousRoot = path.join(
-    scanRoot,
-    "artifacts",
-    "deep_discovery",
-    "dedup",
-    "dedup-0001",
-    "output",
-  );
-  const artifactRoot = path.join(
-    scanRoot,
-    "artifacts",
-    "deep_discovery",
-    "dedup",
-    "dedup-0002",
-    "output",
-  );
-  await mkdir(repoRoot, { recursive: true });
-  await mkdir(workerRoot, { recursive: true });
-  await mkdir(previousRoot, { recursive: true });
-  await mkdir(artifactRoot, { recursive: true });
-  const sourceOriginal = finding("original-source", "src/fixture.ts");
-  const workerFinding = {
-    ...finding("fresh-source", "src/fixture.ts"),
-    summary: 'A large finding with quoted "evidence" and Unicode 🧭. '.repeat(
-      120,
-    ),
-    provenance: {
-      source: "local_plugin",
-      sourceFindings: [{ id: "earlier-worker:0", finding: sourceOriginal }],
-      previousFindings: [sourceOriginal],
-      originalCandidates: [{ summary: "retained source candidate" }],
-    },
-  };
-  const previousOriginal = finding("previous-original", "src/fixture.ts");
-  const previousFinding = {
-    ...finding("previous-aggregate", "src/fixture.ts"),
-    provenance: {
-      source: "local_plugin",
-      sourceFindingIds: ["previous-worker:0"],
-      sourceFindings: [{ id: "previous-worker:0", finding: previousOriginal }],
-      previousFindings: [previousOriginal],
-      originalCandidates: [{ summary: "retained previous candidate" }],
-    },
-  };
-  const workerResultPath = path.join(workerRoot, "result.json");
-  const previousReducerResultPath = path.join(previousRoot, "result.json");
-  await writeJson(workerResultPath, {
-    scanId,
-    findings: [workerFinding],
-    coverage: {
-      completeness: "complete",
-      surfaces: [],
-      explicitExclusions: [],
-      deferred: [],
-    },
-  });
-  await writeJson(previousReducerResultPath, {
-    scanId,
-    findings: [previousFinding],
-  });
-
-  const client = await startClient(bundle, {
-    CODEX_SECURITY_ARTIFACT_ROOT: artifactRoot,
-    CODEX_SECURITY_REPO_ROOT: repoRoot,
-    CODEX_SECURITY_ARTIFACT_LAYOUT: "reducer",
-    CODEX_SECURITY_SCAN_ID: scanId,
-    CODEX_SECURITY_PLUGIN_ROOT: bundledPluginRoot,
-    CODEX_SECURITY_REDUCER_CONTEXT_JSON: JSON.stringify({
-      scanRoot,
-      claimedWorkers: [{ id: workerId, resultPath: workerResultPath }],
-      previousReducerResultPath,
-    }),
-  });
-  try {
-    assert.deepEqual(
-      client.getServerCapabilities()?.experimental?.[
-        "codex/sandbox-state-meta"
-      ],
-      {},
-      "The reducer worker MCP must advertise actual parent sandbox-state metadata.",
-    );
-    const tools = (await client.listTools()).tools;
-    assert.equal(
-      tools.some(
-        (tool) => tool.name === "record_codex_security_worker_threat_model",
-      ),
-      false,
-      "The reducer MCP must not expose a discovery worker's threat-model tool.",
-    );
-    assert.deepEqual(tools.map((tool) => tool.name).sort(), [
-      "get_codex_security_deep_reducer_inputs",
-      "record_codex_security_deep_reduction",
-    ]);
-
-    for (const tool of tools) {
-      assert.equal(
-        Object.hasOwn(tool.inputSchema.properties ?? {}, "scanId"),
-        tool.name === "record_codex_security_deep_reduction",
-        `${tool.name} must expose scanId only when submitting its complete reduction.`,
-      );
-      if (tool.name === "record_codex_security_deep_reduction") {
-        assert.deepEqual(tool.inputSchema.required, ["scanId", "findings"]);
-        assert.equal(tool.inputSchema.additionalProperties, false);
-        assert.equal(
-          Object.hasOwn(tool.inputSchema.properties!, "coverage"),
-          false,
-          "The reducer must not be asked to submit coverage.",
-        );
-      } else {
-        assert.deepEqual(tool.inputSchema.required, ["maxBytes"]);
-        assert.equal(tool.inputSchema.additionalProperties, false);
-        assert.deepEqual(Object.keys(tool.inputSchema.properties!).sort(), [
-          "cursor",
-          "findingRef",
-          "maxBytes",
-        ]);
-      }
-      for (const forbidden of [
-        "path",
-        "artifactRoot",
-        "resultPath",
-        "consumedWorkerIds",
-        "schemaVersion",
-      ]) {
-        assert.equal(
-          Object.hasOwn(tool.inputSchema.properties ?? {}, forbidden),
-          false,
-          `${tool.name} must not accept coordinator-owned ${forbidden}.`,
-        );
-      }
-    }
-
-    const maxBytes = 768;
-    async function readPagedInputs(findingRef?: string) {
-      const fragments = [];
-      const cursors = new Set();
-      let cursor;
-      do {
-        const response = await client.callTool({
-          name: "get_codex_security_deep_reducer_inputs",
-          arguments: {
-            maxBytes,
-            ...(cursor === undefined ? {} : { cursor }),
-            ...(findingRef === undefined ? {} : { findingRef }),
-          },
-        });
-        assert.notEqual(response.isError, true, JSON.stringify(response));
-        assert.equal(Object.hasOwn(response, "structuredContent"), false);
-        assert.equal((response.content as TextContent[]).length, 1);
-        assert.equal((response.content as TextContent[])[0].type, "text");
-        assert.ok(
-          Buffer.byteLength(JSON.stringify(response), "utf8") <= maxBytes,
-          "The full encoded MCP result must fit the requested byte budget.",
-        );
-        const page = JSON.parse((response.content as TextContent[])[0].text);
-        assert.equal(typeof page.json, "string");
-        assert.ok(page.json.length > 0, "Every page must make progress.");
-        fragments.push(page.json);
-        cursor = page.nextCursor;
-        if (cursor !== undefined) {
-          assert.equal(typeof cursor, "string");
-          assert.equal(
-            cursors.has(cursor),
-            false,
-            "Paging must not repeat a cursor.",
-          );
-          cursors.add(cursor);
-        }
-      } while (cursor !== undefined);
-      return {
-        value: JSON.parse(fragments.join("")),
-        pageCount: fragments.length,
-      };
-    }
-
-    const inputs = await readPagedInputs();
-    assert.ok(inputs.pageCount > 1, "A single large finding must span pages.");
-    assert.equal(inputs.value.discoveries.length, 1);
-    assert.equal(inputs.value.discoveries[0].workerId, workerId);
-    assert.equal(inputs.value.discoveries[0].result.scanId, scanId);
-    assert.equal(inputs.value.previous.scanId, scanId);
-    const fresh = inputs.value.discoveries[0].result.findings[0];
-    const previous = inputs.value.previous.findings[0];
-    assert.equal(fresh.summary, workerFinding.summary);
-    assert.equal(previous.title, previousFinding.title);
-    assert.deepEqual(fresh.provenance.sourceFindingIds, [`${workerId}:0`]);
-    assert.deepEqual(previous.provenance.sourceFindingIds, [
-      "previous-worker:0",
-    ]);
-    for (const finding of [fresh, previous]) {
-      for (const body of [
-        "sourceFindings",
-        "previousFindings",
-        "originalCandidates",
-      ]) {
-        assert.equal(
-          Object.hasOwn(finding.provenance, body),
-          false,
-          `The slim reducer input must omit ${body} bodies.`,
-        );
-      }
-    }
-    const fullSource = await readPagedInputs(
-      `source:${fresh.provenance.sourceFindingIds[0]}`,
-    );
-    assert.ok(fullSource.pageCount > 1);
-    assert.deepEqual(fullSource.value, {
-      ...workerFinding,
-      provenance: {
-        ...workerFinding.provenance,
-        sourceFindingIds: [`${workerId}:0`],
-      },
-    });
-    assert.deepEqual(
-      (await readPagedInputs("previous:0")).value,
-      previousFinding,
-    );
-    assert.deepEqual(
-      (
-        await readPagedInputs(
-          `source:${previous.provenance.sourceFindingIds[0]}`,
-        )
-      ).value,
-      previousOriginal,
-    );
-  } finally {
-    await client.close();
-  }
-}
-
-async function startScan(
-  call: ReturnType<typeof toolCaller>,
-  ownerThread: string,
-  selection: Record<string, unknown>,
-  labels: {
-    workspace: string;
-    setup: string;
-    scan: string;
-    claim: string;
-    owner: string;
-  },
-) {
-  const opened = requireSuccessfulTool<WorkspaceResult>(
-    await call("open_codex_security_workspace", selection),
-    labels.workspace,
-  );
-  const sessionId = opened.workspace.id;
-  requireSuccessfulTool(
-    await call("submit_codex_security_setup", { ...selection, sessionId }),
-    labels.setup,
-  );
-  const started = requireSuccessfulTool<WorkspaceResult>(
-    await call("start_codex_security_scan", { sessionId }),
-    labels.scan,
-  );
-  const { scanId } = started.workspace.results;
-  const handoffClaimToken = randomUUID();
-  requireSuccessfulTool(
-    await call("claim_codex_security_scan_handoff_delivery", {
-      scanId,
-      claimToken: handoffClaimToken,
-    }),
-    labels.claim,
-  );
-  requireSuccessfulTool(
-    await call("attach_codex_security_scan_continuation_thread", {
-      scanId,
-      claimToken: handoffClaimToken,
-      threadId: ownerThread,
-    }),
-    labels.owner,
-  );
-  return { ...started.workspace.results, handoffClaimToken };
-}
-
-async function startClient(
-  bundle: string,
-  environment: Record<string, string>,
-) {
-  const client = new Client({
-    name: "codex-security-compact-artifact-test",
-    version: "1.0.0",
-  });
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [
-      bundle,
-      ...(environment.CODEX_SECURITY_ARTIFACT_LAYOUT
-        ? ["--artifact-writer"]
-        : []),
-      "--stdio",
     ],
-    cwd: applicationRoot,
-    env: {
-      ...process.env,
-      ...environment,
-    } as Record<string, string>,
-  });
-  await client.connect(transport);
-  return client;
-}
-
-function toolCaller(client: Client, ownerThread: string) {
-  return (
-    name: string,
-    arguments_: Record<string, unknown>,
-    threadId: string | null = ownerThread,
-  ) =>
-    client.callTool({
-      name,
-      arguments: arguments_,
-      ...(threadId == null ? {} : { _meta: { "openai/threadId": threadId } }),
-    });
-}
+    [
+      assess,
+      {
+        scanId,
+        attackPaths: [
+          { candidateId, attackPath: { ...attackPath, severity: "low" } },
+        ],
+      },
+    ],
+  ] as const)
+    await tools.reject(name, args, /owned by a different continuation/);
+  assert.equal(await readFile(ledger, "utf8"), saved);
+  assert.equal(await readFile(inventory, "utf8"), originalInventory);
+});

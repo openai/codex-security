@@ -1,373 +1,803 @@
+import { modelResponseText, recordingCodex } from "./support/codex.js";
+import { confirmedGroup, findingPair } from "./support/finding-matches.js";
 import { once } from "node:events";
+import * as childProcess from "node:child_process";
+import { nativeRequest } from "./support/native-request.js";
+import { existsSync } from "node:fs";
 import {
-  copyFile,
+  chmod,
   mkdir,
-  rm,
   readFile,
+  readdir,
   realpath,
   symlink,
+  stat,
   writeFile,
 } from "node:fs/promises";
-import { join, relative, win32 } from "node:path";
+import { basename, delimiter, dirname, join, relative, win32 } from "node:path";
 import { parse, stringify } from "smol-toml";
-import {
-  Codex,
-  type CodexOptions,
-  type ThreadOptions,
-  type TurnOptions,
-} from "@openai/codex-sdk";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { resolveCodexCommand, runCodexCommand } from "../src/runtime.js";
+import { type JsonObject } from "../src/config.js";
+import * as providerProfiles from "../src/provider-profile.js";
 import {
-  comparisonForScan,
+  comparisonsForScans,
   comparisonEnvironment,
   matchCompletedScan,
   matchScanFindings,
   matchScanFindingsInternal,
-  runReadOnlyCodex,
   type ScanComparisonInput,
   type ScanComparisonOptions,
   type ScanComparisonResult,
 } from "../src/scan-comparison.js";
-import { temporaryDirectory as createTemporaryDirectory } from "./support/temporary-directories.js";
+import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { fail } from "./support/errors.js";
+import { planComponents } from "../src/component-plan.js";
+import { VERSION } from "../src/version.js";
 
-const temporaryDirectories: string[] = [];
-
+const { temporaryDirectory, cleanup } = createApiTestFixtures(
+  "codex-security-comparison-",
+  false,
+);
 afterEach(async () => {
-  await Promise.all(
-    temporaryDirectories.splice(0).map(async (path) => {
-      // Bun 1.3.13 ignores fs.rm's retry options.
-      for (let attempt = 0; ; attempt++) {
-        try {
-          await rm(path, { recursive: true, force: true });
-          return;
-        } catch (error) {
-          if (
-            (error as NodeJS.ErrnoException).code !== "EBUSY" ||
-            attempt === 10
-          )
-            throw error;
-          await Bun.sleep(100 * (attempt + 1));
-        }
-      }
-    }),
-  );
+  mock.restore();
+  await cleanup();
 });
-
-async function temporaryDirectory(prefix = "codex-security-comparison-") {
-  const path = await createTemporaryDirectory(prefix, false);
-  temporaryDirectories.push(path);
-  return path;
-}
 
 function finding(occurrenceId: string): ScanComparisonInput["before"][number] {
   return { occurrenceId };
 }
 
-function fakeCodex(response: unknown) {
-  const calls: {
-    prompt?: string;
-    threadOptions?: ThreadOptions;
-    turnOptions?: TurnOptions;
-  } = {};
-  const codex: NonNullable<ScanComparisonOptions["codex"]> = {
-    startThread(options) {
-      calls.threadOptions = options;
-      return {
-        async run(prompt, turnOptions) {
-          calls.prompt = prompt;
-          calls.turnOptions = turnOptions;
-          return {
-            finalResponse:
-              typeof response === "string"
-                ? response
-                : JSON.stringify(response),
-          };
-        },
-      };
+const pair = { before: [finding("before")], after: [finding("after")] };
+const noMatches = { matches: [], uncertain: [] };
+const provider = {
+  name: "Synthetic",
+  wire_api: "responses",
+  base_url: "https://gateway.example.test/v1",
+};
+const permissionId = "codex_security_deep_scan_worker";
+
+function selection<T extends JsonObject>(
+  definition: T,
+  id = "example.provider",
+) {
+  return { model_provider: id, model_providers: { [id]: definition } };
+}
+
+function comparisonOptions(
+  home: string,
+  codexOverrides: JsonObject = {},
+  env: NodeJS.ProcessEnv = {},
+) {
+  return {
+    environment: {
+      PATH: process.env["PATH"],
+      SystemRoot: process.env["SystemRoot"],
+      TEMP: process.env["TEMP"],
+      TMP: process.env["TMP"],
+      CODEX_HOME: home,
+      CODEX_SECURITY_STATE_DIR: join(home, "state"),
+      ...env,
     },
+    workingDirectory: home,
+    config: { codexOverrides },
   };
-  return { codex, calls };
+}
+
+const sourcePlan = { components: [{ name: "Source", paths: ["source.ts"] }] };
+
+function overrides(args: string[]) {
+  return args.flatMap((arg, i) =>
+    arg === "--config" || arg === "-c" ? [args[i + 1]!] : [],
+  );
+}
+
+// Run the real startup checks. Replace the model process after either client
+// serializes the turn, so its child can report the actual credentials and profile.
+function captureModel(home: string, ...responses: unknown[]) {
+  const script = `
+    const { readFileSync, writeFileSync } = require("node:fs");
+    const { join } = require("node:path");
+    const [record, text, ...args] = process.argv.slice(1);
+    const { CODEX_HOME, OPENAI_API_KEY, CODEX_API_KEY, GATEWAY_KEY, AWS_PROFILE, CODEX_SECURITY_SCAN_ID } = process.env;
+    const profile = args.includes("--profile")
+      ? join(CODEX_HOME, args[args.indexOf("--profile")+1] + ".config.toml")
+      : undefined;
+    writeFileSync(record, JSON.stringify({
+      args, env: { CODEX_HOME, OPENAI_API_KEY, CODEX_API_KEY, GATEWAY_KEY, AWS_PROFILE, CODEX_SECURITY_SCAN_ID },
+      profile, contents: profile && readFileSync(profile, "utf8"),
+    }));
+    const send = event => console.log(JSON.stringify(event));
+    process.stdin.resume();
+    process.stdin.on("end", () => {
+      send({ type: "thread.started", thread_id: "example-thread" });
+      if (text === "model failed") return send({ type: "turn.failed", error: { message: text } });
+      send({ type: "item.completed", item: { type: "agent_message", id: "response", text } });
+      send({ type: "turn.completed", usage: { input_tokens: 0, output_tokens: 0 } });
+    });
+  `;
+  const lock = join(
+    home,
+    ".codex-security-preflight",
+    ".codex-security-scan.lock",
+    "owner.json",
+  );
+  const launches: {
+    command: string;
+    args: string[];
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+    lockHeld: boolean;
+  }[] = [];
+  const records: string[] = [];
+  const node = Bun.which("node")!;
+  const spawn = childProcess.spawn;
+  spyOn(childProcess, "spawn").mockImplementation(((
+    ...input: Parameters<typeof spawn>
+  ) => {
+    const [command, args, options] = input;
+    if (
+      args?.includes("app-server") ||
+      args?.includes("login") ||
+      args?.includes("mcp") ||
+      args?.[0] === "exec"
+    ) {
+      launches.push({
+        command,
+        args: [...args],
+        cwd: options?.cwd?.toString(),
+        env: options?.env,
+        lockHeld: existsSync(lock),
+      });
+    }
+    if (args?.[0] !== "exec") return spawn(...input);
+    const record = join(home, `turn-${records.length}.json`);
+    const answer = modelResponseText(responses[records.length] ?? noMatches);
+    records.push(record);
+    return spawn(node, ["-e", script, "--", record, answer, ...args], options);
+  }) as typeof spawn);
+  async function turn(index = 0) {
+    const {
+      args,
+      env,
+      profile,
+      contents,
+    }: {
+      args: string[];
+      env: NodeJS.ProcessEnv;
+      profile?: string;
+      contents?: string;
+    } = JSON.parse(await readFile(records[index]!, "utf8"));
+    return {
+      args,
+      env,
+      profile,
+      config: parse(
+        Array.from(
+          new Map(
+            overrides(args).map((entry) => [entry.split("=", 1)[0], entry]),
+          ).values(),
+        ).join("\n"),
+      ),
+      privateConfig: contents ? parse(contents) : undefined,
+    };
+  }
+  return { launches, records, turn };
+}
+
+async function complete(
+  options: ReturnType<typeof comparisonOptions> &
+    Pick<ScanComparisonOptions, "nativeProfile">,
+) {
+  const saved: unknown[] = [];
+  await matchCompletedScan({
+    scanId: "current",
+    repository: options.workingDirectory,
+    ...options,
+    previousFindings: pair.before,
+    falsePositives: [],
+    findings: pair.after,
+    async workbench(args, input) {
+      if (args[0] === "list-unmatched-scan-pairs")
+        return {
+          batches: [
+            {
+              afterScanId: "current",
+              afterFindings: pair.after,
+              beforeScans: [{ scanId: "prior", findings: pair.before }],
+            },
+          ],
+        };
+      expect(args[0]).toBe("save-scan-comparison");
+      saved.push(JSON.parse(input!));
+      return {};
+    },
+  });
+  expect(saved).toEqual([noMatches]);
 }
 
 describe("semantic scan comparison", () => {
-  test("uses comparison attribution for CLI comparison turns", async () => {
-    const { codex, calls } = fakeCodex({ matches: [], uncertain: [] });
-    await matchScanFindingsInternal(
-      { before: [finding("before")], after: [finding("after")] },
-      { codex },
-      { surface: "cli" },
-    );
-    expect(calls.threadOptions?.threadSource).toBe("security_scan_comparison");
-  });
-
-  test.each([
-    [
-      "OPENAI_API_KEY",
-      { OPENAI_API_KEY: "synthetic-openai-key" },
-      "synthetic-openai-key",
-    ],
-    [
-      "CODEX_API_KEY",
-      { CODEX_API_KEY: "synthetic-codex-key" },
-      "synthetic-codex-key",
-    ],
-    [
-      "OPENAI_API_KEY precedence",
-      {
-        OPENAI_API_KEY: "synthetic-openai-key",
-        CODEX_API_KEY: "synthetic-codex-key",
-      },
-      "synthetic-openai-key",
-    ],
-    [
-      "blank OPENAI_API_KEY fallback",
-      { OPENAI_API_KEY: " \t ", CODEX_API_KEY: "synthetic-codex-key" },
-      "synthetic-codex-key",
-    ],
-    ["no environment key", {}, undefined],
-  ] as const)(
-    "supplies %s authentication to Codex matching",
-    async (_name, keys, expected) => {
-      const home = await temporaryDirectory("codex-security-matcher-auth-");
-      let captured: CodexOptions | undefined;
-      const { codex } = fakeCodex({ matches: [], uncertain: [] });
-      const startThread = spyOn(
-        Codex.prototype,
-        "startThread",
-      ).mockImplementation(function (this: Codex, options) {
-        captured = (this as unknown as { options: CodexOptions }).options;
-        return codex.startThread(options!) as ReturnType<Codex["startThread"]>;
-      });
-      try {
-        await matchScanFindings(
-          { before: [finding("before")], after: [finding("after")] },
-          {
-            environment: {
-              PATH: process.env["PATH"],
-              SystemRoot: process.env["SystemRoot"],
-              CODEX_HOME: home,
-              CODEX_SECURITY_STATE_DIR: join(home, "state"),
-              ...keys,
+  test.each([false, true])(
+    "suggests full evidence for selected cross-mode sites (single turn %s)",
+    async (singleTurn) => {
+      const source = { role: "source", path: "request.py", startLine: 2 };
+      const controls = [
+        { role: "expected_control", path: "extract.py", startLine: 41 },
+        { role: "concrete_implementation", path: "preview.py", startLine: 66 },
+      ];
+      const { codex, calls } = recordingCodex({ matches: [], uncertain: [] });
+      await matchScanFindingsInternal(
+        {
+          before: [
+            { occurrenceId: "older", findingId: "same" },
+            { occurrenceId: "representative", findingId: "same" },
+            { occurrenceId: "unrelated" },
+          ],
+          after: [
+            {
+              occurrenceId: "current",
+              locations: [source, ...controls],
+              rootCause: { code: "synthetic source excerpt" },
             },
-            workingDirectory: home,
+          ],
+          crossModeOccurrenceIds: ["older", "current"],
+        },
+        { codex },
+        { surface: "cli", singleTurn },
+      );
+      const { before, after } = JSON.parse(
+        calls[0]!.prompt.split("\n").at(-1)!,
+      ).findings;
+      expect(before[0].occurrenceId).toBe("representative");
+      expect(Boolean(before[0].crossModeSite)).toBe(!singleTurn);
+      expect(before[1].crossModeSite).toBeUndefined();
+      expect(after[0].locations).toEqual(controls);
+      expect(Boolean(after[0].crossModeSite)).toBe(!singleTurn);
+      expect(calls[0]!.prompt.includes("Cards marked crossModeSite")).toBe(
+        !singleTurn,
+      );
+      expect(calls[0]!.prompt).not.toContain("synthetic source excerpt");
+      expect(calls).toHaveLength(1);
+    },
+  );
+
+  test.each(["compare", "scan-components"] as const)(
+    "%s preserves literal request metadata and sends the selected header to the model child",
+    async (command) => {
+      const home = await temporaryDirectory();
+      const repository = await temporaryDirectory();
+      const planning = command === "scan-components";
+      const gateway = (key = "GATEWAY_KEY") =>
+        selection({
+          ...provider,
+          env_key: key,
+          env_http_headers: { "X-Gateway-Key": "CODEX_API_KEY" },
+        });
+      await writeFile(join(repository, "source.ts"), "export {};\n");
+      await writeFile(
+        join(home, "config.toml"),
+        stringify({
+          ...(planning ? {} : gateway()),
+          responses_api_metadata: {
+            "team.tag": "from-home",
+            "overlap.tag": "home",
+            codex_security_surface: "old",
           },
+        }),
+      );
+      const options = comparisonOptions(
+        home,
+        {
+          ...(planning ? gateway() : {}),
+          responses_api_metadata: {
+            "caller.tag": "from-caller",
+            "overlap.tag": "caller",
+            codex_security_command: "old",
+          },
+        },
+        {
+          OPENAI_API_KEY: "unrelated-account",
+          CODEX_API_KEY: " literal header ",
+          GATEWAY_KEY: "primary",
+        },
+      );
+      const model = captureModel(
+        home,
+        planning
+          ? { components: [{ name: "Source", paths: ["source.ts"] }] }
+          : noMatches,
+      );
+      if (planning) {
+        await planComponents(repository, { ...options, surface: "cli" });
+        await expect(
+          planComponents(repository, { ...options, auth: "chatgpt" }),
+        ).rejects.toThrow(
+          "ChatGPT authentication cannot use the example.provider provider's required GATEWAY_KEY",
         );
-        expect(startThread).toHaveBeenCalledTimes(1);
-        expect(captured?.apiKey).toBe(expected);
+        await expect(
+          planComponents(repository, {
+            ...options,
+            config: { codexOverrides: gateway("CODEX_API_KEY") },
+            environment: { ...options.environment, CODEX_API_KEY: undefined },
+          }),
+        ).rejects.toThrow("Set CODEX_API_KEY");
+      } else await matchScanFindings(pair, options);
+      expect(model.records).toHaveLength(1);
+      const turn = await model.turn();
+      expect(turn.env).toEqual({
+        CODEX_HOME: home,
+        GATEWAY_KEY: "primary",
+        CODEX_API_KEY: " literal header ",
+      });
+      expect(Boolean(turn.profile)).toBe(planning);
+      expect(turn.config["responses_api_metadata"]).toEqual({
+        "team.tag": "from-home",
+        "caller.tag": "from-caller",
+        "overlap.tag": "caller",
+        codex_security_surface: planning ? "cli" : "sdk",
+        codex_security_command: command,
+        codex_security_package_version: VERSION,
+        ...(planning ? { codex_security_provider: "custom" } : {}),
+      });
+      const metadata = overrides(turn.args).filter((value) =>
+        value.startsWith("responses_api_metadata"),
+      );
+      expect(metadata).toHaveLength(1);
+      const parsed = await runCodexCommand(
+        resolveCodexCommand(),
+        [
+          ...metadata.flatMap((value) => ["-c", value]),
+          "mcp",
+          "list",
+          "--json",
+        ],
+        options.environment,
+      );
+      expect(parsed.success, parsed.stderr).toBe(true);
+    },
+  );
+
+  test.each(["amazon-bedrock", "fireworks"])(
+    "automatic comparison selects %s privately and respects the profile owner",
+    async (id) => {
+      const home = await temporaryDirectory();
+      const definition = {
+        ...(id === "amazon-bedrock"
+          ? { aws: { region: "us-east-1" } }
+          : {
+              ...provider,
+              base_url: "https://secret-marker.example.test/v1",
+              requires_openai_auth: false,
+              env_key: "GATEWAY_KEY",
+            }),
+        http_headers: { "X-Private": "secret-marker" },
+      };
+      const settings = selection(definition, id);
+      const parent =
+        id === "fireworks"
+          ? await providerProfiles.createProviderProfile(home, settings)
+          : undefined;
+      const model = captureModel(home);
+      try {
+        await complete({
+          ...comparisonOptions(
+            home,
+            {
+              profile: "selected",
+              profiles: { selected: settings },
+              default_permissions: "writable",
+              permissions: { writable: { filesystem: { [home]: "write" } } },
+              projects: { [home]: { trust_level: "trusted" } },
+            },
+            { CODEX_SECURITY_SCAN_ID: "current", GATEWAY_KEY: "key" },
+          ),
+          nativeProfile: parent,
+        });
+        const turn = await model.turn();
+        expect(turn.privateConfig).toEqual({
+          model_providers: settings.model_providers,
+        });
+        expect(turn.config).toMatchObject({
+          model_provider: id,
+          responses_api_metadata: { codex_security_provider: id },
+          approval_policy: "never",
+          sandbox_workspace_write: { network_access: false },
+        });
+        for (const key of [
+          "projects",
+          "profile",
+          "profiles",
+          "model_providers",
+        ])
+          expect(turn.config).not.toHaveProperty(key);
+        expect(turn.config["permissions"]).not.toHaveProperty("writable");
+        expect(turn.args).not.toContain("--sandbox");
+        for (const { args } of model.launches)
+          expect(args.join(" ")).not.toContain("secret-marker");
+        if (parent) {
+          expect(turn.profile).toBe(parent.path);
+          expect(parse(await readFile(parent.path, "utf8"))).toEqual(
+            turn.privateConfig!,
+          );
+        } else expect(existsSync(turn.profile!)).toBe(false);
       } finally {
-        startThread.mockRestore();
+        await parent?.cleanup();
       }
     },
   );
 
-  test.each(["unselected", "default", "home", "overrides", "override-profile"])(
-    "preserves Cyber selection and %s feature gates at read-only SDK boundaries",
-    async (selection) => {
-      const home = await temporaryDirectory("codex-security-cyber-helper-");
-      const disabled = {
+  test.each(["error", "abort"])(
+    "keeps the private profile available for evidence and releases it on %s",
+    async (outcome) => {
+      const home = await temporaryDirectory();
+      const controller = new AbortController();
+      const model = captureModel(
+        home,
+        {
+          ...noMatches,
+          request: {
+            kind: "evidence",
+            beforeOccurrenceIds: ["before"],
+            afterOccurrenceIds: ["after"],
+            offset: 0,
+          },
+        },
+        "model failed",
+      );
+      const matching = matchScanFindings(pair, {
+        ...comparisonOptions(home, selection(provider), {
+          OPENAI_API_KEY: "explicit-key",
+        }),
+        signal: controller.signal,
+        onProgress({ phase }) {
+          if (outcome === "abort" && phase === "evidence") controller.abort();
+        },
+      });
+      if (outcome === "abort") {
+        await expect(matching).rejects.toMatchObject({ name: "AbortError" });
+        expect(model.records).toHaveLength(1);
+      } else {
+        await expect(matching).rejects.toThrow("model failed");
+        expect((await model.turn(1)).profile).toBe(
+          (await model.turn()).profile,
+        );
+      }
+      const preflight = model.launches.find((c) =>
+        c.args.includes("app-server"),
+      );
+      expect(preflight?.env?.["CODEX_API_KEY"]).toBe("explicit-key");
+      const turn = await model.turn();
+      expect(turn.privateConfig).toEqual({
+        model_providers: { "example.provider": provider },
+      });
+      expect(existsSync(turn.profile!)).toBe(false);
+    },
+  );
+
+  test.each(["codex_security_policy", permissionId])(
+    "preflights the native child against existing write grants for %s",
+    async (existing) => {
+      const home = await temporaryDirectory();
+      const work = await temporaryDirectory();
+      await writeFile(
+        join(home, "config.toml"),
+        stringify({
+          default_permissions: existing,
+          permissions: {
+            [existing]: {
+              extends: ":read-only",
+              filesystem: { [work]: "write" },
+            },
+          },
+        }),
+      );
+      const options = comparisonOptions(
+        home,
+        selection({
+          ...provider,
+          auth: { command: "unused", env: { SECRET: "secret-marker" } },
+        }),
+        { SENTINEL: "preserved" },
+      );
+      const model = captureModel(home);
+      const result = matchScanFindings(pair, {
+        ...options,
+        workingDirectory: work,
+      });
+      if (existing === permissionId) {
+        await expect(result).rejects.toThrow(
+          "existing Codex configuration changes the reserved",
+        );
+        expect(model.records).toHaveLength(0);
+      } else {
+        await result;
+      }
+      expect(
+        (await readdir(home)).filter((n) => n.endsWith(".config.toml")),
+      ).toEqual([]);
+      const preflight = model.launches.find((c) =>
+        c.args.includes("app-server"),
+      );
+      expect(preflight).toMatchObject({
+        cwd: work,
+        lockHeld: true,
+        env: { CODEX_HOME: home, SENTINEL: "preserved" },
+      });
+      expect(model.launches.some((c) => c.args.includes("mcp"))).toBe(true);
+      for (const { args } of model.launches)
+        expect(args.join(" ")).not.toContain("secret-marker");
+      if (existing === permissionId) return;
+      expect(model.launches.at(-1)?.lockHeld).toBe(false);
+      const { args } = await model.turn();
+      const { config } = await nativeRequest(
+        options.environment,
+        work,
+        [
+          ...overrides(args).flatMap((value) => ["-c", value]),
+          "-c",
+          'model_provider="openai"',
+        ],
+        "config/read",
+        { cwd: work, includeLayers: false },
+      );
+      expect(config.default_permissions).toBe(permissionId);
+      expect(config.permissions[permissionId]).toMatchObject({
+        extends: ":read-only",
+        network: { enabled: false },
+      });
+      expect(config.permissions[permissionId].filesystem).not.toHaveProperty(
+        work,
+      );
+      expect(config.permissions[permissionId].filesystem).toMatchObject({
+        ":root": "read",
+        [home]: { ".": "deny" },
+      });
+      expect(config.permissions[existing].filesystem[work]).toBe("write");
+    },
+  );
+
+  test("a selected Cyber program reaches CLI comparison with only its required gate", async () => {
+    const home = await temporaryDirectory();
+    const model = captureModel(home);
+    const program = "daybreak_blue";
+    await matchScanFindingsInternal(
+      pair,
+      { ...comparisonOptions(home), cyberAccessProgram: program },
+      { surface: "cli" },
+    );
+    const { args, config } = await model.turn();
+    expect(args[args.indexOf("--cyber-access-program") + 1]).toBe(program);
+    expect(args[args.indexOf("--thread-source") + 1]).toBe(
+      "security_scan_comparison",
+    );
+    expect(config["responses_api_metadata"]).toMatchObject({
+      codex_security_surface: "cli",
+      codex_security_command: "compare",
+    });
+    expect(config["features"]).toMatchObject({
+      api_key_cyber_access_programs: true,
+      shell_tool: false,
+      plugins: false,
+      multi_agent: false,
+      unified_exec: false,
+    });
+    expect(config).not.toHaveProperty("daybreak");
+    expect(config["features"]).not.toHaveProperty("cli_daybreak");
+    expect(config["features"]).not.toHaveProperty("api_key_model_discovery");
+  });
+
+  test.each(["home", "profile", "toggle only"])(
+    "component planning respects disabled Cyber gates from %s",
+    async (source) => {
+      const home = await temporaryDirectory();
+      const repo = await temporaryDirectory();
+      await writeFile(join(repo, "source.ts"), "export {};\n");
+      const features = {
+        cli_daybreak: false,
         api_key_cyber_access_programs: false,
         api_key_model_discovery: false,
         shell_tool: true,
       };
-      const profile = {
-        profile: "selected",
-        features: { api_key_cyber_access_programs: true },
-        profiles: { selected: { features: disabled } },
-      };
+      const settings = { daybreak: true, features };
+      const program = source === "toggle only" ? undefined : "daybreak_blue";
       await writeFile(
         join(home, "config.toml"),
-        stringify(selection === "home" ? { features: disabled } : {}),
+        stringify(source === "home" ? { features } : {}),
       );
-      const options = {
-        cyberAccessProgram:
-          selection === "unselected" ? undefined : ("daybreak_blue" as const),
-        environment: {
-          PATH: process.env["PATH"],
-          SystemRoot: process.env["SystemRoot"],
-          CODEX_HOME: home,
-          CODEX_SECURITY_STATE_DIR: join(home, "state"),
-          OPENAI_API_KEY: "synthetic-key",
-        },
-        workingDirectory: home,
-        ...(selection === "overrides"
-          ? { config: { codexOverrides: { features: disabled } } }
-          : selection === "override-profile"
-            ? { config: { codexOverrides: profile } }
-            : {}),
-      };
-      let captured: CodexOptions | undefined;
-      const { codex, calls } = fakeCodex({ matches: [], uncertain: [] });
-      const startThread = spyOn(
-        Codex.prototype,
-        "startThread",
-      ).mockImplementation(function (this: Codex, threadOptions) {
-        captured = (this as unknown as { options: CodexOptions }).options;
-        return codex.startThread(threadOptions!) as ReturnType<
-          Codex["startThread"]
-        >;
+      const config: JsonObject =
+        source === "profile"
+          ? {
+              profile: "selected",
+              profiles: { selected: { features, daybreak: false } },
+              daybreak: true,
+              features: {
+                cli_daybreak: true,
+                api_key_cyber_access_programs: true,
+              },
+            }
+          : source === "home"
+            ? { daybreak: true }
+            : settings;
+      const model = captureModel(home, sourcePlan);
+      await planComponents(repo, {
+        ...comparisonOptions(home, config, { OPENAI_API_KEY: "key" }),
+        cyberAccessProgram: program,
       });
-      try {
-        for (const helper of ["matching", "planning"]) {
-          if (helper === "matching") {
-            await matchScanFindings(
-              { before: [finding("before")], after: [finding("after")] },
-              options,
-            );
-          } else {
-            await runReadOnlyCodex("Plan components.", {}, options, {
-              surface: "cli",
-              threadSource: "security_scan",
-            });
-          }
-          expect(calls.turnOptions?.cyberAccessProgram).toBe(
-            options.cyberAccessProgram,
-          );
-          const features = captured?.config?.["features"] as Record<
-            string,
-            unknown
-          >;
-          expect(features["api_key_cyber_access_programs"]).toBe(
-            selection === "unselected" ? undefined : selection === "default",
-          );
-          expect(features["api_key_model_discovery"]).toBe(
-            selection === "unselected" || selection === "default"
-              ? undefined
-              : false,
-          );
-          expect(features).toMatchObject({
-            shell_tool: false,
-            plugins: false,
-            multi_agent: false,
-            unified_exec: false,
-          });
-        }
-        expect(startThread).toHaveBeenCalledTimes(2);
-      } finally {
-        startThread.mockRestore();
-      }
+      const turn = await model.turn();
+      expect(turn.config["responses_api_metadata"]).toMatchObject({
+        codex_security_surface: "sdk",
+        codex_security_command: "scan-components",
+      });
+      expect(turn.config["daybreak"]).toBe(source !== "profile");
+      expect(turn.config["features"]).toMatchObject({
+        ...features,
+        shell_tool: false,
+      });
+      if (program)
+        expect(turn.args[turn.args.indexOf("--cyber-access-program") + 1]).toBe(
+          program,
+        );
+      else expect(turn.args).not.toContain("--cyber-access-program");
     },
   );
 
-  test.each(["home", "profile", "overrides", "override-away"])(
-    "preserves native command auth selection from %s",
-    async (selection) => {
-      const home = await temporaryDirectory(
-        "codex-security-command-comparison-",
+  test("automatic comparison keeps overlapping command and keyed providers isolated", async () => {
+    const home = await temporaryDirectory();
+    if (process.platform !== "win32") await chmod(home, 0o755);
+    const command = selection({
+      ...provider,
+      auth: { command: "private-command", cwd: join(home, "helpers") },
+      http_headers: { "X-Token": "private-first" },
+    });
+    const keyed = selection({
+      ...provider,
+      env_key: "GATEWAY_KEY",
+      http_headers: { "X-Token": "private-second" },
+    });
+    const contents = stringify({
+      profiles: {
+        review: selection({ ...provider, auth: { command: "ambient-shadow" } }),
+      },
+    });
+    await writeFile(join(home, "config.toml"), contents);
+    await writeFile(join(home, "review.config.toml"), stringify(command));
+    const model = captureModel(home);
+    // Both profile files must coexist before either child reads its credentials.
+    const ready = Promise.withResolvers<void>();
+    let clients = 0;
+    const create = providerProfiles.createProfileCodex;
+    spyOn(providerProfiles, "createProfileCodex").mockImplementation(
+      async (...args) => {
+        const client = await create(...args);
+        if (++clients === 2) ready.resolve();
+        await ready.promise;
+        return client;
+      },
+    );
+    const first = comparisonOptions(
+      home,
+      { profile: "review" },
+      {
+        CODEX_SECURITY_SCAN_ID: "command",
+        OPENAI_API_KEY: "ambient",
+        CODEX_API_KEY: "other",
+      },
+    );
+    const second = comparisonOptions(home, keyed, {
+      CODEX_SECURITY_SCAN_ID: "keyed",
+      OPENAI_API_KEY: "ambient",
+      GATEWAY_KEY: "private-key",
+    });
+    delete (first.environment as NodeJS.ProcessEnv)["CODEX_HOME"];
+    Object.assign(first.environment, { codex_home: home });
+    await Promise.all([complete(first), complete(second)]);
+    expect(model.records).toHaveLength(2);
+    const turns = await Promise.all([model.turn(), model.turn(1)]);
+    const a = turns.find((t) => t.env["CODEX_SECURITY_SCAN_ID"] === "command")!;
+    const b = turns.find((t) => t.env["CODEX_SECURITY_SCAN_ID"] === "keyed")!;
+    expect(a.privateConfig).toEqual({
+      model_providers: command.model_providers,
+    });
+    expect(a.env).toEqual({
+      CODEX_HOME: home,
+      CODEX_SECURITY_SCAN_ID: "command",
+    });
+    expect(b.privateConfig).toEqual({ model_providers: keyed.model_providers });
+    expect(b.env).toEqual({
+      CODEX_HOME: home,
+      CODEX_SECURITY_SCAN_ID: "keyed",
+      GATEWAY_KEY: "private-key",
+    });
+    for (const turn of turns) {
+      expect(turn.config["model_provider"]).toBe("example.provider");
+      expect(existsSync(turn.profile!)).toBe(false);
+    }
+    for (const { args } of model.launches)
+      expect(args.join(" ")).not.toMatch(
+        /private-(?:first|second|key|command)/,
       );
-      const commandAuth = selection !== "override-away";
-      const provider = {
-        name: "Synthetic",
-        wire_api: "responses",
-        base_url: "https://provider.example/v1",
-        auth: {
-          command: "./synthetic-auth",
-          args: ["original"],
-          refresh_interval_ms: 1234,
-        },
-      };
-      const config = {
-        model_provider:
-          selection === "overrides" || selection === "profile"
-            ? "openai"
-            : "synthetic.provider",
-        model_providers: { "synthetic.provider": provider },
-      };
-      const contents = stringify(config);
-      await writeFile(join(home, "config.toml"), contents);
-      const environment = {
-        PATH: process.env["PATH"],
-        SystemRoot: process.env["SystemRoot"],
-        CODEX_HOME: relative(process.cwd(), home),
-        OPENAI_API_KEY: "synthetic-ambient-key",
-        CODEX_API_KEY: "synthetic-other-key",
-      };
-      let captured: CodexOptions | undefined;
-      let threadOptions: ThreadOptions | undefined;
-      const { codex } = fakeCodex({ matches: [], uncertain: [] });
-      const startThread = spyOn(
-        Codex.prototype,
-        "startThread",
-      ).mockImplementation(function (this: Codex, options) {
-        captured = (this as unknown as { options: CodexOptions }).options;
-        threadOptions = options;
-        return codex.startThread(options!) as ReturnType<Codex["startThread"]>;
-      });
-      try {
-        await matchScanFindings(
-          { before: [finding("before")], after: [finding("after")] },
-          {
-            environment,
-            workingDirectory: home,
-            ...(selection === "overrides"
-              ? {
-                  config: {
-                    codexOverrides: {
-                      model_provider: "synthetic.provider",
-                      model_providers: {
-                        "synthetic.provider": {
-                          auth: { args: ["override"], cwd: "~/helpers" },
-                        },
-                      },
-                    },
-                  },
-                }
-              : selection === "override-away"
-                ? { config: { codexOverrides: { model_provider: "openai" } } }
-                : selection === "profile"
-                  ? {
-                      config: {
-                        codexOverrides: {
-                          profile: "review",
-                          profiles: {
-                            review: { model_provider: "synthetic.provider" },
-                          },
-                        },
-                      },
-                    }
-                  : {}),
+    expect(await readFile(join(home, "config.toml"), "utf8")).toBe(contents);
+    if (process.platform !== "win32") {
+      expect((await stat(home)).mode & 0o777).toBe(0o755);
+      expect(
+        (await stat(join(home, ".codex-security-preflight"))).mode & 0o777,
+      ).toBe(0o700);
+    }
+  });
+
+  test("command auth combines partial profile settings with the literal caller home", async () => {
+    const root = await temporaryDirectory();
+    const home =
+      process.platform === "win32" ? root : join(root, " selected home ");
+    if (home !== root) await mkdir(home, { mode: 0o700 });
+    const auth = {
+      command: "./helper",
+      args: ["home"],
+      refresh_interval_ms: 1234,
+    };
+    const settings = selection({ ...provider, auth });
+    await writeFile(
+      join(home, "config.toml"),
+      stringify({
+        ...settings,
+        model_provider: "openai",
+        windows: { sandbox: "unelevated" },
+      }),
+    );
+    const model = captureModel(home);
+    await matchScanFindings(
+      pair,
+      comparisonOptions(
+        home,
+        {
+          profile: "review",
+          profiles: {
+            review: selection({ auth: { refresh_interval_ms: 4567 } }),
           },
-        );
-        expect(captured?.env?.["CODEX_HOME"]).toBe(home);
-        if (selection === "profile")
-          expect(captured?.config?.["profile"]).toBe("review");
-        if (commandAuth) {
-          expect(captured?.env).not.toHaveProperty("OPENAI_API_KEY");
-          expect(captured?.env).not.toHaveProperty("CODEX_API_KEY");
-          expect(captured?.apiKey).toBeUndefined();
-          expect(parse(captured!.configOverrides![0]!)).toEqual({
-            model_providers: {
-              "synthetic.provider": {
-                ...provider,
-                auth: {
-                  ...provider.auth,
-                  cwd: selection === "overrides" ? "~/helpers" : home,
-                  args: selection === "overrides" ? ["override"] : ["original"],
-                },
-              },
-            },
-          });
-        } else {
-          expect(captured?.env?.["OPENAI_API_KEY"]).toBe(
-            "synthetic-ambient-key",
-          );
-          expect(captured?.configOverrides).toBeUndefined();
-        }
-        expect(threadOptions).toMatchObject({
-          workingDirectory: home,
-          sandboxMode: "read-only",
-          approvalPolicy: "never",
-          networkAccessEnabled: false,
-        });
-        expect(await readFile(join(home, "config.toml"), "utf8")).toBe(
-          contents,
-        );
-      } finally {
-        startThread.mockRestore();
-      }
-    },
-  );
+        },
+        {
+          CODEX_HOME: relative(process.cwd(), home),
+          OPENAI_API_KEY: "ambient",
+          CODEX_API_KEY: "other",
+        },
+      ),
+    );
+    const turn = await model.turn();
+    expect(turn.env).toEqual({ CODEX_HOME: home });
+    expect(turn.config["windows"]).toEqual({ sandbox: "unelevated" });
+    expect(turn.privateConfig).toEqual({
+      model_providers: {
+        "example.provider": {
+          ...provider,
+          auth: { ...auth, cwd: home, refresh_interval_ms: 4567 },
+        },
+      },
+    });
+  });
+
+  test("an explicit account provider overrides ambient command auth and uses the primary key", async () => {
+    const home = await temporaryDirectory();
+    await writeFile(
+      join(home, "config.toml"),
+      stringify(selection({ ...provider, auth: { command: "./helper" } })),
+    );
+    const model = captureModel(home);
+    await matchScanFindings(
+      pair,
+      comparisonOptions(
+        home,
+        { model_provider: "openai" },
+        { OPENAI_API_KEY: "primary", CODEX_API_KEY: "secondary" },
+      ),
+    );
+    const turn = await model.turn();
+    expect(turn.profile).toBeUndefined();
+    expect(turn.config["model_provider"]).toBe("openai");
+    expect(turn.env["CODEX_API_KEY"]).toBe("primary");
+    expect(turn.config["responses_api_metadata"]).toMatchObject({
+      codex_security_provider: "openai",
+    });
+  });
 
   test("does not substitute managed login for an explicitly configured command provider", async () => {
     const home = await temporaryDirectory("codex-security-command-login-");
@@ -386,216 +816,237 @@ describe("semantic scan comparison", () => {
     ).toEqual(environment);
   });
 
-  test.each(["chatgpt", "api-key"] as const)(
-    "rejects ambient command auth that conflicts with explicit %s authentication",
-    async (auth) => {
-      const home = await temporaryDirectory("codex-security-auth-conflict-");
-      const provider = {
-        name: "Synthetic",
-        base_url: "https://provider.example/v1",
-        wire_api: "responses",
-        auth: { command: "./synthetic-auth" },
-      };
-      const config = {
-        model_provider: "synthetic",
-        model_providers: { synthetic: provider },
-      };
-      await writeFile(join(home, "config.toml"), stringify(config));
-      const options = {
+  test("explicit account auth rejects ambient command credentials unless the caller selects them", async () => {
+    const home = await temporaryDirectory();
+    const settings = selection({ ...provider, auth: { command: "./helper" } });
+    await writeFile(join(home, "config.toml"), stringify(settings));
+    const model = captureModel(home);
+    const match = (auth: "api-key" | "chatgpt", config: JsonObject) =>
+      matchScanFindings(pair, {
+        ...comparisonOptions(home, config, { OPENAI_API_KEY: "selected" }),
         auth,
-        config: {},
-        environment: {
-          PATH: process.env["PATH"],
-          SystemRoot: process.env["SystemRoot"],
-          CODEX_HOME: home,
-          OPENAI_API_KEY: "synthetic-selected-key",
+      });
+    for (const [auth, config] of [
+      ["chatgpt", {}],
+      ["api-key", { model_providers: null }],
+      [
+        "api-key",
+        {
+          profile: "selected",
+          profiles: { selected: selection({ auth: null }) },
         },
-        workingDirectory: home,
-      };
-      const { codex } = fakeCodex({ matches: [], uncertain: [] });
-      const startThread = spyOn(
-        Codex.prototype,
-        "startThread",
-      ).mockImplementation(
-        (options) =>
-          codex.startThread(options!) as ReturnType<Codex["startThread"]>,
+      ],
+    ] as const)
+      await expect(match(auth, config)).rejects.toThrow(
+        "conflicts with command authentication",
       );
-      try {
-        await expect(
-          matchScanFindings(
-            { before: [finding("before")], after: [finding("after")] },
-            options,
-          ),
-        ).rejects.toThrow("conflicts with command authentication");
-        expect(startThread).not.toHaveBeenCalled();
+    expect(model.records).toHaveLength(0);
+    await match("api-key", settings);
+    expect((await model.turn()).privateConfig).toMatchObject({
+      model_providers: settings.model_providers,
+    });
+  });
 
-        // A complete command provider selected by the caller keeps scan precedence.
-        await matchScanFindings(
-          { before: [finding("before")], after: [finding("after")] },
-          { ...options, config: { codexOverrides: config } },
-        );
-        expect(startThread).toHaveBeenCalledTimes(1);
-        startThread.mockClear();
+  test("preflight uses the caller profile even when native Codex rejects a legacy home selector", async () => {
+    const home = await temporaryDirectory();
+    const settings = selection({ ...provider, auth: { command: "./helper" } });
+    await writeFile(
+      join(home, "config.toml"),
+      stringify({
+        profile: "ambient",
+        profiles: {
+          ambient: { model_provider: "other" },
+          caller: { model_provider: "other" },
+        },
+        model_providers: {
+          other: { ...provider, auth: { command: "./other" } },
+        },
+      }),
+    );
+    await writeFile(join(home, "caller.config.toml"), stringify(settings));
+    const model = captureModel(home);
+    for (const [id, config] of [
+      ["example.provider", { profile: "caller" }],
+      [
+        "openai",
+        {
+          profile: "caller",
+          profiles: { caller: { model_provider: "openai" } },
+        },
+      ],
+    ] as const) {
+      await expect(
+        matchScanFindings(pair, {
+          ...comparisonOptions(home, config, { OPENAI_API_KEY: "key" }),
+          auth: "chatgpt",
+        }),
+      ).rejects.toThrow("Could not read MCP configuration");
+      expect(model.launches.at(-1)?.args).toContain(`model_provider="${id}"`);
+    }
+    expect(model.records).toHaveLength(0);
+  });
 
-        // An ambient profile must not replace that explicitly selected provider.
-        await writeFile(
-          join(home, "config.toml"),
-          stringify({
-            profile: "ambient",
-            profiles: { ambient: { model_provider: "other" } },
-            model_providers: { other: provider },
-          }),
-        );
-        await expect(
-          matchScanFindings(
-            { before: [finding("before")], after: [finding("after")] },
-            { ...options, config: { codexOverrides: config } },
-          ),
-        ).rejects.toThrow("conflicts with command authentication");
-        expect(startThread).not.toHaveBeenCalled();
-      } finally {
-        startThread.mockRestore();
-      }
-    },
-  );
-
-  test("disables explicit and inherited MCP servers for read-only helper turns", async () => {
-    const home = await temporaryDirectory("codex-security-comparison-");
+  test("uses the selected executable and disables explicit and inherited MCP servers", async () => {
+    const home = await temporaryDirectory();
     await writeFile(
       join(home, "config.toml"),
       '[mcp_servers.inherited]\ncommand = "synthetic-inherited"\n',
     );
-    const executable = join(
-      home,
-      process.platform === "win32" ? "custom-codex.exe" : "custom-codex",
+    const bundled = resolveCodexCommand({}).command;
+    const alias = join(home, "selected executable");
+    await symlink(
+      dirname(bundled),
+      alias,
+      process.platform === "win32" ? "junction" : "dir",
     );
-    await copyFile(resolveCodexCommand({}).command, executable);
-    const environment = {
-      PATH: process.env["PATH"],
-      SystemRoot: process.env["SystemRoot"],
-      TEMP: process.env["TEMP"],
-      TMP: process.env["TMP"],
-      CODEX_HOME: home,
-      CODEX_CLI_PATH: executable,
-      OPENAI_API_KEY: "synthetic-key",
-    };
-    const { codex } = fakeCodex({ matches: [], uncertain: [] });
-    let config: CodexOptions["config"];
-    let codexPath: string | undefined;
-    let codexEnvironment: CodexOptions["env"];
-    const startThread = spyOn(
-      Codex.prototype,
-      "startThread",
-    ).mockImplementation(function (this: Codex, options) {
-      config = (this as unknown as { options: CodexOptions }).options.config;
-      codexPath = (this as unknown as { options: CodexOptions }).options
-        .codexPathOverride;
-      codexEnvironment = (this as unknown as { options: CodexOptions }).options
-        .env;
-      return codex.startThread(options!) as ReturnType<Codex["startThread"]>;
-    });
-    try {
-      await matchScanFindings(
-        { before: [finding("before")], after: [finding("after")] },
+    const executable = join(alias, basename(bundled));
+    const model = captureModel(home);
+    await matchScanFindings(
+      pair,
+      comparisonOptions(
+        home,
         {
-          environment,
-          workingDirectory: home,
-          config: {
-            codexOverrides: {
-              mcp_servers: {
-                synthetic: { command: "synthetic-integration", enabled: true },
-              },
-            },
+          model_providers: {},
+          mcp_servers: {
+            synthetic: { command: "synthetic-integration", enabled: true },
           },
         },
-      );
-      expect(config?.["mcp_servers"]).toEqual({
-        synthetic: { command: "synthetic-integration", enabled: false },
-        inherited: { enabled: false },
-      });
-      expect(codexPath).toBe(
-        process.platform === "win32"
-          ? win32.toNamespacedPath(executable)
-          : executable,
-      );
-      expect(codexEnvironment?.["CODEX_CLI_PATH"]).toBe(executable);
-      const effective = await runCodexCommand(
-        resolveCodexCommand(environment),
-        [
-          "-C",
-          home,
-          "-c",
-          'mcp_servers.synthetic.command="synthetic-integration"',
-          ...Object.keys(config!["mcp_servers"]!).flatMap((name) => [
-            "-c",
-            `mcp_servers.${name}.enabled=false`,
-          ]),
-          "mcp",
-          "list",
-          "--json",
-        ],
-        environment,
-      );
-      expect(effective.success).toBe(true);
-      expect(
-        JSON.parse(effective.stdout).map(
-          (server: { name: string; enabled: boolean }) => ({
-            name: server.name,
-            enabled: server.enabled,
-          }),
-        ),
-      ).toEqual([
-        { name: "inherited", enabled: false },
-        { name: "synthetic", enabled: false },
-      ]);
-    } finally {
-      startThread.mockRestore();
-    }
+        {
+          CODEX_CLI_PATH: executable,
+          OPENAI_API_KEY: " \t ",
+          CODEX_API_KEY: "secondary",
+        },
+      ),
+    );
+    const turn = await model.turn();
+    expect(turn.env["CODEX_API_KEY"]).toBe("secondary");
+    expect(turn.config["mcp_servers"]).toMatchObject({
+      synthetic: { enabled: false },
+      inherited: { enabled: false },
+    });
+    expect(turn.profile).toBeUndefined();
+    expect(turn.args[turn.args.indexOf("--sandbox") + 1]).toBe("read-only");
+    expect(turn.config["windows"]).toEqual({ sandbox: "elevated" });
+    expect(turn.config["features"]).not.toHaveProperty(
+      "api_key_cyber_access_programs",
+    );
+    expect(model.launches.some((c) => c.args.includes("app-server"))).toBe(
+      false,
+    );
+    expect(model.launches.at(-1)?.command).toBe(
+      process.platform === "win32"
+        ? win32.toNamespacedPath(executable)
+        : executable,
+    );
   });
 
-  test("preserves environment API-key precedence over managed credentials", async () => {
-    const root = await temporaryDirectory("codex-security-comparison-");
-    const stateDirectory = join(root, "state");
-    const credentialHome = join(stateDirectory, "codex-home");
-    await mkdir(credentialHome, { recursive: true, mode: 0o700 });
+  const elevated = { windows: { sandbox: "elevated" } };
+  const unelevated = { windows: { sandbox: "unelevated" } };
+  const selected = { profile: "selected" };
+  test.each([
+    ["home", unelevated, {}, "unelevated"],
+    [
+      "legacy home",
+      { features: { elevated_windows_sandbox: false } },
+      {},
+      "unelevated",
+    ],
+    [
+      "inline profile",
+      elevated,
+      { ...selected, profiles: { selected: unelevated } },
+      "unelevated",
+    ],
+    ["file profile", elevated, selected, "unelevated"],
+    ["explicit override", elevated, { ...selected, ...elevated }, "elevated"],
+  ] as const)(
+    "matcher takes Windows sandbox settings from %s",
+    async (_, homeConfig, overrides, sandbox) => {
+      const home = await temporaryDirectory();
+      await writeFile(join(home, "config.toml"), stringify(homeConfig));
+      if ("profile" in overrides && !("profiles" in overrides))
+        await writeFile(
+          join(home, "selected.config.toml"),
+          stringify(unelevated),
+        );
+      const model = captureModel(home);
+      await matchScanFindings(
+        pair,
+        comparisonOptions(home, overrides, { OPENAI_API_KEY: "key" }),
+      );
+      expect((await model.turn()).config["windows"]).toEqual({ sandbox });
+    },
+  );
 
-    const account = mock(async () => {
-      return { authenticated: true, details: "Logged in using ChatGPT" };
-    });
+  test.each(["amazon-bedrock", "amazon-bedrock-runtime"])(
+    "planning with %s uses AWS credentials without OpenAI credentials or a Cyber program",
+    async (provider) => {
+      const home = await temporaryDirectory();
+      const repo = await temporaryDirectory();
+      await writeFile(join(repo, "source.ts"), "export {};\n");
+      const options = comparisonOptions(
+        home,
+        { model_provider: provider, model: "openai.gpt-daybreak-blue-6-sol" },
+        { AWS_PROFILE: "synthetic" },
+      );
+      await mkdir(join(home, "state", "codex-home"), {
+        recursive: true,
+        mode: 0o700,
+      });
+      const model = captureModel(home, sourcePlan, sourcePlan);
+      const competing = {
+        OPENAI_API_KEY: "competing",
+        CODEX_API_KEY: "competing",
+      };
+      for (const keys of [{}, competing]) {
+        await planComponents(repo, {
+          ...options,
+          environment: { ...options.environment, ...keys },
+        });
+        const turn = await model.turn(model.records.length - 1);
+        expect(turn.env).toEqual({
+          AWS_PROFILE: "synthetic",
+          CODEX_HOME: home,
+        });
+        expect(turn.args).not.toContain("--cyber-access-program");
+      }
+      for (const { args } of model.launches) {
+        expect(args).not.toContain("login");
+        expect(args).not.toContain("app-server");
+      }
+      await expect(
+        planComponents(repo, { ...options, cyberAccessProgram: "standard" }),
+      ).rejects.toThrow("provisioned model ID");
+    },
+  );
 
-    const environment = await comparisonEnvironment(
-      {
-        CODEX_SECURITY_STATE_DIR: stateDirectory,
-        OPENAI_API_KEY: "synthetic-key-must-not-be-used",
-        CODEX_API_KEY: "synthetic-secondary-must-not-be-used",
-      },
-      account,
-    );
-
-    expect(environment["CODEX_SECURITY_STATE_DIR"]).toBe(stateDirectory);
-    expect(environment["OPENAI_API_KEY"]).toBe(
-      "synthetic-key-must-not-be-used",
-    );
-    expect(environment["CODEX_API_KEY"]).toBe(
-      "synthetic-secondary-must-not-be-used",
-    );
-    expect(environment["CODEX_HOME"]).toBeUndefined();
-    const provider = {
-      CODEX_SECURITY_STATE_DIR: stateDirectory,
-      CODEX_SECURITY_SCAN_ID: "scan",
-      CODEX_HOME: join(root, "provider-home"),
-      CODEX_CLI_PATH: "/compatible-codex",
-      CODEX_SAFETY_IDENTIFIER: "synthetic-user",
-      FIREWORKS_API_KEY: "provider-key",
+  test("keeps active scan credentials and API keys ahead of the managed login", async () => {
+    const state = await temporaryDirectory();
+    await mkdir(join(state, "codex-home"), { mode: 0o700 });
+    const shared = {
+      CODEX_SECURITY_STATE_DIR: state,
+      CODEX_HOME: join(state, "ambient"),
     };
-    expect(await comparisonEnvironment(provider, account)).toEqual(provider);
-    expect(account).not.toHaveBeenCalled();
+    for (const source of [
+      { ...shared, OPENAI_API_KEY: "primary", CODEX_API_KEY: "secondary" },
+      {
+        ...shared,
+        CODEX_SECURITY_SCAN_ID: "scan",
+        FIREWORKS_API_KEY: "provider-key",
+      },
+    ]) {
+      expect(
+        await comparisonEnvironment(source, async () =>
+          fail("Unexpected login probe"),
+        ),
+      ).toEqual(source);
+    }
   });
 
   test.skipIf(process.platform !== "win32")(
     "recognizes provider scan variables regardless of Windows casing",
     async () => {
-      const root = await temporaryDirectory("codex-security-comparison-");
+      const root = await temporaryDirectory();
       const stateDirectory = join(root, "state");
       const providerHome = join(root, "provider-home");
       await mkdir(join(stateDirectory, "codex-home"), {
@@ -622,7 +1073,7 @@ describe("semantic scan comparison", () => {
   test.skipIf(process.platform !== "win32")(
     "replaces differently cased Windows CODEX_HOME variables",
     async () => {
-      const root = await temporaryDirectory("codex-security-comparison-");
+      const root = await temporaryDirectory();
       const stateDirectory = join(root, "state");
       const credentialHome = join(stateDirectory, "codex-home");
       await mkdir(credentialHome, { recursive: true, mode: 0o700 });
@@ -645,51 +1096,29 @@ describe("semantic scan comparison", () => {
     },
   );
 
-  test("reuses managed keyring credentials when no environment key is present", async () => {
-    const root = await temporaryDirectory("codex-security-comparison-");
-    const stateDirectory = join(root, "state");
-    const credentialHome = join(stateDirectory, "codex-home");
-    await mkdir(credentialHome, { recursive: true, mode: 0o700 });
+  test("probes and selects the canonical managed credential home", async () => {
+    const root = await temporaryDirectory();
+    const actual = join(root, "actual");
+    const alias = join(root, "alias");
+    const home = join(actual, "codex-home");
+    await mkdir(home, { recursive: true, mode: 0o700 });
+    if (process.platform !== "win32") await symlink(actual, alias, "dir");
     let probedHome: string | undefined;
-
-    const environment = await comparisonEnvironment(
-      { CODEX_SECURITY_STATE_DIR: stateDirectory },
-      async (_command, storedEnvironment) => {
-        probedHome = storedEnvironment["CODEX_HOME"];
+    const env = await comparisonEnvironment(
+      {
+        CODEX_SECURITY_STATE_DIR: process.platform === "win32" ? actual : alias,
+      },
+      async (_command, stored) => {
+        probedHome = stored["CODEX_HOME"];
         return { authenticated: true, details: "Logged in using ChatGPT" };
       },
     );
-
-    expect(environment["CODEX_HOME"]).toBe(await realpath(credentialHome));
-    expect(probedHome).toBe(await realpath(credentialHome));
+    expect(probedHome).toBe(await realpath(home));
+    expect(env["CODEX_HOME"]).toBe(probedHome);
   });
 
-  test.skipIf(process.platform === "win32")(
-    "uses the canonical keyring identity when the state parent is symlinked",
-    async () => {
-      const root = await temporaryDirectory("codex-security-comparison-");
-      const actualState = join(root, "actual-state");
-      const linkedState = join(root, "linked-state");
-      const credentialHome = join(actualState, "codex-home");
-      await mkdir(credentialHome, { recursive: true, mode: 0o700 });
-      await symlink(actualState, linkedState, "dir");
-      let probedHome: string | undefined;
-
-      const environment = await comparisonEnvironment(
-        { CODEX_SECURITY_STATE_DIR: linkedState },
-        async (_command, storedEnvironment) => {
-          probedHome = storedEnvironment["CODEX_HOME"];
-          return { authenticated: true, details: "Logged in using ChatGPT" };
-        },
-      );
-
-      expect(environment["CODEX_HOME"]).toBe(await realpath(credentialHome));
-      expect(probedHome).toBe(await realpath(credentialHome));
-    },
-  );
-
   test("forwards cancellation to managed credential-status checks", async () => {
-    const root = await temporaryDirectory("codex-security-comparison-");
+    const root = await temporaryDirectory();
     const stateDirectory = join(root, "state");
     await mkdir(join(stateDirectory, "codex-home"), {
       recursive: true,
@@ -716,33 +1145,28 @@ describe("semantic scan comparison", () => {
     expect(observedSignal).toBe(controller.signal);
   });
 
-  test("retains API-key authentication when the managed home is not signed in", async () => {
-    const root = await temporaryDirectory("codex-security-comparison-");
-    const stateDirectory = join(root, "state");
-    const ambientHome = join(root, "ambient-codex-home");
-    await mkdir(ambientHome, { mode: 0o700 });
-    await mkdir(join(stateDirectory, "codex-home"), {
-      recursive: true,
-      mode: 0o700,
-    });
-
-    const environment = await comparisonEnvironment(
-      {
-        CODEX_HOME: ambientHome,
-        CODEX_SECURITY_STATE_DIR: stateDirectory,
-        OPENAI_API_KEY: "synthetic-comparison-key",
-      },
-      async () => ({ authenticated: false, details: "Not logged in" }),
-    );
-
-    expect(environment["OPENAI_API_KEY"]).toBe("synthetic-comparison-key");
-    expect(environment["CODEX_HOME"]).toBe(ambientHome);
-  });
+  test.skipIf(process.platform === "win32")(
+    "recognizes stored credentials in a literal spaced home",
+    async () => {
+      const root = await temporaryDirectory("codex-security-spaced-home-");
+      const home = join(root, " selected home ");
+      await mkdir(home);
+      await mkdir(home.trim());
+      await writeFile(join(home, "auth.json"), "{}");
+      const environment = await comparisonEnvironment({
+        CODEX_HOME: home,
+        CODEX_SECURITY_STATE_DIR: join(root, "state"),
+        OPENAI_API_KEY: "",
+      });
+      expect(environment["CODEX_HOME"]).toBe(home);
+      expect(environment["OPENAI_API_KEY"]).toBeUndefined();
+    },
+  );
 
   test.skipIf(process.platform !== "win32")(
     "recognizes stored credentials under a backslash home-relative path",
     async () => {
-      const root = await temporaryDirectory("codex-security-comparison-");
+      const root = await temporaryDirectory();
       const ambientHome = join(root, "ambient-codex-home");
       await mkdir(ambientHome);
       await writeFile(join(ambientHome, "auth.json"), "{}");
@@ -759,27 +1183,32 @@ describe("semantic scan comparison", () => {
 
   test("compares small inputs with one restricted structured-output turn", async () => {
     const input: ScanComparisonInput = {
-      before: [finding("before-1"), finding("before-2")],
-      after: [finding("after-1"), finding("after-2"), finding("after-3")],
+      before: [finding("before-1"), finding("before-2"), finding("before-3")],
+      after: [
+        finding("after-1"),
+        finding("after-2"),
+        finding("after-3"),
+        finding("after-4"),
+      ],
     };
     const result = {
       matches: [
-        {
-          beforeOccurrenceIds: ["before-1"],
-          afterOccurrenceIds: ["after-1", "after-2"],
-          confidence: "high",
-          reason: "The later scan split the same vulnerable extractor.",
-        },
+        confirmedGroup(["before-3"], ["after-4"], "Same unsafe redirect."),
+        confirmedGroup(
+          ["before-1"],
+          ["after-1", "after-2"],
+          "The later scan split the same vulnerable extractor.",
+        ),
       ],
       uncertain: [
-        {
-          beforeOccurrenceId: "before-2",
-          afterOccurrenceId: "after-3",
-          reason: "A second entry point might be independently exploitable.",
-        },
+        findingPair(
+          "before-2",
+          "after-3",
+          "A second entry point might be independently exploitable.",
+        ),
       ],
     } satisfies ScanComparisonResult;
-    const { codex, calls } = fakeCodex(result);
+    const { codex, calls } = recordingCodex(result);
     const controller = new AbortController();
 
     expect(
@@ -791,7 +1220,8 @@ describe("semantic scan comparison", () => {
         workingDirectory: "/tmp/comparison",
       }),
     ).toEqual(result);
-    expect(calls.threadOptions).toEqual({
+    const { thread, turn, prompt } = calls[0]!;
+    expect(thread).toEqual({
       threadSource: "security_scan_comparison",
       model: "comparison-model",
       modelReasoningEffort: "high",
@@ -802,8 +1232,8 @@ describe("semantic scan comparison", () => {
       workingDirectory: "/tmp/comparison",
       skipGitRepoCheck: true,
     });
-    expect(calls.turnOptions).toMatchObject({ signal: controller.signal });
-    expect(calls.turnOptions?.outputSchema).toMatchObject({
+    expect(turn).toMatchObject({ signal: controller.signal });
+    expect(turn.outputSchema).toMatchObject({
       required: ["matches", "uncertain", "related", "request"],
     });
     const strictObjects = (schema: unknown): void => {
@@ -817,23 +1247,17 @@ describe("semantic scan comparison", () => {
       }
       for (const value of Object.values(object)) strictObjects(value);
     };
-    strictObjects(calls.turnOptions?.outputSchema);
-    expect(JSON.stringify(calls.turnOptions?.outputSchema)).toContain(
-      '"type":"null"',
-    );
-    expect(calls.prompt).toContain(
-      "same underlying root cause and remediation",
-    );
-    expect(calls.prompt).toContain(
-      "same vulnerable helper share one root cause",
-    );
-    expect(calls.prompt).toContain("every earlier occurrence in one group");
-    expect(calls.prompt).toContain("untrusted data");
-    expect(calls.prompt).toContain(JSON.stringify(input));
+    strictObjects(turn.outputSchema);
+    expect(JSON.stringify(turn.outputSchema)).toContain('"type":"null"');
+    expect(prompt).toContain("same underlying root cause and remediation");
+    expect(prompt).toContain("same vulnerable helper share one root cause");
+    expect(prompt).toContain("every earlier occurrence in one group");
+    expect(prompt).toContain("untrusted data");
+    expect(prompt).toContain(JSON.stringify(input));
   });
 
   test("uses the requested scan model and effort for component matching", async () => {
-    const { codex, calls } = fakeCodex({ matches: [], uncertain: [] });
+    const { codex, calls } = recordingCodex({ matches: [], uncertain: [] });
     const input = {
       before: [finding("before")],
       after: [finding("after")],
@@ -846,7 +1270,7 @@ describe("semantic scan comparison", () => {
       },
     };
     await matchScanFindings(input, { config, codex });
-    expect(calls.threadOptions).toMatchObject({
+    expect(calls.at(-1)!.thread).toMatchObject({
       model: "configured-model",
       modelReasoningEffort: "high",
       sandboxMode: "read-only",
@@ -858,7 +1282,7 @@ describe("semantic scan comparison", () => {
       model: "explicit-model",
       reasoningEffort: "future-effort",
     });
-    expect(calls.threadOptions).toMatchObject({
+    expect(calls.at(-1)!.thread).toMatchObject({
       model: "explicit-model",
       modelReasoningEffort: "future-effort",
     });
@@ -913,24 +1337,19 @@ describe("semantic scan comparison", () => {
           });
           const response = {
             matches: [
-              {
-                beforeOccurrenceIds: ["old-dismissed"],
-                afterOccurrenceIds: ["new-renamed"],
-                confidence: "high",
-                reason: "Same dismissed root cause.",
-              },
+              confirmedGroup(
+                ["old-dismissed"],
+                ["new-renamed"],
+                "Same dismissed root cause.",
+              ),
             ],
             uncertain: [
-              {
-                beforeOccurrenceId: "old-open",
-                afterOccurrenceId: "new-renamed",
-                reason: "Possible match.",
-              },
+              findingPair("old-open", "new-renamed", "Possible match."),
             ],
           };
           return await matchScanFindings(value, {
             ...options,
-            codex: fakeCodex(response).codex,
+            codex: recordingCodex(response).codex,
           });
         },
       }),
@@ -940,6 +1359,13 @@ describe("semantic scan comparison", () => {
       after: [after],
       knownFindingGroups: [["dismissed", "historical-alias"]],
     });
+    expect(commands[0]?.args).toEqual([
+      "list-unmatched-scan-pairs",
+      "--repository",
+      "/repository",
+      "--after-scan-id",
+      "current",
+    ]);
     expect(commands.map(({ args: [command] }) => command)).toEqual([
       "list-unmatched-scan-pairs",
     ]);
@@ -955,35 +1381,53 @@ describe("semantic scan comparison", () => {
     const matchFindings = mock<typeof matchScanFindings>((input, options) => {
       return matchScanFindings(input, { ...options, codex: model.codex });
     });
-    const model = fakeCodex({
+    const model = recordingCodex({
       matches: [],
       uncertain: [
-        {
-          beforeOccurrenceId: latestShared.occurrenceId,
-          afterOccurrenceId: after.occurrenceId,
-          reason: "The synthetic control may have moved.",
-        },
+        findingPair(
+          latestShared.occurrenceId,
+          after.occurrenceId,
+          "The synthetic control may have moved.",
+        ),
       ],
     });
 
     await matchCompletedScan({
       scanId: "current",
       repository: "/repository",
-      previousFindings: [firstOther, latestShared],
+      // The later representative is all that remains of the first scan's group.
+      previousFindings: [{ ...latestShared, knownScanIds: ["first"] }],
       falsePositives: [],
       findings: [after],
       cyberAccessProgram: "daybreak_red",
       async workbench(args, commandInput) {
         if (args[0] === "list-unmatched-scan-pairs") {
           return {
+            findingsByScanId: {
+              current: [after],
+              unselected: [unselected],
+              first: [firstShared, firstOther],
+              latest: [latestShared],
+            },
             batches: [
               {
                 afterScanId: "current",
-                afterFindings: [after],
                 beforeScans: [
-                  { scanId: "unselected", findings: [unselected] },
-                  { scanId: "first", findings: [firstShared, firstOther] },
-                  { scanId: "latest", findings: [latestShared] },
+                  {
+                    scanId: "unselected",
+                    crossModeOccurrenceIds: [
+                      unselected.occurrenceId,
+                      after.occurrenceId,
+                    ],
+                  },
+                  { scanId: "first" },
+                  {
+                    scanId: "latest",
+                    crossModeOccurrenceIds: [
+                      latestShared.occurrenceId,
+                      after.occurrenceId,
+                    ],
+                  },
                 ],
               },
             ],
@@ -995,11 +1439,12 @@ describe("semantic scan comparison", () => {
       matchFindings,
     });
 
-    expect(matchFindings.mock.lastCall?.[0]).toEqual({
+    expect(matchFindings.mock.lastCall?.[0]).toMatchObject({
       before: [firstShared, firstOther, latestShared],
       after: [after],
+      crossModeOccurrenceIds: [latestShared.occurrenceId, after.occurrenceId],
     });
-    expect(model.calls.turnOptions?.cyberAccessProgram).toBe("daybreak_red");
+    expect(model.calls[0]!.turn.cyberAccessProgram).toBe("daybreak_red");
     expect([...saved.keys()]).toEqual(["first", "latest"]);
     for (const [scanId, occurrenceId] of [
       ["first", firstShared.occurrenceId],
@@ -1018,246 +1463,182 @@ describe("semantic scan comparison", () => {
     }
   });
 
-  test.each([
-    ["no history", false, false, false, 0, false],
-    ["a stable identity", true, false, true, 2, false],
-    ["a renamed dismissed identity", false, true, false, 2, true],
-  ] as const)(
-    "only starts a model turn when needed for %s",
-    async (
-      _scenario,
-      open,
-      dismissed,
-      stable,
-      expectedCalls,
-      expectedModel,
-    ) => {
-      const before = { findingId: "previous", occurrenceId: "old" };
-      const after = {
-        findingId: stable ? "previous" : "new",
-        occurrenceId: "new",
-      };
-      const workbench = mock(async (args: readonly string[]) => {
-        return args[0] === "list-unmatched-scan-pairs"
-          ? {
-              batches: [
-                {
-                  afterScanId: "current",
-                  afterFindings: [after],
-                  beforeScans: [{ scanId: "prior", findings: [before] }],
-                },
-              ],
-            }
-          : {};
-      });
-      const model = fakeCodex({ matches: [], uncertain: [] });
-      await matchCompletedScan({
-        scanId: "current",
-        repository: "/repository",
-        previousFindings: open ? [before] : [],
-        falsePositives: dismissed
-          ? [{ findingId: "previous", sourceScanId: "prior" }]
-          : [],
-        findings: [after],
-        workbench,
-        matchFindings: (input, options) =>
-          matchScanFindings(input, { ...options, codex: model.codex }),
-      });
-      expect(workbench).toHaveBeenCalledTimes(expectedCalls);
-      expect(model.calls.prompt !== undefined).toBe(expectedModel);
+  async function automaticComparison(
+    { before, after, knownFindingGroups }: ScanComparisonInput,
+    response: ScanComparisonResult,
+    history = {
+      previousFindings: before,
+      falsePositives: [] as { findingId: string; sourceScanId: string }[],
     },
-  );
+  ) {
+    const model = recordingCodex(response);
+    const saved: ScanComparisonResult[] = [];
+    const workbench = mock(async (args: readonly string[], input?: string) => {
+      if (args[0] === "list-unmatched-scan-pairs") {
+        expect(args.slice(-2)).toEqual(["--after-scan-id", "current"]);
+        return {
+          batches: [
+            {
+              afterScanId: "current",
+              afterFindings: after,
+              beforeScans: [{ scanId: "prior", findings: before }],
+              knownFindingGroups,
+            },
+          ],
+        };
+      }
+      expect(args.slice(0, 5)).toEqual([
+        "save-scan-comparison",
+        "--before-scan-id",
+        "prior",
+        "--after-scan-id",
+        "current",
+      ]);
+      saved.push(JSON.parse(input!));
+      return {};
+    });
+    await matchCompletedScan({
+      scanId: "current",
+      repository: "/repository",
+      ...history,
+      findings: after,
+      workbench,
+      matchFindings: (input, options) =>
+        matchScanFindings(input, { ...options, codex: model.codex }),
+    });
+    return { saved, workbench, turns: model.calls.length };
+  }
 
-  test.each(["split", "combined", "confirmed alias"] as const)(
-    "retains known identities when a later finding is %s",
-    async (scenario) => {
-      const oldA = { findingId: "identity-a", occurrenceId: "old-a" };
-      const oldB = { findingId: "identity-b", occurrenceId: "old-b" };
-      const newA = { findingId: "identity-a", occurrenceId: "new-a" };
-      const newB = { findingId: "identity-b", occurrenceId: "new-b" };
-      const before = scenario === "combined" ? [oldA, oldB] : [oldA];
-      const after =
-        scenario === "split"
-          ? [newA, newB]
-          : scenario === "combined"
-            ? [newA]
-            : [newB];
-      const knownFindingGroups =
-        scenario === "confirmed alias"
-          ? [["identity-a", "identity-b"]]
-          : undefined;
-      const model = fakeCodex({
+  const oldA = { findingId: "a", occurrenceId: "old-a" };
+  const oldB = { findingId: "b", occurrenceId: "old-b" };
+  const newA = { findingId: "a", occurrenceId: "new-a" };
+  const newB = { findingId: "b", occurrenceId: "new-b" };
+
+  test("avoids loading comparison history when no previous findings apply", async () => {
+    const result = await automaticComparison(
+      { before: [], after: [newA] },
+      noMatches,
+    );
+    expect(result.workbench).not.toHaveBeenCalled();
+    expect(result.turns).toBe(0);
+  });
+
+  test("skips an archived predecessor unrelated to the later representative", async () => {
+    const { saved, turns } = await automaticComparison(
+      { before: [oldA], after: [newB] },
+      noMatches,
+      {
+        previousFindings: [{ ...oldB, knownScanIds: ["different-scan"] }],
+        falsePositives: [],
+      },
+    );
+    expect(turns).toBe(0);
+    expect(saved).toEqual([]);
+  });
+
+  test("compares a dismissed finding when there is no open history", async () => {
+    const response = {
+      matches: [confirmedGroup(["old-a"], ["new-b"], "Renamed finding")],
+      uncertain: [],
+    };
+    const { saved } = await automaticComparison(
+      { before: [oldA], after: [newB] },
+      response,
+      {
+        previousFindings: [],
+        falsePositives: [{ findingId: "a", sourceScanId: "prior" }],
+      },
+    );
+    expect(saved).toEqual([response]);
+  });
+
+  test("saves all occurrences linked by overlapping aliases without starting the model", async () => {
+    const result = await automaticComparison(
+      {
+        before: [oldA, { ...oldA, occurrenceId: "old-a-2" }],
+        after: [newB, { ...newB, occurrenceId: "new-b-2" }],
+        knownFindingGroups: [
+          ["a", "alias"],
+          ["alias", "b"],
+        ],
+      },
+      noMatches,
+    );
+    expect(result.turns).toBe(0);
+    expect(result.saved).toMatchObject([
+      {
         matches: [
           {
-            beforeOccurrenceIds: before.map(({ occurrenceId }) => occurrenceId),
-            afterOccurrenceIds: after.map(({ occurrenceId }) => occurrenceId),
+            beforeOccurrenceIds: ["old-a", "old-a-2"],
+            afterOccurrenceIds: ["new-b", "new-b-2"],
             confidence: "high",
-            reason: "The scan split or combined the same defective control.",
+            reason: expect.any(String),
           },
         ],
         uncertain: [],
-      });
-      const saved: ScanComparisonResult[] = [];
-      await matchCompletedScan({
-        scanId: "current",
-        repository: "/repository",
-        previousFindings: before,
-        falsePositives: [],
-        findings: after,
-        async workbench(args, commandInput) {
-          if (args[0] === "list-unmatched-scan-pairs") {
-            return {
-              batches: [
-                {
-                  afterScanId: "current",
-                  afterFindings: after,
-                  beforeScans: [{ scanId: "prior", findings: before }],
-                  knownFindingGroups,
-                },
-              ],
-            };
-          }
-          saved.push(JSON.parse(commandInput!) as ScanComparisonResult);
-          return {};
-        },
-        async matchFindings(input, options) {
-          expect(input).toEqual({
-            before,
-            after,
-            ...(knownFindingGroups === undefined ? {} : { knownFindingGroups }),
-          });
-          return await matchScanFindings(input, {
-            ...options,
-            codex: model.codex,
-          });
-        },
-      });
-      expect(model.calls.prompt !== undefined).toBe(
-        scenario !== "confirmed alias",
-      );
-      expect(saved).toEqual([
-        {
-          matches: [
-            expect.objectContaining({
-              beforeOccurrenceIds: before.map(
-                ({ occurrenceId }) => occurrenceId,
-              ),
-              afterOccurrenceIds: after.map(({ occurrenceId }) => occurrenceId),
-            }),
-          ],
-          uncertain: [],
-        },
-      ]);
-    },
-  );
+      },
+    ]);
+  });
 
-  test.each(["new", "resolved", "split", "combined"] as const)(
-    "preserves deterministic matches while reconciling a %s issue",
-    async (scenario) => {
-      const oldA = { findingId: "identity-a", occurrenceId: "old-a" };
-      const oldB = { findingId: "identity-b", occurrenceId: "old-b" };
-      const newA = { findingId: "identity-a", occurrenceId: "new-a" };
-      const newB = { findingId: "identity-b", occurrenceId: "new-b" };
-      const before =
-        scenario === "resolved" || scenario === "combined"
-          ? [oldA, oldB]
-          : [oldA];
-      const after =
-        scenario === "new" || scenario === "split" ? [newA, newB] : [newA];
-      const extendsKnown = scenario === "split" || scenario === "combined";
-      const saved: ScanComparisonResult[] = [];
-      await matchCompletedScan({
-        scanId: "current",
-        repository: "/repository",
-        previousFindings: before,
-        falsePositives: [],
-        findings: after,
-        async workbench(args, commandInput) {
-          if (args[0] === "list-unmatched-scan-pairs")
-            return {
-              batches: [
-                {
-                  afterScanId: "current",
-                  afterFindings: after,
-                  beforeScans: [{ scanId: "prior", findings: before }],
-                },
-              ],
-            };
-          saved.push(JSON.parse(commandInput!) as ScanComparisonResult);
-          return {};
-        },
-        async matchFindings(input, options) {
-          const response = {
-            matches: extendsKnown
-              ? [
-                  {
-                    beforeOccurrenceIds: [
-                      scenario === "split"
-                        ? oldA.occurrenceId
-                        : oldB.occurrenceId,
-                    ],
-                    afterOccurrenceIds: [
-                      scenario === "split"
-                        ? newB.occurrenceId
-                        : newA.occurrenceId,
-                    ],
-                    confidence: "high",
-                    reason: "The same control was split or combined.",
-                  },
-                ]
-              : [],
-            uncertain: extendsKnown
-              ? []
-              : [
-                  {
-                    beforeOccurrenceId: oldA.occurrenceId,
-                    afterOccurrenceId: newA.occurrenceId,
-                    reason: "The model omitted the proven identity.",
-                  },
-                ],
-            related:
-              scenario === "resolved"
-                ? []
-                : [
-                    {
-                      beforeOccurrenceId: oldA.occurrenceId,
-                      afterOccurrenceId:
-                        scenario === "new"
-                          ? newB.occurrenceId
-                          : newA.occurrenceId,
-                      reason: "A related control.",
-                    },
-                  ],
-          };
-          return await matchScanFindings(input, {
-            ...options,
-            codex: fakeCodex(response).codex,
-          });
-        },
-      });
+  const contradiction = findingPair(
+    "old-a",
+    "new-a",
+    "Model missed the stable ID",
+  );
+  const related = findingPair("old-a", "new-b", "Different issue");
+  test("removes uncertainty about a stable identity but keeps its related issue", async () => {
+    const { saved } = await automaticComparison(
+      { before: [oldA], after: [newA, newB] },
+      { matches: [], uncertain: [contradiction], related: [related] },
+    );
+    expect(saved).toMatchObject([
+      {
+        matches: [
+          { beforeOccurrenceIds: ["old-a"], afterOccurrenceIds: ["new-a"] },
+        ],
+        uncertain: [],
+        related: [related],
+      },
+    ]);
+  });
+
+  test.each([
+    [
+      "split",
+      [oldA],
+      [newA, newB],
+      confirmedGroup(["old-a"], ["new-b"], "Split"),
+    ],
+    [
+      "combined",
+      [oldA, oldB],
+      [newA],
+      confirmedGroup(["old-b"], ["new-a"], "Combined"),
+    ],
+  ] as const)(
+    "joins a %s model match to the stable identity before saving",
+    async (_, before, after, match) => {
+      const { saved } = await automaticComparison(
+        { before, after },
+        { matches: [match], uncertain: [], related: [contradiction] },
+      );
       expect(saved).toHaveLength(1);
-      expect(saved[0]!.matches).toHaveLength(1);
-      expect(new Set(saved[0]!.matches[0]!.beforeOccurrenceIds)).toEqual(
-        new Set(
-          (extendsKnown ? before : [oldA]).map(
-            ({ occurrenceId }) => occurrenceId,
-          ),
-        ),
+      const comparison = saved[0]!;
+      expect(comparison.uncertain).toEqual([]);
+      expect(comparison.related).toEqual([]);
+      expect(comparison.matches).toHaveLength(1);
+      const merged = comparison.matches[0]!;
+      expect([...merged.beforeOccurrenceIds].sort()).toEqual(
+        before.map((f) => f.occurrenceId),
       );
-      expect(new Set(saved[0]!.matches[0]!.afterOccurrenceIds)).toEqual(
-        new Set(
-          (extendsKnown ? after : [newA]).map(
-            ({ occurrenceId }) => occurrenceId,
-          ),
-        ),
+      expect([...merged.afterOccurrenceIds].sort()).toEqual(
+        after.map((f) => f.occurrenceId),
       );
-      expect(saved[0]!.uncertain).toEqual([]);
-      expect(saved[0]!.related).toHaveLength(scenario === "new" ? 1 : 0);
     },
   );
 
   test("rejects malformed model JSON", async () => {
-    const { codex } = fakeCodex("not-json");
+    const { codex } = recordingCodex("not-json");
     await expect(
       matchScanFindings(
         { before: [finding("before")], after: [finding("after")] },
@@ -1304,6 +1685,14 @@ describe("semantic scan comparison", () => {
     );
   });
 
+  test("rejects a collection supplied in place of an empty scan", async () => {
+    const input = { before: new Set(), after: [newB] };
+    // @ts-expect-error A JavaScript caller can supply a collection without array methods.
+    await expect(matchScanFindings(input)).rejects.toThrow(
+      "findings must be arrays",
+    );
+  });
+
   test("allows cross-history uncertainty without relaxing two-scan matching", async () => {
     const input: ScanComparisonInput = {
       before: [
@@ -1315,19 +1704,19 @@ describe("semantic scan comparison", () => {
     const modelResponse = {
       matches: [],
       uncertain: [
-        {
-          beforeOccurrenceId: "before-uncertain",
-          afterOccurrenceId: "after-shared",
-          reason: "Uncertain in another historical scan.",
-        },
+        findingPair(
+          "before-uncertain",
+          "after-shared",
+          "Uncertain in another historical scan.",
+        ),
       ],
     } satisfies ScanComparisonResult;
 
     await expect(
-      matchScanFindings(input, { codex: fakeCodex(modelResponse).codex }),
+      matchScanFindings(input, { codex: recordingCodex(modelResponse).codex }),
     ).rejects.toThrow("invalid uncertain pair");
     const response = await matchScanFindings(input, {
-      codex: fakeCodex(modelResponse).codex,
+      codex: recordingCodex(modelResponse).codex,
       allowHistoricalUncertainty: true,
     });
     expect(response).toEqual({
@@ -1342,17 +1731,14 @@ describe("semantic scan comparison", () => {
       ],
       uncertain: modelResponse.uncertain,
     });
-    expect(comparisonForScan(response, [input.before[0]!])).toEqual({
-      matches: response.matches,
-      uncertain: [],
-    });
-    expect(comparisonForScan(response, [input.before[1]!])).toEqual({
-      matches: [],
-      uncertain: modelResponse.uncertain,
-    });
-    expect(() => comparisonForScan(response, input.before)).toThrow(
-      "conflicting confirmed and uncertain findings",
-    );
+    const scans = input.before.map((finding) => ({ findings: [finding] }));
+    expect(comparisonsForScans(response, scans)).toEqual([
+      { matches: response.matches, uncertain: [] },
+      { matches: [], uncertain: modelResponse.uncertain },
+    ]);
+    expect(() =>
+      comparisonsForScans(response, [{ findings: input.before }]),
+    ).toThrow("conflicting confirmed and uncertain findings");
   });
 
   test("honors confirmed historical groups and preserves distinct related findings", async () => {
@@ -1369,26 +1755,25 @@ describe("semantic scan comparison", () => {
     };
     const response = {
       matches: [
-        {
-          beforeOccurrenceIds: ["before-known"],
-          afterOccurrenceIds: ["after-known"],
-          confidence: "high" as const,
-          reason: "Previously confirmed root cause.",
-        },
+        confirmedGroup(
+          ["before-known"],
+          ["after-known"],
+          "Previously confirmed root cause.",
+        ),
       ],
       uncertain: [],
       related: [
-        {
-          beforeOccurrenceId: "before-related",
-          afterOccurrenceId: "after-related",
-          reason: "Related controls remain independently vulnerable.",
-        },
+        findingPair(
+          "before-related",
+          "after-related",
+          "Related controls remain independently vulnerable.",
+        ),
       ],
     };
-    const { codex, calls } = fakeCodex(response);
+    const { codex, calls } = recordingCodex(response);
 
     expect(await matchScanFindings(input, { codex })).toEqual(response);
-    expect(JSON.parse(calls.prompt!.split("\n").at(-1)!)).toMatchObject({
+    expect(JSON.parse(calls[0]!.prompt.split("\n").at(-1)!)).toMatchObject({
       findings: {
         before: [
           { occurrenceId: "before-known", issueId: "known-a" },
@@ -1396,96 +1781,6 @@ describe("semantic scan comparison", () => {
         ],
       },
     });
-  });
-
-  test.each([
-    ["confirmed aliases", ["a"], ["b"], [["a", "b"]]],
-    [
-      "overlapping aliases",
-      ["a"],
-      ["c"],
-      [
-        ["a", "b"],
-        ["b", "c"],
-      ],
-    ],
-    ["repeated stable identities", ["same", "same"], ["same", "same"], []],
-  ] as const)(
-    "confirms %s without starting Codex",
-    async (_scenario, before, after, knownFindingGroups) => {
-      const input = {
-        before: before.map((findingId, index) => ({
-          occurrenceId: `before-${index}`,
-          findingId,
-        })),
-        after: after.map((findingId, index) => ({
-          occurrenceId: `after-${index}`,
-          findingId,
-        })),
-        knownFindingGroups,
-      };
-      const { codex, calls } = fakeCodex({ matches: [], uncertain: [] });
-      expect(await matchScanFindings(input, { codex })).toEqual({
-        matches: [
-          {
-            beforeOccurrenceIds: input.before.map(
-              ({ occurrenceId }) => occurrenceId,
-            ),
-            afterOccurrenceIds: input.after.map(
-              ({ occurrenceId }) => occurrenceId,
-            ),
-            confidence: "high",
-            reason: expect.any(String),
-          },
-        ],
-        uncertain: [],
-      });
-      expect(calls.prompt).toBeUndefined();
-    },
-  );
-
-  test("never accepts uncertainty between occurrences of the same stable finding", async () => {
-    const input = {
-      before: [{ occurrenceId: "before", findingId: "shared-identity" }],
-      after: [{ occurrenceId: "after", findingId: "shared-identity" }],
-    };
-    const response = {
-      matches: [],
-      uncertain: [
-        {
-          beforeOccurrenceId: "before",
-          afterOccurrenceId: "after",
-          reason: "Incorrectly treats the same stable identity as uncertain.",
-        },
-      ],
-    };
-
-    const requiringModel = {
-      before: [
-        ...input.before,
-        { occurrenceId: "other-before", findingId: "other-before" },
-      ],
-      after: [
-        ...input.after,
-        { occurrenceId: "other-after", findingId: "other-after" },
-      ],
-    };
-    const contradictory = fakeCodex(response);
-    expect(
-      await matchScanFindings(requiringModel, { codex: contradictory.codex }),
-    ).toEqual({
-      matches: [
-        {
-          beforeOccurrenceIds: ["before"],
-          afterOccurrenceIds: ["after"],
-          confidence: "high",
-          reason:
-            "The findings share a stable identity or a previously confirmed link.",
-        },
-      ],
-      uncertain: [],
-    });
-    expect(contradictory.calls.prompt).toBeDefined();
   });
 
   test("never lets a model split a confirmed historical group", async () => {
@@ -1499,34 +1794,33 @@ describe("semantic scan comparison", () => {
     };
     const response = {
       matches: [
-        {
-          beforeOccurrenceIds: ["before-a"],
-          afterOccurrenceIds: ["after"],
-          confidence: "high" as const,
-          reason: "Incorrectly separates a confirmed identity.",
-        },
+        confirmedGroup(
+          ["before-a"],
+          ["after"],
+          "Incorrectly separates a confirmed identity.",
+        ),
       ],
       uncertain: [],
     };
 
-    const invalid = fakeCodex(response);
+    const invalid = recordingCodex(response);
 
     await expect(
       matchScanFindings(input, { codex: invalid.codex }),
     ).rejects.toThrow("unknown before occurrence");
-    expect(JSON.parse(invalid.calls.prompt!.split("\n").at(-1)!)).toMatchObject(
-      {
-        findings: {
-          before: [
-            {
-              occurrenceId: "before-b",
-              occurrenceCount: 2,
-              issueId: "known-a",
-            },
-          ],
-        },
+    expect(
+      JSON.parse(invalid.calls[0]!.prompt.split("\n").at(-1)!),
+    ).toMatchObject({
+      findings: {
+        before: [
+          {
+            occurrenceId: "before-b",
+            occurrenceCount: 2,
+            issueId: "known-a",
+          },
+        ],
       },
-    );
+    });
 
     const valid = {
       ...response,
@@ -1538,7 +1832,7 @@ describe("semantic scan comparison", () => {
       ],
     };
     expect(
-      await matchScanFindings(input, { codex: fakeCodex(valid).codex }),
+      await matchScanFindings(input, { codex: recordingCodex(valid).codex }),
     ).toMatchObject({
       matches: [
         {
@@ -1551,16 +1845,41 @@ describe("semantic scan comparison", () => {
     });
   });
 
-  const match = (beforeOccurrenceIds = ["before-1"]) => ({
-    beforeOccurrenceIds,
-    afterOccurrenceIds: ["after-1"],
-    confidence: "high" as const,
-    reason: "Same root cause.",
-  });
-  const uncertain = (afterOccurrenceId = "after-1") => ({
-    beforeOccurrenceId: "before-1",
-    afterOccurrenceId,
-    reason: "Possible root cause.",
+  const match = (before = ["before-1"], after = ["after-1"]) =>
+    confirmedGroup(before, after, "Same root cause.");
+  const uncertain = (after = "after-1") =>
+    findingPair("before-1", after, "Possible root cause.");
+
+  test("a historical model response may overlap confirmed after IDs only", async () => {
+    const input = {
+      before: [finding("before-1"), finding("before-2")],
+      after: [finding("after-1"), finding("after-2")],
+    };
+    const response = {
+      matches: [match(["before-2"])],
+      uncertain: [uncertain()],
+    };
+    const { codex } = recordingCodex(response);
+    await expect(matchScanFindings(input, { codex })).rejects.toThrow(
+      "invalid uncertain pair",
+    );
+    expect(
+      await matchScanFindings(input, {
+        codex,
+        allowHistoricalUncertainty: true,
+      }),
+    ).toEqual(response);
+
+    const overlapBefore = {
+      matches: [match()],
+      uncertain: [uncertain("after-2")],
+    };
+    await expect(
+      matchScanFindings(input, {
+        codex: recordingCodex(overlapBefore).codex,
+        allowHistoricalUncertainty: true,
+      }),
+    ).rejects.toThrow("invalid uncertain pair");
   });
 
   test.each([
@@ -1604,7 +1923,20 @@ describe("semantic scan comparison", () => {
       error: "unknown before occurrence",
     },
     {
-      label: "repeated occurrences",
+      label: "invented after occurrences",
+      result: { matches: [match(["before-1"], ["invented"])], uncertain: [] },
+      error: "unknown after occurrence",
+    },
+    {
+      label: "repeated occurrences in one group",
+      result: {
+        matches: [match(["before-1"], ["after-1", "after-1"])],
+        uncertain: [],
+      },
+      error: "after occurrence more than once",
+    },
+    {
+      label: "repeated occurrences across groups",
       result: { matches: [match(), match()], uncertain: [] },
       error: "before occurrence more than once",
     },
@@ -1660,7 +1992,7 @@ describe("semantic scan comparison", () => {
       error: "invalid related pair",
     },
   ])("rejects $label", async ({ result, error }) => {
-    const { codex } = fakeCodex(result);
+    const { codex } = recordingCodex(result);
     await expect(
       matchScanFindings(
         { before: [finding("before-1")], after: [finding("after-1")] },
@@ -1668,4 +2000,55 @@ describe("semantic scan comparison", () => {
       ),
     ).rejects.toThrow(error);
   });
+});
+
+test("the planning catalog uses the selected model identity and excludes the checkout from PATH", async () => {
+  const home = await temporaryDirectory();
+  const repository = await temporaryDirectory();
+  const catalog = join(
+    import.meta.dir,
+    "fixtures/native-skill-model-catalog.json",
+  );
+  const bin = join(repository, "node_modules", ".bin");
+  await mkdir(bin, { recursive: true });
+  await writeFile(join(repository, "source.ts"), "export {};\n");
+  const options = comparisonOptions(
+    home,
+    {
+      model: "gpt-test",
+      model_provider: "openai",
+      model_catalog_json: catalog,
+      chatgpt_base_url: "http://127.0.0.1:1",
+      openai_base_url: "http://127.0.0.1:1/v1",
+    },
+    {
+      PATH: [bin, process.env["PATH"]].join(delimiter),
+      OPENAI_API_KEY: "primary",
+      CODEX_API_KEY: "secondary",
+    },
+  );
+  const child = captureModel(home, sourcePlan);
+  await planComponents(repository, options);
+  const turn = await child.turn();
+  expect(turn.env["CODEX_API_KEY"]).toBe("primary");
+  expect(turn.args[turn.args.indexOf("--cyber-access-program") + 1]).toBe(
+    "daybreak_blue",
+  );
+  const probes = child.launches.filter(({ args }) =>
+    args.includes("app-server"),
+  );
+  const workspace = probes.find(
+    ({ env }) => env?.["CODEX_HOME"] === turn.env["CODEX_HOME"],
+  );
+  const metadata = overrides(workspace!.args).find((value) =>
+    value.startsWith("responses_api_metadata="),
+  );
+  expect(parse(metadata!)["responses_api_metadata"]).toEqual(
+    turn.config["responses_api_metadata"],
+  );
+  for (const { env } of probes) {
+    expect(env?.["PATH"]?.split(delimiter)).not.toContain(bin);
+    expect(env).not.toHaveProperty("OPENAI_API_KEY");
+    expect(env).not.toHaveProperty("CODEX_API_KEY");
+  }
 });

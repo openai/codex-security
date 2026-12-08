@@ -4,29 +4,33 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import sys
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
+# Keep sibling helpers importable when Python starts in isolated mode.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import finalize_scan_contract as FINALIZER
 
-def _load_finalizer() -> ModuleType:
-    script = Path(__file__).resolve().with_name("finalize_scan_contract.py")
-    spec = importlib.util.spec_from_file_location("codex_security_scan_contract", script)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"could not load scan contract validator: {script}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-FINALIZER = _load_finalizer()
+_PUBLIC_LOCATIONS = {
+    "coverage.json",
+    "findings.json",
+    "report.md",
+    "scan-manifest.json",
+    "scan-manifest.schema.scan.mode",
+    "scan-manifest.schema.scan.review",
+    "manifest.scan.completedAt",
+    "manifest.scan.status",
+}
 
 
 def validate_contract(scan_dir: Path) -> dict[str, Any]:
-    """Return validated canonical documents for one sealed scan."""
+    """Validate the sealed artifacts and return the manifest, original findings, and review summary.
+
+    Legacy finding records are adapted for validation only. ContractError propagates
+    when a required artifact, digest, schema, or evidence check fails.
+    """
 
     scan_dir = FINALIZER._require_scan_directory(scan_dir.expanduser().resolve(strict=True))
     schema_dir = Path(__file__).resolve().parents[1] / "schemas"
@@ -39,26 +43,7 @@ def validate_contract(scan_dir: Path) -> dict[str, Any]:
     FINALIZER.validate_against_schema(manifest, schema_dir / "scan-manifest.schema.json")
 
     scan = FINALIZER._require_dict(manifest, "scan", "manifest")
-    findings_ref = scan["findingsRef"]
-    coverage_ref = scan["coverageRef"]
-    findings, findings_bytes = FINALIZER._read_scan_local_json_bytes(
-        scan_dir,
-        findings_ref,
-        findings_ref,
-    )
-    coverage, coverage_bytes = FINALIZER._read_scan_local_json_bytes(
-        scan_dir,
-        coverage_ref,
-        coverage_ref,
-    )
-    FINALIZER._validate_existing_seal(
-        scan_dir,
-        scan,
-        artifact_contents={
-            findings_ref: findings_bytes,
-            coverage_ref: coverage_bytes,
-        },
-    )
+    findings, coverage, _ = FINALIZER._read_sealed_artifacts(scan_dir, scan)
     findings_for_validation = FINALIZER._legacy_sealed_findings_for_validation(findings)
     FINALIZER._validate_findings(manifest, findings_for_validation)
     FINALIZER._validate_derived_finding_identities(manifest, findings)
@@ -71,11 +56,12 @@ def validate_contract(scan_dir: Path) -> dict[str, Any]:
         "scanDir": str(scan_dir),
         "manifest": manifest,
         "findings": findings,
-        "coverage": coverage,
+        "review": FINALIZER.review_summary(coverage),
     }
 
 
 def receipt(validated: dict[str, Any]) -> dict[str, Any]:
+    """Return the CLI success payload with paths to the validated manifest, findings, and report."""
     scan_dir = Path(validated["scanDir"])
     scan = validated["manifest"]["scan"]
     return {
@@ -83,22 +69,30 @@ def receipt(validated: dict[str, Any]) -> dict[str, Any]:
         "scanDir": str(scan_dir),
         "manifestPath": str(scan_dir / "scan-manifest.json"),
         "findingsPath": str(scan_dir / scan["findingsRef"]),
-        "coveragePath": str(scan_dir / scan["coverageRef"]),
         "reportPath": str(scan_dir / "report.md"),
     }
 
 
-def _parse_args(argv: list[str]) -> argparse.Namespace:
+def main(argv: list[str] | None = None) -> int:
+    """Print the validation receipt on success or report a validation error to stderr and return 2."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scan-dir", required=True, type=Path)
-    return parser.parse_args(argv)
-
-
-def main(argv: list[str] | None = None) -> int:
-    args = _parse_args(sys.argv[1:] if argv is None else argv)
+    parser.add_argument(
+        "--json-errors",
+        action="store_true",
+        help="also write a machine-readable rejection receipt to stdout on validation failure",
+    )
+    args = parser.parse_args(argv)
     try:
         validated = validate_contract(args.scan_dir)
     except (OSError, ValueError, RecursionError) as exc:
+        if args.json_errors:
+            rejection = {"status": "invalid", "reason": "validation_failed"}
+            if isinstance(exc, FINALIZER.ContractError):
+                rejection["reason"] = exc.reason
+                if exc.location is not None and exc.location in _PUBLIC_LOCATIONS:
+                    rejection["location"] = exc.location
+            print(json.dumps(rejection, sort_keys=True))
         print(f"scan contract validation failed: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(receipt(validated), sort_keys=True))

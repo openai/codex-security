@@ -5,24 +5,14 @@ prompts:
   - file://./prompts/triage-request.txt
 
 providers:
-  - id: openai:codex-sdk:gpt-5.5
-    label: "Codex SDK triage-finding"
-    config:
-      working_dir: ../..
-      sandbox_mode: read-only
-      approval_policy: never
-      network_access_enabled: false
-      cli_env:
-        HTTP_PROXY: "{{env.HTTP_PROXY}}"
-        HTTPS_PROXY: "{{env.HTTPS_PROXY}}"
-        ALL_PROXY: "{{env.ALL_PROXY}}"
-        NO_PROXY: "{{env.NO_PROXY}}"
+  - $ref: ./providers/triage.yaml
 
 evaluateOptions:
   maxConcurrency: 1
 
 defaultTest:
   vars:
+    target_repo: evals/triage-finding/fixtures/repo
     invocation_preamble: "Use $codex-security:triage-finding to triage the supplied existing security findings."
     eval_instructions: |-
       This is an automated eval. Do not ask follow-up questions. Inspect only the supplied
@@ -45,6 +35,7 @@ defaultTest:
 
 tests:
   - file://./tests/input-types.yaml
+  - file://./tests/security-policy.yaml
   - file://./tests/invocation-behavior.yaml
   - file://./tests/ticket-intake.yaml
   - file://./tests/github-rest-intake.yaml
