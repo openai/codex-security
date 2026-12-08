@@ -42,12 +42,13 @@ const DOCUMENTS = {
   "coverage.json": "coverage.schema.json",
 } as const;
 
-type ContractProfile = "sdk" | "tracking";
+type AdmissionProfile = "sdk" | "tracking";
+type ContractProfile = AdmissionProfile | "threat-model";
 
 type ScanRoot = {
   path: string;
   reader: ReturnType<typeof openScanReadRoot>;
-  profile: ContractProfile;
+  profile: AdmissionProfile;
 };
 export interface LoadedSealedContract {
   mode: NonNullable<ScanManifest["scan"]["mode"]>;
@@ -56,7 +57,7 @@ export interface LoadedSealedContract {
   review: NonNullable<ScanManifest["scan"]["review"]>;
 }
 
-async function currentThreatModelPath(
+async function readThreatModelPath(
   root: ScanRoot,
   scan: ScanManifest["scan"],
   signal?: AbortSignal,
@@ -87,7 +88,7 @@ export async function loadSealedContract(
     expectedManifestDigest?: string;
     signal?: AbortSignal;
     // Preserve the existing readers' admission rules without changing public SDK options.
-    profile?: ContractProfile | "threat-model";
+    profile?: ContractProfile;
   } = {},
 ): Promise<{
   contract: LoadedSealedContract;
@@ -95,8 +96,8 @@ export async function loadSealedContract(
   scanDirectory: string;
   fileDigests: ReadonlyMap<string, string>;
 }> {
-  // Tracking and projections share the historical Python validation rules.
   const operation = options.profile ?? "sdk";
+  // Tracking and projections share the historical Python validation rules.
   const profile = operation === "sdk" ? "sdk" : "tracking";
   const validators = await loadContractValidators(
     options.pluginRoot ??
@@ -110,12 +111,14 @@ export async function loadSealedContract(
     options.signal,
     profile,
   );
-  const scanRoot = await requireScanRoot(
+  return withVerifiedScanRoot(
     scanDirectory,
     options.signal,
+    readContract,
     profile,
   );
-  try {
+
+  async function readContract(scanRoot: ScanRoot) {
     const fileDigests = new Map<string, string>();
     const payloads: Record<string, unknown> = {};
     const manifestFile = "scan-manifest.json";
@@ -242,21 +245,17 @@ export async function loadSealedContract(
       fileDigests,
       options.signal,
     );
-    const threatModelPath =
-      operation === "threat-model"
-        ? await currentThreatModelPath(scanRoot, manifest.scan, options.signal)
-        : null;
     if (operation === "tracking")
       await checkScanFile(scanRoot, "report.md", "report.md", options.signal);
-    await verifyScanRoot(scanRoot, options.signal);
     return {
       contract: { mode, manifest, findings, review },
-      threatModelPath,
+      threatModelPath:
+        operation === "threat-model"
+          ? await readThreatModelPath(scanRoot, manifest.scan, options.signal)
+          : null,
       scanDirectory: scanRoot.path,
       fileDigests,
     };
-  } finally {
-    scanRoot.reader.close();
   }
 }
 
@@ -289,7 +288,7 @@ function trackingReviewState(scan: ScanManifest["scan"]) {
 /** Normalize freshly parsed legacy details. Seals always cover the original bytes. */
 function normalizePersistedFindings(
   payload: unknown,
-  profile: ContractProfile,
+  profile: AdmissionProfile,
 ): void {
   if (!isRecord(payload) || !Array.isArray(payload["findings"])) return;
   for (const finding of payload["findings"]) {
@@ -315,7 +314,7 @@ function validateCanonicalContract(
   manifest: ScanManifest,
   findings: FindingsDocument,
   coverage: CoverageDocument | undefined,
-  profile: ContractProfile,
+  profile: AdmissionProfile,
 ): void {
   const requireText = (value: string | undefined, context: string) => {
     if (profile === "sdk" && value === undefined) return;
@@ -563,7 +562,7 @@ function validateCanonicalContract(
 function portableContractPath(
   value: string,
   context: string,
-  profile: ContractProfile,
+  profile: AdmissionProfile,
 ): string {
   return profile === "tracking"
     ? trackingPortableRelativePath(value, context)
@@ -670,6 +669,22 @@ async function validateSeal(
   }
 }
 
+async function withVerifiedScanRoot<T>(
+  directory: string,
+  signal: AbortSignal | undefined,
+  read: (root: ScanRoot) => Promise<T>,
+  profile?: ScanRoot["profile"],
+): Promise<T> {
+  const root = await requireScanRoot(directory, signal, profile);
+  try {
+    const result = await read(root);
+    await verifyScanRoot(root, signal);
+    return result;
+  } finally {
+    root.reader.close();
+  }
+}
+
 export async function requireSealedScanFile(
   scanDirectory: string,
   relativePath: string,
@@ -692,20 +707,15 @@ export async function readSealedScanFile(
   context: string,
   signal?: AbortSignal,
 ): Promise<Buffer> {
-  const root = await requireScanRoot(scanDirectory, signal);
-  try {
-    const bytes = await readHeldFile(root, relativePath, context, signal);
-    await verifyScanRoot(root, signal);
-    return bytes;
-  } finally {
-    root.reader.close();
-  }
+  return withVerifiedScanRoot(scanDirectory, signal, (root) =>
+    readHeldFile(root, relativePath, context, signal),
+  );
 }
 
 async function requireScanRoot(
   scanDirectory: string,
   signal?: AbortSignal,
-  profile: ContractProfile = "sdk",
+  profile: AdmissionProfile = "sdk",
 ): Promise<ScanRoot> {
   throwIfAborted(signal);
   const absolute = resolve(scanDirectory);
@@ -924,7 +934,7 @@ async function readJson(
 function parseJson(
   path: string,
   bytes: Uint8Array,
-  profile: ContractProfile = "sdk",
+  profile: AdmissionProfile = "sdk",
 ): Record<string, unknown> {
   let text: string;
   try {
@@ -1047,7 +1057,7 @@ function validateParsedJson(
 async function loadContractValidators(
   pluginRoot: string,
   signal?: AbortSignal,
-  profile: ContractProfile = "sdk",
+  profile: AdmissionProfile = "sdk",
 ) {
   // The plugin schemas are the immutable v0 contract. They are valid Draft
   // 2020-12 but intentionally omit redundant local `type` keywords that Ajv's
