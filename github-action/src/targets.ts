@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import { lstat, realpath } from 'node:fs/promises';
 import { resolve, relative, sep, isAbsolute } from 'node:path';
 import { runProcess, safeLogLines, type ProcessResult } from './process.ts';
@@ -96,8 +97,11 @@ export function originMatches(url: string, repository: string, serverUrl: string
 
 export async function resolveTarget(inputs: Inputs, event: EventContext): Promise<Target> {
   validateEvent(event);
-  const repository = await realpath(resolve(inputs.repository));
-  if (await git(repository, ['rev-parse', '--show-toplevel']) !== `${repository}\n`)
+  const path = await realpath(inputs.repository, {encoding: 'buffer'});
+  if (!isUtf8(path)) throw new Error('The resolved repository path must be UTF-8.');
+  const repository = path.toString();
+  // Git reports an empty prefix at the root. Avoid decoding its raw worktree path.
+  if (await git(repository, ['rev-parse', '--is-inside-work-tree', '--show-prefix']) !== 'true\n\n')
     throw new Error('repository must point to the checkout root. Use paths for folders within it.');
   const configKeys = (await git(repository, ['config', '--show-scope', '--no-includes', '--name-only', '--list']))
     .toLowerCase().split('\n').filter(key => /^(?:local|worktree)\t/.test(key)).map(key => key.slice(key.indexOf('\t') + 1));

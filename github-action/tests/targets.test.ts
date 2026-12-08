@@ -1,7 +1,7 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { realpath, writeFile, mkdir, symlink } from 'node:fs/promises';
+import { appendFile, realpath, writeFile, mkdir, symlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { parseInputs } from '../src/inputs.ts';
 import { resolveTarget, validateEvent, originMatches, git, gitEnvironment, type EventContext } from '../src/targets.ts';
@@ -88,15 +88,36 @@ test('every origin URL must identify the same repository', async t => {
   f.run('remote', 'set-url', '--add', 'origin', 'ssh://git@github.com/example/repo.git');
   await assert.rejects(resolveTarget(f.inputs(), f.event(f.base)), /origin does not match/);
 });
-test('checkout roots retain literal trailing spaces', async t => {
+test('checkout roots follow filesystem paths and retain trailing spaces', async t => {
   const f = await fixture(t);
-  const checkout = join(await testDirectory(t), 'selected ');
+  const workspace = await testDirectory(t);
+  const checkout = join(workspace, 'selected ');
   f.run('worktree', 'add', '--detach', checkout, f.base);
-  for (const input of ['', checkout]) {
+  const alias = join(workspace, 'inside');
+  await symlink(join(checkout, 'src'), alias);
+  for (const input of ['', checkout, `${alias}/..`]) {
     const inputs = parseInputs(key => key === 'repository' ? input : '', checkout);
     const target = await resolveTarget(inputs, f.event(f.base, 'schedule'));
     assert.equal(target.repository, checkout);
   }
+});
+test('checkout aliases and Git worktrees reject a raw-byte sibling', {skip: process.platform !== 'linux'}, async t => {
+  const workspace = await testDirectory(t);
+  const checkout = join(workspace, '\uFFFD');
+  await mkdir(checkout);
+  const run = await initGitFixture(checkout);
+  run('remote', 'add', 'origin', 'https://github.com/example/repo.git');
+  run('commit', '--allow-empty', '-m', 'base');
+  const event = eventContext(run('rev-parse', 'HEAD'), 'schedule');
+  const select = (path: string) => resolveTarget(parseInputs(() => '', path), event);
+
+  const raw = Buffer.concat([Buffer.from(workspace + '/'), Buffer.from([0xff])]);
+  const alias = join(workspace, 'selected');
+  await mkdir(raw);
+  await symlink(raw, alias);
+  await assert.rejects(select(alias), /UTF-8/);
+  await appendFile(join(checkout, '.git', 'config'), Buffer.concat([Buffer.from('[core]\nworktree = '), raw, Buffer.from('\n')]));
+  await assert.rejects(select(checkout), /checkout root/);
 });
 test('origins must match the event host, SSH endpoint and literal repository path', () => {
   for (const origin of ['https://ssh.github.com/example/repo.git', 'ssh://git@ssh.github.com:22/example/repo.git',
