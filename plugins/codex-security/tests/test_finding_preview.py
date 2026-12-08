@@ -172,6 +172,8 @@ def test_reserves_diagnostics_and_writeup_amid_oversized_core_fields():
     assert result["validation"]["method"] == "Traversal"
     assert result["validation"]["counterEvidence"] == ["Mitigation"]
     assert result["writeup"] == {"reportPath": "findings/x/x.md"}
+    near_limit = bounded({"writeup": finding["writeup"], "remediationTests": ["x" * 15_950]})
+    assert near_limit["writeup"] == result["writeup"]
     assert len(result["codeEvidence"]) == 4
     for item in result["codeEvidence"]:
         assert item["role"] == "user_input"

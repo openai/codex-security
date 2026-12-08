@@ -39,7 +39,7 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
     core: dict[str, Any] = {}
     writeup = value.get("writeup")
     if isinstance(writeup, dict) and isinstance(writeup.get("reportPath"), str):
-        core["writeup"] = {"reportPath": bounded_json_text(writeup["reportPath"], 512)}
+        core["writeup"] = {"reportPath": writeup["reportPath"]}
 
     root_key, root_cause = merged_root_cause(value)
     for key, maximum_bytes, priority_keys, reserved_fields in (
@@ -168,17 +168,14 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
         key: [items[0][:1]] if items and isinstance(items[0], str) else []
         for key, items in guidance.items()
     }
-    projected_core = {}
     for selected_guidance in (complete_guidance, minimum_guidance):
-        reserved = json_size(selected_guidance) - 1 if selected_guidance else 0
-        if metadata:
-            reserved += json_size(metadata) - 1
-        if reserved >= FINDING_DETAILS_PREVIEW_BYTES:
-            continue
-        projected_core = bounded_json_value(
-            core, FINDING_DETAILS_PREVIEW_BYTES - reserved, max_depth=5
-        )
-        if all(key in projected_core for key in core):
+        fixed = {**metadata, **selected_guidance}
+        reserved = json_size(fixed) - 1 if fixed else 0
+        budget = FINDING_DETAILS_PREVIEW_BYTES - reserved
+        projected_core = bounded_json_value(core, budget, max_depth=5) or {}
+        if projected_core.keys() == core.keys() and projected_core.get("writeup") == core.get(
+            "writeup"
+        ):
             break
     ordered_guidance = dict(sorted(guidance.items(), key=lambda entry: bool(entry[1])))
     preview = bounded_json_value(
