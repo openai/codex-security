@@ -1,7 +1,10 @@
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { firstNativeSessionLine, sessionLines } from "./session-lines.js";
-import { parseJson } from "./value.js";
+import {
+  firstNativeSessionLine,
+  parseSessionLine,
+  sessionLines,
+} from "./session-lines.js";
 import { isRecord } from "./record.js";
 import { sessionFiles } from "./cost.js";
 import { CodexSecurityError } from "./errors.js";
@@ -273,8 +276,9 @@ function belongsToScan(
   startedAt: number,
   options: ScanLogOptions,
 ): boolean {
+  const cwd = session.workingDirectory;
   if (
-    session.workingDirectory === null ||
+    cwd === null ||
     session.startedAt === null ||
     session.startedAt < startedAt
   ) {
@@ -285,14 +289,10 @@ function belongsToScan(
       ? compareTimestamps(session.timestamp, options.logCompletedAt) < 0
       : options.completedAt == null ||
         session.startedAt < Date.parse(options.completedAt);
-  if (!beforeCompletion) return false;
-
-  for (const directoryRoot of directories) {
-    if (isScanArtifactDirectory(directoryRoot, session.workingDirectory)) {
-      return true;
-    }
-  }
-  return false;
+  return (
+    beforeCompletion &&
+    directories.some((root) => isScanArtifactDirectory(root, cwd))
+  );
 }
 
 // Prefer a longer copy only when it preserves every event in the earlier copy.
@@ -314,11 +314,8 @@ async function extendsSessionLog(
 }
 
 async function firstSessionEvent(path: string) {
-  const line = await firstNativeSessionLine(path);
-  if (line !== undefined) {
-    const event = parseJson(() => line);
-    if (isRecord(event)) return event;
-  }
+  const event = parseSessionLine(await firstNativeSessionLine(path));
+  if (event) return event;
   // Also handles metadata split across frames and malformed prefix lines.
   for await (const event of sessionEvents(path)) return event;
 }
@@ -328,13 +325,8 @@ async function* sessionEvents(
 ): AsyncGenerator<Record<string, unknown>> {
   try {
     for await (const line of sessionLines(path)) {
-      if (line.trim() === "") continue;
-      try {
-        const event: unknown = JSON.parse(line);
-        if (isRecord(event)) yield event;
-      } catch {
-        continue;
-      }
+      const event = parseSessionLine(line);
+      if (event) yield event;
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;

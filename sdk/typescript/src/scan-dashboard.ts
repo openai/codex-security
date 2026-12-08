@@ -205,30 +205,29 @@ export class ScanDashboard {
   #noteCount = 0;
   readonly #terminalErrors: TerminalErrorListener;
   #keyInput: PassThrough | null = null;
-  #ss3Parameters = false;
   #inputKeys: {
     keys: string[];
     continued: boolean;
-    replay: boolean | string;
+    replay: string;
     text: string;
   } | null = null;
   readonly #onInput = (chunk: string | Uint8Array): void => {
     const batch = {
       keys: [] as string[],
       continued: false,
-      replay: false as boolean | string,
+      replay: "",
       text: "",
     };
     let current = chunk;
     do {
-      batch.replay = false;
+      batch.replay = "";
       this.#inputKeys = batch;
       try {
         this.#keyInput?.write(current);
       } finally {
         this.#inputKeys = null;
       }
-      if (typeof batch.replay === "string") current = batch.replay;
+      current = batch.replay;
     } while (batch.replay);
     this.#handleKeys(batch.keys);
   };
@@ -248,7 +247,7 @@ export class ScanDashboard {
     this.#keyInput = input;
     if (input === null) return;
     let pending = 0;
-    this.#ss3Parameters = false;
+    let ss3Parameters = false;
     input.setEncoding("utf8");
     input.on("data", (text: string) => {
       if (this.#inputKeys !== null) {
@@ -265,9 +264,9 @@ export class ScanDashboard {
         key: { sequence: string; meta?: boolean; code?: string },
       ) => {
         pending -= key.sequence.length;
-        if (this.#ss3Parameters) {
+        if (ss3Parameters) {
           if (/^[ -?]+$/u.test(key.sequence)) return;
-          this.#ss3Parameters = false;
+          ss3Parameters = false;
           if (/^[@-~]$/u.test(key.sequence)) return;
         }
         const escapes =
@@ -275,13 +274,11 @@ export class ScanDashboard {
             ? undefined
             : key.sequence.match(/^\u001B+(?=\u001B)/u)?.[0];
         // Readline ends modified SS3 keys at the parameter separator.
-        const modifiedSs3 =
+        ss3Parameters =
           key.code !== undefined &&
           /^\u001BO[0-?]+$/u.test(key.sequence.slice(escapes?.length ?? 0));
-        if (modifiedSs3) this.#ss3Parameters = true;
-        const keys = modifiedSs3
-          ? [...(escapes ?? ""), key.sequence.slice(escapes?.length ?? 0)]
-          : key.code !== undefined && key.sequence.endsWith("\u001B")
+        const keys =
+          key.code !== undefined && key.sequence.endsWith("\u001B")
             ? ["\u001B"]
             : (key.meta && key.code === undefined) ||
                 key.sequence.includes("\u0003")
@@ -290,10 +287,10 @@ export class ScanDashboard {
                 ? [...escapes, key.sequence.slice(escapes.length)]
                 : [key.sequence];
         const batch = this.#inputKeys;
-        const continued = batch?.continued === true;
-        if (batch !== null) batch.continued = false;
-        if (batch === null) this.#handleKeys(keys);
-        else if (
+        if (batch === null) return this.#handleKeys(keys);
+        const continued = batch.continued;
+        batch.continued = false;
+        if (
           this.#budget !== null &&
           batch.keys.length === 0 &&
           keys.length > 1 &&
@@ -1218,10 +1215,13 @@ export class ScanDashboard {
         if (this.#source !== "all" && this.#source !== (worker ?? "main")) {
           continue;
         }
-        let description = detailsDescription(event);
+        const type =
+          typeof event["type"] === "string" ? event["type"] : "event";
+        const raw = event["payload"];
+        let description = detailsDescription(type, raw);
         if (description === undefined) continue;
 
-        const payload = isRecord(event["payload"]) ? event["payload"] : {};
+        const payload = isRecord(raw) ? raw : {};
         const itemType = payload["type"];
         const prose =
           typeof itemType === "string" &&
@@ -1241,10 +1241,7 @@ export class ScanDashboard {
                 seen.add(part["text"]);
               }
             }
-            description = detailsDescription({
-              ...event,
-              payload: { ...payload, summary },
-            });
+            description = detailsDescription(type, { ...payload, summary });
           }
           if (description === undefined || seen.has(description)) continue;
           seen.add(description);
@@ -1407,10 +1404,9 @@ export class ScanDashboard {
 }
 
 function detailsDescription(
-  event: Record<string, unknown>,
+  type: string,
+  payload: unknown,
 ): string | undefined {
-  const type = typeof event["type"] === "string" ? event["type"] : "event";
-  const payload = event["payload"];
   if (!isRecord(payload)) return type.replaceAll("_", " ");
 
   if (type === "session_meta") {
