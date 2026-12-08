@@ -1330,10 +1330,7 @@ def valid_account_rate_limit(value: object) -> bool:
         }:
             return False
         percent = window["usedPercent"]
-        if (
-            type(percent) not in (int, float)
-            or not -sys.float_info.max <= percent <= sys.float_info.max
-        ):
+        if not (type(percent) in (int, float) and abs(percent) <= sys.float_info.max):
             return False
         if any(
             window[key] is not None and type(window[key]) is not int

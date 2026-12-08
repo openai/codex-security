@@ -5,9 +5,9 @@ import argparse
 import hashlib
 import json
 import re
-import sys
 from itertools import pairwise
 from pathlib import Path
+from sys import float_info
 
 
 def require(condition, message):
@@ -54,9 +54,7 @@ def validate(model, assessment_bytes: bytes):
 
     def number(v, label):
         require(
-            isinstance(v, (int, float))
-            and not isinstance(v, bool)
-            and -sys.float_info.max <= v <= sys.float_info.max,
+            isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) <= float_info.max,
             f"{label}: finite number required",
         )
 

@@ -462,22 +462,6 @@ def test_invalid_model_or_binding_keeps_history_available_for_semantic_repair(tm
         assert "Stored messages" in projected.read_text()
 
 
-def test_export_validation_rejects_linked_legacy_manifest(tmp_path):
-    state_dir, target, scan_id, scan_dir = empty_target_scan(tmp_path)
-    write_completed_contract(scan_dir, scan_id, target)
-    scan_command(state_dir, "complete-scan", scan_id)
-    with workbench_transaction(state_dir) as connection:
-        connection.execute("UPDATE scans SET seal_manifest_digest = NULL WHERE id = ?", (scan_id,))
-    manifest = scan_dir / "scan-manifest.json"
-    saved = manifest.rename(tmp_path / manifest.name)
-    manifest.symlink_to(saved)
-    result = run_workbench(
-        state_dir, "export-findings", "--scan-id", scan_id, "--validate-only", check=False
-    )
-    assert result["returncode"] != 0
-    assert "scan-manifest.json" in result["stderr"]
-
-
 @pytest.mark.parametrize(("artifact", "format"), [("findings", "json"), ("threat-model", "md")])
 def test_export_validation_checks_binding_without_writing_or_pinning_legacy_artifacts(
     tmp_path: Path, artifact: str, format: str
@@ -529,6 +513,13 @@ def test_export_validation_checks_binding_without_writing_or_pinning_legacy_arti
         assert rejected["returncode"] != 0
         assert "scan-manifest.json" in rejected["stderr"]
     assert file_contents(scan_dir) == remaining
+
+    saved = tmp_path / manifest_path.name
+    saved.write_bytes(artifacts[manifest_path])
+    manifest_path.symlink_to(saved)
+    rejected = run_workbench(state_dir, *args, check=False)
+    assert rejected["returncode"] != 0
+    assert manifest_path.name in rejected["stderr"]
 
 
 @pytest.mark.cross_platform
