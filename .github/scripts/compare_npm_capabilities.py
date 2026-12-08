@@ -151,16 +151,11 @@ def validate_header(header: bytes) -> None:
         header_number(field)
     if any(header[157:257]):
         raise ValueError("Unexpected tar link name")
-    for start, end in (
-        (100, 108),
-        (108, 116),
-        (116, 124),
-        (124, 136),
-        (136, 148),
-        (329, 337),
-        (337, 345),
-    ):
-        header_number(header[start:end], required=start in {100, 124})
+    header_number(header[100:108], required=True)  # mode
+    header_number(header[124:136], required=True)  # size
+    header_number(header[136:148])  # mtime
+    for start in (108, 116, 329, 337):  # uid, gid, devmajor, devminor
+        header_number(header[start : start + 8])
     stored = header_number(header[148:156], required=True)
     if stored != sum(header[:148]) + 8 * ord(" ") + sum(header[156:]):
         raise ValueError("Invalid unsigned tar checksum")
@@ -256,14 +251,9 @@ def native_header(contents: memoryview) -> bool:
     return False
 
 
-def package(data: bytes, expected: str, expected_name: str, version: str) -> dict:
-    verify_sri(data, expected)
-    sources: dict[str, memoryview] = {}
-    manifest = None
-    executable: set[str] = set()
-    native: set[str] = set()
-    paths: dict[str, str] = {}
-    digests: dict[str, str] = {}
+def package_files(data: bytes):
+    """Index paths once, rejecting ambiguous layouts before interpreting any file."""
+    paths, files, executable = {}, {}, set()
     root = None
     for member, contents in archive_members(data):
         member_root, relative = valid_path(member.name)
@@ -275,52 +265,65 @@ def package(data: bytes, expected: str, expected_name: str, version: str) -> dic
         if alias in paths:
             raise ValueError("Archive contains duplicate or aliased member paths")
         paths[alias] = relative
-        if member.isdir():
-            continue
-        if member.mode & 0o111:
-            executable.add(relative)
-        suffix = PurePosixPath(relative).suffix.lower()
-        if suffix in EXEC_SUFFIXES or native_header(contents):
-            native.add(relative)
-        digests[relative] = hashlib.sha256(contents).hexdigest()
-        if relative == "package.json":
-            if len(contents) > MAX_MANIFEST:
-                raise ValueError("Archive exceeds manifest-byte limit")
-            manifest = json.loads(
-                str(contents, "utf-8-sig"), parse_constant=reject_constant
-            )
-        elif suffix in SOURCE_SUFFIXES or NODE_SHEBANG.match(contents):
-            sources[relative] = contents
+        if member.isfile():
+            files[relative] = contents
+            if member.mode & 0o111:
+                executable.add(relative)
     for path in paths:
         while "/" in path:
             path = path.rsplit("/", 1)[0]
-            if paths.get(path) in digests:
+            if paths.get(path) in files:
                 raise ValueError("Archive uses a file as a directory")
+    return paths.values(), files, executable
+
+
+def package(data: bytes, expected: str, expected_name: str, version: str) -> dict:
+    verify_sri(data, expected)
+    members, files, executable = package_files(data)
+    manifest_data = files.get("package.json")
+    if manifest_data is None:
+        raise ValueError("Missing package.json")
+    if len(manifest_data) > MAX_MANIFEST:
+        raise ValueError("Archive exceeds manifest-byte limit")
+    manifest = json.loads(
+        str(manifest_data, "utf-8-sig"), parse_constant=reject_constant
+    )
     if (
         not isinstance(manifest, dict)
         or manifest.get("name") != expected_name
         or manifest.get("version") != version
     ):
         raise ValueError("Archive manifest does not match requested package identity")
-    signals, categories = source_indicators(sources)
+    capabilities = manifest_capabilities(manifest, members, files)
+    signals, categories = source_indicators(files)
     return {
         "name": expected_name,
         "version": version,
-        "capabilities": manifest_capabilities(manifest, paths.values(), digests),
+        "capabilities": capabilities,
         "signals": signals,
-        "digests": digests,
-        "native": native,
+        "digests": {
+            name: hashlib.sha256(data).hexdigest() for name, data in files.items()
+        },
+        "native": {
+            name
+            for name, data in files.items()
+            if PurePosixPath(name).suffix.lower() in EXEC_SUFFIXES
+            or native_header(data)
+        },
         "executable": executable,
-        "members": len(paths),
+        "members": len(members),
         "categories": categories,
     }
 
 
-def source_indicators(sources: dict[str, memoryview]):
+def source_indicators(files: dict[str, memoryview]):
     signals: dict[tuple[str, str, str], dict] = {}
     categories: dict[str, set[str]] = {}
     match_count = 0
-    for filename, contents in sources.items():
+    for filename, contents in files.items():
+        suffix = PurePosixPath(filename).suffix.lower()
+        if suffix not in SOURCE_SUFFIXES and not NODE_SHEBANG.match(contents):
+            continue
         text = str(contents, "utf-8", "replace")
         for category, pattern in PATTERNS.items():
             previous = 0
@@ -552,9 +555,7 @@ def main() -> None:
             inspect(args.old_version, args.old_integrity),
             inspect(args.new_version, args.new_integrity),
         )
-        output = json.dumps(
-            {"status": "inspected", **result}, indent=2, ensure_ascii=True
-        )
+        output = json.dumps({"status": "inspected", **result}, indent=2)
     except (
         HTTPException,
         RecursionError,
@@ -564,11 +565,7 @@ def main() -> None:
         tarfile.TarError,
         zlib.error,
     ) as error:
-        print(
-            json.dumps(
-                {"status": "uninspected", "reason": str(error)}, ensure_ascii=True
-            )
-        )
+        print(json.dumps({"status": "uninspected", "reason": str(error)}))
         raise SystemExit(1) from error
     print(output)
 
