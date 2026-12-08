@@ -117,7 +117,7 @@ def test_projection_normalizes_block_syntax_and_preserves_inline_tildes() -> Non
 
 
 @pytest.mark.parametrize(
-    "escaped", [r"\#", r"#####\#", r"\+", r"\-", r"1\.", r"999999999\)", r"-\-", r"-- \-"]
+    "escaped", [r"\#", r"\######", r"\+", r"\-", r"1\.", r"999999999\)", r"\--", r"\-- -"]
 )
 def test_projection_keeps_markers_literal_in_paragraphs_and_lists(escaped):
     marker = escaped.replace("\\", "")

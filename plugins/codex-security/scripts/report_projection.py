@@ -77,12 +77,14 @@ def _text(value: Any, fallback: str) -> str:
     return _escape_markdown(normalized)
 
 
-def _block_text(value: Any, fallback: str = "") -> str:
-    text = _text(value, fallback)
-    # Escaping the final punctuation breaks both standalone markers and closing heading hashes.
-    if re.search(r"(?<!\S)#+$|^(?:\+|-(?: ?-)*|[0-9]{1,9}[.)])$", text):
-        return text[:-1] + "\\" + text[-1]
-    return text
+def _escape_block_marker(text: str) -> str:
+    if re.fullmatch(r"#{1,6}|\+|-(?: ?-)*", text):
+        return "\\" + text
+    return re.sub(r"^([0-9]{1,9})([.)])$", r"\1\\\2", text)
+
+
+def _heading(value: Any, fallback: str) -> str:
+    return re.sub(r"(?<!\S)(#*)#$", r"\1\\#", _text(value, fallback))
 
 
 def _string_values(value: Any) -> Iterator[str]:
@@ -92,9 +94,8 @@ def _string_values(value: Any) -> Iterator[str]:
         yield from (item for item in value if isinstance(item, str))
 
 
-def _strings(value: Any, *, inline: bool = False) -> list[str]:
-    render = _text if inline else _block_text
-    return [text for item in _string_values(value) if (text := render(item, ""))]
+def _strings(value: Any) -> list[str]:
+    return [text for item in _string_values(value) if (text := _text(item, ""))]
 
 
 def _path_label(value: str, *, ensure_ascii: bool = False) -> str:
@@ -254,7 +255,7 @@ def _hardening_portfolio_path(scan: dict[str, Any]) -> str | None:
 
 
 def _bullet_section(heading: str, items: list[str]) -> list[str]:
-    return ["", heading, *(f"- {item}" for item in items)] if items else []
+    return ["", heading, *(f"- {_escape_block_marker(item)}" for item in items)] if items else []
 
 
 def code_evidence_rows(*catalogs: Any) -> Iterator[dict[str, Any]]:
@@ -444,7 +445,7 @@ def _code_evidence_lines(evidence: list[dict[str, Any]]) -> list[str]:
     for index, item in enumerate(evidence):
         label = _text(item.get("label"), f"Code evidence {index + 1}")
         location = _code_evidence_location(item)
-        explanation = _block_text(item.get("explanation"))
+        explanation = _text(item.get("explanation"), "")
         language = item.get("language") if isinstance(item.get("language"), str) else ""
         language = language if re.fullmatch(r"[A-Za-z0-9_+.-]*", language) else ""
         code = item["code"]
@@ -456,7 +457,7 @@ def _code_evidence_lines(evidence: list[dict[str, Any]]) -> list[str]:
             heading += f" — {marker}{padding}{location}{padding}{marker}"
         lines.extend(["", heading])
         if explanation:
-            lines.extend(["", explanation])
+            lines.extend(["", _escape_block_marker(explanation)])
         lines.extend(["", f"{fence}{language}", code, fence])
     return lines
 
@@ -516,8 +517,8 @@ def _surface_notes(surface: dict[str, Any]) -> str:
 
 
 def _remediation_section(finding: dict[str, Any]) -> list[str]:
-    remediation = _block_text(finding.get("remediation"), "No canonical remediation was recorded.")
-    lines = ["", "#### Remediation", "", remediation]
+    remediation = _text(finding.get("remediation"), "No canonical remediation was recorded.")
+    lines = ["", "#### Remediation", "", _escape_block_marker(remediation)]
     seen = {remediation}
     originals: list[tuple[str, dict[str, Any]]] = []
     pending = [("finding", finding)]
@@ -544,7 +545,7 @@ def _remediation_section(finding: dict[str, Any]) -> list[str]:
                 if isinstance(source, dict) and isinstance(source.get("finding"), dict)
             )
     for source_id, original in originals[1:]:
-        text = _block_text(original.get("remediation"))
+        text = _text(original.get("remediation"), "")
         if text and text not in seen:
             seen.add(text)
             lines.extend(["", f"Source {source_id}: {text}"])
@@ -563,7 +564,7 @@ def _remediation_section(finding: dict[str, Any]) -> list[str]:
 
 def _finding_header(number: int, finding: dict[str, Any]) -> list[str]:
     cwes = ", ".join(finding["taxonomy"]["cwe"]) or "none"
-    title = _block_text(finding["title"], "Untitled finding")
+    title = _heading(finding["title"], "Untitled finding")
     return [
         f'<a id="finding-{number}"></a>',
         "",
@@ -620,25 +621,26 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
         )
         if (text := _text(validation.get(key), ""))
     ]
-    validation_summary = _block_text(
+    validation_summary = _text(
         validation.get("summary"),
         "Validation outcomes are recorded below."
         if validation_outcomes
         else f"{finding['confidence']['rationale']} Validation details were not recorded separately.",
     )
-    root_cause_summary = _block_text(
-        raw_root_cause if isinstance(raw_root_cause, str) else root_cause.get("summary")
+    root_cause_summary = _text(
+        raw_root_cause if isinstance(raw_root_cause, str) else root_cause.get("summary"),
+        "",
     )
     catalog = _code_evidence_catalog(finding)
     root_cause_code_evidence = _root_cause_code_evidence(finding, root_cause, catalog)
     validation_code_evidence = _section_code_evidence(catalog, validation)
     dataflow_code_evidence = _section_code_evidence(catalog, attack_path, *dataflow_sections)
     reachability_code_evidence = _section_code_evidence(catalog, reachability)
-    dataflow_summary = _block_text(dataflow.get("summary")) or (
+    dataflow_summary = _text(dataflow.get("summary"), "") or (
         f"The canonical finding records the affected path at {_locations(finding)}, "
         "but no expanded source-to-sink narrative was recorded."
     )
-    reachability_summary = _block_text(reachability.get("summary")) or _block_text(
+    reachability_summary = _text(reachability.get("summary"), "") or _text(
         attack_path.get("summary"),
         "Reachability was not recorded beyond the canonical finding summary and affected locations.",
     )
@@ -646,7 +648,7 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
         severity.get("rationale"),
         f"The scan assigned {severity['level']} severity; no separate canonical severity rationale was recorded.",
     )
-    severity_change = _block_text(
+    severity_change = _text(
         severity.get("changeConditions"),
         "Additional runtime or deployment evidence could raise or lower this severity.",
     )
@@ -655,14 +657,16 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
         "",
         "#### Summary",
         "",
-        _block_text(finding["summary"], "No canonical finding summary was recorded."),
+        _escape_block_marker(
+            _text(finding["summary"], "No canonical finding summary was recorded.")
+        ),
     ]
     if root_cause_summary or root_cause_code_evidence:
         lines.extend(["", "#### Root Cause", ""])
         if root_cause_summary:
-            lines.append(root_cause_summary)
+            lines.append(_escape_block_marker(root_cause_summary))
         lines.extend(_code_evidence_lines(root_cause_code_evidence))
-    lines.extend(["", "#### Validation", "", validation_summary])
+    lines.extend(["", "#### Validation", "", _escape_block_marker(validation_summary)])
     if validation.get("method"):
         lines.extend(["", f"Validation method: {_text(validation['method'], 'not recorded')}"])
     if validation_outcomes:
@@ -675,16 +679,16 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
         ("Limitations", "limitations"),
     ):
         lines.extend(_bullet_section(f"{label}:", _strings(validation.get(key))))
-    lines.extend(["", "#### Dataflow", "", dataflow_summary])
+    lines.extend(["", "#### Dataflow", "", _escape_block_marker(dataflow_summary)])
     lines.extend(_bullet_section("Attack steps:", _strings(attack_path.get("steps"))))
     for label, key in (("Source", "source"), ("Sink", "sink"), ("Outcome", "outcome")):
         if dataflow.get(key):
             lines.extend(["", f"- **{label}:** {_text(dataflow[key], 'not recorded')}"])
     lines.extend(
-        _bullet_section("Transformations:", [_block_text(value) for value in transformations])
+        _bullet_section("Transformations:", [_text(value, "") for value in transformations])
     )
     lines.extend(_code_evidence_lines(dataflow_code_evidence))
-    lines.extend(["", "#### Reachability", "", reachability_summary])
+    lines.extend(["", "#### Reachability", "", _escape_block_marker(reachability_summary)])
     for label, key in (
         ("Attacker", "attacker"),
         ("Entry point", "entrypoint"),
@@ -715,7 +719,7 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
             "",
             f"**{severity['level'].capitalize()}** — {severity_rationale}",
             "",
-            severity_change,
+            _escape_block_marker(severity_change),
         ]
     )
     for label, key in (("Impact", "impact"), ("Likelihood", "likelihood")):
@@ -763,14 +767,14 @@ def _path_list(paths: list[str]) -> str:
 
 
 def _deferred_note(item: dict[str, Any]) -> str:
-    reason = _block_text(item.get("reason"), "Deferred review requires follow-up.")
+    reason = _text(item.get("reason"), "Deferred review requires follow-up.")
     unit = _text(item.get("id"), "unknown")
     prompt = f"Review deferred unit {unit} and close its stated proof gap."
     if paths := item.get("paths"):
         prompt += f" Paths: {_path_list(paths)}."
     if surfaces := item.get("surfaceIds"):
-        prompt += f" Surfaces: {', '.join(_strings(surfaces, inline=True))}."
-    return f"{reason}\n  - Follow-up prompt: {prompt}"
+        prompt += f" Surfaces: {', '.join(_strings(surfaces))}."
+    return f"{_escape_block_marker(reason)}\n  - Follow-up prompt: {prompt}"
 
 
 def _has_distinct_model(reviews: object, canonical: dict[str, Any]) -> bool:
@@ -833,22 +837,23 @@ def build_report_markdown(
     exclude_paths = coverage.get("excludePaths", scope.get("excludePaths", []))
     limitations = _strings(scope.get("limitations"))
     explicit_exclusions = coverage.get("explicitExclusions", [])
+    scope_summary = _text(
+        scope.get("summary"),
+        "The scan was configured for the include paths and exclusions listed below.",
+    )
     lines = [
-        f"# Security Review: {_block_text(target['displayName'], 'Unknown target')}",
+        f"# Security Review: {_heading(target['displayName'], 'Unknown target')}",
         "",
         "## Scope",
         "",
-        _block_text(
-            scope.get("summary"),
-            "The scan was configured for the include paths and exclusions listed below.",
-        ),
+        _escape_block_marker(scope_summary),
         "",
         f"- Scan mode: {coverage['mode']}",
         *_target_scope_lines(target),
         f"- Included paths: {_path_list(include_paths)}",
         f"- Excluded paths: {_path_list(exclude_paths)}",
     ]
-    artifacts_reviewed = _strings(scope.get("artifactsReviewed"), inline=True)
+    artifacts_reviewed = _strings(scope.get("artifactsReviewed"))
     if artifacts_reviewed:
         lines.extend(["- Artifacts reviewed: " + ", ".join(artifacts_reviewed)])
     context = _text(scope.get("context"), "")
@@ -896,16 +901,12 @@ def build_report_markdown(
     if content is not None:
         lines.append(content)
     else:
-        lines.append(
-            _block_text(
-                threat_model.get("summary"),
-                "No explicit canonical threat-model summary was recorded.",
-            )
+        summary = _text(
+            threat_model.get("summary"), "No explicit canonical threat-model summary was recorded."
         )
+        lines.append(_escape_block_marker(summary))
         for heading, key in THREAT_MODEL_SECTIONS:
-            values = _strings(threat_model.get(key))
-            if values:
-                lines.extend(["", f"### {heading}", "", *(f"- {value}" for value in values)])
+            lines.extend(_bullet_section(f"### {heading}\n", _strings(threat_model.get(key))))
     reviews = scan.get("reviewState", {}).get("reviews")
     source = None
     if _has_distinct_model(reviews, threat_model):
@@ -1034,7 +1035,8 @@ def build_report_markdown(
         for question in open_questions:
             if not isinstance(question, dict):
                 continue
-            lines.append(f"- {_block_text(question.get('question'), 'Unspecified open question.')}")
+            text = _text(question.get("question"), "Unspecified open question.")
+            lines.append(f"- {_escape_block_marker(text)}")
             prompt = _text(question.get("followUpPrompt"), "")
             if prompt:
                 lines.append(f"  - Follow-up prompt: {prompt}")
