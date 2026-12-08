@@ -6,10 +6,19 @@ import type {
 import { readScannerJson, sarifRunRepositories } from "./scanner-import.js";
 import type { Provider } from "./external-import-models.js";
 import { CodexSecurityError } from "./errors.js";
-import { readTenableFindings } from "./tenable-findings.js";
-import { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
-import { readModelScanFindings } from "./modelscan-findings.js";
-import { readTenzaiFindings } from "./tenzai-findings.js";
+import {
+  readTenableFindings,
+  tenableReportFormat,
+} from "./tenable-findings.js";
+import {
+  crowdstrikeReportFormat,
+  readCrowdStrikeFindings,
+} from "./crowdstrike-findings.js";
+import {
+  modelscanReportFormat,
+  readModelScanFindings,
+} from "./modelscan-findings.js";
+import { readTenzaiFindings, tenzaiReportFormat } from "./tenzai-findings.js";
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
 import {
@@ -48,6 +57,14 @@ export const LOCAL_ONLY_PROVIDERS = {
   modelscan: "ModelScan",
 } as const;
 type LocalOnlyProvider = keyof typeof LOCAL_ONLY_PROVIDERS;
+
+export const localReportProviders: ReadonlyMap<unknown, LocalOnlyProvider> =
+  new Map([
+    [tenableReportFormat, "tenable"],
+    [crowdstrikeReportFormat, "crowdstrike"],
+    [tenzaiReportFormat, "tenzai"],
+    [modelscanReportFormat, "modelscan"],
+  ]);
 
 export type LocalFindingProvider = Provider | LocalOnlyProvider;
 
@@ -199,27 +216,16 @@ export async function readExternalFindings(
   target: ExternalImportTarget = "cloud",
   references: readonly ExternalSourceRepository[] = [],
 ): Promise<ReadExternalFindings> {
-  const { provider } = options;
+  if (target === "cloud") requireCloudReader(options);
+  const { provider, repository } = options;
   const url = options.sourceRepositoryUrl ?? "";
-  if (provider === "modelscan") {
-    if (target === "cloud") requireCloudReader(options);
-    return readModelScanFindings(
-      path,
-      url,
-      options.repository ?? "",
-      references,
-    );
-  }
-  if (provider === "tenable") {
-    if (target === "cloud") requireCloudReader(options);
+  if (provider === "modelscan")
+    return readModelScanFindings(path, url, repository ?? "", references);
+  if (provider === "tenable")
     return { findings: await readTenableFindings(path, url) };
-  }
-  if (provider === "tenzai") {
-    if (target === "cloud") requireCloudReader(options);
+  if (provider === "tenzai")
     return { findings: await readTenzaiFindings(path, url) };
-  }
   if (provider === "crowdstrike") {
-    if (target === "cloud") requireCloudReader(options);
     return {
       findings: await readCrowdStrikeFindings(
         path,

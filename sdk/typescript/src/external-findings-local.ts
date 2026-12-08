@@ -49,23 +49,15 @@ import type {
 import {
   EXTERNAL_FINDINGS_PROVIDERS,
   EXTERNAL_FINDINGS_READERS,
+  type LocalFindingProvider,
   localFindingRepositories,
+  localReportProviders,
   semgrepSarifRepositories,
   LOCAL_ONLY_PROVIDERS,
 } from "./external-findings-read.js";
-import {
-  tenableReportFormat,
-  tenableSourceRepository,
-} from "./tenable-findings.js";
-import {
-  crowdstrikeCheckout,
-  crowdstrikeReportFormat,
-} from "./crowdstrike-findings.js";
-import { modelscanReportFormat } from "./modelscan-findings.js";
-import {
-  tenzaiReportFormat,
-  tenzaiSourceRepository,
-} from "./tenzai-findings.js";
+import { tenableSourceRepository } from "./tenable-findings.js";
+import { crowdstrikeCheckout } from "./crowdstrike-findings.js";
+import { tenzaiSourceRepository } from "./tenzai-findings.js";
 import {
   guardianFindingRepository,
   guardianSelectionFormat,
@@ -945,14 +937,7 @@ export function distinctSourceRepositories(
 /** @internal Prepare evidence using settings captured by either local import entrypoint. */
 export async function prepareLocalImport(
   input: ExternalFindings & Partial<SnykIssuesFindings>,
-  options: NormalizedLocalImportOptions &
-    (
-      | { provider: "tenable" }
-      | { provider: "crowdstrike" }
-      | { provider: "tenzai" }
-      | { provider: "modelscan" }
-      | { provider: Provider }
-    ),
+  options: NormalizedLocalImportOptions & { provider: LocalFindingProvider },
   dependencies: LocalExternalImportDependencies,
   readerSources = distinctSourceRepositories(
     snapshotSourceRepositories(dependencies.sourceRepositories),
@@ -978,12 +963,7 @@ export async function prepareLocalImport(
     "local",
     options.provider,
   );
-  for (const [provider, format] of [
-    ["tenable", tenableReportFormat],
-    ["crowdstrike", crowdstrikeReportFormat],
-    ["tenzai", tenzaiReportFormat],
-    ["modelscan", modelscanReportFormat],
-  ] as const)
+  for (const [format, provider] of localReportProviders)
     if (
       options.provider !== provider &&
       (current.report?.["format"] === format ||
@@ -1017,6 +997,7 @@ export async function prepareLocalImport(
     dependabotSource = native;
   }
   const context = await localContext(options.repository, dependencies);
+  const references = [...readerSources, ...parsedSources];
   const requireFetchRemote = async (
     source: ExternalSourceRepository,
     provider: keyof typeof LOCAL_ONLY_PROVIDERS,
@@ -1044,10 +1025,11 @@ export async function prepareLocalImport(
     const source =
       options.provider === "modelscan"
         ? parsedSources[0]
-        : readers[options.provider](current, options.sourceRepositoryUrl, [
-            ...readerSources,
-            ...parsedSources,
-          ]);
+        : readers[options.provider](
+            current,
+            options.sourceRepositoryUrl,
+            references,
+          );
     if (!source)
       throw new CodexSecurityError(
         "Import ModelScan findings from the native JSON report.",
@@ -1061,7 +1043,7 @@ export async function prepareLocalImport(
     const source = await crowdstrikeCheckout(
       current,
       options.sourceRepositoryUrl,
-      [...readerSources, ...parsedSources],
+      references,
       context.repository,
     );
     // FCS scans plain directories; only a Git checkout has remotes to compare.
@@ -1080,7 +1062,6 @@ export async function prepareLocalImport(
   }
   const { repository, options: workbenchOptions } = context;
   const sources = new Map<string, ExternalSourceRepository>();
-  const references = [...readerSources, ...parsedSources];
   const inspector = inspectorReportRepository(
     options.provider,
     current.findings,
@@ -1093,9 +1074,10 @@ export async function prepareLocalImport(
     current.report,
     "local",
   );
+  const { provider } = options;
   const projected = current.findings.filter(
     (finding) =>
-      (options.provider !== "blackduck" &&
+      (provider !== "blackduck" &&
         projectedBlackDuckRepositoryUrl(finding, "local")) ||
       checkmarx.projections.has(finding),
   );
@@ -1104,15 +1086,12 @@ export async function prepareLocalImport(
     (mixed || normalizedSource ? current.findings : projected)
       .filter(
         ({ evidence }) =>
-          options.provider !== "endor" ||
+          provider !== "endor" ||
           isRecord(evidence.source_data?.["runContext"]),
       )
       .map(
         (finding) =>
-          [
-            finding,
-            localFindingRepositories(options.provider, finding),
-          ] as const,
+          [finding, localFindingRepositories(provider, finding)] as const,
       ),
   );
   const scoped = localRepositoryResolver(
