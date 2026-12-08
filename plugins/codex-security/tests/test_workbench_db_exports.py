@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 import uuid
 from contextlib import closing
@@ -528,11 +529,13 @@ def test_inaccessible_artifacts_are_optional_in_get_scan(tmp_path, kind):
         path.parent.touch()
         csv = scan_command(state, "export-findings", scan_id, "--format", "csv", check=False)
         assert csv["returncode"]
+    elif os.name == "nt":
+        subprocess.run(["icacls.exe", str(path), "/deny", "*S-1-1-0:(RD)"], check=True)
+    elif os.geteuid() == 0:
+        pytest.skip("root can read files without permission bits")
     else:
-        if os.name == "nt" or os.geteuid() == 0:
-            pytest.skip("requires POSIX file permissions and an unprivileged reader")
         path.chmod(0)
-        expected["reportAvailable"] = False
+    expected["reportAvailable"] = "markdownReport" in expected["artifacts"]
     assert get_scan(state, scan_id)["scan"] == expected
 
 
