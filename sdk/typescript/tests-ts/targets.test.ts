@@ -640,6 +640,7 @@ describe("scan target normalization", () => {
       OPENAI_API_KEY: credentials.GIT_CONFIG_VALUE_0,
       AWS_BEARER_TOKEN_BEDROCK: credentials.GIT_CONFIG_VALUE_0,
       GATEWAY_API_KEY: credentials.GIT_CONFIG_VALUE_0,
+      API_ROUTE_API_KEY: credentials.GIT_CONFIG_VALUE_0,
     };
     const result = validateCommittedDiffWithCredentialConfig(repo, environment);
     expect(result.status).toBe(0);
