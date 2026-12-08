@@ -103,8 +103,15 @@ def patch_artifact_preview(
     }
 
 
+_MODE_HEADERS = (b"index ", b"old mode ", b"new mode ", b"new file mode ", b"deleted file mode ")
+_SCORE_HEADERS = (b"similarity index ", b"dissimilarity index ")
+_RENAME_COPY_HEADERS = (*_SCORE_HEADERS, b"rename from ", b"rename to ", b"copy from ", b"copy to ")
+_BINARY_PATCH = (b"GIT binary patch\n", b"GIT binary patch\r\n")
+
+
 def _check_binary_hunk_sizes(source: BinaryIO) -> None:
     """Older Git inflates even excluded files and both directions of a binary patch."""
+    headers = (*_MODE_HEADERS, *_SCORE_HEADERS, b"rename ", b"copy ", b"--- ", b"+++ ")
     in_header = False
     hunks_left = 0
     for line in source:
@@ -113,16 +120,9 @@ def _check_binary_hunk_sizes(source: BinaryIO) -> None:
             in_header = True
             hunks_left = 0
         elif in_header:
-            if line in (b"GIT binary patch\n", b"GIT binary patch\r\n"):
+            in_header = line.startswith(headers)
+            if line in _BINARY_PATCH:
                 hunks_left = 2  # Forward hunk and optional reverse hunk.
-            in_header = (
-                re.match(
-                    rb"(?:index|old mode|new mode|(?:new|deleted) file mode|rename|copy|"
-                    rb"(?:dis)?similarity index|---|\+\+\+) ",
-                    line,
-                )
-                is not None
-            )
         elif hunks_left and b" " in line:  # Base85 payload lines contain no spaces.
             if not line.startswith((b"literal ", b"delta ")):
                 hunks_left = 0
@@ -412,24 +412,13 @@ def _patch_file_sections(patch: bytes, incomplete: str) -> tuple[bytes, int]:
             git_paths = b""
             continue
         if git_paths:
-            if line.startswith(
-                (b"index ", b"old mode ", b"new mode ", b"new file mode ", b"deleted file mode ")
-            ):
+            if line.startswith(_MODE_HEADERS):
                 if re.search(rb" 0*16[0-7]{4}(?:\s|$)", line):
                     raise SystemExit(_SUBMODULE_ERROR)
                 if not line.startswith(b"index ") and not re.fullmatch(rb".* [0-7]{6}[ \t]*", line):
                     raise SystemExit(incomplete)
                 continue
-            if line.startswith(
-                (
-                    b"similarity index ",
-                    b"dissimilarity index ",
-                    b"rename from ",
-                    b"rename to ",
-                    b"copy from ",
-                    b"copy to ",
-                )
-            ):
+            if line.startswith(_RENAME_COPY_HEADERS):
                 continue
             git_paths = b""
         if hunk:
@@ -495,8 +484,7 @@ def require_valid_patch(target: Path, patch: bytes) -> None:
     ):
         metadata = header.group(1)
         index = re.search(rb"(?m)^index ([^\s.]+)\.\.([^\s.]+)(?: [0-7]+[ \t]*)?\r?$", metadata)
-        binary = body.startswith((b"GIT binary patch\n", b"GIT binary patch\r\n"), header.end())
-        if not binary:
+        if not body.startswith(_BINARY_PATCH, header.end()):
             if index is None or re.compile(rb"(?:--- [^\n]*\n\+\+\+ [^\n]*\n)?@@ ").match(
                 body, header.end()
             ):
