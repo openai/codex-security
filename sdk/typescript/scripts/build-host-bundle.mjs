@@ -8,6 +8,7 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  rename,
   rm,
   writeFile,
 } from "node:fs/promises";
@@ -96,17 +97,26 @@ try {
     join(bundle, "runtime.json"),
     `${JSON.stringify(identity, null, 2)}\n`,
   );
-  await mkdir(dirname(resolve(output)), { recursive: true });
-  run("tar", [
-    "--hard-dereference",
-    "-czf",
-    resolve(output),
-    "-C",
-    bundle,
-    "bin",
-    "cli",
-    "runtime.json",
-  ]);
+  const outputDirectory = dirname(resolve(output));
+  await mkdir(outputDirectory, { recursive: true });
+  // Keep the temporary archive on the destination filesystem for an atomic rename.
+  const pending = await mkdtemp(join(outputDirectory, ".host-bundle-"));
+  try {
+    const pendingArchive = join(pending, "bundle.tar.gz");
+    run("tar", [
+      "--hard-dereference",
+      "-czf",
+      pendingArchive,
+      "-C",
+      bundle,
+      "bin",
+      "cli",
+      "runtime.json",
+    ]);
+    await rename(pendingArchive, resolve(output));
+  } finally {
+    await rm(pending, { recursive: true, force: true });
+  }
   const digest = sha(await readFile(resolve(output)));
   await writeFile(
     `${resolve(output)}.sha256`,
