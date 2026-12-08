@@ -14,7 +14,7 @@ import tempfile
 import uuid
 from collections import deque
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,6 +34,7 @@ TOKEN_FIELDS = {
 }
 STATE_DATABASE_NAME = re.compile(r"state_(\d+)\.sqlite")
 STATE_DATABASE_TIMEOUT_SECONDS = 1.0
+SessionIndex = dict[str, tuple[str | None, bool]]
 
 
 @dataclass(frozen=True)
@@ -246,38 +247,48 @@ def _usage_quality(
 
 
 def collect_scan_usage_safely(
-    connection: sqlite3.Connection, scan: sqlite3.Row, **options: Any
+    connection: sqlite3.Connection,
+    scan: sqlite3.Row,
+    *,
+    pending_sessions: SessionIndex | None = None,
+    **options: Any,
 ) -> dict[str, Any]:
-    """Collect terminal usage and retain observed lineage in the local workbench."""
-    session_index: dict[str, tuple[str | None, bool]] = {}
+    """Retain observed lineage, staging it when scan completion still needs to commit."""
+    session_index: SessionIndex = {}
     try:
         usage = collect_scan_usage(connection, scan, session_index=session_index, **options)
     except (Exception, SystemExit) as exc:
-        try:
+        with suppress(OSError):
             print(f"Could not collect scan token usage: {exc}", file=sys.stderr)
-        except OSError:
-            # A closed diagnostic stream must not replace the unavailable-usage result.
-            pass
         return _unavailable_usage("usage_collection_failed")
+    if pending_sessions is not None:
+        pending_sessions.update(session_index)
+    else:
+        save_scan_sessions(connection, scan["id"], session_index)
+    return usage
+
+
+def save_scan_sessions(
+    connection: sqlite3.Connection, scan_id: str, sessions: SessionIndex
+) -> None:
+    if not sessions:
+        return
     try:
-        with connection:
-            connection.executemany(
+        with nullcontext() if connection.in_transaction else connection:
+            connection.execute(
                 """
                 INSERT INTO scan_rollout_sessions (scan_id, thread_id, parent_thread_id, recorded)
-                VALUES (?, ?, ?, ?)
+                SELECT ?, key, json_extract(value, '$[0]'), json_extract(value, '$[1]')
+                FROM json_each(?) WHERE true
                 ON CONFLICT(scan_id, thread_id) DO UPDATE SET
                     parent_thread_id = coalesce(parent_thread_id, excluded.parent_thread_id),
                     recorded = max(recorded, excluded.recorded)
                 """,
-                [
-                    (scan["id"], thread, parent, recorded)
-                    for thread, (parent, recorded) in session_index.items()
-                ],
+                (scan_id, json.dumps(sessions, ensure_ascii=False)),
             )
     except (sqlite3.Error, UnicodeError) as exc:
         with suppress(OSError):
             print(f"Could not save scan session identities: {exc}", file=sys.stderr)
-    return usage
 
 
 def collect_scan_usage(
@@ -288,7 +299,7 @@ def collect_scan_usage(
     validation_thread_id: str | None = None,
     completed_at: str | None = None,
     completed_turn_id: str | None = None,
-    session_index: dict[str, tuple[str | None, bool]] | None = None,
+    session_index: SessionIndex | None = None,
 ) -> dict[str, Any]:
     """Count attributable session receipts during the scan window and report missing coverage.
 

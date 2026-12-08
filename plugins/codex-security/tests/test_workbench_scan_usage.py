@@ -1715,6 +1715,13 @@ def test_stopped_scan_retains_measured_usage(scan, outcome: str) -> None:
     assert "cost" not in stopped
 
 
+def test_rejected_completion_keeps_its_thread_out_of_saved_lineage(scan):
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        scan.complete("--thread-id", "rejected", "--turn-id", "")
+    completed = scan.command("complete-scan")["scan"]
+    assert [row["threadId"] for row in completed["rolloutSessions"]] == ["scan-parent"]
+
+
 def test_failed_scan_preserves_own_lineage_after_rollout_cleanup(tmp_path):
     scan = _start_scan(tmp_path, registered=True)
     root = str(uuid.uuid4())
