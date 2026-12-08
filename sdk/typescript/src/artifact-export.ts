@@ -4,7 +4,7 @@ import { realpath as callbackRealpath } from "node:fs";
 import { access, constants, lstat, realpath } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { Writable as NodeWritable } from "node:stream";
-import { finished, pipeline } from "node:stream/promises";
+import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import type { JsonObject } from "./config.js";
 import { resolveConfigPath } from "./config-path.js";
@@ -544,16 +544,12 @@ export async function writeArtifactOutput(
   };
   if (output instanceof NodeWritable) output.once("error", forwardError);
   try {
-    const source =
+    await pipeline(
       typeof value === "string" || value instanceof Uint8Array
         ? [value]
-        : value;
-    // An exporter may wait for the destination before producing another chunk.
-    // Observe write failures before pipeline waits for the source to close.
-    await Promise.all([
-      finished(destination, { cleanup: true }),
-      pipeline(source, destination),
-    ]);
+        : value,
+      destination,
+    );
   } finally {
     if (output instanceof NodeWritable) {
       output.removeListener("error", forwardError);
