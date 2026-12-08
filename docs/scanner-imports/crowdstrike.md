@@ -1,6 +1,6 @@
 # Import CrowdStrike findings
 
-Use a saved JSON report from `fcs scan iac` in the CrowdStrike Falcon Cloud Security (FCS) CLI 4.x. The reader imports each detection in `rule_detections` as one misconfiguration or secret finding. It works offline and does not run the FCS CLI. Reports in the older `violations` format and image scan reports are not supported. For Cloud publication, run from the scanned checkout and provide its verified repository URL. The destination must advertise CrowdStrike support.
+Use a saved JSON report from `fcs scan iac` in the CrowdStrike Falcon Cloud Security (FCS) CLI 4.x. The reader imports each detection in `rule_detections` as one misconfiguration or secret finding. It works offline and does not run the FCS CLI. Reports in the older `violations` format and image scan reports are not supported. For Cloud publication, use a destination that supports CrowdStrike and run from the scanned directory.
 
 ## Create the report
 
@@ -55,10 +55,10 @@ Remove `--dry-run` and confirm to save. Run `codex-security findings imported /p
 
 ## Publish to Cloud
 
-Keep the absolute path to the saved JSON report in `report`. Run from the
-directory where you ran FCS. For a remote scan, use the matching
-checkout directory, such as `"$checkout/infra"` for `.git//infra?ref=...`.
-Set `repository_url` to the connected repository’s verified HTTPS clone URL.
+Set `report` to the saved JSON file’s absolute path and `repository_url` to
+the connected repository’s verified HTTPS clone URL. Run from the scanned
+directory, such as `"$checkout/infra"` for `.git//infra?ref=...`. You may omit
+`--source-repository-url` when the report identifies its HTTPS Git repository.
 
 ```sh
 repository_url=https://github.com/example/project
@@ -67,15 +67,11 @@ codex-security publish findings "$report" --to cloud --provider crowdstrike \
   --source-key example/project/main --dry-run --format json
 ```
 
-The preview checks the Git fetch remote and the file hashes recorded by FCS.
-If a path includes a symlink, the file must resolve inside the scanned
-directory. For example, if you ran FCS from `infra`, Cloud rejects a link
-from `infra/main.tf` to `../shared/main.tf` even when the hash matches.
-
-For `main.tf` scanned from `infra`, Cloud uses `infra/main.tf` for the location
-and finding ID. With the same source key, scanning from the root gives that
-detection the same ID. Sibling directories have distinct IDs. Local findings
-and retained FCS evidence keep the scanned path. [Publish and verify the reviewed selection](README.md#save-or-publish-and-verify).
+The preview verifies the Git fetch remote and FCS file hashes. Symlink
+targets must resolve inside the scanned directory. For `main.tf` scanned
+from `infra`, Cloud uses `infra/main.tf` for the location and finding ID.
+Rescanning from the Git root with the same source key identifies the same
+detection. Local findings and retained FCS evidence keep the scanned path. [Publish and verify the reviewed selection](README.md#save-or-publish-and-verify).
 
 ## Read the evidence
 
