@@ -3,7 +3,12 @@ import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { severityRubricSchema } from "./severity-rubric.js";
 import { explicitlyCanceled } from "./scan-executor.js";
 import { workbenchArgs } from "./workbench-arguments.js";
-import { listenForAbort } from "./cli-signals.js";
+import {
+  DUPLICATE_SIGNAL_WINDOW_MS,
+  listenForAbort,
+  listenForSignals,
+  type SignalName,
+} from "./cli-signals.js";
 import { appServerCyberAccessProgram } from "./cli-daybreak.js";
 import type {
   DependencyCoordinatorRecovery,
@@ -136,7 +141,9 @@ import {
 import { loadContract, sha256Text } from "./contract.js";
 import type { DeepScanDiagnostic } from "./deep-scan.js";
 import {
+  formatComponentSummary,
   formatDeepScanReviews,
+  formatItemCount,
   type DeepScanProgress,
 } from "./scan-progress.js";
 import { asRecord, isRecord as isJsonObject } from "./record.js";
@@ -148,6 +155,7 @@ import {
   prepareExternalPublication,
   reviewContinuumPublication,
   type PreparedExternalPublication,
+  type ExternalPublicationPreview,
   type ExternalPublicationProgress,
   type ExternalPublicationResult,
 } from "./external-findings-publish.js";
@@ -172,6 +180,7 @@ import {
   readLocalImportHistory,
   selectLocalExternalFindings,
   readLocalExternalFindings,
+  type LocalExternalImportPreview,
   type StoredExternalFinding,
 } from "./external-findings-local.js";
 import type { collectSonarIssues } from "./sonar-collector.js";
@@ -243,7 +252,6 @@ import {
   EXTERNAL_CODEX_PROVIDERS,
   isExternalModelProvider,
   mergeCodexOverrides,
-  hasCommandAuth,
   inlineToml,
   quoteTomlString,
   modelProviderConfigOverride,
@@ -257,7 +265,8 @@ import {
   scanModel,
   scanModelConfiguration,
   scanModelProvider,
-  scanProviderEnvKey,
+  scanProviderAuth,
+  DAYBREAK_FEATURES,
   writeCodexConfig,
   type CodexSecurityConfig,
   type ExternalModelProvider,
@@ -406,6 +415,7 @@ import {
 import { sendFeedback } from "./feedback.js";
 import {
   renderScanHistory,
+  savedScanTimestamps,
   type HistoryCommand,
 } from "./scan-history-renderer.js";
 import { ScanDashboard } from "./scan-dashboard.js";
@@ -472,6 +482,7 @@ import {
   projectScopeTarget,
   configurationSources,
   projectConfigStarter,
+  resolveConfigParent,
   type ConfigurationSource,
   type ScopeProvenanceKey,
   type ProjectConfigProvenance,
@@ -516,7 +527,6 @@ const WINDOWS_LOCAL_DEVICE_ROOT =
 const HIDE_CURSOR = "\u001B[?25l";
 const SHOW_CURSOR = "\u001B[?25h";
 const CHILD_TERMINATION_GRACE_MS = 1_000;
-const DUPLICATE_SIGNAL_WINDOW_MS = 500;
 
 interface Writable extends TerminalStream {
   write: NodeJS.WriteStream["write"];
@@ -524,7 +534,6 @@ interface Writable extends TerminalStream {
   readonly fd?: number;
   readonly columns?: number;
 }
-type SignalName = "SIGINT" | "SIGTERM";
 
 const DEFAULT_SCAN_MODEL_CONFIGURATION =
   scanModelConfiguration(DEFAULT_CODEX_CONFIG);
@@ -544,11 +553,6 @@ const SKILL_CONFIG_OPTIONS = MODEL_OPTIONS.extend({
   codex: repeatedValue("--codex").describe(SKILL_CODEX_OVERRIDE_DESCRIPTION),
 });
 type SkillConfiguration = z.infer<typeof SKILL_CONFIG_OPTIONS>;
-const DAYBREAK_FEATURES = [
-  "cli_daybreak",
-  "api_key_cyber_access_programs",
-  "api_key_model_discovery",
-] as const;
 const CODEX_OVERRIDE_DESCRIPTION = `Repeat TOML KEY=VALUE; e.g. --codex "model_reasoning_effort='high'". Prefer --effort for reasoning effort.`;
 const RUNTIME_OPTION_SCHEMAS = runtimeOptions(optionValue);
 
@@ -738,10 +742,6 @@ function publicationDestination(
     ...(linearApiKey === undefined ? {} : { linearApiKey }),
     ...(assigneeId === undefined ? {} : { assigneeId }),
   };
-}
-
-function formatItemCount(count: number, singular: string): string {
-  return count === 1 ? `1 ${singular}` : `${count} ${singular}s`;
 }
 
 function publicationScanAge(timestamp: string, now: number): string {
@@ -1862,16 +1862,6 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
     matchScanFindingsInternal(input, options, { surface: "cli" }),
 };
 
-function signalHandlers(
-  dependencies: CliDependencies,
-  operation: "add" | "remove",
-  interrupt: () => void,
-  terminate: () => void,
-): void {
-  dependencies[`${operation}SignalListener`]("SIGINT", interrupt);
-  dependencies[`${operation}SignalListener`]("SIGTERM", terminate);
-}
-
 // Login and status must not load configuration from the caller's checkout.
 const NEUTRAL_CODEX_CWD = parse(process.execPath).root;
 
@@ -2627,10 +2617,7 @@ async function skillStartupConfigOverrides(
   return overrides;
 }
 
-function writeOptionalVerificationDiagnostic(
-  stream: Writable,
-  message: string,
-): void {
+function writeOptionalDiagnostic(stream: Writable, message: string): void {
   try {
     if (!(stream instanceof NodeWritable)) {
       stream.write(message);
@@ -2815,6 +2802,21 @@ export async function main(
     withTerminalErrorsHandled(errorOutput, () =>
       runScanImport(options, errorOutput, dependencies),
     );
+  function failCommand(error: unknown, status = 2): never {
+    exitCode = status;
+    writeOptionalDiagnostic(
+      errorOutput,
+      `codex-security: ${diagnosticLines(error)}\n`,
+    );
+    throw error;
+  }
+  function unsupportedScanFormat(): never {
+    failCommand(
+      new CodexSecurityError(
+        "Markdown output is not supported for scan results.",
+      ),
+    );
+  }
   const history = async (
     args: readonly string[] | (() => Promise<JsonObject>),
     select: (value: JsonObject) => JsonObject | Promise<JsonObject> = (value) =>
@@ -2835,9 +2837,7 @@ export async function main(
             )),
       );
     } catch (error) {
-      errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`);
-      exitCode = 2;
-      throw error;
+      failCommand(error);
     }
   };
   const latestScans = async (
@@ -3164,7 +3164,7 @@ export async function main(
       } else {
         const rows = await listRepositoryFindings(
           dependencies.runWorkbench,
-          { repository },
+          { repository, occurrenceId: id },
           "all",
         );
         if (!rows)
@@ -3432,7 +3432,8 @@ export async function main(
           scanId = await resolveHistoryId(requestedId, "complete");
         } catch (error) {
           if (useDefaultOutput(format)) {
-            errorOutput.write(
+            writeOptionalDiagnostic(
+              errorOutput,
               "Use codex-security scans list to find failed or active scans, then pass a scan ID to scans show and scans logs.\n",
             );
           }
@@ -3615,12 +3616,7 @@ export async function main(
       ),
       async run({ args, error: incurError, format, options }) {
         if (format === "md") {
-          const error = new CodexSecurityError(
-            "Markdown output is not supported for scan results.",
-          );
-          errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`);
-          exitCode = 2;
-          throw error;
+          unsupportedScanFormat();
         }
         let scanArguments: ScanArguments;
         try {
@@ -3908,7 +3904,7 @@ export async function main(
             : errorMessage(error);
         let presentation: PublicationProgressPresenter | undefined;
         let firstSignalAt = 0;
-        let observingSignals = false;
+        let removeSignalListeners: (() => void) | undefined;
         let cloudBatch:
           | {
               results: (CloudPublicationResult & { scanDir: string })[];
@@ -3923,7 +3919,7 @@ export async function main(
               options.to !== "linear" ||
               options.dryRun ||
               (controller.signal.reason === signal &&
-                dependencies.now() - firstSignalAt < 500)
+                dependencies.now() - firstSignalAt < DUPLICATE_SIGNAL_WINDOW_MS)
             ) {
               return;
             }
@@ -3934,7 +3930,8 @@ export async function main(
               );
             } catch {}
             (dependencies.terminatePublishers ?? terminatePublishers)();
-            removeSignalListeners();
+            removeSignalListeners?.();
+            removeSignalListeners = undefined;
             dependencies.forceExit(signal);
             return;
           }
@@ -3957,13 +3954,6 @@ export async function main(
           );
           exitCode = signal === "SIGINT" ? 130 : 143;
           return true;
-        };
-        const onInterrupt = (): void => cancel("SIGINT");
-        const onTerminate = (): void => cancel("SIGTERM");
-        const removeSignalListeners = (): void => {
-          if (!observingSignals) return;
-          signalHandlers(dependencies, "remove", onInterrupt, onTerminate);
-          observingSignals = false;
         };
         try {
           const currentDirectory = dependencies.currentDirectory();
@@ -4055,8 +4045,7 @@ export async function main(
                   dependencies.environment,
                 )
               : undefined;
-          signalHandlers(dependencies, "add", onInterrupt, onTerminate);
-          observingSignals = true;
+          removeSignalListeners = listenForSignals(dependencies, cancel).remove;
           if (csvPath !== undefined) {
             const result = await (
               dependencies.publishFindingsCsvToCloud ??
@@ -4445,7 +4434,7 @@ export async function main(
           if (cloudBatch === undefined) throw error;
           return cloudBatch;
         } finally {
-          removeSignalListeners();
+          removeSignalListeners?.();
         }
       });
     },
@@ -4596,8 +4585,14 @@ export async function main(
               action += ` and skip ${formatItemCount(excluded, "excluded record")}`;
             return prompt.confirm(`${action}?`, false, controller.signal);
           };
-          const showScannerReport = (preview: ExternalFindings) => {
-            if (options.provider !== "opengrep") return;
+          const showScannerReport = (
+            preview: LocalExternalImportPreview | ExternalPublicationPreview,
+          ) => {
+            if (preview.source.provider !== "semgrep") return;
+            const reader =
+              options.provider ??
+              preview.findings[0]?.evidence.details?.scanner_origin?.toLowerCase();
+            if (reader !== "opengrep") return;
             writeDiagnostic("Reader: OpenGrep (stored provider: semgrep)\n");
             const diagnostics = preview.report?.["errors"];
             if (Array.isArray(diagnostics) && diagnostics.length) {
@@ -6206,12 +6201,7 @@ export async function main(
         if (options.host)
           throw new CodexSecurityError("Use scan --host [--diff REF].");
         if (format === "md") {
-          const error = new CodexSecurityError(
-            "Markdown output is not supported for scan results.",
-          );
-          errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`);
-          exitCode = 2;
-          throw error;
+          unsupportedScanFormat();
         }
         let outcome: ScanOutcome;
         try {
@@ -6455,9 +6445,7 @@ export async function main(
             failOnSeverity: options.failOnSeverity,
           };
         } catch (error) {
-          errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`);
-          exitCode = 2;
-          throw error;
+          failCommand(error);
         }
       },
     })
@@ -6920,9 +6908,10 @@ export async function main(
             dashboard?.stop();
           } catch {}
         };
-        const onInterrupt = (): void => controller.abort("SIGINT");
-        const onTerminate = (): void => controller.abort("SIGTERM");
-        signalHandlers(dependencies, "add", onInterrupt, onTerminate);
+        const { onInterrupt, remove: removeSignalListeners } = listenForSignals(
+          dependencies,
+          (signal) => controller.abort(signal),
+        );
         try {
           const directory = dependencies.currentDirectory();
           const repository = resolveInputPath(
@@ -7078,7 +7067,7 @@ export async function main(
               dashboard?.finishComponents(result);
               stopDashboard();
               errorOutput.write(
-                `Component scans: ${result.completed} complete, ${result.failed} failed.\n${result.sourceFindingCount} findings → ${result.findingCount} groups${result.deduplication?.status === "failed" ? " (matching failed)" : result.deduplication?.status === "skipped" ? " (matching skipped under total cost limit)" : ""}.\nReport: ${errorMessage(result.reportPath)}\n`,
+                `Component scans: ${result.completed} complete, ${result.failed} failed.\n${formatComponentSummary(result)}.\nReport: ${errorMessage(result.reportPath)}\n`,
               );
               if (result.retryPlanPath !== undefined)
                 errorOutput.write(
@@ -7143,12 +7132,10 @@ export async function main(
           return { ...result };
         } catch (error) {
           stopDashboard();
-          exitCode = interruptedExitCode(controller.signal) ?? 2;
-          errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`);
-          throw error;
+          failCommand(error, interruptedExitCode(controller.signal));
         } finally {
           stopDashboard();
-          signalHandlers(dependencies, "remove", onInterrupt, onTerminate);
+          removeSignalListeners();
         }
       },
     })
@@ -7612,11 +7599,8 @@ export async function main(
           }
           exitCode = 0;
         } catch (error) {
-          if (exitCode !== 2) {
-            errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`);
-          }
-          exitCode = 2;
-          throw error;
+          if (exitCode === 2) throw error;
+          failCommand(error);
         }
       },
     })
@@ -7772,7 +7756,7 @@ export async function main(
               await writeCliOutput(
                 output,
                 [
-                  `Supplemental validation ${status} (${items.length} findings).`,
+                  `Supplemental validation ${status} (${formatItemCount(items.length, "finding")}).`,
                   ...(results.length > 1 ? [validationSummary(results)] : []),
                   ...results.map(
                     (result, index) =>
@@ -7824,9 +7808,7 @@ export async function main(
             },
           );
         } catch (error) {
-          exitCode = 2;
-          errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`);
-          throw error;
+          failCommand(error);
         } finally {
           await knowledgeBase?.cleanup();
         }
@@ -8241,7 +8223,7 @@ export async function main(
             if (exitCode !== 0 || files.length === 0) {
               throw new PatchCommandError(
                 exitCode === 0 ? "NO_PATCH_APPLIED" : "PATCH_FAILED",
-                `Patch did not complete successfully; ${files.length} files changed. Review the patch results before retrying.`,
+                `Patch did not complete successfully; ${formatItemCount(files.length, "file")} changed. Review the patch results before retrying.`,
               );
             }
             errorOutput.write(
@@ -8605,9 +8587,8 @@ export async function main(
         let preview: string | undefined;
         try {
           const directory = dependencies.currentDirectory();
-          const path = resolveCliPath(
-            directory,
-            args.file ?? "codex-security.yaml",
+          const path = await resolveConfigParent(
+            resolveInputPath(args.file ?? "codex-security.yaml", directory),
           );
           preview = `${PREVIEW_LABEL}: ${projectPreviewCommand(directory, path)}`;
           await writeFile(path, projectConfigStarter(path, directory), {
@@ -9492,10 +9473,7 @@ export async function main(
           () => {},
         );
       } else {
-        writeOptionalVerificationDiagnostic(
-          errorOutput,
-          deferredVerificationDiagnostic,
-        );
+        writeOptionalDiagnostic(errorOutput, deferredVerificationDiagnostic);
       }
       writeUpdateNotice();
     }
@@ -12643,17 +12621,19 @@ async function chooseInteractiveAuthentication(
   dependencies: CliDependencies,
 ): Promise<ScanAuthMode | undefined> {
   const { auth, config, signal } = options;
+  if (errorOutput.isTTY !== true) return auth;
+  const { modelProvider, commandAuth, providerEnvKey } =
+    scanProviderAuth(config);
   if (
-    errorOutput.isTTY !== true ||
-    hasCommandAuth(config) ||
-    scanProviderEnvKey(config) !== undefined ||
+    commandAuth ||
+    providerEnvKey !== undefined ||
     (auth !== undefined && auth !== "auto")
   )
     return auth;
   const authentication = scanAuthentication(
     dependencies.environment,
     auth,
-    scanModelProvider(config),
+    modelProvider,
   );
   if (authentication.method !== "api_key") return auth;
   const prompt =
@@ -12780,7 +12760,7 @@ async function executeScan(
       progress?.stopTimer();
     } catch {}
   };
-  const signalListener = (signal: SignalName) => () => {
+  const handleSignal = (signal: SignalName, remove: () => void) => {
     if (requestedSignal !== null) {
       // Launchers and terminals can deliver the same initial signal twice.
       // A later repeated signal intentionally restores the conventional escape hatch.
@@ -12799,7 +12779,7 @@ async function executeScan(
           // Terminal restoration is best-effort; the escape signal must still win.
         }
       }
-      removeSignalListeners();
+      remove();
       dependencies.forceExit(signal);
       return;
     }
@@ -12807,19 +12787,15 @@ async function executeScan(
     firstSignalAt = dependencies.now();
     preparationAbortController.abort(signal);
   };
-  const onInterrupt = signalListener("SIGINT");
-  const onTerminate = signalListener("SIGTERM");
-  const removeSignalListeners = (): void => {
-    signalHandlers(dependencies, "remove", onInterrupt, onTerminate);
-  };
-  signalHandlers(dependencies, "add", onInterrupt, onTerminate);
+  const { onInterrupt, remove: removeSignalListeners } = listenForSignals(
+    dependencies,
+    handleSignal,
+  );
 
   let security: ReturnType<CliDependencies["createSecurity"]> | null = null;
   let result: ScanResult | null = null;
   let preflight: ScanPreflight | null = null;
-  let effectiveModel = DEFAULT_SCAN_MODEL_CONFIGURATION.model;
-  let effectiveReasoningEffort =
-    DEFAULT_SCAN_MODEL_CONFIGURATION.reasoningEffort;
+  let effectiveModel = DEFAULT_SCAN_MODEL_CONFIGURATION;
   let providerOptions: SkillRunOptions = { provider: "openai" };
   let patchOtel: JsonObject | undefined;
   let auth: ScanAuthMode | undefined = arguments_.auth;
@@ -12869,10 +12845,13 @@ async function executeScan(
             scanCodexHome(dependencies.environment),
           )
         : { ...DEFAULT_CODEX_CONFIG, ...config.codexOverrides };
-    ({ model: effectiveModel, reasoningEffort: effectiveReasoningEffort } =
-      scanModelConfiguration(effectiveConfiguration));
+    effectiveModel = scanModelConfiguration(effectiveConfiguration);
     resolvedConfiguration = resolveCodexProfile(effectiveConfiguration);
-    const provider = scanModelProvider(effectiveConfiguration);
+    const {
+      modelProvider: provider,
+      commandAuth,
+      providerEnvKey,
+    } = scanProviderAuth(effectiveConfiguration, resolvedConfiguration);
     const otel = resolvedConfiguration["otel"];
     if (isJsonObject(otel)) patchOtel = otel;
     auth =
@@ -12909,9 +12888,9 @@ async function executeScan(
           dependencies.environment,
           auth,
           provider,
-          hasCommandAuth(effectiveConfiguration),
+          commandAuth,
           arguments_.dryRun,
-          scanProviderEnvKey(effectiveConfiguration),
+          providerEnvKey,
         );
     diagnostic("scan.configuration", {
       cli_version: VERSION,
@@ -12935,8 +12914,8 @@ async function executeScan(
         typeof selectedProfileName === "string"
           ? selectedProfileName
           : undefined,
-      model: effectiveModel,
-      reasoning_effort: effectiveReasoningEffort,
+      model: effectiveModel.model,
+      reasoning_effort: effectiveModel.reasoningEffort,
     });
     progress = new Progress(
       errorOutput,
@@ -12951,7 +12930,7 @@ async function executeScan(
         repository: resolveCliPath(directory, repository),
         mode: arguments_.mode,
         showCost,
-        model: scanModelConfiguration(effectiveConfiguration),
+        model: effectiveModel,
         pricingContext: scanPricingContext(
           effectiveConfiguration,
           dependencies.environment,
@@ -13476,7 +13455,7 @@ async function executeScan(
           stopPresentation();
           try {
             progress?.stage(
-              `Validating ${validationInputs.length} scan findings`,
+              `Validating ${formatItemCount(validationInputs.length, "scan finding")}`,
             );
           } catch {}
           try {
@@ -13736,10 +13715,14 @@ async function executeScan(
   if (preflight !== null) {
     const effectivePreflight: ScanPreflight = {
       ...preflight,
-      model: effectiveModel,
-      reasoningEffort: effectiveReasoningEffort,
+      model: effectiveModel.model,
+      reasoningEffort: effectiveModel.reasoningEffort,
     };
-    progress?.stage("Preflight complete");
+    progress?.stage(
+      effectivePreflight.mode === "deep"
+        ? "Preflight complete. Dry runs do not test the Deep Scan worker sandbox."
+        : "Preflight complete",
+    );
     diagnostic("scan.preflight.completed", {
       model: effectivePreflight.model,
       reasoning_effort: effectivePreflight.reasoningEffort,
@@ -13935,8 +13918,8 @@ async function executeScan(
         selected,
         {
           codex: [
-            `model=${quoteTomlString(effectiveModel)}`,
-            `model_reasoning_effort=${quoteTomlString(effectiveReasoningEffort)}`,
+            `model=${quoteTomlString(effectiveModel.model)}`,
+            `model_reasoning_effort=${quoteTomlString(effectiveModel.reasoningEffort)}`,
             `daybreak=${inlineToml(resolvedConfiguration["daybreak"] ?? false)}`,
             ...(isJsonObject(analytics) && analytics["enabled"] !== undefined
               ? [`analytics.enabled=${JSON.stringify(analytics["enabled"])}`]
@@ -14310,11 +14293,9 @@ function printScanReference(
     ...(typeof progress?.["phase"] === "string"
       ? [diagnosticValue(progress["phase"])]
       : []),
-    ...(typeof scan["startedAt"] === "string"
-      ? [`started ${diagnosticValue(scan["startedAt"])}`]
-      : typeof scan["updatedAt"] === "string"
-        ? [`updated ${diagnosticValue(scan["updatedAt"])}`]
-        : []),
+    ...savedScanTimestamps(scan).map(
+      ([label, time]) => `${label} ${diagnosticValue(time)}`,
+    ),
   ];
   const argument = quoteCliPath(diagnosticValue(scanId));
   output.write(
@@ -14616,7 +14597,7 @@ function announceContinuum(
     ? " New submissions include the full local validation method and summary, including any secrets."
     : "";
   stderr.write(
-    `Continuum environment ${diagnosticValue(settings.environment_id)}. Submitting or polling ${count} selected findings.${detail}\n`,
+    `Continuum environment ${diagnosticValue(settings.environment_id)}. Submitting or polling ${formatItemCount(count, "selected finding")}.${detail}\n`,
   );
 }
 
