@@ -168,16 +168,19 @@ test.each([undefined, "settings/starter.json", "link/../starter.json"])(
 );
 
 test.each(["sync", "async"] as const)(
-  "init creates once and refuses to overwrite when stderr fails (%s)",
+  "init preserves the created path and overwrite error when stderr fails (%s)",
   async (kind) => {
-    const deps = (await fixture({})).dependencies();
-    for (const status of [0, 2]) {
+    const deps = dependencies({ currentDirectory: await temporaryDirectory() });
+    for (const [args, status, expected] of [
+      [["init"], 0, "codex-security.yaml"],
+      [["init", "--json", "--full-output"], 2, "EEXIST"],
+    ] as const) {
       const { stdout } = createCliTest(main);
       const stderr = failingOutput(kind);
-      const code = await main(["init"], stdout.stream, stderr.stream, deps);
+      const code = await main(args, stdout.stream, stderr.stream, deps);
       await stderr.check();
       expect(code).toBe(status);
-      if (code === 0) expect(stdout.text()).toContain("codex-security.yaml");
+      expect(stdout.text()).toContain(expected);
     }
   },
 );
