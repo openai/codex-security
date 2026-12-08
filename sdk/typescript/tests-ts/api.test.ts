@@ -437,6 +437,7 @@ describe("CodexSecurity orchestration", () => {
     ["never", "on-request", "on-request"],
     ["nevre", undefined, "on-request"],
     ["nevre", "never", "never"],
+    [Infinity, undefined, "on-request"],
   ] as const)(
     "preserves approvals from root %s and profile %s in the thread and recipe",
     async (root, selected, expected) => {
@@ -458,6 +459,8 @@ describe("CodexSecurity orchestration", () => {
       expect(codex.config?.["approval_policy"]).toBe(expected);
       expect(recipe?.["config"]).toMatchObject({ approval_policy: expected });
       expect(warnings).toHaveLength((selected ?? root) === expected ? 0 : 1);
+      if (warnings.length)
+        expect(warnings[0]).toContain(String(selected ?? root));
       expect(preview).toEqual(warnings);
     },
   );

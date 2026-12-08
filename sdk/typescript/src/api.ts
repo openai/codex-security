@@ -1773,6 +1773,11 @@ export class CodexSecurity {
     return await this.#preflightInputs(inputs, options, "scan");
   }
 
+  #scanApprovalPolicy(config: JsonObject, options: ScanOptions) {
+    if (this.#dependencies.hostedScan !== undefined) return "never";
+    return scanApprovalPolicy(config, notifyObserver(options, "onWarning"));
+  }
+
   async #preflightInputs(
     inputs: LocalScanInputs,
     options: ScanOptions,
@@ -1808,9 +1813,7 @@ export class CodexSecurity {
       this.config,
       scanCodexHome(this.#dependencies.environment),
     );
-    if (command === "scan" && this.#dependencies.hostedScan === undefined) {
-      scanApprovalPolicy(configuration, notifyObserver(options, "onWarning"));
-    }
+    if (command === "scan") this.#scanApprovalPolicy(configuration, options);
     const model = scanModelConfiguration(configuration);
     validateScanCostLimit(
       options.maxCostUsd,
@@ -2434,6 +2437,7 @@ export class CodexSecurity {
         authentication,
         python,
       } = session;
+      const approvalPolicy = this.#scanApprovalPolicy(effectiveConfig, options);
       let git: InspectedExecutable = {
         executable: null,
         environment: withoutProviderKey(
@@ -2447,12 +2451,6 @@ export class CodexSecurity {
         ),
       };
       const hosted = this.#dependencies.hostedScan !== undefined;
-      const approvalPolicy = hosted
-        ? "never"
-        : scanApprovalPolicy(
-            effectiveConfig,
-            notifyObserver(options, "onWarning"),
-          );
       session.toolRoots = [
         (await gitMarkerRoot(repo, signal, "outermost")) ?? repo,
         ...(knowledgeBase?.protectedRoots ?? []),
