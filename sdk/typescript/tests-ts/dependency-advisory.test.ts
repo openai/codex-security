@@ -96,9 +96,13 @@ test("blocked OSV falls back to published GitHub records for this CVE and keeps 
     vulnerabilities: [
       {
         package: { ecosystem: "pip", name: "Sample_Codec" },
-        vulnerable_version_range: "< 1.3.0",
+        vulnerable_version_range: "= 1.2.0",
         first_patched_version: "1.3.0",
         vulnerable_functions: [],
+      },
+      {
+        package: { ecosystem: "pip", name: "build" },
+        vulnerable_version_range: ">= 1.0, = 1.2.0+cpu",
       },
       {
         package: { ecosystem: "pip", name: "other" },
@@ -138,10 +142,15 @@ test("blocked OSV falls back to published GitHub records for this CVE and keeps 
     tool.run({ package: pkg, version }, [frozen]);
   expect(check("1.2.0")).toMatchObject({
     affected: true,
-    advisories: [{ id: ghsa, vulnerableVersionRange: "< 1.3.0" }],
+    advisories: [{ id: ghsa, vulnerableVersionRange: "= 1.2.0" }],
   });
   expect(check("1.3.0")).toMatchObject({ affected: false });
   expect(check("1.2.0", "PyPI:other")).toMatchObject({ affected: null });
+  expect(check("1.2")).toMatchObject({ affected: true });
+  expect(check("1.2+local")).toMatchObject({ affected: true });
+  expect(check("1.2.1")).toMatchObject({ affected: false });
+  expect(check("1.2+CPU", "PyPI:build")).toMatchObject({ affected: true });
+  expect(check("1.2", "PyPI:build")).toMatchObject({ affected: false });
 });
 
 test.each(["not found", "unreachable"])(
@@ -328,8 +337,14 @@ test("a frozen PyPI version list only excludes releases it can compare", () => {
   expect(affected("1.0.0", ["1.0"])).toBe(true);
   expect(affected("1.0.1", ["1.0"])).toBe(false);
   expect(affected("1.0a1", ["1.0-alpha1"])).toBe(true);
-  expect(affected("2.1.0+cpu", ["2.1.0"])).toBe(true);
-  expect(affected("2.1.0+cpu", ["2.1.0+cu121"])).toBe(false);
+  const builds = ["2.1.0+cpu", "2.1.0+cu121"];
+  expect(affected("2.1.0+other", builds)).toBe(false);
+  expect(affected("2.1.0+other", [...builds, "2.1.0"])).toBe(true);
+  expect(affected("2.1.0", builds)).toBe(false);
+  expect(affected("2.1+cu121", builds)).toBe(true);
+  const partiallyComparable = ["2.1.0+", ...builds];
+  expect(affected("2.1.0", partiallyComparable)).toBeUndefined();
+  expect(affected("2.1+cu121", partiallyComparable)).toBe(true);
   expect(affected("2.1.0+CUDA_012", ["2.1.0+cuda.12"])).toBe(true);
   expect(affected("1.0+", ["1.0"])).toBeUndefined();
   expect(affected("1.0+k", ["1.0+K"])).toBeUndefined();

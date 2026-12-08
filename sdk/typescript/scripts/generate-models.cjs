@@ -93,6 +93,7 @@ generate().then((models) => {
     "executable-path",
     "contract-values",
     "native-policy-refusals",
+    "token-usage",
     "windows-path",
   ].map((name) => [
     `src/${name}.ts`,
