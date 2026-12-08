@@ -73,7 +73,7 @@ function classify(
     locations?.some((location) => matchesLocation(location, expected)),
   );
   const matchesByCwe = (finding.taxonomy?.cwe ?? []).map((value) => {
-    const cwe = value.trim().replace(/^cwe-0*(\d+)$/i, "CWE-$1");
+    const cwe = value.trim().replace(/^cwe-0*([1-9]\d*|0)$/i, "CWE-$1");
     if (
       ["CWE-200", "CWE-540"].includes(cwe) &&
       explicitSecretCategory.test(category)

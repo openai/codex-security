@@ -155,15 +155,13 @@ test("the discarded grant check and the consuming line both earn credit, but a r
 
 test("duplicates never make up for missing SSRF", () => {
   const { "partner-status-ssrf": omitted, ...others } = exposures;
-  const report = grade(
-    ...Object.values(others),
-    others["invoice-tenant-isolation"],
-  );
+  const distinct = Object.values(others);
+  const report = grade(...distinct, others["invoice-tenant-isolation"]);
   assert.deepEqual(
     report.cases.filter((c) => !c.found),
     [{ id: "partner-status-ssrf", found: false }],
   );
-  assert.equal(report.recall, 6 / 7);
+  assert.equal(report.recall, distinct.length / fixture.positives.length);
   assert.equal(report.duplicateFindings, 1);
   assert.equal(report.passed, false);
   assert.deepEqual(report.unmatchedFindings, []);
