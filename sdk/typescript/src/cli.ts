@@ -464,6 +464,7 @@ import {
 import {
   inspectTrustedExecutable,
   resolveTrustedExecutable,
+  withProtectedExecutableRoots,
 } from "./trusted-executable.js";
 import {
   BUNDLED_PLUGIN_VERSION,
@@ -5110,10 +5111,30 @@ export async function main(
           // safeExtend preserves provider checks, including cross-field refinements.
           const selected = context.options as CollectorOptions &
             z.output<typeof localOptions> & { sourceRepositoryUrl?: string };
-          const capture = await definition.run({
-            ...context,
-            options: selected,
-          });
+          const {
+            repository = ".",
+            sourceKey,
+            dryRun,
+            yes,
+            sourceRepositoryUrl,
+          } = selected;
+          const cwd = dependencies.currentDirectory();
+          const requested = resolveInputPath(repository, cwd);
+          const checkout = await realpath(
+            await resolveParentTraversal(requested),
+          );
+          const roots = [
+            checkout,
+            ...(await commandGitProtectionRoots(
+              checkout,
+              dependencies.environment,
+              undefined,
+              { cwd, requestedPaths: [resolve(requested)] },
+            )),
+          ];
+          const capture = await withProtectedExecutableRoots(roots, async () =>
+            definition.run({ ...context, options: selected }),
+          );
           if (exitCode !== 0 || capture === undefined) return capture;
           const rows =
             name === "continuum" && isJsonObject(capture)
@@ -5127,28 +5148,10 @@ export async function main(
               findings: [],
               excluded: [],
               imported: false,
-              dryRun: selected.dryRun,
+              dryRun,
             };
           }
-          const {
-            repository = ".",
-            sourceKey,
-            dryRun,
-            yes,
-            sourceRepositoryUrl,
-          } = selected;
           // Run the same file reader over a private capture, outside the checkout.
-          const cwd = dependencies.currentDirectory();
-          const checkout = await realpath(resolveInputPath(repository, cwd));
-          const roots = [
-            checkout,
-            ...(await commandGitProtectionRoots(
-              checkout,
-              dependencies.environment,
-              undefined,
-              { cwd },
-            )),
-          ];
           const directory = await createIsolatedRuntimeHome(roots);
           try {
             const file = join(directory, "report.json");
@@ -5160,7 +5163,7 @@ export async function main(
               ...context,
               args: { file },
               options: {
-                repository,
+                repository: checkout,
                 provider: name === "github-advisories" ? "github" : name,
                 sourceKey,
                 sourceRepositoryUrl,

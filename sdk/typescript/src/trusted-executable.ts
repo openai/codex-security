@@ -68,6 +68,10 @@ async function campaignPathHelper() {
   return project;
 }
 
+export function protectedExecutableRoots(): readonly string[] {
+  return campaignScope.getStore()?.roots ?? [];
+}
+
 /** Include every selected source when a campaign launches tools from a new checkout. */
 export async function withProtectedExecutableRoots<T>(
   roots: readonly string[],
@@ -75,9 +79,7 @@ export async function withProtectedExecutableRoots<T>(
 ): Promise<T> {
   const canonical = await Promise.all(roots.map(canonicalRoot));
   const scope = {
-    roots: [
-      ...new Set([...(campaignScope.getStore()?.roots ?? []), ...canonical]),
-    ],
+    roots: [...new Set([...protectedExecutableRoots(), ...canonical])],
     views: new Map<string, ToolPathView>(),
     project: await campaignPathHelper(),
   };
