@@ -70,34 +70,35 @@ export function declaredScannerRepositoryUrl(
   return source;
 }
 
-export function requireMatchingLocalRepository(
-  claim: unknown,
-  expected: string,
-  scanner: string,
-) {
-  const url = declaredScannerRepositoryUrl(claim, scanner, "local");
-  if (repositoryUrlKey(url) !== repositoryUrlKey(expected))
-    throw new CodexSecurityError(
-      `${scanner} repository URL does not match --source-repository-url.`,
-    );
-  return url;
-}
-
-export function validateLocalReportRepository(
-  input: ExternalFindings,
-  references: readonly ExternalSourceRepository[],
-  url: string,
-  scanner: string,
-) {
-  const check = (claim: unknown) =>
-    requireMatchingLocalRepository(claim, url, scanner);
-  check(input.report?.["repositoryUrl"]);
-  for (const ref of references) check(ref.url);
-  for (const { evidence } of input.findings) {
-    validateExternalEvidence(evidence, "local");
-    const claim = evidence.details?.repository?.url;
-    if (claim !== undefined) check(claim);
+export function localRepositoryBinding(declared: unknown, scanner: string) {
+  const url = declaredScannerRepositoryUrl(declared, scanner, "local");
+  const expected = repositoryUrlKey(url);
+  function check(claim: unknown) {
+    if (claim === url) return url;
+    const actual = declaredScannerRepositoryUrl(claim, scanner, "local");
+    if (repositoryUrlKey(actual) !== expected)
+      throw new CodexSecurityError(
+        `${scanner} repository URL does not match --source-repository-url.`,
+      );
+    return actual;
   }
+
+  return {
+    url,
+    check,
+    validateReport(
+      input: ExternalFindings,
+      references: readonly ExternalSourceRepository[],
+    ) {
+      check(input.report?.["repositoryUrl"]);
+      for (const ref of references) check(ref.url);
+      for (const { evidence } of input.findings) {
+        validateExternalEvidence(evidence, "local");
+        const claim = evidence.details?.repository?.url;
+        if (claim !== undefined) check(claim);
+      }
+    },
+  };
 }
 
 export function hostedSourceRepository(url: string): ExternalSourceRepository {

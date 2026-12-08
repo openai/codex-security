@@ -16,7 +16,7 @@ import {
 } from "./scanner-import.js";
 import {
   declaredScannerRepositoryUrl,
-  validateLocalReportRepository,
+  localRepositoryBinding,
 } from "./scanner-repository-url.js";
 
 export const tenzaiReportFormat = "tenzai-test-findings/v1";
@@ -125,12 +125,12 @@ export function tenzaiSourceRepository(
   declared: string | undefined,
   references: readonly ExternalSourceRepository[],
 ): ExternalSourceRepository {
-  const url = declaredScannerRepositoryUrl(declared, "Tenzai", "local");
+  const binding = localRepositoryBinding(declared, "Tenzai");
   if (input.report?.["format"] !== tenzaiReportFormat)
     throw new CodexSecurityError(
       "Tenzai imports require a report from the tenzai reader.",
     );
-  validateLocalReportRepository(input, references, url, "Tenzai");
+  binding.validateReport(input, references);
   for (const { source_finding_id, evidence } of input.findings) {
     const data = evidence.source_data;
     const finding = record(data?.["finding"], "Tenzai retained finding");
@@ -149,5 +149,5 @@ export function tenzaiSourceRepository(
         "Tenzai findings must retain their native identity, Test and application.",
       );
   }
-  return { url };
+  return { url: binding.url };
 }
