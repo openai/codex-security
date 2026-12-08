@@ -35,7 +35,6 @@ export type EmbeddingUsageObserver = (
 interface Chunk {
   findingIndex: number;
   input: number[] | string;
-  weight: number;
 }
 
 export class OpenAiFindingEmbedder implements FindingEmbedder {
@@ -86,17 +85,19 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
     let requestTokens = 0;
     for (const [findingIndex, finding] of findings.entries()) {
       for (const input of this.inputs(finding)) {
-        const weight = typeof input === "string" ? 1 : input.length;
+        // UTF-8 bytes bound the token count for byte-level tokenizers.
+        const size =
+          typeof input === "string" ? Buffer.byteLength(input) : input.length;
         if (
           chunks.length === MAX_REQUEST_INPUTS ||
-          requestTokens + weight > MAX_REQUEST_TOKENS
+          (chunks.length > 0 && requestTokens + size > MAX_REQUEST_TOKENS)
         ) {
           await this.embedChunks(chunks, vectors);
           chunks = [];
           requestTokens = 0;
         }
-        chunks.push({ findingIndex, input, weight });
-        requestTokens += weight;
+        chunks.push({ findingIndex, input });
+        requestTokens += size;
       }
     }
     if (chunks.length > 0) await this.embedChunks(chunks, vectors);
@@ -228,9 +229,10 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
       seen.add(index);
       const chunk = chunks[index]!;
       const vector = vectors[chunk.findingIndex]!;
+      const weight = typeof chunk.input === "string" ? 1 : chunk.input.length;
       for (let dimension = 0; dimension < embedding.length; dimension++) {
         vector[dimension] =
-          (vector[dimension] ?? 0) + embedding[dimension]! * chunk.weight;
+          (vector[dimension] ?? 0) + embedding[dimension]! * weight;
       }
     }
   }

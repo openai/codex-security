@@ -36,6 +36,7 @@ function provider(options: {
   request?: Args[1];
   signal?: Args[3];
   observer?: Args[4];
+  custom?: Args[5];
 }) {
   const observations: EmbeddingUsageObservation[] = [];
   const embedder = new OpenAiFindingEmbedder(
@@ -44,6 +45,7 @@ function provider(options: {
     undefined,
     options.signal,
     options.observer ?? ((usage) => observations.push(usage)),
+    options.custom,
   );
   return {
     observations,
@@ -210,6 +212,24 @@ test("a long finding crossing the request budget keeps its bytes and pools vecto
     expect(pair.map((chunk) => chunk.length)).toEqual([8192, 6144]);
     expect(encoding.decode(pair.flat())).toBe(JSON.stringify(longFinding));
   }
+});
+
+test("custom text batches stay within the provider token budget", async () => {
+  const finding = { ...example, title: "🦋a".repeat(1130) };
+  const tokens = encoding.encode(JSON.stringify(finding)).length;
+  const { embed } = provider({
+    custom: { model: "local", dimensions: 1 },
+    request: async (_, init) => {
+      const input: string[] = JSON.parse(String(init.body)).input;
+      if (input.length * tokens > 300_000)
+        return new Response(null, { status: 400 });
+      return Response.json({
+        model: "local",
+        data: input.map((_, index) => ({ index, embedding: [1] })),
+      });
+    },
+  });
+  expect(await embed(Array(64).fill(finding))).toHaveLength(64);
 });
 
 test("splits bulk requests at the provider input count limit", async () => {
