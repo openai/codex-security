@@ -62,7 +62,7 @@ async function contractHelper() {
   ).default;
 }
 
-async function withContractHelper<T>(
+async function translateContractError<T>(
   signal: AbortSignal | undefined,
   operation: (helper: Awaited<ReturnType<typeof contractHelper>>) => Promise<T>,
 ): Promise<T> {
@@ -88,7 +88,7 @@ export async function digestScanFiles(
   paths: readonly string[],
   expected: ReadonlyMap<string, string>,
 ): Promise<{ path: string; sha256: string; bytes: number }[]> {
-  return withContractHelper(undefined, (helper) =>
+  return translateContractError(undefined, (helper) =>
     helper.digestSealedScanFiles(scanDirectory, paths, expected),
   );
 }
@@ -104,7 +104,7 @@ export async function loadContractWithScanDirectory(
   scanDirectory: string,
   options: LoadContractOptions,
 ): Promise<{ contract: LoadedContract; scanDirectory: string }> {
-  return withContractHelper(options.signal, async (helper) => {
+  return translateContractError(options.signal, async (helper) => {
     const result = (await helper.loadSealedContract(scanDirectory, {
       pluginRoot: options.pluginRoot,
       expectedScanId: options.expectedScanId,
@@ -136,7 +136,7 @@ export async function requireScanFile(
   context: string,
   signal?: AbortSignal,
 ): Promise<string> {
-  return withContractHelper(signal, (helper) =>
+  return translateContractError(signal, (helper) =>
     helper.requireSealedScanFile(scanDirectory, relativePath, context, signal),
   );
 }
@@ -147,7 +147,7 @@ export async function readScanFile(
   context: string,
   signal?: AbortSignal,
 ): Promise<Buffer> {
-  return withContractHelper(signal, (helper) =>
+  return translateContractError(signal, (helper) =>
     helper.readSealedScanFile(scanDirectory, relativePath, context, signal),
   );
 }
