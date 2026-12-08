@@ -126,41 +126,27 @@ The original npm lock is retained, including optional packages for other
 platforms; the inventory lists only packages installed in the image.
 Components keep their upstream licenses.
 
-If the public Wolfi index moves past a pinned version, refresh the affected
-package pins and review the resulting apko locks and component inventory before
-updating the lock digests. Review native source and notice pins when scanner
-dependencies change. Coordinated builds take the scanner version, source commit,
-and integrity from the verified release. Run the native smoke test after
-changing either the scanner payload or OS packages.
-
 ### Automated updates
 
-[Update Wolfi dependencies](../../.github/workflows/wolfi-update.yml) checks
-protected `main` daily and on manual dispatch. It maintains two independent
-pull requests when updates are available.
+[Update Wolfi dependencies](../../.github/workflows/wolfi-update.yml) runs daily
+or on demand on protected `main`. It keeps two separate PRs up to date.
 
-- **OS packages.** The updater checks the existing hashes, reads the signed
-  x86_64 index from apko's cache and selects higher `-rN` revisions of the
-  pinned upstream versions. Both the indexed build time and the APK's HTTP
-  `Last-Modified` time must be at least seven days old. It resolves the
-  proposed builder and runtime pins, updates their hashes and increments
-  `image_revision` once. The run summary lists other upstream versions and
-  revisions skipped because they introduce a new dependency.
-  Missing pins, changed package identities and new transitive dependencies
-  require manual review. Signing keys and the scanner fixture stay fixed.
-- **Build tools.** The updater checks recent immutable apko and melange
-  releases within the pinned major versions. The release and its assets must
-  be at least seven days old. It compares the Linux amd64 archive checksum
-  with GitHub's asset digest and updates [tools.json](tools.json).
+- **OS packages.** Verify both lock hashes against the signed x86_64 index.
+  Select higher `-rN` revisions built and uploaded at least seven days ago.
+  Resolve the changed recipes, refresh their hashes and increment `image_revision`.
+  Review other upstream versions and new dependencies in the run summary.
+  Missing pins or changed package identities require manual review.
+- **Build tools.** Update [tools.json](tools.json) from immutable, same-major
+  apko and melange releases. The release and assets must be seven days old.
+  Archive checksums must match GitHub's asset digests.
 
-The writer uses the [release PR credentials](../../RELEASING.md#rolling-release-prs).
-With the default GitHub token, allow Actions to create PRs and approve CI when
-prompted. Review the changes and complete the disclosure checklist. The
-required `ci` check includes the [Wolfi build and smoke tests](../../.github/workflows/wolfi-build.yml)
-on these PRs. Merging does not publish an image.
+The [release PR token settings](../../RELEASING.md#rolling-release-prs) apply.
+Approve CI if prompted and complete the disclosure review. The required `ci`
+check runs the [image smoke tests](../../.github/workflows/wolfi-build.yml).
+[Publication](#wolfi-only-os-updates) needs separate approval. Review scanner
+sources, notices and signing keys independently of OS updates.
 
-To reproduce an OS proposal on Linux amd64, run the following in a clean
-checkout with Python, jq, curl and tar installed.
+To reproduce an OS proposal on Linux amd64 with Python, jq, curl and tar, run
 
 ```sh
 tools=$(mktemp -d)
@@ -169,7 +155,6 @@ APKO="$tools/apko" python3 docker/wolfi/update-packages.py
 git diff -- docker/wolfi
 ```
 
-For a confirmed security fix, pass `--security-fix NAME=VERSION` to the
-package updater once per affected APK. Only those exact revisions are proposed
-and the cooldown is waived. Cite the public advisory in a separate PR.
-The scheduled workflow never uses this exception.
+For a confirmed security fix, pass `--security-fix NAME=VERSION` once per APK.
+This local exception selects only those revisions and waives the cooldown.
+Cite the public advisory in a separate PR.

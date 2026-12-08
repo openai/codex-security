@@ -39,23 +39,11 @@ def resolve(work, inputs, pins):
             "keyring": ["./" + KEY],
             "packages": [f"{name}={version}" for name, version in pins.items()],
         },
-        "archs": ["x86_64"],
     }
     (work / "public.yaml").write_text(json.dumps(config))
+    command = [os.environ.get("APKO", "apko"), "lock", "public.yaml", "--arch", "x86_64"]
     subprocess.run(
-        [
-            os.environ.get("APKO", "apko"),
-            "lock",
-            "public.yaml",
-            "--arch",
-            "x86_64",
-            "--output",
-            "lock.json",
-            "--cache-dir",
-            "cache",
-        ],
-        cwd=work,
-        check=True,
+        command + ["--output", "lock.json", "--cache-dir", "cache"], cwd=work, check=True
     )
     lock = json.loads((work / "lock.json").read_text())
     packages = public_packages(lock, inputs, work)
@@ -90,39 +78,40 @@ def dependencies(record):
     return {dep.split("=", 1)[0] for dep in record.get("D", "").split()}
 
 
+def revisions(name, current, versions):
+    if current not in versions:
+        raise ValueError(f"{name}={current} missing from the index. Review manually.")
+    base, revision = current.rsplit("-r", 1)
+    newer = []
+    other = set()
+    for version, record in versions.items():
+        upstream, rev = version.rsplit("-r", 1)
+        if upstream == base and int(rev) > int(revision):
+            newer.append((int(rev), version))
+        elif upstream != base and int(record["t"]) > int(versions[current]["t"]):
+            other.add(upstream)
+    if other:
+        print(f"Review upstream versions built since {name}={current}: {', '.join(sorted(other))}")
+    return [version for _, version in sorted(newer, reverse=True)]
+
+
 def choose(pins, records, repository, cutoff, security):
     changes = {}
     for name, current in pins.items():
         versions = records[name]
-        if current not in versions:
-            raise ValueError(f"{name}={current} missing from the index. Review manually.")
-        base, revision = current.rsplit("-r", 1)
-        candidates = []
-        other = set()
-        for version, fields in versions.items():
-            upstream, rev = version.rsplit("-r", 1)
-            if upstream != base:
-                if int(fields["t"]) > int(versions[current]["t"]):
-                    other.add(upstream)
-            elif re.fullmatch("[0-9]+", rev) and int(rev) > int(revision):
-                candidates.append((int(rev), version))
-        if other:
-            print(
-                f"Review other upstream versions built since {name}={current}: {', '.join(sorted(other))}"
-            )
-        for _, target in sorted(candidates, reverse=True):
-            added = dependencies(versions[target]) - dependencies(versions[current])
-            if added and not security:
-                print(f"Review {name}={target} manually. Adds {', '.join(sorted(added))}")
-                continue
+        for target in revisions(name, current, versions):
             if security:
                 if f"{name}={target}" not in security:
                     continue
-            elif not (
-                0 < int(versions[target]["t"]) <= cutoff
-                and 0 < uploaded(f"{repository}/x86_64/{name}-{target}.apk") <= cutoff
-            ):
-                continue
+            else:
+                added = dependencies(versions[target]) - dependencies(versions[current])
+                if added:
+                    print(f"Review {name}={target} manually. Adds {', '.join(sorted(added))}")
+                    continue
+                if not 0 < int(versions[target]["t"]) <= cutoff:
+                    continue
+                if not 0 < uploaded(f"{repository}/x86_64/{name}-{target}.apk") <= cutoff:
+                    continue
             changes[name] = target
             break
     if security and security != {f"{n}={v}" for n, v in changes.items()}:
@@ -137,39 +126,37 @@ def update(root, work, security):
     shutil.copy(root / KEY, work)
     files = {k: (root / path).read_text() for k, path in MANIFESTS.items()}
     pins = {k: read_pins(text) for k, text in files.items()}
-    all_pins = {**pins["builder"], **pins["runtime"]}
-    if any(all_pins[n] != v for n, v in pins["builder"].items()):
-        raise ValueError("Builder and runtime pins disagree")
+    # All builder pins are also runtime pins. Check both hashes against one
+    # signed snapshot, then resolve each changed recipe independently.
+    runtime = pins["runtime"]
+    if not pins["builder"].items() <= runtime.items():
+        raise ValueError("Expected the builder pins to be a subset of the runtime pins")
+    baseline = resolve(work, inputs, runtime)
+    for kind, current in pins.items():
+        verify({name: baseline[name] for name in current}, inputs, kind)
 
-    baseline = {}
-    for k, current in pins.items():
-        baseline[k] = resolve(work, inputs, current)
-        verify(baseline[k], inputs, k)
-        if k == "builder":
-            # Later requests may cache a newer index. Select from one snapshot.
-            records = read_index(work, all_pins)
-
-    changes = choose(all_pins, records, inputs["repository"], time.time() - 7 * 86400, security)
+    records = read_index(work, runtime)
+    changes = choose(runtime, records, inputs["repository"], time.time() - 7 * 86400, security)
     if not changes:
         print("No eligible Wolfi revision updates.")
         return
 
-    for k, text in files.items():
-        target = {n: changes.get(n, v) for n, v in pins[k].items()}
-        if target == pins[k]:
+    for kind, text in files.items():
+        proposed = PIN.sub(lambda m: f"    - {m[1]}={changes.get(m[1], m[2])}", text)
+        if proposed == text:
             continue
-        packages = resolve(work, inputs, target)
-        for n, row in packages.items():
-            if row["checksum"] != records[n][target[n]]["C"] or (
-                n not in changes and row != baseline[k][n]
+        packages = resolve(work, inputs, read_pins(proposed))
+        for name, row in packages.items():
+            if row["checksum"] != records[name][row["version"]]["C"] or (
+                name not in changes and row != baseline[name]
             ):
-                raise ValueError(f"Unexpected change to {n} during resolution")
-        files[k] = PIN.sub(lambda m: f"    - {m[1]}={changes.get(m[1], m[2])}", text)
-        inputs["snapshots"][k]["lock_identity_sha256"] = identity(packages)
+                raise ValueError(f"Unexpected change to {name} during resolution")
+        inputs["snapshots"][kind]["lock_identity_sha256"] = identity(packages)
+        files[kind] = proposed
 
     # Write only after both package sets resolve. Publication still needs approval.
     for name, version in changes.items():
-        print(f"{name}: {all_pins[name]} -> {version}")
+        print(f"{name}: {runtime[name]} -> {version}")
     for k, text in files.items():
         (root / MANIFESTS[k]).write_text(text)
     inputs["image_revision"] += 1

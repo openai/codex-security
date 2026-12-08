@@ -59,8 +59,6 @@ class UpdateTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.work = self.root / "work"
-        self.work.mkdir()
         (self.root / updater.KEY).write_bytes(b"example")
         self.inputs = {
             "repository": "https://example.org",
@@ -69,11 +67,14 @@ class UpdateTest(unittest.TestCase):
             "image_revision": 0,
             "snapshots": {},
         }
+        self.builder = self.root / "builder.yaml"
+        self.builder.write_text("contents:\n  packages:\n    - a=1-r0\n")
+        self.runtime = self.root / "apko.yaml"
+        self.runtime.write_text(
+            self.builder.read_text() + '    - b=1-r0\n    - "@LOCAL_PACKAGE@"\n'
+        )
         for group, name in updater.MANIFESTS.items():
-            text = "contents:\n  packages:\n    - a=1-r0\n"
-            if group == "runtime":
-                text += '    - b=1-r0\n    - "@LOCAL_PACKAGE@"\n'
-            (self.root / name).write_text(text)
+            text = (self.root / name).read_text()
             digest = updater.identity(packages(updater.read_pins(text)))
             self.inputs["snapshots"][group] = {"lock_identity_sha256": digest}
         self.path = self.root / "build-inputs.json"
@@ -82,11 +83,17 @@ class UpdateTest(unittest.TestCase):
 
     def run_update(self):
         with (
+            tempfile.TemporaryDirectory() as work,
             patch.object(updater, "resolve", side_effect=lambda work, inputs, pins: packages(pins)),
             patch.object(updater, "read_index", return_value=self.index),
             patch.object(updater, "uploaded", return_value=100),
         ):
-            updater.update(self.root, self.work, set())
+            updater.update(self.root, Path(work), set())
+
+    def test_shared_pins_must_agree(self):
+        self.builder.write_text(self.builder.read_text().replace("1-r0", "1-r1"))
+        with self.assertRaisesRegex(ValueError, "subset"):
+            self.run_update()
 
     def test_updates_both_hashes_once_and_preserves_scanner(self):
         self.run_update()
@@ -98,14 +105,14 @@ class UpdateTest(unittest.TestCase):
             pins = updater.read_pins((self.root / name).read_text())
             self.assertEqual(pins["a"], "1-r1")
             updater.verify(packages(pins), result, group)
-        self.assertIn('"@LOCAL_PACKAGE@"', (self.root / "apko.yaml").read_text())
+        self.assertIn('"@LOCAL_PACKAGE@"', self.runtime.read_text())
 
     def test_runtime_mismatch_does_not_write_partial_update(self):
         self.index["b"]["1-r0"]["C"] = "different"
         with self.assertRaisesRegex(ValueError, "Unexpected change to b"):
             self.run_update()
         self.assertEqual(json.loads(self.path.read_text()), self.inputs)
-        self.assertIn("a=1-r0", (self.root / "builder.yaml").read_text())
+        self.assertIn("a=1-r0", self.builder.read_text())
 
     def test_does_not_adopt_unreviewed_current_snapshot(self):
         self.inputs["snapshots"]["runtime"]["lock_identity_sha256"] = "changed"

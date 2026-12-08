@@ -14,21 +14,15 @@ const actionFiles =
 const evalFiles =
   /^evals\/(?:(?:dependency-reachability|package-application-mapping)\/.+|standard-time-budget\/(?:[^/]+\.mts|experiment\.json|README\.md)|triage-finding\/(?:package\.json|pnpm-lock\.yaml|README\.md|(?:assertions|scripts)\/[^/]+\.mts))$/;
 
-const wolfiInputs = new Set([
+const sharedImageInputs = new Set([
   "Dockerfile",
   ".dockerignore",
   "Dockerfile.dockerignore",
   ".github/workflows/container-validate.yml",
-  "docker/verify-container-sandbox.sh",
   ".github/workflows/publish-wolfi.yml",
   ".github/workflows/wolfi-build.yml",
   ".github/workflows/wolfi-update.yml",
   "LICENSE",
-  "docker/prepare-release-package.mjs",
-  "docker/entrypoint.sh",
-  "docker/git-credential.sh",
-  "docker/codex-security.apparmor",
-  "docker/codex-security-seccomp.json",
   "github-action/scripts/setup-ubuntu-sandbox.sh",
   "sdk/typescript/scripts/is-main.mjs",
   "sdk/typescript/scripts/package-provenance.mjs",
@@ -154,7 +148,9 @@ export function selectChecks(paths, options) {
         (options.baseChanged ||
           !paths.length ||
           paths.some(
-            (path) => path.startsWith("docker/wolfi/") || wolfiInputs.has(path),
+            (path) =>
+              (path.startsWith("docker/") && path !== "docker/README.md") ||
+              sharedImageInputs.has(path),
           )),
     },
     "compatibility-matrix": {

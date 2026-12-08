@@ -94,6 +94,7 @@ test("Wolfi and shared release inputs require the PR image smoke test", () => {
     "docker/wolfi/payload/package-lock.json",
     ".github/workflows/wolfi-update.yml",
     "docker/entrypoint.sh",
+    "docker/verify-container-compose.sh",
     "sdk/typescript/scripts/package-provenance.mjs",
   ]) {
     assert.deepEqual(select([path]), withWolfi, path);
