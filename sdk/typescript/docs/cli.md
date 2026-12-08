@@ -430,19 +430,15 @@ with streaming tool support.
 
 ```yaml
 config-version: 8
-server:
-  host: "127.0.0.1"
-  port: 8317
+server: { host: "127.0.0.1", port: 8317 }
 access:
   api-keys: ["<gateway-client-key>"]
 api-keys:
   openai-compatibility:
     - name: huggingface
       base-url: "https://router.huggingface.co/v1"
-      models:
-        - name: "zai-org/GLM-5.3:novita"
-      keys:
-        - api-key: "<hub-token>"
+      models: [{ name: "zai-org/GLM-5.3:novita" }]
+      keys: [{ api-key: "<hub-token>" }]
 oauth:
   auth-dir: "~/.cli-proxy-api-huggingface"
 ```
@@ -459,14 +455,14 @@ web_search = "disabled"
 [model_providers.huggingface]
 name = "Hugging Face"
 base_url = "http://127.0.0.1:8317/v1"
-env_key = "CODEX_API_KEY"
+env_key = "GATEWAY_API_KEY"
 ```
 
-Set `CODEX_API_KEY` to the gateway client key. Run
-`codex-security scan . --codex 'profile="huggingface"' --dry-run --json`.
-A missing profile can select the defaults. Confirm `modelProvider` is
-`huggingface` before removing `--dry-run`. For the SDK, use
-`new CodexSecurity({ codexOverrides: { profile: "huggingface" } })`.
+Export the gateway client key as `GATEWAY_API_KEY` and run
+`codex-security scan . --codex 'profile="huggingface"' --auth api-key --dry-run --json`.
+A missing profile can select the defaults. Check that `modelProvider` is
+`huggingface` before removing `--dry-run`. In the SDK, set
+`codexOverrides: { profile: "huggingface" }`.
 
 Standard scans completed against a synthetic upstream. Hosted inference and
 Deep Scan through the gateway remain unverified.
