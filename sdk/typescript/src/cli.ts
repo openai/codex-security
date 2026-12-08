@@ -537,6 +537,8 @@ const MATCHING_OPTIONS = modelOptions(
 ).extend({
   force: optInFlag("Recompute saved finding matches."),
 });
+const SAVED_SCAN_SELECTION_HINT =
+  "Pass the same scan ID to show and logs to inspect one run. Without an ID, show selects the latest completed scan and logs selects the latest scan of any status.";
 const SKILL_CODEX_OVERRIDE_DESCRIPTION = `Override a Codex setting with TOML KEY=VALUE; repeat for more settings. Quote strings, e.g. --codex "model='gpt-5.6-terra'" or --codex "model_reasoning_effort='high'". Also accepts model_provider, model_providers.<name>.<key>, daybreak=true, and analytics.enabled=false.`;
 const SKILL_CONFIG_OPTIONS = MODEL_OPTIONS.extend({
   codex: repeatedValue("--codex").describe(SKILL_CODEX_OVERRIDE_DESCRIPTION),
@@ -3224,7 +3226,7 @@ export async function main(
     })
     .command("show", {
       description: "Show the results and saved configuration for a scan.",
-      hint: "Omit the ID to show the latest completed scan. The logs command defaults to the latest scan of any status; pass the same ID to inspect one run.",
+      hint: SAVED_SCAN_SELECTION_HINT,
       args: z.object({
         scanId: optionalArgument.describe(
           "Scan ID, unique prefix, or latest (default: latest completed).",
@@ -3282,7 +3284,7 @@ export async function main(
     })
     .command("logs", {
       description: "Show saved activity for a scan and its workers.",
-      hint: "Omit the ID to show activity from the latest scan, including failed and active runs. The show command defaults to the latest completed scan; pass the same ID to inspect one run.",
+      hint: SAVED_SCAN_SELECTION_HINT,
       args: z.object({
         scanId: optionalArgument.describe(
           "Scan ID, unique prefix, or latest (default: latest, any status).",
