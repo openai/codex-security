@@ -914,6 +914,18 @@ def test_unsafe_saved_count_fails_before_registration(tmp_path: Path, delivered:
 
 
 @pytest.mark.cross_platform
+def test_v53_workspace_remains_editable_after_unsafe_count(tmp_path: Path) -> None:
+    state, target = empty_target_paths(tmp_path)
+    workspace = save_app_workspace(state, target, "owner")
+    restore_v53_schema(state)
+    conf = write_deep_config(tmp_path, f"[deep_scan]\nmax_discovery_runs = {2**53}\n")
+    env = deep_environment(tmp_path)
+    reject("deep_scan.max_discovery_runs", start_scan_command, state, workspace, environment=env)
+    conf.unlink()
+    save_workspace(state, workspace, str(target), ".", "deep", environment=env)
+
+
+@pytest.mark.cross_platform
 def test_explicit_config_allows_retry_after_invalid_home_config(tmp_path, monkeypatch):
     begin = target_request(tmp_path)
     home = write_deep_config(tmp_path / "codex-home", "[deep_scan]\nsubagents = -1\n")

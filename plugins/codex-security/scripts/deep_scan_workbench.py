@@ -549,10 +549,12 @@ def deep_scan_result(
     return result
 
 
-def saved_deep_scan_setup(workspace: sqlite3.Row) -> dict[str, Any] | None:
-    """Check frozen settings before a workspace starts a new scan or coordinator."""
+def workspace_deep_scan_setup(
+    workspace: sqlite3.Row, project_json: str | None = None
+) -> dict[str, Any]:
+    """Validate the saved setup or resolve live settings for a workspace without a snapshot."""
     if workspace["deep_scan_config_json"] is None:
-        return None
+        return resolve_deep_scan_setup(project_json=project_json)
     saved = json.loads(workspace["deep_scan_config_json"])
     for name, key in CONFIG_FIELDS.items():
         if name != "maxTimeHours":
@@ -780,9 +782,7 @@ def begin_deep_scan_for_scan(
     if existing is not None:
         return deep_scan_result(connection, scan_id, start_disposition="joined")
     workspace = dependencies().require_workspace(connection, scan["workspace_id"])
-    configuration = saved_deep_scan_setup(workspace) or resolve_deep_scan_setup(
-        project_json=args.deep_scan_project_json
-    )
+    configuration = workspace_deep_scan_setup(workspace, args.deep_scan_project_json)
     config = configuration["settings"]
     workflow_version = optional_text(args.workflow_version, maximum=256)
     if workflow_version is None:
