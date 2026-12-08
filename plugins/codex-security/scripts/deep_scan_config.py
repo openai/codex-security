@@ -54,29 +54,27 @@ def resolve_deep_scan_config(available_parallelism: int) -> dict[str, int | floa
 
 
 def resolve_deep_scan_setup(
-    available_parallelism: int = 1, project_json: str | None = None
+    available_parallelism: int = 1, project_json: str | None = None, *, snapshot: str | None = None
 ) -> dict[str, Any]:
-    """Resolve project overrides, per-user TOML settings, and bundled defaults in that order.
+    """Use the saved setup, or resolve project overrides, user TOML and defaults in that order.
 
-    Args:
-        available_parallelism (int): Legacy caller argument. Any positive value selects the same settings.
-        project_json (str | None): Serialized project configuration with path and settings keys.
-
-    Returns:
-        dict: Numeric settings and a source label for each, plus the paths of the
-            supplied project configuration and any existing per-user configuration.
-
-    Raises:
-        SystemExit: A selected setting is invalid or a required TOML file cannot be read.
-        json.JSONDecodeError: The supplied project JSON cannot be parsed.
+    Preserve the original sources and paths when validating a frozen JSON snapshot.
+    The legacy parallelism argument accepts any positive value.
     """
+    if isinstance(available_parallelism, bool) or available_parallelism < 1:
+        raise SystemExit("Available parallelism must be a positive integer.")
+    if snapshot is not None:
+        saved = json.loads(snapshot)
+        for name, key in CONFIG_FIELDS.items():
+            if name != "maxTimeHours":
+                require_count(saved["settings"].get(name), key)
+        return saved
+
     project = json.loads(project_json) if project_json is not None else None
     overrides = project["settings"] if project is not None else {}
     unknown = sorted(set(overrides) - set(CONFIG_FIELDS))
     if unknown:
         raise SystemExit(f"Unknown Deep Scan project settings: {', '.join(unknown)}.")
-    if isinstance(available_parallelism, bool) or available_parallelism < 1:
-        raise SystemExit("Available parallelism must be a positive integer.")
     path = config_path()
     configured: dict[str, Any] = {}
     exists = path.exists()

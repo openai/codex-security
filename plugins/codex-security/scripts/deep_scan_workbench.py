@@ -15,7 +15,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import workbench_saved_results as saved_results
-from deep_scan_config import CONFIG_FIELDS, MAX_TIME_HOURS, require_count, resolve_deep_scan_setup
+from deep_scan_config import MAX_TIME_HOURS, resolve_deep_scan_setup
 from finalize_scan_contract import ContractError, open_scan_local_file_descriptor
 from workbench.handoff import require_current_continuation, require_tokenless_scan_owner
 from workbench.storage import (
@@ -549,19 +549,6 @@ def deep_scan_result(
     return result
 
 
-def workspace_deep_scan_setup(
-    workspace: sqlite3.Row, project_json: str | None = None
-) -> dict[str, Any]:
-    """Validate the saved setup or resolve live settings for a workspace without a snapshot."""
-    if workspace["deep_scan_config_json"] is None:
-        return resolve_deep_scan_setup(project_json=project_json)
-    saved = json.loads(workspace["deep_scan_config_json"])
-    for name, key in CONFIG_FIELDS.items():
-        if name != "maxTimeHours":
-            require_count(saved["settings"].get(name), key)
-    return saved
-
-
 def ensure_deep_scan_run(
     connection: sqlite3.Connection,
     scan: sqlite3.Row,
@@ -782,7 +769,9 @@ def begin_deep_scan_for_scan(
     if existing is not None:
         return deep_scan_result(connection, scan_id, start_disposition="joined")
     workspace = dependencies().require_workspace(connection, scan["workspace_id"])
-    configuration = workspace_deep_scan_setup(workspace, args.deep_scan_project_json)
+    configuration = resolve_deep_scan_setup(
+        project_json=args.deep_scan_project_json, snapshot=workspace["deep_scan_config_json"]
+    )
     config = configuration["settings"]
     workflow_version = optional_text(args.workflow_version, maximum=256)
     if workflow_version is None:
