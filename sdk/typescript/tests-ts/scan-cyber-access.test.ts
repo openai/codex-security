@@ -224,7 +224,7 @@ test.each([false, true])(
   },
 );
 
-test("catalog reads, planning and scan turns use the saved login for workspace policy", async () => {
+function workspacePolicyEndpoints(workspaceDisablesDaybreak: boolean) {
   const account = "synthetic-workspace";
   const claims = Buffer.from(
     JSON.stringify({
@@ -248,7 +248,6 @@ test("catalog reads, planning and scan turns use the saved login for workspace p
   const bundle = "/backend-api/wham/config/bundle";
   const projectBundle = "/project/api/codex/config/bundle";
   const inference = "/project/v1/responses";
-  const policyCache = homeFile("cloud-config-bundle-cache.json");
   const requests: { path: string; headers: Headers }[] = [];
   const programs: unknown[] = [];
   const policy = {
@@ -256,8 +255,7 @@ test("catalog reads, planning and scan turns use the saved login for workspace p
     name: "Disabled Daybreak",
     contents: "[features]\ncli_daybreak=false\n",
   };
-  let workspaceDisablesDaybreak = true;
-  using server = Bun.serve({
+  const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
@@ -282,6 +280,41 @@ test("catalog reads, planning and scan turns use the saved login for workspace p
     },
   });
   const { origin } = server.url;
+  const projectRoutes = {
+    chatgpt_base_url: origin + "/project",
+    openai_base_url: origin + "/project/v1",
+  };
+
+  return {
+    server,
+    projectRoutes,
+    requests,
+    programs,
+    bundle,
+    projectBundle,
+    login,
+    checkAuthorization() {
+      for (const { path, headers } of requests) {
+        if (path === bundle) {
+          expect(headers.get("authorization")).toBe(
+            `Bearer ${chatGptTokens.access_token}`,
+          );
+          expect(headers.get("chatgpt-account-id")).toBe(account);
+        }
+        if (path.startsWith("/project/"))
+          expect(headers.get("authorization")).toBe(
+            "Bearer synthetic-scan-key",
+          );
+      }
+    },
+  };
+}
+
+test("catalog reads and component planning use the saved login for workspace policy", async () => {
+  const endpoints = workspacePolicyEndpoints(true);
+  const { projectRoutes, requests, programs, bundle, login } = endpoints;
+  using server = endpoints.server;
+  const { origin } = server.url;
   await writeFile(
     homeFile("config.toml"),
     `chatgpt_base_url="${origin}/backend-api"\nopenai_base_url="${origin}/v1"\n[features]\nplugins=true\n`,
@@ -291,10 +324,6 @@ test("catalog reads, planning and scan turns use the saved login for workspace p
   );
   const saved = JSON.stringify(login);
   await writeFile(homeFile("auth.json"), saved, { mode: 0o600 });
-  const projectRoutes = {
-    chatgpt_base_url: origin + "/project",
-    openai_base_url: origin + "/project/v1",
-  };
   expect(await select("gpt-test", projectRoutes)).toBe("standard");
   expect(requests.map(({ path }) => path)).toContain(bundle);
   expect(
@@ -321,12 +350,43 @@ test("catalog reads, planning and scan turns use the saved login for workspace p
     }),
   ).rejects.toThrow("synthetic inference");
   expect(programs).toEqual(["standard"]);
+  endpoints.checkAuthorization();
+  expect(await Bun.file(homeFile("auth.json")).text()).toBe(saved);
+});
 
-  for (const disabled of [true, false]) {
-    workspaceDisablesDaybreak = disabled;
-    await unlink(policyCache);
-    const dependencies = await scanFixture();
-    const beforeScan = programs.length;
+test.each(["standard", "daybreak_blue"] as const)(
+  "the first project-key turn requests %s under the dedicated login's policy",
+  async (program) => {
+    const endpoints = workspacePolicyEndpoints(program === "standard");
+    const { projectRoutes, requests, programs, bundle, projectBundle, login } =
+      endpoints;
+    using server = endpoints.server;
+    const { origin } = server.url;
+    const repository = await temporaryDirectory();
+    const saved = JSON.stringify(login);
+    await writeFile(
+      homeFile("config.toml"),
+      `chatgpt_base_url="${origin}/ambient"\n`,
+    );
+    await writeJson(homeFile("auth.json"), {
+      ...login,
+      tokens: { ...login.tokens, access_token: "synthetic-ambient-token" },
+    });
+    const environment = {
+      ...keyEnvironment(),
+      GIT_ALLOW_PROTOCOL: "file",
+      HTTPS_PROXY: endpoint,
+      NO_PROXY: "127.0.0.1",
+    };
+    const managed =
+      await runtime.prepareCodexSecurityCredentialHome(environment);
+    await writeFile(
+      join(managed, "config.toml"),
+      `chatgpt_base_url="${origin}/backend-api"\n`,
+      { mode: 0o600 },
+    );
+    await writeFile(join(managed, "auth.json"), saved, { mode: 0o600 });
+    const policyCache = join(managed, "cloud-config-bundle-cache.json");
     let beforeTurn = requests.length;
     await using client = new TestClient(
       {
@@ -337,12 +397,11 @@ test("catalog reads, planning and scan turns use the saved login for workspace p
         },
       },
       {
-        ...dependencies,
+        environment,
         createCodex: DEFAULT_DEPENDENCIES.createCodex,
-        prepareRuntime: async () => ({
-          ...preparedRuntime(home),
-          environment: dependencies.environment,
-        }),
+        resolveScanCyberAccessProgram,
+        resolvePluginPython: async () => "/managed/python",
+        repositoryRevision: async () => "deadbeef",
         runWorkbench: async (_, args, input) => {
           if (args[0] === "register-cli-scan") {
             // Force exec to fetch policy again after discovery chose a program.
@@ -359,22 +418,15 @@ test("catalog reads, planning and scan turns use the saved login for workspace p
     const turnRoutes = requests.slice(beforeTurn).map(({ path }) => path);
     expect(turnRoutes).toContain(bundle);
     expect(turnRoutes).not.toContain(projectBundle);
-    expect(programs.slice(beforeScan)).toEqual([
-      disabled ? "standard" : "daybreak_blue",
-    ]);
-  }
-  for (const { path, headers } of requests) {
-    if (path === bundle) {
-      expect(headers.get("authorization")).toBe(
-        `Bearer ${chatGptTokens.access_token}`,
-      );
-      expect(headers.get("chatgpt-account-id")).toBe(account);
-    }
-    if (path.startsWith("/project/"))
-      expect(headers.get("authorization")).toBe("Bearer synthetic-scan-key");
-  }
-  expect(await Bun.file(homeFile("auth.json")).text()).toBe(saved);
-});
+    expect(programs).toEqual([program]);
+    expect(requests.some(({ path }) => path.startsWith("/ambient/"))).toBe(
+      false,
+    );
+    expect(await Bun.file(join(managed, "auth.json")).text()).toBe(saved);
+
+    endpoints.checkAuthorization();
+  },
+);
 
 test("explicit opt-outs request Standard even for a Red-only model", async () => {
   for (const config of [

@@ -265,6 +265,10 @@ model's catalog entry for the scan credentials. They prefer Blue, then Standard.
 If automatic selection finds only Red in the catalog, the scan stops before inference.
 `init` and `scan --dry-run` stay offline.
 
+When a scan uses a separate OpenAI API key, Codex reads workspace policy using
+the saved workspace login and its `chatgpt_base_url`. The project's
+`openai_base_url` routes model requests.
+
 If metadata is missing, policy prevents discovery, or a saved login cannot use
 a private catalog URL, the scan warns and requests Standard. This can override
 an API default of Blue. Supply a local `model_catalog_json` or choose a program

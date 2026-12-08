@@ -296,7 +296,7 @@ import {
   expandHome,
   importAmbientAuth,
   prepareCodexSecurityCredentialHome,
-  preserveCodexSecurityPluginRegistration,
+  preserveCredentialHomeSettings,
   pluginExecutionEnvironment,
   SDK_NODE_SEARCH_PATH,
   sdkNodeSearchPath,
@@ -7547,7 +7547,7 @@ async function writeSharedCredentialConfig(
     features: { plugins: true },
     ...codexAuthConfig(resolveCodexProfile(config)),
   };
-  const updated = await preserveCodexSecurityPluginRegistration(
+  const updated = await preserveCredentialHomeSettings(
     credentialHome,
     scanRuntimeCodexConfig(shared, credentialHome),
   );
