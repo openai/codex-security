@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import {
   hasSarifExternalPropertyReferences,
+  parseJsonOrJsonl,
   readScannerJson,
   readScannerText,
   relativePath,
@@ -56,6 +57,29 @@ test("distinguishes unreadable bytes from decoding and JSON errors", async () =>
     ),
     cause: expect.any(SyntaxError),
   });
+});
+
+test("keeps the document parser error for malformed formatted scanner JSON", () => {
+  const report = '{\n  "findings": [\n    {"id": }\n  ]\n}';
+  expect(() => parseJsonOrJsonl(report)).toThrow(
+    (() => {
+      try {
+        JSON.parse(report);
+      } catch (error) {
+        return (error as SyntaxError).message;
+      }
+      throw new Error("Expected JSON.parse to reject the report.");
+    })(),
+  );
+});
+
+test("reports the physical line for a malformed record after valid JSONL rows", () => {
+  const report = '{"id": "a"}\r\n\r\n{"id": "b"}\r\n{"id": }';
+  expect(() => parseJsonOrJsonl(report)).toThrow("JSONL line 4:");
+  expect(parseJsonOrJsonl('{"id": "a"}\n\n{"id": "b"}')).toEqual([
+    { id: "a" },
+    { id: "b" },
+  ]);
 });
 
 test("only Semgrep scanner execution warnings indicate a scan failure", () => {

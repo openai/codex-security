@@ -309,11 +309,23 @@ export async function readScannerText(path: string): Promise<string> {
 export function parseJsonOrJsonl(contents: string): unknown {
   try {
     return JSON.parse(contents);
-  } catch {
-    return contents
-      .split(/\r?\n/u)
-      .filter((line) => line.trim())
-      .map((line) => JSON.parse(line));
+  } catch (documentError) {
+    const records: unknown[] = [];
+    for (const [index, line] of contents.split(/\r?\n/u).entries()) {
+      if (!line.trim()) continue;
+      try {
+        records.push(JSON.parse(line));
+      } catch (cause) {
+        if (records.length === 0) throw documentError;
+        throw new SyntaxError(
+          `JSONL line ${index + 1}: ${errorMessage(cause)}`,
+          {
+            cause,
+          },
+        );
+      }
+    }
+    return records;
   }
 }
 
