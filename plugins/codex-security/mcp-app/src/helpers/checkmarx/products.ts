@@ -93,29 +93,27 @@ function oneEnvironment(work: string, blocked: Boundary) {
   return { ...env, CX_CONFIG_FILE_PATH: profile };
 }
 
-function one(cx: string, scanId: string, blocked: Boundary) {
+function one(cx: string, scanId: string, blocked: Boundary, work: string) {
   const command = launcher(cx, blocked);
+  const env = oneEnvironment(work, blocked);
   return {
     command,
     name: "cx_result.json",
-    invocation(work: string) {
-      const env = oneEnvironment(work, blocked);
-      const args = [
-        "results",
-        "show",
-        "--config-file-path",
-        env.CX_CONFIG_FILE_PATH,
-        "--scan-id",
-        scanId,
-        "--report-format",
-        "json",
-        "--output-path",
-        work,
-        "--output-name",
-        "cx_result",
-      ];
-      return { args, env };
-    },
+    env,
+    args: [
+      "results",
+      "show",
+      "--config-file-path",
+      env.CX_CONFIG_FILE_PATH,
+      "--scan-id",
+      scanId,
+      "--report-format",
+      "json",
+      "--output-path",
+      work,
+      "--output-name",
+      "cx_result",
+    ],
     verify(path: string) {
       const id = JSON.parse(
         decodeUtf8(readFile(path)).replace(/^\ufeff/u, ""),
@@ -235,58 +233,52 @@ function configUri(path: string) {
   );
 }
 
-async function cxSast(options: CxSast, blocked: Boundary) {
+async function cxSast(options: CxSast, blocked: Boundary, work: string) {
   const command = launcher(options.java, blocked);
   const jar = installedFile(options.jar, blocked);
   const config = installedFile(options.config, blocked);
   await verifyVersion(jar);
   const name = "checkmarx-results.xml";
+  const names = options.credentials
+    ? ["CHECKMARX_USERNAME", "CHECKMARX_PASSWORD", "CHECKMARX_CLIENT_SECRET"]
+    : [];
+  if (windows) names.push("SystemRoot");
+  const env = vendorEnvironment(work, names);
+  if (!windows)
+    env.LC_CTYPE = process.platform === "darwin" ? "UTF-8" : "C.UTF-8";
   return {
     command,
     name,
-    invocation(work: string) {
-      const names = options.credentials
-        ? [
-            "CHECKMARX_USERNAME",
-            "CHECKMARX_PASSWORD",
-            "CHECKMARX_CLIENT_SECRET",
-          ]
-        : [];
-      if (windows) names.push("SystemRoot");
-      const env = vendorEnvironment(work, names);
-      if (!windows)
-        env.LC_CTYPE = process.platform === "darwin" ? "UTF-8" : "C.UTF-8";
-      const args = [
-        "-Djava.io.tmpdir=" + work,
-        "-DLOG_PATH=" + work,
-        "-Dfile.encoding=UTF-8",
-        "-jar",
-        jar,
-        "--spring.config.location=" + configUri(config),
-        "--logging.config=classpath:logback-spring.xml",
-        "--logging.file.path=" + work,
-        "--logging.file.name=" + join(work, "cx-flow.log"),
-        "--logging.logback.rollingpolicy.file-name-pattern=" +
-          join(work, "cx-flow.%d{yyyy-MM-dd}.%i.gz"),
-        "--project",
-        "--scanId=" + options.scanId,
-        "--cx-team=" + options.team.replace(/[\\/]+$/u, ""),
-        "--cx-project=" + options.project,
-        "--app=" + options.project,
-        "--bug-tracker=CxXml",
-        "--cx-flow.bug-tracker-impl=CxXml",
-        "--cx-flow.enabled-vulnerability-scanners=sast",
-        "--cx-flow.preserve-project-name=true",
-        "--cx-flow.mail.notification=false",
-        "--cx-flow.filter-script=",
-        "--disable-break-build",
-        "--checkmarx.cx-branch=false",
-        "--checkmarx.preserve-xml=true",
-        "--cx-xml.data-folder=" + work,
-        "--cx-xml.file-name-format=" + name,
-      ];
-      return { args, env };
-    },
+    env,
+    args: [
+      "-Djava.io.tmpdir=" + work,
+      "-DLOG_PATH=" + work,
+      "-Dfile.encoding=UTF-8",
+      "-jar",
+      jar,
+      "--spring.config.location=" + configUri(config),
+      "--logging.config=classpath:logback-spring.xml",
+      "--logging.file.path=" + work,
+      "--logging.file.name=" + join(work, "cx-flow.log"),
+      "--logging.logback.rollingpolicy.file-name-pattern=" +
+        join(work, "cx-flow.%d{yyyy-MM-dd}.%i.gz"),
+      "--project",
+      "--scanId=" + options.scanId,
+      "--cx-team=" + options.team.replace(/[\\/]+$/u, ""),
+      "--cx-project=" + options.project,
+      "--app=" + options.project,
+      "--bug-tracker=CxXml",
+      "--cx-flow.bug-tracker-impl=CxXml",
+      "--cx-flow.enabled-vulnerability-scanners=sast",
+      "--cx-flow.preserve-project-name=true",
+      "--cx-flow.mail.notification=false",
+      "--cx-flow.filter-script=",
+      "--disable-break-build",
+      "--checkmarx.cx-branch=false",
+      "--checkmarx.preserve-xml=true",
+      "--cx-xml.data-folder=" + work,
+      "--cx-xml.file-name-format=" + name,
+    ],
     verify: (path: string) => verifyReport(path, options),
   };
 }
@@ -320,7 +312,11 @@ export function request(args: string[]) {
   if (product === "one" && cx !== undefined && !Object.keys(sast).length) {
     if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(scanId))
       throw new Error("Select a Checkmarx One scan UUID in hyphenated form.");
-    return { source, prepare: (blocked: Boundary) => one(cx, scanId, blocked) };
+    return {
+      source,
+      prepare: (blocked: Boundary, work: string) =>
+        one(cx, scanId, blocked, work),
+    };
   }
   if (product !== "cxsast" || cx !== undefined) throw new Error(usage);
   const { team, project, java, config, jar } = sast;
@@ -344,10 +340,11 @@ export function request(args: string[]) {
   const credentials = values["use-env-credentials"];
   return {
     source,
-    prepare: (blocked: Boundary) =>
+    prepare: (blocked: Boundary, work: string) =>
       cxSast(
         { java, jar, config, project, team, credentials, scanId: id },
         blocked,
+        work,
       ),
   };
 }
