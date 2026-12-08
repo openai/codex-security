@@ -487,7 +487,8 @@ def test_archived_deep_scan_keeps_its_discovery_and_checkpoint_paths(
     assert checkpoint.relative_to(archived).as_posix() in saved["scan"]["preservedSources"]
 
 
-def test_heartbeat_protects_only_its_generation_from_competing_coordinators(tmp_path):
+@pytest.mark.parametrize("invalid", ["linked", "wrong-generation"])
+def test_heartbeat_protects_only_its_generation_from_competing_coordinators(tmp_path, invalid):
     deep = start_target_scan(tmp_path)
     claimed = deep.claim()["deepScan"]
     assert (claimed["phase"], claimed["coordinatorGeneration"]) == ("setup", 2)
@@ -501,7 +502,11 @@ def test_heartbeat_protects_only_its_generation_from_competing_coordinators(tmp_
     now = datetime.now(timezone.utc).isoformat()
     heartbeat.write_text(json.dumps({"coordinatorGeneration": 2, "updatedAt": now}))
     assert deep.claim()["coordinatorDisposition"] == "observing"
-    heartbeat.write_text(json.dumps({"coordinatorGeneration": 3, "updatedAt": now}))
+    if invalid == "linked":
+        saved = heartbeat.rename(tmp_path / "saved-heartbeat.json")
+        heartbeat.symlink_to(saved)
+    else:
+        heartbeat.write_text(json.dumps({"coordinatorGeneration": 3, "updatedAt": now}))
     with ThreadPoolExecutor(max_workers=2) as executor:
         results = list(executor.map(lambda _: deep.claim(), range(2)))
     assert sorted(r["coordinatorDisposition"] for r in results) == ["adopted", "observing"]
@@ -509,25 +514,6 @@ def test_heartbeat_protects_only_its_generation_from_competing_coordinators(tmp_
         assert result["deepScan"]["coordinatorGeneration"] == 3
         assert result["deepScan"]["phase"] == "setup"
     assert not (deep.directory / "artifacts/02_discovery/in_scope_files.txt").exists()
-
-
-def test_a_linked_heartbeat_does_not_renew_the_expired_generation(tmp_path):
-    deep = start_target_scan(tmp_path)
-    generation = deep.claim()["deepScan"]["coordinatorGeneration"]
-    deep.expire()
-    saved = tmp_path / "saved-heartbeat.json"
-    saved.write_text(
-        json.dumps(
-            {
-                "coordinatorGeneration": generation,
-                "updatedAt": datetime.now(timezone.utc).isoformat(),
-            }
-        )
-    )
-    heartbeat = deep.directory / f"artifacts/deep_discovery/coordinator-heartbeat-{generation}.json"
-    heartbeat.parent.mkdir(parents=True, exist_ok=True)
-    heartbeat.symlink_to(saved)
-    assert deep.claim()["coordinatorDisposition"] == "adopted"
 
 
 def test_legacy_generation_with_active_worker_observes_grace_then_adopts(tmp_path: Path) -> None:
@@ -701,9 +687,10 @@ def test_adoption_recovers_the_ledger_selected_before_a_reducer_crash(
     assert not backup_path.exists()
 
 
+@pytest.mark.parametrize("dangling", [False, True])
 @pytest.mark.parametrize("linked", ["directory", "snapshot", "backup", "ledger"])
 def test_adoption_preserves_the_interrupted_publication_until_its_files_are_restored(
-    tmp_path, linked
+    tmp_path, linked, dangling
 ):
     deep, _, _, ledger, snapshot, backup = seed_interrupted_publication(tmp_path)
     ledger.write_bytes(b"draft")
@@ -711,14 +698,16 @@ def test_adoption_preserves_the_interrupted_publication_until_its_files_are_rest
     files = {"directory": ledger.parent, "snapshot": snapshot, "backup": backup, "ledger": ledger}
     entry = files[linked]
     saved = entry.rename(tmp_path / "saved")
-    entry.symlink_to(saved, target_is_directory=saved.is_dir())
+    entry.symlink_to(
+        tmp_path / "missing" if dangling else saved, target_is_directory=saved.is_dir()
+    )
     deep.expire()
 
     assert "inside the scan directory" in deep.claim(check=False)["stderr"]
-    assert ledger.read_bytes() == snapshot.read_bytes() == b"draft"
-    assert backup.read_bytes() == b"previous"
     entry.unlink()
     saved.rename(entry)
+    assert ledger.read_bytes() == snapshot.read_bytes() == b"draft"
+    assert backup.read_bytes() == b"previous"
     assert deep.claim()["coordinatorDisposition"] == "adopted"
     assert ledger.read_bytes() == b"previous"
 

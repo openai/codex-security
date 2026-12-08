@@ -235,7 +235,7 @@ def deep_scan_output_path(scan: sqlite3.Row, value: str, label: str) -> str:
     supplied = Path(value).expanduser()
     if not supplied.is_absolute():
         raise SystemExit(f"{label} must be an absolute path inside the scan directory.")
-    if supplied.exists():
+    if os.path.lexists(supplied):
         return deep_scan_path(scan, str(supplied), label, kind="file")
     parent = Path(deep_scan_path(scan, str(supplied.parent), label, kind="directory"))
     output = parent / supplied.name
@@ -1194,13 +1194,11 @@ def recover_candidate_ledger_publication(connection: sqlite3.Connection, scan_id
     """Reconcile ledger backups with reducer snapshots after an interrupted publication."""
     scan = dependencies().require_scan(connection, scan_id)
     ledger = Path(scan["scan_dir"]) / "artifacts" / "02_discovery" / "candidate_ledger.jsonl"
-    if not ledger.parent.exists():
+    if not os.path.lexists(ledger.parent):
         return
-    deep_scan_path(scan, str(ledger.parent), "Candidate ledger directory", kind="directory")
+    deep_scan_output_path(scan, str(ledger), "Candidate ledger")
     backups = list(ledger.parent.glob(f".{ledger.name}.*.backup"))
-    if os.path.lexists(ledger):
-        deep_scan_path(scan, str(ledger), "Candidate ledger", kind="file")
-    elif not backups:
+    if not backups and not ledger.exists():
         return
     for backup in backups:
         deep_scan_path(scan, str(backup), "Candidate ledger backup", kind="file")
@@ -1217,7 +1215,7 @@ def recover_candidate_ledger_publication(connection: sqlite3.Connection, scan_id
     )
     for reducer in reducers:
         snapshot = Path(reducer["artifact_dir"]) / "canonical" / ledger.name
-        if not snapshot.exists():
+        if not os.path.lexists(snapshot):
             continue
         deep_scan_path(scan, str(snapshot), "Candidate ledger snapshot", kind="file")
         published = publication_matches_snapshot(ledger, snapshot)
