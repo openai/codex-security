@@ -11,13 +11,16 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { dirname, join } from "node:path";
 import {
   readRolloutSessionIndex,
   pinRolloutDirectory,
   writeRolloutSessionIndex as publishIndex,
 } from "../src/rollout-session-index.js";
-import { prepareScanRegistrationOutput } from "../src/runtime.js";
+import {
+  prepareScanRegistrationOutput,
+  tryAcquireScanFileLock,
+} from "../src/runtime.js";
 import { readJsonLines } from "./support/json.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
@@ -43,6 +46,10 @@ async function writeRolloutSessionIndex(
     ...options,
     expectedDirectory,
   });
+}
+
+async function eventFiles(directory: string) {
+  return (await readdir(directory)).filter((name) => name.endsWith(".jsonl"));
 }
 
 function rows(threadId: string) {
@@ -94,10 +101,12 @@ test("indexes lineage without reading rollout contents by default", async () => 
       attribution: "inferred" as const,
     },
   ];
+  const stateDirectory = await temporaryDirectory();
   let opened = false;
   const path = await writeRolloutSessionIndex({
     scanDir,
     ...invocation,
+    stateDirectory,
     sessions: lineage.map((entry) => ({
       ...entry,
       events() {
@@ -107,6 +116,7 @@ test("indexes lineage without reading rollout contents by default", async () => 
     })),
   });
   expect(opened).toBe(false);
+  expect(await readdir(stateDirectory)).toEqual([]);
   expect(path).toBe(
     join(scanDir, "artifacts", "rollout-sessions", "index.json"),
   );
@@ -118,7 +128,7 @@ test("indexes lineage without reading rollout contents by default", async () => 
   };
   expect(JSON.parse(await readFile(path, "utf8"))).toEqual(index);
   expect(await readRolloutSessionIndex(scanDir, scanId)).toEqual(index);
-  expect(await readdir(dirname(path))).toEqual(["index.json"]);
+  expect(await eventFiles(dirname(path))).toEqual([]);
 });
 
 test("round-trips large session metadata without retaining events", async () => {
@@ -161,7 +171,7 @@ test("retains complete sessions on either side of an interrupted worker", async 
     const log = join(dirname(path), entry.eventSegments![0]!.path);
     expect(await readJsonLines(log)).toEqual(rows(entry.threadId));
   }
-  expect(await readdir(dirname(path))).toHaveLength(3);
+  expect(await eventFiles(dirname(path))).toHaveLength(2);
 });
 
 const abruptExit =
@@ -204,47 +214,48 @@ test(abruptExit, async () => {
   throw new Error("Expected the exporter to exit after its first event");
 });
 
-test("a canceled exporter does not wait for a paused writer", async () => {
+test("publishers from different state directories merge into the same scan", async () => {
   const scanDir = await temporaryDirectory();
   const options = { ...invocation, scanDir };
-  const writing = Promise.withResolvers<void>();
-  const resume = Promise.withResolvers<void>();
-  const writer = writeRolloutSessionIndex({
+  const parent = {
+    ...session("parent", null),
+    async *events() {
+      await writeRolloutSessionIndex({
+        ...options,
+        stateDirectory: await temporaryDirectory(),
+        sessions: [session("other", null)],
+      });
+      yield* rows("parent");
+    },
+  };
+  await writeRolloutSessionIndex({
     ...options,
     retainEvents: true,
-    sessions: [
-      {
-        ...session("parent", null),
-        async *events() {
-          writing.resolve();
-          await resume.promise;
-          yield* rows("parent");
-        },
-      },
-    ],
+    sessions: [parent],
   });
-  await writing.promise;
-  const controller = new AbortController();
-  const waiting = writeRolloutSessionIndex({
-    ...options,
-    sessions: [session("other", null)],
-    signal: controller.signal,
-  });
-  controller.abort();
-  // Release the first writer even if a regression ignores the abort.
-  const deadline = setTimeout(resume.resolve, 10_000);
+  const index = await readRolloutSessionIndex(scanDir, scanId);
+  expect(index!.sessions.map((s) => s.threadId)).toEqual(["other", "parent"]);
+});
+
+test("cancellation interrupts a contended publication", async () => {
+  const scanDir = await temporaryDirectory();
+  const options = {
+    ...invocation,
+    scanDir,
+    sessions: [],
+    signal: AbortSignal.abort(),
+  };
+  const path = await writeRolloutSessionIndex(options);
+  const release = await tryAcquireScanFileLock(
+    join(dirname(path), ".writer.sqlite3"),
+  );
   try {
-    await expect(waiting).rejects.toMatchObject({ name: "AbortError" });
+    await expect(writeRolloutSessionIndex(options)).rejects.toMatchObject({
+      name: "AbortError",
+    });
   } finally {
-    clearTimeout(deadline);
-    resume.resolve();
-    await writer;
+    release!();
   }
-  expect(
-    (await readRolloutSessionIndex(scanDir, scanId))?.sessions.map(
-      (s) => s.threadId,
-    ),
-  ).toEqual(["parent"]);
 });
 
 test("a stale exporter leaves an empty replacement available for scan registration", async () => {
@@ -279,39 +290,28 @@ test("a delayed export cannot publish into a replacement scan directory", async 
   const stateDirectory = join(root, "state");
   await mkdir(scanDir, { mode: 0o700 });
   const options = { ...invocation, scanDir, stateDirectory };
-  const writing = Promise.withResolvers<void>();
-  const resume = Promise.withResolvers<void>();
-  const old = writeRolloutSessionIndex({
-    ...options,
-    retainEvents: true,
-    sessions: [
-      {
-        ...session("old", null),
-        async *events() {
-          writing.resolve();
-          await resume.promise;
-          yield { text: "original scan only" };
-        },
-      },
-    ],
-  });
-  await writing.promise;
-  try {
-    await rename(scanDir, join(root, "archive"));
-    await mkdir(scanDir, { mode: 0o700 });
-    await writeRolloutSessionIndex({
+  const old = {
+    ...session("old", null),
+    async *events() {
+      yield { text: "original scan only" };
+      await rename(scanDir, join(root, "archive"));
+      await mkdir(scanDir, { mode: 0o700 });
+      await writeRolloutSessionIndex({
+        ...options,
+        scanId: "replacement",
+        sessions: [],
+      });
+    },
+  };
+  await expect(
+    writeRolloutSessionIndex({
       ...options,
-      scanId: "replacement",
-      sessions: [],
-      // Publish immediately if the replacement directory has its own lock.
-      signal: AbortSignal.abort(),
-    });
-  } finally {
-    resume.resolve();
-  }
-  await expect(old).rejects.toThrow("changed before rollout publication");
+      retainEvents: true,
+      sessions: [old],
+    }),
+  ).rejects.toThrow("changed before rollout publication");
   const directory = join(scanDir, "artifacts", "rollout-sessions");
-  expect(await readdir(directory)).toEqual(["index.json"]);
+  expect(await eventFiles(directory)).toEqual([]);
   expect(await readRolloutSessionIndex(scanDir, "replacement")).toMatchObject({
     sessions: [],
   });
@@ -337,23 +337,9 @@ test("metadata retries and failed refreshes preserve published events and unrela
   });
   const index = await readRolloutSessionIndex(scanDir, scanId);
   const directory = dirname(path);
-  const logs = index!.sessions.map(({ threadId, eventSegments }) => {
-    expect(eventSegments).toHaveLength(1);
-    const segment = eventSegments![0]!;
-    expect(segment.startedAt).toBe(startedAt);
-    expect(isAbsolute(segment.path)).toBe(false);
-    const log = resolve(directory, segment.path);
-    expect(log.startsWith(directory + sep)).toBe(true);
-    return { threadId, log };
-  });
-  expect(new Set(logs.map(({ log }) => log)).size).toBe(2);
-  for (const { threadId, log } of logs) {
-    expect(await readJsonLines(log)).toEqual(rows(threadId));
-    if (process.platform !== "win32") {
-      for (const artifact of [path, directory, log, dirname(log)]) {
-        expect((await stat(artifact)).mode & 0o077).toBe(0);
-      }
-    }
+  if (process.platform !== "win32") {
+    for (const name of [".", ...(await readdir(directory))])
+      expect((await stat(join(directory, name))).mode & 0o077).toBe(0);
   }
   await writeRolloutSessionIndex({
     ...options,
@@ -362,13 +348,10 @@ test("metadata retries and failed refreshes preserve published events and unrela
   });
   const resumed = await readRolloutSessionIndex(scanDir, scanId);
   expect(resumed!.rootThreadIds.toSorted()).toEqual(["parent", "resumed"]);
-  expect(resumed!.sessions).toHaveLength(3);
-  expect(resumed!.sessions).toEqual(
-    expect.arrayContaining([
-      ...index!.sessions,
-      { threadId: "resumed", parentThreadId: null },
-    ]),
-  );
+  expect(resumed!.sessions).toEqual([
+    ...index!.sessions,
+    { threadId: "resumed", parentThreadId: null },
+  ]);
   const sentinel = join(directory, "unrelated.txt");
   await writeFile(sentinel, "keep");
   const before = (await readdir(directory, { recursive: true })).toSorted();
@@ -382,8 +365,10 @@ test("metadata retries and failed refreshes preserve published events and unrela
   });
   expect(warnings).toHaveLength(1);
   expect(await readRolloutSessionIndex(scanDir, scanId)).toEqual(resumed);
-  for (const { threadId, log } of logs)
-    expect(await readJsonLines(log)).toEqual(rows(threadId));
+  for (const { threadId, eventSegments } of index!.sessions)
+    expect(
+      await readJsonLines(join(directory, eventSegments![0]!.path)),
+    ).toEqual(rows(threadId));
   expect(await readFile(sentinel, "utf8")).toBe("keep");
   expect((await readdir(directory, { recursive: true })).toSorted()).toEqual(
     before,
@@ -422,17 +407,19 @@ test("retains disjoint invocations chronologically and retries only absent segme
     threadId: "child",
     parentThreadId: "parent",
   });
-  expect(await readdir(dirname(path))).toHaveLength(2);
+  expect(await eventFiles(dirname(path))).toHaveLength(1);
   await Promise.all([archive(startedAt), archive(startedAt)]);
+  opened.length = 0;
   await archive(later);
-  expect(opened).toEqual([later, startedAt]);
+  expect(opened).toEqual([]);
   const saved = await readRolloutSessionIndex(scanDir, scanId);
   const first = saved!.sessions[0]!.eventSegments![0]!;
   await unlink(join(dirname(path), first.path));
   const pruned = await readRolloutSessionIndex(scanDir, scanId);
   expect(pruned!.sessions[0]).toEqual(previous!.sessions[0]);
   await archive(startedAt);
-  expect(opened).toEqual([later, startedAt, startedAt]);
+  expect(opened).toEqual([startedAt]);
+  expect(await eventFiles(dirname(path))).toHaveLength(4);
   const published = await readRolloutSessionIndex(scanDir, scanId);
   const segments = published!.sessions[0]!.eventSegments!;
   expect(segments.map((segment) => segment.startedAt)).toEqual([

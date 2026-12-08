@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, unlink, type FileHandle } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { CodexSecurityError } from "./errors.js";
 import {
-  acquireCodexSecurityCredentialHomeLock,
+  requireSecureCredentialHome,
   runCodexCommand,
   requirePrivateOutputDirectory,
   requireTrustedRolloutArtifacts,
@@ -78,6 +79,10 @@ async function readIndex(
     throw new CodexSecurityError("Rollout sessions must be a real directory.");
   requireTrustedRolloutArtifacts(await lstat(root), parent, artifacts);
   requirePrivateOutputDirectory(saved, directory);
+  return readSavedIndex(directory, scanId);
+}
+
+async function readSavedIndex(directory: string, scanId: string) {
   const path = join(directory, "index.json");
   const metadata = await privateRolloutFile(path).catch(nullIfMissingFile);
   if (!metadata) return null;
@@ -125,7 +130,10 @@ export async function readRolloutSessionIndex(
 
 // Unlink the empty spool before writing anything private. Only the open
 // descriptor passed to the publisher can access it, even if a writer exits.
-async function openEventSpool(directory: string) {
+async function openEventSpool(stateDirectory: string) {
+  const directory = join(stateDirectory, "rollout-spool");
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  await requireSecureCredentialHome(directory);
   const path = join(directory, `events-${randomUUID()}.tmp`);
   const file = await open(path, "wx+", 0o600);
   try {
@@ -148,11 +156,14 @@ export function pinRolloutDirectory(scanDir: string) {
   );
 }
 
-interface WriteRolloutSessionOptions {
-  scanDir: string;
+interface RolloutInvocation {
   scanId: string;
   startedAt: string;
   rootThreadIds: readonly string[];
+}
+
+interface WriteRolloutSessionOptions extends RolloutInvocation {
+  scanDir: string;
   sessions: readonly ScanRolloutSession[];
   expectedDirectory: FileHandle;
   stateDirectory: string;
@@ -161,129 +172,138 @@ interface WriteRolloutSessionOptions {
   onWarning?: (message: string) => void;
 }
 
+export const ROLLOUT_PUBLISH_BUSY = 75;
+type ByteRange = { start: number; end: number };
+type StagedSession = Omit<ScanRolloutSession, "events"> & { range?: ByteRange };
+type Publication = RolloutInvocation & { sessions: StagedSession[] };
+
+function hasSegment(
+  entry: RolloutSessionIndex["sessions"][number] | undefined,
+  startedAt: string,
+) {
+  return entry?.eventSegments?.some(
+    (segment) => compareTimestamps(segment.startedAt, startedAt) === 0,
+  );
+}
+
+// Called from the publisher's pinned working directory with its writer lock held.
+export async function mergeRolloutPublication(publication: Publication) {
+  const { scanId, startedAt, rootThreadIds, sessions } = publication;
+  const previous = await readSavedIndex(".", scanId);
+  const entries = new Map(
+    previous?.sessions.map((entry) => [entry.threadId, entry]),
+  );
+  const pending: (ByteRange & { filename: string })[] = [];
+  for (const { threadId, parentThreadId, attribution, range } of sessions) {
+    const entry = entries.get(threadId) ?? { threadId, parentThreadId };
+    if (entry.parentThreadId !== parentThreadId)
+      throw new CodexSecurityError(
+        "The rollout session parent changed for an existing thread.",
+      );
+    if (attribution && entry.attribution !== "recorded")
+      entry.attribution = attribution;
+    entries.set(threadId, entry);
+    if (range && !hasSegment(entry, startedAt)) {
+      const filename = `events-${randomUUID()}.jsonl`;
+      const segments = (entry.eventSegments ??= []);
+      segments.push({ startedAt, path: filename });
+      segments.sort((a, b) => compareTimestamps(a.startedAt, b.startedAt));
+      pending.push({ ...range, filename });
+    }
+  }
+  const index = indexSchema.parse({
+    schemaVersion: 1,
+    scanId,
+    rootThreadIds: [
+      ...new Set([...(previous?.rootThreadIds ?? []), ...rootThreadIds]),
+    ],
+    sessions: [...entries.values()],
+  });
+  return { pending, contents: JSON.stringify(index) + "\n" };
+}
+
 export async function writeRolloutSessionIndex(
   options: WriteRolloutSessionOptions,
 ): Promise<string> {
   const { scanDir, scanId, startedAt, rootThreadIds, sessions, retainEvents } =
     options;
-  const directory = await options.expectedDirectory.stat({ bigint: true });
-  if (!directory.isDirectory() || directory.ino === 0n)
-    throw new CodexSecurityError("Cannot identify the scan output directory.");
-  const identity = `${directory.dev}-${directory.ino}`;
   const root = await validatePreparedOutputDir(
     resolve(scanDir),
     undefined,
     true,
   );
-  const path = join(root, ROLLOUT_SESSION_INDEX_RELATIVE_PATH);
-  // Resume and terminal callbacks can overlap across SDK processes.
-  // An archive can rename the scan directory while its exporter is paused.
-  const writerState = join(
-    options.stateDirectory,
-    `codex-rollout-writer-${process.getuid?.() ?? "user"}-${identity}`,
-  );
-  await mkdir(writerState, { recursive: true, mode: 0o700 });
-  // A canceled scan can still publish diagnostics when the writer is available.
-  const release = await acquireCodexSecurityCredentialHomeLock(
-    writerState,
-    options.signal,
-    { allowImmediateAcquisitionOnAbort: true },
-  );
-  try {
-    const previous = await readIndex(root, scanId);
-    requireUnique(sessions.map(({ threadId }) => threadId));
-    const entries = new Map(
-      previous?.sessions.map((entry) => [entry.threadId, entry]),
+  requireUnique(sessions.map(({ threadId }) => threadId));
+  const capture = retainEvents && timestamp.safeParse(startedAt).success;
+  if (retainEvents && !capture)
+    notify(() =>
+      options.onWarning?.(
+        "Could not retain rollout events with an invalid invocation time.",
+      ),
     );
-    for (const { threadId, parentThreadId, attribution } of sessions) {
-      const saved = entries.get(threadId);
-      if (saved && saved.parentThreadId !== parentThreadId) {
-        throw new CodexSecurityError(
-          "The rollout session parent changed for an existing thread.",
-        );
-      }
-      const entry = saved ?? { threadId, parentThreadId };
-      if (attribution && entry.attribution !== "recorded")
-        entry.attribution = attribution;
-      entries.set(threadId, entry);
-    }
-    const index = {
-      schemaVersion: 1,
-      scanId,
-      rootThreadIds: [
-        ...new Set([...(previous?.rootThreadIds ?? []), ...rootThreadIds]),
-      ],
-      sessions: [...entries.values()],
-    };
-    indexSchema.parse(index);
-    let spool: FileHandle | undefined;
-    const pending: { filename: string; start: number; end: number }[] = [];
-    try {
-      if (retainEvents && !timestamp.safeParse(startedAt).success) {
+  // Only a hint to avoid reading an already saved stream. Another publisher
+  // may replace the index as we read it, so merge/validate again under lock.
+  const previous = capture
+    ? await readIndex(root, scanId).catch(() => null)
+    : null;
+  const saved = new Map(
+    previous?.sessions.map((entry) => [entry.threadId, entry]),
+  );
+  const staged: StagedSession[] = [];
+  let spool: FileHandle | undefined;
+  try {
+    for (const source of sessions) {
+      const { threadId, parentThreadId, attribution } = source;
+      const entry: StagedSession = { threadId, parentThreadId, attribution };
+      staged.push(entry);
+      if (!capture || hasSegment(saved.get(threadId), startedAt)) continue;
+      try {
+        // A failed stream can leave unpublished bytes between complete segments.
+        const start = (await spool?.stat())?.size ?? 0;
+        for await (const event of source.events()) {
+          spool ??= await openEventSpool(options.stateDirectory);
+          await spool.writeFile(JSON.stringify(event) + "\n");
+        }
+        const end = (await spool?.stat())?.size ?? 0;
+        if (end > start) entry.range = { start, end };
+      } catch {
         notify(() =>
           options.onWarning?.(
-            "Could not retain rollout events with an invalid invocation time.",
+            `Could not retain rollout events for thread ${threadId}.`,
           ),
         );
-      } else if (retainEvents) {
-        for (const source of sessions) {
-          const entry = entries.get(source.threadId)!;
-          const segments = entry.eventSegments ?? [];
-          if (
-            segments.some(
-              (s) => compareTimestamps(s.startedAt, startedAt) === 0,
-            )
-          )
-            continue;
-          try {
-            // A failed stream can leave unpublished bytes between complete segments.
-            const start = (await spool?.stat())?.size ?? 0;
-            for await (const event of source.events()) {
-              spool ??= await openEventSpool(writerState);
-              await spool.writeFile(JSON.stringify(event) + "\n");
-            }
-            const end = (await spool?.stat())?.size ?? 0;
-            if (end === start) continue;
-            const filename = `events-${randomUUID()}.jsonl`;
-            entry.eventSegments = [
-              ...segments,
-              { startedAt, path: filename },
-            ].sort((a, b) => compareTimestamps(a.startedAt, b.startedAt));
-            pending.push({ filename, start, end });
-          } catch {
-            notify(() =>
-              options.onWarning?.(
-                `Could not retain rollout events for thread ${source.threadId}.`,
-              ),
-            );
-          }
-        }
       }
-      const contents = JSON.stringify(index) + "\n";
+    }
+    const publication: Publication = {
+      scanId,
+      startedAt,
+      rootThreadIds,
+      sessions: staged,
+    };
+    const input = JSON.stringify(publication);
+    const fds = [options.expectedDirectory.fd];
+    if (spool) fds.push(spool.fd);
+    while (true) {
       const result = await runCodexCommand(
         { command: process.execPath },
-        [
-          fileURLToPath(new URL("./rollout-publish.js", import.meta.url)),
-          identity,
-          root,
-        ],
+        [fileURLToPath(new URL("./rollout-publish.js", import.meta.url)), root],
         { SystemRoot: process.env["SystemRoot"] },
-        JSON.stringify({ pending, contents }),
+        input,
         undefined,
         {
           cwd: fileURLToPath(new URL(".", import.meta.url)),
-          extraInputFd: pending.length ? spool?.fd : undefined,
+          extraInputFds: fds,
         },
       );
-      if (!result.success)
+      if (result.success)
+        return join(root, ROLLOUT_SESSION_INDEX_RELATIVE_PATH);
+      if (result.exitCode !== ROLLOUT_PUBLISH_BUSY)
         throw new CodexSecurityError(
           result.stderr || "Could not publish the rollout index.",
         );
-    } finally {
-      await spool?.close();
+      // Even canceled scans may publish if the first attempt is uncontended.
+      await delay(25, undefined, { signal: options.signal });
     }
-    return path;
   } finally {
-    await release();
+    await spool?.close();
   }
 }

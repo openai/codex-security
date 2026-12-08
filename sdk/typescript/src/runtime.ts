@@ -452,7 +452,19 @@ export async function acquireScanExecutionLock(
   await mkdir(directory, { recursive: true, mode: 0o700 });
   requirePrivateOutputDirectory(await stat(directory), directory);
   const identity = createHash("sha256").update(scanDirectory).digest("hex");
-  const path = join(directory, `${identity}.sqlite3`);
+  const release = await tryAcquireScanFileLock(
+    join(directory, `${identity}.sqlite3`),
+  );
+  if (!release)
+    throw new CodexSecurityError(
+      "This scan is already running in another CLI or SDK call.",
+    );
+  return release;
+}
+
+export async function tryAcquireScanFileLock(path: string) {
+  const existing = await lstat(path).catch(nullIfMissingFileError);
+  if (existing) requireCredentialLockDatabaseFile(existing, path);
   const database = sqliteDatabaseOpener()(path);
   try {
     if (process.platform !== "win32") await chmod(path, 0o600);
@@ -460,11 +472,7 @@ export async function acquireScanExecutionLock(
     database.exec("BEGIN EXCLUSIVE");
   } catch (error) {
     database.close();
-    if (sqliteBusy(error)) {
-      throw new CodexSecurityError(
-        "This scan is already running in another CLI or SDK call.",
-      );
-    }
+    if (sqliteBusy(error)) return null;
     throw error;
   }
   return () => database.close();
@@ -489,12 +497,8 @@ export async function withCredentialHomeLock<T>(
 export async function acquireCodexSecurityCredentialHomeLock(
   codexHome: string,
   signal?: AbortSignal,
-  options: { allowImmediateAcquisitionOnAbort?: boolean } = {},
 ): Promise<() => Promise<void>> {
-  const acquisitionSignal = options.allowImmediateAcquisitionOnAbort
-    ? undefined
-    : signal;
-  throwIfSignalAborted(acquisitionSignal);
+  throwIfSignalAborted(signal);
   const homeMetadata = await requireSecureCredentialHome(codexHome);
   const checkHome = () =>
     requireSecureCredentialHome(codexHome, { expected: homeMetadata });
@@ -538,7 +542,7 @@ export async function acquireCodexSecurityCredentialHomeLock(
 
     database.exec("PRAGMA busy_timeout = 0");
     while (true) {
-      throwIfSignalAborted(acquisitionSignal);
+      throwIfSignalAborted(signal);
       await checkHome();
       try {
         database.exec("BEGIN EXCLUSIVE");
@@ -3208,9 +3212,9 @@ export async function runCodexCommand(
     registrationHandshake = false,
     stdinPrefix,
     cwd,
-    extraInputFd,
+    extraInputFds = [],
   }: {
-    extraInputFd?: number;
+    extraInputFds?: number[];
     registrationHandshake?: boolean;
     stdinPrefix?: string;
     cwd?: string;
@@ -3235,9 +3239,7 @@ export async function runCodexCommand(
       env: selected?.environment ?? environment,
       stdio: registrationHandshake
         ? ["pipe", "pipe", "pipe", "pipe"]
-        : extraInputFd === undefined
-          ? ["pipe", "pipe", "pipe"]
-          : ["pipe", "pipe", "pipe", extraInputFd],
+        : ["pipe", "pipe", "pipe", ...extraInputFds],
       windowsHide: true,
       signal: commandSignal,
     },
