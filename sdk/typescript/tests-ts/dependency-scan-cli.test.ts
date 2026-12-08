@@ -602,7 +602,7 @@ describe("dependency scanning CLI", () => {
     expect(observedOptions).toMatchObject({
       auth: "chatgpt",
       target: DiffTarget.workingTree({ base: "origin/main" }),
-      knowledgeBasePaths: ["/shared/security-context"],
+      knowledgeBasePaths: [resolve("/shared/security-context")],
       failureSeverity: "high",
       maxCostUsd: 2,
     });
