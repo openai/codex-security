@@ -16,22 +16,22 @@ SELECT p.scan_id, p.scope_file_count, p.updated_at AS progress_updated_at,
                'status', CASE WHEN scans.canceled_at <> '' THEN 'canceled' ELSE scans.status END,
                'updatedAt', p.updated_at
            ),
-           CASE WHEN run.scan_id IS NULL THEN '{}' ELSE
-               json_object('independentReviews', json_object(
-                   'active', count(*) FILTER (WHERE worker.status IN ('queued', 'running')),
+           CASE WHEN run.scan_id IS NULL THEN '{}' ELSE (
+               SELECT json_object('independentReviews', json_object(
+                   'active', active,
                    'completed', run.completion_sequence,
                    'maximum', run.max_discovery_runs,
                    'consolidating', json(CASE WHEN scans.status = 'running' AND (
-                       run.phase IN ('reducing', 'terminal') OR (
-                           count(*) FILTER (WHERE worker.status IN ('queued', 'running')) = 0
-                           AND count(*) FILTER (WHERE worker.status = 'succeeded' AND worker.merge_state = 'buffered') > 0
-                       )
+                       run.phase IN ('reducing', 'terminal') OR (active = 0 AND buffered > 0)
                    ) THEN 'true' ELSE 'false' END)
                ))
-           END
+               FROM (
+                   SELECT count(*) FILTER (WHERE status IN ('queued', 'running')) AS active,
+                          count(*) FILTER (WHERE status = 'succeeded' AND merge_state = 'buffered') AS buffered
+                   FROM deep_scan_workers WHERE scan_id = run.scan_id AND kind = 'discovery'
+               )
+           ) END
        ) AS progress_json
 FROM scans JOIN scan_progress AS p ON p.scan_id = scans.id
 LEFT JOIN deep_scan_runs AS run ON scans.mode = 'deep' AND run.scan_id = scans.id
-LEFT JOIN deep_scan_workers AS worker ON worker.scan_id = run.scan_id AND worker.kind = 'discovery'
 WHERE scans.id = ?
-GROUP BY scans.id
