@@ -4445,7 +4445,12 @@ export async function main(
   });
   function findingsCommand(verb: "import" | "upload", collector?: string) {
     const local = verb === "import";
-    const file = z.string().describe("Saved scanner report.");
+    const file = local
+      ? z.string().describe("Saved scanner report.")
+      : z
+          .string()
+          .optional()
+          .describe("Saved scanner report. Omit when using --import-id.");
     return Cli.command({
       description: local
         ? "Save scanner evidence locally without contacting Cloud."
@@ -4479,7 +4484,7 @@ export async function main(
         ? "Preview with --dry-run. Use findings imports to find a saved batch for upload."
         : "Preview the account, repository and visibility with --dry-run. Use --import-id from the original checkout to upload a saved batch.",
       destructive: true,
-      args: z.object({ file: local ? file : file.optional() }),
+      args: z.object({ file }),
       options: z.object({
         repository: local
           ? optionValue("--repository")
