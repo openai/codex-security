@@ -2790,6 +2790,21 @@ export async function main(
     withTerminalErrorsHandled(errorOutput, () =>
       runScanImport(options, errorOutput, dependencies),
     );
+  function failCommand(error: unknown, status = 2): never {
+    exitCode = status;
+    writeOptionalDiagnostic(
+      errorOutput,
+      `codex-security: ${diagnosticLines(error)}\n`,
+    );
+    throw error;
+  }
+  function unsupportedScanFormat(): never {
+    failCommand(
+      new CodexSecurityError(
+        "Markdown output is not supported for scan results.",
+      ),
+    );
+  }
   const history = async (
     args: readonly string[] | (() => Promise<JsonObject>),
     select: (value: JsonObject) => JsonObject | Promise<JsonObject> = (value) =>
@@ -2810,12 +2825,7 @@ export async function main(
             )),
       );
     } catch (error) {
-      exitCode = 2;
-      writeOptionalDiagnostic(
-        errorOutput,
-        `codex-security: ${diagnosticLines(error)}\n`,
-      );
-      throw error;
+      failCommand(error);
     }
   };
   const latestScans = async (
@@ -3421,12 +3431,7 @@ export async function main(
       ),
       async run({ args, error: incurError, format, options }) {
         if (format === "md") {
-          const error = new CodexSecurityError(
-            "Markdown output is not supported for scan results.",
-          );
-          errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`);
-          exitCode = 2;
-          throw error;
+          unsupportedScanFormat();
         }
         let scanArguments: ScanArguments;
         try {
@@ -5722,12 +5727,7 @@ export async function main(
         if (options.host)
           throw new CodexSecurityError("Use scan --host [--diff REF].");
         if (format === "md") {
-          const error = new CodexSecurityError(
-            "Markdown output is not supported for scan results.",
-          );
-          errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`);
-          exitCode = 2;
-          throw error;
+          unsupportedScanFormat();
         }
         let outcome: ScanOutcome;
         try {
@@ -5971,9 +5971,7 @@ export async function main(
             failOnSeverity: options.failOnSeverity,
           };
         } catch (error) {
-          errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`);
-          exitCode = 2;
-          throw error;
+          failCommand(error);
         }
       },
     })
@@ -6659,9 +6657,7 @@ export async function main(
           return { ...result };
         } catch (error) {
           stopDashboard();
-          exitCode = interruptedExitCode(controller.signal) ?? 2;
-          errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`);
-          throw error;
+          failCommand(error, interruptedExitCode(controller.signal));
         } finally {
           stopDashboard();
           signalHandlers(dependencies, "remove", onInterrupt, onTerminate);
@@ -7128,11 +7124,8 @@ export async function main(
           }
           exitCode = 0;
         } catch (error) {
-          if (exitCode !== 2) {
-            errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`);
-          }
-          exitCode = 2;
-          throw error;
+          if (exitCode === 2) throw error;
+          failCommand(error);
         }
       },
     })
@@ -7340,9 +7333,7 @@ export async function main(
             },
           );
         } catch (error) {
-          exitCode = 2;
-          errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`);
-          throw error;
+          failCommand(error);
         } finally {
           await knowledgeBase?.cleanup();
         }

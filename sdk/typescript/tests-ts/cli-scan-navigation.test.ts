@@ -85,41 +85,35 @@ async function history(root: string, status = "failed") {
 
 describe("scan navigation", () => {
   test.each(["sync", "async"] as const)(
-    "returns the history error as JSON after a %s stderr failure",
+    "returns the saved result or history error after a %s stderr failure",
     async (kind) => {
-      const stderr = failingOutput(kind);
-      const stdout = capture();
+      const show = async (
+        onWorkbench: () => JsonObject,
+        ...flags: string[]
+      ) => {
+        const stderr = failingOutput(kind);
+        const stdout = capture();
+        const status = await main(
+          ["scans", "show", completedId, ...flags],
+          stdout.stream,
+          stderr.stream,
+          dependencies({ onWorkbench }),
+        );
+        await stderr.check();
+        return { status, text: stdout.text() };
+      };
+      const saved = await show(() => ({ scan: completed }));
+      expect(saved.status).toBe(0);
+      expect(saved.text).toContain(completedId);
       const message = "Saved scan no longer exists.";
-      const status = await main(
-        ["scans", "show", completedId, "--json", "--full-output"],
-        stdout.stream,
-        stderr.stream,
-        dependencies({ onWorkbench: throwing(message) }),
-      );
-      expect(status).toBe(2);
-      expect(JSON.parse(stdout.text())).toMatchObject({
+      const failed = await show(throwing(message), "--json", "--full-output");
+      expect(failed.status).toBe(2);
+      expect(JSON.parse(failed.text)).toMatchObject({
         ok: false,
         error: { message },
       });
-      await stderr.check();
     },
   );
-
-  test("a synchronous navigation failure still returns the requested result", async () => {
-    const stderr = failingOutput("sync");
-    const stdout = capture();
-    const deps = dependencies({ onWorkbench: () => ({ scan: completed }) });
-    expect(
-      await main(
-        ["scans", "show", completedId],
-        stdout.stream,
-        stderr.stream,
-        deps,
-      ),
-    ).toBe(0);
-    await stderr.check();
-    expect(stdout.text()).toContain(completedId);
-  });
 
   test.each(["EPIPE", "ENOSPC"])(
     "still returns saved activity when the navigation stream emits %s",
