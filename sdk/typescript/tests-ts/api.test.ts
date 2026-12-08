@@ -1,7 +1,8 @@
 import { captureCodexTurn } from "./support/codex.js";
 import { readReviewState } from "./support/review-state.js";
 import { once } from "node:events";
-import { jsonLines, readJsonLines } from "./support/json.js";
+import { readRolloutSessionIndex } from "../src/rollout-session-index.js";
+import { readJsonLines } from "./support/json.js";
 import { createServer, type Socket } from "node:net";
 import {
   appendFile,
@@ -123,6 +124,7 @@ import {
   commandOutput,
   nativeCommand,
   completedCommand,
+  writeSessionEvents,
   writeSession as writeUsageSession,
 } from "./support/usage-rollout.js";
 import { importScan } from "../src/import-scan.js";
@@ -399,19 +401,26 @@ describe("CodexSecurity orchestration", () => {
     "indexes local rollouts before follow-up (%s, retain %p, blocked %p)",
     async (outcome, retain, blocked) => {
       const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const native = join(codexHome, "sessions");
+      let rollout: string;
       const destination = join(scanDir, "artifacts", "rollout-sessions");
       const indexPath = join(destination, "index.json");
-      const startedAt = new Date(Date.now() - 60_000).toISOString();
-      const timestamp = new Date(Date.now() - 45_000).toISOString();
-      const finishedAt = new Date(Date.now() - 30_000).toISOString();
-      const afterCompletion = new Date(Date.now() - 15_000).toISOString();
-      const event = (timestamp: string, payload: Record<string, string>) => ({
+      const now = Date.now();
+      const before = (seconds: number) =>
+        new Date(now - seconds * 1000).toISOString();
+      const startedAt = before(60);
+      const timestamp = before(45);
+      const finishedAt = before(30);
+      const later = before(15);
+      const message = (text: string, time = timestamp) => ({
         type: "event_msg",
-        timestamp,
-        payload,
+        timestamp: time,
+        payload: { type: "user_message", message: text },
       });
-      await mkdir(native, { recursive: true });
+      const turn = (type: string, turnId: string, time = timestamp) => ({
+        type: "event_msg",
+        timestamp: time,
+        payload: { type, turn_id: turnId },
+      });
       if (blocked) {
         await mkdir(join(scanDir, "artifacts"), { recursive: true });
         await writeFile(destination, "existing file");
@@ -447,40 +456,20 @@ describe("CodexSecurity orchestration", () => {
         createCodex: codexFactory(async (prompt: string) => {
           if (++turns === 1) {
             for (const id of ["thread-1", "recorded-worker", "desktop-owner"]) {
-              await writeFile(
-                join(native, `rollout-${id}.jsonl`),
-                jsonLines([
-                  {
-                    type: "session_meta",
-                    timestamp,
-                    payload: { id, timestamp },
-                  },
-                  event(timestamp, {
-                    type: "task_started",
-                    turn_id: "scan-turn",
-                  }),
-                  event(timestamp, {
-                    type: "user_message",
-                    message: id === "thread-1" ? prompt : "Worker prompt",
-                  }),
-                  event(timestamp, {
-                    type: "agent_message",
-                    message: `private-${id}`,
-                  }),
-                  event(timestamp, {
-                    type: "task_complete",
-                    turn_id: "scan-turn",
-                  }),
-                  event(afterCompletion, {
-                    type: "task_started",
-                    turn_id: "later-turn",
-                  }),
-                  event(afterCompletion, {
-                    type: "user_message",
-                    message: "already-present-manual-turn",
-                  }),
-                ]),
+              const path = await writeSessionEvents(
+                codexHome,
+                id,
+                [
+                  turn("task_started", "scan-turn"),
+                  message(id === "thread-1" ? prompt : "Worker prompt"),
+                  { ...legacyMessage(`private-${id}`), timestamp },
+                  turn("task_complete", "scan-turn"),
+                  turn("task_started", "later-turn", later),
+                  message("already-present-manual-turn", later),
+                ],
+                { timestamp },
               );
+              if (id === "thread-1") rollout = path;
             }
             if (outcome === "canceled") {
               controller.abort();
@@ -491,22 +480,13 @@ describe("CodexSecurity orchestration", () => {
             await copyCompletedScan(root);
           } else {
             indexAtFollowup = existsSync(indexPath);
-            await appendFile(
-              join(native, "rollout-thread-1.jsonl"),
-              "\n" +
-                JSON.stringify(
-                  event(timestamp, {
-                    type: "user_message",
-                    message: "private-follow-up",
-                  }),
-                ),
-            );
+            await appendRecord(rollout, message("private-follow-up"));
           }
           return { events: completedEvents() };
         }, "thread-1"),
       });
       const result = client.run(repository, {
-        ...(retain ? { retainRolloutSessions: true } : {}),
+        ...(retain && { retainRolloutSessions: true }),
         signal: controller.signal,
         postScanPrompt: "Run the configured follow-up.",
         onWarning: (warning) => warnings.push(warning),
@@ -533,12 +513,10 @@ describe("CodexSecurity orchestration", () => {
         expect(warnings).toContain("Could not save the rollout session index.");
         return;
       }
-      const index = JSON.parse(await readFile(indexPath, "utf8")) as {
-        sessions: {
-          threadId: string;
-          eventSegments?: { startedAt: string; path: string }[];
-        }[];
-      };
+      const index = (await readRolloutSessionIndex(
+        scanDir,
+        "scan_example_001",
+      ))!;
       expect(index.sessions.map((session) => session.threadId).sort()).toEqual([
         "recorded-worker",
         "thread-1",

@@ -1,20 +1,25 @@
-import { createHash } from "node:crypto";
-import { writeJson, writeJsonLines } from "./support/json.js";
+import { sha256 } from "./support/finding-identity.js";
+import { writeJson } from "./support/json.js";
 import { cp, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
   type ScanRolloutSession,
   scanRolloutSessions,
+} from "../src/rollout-capture.js";
+import {
   savedScanLogBoundaries,
   findScanSession,
   readSavedScanLogs,
   readScanLogs,
 } from "../src/scan-logs.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { legacyMessage, parentMetadata } from "./support/usage-rollout.js";
+import {
+  legacyMessage,
+  writeSessionEvents as writeSession,
+} from "./support/usage-rollout.js";
 
 const { temporaryDirectory: temporaryHome, cleanup } = createApiTestFixtures(
   "codex-security-scan-logs-",
@@ -34,38 +39,11 @@ function readParentLogs(codexHome: string | readonly string[]) {
   return readScanLogs({ scanId: "scan-1", threadId: "parent", codexHome });
 }
 
-async function writeSession(
-  home: string,
-  threadId: string,
-  events: Record<string, unknown>[] = [],
-  {
-    parent,
-    parentField = "source",
-    timestamp,
-    cwd,
-  }: {
-    parent?: string;
-    parentField?: Parameters<typeof parentMetadata>[1];
-    timestamp?: string;
-    cwd?: string;
-  } = {},
-) {
-  const directory = join(home, "sessions", "2026", "08", "11");
+async function receiptFixture() {
+  const home = await temporaryHome();
+  const directory = join(home, "worker-usage", "scan");
   await mkdir(directory, { recursive: true });
-  const path = join(directory, `rollout-${threadId}.jsonl`);
-  await writeJsonLines(path, [
-    {
-      type: "session_meta",
-      payload: {
-        id: threadId,
-        ...(timestamp === undefined ? {} : { timestamp }),
-        ...(cwd === undefined ? {} : { cwd }),
-        ...(parent === undefined ? {} : parentMetadata(parent, parentField)),
-      },
-    },
-    ...events,
-  ]);
-  return path;
+  return { home, directory, workerReceipts: { directory, scanId: "scan" } };
 }
 
 function writeReceipt(
@@ -364,10 +342,13 @@ describe("saved scan logs", () => {
   test("indexes execution threads and exports their finishing turns without unrelated history", async () => {
     const home = await temporaryHome();
     await writeSession(home, "desktop-owner", [], { timestamp: at("000") });
-    await writeSession(home, "sibling", [], {
-      parent: "desktop-owner",
-      timestamp: at("002"),
-    });
+    for (const [id, parent, created] of [
+      ["sibling", "desktop-owner", "002"],
+      ["early", "root", "000"],
+      ["late", "root", "0035"],
+      ["late-grandchild", "late", "0038"],
+    ] as const)
+      await writeSession(home, id, [], { parent, timestamp: at(created) });
     await writeSession(
       home,
       "personal-fork",
@@ -378,18 +359,6 @@ describe("saved scan logs", () => {
         timestamp: at("002"),
       },
     );
-    await writeSession(home, "early", [], {
-      parent: "root",
-      timestamp: at("000"),
-    });
-    await writeSession(home, "late", [], {
-      parent: "root",
-      timestamp: at("0035"),
-    });
-    await writeSession(home, "late-grandchild", [], {
-      parent: "late",
-      timestamp: at("0038"),
-    });
     await writeSession(
       home,
       "root",
@@ -548,9 +517,7 @@ describe("saved scan logs", () => {
   });
 
   test("retains standalone Deep comparisons only for receipts belonging to this invocation", async () => {
-    const home = await temporaryHome();
-    const directory = join(home, "worker-usage", "scan");
-    await mkdir(directory, { recursive: true });
+    const { home, directory, workerReceipts } = await receiptFixture();
     await writeFile(join(directory, "broken.json"), "{");
     for (const [id, scanId, startedAt] of [
       ["comparison", "scan", at("002")],
@@ -589,7 +556,7 @@ describe("saved scan logs", () => {
       );
     }
     const sessions = await readRollouts(home, "001", "009", {
-      workerReceipts: { directory, scanId: "scan" },
+      workerReceipts,
     });
     expect(sessions.map(({ threadId }) => threadId)).toEqual(["comparison"]);
     expect(responses(await retainedEvents(...sessions))).toEqual([
@@ -605,9 +572,7 @@ describe("saved scan logs", () => {
   ] as const)(
     "exports only proven turns in a retried discovery session (receipt IDs for %s)",
     async (receiptIds, expected) => {
-      const home = await temporaryHome();
-      const directory = join(home, "worker-usage", "scan");
-      await mkdir(directory, { recursive: true });
+      const { home, directory, workerReceipts } = await receiptFixture();
       const events = [];
       for (const [turnId, start, end] of [
         ["failed-attempt", "001", "003"],
@@ -624,9 +589,7 @@ describe("saved scan logs", () => {
           ...(hasId &&
             failed && {
               observedAt: at(end),
-              inputSha256: createHash("sha256")
-                .update("submitted " + turnId)
-                .digest("hex"),
+              inputSha256: sha256("submitted " + turnId),
             }),
           outcome: failed ? "failed" : "succeeded",
           startedAt: at(start),
@@ -669,7 +632,7 @@ describe("saved scan logs", () => {
       }
       const sessions = await readRollouts(home, "001", "010", {
         executionThreadIds: ["worker"],
-        workerReceipts: { directory, scanId: "scan" },
+        workerReceipts,
       });
       expect(sessions.map(({ threadId }) => threadId)).toContain("worker");
       const retained = await retainedEvents(...sessions);
@@ -688,9 +651,7 @@ describe("saved scan logs", () => {
   ] as const)(
     "binds failed discovery retries to their native submitted input (%s)",
     async (scenario) => {
-      const home = await temporaryHome();
-      const directory = join(home, "worker-usage", "scan");
-      await mkdir(directory, { recursive: true });
+      const { home, directory, workerReceipts } = await receiptFixture();
       const events = [];
       for (const [id, start, end] of [
         ["first", "001", "003"],
@@ -711,7 +672,7 @@ describe("saved scan logs", () => {
             observedAt: at(
               scenario === "outside receipt" && id === "first" ? start : end,
             ),
-            inputSha256: createHash("sha256").update(text).digest("hex"),
+            inputSha256: sha256(text),
           });
         events.push(started, injected(text, start));
         if (scenario === "late" && id === "first")
@@ -738,7 +699,7 @@ describe("saved scan logs", () => {
       await writeSession(home, "worker", events, { timestamp: at("001") });
       const sessions = await readRollouts(home, "001", "011", {
         // Failed registration can leave the host receipts as the only thread binding.
-        workerReceipts: { directory, scanId: "scan" },
+        workerReceipts,
       });
       expect(
         sessions.map(({ threadId, attribution }) => [threadId, attribution]),
@@ -756,9 +717,7 @@ describe("saved scan logs", () => {
   );
 
   test("rejects annotated worker input without a receipt", async () => {
-    const home = await temporaryHome();
-    const directory = join(home, "worker-usage", "scan");
-    await mkdir(directory, { recursive: true });
+    const { home, workerReceipts } = await receiptFixture();
     const tagged =
       "submitted\n\nWorker attempt ID: 00000000-0000-0000-0000-000000000000";
     await writeSession(
@@ -776,15 +735,14 @@ describe("saved scan logs", () => {
     );
     const sessions = await readRollouts(home, "001", "010", {
       executionThreadIds: ["worker"],
-      workerReceipts: { directory, scanId: "scan" },
+      workerReceipts,
     });
     expect(callIds(await retainedEvents(...sessions))).toEqual([]);
   });
 
   test("keeps registered worker lineages when the execution root rollout is missing", async () => {
     const home = await temporaryHome();
-    const startedAt = "2026-08-11T12:00:00Z",
-      completedAt = "2026-08-11T12:03:00Z";
+    const startedAt = at("001");
     await writeSession(home, "worker", [], { timestamp: startedAt });
     await writeSession(home, "child", [], {
       parent: "worker",
@@ -795,12 +753,9 @@ describe("saved scan logs", () => {
       join(home, "sessions", "rollout-corrupt.jsonl.zst"),
       "corrupt",
     );
-    const sessions = await scanRolloutSessions({
+    const sessions = await readRollouts(home, "001", "010", {
       rootThreadId: "missing",
       executionThreadIds: ["worker"],
-      codexHome: home,
-      startedAt,
-      completedAt,
     });
     expect(sessions.map((s) => s.threadId)).toEqual(["worker", "child"]);
   });
@@ -838,10 +793,7 @@ describe("saved scan logs", () => {
       join(
         archive,
         "archived_sessions",
-        "2026",
-        "08",
-        "11",
-        "rollout-parent.jsonl.zst",
+        relative(join(compressed, "sessions"), path + ".zst"),
       ),
     ]);
     expect(result.events.slice(1).map((e) => e["event"])).toEqual([a, b, b, c]);

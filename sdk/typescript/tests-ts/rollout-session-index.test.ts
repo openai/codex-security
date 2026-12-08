@@ -27,6 +27,7 @@ afterEach(cleanup);
 const scanId = "scan-1";
 const rootThreadIds = ["parent"];
 const startedAt = "2026-07-01T09:00:00.000Z";
+const invocation = { scanId, startedAt, rootThreadIds };
 const later = "2026-07-01T10:00:00.000Z";
 function rows(threadId: string) {
   return [
@@ -80,9 +81,7 @@ test("indexes lineage without reading rollout contents by default", async () => 
   let opened = false;
   const path = await writeRolloutSessionIndex({
     scanDir,
-    scanId,
-    startedAt,
-    rootThreadIds,
+    ...invocation,
     sessions: lineage.map((entry) => ({
       ...entry,
       events() {
@@ -113,8 +112,7 @@ test("round-trips large session metadata without retaining events", async () => 
   );
   const path = await writeRolloutSessionIndex({
     scanDir,
-    scanId,
-    startedAt,
+    ...invocation,
     rootThreadIds: threads,
     sessions: threads.map((thread) => session(thread, null)),
   });
@@ -124,25 +122,30 @@ test("round-trips large session metadata without retaining events", async () => 
   expect(index!.sessions.map((entry) => entry.threadId)).toEqual(threads);
 });
 
-test("publishes only metadata when the first event export fails partway", async () => {
+test("retains complete sessions on either side of an interrupted worker", async () => {
   const scanDir = await temporaryDirectory();
   const warnings: string[] = [];
   const path = await writeRolloutSessionIndex({
     scanDir,
-    scanId,
-    startedAt,
-    rootThreadIds,
-    sessions: [session("parent", null), interrupted],
+    ...invocation,
+    sessions: [
+      session("parent", null),
+      interrupted,
+      session("sibling", "parent"),
+    ],
     retainEvents: true,
     onWarning: (warning) => warnings.push(warning),
   });
   expect(warnings).toHaveLength(1);
   const index = await readRolloutSessionIndex(scanDir, scanId);
-  expect(index!.sessions).toEqual([
-    { threadId: "parent", parentThreadId: null },
-    { threadId: "child", parentThreadId: "parent" },
-  ]);
-  expect(await readdir(dirname(path))).toEqual(["index.json"]);
+  const [parent, child, sibling] = index!.sessions;
+  expect(child).toEqual({ threadId: "child", parentThreadId: "parent" });
+  for (const entry of [parent!, sibling!]) {
+    expect(entry.eventSegments).toHaveLength(1);
+    const log = join(dirname(path), entry.eventSegments![0]!.path);
+    expect(await readJsonLines(log)).toEqual(rows(entry.threadId));
+  }
+  expect(await readdir(dirname(path))).toHaveLength(3);
 });
 
 const abruptExit =
@@ -169,9 +172,7 @@ test(abruptExit, async () => {
   await writeRolloutSessionIndex({
     scanDir,
     stateDirectory,
-    scanId,
-    startedAt,
-    rootThreadIds,
+    ...invocation,
     retainEvents: true,
     sessions: [
       {
@@ -189,7 +190,7 @@ test(abruptExit, async () => {
 
 test("a canceled exporter does not wait for a paused writer", async () => {
   const scanDir = await temporaryDirectory();
-  const options = { scanDir, scanId, rootThreadIds, startedAt };
+  const options = { ...invocation, scanDir };
   const writing = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
   const writer = writeRolloutSessionIndex({
@@ -246,9 +247,7 @@ test("a stale exporter leaves an empty replacement available for scan registrati
       scanDir,
       stateDirectory: join(root, "state"),
       expectedDirectory,
-      scanId,
-      startedAt,
-      rootThreadIds,
+      ...invocation,
       sessions: [session("parent", null)],
     }),
   ).rejects.toThrow("changed before rollout publication");
@@ -263,7 +262,7 @@ test("a delayed export cannot publish into a replacement scan directory", async 
   const scanDir = join(root, "scan");
   const stateDirectory = join(root, "state");
   await mkdir(scanDir, { mode: 0o700 });
-  const options = { scanDir, stateDirectory, scanId, startedAt, rootThreadIds };
+  const options = { ...invocation, scanDir, stateDirectory };
   const writing = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
   const old = writeRolloutSessionIndex({
@@ -313,9 +312,7 @@ test("metadata retries and failed refreshes preserve published events and unrela
   }
   const options = {
     scanDir,
-    scanId,
-    startedAt,
-    rootThreadIds,
+    ...invocation,
     sessions: [session("parent", null), session("child", "parent")],
   };
   const path = await writeRolloutSessionIndex({
@@ -363,24 +360,12 @@ test("metadata retries and failed refreshes preserve published events and unrela
   await writeRolloutSessionIndex({
     ...options,
     startedAt: later,
-    sessions: [
-      session("parent", null),
-      session("late-child", "parent"),
-      interrupted,
-    ],
+    sessions: [interrupted],
     retainEvents: true,
     onWarning: (warning) => warnings.push(warning),
   });
   expect(warnings).toHaveLength(1);
-  const recovered = await readRolloutSessionIndex(scanDir, scanId);
-  expect(recovered!.rootThreadIds).toEqual(resumed!.rootThreadIds);
-  expect(recovered!.sessions).toHaveLength(4);
-  expect(recovered!.sessions).toEqual(
-    expect.arrayContaining([
-      ...resumed!.sessions,
-      { threadId: "late-child", parentThreadId: "parent" },
-    ]),
-  );
+  expect(await readRolloutSessionIndex(scanDir, scanId)).toEqual(resumed);
   for (const { threadId, log } of logs)
     expect(await readJsonLines(log)).toEqual(rows(threadId));
   expect(await readFile(sentinel, "utf8")).toBe("keep");
@@ -395,9 +380,8 @@ test("retains disjoint invocations chronologically and reads each invocation onl
   const archive = (start: string, childIdentified = true) =>
     writeRolloutSessionIndex({
       scanDir,
-      scanId,
+      ...invocation,
       startedAt: start,
-      rootThreadIds,
       retainEvents: true,
       sessions: [
         {
@@ -450,9 +434,7 @@ test("refuses a linked artifact directory without writing through it", async () 
   await expect(
     writeRolloutSessionIndex({
       scanDir,
-      scanId,
-      startedAt,
-      rootThreadIds,
+      ...invocation,
       sessions: [session("parent", null)],
       retainEvents: true,
     }),
@@ -464,7 +446,7 @@ test.skipIf(process.platform === "win32")(
   "rejects writable artifacts under a searchable scan directory",
   async () => {
     const scanDir = await temporaryDirectory();
-    const options = { scanDir, scanId, startedAt, rootThreadIds, sessions: [] };
+    const options = { ...invocation, scanDir, sessions: [] };
     await chmod(scanDir, 0o755);
     await writeRolloutSessionIndex(options);
     await chmod(join(scanDir, "artifacts"), 0o775);
@@ -477,9 +459,7 @@ test("refuses mismatched or unsafe saved indexes without replacing them", async 
   const scanDir = await temporaryDirectory();
   const options = {
     scanDir,
-    scanId,
-    startedAt,
-    rootThreadIds,
+    ...invocation,
     sessions: [session("parent", null)],
   };
   const path = await writeRolloutSessionIndex(options);

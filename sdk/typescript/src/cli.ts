@@ -6923,9 +6923,8 @@ export async function main(
                         onTelemetry: prompts.onTelemetry,
                         onMeasurement: prompts.onMeasurement,
                         resumeScanId: scan.scanId,
-                        ...(options.retainRolloutSessions
-                          ? { retainRolloutSessions: true }
-                          : {}),
+                        retainRolloutSessions:
+                          options.retainRolloutSessions || undefined,
                         outputDir: scanDir,
                         safetyIdentifier: recipe.safetyIdentifier,
                         postScanPrompt:
@@ -12217,23 +12216,17 @@ async function withTerminalErrorsHandled<T>(
 async function rolloutSessionIndexOutput({
   scanDir,
   scanId,
-}: Pick<ScanLogSource, "scanDir" | "scanId">): Promise<{
-  rolloutSessionIndexPath?: string;
-}> {
-  if (typeof scanDir !== "string" || typeof scanId !== "string") return {};
-  try {
-    if (await readRolloutSessionIndex(scanDir, scanId)) {
-      return {
-        rolloutSessionIndexPath: join(
-          scanDir,
-          ROLLOUT_SESSION_INDEX_RELATIVE_PATH,
-        ),
-      };
-    }
-  } catch {
-    // An inaccessible or invalid index must not hide the scan result.
-  }
-  return {};
+}: Pick<ScanLogSource, "scanDir" | "scanId">) {
+  if (typeof scanDir !== "string" || typeof scanId !== "string") return;
+  const index = await readRolloutSessionIndex(scanDir, scanId).catch(
+    () => null,
+  );
+  if (!index) return;
+  return {
+    scanDir,
+    scanId,
+    rolloutSessionIndexPath: join(scanDir, ROLLOUT_SESSION_INDEX_RELATIVE_PATH),
+  };
 }
 
 async function executeScan(
@@ -12585,9 +12578,7 @@ async function executeScan(
       safetyIdentifier: arguments_.safetyIdentifier,
       ...prompts,
       archiveExisting: arguments_.archiveExisting,
-      ...(arguments_.retainRolloutSessions
-        ? { retainRolloutSessions: true }
-        : {}),
+      retainRolloutSessions: arguments_.retainRolloutSessions || undefined,
       parentScanId: arguments_.parentScanId,
       expectedPluginVersion: arguments_.expectedPluginVersion,
       onTelemetry: (event) =>
@@ -13196,17 +13187,9 @@ async function executeScan(
         // Missing or invalid retained artifacts must not replace the execution error.
       }
     }
-    if (registeredScan !== undefined) {
-      const index = await rolloutSessionIndexOutput(registeredScan);
-      if (index.rolloutSessionIndexPath !== undefined) {
-        failureData = {
-          scanDir: registeredScan.scanDir,
-          scanId: registeredScan.scanId,
-          ...failureData,
-          ...index,
-        };
-      }
-    }
+    const index =
+      registeredScan && (await rolloutSessionIndexOutput(registeredScan));
+    if (index) failureData = { ...failureData, ...index };
   }
 
   const registration = {

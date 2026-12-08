@@ -192,6 +192,7 @@ const distModules = [
   "remediation",
   "request-metadata",
   "retry-windows-rename",
+  "rollout-capture",
   "rollout-publish",
   "rollout-session-index",
   "runtime",

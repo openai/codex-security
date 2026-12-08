@@ -1,4 +1,4 @@
-import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ThreadEvent } from "@openai/codex-sdk";
 import { afterEach, expect, setSystemTime, test } from "bun:test";
@@ -12,8 +12,7 @@ import {
   scanRuntimeDependencies,
 } from "./support/api-events.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { jsonLines } from "./support/json.js";
-import { writeSession } from "./support/usage-rollout.js";
+import { appendRecords, writeSession } from "./support/usage-rollout.js";
 
 const { cleanup, temporaryDirectory } = createApiTestFixtures();
 afterEach(cleanup);
@@ -38,17 +37,44 @@ function finalizationCommand(status: string) {
   ];
 }
 
+const scanId = "scan_example_001";
+const threadId = "thread-1";
+
+async function scanFixture() {
+  const root = await temporaryDirectory();
+  const repository = join(root, "repository");
+  const codexHome = join(root, "codex-home");
+  const scanDir = join(root, "scan");
+  await Promise.all(
+    [repository, codexHome, scanDir].map((path) =>
+      mkdir(path, { mode: 0o700 }),
+    ),
+  );
+  const dependencies = {
+    ...scanRuntimeDependencies(codexHome, scanDir),
+    environment: { CODEX_SECURITY_STATE_DIR: join(root, "state") },
+    canRunDirectDeepScan: () => false,
+  };
+  return { root, repository, codexHome, scanDir, dependencies };
+}
+
+function resumeScan(repository: string, scanDir: string) {
+  return {
+    scanId,
+    scanDir,
+    threadId,
+    targetId: "target_sha256_example",
+    targetRevision: "deadbeef",
+    recipe: { repository, target: { kind: "repository", paths: [] } },
+    contract: { target: { allowedKinds: ["git_revision"] } },
+  };
+}
+
 test.each(["pending", "finalized", "unavailable", "standard"] as const)(
   "finalizes saved completion-turn usage when accounting is %s",
   async (scenario) => {
     const mode = scenario === "standard" ? "standard" : "deep";
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const codexHome = join(root, "codex-home");
-    const scanDir = join(root, "scan");
-    await Promise.all(
-      [repository, codexHome, scanDir].map((path) => mkdir(path)),
-    );
+    const { repository, scanDir, root, dependencies } = await scanFixture();
     const commands: Array<readonly string[]> = [];
     const warnings: string[] = [];
     const observerErrors: string[] = [];
@@ -56,9 +82,7 @@ test.each(["pending", "finalized", "unavailable", "standard"] as const)(
     const completionWarning = "Synthetic saved scan warning";
     let turnFinished = false;
     await using client = TestClient.withDependencies({
-      ...scanRuntimeDependencies(codexHome, scanDir),
-      environment: { CODEX_SECURITY_STATE_DIR: join(root, "state") },
-      canRunDirectDeepScan: () => false,
+      ...dependencies,
       runWorkbench: async (_options, args, input) => {
         commands.push(args);
         if (args[0] === "complete-scan") {
@@ -136,15 +160,8 @@ test.each([
 ] as const)(
   "preserves a sealed scan and its %s outcome while finalizing usage",
   async (scenario, status) => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const codexHome = join(root, "codex-home");
-    const scanDir = join(root, "scan");
-    await Promise.all(
-      [repository, codexHome, scanDir].map((path) =>
-        mkdir(path, { mode: 0o700 }),
-      ),
-    );
+    const { repository, scanDir, codexHome, dependencies } =
+      await scanFixture();
     const report = "# Sealed scan report\n";
     await writeFile(join(scanDir, "report.md"), report);
     if (scenario === "resumed")
@@ -179,9 +196,7 @@ test.each([
       }
     }
     await using client = TestClient.withDependencies({
-      ...scanRuntimeDependencies(codexHome, scanDir),
-      environment: { CODEX_SECURITY_STATE_DIR: join(root, "state") },
-      canRunDirectDeepScan: () => false,
+      ...dependencies,
       createCodex: () => ({
         startThread: () => ({
           id: null,
@@ -194,17 +209,8 @@ test.each([
       }),
       runWorkbench: async (options, args, input): Promise<JsonObject> => {
         commands.push(args);
-        if (args[0] === "get-cli-scan-resume") {
-          return {
-            scanId: "scan_example_001",
-            scanDir,
-            targetId: "target_sha256_example",
-            targetRevision: "deadbeef",
-            threadId: "thread-1",
-            recipe: { repository, target: { kind: "repository", paths: [] } },
-            contract: { target: { allowedKinds: ["git_revision"] } },
-          };
-        }
+        if (args[0] === "get-cli-scan-resume")
+          return resumeScan(repository, scanDir);
         if (args[0] === "prepare-scan-completion") throw originalFailure;
         if (args[0] === "get-scan") {
           expect(turnExited).toBe(true);
@@ -278,17 +284,8 @@ test.each([
 ] as const)(
   "retains a running %s scan's diagnostics after %s",
   async (mode, interruption) => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const codexHome = join(root, "codex-home");
-    const scanDir = join(root, "scan");
-    await Promise.all(
-      [repository, codexHome, scanDir].map((path) =>
-        mkdir(path, { mode: 0o700 }),
-      ),
-    );
-    const scanId = "scan_example_001";
-    const threadId = "thread-1";
+    const { repository, scanDir, codexHome, dependencies } =
+      await scanFixture();
     const rollout = await writeSession(
       codexHome,
       threadId,
@@ -316,7 +313,11 @@ test.each([
         [now, "task_started"],
         [now, "user_message", prompt],
         [now, "agent_message", diagnostic],
-        [later, "agent_message", afterCutoff],
+        [
+          interruption === "transport error" ? undefined : later,
+          "agent_message",
+          afterCutoff,
+        ],
         [later, "task_started"],
         [later, "user_message", prompt],
         [later, "agent_message", laterTurn],
@@ -325,14 +326,12 @@ test.each([
         type: "event_msg",
         payload: { type, message },
       }));
-      await appendFile(rollout, jsonLines(rows) + "\n");
+      await appendRecords(rollout, rows);
       setSystemTime(Date.parse(now) + 1000);
       return { events: events() };
     }
     await using client = TestClient.withDependencies({
-      ...scanRuntimeDependencies(codexHome, scanDir),
-      environment: { CODEX_SECURITY_STATE_DIR: join(root, "state") },
-      canRunDirectDeepScan: () => false,
+      ...dependencies,
       createCodex: () => ({
         startThread: () => ({ id: null, runStreamed }),
         resumeThread: (id) => ({ id, runStreamed }),
@@ -342,15 +341,7 @@ test.each([
         if (args[0] === "register-cli-scan")
           return { ...mockWorkbench(args, input), lifecycle: { startedAt } };
         if (args[0] === "get-cli-scan-resume")
-          return {
-            scanId,
-            scanDir,
-            threadId,
-            targetId: "target_sha256_example",
-            targetRevision: "deadbeef",
-            recipe: { repository, target: { kind: "repository", paths: [] } },
-            contract: { target: { allowedKinds: ["git_revision"] } },
-          };
+          return resumeScan(repository, scanDir);
         if (args[0] === "fail-scan" && interruption === "cleanup failure")
           throw new Error("database is locked");
         if (args[0] === "get-scan")

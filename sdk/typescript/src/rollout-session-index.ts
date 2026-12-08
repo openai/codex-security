@@ -14,7 +14,7 @@ import {
   validatePreparedOutputDir,
 } from "./runtime.js";
 import { readRegularInputFile } from "./prompt-files.js";
-import type { ScanRolloutSession } from "./scan-logs.js";
+import type { ScanRolloutSession } from "./rollout-capture.js";
 import { nullIfMissingFile } from "./targets.js";
 import { compareTimestamps } from "./timestamps.js";
 import { notify } from "./value.js";
@@ -177,7 +177,8 @@ async function writePinnedRolloutIndex(
   options: WriteRolloutSessionOptions,
   handle: FileHandle,
 ): Promise<string> {
-  const { scanDir, scanId, rootThreadIds, sessions } = options;
+  const { scanDir, scanId, startedAt, rootThreadIds, sessions, retainEvents } =
+    options;
   const directory = await handle.stat({ bigint: true });
   if (!directory.isDirectory() || directory.ino === 0n)
     throw new CodexSecurityError("Cannot identify the scan output directory.");
@@ -230,49 +231,49 @@ async function writePinnedRolloutIndex(
     };
     indexSchema.parse(index);
     let spool: FileHandle | undefined;
-    let contents = JSON.stringify(index) + "\n";
     const pending: { filename: string; start: number; end: number }[] = [];
     try {
-      if (options.retainEvents) {
-        try {
-          const startedAt = timestamp.parse(options.startedAt);
-          for (const source of sessions) {
-            const entry = entries.get(source.threadId)!;
-            // Published segments are immutable. An overlapping terminal callback for
-            // this invocation may already have retained the same thread.
-            const segments = entry.eventSegments ?? [];
-            if (
-              segments.some(
-                (s) => compareTimestamps(s.startedAt, startedAt) === 0,
-              )
+      if (retainEvents && !timestamp.safeParse(startedAt).success) {
+        notify(() =>
+          options.onWarning?.(
+            "Could not retain rollout events with an invalid invocation time.",
+          ),
+        );
+      } else if (retainEvents) {
+        for (const source of sessions) {
+          const entry = entries.get(source.threadId)!;
+          const segments = entry.eventSegments ?? [];
+          if (
+            segments.some(
+              (s) => compareTimestamps(s.startedAt, startedAt) === 0,
             )
-              continue;
-            const start = pending.at(-1)?.end ?? 0;
-            let end = start;
+          )
+            continue;
+          try {
+            // A failed stream can leave unpublished bytes between complete segments.
+            const start = (await spool?.stat())?.size ?? 0;
             for await (const event of source.events()) {
               spool ??= await openEventSpool(writerState);
-              const row = Buffer.from(JSON.stringify(event) + "\n");
-              await spool.writeFile(row);
-              end += row.length;
+              await spool.writeFile(JSON.stringify(event) + "\n");
             }
+            const end = (await spool?.stat())?.size ?? 0;
             if (end === start) continue;
             const filename = `events-${randomUUID()}.jsonl`;
-            pending.push({ filename, start, end });
             entry.eventSegments = [
               ...segments,
               { startedAt, path: filename },
             ].sort((a, b) => compareTimestamps(a.startedAt, b.startedAt));
+            pending.push({ filename, start, end });
+          } catch {
+            notify(() =>
+              options.onWarning?.(
+                `Could not retain rollout events for thread ${source.threadId}.`,
+              ),
+            );
           }
-          contents = JSON.stringify(index) + "\n";
-        } catch {
-          pending.length = 0;
-          notify(() =>
-            options.onWarning?.(
-              "Could not retain rollout events. The session index preserves available metadata and previous event files.",
-            ),
-          );
         }
       }
+      const contents = JSON.stringify(index) + "\n";
       const result = await runCodexCommand(
         { command: process.execPath },
         [
