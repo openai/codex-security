@@ -90,10 +90,10 @@ describe("CLI", () => {
     const deps = dependencies();
     deps.createSecurity = mustNotInitializeCodex;
     deps.exportFindings = runArtifactExport;
-    const scan = await copyCompletedScan(root);
-    for (const [format, prefix] of [
-      ["csv", "occurrence_id,finding_id,"],
-      ["html", "<!DOCTYPE html>"],
+    const scan = join(PLUGIN_ROOT, "examples", "completed-scan");
+    for (const [format, expected] of [
+      ["csv", /^occurrence_id,finding_id,/],
+      ["html", /^<!DOCTYPE html>.*omits details of deferred review/s],
     ] as const) {
       const cli = createCliTest(main);
       expect(
@@ -102,7 +102,7 @@ describe("CLI", () => {
           deps,
         ),
       ).toBe(0);
-      expect(cli.stdout.text()).toStartWith(prefix);
+      expect(cli.stdout.text()).toMatch(expected);
       expect(cli.stdout.text()).toContain("src/extract.py");
       expect(cli.stderr.text()).toBe("");
     }

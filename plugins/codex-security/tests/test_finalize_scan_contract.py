@@ -894,10 +894,6 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertIn(str(diagnostic), stderr.getvalue())
         self.assertNotIn("Traceback", stderr.getvalue())
 
-    def test_html_explains_compact_review_coverage(self) -> None:
-        html = FINALIZER.build_findings_export(EXAMPLE_DIR.with_name("completed-scan"), "html")
-        self.assertIn(b"compact seal omits details of deferred review", html)
-
     def test_empty_html_export_conveys_interrupted_review(self) -> None:
         self.findings["findings"] = []
         self.coverage["deferred"] = [{"id": "pending", "reason": "Review of <route> is pending."}]

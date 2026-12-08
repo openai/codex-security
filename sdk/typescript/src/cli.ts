@@ -6961,7 +6961,7 @@ export async function main(
         "  codex-security export\n" +
         "  codex-security export --export-format json --output -\n" +
         "  codex-security export ../scan-results --export-format csv\n" +
-        "  codex-security export --export-format html --output findings.html\n" +
+        "  codex-security export --export-format html\n" +
         "  codex-security export --artifact threat-model --output -\n\n" +
         `Implicit filenames: ${Object.values(ARTIFACT_EXPORT_FILENAMES).join(", ")}.\n` +
         "Use --export-format for artifact format. The global --format option controls\n" +

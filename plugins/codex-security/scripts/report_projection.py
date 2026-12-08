@@ -1053,9 +1053,9 @@ summary span { padding: .15rem .45rem; border-radius: .25rem; color: white;
   background: #4b5563; text-transform: uppercase; font-size: .8rem }
 .critical { background: #7f1d1d } .high { background: #b91c1c }
 .medium { background: #99470b } .low { background: #1d4ed8 }
-dl { display: grid; grid-template-columns: max-content 1fr; gap: .5rem 1rem }
 dt { font-weight: 600 }
-dd { margin: 0 }
+dd { margin: 0 0 .5rem }
+@media (min-width: 42rem) { dl { display: grid; grid-template-columns: max-content 1fr; gap: 0 1rem } }
 code, dd, li { white-space: pre-wrap }
 @media print { details::details-content { content-visibility: visible } }
 """
