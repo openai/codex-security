@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
+import { gzipSync } from "node:zlib";
 import { assertPublicPackageContents } from "../scripts/package-public-content.mjs";
-import { readTarArchive } from "../scripts/package-tar-entries.mjs";
+import { readPackageArchive } from "../scripts/package-tar-entries.mjs";
 import {
   blockSize,
   gnuLongName,
@@ -11,7 +12,7 @@ import {
 } from "./package-tar-fixtures.js";
 
 function read(...members: Buffer[]) {
-  return readTarArchive(Buffer.concat(members));
+  return readPackageArchive(gzipSync(Buffer.concat(members)));
 }
 
 const readmePath = "package/README.md";
@@ -82,6 +83,20 @@ test("npm retains a file when a global size shortens a local PAX comment", () =>
     file("hello"),
   );
   expect(result.matchesNpm).toBe(true);
+});
+
+test("npm reads the first PAX header even when its name begins with compression magic", () => {
+  for (const name of [
+    Buffer.from([0x1f, 0x8b]),
+    Buffer.from([0x28, 0xb5, 0x2f, 0xfd]),
+  ]) {
+    const result = read(
+      tarRecord(paxRecords({ path: readmePath }), { name, type: 0x78 }),
+      file("ok", { name: "placeholder" }),
+    );
+    expect(text(result.npmFiles)).toEqual({ [readmePath]: "ok" });
+    expect(result.matchesNpm).toBe(true);
+  }
 });
 
 test("detects a duplicate npm member even when the final path and bytes agree", () => {

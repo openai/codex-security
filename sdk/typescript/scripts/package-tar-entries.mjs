@@ -1,5 +1,9 @@
+import { gunzipSync } from "node:zlib";
 import { resolveNpmTar } from "./package-smoke-npm.mjs";
-import { assertPublicText } from "./package-public-content.mjs";
+import {
+  assertPublicText,
+  MAX_EXPANDED_ASSET_BYTES,
+} from "./package-public-content.mjs";
 
 const blockSize = 512;
 function invalidTarEntry() {
@@ -56,7 +60,7 @@ function paxAttributes(contents) {
 
 const tar = await resolveNpmTar();
 
-function readNpmInventory(bytes, entries, files) {
+function readNpmInventory(compressedArchive, entries, files) {
   const pending = new Set(entries.map(({ path }) => path));
   const npmFiles = new Map();
   let valid = true;
@@ -64,8 +68,7 @@ function readNpmInventory(bytes, entries, files) {
   const reject = () => {
     valid = false;
   };
-  // npm's reader consumes this uncompressed buffer synchronously. Require a
-  // complete, warning-free list with the same unique members and file bytes.
+  // Require a complete, warning-free list with the same unique members and file bytes.
   const parser = tar.t({
     sync: true,
     onwarn: reject,
@@ -88,11 +91,16 @@ function readNpmInventory(bytes, entries, files) {
   parser.on("end", () => {
     finished = true;
   });
-  parser.end(bytes);
+  // npm detects compression from the first bytes. Give it the original gzip
+  // stream whose expanded size we've already checked.
+  parser.end(compressedArchive);
   return { npmFiles, matchesNpm: finished && valid && pending.size === 0 };
 }
 
-export function readTarArchive(archiveBytes) {
+export function readPackageArchive(compressedArchive) {
+  const archiveBytes = gunzipSync(compressedArchive, {
+    maxOutputLength: MAX_EXPANDED_ASSET_BYTES,
+  });
   const entries = [];
   const archiveFiles = new Map();
   const archiveMetadata = [];
@@ -188,9 +196,10 @@ export function readTarArchive(archiveBytes) {
   if (archiveBytes.subarray(offset).some((byte) => byte !== 0))
     invalidTarEntry();
   return {
+    expandedSize: archiveBytes.byteLength,
     entries,
     files: archiveFiles,
     metadata: archiveMetadata,
-    ...readNpmInventory(archiveBytes, entries, archiveFiles),
+    ...readNpmInventory(compressedArchive, entries, archiveFiles),
   };
 }

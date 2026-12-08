@@ -11,7 +11,6 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gunzipSync } from "node:zlib";
 import { packageDistFiles } from "./package-dist-files.mjs";
 import {
   assertPublicPackageContents,
@@ -20,7 +19,7 @@ import {
 } from "./package-public-content.mjs";
 import { assertExpectedGitHead } from "./package-provenance.mjs";
 import { packageSmokeTimeouts } from "./package-smoke-timeouts.mjs";
-import { readTarArchive } from "./package-tar-entries.mjs";
+import { readPackageArchive } from "./package-tar-entries.mjs";
 import {
   assertTarListingSizes,
   regularTarListingLines,
@@ -47,10 +46,7 @@ if (archive === undefined || args.length > 2) {
 
 const archivePath = resolve(archive);
 const compressedArchive = readFileSync(archivePath);
-const archiveBytes = gunzipSync(compressedArchive, {
-  maxOutputLength: MAX_EXPANDED_ASSET_BYTES,
-});
-const storedArchive = readTarArchive(archiveBytes);
+const storedArchive = readPackageArchive(compressedArchive);
 const rawEntries = storedArchive.entries;
 validatePackagePaths(rawEntries.map(({ path }) => path));
 assertPublicPackageContents(
@@ -86,7 +82,7 @@ const tarOptions = {
     LC_NUMERIC: "C",
   },
   input: compressedArchive,
-  maxBuffer: archiveBytes.byteLength + 1024,
+  maxBuffer: storedArchive.expandedSize + 1024,
 };
 function tar(args, encoding = "buffer") {
   const result = spawnSync("tar", ["--ignore-zeros", ...args], {
