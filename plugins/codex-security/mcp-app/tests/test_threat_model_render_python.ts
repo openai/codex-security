@@ -289,8 +289,8 @@ invalid(
   { ...structured, assumptions: {} },
 );
 
-suite("Python and TypeScript threat model renderers", () => {
-  const projections: (string | { error: string })[] = pythonJson(
+function projectExamples(): (string | { error: string })[] {
+  return pythonJson(
     [
       "-c",
       `
@@ -310,8 +310,13 @@ print(json.dumps([project(row) for row in json.load(sys.stdin)]))
     ],
     examples.map(({ input }) => input),
   );
+}
+
+suite("Python and TypeScript threat model renderers", () => {
+  let projections: ReturnType<typeof projectExamples>;
   for (const [index, { name, input, expected }] of examples.entries()) {
     test(name, () => {
+      projections ??= projectExamples();
       const projection = projections[index];
       if ("invalidField" in expected) {
         assert.ok(typeof projection === "object");
