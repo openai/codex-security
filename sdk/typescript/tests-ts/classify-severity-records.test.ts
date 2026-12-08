@@ -23,26 +23,22 @@ function classify(
   return classifySeverityRecords(input, { reviewRunner: { run } });
 }
 
+function canonicalRecord(id: "canonical-one" | "canonical-two", revision = 7) {
+  const findingJson = `{"findingId":"${id}","title":"Accès non autorisé","summary":"A missing authorization check exposes a private record.","severity":{"level":"low"},"evidence":{"number":9007199254740993}}`;
+  return { id, revision, findingJson, inputSha256: hash(findingJson) };
+}
+
 function input(effort = "high"): ClassifySeverityRecordsInput & {
   rubric: NonNullable<ClassifySeverityRecordsInput["rubric"]>;
 } {
   const markdown =
     "# Severity\nHigh: unauthorized access to private records.\n";
-  const findingJson =
-    '{"findingId":"canonical-one","title":"Accès non autorisé","summary":"A missing authorization check exposes a private record.","severity":{"level":"low"},"evidence":{"number":9007199254740993}}';
   return {
     version: 1,
     rubric: { revision: 4, markdown, sha256: hash(markdown) },
     model: "synthetic-model",
     effort,
-    records: [
-      {
-        id: "canonical-one",
-        revision: 7,
-        findingJson,
-        inputSha256: hash(findingJson),
-      },
-    ],
+    records: [canonicalRecord("canonical-one")],
   };
 }
 function answer(request: SeverityClassificationReviewRequest) {
@@ -144,15 +140,7 @@ test.each([
   "host-failure",
 ])("does not return persistable partial results after %s", async (scenario) => {
   const data = input();
-  const report = JSON.parse(data.records[0]!.findingJson);
-  report.findingId = "canonical-two";
-  const findingJson = JSON.stringify(report);
-  data.records.push({
-    id: report.findingId,
-    revision: 8,
-    findingJson,
-    inputSha256: hash(findingJson),
-  });
+  data.records.push(canonicalRecord("canonical-two", 8));
   let calls = 0;
   const result = await classify(data, async (request) => {
     calls++;
@@ -195,21 +183,80 @@ test("exclusion is distinct from low severity", async () => {
   });
 });
 
+test("a tenth review breaks the majority and returns the first matching rationale for each record", async () => {
+  const data = input();
+  const record = data.records[0]!;
+  const second = canonicalRecord("canonical-two");
+  data.records.push(second);
+  let turn = 0;
+  const result = await classifySeverityRecords(data, {
+    classificationRuns: 10,
+    reviewRunner: {
+      async run(request) {
+        const assessment = answer(request);
+        // The first record ties at five votes each. The second has four high and six low.
+        const level = turn < 5 || turn >= 14 ? "low" : "high";
+        return {
+          ...assessment,
+          level,
+          rubricLabel: level,
+          rationale: "Review " + ++turn,
+        };
+      },
+    },
+  });
+  expect(turn).toBe(20);
+  expect(result).toMatchObject({
+    classificationRuns: 10,
+    status: "completed",
+    assessments: [
+      {
+        id: record.id,
+        inputSha256: record.inputSha256,
+        level: "high",
+        rationale: "Review 6",
+      },
+      {
+        id: second.id,
+        inputSha256: second.inputSha256,
+        level: "low",
+        rationale: "Review 15",
+      },
+    ],
+  });
+});
+
 test("snapshots mutable caller input before the first host request", async () => {
   const data = input();
+  const first = data.records[0]!;
   const digest = data.rubric.sha256;
+  const { model, effort } = data;
+  const markdown = data.rubric.markdown;
+  const second = canonicalRecord("canonical-two");
+  const { findingJson } = second;
+  data.records.push(second);
   const result = await classify(data, async (request) => {
-    data.rubric.revision = 99;
-    data.rubric.markdown = "changed";
-    data.records[0]!.revision = 99;
-    data.records.push(data.records[0]!);
-    return answer(request);
+    const next = answer(request);
+    if (next.findingId === "canonical-one") {
+      data.model = data.effort = data.rubric.markdown = "changed";
+      data.rubric.revision = first.revision = 99;
+      second.findingJson = "{}";
+      data.records.push(first);
+    } else {
+      expect(request.model).toBe(model);
+      expect(request.effort).toBe(effort);
+      expect(JSON.parse(request.prompt).rubric).toEqual([markdown]);
+      expect(request.prompt).toContain(findingJson);
+    }
+    return next;
   });
   expect(result).toMatchObject({
     rubric: { revision: 4, sha256: digest },
-    assessments: [{ revision: 7 }],
+    assessments: [
+      { id: first.id, revision: 7 },
+      { id: second.id, inputSha256: second.inputSha256 },
+    ],
   });
-  expect(result.assessments).toHaveLength(1);
 });
 
 test("cancels an unresponsive final review after two successful votes", async () => {
