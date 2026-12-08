@@ -159,6 +159,24 @@ test("${name} timeout=" + process.env.CODEX_SECURITY_TEST_TIMEOUT_MS, () => {});
   }
 });
 
+test("discovers top-level test files without running a test-shaped fixture directory", async () => {
+  const { file, run } = await runner();
+  await writeFile(
+    file("ordinary.test.ts"),
+    'import { test } from "bun:test"; test("top-level test", () => {});',
+  );
+  const fixtures = file("fixtures.test.ts");
+  await mkdir(fixtures);
+  await writeFile(
+    join(fixtures, "nested.test.ts"),
+    'throw new Error("nested fixture must not run");',
+  );
+
+  const result = await run("1/1");
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toContain("Test shard 1/1: ordinary.test.ts");
+});
+
 test("keeps worker tests assigned when Linux runs their MCP suite separately", async () => {
   const { root, file, run } = await runner();
   const worker = "deep-scan-worker-shutdown.test.ts";

@@ -11,10 +11,17 @@ if (!Number.isSafeInteger(count) || shard > count) {
     "Usage: node --experimental-strip-types scripts/run-ci-tests.mts <shard>/<count> [bun test options]",
   );
 }
-const tests = (await readdir(new URL("../tests-ts/", import.meta.url))).filter(
-  (file) =>
-    file.endsWith(".test.ts") && file !== "windows-machine-policy.test.ts",
-);
+const entries = await readdir(new URL("../tests-ts/", import.meta.url), {
+  withFileTypes: true,
+});
+const tests = entries
+  .filter(
+    (entry) =>
+      entry.isFile() &&
+      entry.name.endsWith(".test.ts") &&
+      entry.name !== "windows-machine-policy.test.ts",
+  )
+  .map((entry) => entry.name);
 // The checked-in snapshot keeps every job in this run on the same assignment.
 // Discovery remains authoritative, including files without timing history.
 const timings = JSON.parse(
