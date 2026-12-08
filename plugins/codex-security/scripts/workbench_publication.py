@@ -28,6 +28,7 @@ from finalize_scan_contract import (
 )
 from snapshot_sqlite import readonly_sqlite_uri
 from validate_scan_contract import validate_contract
+from windows_scan_local_files import _extended_path
 from workbench_constants import PRIMARY_FINDING_LOCATION_SQL
 
 
@@ -171,16 +172,6 @@ def validate_issue_receipts(receipts: Any, selected: dict[str, str]) -> list[dic
     return receipts
 
 
-def _receipt_store_location(path: Path) -> tuple[Path, str]:
-    if os.name != "nt":
-        return path, readonly_sqlite_uri(path)
-    from windows_scan_local_files import _extended_path
-
-    path = Path(_extended_path(path))
-    # SQLite's default Win32 VFS limits even extended filenames by their UTF-8 size.
-    return path, readonly_sqlite_uri(path) + "&vfs=win32-longpath"
-
-
 def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
     if not isinstance(payload, dict) or payload.get("action") not in {
         "inspect",
@@ -221,9 +212,12 @@ def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
         "storeExists": True,
         "receipts": [],
     }
-    inspect = payload["action"] == "inspect"
-    if inspect or require_history:
-        path, uri = _receipt_store_location(db.database_path())
+    path = db.database_path()
+    vfs = ""
+    if os.name == "nt":
+        path = Path(_extended_path(path))
+        vfs = "&vfs=win32-longpath"
+    if payload["action"] == "inspect" or require_history:
         try:
             path.stat()
         except FileNotFoundError:
@@ -236,9 +230,9 @@ def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
             return result
         except PermissionError:
             pass  # Let SQLite report the open failure used by the host's state fallback.
-    if inspect:
+    if payload["action"] == "inspect":
         try:
-            connection = sqlite3.connect(uri, uri=True, timeout=5)
+            connection = sqlite3.connect(readonly_sqlite_uri(path) + vfs, uri=True, timeout=5)
         except sqlite3.OperationalError as exc:
             if str(exc) == "unable to open database file":
                 exc._codex_security_state_unavailable = True
@@ -247,11 +241,11 @@ def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
     else:
         connection = db.connect()
     with closing(connection):
-        connection.execute("BEGIN" if inspect else "BEGIN IMMEDIATE")
+        connection.execute("BEGIN" if payload["action"] == "inspect" else "BEGIN IMMEDIATE")
         with connection:
             if require_history:
                 verify_publication_history(db, connection, scan_id, validated["scanDir"], findings)
-            if inspect:
+            if payload["action"] == "inspect":
                 result["receipts"] = inspect_issue_receipts(
                     connection, payload["destination"], key, list(selected)
                 )

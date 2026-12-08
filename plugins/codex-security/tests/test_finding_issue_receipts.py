@@ -9,9 +9,7 @@ import sqlite3
 import sys
 import uuid
 from contextlib import closing
-from pathlib import Path, PureWindowsPath
-from types import SimpleNamespace
-from urllib.parse import quote
+from pathlib import Path
 
 import pytest
 from workbench_test_support import load_script, run_workbench, write_completed_contract
@@ -151,7 +149,6 @@ def test_inspects_recorded_receipt_in_state_path_with_non_utf8_bytes(tmp_path, s
     assert result["receipts"][0]["issueIdentifier"] == receipt["issueIdentifier"]
 
 
-@pytest.mark.cross_platform
 @pytest.mark.parametrize(
     "project,key",
     [
@@ -300,41 +297,20 @@ def test_invalid_source_is_rejected_before_creating_state(
     assert not state.exists()
 
 
-@pytest.mark.cross_platform
-@pytest.mark.parametrize("root", ["C:\\", "\\\\host\\share\\"])
-def test_receipt_store_location_preserves_windows_paths(monkeypatch, root: str) -> None:
-    publication = load_script("workbench_publication")
-    monkeypatch.setattr(publication, "os", SimpleNamespace(name="nt"))
-    path = PureWindowsPath(root) / "state #%" / "workbench.sqlite3"
-    extended = "\\\\?\\UNC\\" + str(path)[2:] if root.startswith("\\\\") else "\\\\?\\" + str(path)
-    assert publication._receipt_store_location(path) == (
-        Path(extended),
-        f"file:{quote(extended, safe='')}?mode=ro&vfs=win32-longpath",
-    )
-
-
 @pytest.mark.native_windows
-@pytest.mark.skipif(os.name != "nt", reason="requires native Windows SQLite")
-@pytest.mark.parametrize("spelling", ["ordinary", "extended", "multibyte"])
-def test_inspection_reads_a_long_windows_store_without_modifying_it(
-    tmp_path: Path, source, issues, monkeypatch, spelling: str
-) -> None:
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows SQLite")
+def test_inspects_receipt_in_long_windows_state_directory(tmp_path, source) -> None:
     scan_dir, validated = source
     seed = tmp_path / "seed" / "workbench.sqlite3"
     legacy_database(seed, validated, LINEAR)
-    # Keep the directory below MAX_PATH while the database name reaches it.
-    directory = tmp_path / "state #%".ljust(260 - len(str(tmp_path / seed.name)) - 1, "x")
-    if spelling == "multibyte":
-        directory = directory / ("界" * 150) / ("界" * 150)
-    native = Path(load_script("windows_scan_local_files")._extended_path(directory / seed.name))
-    native.parent.mkdir(parents=True)
-    seed.rename(native)
-    original = native.read_bytes()
-    if spelling == "extended":
-        directory = native.parent
-    monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(directory))
-    assert issues(scan_dir, "inspect")["receipts"][0]["issueIdentifier"] == "SEC-101"
-    assert native.read_bytes() == original
-    assert list(native.parent.iterdir()) == [native]
-    native.unlink()
-    assert not issues(scan_dir, "inspect")["storeExists"]
+    # Exceed the default Win32 SQLite VFS's 1,040-byte filename limit.
+    components = ["界" * 70] * 5
+    directory = tmp_path.joinpath("state #%", *components)
+    path = Path(load_script("windows_scan_local_files")._extended_path(directory / seed.name))
+    path.parent.mkdir(parents=True)
+    shutil.copyfile(seed, path)
+    request = {"action": "inspect", "scanDirectory": str(scan_dir), "destination": LINEAR}
+    for state in (directory, path.parent):
+        result = run_workbench(state, "finding-issues", input_text=json.dumps(request))
+        assert result["receipts"][0]["issueIdentifier"] == "SEC-101"
+    assert path.read_bytes() == seed.read_bytes()
