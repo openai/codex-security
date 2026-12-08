@@ -84,7 +84,8 @@ type ToolMessage = [
   args: Record<string, unknown>,
   metadata?: Record<string, unknown>,
 ];
-type WorkerMode = "complete" | "complete-first" | "wait" | "checkpoint-on-exit";
+type WorkerMode =
+  "quota" | "complete" | "complete-first" | "wait" | "checkpoint-on-exit";
 
 function lifecycle(name: string, body: (fixture: Fixture) => Promise<void>) {
   test(
@@ -616,6 +617,48 @@ lifecycle(
 );
 
 lifecycle(
+  "a usage limit pauses discovery until the owner resumes by ID",
+  async (fixture) => {
+    await fixture.workerMode("quota");
+    const first = await fixture.connect(60_000);
+    const target = { targetPath: fixture.targetPath };
+    const original = { model: "gpt-5.6-sol", reasoning_effort: "high" };
+    const later = {
+      [turnMetadata]: { model: "gpt-6.1-sol", reasoning_effort: "max" },
+    };
+    const { id, scanId } = await first.start(target, {
+      [turnMetadata]: original,
+    });
+    const response = await first.rpc.waitForResponse(id);
+    assert.match(response.result.content[0].text, /usage limit/);
+    const paused = await fixture.deep(scanId);
+    assert.equal(paused.status, "interrupted");
+    assert.equal(response.result.structuredContent.resumeAvailable, true);
+    assert.equal(paused.completionSequence, 1);
+    assert.equal((await fixture.scan(scanId)).reportAvailable, false);
+    await first.rpc.stop();
+
+    await fixture.workerMode("complete");
+    const next = await fixture.connect(60_000);
+    const byTarget = await next.success(startTool, target, later);
+    assert.equal(byTarget.resumeAvailable, true);
+    const resumed = await next.success(startTool, { scanId }, later);
+    assert.equal(resumed.scanId, scanId);
+    assert.equal(resumed.completion.scan.reportAvailable, true);
+    assert.equal(resumed.completedAudits, 2);
+    const workers = await fixture.starts();
+    assert.equal(workers.length, 3);
+    checkWorker(
+      fixture,
+      workers[2],
+      scanId,
+      original.model,
+      original.reasoning_effort,
+    );
+  },
+);
+
+lifecycle(
   "SIGTERM stops the active worker and leaves the scan resumable",
   async (fixture) => {
     await fixture.workerMode("wait");
@@ -880,7 +923,7 @@ async function createFixture(t: TestContext) {
   await mkdir(path.dirname(serverPath), { recursive: true });
   await writeFile(serverPath, serverBundle!);
 
-  async function connect() {
+  async function connect(timeoutMs = 15_000) {
     const rpc = startRpcServer(
       {
         command: process.execPath,
@@ -888,7 +931,7 @@ async function createFixture(t: TestContext) {
         cwd: pluginRoot,
         env,
       },
-      { component: "codex_security_deep_scan", timeoutMs: 15_000 },
+      { component: "codex_security_deep_scan", timeoutMs },
     );
     servers.push(rpc);
     return initializeServer(rpc, sandbox);
@@ -1264,7 +1307,11 @@ log(process.env.FAKE_CODEX_START_LOG, {
   draftTool: stdin.includes('record_codex_security_scan_draft'),
   readReference: readFileSync(path.join(context.pluginRoot, 'references/core-scan.md')).length > 0,
 });
-if (mode === 'complete' || (mode === 'complete-first' && context.workerLabel === 'discovery-0001')) {
+if (mode === 'quota' && context.workerLabel === 'discovery-0002') {
+  event({ type: 'turn.failed', error: { message: 'You’ve hit your usage limit. Try again later.' } });
+  process.exit(1);
+}
+if (mode === 'quota' || mode === 'complete' || (mode === 'complete-first' && context.workerLabel === 'discovery-0001')) {
   writeFileSync(path.join(root, 'result.json'), JSON.stringify(review));
   event({ type: 'item.completed', item: { id: 'message-1', type: 'agent_message', text: 'fixture completed' } });
   event({ type: 'turn.completed', usage: { input_tokens: 7, cached_input_tokens: 3, output_tokens: 2 } });

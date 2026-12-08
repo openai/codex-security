@@ -10,7 +10,7 @@ import {
   errorMessage,
   classifyCodexWorkerError as asError,
   DeepScanNonRetryableError,
-  DeepScanUsageLimitError,
+  shouldPauseForUsageLimit,
   confirmedOwnershipChange,
 } from "./errors.js";
 import { renderDiscoveryPrompt, reviewInstructions } from "./templates.js";
@@ -517,7 +517,7 @@ export class DeepScanWorkerRunner {
   ) {
     const { reason } = this.options.signal;
     const resumable =
-      reason instanceof DeepScanUsageLimitError ||
+      shouldPauseForUsageLimit(this.options.run, reason) ||
       reason === "mcp_transport_closed";
     return this.options.store.updateWorker({
       ...worker,

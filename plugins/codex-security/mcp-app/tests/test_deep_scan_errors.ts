@@ -6,7 +6,6 @@ const {
   classifyCodexWorkerError,
   codexWorkerTurnError,
   DeepScanNonRetryableError,
-  DeepScanUsageLimitError,
   exceedsContext,
 } = await importSource("src/deep-scan/errors.ts");
 
@@ -81,26 +80,5 @@ test("context limits include token and character caps with complete error codes"
     "context_length_exceeded_status",
   ]) {
     assert.equal(exceedsContext(message), false, message);
-  }
-});
-test("only native quota failures are resumable interruptions", () => {
-  for (const message of [
-    "Quota exceeded. Check your plan and billing details.",
-    "You’ve hit your usage limit. Try again later.",
-    "Error running remote compact task: You’ve hit your usage limit. Try again later.",
-  ]) {
-    const error = codexWorkerTurnError(message);
-    assert.ok(error instanceof DeepScanUsageLimitError);
-    assert.equal(error.message, message);
-  }
-  for (const message of [
-    "Request blocked by cyberPolicy.",
-    "429 Too Many Requests",
-    "Command failed: Quota exceeded. Check your plan and billing details.",
-  ]) {
-    assert.equal(
-      codexWorkerTurnError(message) instanceof DeepScanUsageLimitError,
-      false,
-    );
   }
 });

@@ -380,26 +380,10 @@ def budget_exhausted_candidates(scan: sqlite3.Row, scan_dir: Path) -> list[dict[
 def resumable_interruption(run: sqlite3.Row, scan: sqlite3.Row) -> bool:
     return (
         run["status"] == "interrupted"
+        and scan["recipe_json"] is None
         and scan["status"] == "running"
         and scan["seal_manifest_digest"] is None
     )
-
-
-def parent_continuation(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict[str, Any]:
-    """Identify saved work that the initial SDK parent must preserve on failure."""
-    if scan["mode"] != "deep" or scan["status"] != "running":
-        return {}
-    run = connection.execute(
-        "SELECT status, error_message, quota_resume_generation FROM deep_scan_runs WHERE scan_id = ?",
-        (scan["id"],),
-    ).fetchone()
-    if run is None:
-        return {}
-    if resumable_interruption(run, scan):
-        return {"deepScanInterruption": run["error_message"]}
-    if run["quota_resume_generation"] is not None and run["status"] in {"running", "succeeded"}:
-        return {"deepScanResumed": True}
-    return {}
 
 
 def deep_scan_state(connection: sqlite3.Connection, scan_id: str) -> dict[str, Any]:
@@ -528,12 +512,10 @@ def independent_review_progress(
     ).fetchone()
     consolidating = run["phase"] in {"reducing", "terminal"} or (active == 0 and buffered > 0)
     return {
-        "active": int(active) if run["status"] == "running" else 0,
+        "active": int(active),
         "completed": int(run["completion_sequence"]),
         "maximum": int(run["max_discovery_runs"]),
-        "consolidating": parent_running
-        and run["status"] in {"running", "succeeded"}
-        and consolidating,
+        "consolidating": parent_running and consolidating and run["status"] != "interrupted",
         "updatedAt": str(run["updated_at"]),
     }
 
@@ -727,8 +709,8 @@ def terminal_deep_scan_for_target_snapshot(
 def save_deep_scan_model_settings(
     connection: sqlite3.Connection, scan_id: str, args: argparse.Namespace
 ) -> None:
-    model = optional_text(args.model, maximum=200)
-    reasoning_effort = optional_text(args.reasoning_effort, maximum=32)
+    model = optional_text(getattr(args, "model", None), maximum=200)
+    reasoning_effort = optional_text(getattr(args, "reasoning_effort", None), maximum=32)
     if model is not None or reasoning_effort is not None:
         connection.execute(
             """
@@ -745,8 +727,6 @@ def begin_deep_scan_for_scan(
     scan_id: str,
     thread_id: str,
     args: argparse.Namespace,
-    *,
-    resume_interrupted: bool = True,
 ) -> dict[str, Any]:
     scan_id = require_uuid(scan_id, "scan-id")
     candidate = dependencies().require_scan(connection, scan_id)
@@ -799,79 +779,45 @@ def begin_deep_scan_for_scan(
             )
             if claimed_scan.rowcount != 1:
                 raise SystemExit("A scan can only be orchestrated from its owning Codex thread.")
-
-    def owned_state():
-        scan, workspace = require_owned_scan(connection, scan_id, thread_id)
+    scan, _ = require_owned_scan(connection, scan_id, thread_id)
+    require_current_continuation(
+        scan,
+        args.claim_token,
+        error_message="Deep Scan orchestration is owned by another continuation.",
+    )
+    if scan["mode"] != "deep":
+        raise SystemExit("Deep Scan orchestration requires a scan in deep mode.")
+    existing = connection.execute(
+        "SELECT scan_id FROM deep_scan_runs WHERE scan_id = ?", (scan_id,)
+    ).fetchone()
+    if args.join_only and existing is None and workspace["deep_scan_config_json"] is None:
+        return {"newScanTarget": scan["target_path"]}
+    if existing is not None:
+        return deep_scan_result(connection, scan_id, start_disposition="joined")
+    workspace = dependencies().require_workspace(connection, scan["workspace_id"])
+    configuration = effective_deep_scan_config(args, workspace)
+    config = configuration["settings"]
+    workflow_version = optional_text(args.workflow_version, maximum=256)
+    if workflow_version is None:
+        raise SystemExit("workflow-version is required.")
+    connection.execute("BEGIN IMMEDIATE")
+    with connection:
+        scan, _ = require_owned_scan(connection, scan_id, thread_id)
         require_scan_checkout_owner(connection, scan)
         require_current_continuation(
             scan,
             args.claim_token,
             error_message="Deep Scan orchestration is owned by another continuation.",
         )
-        if scan["mode"] != "deep":
-            raise SystemExit("Deep Scan orchestration requires a scan in deep mode.")
-        run = connection.execute(
-            "SELECT * FROM deep_scan_runs WHERE scan_id = ?", (scan_id,)
-        ).fetchone()
-        return scan, workspace, run
-
-    def resume_identity(scan, run):
-        return (
-            run["coordinator_generation"],
-            scan["target_path"],
-            scan["target_revision"],
-            scan["target_snapshot_digest"],
-            scan["target_device"],
-            scan["target_inode"],
-        )
-
-    # An observer reads ownership and the result from the same SQLite snapshot.
-    connection.execute("BEGIN")
-    with connection:
-        scan, workspace, run = owned_state()
-        if run is not None and not (resume_interrupted and resumable_interruption(run, scan)):
+        if connection.execute(
+            "SELECT 1 FROM deep_scan_runs WHERE scan_id = ?", (scan_id,)
+        ).fetchone():
             return deep_scan_result(connection, scan_id, start_disposition="joined")
-        if run is None and args.join_only and workspace["deep_scan_config_json"] is None:
-            return {"newScanTarget": scan["target_path"]}
-
-    verified = None
-    if run is not None:
-        # Release the read snapshot before hashing and recheck ownership under the writer lock.
-        require_resume_target(scan)
-        verified = resume_identity(scan, run)
-
-    connection.execute("BEGIN IMMEDIATE")
-    with connection:
-        scan, workspace, run = owned_state()
-        if run is not None:
-            resume = resumable_interruption(run, scan) and verified == resume_identity(scan, run)
-            if resume:
-                timestamp = dependencies().now()
-                recover_expired_coordinator(connection, run, timestamp)
-                connection.execute(
-                    "UPDATE deep_scan_runs SET status = 'running', cancel_requested = 0, "
-                    "error_message = NULL, completed_at = NULL, "
-                    "quota_resume_generation = coordinator_generation + 1, "
-                    "coordinator_generation = coordinator_generation + 1, updated_at = ? "
-                    "WHERE scan_id = ?",
-                    (timestamp, scan_id),
-                )
-            return {
-                **deep_scan_result(connection, scan_id, start_disposition="joined"),
-                **({"coordinatorDisposition": "claimed"} if resume else {}),
-            }
-        if args.join_only and workspace["deep_scan_config_json"] is None:
-            return {"newScanTarget": scan["target_path"]}
-        configuration = effective_deep_scan_config(args, workspace)
-        config = configuration["settings"]
-        workflow_version = optional_text(args.workflow_version, maximum=256)
-        if workflow_version is None:
-            raise SystemExit("workflow-version is required.")
+        save_deep_scan_model_settings(connection, scan_id, args)
         connection.execute(
             "UPDATE workspaces SET deep_scan_config_json = ? WHERE id = ? AND deep_scan_config_json IS NULL",
             (json.dumps(configuration), workspace["id"]),
         )
-        save_deep_scan_model_settings(connection, scan_id, args)
         ensure_deep_scan_run(
             connection,
             scan,
@@ -897,9 +843,7 @@ def begin_deep_scan_for_target(
     )
     existing = existing_deep_scan_for_target(connection, thread_id, target_path, scope)
     if existing is not None:
-        return begin_deep_scan_for_scan(
-            connection, existing["id"], thread_id, args, resume_interrupted=False
-        )
+        return begin_deep_scan_for_scan(connection, existing["id"], thread_id, args)
     user_context = user_context_argument(args)
     # Keep the requested spelling so a continuation can match a removed file or symlink.
     # NULL means no result is pending. The empty string denotes a launch with no project file.
@@ -934,9 +878,7 @@ def begin_deep_scan_for_target(
         if existing is not None:
             require_scan_checkout_owner(connection, existing)
             connection.commit()
-            return begin_deep_scan_for_scan(
-                connection, existing["id"], thread_id, args, resume_interrupted=False
-            )
+            return begin_deep_scan_for_scan(connection, existing["id"], thread_id, args)
         current_target = dependencies().require_remediation_target(target_path)
         current_metadata = current_target.stat()
         if (current_metadata.st_dev, current_metadata.st_ino) != (
@@ -1142,6 +1084,10 @@ def claim_deep_scan_coordinator(
     connection: sqlite3.Connection, args: argparse.Namespace
 ) -> dict[str, Any]:
     scan_id = require_uuid(args.scan_id, "scan-id")
+    if getattr(args, "resume_generation", None) is not None:
+        # Hash the immutable target identity before taking either writer lock.
+        scan, _ = require_owned_scan(connection, scan_id, args.thread_id)
+        require_resume_target(scan)
     with dependencies().scan_completion_lock(scan_id):
         return claim_deep_scan_coordinator_locked(connection, args, scan_id)
 
@@ -1158,10 +1104,28 @@ def claim_deep_scan_coordinator_locked(
             error_message="Deep Scan orchestration is owned by another continuation.",
         )
         run = require_deep_scan_run(connection, scan_id)
-        require_running_deep_scan(run, scan)
+        resume = getattr(args, "resume_generation", None)
+        generation = run["coordinator_generation"] + 1
         timestamp = dependencies().now()
-        if args.coordinator_generation is not None:
+        if resume is None:
+            require_running_deep_scan(run, scan)
+        if resume is not None:
+            require_scan_checkout_owner(connection, scan)
+            if run["coordinator_generation"] != resume or not resumable_interruption(run, scan):
+                return {
+                    **deep_scan_result(connection, scan_id),
+                    "coordinatorDisposition": "observing",
+                }
+            connection.execute(
+                "UPDATE deep_scan_runs SET status = 'running', error_message = NULL, "
+                "cancel_requested = 0 WHERE scan_id = ?",
+                (scan_id,),
+            )
+            recover_expired_coordinator(connection, run, timestamp)
+            disposition = "adopted"
+        elif args.coordinator_generation is not None:
             require_current_coordinator(run, args)
+            generation = args.coordinator_generation
             disposition = "claimed"
         elif coordinator_lease_is_live(connection, run, scan, timestamp):
             connection.commit()
@@ -1173,22 +1137,21 @@ def claim_deep_scan_coordinator_locked(
             adopted = run["coordinator_generation"] > 1 or run["phase"] != "setup"
             if adopted:
                 recover_expired_coordinator(connection, run, timestamp)
-                # Only the caller adopting an expired coordinator can replace its worker settings.
-                save_deep_scan_model_settings(connection, scan_id, args)
+            save_deep_scan_model_settings(connection, scan_id, args)
             disposition = "adopted" if adopted else "claimed"
 
         connection.execute(
             """
             UPDATE deep_scan_runs
-            SET coordinator_generation = coordinator_generation + ?, updated_at = ?
+            SET coordinator_generation = ?, updated_at = ?
             WHERE scan_id = ? AND status = 'running'
             """,
-            (int(args.coordinator_generation != run["coordinator_generation"]), timestamp, scan_id),
+            (generation, timestamp, scan_id),
         )
-    return {
-        **deep_scan_result(connection, scan_id),
-        "coordinatorDisposition": disposition,
-    }
+        return {
+            **deep_scan_result(connection, scan_id),
+            "coordinatorDisposition": disposition,
+        }
 
 
 def recover_expired_coordinator(
@@ -1838,9 +1801,10 @@ def fail_deep_scan_locked(
         scan = dependencies().require_scan(connection, scan_id)
         recorded_manifest = archived_deep_path(Path(scan["scan_dir"]), run["manifest_path"])
         usage_limit = args.deep_status == "usage_limit"
-        terminal_status = "interrupted" if usage_limit else args.deep_status
+        terminal_status = "failed" if usage_limit else args.deep_status
         if (
             usage_limit
+            and scan["recipe_json"] is None
             and not args.manifest_path
             and not args.staged_manifest_path
             and recorded_manifest is None

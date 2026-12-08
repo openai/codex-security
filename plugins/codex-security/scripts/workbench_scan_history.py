@@ -185,8 +185,7 @@ def cli_scan_resume(
         "SELECT status, cancel_requested FROM deep_scan_runs WHERE scan_id = ?", (scan["id"],)
     ).fetchone()
     if run is not None and (
-        run["status"] not in {"running", "succeeded", "interrupted"}
-        or (run["cancel_requested"] and run["status"] != "interrupted")
+        run["status"] not in {"running", "succeeded"} or run["cancel_requested"]
     ):
         raise SystemExit("This Deep Scan has stopped and cannot resume.")
     repository = require_resume_target(scan)

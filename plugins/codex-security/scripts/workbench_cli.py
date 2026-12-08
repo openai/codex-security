@@ -150,6 +150,7 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     claim_coordinator.add_argument("--claim-token")
     claim_coordinator.add_argument("--model")
     claim_coordinator.add_argument("--reasoning-effort")
+    claim_coordinator.add_argument("--resume-generation", type=positive_int)
     claim_coordinator.add_argument("--coordinator-generation", type=positive_int)
 
     upsert_deep_worker = add_command("upsert-deep-scan-worker", "--scan-id", "--worker-id")
@@ -364,9 +365,6 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     fail_scan.add_argument("--model-thread-id")
     fail_scan.add_argument("--claim-token")
     fail_scan.add_argument("--cost-json")
-    fail_scan.add_argument(
-        "--preserve-deep-interruption", action="store_true", help=argparse.SUPPRESS
-    )
 
     preserve_scan = add_command("preserve-scan-results", "--scan-id")
     preserve_scan.add_argument("--thread-id")

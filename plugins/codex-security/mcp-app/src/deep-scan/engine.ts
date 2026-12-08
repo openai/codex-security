@@ -24,40 +24,40 @@ export function startDeepScanEngine(options: {
   pythonCommand: string;
   parentSandbox: DeepWorkerParentSandbox;
   parentTurn?: DeepScanParentTurn;
-  adoptionSettings?: CoordinatorOptions["adoptionSettings"];
   threadId: string;
   handoffClaimToken?: string;
+  model?: string;
+  reasoningEffort?: string;
   log?: DeepScanLogger;
   onStart?: CoordinatorOptions["onStart"];
 }) {
   const { run, runWorkbench, pluginRoot, threadId, handoffClaimToken } =
     options;
+  const { model, reasoningEffort } = run.resumeAvailable ? run : options;
   return startOrJoinDeepScanCoordinator({
     run,
     registry: options.registry,
     options: {
       store: options.store,
-      adoptionSettings: options.adoptionSettings,
-      // A lease takeover can select a new model after begin() returns.
-      executor: (run) =>
-        new CodexSdkWorkerExecutor({
-          model: run.model,
-          reasoningEffort: run.reasoningEffort,
-          serviceTier: run.serviceTier,
-          deepScanConfig: run.config,
-          parentSandbox: options.parentSandbox,
-          parentTurn: options.parentTurn,
-          artifactContext: {
-            pluginRoot,
-            repoRoot: run.targetPath,
-            scanId: run.scanId,
-            scope: run.scope,
-            includePaths: run.includePaths,
-            excludePaths: run.excludePaths,
-            filePaths: run.filePaths,
-            pythonCommand: options.pythonCommand,
-          },
-        }),
+      modelSettings: { model, reasoningEffort },
+      executor: new CodexSdkWorkerExecutor({
+        model,
+        reasoningEffort,
+        serviceTier: run.serviceTier,
+        deepScanConfig: run.config,
+        parentSandbox: options.parentSandbox,
+        parentTurn: options.parentTurn,
+        artifactContext: {
+          pluginRoot,
+          repoRoot: run.targetPath,
+          scanId: run.scanId,
+          scope: run.scope,
+          includePaths: run.includePaths,
+          excludePaths: run.excludePaths,
+          filePaths: run.filePaths,
+          pythonCommand: options.pythonCommand,
+        },
+      }),
       pluginRoot,
       log: options.log,
       onStart: options.onStart,

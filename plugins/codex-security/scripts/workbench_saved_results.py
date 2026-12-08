@@ -1254,11 +1254,6 @@ def fail_scan_locked(db: Any, connection: Any, args: Any) -> dict[str, Any]:
             connection.commit()
             record_stopped_scan_usage(db, connection, scan_id, cost_json)
             return db.scan_context(connection, scan["id"])
-        # Check the pause and its successor atomically with initial SDK cleanup.
-        if getattr(args, "preserve_deep_interruption", False):
-            continuation = db.deep_scan.parent_continuation(connection, scan)
-            if continuation:
-                return continuation
         message = db.optional_text(args.message)
         if not mark_running_scan_failed(connection, scan_id, message, timestamp):
             raise SystemExit("Only a running scan can be marked failed.")

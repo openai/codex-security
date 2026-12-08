@@ -40,7 +40,7 @@ import {
   errorMessage,
   deepScanErrorMessage,
   DeepScanNonRetryableError,
-  DeepScanUsageLimitError,
+  shouldPauseForUsageLimit,
   codexWorkerTurnError,
 } from "./errors.js";
 import type {
@@ -76,9 +76,8 @@ export interface ParentScanState {
 export interface CoordinatorOptions {
   run: DeepScanRunState;
   store: DeepScanStore;
-  executor:
-    CodexWorkerExecutor | ((run: DeepScanRunState) => CodexWorkerExecutor);
-  adoptionSettings?: Pick<DeepScanRunState, "model" | "reasoningEffort">;
+  executor: CodexWorkerExecutor;
+  modelSettings?: Pick<DeepScanRunState, "model" | "reasoningEffort">;
   pluginRoot: string;
   clock?: DeepScanClock;
   random?: () => number;
@@ -117,7 +116,6 @@ export class DeepScanCoordinator {
   private readonly log: DeepScanLogger;
   private readonly artifacts: DeepScanArtifacts;
   private readonly discoveryWorkers: DeepScanWorkerRunner;
-  private readonly executor: CodexWorkerExecutor;
   private readonly terminalResult: PromiseWithResolvers<DeepScanRunState>;
   private heartbeatTimeout: ReturnType<typeof setTimeout> | undefined;
   private discoveryTimeout: ReturnType<typeof setTimeout> | undefined;
@@ -147,14 +145,10 @@ export class DeepScanCoordinator {
       }
     };
     this.artifacts = createDeepScanArtifacts(this.state.scanDir);
-    this.executor =
-      typeof options.executor === "function"
-        ? options.executor(options.run)
-        : options.executor;
     const workerOptions = {
       run: this.state,
       store: options.store,
-      executor: this.executor,
+      executor: options.executor,
       artifacts: this.artifacts,
       pluginRoot: options.pluginRoot,
       clock: this.clock,
@@ -436,7 +430,7 @@ export class DeepScanCoordinator {
         const failed = await this.options.store.fail(
           this.state.scanId,
           persistedMessage,
-          error instanceof DeepScanUsageLimitError ? "usage_limit" : "failed",
+          shouldPauseForUsageLimit(this.state, error) ? "usage_limit" : "failed",
         );
         if (this.canceled || this.externallyFailed) return;
         this.state = failed;
@@ -886,15 +880,15 @@ export class DeepScanCoordinator {
         try {
           return await this.compareReports(prompt, schema);
         } catch (error) {
-          // Prevent further comparison calls once the provider stops the run.
-          if (error instanceof DeepScanNonRetryableError) stop ??= error;
+          // Finish checkpointing accepted workers before stopping discovery.
+          if (error instanceof DeepScanNonRetryableError) stop = error;
           throw error;
         }
       },
       (error) => {
         this.abortController.signal.throwIfAborted();
-        // Leave this batch buffered for resume before computing fallback groups.
-        if (stop instanceof DeepScanUsageLimitError) throw stop;
+        // Leave accepted reviews buffered for comparison on resume.
+        if (shouldPauseForUsageLimit(this.state, stop)) throw stop;
         this.log({
           event: "finding_comparison_failed",
           scanId: this.state.scanId,
@@ -909,7 +903,7 @@ export class DeepScanCoordinator {
     prompt: string,
     schema: Record<string, unknown>,
   ): Promise<string> {
-    const { executor } = this;
+    const { executor } = this.options;
     if (!executor.compareFindings)
       throw new Error("No Deep Scan finding comparison executor");
     // Split oversized comparisons before recording an attempt. Codex rejects

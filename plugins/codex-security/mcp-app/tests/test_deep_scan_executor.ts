@@ -2628,14 +2628,7 @@ async function testWorkerTerminalEvents() {
       onNonRetryableError.mock.resetCalls();
       await assert.rejects(
         runWorker(prompt, output, { onNonRetryableError, resumeThreadId }),
-        {
-          name: message.endsWith(quota)
-            ? "DeepScanUsageLimitError"
-            : permanent
-              ? "DeepScanNonRetryableError"
-              : "Error",
-          message,
-        },
+        { name: permanent ? "DeepScanNonRetryableError" : "Error", message },
       );
       assert.deepEqual(
         onNonRetryableError.mock.calls.map(

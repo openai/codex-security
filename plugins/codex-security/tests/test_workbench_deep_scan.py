@@ -107,12 +107,12 @@ def target_request(tmp_path: Path):
     )
 
 
-def start_target_scan(tmp_path: Path, *options: str, config: str | None = None) -> DeepScan:
+def start_target_scan(tmp_path: Path, *, config: str | None = None) -> DeepScan:
     home = tmp_path / "codex-home"
     if config is not None:
         write_deep_config(home, config)
     begin = target_request(tmp_path)
-    run = begin(*options)["deepScan"]
+    run = begin()["deepScan"]
     return DeepScan(tmp_path / "state", home, run["scanId"], Path(run["scanDir"]))
 
 
@@ -266,10 +266,8 @@ class DeepScan:
             "fail-deep-scan", "--deep-status", "usage_limit", "--message", message, *args
         )["deepScan"]
 
-    def resume(self, *args, check=True):
-        return self.command(
-            "begin-deep-scan", "--thread-id", "thread-deep-scan", *args, check=check
-        )
+    def resume(self, generation, check=True):
+        return self.claim("--resume-generation", str(generation), check=check)
 
     def claim(self, *args, thread="thread-deep-scan", check=True):
         return self.command(
@@ -514,18 +512,9 @@ def test_heartbeat_protects_only_its_generation_from_competing_coordinators(tmp_
     assert deep.claim()["coordinatorDisposition"] == "observing"
     heartbeat.write_text(json.dumps({"coordinatorGeneration": 3, "updatedAt": now}))
     with ThreadPoolExecutor(max_workers=2) as executor:
-        results = list(
-            executor.map(
-                lambda i: deep.claim("--model", f"replacement-{i}", "--reasoning-effort", "max"),
-                range(2),
-            )
-        )
-    dispositions = [r["coordinatorDisposition"] for r in results]
-    assert sorted(dispositions) == ["adopted", "observing"]
-    winner = dispositions.index("adopted")
+        results = list(executor.map(lambda _: deep.claim(), range(2)))
+    assert sorted(r["coordinatorDisposition"] for r in results) == ["adopted", "observing"]
     for result in results:
-        assert result["deepScan"]["model"] == f"replacement-{winner}"
-        assert result["deepScan"]["reasoningEffort"] == "max"
         assert result["deepScan"]["coordinatorGeneration"] == 3
         assert result["deepScan"]["phase"] == "setup"
     assert not (deep.directory / "artifacts/02_discovery/in_scope_files.txt").exists()
@@ -841,159 +830,6 @@ def test_worker_failure_diagnostic_survives_coordinator_adoption(
         ]
         assert final["error"] == (expected or "Cleanup failed.")
     assert final["workers"][0]["error"] == message
-
-
-@pytest.mark.cross_platform
-def test_usage_limit_pause_retains_reviews_and_resumes_same_scan(tmp_path: Path) -> None:
-    deep = start_target_scan(tmp_path, "--model", "original-model", "--reasoning-effort", "medium")
-    claimed = deep.claim()["deepScan"]
-    generation = claimed["coordinatorGeneration"]
-    accepted = deep.dispatch_discovery_worker(name="accepted", coordinator_generation=generation)
-    saved = accepted.result.read_bytes()
-    deep.dispatch_discovery_worker(
-        name="unfinished", succeed=False, coordinator_generation=generation
-    )
-    message = "You’ve hit your usage limit. Try again later."
-
-    def pause(worker_name: str, generation: int) -> dict[str, object]:
-        worker = deep.dispatch_discovery_worker(
-            name=worker_name, succeed=False, coordinator_generation=generation
-        )
-        deep.upsert_worker(
-            worker,
-            status="failed",
-            error=message,
-            terminal_failure=True,
-            coordinator_generation=generation,
-        )
-        paused = deep.pause_for_quota(message, generation)
-        assert deep.pause_for_quota(message, generation) == paused
-        return paused
-
-    paused = pause("quota", generation)
-    assert paused["status"] == "interrupted"
-    assert paused["resumeAvailable"] is True
-    assert paused["error"] == message
-    assert paused["manifestPath"] is None
-    assert accepted.result.read_bytes() == saved
-    assert not (deep.directory / "scan-manifest.json").exists()
-    assert next(w for w in paused["workers"] if w["id"] == accepted.id)["status"] == "succeeded"
-    scan = deep.command("get-scan")["scan"]
-    assert scan["progress"]["status"] == "running"
-    assert scan["progress"]["independentReviews"]["active"] == 0
-    assert scan["progress"]["independentReviews"]["consolidating"] is False
-    sealed = deep.command("complete-scan", "--thread-id", "thread-deep-scan", check=False)
-    assert sealed["returncode"] != 0
-
-    for _ in range(2):
-        resumed = deep.resume(
-            "--model",
-            "later-turn-model",
-            "--reasoning-effort",
-            "high",
-        )["deepScan"]
-        assert resumed["model"] == "original-model"
-        assert resumed["reasoningEffort"] == "medium"
-    assert resumed["scanId"] == deep.id
-    assert resumed["status"] == "running"
-    assert resumed["error"] is None
-    assert resumed["config"] == paused["config"]
-    assert resumed["createdAt"] == paused["createdAt"]
-    recovered = deep.claim()["deepScan"]
-    assert recovered["dispatchedCount"] == 1
-    assert recovered["completionSequence"] == 1
-    assert accepted.result.read_bytes() == saved
-    stale = deep.command(
-        "fail-deep-scan",
-        "--message",
-        "stale cleanup",
-        "--coordinator-generation",
-        str(generation),
-        check=False,
-    )
-    assert "newer generation" in stale["stderr"]
-
-    # Another quota cycle refunds only its unfinished attempt, not earlier ones.
-    pause("quota-again", recovered["coordinatorGeneration"])
-    continued = deep.resume()["deepScan"]
-    assert continued["dispatchedCount"] == 1
-    assert continued["completionSequence"] == 1
-    assert continued["createdAt"] == paused["createdAt"]
-    assert continued["config"] == paused["config"]
-    assert accepted.result.read_bytes() == saved
-
-
-@pytest.mark.cross_platform
-def test_usage_limit_pause_rejects_changed_target_on_resume(tmp_path: Path) -> None:
-    deep = start_target_scan(tmp_path)
-    paused = deep.pause_for_quota("You’ve hit your usage limit. Try again later.")
-    by_target = target_request(tmp_path)(user_context="a different review request")
-    assert by_target["deepScan"] == paused
-    (tmp_path / "target" / "changed.py").write_text("print('changed')\n")
-    reject(
-        "checkout revision or contents changed",
-        deep.resume,
-        "--model",
-        "rejected-model",
-        "--reasoning-effort",
-        "high",
-    )
-    assert deep.read() == paused
-    deep.command("cancel-scan", "--thread-id", "thread-deep-scan")
-    canceled = deep.read()
-    assert canceled["status"] == "canceled"
-    assert "resumeAvailable" not in canceled
-
-
-@pytest.mark.cross_platform
-def test_parent_failure_terminates_a_paused_deep_scan(tmp_path: Path) -> None:
-    deep = start_target_scan(tmp_path)
-    paused = deep.pause_for_quota("Quota exceeded.")
-    assert deep.command("get-scan")["deepScanInterruption"] == "Quota exceeded."
-    cleanup = deep.command(
-        "fail-scan", "--preserve-deep-interruption", "--message", "Owner session failed."
-    )
-    assert cleanup["deepScanInterruption"] == "Quota exceeded."
-    assert deep.read() == paused
-    deep.command("fail-scan", "--message", "Owner session failed.")
-    run = deep.read()
-    assert run["status"] == "failed"
-    assert run["error"] == "Owner session failed."
-    assert "resumeAvailable" not in run
-
-
-@pytest.mark.cross_platform
-@pytest.mark.parametrize("transition", ["quota resume", "legacy quota resume", "expired lease"])
-def test_original_parent_cleanup_after_coordinator_replacement(tmp_path: Path, transition: str):
-    deep = start_target_scan(tmp_path)
-    generation = (
-        None
-        if transition == "legacy quota resume"
-        else deep.claim()["deepScan"]["coordinatorGeneration"]
-    )
-    cleanup = partial(
-        deep.command, "fail-scan", "--preserve-deep-interruption", "--message", "Owner failed."
-    )
-    if transition == "expired lease":
-        deep.expire()
-        assert deep.claim()["coordinatorDisposition"] == "adopted"
-        cleanup()
-        assert deep.read()["status"] == "failed"
-        return
-
-    deep.pause_for_quota("Quota.", generation)
-    resumed = deep.resume()["deepScan"]
-    assert resumed["status"] == "running"
-    cleanup()
-    assert deep.read() == resumed
-    # The parent is still running between coordinator success and a sealed report.
-    deep.seed_success("capped")
-    succeeded = deep.read()
-    cleanup()
-    assert deep.read() == succeeded
-    assert deep.command("get-scan")["scan"]["progress"]["status"] == "running"
-    deep.command("fail-scan", "--message", "Explicit owner failure.")
-    assert deep.command("get-scan")["scan"]["progress"]["status"] == "failed"
 
 
 @pytest.mark.cross_platform
@@ -2053,41 +1889,59 @@ def test_saturated_run_without_manifest_can_be_marked_failed_or_interrupted(
     assert scan["logCompletedAt"] == terminal["completedAt"]
 
 
-def test_quota_resume_hashes_without_blocking_a_newer_interruption(
-    tmp_path, monkeypatch, workbench_api
-):
+@pytest.mark.cross_platform
+def test_repeated_usage_limit_refunds_only_unfinished_attempts(tmp_path):
     deep = start_target_scan(tmp_path)
-    deep.pause_for_quota("First interruption")
-    thread = "thread-deep-scan"
+    generation = deep.claim()["deepScan"]["coordinatorGeneration"]
+    deep.dispatch_discovery_worker("accepted", coordinator_generation=generation)
+    for name in ("first", "second"):
+        deep.dispatch_discovery_worker(name, succeed=False, coordinator_generation=generation)
+        paused = deep.pause_for_quota("usage limit", generation)
+        assert deep.pause_for_quota("usage limit", generation) == paused
+        assert paused["resumeAvailable"]
+        assert deep.command("complete-scan", "--thread-id", "thread-deep-scan", check=False)[
+            "returncode"
+        ]
+        resumed = deep.resume(generation)["deepScan"]
+        generation += 1
+        assert resumed["coordinatorGeneration"] == generation
+        assert resumed["dispatchedCount"] == resumed["completionSequence"] == 1
+
+
+@pytest.mark.cross_platform
+def test_changed_target_blocks_quota_resume_and_still_allows_cancel(tmp_path):
+    deep = start_target_scan(tmp_path)
+    paused = deep.pause_for_quota("usage limit")
+    (tmp_path / "target" / "changed.py").write_text("print('changed')\n")
+    reject("checkout revision or contents changed", deep.resume, paused["coordinatorGeneration"])
+    assert deep.read() == paused
+    deep.command("cancel-scan", "--thread-id", "thread-deep-scan")
+    assert deep.read()["status"] == "canceled"
+
+
+def test_concurrent_quota_resume_during_checkout_verification(tmp_path, monkeypatch, workbench_api):
+    deep = start_target_scan(tmp_path)
+    paused = deep.pause_for_quota("first interruption")
+    generation = paused["coordinatorGeneration"]
     module = load_script("deep_scan_workbench")
     module.configure(workbench_api["_WORKBENCH_DB_CONTEXT"])
-    verify = module.require_resume_target
 
     def concurrent_resume(scan):
-        target = verify(scan)
-        with closing(deep.db()) as writer:
-            writer.execute("PRAGMA busy_timeout=0")
-            writer.execute("BEGIN IMMEDIATE")
-            writer.rollback()
-        run = deep.resume()["deepScan"]
-        deep.pause_for_quota("Second interruption", run["coordinatorGeneration"])
-        return target
+        run = deep.resume(generation)["deepScan"]
+        deep.pause_for_quota("second interruption", run["coordinatorGeneration"])
 
     monkeypatch.setattr(module, "require_resume_target", concurrent_resume)
     with closing(deep.db()) as db:
         db.row_factory = sqlite3.Row
-        db.execute("PRAGMA busy_timeout=0")
-        join = partial(
-            module.begin_deep_scan_for_scan,
+        result = module.claim_deep_scan_coordinator(
             db,
-            deep.id,
-            thread,
-            argparse.Namespace(claim_token=None),
+            argparse.Namespace(
+                scan_id=deep.id,
+                thread_id="thread-deep-scan",
+                claim_token=None,
+                resume_generation=generation,
+            ),
         )
-        with closing(deep.db()) as writer:
-            writer.execute("BEGIN IMMEDIATE")
-            assert join(resume_interrupted=False)["deepScan"]["error"] == "First interruption"
-        result = join()
+    assert result["coordinatorDisposition"] == "observing"
     assert result["deepScan"]["status"] == "interrupted"
-    assert result["deepScan"]["error"] == "Second interruption"
-    assert "coordinatorDisposition" not in result
+    assert result["deepScan"]["error"] == "second interruption"

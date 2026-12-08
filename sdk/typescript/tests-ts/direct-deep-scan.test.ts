@@ -11,7 +11,6 @@ import { afterEach, test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import {
   DIRECT_DEEP_SCAN_CONTROL_USAGE,
-  DeepScanInterruptedError,
   type DirectDeepScanOptions,
   runDeepScan,
 } from "../src/deep-scan.js";
@@ -73,11 +72,6 @@ if (request.diagnosticsVersion === 1 && process.env.SYNTHETIC_OLD_ENGINE !== '1'
 if (process.env.SYNTHETIC_FAIL === '1') {
   process.stderr.write('first detail\\nlast detail');
   process.exitCode = 1;
-  lines.close();
-  process.stdin.destroy();
-} else if (process.env.SYNTHETIC_PAUSED === '1') {
-  process.stdout.write(JSON.stringify({ scanId: request.scanId, status: 'interrupted',
-    error: 'Quota exceeded. Check your plan and billing details.' }) + '\\n');
   lines.close();
   process.stdin.destroy();
 } else if (process.env.SYNTHETIC_WAIT === '1') {
@@ -350,20 +344,4 @@ test("cancellation waits for the engine to acknowledge EOF", async () => {
     controller.abort(reason);
     await done;
   }
-});
-
-test("a quota-paused child reports interruption without a completed turn", async () => {
-  const { root, run, env } = await fixture();
-  const events = run({
-    scanId: "paused-scan",
-    codexOptions: { env: { ...env, SYNTHETIC_PAUSED: "1" } },
-  });
-  assert.equal((await events.next()).value?.type, "thread.started");
-  await assert.rejects(events.next(), (error: unknown) => {
-    assert.ok(error instanceof DeepScanInterruptedError);
-    assert.equal(error.scanDir, root);
-    assert.match(error.message, /Quota exceeded/);
-    assert.match(error.message, /codex-security scans resume paused-scan/);
-    return true;
-  });
 });

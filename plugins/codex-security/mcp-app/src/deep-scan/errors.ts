@@ -26,12 +26,10 @@ export class DeepScanNonRetryableError extends Error {
   }
 }
 
-/** Usage exhaustion stops this attempt, but the saved scan can be continued. */
-export class DeepScanUsageLimitError extends DeepScanNonRetryableError {
-  constructor(message: string) {
-    super(message);
-    this.name = "DeepScanUsageLimitError";
-  }
+class DeepScanUsageLimitError extends DeepScanNonRetryableError {}
+
+export function shouldPauseForUsageLimit(run: DeepScanRunState, error: unknown) {
+  return !run.sdkOwnsCompletion && error instanceof DeepScanUsageLimitError;
 }
 
 const USAGE_LIMIT_MESSAGES = new Set([
@@ -47,13 +45,15 @@ const USAGE_LIMIT_MESSAGES = new Set([
 export function codexWorkerTurnError(message: string): Error {
   const reason = message.replace(/^Error running remote compact task: /, "");
   if (
-    USAGE_LIMIT_MESSAGES.has(reason) ||
     reason.startsWith("You’ve hit your usage limit.") ||
     reason.startsWith("You’ve hit your usage limit for ")
   ) {
     return new DeepScanUsageLimitError(message);
   }
-  if (CYBERSECURITY_POLICY_REFUSAL_MESSAGES.has(message))
+  if (
+    CYBERSECURITY_POLICY_REFUSAL_MESSAGES.has(message) ||
+    USAGE_LIMIT_MESSAGES.has(reason)
+  )
     return new DeepScanNonRetryableError(message);
   return new Error(message);
 }
