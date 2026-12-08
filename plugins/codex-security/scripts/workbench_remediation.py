@@ -417,7 +417,7 @@ def require_valid_patch(target: Path, patch: bytes) -> None:
         "with Git's --binary option."
     )
     # Git's numstat skips target-relative paths when run below the repository root.
-    root = git_output(target, "rev-parse", "--show-toplevel", offline=True)
+    root = git_output(target, "rev-parse", "--show-toplevel")
     directory = ("-C", root) if root else ()
 
     def git(data: bytes, *arguments: str):

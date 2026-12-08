@@ -58,6 +58,8 @@ def test_candidate_source_lines_follow_the_selected_git_replacement_view(
 
     monkeypatch.delenv("GIT_NO_REPLACE_OBJECTS", raising=False)
     assert line_count() == 2
+    scopes = load_script("workbench_source_scopes")
+    assert scopes.offline_git_bytes(target, "cat-file", "blob", original).splitlines() == [b"text"]
     monkeypatch.setenv("GIT_NO_REPLACE_OBJECTS", "1")
     assert line_count() == 1
 

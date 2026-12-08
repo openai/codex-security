@@ -71,18 +71,11 @@ def git_output(
     *args: str,
     git_dir: Path | None = None,
     work_tree: Path | None = None,
-    offline: bool = True,
 ) -> str | None:
     """Return decoded Git stdout with one trailing newline removed, or None on failure or empty output."""
-    completed = git_command(
-        target, *args, text=False, git_dir=git_dir, work_tree=work_tree, offline=offline
-    )
-    output = os.fsdecode(completed.stdout)
-    if sys.platform == "win32" and output.endswith("\r\n"):
-        output = output[:-2]
-    else:
-        output = output.removesuffix("\n")
-    return output if completed.returncode == 0 and output else None
+    output = os.fsdecode(git_bytes(target, *args, git_dir=git_dir, work_tree=work_tree) or b"")
+    newline = "\r\n" if sys.platform == "win32" and output.endswith("\r\n") else "\n"
+    return output.removesuffix(newline) or None
 
 
 def git_bytes(
@@ -90,10 +83,9 @@ def git_bytes(
     *args: str,
     git_dir: Path | None = None,
     work_tree: Path | None = None,
-    offline: bool = True,
 ) -> bytes | None:
     completed = git_command(
-        target, *args, text=False, git_dir=git_dir, work_tree=work_tree, offline=offline
+        target, *args, text=False, git_dir=git_dir, work_tree=work_tree, offline=True
     )
     return completed.stdout if completed.returncode == 0 else None
 
@@ -1508,14 +1500,7 @@ def git_target_metadata(target: Path) -> dict[str, Any]:
     metadata.update({"branch": branch, "detachedHead": revision is not None and branch is None})
     if revision is not None:
         subject = git_bytes(
-            target,
-            "log",
-            "-1",
-            "--no-patch",
-            "--no-show-signature",
-            "--format=%s",
-            "HEAD",
-            offline=True,
+            target, "log", "-1", "--no-patch", "--no-show-signature", "--format=%s", "HEAD"
         )
         metadata.update(
             {

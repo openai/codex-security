@@ -18,7 +18,7 @@ from unicodedata import normalize
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from workbench_target import (
     clean_worktree_content_digest,
-    git_command,
+    git_bytes,
     git_worktree_context,
 )
 from workbench_validation import reject_non_finite_json
@@ -89,14 +89,7 @@ def safe_source_path(target: Path, value: str) -> Path | None:
 
 def offline_git_bytes(repository: Path, *arguments: str) -> bytes | None:
     """Return raw stdout for a successful offline Git command with replacement objects disabled, otherwise None."""
-    result = git_command(
-        repository,
-        *arguments,
-        text=False,
-        offline=True,
-        environment_overrides={"GIT_NO_REPLACE_OBJECTS": "1"},
-    )
-    return result.stdout if result.returncode == 0 else None
+    return git_bytes(repository, "--no-replace-objects", *arguments)
 
 
 @cache
