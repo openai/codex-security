@@ -5121,17 +5121,14 @@ export async function main(
     })
     .command("tenzai", {
       usage: [{ args: { testId: true }, suffix: "[options]" }],
-      description:
-        "Read the findings of one Tenzai Test through the Tenzai API.",
+      description: "Collect findings from an existing Tenzai Test.",
       examples: [
-        { args: { testId: "TEST_ID" } },
         {
           args: { testId: "TEST_ID" },
           options: { findingId: ["FIND-123"] },
-          description: "Collect selected findings of the Test.",
         },
       ],
-      hint: "Requires TENZAI_SERVICE_ACCOUNT_TOKEN with read access to the application. For a tenant with multiple organizations, set TENZAI_ORG_ID to the application's organization UUID. Save the complete --format json output for publish findings --provider tenzai. This command reads an existing Test.",
+      hint: "Set TENZAI_SERVICE_ACCOUNT_TOKEN with read access to the application and TENZAI_ORG_ID for a multi-organization tenant. Save the --format json output for publish findings --provider tenzai --to local.",
       destructive: false,
       args: z.object({
         testId: z

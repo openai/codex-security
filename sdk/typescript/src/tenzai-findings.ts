@@ -29,12 +29,8 @@ export const tenzaiReportFormat = "tenzai-test-findings/v1";
 const tenzaiUUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-const PAGE_SIZE = 100;
 
-/**
- * The lowercase UUID an identifier names. Tenzai console links carry a UUID
- * as 22 base62 characters; the API takes the UUID itself.
- */
+// Tenzai console links encode the API UUID as 22 base62 characters.
 function testUuid(input: string): string {
   const value = input.trim();
   if (tenzaiUUID.test(value)) return value.toLowerCase();
@@ -84,15 +80,11 @@ function tenzaiOrigin(configured: string): string {
   return url.origin;
 }
 
-function normalizedId(id: string) {
-  return tenzaiUUID.test(id) ? id.toLowerCase() : id;
-}
-
 function sameTenzaiId(a: unknown, b: unknown) {
   return (
     typeof a === "string" &&
     typeof b === "string" &&
-    normalizedId(a) === normalizedId(b)
+    (a === b || (tenzaiUUID.test(a) && a.toLowerCase() === b.toLowerCase()))
   );
 }
 
@@ -146,52 +138,49 @@ export async function collectTenzaiFindings(
   if (requiredText(test["id"], "Tenzai Test ID").toLowerCase() !== testId)
     throw new CodexSecurityError("Tenzai returned a different Test.");
 
-  const collected: Record<string, unknown>[] = [];
-  const ids = new Set<string>();
-  let expected: number | undefined;
+  const byId = new Map<string, Record<string, unknown>>();
+  let total: unknown;
   for (let page = 1; ; page++) {
-    const document = await get(`/findings?page=${page}&size=${PAGE_SIZE}`);
-    const total = document["total"];
-    if (
-      typeof total !== "number" ||
-      (expected !== undefined && total !== expected)
-    )
+    const document = await get(`/findings?page=${page}&size=100`);
+    total ??= document["total"];
+    if (typeof total !== "number" || total !== document["total"])
       throw new CodexSecurityError(
         "Tenzai findings changed across pages. Retry collection.",
       );
-    expected = total;
     const items = array(document["items"], "Tenzai findings");
     for (const value of items) {
       const row = record(value, "Tenzai finding");
       const id = requiredText(row["id"], "Tenzai finding ID").toLowerCase();
-      if (ids.has(id))
+      if (byId.has(id))
         throw new CodexSecurityError(
           "Tenzai repeated findings. Retry collection.",
         );
-      ids.add(id);
-      collected.push(row);
+      byId.set(id, row);
     }
-    if (collected.length === total) break;
-    if (collected.length > total || !items.length)
+    if (byId.size === total) break;
+    if (byId.size > total || !items.length)
       throw new CodexSecurityError(
         "Tenzai returned an incomplete findings list. Retry collection.",
       );
   }
   signal?.throwIfAborted();
+  const collected = [...byId.values()];
   testScope([{ testId, appId: test["applicationId"] }, ...collected]);
   if (!wanted) return collected;
-  const selection = wanted.map((selected) => {
-    const matches = collected.filter(
-      (row) =>
-        sameTenzaiId(row["id"], selected) || row["displayId"] === selected,
-    );
-    if (matches.length !== 1)
+  const byDisplayId = Map.groupBy(collected, (row) => row["displayId"]);
+  const selection = new Set<Record<string, unknown>>();
+  for (const id of wanted) {
+    const matches = new Set(byDisplayId.get(id));
+    const native = byId.get(id.toLowerCase());
+    if (native && sameTenzaiId(native["id"], id)) matches.add(native);
+    const [match] = matches;
+    if (!match || matches.size > 1)
       throw new CodexSecurityError(
-        `Tenzai Test ${testId} has ${matches.length} findings matching ${selected}.`,
+        `Tenzai Test ${testId} has ${matches.size} findings matching ${id}.`,
       );
-    return matches[0]!;
-  });
-  return [...new Set(selection)];
+    selection.add(match);
+  }
+  return [...selection];
 }
 
 function reportRows(input: unknown) {

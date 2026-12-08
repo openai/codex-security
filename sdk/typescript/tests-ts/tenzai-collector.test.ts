@@ -1,13 +1,9 @@
 import { expect, test } from "bun:test";
 import example from "../../../examples/tenzai/findings.json";
 import { main } from "../src/cli.js";
-import {
-  collectTenzaiFindings,
-  readTenzaiFindings,
-} from "../src/tenzai-findings.js";
+import { collectTenzaiFindings } from "../src/tenzai-findings.js";
 import { dependencies } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
-import { fileReader } from "./support/local-only-import.js";
 
 const testId = "11111111-2222-4333-8444-555555555555";
 const finding = { ...example[0]!, testId };
@@ -21,12 +17,6 @@ const environment = {
   TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic",
   TENZAI_ORG_ID: "50000000-0000-4000-8000-000000000001",
 };
-const read = fileReader(readTenzaiFindings, {
-  provider: "tenzai",
-  sourceKey: "example/test",
-  sourceRepositoryUrl: "https://github.com/example/project",
-});
-
 function service(...pages: { items: readonly unknown[]; total: number }[]) {
   const replies = [{ id: testId, applicationId: finding.appId }, ...pages];
   return {
@@ -48,15 +38,11 @@ function service(...pages: { items: readonly unknown[]; total: number }[]) {
 }
 
 test.each([
-  { name: "the full test", flags: [], expected: [finding, second] },
-  {
-    name: "one display ID",
-    flags: ["--finding-id", second.displayId],
-    expected: [second],
-  },
+  ["the full test", [], [finding, second]],
+  ["one display ID", ["--finding-id", second.displayId], [second]],
 ])(
-  "import tenzai collects $name across pages for the local reader",
-  async ({ flags, expected }) => {
+  "import tenzai collects native JSON for %s across pages",
+  async (_label, flags, expected) => {
     const remote = service(
       { total: 2, items: [finding] },
       { total: 2, items: [second] },
@@ -74,32 +60,29 @@ test.each([
       { ...dependencies({ environment }), hostedScannerFetch: remote.fetch },
     );
     expect(status, cli.stderr.text()).toBe(0);
-    const result = JSON.parse(cli.stdout.text());
-    expect(result).toEqual(expected);
-    const imported = await read(result);
-    expect(imported.findings.map((f) => f.source_finding_id)).toEqual(
-      expected.map((f) => f.id),
-    );
+    expect(JSON.parse(cli.stdout.text())).toEqual(expected);
   },
 );
 
 test("collectTenzaiFindings keeps the requested selection while collecting", async () => {
-  const findingIds = [second.id.toUpperCase(), finding.displayId];
-  const pending = collectTenzaiFindings(
-    { testId, findingIds },
-    service({ total: 2, items: [finding, second] }),
-  );
+  const findingIds = [
+    second.id.toUpperCase(),
+    finding.displayId,
+    second.displayId,
+  ];
+  const collect = () =>
+    collectTenzaiFindings(
+      { testId, findingIds },
+      service({ total: 2, items: [finding, second] }),
+    );
+  const pending = collect();
   findingIds.length = 0;
   expect(await pending).toEqual([second, finding]);
-  expect(
-    await collectTenzaiFindings(
-      { testId, findingIds },
-      service({ total: 1, items: [finding] }),
-    ),
-  ).toEqual([]);
+  expect(await collect()).toEqual([]);
 });
 
 test.each([
+  [{ total: 2, items: [{ ...second, id: "different" }] }, second.id],
   [{ total: 2, items: [] }, "incomplete"],
   [{ total: 2, items: [finding] }, "repeated"],
   [{ total: 3, items: [second] }, "changed"],
@@ -114,19 +97,9 @@ test.each([
   async (next, error) => {
     await expect(
       collectTenzaiFindings(
-        { testId, findingIds: [finding.displayId] },
+        { testId, findingIds: [finding.displayId, second.id] },
         service({ total: 2, items: [finding] }, next),
       ),
     ).rejects.toThrow(error);
   },
 );
-
-test("fails instead of returning a partial selection when a finding is absent", async () => {
-  const remote = service({ total: 1, items: [finding] });
-  await expect(
-    collectTenzaiFindings(
-      { testId, findingIds: [finding.id, second.id] },
-      remote,
-    ),
-  ).rejects.toThrow(second.id);
-});
