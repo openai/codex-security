@@ -77,7 +77,7 @@ async function fixture(root: string) {
 
   async function run(args: string[], input?: unknown) {
     const deps = dependencies({
-      currentDirectory: repo,
+      currentDirectory: root,
       onCodex: () => {
         throw new Error("A hosted investigation must not launch Codex.");
       },
@@ -599,7 +599,7 @@ test("draft exports stay editable and finalization seals the reviewed revision",
     });
   await submit(handler.reason, 0);
   const filename = " draft.json";
-  const reportPath = join(repo, filename);
+  const reportPath = join(dir.path, filename);
   const draft = await run(["draft", "--json", "--report-file", filename]);
   expect(JSON.parse(await readFile(reportPath, "utf8"))).toEqual(draft.report);
   const issue = draft.report.vulnerabilities[0];

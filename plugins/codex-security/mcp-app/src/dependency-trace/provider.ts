@@ -378,12 +378,19 @@ export function sourceFileScopes(
   return [...direct, ...sourceBatches(scope, source)];
 }
 
+async function checkoutRealpath(path: string) {
+  const bytes = await realpath(path, { encoding: "buffer" });
+  if (!isUtf8(bytes))
+    throw new Error("A resolved checkout path was not UTF-8.");
+  return bytes.toString();
+}
+
 async function checkoutTarget(root: string, requested: string) {
-  const canonicalRoot = await realpath(root);
+  const canonicalRoot = await checkoutRealpath(root);
   if (isAbsolute(requested))
     throw new Error("A checkout-relative scope is required.");
   const path = resolve(canonicalRoot, requested);
-  if (!isWithin(canonicalRoot, path) || (await realpath(path)) !== path)
+  if (!isWithin(canonicalRoot, path) || (await checkoutRealpath(path)) !== path)
     throw new Error("Scope must be a non-symlink path in the checkout.");
   return { path, canonicalRoot };
 }
@@ -702,7 +709,7 @@ export function localProvider(
           if (files.has(path) || !isWithin(dir, path)) continue;
           let handle: FileHandle | undefined;
           try {
-            if ((await realpath(path)) !== path) continue;
+            if ((await checkoutRealpath(path)) !== path) continue;
             handle = await open(
               path,
               constants.O_RDONLY |
