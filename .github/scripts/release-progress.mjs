@@ -64,6 +64,46 @@ function jobStatus(jobs, run) {
     : "Passed";
 }
 
+function actionStatus(jobs, run) {
+  const verifier = jobs.find((job) => job.name === "verify matching Action");
+  if (
+    verifier?.conclusion &&
+    !["success", "skipped"].includes(verifier.conclusion)
+  )
+    return status(verifier);
+  const publisher = jobs.find((job) => job.name === "publish matching Action");
+  if (publisher) return status(publisher);
+  if (verifier?.conclusion === "success")
+    return run.status === "completed" ? "Not reached" : "Waiting to publish";
+  return status(verifier);
+}
+
+function containerStatus(jobs, run, awaitingApproval) {
+  if (awaitingApproval) return "Waiting for container approval";
+  const prefix = "publish matching container";
+  const state = jobStatus(
+    jobs.filter(
+      (job) => job.name === prefix || job.name.startsWith(`${prefix} /`),
+    ),
+    run,
+  );
+  if (state !== "Passed" || run?.conclusion === "success") return state;
+  const containerJob = (name) =>
+    jobs.find((job) => job.name === `${prefix} / ${name}`);
+  const verification = containerJob("verify required container publications");
+  if (verification?.conclusion === "success") return state;
+  if (run?.status !== "completed") return "Running";
+  // Historical runs skipped promotion after verifying an existing image.
+  if (
+    !verification &&
+    containerJob("source")?.conclusion === "success" &&
+    containerJob("promote-verified-and-attested-release")?.status ===
+      "completed"
+  )
+    return state;
+  return "Not reached";
+}
+
 export function renderProgress(
   runs,
   jobs,
@@ -73,10 +113,12 @@ export function renderProgress(
   const ci = runs["node-ci"];
   const npm = runs["node-release"];
   const github = runs["node-github-release"];
-  const npmJobs = jobs["node-release"] ?? [];
-  const githubJobs = jobs["node-github-release"] ?? [];
   const row = (name, state, run, unrecorded = false) =>
     `| ${name} | ${unrecorded ? "Not recorded" : state} | ${run ? `[View run](${run.html_url})` : "—"} |`;
+  const npmRow = (name, state) =>
+    row(name, state, npm, !npm && Boolean(github));
+  const npmJobs = jobs["node-release"] ?? [];
+  const githubJobs = jobs["node-github-release"] ?? [];
   const verification = npmJobs.filter(
     (job) =>
       job.name === "verify" ||
@@ -92,34 +134,9 @@ export function renderProgress(
       "Open the linked release run to see what the waiting job will do before approving the **npm** deployment.",
   };
   const verified = jobStatus(verification, npm);
-  const actionPublisher = githubJobs.find(
-    (job) => job.name === "publish matching Action",
-  );
-  const actionVerifier = githubJobs.find(
-    (job) => job.name === "verify matching Action",
-  );
-  const containerJobs = githubJobs.filter(
-    (job) =>
-      job.name === "publish matching container" ||
-      job.name.startsWith("publish matching container /"),
-  );
-  const containerState = jobStatus(containerJobs, github);
-  const containerJob = (name) =>
-    containerJobs.find(
-      (job) => job.name === `publish matching container / ${name}`,
-    );
-  const containerVerification = containerJob(
-    "verify required container publications",
-  );
-  // Historical runs skipped promotion after verifying an existing image.
-  const containerFinished =
-    github?.conclusion === "success" ||
-    (containerVerification
-      ? containerVerification.conclusion === "success"
-      : github?.status === "completed" &&
-        containerJob("source")?.conclusion === "success" &&
-        containerJob("promote-verified-and-attested-release")?.status ===
-          "completed");
+  const githubRow = (name, state) => row(name, state, github);
+  const githubStatus = (matches) =>
+    jobStatus(githubJobs.filter(matches), github);
   const complete = github?.conclusion === "success";
   return [
     marker,
@@ -133,80 +150,43 @@ export function renderProgress(
     "| Stage | Status | Details |",
     "| --- | --- | --- |",
     row("Post-merge CI", status(ci), ci, !ci && Boolean(npm || github)),
-    row("npm release status", status(npm), npm, !npm && Boolean(github)),
-    row(
+    npmRow("npm release status", status(npm)),
+    npmRow(
       "Release verification",
       verified === "Passed" && !npmDeploymentJob && !awaitingApproval
         ? status(npm)
         : verified,
-      npm,
-      !npm && Boolean(github),
     ),
-    row(
+    npmRow(
       npmDeployment.stage,
       awaitingApproval ? "Waiting for npm approval" : status(npmDeploymentJob),
-      npm,
-      !npm && Boolean(github),
     ),
-    row(
+    npmRow(
       "Start GitHub publication",
       status(npmJobs.find((job) => job.name === "dispatch GitHub release")),
-      npm,
-      !npm && Boolean(github),
     ),
-    row(
+    githubRow(
       "Public npm package and provenance",
-      jobStatus(
-        githubJobs.filter(
-          (job) => job.name === "publish verified GitHub release",
-        ),
-        github,
-      ),
-      github,
+      githubStatus((job) => job.name === "publish verified GitHub release"),
     ),
-    row(
+    githubRow(
       "Published installation checks",
-      jobStatus(
-        githubJobs.filter((job) =>
-          job.name.startsWith("verify published installation /"),
-        ),
-        github,
+      githubStatus((job) =>
+        job.name.startsWith("verify published installation /"),
       ),
-      github,
     ),
-    row(
-      "GitHub Action",
-      actionVerifier?.conclusion &&
-        !["success", "skipped"].includes(actionVerifier.conclusion)
-        ? status(actionVerifier)
-        : actionPublisher
-          ? status(actionPublisher)
-          : actionVerifier?.conclusion === "success"
-            ? github.status === "completed"
-              ? "Not reached"
-              : "Waiting to publish"
-            : status(actionVerifier),
-      github,
-    ),
-    row(
+    githubRow("GitHub Action", actionStatus(githubJobs, github)),
+    githubRow(
       "Container image",
-      awaitingContainerApproval
-        ? "Waiting for container approval"
-        : containerState === "Passed" && !containerFinished
-          ? github?.status === "completed"
-            ? "Not reached"
-            : "Running"
-          : containerState,
-      github,
+      containerStatus(githubJobs, github, awaitingContainerApproval),
     ),
-    row(
+    githubRow(
       "Final release status",
       status(
         github?.status === "completed"
           ? github
           : (githubJobs.find((job) => job.name === "release status") ?? github),
       ),
-      github,
     ),
     "",
     awaitingApproval
@@ -255,6 +235,10 @@ async function runJobs(github, id) {
     );
     jobs.push(...result.jobs);
     if (jobs.length >= result.total_count) return jobs;
+    if (result.jobs.length === 0)
+      throw new Error(
+        `Incomplete GitHub job listing for run ${id} at page ${page}.`,
+      );
   }
 }
 
@@ -283,6 +267,20 @@ async function progressBody(github, runs) {
     awaitingEnvironment(github, runs["node-github-release"], "container"),
   ]);
   return renderProgress(runs, jobs, awaitingNpm, awaitingContainer);
+}
+
+function preferIncoming(name, incoming, saved) {
+  if (!saved) return true;
+  // Serialized releases keep an active approval ahead of queued duplicates.
+  if (name !== "node-ci" && incoming.id !== saved.id) {
+    const active = (run) => ["in_progress", "waiting"].includes(run.status);
+    if (active(incoming) !== active(saved)) return active(incoming);
+  }
+  const incomingTime = incoming.run_started_at ?? incoming.created_at;
+  const savedTime = saved.run_started_at ?? saved.created_at;
+  return incomingTime === savedTime
+    ? incoming.id >= saved.id
+    : incomingTime > savedTime;
 }
 
 export async function updateReleaseProgress(
@@ -352,22 +350,7 @@ export async function updateReleaseProgress(
   // A recovered release uses the tagged fix, not the original failed bump CI.
   if (name !== "node-ci" && runs["node-ci"]?.head_sha !== sha)
     delete runs["node-ci"];
-  const last = runs[name];
-  // Serialized release runs keep their active approval ahead of queued duplicates.
-  const prioritizeActive = name !== "node-ci" && incoming.id !== last?.id;
-  const active = (run) =>
-    prioritizeActive && ["in_progress", "waiting"].includes(run?.status);
-  if (
-    !last ||
-    (active(incoming) && !active(last)) ||
-    (active(incoming) === active(last) &&
-      ((incoming.run_started_at ?? incoming.created_at) >
-        (last.run_started_at ?? last.created_at) ||
-        ((incoming.run_started_at ?? incoming.created_at) ===
-          (last.run_started_at ?? last.created_at) &&
-          incoming.id >= last.id)))
-  )
-    runs[name] = incoming;
+  if (preferIncoming(name, incoming, runs[name])) runs[name] = incoming;
   const body = await progressBody(github, runs);
   if (previous?.body === body)
     return { action: "unchanged", pull: pull.number };

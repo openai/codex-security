@@ -55,14 +55,7 @@ export function publishGitHubRelease(env, workspace, run = runCommand) {
   let reachableTags = [];
   if (run("git", ["rev-parse", parent], "ignore", "ignore").status === 0) {
     reachableTags = output(
-      run("git", [
-        "tag",
-        "--merged",
-        parent,
-        "--list",
-        "npm-v*",
-        "--sort=-version:refname",
-      ]),
+      run("git", ["tag", "--merged", parent, "--list", "npm-v*"]),
     ).split("\n");
   }
   const { previousTag, makeLatest } = releaseHistory(tag, {
