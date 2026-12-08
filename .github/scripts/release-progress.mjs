@@ -254,11 +254,11 @@ async function awaitingEnvironment(github, run, environment) {
 }
 
 async function progressBody(github, runs) {
-  const jobs = {};
-  await Promise.all(
-    Object.entries(runs).map(async ([name, run]) => {
-      if (name !== "node-ci") jobs[name] = await runJobs(github, run.id);
-    }),
+  const releases = Object.entries(runs).filter(([name]) => name !== "node-ci");
+  const jobs = Object.fromEntries(
+    await Promise.all(
+      releases.map(async ([name, run]) => [name, await runJobs(github, run.id)]),
+    ),
   );
   const [awaitingNpm, awaitingContainer] = await Promise.all([
     awaitingEnvironment(github, runs["node-release"], "npm"),
@@ -331,7 +331,7 @@ export async function updateReleaseProgress(
   const ids = saved ? JSON.parse(saved) : {};
   const runs = {};
   for (const name of workflows) {
-    if (!ids[name] || ids[name] === incoming.id) continue;
+    if (!ids[name]) continue;
     try {
       runs[name] = await github.request("GET", `actions/runs/${ids[name]}`);
     } catch (error) {
