@@ -54,6 +54,12 @@ export function isExternalModelProvider(
   );
 }
 
+export const DAYBREAK_FEATURES = [
+  "cli_daybreak",
+  "api_key_cyber_access_programs",
+  "api_key_model_discovery",
+] as const;
+
 export const MODEL_FILE_SETTINGS = [
   "model_instructions_file",
   "model_catalog_json",
@@ -110,6 +116,10 @@ export async function readCodexAuthConfig(
       { cause: error },
     );
   }
+  return codexAuthConfig(config);
+}
+
+export function codexAuthConfig(config: JsonObject): JsonObject {
   return Object.fromEntries(
     CODEX_AUTH_CONFIG_KEYS.flatMap((key) =>
       config[key] === undefined ? [] : [[key, config[key]]],
@@ -117,28 +127,29 @@ export async function readCodexAuthConfig(
   );
 }
 
+function selectedSetting(config: Readonly<JsonObject>, key: string) {
+  return selectedScanProfile(config)?.[key] ?? config[key];
+}
+
+function requireModelSetting(value: unknown, label: string) {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new ConfigurationError(
+      `The configured Codex ${label} must be a nonempty string.`,
+    );
+  }
+  return value;
+}
+
 export function scanModelConfiguration(
   config: Readonly<JsonObject>,
 ): ScanModelConfiguration {
-  const selectedProfile = selectedScanProfile(config);
-  const model = scanModel(config);
-  if (typeof model !== "string" || model.trim().length === 0) {
-    throw new ConfigurationError(
-      "The configured Codex model must be a nonempty string.",
-    );
-  }
-  const reasoningEffort =
-    selectedProfile?.["model_reasoning_effort"] ??
-    config["model_reasoning_effort"];
-  if (
-    typeof reasoningEffort !== "string" ||
-    reasoningEffort.trim().length === 0
-  ) {
-    throw new ConfigurationError(
-      "The configured Codex reasoning effort must be a nonempty string.",
-    );
-  }
-  return { model, reasoningEffort };
+  return {
+    model: requireModelSetting(scanModel(config), "model"),
+    reasoningEffort: requireModelSetting(
+      selectedSetting(config, "model_reasoning_effort"),
+      "reasoning effort",
+    ),
+  };
 }
 
 /** Parent session capacity in a resolved Codex profile, including its root thread. */
@@ -182,13 +193,11 @@ export function configuredParentSessionThreadLimit(
 }
 
 export function scanModel(config: Readonly<JsonObject>): unknown {
-  const selectedProfile = selectedScanProfile(config);
-  return selectedProfile?.["model"] ?? config["model"];
+  return selectedSetting(config, "model");
 }
 
 export function scanModelProvider(config: Readonly<JsonObject>): unknown {
-  const selectedProfile = selectedScanProfile(config);
-  return selectedProfile?.["model_provider"] ?? config["model_provider"];
+  return selectedSetting(config, "model_provider");
 }
 
 function bedrockPricingRegion(
@@ -263,34 +272,39 @@ export function scanPricingContext(
   return { provider: "gcp", managedEndpoint };
 }
 
-/** @internal Use the selected native provider's configured credential key. */
-export function scanProviderEnvKey(
+/** @internal Resolve the credential source and command auth from the same provider. */
+export function scanProviderAuth(
   config: Readonly<JsonObject>,
-): string | undefined {
-  const selected = scanModelProvider(config);
-  if (
-    typeof selected !== "string" ||
-    ["openai", "ollama", "lmstudio", "amazon-bedrock"].includes(selected)
-  )
-    return undefined;
-  const providers = resolveCodexProfile(config)["model_providers"];
-  const provider = isObject(providers) ? providers[selected] : undefined;
-  return isObject(provider) && typeof provider["env_key"] === "string"
-    ? provider["env_key"]
-    : isExternalModelProvider(selected)
-      ? EXTERNAL_CODEX_PROVIDERS[selected].env_key
+  resolved = resolveCodexProfile(config),
+) {
+  const modelProvider = scanModelProvider(config);
+  const providers = resolved["model_providers"];
+  const entry =
+    typeof modelProvider === "string" && isObject(providers)
+      ? providers[modelProvider]
       : undefined;
+  const provider = isObject(entry) ? entry : undefined;
+  let providerEnvKey: string | undefined;
+  if (
+    typeof modelProvider === "string" &&
+    !["openai", "ollama", "lmstudio", "amazon-bedrock"].includes(modelProvider)
+  ) {
+    const key = provider?.["env_key"];
+    if (typeof key === "string") providerEnvKey = key;
+    else if (isExternalModelProvider(modelProvider))
+      providerEnvKey = EXTERNAL_CODEX_PROVIDERS[modelProvider].env_key;
+  }
+  // Native Codex validates the auth table, including invalid selections.
+  return {
+    modelProvider,
+    providerEnvKey,
+    commandAuth: provider?.["auth"] != null,
+  };
 }
 
-/** @internal Native Codex validates the auth table, including invalid selections. */
+/** @internal */
 export function hasCommandAuth(config: Readonly<JsonObject>): boolean {
-  const selected = scanModelProvider(config);
-  const providers = resolveCodexProfile(config)["model_providers"];
-  const provider =
-    typeof selected === "string" && isObject(providers)
-      ? providers[selected]
-      : undefined;
-  return isObject(provider) && provider["auth"] != null;
+  return scanProviderAuth(config).commandAuth;
 }
 
 /** @internal Keep host-side helpers independent of the source checkout. */
@@ -359,9 +373,7 @@ export function inlineToml(value: JsonValue): string {
 export function scanApprovalPolicy(
   config: Readonly<JsonObject>,
 ): "never" | "on-request" {
-  const configured =
-    selectedScanProfile(config)?.["approval_policy"] ??
-    config["approval_policy"];
+  const configured = selectedSetting(config, "approval_policy");
   return configured === "never" ? "never" : "on-request";
 }
 
@@ -411,47 +423,40 @@ export async function readCodexFileProfile(
   overrides: JsonObject,
   profileHome?: string,
 ): Promise<JsonObject> {
-  let nativeProfile: JsonObject = {};
   const profileName = overrides["profile"];
-  if (profileName != null && typeof profileName !== "string") {
+  if (profileName == null) return {};
+  if (typeof profileName !== "string") {
     throw new ConfigurationError("Codex profile must be a name.");
   }
-  if (
-    profileHome !== undefined &&
-    typeof profileName === "string" &&
-    selectedScanProfile(overrides) === undefined
-  ) {
-    if (!/^[A-Za-z0-9_-]+$/u.test(profileName)) {
-      throw new ConfigurationError("Codex profile must be a plain name.");
-    }
-    try {
-      nativeProfile = parse(
-        await readFile(join(profileHome, `${profileName}.config.toml`), "utf8"),
-      ) as JsonObject;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        throw new ConfigurationError(
-          `Could not read Codex profile ${profileName}.`,
-          {
-            cause: error,
-          },
-        );
-      }
-    }
-    if ("profile" in nativeProfile || "profiles" in nativeProfile) {
-      throw new ConfigurationError(
-        `Codex profile ${profileName} contains legacy profile settings.`,
-      );
-    }
-    validateOverrideKeys(nativeProfile);
-    validateOverrides(nativeProfile);
-    // CLI overrides otherwise resolve this file against the scan directory.
-    for (const key of [...MODEL_FILE_SETTINGS, "sqlite_home", "log_dir"]) {
-      resolveConfigPath(nativeProfile, key, profileHome);
-    }
-    resolveNestedConfigPaths(nativeProfile, profileHome);
-    normalizeLegacyWindowsSandboxOverride(nativeProfile);
+  if (profileHome === undefined || selectedScanProfile(overrides) !== undefined)
+    return {};
+  if (!/^[A-Za-z0-9_-]+$/u.test(profileName)) {
+    throw new ConfigurationError("Codex profile must be a plain name.");
   }
+  let nativeProfile: JsonObject;
+  try {
+    nativeProfile = parse(
+      await readFile(join(profileHome, `${profileName}.config.toml`), "utf8"),
+    ) as JsonObject;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw new ConfigurationError(
+      `Could not read Codex profile ${profileName}.`,
+      { cause: error },
+    );
+  }
+  if ("profile" in nativeProfile || "profiles" in nativeProfile) {
+    throw new ConfigurationError(
+      `Codex profile ${profileName} contains legacy profile settings.`,
+    );
+  }
+  validateOverrideKeys(nativeProfile);
+  prepareOverrides(nativeProfile);
+  // CLI overrides otherwise resolve this file against the scan directory.
+  for (const key of [...MODEL_FILE_SETTINGS, "sqlite_home", "log_dir"]) {
+    resolveConfigPath(nativeProfile, key, profileHome);
+  }
+  resolveNestedConfigPaths(nativeProfile, profileHome);
   return nativeProfile;
 }
 
@@ -514,17 +519,8 @@ export async function mergedCodexConfig(
   }
   validateOverrideKeys(config.codexOverrides ?? {});
   const overrides = structuredClone(config.codexOverrides ?? {});
-  validateOverrides(overrides);
-  normalizeLegacyWindowsSandboxOverride(overrides);
+  prepareOverrides(overrides);
   const nativeProfile = await readCodexFileProfile(overrides, profileHome);
-  const profiles = overrides["profiles"];
-  if (isObject(profiles)) {
-    for (const profile of Object.values(profiles)) {
-      if (isObject(profile)) {
-        normalizeLegacyWindowsSandboxOverride(profile);
-      }
-    }
-  }
   const defaults: JsonObject = structuredClone(DEFAULT_CODEX_CONFIG);
   // Native login keeps the credential home's existing store unless one was requested.
   if (purpose === "login") delete defaults["cli_auth_credentials_store"];
@@ -658,7 +654,7 @@ function* overrideTables(
   }
 }
 
-function validateOverrides(overrides: JsonObject): void {
+function prepareOverrides(overrides: JsonObject): void {
   for (const [table, name] of overrideTables(overrides)) {
     const features = table["features"];
     if (
@@ -680,6 +676,7 @@ function validateOverrides(overrides: JsonObject): void {
         `Codex override${location} features must be a TOML table.`,
       );
     }
+    normalizeLegacyWindowsSandboxOverride(table);
   }
 }
 
