@@ -1100,17 +1100,24 @@ else:
     runpy.run_path(sys.argv[0], run_name="__main__")
 `;
 
-async function bundledWorkbenchStateDirectory(
+async function progressReaderState(
   options: Omit<WorkbenchCommandOptions, "python">,
+  args: readonly string[],
+  input?: string,
 ): Promise<string | undefined> {
-  if (!(await sameFile(options.pluginRoot, await bundledPluginRoot())))
+  if (
+    input !== undefined ||
+    args.length !== 4 ||
+    args[0] !== "get-scan" ||
+    args[1] !== "--scan-id" ||
+    !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(args[2]!) ||
+    args[3] !== "--progress-only" ||
+    !(await sameFile(options.pluginRoot, await bundledPluginRoot()))
+  )
     return undefined;
   const state =
     options.stateDirectory ?? codexSecurityStateDirectory(options.environment);
-  const path = await realpath(state, { encoding: "buffer" }).catch(
-    nullIfMissingFileError,
-  );
-  if (path === null) return state;
+  const path = await realpath(state, { encoding: "buffer" });
   // Python can open state directories whose resolved POSIX names contain raw bytes.
   return isUtf8(path) ? path.toString() : undefined;
 }
@@ -1120,17 +1127,7 @@ export async function runWorkbench(
   args: readonly string[],
   input?: string,
 ): Promise<JsonObject> {
-  let bundledStateDirectory: string | undefined;
   const script = join(options.pluginRoot, "scripts", "workbench_db.py");
-  const progressPoll =
-    input === undefined &&
-    args.length === 4 &&
-    args[0] === "get-scan" &&
-    args[1] === "--scan-id" &&
-    /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(args[2]!) &&
-    args[3] === "--progress-only";
-  if (progressPoll)
-    bundledStateDirectory = await bundledWorkbenchStateDirectory(options);
   const signal = options.signal;
   // Explicitly selected external plugins retain their own workbench protocol.
   const nativeLocalDedupe =
@@ -1141,8 +1138,9 @@ export async function runWorkbench(
     input?: string,
     registrationHandshake = false,
   ): Promise<string> => {
+    const progressState = await progressReaderState(options, arguments_, input);
     const native =
-      bundledStateDirectory !== undefined ||
+      progressState !== undefined ||
       nativeLocalDedupe ||
       [
         "database-info",
@@ -1182,15 +1180,16 @@ export async function runWorkbench(
           signal: options.signal,
         }));
     const stateDirectory = native
-      ? (bundledStateDirectory ??
+      ? (progressState ??
         options.stateDirectory ??
         codexSecurityStateDirectory(options.environment))
       : undefined;
     // Validate one JSON document before framing its unchanged source as payload.
     if (nativeLocalDedupe && input !== undefined) JSON.parse(input);
-    const nodeArgs = progressPoll
-      ? [join(options.pluginRoot, "mcp", "scan-progress.mjs"), args[2]!]
-      : [join(options.pluginRoot, "mcp", "helpers.mjs"), ...arguments_];
+    const nodeArgs =
+      progressState !== undefined
+        ? [join(options.pluginRoot, "mcp", "scan-progress.mjs"), arguments_[2]!]
+        : [join(options.pluginRoot, "mcp", "helpers.mjs"), ...arguments_];
     const result = await runCodexCommand(
       { command },
       native
