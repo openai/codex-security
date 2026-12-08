@@ -564,7 +564,18 @@ describe("multiscan", () => {
     const alias = await repository(paths.root, "alias");
     await writeFile(join(alias.path, ".git", "HEAD"), "invalid\n");
     const metadata = git(linked, "rev-parse", "--absolute-git-dir");
-    await writeFile(`${alias.path}.git`, `gitdir: ${metadata}\n`);
+    const gitfile = `${alias.path}.git`;
+    if (process.platform === "linux") {
+      // Git follows raw POSIX bytes in a gitfile before resolving symlinks.
+      const raw = Buffer.concat([
+        Buffer.from(`${paths.root}/`),
+        Buffer.from([0xff]),
+      ]);
+      await symlink(metadata, raw);
+      await writeFile(gitfile, "gitdir: \xff\n", "latin1");
+    } else {
+      await writeFile(gitfile, `gitdir: ${metadata}\n`);
+    }
     await writeFile(
       paths.input,
       `id,repository,revision\nfirst,${first.path},${first.revision}\nsecond,${join(second.path, ".git")},${second.revision}\nlinked,alias,${second.revision}\n`,

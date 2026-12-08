@@ -8,7 +8,7 @@ import {
   realpath,
   stat,
 } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { environmentEntry } from "./auth.js";
 import { abortReason } from "./errors.js";
 import { canonicalConfigPath } from "./runtime.js";
@@ -55,7 +55,11 @@ async function metadataPointer(
 ): Promise<string | null> {
   const metadata = await readIfPresent(() => stat(path), signal);
   if (!metadata?.isFile()) return null;
-  const text = await abortable(() => readFile(path, "utf8"), signal);
+  // On POSIX, Git follows pointer bytes before resolving links. Keep one
+  // character per byte through dirname and NUL handling until realpath.
+  const encoding =
+    fetchSources && process.platform !== "win32" ? "latin1" : "utf8";
+  const text = await abortable(() => readFile(path, encoding), signal);
   if (!text.startsWith(prefix) || (prefix === "" && text.length === 0))
     return null;
   const payload = text.slice(prefix.length).replace(/[\r\n]+$/u, "");
@@ -63,7 +67,9 @@ async function metadataPointer(
   // Git checks emptiness before consuming the path as a NUL-terminated string.
   const value = payload.split("\0", 1)[0]!;
   // Preserve filesystem traversal through links before '..'.
-  let target = isAbsolute(value) ? value : `${dirname(path)}${sep}${value}`;
+  const encode = (name: string) => Buffer.from(name).toString(encoding);
+  const base = encode(dirname(path));
+  let target = isAbsolute(value) ? value : `${base}${sep}${value}`;
   if (process.platform === "win32") {
     const drive = /^[A-Za-z]:(?![\\/])/u.exec(value)?.[0].toUpperCase();
     if (drive !== undefined) {
@@ -74,13 +80,23 @@ async function metadataPointer(
       target = resolve(directory, value.slice(2));
     } else if (isAbsolute(value)) target = resolve(context.directory, value);
   }
-  const resolved = await readIfPresent(() => realpath(target), signal);
-  if (fetchSources && resolved && resolved !== target) {
+  const lookup = fetchSources ? fetchRealpath : realpath;
+  const canonical = (name: string) =>
+    readIfPresent(() => lookup(Buffer.from(name, encoding)), signal);
+  const resolved = await canonical(target);
+  if (fetchSources && resolved && encode(resolved) !== target) {
     // A linked .git marker can name a worktree outside the canonical storage.
-    const parent = await readIfPresent(() => realpath(dirname(target)), signal);
-    if (parent) fetchSources.add(`${parent}${sep}${basename(target)}`);
+    const parent = await canonical(dirname(target));
+    const root = parent && (await gitMarkerRoot(parent, signal, "outermost"));
+    if (root) fetchSources.add(root);
   }
   return resolved;
+}
+
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+async function fetchRealpath(path: string | Buffer): Promise<string> {
+  return utf8.decode(await realpath(path, { encoding: "buffer" }));
 }
 
 async function metadataStorage(
@@ -153,7 +169,7 @@ export async function localFetchProtectionRoots(
       // Match Git's gitfile size bound, including for a local bundle source.
       if (entry.isFile() && entry.size > 1024 * 1024) break;
       const directory = entry.isDirectory()
-        ? await abortable(() => realpath(path), signal)
+        ? await abortable(() => fetchRealpath(path), signal)
         : await metadataPointer(path, "gitdir: ", context, signal, sources);
       const storage =
         directory &&
