@@ -135,31 +135,23 @@ const advice =
 async function releaseInfo(jar: string) {
   const docs = new Map<string, string>();
   const archive = await openPromise(fsPath(jar) as string, {
-    autoClose: false,
     strictFileNames: true,
   });
-  try {
-    for await (const entry of archive.eachEntry()) {
-      if (entry.fileName !== manifest && entry.fileName !== metadata) continue;
-      const bytes = await buffer(await archive.openReadStreamPromise(entry));
-      if (crc32(bytes) !== entry.crc32)
-        throw new Error("Bad checksum for " + entry.fileName);
-      docs.set(entry.fileName, decodeUtf8(bytes));
-    }
-    if (docs.size !== 2) throw new Error("Missing manifest or build info");
-    return docs;
-  } finally {
-    archive.close();
+  for await (const entry of archive.eachEntry()) {
+    if (entry.fileName !== manifest && entry.fileName !== metadata) continue;
+    const bytes = await buffer(await archive.openReadStreamPromise(entry));
+    if (crc32(bytes) !== entry.crc32)
+      throw new Error("Bad checksum for " + entry.fileName);
+    docs.set(entry.fileName, decodeUtf8(bytes));
   }
+  if (docs.size !== 2) throw new Error("Missing manifest or build info");
+  return docs;
 }
 
 async function verifyVersion(jar: string) {
   const docs = await releaseInfo(jar).catch((error: Error) => {
     throw new Error(
-      "Could not read the CxFlow release metadata: " +
-        error.message +
-        ". " +
-        advice,
+      `Could not read the CxFlow release metadata: ${error.message}. ${advice}`,
     );
   });
   const main = docs
