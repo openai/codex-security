@@ -1186,12 +1186,17 @@ export function createCodexSecurityServer(): McpServer {
             deepScanCompletions.set(coordinator, completion.result);
           }
         };
+        // An explicit resume acquires a lease at begin and keeps the saved settings.
+        const settings = store.coordinatorGeneration(begun.scanId)
+          ? begun
+          : modelSettings;
         const started = await startDeepScanEngine({
           run: begun,
           registry: deepScanCoordinators,
           store,
           runWorkbench,
-          ...modelSettings,
+          model: settings.model,
+          reasoningEffort: settings.reasoningEffort,
           parentSandbox,
           parentTurn: codexParentTurnFromExtra(extra),
           pythonCommand: await resolvePythonCommand(),
