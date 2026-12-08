@@ -20,6 +20,7 @@ def query_args(**values):
             "query": None,
             "severity": None,
             "status": None,
+            "application_impact": None,
             "limit": 100,
             "offset": 0,
             **values,
