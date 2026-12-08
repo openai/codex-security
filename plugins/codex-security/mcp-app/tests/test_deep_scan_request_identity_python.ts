@@ -10,9 +10,11 @@ const draft = "Review the draft document.";
 const final = "Review the final document.";
 
 async function savedRequest(t: TestContext, original: string | null) {
-  const { targetPath, scanRoot, command, openDatabase } =
-    await createWorkbenchFixture(t);
-  const owner = { targetPath, scanRoot, scope: ".", threadId: "owner" };
+  const {
+    request: owner,
+    command,
+    openDatabase,
+  } = await createWorkbenchFixture(t);
   const other = { ...owner, threadId: "other" };
   async function start(
     args: Record<string, string>,

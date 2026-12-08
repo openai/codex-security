@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -13,10 +14,9 @@ import { fixturePython } from "./support/python.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
 const exec = promisify(execFile);
-const workbenchPath = join(
-  import.meta.dirname,
-  "../../scripts/workbench_db.py",
-);
+export const pluginRoot = join(import.meta.dirname, "../..");
+const scripts = join(pluginRoot, "scripts");
+const workbenchPath = join(scripts, "workbench_db.py");
 const interruptPublication = `
 import os, runpy, sys
 sys.path.insert(0, os.path.dirname(sys.argv[1]))
@@ -29,6 +29,10 @@ workbench_saved_results._write_prepared_scan_finalization = interrupt_publicatio
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")
 `;
+
+export function isolatedScript(...args: string[]) {
+  return exec(fixturePython, ["-I", "-X", "utf8", ...args], { cwd: scripts });
+}
 
 export function createWorkbenchRunner(
   root: string,
@@ -69,13 +73,14 @@ export async function createWorkbenchFixture(t: TestContext) {
   const scanRoot = join(root, "scans");
   const config = join(root, "codex-home/codex-security/config.toml");
   const runWorkbench = createWorkbenchRunner(root);
+  const state = join(root, "state");
   return {
+    state,
     targetPath,
     scanRoot,
+    request: { targetPath, scanRoot, scope: ".", threadId: "owner" },
     openDatabase() {
-      return (database ??= new DatabaseSync(
-        join(root, "state", "workbench.sqlite3"),
-      ));
+      return (database ??= new DatabaseSync(join(state, "workbench.sqlite3")));
     },
     runWorkbench,
     command: (name: string, fields: WorkbenchFields, input?: string | Buffer) =>
@@ -92,6 +97,27 @@ export async function createWorkbenchFixture(t: TestContext) {
       });
       return { run, claim };
     },
+  };
+}
+
+export async function createWorkerFixture(
+  run: import("../src/deep-scan/types.js").DeepScanRunState,
+  label: string,
+  kind: "discovery" | "dedup",
+) {
+  const root = join(run.scanDir, "artifacts", "deep_discovery", label);
+  const artifactDir = join(root, "output");
+  const promptPath = join(root, "prompt.md");
+  await mkdir(artifactDir, { recursive: true });
+  await writeFile(promptPath, "fixture prompt\n");
+  return {
+    id: randomUUID(),
+    scanId: run.scanId,
+    kind,
+    artifactDir,
+    promptPath,
+    resultPath: join(artifactDir, "result.json"),
+    attempt: 1,
   };
 }
 

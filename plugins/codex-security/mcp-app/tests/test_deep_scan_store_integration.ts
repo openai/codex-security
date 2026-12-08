@@ -11,13 +11,13 @@ import {
 import { apiSurface, finding, reviewSurface } from "./scan-draft-fixture.ts";
 import {
   createWorkbenchFixture,
+  createWorkerFixture,
   writePrivateFile,
 } from "./workbench-command-fixture.ts";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { importModule } from "./import-module.ts";
 import {
@@ -917,27 +917,6 @@ async function createDiscovery(
     });
   }
   return started;
-}
-
-async function createWorkerFixture(
-  run: import("../src/deep-scan/types.js").DeepScanRunState,
-  label: string,
-  kind: "discovery" | "dedup",
-) {
-  const root = path.join(run.scanDir, "artifacts", "deep_discovery", label);
-  const artifactDir = path.join(root, "output");
-  const promptPath = path.join(root, "prompt.md");
-  await mkdir(artifactDir, { recursive: true });
-  await writeFile(promptPath, "fixture prompt\n");
-  return {
-    id: randomUUID(),
-    scanId: run.scanId,
-    kind,
-    artifactDir,
-    promptPath,
-    resultPath: path.join(artifactDir, "result.json"),
-    attempt: 1,
-  };
 }
 
 async function testReceiptRepairSurvivesStoppedRecovery(

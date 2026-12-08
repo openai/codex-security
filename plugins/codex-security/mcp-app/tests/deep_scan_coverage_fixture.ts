@@ -1,13 +1,13 @@
-import { createWorkbenchRunner } from "./workbench-command-fixture.ts";
-import { fixturePython } from "./support/python.ts";
+import {
+  createWorkbenchRunner,
+  isolatedScript,
+  pluginRoot,
+} from "./workbench-command-fixture.ts";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { TestContext } from "node:test";
-import { promisify } from "node:util";
 
 import type { JsonObject } from "../src/types.js";
 import type { CodexWorkerRequest } from "../src/deep-scan/types.js";
@@ -70,7 +70,7 @@ export async function readFixtureCoverage(
   scanDir: string,
   stateDir = path.resolve(scanDir, "../../../state"),
 ): Promise<PublishedCoverage> {
-  const { stdout } = await exec(fixturePython, [
+  const { stdout } = await isolatedScript(
     "-c",
     `import json,sys
 from pathlib import Path
@@ -80,12 +80,10 @@ print(json.dumps(read_review_state(Path(sys.argv[2]),Path(sys.argv[3]))))`,
     path.join(pluginRoot, "tests"),
     stateDir,
     scanDir,
-  ]);
+  );
   return JSON.parse(stdout);
 }
 
-const pluginRoot = fileURLToPath(new URL("../../", import.meta.url));
-const exec = promisify(execFile);
 const {
   archiveDirectory,
   getCodexSecurityCompletedScan,
