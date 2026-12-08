@@ -36,12 +36,11 @@ export async function resolveScanTarget(context, getPullRequest) {
 }
 
 if (isMain(import.meta.url)) {
-  const repository = process.env.GITHUB_REPOSITORY;
   const target = await resolveScanTarget(
     {
       eventName: process.env.GITHUB_EVENT_NAME,
       event: JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8")),
-      repository,
+      repository: process.env.GITHUB_REPOSITORY,
       sha: process.env.GITHUB_SHA,
       target:
         process.env.PR_NUMBER === undefined
