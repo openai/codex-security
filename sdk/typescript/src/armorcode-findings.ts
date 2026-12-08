@@ -1,5 +1,7 @@
-import type { ExternalImportTarget } from "./external-import-contract.js";
-import { validateExternalEvidence } from "./external-import-contract.js";
+import {
+  type ExternalImportTarget,
+  validateEnrichedExternalEvidence,
+} from "./external-import-contract.js";
 import type { ExternalFindings } from "./external-findings.js";
 import type { ExternalFindingEvidence } from "./external-import-models.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
@@ -8,6 +10,8 @@ import {
   normalizeRecords,
   record,
   requiredText,
+  scannerSeverity,
+  strings,
   text,
 } from "./scanner-import.js";
 
@@ -22,7 +26,7 @@ function armorCodeId(value: unknown): string {
 }
 
 function stringValues(value: unknown): string[] {
-  const values = Array.isArray(value) ? value : value == null ? [] : [value];
+  const values = Array.isArray(value) ? value : [value];
   return values.flatMap((item) => {
     if (typeof item === "string" && item.trim()) return [item];
     if (typeof item === "number" && Number.isSafeInteger(item))
@@ -52,24 +56,18 @@ export function normalizeArmorCodeFindings(
   target: ExternalImportTarget = "cloud",
   sourceRepositoryUrl?: string,
 ): ExternalFindings {
-  const document = Array.isArray(input)
+  const { findings, issues, ...report }: ArmorCodeFinding = Array.isArray(input)
     ? { findings: input }
     : record(input, "ArmorCode report");
-  const raw =
-    document["findings"] ??
-    document["issues"] ??
-    (isRecord(document["data"]) ? document["data"]["findings"] : undefined);
-  if (!Array.isArray(raw))
-    throw new Error("ArmorCode report must contain a findings array.");
-  const report = { ...document };
-  delete report["findings"];
-  delete report["issues"];
+  let raw = findings ?? issues;
   if (isRecord(report["data"])) {
-    const data = { ...report["data"] };
-    delete data["findings"];
-    if (Object.keys(data).length) report["data"] = data;
+    const { findings: nested, ...metadata } = report["data"];
+    raw ??= nested;
+    if (Object.keys(metadata).length) report["data"] = metadata;
     else delete report["data"];
   }
+  if (!Array.isArray(raw))
+    throw new Error("ArmorCode report must contain a findings array.");
   const declaredUrl =
     sourceRepositoryUrl === undefined
       ? undefined
@@ -77,14 +75,13 @@ export function normalizeArmorCodeFindings(
   return normalizeRecords(
     raw as ArmorCodeFinding[],
     (finding) => {
-      const severity = (text(finding["severity"]) ?? "unknown").toLowerCase();
+      const url = text(finding["url"]);
+      const fallback = text(finding["findingUrl"]);
       const locations = Array.isArray(finding["locations"])
         ? finding["locations"]
         : finding["location"]
           ? [finding["location"]]
-          : text(finding["filePath"])
-            ? [{ path: finding["filePath"], line: finding["lineNumber"] }]
-            : [];
+          : [{ path: finding["filePath"], line: finding["lineNumber"] }];
       const description = text(
         finding["description"] ??
           finding["details"] ??
@@ -92,12 +89,9 @@ export function normalizeArmorCodeFindings(
       );
       const mitigation = text(finding["mitigation"]);
       const lastUpdated = finding["lastUpdated"];
-      const isSast =
-        Array.isArray(finding["scanType"]) &&
-        finding["scanType"].some(
-          (value) =>
-            typeof value === "string" && value.toLowerCase() === "sast",
-        );
+      const isSast = strings(finding["scanType"]).some(
+        (type) => type.toLowerCase() === "sast",
+      );
       const ruleIds = stringValues(finding["ruleId"]);
       const weaknessIds = [
         ...stringValues(finding["cwe"]),
@@ -109,32 +103,20 @@ export function normalizeArmorCodeFindings(
         throw new Error(
           "ArmorCode SAST evidence requires its source repository. For a single-repository report, supply its verified --source-repository-url.",
         );
-      const evidence: ExternalFindingEvidence = {
+      const evidence = {
         title: requiredText(
           finding["title"] ?? finding["name"] ?? finding["findingName"],
           "ArmorCode finding title",
         ),
-        severity: ([
-          "critical",
-          "high",
-          "medium",
-          "low",
-          "informational",
-        ].includes(severity)
-          ? severity
-          : "unknown") as ExternalFindingEvidence["severity"],
+        severity: scannerSeverity(text(finding["severity"])?.toLowerCase()),
         description: isSast
           ? description
           : description && mitigation
             ? `${description}\n\nMitigation: ${mitigation}`
             : (description ?? mitigation),
-        // ArmorCode's findingUrl remains available in source_data; url points
-        // to the originating scanner when ArmorCode provides both links.
-        url: text(finding["url"]) ?? text(finding["findingUrl"]),
+        url,
         ...(Array.isArray(finding["cve"]) && {
-          advisory_ids: finding["cve"].filter(
-            (value): value is string => typeof value === "string",
-          ),
+          advisory_ids: strings(finding["cve"]),
         }),
         locations: locations.flatMap((value) => {
           if (!isRecord(value)) return [];
@@ -144,15 +126,9 @@ export function normalizeArmorCodeFindings(
           if (!path) return [];
           const line =
             value["line"] ?? value["startLine"] ?? value["lineNumber"];
-          return [
-            {
-              path,
-              line:
-                Number.isSafeInteger(line) && Number(line) > 0
-                  ? Number(line)
-                  : null,
-            },
-          ];
+          const valid =
+            typeof line === "number" && Number.isSafeInteger(line) && line > 0;
+          return [{ path, line: valid ? line : null }];
         }),
         ...(typeof lastUpdated === "number" &&
           Number.isSafeInteger(lastUpdated) && {
@@ -175,9 +151,12 @@ export function normalizeArmorCodeFindings(
           },
         }),
         source_data: structuredClone(finding),
-      };
-      validateExternalEvidence(evidence, target);
-      return evidence;
+      } satisfies ExternalFindingEvidence;
+      return validateEnrichedExternalEvidence(
+        evidence,
+        target,
+        !url && fallback ? { url: fallback } : undefined,
+      );
     },
     (finding) =>
       armorCodeId(

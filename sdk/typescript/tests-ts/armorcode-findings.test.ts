@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { normalizeArmorCodeFindings } from "../src/armorcode-findings.js";
 import { localReportFixture } from "./external-findings-local-helpers.js";
 
 const repositoryUrl = "https://github.com/example/project";
@@ -72,7 +73,6 @@ test("the API envelope binds generic findings to the same checkout as native SAS
     severity: "CRITICAL",
     description: "Container is configured to run as root.",
     mitigation: "Set runAsUser to a non-zero ID.",
-    url: " ",
     findingUrl: "https://armorcode.example/findings/1097722461",
     filePath: "deploy/workload.yaml",
     lineNumber: 12,
@@ -106,6 +106,18 @@ test("the API envelope binds generic findings to the same checkout as native SAS
   await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
     /single source repository/iu,
   );
+});
+
+test("use only valid fallback links when the scanner link is blank", () => {
+  const link = "https://armorcode.example/1";
+  const row = { title: "Example", url: " " };
+  const { findings } = normalizeArmorCodeFindings([
+    { ...row, id: 1, findingUrl: link },
+    { ...row, id: 2, findingUrl: "/relative" },
+    { ...row, id: 3, findingUrl: "https://user@example.org" },
+  ]);
+  const urls = findings.map(({ evidence }) => evidence.url);
+  expect(urls).toEqual([link, null, null]);
 });
 
 test("numeric and text aliases for the same ArmorCode ID exclude both rows", async () => {
