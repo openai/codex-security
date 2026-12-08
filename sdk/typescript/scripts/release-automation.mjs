@@ -86,7 +86,7 @@ export function extractHistoricalReleaseSummary(notes) {
   const markers = [...notes.matchAll(/^[^\r\n]+$/gmu)].filter(
     ([line]) => line === releaseSummaryStart || line === releaseSummaryEnd,
   );
-  if (markers[0]?.index !== 0) return null;
+  if (markers.length === 0 || markers[0]?.index !== 0) return null;
 
   const [startMarker, endMarker] = markers;
   if (
@@ -121,7 +121,10 @@ export function resolveReleaseSummary(version, taggedNotes, existingNotes) {
   if (taggedNotes !== undefined) {
     return parseReviewedReleaseNotes(version, taggedNotes);
   }
-  return existingNotes ? extractHistoricalReleaseSummary(existingNotes) : null;
+  if (existingNotes === undefined || existingNotes.length === 0) {
+    return null;
+  }
+  return extractHistoricalReleaseSummary(existingNotes);
 }
 
 /**
@@ -129,13 +132,21 @@ export function resolveReleaseSummary(version, taggedNotes, existingNotes) {
  * @param {string | null} releaseSummary
  */
 export function composeReleaseNotes(generatedNotes, releaseSummary) {
-  if (!releaseSummary) return generatedNotes;
+  if (releaseSummary === null || releaseSummary === "") {
+    return generatedNotes;
+  }
   return [
-    `${releaseSummaryStart}\n${releaseSummary}\n${releaseSummaryEnd}`,
-    "<details>\n<summary>All changes</summary>",
+    releaseSummaryStart,
+    releaseSummary,
+    releaseSummaryEnd,
+    "",
+    "<details>",
+    "<summary>All changes</summary>",
+    "",
     generatedNotes,
+    "",
     "</details>",
-  ].join("\n\n");
+  ].join("\n");
 }
 
 /**

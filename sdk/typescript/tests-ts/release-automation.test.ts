@@ -492,15 +492,11 @@ gh() {
 
 describe("reviewed release note helpers", () => {
   const header = "<!-- release-version: 1.2.3 -->";
-  test.each(["\n", "\r\n"])(
-    "retains Markdown structure with %j line endings",
-    (eol) => {
-      const notes = [header, "## Highlights", "", "Details", "", ""].join(eol);
-      expect(parseReviewedReleaseNotes("1.2.3", notes)).toBe(
-        "## Highlights\n\nDetails",
-      );
-    },
-  );
+  test.each(["\n", "\r\n"])("preserves Markdown with %j newlines", (eol) => {
+    const summary = "## Highlights\n\nDetails";
+    const notes = `${header}\n${summary}\n\n`.replaceAll("\n", eol);
+    expect(parseReviewedReleaseNotes("1.2.3", notes)).toBe(summary);
+  });
 
   test.each([
     "Reviewed summary",
@@ -547,7 +543,7 @@ describe("reviewed release note helpers", () => {
       resolveReleaseSummary(
         "1.2.3",
         "<!-- release-version: 1.2.2 -->\nWrong version",
-        summaryBlock("Historical summary"),
+        "<!-- codex-security-release-summary:start -->\nHistorical summary\n<!-- codex-security-release-summary:end -->",
       ),
     ).toThrow("Release notes must start with <!-- release-version: 1.2.3 -->");
   });
@@ -1997,7 +1993,7 @@ ${verify}`,
       registryVersions: ["0.1.2"],
     },
   ] as const)(
-    "does not rewrite equivalent release bytes for %j",
+    "skips the release edit when normalized notes match on retry for %j",
     async (options) => {
       const result = await runPublisher(options);
       expect(result.status, result.stderr).toBe(0);
@@ -2014,6 +2010,8 @@ ${verify}`,
       const result = await runPublisher({
         ...options,
         tagType: "tag",
+        existingNotes: "Generated\r\nDetails",
+        generatedNotes: "Generated\nDetails",
       });
       expect(result.status, result.stderr).toBe(0);
       expect(result.writes).toEqual([{ action: "edit", latest }]);
