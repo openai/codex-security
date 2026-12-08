@@ -94,12 +94,10 @@ function candidateRelativePath(value: unknown): string {
 function countSourceLines(bytes: Buffer): number {
   let count = 0;
   for (let i = 0; i < bytes.length; i++) {
-    if (bytes[i] === 0x0d) {
+    // Count CRLF once, at the LF, and include any unterminated last line.
+    if (bytes[i] === 0x0d && bytes[i + 1] === 0x0a) continue;
+    if (bytes[i] === 0x0d || bytes[i] === 0x0a || i === bytes.length - 1)
       count++;
-      if (bytes[i + 1] === 0x0a) i++;
-    } else if (bytes[i] === 0x0a || i === bytes.length - 1) {
-      count++;
-    }
   }
   return count;
 }
@@ -114,16 +112,16 @@ function liveSource(root: string, raw: string) {
 async function sourceReader(root: string, diff?: DiffSelection) {
   const lookup = diff && (await diffSourceLookup(root, diff));
   const counts = new Map<string, number>();
-  async function resolve(value: unknown) {
+  return async (value: unknown) => {
     const raw = candidateRelativePath(value);
-    return (await lookup?.(raw)) ?? liveSource(root, raw);
-  }
-  return {
-    resolve,
-    async lineCount({ key, read }: Awaited<ReturnType<typeof resolve>>) {
-      if (!counts.has(key)) counts.set(key, countSourceLines(await read()));
-      return counts.get(key)!;
-    },
+    const { path, key, read } = (await lookup?.(raw)) ?? liveSource(root, raw);
+    return {
+      path,
+      async lineCount() {
+        if (!counts.has(key)) counts.set(key, countSourceLines(await read()));
+        return counts.get(key)!;
+      },
+    };
   };
 }
 type SourceReader = Awaited<ReturnType<typeof sourceReader>>;
@@ -132,7 +130,7 @@ async function readScope(
   path: string,
   root: string,
   allowMissing: boolean,
-  source: SourceReader,
+  resolveSource: SourceReader,
 ) {
   const bytes = readFile(path);
   const contents = windows ? decodeUtf8(bytes) : decodePosixBytes(bytes);
@@ -140,7 +138,7 @@ async function readScope(
   const listedRows = new Set(lines);
   const isScopeFile = async (value: string) => {
     try {
-      await source.resolve(value);
+      await resolveSource(value);
       return true;
     } catch (error) {
       if (error instanceof GitTreeLookupError) throw error;
@@ -185,7 +183,7 @@ async function readScope(
     }
     if (line === "") continue;
     try {
-      scope.add((await source.resolve(line)).path);
+      scope.add((await resolveSource(line)).path);
     } catch (error) {
       if (allowMissing && (error as NodeJS.ErrnoException).code === "ENOENT") {
         try {
@@ -245,7 +243,7 @@ function positiveLine(value: unknown, field: string): number {
 
 async function normalizeLocations(
   row: Row,
-  source: SourceReader,
+  resolveSource: SourceReader,
 ): Promise<Location[]> {
   if (!Array.isArray(row.locations) || row.locations.length === 0)
     throw new Error("locations: expected a non-empty array");
@@ -257,8 +255,7 @@ async function normalizeLocations(
       .sort();
     if (unknown.length)
       throw new Error(`locations: unsupported fields ${unknown.join(", ")}`);
-    const file = await source.resolve(item.path);
-    const name = file.path;
+    const { path: name, lineCount } = await resolveSource(item.path);
     if (name.trim() === "" || name.includes("\\") || name.includes(":"))
       throw new Error("path: expected a safe repository-relative POSIX path");
     const start = positiveLine(item.start_line, "start_line");
@@ -268,7 +265,7 @@ async function normalizeLocations(
     );
     if (end < start)
       throw new Error("end_line: must be greater than or equal to start_line");
-    const count = await source.lineCount(file);
+    const count = await lineCount();
     if (end > count)
       throw new Error(`line range ${start}-${end} exceeds ${name}:${count}`);
     if (typeof item.role !== "string" || !roles.includes(item.role))
@@ -293,7 +290,7 @@ async function normalizeLocations(
 async function normalizeCandidate(
   row: Row,
   scope: Set<string>,
-  source: SourceReader,
+  resolveSource: SourceReader,
 ): Promise<Candidate> {
   const unknown = Object.keys(row)
     .filter((key) => !fields.has(key))
@@ -301,7 +298,7 @@ async function normalizeCandidate(
   if (unknown.length)
     throw new Error(`unsupported fields ${unknown.join(", ")}`);
   if ("candidate_id" in row) textField(row, "candidate_id");
-  const locations = await normalizeLocations(row, source);
+  const locations = await normalizeLocations(row, resolveSource);
   if (!locations.some((item) => scope.has(item.path)))
     throw new Error("locations: expected at least one in-scope file");
   const result: Candidate = {
