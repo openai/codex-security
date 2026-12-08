@@ -777,30 +777,49 @@ test("concurrent components combine costs but isolate activity, session details 
   dashboard.updateComponent({
     ...receipts[0]!,
     status: "completed",
-    findingCount: 3,
+    findingCount: 1,
     scanId: "scan-api",
   });
   dashboard.showComponents("Combining duplicate findings");
   expect(frame()).toContain("1 complete · 1 running · 1 queued");
-  expect(frame()).toContain("3 findings before deduplication");
+  expect(frame()).toContain("1 finding before deduplication");
+  send("\u001B[A\rd");
+  expect(frame()).toContain("Complete · 1 finding before deduplication");
   dashboard.finishComponents({
     total: 3,
     completed: 2,
     failed: 1,
     planPath: "/synthetic/plan.json",
     sourceFindingCount: 3,
-    findingCount: 2,
+    findingCount: 1,
     deduplication: {
       status: "failed",
       confirmedGroups: 1,
       uncertainPairs: 0,
     },
   });
-  expect(frame()).toContain("3 findings → 2 groups · matching failed");
+  expect(frame()).toContain("3 findings → 1 group (matching failed)");
   expect(frame()).toContain("Finished with errors");
 
   send(escape, "\u0003");
   expect(t.interrupt).toHaveBeenCalledTimes(1);
+});
+
+test("component dashboard explains why the cost limit kept findings separate", () => {
+  using t = terminal({ presentation: "components" }, 100, 14);
+  t.dashboard.setComponents(components(["api", "ui"]));
+  t.dashboard.finishComponents({
+    total: 2,
+    completed: 2,
+    failed: 0,
+    planPath: "/synthetic/plan.json",
+    sourceFindingCount: 2,
+    findingCount: 2,
+    deduplication: { status: "skipped", confirmedGroups: 0, uncertainPairs: 0 },
+  });
+  expect(t.frame()).toContain(
+    "2 findings → 2 groups (matching skipped under total cost limit)",
+  );
 });
 
 test("End selects a failed component beyond the viewport with a safely displayed name", () => {
