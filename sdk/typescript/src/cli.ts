@@ -4665,10 +4665,13 @@ export async function main(
                 );
               }
             };
-            const cloudDependencies = {
+            const readerDependencies = {
               environment: dependencies.environment,
-              fetch: dependencies.cloudFetch,
               signal: controller.signal,
+            };
+            const cloudDependencies = {
+              ...readerDependencies,
+              fetch: dependencies.cloudFetch,
               onProgress,
             };
             let prepared: PreparedExternalPublication;
@@ -4750,10 +4753,7 @@ export async function main(
                       trivyScanRoot: options.trivyScanRoot,
                       rememberSource: options.rememberSource,
                     },
-                    {
-                      environment: dependencies.environment,
-                      signal: controller.signal,
-                    },
+                    readerDependencies,
                   );
                 options.sourceKey = source.sourceKey;
                 remember = rememberKey;
@@ -4780,10 +4780,7 @@ export async function main(
                   return (
                     dependencies.prepareLocalExternalImport ??
                     prepareLocalExternalImport
-                  )(report, publicationOptions, {
-                    environment: dependencies.environment,
-                    signal: controller.signal,
-                  });
+                  )(report, publicationOptions, readerDependencies);
                 }
                 return prepareExternalPublication(report, publicationOptions, {
                   ...cloudDependencies,
