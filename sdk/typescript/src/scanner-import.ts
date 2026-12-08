@@ -501,7 +501,8 @@ export function readSarifResults(
   const document = record(input, `${producer} SARIF`);
   if (document["version"] !== "2.1.0")
     throw new Error(`Expected ${producer} SARIF 2.1.0.`);
-  return array(document["runs"], "SARIF runs").flatMap((value) => {
+  const runs = array(document["runs"], "SARIF runs");
+  return runs.flatMap((value) => {
     const run = record(value, "SARIF run");
     const tool = record(run["tool"], "SARIF tool");
     const driver = record(tool["driver"], "SARIF driver");
@@ -516,6 +517,13 @@ export function readSarifResults(
     const { results: _results, tool: _tool, ...runContext } = run;
     const { rules: _rules, ...driverContext } = driver;
     const { driver: _driver, ...toolContext } = tool;
+    // endorctl serializes zero findings as a single run with just its driver identity.
+    if (producer === "Endor" && runs.length === 1 && !("results" in run)) {
+      const { name: _name, semanticVersion, ...metadata } = driver;
+      const extra = [runContext, toolContext, metadata];
+      if (text(semanticVersion) && extra.every((v) => !Object.keys(v).length))
+        return [];
+    }
     if (snyk) runContext["tool"] = toolContext;
     documentContext ??= documentMetadata(document);
     const context = {
