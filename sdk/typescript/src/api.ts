@@ -6762,20 +6762,15 @@ function validateScanCostLimit(
       pricingContext,
     ) === null
   ) {
-    const region =
-      pricingContext?.provider === "amazon-bedrock"
-        ? pricingContext.region
-        : undefined;
-    const location =
-      pricingContext?.provider === "gcp"
-        ? " on Google Cloud"
-        : region
-          ? ` in ${region}`
-          : "";
-    const detail =
-      region === null
-        ? "Set the Bedrock billing region to check its regional price."
-        : "Choose a model with known token prices to enforce the limit.";
+    let location = pricingContext?.provider === "gcp" ? " on Google Cloud" : "";
+    let detail = "Choose a model with known token prices to enforce the limit.";
+    if (pricingContext?.provider === "amazon-bedrock") {
+      if (pricingContext.region === null) {
+        detail = "Set the Bedrock billing region to check its regional price.";
+      } else if (pricingContext.region) {
+        location = ` in ${pricingContext.region}`;
+      }
+    }
     throw new CodexSecurityError(
       `A scan cost limit is not available for the configured model: ${model}${location}. ${detail}`,
     );
