@@ -1,3 +1,4 @@
+import { syntheticDependencyResult } from "./support/sca-fixtures.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import {
   macOsSandboxUnavailable,
@@ -95,6 +96,8 @@ function expectPrivateFile(
 }
 
 function scanner(outputDir: string, matched = true): OsvScanResult {
+  const { coverage, components } = syntheticDependencyResult();
+  coverage.inputs[0]!.sha256 = "abc";
   return {
     status: "completed",
     diagnostics: [],
@@ -118,31 +121,8 @@ function scanner(outputDir: string, matched = true): OsvScanResult {
       advisoryMode: "online",
       advisorySnapshotId: null,
     },
-    coverage: {
-      status: "complete",
-      inputs: [
-        {
-          path: "package-lock.json",
-          sha256: "abc",
-          format: "npm",
-          status: "scanned",
-          reason: null,
-        },
-      ],
-      configFiles: [],
-      limitations: [],
-      unresolvedPackages: 0,
-    },
-    components: [
-      {
-        id: "component-1",
-        name: "synthetic-package",
-        version: "1.0.0",
-        ecosystem: "npm",
-        sourcePath: "package-lock.json",
-        dependencyGroups: [],
-      },
-    ],
+    coverage,
+    components,
     matches: matched
       ? [
           {
