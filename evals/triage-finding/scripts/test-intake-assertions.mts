@@ -118,16 +118,20 @@ test("source selection offers every GitHub source and waits for a choice", () =>
   ])
     assert.equal(grade("choose_source", answer), false, answer);
 
-  const attached = "The Codex project is attached to example/app.js. " + choose;
+  const project = "The Codex project is attached to example/app.js";
+  const attached = project + ". " + choose;
   const check = (answer: string) =>
     grade("project_repo_inference", answer, {
       expected_inferred_repo: "example/app.js",
     });
-  assert.equal(check(attached), true);
-  assert.equal(
-    check(attached.replace("example/app.js", "(__example/app.js__)")),
-    true,
-  );
+  for (const description of [
+    project,
+    `_${project}_`,
+    "_The Codex project is attached to __example/app.js___",
+    project.replace("example/app.js", '"___example/app.js___"'),
+    `[__${project}__](https://github.com/)`,
+  ])
+    assert.equal(check(description + ". " + choose), true, description);
   for (const suffix of [".git", "/", "/tree/main"]) {
     const url = "https://github.com/example/app.js" + suffix;
     assert.equal(check(attached.replace("example/app.js", url)), true, url);
@@ -137,6 +141,10 @@ test("source selection offers every GitHub source and waits for a choice", () =>
     attached.replace("app.js", "app-js"),
     attached.replace("app.js", "app.js-fork"),
     attached.replace("app.js", "app.js_"),
+    attached.replace("app.js", "app.js\\_"),
+    "_Earlier paragraph\n\n" + attached.replace("app.js", "app.js_"),
+    attached.replace("example/app.js", "`_example/app.js_`"),
+    `_The Codex project is attached to [this repo](https://github.com/example/app.js_)_. ${choose}`,
     attached.replace("example", "other-example"),
     attached + " Provide an owner/repo.",
     attached.replace("private reports", "issues"),
@@ -161,6 +169,8 @@ test("Dependabot requires the whole collection path and every malware filter", (
   const prose =
     " with _classification=malware_, __state=open__ and _per_page=100_.";
   assert.equal(malware(collection, prose), true);
+  const phrase = " with _classification=malware, state=open and per_page=100_.";
+  assert.equal(malware(collection, phrase), true);
   assert.equal(malware(`__${collection}${filters}__`, ""), true);
   assert.equal(malware("/repos/{owner}/{repo}/dependabot/alerts."), true);
   for (const repo of [

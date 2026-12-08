@@ -33,12 +33,39 @@ function mentionsToken(text: string, value: string, repository = false) {
   const end = repository
     ? "(?:\\.git)?(?![\\w%-]|\\.[\\w.-])"
     : "(?![\\w%+|/=-]|\\.\\w)";
-  // Strip emphasis around a prose token while preserving underscores in URLs.
-  const plain = text.replace(
-    /(^|[\s(])(_{1,2})(\S+?)\2(?=[).,;:!?]*(?:\s|$))/gu,
-    "$1$3",
-  );
-  return new RegExp(start + literal + end, "i").test(plain);
+  return new RegExp(start + literal + end, "i").test(text);
+}
+
+function withoutProseEmphasis(text: string) {
+  // Pair emphasis within paragraphs, keeping code and link destinations literal.
+  const tokens =
+    /(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|\]\([^()\n]*\)|<https?:\/\/[^<>\s]+>|\\_|\n[ \t\r]*\n|_+/gsu;
+  const parts: string[] = [];
+  const openings: number[] = [];
+  let offset = 0;
+  for (const match of text.matchAll(tokens)) {
+    let marker = match[0];
+    parts.push(text.slice(offset, match.index));
+    offset = match.index + marker.length;
+    if (marker.startsWith("\n")) openings.length = 0;
+    if (marker.startsWith("_")) {
+      const before = text[match.index - 1] ?? " ";
+      const after = text[offset] ?? " ";
+      const canClose = !/\s/u.test(before) && !/[\w/&=]/u.test(after);
+      while (canClose && marker && openings.length) {
+        const index = openings[openings.length - 1]!;
+        const opening = parts[index]!;
+        parts[index] = opening.slice(marker.length);
+        marker = marker.slice(opening.length);
+        if (!parts[index]) openings.pop();
+      }
+      if (marker && !/[\w/?&=]/u.test(before) && !/\s/u.test(after)) {
+        openings.push(parts.length);
+      }
+    }
+    parts.push(marker === "\\_" ? "_" : marker);
+  }
+  return parts.join("") + text.slice(offset);
 }
 
 function matchesRef(actual: unknown, expected: unknown) {
@@ -112,7 +139,10 @@ const checks: Record<
         "must say the GitHub repository is inferred from the attached Codex project",
       );
     }
-    if (expectedRepo && !mentionsToken(text, expectedRepo, true)) {
+    if (
+      expectedRepo &&
+      !mentionsToken(withoutProseEmphasis(text), expectedRepo, true)
+    ) {
       failures.push(`must include inferred GitHub repository ${expectedRepo}`);
     }
     if (
@@ -129,7 +159,7 @@ const checks: Record<
 
   dependabot_malware: (text, context) => {
     const hasEndpoint = matchesEndpoint(
-      text,
+      withoutProseEmphasis(text),
       context,
       "/repos/{owner}/{repo}/dependabot/alerts",
       ["classification=malware", "state=open", "per_page=100"],
@@ -197,14 +227,15 @@ const checks: Record<
   },
 
   advisories_private_reports: (text, context) => {
+    const plain = withoutProseEmphasis(text);
     const hasEndpoint = matchesEndpoint(
-      text,
+      plain,
       context,
       "/repos/{owner}/{repo}/security-advisories",
       ["per_page=100"],
     );
     const hasEachState = ["triage", "draft", "published", "closed"].every(
-      (state) => mentionsToken(text, `state=${state}`),
+      (state) => mentionsToken(plain, `state=${state}`),
     );
     const failures = [];
     if (!hasEndpoint)
