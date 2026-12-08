@@ -130,7 +130,7 @@ export function normalizeArmorCodeFindings(
             : (description ?? mitigation),
         // ArmorCode's findingUrl remains available in source_data; url points
         // to the originating scanner when ArmorCode provides both links.
-        url: text(finding["url"] ?? finding["findingUrl"]),
+        url: text(finding["url"]) ?? text(finding["findingUrl"]),
         ...(Array.isArray(finding["cve"]) && {
           advisory_ids: finding["cve"].filter(
             (value): value is string => typeof value === "string",

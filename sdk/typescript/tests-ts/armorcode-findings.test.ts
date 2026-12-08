@@ -72,6 +72,7 @@ test("the API envelope binds generic findings to the same checkout as native SAS
     severity: "CRITICAL",
     description: "Container is configured to run as root.",
     mitigation: "Set runAsUser to a non-zero ID.",
+    url: " ",
     findingUrl: "https://armorcode.example/findings/1097722461",
     filePath: "deploy/workload.yaml",
     lineNumber: 12,
