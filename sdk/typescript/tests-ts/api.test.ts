@@ -77,7 +77,7 @@ import { ScanProgressTracker } from "../src/scan-progress.js";
 import * as ownerArtifacts from "../src/scan-owner-suggestions.js";
 import * as providerProfiles from "../src/provider-profile.js";
 import { matchScanFindingsInternal } from "../src/scan-comparison.js";
-import { normalizeTarget } from "../src/targets.js";
+import { gitMarkerRoot, normalizeTarget } from "../src/targets.js";
 import { withProtectedExecutableRoots } from "../src/trusted-executable.js";
 import {
   copyCompletedScan,
@@ -2737,6 +2737,8 @@ if __name__ == "__main__":
     "routes durable Deep progress without replacing scan errors (consolidating=%p)",
     async (consolidating) => {
       const { repository, codexHome, scanDir } = await scanDirectories();
+      const toolRoot =
+        (await gitMarkerRoot(repository, undefined, "outermost")) ?? repository;
       const updates: DeepScanProgress[] = [];
       const observerErrors: unknown[] = [];
       const warnings: string[] = [];
@@ -2746,9 +2748,10 @@ if __name__ == "__main__":
         ...scanRuntimeDependencies(codexHome, scanDir),
         prepareRuntime: runtimePreparer(codexHome, () => ({ environment })),
         resolveCodexCommand: () => ({ command: process.execPath }),
-        runWorkbench: async (_options, args, input): Promise<JsonObject> => {
+        runWorkbench: async (options, args, input): Promise<JsonObject> => {
           if (args[0] === "get-scan") {
             expect(args).toContain("--progress-only");
+            expect(options.protectedRoot).toEqual([toolRoot]);
             return {
               scan: {
                 progress: {
