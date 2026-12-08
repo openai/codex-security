@@ -275,12 +275,12 @@ def package_files(data: bytes):
             alias, path = alias.rsplit("/", 1)[0], path.rsplit("/", 1)[0]
             if spellings.setdefault(alias, path) != path or path in files:
                 raise ValueError("Archive uses an ambiguous directory path")
-    return paths.values(), files, executable
+    return len(paths), spellings.values(), files, executable
 
 
 def package(data: bytes, expected: str, expected_name: str, version: str) -> dict:
     verify_sri(data, expected)
-    members, files, executable = package_files(data)
+    member_count, paths, files, executable = package_files(data)
     manifest_data = files.get("package.json")
     if manifest_data is None:
         raise ValueError("Missing package.json")
@@ -295,13 +295,12 @@ def package(data: bytes, expected: str, expected_name: str, version: str) -> dic
         or manifest.get("version") != version
     ):
         raise ValueError("Archive manifest does not match requested package identity")
-    capabilities = manifest_capabilities(manifest, members, files)
     return {
         "name": expected_name,
         "version": version,
-        "capabilities": capabilities,
+        "capabilities": manifest_capabilities(manifest, paths, files),
         "executable": executable,
-        "members": len(members),
+        "members": member_count,
         **file_capabilities(files),
     }
 
@@ -376,16 +375,12 @@ def bin_path(path: str) -> str:
 
 def directory_commands(directory: str, members: Iterable[str]):
     prefix = posixpath.join(bin_path(directory), "")
-    # npm expands directories.bin with glob("**"), including implicit folders.
+    # The layout index already includes the implicit folders matched by npm's glob.
     for path in members:
-        if not path.startswith(prefix):
-            continue
-        parent = prefix
-        for name in path[len(prefix) :].split("/"):
-            if not name or name.startswith("."):
-                break
-            yield name, parent + name
-            parent += name + "/"
+        if path.startswith(prefix):
+            relative = path[len(prefix) :]
+            if relative and not relative.startswith(".") and "/." not in relative:
+                yield posixpath.basename(path), path
 
 
 def normalized_commands(pairs) -> dict:
