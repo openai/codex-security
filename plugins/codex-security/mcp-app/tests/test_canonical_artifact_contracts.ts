@@ -61,66 +61,66 @@ const coverage = await contract("coverage", legacy);
 const legacyFindings = await contract("findings", legacy);
 const { example: legacyManifest } = await contract("scan-manifest", legacy);
 
-// Persisted findings retain legacy values that semantic scan drafts reject.
-// Compile the extracted Finding just as SDK deduplication does.
-const findingSchema = {
-  ...findings.schema.properties.findings.items,
-  $defs: findings.schema.$defs,
-};
-const validateFinding = ajv.compile(findingSchema);
-const finding = findings.example.findings[0];
-const refs = { evidence_refs: ["legacy evidence"] };
-accepts(validateFinding, {
-  ...finding,
-  title: " ",
-  locations: [{ path: "../legacy.ts", startLine: Number.MAX_SAFE_INTEGER + 1 }],
-  rootCause: "",
-  root_cause: null,
-  validation: { status: null, evidence: [" "], ...refs },
-  code_evidence: [{ id: "legacy", code: "example()" }],
-  attackPath: {
-    dataFlow: refs,
-    data_flow: refs,
-    dataflow: { ...refs, extra: true },
-    reachability: refs,
-    impact: { why: " " },
-    ...refs,
-  },
-  provenance: { source: " ", sourceFindingIds: [1, 1] },
-});
-accepts(validateFinding, { ...finding, code_evidence: null });
-
-// Reused nested union branches must keep their constraints and error paths.
-assert.equal(
-  validateFinding({
-    ...finding,
-    attackPath: { likelihood: { rationale: 42 } },
-  }),
-  false,
-);
-assert.equal(
-  validateFinding.errors?.[0].instancePath,
-  "/attackPath/likelihood/rationale",
-);
-assert.equal(validateFinding({ ...finding, code_evidence: 42 }), false);
-
-// Recovery retains the document definitions when validating extracted fragments.
-for (const [field, valid, invalid] of [
-  [
-    "writeup",
-    { reportPath: "findings/example/example.md" },
-    { reportPath: "findings/example/different.md" },
-  ],
-  ["remediationTests", ["example"], [""]],
-  ["preventiveControls", ["example"], [""]],
-] as const) {
-  const validate = ajv.compile({
-    ...findingSchema.properties[field],
-    $defs: findingSchema.$defs,
-  });
-  accepts(validate, valid);
-  assert.equal(validate(invalid), false);
+const findingSchema = findings.schema.properties.findings.items;
+// Recovery and deduplication extract fragments with the document definitions.
+function compileFragment(schema: object) {
+  return ajv.compile({ ...schema, $defs: findings.schema.$defs });
 }
+
+test("extracted findings retain legacy values and validate nested fields", () => {
+  const validateFinding = compileFragment(findingSchema);
+  const finding = findings.example.findings[0];
+  const refs = { evidence_refs: ["legacy evidence"] };
+  accepts(validateFinding, {
+    ...finding,
+    title: " ",
+    locations: [
+      { path: "../legacy.ts", startLine: Number.MAX_SAFE_INTEGER + 1 },
+    ],
+    rootCause: "",
+    root_cause: null,
+    validation: { status: null, evidence: [" "], ...refs },
+    code_evidence: [{ id: "legacy", code: "example()" }],
+    attackPath: {
+      dataFlow: refs,
+      data_flow: refs,
+      dataflow: { ...refs, extra: true },
+      reachability: refs,
+      impact: { why: " " },
+      ...refs,
+    },
+    provenance: { source: " ", sourceFindingIds: [1, 1] },
+  });
+  accepts(validateFinding, { ...finding, code_evidence: null });
+
+  // Reused nested union branches must keep their constraints and error paths.
+  assert.equal(
+    validateFinding({
+      ...finding,
+      attackPath: { likelihood: { rationale: 42 } },
+    }),
+    false,
+  );
+  assert.equal(
+    validateFinding.errors?.[0].instancePath,
+    "/attackPath/likelihood/rationale",
+  );
+  assert.equal(validateFinding({ ...finding, code_evidence: 42 }), false);
+
+  for (const [field, valid, invalid] of [
+    [
+      "writeup",
+      { reportPath: "findings/example/example.md" },
+      { reportPath: "findings/example/different.md" },
+    ],
+    ["remediationTests", ["example"], [""]],
+    ["preventiveControls", ["example"], [""]],
+  ] as const) {
+    const validate = compileFragment(findingSchema.properties[field]);
+    accepts(validate, valid);
+    assert.equal(validate(invalid), false);
+  }
+});
 
 for (const [example, reports] of [
   [manifest.example, [findings]],
