@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
+import { isMain } from "../../sdk/typescript/scripts/is-main.mjs";
 
 const utf8 = { encoding: "utf8" };
 const successful = (job) =>
@@ -175,10 +175,7 @@ export async function confirmEdit(input, expectedId, classifierAttempt) {
   await confirmTarget(input);
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+if (isMain(import.meta.url)) {
   const env = process.env;
   const { pull_request: pr } = JSON.parse(
     readFileSync(env.GITHUB_EVENT_PATH, "utf8"),

@@ -27,7 +27,7 @@ import {
   type ProjectScope,
 } from "./project-config-schema.js";
 import { asRecord, isRecord } from "./record.js";
-import { expandHomeForLookup, resolveInputPath } from "./runtime.js";
+import { resolveInputPath } from "./runtime.js";
 import {
   DEFAULT_SCAN_AUTH,
   DEFAULT_SCAN_MODE,
@@ -135,28 +135,26 @@ export function resolveProjectConfig(
   );
 }
 
+/** Resolve directory aliases through parent traversals while retaining the selected filename. */
+export async function resolveConfigParent(path: string): Promise<string> {
+  if (!path.split(sep).includes("..")) return path;
+  const parent = await realpath(dirname(path), { encoding: "buffer" });
+  if (!isUtf8(parent))
+    throw new Error(
+      "The resolved configuration directory is not a valid UTF-8 path.",
+    );
+  return resolve(parent.toString(), basename(path));
+}
+
 export async function readProjectConfig(
   file: string,
   directory = process.cwd(),
 ): Promise<ProjectConfigSource> {
-  const selected = expandHomeForLookup(file);
-  const requested = isAbsolute(selected)
-    ? selected
-    : `${directory || "."}${sep}${selected}`;
-  const traversesParent = sep === "/" && requested.split("/").includes("..");
-  let path = traversesParent ? requested : resolve(directory, selected);
+  let path: string = resolveInputPath(file, directory);
   const extension = projectConfigExtension(path);
   let text: string;
   try {
-    // Resolve the parent through the filesystem while retaining the selected filename.
-    if (traversesParent) {
-      const parent = await realpath(dirname(path), { encoding: "buffer" });
-      if (!isUtf8(parent))
-        throw new Error(
-          "The resolved configuration directory is not a valid UTF-8 path.",
-        );
-      path = resolve(parent.toString(), basename(path));
-    }
+    path = await resolveConfigParent(path);
     text = await readFile(path, "utf8");
   } catch (error) {
     throw new ConfigurationError(
