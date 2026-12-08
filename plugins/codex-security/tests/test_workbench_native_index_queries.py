@@ -696,3 +696,26 @@ def test_occurrence_hash_is_scoped_to_one_scan(workbench_api, indexed_collection
     assert page["findings"][0]["occurrenceId"] == "historical-21"
     assert lookup(SCAN_IDS[1], key)["total"] == 0
     assert lookup(scan, "0" * 64)["findings"] == []
+
+
+@pytest.mark.parametrize(
+    ("timestamps", "tied"), [(ORDER_CASES[0][0], False), (ORDER_CASES[1][0], True)]
+)
+def test_repository_pages_sort_by_activity_instant(
+    workbench_api, indexed_collections, timestamps, tied
+):
+    connection, targets = indexed_collections
+    for scan_id, timestamp in zip(SCAN_IDS, timestamps, strict=True):
+        connection.execute("UPDATE scans SET updated_at = ? WHERE id = ?", (timestamp, scan_id))
+        connection.execute(
+            "UPDATE scan_progress SET updated_at = ? WHERE scan_id = ?", (timestamp, scan_id)
+        )
+    ids = [stable_target_id(target) for target in targets]
+    read = workbench_api["native_indexes"].list_repositories
+    for direction, ordered in (("desc", ids[::-1]), ("asc", ids)):
+        expected = sorted(ids) if tied else ordered
+        pages = [
+            read(connection, query_args(sort=f"updated_{direction}", limit=1, offset=i))
+            for i in range(3)
+        ]
+        assert [page["repositories"][0]["targetId"] for page in pages] == expected

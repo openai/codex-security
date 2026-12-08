@@ -415,12 +415,15 @@ def list_repositories(
             )
             for row in repositories:
                 row["duplicateName"] = names[os.path.basename(row["targetPath"])] > 1
+            # Ignore timestamp spelling so equal instants keep the target ID tie-breaker.
             repositories.sort(key=lambda row: row["targetId"])
             repositories.sort(
                 key=lambda row: (
                     os.path.basename(row["targetPath"]).casefold()
                     if sort.startswith("name_")
-                    else (row["latestScan"] or {}).get("updatedAt", "")
+                    else scan_history.activity_timestamp_key(
+                        (row["latestScan"] or {}).get("updatedAt", "")
+                    )[:2]
                 ),
                 reverse=sort.endswith("_desc"),
             )
