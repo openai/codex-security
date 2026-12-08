@@ -31,15 +31,17 @@ test(emptyRead, async () => {
   if (runTestInSubprocess(import.meta.path, emptyRead)) return;
   const scan = await temporaryDirectory();
   await writeFile(join(scan, "empty.txt"), "");
-  let closedAtYield: Promise<boolean> | undefined;
+  let closedAtYield = false;
   const file = observeFile("empty.txt", {
     opened() {
-      closedAtYield = setImmediate().then(() => file.closed);
+      void setImmediate().then(() => {
+        closedAtYield = file.closed;
+      });
     },
   });
   try {
-    await readScanFile(scan, "empty.txt", "empty.txt");
-    expect(await closedAtYield).toBe(true);
+    await digestScanFiles(scan, ["empty.txt"], new Map());
+    expect(closedAtYield).toBe(true);
   } finally {
     file.restore();
   }
@@ -51,7 +53,6 @@ test(digestFailure, async () => {
   if (runTestInSubprocess(import.meta.path, digestFailure)) return;
   const scan = await temporaryDirectory();
   await writeFile(join(scan, "evidence.bin"), Buffer.alloc(128 * 1024));
-  await writeFile(join(scan, "later.bin"), "later");
   using update = spyOn(Hash.prototype, "update");
   const error = new Error("Synthetic read failure");
   let reads = 0;

@@ -46,6 +46,7 @@ type ContractProfile = "sdk" | "tracking";
 type ScanRoot = {
   path: string;
   reader: ReturnType<typeof openScanReadRoot>;
+  digestBuffer?: Buffer;
   profile: ContractProfile;
 };
 export interface LoadedSealedContract {
@@ -854,7 +855,9 @@ async function readHeldFile(
   consume?: (chunk: Buffer) => void,
 ): Promise<Buffer> {
   const chunkSize = 64 * 1024;
-  const scratch = consume ? Buffer.allocUnsafe(chunkSize) : undefined;
+  const scratch = consume
+    ? (root.digestBuffer ??= Buffer.allocUnsafe(chunkSize))
+    : undefined;
   const chunks: Buffer[] = [];
   const file = openHeldFile(root, relativePath, context, signal);
   try {
