@@ -201,17 +201,25 @@ export function dependencyAssessmentSummary(result: ScaResult): string {
   return `${counts.confirmed} confirmed, ${counts.notActionable} not actionable, ${counts.inconclusive} inconclusive, ${counts.failed} failed, ${counts.unfinished} unfinished`;
 }
 
+function packageContexts(result: ScaResult) {
+  return firstBy(result.packageContexts ?? [], (item) => item.componentId);
+}
+
+function reportInventory(result: ScaResult) {
+  const components = firstBy(result.components, (component) => component.id);
+  return {
+    components,
+    matches: prioritizedDependencyMatches(result, components),
+    contexts: packageContexts(result),
+  };
+}
+
 export function dependencyInventorySummary(
   result: ScaResult,
   format: (value: string) => string = (value) => value,
+  { components, matches, contexts } = reportInventory(result),
 ): string[] {
-  const components = firstBy(result.components, (component) => component.id);
-  const matches = prioritizedDependencyMatches(result, components);
   const byComponent = Map.groupBy(matches, (match) => match.componentId);
-  const contexts = firstBy(
-    result.packageContexts ?? [],
-    (context) => context.componentId,
-  );
   const lines = [
     `Matching: ${result.coverage.inputs.filter((input) => input.status === "scanned").length} dependency files checked; ${matches.length} advisory matches across ${byComponent.size} package occurrences.`,
   ];
@@ -244,6 +252,7 @@ export function dependencyCostSummary(result: ScaResult): string {
 
 /** Render all scanner matches, including unavailable and not-actionable assessments. */
 export function renderScaReport(result: ScaResult): string {
+  const inventory = reportInventory(result);
   const assessments = new Map(
     result.assessments.map((item) => [item.matchId, item]),
   );
@@ -265,7 +274,10 @@ export function renderScaReport(result: ScaResult): string {
     `Assessment outcomes: **${dependencyAssessmentSummary(result)}**.`,
     `Estimated model cost: **${dependencyCostSummary(result)}**. This is a token-cost estimate, not a billing total.`,
     "## Affected packages",
-    bullets(dependencyInventorySummary(result, code), "No advisory matches."),
+    bullets(
+      dependencyInventorySummary(result, code, inventory),
+      "No advisory matches.",
+    ),
   ];
   const coverageSections = [
     `Repository: ${code(result.repository.path)}. Revision: ${code(result.repository.revision ?? "unknown")}. Working tree: ${result.repository.dirty === null ? "unknown" : result.repository.dirty ? "modified" : "clean"}.`,
@@ -304,14 +316,12 @@ export function renderScaReport(result: ScaResult): string {
       "## Diagnostics",
       bullets(result.diagnostics.map(code), ""),
     );
-  for (const match of prioritizedDependencyMatches(result)) {
-    const component = componentFor(result, match);
+  for (const match of inventory.matches) {
+    const component = inventory.components.get(match.componentId)!;
     const assessment = assessments.get(match.id);
     const triage =
       assessment?.status === "completed" ? assessment.triage : null;
-    const context = result.packageContexts?.find(
-      (item) => item.componentId === component.id,
-    );
+    const context = inventory.contexts.get(component.id);
     sections.push(
       `## ${code(component.name)} ${code(component.version ?? "unresolved version")}`,
       `Match: ${code(match.id)}. Source dependency file: ${code(component.sourcePath)}.`,
@@ -585,8 +595,9 @@ export function createScaUpdateHandoff(
   if (!matchIds.length)
     throw new Error("Select at least one SCA match for an update handoff.");
   const selectedIds = [...new Set(matchIds)];
+  const byId = firstBy(result.matches, (match) => match.id);
   const candidates = selectedIds.map((id): ScaUpdateCandidate => {
-    const match = result.matches.find((item) => item.id === id);
+    const match = byId.get(id);
     if (!match) throw new Error(`Unknown SCA match: ${id}`);
     const component = componentFor(result, match);
     return {
@@ -599,12 +610,11 @@ export function createScaUpdateHandoff(
       fixedVersions: [...match.fixedVersions],
     };
   });
+  const byComponent = packageContexts(result);
   const contexts = new Map(
     result.matches.map((match) => [
       match.id,
-      result.packageContexts?.find(
-        (context) => context.componentId === match.componentId,
-      ),
+      byComponent.get(match.componentId),
     ]),
   );
   const unresolvedDecisions = [
