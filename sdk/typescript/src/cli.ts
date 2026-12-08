@@ -4771,12 +4771,10 @@ export async function main(
                     ? "Provide a scanner report file."
                     : "Provide a report file or use --import-id.",
                 );
-              // Resolve aliases before reading so a replacement symlink cannot
-              // move a remembered source to another file during preparation.
-              const report = await realpath(
-                resolveInputPath(args.file, directory),
-              );
-              const preparedFile = await withScannerInput(report, async () => {
+              const report = resolveInputPath(args.file, directory);
+              reviewKey = report;
+              const prepare = async (sourcePath: string | null) => {
+                if (sourcePath) reviewKey = sourcePath;
                 options.provider ??= await detectScannerProvider(
                   report,
                   controller.signal,
@@ -4788,6 +4786,7 @@ export async function main(
                   await resolveScannerDefaults(
                     {
                       file: report,
+                      sourcePath,
                       checkout: local ? repository : directory,
                       provider: options.provider,
                       sourceKey: options.sourceKey,
@@ -4829,7 +4828,8 @@ export async function main(
                   sourceCheckout:
                     options.provider === "crowdstrike" ? directory : undefined,
                 });
-              });
+              };
+              const preparedFile = await withScannerInput(report, prepare);
               if ("import" in preparedFile) {
                 const { preview } = preparedFile;
                 const showPreview = () => {
@@ -4872,7 +4872,6 @@ export async function main(
                 return { ...result };
               }
               prepared = preparedFile;
-              reviewKey = report;
               evidenceLabel = `Evidence file: ${diagnosticValue(report)}`;
             }
             const { preview } = prepared;
