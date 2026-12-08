@@ -19,6 +19,7 @@ import {
   EMBEDDING_MODEL,
   EMBEDDING_DIMENSIONS,
   EMBEDDINGS_URL,
+  type CustomEmbeddingModel,
   type FindingEmbedder,
   type EmbeddingUsageObserver,
 } from "../server/embeddings.js";
@@ -34,6 +35,27 @@ export interface FindingEmbeddingBinding {
   readonly dimensions: number;
   /** Identifies the provider/vector space and preprocessing version; exclude credentials. */
   readonly cacheNamespace: string;
+}
+
+// A custom model has its own vector length, so it is required with the name.
+function customEmbeddingModel(
+  environment: NodeJS.ProcessEnv,
+): CustomEmbeddingModel | undefined {
+  const name = environmentEntry(
+    environment,
+    "CODEX_SECURITY_EMBEDDINGS_MODEL",
+  )?.trim();
+  const dimensions = environmentEntry(
+    environment,
+    "CODEX_SECURITY_EMBEDDINGS_DIMENSIONS",
+  )?.trim();
+  if (!name && !dimensions) return undefined;
+  const length = Number(dimensions);
+  if (!name || !Number.isSafeInteger(length) || length <= 0)
+    throw new CodexSecurityError(
+      "Set CODEX_SECURITY_EMBEDDINGS_MODEL with CODEX_SECURITY_EMBEDDINGS_DIMENSIONS, a positive vector length.",
+    );
+  return { name, dimensions: length };
 }
 
 /** Direct workbench adapter. Importing it starts no HTTP or MCP server. */
@@ -56,9 +78,10 @@ export class LocalDeduplication {
     const endpoint =
       environmentEntry(environment, "CODEX_SECURITY_EMBEDDINGS_URL") ||
       EMBEDDINGS_URL;
+    const custom = embedding ? undefined : customEmbeddingModel(environment);
     this.embedding = embedding ?? {
-      model: EMBEDDING_MODEL,
-      dimensions: EMBEDDING_DIMENSIONS,
+      model: custom?.name ?? EMBEDDING_MODEL,
+      dimensions: custom?.dimensions ?? EMBEDDING_DIMENSIONS,
       cacheNamespace: endpoint,
       embedder: new OpenAiFindingEmbedder(
         [
@@ -69,6 +92,7 @@ export class LocalDeduplication {
         endpoint,
         signal,
         onEmbeddingUsage,
+        custom,
       ),
     };
     // The digest keeps endpoint/namespace details out of persisted cache keys.

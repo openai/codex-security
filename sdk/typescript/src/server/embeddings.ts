@@ -32,9 +32,17 @@ export type EmbeddingUsageObserver = (
   observation: Readonly<EmbeddingUsageObservation>,
 ) => void;
 
+/** A model other than the default, named by the provider. */
+export interface CustomEmbeddingModel {
+  name: string;
+  /** Length of each vector the provider returns for this model. */
+  dimensions: number;
+}
+
 interface Chunk {
   findingIndex: number;
-  tokens: number[];
+  input: number[] | string;
+  weight: number;
 }
 
 export class OpenAiFindingEmbedder implements FindingEmbedder {
@@ -50,7 +58,18 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
     private readonly url: string = EMBEDDINGS_URL,
     private readonly signal?: AbortSignal,
     private readonly onUsage?: EmbeddingUsageObserver,
+    // The default model receives cl100k_base tokens. A custom model receives
+    // each finding as text, because its tokenizer is unknown.
+    private readonly custom?: CustomEmbeddingModel,
   ) {}
+
+  private get model(): string {
+    return this.custom?.name ?? EMBEDDING_MODEL;
+  }
+
+  private get dimensions(): number {
+    return this.custom?.dimensions ?? EMBEDDING_DIMENSIONS;
+  }
 
   async embed(findings: readonly Finding[]): Promise<FindingEmbedding[]> {
     if (findings.length === 0) return [];
@@ -61,12 +80,22 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
       );
     }
 
-    const vectors = findings.map(() =>
-      Array<number>(EMBEDDING_DIMENSIONS).fill(0),
-    );
+    const vectors = findings.map(() => Array<number>(this.dimensions).fill(0));
     let chunks: Chunk[] = [];
     let requestTokens = 0;
     for (const [findingIndex, finding] of findings.entries()) {
+      if (this.custom) {
+        if (chunks.length === MAX_REQUEST_INPUTS) {
+          await this.embedChunks(chunks, vectors);
+          chunks = [];
+        }
+        chunks.push({
+          findingIndex,
+          input: JSON.stringify(finding),
+          weight: 1,
+        });
+        continue;
+      }
       const tokens = this.encode(JSON.stringify(finding));
       for (let start = 0; start < tokens.length; start += MAX_INPUT_TOKENS) {
         const chunk = tokens.slice(start, start + MAX_INPUT_TOKENS);
@@ -78,7 +107,7 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
           chunks = [];
           requestTokens = 0;
         }
-        chunks.push({ findingIndex, tokens: chunk });
+        chunks.push({ findingIndex, input: chunk, weight: chunk.length });
         requestTokens += chunk.length;
       }
     }
@@ -89,7 +118,7 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
       if (norm === 0 || !Number.isFinite(norm))
         throw invalidEmbeddingResponse();
       return {
-        model: EMBEDDING_MODEL,
+        model: this.model,
         vector: vector.map((value) => value / norm),
       };
     });
@@ -109,7 +138,7 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
       outcome = "completed";
     } finally {
       const observation = Object.freeze({
-        model: EMBEDDING_MODEL,
+        model: this.model,
         inputCount: chunks.length,
         inputTokens,
         outcome: this.signal?.aborted ? ("canceled" as const) : outcome,
@@ -143,10 +172,10 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
           "User-Agent": `codex-security/${VERSION}`,
         },
         body: JSON.stringify({
-          model: EMBEDDING_MODEL,
-          dimensions: EMBEDDING_DIMENSIONS,
+          model: this.model,
+          ...(this.custom ? {} : { dimensions: EMBEDDING_DIMENSIONS }),
           encoding_format: "float",
-          input: chunks.map(({ tokens }) => tokens),
+          input: chunks.map(({ input }) => input),
         }),
       });
     } catch (error) {
@@ -183,7 +212,7 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
     )
       onUsage(inputTokens);
     if (
-      payload?.model !== EMBEDDING_MODEL ||
+      payload?.model !== this.model ||
       !Array.isArray(payload.data) ||
       payload.data.length !== chunks.length
     ) {
@@ -200,7 +229,7 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
         index >= chunks.length ||
         seen.has(index) ||
         !Array.isArray(embedding) ||
-        embedding.length !== EMBEDDING_DIMENSIONS ||
+        embedding.length !== this.dimensions ||
         !embedding.every(
           (value: unknown) =>
             typeof value === "number" && Number.isFinite(value),
@@ -213,7 +242,7 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
       const vector = vectors[chunk.findingIndex]!;
       for (let dimension = 0; dimension < vector.length; dimension++) {
         vector[dimension] =
-          vector[dimension]! + embedding[dimension]! * chunk.tokens.length;
+          vector[dimension]! + embedding[dimension]! * chunk.weight;
       }
     }
   }

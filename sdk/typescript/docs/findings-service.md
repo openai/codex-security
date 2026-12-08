@@ -316,6 +316,22 @@ array inputs. Requests encode the complete finding JSON with `cl100k_base` and
 send the API key as a bearer token. Long inputs are combined without truncation.
 Cached compatible vectors avoid new requests.
 
+To use another embedding model, set `CODEX_SECURITY_EMBEDDINGS_MODEL` to its
+name and `CODEX_SECURITY_EMBEDDINGS_DIMENSIONS` to the length of the vectors it
+returns. Set both together. The API key is still required and is sent as a
+bearer token. Requests then send each finding's JSON as one text input, without
+`dimensions`, and the response must name the same model. A different model,
+length or endpoint starts a new vector space, so deduplication requests fresh
+vectors instead of reusing cached ones.
+
+```bash
+CODEX_SECURITY_EMBEDDINGS_URL=http://localhost:11434/v1/embeddings \
+CODEX_SECURITY_EMBEDDINGS_MODEL=nomic-embed-text \
+CODEX_SECURITY_EMBEDDINGS_DIMENSIONS=768 \
+OPENAI_API_KEY=local \
+codex-security dedupe --scan SCAN_ID
+```
+
 ## Publish a scan
 
 Send a completed scan to an independently operated compatible endpoint:

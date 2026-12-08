@@ -207,6 +207,70 @@ test("the primary key and custom endpoint survive a copied Windows environment",
   });
 });
 
+test("a custom embedding model receives the finding as text, and a model switch requests a fresh vector", async () => {
+  const f = await fixture();
+  const requests: { model: unknown; input: unknown; dimensions?: unknown }[] =
+    [];
+  using server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const body = (await request.json()) as (typeof requests)[number];
+      requests.push(body);
+      return Response.json({
+        model: body.model,
+        data: [{ index: 0, embedding: [3, 4, 0] }],
+      });
+    },
+  });
+  const run = (model: string) =>
+    f.dedupe(
+      { embedding: undefined },
+      {
+        environment: {
+          ...f.environment,
+          OPENAI_API_KEY: "synthetic-key",
+          CODEX_SECURITY_EMBEDDINGS_URL: `${server.url}embeddings`,
+          CODEX_SECURITY_EMBEDDINGS_MODEL: model,
+          CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: "3",
+        },
+        reviewer: emptyNeighborhoodReviewer(),
+      },
+    );
+  for (const model of ["first-model", "first-model", "second-model"])
+    expect((await run(model)).deduplicationStatus).toBe("completed");
+  expect(requests.map(({ model }) => model)).toEqual([
+    "first-model",
+    "second-model",
+  ]);
+  for (const request of requests) {
+    expect(request.dimensions).toBeUndefined();
+    const [input, ...others] = request.input as unknown[];
+    expect(others).toEqual([]);
+    expect(typeof input).toBe("string");
+    expect(JSON.parse(input as string)).toEqual(f.anchor);
+  }
+});
+
+test.each([
+  { CODEX_SECURITY_EMBEDDINGS_MODEL: "custom-model" },
+  { CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: "768" },
+  {
+    CODEX_SECURITY_EMBEDDINGS_MODEL: "custom-model",
+    CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: "0",
+  },
+])("a custom embedding model needs its vector length: %p", async (settings) => {
+  const f = await fixture();
+  expect(
+    () =>
+      new LocalDeduplication(
+        { ...f.environment, ...settings },
+        { repositoryId: f.targetId },
+        f.repository,
+      ),
+  ).toThrow("Set CODEX_SECURITY_EMBEDDINGS_MODEL with");
+});
+
 test("directory dedupe recovers from throttling and a lost connection, then reuses the measured embedding", async () => {
   const f = await fixture();
   const cancel = mock(() => new Promise<void>(() => {}));
