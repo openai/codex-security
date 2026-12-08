@@ -516,36 +516,24 @@ def test_export_validation_checks_binding_without_writing_or_pinning_legacy_arti
 
 
 @pytest.mark.cross_platform
-@pytest.mark.parametrize(
-    ("probe", "kind"), [("resolve", "sarifReport"), ("is_file", "markdownReport")]
-)
-def test_inaccessible_artifacts_are_optional_in_get_scan(tmp_path, monkeypatch, probe, kind):
+@pytest.mark.parametrize("kind", ["sarifReport", "markdownReport"])
+def test_inaccessible_artifacts_are_optional_in_get_scan(tmp_path, kind):
     state, target, scan_id, directory = empty_target_scan(tmp_path)
     write_completed_contract(directory, scan_id, target)
     scan_command(state, "complete-scan", scan_id)
-    read = partial(call_workbench, state, "get-scan", "--scan-id", scan_id)
-    before = read()["scan"]
-    available = before["artifacts"].copy()
-    blocked = Path(available.pop(kind))
-    original = getattr(Path, probe)
-
-    def deny(path, *args, **kwargs):
-        if path == blocked:
-            raise PermissionError(path.name)
-        return original(path, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, probe, deny)
-        assert read()["scan"] == {
-            **before,
-            "artifacts": available,
-            "reportAvailable": "markdownReport" in available,
-        }
-        blocked = directory / "exports" / "findings.csv"
-        with pytest.raises(PermissionError, match=r"findings\.csv"):
-            call_workbench(state, "export-findings", "--scan-id", scan_id, "--format", "csv")
-    assert blocked.exists()
-    assert read()["scan"] == before
+    expected = get_scan(state, scan_id)["scan"]
+    path = Path(expected["artifacts"].pop(kind))
+    if kind == "sarifReport":
+        shutil.rmtree(path.parent)
+        path.parent.touch()
+        csv = scan_command(state, "export-findings", scan_id, "--format", "csv", check=False)
+        assert csv["returncode"]
+    else:
+        if os.name == "nt" or os.geteuid() == 0:
+            pytest.skip("requires POSIX file permissions and an unprivileged reader")
+        path.chmod(0)
+        expected["reportAvailable"] = False
+    assert get_scan(state, scan_id)["scan"] == expected
 
 
 @pytest.mark.cross_platform

@@ -2725,11 +2725,10 @@ def scan_result(
     artifacts = {}
     for kind, candidate in paths.items():
         try:
-            path = artifact_path(scan_dir, str(candidate.relative_to(scan_dir)), required=False)
+            open_scan_local_file(scan_dir, candidate.relative_to(scan_dir).as_posix()).close()
         except (OSError, SystemExit, ValueError):
             continue
-        if path is not None:
-            artifacts[kind] = str(path)
+        artifacts[kind] = str(candidate)
     model_fields = saved_results.threat_model_fields(_WORKBENCH_DB_CONTEXT, scan)
     if path := model_fields.get("threatModelPath"):
         artifacts["threatModel"] = path
