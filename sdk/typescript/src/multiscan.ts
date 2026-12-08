@@ -1,15 +1,7 @@
-import { notify, parseJson } from "./value.js";
-import { asRecord } from "./record.js";
+import { notify } from "./value.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import {
-  closeSync,
-  constants,
-  fstatSync,
-  openSync,
-  readFileSync,
-  realpathSync,
-} from "node:fs";
+import { realpathSync } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -28,7 +20,6 @@ import {
 import { hostname } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import { setTimeout as delay } from "node:timers/promises";
 import Papa from "papaparse";
 import type { CodexSecurity, ScanOptions } from "./api.js";
 import type { CodexSecurityConfig, JsonObject } from "./config.js";
@@ -48,8 +39,7 @@ import {
 } from "./knowledge-base.js";
 import { type DocumentRoots, resolveScanPrompts } from "./prompt-files.js";
 import {
-  sqliteBusy,
-  sqliteDatabaseOpener,
+  acquireSqliteExecutionLock,
   requirePrivateOutputDirectory,
   requireSecureOutputAncestry,
   resolvePluginPath,
@@ -80,8 +70,8 @@ const execFile = promisify(execFileCallback);
 const CHECKOUT_MARKER = ".git/codex-security-campaign-attempt";
 const REQUIRED_ARTIFACTS = ["scan-manifest.json", "findings.json", "report.md"];
 const LOCK_LEASE_MS = 30_000;
-const LOCK_BUSY_MESSAGE = "A multiscan supervisor is already running.";
 const LOCK_HEARTBEAT_MS = 5_000;
+const LOCK_BUSY_MESSAGE = "A multiscan supervisor is already running.";
 const WINDOWS_DEVICE_PATH_NAME =
   /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu;
 
@@ -131,8 +121,7 @@ export interface MultiscanOptions extends ScanPromptSettings {
   recoverScan?(
     scanDir: string,
     prompts: ScanPromptSettings &
-      Pick<ScanOptions, "onMeasurement" | "onTelemetry" | "signal"> & {
-        requireOwner(): void;
+      Pick<ScanOptions, "onMeasurement" | "onTelemetry"> & {
         maxTotalCostShareUsd?: number;
         knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
         /** @internal Preserve correlation when the resumed SDK has no saved binding. */
@@ -256,8 +245,7 @@ export async function runMultiscan(
   }
   const output = await ensureOutputDirectory(requestedOutput);
   if (process.platform !== "win32") await requireSecureOutputAncestry(output);
-  const lock = await acquireLock(output, options.signal);
-  resolvedOptions.signal = lock.signal;
+  const unlock = await acquireLock(output);
   let pluginWorkspace: string | undefined;
   let pluginRoot: Promise<string> | undefined;
   const resumePluginRoot = (): Promise<string> =>
@@ -268,7 +256,7 @@ export async function runMultiscan(
       return await resolvePluginPath(
         options.config.pluginPath,
         pluginWorkspace ?? output,
-        lock.signal,
+        options.signal,
       );
     })());
   try {
@@ -281,16 +269,14 @@ export async function runMultiscan(
           output,
           resumePluginRoot,
           documentRoots,
-          lock,
         ),
     );
-    lock.requireOwner();
     return (await realpath(requestedOutput).catch(() => undefined)) === output
       ? { ...result, resultsPath: join(requestedOutput, "results.jsonl") }
       : result;
   } finally {
     await Promise.all([
-      lock.release(),
+      unlock(),
       pluginWorkspace === undefined
         ? undefined
         : rm(pluginWorkspace, { recursive: true, force: true }),
@@ -342,15 +328,7 @@ async function runCampaign(
   output: string,
   resumePluginRoot: () => Promise<string>,
   documentRoots: () => Promise<DocumentRoots>,
-  lock: SupervisorLock,
 ): Promise<MultiscanResult> {
-  const { requireOwner } = lock;
-  const publish: NonNullable<MultiscanOptions["onProgress"]> = (event) => {
-    requireOwner();
-    if (!options.onProgress) return;
-    notify(() => options.onProgress?.(event));
-    requireOwner();
-  };
   const ledger = join(output, "results.jsonl");
   await ensureOutputDirectory(join(output, "checkouts"));
   await ensureOutputDirectory(join(output, "artifacts"));
@@ -375,17 +353,14 @@ async function runCampaign(
       knowledgeByMode[mode] = { failure: { error } };
     }
   }
-  await lock.mutate(() =>
-    ensureManifest(
-      join(output, "manifest.json"),
-      tasks,
-      options,
-      knowledgeByMode,
-    ),
+  await ensureManifest(
+    join(output, "manifest.json"),
+    tasks,
+    options,
+    knowledgeByMode,
   );
   const receipts = await readReceipts(
     ledger,
-    lock,
     new Set(tasks.map((task) => task.id.toLowerCase())),
     options.recoverScan !== undefined,
   );
@@ -456,29 +431,31 @@ async function runCampaign(
     if (artifactsPresent) {
       if (receipt.status === "completed") {
         try {
-          let checkout: string | undefined;
-          if (receipt.cleanupPending === "checkout")
-            checkout = join(output, "checkouts", task.id);
-          if (receipt.cleanupPending === "recovery-checkout")
-            checkout = await recoveryCheckoutPath(
-              output,
-              task.id,
-              receipt.attempt,
-              "cleanup",
-            );
-          if (checkout)
+          if (receipt.cleanupPending === "checkout") {
             await removeCheckout(
-              checkout,
+              join(output, "checkouts", task.id),
               artifactOutput,
-              lock,
               options.signal,
             );
+          } else if (receipt.cleanupPending === "recovery-checkout") {
+            const recoveryRoot = join(output, "recovery-checkouts");
+            await lstat(recoveryRoot);
+            await ensureOutputDirectory(recoveryRoot);
+            const taskRoot = join(recoveryRoot, task.id);
+            await lstat(taskRoot);
+            await ensureOutputDirectory(taskRoot);
+            await removeCheckout(
+              join(taskRoot, `attempt-${receipt.attempt}`),
+              artifactOutput,
+              options.signal,
+            );
+          }
         } catch {}
       }
       if (receipt.status !== "failed" && receipt.warnings?.length) {
         warnings.push({ repository: task.id, warnings: receipt.warnings });
         for (const warning of receipt.warnings) {
-          publish({
+          notifyProgress(options, {
             repository: task.id,
             status: "completed",
             attempt: receipt.attempt,
@@ -553,13 +530,12 @@ async function runCampaign(
       }
       for (let retry = 0; retry < options.maxAttempts; retry += 1) {
         options.signal?.throwIfAborted();
-        requireOwner();
         let attempt = maxAttempt;
         if (options.recoverScan === undefined) attempt = nextAttempt();
         else if (retry === 0) attempt = recoveryAttempt;
         let scanDir = join(artifactRoot, `attempt-${attempt}`);
-        let checkout = join(output, "checkouts", task.id);
-        let checkoutReserved = false;
+        let checkout: string | undefined;
+        let protectedRoot = join(output, "checkouts", task.id);
         let attemptedResume = false;
         let failure: string | undefined;
         let cleanupFailure: string | undefined;
@@ -610,10 +586,15 @@ async function runCampaign(
                 task.id,
                 `attempt-${attempt}`,
               );
-              if (await lstat(retainedCheckout).catch(undefinedIfMissingFile))
-                checkout = retainedCheckout;
+              const retained = await lstat(retainedCheckout).catch(
+                (error: NodeJS.ErrnoException) => {
+                  if (error.code !== "ENOENT") throw error;
+                  return undefined;
+                },
+              );
+              if (retained !== undefined) protectedRoot = retainedCheckout;
               attemptedResume = true;
-              publish({
+              notifyProgress(options, {
                 repository: task.id,
                 attempt,
                 status: "started",
@@ -625,7 +606,6 @@ async function runCampaign(
               }
               result = await options.recoverScan(scanDir, {
                 ...options,
-                requireOwner,
                 ...(options.maxTotalCostUsd === undefined
                   ? {}
                   : { maxTotalCostShareUsd: maxCostUsd }),
@@ -641,7 +621,7 @@ async function runCampaign(
           if (result === undefined) {
             if (options.recoverScan !== undefined) attempt = nextAttempt();
             scanDir = join(artifactRoot, `attempt-${attempt}`);
-            publish({
+            notifyProgress(options, {
               repository: task.id,
               attempt,
               status: "started",
@@ -653,35 +633,38 @@ async function runCampaign(
               knowledgeBaseFailure = true;
               throw knowledge.failure.error;
             }
-            await lock.mutate(async () => {
-              const recovering = options.recoverScan !== undefined;
-              const destination = recovering
-                ? await recoveryCheckoutPath(output, task.id, attempt)
-                : checkout;
-              // Reserve both paths for recovery. Never replace an interrupted attempt.
-              if (recovering) await mkdir(scanDir, { mode: 0o700 });
+            if (options.recoverScan !== undefined) {
+              const checkoutRoot = await ensureOutputDirectory(
+                join(output, "recovery-checkouts"),
+              );
+              const taskRoot = await ensureOutputDirectory(
+                join(checkoutRoot, task.id),
+              );
+              checkout = join(taskRoot, `attempt-${attempt}`);
+              // Reserve both paths before starting work. An interrupted attempt is never replaced.
+              await mkdir(scanDir, { mode: 0o700 });
+              await mkdir(checkout, { mode: 0o700 });
+            } else {
+              const destination = join(output, "checkouts", task.id);
               try {
                 await mkdir(destination, { mode: 0o700 });
+                checkout = destination;
               } catch (error) {
-                if (
-                  recovering ||
-                  (error as NodeJS.ErrnoException).code !== "EEXIST"
-                )
+                if ((error as NodeJS.ErrnoException).code !== "EEXIST")
                   throw error;
                 checkoutOccupied = true;
                 throw new Error(
                   `Bulk checkout is already occupied: ${destination}. Retry with --recover to use a fresh checkout, or inspect and move the retained checkout before an ordinary retry.`,
                 );
               }
-              checkout = destination;
-              checkoutReserved = true;
-              // Claim the fresh checkout before Git or the scanner can fail.
-              const marker = await checkoutMarker(checkout, scanDir);
-              await mkdir(join(checkout, ".git"), { mode: 0o700 });
-              await writeFile(join(checkout, CHECKOUT_MARKER), marker, {
-                flag: "wx",
-                mode: 0o600,
-              });
+            }
+            protectedRoot = checkout;
+            // Claim the fresh checkout before Git or the scanner can fail.
+            const marker = await checkoutMarker(checkout, scanDir);
+            await mkdir(join(checkout, ".git"), { mode: 0o700 });
+            await writeFile(join(checkout, CHECKOUT_MARKER), marker, {
+              flag: "wx",
+              mode: 0o600,
             });
             await checkoutRevision(
               task,
@@ -704,7 +687,6 @@ async function runCampaign(
               .filter(Boolean)
               .join("\n\n");
             operationId ??= randomUUID();
-            requireOwner();
             result = await security.run(checkout, {
               ...scanSettings,
               knowledgeBaseSnapshot: knowledge?.snapshot,
@@ -729,14 +711,12 @@ async function runCampaign(
               ...observers,
               onWarning: (warning) => {
                 runWarnings.push(warning);
-                notify(() =>
-                  publish({
-                    repository: task.id,
-                    attempt,
-                    status: "started",
-                    warning,
-                  }),
-                );
+                notifyProgress(options, {
+                  repository: task.id,
+                  attempt,
+                  status: "started",
+                  warning,
+                });
               },
               ...(options.signal === undefined
                 ? {}
@@ -771,8 +751,8 @@ async function runCampaign(
             ? `Bulk attempt directory is not empty: ${scanDir}. Existing artifacts were preserved. Run the same bulk-scan command with --recover to recover interrupted scans or retry failed scans in new attempt directories.`
             : errorMessage(error);
         } finally {
-          if (options.recoverScan === undefined && checkoutReserved) {
-            cleanupFailure = await removeCheckout(checkout, scanDir, lock);
+          if (options.recoverScan === undefined && checkout !== undefined) {
+            cleanupFailure = await removeCheckout(checkout, scanDir);
           }
         }
         const reportedErrors = [failure, cleanupFailure].filter(
@@ -784,13 +764,13 @@ async function runCampaign(
         if (threatModelPath === undefined)
           threatModelPath = await readThreatModelPath(scanDir, {
             pythonPath: options.config.pythonPath,
-            protectedRoot: checkout,
+            protectedRoot,
             signal: options.signal?.aborted ? undefined : options.signal,
           });
-        const cleanupRecovery =
-          checkoutReserved &&
-          options.recoverScan !== undefined &&
-          failure === undefined;
+        const recoveryCheckout =
+          options.recoverScan !== undefined && failure === undefined
+            ? checkout
+            : undefined;
         const receipt: MultiscanReceipt = {
           ...task,
           status,
@@ -803,7 +783,7 @@ async function runCampaign(
           ...(savedUsage === undefined ? {} : { usage: savedUsage }),
           outcome: options.signal?.aborted ? "canceled" : status,
           ...(reportedError === undefined ? {} : { error: reportedError }),
-          ...(cleanupRecovery
+          ...(recoveryCheckout !== undefined
             ? { cleanupPending: "recovery-checkout" }
             : failure === undefined && cleanupFailure !== undefined
               ? { cleanupPending: "checkout" }
@@ -815,24 +795,14 @@ async function runCampaign(
         };
         const receiptLine = `${JSON.stringify(receipt)}\n`;
         receiptTail = receiptTail.then(() =>
-          lock.mutate(async () => {
-            const file = await open(ledger, "a", 0o600);
-            try {
-              // The owner may have changed while opening the ledger.
-              requireOwner();
-              await file.writeFile(receiptLine, "utf8");
-              await file.sync();
-            } finally {
-              await file.close();
-            }
-          }),
+          appendReceipt(ledger, receiptLine),
         );
         await receiptTail;
         options.signal?.throwIfAborted();
-        if (cleanupRecovery) {
-          reportedError = await removeCheckout(checkout, scanDir, lock);
+        if (recoveryCheckout !== undefined) {
+          reportedError = await removeCheckout(recoveryCheckout, scanDir);
         }
-        publish({
+        notifyProgress(options, {
           repository: task.id,
           attempt,
           status,
@@ -877,19 +847,11 @@ async function runCampaign(
   return summarize();
 }
 
-async function recoveryCheckoutPath(
-  output: string,
-  id: string,
-  attempt: number,
-  action: "reserve" | "cleanup" = "reserve",
-) {
-  let parent = output;
-  for (const part of ["recovery-checkouts", id]) {
-    const path = join(parent, part);
-    if (action === "cleanup") await lstat(path);
-    parent = await ensureOutputDirectory(path);
-  }
-  return join(parent, `attempt-${attempt}`);
+function notifyProgress(
+  options: MultiscanOptions,
+  event: Parameters<NonNullable<MultiscanOptions["onProgress"]>>[0],
+): void {
+  notify(() => options.onProgress?.(event));
 }
 
 // A completed attempt can be revisited after its checkout path was reused.
@@ -910,31 +872,27 @@ async function checkoutMarker(
 async function removeCheckout(
   checkout: string,
   scanDir: string,
-  lock: SupervisorLock,
   signal?: AbortSignal,
 ): Promise<string | undefined> {
   try {
-    await lock.mutate(async () => {
-      const marker = await lstat(join(checkout, CHECKOUT_MARKER)).catch(
-        undefinedIfMissingFile,
-      );
-      if (!marker?.isFile()) return undefined;
-      const expected = Buffer.from(await checkoutMarker(checkout, scanDir));
-      if (
-        marker.size === expected.length &&
-        (
-          await readScanFile(
-            checkout,
-            CHECKOUT_MARKER,
-            "campaign checkout marker",
-            signal,
-          )
-        ).equals(expected)
-      ) {
-        lock.requireOwner();
-        await rm(checkout, { recursive: true, force: true });
-      }
-    });
+    const marker = await lstat(join(checkout, CHECKOUT_MARKER)).catch(
+      undefinedIfMissingFile,
+    );
+    if (!marker?.isFile()) return undefined;
+    const expected = Buffer.from(await checkoutMarker(checkout, scanDir));
+    if (
+      marker.size === expected.length &&
+      (
+        await readScanFile(
+          checkout,
+          CHECKOUT_MARKER,
+          "campaign checkout marker",
+          signal,
+        )
+      ).equals(expected)
+    ) {
+      await rm(checkout, { recursive: true, force: true });
+    }
   } catch (error) {
     return `Multiscan checkout cleanup failed: ${errorMessage(error)}`;
   }
@@ -976,18 +934,17 @@ async function ensureOutputDirectory(path: string): Promise<string> {
   return canonical;
 }
 
-interface SupervisorLock {
-  signal: AbortSignal;
-  release(): Promise<void>;
-  requireOwner(): void;
-  mutate(operation: () => Promise<void>): Promise<void>;
+async function appendReceipt(path: string, receipt: string): Promise<void> {
+  const file = await open(path, "a", 0o600);
+  try {
+    await file.writeFile(receipt, "utf8");
+    await file.sync();
+  } finally {
+    await file.close();
+  }
 }
 
-// Keep one inode across supervisor changes. SQLite releases the transaction on
-// process death. Workers share it only while changing campaign files.
-async function mutationGuard(output: string) {
-  // SQLite creates its own file. Restrict access before even a read-only
-  // connection can open it and contend with a supervisor on a shared host.
+async function acquireLock(output: string): Promise<() => Promise<void>> {
   const directory = await ensureOutputDirectory(join(output, ".supervisor"));
   requirePrivateOutputDirectory(await lstat(directory), directory);
   const path = join(directory, "lock.sqlite3");
@@ -997,24 +954,43 @@ async function mutationGuard(output: string) {
     if (file && (suffix || !file.isFile() || file.nlink !== 1 || file.size))
       throw new Error(`Invalid multiscan lock file: ${path + suffix}`);
   }
-  return sqliteDatabaseOpener()(path);
+  const release = await acquireSqliteExecutionLock(path, LOCK_BUSY_MESSAGE);
+  try {
+    // Older clients look for the directory lease.
+    const unlock = await acquireLease(output);
+    return () => unlock().finally(release);
+  } catch (error) {
+    release();
+    throw error;
+  }
 }
 
-async function claimSupervisor(path: string, owner: string) {
+async function acquireLease(output: string): Promise<() => Promise<void>> {
+  const path = join(output, ".lock");
+  const ownerPath = join(path, "owner.json");
   try {
     await mkdir(path, { mode: 0o700 });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    await removeStaleLock(path);
-    await mkdir(path, { mode: 0o700 });
+    const existing = await inspectLock(path);
+    if (!existing.stale) throw new Error(LOCK_BUSY_MESSAGE);
+    const stale = await recoverLock(output, path, existing.owner);
+    try {
+      return await acquireLease(output);
+    } finally {
+      await rm(stale, { recursive: true, force: true });
+    }
   }
   // Windows file IDs can exceed JavaScript's safe integer range.
   const createdLock = await lstat(path, { bigint: true });
+  const owner = `${JSON.stringify({
+    pid: process.pid,
+    ownerId: randomUUID(),
+    hostname: hostname(),
+    processStartedAt: performance.timeOrigin,
+  })}\n`;
   try {
-    await writeFile(join(path, "owner.json"), owner, {
-      flag: "wx",
-      mode: 0o600,
-    });
+    await writeFile(ownerPath, owner, { flag: "wx", mode: 0o600 });
   } catch (error) {
     const currentLock = await lstat(path, { bigint: true }).catch(
       undefinedIfMissingFile,
@@ -1035,165 +1011,82 @@ async function claimSupervisor(path: string, owner: string) {
     }
     throw error;
   }
-}
 
-// Only a live invocation in this process can renew an otherwise expired lease.
-const activeSupervisors = new Set<string>();
-
-async function acquireLock(
-  output: string,
-  signal?: AbortSignal,
-): Promise<SupervisorLock> {
-  const path = join(output, ".lock");
-  const ownerPath = join(path, "owner.json");
-  const owner = `${JSON.stringify({
-    pid: process.pid,
-    ownerId: randomUUID(),
-    hostname: hostname(),
-    processStartedAt: performance.timeOrigin,
-  })}\n`;
-  // A contender for a live lease must not block the owner's next write.
-  if (!(await inspectLock(path)).stale) throw new Error(LOCK_BUSY_MESSAGE);
-  const guard = await mutationGuard(output);
-  try {
-    guard.exec("PRAGMA busy_timeout = 0");
-    // The guard stores no data. A crash must not leave a recovery journal.
-    guard.exec("PRAGMA journal_mode = MEMORY");
-    guard.exec("BEGIN EXCLUSIVE");
-    await claimSupervisor(path, owner);
-    guard.exec("ROLLBACK");
-  } catch (error) {
-    guard.close();
-    if (sqliteBusy(error)) throw new Error(LOCK_BUSY_MESSAGE);
-    throw error;
-  }
-  activeSupervisors.add(owner);
-  const lost = new AbortController();
-  const ownsLock = () => readLockOwner(ownerPath)?.owner === owner;
-  const requireOwner = () => {
-    lost.signal.throwIfAborted();
-    try {
-      if (!ownsLock())
-        throw new Error(
-          "This multiscan supervisor no longer holds the output lock.",
-        );
-    } catch (error) {
-      lost.abort(error);
-      throw error;
-    }
-  };
-  let active = 0;
-  async function mutate(operation: () => Promise<void>): Promise<void> {
-    // Concurrent workers share the transaction. A losing contender can
-    // briefly hold it while rechecking a lease; let the current owner retry.
-    while (active === 0) {
-      try {
-        guard.exec("BEGIN EXCLUSIVE");
-        break;
-      } catch (error) {
-        if (!sqliteBusy(error)) throw error;
-        // Keep uncontended cleanup available after cancellation. A stalled
-        // contender must not hold canceled work or its release path alive.
-        signal?.throwIfAborted();
-        requireOwner();
-        await delay(25);
-      }
-    }
-    active++;
-    try {
-      requireOwner();
-      await operation();
-    } finally {
-      if (--active === 0) guard.exec("ROLLBACK");
-    }
-  }
-  let heartbeat: Promise<void> | undefined;
+  let heartbeat = Promise.resolve();
   const timer = setInterval(() => {
-    heartbeat ??= mutate(() => {
-      const now = new Date();
-      return utimes(ownerPath, now, now);
-    })
-      .catch(() => {})
-      .finally(() => {
-        heartbeat = undefined;
-      });
+    heartbeat = heartbeat
+      .then(async () => {
+        if ((await readFile(ownerPath, "utf8")) !== owner) return;
+        const now = new Date();
+        await utimes(ownerPath, now, now);
+      })
+      .catch(() => {});
   }, LOCK_HEARTBEAT_MS);
   timer.unref();
 
-  return {
-    signal: signal ? AbortSignal.any([signal, lost.signal]) : lost.signal,
-    requireOwner,
-    mutate,
-    async release() {
-      clearInterval(timer);
-      await heartbeat;
-      try {
-        if (ownsLock()) await mutate(() => rm(path, { recursive: true }));
-      } finally {
-        activeSupervisors.delete(owner);
-        guard.close();
-      }
-    },
-  };
-}
-
-// The ownership and heartbeat must refer to the same regular file, even
-// when a contender replaces it. Never block the supervisor on a pipe.
-function readLockOwner(path: string) {
-  let fd: number;
-  try {
-    fd = openSync(
-      path,
-      constants.O_RDONLY |
-        (constants.O_NOFOLLOW ?? 0) |
-        (constants.O_NONBLOCK ?? 0),
+  return async () => {
+    clearInterval(timer);
+    await heartbeat;
+    const current = await readFile(ownerPath, "utf8").catch(
+      undefinedIfMissingFile,
     );
-  } catch (error) {
-    return undefinedIfMissingFile(error as NodeJS.ErrnoException);
-  }
-  try {
-    const metadata = fstatSync(fd);
-    if (!metadata.isFile() || metadata.nlink !== 1)
-      throw new Error(`Invalid multiscan lock file: ${path}`);
-    return { owner: readFileSync(fd, "utf8"), modifiedAt: metadata.mtimeMs };
-  } finally {
-    closeSync(fd);
-  }
+    if (current === owner) await rm(path, { recursive: true });
+  };
 }
 
 async function inspectLock(
   path: string,
 ): Promise<{ owner: string | undefined; stale: boolean }> {
-  const directory = await lstat(path).catch(undefinedIfMissingFile);
-  if (!directory) return { owner: undefined, stale: true };
-  if (!directory.isDirectory()) throw new Error(LOCK_BUSY_MESSAGE);
-  const current = readLockOwner(join(path, "owner.json"));
-  if (!current) {
+  const ownerPath = join(path, "owner.json");
+  let owner: string;
+  let modifiedAt: number;
+  try {
+    owner = await readFile(ownerPath, "utf8");
+    modifiedAt = (await lstat(ownerPath)).mtimeMs;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return {
       owner: undefined,
-      stale: Date.now() - directory.mtimeMs > LOCK_LEASE_MS,
+      stale: Date.now() - (await lstat(path)).mtimeMs > LOCK_LEASE_MS,
     };
   }
-  const { owner, modifiedAt } = current;
-  if (activeSupervisors.has(owner)) return { owner, stale: false };
-  const { pid, ownerId, hostname, processStartedAt } =
-    asRecord(parseJson(() => owner)) ?? {};
-  const hasLeaseIdentity =
-    typeof ownerId === "string" &&
-    typeof hostname === "string" &&
-    typeof processStartedAt === "number";
-  // Only legacy owners rely on process liveness in place of the lease timestamp.
+
+  let identity: {
+    pid?: number;
+    ownerId?: string;
+    hostname?: string;
+    processStartedAt?: number;
+  };
+  try {
+    identity = (JSON.parse(owner) ?? {}) as typeof identity;
+  } catch {
+    return { owner, stale: Date.now() - modifiedAt > LOCK_LEASE_MS };
+  }
+
   if (
-    hasLeaseIdentity ||
-    typeof pid !== "number" ||
-    !Number.isInteger(pid) ||
-    pid < 1 ||
-    pid > 0x7fff_ffff
+    typeof identity.ownerId === "string" &&
+    typeof identity.hostname === "string" &&
+    typeof identity.processStartedAt === "number"
+  ) {
+    const sameProcess =
+      identity.pid === process.pid &&
+      identity.hostname === hostname() &&
+      identity.processStartedAt === performance.timeOrigin;
+    return {
+      owner,
+      stale: !sameProcess && Date.now() - modifiedAt > LOCK_LEASE_MS,
+    };
+  }
+
+  if (
+    identity.pid === undefined ||
+    !Number.isSafeInteger(identity.pid) ||
+    identity.pid < 1
   ) {
     return { owner, stale: Date.now() - modifiedAt > LOCK_LEASE_MS };
   }
   try {
-    process.kill(pid, 0);
+    process.kill(identity.pid, 0);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ESRCH") {
       return { owner, stale: true };
@@ -1205,43 +1098,49 @@ async function inspectLock(
   }
   return {
     owner,
-    stale: pid === process.pid && modifiedAt + 1_000 < performance.timeOrigin,
+    stale:
+      identity.pid === process.pid &&
+      modifiedAt + 1_000 < performance.timeOrigin,
   };
 }
 
-async function removeStaleLock(path: string): Promise<void> {
-  const previous = await inspectLock(path);
-  if (!previous.stale) throw new Error(LOCK_BUSY_MESSAGE);
-
-  // Claim the legacy recovery marker under the SQLite guard so supervisors
-  // still using the file protocol also see that recovery is in progress.
+async function recoverLock(
+  output: string,
+  path: string,
+  expectedOwner: string | undefined,
+): Promise<string> {
   const recoveryPath = join(path, ".recovering");
-  const marker = await lstat(recoveryPath).catch(undefinedIfMissingFile);
-  if (marker && Date.now() - marker.mtimeMs > LOCK_LEASE_MS)
-    await rm(recoveryPath, { force: true });
+  let claim;
   try {
-    await writeFile(recoveryPath, "", { flag: "wx", mode: 0o600 });
+    claim = await open(recoveryPath, "wx", 0o600);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST")
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      if (Date.now() - (await lstat(recoveryPath)).mtimeMs > LOCK_LEASE_MS) {
+        await rm(recoveryPath, { force: true });
+        return await recoverLock(output, path, expectedOwner);
+      }
       throw new Error(LOCK_BUSY_MESSAGE);
+    }
     throw error;
   }
+  await claim.close();
 
-  const stale = `${path}.stale-${randomUUID()}`;
+  let moved = false;
   try {
     const current = await inspectLock(path);
-    // Creating the marker updates the directory timestamp for an ownerless lock.
     if (
-      current.owner !== previous.owner ||
-      (current.owner !== undefined && !current.stale)
-    )
+      current.owner !== expectedOwner ||
+      (expectedOwner !== undefined && !current.stale)
+    ) {
       throw new Error(LOCK_BUSY_MESSAGE);
+    }
+    const stale = join(output, `.lock.stale-${randomUUID()}`);
     await rename(path, stale);
-  } catch (error) {
-    await rm(recoveryPath, { force: true });
-    throw error;
+    moved = true;
+    return stale;
+  } finally {
+    if (!moved) await rm(recoveryPath, { force: true });
   }
-  await rm(stale, { recursive: true, force: true });
 }
 
 async function ensureManifest(
@@ -1345,7 +1244,6 @@ async function ensureManifest(
 
 async function readReceipts(
   path: string,
-  lock: SupervisorLock,
   campaignIds: ReadonlySet<string>,
   preserveInterrupted = false,
 ): Promise<Map<string, MultiscanHistory>> {
@@ -1391,16 +1289,14 @@ async function readReceipts(
     });
   }
   if (contents.at(-1) !== 10) {
-    await lock.mutate(async () => {
-      const partial = contents.subarray(end);
-      if (preserveInterrupted) {
-        await writeFile(`${path}.interrupted-${randomUUID()}`, partial, {
-          flag: "wx",
-          mode: 0o600,
-        });
-      }
-      await truncate(path, end);
-    });
+    const partial = contents.subarray(end);
+    if (preserveInterrupted) {
+      await writeFile(`${path}.interrupted-${randomUUID()}`, partial, {
+        flag: "wx",
+        mode: 0o600,
+      });
+    }
+    await truncate(path, end);
   }
   return receipts;
 }

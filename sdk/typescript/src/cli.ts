@@ -6828,7 +6828,7 @@ export async function main(
                     const history = await dependencies.runWorkbench(
                       workbenchArgs("list-scans", { scanRoot: scanDir }),
                       undefined,
-                      prompts.signal,
+                      controller.signal,
                     );
                     const scan = (history["scans"] as SavedScan[]).find(
                       (scan) => resolve(scan.scanDir) === scanDir,
@@ -6839,7 +6839,7 @@ export async function main(
                       const contract = await loadContract(scanDir, {
                         pluginRoot: await bundledPluginRoot(),
                         expectedScanId: scan.scanId,
-                        signal: prompts.signal,
+                        signal: controller.signal,
                       });
                       return {
                         alreadyCompleted: true,
@@ -6859,7 +6859,7 @@ export async function main(
                         allowUnavailable: true,
                       }),
                       undefined,
-                      prompts.signal,
+                      controller.signal,
                     );
                     if (typeof saved["unavailable"] === "string") {
                       errorOutput.write(
@@ -6894,7 +6894,6 @@ export async function main(
                       codexOverrides: recipe.codexOverrides,
                     });
                     try {
-                      prompts.requireOwner();
                       return await security.run(recipe.repository!, {
                         ...pickScanSettings(recipe),
                         ...batchScanBudget(
@@ -6910,7 +6909,7 @@ export async function main(
                         safetyIdentifier: recipe.safetyIdentifier,
                         postScanPrompt:
                           recipe.postScanPrompt ?? prompts.postScanPrompt,
-                        signal: prompts.signal,
+                        signal: controller.signal,
                       });
                     } finally {
                       await security.close();

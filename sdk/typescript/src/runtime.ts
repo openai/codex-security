@@ -437,7 +437,7 @@ export function sqliteDatabaseOpener(
   };
 }
 
-export function sqliteBusy(error: unknown): boolean {
+function sqliteBusy(error: unknown): boolean {
   return (
     isRecord(error) &&
     (error["errcode"] === 5 || error["code"] === "SQLITE_BUSY")
@@ -452,19 +452,26 @@ export async function acquireScanExecutionLock(
   await mkdir(directory, { recursive: true, mode: 0o700 });
   requirePrivateOutputDirectory(await stat(directory), directory);
   const identity = createHash("sha256").update(scanDirectory).digest("hex");
-  const path = join(directory, `${identity}.sqlite3`);
+  return acquireSqliteExecutionLock(
+    join(directory, `${identity}.sqlite3`),
+    "This scan is already running in another CLI or SDK call.",
+  );
+}
+
+export async function acquireSqliteExecutionLock(
+  path: string,
+  busyMessage: string,
+): Promise<() => void> {
   const database = sqliteDatabaseOpener()(path);
   try {
     if (process.platform !== "win32") await chmod(path, 0o600);
     database.exec("PRAGMA busy_timeout = 0");
+    // The lock stores no data. Avoid leaving a journal after a crash.
+    database.exec("PRAGMA journal_mode = MEMORY");
     database.exec("BEGIN EXCLUSIVE");
   } catch (error) {
     database.close();
-    if (sqliteBusy(error)) {
-      throw new CodexSecurityError(
-        "This scan is already running in another CLI or SDK call.",
-      );
-    }
+    if (sqliteBusy(error)) throw new CodexSecurityError(busyMessage);
     throw error;
   }
   return () => database.close();

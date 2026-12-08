@@ -1717,12 +1717,6 @@ existing checkout before an ordinary retry.
 If checkout cleanup previously failed, the next invocation removes it only when
 its marker still identifies the same directory and scan attempt. Older or
 replacement checkouts without a matching marker are preserved.
-Bulk scans keep `.supervisor/lock.sqlite3` in the output directory. On Unix,
-the `.supervisor` directory must be private to its owner (mode 0700). The
-filesystem must support SQLite locks. A supervisor can take over an expired lease between
-writes. Once the old supervisor detects the change, it signals its active scans
-to stop and preserves the replacement owner’s files. If cancellation interrupts a wait for another writer, retry after the
-remaining lease expires. Leave this file in place while any supervisor is running.
 Completed results are skipped only when their saved contract and seal are valid
 and the manifest records a completed scan. Damaged or unsuccessful results get a
 new attempt, including with `--recover`, while the old artifacts remain available.
@@ -1740,6 +1734,13 @@ previously selected source; it can differ from the physical target selected by
 the original traversal. Use a new output directory to scan the corrected target.
 
 ### Recovering failed or interrupted bulk scans
+
+One supervisor at a time can run a campaign. If it stalls, stop that process
+before retrying. A crashed supervisor’s directory lease can take up to 30
+seconds to expire. Keep `.supervisor/lock.sqlite3` in the output directory
+on a filesystem that supports SQLite locking. On Unix, `.supervisor` must
+be private to the owner (mode 0700). Upgrade all supervisors sharing an
+output directory so they respect the SQLite lock.
 
 Use the original CSV, output directory, and options:
 
