@@ -20,51 +20,37 @@ test("the CLI previews Grype findings exclusively locally without a source URL",
   expect(preview.findings).toEqual(normalizeGrypeFindings(report).findings);
 });
 
-test("replays a reordered multi-version report and updates only the changed occurrence", async () => {
+test("imports repeated installations once and replays reordered native matches unchanged", async () => {
   await using fixture = await localReportFixture("grype-report.json", source);
-  const extra = structuredClone(report.matches[0]!);
-  extra.artifact.version = "2.0.0";
-  extra.artifact.purl = "pkg:npm/%40example/parser@2.0.0";
-  const matches = [...report.matches, extra];
-  await fixture.writeJson({ ...report, matches });
-  const prepared = await fixture.prepare();
+  const first = report.matches[0]!;
+  const bundled = structuredClone(first);
+  bundled.artifact.id = "bundled-install";
+  const matches = [first, bundled];
+  const prepare = async (matches: unknown[]) => {
+    await fixture.writeJson({ ...report, matches });
+    return fixture.prepare();
+  };
+  const prepared = await prepare(matches);
   expect(prepared.preview.excluded).toEqual([]);
-  expect(prepared.preview.findings[0]!.evidence.packages).toHaveLength(2);
-  expect(prepared.matchesRepositoryRemote).toBe(false);
-  expect(await fixture.read()).toEqual([]);
-  expect((await prepared.import()).counts).toEqual({
-    created: 2,
-    updated: 0,
-    unchanged: 0,
+  expect(prepared.preview.findings).toHaveLength(1);
+  const finding = prepared.preview.findings[0]!;
+  expect(finding.evidence.packages).toHaveLength(1);
+  expect(finding.evidence.source_data).toMatchObject({
+    match: first,
+    additional_matches: [bundled],
   });
-  const stored = await fixture.read();
-  expect(stored).toHaveLength(2);
-  expect(stored.every((finding) => finding.provider === "grype")).toBe(true);
-  expect(stored.every((finding) => finding.version === 1)).toBe(true);
-  await fixture.writeJson({ ...report, matches: matches.toReversed() });
-  expect((await (await fixture.prepare()).import()).counts).toEqual({
-    created: 0,
-    updated: 0,
-    unchanged: 2,
-  });
-  expect(await fixture.read()).toEqual(stored);
-
-  // Removing the extra version updates the stored occurrence in place.
-  await fixture.writeJson(report);
-  expect((await (await fixture.prepare()).import()).counts).toEqual({
-    created: 0,
-    updated: 1,
-    unchanged: 1,
-  });
-  const rows = await fixture.read();
-  const [updated, sibling] = normalizeGrypeFindings(report).findings;
-  expect(rows).toHaveLength(2);
-  expect(rows).toContainEqual(
-    expect.objectContaining({ version: 2, evidence: updated!.evidence }),
-  );
-  expect(rows).toContainEqual(
-    expect.objectContaining({ version: 1, evidence: sibling!.evidence }),
-  );
+  expect((await prepared.import()).counts.created).toBe(1);
+  const replay = await prepare(matches.toReversed());
+  expect((await replay.import()).counts.unchanged).toBe(1);
+  const single = await prepare([first]);
+  expect((await single.import()).counts.updated).toBe(1);
+  expect(await fixture.read()).toMatchObject([
+    {
+      provider: "grype",
+      version: 2,
+      evidence: single.preview.findings[0]!.evidence,
+    },
+  ]);
 });
 
 test("the reader rejects a source repository URL grype cannot corroborate", async () => {

@@ -1,13 +1,13 @@
 import { posix } from "node:path";
-import { CodexSecurityError } from "./errors.js";
+import { CodexSecurityError, errorMessage } from "./errors.js";
 import type { ExternalFindings } from "./external-findings.js";
 import { validateExternalEvidence } from "./external-import-contract.js";
-import { asRecord } from "./record.js";
+import type { ExternalFindingEvidence } from "./external-import-models.js";
+import { asRecord, canonicalJson } from "./record.js";
 import { SCAN_SEVERITIES } from "./scan-settings.js";
 import {
   array,
   manifestPath,
-  normalizeRecords,
   parsePackageUrl,
   record,
   repositoryFilePath,
@@ -23,7 +23,11 @@ export const grypeReportFormat = "grype-scan/v1";
 
 type NativeRecord = Record<string, unknown>;
 
-function parseMatch(value: unknown, directory: boolean, index: number) {
+function parseMatch(
+  value: unknown,
+  directory: boolean,
+  sourceData: NativeRecord,
+) {
   const match = record(value, "Grype match");
   const vulnerability = record(match["vulnerability"], "Grype vulnerability");
   const artifact = record(match["artifact"], "Grype artifact");
@@ -65,11 +69,8 @@ function parseMatch(value: unknown, directory: boolean, index: number) {
   ).map((value) => record(value, "Grype related vulnerability")["id"]);
   const severity = text(vulnerability["severity"])?.toLowerCase();
   return {
-    index,
     id,
-    match,
-    advisoryIds: [advisory, ...strings(related)],
-    summary: {
+    evidence: {
       title: `${advisory} in ${name}`,
       severity: scannerSeverity(
         severity === "negligible" ? "informational" : severity,
@@ -77,14 +78,18 @@ function parseMatch(value: unknown, directory: boolean, index: number) {
       description: text(vulnerability["description"]),
       url: advisoryUrl(vulnerability),
       locations: paths.map((path) => ({ path, line: null })),
-    },
-    package: {
-      name,
-      ecosystem,
-      installed_version: text(artifact["version"]),
-      fixed_versions: strings(asRecord(vulnerability["fix"])?.["versions"]),
-      manifest_path: manifests.length === 1 ? manifests[0] : null,
-    },
+      advisory_ids: [...new Set([advisory, ...strings(related)])],
+      packages: [
+        {
+          name,
+          ecosystem,
+          installed_version: text(artifact["version"]),
+          fixed_versions: strings(asRecord(vulnerability["fix"])?.["versions"]),
+          manifest_path: manifests.length === 1 ? manifests[0]! : null,
+        },
+      ],
+      source_data: structuredClone({ ...sourceData, match }),
+    } satisfies ExternalFindingEvidence,
   };
 }
 
@@ -164,44 +169,42 @@ function advisoryUrl(vulnerability: NativeRecord): string | null {
   );
 }
 
-type Match = ReturnType<typeof parseMatch>;
+type Evidence = ReturnType<typeof parseMatch>["evidence"];
 const severityOrder = [...SCAN_SEVERITIES, "unknown"];
 
-function compareMatches(a: Match, b: Match) {
-  const rank =
-    severityOrder.indexOf(a.summary.severity) -
-    severityOrder.indexOf(b.summary.severity);
-  // Grouped matches have distinct, known versions. Break ties in code-unit order.
-  return (
-    rank ||
-    (a.package.installed_version! < b.package.installed_version! ? -1 : 1)
+function combine(matches: Evidence[]) {
+  if (matches.length === 1) return matches[0]!;
+  // Grype can emit several installations in one lockfile. Keep the highest
+  // severity in the summary and preserve native evidence in a stable order.
+  const rows = matches
+    .map((row) => ({
+      row,
+      severity: severityOrder.indexOf(row.severity),
+      key: canonicalJson([
+        row.packages[0]!.installed_version,
+        row.source_data.match,
+      ]),
+    }))
+    .sort(
+      (a, b) =>
+        a.severity - b.severity || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
+    )
+    .map(({ row }) => row);
+  const packages = new Map(
+    rows
+      .flatMap((row) => row.packages)
+      .map((pkg) => [JSON.stringify(pkg), pkg]),
   );
-}
-
-// A lockfile can contain multiple installations of one dependency. Keep their
-// versions on the same occurrence so partial upgrades update its evidence.
-function groupMatches(values: unknown[], directory: boolean) {
-  const records: (Match[] | { index: number; error: unknown })[] = [];
-  const matches: Match[] = [];
-  for (const [index, value] of values.entries()) {
-    try {
-      matches.push(parseMatch(value, directory, index));
-    } catch (error) {
-      records[index] = { index, error };
-    }
-  }
-  for (const group of Map.groupBy(matches, (match) => match.id).values()) {
-    // Keep the group's first position even when a later match ranks higher.
-    records[group[0]!.index] = group;
-    if (group.length === 1) continue;
-    const versions = new Set(
-      group.map((match) => match.package.installed_version),
-    );
-    if (versions.has(null) || versions.size < group.length) {
-      for (const match of group) records[match.index] = [match];
-    } else group.sort(compareMatches);
-  }
-  return records.filter(Boolean);
+  const first = rows[0]!;
+  return {
+    ...first,
+    advisory_ids: [...new Set(rows.flatMap((row) => row.advisory_ids))],
+    packages: [...packages.values()],
+    source_data: {
+      ...first.source_data,
+      additional_matches: rows.slice(1).map((row) => row.source_data.match),
+    },
+  };
 }
 
 /** Import native `grype -o json` SCA matches as dependency findings. Grype
@@ -224,48 +227,43 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
   const target = asRecord(source?.["target"]);
   const { config, manifest, layers, ...identifiers } = target ?? {};
   const findingSource = target ? { ...source, target: identifiers } : source;
-  const groups = groupMatches(document["matches"], directory);
-  const result = normalizeRecords(
-    groups,
-    (rows) => {
-      if ("error" in rows) throw rows.error;
-      const first = rows[0]!;
-      return validateExternalEvidence(
-        {
-          ...first.summary,
-          advisory_ids: [...new Set(rows.flatMap((row) => row.advisoryIds))],
-          packages: rows.map((row) => row.package),
-          source_data: structuredClone({
-            ...report,
-            ...(findingSource && { source: findingSource }),
-            match: first.match,
-            ...(rows.length > 1
-              ? { additional_matches: rows.slice(1).map((row) => row.match) }
-              : {}),
-          }),
-        },
-        "local",
-      );
+  const sourceData = {
+    ...report,
+    ...(findingSource && { source: findingSource }),
+  };
+  const result: ExternalFindings = {
+    read: 0,
+    findings: [],
+    excluded: [],
+    report: {
+      ...report,
+      native_match_count: document["matches"].length,
+      ...(source && { source: structuredClone(source) }),
     },
-    (rows) => {
-      if ("error" in rows) throw rows.error;
-      return rows[0]!.id;
-    },
-    "local",
-    {
-      report: {
-        ...report,
-        native_match_count: document["matches"].length,
-        ...(source && { source: structuredClone(source) }),
-      },
-    },
-  );
-  for (const excluded of result.excluded) {
-    const group = groups[excluded.position - 1]!;
-    const rows = Array.isArray(group) ? group : [group];
-    const paths = rows.map(({ index }) => `matches[${index}]`);
-    excluded.reason = `${paths.join(", ")}: ${excluded.reason}`;
+  };
+  const groups = new Map<string, Evidence[]>();
+  for (const [index, match] of document["matches"].entries()) {
+    let id: string | null = null;
+    try {
+      const row = parseMatch(match, directory, sourceData);
+      id = row.id;
+      validateExternalEvidence(row.evidence, "local");
+      const group = groups.get(id);
+      if (group) group.push(row.evidence);
+      else {
+        groups.set(id, [row.evidence]);
+        result.read++;
+      }
+    } catch (error) {
+      result.excluded.push({
+        position: ++result.read,
+        source_finding_id: id,
+        reason: `matches[${index}]: ${errorMessage(error)}`,
+      });
+    }
   }
+  for (const [id, matches] of groups)
+    result.findings.push({ source_finding_id: id, evidence: combine(matches) });
   return result;
 }
 

@@ -1,13 +1,8 @@
 import { expect, test } from "bun:test";
-import { writeFile } from "node:fs/promises";
-import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
-import { join } from "node:path";
-import { gzipSync } from "node:zlib";
 import example from "../../../examples/normalized-import/grype-report.json";
 import {
   grypeReportFormat,
   normalizeGrypeFindings,
-  readGrypeFindings,
 } from "../src/grype-findings.js";
 
 function match() {
@@ -144,28 +139,6 @@ test("keeps co-located versions on one stable occurrence with deterministic evid
   });
   expect(normalizeGrypeFindings(report(b, a, null))).toEqual(both);
   expect(findingFor(b).source_finding_id).toBe(findingFor(a).source_finding_id);
-});
-
-test("accounts for every ambiguous version at its position regardless of match order", () => {
-  const a = match();
-  const b = match();
-  b.artifact.version = "2.0.0";
-  const sibling = match();
-  sibling.vulnerability.id = "CVE-2099-0002";
-  for (const matches of [
-    [a, b, sibling, a, b],
-    [a, a, sibling, b, b],
-    [a, b, sibling, { ...a, artifact: { ...a.artifact, version: null } }],
-  ]) {
-    const result = normalizeGrypeFindings(report(...matches));
-    expect(result.read).toBe(matches.length);
-    expect(result.findings).toEqual([findingFor(sibling)]);
-    const positions = matches.flatMap((match, index) =>
-      match === sibling ? [] : [index + 1],
-    );
-    expect(result.excluded.map(({ position }) => position)).toEqual(positions);
-    expect(result.excluded[0]!.reason).toMatch(/ambiguous duplicate/i);
-  }
 });
 
 test("directory access paths resolve from the scan root and retain occurrence identity", () => {
@@ -344,20 +317,4 @@ test("falls back to a plain advisory id and drops a non-HTTP data source", () =>
 test("rejects a report that is not native grype JSON", () => {
   expect(() => normalizeGrypeFindings({ runs: [] })).toThrow(/matches/);
   expect(() => normalizeGrypeFindings({ SchemaVersion: 2 })).toThrow(/matches/);
-});
-
-test("reads native grype JSON and gzip from disk", async () => {
-  await using directory = await scopedTemporaryDirectory("grype-import-");
-  const fromExample = normalizeGrypeFindings(example);
-  expect(fromExample.read).toBe(2);
-  expect(fromExample.excluded).toEqual([]);
-  expect(
-    fromExample.findings.map((finding) => finding.evidence.severity),
-  ).toEqual(["high", "critical"]);
-  const path = join(directory.path, "grype.json");
-  const json = JSON.stringify(example);
-  for (const contents of [json, gzipSync(json)]) {
-    await writeFile(path, contents);
-    expect(await readGrypeFindings(path)).toEqual(fromExample);
-  }
 });

@@ -43,13 +43,15 @@ with npm and Python matches.
 
 ## Repeat an import
 
-The reader identifies a match by ecosystem, advisory, package name, architecture when available (`artifact.architecture` or the PURL’s `arch`), and the sorted set of artifact coordinates, including nested archive members. Directory paths use the normalized checkout location when available. A new severity, installed version or fix updates the same occurrence. A
-different advisory, package, architecture or set of paths is a separate finding. When several matches have the same
-identity and distinct known versions, one finding lists all affected versions
-and their fixes. The most severe match supplies the summary and
-`source_data.match`. Other native matches appear in `source_data.additional_matches`.
-The preview counts these groups as records. `report.native_match_count` counts
-the input matches. Each exclusion gives the one-based record position and names
-the original JSON entries in its reason, such as `matches[2]` for the third
-match. When matches share an identity and any version is repeated or
-missing, each match is counted separately and excluded as ambiguous. Keep the same source key for one project and branch.
+The reader groups installations by ecosystem, advisory, package name,
+architecture and artifact paths (including archive members). Changing a fix,
+installed version or severity updates the existing finding. For example, a
+lockfile can list the same vulnerable package twice, once bundled and once
+installed separately. Its finding lists each distinct package and fix
+combination once. The most severe match supplies the summary and
+`source_data.match`. The other matches are in `source_data.additional_matches`.
+Reordering the matches in the report leaves the stored finding unchanged.
+
+The preview counts each group and each exclusion as one record.
+`report.native_match_count` counts all input matches. An exclusion identifies
+the original entry in its reason, such as `matches[2]` for the third match.
