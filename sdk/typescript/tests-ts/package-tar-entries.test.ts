@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
-import { gzipSync } from "node:zlib";
 import { assertPublicPackageContents } from "../scripts/package-public-content.mjs";
-import { readPackageArchive } from "../scripts/package-tar-entries.mjs";
+import { readTarArchive } from "../scripts/package-tar-entries.mjs";
 import {
   blockSize,
   gnuLongName,
@@ -12,7 +11,7 @@ import {
 } from "./package-tar-fixtures.js";
 
 function read(...members: Buffer[]) {
-  return readPackageArchive(gzipSync(Buffer.concat(members)));
+  return readTarArchive(Buffer.concat(members));
 }
 
 const readmePath = "package/README.md";
@@ -117,8 +116,9 @@ test("detects a duplicate npm member even when the final path and bytes agree", 
   expect(result.matchesNpm).toBe(false);
 });
 
-test("two consecutive zero blocks end the npm inventory", () => {
+test("npm skips a leading zero block and stops at two consecutive zero blocks", () => {
   const { files, npmFiles } = read(
+    Buffer.alloc(blockSize),
     file("first"),
     Buffer.alloc(2 * blockSize),
     file("tail", { name: "last" }),

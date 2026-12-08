@@ -1,9 +1,5 @@
-import { gunzipSync } from "node:zlib";
 import { resolveNpmTar } from "./package-smoke-npm.mjs";
-import {
-  assertPublicText,
-  MAX_EXPANDED_ASSET_BYTES,
-} from "./package-public-content.mjs";
+import { assertPublicText } from "./package-public-content.mjs";
 
 const blockSize = 512;
 function invalidTarEntry() {
@@ -60,7 +56,7 @@ function paxAttributes(contents) {
 
 const tar = await resolveNpmTar();
 
-function readNpmInventory(compressedArchive, entries, files) {
+function readNpmInventory(bytes, entries, files) {
   const pending = new Set(entries.map(({ path }) => path));
   const npmFiles = new Map();
   let valid = true;
@@ -68,7 +64,8 @@ function readNpmInventory(compressedArchive, entries, files) {
   const reject = () => {
     valid = false;
   };
-  // Require a complete, warning-free list with the same unique members and file bytes.
+  // npm's reader consumes this uncompressed buffer synchronously. Require a
+  // complete, warning-free list with the same unique members and file bytes.
   const parser = tar.t({
     sync: true,
     onwarn: reject,
@@ -91,16 +88,15 @@ function readNpmInventory(compressedArchive, entries, files) {
   parser.on("end", () => {
     finished = true;
   });
-  // npm detects compression from the first bytes. Give it the original gzip
-  // stream whose expanded size we've already checked.
-  parser.end(compressedArchive);
+  // npm skips a single zero block before a nonzero header. Feed it that block
+  // so it treats the first header as tar even if its name starts with gzip or
+  // zstd magic. One write of the expanded tar avoids buffering chunks past EOF.
+  if (bytes[0]) parser.write(Buffer.alloc(blockSize));
+  parser.end(bytes);
   return { npmFiles, matchesNpm: finished && valid && pending.size === 0 };
 }
 
-export function readPackageArchive(compressedArchive) {
-  const archiveBytes = gunzipSync(compressedArchive, {
-    maxOutputLength: MAX_EXPANDED_ASSET_BYTES,
-  });
+export function readTarArchive(archiveBytes) {
   const entries = [];
   const archiveFiles = new Map();
   const archiveMetadata = [];
@@ -196,10 +192,9 @@ export function readPackageArchive(compressedArchive) {
   if (archiveBytes.subarray(offset).some((byte) => byte !== 0))
     invalidTarEntry();
   return {
-    expandedSize: archiveBytes.byteLength,
     entries,
     files: archiveFiles,
     metadata: archiveMetadata,
-    ...readNpmInventory(compressedArchive, entries, archiveFiles),
+    ...readNpmInventory(archiveBytes, entries, archiveFiles),
   };
 }
