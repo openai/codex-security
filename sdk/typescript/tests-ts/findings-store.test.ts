@@ -57,17 +57,17 @@ async function fixture() {
   return { environment, store: new SqliteFindingsStore(environment) };
 }
 
-const findingFixture = `import json, sqlite3, sys
+const openFixture = `import json, sqlite3, sys
 sys.path.insert(0, sys.argv[2])
 db = sqlite3.connect(sys.argv[1])
 db.row_factory = sqlite3.Row
-action, finding = json.load(sys.stdin)
-if action == "index":
-    from workbench_finding_index import index_findings
-    with db:
-        index_findings(db, "scan", {"findings": [finding]}, "2026-01-02T00:00:00Z")
-    sys.exit()
-from workbench_schema import MIGRATIONS, apply_migrations
+finding = json.load(sys.stdin)
+`;
+const indexFinding = `from workbench_finding_index import index_findings
+with db:
+    index_findings(db, "scan", {"findings": [finding]}, "2026-01-02T00:00:00Z")
+`;
+const seedLegacyFinding = `from workbench_schema import MIGRATIONS, apply_migrations
 timestamp = "2026-01-01T00:00:00Z"
 apply_migrations(db, tuple(m for m in MIGRATIONS if m[0] <= 32), lambda: timestamp, lambda _: None)
 with db:
@@ -78,24 +78,18 @@ with db:
     db.execute("INSERT INTO finding_occurrences (id, finding_id, scan_id, title, summary, severity, confidence, remediation, details_json, created_at) VALUES (?, ?, 'scan', ?, ?, ?, ?, ?, ?, ?)", (finding["occurrenceId"], finding["findingId"], finding["title"], finding["summary"], finding["severity"]["level"], finding["confidence"]["level"], finding["remediation"], json.dumps(finding), timestamp))
 `;
 
-async function seedLegacyFinding(
-  environment: NodeJS.ProcessEnv,
-  original: Finding,
-) {
+async function pythonFixture(environment: NodeJS.ProcessEnv) {
   const python = await resolvePluginPython({ environment });
   const databasePath = databaseFile(environment);
   const scripts = join(PLUGIN_ROOT, "scripts");
   await mkdir(dirname(databasePath));
-  function apply(action: "seed" | "index", finding: Finding) {
+  return (script: string, finding: Finding) =>
     execNodePython(
       python,
-      ["-X", "utf8", "-c", findingFixture, databasePath, scripts],
+      ["-X", "utf8", "-c", openFixture + script, databasePath, scripts],
       environment,
-      JSON.stringify([action, finding]),
+      JSON.stringify(finding),
     );
-  }
-  apply("seed", original);
-  return (finding: Finding) => apply("index", finding);
 }
 
 test("concurrent initialization failures are retryable, and a command failure keeps the resolved database", async () => {
@@ -224,7 +218,8 @@ test("top 50 ties are stable across shared repository memberships", async () => 
 test("migrates existing complete scan findings and invalidates stale embeddings on CLI updates", async () => {
   const { store, environment } = await fixture();
   const original = finding();
-  const indexFinding = await seedLegacyFinding(environment, original);
+  const run = await pythonFixture(environment);
+  run(seedLegacyFinding, original);
   await store.initialize();
   expect((await store.list({ limit: 50, offset: 0 })).findings).toEqual([
     original,
@@ -241,10 +236,10 @@ test("migrates existing complete scan findings and invalidates stale embeddings 
   ]);
 
   const embeddings = db.query("SELECT finding_id FROM finding_embeddings");
-  indexFinding(original);
+  run(indexFinding, original);
   expect(embeddings.values()).toEqual([[original.findingId]]);
   const changed = { ...original, summary: "A newer scan updated this finding" };
-  indexFinding(changed);
+  run(indexFinding, changed);
   expect(embeddings.values()).toEqual([]);
   await expect(
     store.findPotentialDuplicates(original.findingId, {
@@ -254,7 +249,7 @@ test("migrates existing complete scan findings and invalidates stale embeddings 
   expect((await store.list({ limit: 50, offset: 0 })).findings).toEqual([
     changed,
   ]);
-  indexFinding(finding(2));
+  run(indexFinding, finding(2));
   expect(repositories.values()).toEqual([
     ["repository-history", original.findingId],
     ["repository-history", finding(2).findingId],
