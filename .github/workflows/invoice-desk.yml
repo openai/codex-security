@@ -8,6 +8,7 @@ on:
       - "examples/invoice-desk/**"
       - ".github/workflows/invoice-desk*.yml"
       - ".github/scripts/invoice-desk-*.mjs"
+      - ".github/scripts/repository-api.mjs"
       - "sdk/typescript/scripts/is-main.mjs"
 
 permissions:
