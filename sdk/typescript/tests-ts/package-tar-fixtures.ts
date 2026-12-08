@@ -20,7 +20,7 @@ function tarHeader({
   deviceNumbers = Buffer.alloc(16),
   reserved = Buffer.alloc(12),
 }: {
-  name: string;
+  name: string | Buffer;
   prefix?: string;
   size?: number;
   mtime?: number;
@@ -34,7 +34,8 @@ function tarHeader({
   reserved?: Buffer;
 }): Buffer {
   const header = Buffer.alloc(blockSize);
-  header.write(name, 0, 100, "utf8");
+  if (typeof name === "string") header.write(name, 0, 100, "utf8");
+  else name.copy(header, 0, 0, 100);
   octal(mode, 8).copy(header, 100);
   octal(0, 8).copy(header, 108);
   octal(0, 8).copy(header, 116);

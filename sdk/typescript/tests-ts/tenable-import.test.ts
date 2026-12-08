@@ -189,6 +189,20 @@ async function destination() {
   return cloud;
 }
 
+test("only Cloud folds repository path case on custom GitHub Enterprise hosts", async () => {
+  await using fixture = await checkout();
+  const original = "https://git.example.com/Org/Repo";
+  const declared = original.toLowerCase();
+  await fixture.writeJson({ ...report, repository_url: original });
+  await expect(readTenableFindings(fixture.file, declared)).rejects.toThrow(
+    /does not match/,
+  );
+  const result = await readTenableFindings(fixture.file, declared, "cloud");
+  expect(result.findings[0]!.evidence.source_data).toMatchObject({
+    repository_url: original,
+  });
+});
+
 test("Cloud excludes oversized Tenable fields and IDs while retaining eligible findings", async () => {
   await using fixture = await checkout();
   await fixture.writeJson({
@@ -246,11 +260,13 @@ test("the CLI publishes a Tenable finding with its literal ID, source and eviden
 test("stored Tenable selections require the matching Cloud repository even after the report is removed", async () => {
   const cloud = await destination();
   await using local = await checkout();
-  await local.writeJson(report);
-  await (await local.prepare()).import();
+  const url = "https://git.example.com/Org/Repo";
+  local.git("remote", "set-url", "origin", url);
+  await local.writeJson({ ...report, repository_url: url });
+  await (await local.prepare({ sourceRepositoryUrl: url })).import();
   const [stored] = await local.read();
   await rm(local.file);
-  const prepare = () =>
+  const prepare = (platform?: "gitlab") =>
     prepareStoredFindingsPublication(
       {
         repository: local.repository,
@@ -259,16 +275,18 @@ test("stored Tenable selections require the matching Cloud repository even after
       options,
       {
         fetch: cloud.deps.fetch,
+        sourceRepositories: platform ? [{ url, platform }] : [],
         environment: {
           ...local.environment,
           CODEX_HOME: cloud.environment.CODEX_HOME,
         },
       },
     );
-  cloud.state.repositoryUrl = "https://github.com/example/another";
+  cloud.state.repositoryUrl = "https://git.example.com/Org/Another";
   await expect(prepare()).rejects.toThrow(/repository/i);
+  cloud.state.repositoryUrl = url.toLowerCase();
+  await expect(prepare("gitlab")).rejects.toThrow(/repository/i);
   expect(cloud.posts).toHaveLength(0);
-  cloud.state.repositoryUrl = repositoryUrl;
   const {
     groups: [group],
   } = await prepare();
