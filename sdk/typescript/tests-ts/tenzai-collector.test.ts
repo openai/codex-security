@@ -37,32 +37,19 @@ function service(...pages: { items: readonly unknown[]; total: number }[]) {
   };
 }
 
-test.each([
-  ["the full test", [], [finding, second]],
-  ["one display ID", ["--finding-id", second.displayId], [second]],
-])(
-  "import tenzai collects native JSON for %s across pages",
-  async (_label, flags, expected) => {
-    const remote = service(
-      { total: 2, items: [finding] },
-      { total: 2, items: [second] },
-    );
-    const cli = createCliTest(main);
-    const status = await cli.runCli(
-      [
-        "import",
-        "tenzai",
-        "0WCfTonfsFCDyJRADVk41d",
-        ...flags,
-        "--format",
-        "json",
-      ],
-      { ...dependencies({ environment }), hostedScannerFetch: remote.fetch },
-    );
-    expect(status, cli.stderr.text()).toBe(0);
-    expect(JSON.parse(cli.stdout.text())).toEqual(expected);
-  },
-);
+test("import tenzai collects native JSON for all pages", async () => {
+  const remote = service(
+    { total: 2, items: [finding] },
+    { total: 2, items: [second] },
+  );
+  const cli = createCliTest(main);
+  const status = await cli.runCli(
+    ["import", "tenzai", "0WCfTonfsFCDyJRADVk41d", "--format", "json"],
+    { ...dependencies({ environment }), hostedScannerFetch: remote.fetch },
+  );
+  expect(status, cli.stderr.text()).toBe(0);
+  expect(JSON.parse(cli.stdout.text())).toEqual([finding, second]);
+});
 
 test("collectTenzaiFindings keeps the requested selection while collecting", async () => {
   const findingIds = [

@@ -5120,15 +5120,8 @@ export async function main(
       },
     })
     .command("tenzai", {
-      usage: [{ args: { testId: true }, suffix: "[options]" }],
-      description: "Collect findings from an existing Tenzai Test.",
-      examples: [
-        {
-          args: { testId: "TEST_ID" },
-          options: { findingId: ["FIND-123"] },
-        },
-      ],
-      hint: "Set TENZAI_SERVICE_ACCOUNT_TOKEN with read access to the application and TENZAI_ORG_ID for a multi-organization tenant. Save the --format json output for publish findings --provider tenzai --to local.",
+      description: "Collect all findings from an existing Tenzai Test.",
+      hint: "Set TENZAI_SERVICE_ACCOUNT_TOKEN with read access to the application and TENZAI_ORG_ID for a multi-organization tenant. Save the --format json output for local import. For a Test covering multiple repositories, use the SDK's collectTenzaiFindings to select findings verified for the checkout.",
       destructive: false,
       args: z.object({
         testId: z
@@ -5136,21 +5129,12 @@ export async function main(
           .min(1)
           .describe("Tenzai Test UUID or console link ID."),
       }),
-      options: z.object({
-        findingId: optionalRepeatedValue("--finding-id").describe(
-          "Finding UUID or display ID such as FIND-123. Repeat to select a subset.",
-        ),
-      }),
       output: z.array(z.record(z.string(), z.unknown())).optional(),
-      run: ({ args, options, error, format }) => {
+      run: ({ args, error, format }) => {
         setTerminalOutputFormat(format);
         return collectHostedFindings("Tenzai", error, (signal) =>
           collectTenzaiFindings(
-            {
-              testId: args.testId,
-              findingIds: options.findingId,
-              signal,
-            },
+            { testId: args.testId, signal },
             hostedScannerDependencies,
           ),
         );
