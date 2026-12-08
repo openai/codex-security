@@ -17,6 +17,8 @@ test.each([
   [undefined, "openai"],
   ["openai", "openai"],
   ["amazon-bedrock", "amazon-bedrock"],
+  ["amazon-bedrock-runtime", "amazon-bedrock"],
+  ["gcp", "gcp"],
   ["openrouter", "openrouter"],
   ["fireworks", "fireworks"],
   ["ollama", "ollama"],
@@ -42,6 +44,7 @@ test("leaves provider attribution to native configuration when unresolved", () =
     { surface: "cli", command: "patch", providerResolved: false },
   );
   expect(inherited.metadata["codex_security_provider"]).toBe("amazon-bedrock");
+  expect(inherited.runtime.providerFamily).toBeUndefined();
 });
 
 test("passes selected profile attribution to native config while preserving literal keys and opt-outs", async () => {

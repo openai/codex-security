@@ -1094,7 +1094,7 @@ test.each(["completed", "failed"] as const)(
       mode: "deep",
     });
     await original.start();
-    await original.bindScan(f.scanId);
+    await original.bindOperation(f.scanId);
 
     let resumed = 0;
     const { code, error, output } = await f.resume(

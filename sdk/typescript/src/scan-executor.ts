@@ -135,16 +135,23 @@ export function explicitlyCanceled(signal?: AbortSignal): boolean {
   );
 }
 
+export type ScanFailureStatus = Exclude<
+  ScanExecutionResult["status"],
+  "completed"
+>;
+
 /** Classify the scan separately from the executor's retained outcome. */
 export function hostedScanFailureStatus(
   error: unknown,
   signal?: AbortSignal,
   execution?: ScanExecutionResult,
-): "failed" | "canceled" | "acceptance_unknown" {
+): ScanFailureStatus {
   const status = (
     error instanceof ScanExecutionError ? error.result : execution
   )?.status;
   if (status === "acceptance_unknown") return status;
+  // The cost tracker interrupts execution independently of the caller.
+  if (error instanceof ScanCostLimitExceededError) return "failed";
   if (signal?.aborted)
     return explicitlyCanceled(signal) ? "canceled" : "failed";
   return status === "canceled" ||

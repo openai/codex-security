@@ -1,19 +1,34 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   appendFile,
+  link,
   mkdir,
   readFile,
   readdir,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
+import { z } from "zod";
 import type { ScanUsageMeasurement } from "./cost.js";
 import {
+  AuthenticationRequiredError,
+  ConfigurationError,
+  InvalidTargetError,
+  OutputDirectoryError,
+  PolicyCostLimitExceededError,
+  ScanCostLimitExceededError,
+} from "./errors.js";
+import type { ScanFailureStatus } from "./scan-executor.js";
+import {
   canonicalConfigPath,
+  expandHomeForLookup,
   requireOutputOutsideRepositories,
   requireSecureOutputAncestry,
+  resolveParentTraversal,
 } from "./runtime.js";
-import { gitProtectionRoots } from "./targets.js";
+import { gitProtectionRoots, nullIfMissingFile } from "./targets.js";
+import { isNonEmptyString } from "./value.js";
 import { VERSION } from "./version.js";
 
 export type OperationOutcome =
@@ -25,6 +40,22 @@ export type OperationFailureCategory =
   | "budget"
   | "execution"
   | "canceled";
+
+function failureCategory(error: unknown): OperationFailureCategory {
+  if (
+    error instanceof ScanCostLimitExceededError ||
+    error instanceof PolicyCostLimitExceededError
+  )
+    return "budget";
+  if (error instanceof AuthenticationRequiredError) return "authentication";
+  if (error instanceof ConfigurationError) return "configuration";
+  if (
+    error instanceof InvalidTargetError ||
+    error instanceof OutputDirectoryError
+  )
+    return "input";
+  return "execution";
+}
 
 /** Content-free operational receipts. IDs are for joins, never metric labels. */
 export interface OperationTelemetryEvent {
@@ -68,7 +99,7 @@ export interface OperationTelemetryEvent {
   collection: { persisted: number; writeFailures: number };
 }
 
-interface OperationTelemetryOptions {
+export interface OperationTelemetryOptions {
   directory: string;
   protectedRepository?: string;
   protectedOutput?: string;
@@ -76,10 +107,19 @@ interface OperationTelemetryOptions {
   surface: OperationTelemetryEvent["surface"];
   mode?: OperationTelemetryEvent["mode"];
   resumeScanId?: string;
-  deferPersistence?: boolean;
+  deferPersistence?: "paths" | "workflow";
   context?: { operationId: string; parentAttemptId?: string };
   onEvent?: (event: Readonly<OperationTelemetryEvent>) => void;
   onError?: (error: unknown) => void;
+}
+
+const reviewBinding = z.object({ operationId: z.uuidv4() });
+const scanBinding = reviewBinding.extend({ usageScopeId: z.uuidv4() });
+
+interface PersistenceInputs {
+  output?: string;
+  bindingId?: string;
+  sources?: readonly string[];
 }
 
 /** Local journal only. Export, acknowledgement and retention belong to the host. */
@@ -88,7 +128,7 @@ export class OperationTelemetry {
   operationId: string;
   measurement: Readonly<ScanUsageMeasurement> | undefined;
   reusedResult = false;
-  nativeTurnFailed = false;
+  scanFailureStatus?: ScanFailureStatus;
   readonly #started = performance.now();
   readonly #startedAt = new Date().toISOString();
   readonly #options: OperationTelemetryOptions;
@@ -99,7 +139,7 @@ export class OperationTelemetry {
     {};
   #finished = false;
   #usageScopeId: string = this.attemptId;
-  #pendingStart: OperationTelemetryEvent | undefined;
+  #pendingStart?: string;
 
   constructor(options: OperationTelemetryOptions) {
     this.#options = options;
@@ -118,47 +158,59 @@ export class OperationTelemetry {
   }
 
   async start(): Promise<void> {
-    if (!this.#options.deferPersistence) await this.#preparePersistence();
+    if (this.#options.deferPersistence) {
+      // Keep only the observation time. Host annotations must stay off disk.
+      this.#pendingStart = new Date().toISOString();
+      if (this.#options.deferPersistence === "paths")
+        this.#notify(
+          this.#event("attempt_started", { observedAt: this.#pendingStart }),
+        );
+      return;
+    }
+    await this.#preparePersistence();
     await this.#emit("attempt_started");
   }
 
   /** Callers establish repository and artifact protection before any writes. */
   async activatePersistence(
     protectedRoots: readonly string[],
-    savedOutput?: string,
+    inputs?: PersistenceInputs,
   ): Promise<void> {
-    const pending = this.#pendingStart;
-    if (pending === undefined || this.#finished) return;
+    const observedAt = this.#pendingStart;
+    if (observedAt === undefined) return;
     this.#pendingStart = undefined;
-    await this.#preparePersistence(protectedRoots, savedOutput);
-    const event = {
-      ...pending,
-      ...this.context,
-      usageScopeId: this.#usageScopeId,
-      collection: { ...this.#collection },
-    };
-    if (this.#ready) await this.#persist(event);
-    if (this.#options.resumeScanId !== undefined) this.#notify(event);
+    await this.#preparePersistence(protectedRoots, inputs);
+    const start = this.#event("attempt_started", { observedAt });
+    if (this.#ready) await this.#persist(start);
+    if (this.#options.deferPersistence === "workflow") this.#notify(start);
   }
 
   async #preparePersistence(
     additionalRoots: readonly string[] = [],
-    savedOutput?: string,
+    inputs?: PersistenceInputs,
   ): Promise<void> {
     try {
       const protectedRoots = [...additionalRoots];
-      for (const output of [this.#options.protectedOutput, savedOutput]) {
-        if (output !== undefined)
-          protectedRoots.push(await canonicalConfigPath(output));
+      const protect = async (
+        path: string,
+        options?: { allowMissing: boolean },
+      ) => {
+        protectedRoots.push(await canonicalConfigPath(path));
+        // A symlink followed by ".." may select a different physical directory.
+        const physical = await resolveParentTraversal(path, options);
+        if (physical !== path)
+          protectedRoots.push(await canonicalConfigPath(physical));
+      };
+      for (const output of [this.#options.protectedOutput, inputs?.output]) {
+        if (output !== undefined) await protect(output, { allowMissing: true });
       }
-      if (this.#options.protectedRepository !== undefined) {
-        const repository = await canonicalConfigPath(
-          this.#options.protectedRepository,
-        );
-        protectedRoots.push(
-          repository,
-          ...(await gitProtectionRoots(this.#options.protectedRepository)),
-        );
+      for (const source of [
+        this.#options.protectedRepository,
+        ...(inputs?.sources?.map((path) => expandHomeForLookup(path)) ?? []),
+      ]) {
+        if (source === undefined) continue;
+        await protect(source);
+        protectedRoots.push(...(await gitProtectionRoots(source)));
       }
       if (protectedRoots.length > 0) {
         requireOutputOutsideRepositories(
@@ -170,39 +222,61 @@ export class OperationTelemetry {
       await requireSecureOutputAncestry(this.#directory);
       await mkdir(this.#directory, { recursive: true, mode: 0o700 });
       this.#ready = true;
-      if (this.#options.resumeScanId !== undefined) {
-        try {
-          const saved = JSON.parse(
-            await readFile(
-              this.#bindingPath(this.#options.resumeScanId),
-              "utf8",
-            ),
-          ) as { operationId: string; usageScopeId: string };
-          this.operationId = saved.operationId;
-          this.#usageScopeId = saved.usageScopeId;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT")
-            this.#error(error);
-        }
-      }
+      const bindingId = this.#options.resumeScanId ?? inputs?.bindingId;
+      if (bindingId !== undefined) await this.#restoreBinding(bindingId);
     } catch (error) {
       this.#error(error);
     }
   }
 
-  async bindScan(scanId: string): Promise<void> {
+  async #restoreBinding(bindingId: string): Promise<void> {
+    const path = this.#bindingPath(bindingId);
+    const review = this.#options.command === "validate";
+    let data = await readFile(path, "utf8").catch(nullIfMissingFile);
+    if (data === null && review) data = await this.#claimReview(path);
+    if (data === null) return;
+    const schema = review ? reviewBinding : scanBinding;
+    const saved: { operationId: string; usageScopeId?: string } | undefined =
+      schema.safeParse(JSON.parse(data)).data;
+    if (!saved) throw new Error("Invalid operation telemetry binding.");
+    this.operationId = saved.operationId;
+    // Only native resume continues prior usage.
+    if (this.#options.resumeScanId !== undefined && saved.usageScopeId)
+      this.#usageScopeId = saved.usageScopeId;
+  }
+
+  // Publish the complete review ID once, even when two clients arrive together.
+  async #claimReview(path: string): Promise<string | null> {
+    const temporary = join(this.#directory, `${this.attemptId}.tmp`);
+    await writeFile(temporary, this.#bindingContents(), {
+      mode: 0o600,
+      flag: "wx",
+    });
+    try {
+      await link(temporary, path);
+      return null;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      return await readFile(path, "utf8");
+    } finally {
+      await unlink(temporary);
+    }
+  }
+
+  #bindingContents(): string {
+    return JSON.stringify({
+      operationId: this.operationId,
+      usageScopeId:
+        this.#options.command === "scan" ? this.#usageScopeId : undefined,
+    });
+  }
+
+  async bindOperation(bindingId: string): Promise<void> {
     if (!this.#ready) return;
     try {
-      await writeFile(
-        this.#bindingPath(scanId),
-        JSON.stringify({
-          ...this.context,
-          usageScopeId: this.#usageScopeId,
-        }),
-        {
-          mode: 0o600,
-        },
-      );
+      await writeFile(this.#bindingPath(bindingId), this.#bindingContents(), {
+        mode: 0o600,
+      });
     } catch (error) {
       this.#error(error);
     }
@@ -212,6 +286,16 @@ export class OperationTelemetry {
     runtime: Pick<OperationTelemetryEvent, "pluginVersion" | "providerFamily">,
   ): void {
     this.#runtime = runtime;
+  }
+
+  fail(status: ScanFailureStatus, error?: unknown): Promise<void> {
+    return this.finish(
+      status === "acceptance_unknown" ? "unresolved" : status,
+      {
+        failureCategory:
+          status === "canceled" ? "canceled" : failureCategory(error),
+      },
+    );
   }
 
   async finish(
@@ -228,9 +312,10 @@ export class OperationTelemetry {
   ): Promise<void> {
     if (this.#finished) return;
     this.#finished = true;
-    if (this.#pendingStart && this.#options.resumeScanId !== undefined) {
-      this.#notify(this.#pendingStart);
-    }
+    if (this.#pendingStart && this.#options.deferPersistence === "workflow")
+      this.#notify(
+        this.#event("attempt_started", { observedAt: this.#pendingStart }),
+      );
     this.#pendingStart = undefined;
     await this.#emit("attempt_finished", {
       outcome,
@@ -244,10 +329,10 @@ export class OperationTelemetry {
     });
   }
 
-  #bindingPath(scanId: string): string {
+  #bindingPath(bindingId: string): string {
     return join(
       this.#directory,
-      `${createHash("sha256").update(scanId).digest("hex")}.binding.json`,
+      `${createHash("sha256").update(bindingId).digest("hex")}.binding.json`,
     );
   }
 
@@ -274,12 +359,12 @@ export class OperationTelemetry {
     }
   }
 
-  async #emit(
+  #event(
     type: OperationTelemetryEvent["type"],
     details: Partial<OperationTelemetryEvent> = {},
-  ): Promise<void> {
+  ): OperationTelemetryEvent {
     const time = new Date().toISOString();
-    const event: OperationTelemetryEvent = {
+    return {
       schemaVersion: 1,
       eventId: `${this.attemptId}:${type}`,
       ...this.context,
@@ -295,12 +380,14 @@ export class OperationTelemetry {
       ...details,
       collection: { ...this.#collection },
     };
+  }
+
+  async #emit(
+    type: OperationTelemetryEvent["type"],
+    details?: Partial<OperationTelemetryEvent>,
+  ): Promise<void> {
+    const event = this.#event(type, details);
     if (this.#ready) await this.#persist(event);
-    else if (this.#options.deferPersistence && type === "attempt_started") {
-      this.#pendingStart = event;
-      // Resume identity is restored only after the caller protects output paths.
-      if (this.#options.resumeScanId !== undefined) return;
-    }
     this.#notify(event);
   }
 
@@ -310,6 +397,47 @@ export class OperationTelemetry {
       .then(() => this.#options.onEvent?.(event))
       .catch(() => {});
   }
+}
+
+function validReceipt(event: OperationTelemetryEvent): boolean {
+  if (
+    event?.schemaVersion !== 1 ||
+    !isNonEmptyString(event.eventId) ||
+    !isNonEmptyString(event.attemptId) ||
+    !isNonEmptyString(event.operationId) ||
+    !isNonEmptyString(event.usageScopeId)
+  )
+    return false;
+  if (event.type === "attempt_started")
+    return (
+      event.outcome === undefined &&
+      event.failureCategory === undefined &&
+      event.findingCount === undefined &&
+      event.reviewedSurfaceCount === undefined &&
+      event.deferredCount === undefined &&
+      event.validationDisposition === undefined &&
+      event.artifactComplete === undefined &&
+      event.durationMs === undefined &&
+      event.reusedResult === undefined &&
+      event.measurement === undefined
+    );
+  const cost = event.measurement?.cost;
+  return (
+    event.type === "attempt_finished" &&
+    ["completed", "failed", "canceled", "unresolved"].includes(
+      event.outcome ?? "",
+    ) &&
+    (event.reusedResult === undefined ||
+      typeof event.reusedResult === "boolean") &&
+    (event.durationMs === undefined ||
+      (Number.isFinite(event.durationMs) && event.durationMs >= 0)) &&
+    (event.measurement === undefined ||
+      ["complete", "partial", "unavailable"].includes(
+        event.measurement?.coverage,
+      )) &&
+    (cost == null ||
+      (Number.isFinite(cost.estimatedUsd) && cost.estimatedUsd >= 0))
+  );
 }
 
 /** Read durable receipts, retaining explicit evidence of truncated/corrupt records. */
@@ -333,24 +461,8 @@ export async function readOperationTelemetry(stateDirectory: string): Promise<{
       if (!line) continue;
       try {
         const event = JSON.parse(line) as OperationTelemetryEvent;
-        if (
-          event.schemaVersion !== 1 ||
-          typeof event.eventId !== "string" ||
-          typeof event.attemptId !== "string" ||
-          typeof event.operationId !== "string" ||
-          typeof event.usageScopeId !== "string" ||
-          !["attempt_started", "attempt_finished"].includes(event.type) ||
-          ((event.type === "attempt_finished" || event.outcome !== undefined) &&
-            !["completed", "failed", "canceled", "unresolved"].includes(
-              event.outcome ?? "",
-            )) ||
-          (event.measurement !== undefined &&
-            !["complete", "partial", "unavailable"].includes(
-              event.measurement?.coverage,
-            ))
-        ) {
-          parseFailures++;
-        } else events.push(event);
+        if (validReceipt(event)) events.push(event);
+        else parseFailures++;
       } catch {
         parseFailures++;
       }
@@ -367,6 +479,8 @@ export function summarizeOperationTelemetry(
   const attempts = new Map<string, OperationTelemetryEvent>();
   let duplicates = 0;
   for (const event of events) {
+    // Hosts may combine observer deliveries and journal replay in either order.
+    if (!validReceipt(event)) continue;
     if (seen.has(event.eventId)) {
       duplicates++;
       continue;
@@ -379,7 +493,8 @@ export function summarizeOperationTelemetry(
     )
       attempts.set(event.attemptId, event);
   }
-  const operations = new Map<string, boolean>();
+  const operations = new Set<string>();
+  const successfulOperations = new Set<string>();
   const outcomes = { completed: 0, failed: 0, canceled: 0, unresolved: 0 };
   const usageCoverage = { complete: 0, partial: 0, unavailable: 0 };
   const durationMs: number[] = [];
@@ -388,11 +503,9 @@ export function summarizeOperationTelemetry(
   let reusedAttempts = 0;
   const costsByScope = new Map<string, number>();
   for (const event of attempts.values()) {
-    operations.set(
-      event.operationId,
-      operations.get(event.operationId) === true ||
-        event.outcome === "completed",
-    );
+    operations.add(event.operationId);
+    if (event.outcome === "completed")
+      successfulOperations.add(event.operationId);
     outcomes[event.outcome ?? "unresolved"]++;
     if (event.reusedResult === true) reusedAttempts++;
     else usageCoverage[event.measurement?.coverage ?? "unavailable"]++;
@@ -411,7 +524,7 @@ export function summarizeOperationTelemetry(
   for (const cost of costsByScope.values()) observedCostUsd += cost;
   return {
     operations: operations.size,
-    successfulOperations: [...operations.values()].filter(Boolean).length,
+    successfulOperations: successfulOperations.size,
     attempts: attempts.size,
     outcomes,
     usageCoverage,

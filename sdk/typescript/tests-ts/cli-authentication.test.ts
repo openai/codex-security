@@ -1,5 +1,8 @@
 import { readJsonLines } from "./support/json.js";
 import { runProviderSkill } from "./support/cli-provider-authentication.js";
+import { requestMetadata } from "./support/request-metadata.js";
+import type { JsonObject } from "../src/config.js";
+import { readOperationTelemetry } from "../src/operation-telemetry.js";
 import { TestClient } from "./support/api-client.js";
 import { resolving } from "./support/promises.js";
 import { spawn, spawnSync } from "node:child_process";
@@ -1128,6 +1131,40 @@ describe("CLI authentication", () => {
 });
 
 describe("skill authentication", () => {
+  test.each([
+    ["validate", undefined, "openai"],
+    ["validate", "gcp", "gcp"],
+    ["patch", "amazon-bedrock-runtime", "amazon-bedrock"],
+    ["verify-fix", "synthetic-gateway", "custom"],
+    ["patch", undefined, undefined],
+  ] as const)(
+    "%s receipt matches native request attribution for provider %p",
+    async (command, provider, family) => {
+      const result = await runProviderSkill(stateDirectory, {
+        command,
+        overrides: provider
+          ? [
+              `model_provider=${JSON.stringify(provider)}`,
+              'model="synthetic-model"',
+            ]
+          : [],
+        environment: { OPENAI_API_KEY: "SYNTHETIC_OPENAI_KEY" },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      const request = requestMetadata(result.launch.args) as JsonObject;
+      expect(request["codex_security_provider"]).toBe(family);
+      expect(request["codex_security_plugin_version"]).toBeString();
+      const { events } = await readOperationTelemetry(stateDirectory);
+      expect(events).toHaveLength(2);
+      expect(events[1]).toMatchObject({
+        command,
+        outcome: "completed",
+        pluginVersion: request["codex_security_plugin_version"],
+      });
+      expect(events[1]!.providerFamily).toBe(family);
+    },
+  );
+
   test("verify-fix inherits ambient command authentication through a null override", async () => {
     const result = await runProviderSkill(stateDirectory, {
       command: "verify-fix",
@@ -1488,29 +1525,41 @@ describe("skill authentication", () => {
     },
   );
 
-  test("rejects explicit validation API-key authentication before launch", async () => {
-    const command = "validate";
-    const stderr = captureCli(main, "stderr");
-    expect(
-      await stderr.run(
-        [command, "Synthetic issue", "--auth", "api-key"],
-        dependencies({
-          onCodex: (_args, output, environment, input) =>
-            runCodexSkillCommand(
-              ["-e", 'throw new Error("must not launch")'],
-              output,
-              { command: process.execPath },
-              environment,
-              input,
-            ),
-        }),
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain(
-      "API-key authentication requires OPENAI_API_KEY or CODEX_API_KEY",
-    );
-  });
-
+  test.each(["validate", "patch", "verify-fix"])(
+    "%s rejects missing explicit API-key authentication before launch",
+    async (command) => {
+      const stderr = captureCli(main, "stderr");
+      expect(
+        await stderr.run(
+          [command, "Synthetic issue", "--auth", "api-key"],
+          dependencies({
+            onCodex: (_args, output, environment, input) =>
+              runCodexSkillCommand(
+                ["-e", 'throw new Error("must not launch")'],
+                output,
+                { command: process.execPath },
+                environment,
+                input,
+              ),
+          }),
+        ),
+      ).toBe(2);
+      expect(stderr.text()).toContain(
+        "API-key authentication requires OPENAI_API_KEY or CODEX_API_KEY",
+      );
+      const { events } = await readOperationTelemetry(stateDirectory);
+      expect(events).toHaveLength(2);
+      expect(events[1]).toMatchObject({
+        command,
+        outcome: "failed",
+        failureCategory: "authentication",
+        pluginVersion: expect.any(String),
+      });
+      expect(events[1]!.providerFamily).toBe(
+        command === "validate" ? "openai" : undefined,
+      );
+    },
+  );
   test.each([
     ["auto", undefined],
     ["api-key", "account/login/start"],

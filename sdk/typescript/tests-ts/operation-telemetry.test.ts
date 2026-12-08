@@ -236,13 +236,23 @@ test("reports corrupt records, including an interrupted final write, while retai
     { schemaVersion: 2 },
     { operationId: undefined },
     { usageScopeId: undefined },
+    { attemptId: "" },
+    { type: "attempt_started" },
+    { ...events[0], eventId: terminal.eventId, failureCategory: "input" },
+    { durationMs: -1 },
+    { measurement: { coverage: "complete", cost: {} } },
+    { reusedResult: "false" },
     { outcome: "unknown" },
     { outcome: undefined },
     { measurement: { coverage: "unknown" } },
   ];
-  const lines = invalid.map((patch) =>
-    JSON.stringify({ ...terminal, ...patch }),
-  );
+  const corrupt = invalid.map((patch, index) => ({
+    ...terminal,
+    eventId: `invalid-event-${index}`,
+    attemptId: `invalid-attempt-${index}`,
+    ...patch,
+  }));
+  const lines = corrupt.map((event) => JSON.stringify(event));
   await appendFile(
     join(directory, "telemetry", `${journal.attemptId}.jsonl`),
     [...lines, '{"partial":'].join("\n"),
@@ -251,7 +261,106 @@ test("reports corrupt records, including an interrupted final write, while retai
     events,
     parseFailures: invalid.length + 1,
   });
+  expect(
+    summarizeOperationTelemetry([
+      ...(corrupt as OperationTelemetryEvent[]),
+      ...events,
+    ]),
+  ).toEqual(summarizeOperationTelemetry(events));
 });
+
+test("a corrupt resume binding cannot discard the next attempt", async () => {
+  const directory = await temporaryDirectory();
+  const options = { directory, ...journalOptions };
+  const first = new OperationTelemetry(options);
+  await first.start();
+  await first.bindOperation("saved-scan");
+  await first.finish("failed");
+  const root = join(directory, "telemetry");
+  const binding = (await readdir(root)).find((name) =>
+    name.endsWith(".binding.json"),
+  )!;
+  await writeFile(
+    join(root, binding),
+    JSON.stringify({ operationId: first.operationId }),
+  );
+  const errors: unknown[] = [];
+  const resumed = new OperationTelemetry({
+    ...options,
+    resumeScanId: "saved-scan",
+    onError: (error) => errors.push(error),
+  });
+  await resumed.start();
+  await resumed.finish("completed");
+  const { events, parseFailures } = await readOperationTelemetry(directory);
+  expect(errors).toHaveLength(1);
+  expect(parseFailures).toBe(0);
+  expect(events).toHaveLength(4);
+  expect(summarizeOperationTelemetry(events)).toMatchObject({
+    operations: 2,
+    attempts: 2,
+    successfulOperations: 1,
+  });
+});
+
+test("concurrent workflow validations share a review but keep separate attempts", async () => {
+  const directory = await temporaryDirectory();
+  const start = async (bindingId: string) => {
+    const journal = new OperationTelemetry({
+      directory,
+      command: "validate",
+      surface: "sdk",
+      deferPersistence: "workflow",
+    });
+    await journal.start();
+    await journal.activatePersistence([], { bindingId });
+    await journal.finish("completed");
+    return journal.operationId;
+  };
+  const [first, second] = await Promise.all([start("review"), start("review")]);
+  expect(second).toBe(first);
+  expect(await start("other-review")).not.toBe(first);
+  const { events } = await readOperationTelemetry(directory);
+  expect(summarizeOperationTelemetry(events)).toMatchObject({
+    operations: 2,
+    attempts: 3,
+  });
+});
+
+test.each(["scan", "validate"] as const)(
+  "corrupt %s metadata cannot become request attribution",
+  async (command) => {
+    const directory = await temporaryDirectory();
+    const options = {
+      directory,
+      command,
+      surface: "sdk",
+      deferPersistence: "workflow",
+    } as const;
+    const journal = new OperationTelemetry(options);
+    await journal.start();
+    await journal.activatePersistence([], { bindingId: "saved" });
+    if (command === "scan") await journal.bindOperation("saved");
+    await journal.finish("completed");
+    const root = join(directory, "telemetry");
+    const name = (await readdir(root)).find((name) =>
+      name.endsWith(".binding.json"),
+    )!;
+    await writeFile(
+      join(root, name),
+      JSON.stringify({
+        operationId: "synthetic local text",
+        usageScopeId: journal.attemptId,
+      }),
+    );
+    const retry = new OperationTelemetry(options);
+    const initialId = retry.operationId;
+    await retry.start();
+    await retry.activatePersistence([], { bindingId: "saved" });
+    expect(retry.context.operationId).toBe(initialId);
+    await retry.finish("completed");
+  },
+);
 
 test("deferred resume failures emit matching in-memory start and terminal events", async () => {
   const directory = join(await temporaryDirectory(), "not-created");
@@ -260,7 +369,7 @@ test("deferred resume failures emit matching in-memory start and terminal events
     directory,
     command: "scan",
     surface: "sdk",
-    deferPersistence: true,
+    deferPersistence: "workflow",
     resumeScanId: "synthetic-scan",
     onEvent: (event) => observed.push(structuredClone(event)),
   });
@@ -289,7 +398,7 @@ test.each([false, true])(
     const journal = new OperationTelemetry({
       directory,
       ...journalOptions,
-      deferPersistence,
+      deferPersistence: deferPersistence ? "paths" : undefined,
       onEvent(event) {
         observed.push(event);
         throw new Error("observer failed");
@@ -410,13 +519,16 @@ test("deferred journals persist the original start once after path validation", 
   const journal = new OperationTelemetry({
     directory: state,
     protectedRepository: repository,
+    protectedOutput: `${join(root, "missing")}/../new-output`,
     command: "policy",
     surface: "sdk",
-    deferPersistence: true,
+    deferPersistence: "paths",
     onEvent: (event) => observed.push(event),
   });
   await journal.start();
   expect(observed).toHaveLength(1);
+  // A host may enrich its own copy before local persistence is activated.
+  Object.assign(observed[0]!, { localContext: repository });
   expect(existsSync(state)).toBe(false);
   await journal.activatePersistence([repository]);
   await journal.activatePersistence([repository]);
@@ -424,6 +536,7 @@ test("deferred journals persist the original start once after path validation", 
   const saved = await readOperationTelemetry(state);
   expect(saved.events).toHaveLength(2);
   expect(observed).toHaveLength(2);
+  expect(saved.events[0]).not.toHaveProperty("localContext");
   expect(saved.events[0]).toMatchObject({
     eventId: observed[0]!.eventId,
     occurredAt: observed[0]!.occurredAt,
@@ -433,7 +546,12 @@ test("deferred journals persist the original start once after path validation", 
   expect(saved.events[1]!.collection.persisted).toBe(2);
 });
 
-test("counts cumulative resume costs, retries, cached results and interrupted calls", async () => {
+test.each([false, true])(
+  "counts cumulative resume costs, retries, cached results and interrupted calls, deferred resume %j",
+  checkAttemptSummary,
+);
+
+async function checkAttemptSummary(deferred: boolean) {
   const directory = await temporaryDirectory();
   const options = { directory, ...journalOptions };
   const first = new OperationTelemetry(options);
@@ -460,7 +578,7 @@ test("counts cumulative resume costs, retries, cached results and interrupted ca
     missingThreadCount: 0,
   });
   await first.start();
-  await first.bindScan("synthetic-scan");
+  await first.bindOperation("synthetic-scan");
   first.measurement = { ...measurement(10), coverage: "partial" };
   await first.finish("failed");
   await first.finish("completed");
@@ -468,12 +586,14 @@ test("counts cumulative resume costs, retries, cached results and interrupted ca
   const resume = { ...options, resumeScanId: "synthetic-scan" };
   const resumed = new OperationTelemetry({
     ...resume,
-    deferPersistence: true,
+    deferPersistence: deferred ? "workflow" : undefined,
     onEvent: (event) => observed.push(structuredClone(event)),
   });
   await resumed.start();
-  expect(observed).toEqual([]);
-  await resumed.activatePersistence([]);
+  if (deferred) {
+    expect(observed).toEqual([]);
+    await resumed.activatePersistence([]);
+  }
   resumed.measurement = measurement(15);
   await resumed.finish("completed");
   const retry = new OperationTelemetry({
@@ -483,8 +603,14 @@ test("counts cumulative resume costs, retries, cached results and interrupted ca
   await retry.start();
   retry.measurement = measurement(3);
   await retry.finish("completed");
-  const cached = new OperationTelemetry(resume);
+  const cachedEvents: OperationTelemetryEvent[] = [];
+  const cached = new OperationTelemetry({
+    ...options,
+    deferPersistence: "workflow",
+    onEvent: (event) => cachedEvents.push(structuredClone(event)),
+  });
   await cached.start();
+  await cached.activatePersistence([], { bindingId: "synthetic-scan" });
   cached.reusedResult = true;
   await cached.finish("completed", { findingCount: 2 });
   const interrupted = new OperationTelemetry(options);
@@ -495,12 +621,18 @@ test("counts cumulative resume costs, retries, cached results and interrupted ca
   expect(observed).toEqual(
     events.filter((e) => e.attemptId === resumed.attemptId),
   );
+  expect(cachedEvents).toEqual(
+    events.filter((e) => e.attemptId === cached.attemptId),
+  );
   for (const attempt of [resumed, cached]) {
     const receipts = events.filter((e) => e.attemptId === attempt.attemptId);
     expect(receipts).toHaveLength(2);
     for (const event of receipts) {
       expect(event.operationId).toBe(first.operationId);
-      expect(event.usageScopeId).toBe(first.attemptId);
+      expect(event.resumed).toBe(attempt === resumed);
+      expect(event.usageScopeId).toBe(
+        attempt === resumed ? first.attemptId : cached.attemptId,
+      );
     }
   }
   const reused = events.find((e) => e.reusedResult);
@@ -522,4 +654,4 @@ test("counts cumulative resume costs, retries, cached results and interrupted ca
       observedCostUsd: 18,
     });
   }
-});
+}

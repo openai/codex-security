@@ -534,6 +534,7 @@ async function runCampaign(
         let checkout: string | undefined;
         let protectedRoot = join(output, "checkouts", task.id);
         let attemptedResume = false;
+        let outcome: MultiscanReceipt["outcome"];
         let failure: string | undefined;
         let cleanupFailure: string | undefined;
         const runWarnings: string[] = [];
@@ -550,6 +551,9 @@ async function runCampaign(
           },
           onTelemetry: (event) => {
             operationId = event.operationId;
+            // SDK cleanup can outlast the caller's cancellation signal.
+            if (event.outcome === "failed" || event.outcome === "canceled")
+              outcome = event.outcome;
           },
         };
         let threatModelPath: string | null | undefined;
@@ -732,11 +736,13 @@ async function runCampaign(
           }
           if (result.manifest.scan.status !== "completed")
             throw new Error(`Multiscan scan ${result.manifest.scan.status}.`);
+          outcome = "completed";
         } catch (error) {
           if (error instanceof AttemptNumberExhaustedError) throw error;
           // Recovery retains its resumable attempt and checkout; SDK telemetry records cancellation.
           if (options.signal?.aborted && options.recoverScan !== undefined)
             options.signal.throwIfAborted();
+          outcome ??= options.signal?.aborted ? "canceled" : "failed";
           if (pool && !reservation) exhaustedBudget = true;
           if (error instanceof ScanCostLimitExceededError) {
             cost = error.cost;
@@ -757,15 +763,19 @@ async function runCampaign(
         );
         let reportedError =
           reportedErrors.length === 0 ? undefined : reportedErrors.join("; ");
-        const status = failure !== undefined ? "failed" : "completed";
+        const status = outcome === "canceled" ? "failed" : outcome;
         if (threatModelPath === undefined)
           threatModelPath = await readThreatModelPath(scanDir, {
             pythonPath: options.config.pythonPath,
             protectedRoot,
             signal: options.signal?.aborted ? undefined : options.signal,
+          }).catch((error: unknown) => {
+            // Save the settled attempt before propagating campaign cancellation.
+            if (!options.signal?.aborted) throw error;
+            return null;
           });
         const recoveryCheckout =
-          options.recoverScan !== undefined && failure === undefined
+          options.recoverScan !== undefined && status === "completed"
             ? checkout
             : undefined;
         const receipt: MultiscanReceipt = {
@@ -778,11 +788,11 @@ async function runCampaign(
           ...(cost === null ? {} : { cost }),
           ...(measurement === null ? {} : { measurement }),
           ...(savedUsage === undefined ? {} : { usage: savedUsage }),
-          outcome: options.signal?.aborted ? "canceled" : status,
+          outcome,
           ...(reportedError === undefined ? {} : { error: reportedError }),
           ...(recoveryCheckout !== undefined
             ? { cleanupPending: "recovery-checkout" }
-            : failure === undefined && cleanupFailure !== undefined
+            : status === "completed" && cleanupFailure !== undefined
               ? { cleanupPending: "checkout" }
               : {}),
           ...(knowledgeBaseFailure ? { knowledgeBaseFailure: true } : {}),
@@ -805,7 +815,7 @@ async function runCampaign(
           status,
           ...(reportedError === undefined ? {} : { error: reportedError }),
         });
-        if (failure === undefined) {
+        if (status === "completed") {
           policyFailed ||= attemptPolicyFailed === true;
           if (runWarnings.length > 0) {
             warnings.push({ repository: task.id, warnings: runWarnings });
@@ -817,12 +827,12 @@ async function runCampaign(
           exhaustedBudget ||
           attemptedResume ||
           requiresRecovery ||
-          checkoutOccupied
+          checkoutOccupied ||
+          retry === options.maxAttempts - 1
         ) {
           failed += 1;
           break;
         }
-        if (retry === options.maxAttempts - 1) failed += 1;
       }
     }
   };

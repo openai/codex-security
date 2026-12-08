@@ -24,9 +24,12 @@ The wrapper does not copy inherited exporter headers into arguments or
 temporarily rewrite shared settings.
 
 Request metadata includes command, surface, package/plugin versions, configured
-provider family, and scan mode when available. Wrapper operations and workers add
-opaque operation, attempt, and parent-attempt IDs. IDs are join keys, not metric
-labels. Hosted scan execution receives the same attribution in
+provider family, and scan mode when available. The two native Bedrock selections
+(`amazon-bedrock` and `amazon-bedrock-runtime`) share the `amazon-bedrock` family.
+The built-in `gcp` selection reports `gcp`. Earlier clients grouped GCP under
+`custom`, so compare these families by package version.
+Wrapper operations and workers add opaque operation, attempt, and parent-attempt
+IDs. Use IDs only as join keys. Hosted scan execution receives the same attribution in
 `request.runtime.requestMetadata`; the executor owns forwarding it to its runtime.
 Native analytics opt-out does not remove request attribution or configure an OTel
 exporter. Hosted schema and checkout preparation precede the SDK invocation;
@@ -51,7 +54,9 @@ receipt at invocation and one `attempt_finished` receipt on settlement. Local
 initialization can delay start delivery; its occurrence time remains the original
 invocation time. Inference preparation waits for that initialization.
 CLI scans use the SDK path. Standalone CLI patch, validation, verification, and
-patch-risk assessment also record native invocation starts and outcomes. Mock
+patch-risk assessment also record native invocation starts and outcomes. Their
+terminal receipts use the plugin version and resolved provider family from the
+launch request. A provider left to native configuration stays unspecified. Mock
 scans and preflight-only calls are excluded. Policy generation emits its start to
 observers immediately and buffers disk persistence until policy path validation
 establishes all protected Git stores. Policy attempts rejected before that point
@@ -59,6 +64,10 @@ are observable only through `onTelemetry`; they do not create local state.
 Finding workflows likewise defer persistence until explicit and saved artifact
 paths have been protected. Their journal cannot write into either artifact tree,
 including when the selected artifact directory occupies the journal path.
+Standalone external validation providers skip native preparation. The SDK checks
+knowledge input paths before saving their receipts. External providers with an
+internal workflow ID remain observer-only because this path does not resolve
+prior evidence locations. A deferred finding can belong to a completed attempt.
 Each receipt has a schema version, stable event ID, random operation/attempt IDs,
 occurrence and local observation times, command, surface, package version, and
 resume status. Terminal receipts add duration, outcome, a bounded failure category,
@@ -72,6 +81,10 @@ native evidence; terminal snapshots are not backfilled.
 The outcome is `completed`, `failed`, `canceled`, or `unresolved`. A hosted
 submission with unknown acceptance is unresolved. A start without a terminal
 receipt, including process loss, also remains unresolved when summarized.
+For a registered scan, a later abort during cleanup preserves the stop decision.
+An unrecovered spending-limit stop counts as a failure in the budget category.
+Older builds can count both budget stops and failures followed by a late abort
+as cancellations. Compare these outcomes by build.
 Completion describes operation execution; finding counts do not measure accuracy.
 A terminal `reusedResult: true` identifies a cached workflow return. The summary
 counts these as `reusedAttempts`; exclude them from new-work, finding-yield, and
@@ -80,10 +93,24 @@ reuse status. Completed scans report the finding count and whether the scan
 manifest records completion. Older receipts can also contain model-reported
 reviewed surface and deferred counts.
 
-Resuming a saved scan keeps its operation ID but creates a new attempt ID.
-`usageScopeId` identifies cumulative accounting across those attempts. Do not sum
-resumed cumulative receipts. The supplied summary takes the maximum observed cost
-per usage scope; separate retry scans have separate scopes.
+After a workflow registers a scan, retries and cached returns look up its
+operation ID from the saved scan binding. Each call gets a new attempt ID.
+The start observer waits for this lookup so it sees the same identity as the
+journal. A fresh retry has its own usage scope. Only a native scan resume
+continues the saved usage scope. Missing or corrupt bindings cannot establish
+continuity. Earlier workflow receipts may count multiple operations for one
+scan and cannot be merged from the receipts alone.
+
+Native validation retries within a workflow share an operation ID for the
+same review and evidence destination. A different finding, changed source or
+settings, or a different explicit destination starts a separate operation.
+Each call keeps its own attempt ID and usage scope. The start observer waits
+for review lookup. Calls rejected before lookup have no confirmed review
+identity. Earlier versions could count a cached return as another successful
+operation. Local bindings contain opaque IDs and are removed with the journal.
+
+The summary takes the maximum observed cost per `usageScopeId` to avoid adding
+cumulative receipts from the same resumed scan.
 
 Pass the Codex Security state directory as the first argument to this script.
 Use `CODEX_SECURITY_STATE_DIR` if you set it, or the default
@@ -104,9 +131,12 @@ const summary = summarizeOperationTelemetry(events);
 console.log({ ...summary, parseFailures });
 ```
 
-The reader reports corrupt/truncated records separately from usable receipts. The
-summary deduplicates event IDs, counts attempts and logical operations separately,
-retains unresolved attempts, and reports usage coverage and priced-attempt counts
+The reader reports corrupt or truncated records separately from usable receipts.
+This includes starts with terminal fields and terminal records with invalid
+durations or cost estimates. A valid start without a usable terminal remains
+unresolved. The summary skips the same invalid records before deduplicating
+event IDs, counts attempts and logical operations separately, and reports
+usage coverage and priced-attempt counts
 beside observed cost. Duration samples can be pooled into histograms or
 percentiles; do not average percentiles from separate groups.
 
@@ -173,6 +203,8 @@ are preserved; their additive `outcome` distinguishes cancellation.
 Bulk recovery of an already sealed scan copies the saved `usage` object with its
 original source, observation time, coverage, and scope into the receipt without
 creating a new inference attempt or live measurement.
+When a bulk campaign stops during cleanup or receipt preparation, the receipt
+retains the attempt's settled outcome. The campaign still reports cancellation.
 
 Both live and saved collectors read plain and compressed rollouts. Deep workers
 persist a receipt per attempt before validating their output, including failed

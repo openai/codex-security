@@ -18,6 +18,7 @@ import {
 } from "../src/index.js";
 import {
   readOperationTelemetry,
+  summarizeOperationTelemetry,
   type OperationTelemetryEvent,
 } from "../src/operation-telemetry.js";
 import { runWorkbench } from "../src/runtime.js";
@@ -140,6 +141,7 @@ describe("CodexSecurity finding validation", () => {
     const fixture = await evidenceFixture(
       change === "changed Git metadata" ? ".git/HEAD" : "proof.txt",
     );
+    fixture.enableTelemetry();
     await using client = fixture.client;
     if (change === "legacy unbound assessment") {
       fixture.workbench.mockImplementation(async (options, args, input) => {
@@ -167,7 +169,45 @@ describe("CodexSecurity finding validation", () => {
     expect(await fixture.readProof(second.outputDir)).toBe("Evidence 2");
     expect(await client.validate(request)).toEqual(second);
     expect(fixture.model).toHaveBeenCalledTimes(2);
+    const { events } = await readOperationTelemetry(fixture.stateDirectory);
+    expect(summarizeOperationTelemetry(events)).toMatchObject({
+      operations: 1,
+      attempts: 3,
+      reusedAttempts: 1,
+    });
   });
+
+  test.each(["legacy", "missing digest"])(
+    "protects %s evidence from the journal during regeneration",
+    async (shape) => {
+      const fixture = await persistedValidationClient();
+      fixture.enableTelemetry();
+      await using client = fixture.client;
+      const request = await fixture.workflowRequest();
+      const outputDir = join(fixture.stateDirectory, "telemetry");
+      await mkdir(outputDir, { recursive: true, mode: 0o700 });
+      await writeFile(join(outputDir, "proof.txt"), "Original evidence.");
+      fixture.workbench.mockImplementation(async (options, args, input) => {
+        if (
+          args[0] === "finding-workflow" &&
+          input &&
+          JSON.parse(input).action === "get-review"
+        ) {
+          const assessment = {
+            disposition: "reportable",
+            report: "Earlier assessment",
+            outputDir,
+            threadId: null,
+          };
+          return { review: shape === "legacy" ? assessment : { assessment } };
+        }
+        return await runWorkbench(options, args, input);
+      });
+      const regenerated = await client.validate(request);
+      expect(regenerated.outputDir).not.toBe(outputDir);
+      expect(await readdir(outputDir)).toEqual(["proof.txt"]);
+    },
+  );
 
   test("reuses explicit validation output without overwriting changed evidence", async () => {
     const fixture = await evidenceFixture();
@@ -204,6 +244,7 @@ describe("CodexSecurity finding validation", () => {
 
   test("regenerates validation at a different explicit destination only when it is empty", async () => {
     const fixture = await evidenceFixture();
+    fixture.enableTelemetry();
     await using client = fixture.client;
     const first = await client.validate(fixture.request);
     const outputDir = join(fixture.root, "other-validation");
@@ -221,8 +262,19 @@ describe("CodexSecurity finding validation", () => {
     expect(second.outputDir).toBe(await realpath(outputDir));
     expect(await fixture.readProof(outputDir)).toBe("Evidence 2");
     expect(await client.validate(request)).toEqual(second);
+    expect(await client.validate({ ...request, outputDir: undefined })).toEqual(
+      second,
+    );
     expect(fixture.model).toHaveBeenCalledTimes(2);
     expect(await fixture.readProof(first.outputDir)).toBe("Evidence 1");
+    const { events } = await readOperationTelemetry(fixture.stateDirectory);
+    // The rejected nonempty destination and its retry are the same review.
+    expect(summarizeOperationTelemetry(events)).toMatchObject({
+      attempts: 5,
+      operations: 2,
+      successfulOperations: 2,
+      reusedAttempts: 2,
+    });
   });
 
   test.each(["unavailable", "aborted"] as const)(
@@ -309,7 +361,23 @@ describe("CodexSecurity finding validation", () => {
     const { events: journal } = await readOperationTelemetry(
       original.stateDirectory,
     );
-    expect(journal.filter((event) => event.reusedResult)).toHaveLength(2);
+    expect(summarizeOperationTelemetry(journal)).toMatchObject({
+      attempts: 5,
+      operations: 2,
+      successfulOperations: 2,
+      reusedAttempts: 2,
+    });
+    expect(finished[2]!.operationId).toBe(finished[0]!.operationId);
+    expect(finished[3]!.operationId).toBe(finished[1]!.operationId);
+    expect(finished[4]!.operationId).toBe(finished[1]!.operationId);
+    expect(new Set(finished.map((event) => event.usageScopeId)).size).toBe(5);
+    for (const start of journal.filter(
+      (event) => event.type === "attempt_started",
+    ))
+      expect(
+        finished.find((event) => event.attemptId === start.attemptId)
+          ?.operationId,
+      ).toBe(start.operationId);
   });
 
   type Settings = Pick<

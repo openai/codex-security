@@ -98,6 +98,10 @@ export class ScanInterruptedError extends CodexSecurityError {
   }
 }
 
+export class PolicyCostLimitExceededError extends CodexSecurityError {
+  public override name = CodexSecurityError.name;
+}
+
 export class ScanCostLimitExceededError extends ScanInterruptedError {
   public readonly maxCostUsd: number;
   public readonly cost: Readonly<ScanCost>;

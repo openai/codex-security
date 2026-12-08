@@ -188,7 +188,17 @@ test.each(["model interruption", "lost receipt"] as const)(
     const reused = finished.find((event) => event.reusedResult);
     expect(reused).toMatchObject({ outcome: "completed", findingCount: 1 });
     expect(reused?.measurement).toBeUndefined();
-    expect(summarizeOperationTelemetry(events).reusedAttempts).toBe(1);
+    const attempts = lostReceipt ? 2 : 3;
+    expect(summarizeOperationTelemetry(events)).toMatchObject({
+      operations: 1,
+      successfulOperations: 1,
+      attempts,
+      reusedAttempts: 1,
+    });
+    // A workflow retry starts fresh work. Only native resume is cumulative.
+    expect(new Set(started.map((event) => event.usageScopeId)).size).toBe(
+      attempts,
+    );
 
     if (!lostReceipt) {
       await expect(run("reload", { mode: "deep" })).rejects.toThrow(

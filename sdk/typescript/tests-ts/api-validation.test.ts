@@ -6,6 +6,7 @@ import {
   readFile,
   readdir,
   stat,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -23,6 +24,7 @@ import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
 import { preparedRuntime } from "./support/api-events.js";
 import { readKnowledgeBaseSnapshot } from "../src/knowledge-base.js";
+import { readOperationTelemetry } from "../src/operation-telemetry.js";
 import { VERSION } from "../src/version.js";
 import { nodeCommand } from "./support/shell.js";
 import { fail, throwing } from "./support/errors.js";
@@ -63,23 +65,99 @@ describe("CodexSecurity finding validation", () => {
     },
   );
 
-  test("defers a finding when its validation provider throws synchronously", async () => {
-    await using client = TestClient.withDependencies({});
-    const result = await client.validate({
-      repositoryPath: await temporaryDirectory(),
-      finding: "Synthetic finding",
-      validationProvider: {
-        name: "synthetic",
-        version: "1",
-        validate: throwing("provider unavailable"),
-      },
-    });
-    expect(result).toMatchObject({
-      disposition: "deferred",
-      unavailable: "provider unavailable",
-      provenance: { provider: "synthetic", providerVersion: "1" },
-    });
-  });
+  test.each([
+    "plain",
+    "knowledge",
+    "protected",
+    "snapshot",
+    "workflow",
+  ] as const)(
+    "journals external validation without writing into its inputs (%s)",
+    async (scenario) => {
+      const { root, repository } = await repositoryDirectories();
+      const knowledge = join(root, "knowledge");
+      await mkdir(knowledge);
+      await writeFile(
+        join(knowledge, "policy.md"),
+        "Synthetic project guidance.",
+      );
+      const protectedState =
+        scenario === "protected" || scenario === "snapshot";
+      const state = join(protectedState ? knowledge : root, "state");
+      await using client = TestClient.withDependencies({
+        environment: { CODEX_SECURITY_STATE_DIR: state },
+        createOperationTelemetry: undefined,
+      });
+      const observed: string[] = [];
+      let observedDuringValidation = 0;
+      const result = await client.validate({
+        repositoryPath: repository,
+        finding: "Synthetic finding",
+        knowledgeBasePaths: scenario === "plain" ? undefined : [knowledge],
+        knowledgeBaseSnapshot:
+          scenario === "snapshot"
+            ? await readKnowledgeBaseSnapshot([knowledge])
+            : undefined,
+        workflowId: scenario === "workflow" ? "synthetic-workflow" : undefined,
+        validationProvider: {
+          name: "synthetic",
+          version: "1",
+          async validate() {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            observedDuringValidation = observed.length;
+            throw new Error("provider unavailable");
+          },
+        },
+        onTelemetry: (event) => observed.push(event.eventId),
+      });
+      expect(result).toMatchObject({
+        disposition: "deferred",
+        unavailable: "provider unavailable",
+        provenance: { provider: "synthetic", providerVersion: "1" },
+      });
+      if (scenario === "workflow") expect(observedDuringValidation).toBe(1);
+      expect(observed).toHaveLength(2);
+      const { events } = await readOperationTelemetry(state);
+      if (protectedState || scenario === "workflow") {
+        expect(existsSync(state)).toBe(false);
+        expect(events).toEqual([]);
+      } else {
+        expect(events.map((event) => event.eventId)).toEqual(observed);
+        expect(events[1]).toMatchObject({
+          outcome: "completed",
+          validationDisposition: "deferred",
+        });
+      }
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "external validation protects the physical repository across a parent traversal",
+    async () => {
+      const { root, repository } = await repositoryDirectories();
+      const state = join(repository, "state");
+      const alias = join(root, "other", "link");
+      await mkdir(join(root, "other"));
+      await mkdir(join(repository, "src"));
+      await symlink(join(repository, "src"), alias);
+      await using client = TestClient.withDependencies({
+        environment: { CODEX_SECURITY_STATE_DIR: state },
+        createOperationTelemetry: undefined,
+      });
+      const result = await client.validate({
+        repositoryPath: `${alias}/..`,
+        finding: "Synthetic finding",
+        knowledgeBasePaths: [join(root, "other")],
+        validationProvider: {
+          name: "synthetic",
+          version: "1",
+          validate: throwing("provider unavailable"),
+        },
+      });
+      expect(result.disposition).toBe("deferred");
+      expect(existsSync(state)).toBe(false);
+    },
+  );
 
   test.each([false, true])(
     "validates oversized evidence through a temporary file (failure=%p)",

@@ -12,9 +12,11 @@ import {
 import * as filesystem from "node:fs/promises";
 import { basename, delimiter, dirname, join } from "node:path";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
+import * as artifactExport from "../src/artifact-export.js";
 import { main } from "../src/cli.js";
 import { ScanCostLimitExceededError } from "../src/errors.js";
 import { runMultiscan } from "../src/multiscan.js";
+import { OperationTelemetry } from "../src/operation-telemetry.js";
 import { DiffTarget } from "../src/targets.js";
 import { captureCodexTurn } from "./support/codex.js";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
@@ -495,9 +497,44 @@ second,${source.path},${source.revision}
     });
   });
 
-  test.each([false, true])(
-    "retains usage for failed or canceled bulk attempts: canceled=%p",
-    async (cancel) => {
+  test.each(["completed", "failed"] as const)(
+    "preserves a %s attempt when cancellation arrives during receipt preparation",
+    async (outcome) => {
+      const { paths } = await repositoryFixture("late-cancel");
+      const controller = new AbortController();
+      const stop = () => controller.abort(new Error("Campaign stopped"));
+      const lookup = spyOn(
+        artifactExport,
+        "readThreatModelPath",
+      ).mockImplementation(async (_directory, { signal } = {}) => {
+        stop();
+        signal?.throwIfAborted();
+        return null;
+      });
+      try {
+        const run: SecurityClient["run"] = async (repository, scan) => {
+          if (outcome === "failed") throw new Error("Failure");
+          const result = await completeRun(repository, scan);
+          stop();
+          return result;
+        };
+        await expect(
+          runMultiscan(
+            options(paths, client(run), { signal: controller.signal }),
+          ),
+        ).rejects.toThrow("Campaign stopped");
+        expect(
+          await results(join(paths.output, "results.jsonl")),
+        ).toMatchObject([{ status: outcome, outcome }]);
+      } finally {
+        lookup.mockRestore();
+      }
+    },
+  );
+
+  test.each(["none", "before failure", "during cleanup"] as const)(
+    "retains failed or canceled bulk usage with caller abort %s",
+    async (abort) => {
       const { paths } = await repositoryFixture("synthetic-usage");
       const controller = new AbortController();
       const measurement = {
@@ -520,18 +557,31 @@ second,${source.path},${source.revision}
           paths,
           client(async (_repository, scanOptions = {}) => {
             scanOptions.onMeasurement?.(measurement);
-            if (cancel) controller.abort(new Error("Synthetic cancellation"));
+            if (abort !== "none")
+              controller.abort(new Error("Synthetic cancellation"));
+            if (abort === "during cleanup") {
+              const journal = new OperationTelemetry({
+                directory: join(paths.root, "state"),
+                command: "scan",
+                surface: "sdk",
+                context: scanOptions.telemetryContext,
+                onEvent: scanOptions.onTelemetry,
+              });
+              await journal.start();
+              await journal.fail("failed");
+            }
             throw new Error("Synthetic execution failure");
           }),
           { maxAttempts: 1, signal: controller.signal },
         ),
       );
-      if (cancel) await expect(run).rejects.toThrow("Synthetic cancellation");
+      if (abort !== "none")
+        await expect(run).rejects.toThrow("Synthetic cancellation");
       else expect(await run).toMatchObject({ completed: 0, failed: 1 });
       expect(await results(join(paths.output, "results.jsonl"))).toMatchObject([
         {
           status: "failed",
-          outcome: cancel ? "canceled" : "failed",
+          outcome: abort === "before failure" ? "canceled" : "failed",
           measurement,
         },
       ]);

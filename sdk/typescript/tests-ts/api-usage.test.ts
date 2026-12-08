@@ -8,6 +8,7 @@ import {
   ScanCostLimitExceededError,
   ScanInterruptedError,
 } from "../src/errors.js";
+import { readOperationTelemetry } from "../src/operation-telemetry.js";
 import {
   codexFactory,
   completedCodex,
@@ -59,9 +60,15 @@ test.each([false, true])(
     const costs = mock();
     const usages = mock();
     const approaching = mock(() => 0.01);
+    const state = join(root, "state");
+    const stops: string[] = [];
     const client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
+      environment: { CODEX_SECURITY_STATE_DIR: state },
+      createOperationTelemetry: undefined,
       runWorkbench: async (_options, args, input) => {
+        if (args[0] === "fail-scan" || args[0] === "cancel-scan")
+          stops.push(args[0]);
         if (args[0] === "read-scan-usage") {
           return { ...measuredScanUsage(measured, 0, 0), coverage: "partial" };
         }
@@ -109,16 +116,27 @@ test.each([false, true])(
       expect(costs).not.toHaveBeenCalled();
       expect(usages).not.toHaveBeenCalled();
       expect(approaching).toHaveBeenCalledTimes(raiseLimit ? 1 : 0);
+      expect(stops).toEqual(["fail-scan"]);
+      const { events } = await readOperationTelemetry(state);
+      expect(events).toHaveLength(2);
+      expect(events[1]).toMatchObject({
+        type: "attempt_finished",
+        outcome: "failed",
+        failureCategory: "budget",
+        measurement: { coverage: "partial", cost: { estimatedUsd: 0.015 } },
+      });
     } finally {
       await client.close();
     }
   },
 );
 
-test.each([false, true])(
-  "persists unpriced usage and reports complete-to-partial coverage on terminal cancellation=%p",
-  async (cancel) => {
+test.each(["none", "before failure", "during cleanup"] as const)(
+  "preserves the stop outcome and partial unpriced usage with caller abort %s",
+  async (abort) => {
+    const cancel = abort === "before failure";
     const root = await temporaryDirectory();
+    const state = join(root, "state");
     const repository = join(root, "repository");
     const codexHome = join(root, "home");
     const scanDir = join(root, "scan");
@@ -135,9 +153,12 @@ test.each([false, true])(
       { codexOverrides: { model: "synthetic-unpriced-model" } },
       {
         ...scanRuntimeDependencies(codexHome, scanDir),
+        environment: { CODEX_SECURITY_STATE_DIR: state },
+        createOperationTelemetry: undefined,
         runWorkbench: async (_options, args, input) => {
           if (args[0] === "fail-scan" || args[0] === "cancel-scan") {
             saved.push([...args]);
+            if (abort === "during cleanup") controller.abort();
           }
           return mockWorkbench(args, input);
         },
@@ -169,7 +190,7 @@ test.each([false, true])(
           onObserverError: observerErrors,
         }),
       ).rejects.toThrow(
-        cancel ? ScanInterruptedError : "Synthetic execution failure",
+        abort === "none" ? "Synthetic execution failure" : ScanInterruptedError,
       );
       expect(observed.map((value) => value.coverage)).toEqual([
         "complete",
@@ -186,6 +207,12 @@ test.each([false, true])(
       });
       expect(saved).toHaveLength(1);
       expect(saved[0]![0]).toBe(cancel ? "cancel-scan" : "fail-scan");
+      const { events } = await readOperationTelemetry(state);
+      expect(events).toHaveLength(2);
+      expect(events[1]).toMatchObject({
+        outcome: cancel ? "canceled" : "failed",
+        failureCategory: cancel ? "canceled" : "execution",
+      });
       const args = saved[0]!;
       const receipt = JSON.parse(args[args.indexOf("--cost-json") + 1]!);
       expect(receipt).toMatchObject({

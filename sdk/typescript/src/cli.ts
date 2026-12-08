@@ -1475,6 +1475,7 @@ interface SkillCommandOutput {
   readonly onExecEvent?: (event: Readonly<Record<string, unknown>>) => void;
   readonly command: "validate" | "patch" | "verify-fix" | "exploitability";
   readonly telemetryCommand?: OperationTelemetryEvent["command"];
+  readonly runtime?: ReturnType<typeof codexSecurityRequestContext>["runtime"];
   readonly stdout: Writable;
   readonly stderr: Writable;
   readonly appServer?: {
@@ -1870,6 +1871,7 @@ export async function runCodexSkillCommand(
           ).catch(() => {});
         },
       });
+      if (output.runtime) journal.describe(output.runtime);
       await journal.start();
       args = [
         ...args,
@@ -1899,12 +1901,8 @@ export async function runCodexSkillCommand(
     const canceled =
       (status === 130 || status === 143) &&
       (!output?.signal?.aborted || explicitlyCanceled(output.signal));
-    await journal?.finish(
-      status === 0 ? "completed" : canceled ? "canceled" : "failed",
-      status === 0
-        ? {}
-        : { failureCategory: canceled ? "canceled" : "execution" },
-    );
+    if (status === 0) await journal?.finish("completed");
+    else await journal?.fail(canceled ? "canceled" : "failed");
     return status;
   } catch (error) {
     const signal = output?.signal;
@@ -1912,17 +1910,7 @@ export async function runCodexSkillCommand(
       explicitlyCanceled(signal) &&
       (Object.is(error, signal?.reason) ||
         (error instanceof Error && error.name === "AbortError"));
-    await journal?.finish(canceled ? "canceled" : "failed", {
-      failureCategory: canceled
-        ? "canceled"
-        : error instanceof AuthenticationRequiredError
-          ? "authentication"
-          : error instanceof ConfigurationError
-            ? "configuration"
-            : error instanceof InvalidTargetError
-              ? "input"
-              : "execution",
-    });
+    await journal?.fail(canceled ? "canceled" : "failed", error);
     throw error;
   }
 }
@@ -11377,6 +11365,8 @@ async function runSkill(
     const threadSource = patch
       ? CODEX_SECURITY_THREAD_SOURCES.remediation
       : CODEX_SECURITY_THREAD_SOURCES.validation;
+    const command = validate ? "validate" : verify ? "verify-fix" : "patch";
+    const telemetryCommand = assess ? "assess-patch-risk" : command;
     const requestContext = codexSecurityRequestContext(
       {
         ...effectiveOverrides,
@@ -11384,7 +11374,7 @@ async function runSkill(
       },
       {
         surface: "cli",
-        command: patch ? "patch" : validate ? "validate" : skill,
+        command: telemetryCommand,
         pluginVersion,
         providerResolved: provider !== undefined || validate,
       },
@@ -11438,8 +11428,9 @@ async function runSkill(
         ...launchFlags(),
       ],
       {
-        command: verify ? "verify-fix" : patch || assess ? "patch" : "validate",
-        ...(assess ? { telemetryCommand: "assess-patch-risk" as const } : {}),
+        command,
+        telemetryCommand,
+        runtime: requestContext.runtime,
         signal: options.signal,
         auth: options.auth ?? "auto",
         directory,
