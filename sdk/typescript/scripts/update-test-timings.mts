@@ -13,7 +13,7 @@ export function updateTestTimings(
   for (const report of reports) {
     const totals = new Map<string, number>();
     let sawTestcase = false;
-    let current: { file: string; seconds: number | undefined } | undefined;
+    let skipped = false;
     const parser = new SaxesParser({ xmlns: false });
     parser.on("opentag", ({ name, attributes }) => {
       if (
@@ -26,26 +26,21 @@ export function updateTestTimings(
           "Use successful JUnit reports to refresh test timings.",
         );
       }
-      if (name === "skipped") current = undefined;
+      if (name === "testcase") skipped = false;
+      if (name === "skipped") skipped = true;
+    });
+    parser.on("closetag", ({ name, attributes }) => {
       if (name !== "testcase") return;
       sawTestcase = true;
       const file = attributes["file"]?.replaceAll("\\", "/").split("/").at(-1);
       const time = attributes["time"]?.trim();
-      const seconds = Number(time ?? 0);
+      const seconds = Number(time || (skipped ? 0 : NaN));
       if (!file || !Number.isFinite(seconds) || seconds < 0) {
         throw new Error(
           "JUnit testcase needs a file and a nonnegative duration.",
         );
       }
-      current = { file, seconds: time ? seconds : undefined };
-    });
-    parser.on("closetag", ({ name }) => {
-      if (name !== "testcase" || !current) return;
-      const { file, seconds } = current;
-      if (seconds === undefined)
-        throw new Error("Executed JUnit testcase needs a duration.");
-      totals.set(file, (totals.get(file) ?? 0) + seconds);
-      current = undefined;
+      if (!skipped) totals.set(file, (totals.get(file) ?? 0) + seconds);
     });
     parser.write(report).close();
     if (!sawTestcase) throw new Error("JUnit report contains no test cases.");
