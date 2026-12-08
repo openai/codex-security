@@ -1,10 +1,10 @@
 import {
   closeSync,
   constants,
+  createReadStream,
   fstatSync,
   lstatSync,
   openSync,
-  createReadStream,
   readSync,
   realpathSync,
   type BigIntStats,
@@ -52,14 +52,10 @@ function heldFile(descriptor: number) {
   };
 }
 
-export function openScanReadRoot(
-  path: string,
-  binding: "path" | "parent" = "path",
-) {
-  const directoryFlags =
-    binding === "parent"
-      ? fileFlags | constants.O_DIRECTORY
-      : searchDirectoryFlags;
+export function openScanReadRoot(path: string, readable = false) {
+  const directoryFlags = readable
+    ? fileFlags | constants.O_DIRECTORY
+    : searchDirectoryFlags;
   const bytes = fsPath(path);
   const root = metadata(path);
   if (!root.isDirectory()) throw new Error("Expected a scan directory");
@@ -117,8 +113,8 @@ export function openScanReadRoot(
 
   return {
     // The caller validates the portable relative path before opening it.
-    openFile(relativePath: string) {
-      if (binding === "parent" && !linux) return null;
+    openFile(relativePath: string, binding: "path" | "parent" = "path") {
+      if (binding === "parent" && (!linux || !readable)) return null;
       const parents = [verify()];
       const parts = relativePath.split("/");
       let fd: number | undefined;

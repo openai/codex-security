@@ -299,12 +299,12 @@ async function tryReadSupplementalFile(
       relativePath.toWellFormed(),
       "Saved artifact",
     );
-    reader = openScanReadRoot(directory, "parent");
+    reader = openScanReadRoot(directory, true);
   } catch {
     return;
   }
   try {
-    const file = reader.openFile(relativePath);
+    const file = reader.openFile(relativePath, "parent");
     if (file) return await file.readAndClose();
   } finally {
     reader.close();
