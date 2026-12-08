@@ -135,33 +135,28 @@ export function openScanReadRoot(path: string, readable = false) {
     }
   }
 
-  function withLeaf<T>(
-    parts: string[],
-    parents: BigIntStats[],
-    use: (path: string) => T,
-  ): T {
-    const leaf = holdLeaf(parts, parents);
-    try {
-      return use(leaf.path);
-    } finally {
-      leaf.close();
-    }
-  }
-
   return {
     // The caller validates the portable relative path before opening it.
     openFile(relativePath: string) {
       const parents = [verify()];
       const parts = relativePath.split("/");
       let fd: number | undefined;
-      try {
-        const leaf = withLeaf(parts, parents, (current) => {
-          const info = metadata(current);
-          if (!info.isFile())
-            throw new Error("Expected a regular non-symlink scan file");
-          fd = openSync(fsPath(current), fileFlags);
+      function inspectLeaf(open: boolean) {
+        const leaf = holdLeaf(parts, parents);
+        try {
+          const info = metadata(leaf.path);
+          if (open) {
+            if (!info.isFile())
+              throw new Error("Expected a regular non-symlink scan file");
+            fd = openSync(fsPath(leaf.path), fileFlags);
+          }
           return info;
-        });
+        } finally {
+          leaf.close();
+        }
+      }
+      try {
+        const leaf = inspectLeaf(true);
         const opened = identity(fd!);
         if (!opened.isFile())
           throw new Error("Expected a regular non-symlink scan file");
@@ -169,9 +164,7 @@ export function openScanReadRoot(path: string, readable = false) {
         // Compare full path identities again below on every platform.
         if (leaf.ino !== opened.ino || (!windows && leaf.dev !== opened.dev))
           throw new Error("Scan file changed while opening");
-        withLeaf(parts, parents, (current) =>
-          verifyIdentity(leaf, metadata(current)),
-        );
+        verifyIdentity(leaf, inspectLeaf(false));
         verify();
         return heldFile(fd!);
       } catch (error) {
