@@ -133,13 +133,22 @@ test("failed scans and unrelated SARIF producers fail before publishing partial 
   );
 });
 
-test("lazy SDK metadata retains the artifact named by the Semgrep document", () => {
+test("lazy SDK metadata retains Semgrep results and their referenced artifacts", () => {
   const input = semgrepSarif();
   const run = input.runs[0]!;
   const artifacts = [
     { location: { uri: "src/generated.ts", uriBaseId: "%SRCROOT%" } },
   ];
-  Object.assign(run, { artifacts });
+  const { results } = run;
+  run.results = [];
+  const rule = run.tool.driver.rules[0]!;
+  run.tool.driver.rules[0] = {
+    ...rule,
+    get id() {
+      Object.assign(run, { results, artifacts });
+      return rule.id;
+    },
+  };
   let driverReady = false;
   const description = {
     get text() {
@@ -158,6 +167,7 @@ test("lazy SDK metadata retains the artifact named by the Semgrep document", () 
     inlineExternalProperties: [{ invocations: [invocation] }],
   });
   const output = normalizeSemgrepSarif(input);
+  expect(output.read).toBe(1);
   expect(output.excluded).toEqual([]);
   expect(output.findings[0]!.evidence.source_data).toMatchObject({
     documentContext: {
