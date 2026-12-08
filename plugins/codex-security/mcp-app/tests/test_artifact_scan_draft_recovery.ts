@@ -1307,9 +1307,12 @@ for (const layout of ["standard", "worker"] as const) {
   test(`${layout}: reordering coverage metadata reuses generated IDs across upgrades`, async (t) => {
     const f = await fixture(t, layout);
     const extensions = { z: 1, a: 2 };
+    await mkdir(path.join(f.root, "artifacts"), { recursive: true });
+    await writeFile(path.join(f.root, "artifacts/api.md"), "review evidence");
     const surface = {
       label: "API",
       disposition: "needs_follow_up",
+      receiptRefs: ["artifacts/api.md"],
       extensions,
     };
     const task = { ...generic, extensions };

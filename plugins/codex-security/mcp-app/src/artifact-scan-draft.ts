@@ -694,18 +694,22 @@ export function workerCoverageReceiptLocation(
   return { context, components };
 }
 
-function authoredSurface(surface: JsonObject) {
+function authoredSurface(surface: JsonObject, workerOutput?: string) {
   const { provenance, receiptRefs, ...fields } = surface;
-  const { scanReceiptRefs: _hostRefs, ...authoredProvenance } = isObject(
-    provenance,
-  )
+  const { scanReceiptRefs, ...authoredProvenance } = isObject(provenance)
     ? provenance
     : {};
   return {
     ...fields,
-    receiptRefs: ((receiptRefs as string[] | undefined) ?? []).map((ref) =>
-      posix.normalize(ref),
-    ),
+    receiptRefs: ((receiptRefs as string[] | undefined) ?? []).map((ref) => {
+      const path = posix.normalize(ref);
+      // Only this worker's output has a local spelling in its original draft.
+      return workerOutput &&
+        path.startsWith(workerOutput) &&
+        !(Array.isArray(scanReceiptRefs) && scanReceiptRefs.includes(ref))
+        ? path.slice(workerOutput.length)
+        : path;
+    }),
     provenance: authoredProvenance,
   };
 }
@@ -852,8 +856,14 @@ async function preserveScanDraft(
   );
   const savedSources = [...current, ...archived];
   const sources = savedSources.map(({ input }) => input);
+  const workerPrefix = `artifacts/deep_discovery/workers/${basename(dirname(context.root))}/`;
+  const activePrefix = `${workerPrefix}output/`;
   const observation = sources.length
-    ? assignCoverageIds(submitted, sources)
+    ? assignCoverageIds(
+        submitted,
+        sources,
+        context.layout === "worker" ? activePrefix : undefined,
+      )
     : input;
   input = observation;
   let result = structuredClone(input);
@@ -862,9 +872,7 @@ async function preserveScanDraft(
     { context: ArtifactContext; components: string[] }
   >();
   const copiedArchiveRefs = new Map<string, string>();
-  const workerPrefix = `artifacts/deep_discovery/workers/${basename(dirname(context.root))}/`;
   const archivePrefix = `${workerPrefix}attempts/`;
-  const activePrefix = `${workerPrefix}output/`;
   const scanRoot = dirname(dirname(dirname(dirname(dirname(context.root)))));
   for (const source of archived) {
     for (const row of source.input.reviewState.surfaces as JsonObject[]) {
@@ -3255,13 +3263,14 @@ function buildCoverage(
 function assignCoverageIds(
   input: ScanDraftInput,
   saved: ScanDraftInput[] = [],
+  workerOutput?: string,
 ): ScanDraftInput {
   const { surfaces, deferred } = input.reviewState;
   return {
     ...input,
     reviewState: {
       ...input.reviewState,
-      surfaces: normalizeSurfaces(surfaces, saved),
+      surfaces: normalizeSurfaces(surfaces, saved, workerOutput),
       deferred: normalizeDeferred(deferred, saved),
     },
   };
@@ -3271,14 +3280,13 @@ function coverageIdAllocator(
   type: "surface" | "deferred",
   saved: ScanDraftInput[],
   reserved: (id: string, preferred?: string) => boolean,
+  key: (row: JsonObject) => string = canonicalJson,
 ) {
   const issued = new Set<string>();
   const taken = (id: string, preferred?: string) =>
     issued.has(id) || reserved(id, preferred);
   // Older drafts hashed JSON in writer order. Reuse generated identities
   // and their collision suffixes for equivalent authored content.
-  const key = (row: JsonObject) =>
-    canonicalJson(type === "surface" ? authoredSurface(row) : row);
   const indexHistory = () => {
     const index = new Map<string, Set<string>>();
     const pattern = new RegExp(`^${type}-[0-9a-f]{16}(?:-[0-9]+)?$`, "u");
@@ -3324,12 +3332,14 @@ function coverageIdAllocator(
 function normalizeSurfaces(
   surfaces: DraftCoverage["surfaces"],
   saved: ScanDraftInput[] = [],
+  workerOutput?: string,
 ): DraftCoverage["surfaces"] {
   const reserved = new Set(surfaces.flatMap(coverageIds));
   const allocate = coverageIdAllocator(
     "surface",
     saved,
     (id, preferred) => id !== preferred && reserved.has(id),
+    (row) => canonicalJson(authoredSurface(row, workerOutput)),
   );
   return surfaces.map((row) => ({
     ...row,
