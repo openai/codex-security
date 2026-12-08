@@ -83,10 +83,8 @@ def list_global_findings(
     )
     end = args.offset + limit
     page = findings[args.offset : end]
-    latest = _latest_scans(identities, scan_scope) if page else {}
-    selected = max(latest.values(), default=None) if scan_scope is not None else None
     return {
-        "findings": [_finding_preview(group, identities, latest, selected) for group in page],
+        "findings": _finding_previews(identities, scan_scope, page),
         "limit": limit,
         "nextOffset": end if end < len(findings) else None,
         "offset": args.offset,
@@ -223,44 +221,46 @@ def _global_groups(identities, groups):
         yield from partitions.values()
 
 
-def _latest_scans(identities, scan_scope):
-    connection = identities.connection
-    repository_group = identities.repository_group
+def _finding_previews(identities, scan_scope, page):
+    if not page:
+        return []
+
+    # Scoped pages have one latest scan. Global pages track it per repository.
+    def repository_key(row):
+        return identities.repository_group(row) if scan_scope is None else None
+
     target_filter, target_values = identities.scope_sql(scan_scope, "scans")
-    completion_column = (
-        "scans.completion_sequence" if "completion_sequence" in identities.scan_columns else "NULL"
-    )
-    completed_at_column = (
-        "scans.completed_at" if "completed_at" in identities.scan_columns else "NULL"
+    completion_columns = "".join(
+        f", scans.{column}"
+        for column in ("completed_at", "completion_sequence")
+        if column in identities.scan_columns
     )
     latest_by_repository = {}
-    for row in connection.execute(
+    for row in identities.connection.execute(
         f"""
         SELECT scans.target_id, scans.id, scans.started_at,
-            {identities.generation_sql("scans")} AS repository_generation,
-            {completed_at_column} AS completed_at,
-            {completion_column} AS completion_sequence
+            {identities.generation_sql("scans")} AS repository_generation{completion_columns}
         FROM scans
         JOIN security_targets AS targets ON targets.id = scans.target_id
         WHERE scans.status = 'complete' AND {target_filter}
         """,
         target_values,
     ):
-        repository = repository_group(row)
+        repository = repository_key(row)
         order = scan_history._scan_completion_order(row)
         latest_by_repository[repository] = max(order, latest_by_repository.get(repository, order))
-    return latest_by_repository
-
-
-def _finding_preview(group, identities, latest_by_repository, selected):
-    occurrences, latest, decision, status = group
-    if selected is None:
-        repositories = {identities.repository_group(row) for row in occurrences}
-        selected = max(
-            (latest_by_repository[key] for key in repositories if key in latest_by_repository),
-            default=None,
+    previews = []
+    for group in page:
+        keys = {repository_key(row) for row in group.occurrences}
+        latest = max(
+            (latest_by_repository[k] for k in keys if k in latest_by_repository), default=None
         )
-    latest_scan_id = selected[-1] if selected is not None else None
+        previews.append(_finding_preview(group, latest[-1] if latest else None))
+    return previews
+
+
+def _finding_preview(group, latest_scan_id):
+    occurrences, latest, decision, status = group
     starts = sorted(
         {(row["scan_started_at"], row["scan_id"]) for row in occurrences},
         key=lambda scan: (timestamp_key(scan[0]), scan[1]),
