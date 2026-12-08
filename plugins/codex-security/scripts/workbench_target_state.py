@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import functools
 import hashlib
 import os
 import platform
@@ -15,7 +16,6 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from fractions import Fraction
-from functools import cached_property
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -655,7 +655,7 @@ class RepositoryIdentityCache:
             return "1", ()
         return scope.sql(alias, supports_generation=self.supports_generation)
 
-    @cached_property
+    @functools.cached_property
     def legacy_generations(self) -> dict[str, str]:
         """Targets whose legacy scans can inherit a single recorded generation."""
         if not self.supports_generation:
