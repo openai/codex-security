@@ -77,8 +77,7 @@ export class ScanProgressTracker {
     if (this.#abortController.signal.aborted) return;
     if (this.#pending !== null) return await this.#pending;
     const abortController = this.#abortController;
-    let update: Promise<void> | null = null;
-    update = (async () => {
+    const update = (async () => {
       try {
         const result = await this.#options.read(abortController.signal);
         if (abortController.signal.aborted) return;
@@ -109,12 +108,14 @@ export class ScanProgressTracker {
       } catch (error) {
         if (abortController.signal.aborted) return;
         throw error;
-      } finally {
-        if (this.#pending === update) this.#pending = null;
       }
     })();
     this.#pending = update;
-    await update;
+    try {
+      await update;
+    } finally {
+      if (this.#pending === update) this.#pending = null;
+    }
   }
 
   public stop(): void {
