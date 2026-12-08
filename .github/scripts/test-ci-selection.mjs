@@ -113,38 +113,36 @@ test("only edits to existing direct pytest modules skip independent jobs, even i
   git(["init", "-q"]);
   git(["config", "user.name", "CI Fixture"]);
   git(["config", "user.email", "fixture@example.com"]);
-  // Stage over 1 MiB of modified paths before test_added.py without writing thousands of files.
-  const prefix = "test_" + "a".repeat(200);
-  const modules = Array.from({ length: 5_000 }, (_, i) => prefix + i + ".py");
-  let revision = 0;
-  function commit(...names) {
-    const blob = git(["hash-object", "-w", "--stdin"], String(++revision));
-    const entries = [...modules, ...names].map(
+  function commit(message, names) {
+    const blob = git(["hash-object", "-w", "--stdin"], message);
+    const entries = names.map(
       (name) => `100644 ${blob}\tplugins/codex-security/tests/${name}\n`,
     );
     git(["update-index", "--index-info"], entries.join(""));
-    git(["commit", "-qm", "fixture"]);
+    git(["commit", "-qm", message]);
   }
-  commit("test_2fa.py", "conftest.py");
+  // Over 1 MiB of modified paths sort before test_added.py in the diff.
+  const prefix = "test_2fa_" + "case_".repeat(40);
+  const modules = Array.from({ length: 5_000 }, (_, i) => prefix + i + ".py");
+  commit("initial files", [...modules, "conftest.py"]);
   const reduced = {
     ...fullQualification,
     "compatibility-matrix": matrix(...baselineNode, ubuntuNode("26"), macNode),
     required: required(...build, ...pluginJobs, "workflow-quality"),
   };
-  for (const [names, expected] of [
-    [["test_2fa.py"], reduced],
-    [["test_2fa.py", "test_added.py"], fullQualification],
-    [["test_2fa.py", "conftest.py"], fullQualification],
+  for (const [change, names, expected] of [
+    ["modify tests", modules, reduced],
+    ["also add a test", [...modules, "test_added.py"], fullQualification],
+    ["modify shared fixture", [modules[0], "conftest.py"], fullQualification],
   ]) {
-    commit(...names);
+    commit(change, names);
     fs.writeFileSync(output, "");
     execFileSync(process.execPath, [script], { cwd, env });
-    const outputs = {};
-    for (const line of fs.readFileSync(output, "utf8").trim().split("\n")) {
-      const [key, value] = line.split("=");
-      outputs[key] = key === "audit-lockfiles" ? value : JSON.parse(value);
-    }
-    assert.deepEqual(outputs, { ...expected, "audit-lockfiles": "" });
+    const lines = fs.readFileSync(output, "utf8").trim().split("\n");
+    const actual = Object.fromEntries(lines.map((line) => line.split("=")));
+    for (const key of Object.keys(expected))
+      actual[key] = JSON.parse(actual[key]);
+    assert.deepEqual(actual, { ...expected, "audit-lockfiles": "" }, change);
   }
 });
 
