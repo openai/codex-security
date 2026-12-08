@@ -173,12 +173,14 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
         fixed = {**metadata, **selected_guidance}
         reserved = json_size(fixed) - 1 if fixed else 0
         budget = FINDING_DETAILS_PREVIEW_BYTES - reserved
-        projected = bounded_json_value(core, budget, max_depth=5) or {}
-        if projected.keys() == core.keys() and projected.get("writeup") == core.get("writeup"):
+        projected_core = bounded_json_value(core, budget, max_depth=5) or {}
+        if projected_core.keys() == core.keys() and projected_core.get("writeup") == core.get(
+            "writeup"
+        ):
             break
     ordered_guidance = dict(sorted(guidance.items(), key=lambda entry: bool(entry[1])))
     return bounded_json_value(
-        {**metadata, **projected, **ordered_guidance, **non_list_guidance},
+        {**metadata, **projected_core, **ordered_guidance, **non_list_guidance},
         FINDING_DETAILS_PREVIEW_BYTES,
         max_depth=5,
     )
