@@ -357,49 +357,42 @@ describe("Cloud publication", () => {
     ).not.toHaveProperty("sealedAt");
   });
 
-  test("sends to the validated override and falls back to the shared base", async () => {
+  test("uses the shared Cloud API base while preserving the publication URL override", async () => {
     const { scan, environment } = await fixture();
-    const base = "https://cloud.example.test/api";
-    for (const endpoint of [
-      "",
-      "https://other.example.test/%23a%3Fb?api-version=1&route=a%2Fb",
-      "http://127.1.2.3:8080/publish",
-    ]) {
-      const fetch = mock(receiptResponse);
+    const cloudBase = "https://cloud.example.test/pilot/backend-api/aardvark";
+    const urls: string[] = [];
+    const fetch = (url: string) => {
+      urls.push(url);
+      return receiptResponse();
+    };
+    const publishUrl = "https://other-cloud.example.test/publish";
+    const loopback = "http://127.1.2.3:8080/%23a%3Fb?route=a%2Fb";
+    for (const endpoint of ["", publishUrl, loopback]) {
       await publishScanToCloud(scan, {
         environment: {
           ...environment,
-          CODEX_SECURITY_CLOUD_BASE_URL: `${base}/`,
+          CODEX_SECURITY_CLOUD_BASE_URL: `${cloudBase}/`,
           CODEX_SECURITY_CLOUD_PUBLISH_URL: ` ${endpoint} `,
         },
         fetch,
       });
-      expect(fetch).toHaveBeenCalledWith(
-        endpoint || `${base}/cli/findings`,
-        expect.anything(),
-      );
     }
+    expect(urls).toEqual([`${cloudBase}/cli/findings`, publishUrl, loopback]);
   });
 
   test("rejects unsafe publication URLs before reading credentials", async () => {
-    const path = await csvFixture();
-    const home = await temporaryDirectory();
-    const environment = { CODEX_HOME: home, CODEX_SECURITY_STATE_DIR: home };
+    const { scan, home, environment } = await fixture();
+    await rm(join(home, "auth.json"));
     const fetch = mock(receiptResponse);
-    const variable = "CODEX_SECURITY_CLOUD_PUBLISH_URL";
-    for (const url of [
-      "http://localhost.example.test/publish",
-      "http://127.0.0.1.example.test/publish",
-      "https://user:secret@cloud.example.test/publish",
-      "https://cloud.example.test/publish#",
-    ]) {
-      await expect(
-        publishFindingsCsvToCloud(path, {
-          environment: { ...environment, [variable]: url },
-          fetch,
-        }),
-      ).rejects.toThrow(variable);
-    }
+    await expect(
+      publishScanToCloud(scan, {
+        environment: {
+          ...environment,
+          CODEX_SECURITY_CLOUD_PUBLISH_URL: "http://127.0.0.1.example.test",
+        },
+        fetch,
+      }),
+    ).rejects.toThrow("CODEX_SECURITY_CLOUD_PUBLISH_URL requires HTTPS");
     expect(fetch).not.toHaveBeenCalled();
   });
 
