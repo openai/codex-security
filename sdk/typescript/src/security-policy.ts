@@ -484,16 +484,19 @@ async function securityPolicyPaths(
     // Ignored trees can still point to Git storage outside the tree. Walk
     // their directories, but use the listing to avoid probing absent files.
     // Fall back to filesystem lookup for DOS aliases and Unicode folding.
-    const inspect = entries.some(
-      (entry) =>
-        !entry.isDirectory() &&
-        (process.platform === "win32" ||
-          /^(?:HEAD|config|SECURITY\.md)$|[^\x00-\x7f]/iu.test(entry.name)),
-    );
+    const mayContain = (names: RegExp) =>
+      entries.some(
+        (entry) =>
+          !entry.isDirectory() &&
+          (process.platform === "win32" ||
+            /[^\x00-\x7f]/u.test(entry.name) ||
+            names.test(entry.name)),
+      );
     let gitMetadata: boolean;
     try {
       gitMetadata =
-        inspect && (await isGitMetadataDirectory(directory, signal));
+        mayContain(/^(?:HEAD|config)$/iu) &&
+        (await isGitMetadataDirectory(directory, signal));
     } catch (error) {
       // POSIX can permit listing a directory but deny lookups of its children.
       // A leaf containing only unrelated regular files needs no further lookups.
@@ -528,7 +531,7 @@ async function securityPolicyPaths(
       await addRoot(directory);
     }
     const path = join(directory, "SECURITY.md");
-    const metadata = inspect
+    const metadata = mayContain(/^SECURITY\.md$/iu)
       ? await lstat(path).catch(nullIfMissingPath)
       : null;
     if (
