@@ -93,20 +93,19 @@ export class ScanProgressTracker {
   }
 
   async #publishProgress(signal: AbortSignal) {
+    const options = this.#options;
     try {
-      const result = await this.#options.read(signal);
-      if (signal.aborted) return;
-      if (this.#options.onProgress !== undefined) {
+      const result = await options.read(signal);
+      if (!signal.aborted && options.onProgress) {
         const progress = scanProgressFromWorkbench(result);
-        if (this.#changed("scan", progress)) this.#options.onProgress(progress);
+        if (this.#changed("scan", progress)) options.onProgress(progress);
       }
-      if (signal.aborted || this.#options.onDeepProgress === undefined) return;
-      const progress = deepScanProgressFromWorkbench(result);
-      if (this.#changed("deep", progress))
-        this.#options.onDeepProgress(progress);
+      if (!signal.aborted && options.onDeepProgress) {
+        const progress = deepScanProgressFromWorkbench(result);
+        if (this.#changed("deep", progress)) options.onDeepProgress(progress);
+      }
     } catch (error) {
-      if (signal.aborted) return;
-      throw error;
+      if (!signal.aborted) throw error;
     }
   }
 
