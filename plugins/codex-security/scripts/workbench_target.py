@@ -71,7 +71,7 @@ def git_output(
     *args: str,
     git_dir: Path | None = None,
     work_tree: Path | None = None,
-    offline: bool = False,
+    offline: bool = True,
 ) -> str | None:
     """Return decoded Git stdout with one trailing newline removed, or None on failure or empty output."""
     completed = git_command(
@@ -90,7 +90,7 @@ def git_bytes(
     *args: str,
     git_dir: Path | None = None,
     work_tree: Path | None = None,
-    offline: bool = False,
+    offline: bool = True,
 ) -> bytes | None:
     completed = git_command(
         target, *args, text=False, git_dir=git_dir, work_tree=work_tree, offline=offline
@@ -285,12 +285,12 @@ def git_command(
     stdout_file: BinaryIO | None = None,
     environment_overrides: dict[str, str] | None = None,
     inherit_git_environment: bool = True,
-    offline: bool = False,
+    offline: bool = True,
 ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
     """Run Git against target and return the completed process with its exit status.
 
-    Pass git_dir and work_tree together to select an explicit checkout. Set
-    offline to disable transports and lazy fetches. The text flag selects
+    Pass git_dir and work_tree together to select an explicit checkout.
+    Checkout inspection disables transports and lazy fetches by default. The text flag selects
     decoded or binary output, and stdout_file can redirect it to a file.
     """
     if (git_dir is None) != (work_tree is None):

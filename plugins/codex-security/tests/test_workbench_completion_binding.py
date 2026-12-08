@@ -139,12 +139,13 @@ def register_cli_scan(
     *,
     scan_target: dict[str, Any] | None = None,
     recipe_fields: dict[str, Any] | None = None,
+    check: bool = True,
 ) -> dict[str, Any]:
     scan_dir.mkdir(mode=0o700)
     recipe = {**(recipe_fields or {}), **repository_recipe(target)}
     if scan_target:
         recipe["target"] = scan_target
-    return register_scan(state_dir, target, scan_dir, recipe=recipe)
+    return register_scan(state_dir, target, scan_dir, recipe=recipe, check=check)
 
 
 @pytest.mark.parametrize(
@@ -261,10 +262,12 @@ def test_cancel_succeeds_when_scoped_scan_directory_is_a_link_loop(running_direc
 
 
 @pytest.mark.cross_platform
-@pytest.mark.parametrize("missing_object", ["head_blob", "base_blob", "base_tree"])
+@pytest.mark.parametrize("missing_object", ["head_blob", "base_blob", "base_tree", "base_commit"])
 def test_diff_registration_does_not_fetch_missing_local_objects(
-    tmp_path: Path, missing_object: str
+    tmp_path: Path, missing_object: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    monkeypatch.delenv("GIT_NO_LAZY_FETCH", raising=False)
     target = tmp_path / "target"
     base = initialize_git_repository(target)
     (target / "changed.py").write_text("changed = True\n")
@@ -281,6 +284,7 @@ def test_diff_registration_does_not_fetch_missing_local_objects(
             "head_blob": "HEAD:changed.py",
             "base_blob": f"{base}:README.md",
             "base_tree": f"{base}^{{tree}}",
+            "base_commit": base,
         }[missing_object],
     )
     remote = tmp_path / "remote.git"
@@ -293,12 +297,16 @@ def test_diff_registration_does_not_fetch_missing_local_objects(
     missing.chmod(0o600)  # Git marks loose objects read-only on Windows.
     missing.unlink()
 
-    register_cli_scan(
+    result = register_cli_scan(
         tmp_path / "state",
         target,
         tmp_path / "scan",
         scan_target={"kind": "refs", "paths": [], "base": base, "head": "HEAD"},
+        check=missing_object != "base_commit",
     )
+    if missing_object == "base_commit":
+        assert result["returncode"] != 0
+        assert "Base revision does not resolve to a local Git commit" in result["stderr"]
     assert (
         subprocess.run(
             ["git", "-C", str(target), "cat-file", "-e", oid],
