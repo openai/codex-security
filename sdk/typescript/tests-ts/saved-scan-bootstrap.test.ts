@@ -1370,6 +1370,13 @@ for (const [name, pairs] of Object.entries({
       "ssh://host.test/team@[::1]/project",
       false,
     ],
+    [
+      "https://host.test/team/re%70o.git",
+      "ssh://host.test/team/re%70o.git",
+      true,
+    ],
+    ["https://[::1]/team/re%70o.git", "git@[::1]:team/re%70o.git", false],
+    ["https://host.test/team%2Frepo", "ssh://host.test/team/repo", false],
     [escaped, "git@[::1]:team%2Fproject", false],
     [escaped, "git@[::1]:team/project", true],
   ],

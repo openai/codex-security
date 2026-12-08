@@ -27,6 +27,14 @@ export function parseGitRemote(remote: string): GitRemote | undefined {
   };
 }
 
+/** Decode only URI escapes whose ASCII bytes cannot introduce a delimiter. */
+export function decodeUnreserved(value: string): string {
+  return value.replace(/%([0-9a-f]{2})/giu, (escape, hex: string) => {
+    const byte = String.fromCharCode(parseInt(hex, 16));
+    return /^[a-z0-9._~-]$/iu.test(byte) ? byte : escape.toUpperCase();
+  });
+}
+
 export function isGitHubCloudHost(host: string): boolean {
   return host === "github.com" || host.endsWith(".ghe.com");
 }

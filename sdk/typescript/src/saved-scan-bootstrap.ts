@@ -1,6 +1,7 @@
 import { isRecord } from "./record.js";
 import type { JsonValue } from "./config.js";
 import { environmentEntry } from "./auth.js";
+import { decodeUnreserved } from "./git-remote.js";
 import { inspectTrustedExecutable } from "./trusted-executable.js";
 import { access } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
@@ -630,6 +631,8 @@ function repositoryOrigin(remote: string | null): string | null {
         return null;
       }
       if (path.includes("\0")) return null;
+    } else if (url.protocol === "https:") {
+      path = decodeUnreserved(path);
     }
   } else {
     const colon = remote.indexOf(":");

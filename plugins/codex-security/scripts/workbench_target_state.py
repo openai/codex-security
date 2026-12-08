@@ -322,6 +322,11 @@ def repository_identity(target: Path | str) -> str | None:
     return identity.value if identity is not None else None
 
 
+def _decode_unreserved(match: re.Match[str]) -> str:
+    char = chr(int(match[1], 16))
+    return char if re.fullmatch(r"[A-Za-z0-9._~-]", char) else match[0].upper()
+
+
 def repository_origin(target: Path) -> tuple[str, str] | None:
     remote = git_output(target, "remote", "get-url", "origin")
     # Git can pass even a trailing ? or # literally to the SSH server.
@@ -345,6 +350,8 @@ def repository_origin(target: Path) -> tuple[str, str] | None:
                 if "\0" in path:
                     return None
             parsed = urlsplit(url_prefix[0])
+            if parsed.scheme == "https":
+                path = re.sub(r"%([0-9a-fA-F]{2})", _decode_unreserved, path)
             host = parsed.hostname
             port = parsed.port
             if host is None or "%" in host:
