@@ -1855,9 +1855,9 @@ export async function runCodexSkillCommand(
   processEnvironment: NodeJS.ProcessEnv = process.env,
   input?: string,
 ): Promise<number> {
-  await preloadIntegrationClients();
   let journal: OperationTelemetry | null = null;
   if (output !== undefined) {
+    await preloadIntegrationClients();
     try {
       journal = new OperationTelemetry({
         directory: codexSecurityStateDirectory(processEnvironment),
