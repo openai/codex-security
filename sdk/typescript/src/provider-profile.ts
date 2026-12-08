@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import type { Codex, CodexOptions } from "@openai/codex-sdk";
 import { parse } from "smol-toml";
 import { configuredCodexHome } from "./auth.js";
+import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   resolveCodexProfile,
@@ -16,7 +17,6 @@ import {
   type JsonObject,
 } from "./config.js";
 import { isRecord } from "./record.js";
-import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { nativeCodexLaunch } from "./codex-sdk-environment.js";
 import {
   bundledPluginRoot,
@@ -33,8 +33,27 @@ export interface ProviderProfile {
   name: string;
   path: string;
   environment?: Record<string, string>;
-  overrides?: Record<string, boolean>;
+  overrides?: { "features.incremental_tools": boolean };
   cleanup(): Promise<void>;
+}
+
+// Native flags and worker snapshots can put either spelling of a feature last.
+export function withProfileOverrides<T extends Record<string, unknown>>(
+  config: T,
+  overrides?: ProviderProfile["overrides"],
+) {
+  if (!overrides) return config;
+  const features = config["features"];
+  return {
+    ...config,
+    ...overrides,
+    ...(isRecord(features) && {
+      features: {
+        ...features,
+        incremental_tools: overrides["features.incremental_tools"],
+      },
+    }),
+  };
 }
 
 /** With a separate OpenAI key, native Codex still reads policy with the saved workspace login. */

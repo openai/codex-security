@@ -1024,6 +1024,7 @@ test.each([
         : {
             ...(probe && {
               model_catalog_json: catalogPath,
+              "features.incremental_tools": true,
               features: { incremental_tools: true },
             }),
             model_provider: provider,
@@ -1086,6 +1087,7 @@ test.each([
                 probe
                   ? {
                       model_provider: provider,
+                      features: { incremental_tools: false },
                       "features.incremental_tools": false,
                     }
                   : inference,
