@@ -12,13 +12,13 @@ import type { ThreadEvent } from "@openai/codex-sdk";
 import { captureCodexTurn } from "./support/codex.js";
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { parse as parseToml } from "smol-toml";
-import {
-  ScanInterruptedError,
-  type PatchOptions,
-  type PatchResult,
-  type ScanActivity,
-  type ScanCost,
-  type ScanSessionEvent,
+import { ScanInterruptedError } from "../src/errors.js";
+import type {
+  PatchOptions,
+  PatchResult,
+  ScanActivity,
+  ScanCost,
+  ScanSessionEvent,
 } from "../src/index.js";
 import { once } from "node:events";
 import type { JsonObject } from "../src/config.js";

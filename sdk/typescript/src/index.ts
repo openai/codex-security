@@ -1,3 +1,10 @@
+import * as github from "@octokit/core";
+import * as linear from "@linear/sdk";
+import { bindIntegrationClients } from "./integration-clients.js";
+
+// A host can delegate workspace writes to another process before it publishes.
+bindIntegrationClients(github, linear);
+
 export { exportArtifact } from "./artifact-export.js";
 export type {
   ExportArtifactOptions,
