@@ -1792,11 +1792,10 @@ def commit_source_fixture(target: Path, source: bytes) -> str:
         ),
         ("first\r\r\n", "1  first\n2  ", 2),
         ("\r\n", "1  ", 1),
+        pytest.param("é" * 8_000 + "\nnearby\ncited", "2  nearby\n3  cited", 3, id="large-context"),
     ],
 )
-def test_source_excerpt_counts_only_cr_lf_and_crlf_as_lines(
-    tmp_path, workbench_api, source, expected, last
-):
+def test_source_excerpt_at_last_source_line(tmp_path, workbench_api, source, expected, last):
     target = tmp_path / "target"
     revision = commit_source_fixture(target, source.encode())
     scan = {"target_revision": revision, "target_snapshot_digest": None, "diff_target_kind": None}
