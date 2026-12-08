@@ -20,11 +20,14 @@ const checkout = () =>
     remote: source.sourceRepositoryUrl,
   });
 
-test("repeated Keras layers share a stable local finding and retain their count", async () => {
+test("checkout, directory and file imports update one finding for repeated layers", async () => {
   await using fixture = await checkout();
-  await writeFile(join(fixture.repository, "encoder.keras"), "");
+  const path = "models/encoder.keras";
+  await mkdir(join(fixture.repository, "models"));
+  await writeFile(join(fixture.repository, path), "");
   const errors = [{ description: "Model could not be scanned" }];
-  await fixture.writeJson({ ...example, issues: [issue, issue], errors });
+  const rooted = { ...issue, source: "models/" + issue.source };
+  await fixture.writeJson({ ...example, issues: [rooted, rooted], errors });
   const preview = await localOnlyPreview(fixture, source);
   expect(preview.report).toMatchObject({ issue_count: 2, errors });
   await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
@@ -35,41 +38,19 @@ test("repeated Keras layers share a stable local finding and retain their count"
     title: issue.description,
     severity: "medium",
     description: "Found in archive member config.json.",
-    locations: [{ path: "encoder.keras" }],
-    source_data: { issue, occurrences: 2 },
+    locations: [{ path }],
+    source_data: { issue: rooted, occurrences: 2 },
   });
-  await fixture.writeJson({
-    ...example,
-    summary: {
-      input_path: "encoder.keras",
-      absolute_path: "/project/encoder.keras",
-    },
-  });
-  const updated = await updateStoredFinding(fixture, stored);
-  expect(updated.evidence.source_data).toMatchObject({ occurrences: 1 });
-});
-
-test("file and directory scans resolve to the same checkout-relative identity", async () => {
-  await using fixture = await checkout();
-  const path = "models/encoder.h5";
-  const { repository } = fixture;
-  await mkdir(join(repository, "models"));
-  await writeFile(join(repository, path), "");
-  const ids = new Set();
-  for (const [input_path, source] of [
-    [".", path],
-    ["models\\", "encoder.h5"],
-    [path, "encoder.h5"],
-  ]) {
+  for (const input_path of ["models\\", path]) {
     await fixture.writeJson({
+      ...example,
       summary: { input_path, absolute_path: "D:\\project\\models" },
-      issues: [{ ...issue, source }],
     });
     const [row] = (await fixture.prepare()).preview.findings;
-    expect(row?.evidence.locations?.[0]?.path).toBe(path);
-    ids.add(row!.source_finding_id);
+    expect(row?.source_finding_id).toBe(stored.sourceFindingId);
   }
-  expect(ids.size).toBe(1);
+  const updated = await updateStoredFinding(fixture, stored);
+  expect(updated.evidence.source_data).toMatchObject({ occurrences: 1 });
   fixture.git("remote", "remove", "origin");
   await expect(fixture.prepare()).rejects.toThrow("fetch remote");
   await fixture.writeJson({

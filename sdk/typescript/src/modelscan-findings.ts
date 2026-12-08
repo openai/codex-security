@@ -50,10 +50,7 @@ async function modelLocator(
   repository: string,
   summary: Record<string, unknown>,
 ) {
-  const absolute = requiredText(
-    summary["absolute_path"],
-    "ModelScan absolute_path",
-  );
+  const absolute = requiredText(summary["absolute_path"], "absolute_path");
   function sourcePath(value: unknown) {
     const path = text(value) ?? "";
     return absolute.startsWith("/") ? path : path.replaceAll("\\", "/");
@@ -71,12 +68,14 @@ async function modelLocator(
       "ModelScan input is outside or missing from the checkout.",
     );
   const root = entry.isFile() ? posix.dirname(path) : path;
+  const files = new Map<string, ModelFile>();
   return async (source: unknown) => {
     // ModelScan writes archive:member. Either component may itself contain colons.
     const name = sourcePath(source);
+    let file = files.get(name);
+    if (file) return file;
     if (/^[a-z]:/iu.test(name) || !repositoryFilePath(name.split(":", 1)[0]))
       return;
-    let file: ModelFile | undefined;
     for (const { index } of name.matchAll(/:|$/gu)) {
       const part = name.slice(0, index);
       if (!relativePath(part)) break;
@@ -102,21 +101,18 @@ async function modelLocator(
       throw new CodexSecurityError(
         JSON.stringify(name) + " is not in the selected ModelScan checkout.",
       );
+    files.set(name, file);
     return file;
   };
 }
 
 export async function readModelScanFindings(
   path: string,
-  sourceRepositoryUrl: string,
+  url: string,
   repository: string,
   references: readonly ExternalSourceRepository[],
 ) {
-  const repositoryUrl = declaredScannerRepositoryUrl(
-    sourceRepositoryUrl,
-    "ModelScan",
-    "local",
-  );
+  const repositoryUrl = declaredScannerRepositoryUrl(url, "ModelScan", "local");
   for (const ref of references)
     matchingLocalRepositoryUrl("ModelScan", ref.url, repositoryUrl);
   const document = record(await readScannerJson(path), "ModelScan report");
@@ -151,19 +147,14 @@ export async function readModelScanFindings(
         },
         "local",
       ),
-    ({ issue, path, member }) => {
-      if (!path)
-        throw new CodexSecurityError(
-          "ModelScan issue source must be a relative file path.",
-        );
-      return stableId("modelscan", [
-        path,
+    ({ issue, path, member }) =>
+      stableId("modelscan", [
+        requiredText(path, "ModelScan relative file path"),
         member,
         requiredText(issue["scanner"], "ModelScan scanner"),
         requiredText(issue["module"], "ModelScan module"),
         requiredText(issue["operator"], "ModelScan operator"),
-      ]);
-    },
+      ]),
     "local",
     {
       report: {
