@@ -186,6 +186,10 @@ test("waiting and post-job rechecks preserve failures even across cancelled edit
     [[[source({ conclusion: "cancelled" }), stop]], "full"],
     [[[red, stop, edit(7)]], "full"],
     [[[green], [{ ...edit(3), run_attempt: 2 }, green]], "full"],
+    [
+      [[green], [source({ id: 3, run_number: 6, run_attempt: 2 }), green]],
+      "full",
+    ],
     [[[green], [source({ id: 3 })]], "full"],
   ])
     assert.equal(await fixture(history, { wait: true }).check(), expected);
