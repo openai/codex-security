@@ -32,13 +32,15 @@ function stagePackage(pkg: LockedPackage, cache: string, output: string) {
   const directory = join(cache, encodeURIComponent(repository), arch, stem);
   const apk = join(output, `${stem}.apk`);
   let offset = 0;
-  function append(
-    name: "signature" | "control" | "data",
-    suffix: string,
-    key = pkg[name].checksum,
-  ) {
+  // apko 1.4.13 names both the signature and control by the control hash.
+  for (const [name, suffix, algorithm, key] of [
+    ["signature", "sig", "sha1", pkg.control.checksum],
+    ["control", "ctl", "sha1", pkg.control.checksum],
+    ["data", "dat", "sha256", pkg.data.checksum],
+  ] as const) {
     const part = pkg[name];
-    const algorithm = name === "data" ? "sha256" : "sha1";
+    if (name === "signature" && part.range === "" && part.checksum === "")
+      continue;
     const digest = Buffer.from(key.slice(algorithm.length + 1), "base64");
     const file = `${digest.toString("hex")}.${suffix}.tar.gz`;
     const bytes = fs.readFileSync(join(directory, file));
@@ -49,12 +51,6 @@ function stagePackage(pkg: LockedPackage, cache: string, output: string) {
     fs.writeFileSync(apk, bytes, { flag: offset === 0 ? "wx" : "a" });
     offset += bytes.length;
   }
-
-  // apko 1.4.13 names both the signature and control by the control hash.
-  if (pkg.signature.range !== "" || pkg.signature.checksum !== "")
-    append("signature", "sig", pkg.control.checksum);
-  append("control", "ctl");
-  append("data", "dat");
 }
 
 const [lockFile, cache, destination] = process.argv.slice(2);
