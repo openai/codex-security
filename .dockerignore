@@ -2,6 +2,7 @@
 .github
 plugins/codex-security/tests
 sdk/typescript/tests-ts/**/*.ts
+sdk/typescript/tests-ts/**/*.mts
 **/.DS_Store
 **/.env
 **/.env.*

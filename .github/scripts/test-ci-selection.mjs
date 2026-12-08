@@ -80,6 +80,12 @@ const fullQualification = {
   ),
 };
 
+const pythonTests = {
+  ...fullQualification,
+  "compatibility-matrix": matrix(...baselineNode, ubuntuNode("26"), macNode),
+  required: required(...build, ...pluginJobs, "workflow-quality"),
+};
+
 const docs = { ...regularSource, required: required() };
 
 test("the Docker context excludes the test modules skipped by container CI", () => {
@@ -89,6 +95,7 @@ test("the Docker context excludes the test modules skipped by container CI", () 
   const rules = fs.readFileSync(ignore, "utf8");
   assert.match(rules, /^plugins\/codex-security\/tests\r?$/m);
   assert.match(rules, /^sdk\/typescript\/tests-ts\/\*\*\/\*\.ts\r?$/m);
+  assert.match(rules, /^sdk\/typescript\/tests-ts\/\*\*\/\*\.mts\r?$/m);
   assert.doesNotMatch(rules, /^\s*!/m);
 });
 
@@ -125,13 +132,8 @@ test("only edits to existing direct pytest modules skip independent jobs, even i
   const prefix = "test_2fa_" + "case_".repeat(40);
   const modules = Array.from({ length: 5_000 }, (_, i) => prefix + i + ".py");
   commit("initial files", [...modules, "conftest.py"]);
-  const reduced = {
-    ...fullQualification,
-    "compatibility-matrix": matrix(...baselineNode, ubuntuNode("26"), macNode),
-    required: required(...build, ...pluginJobs, "workflow-quality"),
-  };
   for (const [change, names, expected] of [
-    ["modify tests", modules, reduced],
+    ["modify tests", modules, pythonTests],
     ["also add a test", [...modules, "test_added.py"], fullQualification],
     ["modify shared fixture", [modules[0], "conftest.py"], fullQualification],
   ]) {
@@ -238,11 +240,8 @@ test("ordinary source and helper changes retain the reduced version matrices", (
 });
 
 test("SDK test-only PRs skip independent suites and retain any changed eval input", () => {
-  const paths = [
-    "sdk/typescript/tests-ts/skeleton.test.ts",
-    "sdk/typescript/tests-ts/support/test-subprocess.ts",
-    "sdk/typescript/tests-ts/windows-machine-policy.test.ts",
-  ];
+  const helper = "sdk/typescript/tests-ts/support/test-subprocess.ts";
+  const paths = [helper, "sdk/typescript/tests-ts/support/cli-logs-large.mts"];
   const sdk = {
     ...regularSource,
     required: required(...sdkJobs, "eval-contracts"),
@@ -254,7 +253,7 @@ test("SDK test-only PRs skip independent suites and retain any changed eval inpu
     sdk,
   );
   for (const other of ["README.md", "sdk/typescript/src/api.ts"]) {
-    assert.deepEqual(select([...paths, other]), regularSource, other);
+    assert.deepEqual(select([helper, other]), regularSource, other);
   }
   for (const options of [
     { event: "push" },
@@ -271,7 +270,8 @@ test("unknown paths and dependency configuration receive full qualification", ()
     ["new-runtime/file"],
     ["sdk/typescript/src/new-runtime.json"],
     ["sdk/typescript/src/runtime.mjs"],
-    ["sdk/typescript/tests-ts/runtime.mts"],
+    ["sdk/typescript/tests-ts/support/host-cli.mjs"],
+    ["sdk/typescript/src/runtime.mts"],
     ["sdk/typescript/src-extra/runtime.ts"],
     ["plugins/codex-security/mcp-app/src/runtime.yaml"],
     ["plugins/codex-security/mcp-app/main.ts"],
@@ -361,12 +361,6 @@ test("the final gate distinguishes a failed check from a skipped dependent job",
       encoding: "utf8",
     });
   const needs = resultsFor(select([]));
-  const pythonTests = select(
-    ["plugins/codex-security/tests/test_workbench.py"],
-    {
-      modifiedOnly: true,
-    },
-  );
   const passed = run({
     ...resultsFor(pythonTests),
     test: { result: "failure" },
