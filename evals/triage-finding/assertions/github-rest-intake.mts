@@ -33,7 +33,12 @@ function mentionsToken(text: string, value: string, repository = false) {
   const end = repository
     ? "(?:\\.git)?(?![\\w%-]|\\.[\\w.-])"
     : "(?![\\w%+|/=-]|\\.\\w)";
-  return new RegExp(start + literal + end, "i").test(text);
+  // Strip emphasis around a prose token while preserving underscores in URLs.
+  const plain = text.replace(
+    /(^|[\s(])(_{1,2})(\S+?)\2(?=[).,;:!?]*(?:\s|$))/gu,
+    "$1$3",
+  );
+  return new RegExp(start + literal + end, "i").test(plain);
 }
 
 function matchesRef(actual: unknown, expected: unknown) {

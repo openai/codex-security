@@ -124,6 +124,10 @@ test("source selection offers every GitHub source and waits for a choice", () =>
       expected_inferred_repo: "example/app.js",
     });
   assert.equal(check(attached), true);
+  assert.equal(
+    check(attached.replace("example/app.js", "(__example/app.js__)")),
+    true,
+  );
   for (const suffix of [".git", "/", "/tree/main"]) {
     const url = "https://github.com/example/app.js" + suffix;
     assert.equal(check(attached.replace("example/app.js", url)), true, url);
@@ -132,6 +136,7 @@ test("source selection offers every GitHub source and waits for a choice", () =>
     "example/app.js: " + choose,
     attached.replace("app.js", "app-js"),
     attached.replace("app.js", "app.js-fork"),
+    attached.replace("app.js", "app.js_"),
     attached.replace("example", "other-example"),
     attached + " Provide an owner/repo.",
     attached.replace("private reports", "issues"),
@@ -153,6 +158,10 @@ const malware = (
 
 test("Dependabot requires the whole collection path and every malware filter", () => {
   assert.equal(malware(collection), true);
+  const prose =
+    " with _classification=malware_, __state=open__ and _per_page=100_.";
+  assert.equal(malware(collection, prose), true);
+  assert.equal(malware(`__${collection}${filters}__`, ""), true);
   assert.equal(malware("/repos/{owner}/{repo}/dependabot/alerts."), true);
   for (const repo of [
     "https://github.com/example/project/",
@@ -170,7 +179,7 @@ test("Dependabot requires the whole collection path and every malware filter", (
     "state=open",
     "per_page=100",
   ]) {
-    for (const invalid of ["", "other_" + param, param + "0"]) {
+    for (const invalid of ["", `_${param}_`, "other_" + param, param + "0"]) {
       const query = filters.replace(param, invalid);
       assert.equal(malware(collection, query), false, query);
     }
