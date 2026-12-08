@@ -427,16 +427,12 @@ cannot exceed 96 hours. `stop_after_no_new` counts consecutive discovery runs
 without new findings and resets when new findings appear.
 
 `stop_after_consecutive_errors` (default 3) stops discovery after that many
-consecutive unsuccessful workers. Within a worker attempt, the same limit
-counts consecutive failed top-level `record_codex_security_scan_draft` calls
-reported by Codex, including schema, handler and transport errors. Only a
-successful draft resets the count. At the limit, the host interrupts the
-attempt and validates its saved result. A valid complete draft finishes the
-review. If the writer rejected the draft and another attempt is available,
-the worker can immediately correct it using the diagnostic and its saved
-checkpoints. Transport failures use the normal retry delay. Each attempt
-starts with a fresh count. Setting the limit to 1 interrupts on the first
-rejected draft.
+consecutive unsuccessful workers. Within each attempt it also limits consecutive
+failed draft submissions reported by Codex. A successful submission resets
+the count. At the limit, the host stops the worker and checks for a valid
+complete draft. If the draft needs correction and another attempt is available,
+the worker resumes with the writer’s diagnostic. Transport failures use the
+normal retry delay.
 
 `scan.max_time_minutes` accepts positive fractional minutes: an optional advisory
 allowance in Standard, or the enforced discovery limit in Deep (default and

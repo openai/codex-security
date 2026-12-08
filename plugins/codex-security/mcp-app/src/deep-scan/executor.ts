@@ -19,7 +19,11 @@ import {
   sep,
   win32,
 } from "node:path";
-import type { CyberAccessProgram, ThreadEvent } from "@openai/codex-sdk";
+import {
+  Codex,
+  type CyberAccessProgram,
+  type ThreadEvent,
+} from "@openai/codex-sdk";
 import { readCodexSessionTurn } from "../../../scripts/codex_session.mjs";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import {
@@ -446,16 +450,31 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         request.kind === "compare"
           ? request.prompt
           : await fs.readFile(request.promptPath, "utf8");
-      const codex = createCodexProfileClient<ThreadEvent>({
-        profileName: runtimeSettings.nativeProfile,
+      const submissionErrorLimit = discovery
+        ? this.modelSettings.deepScanConfig?.stopAfterConsecutiveErrors
+        : undefined;
+      // Stopping after rejected drafts requires a process-exit barrier before validation.
+      const useSdk =
+        submissionErrorLimit === undefined &&
+        runtimeSettings.nativeProfile === undefined;
+      const codexOptions = {
         codexPathOverride: executablePathForSpawn(executable.path),
         env: childEnv,
-        // Codex exec reads CODEX_API_KEY; the adapter maps apiKey to that variable.
+        // Codex exec reads CODEX_API_KEY; the SDK maps apiKey to that variable.
         // Keep native credentials unless the worker has no configured account.
         ...(useOpenAiApiKey ? { apiKey: openAiApiKey } : {}),
         // Raw overrides preserve literal filesystem and MCP keys.
         configOverrides,
-      });
+      };
+      const codex = useSdk
+        ? new Codex(codexOptions)
+        : createCodexProfileClient<ThreadEvent>({
+            ...codexOptions,
+            profileName: runtimeSettings.nativeProfile,
+          });
+      // The pinned SDK defaults missing cache writes to zero; the native adapter
+      // preserves field presence.
+      const readUsage = (value: unknown) => workerTokenUsage(value, useSdk);
       const threadOptions = {
         ...(this.modelSettings.model
           ? { model: this.modelSettings.model }
@@ -494,9 +513,6 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         });
         const diagnostics: CodexWorkerDiagnostic[] = [];
         let failedSubmissions = 0;
-        const submissionErrorLimit = discovery
-          ? this.modelSettings.deepScanConfig?.stopAfterConsecutiveErrors
-          : undefined;
         let turnId: string | undefined;
         const turn = await readCodexSessionTurn({
           thread,
@@ -512,7 +528,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
               turnId = event.turn_id;
             if (event.type === "turn.completed") {
               try {
-                await request.onUsage?.(workerTokenUsage(event.usage), turnId);
+                await request.onUsage?.(readUsage(event.usage), turnId);
               } catch {
                 // Retaining optional usage must not change turn acceptance.
               }
@@ -530,7 +546,6 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             if (event.type === "thread.started") {
               await request.onThreadStarted?.(event.thread_id);
             } else if (event.type === "item.completed") {
-              const item = event.item;
               if (
                 submissionErrorLimit !== undefined &&
                 item.type === "mcp_tool_call" &&
@@ -576,7 +591,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           finalResponse: turn.finalResponse,
           threadId: turn.threadId ?? thread.id ?? undefined,
           ...(turnId === undefined ? {} : { turnId }),
-          usage: workerTokenUsage(turn.usage),
+          usage: readUsage(turn.usage),
           ...(diagnostics.length > 0 ? { diagnostics } : {}),
         };
       } finally {

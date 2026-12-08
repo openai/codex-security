@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
-import { connectMcpClient } from "./support/mcp-client.ts";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { importSource } from "./import-module.ts";
 import { finding } from "./scan-draft-fixture.ts";
 import { fixture } from "./scan-draft-recovery-fixture.ts";
@@ -154,7 +155,15 @@ for (const [label, binding, expected] of [
       CODEX_SECURITY_SCOPE: "api",
       CODEX_SECURITY_INCLUDE_PATHS_FILE: binding && scopeFile,
     });
-    const client = await connectMcpClient(t, server);
+    const client = new Client({ name: "scope-fixture", version: "1.0.0" });
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    t.after(async () => {
+      await client.close();
+      await server.close();
+    });
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
     assert.equal(
       client.getServerVersion()?.version,
       (await readJson(import.meta.dirname, "../package.json")).version,
