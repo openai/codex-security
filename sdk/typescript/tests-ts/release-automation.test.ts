@@ -501,6 +501,21 @@ describe("reviewed release note helpers", () => {
     ).toBe("## Highlights\n\nDetails");
   });
 
+  test("validates a CRLF notes file without changing its Markdown structure", async () => {
+    const directory = directories.create("reviewed-release-notes-");
+    const notes = join(directory, "release-notes.md");
+    writeFileSync(notes, `${header}\r\n## Highlights\r\n\r\n- Item\r\n\r\n`);
+
+    const result = await runCommand("node", [
+      fileURLToPath(automationScript),
+      "validate-release-notes",
+      "1.2.3",
+      notes,
+    ]);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toBe("## Highlights\n\n- Item");
+  });
+
   test.each([
     "Reviewed summary",
     header,

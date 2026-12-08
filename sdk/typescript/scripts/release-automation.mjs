@@ -63,7 +63,9 @@ function hasReviewedText(value) {
 export function parseReviewedReleaseNotes(version, notes) {
   const expectedHeader = `<!-- release-version: ${version} -->`;
   const normalized =
-    typeof notes === "string" ? notes.replace(/\n+$/u, "") : "";
+    typeof notes === "string"
+      ? notes.replaceAll("\r\n", "\n").replace(/\n+$/u, "")
+      : "";
   const firstNewline = normalized.indexOf("\n");
   const summary = normalized.slice(firstNewline + 1);
   if (
