@@ -1,5 +1,5 @@
 import { readFile, writeFile } from "node:fs/promises";
-import { format } from "prettier";
+import { format, resolveConfig } from "prettier";
 import { SaxesParser } from "saxes";
 import { isMain } from "./is-main.mjs";
 import type { TestTimings } from "./test-shards.mts";
@@ -89,5 +89,6 @@ if (isMain(import.meta.url)) {
     paths.map((path) => readFile(path, "utf8")),
   );
   const json = JSON.stringify(updateTestTimings(previous, platform, reports));
-  await writeFile(target, await format(json, { parser: "json" }));
+  const options = await resolveConfig(target);
+  await writeFile(target, await format(json, { ...options, parser: "json" }));
 }
