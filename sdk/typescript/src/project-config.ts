@@ -1,5 +1,5 @@
 import { isUtf8 } from "node:buffer";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, lstatSync, statSync } from "node:fs";
 import { readFile, realpath } from "node:fs/promises";
 import {
   basename,
@@ -26,6 +26,7 @@ import {
   type ProjectConfigInput,
   type ProjectScope,
 } from "./project-config-schema.js";
+import { asRecord, isRecord } from "./record.js";
 import { expandHomeForLookup, resolveInputPath } from "./runtime.js";
 import {
   DEFAULT_SCAN_AUTH,
@@ -36,7 +37,7 @@ import {
   type ResolvedScanSettings,
   type ScanSettings,
 } from "./scan-settings.js";
-import { DiffTarget, type ScanTarget } from "./targets.js";
+import { DiffTarget, pathAncestors, type ScanTarget } from "./targets.js";
 
 const validateProjectConfig = new Ajv({
   allErrors: true,
@@ -275,20 +276,63 @@ function outputPath(value: string, directory: string): AbsolutePath {
   if (parent < 0) return requested;
   const prefix = parts.slice(0, parent + 1).join(sep);
   try {
-    // Keep a redirected traversal intact for output validation.
-    const selected = statSync(prefix, { bigint: true, throwIfNoEntry: false });
-    if (selected !== undefined) {
-      const lexical = statSync(resolve(prefix), {
+    // Keep redirected traversals and blocking entries visible to output validation.
+    for (const ancestor of pathAncestors(prefix)) {
+      const selected = lstatSync(ancestor, {
         bigint: true,
         throwIfNoEntry: false,
       });
-      if (selected.dev !== lexical?.dev || selected.ino !== lexical.ino)
+      if (!selected) continue;
+      if (!selected.isDirectory()) return requested;
+      const lexical = statSync(resolve(ancestor), { bigint: true });
+      if (selected.dev !== lexical.dev || selected.ino !== lexical.ino)
         return requested;
+      break;
     }
   } catch {
     return requested;
   }
   return resolve(requested) as AbsolutePath;
+}
+
+function nativeConfigSources(project?: JsonObject, cli?: JsonObject) {
+  type Table = Record<string, unknown>;
+  type Layer = "default" | "project" | "cli";
+  const sources: Record<Layer, Record<string, Layer>> = {
+    default: {},
+    project: {},
+    cli: {},
+  };
+  const contains = (values: Table, key: string) =>
+    Object.prototype.propertyIsEnumerable.call(values, key);
+  const table = (values: Table, key: string) =>
+    contains(values, key) ? asRecord(values[key]) : undefined;
+
+  function visit(
+    prefix: string,
+    defaults: Table = {},
+    project: Table = {},
+    cli: Table = {},
+  ) {
+    const settings = { ...defaults, ...project, ...cli };
+    for (const [key, value] of Object.entries(settings)) {
+      const path = `${prefix}.${key}`;
+      if (isRecord(value)) {
+        // A CLI table replacing a project scalar can restore nested defaults.
+        visit(path, table(defaults, key), table(project, key), table(cli, key));
+      } else if (contains(cli, key)) {
+        sources.cli[path] = "cli";
+      } else if (contains(project, key)) {
+        sources.project[path] = "project";
+      } else {
+        sources.default[path] = "default";
+      }
+    }
+  }
+
+  visit("codex", DEFAULT_CODEX_CONFIG, project, cli);
+  // Literal dotted keys can share a flattened name. Apply higher layers last.
+  return { ...sources.default, ...sources.project, ...sources.cli };
 }
 
 export function resolveScanSettings(
@@ -361,44 +405,10 @@ export function resolveScanSettings(
     file?.codex ?? {},
     overrides.codexOverrides ?? {},
   );
-  const nativeSourceTree = (
-    value: JsonObject,
-    source: ConfigurationSource,
-  ): JsonObject =>
-    Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [
-        key,
-        item !== null && typeof item === "object" && !Array.isArray(item)
-          ? nativeSourceTree(item, source)
-          : source,
-      ]),
-    );
-  const recordNativeSources = (
-    value: JsonObject,
-    source: ConfigurationSource,
-    prefix: "codex" | `codex.${string}` = "codex",
-  ) => {
-    for (const [key, item] of Object.entries(value)) {
-      const path: `codex.${string}` = `${prefix}.${key}`;
-      if (item !== null && typeof item === "object" && !Array.isArray(item)) {
-        recordNativeSources(item, source, path);
-      } else if (item === source) {
-        sources[path] = source;
-      }
-    }
-  };
-  // Match the value merge: defaults beneath the combined project/CLI overrides.
-  const nativeSources = mergeCodexOverrides(
-    nativeSourceTree(DEFAULT_CODEX_CONFIG, "default"),
-    mergeCodexOverrides(
-      nativeSourceTree(file?.codex ?? {}, "project"),
-      nativeSourceTree(overrides.codexOverrides ?? {}, "cli"),
-    ),
+  Object.assign(
+    sources,
+    nativeConfigSources(file?.codex, overrides.codexOverrides),
   );
-  // Literal dotted keys can share a flattened name; retain layer precedence.
-  for (const source of ["default", "project", "cli"] as const) {
-    recordNativeSources(nativeSources, source);
-  }
   const knowledgeBasePaths =
     pathSetting("knowledgeBasePaths", scan?.knowledge_base, (paths, base) =>
       paths.map((path) => resolveInputPath(path, base)),
