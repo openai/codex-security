@@ -14,23 +14,24 @@ function collapse(value: string): string {
 // with /, ? or #, and bare www links inside Markdown punctuation.
 const urlTokens =
   /(?<![^ <>])(?:[^ <>]*\/\/|[^./ <>]*\.[^ <>]*[/?#])[^ <>]*|(?<![^ *_~(])www\.[^ <>]+/giu;
-const punctuation = /[\\`*_\[\]<>]/u;
-const urlLiteral =
-  /(?<=[A-Za-z0-9])_(?=[A-Za-z0-9])/u.source + "|" + entityAmp.source;
+const urlLiteral = /(?<=[A-Za-z0-9])_+(?=[A-Za-z0-9])|&/gu;
 const markdown = new RegExp(
-  /(?<!`)`[^`\n]+`(?!`)/u.source + `|(${urlLiteral})|${punctuation.source}`,
+  /(?<!`)`[^`\n]+`(?!`)|[\\`*_\[\]<>]/u.source + "|" + entityAmp.source,
   "gu",
 );
 
 /** Match report_projection._escape_markdown, including URL literals. */
 function escapeMarkdown(value: string): string {
-  if (!punctuation.test(value) && !entityAmp.test(value)) return value;
-  const inUrl = new Uint8Array(value.length);
-  for (const match of value.matchAll(urlTokens)) {
-    inUrl.fill(1, match.index, match.index + match[0].length);
+  if (value.search(markdown) < 0) return value;
+  const literal = new Uint8Array(value.length);
+  for (const url of value.matchAll(urlTokens)) {
+    for (const match of url[0].matchAll(urlLiteral)) {
+      const start = url.index + match.index;
+      literal.fill(1, start, start + match[0].length);
+    }
   }
-  return value.replace(markdown, (match, literal, offset: number) =>
-    match.length > 1 || (literal && inUrl[offset]) ? match : "\\" + match,
+  return value.replace(markdown, (match, offset: number) =>
+    match.length > 1 || literal[offset] ? match : "\\" + match,
   );
 }
 

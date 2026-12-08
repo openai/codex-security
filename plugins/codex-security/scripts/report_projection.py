@@ -37,14 +37,10 @@ URL_TOKEN_RE = re.compile(
     r"(?<![^\s<>])(?:[^\s<>]*//|[^./\s<>]*\.[^\s<>]*[/?#])[^\s<>]*"
     r"|(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
 )
-PUNCTUATION = r"[\\`*_\[\]<>]"
-MARKDOWN_ESCAPE_RE = re.compile(f"{PUNCTUATION}|{ENTITY_AMP_RE}")
-# GFM autolinks keep backslashes. An underscore between ASCII letters or
-# digits can stay literal because it cannot delimit emphasis.
-URL_LITERAL = rf"(?<=[A-Za-z0-9])_(?=[A-Za-z0-9])|{ENTITY_AMP_RE}"
-MARKDOWN_SPAN_RE = re.compile(
-    rf"(?P<code>{INLINE_CODE_RE})|(?P<literal>{URL_LITERAL})|{PUNCTUATION}"
-)
+# Backslashes alter GFM link destinations. Intraword runs cannot delimit emphasis.
+URL_LITERAL_RE = re.compile(r"(?<=[A-Za-z0-9])_+(?=[A-Za-z0-9])|&")
+MARKDOWN_ESCAPE_RE = re.compile(rf"[\\`*_\[\]<>]|{ENTITY_AMP_RE}")
+MARKDOWN_SPAN_RE = re.compile(f"{INLINE_CODE_RE}|{MARKDOWN_ESCAPE_RE.pattern}")
 
 
 class ReportProjectionError(ValueError):
@@ -62,20 +58,14 @@ def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
 def _escape_markdown(value: str) -> str:
     if MARKDOWN_ESCAPE_RE.search(value) is None:
         return value
-    urls = URL_TOKEN_RE.finditer(value)
-    current = None
+    literal = bytearray(len(value))
+    for url in URL_TOKEN_RE.finditer(value):
+        for match in URL_LITERAL_RE.finditer(value, *url.span()):
+            literal[match.start() : match.end()] = b"\x01" * len(match[0])
 
     def escape(match: re.Match[str]) -> str:
-        nonlocal current
-        if match.lastgroup == "code":
+        if len(match[0]) > 1 or literal[match.start()]:
             return match[0]
-        if match.lastgroup == "literal":
-            while current is None or current.end() <= match.start():
-                current = next(urls, None)
-                if current is None:
-                    break
-            if current and current.start() <= match.start():
-                return match[0]
         return "\\" + match[0]
 
     return MARKDOWN_SPAN_RE.sub(escape, value)
