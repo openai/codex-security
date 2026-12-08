@@ -444,10 +444,11 @@ def test_missing_projection_keeps_surface_links_and_independent_reviews(
 
 
 @pytest.mark.parametrize(
-    ("worker_attempt", "claimed_attempt", "pending_count"), [(1, 1, 0), (2, 1, 1), (1, True, 1)]
+    ("worker_attempt", "claimed_attempt", "resolved"),
+    [(1, 1, True), (2, 1, False), (1, True, False)],
 )
 def test_parent_resolution_requires_matching_worker_attempt(
-    publication_scan, stopped_coverage, worker_attempt, claimed_attempt, pending_count
+    publication_scan, stopped_coverage, worker_attempt, claimed_attempt, resolved
 ):
     scan = publication_scan()
     result = scan.add_worker(attempt=worker_attempt)
@@ -460,15 +461,12 @@ def test_parent_resolution_requires_matching_worker_attempt(
     )
     rejection = projected_row(worker_id, surface, "surface-1")
     rejection["provenance"]["attempt"] = claimed_attempt
-    parent_coverage(
-        scan,
-        mtime_ns=200,
-        surfaces=[rejection],
-        reviews=[{"workerId": worker_id, "attempt": 1, "completeness": "complete"}],
-    )
+    parent_coverage(scan, mtime_ns=200, surfaces=[rejection])
     coverage = stopped_coverage(scan)
     pending = [item for item in coverage["deferred"] if item.get("reason") == deferred["reason"]]
-    assert len(pending) == pending_count
+    task = projected_row(worker_id, deferred, "deferred-1", attempt=worker_attempt)
+    assert pending == ([] if resolved else [task])
+    assert all(type(row["provenance"]["attempt"]) is int for row in pending)
 
 
 @pytest.mark.parametrize("selected_checkpoint", [False, True])
