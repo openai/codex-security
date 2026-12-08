@@ -109,51 +109,42 @@ test("only edits to existing direct pytest modules skip independent jobs, even i
   env.GIT_CONFIG_GLOBAL = join(cwd, "empty.gitconfig");
   env.GIT_CONFIG_NOSYSTEM = "1";
   const git = (args, input) =>
-    execFileSync("git", args, { cwd, env, input, encoding: "utf8" });
+    execFileSync("git", args, { cwd, env, input, encoding: "utf8" }).trim();
   git(["init", "-q"]);
   git(["config", "user.name", "CI Fixture"]);
   git(["config", "user.email", "fixture@example.com"]);
+  // Stage over 1 MiB of modified paths before test_added.py without writing thousands of files.
+  const prefix = "test_" + "a".repeat(200);
+  const modules = Array.from({ length: 5_000 }, (_, i) => prefix + i + ".py");
   let revision = 0;
   function commit(...names) {
-    const blob = git(
-      ["hash-object", "-w", "--stdin"],
-      String(revision++),
-    ).trim();
-    const entries = names.map(
+    const blob = git(["hash-object", "-w", "--stdin"], String(++revision));
+    const entries = [...modules, ...names].map(
       (name) => `100644 ${blob}\tplugins/codex-security/tests/${name}\n`,
     );
     git(["update-index", "--index-info"], entries.join(""));
     git(["commit", "-qm", "fixture"]);
   }
-  // More than 1 MiB of modified paths sort before test_added.py in the diff.
-  const modules = Array.from(
-    { length: 6_000 },
-    (_, i) => `test_${i}_${"module_".repeat(24)}.py`,
-  );
-  commit(...modules, "test_2fa.py", "conftest.py");
+  commit("test_2fa.py", "conftest.py");
   const reduced = {
     ...fullQualification,
     "compatibility-matrix": matrix(...baselineNode, ubuntuNode("26"), macNode),
     required: required(...build, ...pluginJobs, "workflow-quality"),
   };
   for (const [names, expected] of [
-    [[...modules, "test_2fa.py"], reduced],
-    [[...modules, "test_added.py"], fullQualification],
+    [["test_2fa.py"], reduced],
+    [["test_2fa.py", "test_added.py"], fullQualification],
     [["test_2fa.py", "conftest.py"], fullQualification],
   ]) {
     commit(...names);
     fs.writeFileSync(output, "");
     execFileSync(process.execPath, [script], { cwd, env });
-    const lines = fs.readFileSync(output, "utf8").trim().split("\n");
-    assert.deepEqual(Object.fromEntries(lines.map((line) => line.split("="))), {
-      ...Object.fromEntries(
-        Object.entries(expected).map(([key, value]) => [
-          key,
-          JSON.stringify(value),
-        ]),
-      ),
-      "audit-lockfiles": "",
-    });
+    const outputs = {};
+    for (const line of fs.readFileSync(output, "utf8").trim().split("\n")) {
+      const [key, value] = line.split("=");
+      outputs[key] = key === "audit-lockfiles" ? value : JSON.parse(value);
+    }
+    assert.deepEqual(outputs, { ...expected, "audit-lockfiles": "" });
   }
 });
 
