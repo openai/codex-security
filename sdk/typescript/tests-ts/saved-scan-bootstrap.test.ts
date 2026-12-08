@@ -36,6 +36,7 @@ import {
 import { EMBEDDING_MODEL } from "../src/server/embeddings.js";
 import { mockEmbeddingApi } from "./support/deduplication.js";
 import { readJson } from "./support/json.js";
+import { createPythonVenv } from "./support/python-probe.js";
 import type { FindingsDocument, Finding } from "../src/models.js";
 import type { CodexReview } from "../src/deduplication/codex-review.js";
 import { screeningPairSlot } from "../src/deduplication/deduplication-reviewer.js";
@@ -969,26 +970,7 @@ test("latest and workflow accept a configured interpreter inside unrelated saved
     );
     return result["workflow"];
   }
-  const runtime = join(target, "venv");
-  const configured = join(
-    runtime,
-    process.platform === "win32" ? "Scripts/python.exe" : "bin/python3",
-  );
-  // Build from the base interpreter and inherit packages like tomli from the parent venv.
-  execFileSync(f.python, [
-    "-I",
-    "-c",
-    [
-      "import pathlib, site, subprocess, sys",
-      "base = pathlib.Path(sys.base_prefix)",
-      "names = ['python.exe'] if sys.platform == 'win32' else [f'bin/python{sys.version_info.major}.{sys.version_info.minor}', 'bin/python3', 'bin/python']",
-      "python = next(base / name for name in names if (base / name).is_file())",
-      "subprocess.run([str(python), '-I', '-m', 'venv', '--copies', '--without-pip', '--system-site-packages', sys.argv[1]], check=True)",
-      "library = next(pathlib.Path(sys.argv[1]).rglob('site-packages'))",
-      "(library / 'parent.pth').write_text('\\n'.join(site.getsitepackages()), encoding='utf-8')",
-    ].join("\n"),
-    runtime,
-  ]);
+  const configured = createPythonVenv(f.python, join(target, "venv"));
   expect(await f.select("latest", f.repository, { PYTHON: configured })).toBe(
     f.second,
   );
