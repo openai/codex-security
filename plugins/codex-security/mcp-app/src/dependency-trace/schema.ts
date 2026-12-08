@@ -1,7 +1,7 @@
 import * as z from "zod/v4";
 
 const text = z.string().trim().min(1);
-const literalName = z.string().min(1);
+const literalName = z.string().min(1).regex(/\S/u);
 
 export const traceInputSchema = z
   .strictObject({
