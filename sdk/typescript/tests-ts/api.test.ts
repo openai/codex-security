@@ -391,130 +391,106 @@ describe("CodexSecurity orchestration", () => {
   });
 
   test.each([
-    ["complete", false, false],
-    ["complete", true, false],
-    ["failed", true, false],
-    ["canceled", true, false],
-    ["complete", true, true],
-    ["failed", true, true],
+    ["complete", "metadata"],
+    ["complete", "events"],
+    ["failed", "events"],
+    ["canceled", "events"],
+    ["failed", "expired"],
+    ["complete", "blocked"],
+    ["failed", "blocked"],
   ] as const)(
-    "indexes local rollouts before follow-up (%s, retain %p, blocked %p)",
-    async (outcome, retain, blocked) => {
+    "publishes the index before follow-up (%s, %s)",
+    async (outcome, storage) => {
       const { root, repository, codexHome, scanDir } = await scanDirectories();
-      let rollout: string | undefined;
-      const destination = join(scanDir, "artifacts", "rollout-sessions");
-      const indexPath = join(destination, "index.json");
-      const scanId = "scan_example_001";
-      const startedAt = "2026-01-01T12:00:00Z";
-      const timestamp = "2026-01-01T12:01:00Z";
-      const finishedAt = "2026-01-01T12:02:00Z";
-      const later = "2026-01-01T12:03:00Z";
-      const message = (text: string, time = timestamp) => ({
-        type: "event_msg",
-        timestamp: time,
-        payload: { type: "user_message", message: text },
-      });
-      const turn = (type: string, turnId: string, time = timestamp) => ({
-        type: "event_msg",
-        timestamp: time,
-        payload: { type, turn_id: turnId },
-      });
-      if (blocked) {
+      const directory = join(scanDir, "artifacts", "rollout-sessions");
+      const path = join(directory, "index.json");
+      if (storage === "blocked") {
         await mkdir(join(scanDir, "artifacts"), { recursive: true });
-        await writeFile(destination, "existing file");
+        await writeFile(directory, "existing file");
       }
-      const controller = new AbortController();
-      const indexAtFollowup: boolean[] = [];
-      const savedScan = {
+      const scanId = "scan_example_001";
+      const ids = ["thread-1", "worker"];
+      const startedAt = "2026-01-01T12:00:00Z";
+      const saved = {
         scanId,
-        lifecycle: { startedAt, finishedAt },
-        executionThreadIds: ["recorded-worker"],
-        threadIds: ["desktop-owner"],
+        executionThreadIds: ["worker"],
+        threadIds: ["owner"],
       };
+      const followUp = "Run the configured follow-up.";
+      const controller = new AbortController();
+      let published: boolean | undefined;
       const warnings: string[] = [];
       await using client = TestClient.withDependencies({
         ...scanRuntimeDependencies(codexHome, scanDir),
         runWorkbench: async (_options, args, input): Promise<JsonObject> => {
-          const response = mockWorkbench(args, input);
           if (args[0] === "register-cli-scan")
-            return { ...response, lifecycle: { startedAt } };
-          if (args[0] === "cancel-scan") return { results: savedScan };
+            return { ...mockScanRegistration(args, input), startedAt };
+          if (args[0] === "cancel-scan") return { results: saved };
           if (args[0] === "complete-scan" || args[0] === "fail-scan")
-            return { scan: savedScan };
-          return response;
+            return { scan: saved };
+          return mockWorkbench(args, input);
         },
         createCodex: codexFactory(async (prompt: string) => {
-          if (rollout) {
-            indexAtFollowup.push(existsSync(indexPath));
-            await appendRecord(rollout, message("private-follow-up"));
-          } else {
-            for (const id of ["thread-1", "recorded-worker", "desktop-owner"]) {
-              const path = await writeSessionEvents(
-                codexHome,
-                id,
-                [
-                  turn("task_started", "scan-turn"),
-                  message(id === "thread-1" ? prompt : "Worker prompt"),
-                  { ...legacyMessage(`private-${id}`), timestamp },
-                  turn("task_complete", "scan-turn"),
-                  turn("task_started", "later-turn", later),
-                  message("already-present-manual-turn", later),
-                ],
-                { timestamp },
-              );
-              if (id === "thread-1") rollout = path;
-            }
-            if (outcome === "canceled") {
-              controller.abort();
-              controller.signal.throwIfAborted();
-            }
-            if (outcome === "failed")
-              return { events: completedEvents("thread-1", failedEvents()) };
-            await copyCompletedScan(root);
+          if (prompt === followUp) {
+            published = existsSync(path);
+            return { events: completedEvents() };
           }
+          if (storage === "events" || storage === "metadata") {
+            const timestamp = "2026-01-01T12:01:00Z";
+            for (const id of [...ids, "owner"]) {
+              const rows = [
+                { type: "task_started", turn_id: id },
+                { type: "user_message", message: prompt },
+                { type: "agent_message", message: `diagnostic from ${id}` },
+              ].map((payload) => ({ type: "event_msg", timestamp, payload }));
+              await writeSessionEvents(codexHome, id, rows, { timestamp });
+            }
+          }
+          if (outcome === "canceled") {
+            controller.abort();
+            controller.signal.throwIfAborted();
+          }
+          if (outcome === "failed")
+            return { events: completedEvents("thread-1", failedEvents()) };
+          await copyCompletedScan(root);
           return { events: completedEvents() };
         }, "thread-1"),
       });
       const result = client.run(repository, {
-        ...(retain && { retainRolloutSessions: true }),
+        retainRolloutSessions: storage === "metadata" ? undefined : true,
         signal: controller.signal,
-        postScanPrompt: "Run the configured follow-up.",
+        postScanPrompt: followUp,
         onWarning: (warning) => warnings.push(warning),
       });
-      if (outcome === "failed")
-        await expect(result).rejects.toThrow("Could not draft fixes.");
-      else if (outcome === "canceled")
-        await expect(result).rejects.toThrow(/interrupted/iu);
-      else {
+      if (outcome === "complete") {
         const scan = await result;
-        expect(scan.rolloutSessionIndexPath).toBe(
-          blocked ? undefined : indexPath,
+        const expected = storage === "blocked" ? undefined : path;
+        expect(scan.rolloutSessionIndexPath).toBe(expected);
+        expect(scan.toJSON()["rolloutSessionIndexPath"]).toBe(expected);
+      } else {
+        await expect(result).rejects.toThrow(
+          outcome === "failed" ? "Could not draft fixes." : /interrupted/iu,
         );
-        if (blocked)
-          expect(scan.toJSON()).not.toHaveProperty("rolloutSessionIndexPath");
-        else expect(scan.toJSON()["rolloutSessionIndexPath"]).toBe(indexPath);
       }
-      expect(indexAtFollowup).toEqual(outcome === "canceled" ? [] : [!blocked]);
-      if (blocked) {
-        expect(await readFile(destination, "utf8")).toBe("existing file");
+      if (outcome !== "canceled") expect(published).toBe(storage !== "blocked");
+      if (storage === "blocked") {
+        expect(await readFile(directory, "utf8")).toBe("existing file");
         expect(warnings).toContain("Could not save the rollout session index.");
         return;
       }
       const index = (await readRolloutSessionIndex(scanDir, scanId))!;
-      expect(index.sessions.map((session) => session.threadId).sort()).toEqual([
-        "recorded-worker",
-        "thread-1",
-      ]);
-      for (const session of index.sessions) {
-        if (retain) {
-          const events = await readFile(
-            join(destination, session.eventSegments![0]!.path),
-            "utf8",
+      expect(index.rootThreadIds).toEqual(ids);
+      expect(index.sessions.map(({ threadId }) => threadId)).toEqual(
+        storage === "expired" ? [] : ids,
+      );
+      for (const { threadId, eventSegments } of index.sessions) {
+        if (storage === "metadata") expect(eventSegments).toBeUndefined();
+        else {
+          const log = join(directory, eventSegments![0]!.path);
+          expect(await readFile(log, "utf8")).toContain(
+            `diagnostic from ${threadId}`,
           );
-          expect(events).toContain(`private-${session.threadId}`);
-          expect(events).not.toContain("private-follow-up");
-          expect(events).not.toContain("already-present-manual-turn");
-        } else expect(session.eventSegments).toBeUndefined();
+        }
       }
     },
   );

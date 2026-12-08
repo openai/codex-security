@@ -3747,7 +3747,7 @@ export class CodexSecurity {
           if (!rootThreadId) return;
           const onWarning = notifyObserver(options, "onWarning");
           try {
-            const sessions = await scanRolloutSessions({
+            const rollouts = await scanRolloutSessions({
               codexHome: runtimeHome,
               workerReceipts,
               rootThreadId,
@@ -3764,15 +3764,13 @@ export class CodexSecurity {
                 scanTurnStatus !== "completed" ||
                 customValidation.status === "running",
             });
-            if (!sessions.length) return;
             return await writeRolloutSessionIndex({
               expectedDirectory,
               stateDirectory,
               startedAt,
               scanDir,
               scanId,
-              rootThreadIds: [rootThreadId, ...executionThreadIds],
-              sessions,
+              ...rollouts,
               retainEvents: options.retainRolloutSessions === true,
               signal,
               onWarning,
@@ -4281,7 +4279,7 @@ export class CodexSecurity {
       return result;
     } catch (error) {
       // A disconnected stream can leave the scan running without a terminal event.
-      if (scanTurnStatus !== null) turnEndedAt ??= new Date().toISOString();
+      turnEndedAt ??= new Date().toISOString();
       // Capture who stopped the scan before cleanup can fire another signal.
       const callerCancellation =
         callerSignal.aborted && Object.is(signal.reason, callerSignal.reason)
@@ -4417,13 +4415,6 @@ export class CodexSecurity {
           );
           savedScan = saved["scan"];
           const progress = asRecord(savedScan)?.["progress"];
-          // An ended attachment can have its own cutoff while the scan remains resumable.
-          if (
-            isTerminalScanProgress(progress) ||
-            options.resumeScanId !== undefined
-          ) {
-            await saveRollouts?.(savedScan);
-          }
           if (isRecord(progress) && progress["status"] === "complete") {
             const scanId = activeScan.id;
             activeScan = null;
@@ -4508,7 +4499,8 @@ export class CodexSecurity {
                 : snapshot?.cost),
           );
           activeScan = null;
-          savedScan = stopped ?? savedScan;
+          if (!isTerminalScanProgress(asRecord(savedScan)?.["progress"]))
+            savedScan = stopped ?? savedScan;
         } catch {}
       }
       await saveRollouts?.(savedScan);

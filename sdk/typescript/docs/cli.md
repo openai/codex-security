@@ -2548,9 +2548,10 @@ data even though scan recipes do not store credentials.
 To find a local scan’s coordinator and worker threads after its native logs
 expire, run `scans show SCAN_ID --json` and open `rolloutSessionIndexPath`.
 Scan JSON and failure output with `--json --full-output` also include the path
-when available. The private index marks threads identified by the scan or a
-worker receipt as `recorded`. Threads linked by parent and time are `inferred`
-and may belong to another turn.
+when available. The private index lists IDs from the scan and its worker
+receipts in `rootThreadIds`, including threads whose native logs have expired.
+In `sessions`, threads with those IDs are `recorded`. Descendants identified
+by parent and time are `inferred` and may belong to another turn.
 
 Pass `--retain-rollout-sessions` to `scan` or `bulk-scan` to save attributable
 JSONL events alongside the index in `artifacts/rollout-sessions/`. These files
