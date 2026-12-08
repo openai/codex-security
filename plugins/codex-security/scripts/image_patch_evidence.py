@@ -68,7 +68,7 @@ def related_advisories(matches, selected):
     return ids
 
 
-def image_snapshot(sbom, scan, advisories, package, package_type, identity_key=None):
+def image_snapshot(sbom, scan, identity_key, selected_package, advisories):
     if sbom["source"]["type"] != "image" or scan["source"]["type"] != "image":
         raise ValueError("Expected image reports")
     identity = image_identity(sbom["source"]["metadata"])
@@ -77,29 +77,12 @@ def image_snapshot(sbom, scan, advisories, package, package_type, identity_key=N
     if sbom["descriptor"]["configuration"]["search"]["scope"] != "squashed":
         raise ValueError("Use a squashed SBOM covering the final image filesystem")
 
-    def selected_package(artifact, identity):
-        return (
-            artifact["name"] == package
-            and artifact["type"] == package_type
-            and (identity is None or package_identity(artifact) == identity)
-        )
-
-    def selected(match, identity):
-        return not advisory_ids(match).isdisjoint(advisories) and selected_package(
-            match["artifact"], identity
-        )
+    def selected(match):
+        return match["vulnerability"]["id"] in advisories and selected_package(match["artifact"])
 
     matches = scan["matches"]
-    if identity_key is None:
-        keys = {package_identity(m["artifact"]) for m in matches if selected(m, None)}
-        if len(keys) != 1:
-            raise ValueError("Select one baseline advisory and package identity")
-        identity_key = keys.pop()
-        advisories = related_advisories(
-            (m for m in matches if selected_package(m["artifact"], identity_key)), advisories
-        )
-    active = [m for m in matches if selected(m, identity_key)]
-    installed = [a for a in sbom["artifacts"] if selected_package(a, identity_key)]
+    active = [m for m in matches if selected(m)]
+    installed = [a for a in sbom["artifacts"] if selected_package(a)]
     versions = sorted({required_text(a["version"], "installed version") for a in installed})
     summary = {
         "manifest_digest": identity[0],
@@ -107,9 +90,7 @@ def image_snapshot(sbom, scan, advisories, package, package_type, identity_key=N
         "package_identity": identity_key,
         "installed_versions": versions,
         "selected_matches": len(active),
-        "selected_ignored_matches": sum(
-            selected(m, identity_key) for m in scan.get("ignoredMatches", [])
-        ),
+        "selected_ignored_matches": sum(selected(m) for m in scan.get("ignoredMatches", [])),
         "total_matches": len(matches),
         "distinct_advisories": len({m["vulnerability"]["id"] for m in matches}),
     }
@@ -165,12 +146,34 @@ def compare(before_sbom, before_scan, after_sbom, after_scan, advisory, package,
     if database != database_identity(after_scan):
         raise ValueError("Incomparable Grype databases")
 
-    before, active, before_packages = image_snapshot(
-        before_sbom, before_scan, {advisory}, package, package_type
+    def named(artifact):
+        return artifact["name"] == package and artifact["type"] == package_type
+
+    keys = {
+        package_identity(m["artifact"])
+        for m in before_scan["matches"]
+        if named(m["artifact"]) and advisory in advisory_ids(m)
+    }
+    if len(keys) != 1:
+        raise ValueError("Select one baseline advisory and package identity")
+    identity_key = keys.pop()
+
+    def selected_package(artifact):
+        return named(artifact) and package_identity(artifact) == identity_key
+
+    records = (
+        match
+        for scan in (before_scan, after_scan)
+        for bucket in ("matches", "ignoredMatches")
+        for match in scan.get(bucket, [])
+        if selected_package(match["artifact"])
     )
-    advisories = set.union(*(advisory_ids(match) for match in active))
+    advisories = related_advisories(records, {advisory})
+    before, active, before_packages = image_snapshot(
+        before_sbom, before_scan, identity_key, selected_package, advisories
+    )
     after, _, after_packages = image_snapshot(
-        after_sbom, after_scan, advisories, package, package_type, before["package_identity"]
+        after_sbom, after_scan, identity_key, selected_package, advisories
     )
     if before["platform"] != after["platform"]:
         raise ValueError("Image platforms differ")

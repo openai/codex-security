@@ -373,3 +373,19 @@ def test_competing_fixes_across_chained_baseline_aliases_are_inconclusive():
         assert result["before"]["selected_matches"] == 3
         assert result["reported_fixed_versions"] == []
         assert result["scanner_evidence"] == "inconclusive"
+
+
+@pytest.mark.parametrize("bridge_in", ["baseline", "rebuilt"])
+def test_ignored_alias_links_the_selected_advisory_to_an_active_residual(bridge_in):
+    items = reports()
+    before, scan, after, scanned = items
+    sbom, report = (before, scan) if bridge_in == "baseline" else (after, scanned)
+    report["ignoredMatches"] = [
+        {
+            "artifact": sbom["artifacts"][0],
+            "vulnerability": {"id": "alias"},
+            "relatedVulnerabilities": [{"id": "third"}],
+        }
+    ]
+    scanned["matches"] = [{"artifact": after["artifacts"][0], "vulnerability": {"id": "third"}}]
+    assert run(items)["scanner_evidence"] == "still_reported"
