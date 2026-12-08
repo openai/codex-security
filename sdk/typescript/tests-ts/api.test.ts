@@ -859,6 +859,38 @@ describe("CodexSecurity orchestration", () => {
     }
   });
 
+  test.each([
+    ["amazon-bedrock", "openai.gpt-6-cyber"],
+    ["amazon-bedrock-runtime", "us.openai.gpt-6-cyber"],
+  ] as const)(
+    "%s uses AWS credentials and rejects a Cyber program that cannot override the model ID",
+    async (provider, model) => {
+      const { repository } = await repositoryDirectories();
+      const fixture = localClient(
+        {
+          codexOverrides: {
+            profile: "selected",
+            model_provider: "openai",
+            profiles: { selected: { model_provider: provider, model } },
+          },
+        },
+        { AWS_PROFILE: "synthetic", OPENAI_API_KEY: "competing" },
+      );
+      await using client = fixture.client;
+      await expect(client.preflight(repository)).resolves.toMatchObject({
+        model,
+        modelProvider: provider,
+        authentication: { method: "aws_credentials", source: "AWS_PROFILE" },
+      });
+      const options = { cyberAccessProgram: "standard" } as const;
+      for (const operation of ["preflight", "run"] as const)
+        await expect(client[operation](repository, options)).rejects.toThrow(
+          "provisioned model ID",
+        );
+      expect(fixture.prepareRuntime).not.toHaveBeenCalled();
+    },
+  );
+
   test("uses the selected Bedrock profile for authentication and cost limits", async () => {
     const { root, repository, codexHome, scanDir } = await scanDirectories();
     const createCodex = mock(completedCodex(root));
@@ -1463,11 +1495,18 @@ describe("CodexSecurity orchestration", () => {
     expect(fixture.prepareRuntime).not.toHaveBeenCalled();
   });
 
-  test.each(["revision", "registration", "cancellation", "mock"] as const)(
+  test.each([
+    "revision",
+    "catalog",
+    "registration",
+    "cancellation",
+    "mock",
+  ] as const)(
     "keeps existing output when %s prevents scan registration",
     async (failurePoint) => {
       const { root, repository, codexHome, scanDir } = await scanDirectories();
       await writeFile(join(scanDir, "previous.txt"), "previous scan\n");
+      let catalogDirectory: string | undefined;
       const cancellation = new AbortController();
       await using client = new TestClient(
         { pluginPath: PLUGIN_ROOT },
@@ -1479,6 +1518,13 @@ describe("CodexSecurity orchestration", () => {
               throw new Error("fixture revision rejected");
             if (failurePoint === "cancellation") cancellation.abort();
             return null;
+          },
+          resolveScanCyberAccessProgram: async ({ cwd }) => {
+            catalogDirectory = cwd;
+            expect(dirname(cwd)).toBe(dirname(scanDir));
+            expect(await readdir(cwd)).toEqual([]);
+            if (failurePoint === "catalog") throw new Error("Red-only model");
+            return "daybreak_blue";
           },
           runWorkbench: async () => {
             throw new Error("fixture registration rejected");
@@ -1493,7 +1539,10 @@ describe("CodexSecurity orchestration", () => {
           signal: cancellation.signal,
           mock: failurePoint === "mock",
         }),
-      ).rejects.toThrow();
+      ).rejects.toThrow(
+        failurePoint === "catalog" ? "Red-only model" : undefined,
+      );
+      if (catalogDirectory) expect(existsSync(catalogDirectory)).toBe(false);
       expect(await readFile(join(scanDir, "previous.txt"), "utf8")).toBe(
         "previous scan\n",
       );
@@ -1522,8 +1571,14 @@ describe("CodexSecurity orchestration", () => {
           prepareRuntime: async () => preparedRuntime(codexHome),
           resolvePluginPython: async () => "/managed/python",
           repositoryRevision: async () => null,
+          resolveScanCyberAccessProgram: async () => "daybreak_blue",
           runWorkbench: async (_options, args, input): Promise<JsonObject> => {
-            if (args[0] === "register-cli-scan") registration = args;
+            if (args[0] === "register-cli-scan") {
+              registration = args;
+              const recipe = JSON.parse(input!).recipe;
+              expect(recipe.cyberAccessProgram).toBeUndefined();
+              expect(recipe.requestedCyberAccessProgram).toBe("daybreak_blue");
+            }
             const result = await runWorkbench(
               {
                 ..._options,
@@ -1539,7 +1594,12 @@ describe("CodexSecurity orchestration", () => {
             }
             return result;
           },
-          createCodex: codexFactory(scanDidNotStart),
+          createCodex: codexFactory(
+            async (_prompt: string, turn: { cyberAccessProgram?: string }) => {
+              expect(turn.cyberAccessProgram).toBe("daybreak_blue");
+              return scanDidNotStart();
+            },
+          ),
         },
       );
 

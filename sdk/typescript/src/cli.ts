@@ -239,6 +239,7 @@ import {
   DEFAULT_CODEX_CONFIG,
   deepMerge,
   EXTERNAL_CODEX_PROVIDERS,
+  isBedrockProvider,
   isExternalModelProvider,
   mergeCodexOverrides,
   inlineToml,
@@ -6526,6 +6527,11 @@ export async function main(
             createSecurity: dependencies.createSecurity,
             planComponents: dependencies.planComponents,
             matchFindings: dependencies.matchFindings,
+            onWarning: (warning) => {
+              const message = diagnosticValue(warning);
+              if (dashboard !== null) dashboard.note(`Warning: ${message}`);
+              else errorOutput.write(`codex-security: warning: ${message}\n`);
+            },
             onPlan: (components) => {
               if (dashboard === null && options.maxTotalCost !== undefined)
                 errorOutput.write(
@@ -12660,6 +12666,14 @@ async function executeScan(
       onScanRegistered: (scan) => {
         registeredScan = scan;
         scanDir = scan.scanDir;
+        if (
+          arguments_.cyberAccessProgram === undefined &&
+          scan.cyberAccessProgram === "daybreak_blue"
+        ) {
+          const message = "Requesting Daybreak Blue for this scan.";
+          if (dashboard !== null) dashboard.note(message);
+          else writeAboveProgress(() => progress?.stage(message));
+        }
       },
       onLifecycle: verbose
         ? (scan) =>
@@ -12686,7 +12700,7 @@ async function executeScan(
           isChatGptAuthentication(authentication, auth),
         );
         const bedrock =
-          providerOptions.provider === "amazon-bedrock" ||
+          isBedrockProvider(providerOptions.provider) ||
           authentication.method === "aws_credentials";
         diagnostic("authentication.selected", {
           requested: auth ?? DEFAULT_SCAN_AUTH,
@@ -13032,7 +13046,9 @@ async function executeScan(
                     finding,
                     validationProvider,
                     auth,
-                    cyberAccessProgram: arguments_.cyberAccessProgram,
+                    cyberAccessProgram:
+                      arguments_.cyberAccessProgram ??
+                      result.requestedCyberAccessProgram,
                     safetyIdentifier: arguments_.safetyIdentifier,
                     signal: preparationAbortController.signal,
                   }));
@@ -13447,7 +13463,8 @@ async function executeScan(
           }).metadata,
           otel: patchOtel,
           daybreakFeatures: patchDaybreakFeatures,
-          cyberAccessProgram: arguments_.cyberAccessProgram,
+          cyberAccessProgram:
+            arguments_.cyberAccessProgram ?? result.requestedCyberAccessProgram,
           safetyIdentifier: arguments_.safetyIdentifier,
           auth,
           findingInstructions: patchSelection?.instructions,
@@ -13602,7 +13619,7 @@ function scanFailureMessage(
   // read-only TMPDIR would otherwise be reported as a credential problem.
   if (classification === "local") return diagnosticValue(error);
   if (
-    provider === "amazon-bedrock" ||
+    isBedrockProvider(provider) ||
     authentication?.method === "aws_credentials"
   ) {
     const detail = diagnosticValue(error);
@@ -13967,6 +13984,8 @@ function componentScanEventLine(
   showCost: boolean,
   requestedAuth?: ScanAuthMode,
 ): string | null {
+  if (event.type === "warning")
+    return `codex-security: ${componentName} | warning: ${diagnosticValue(event.value)}\n`;
   if (event.type === "authentication") {
     return isChatGptAuthentication(event.value, requestedAuth)
       ? `codex-security: ${componentName} | ${ACCOUNT_LIMITS_UNAVAILABLE}\n`
@@ -14216,7 +14235,7 @@ async function parseScanCodexOverrides(
   // model default. Validate providers selected by CLI or project settings.
   if (
     !isExternalModelProvider(selectedProvider) &&
-    selectedProvider !== "amazon-bedrock"
+    !isBedrockProvider(selectedProvider)
   ) {
     return parseCodexOverrides(values, model, effort, provider, defaults);
   }
@@ -14372,7 +14391,7 @@ function requireExternalProviderModel(
   provider: unknown,
   command?: "info",
 ): void {
-  if (isExternalModelProvider(provider) || provider === "amazon-bedrock") {
+  if (isExternalModelProvider(provider) || isBedrockProvider(provider)) {
     const selectedModel = scanModel(config);
     if (typeof selectedModel !== "string" || !selectedModel.trim()) {
       throw new CodexSecurityError(
