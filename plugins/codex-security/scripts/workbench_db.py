@@ -3017,34 +3017,24 @@ def finding_artifact_paths(scan_dir: Path, details: dict[str, Any]) -> list[str]
     if scan_local_regular_file(scan_dir, report_path):
         artifacts.append(report_path)
 
-    poc_relative = report_relative.parent / "poc"
-    poc_root = scan_dir.joinpath(*poc_relative.parts)
-    try:
-        if not stat.S_ISDIR(poc_root.stat(follow_symlinks=False).st_mode):
-            return artifacts
-    except OSError:
-        return artifacts
-
-    for directories_seen, (current_directory, directory_names, file_names) in enumerate(
-        os.walk(poc_root, topdown=True, followlinks=False), start=1
-    ):
-        if directories_seen > FINDING_ARTIFACT_DIRECTORIES_LIMIT:
-            break
-        current_path = Path(current_directory)
-        directory_names[:] = [
-            name for name in sorted(directory_names) if not (current_path / name).is_symlink()
-        ]
-        for file_name in sorted(file_names):
-            candidate = current_path / file_name
-            try:
-                relative_path = candidate.relative_to(scan_dir).as_posix()
-            except ValueError:
-                continue
-            if not scan_local_regular_file(scan_dir, relative_path):
-                continue
-            artifacts.append(relative_path)
-            if len(artifacts) >= FINDING_ARTIFACTS_LIMIT:
-                return artifacts
+    # Append children behind their siblings so deep fixtures cannot crowd out a reproducer.
+    directories = [report_relative.parent / "poc"]
+    for directory in directories:
+        root = scan_dir / directory
+        if os.path.islink(root):
+            continue
+        _, children, files = next(os.walk(root), (None, [], []))
+        for name in sorted(files):
+            path = (directory / name).as_posix()
+            if scan_local_regular_file(scan_dir, path):
+                artifacts.append(path)
+                if len(artifacts) >= FINDING_ARTIFACTS_LIMIT:
+                    return artifacts
+        for name in sorted(children):
+            if len(directories) >= FINDING_ARTIFACT_DIRECTORIES_LIMIT:
+                break
+            if not os.path.islink(root / name):
+                directories.append(directory / name)
     return artifacts
 
 

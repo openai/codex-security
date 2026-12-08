@@ -1698,6 +1698,14 @@ def test_writeup_and_poc_projection_keeps_safe_artifacts_and_omits_escaped_sourc
         (poc / os.fsdecode(b"caf\xe9.txt")).write_text("Supplemental fixture.\n")
         assert get_scan(state, scan_id)["scan"]["findings"][0]["artifactPaths"] == expected
 
+    packages = poc / ".venv" / "lib"
+    packages.mkdir(parents=True)
+    for index in range(40):
+        (packages / f"package-{index}.py").touch()
+    artifacts = get_scan(state, scan_id)["scan"]["findings"][0]["artifactPaths"]
+    assert artifacts[: len(expected)] == expected
+    assert len(artifacts) == 40
+
 
 # The 2048-byte display limit cuts through the first multibyte character,
 # making the displayed path the name of a different file in the same tree.
