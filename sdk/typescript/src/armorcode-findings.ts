@@ -116,7 +116,9 @@ export function normalizeArmorCodeFindings(
             : (description ?? mitigation),
         url,
         ...(Array.isArray(finding["cve"]) && {
-          advisory_ids: strings(finding["cve"]),
+          advisory_ids: finding["cve"].filter(
+            (value): value is string => typeof value === "string",
+          ),
         }),
         locations: locations.flatMap((value) => {
           if (!isRecord(value)) return [];

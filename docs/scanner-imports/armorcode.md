@@ -38,9 +38,9 @@ The import preserves the complete source record as evidence. It maps severity,
 description, mitigation, finding URLs, CVE identifiers, file path and line
 number, and the last-updated timestamp when present. The evidence URL uses the
 source scanner's `url` or, if blank or missing, a valid ArmorCode `findingUrl`.
-An invalid fallback stays only in the original record. Findings whose `scanType` contains `SAST` also expose
-their source status, scanner origin and verdict, rule IDs, CWE IDs, and
-mitigation as typed SAST details. A record's `sourceRepositoryUrl`,
+Invalid fallback links stay in the original record. Findings whose `scanType`
+contains `SAST` also expose source status, scanner origin and verdict, rule IDs,
+CWE IDs, and mitigation as typed SAST details. A record's `sourceRepositoryUrl`,
 `repositoryUrl`, or repository URL is projected when present. Unknown severities
 are retained as `unknown`. The local assessment starts as `not_assessed`.
 Repeated IDs in a single input are excluded as ambiguous. Repeat imports with

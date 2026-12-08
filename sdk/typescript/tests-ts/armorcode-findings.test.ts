@@ -111,13 +111,14 @@ test("the API envelope binds generic findings to the same checkout as native SAS
 test("use only valid fallback links when the scanner link is blank", () => {
   const link = "https://armorcode.example/1";
   const row = { title: "Example", url: " " };
-  const { findings } = normalizeArmorCodeFindings([
+  const rows = [
     { ...row, id: 1, findingUrl: link },
     { ...row, id: 2, findingUrl: "/relative" },
     { ...row, id: 3, findingUrl: "https://user@example.org" },
-  ]);
-  const urls = findings.map(({ evidence }) => evidence.url);
-  expect(urls).toEqual([link, null, null]);
+  ];
+  const { findings } = normalizeArmorCodeFindings(rows);
+  expect(findings.map((f) => f.evidence.url)).toEqual([link, null, null]);
+  expect(findings.map((f) => f.evidence.source_data)).toEqual(rows);
 });
 
 test("numeric and text aliases for the same ArmorCode ID exclude both rows", async () => {
