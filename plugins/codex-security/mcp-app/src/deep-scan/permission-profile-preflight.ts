@@ -4,10 +4,9 @@ import { asRecord as record } from "../record.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface, type Interface } from "node:readline";
 import { createReadStream } from "node:fs";
-import { isNativePolicyRefusal } from "../native-policy-refusals.js";
 import { isDeepStrictEqual } from "node:util";
 import { version as MCP_APP_VERSION } from "../../package.json";
-import { DeepScanNonRetryableError } from "./errors.js";
+import { DeepScanNonRetryableError, parentPolicyRefusal } from "./errors.js";
 import { executablePathForSpawn } from "../executable-path.js";
 import { isPermissionProfileFallbackWarning } from "../../../scripts/codex_profile.mjs";
 
@@ -186,8 +185,7 @@ async function readParentRollout(
   watchRefusal = false,
 ) {
   let position = 0;
-  let foundContext = false;
-  let cyberAccessProgram: CyberAccessProgram | undefined;
+  let context: JsonRecord | undefined;
   let finished = false;
   let refusal: string | undefined;
   let pending: Promise<void> | undefined;
@@ -195,61 +193,49 @@ async function readParentRollout(
   async function refresh(initial = false) {
     const input = createReadStream(path, { start: position, encoding: "utf8" });
     const lines = createInterface({ input, crlfDelay: Infinity });
+    let incomplete = false;
     try {
-      let incomplete = false;
       for await (const line of lines) {
-        incomplete = false;
         if (!line.trim()) continue;
         let entry;
         try {
           entry = record(JSON.parse(line));
+          incomplete = false;
         } catch (error) {
-          if (initial && !foundContext) throw error;
+          if (initial && !context) throw error;
           incomplete = true;
           continue;
         }
         const payload = record(entry?.payload);
         if (payload?.turn_id !== turnId) continue;
-        if (entry?.type === "turn_context" && !foundContext) {
-          foundContext = true;
-          if (typeof payload.cyber_access_program === "string")
-            cyberAccessProgram =
-              payload.cyber_access_program as CyberAccessProgram;
+        if (entry?.type === "turn_context") {
+          context ??= payload;
           if (!watchRefusal) return;
         }
-        if (entry?.type !== "event_msg") continue;
-        if (payload.type === "task_complete") {
-          const error = record(payload.error);
-          const code = error?.codex_error_info;
-          const message = error?.message;
-          if (
-            typeof message === "string" &&
-            (code === "cyber_policy" ||
-              code === "bio_policy" ||
-              code === "misalignment_policy_violation" ||
-              ((code == null ||
-                code === "invalid_prompt" ||
-                code === "other") &&
-                isNativePolicyRefusal(message)))
-          )
-            refusal = message;
-        } else if (payload.type !== "turn_aborted") continue;
-        finished = true;
-        return;
+        if (!watchRefusal || entry?.type !== "event_msg") continue;
+        if (
+          payload.type === "task_complete" ||
+          payload.type === "turn_aborted"
+        ) {
+          if (payload.type === "task_complete")
+            refusal = parentPolicyRefusal(payload.error);
+          finished = true;
+          return;
+        }
       }
-      // Retry a partial tail, but keep inspecting complete records after a damaged line.
+      // Retry a partial tail, but keep inspecting records after a damaged line.
       if (!incomplete) position += input.bytesRead;
     } catch (error) {
-      if (initial && !foundContext) throw error;
+      if (initial && !context) throw error;
     } finally {
       lines.close();
       input.destroy();
     }
   }
+
   await refresh(true);
   async function readRefusal() {
     if (!finished) {
-      // Unavailable or partially written history cannot establish a terminal failure.
       pending ??= refresh().finally(() => {
         pending = undefined;
       });
@@ -257,8 +243,10 @@ async function readParentRollout(
     }
     return refusal;
   }
+  const program = context?.cyber_access_program;
   return {
-    cyberAccessProgram,
+    cyberAccessProgram:
+      typeof program === "string" ? (program as CyberAccessProgram) : undefined,
     readRefusal: watchRefusal ? readRefusal : undefined,
   };
 }

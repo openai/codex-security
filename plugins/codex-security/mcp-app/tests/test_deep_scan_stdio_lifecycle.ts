@@ -119,13 +119,14 @@ lifecycle(
         error: { message: refusal, codex_error_info: "invalid_prompt" },
       },
     });
+    const terminal = jsonLines([completed("active")]);
+    // The native writer can append a terminal record across multiple reads.
     await writeFile(
       rollout,
       jsonLines([
-        { type: "session_meta", payload: { id: threadId } },
-        completed("older"),
         { type: "turn_context", payload: { turn_id: "active" } },
-      ]),
+        completed("older"),
+      ]) + terminal.slice(0, 32),
     );
     await fixture.workerMode("wait");
     const server = await fixture.connect();
@@ -134,7 +135,7 @@ lifecycle(
       { [turnMetadata]: { thread_id: threadId, turn_id: "active" } },
     );
     const [worker] = await fixture.workers(1);
-    await appendFile(rollout, jsonLines([completed("active")]));
+    await appendFile(rollout, terminal.slice(32));
     const answer = await server.rpc.waitForResponse(id);
     assert.ok(toolError(answer).includes(refusal));
     const joined = await server.call(startTool, { scanId });

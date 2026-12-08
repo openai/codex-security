@@ -205,10 +205,7 @@ export class WorkbenchDeepScanStore {
     const startDisposition = result.startDisposition;
     const run = {
       ...parseDeepScan(result),
-      // A reactivation can claim a new coordinator generation for an existing scan.
-      initiated:
-        startDisposition === "created" ||
-        result.coordinatorDisposition === "claimed",
+      initiated: startDisposition === "created",
     };
     if (startDisposition !== "created" && startDisposition !== "joined") {
       throw new Error(
@@ -219,7 +216,7 @@ export class WorkbenchDeepScanStore {
       const validationNotice = await bindValidationProviderConfiguration(
         run.scanId,
         result.validationProviderConfiguration as ValidationProviderConfiguration,
-        startDisposition === "created",
+        run.initiated,
         input.projectConfigPath === undefined
           ? undefined
           : {

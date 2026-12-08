@@ -18,7 +18,6 @@ import { temporaryDirectory } from "./support/temporary-directories.ts";
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import {
-  appendFile,
   chmod,
   copyFile,
   mkdir,
@@ -800,51 +799,6 @@ test(async function testDirectScanSession() {
       /effective permissions/,
     );
   });
-});
-
-test("only a terminal policy failure in the watched turn stops discovery", async () => {
-  const parentTurn = { threadId: "parent", turnId: "current" };
-  const fallback = "The input was rejected by the content policy.";
-  for (const [code, message, expected] of [
-    ["cyber_policy", "Synthetic refusal", "Synthetic refusal"],
-    ["bio_policy", "Synthetic refusal", "Synthetic refusal"],
-    ["misalignment_policy_violation", "Synthetic refusal", "Synthetic refusal"],
-    ["invalid_prompt", fallback, fallback],
-    ["invalid_prompt", "Command failed: " + fallback, undefined],
-    ["policy_capacity_unavailable", fallback, undefined],
-  ] as const) {
-    await withFakeCodex({ parentRollout: [] }, async (fixture) => {
-      const { readRefusal } = await readDeepScanParentTurn({
-        codexPath: fixture.codexPath,
-        cwd: fixture.cwd,
-        configOverrides: rawOverrides,
-        parentTurn,
-        signal: new AbortController().signal,
-        watchRefusal: true,
-      });
-      const rollout = fixture.callsPath + ".parent.jsonl";
-      const event = (type: string, turnId: string) =>
-        JSON.stringify({
-          type,
-          payload: {
-            type: "task_complete",
-            turn_id: turnId,
-            error: { message, codex_error_info: code },
-          },
-        }) + "\n";
-      const failure = event("event_msg", "current");
-      await appendFile(
-        rollout,
-        event("response_item", "current") +
-          "{interrupted\n" +
-          event("event_msg", "other") +
-          failure.slice(0, 32),
-      );
-      assert.equal(await readRefusal(), undefined);
-      await appendFile(rollout, failure.slice(32));
-      assert.equal(await readRefusal(), expected);
-    });
-  }
 });
 
 test(async function testParentTurnCyberAccessProgram() {
