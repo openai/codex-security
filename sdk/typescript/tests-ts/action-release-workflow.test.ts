@@ -180,6 +180,8 @@ test("verifies and independently rebuilds read-only, then promotes exact identif
   const verification = jobs["action-verify"]!;
   const rebuild = jobs["action-rebuild"]!;
   const publication = jobs["action"]!;
+  for (const job of [verification, rebuild, publication])
+    expect(job["cache-mode"]).toBe("none");
   expect(verification.permissions).toEqual({ contents: "read" });
   expect(rebuild.permissions).toEqual({ contents: "read" });
   expect(publication.permissions).toEqual({ contents: "write" });
