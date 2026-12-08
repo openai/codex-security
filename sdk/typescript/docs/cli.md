@@ -1682,8 +1682,11 @@ limit and includes prior recorded usage in its cost estimate.
 
 Bulk scans use clean shallow checkouts and support repository/path scopes.
 Bulk checkout, scan, and recovery processes select host tools outside every local
-source and campaign checkout. Inventory uses an external ripgrep executable or
-the copy shipped with the selected Codex installation.
+source and campaign checkout. If Git resolves a CSV entry `project` to
+`project.git`, the campaign excludes tools in `project.git`. For linked
+worktrees, tool selection excludes the worktree and its shared Git storage.
+Inventory uses an external ripgrep executable or the copy shipped with the
+selected Codex installation.
 
 On POSIX, campaign processes and script-based inventory tools search readable
 tool directories. Launchers must be readable so their shebang interpreters can
