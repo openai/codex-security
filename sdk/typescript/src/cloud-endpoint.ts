@@ -37,20 +37,16 @@ export function cloudFindingsUrl(
 }
 
 function parseCloudApiUrl(value: string, variable: string): string {
-  const url = URL.parse(value.trim());
-  if (!url) {
-    throw new CodexSecurityError(
-      `${variable} must be an absolute HTTP(S) Cloud API URL.`,
-    );
-  }
+  const url = URL.parse(value);
   if (
+    !url ||
     !["https:", "http:"].includes(url.protocol) ||
     url.username ||
     url.password ||
     url.href.includes("#")
   )
     throw new CodexSecurityError(
-      `${variable} must be an HTTP(S) Cloud API URL without credentials or a fragment.`,
+      `${variable} must be an absolute HTTP(S) URL without credentials or a fragment.`,
     );
   if (
     url.protocol === "http:" &&
@@ -66,20 +62,18 @@ function parseCloudApiUrl(value: string, variable: string): string {
 
 /** Resolve the deployment once so discovery, writes, and retries share a host. */
 export function cloudBaseUrl(environment: NodeJS.ProcessEnv): string {
-  const configured = environment["CODEX_SECURITY_CLOUD_BASE_URL"];
+  const variable = "CODEX_SECURITY_CLOUD_BASE_URL";
+  const configured = environment[variable];
   if (configured === undefined) return DEFAULT_CLOUD_BASE_URL;
-  const base = parseCloudApiUrl(configured, "CODEX_SECURITY_CLOUD_BASE_URL");
+  const base = parseCloudApiUrl(configured.trim(), variable);
   if (base.includes("?"))
-    throw new CodexSecurityError(
-      "CODEX_SECURITY_CLOUD_BASE_URL must be a Cloud API base URL without a query.",
-    );
+    throw new CodexSecurityError(`${variable} must be a URL without a query.`);
   return base.replace(/\/+$/u, "");
 }
 
-/** Native scan publishing; the legacy publish URL must satisfy the same transport rules. */
 export function cloudPublishUrl(environment: NodeJS.ProcessEnv): string {
-  const configured = environment["CODEX_SECURITY_CLOUD_PUBLISH_URL"]?.trim();
-  if (configured)
-    return parseCloudApiUrl(configured, "CODEX_SECURITY_CLOUD_PUBLISH_URL");
+  const variable = "CODEX_SECURITY_CLOUD_PUBLISH_URL";
+  const configured = environment[variable]?.trim();
+  if (configured) return parseCloudApiUrl(configured, variable);
   return `${cloudBaseUrl(environment)}/cli/findings`;
 }

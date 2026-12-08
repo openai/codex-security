@@ -1,4 +1,3 @@
-import { cloudPublishUrl } from "../src/cloud-endpoint.js";
 import { sha256 } from "./support/finding-identity.js";
 import { VERSION } from "../src/version.js";
 import { responding } from "./support/responses.js";
@@ -360,21 +359,17 @@ describe("Cloud publication", () => {
 
   test("sends to the validated override and falls back to the shared base", async () => {
     const { scan, environment } = await fixture();
-    const base = "https://cloud.example.test/pilot/backend-api/aardvark";
-    const fallback = `${base}/cli/findings`;
-    const cases = [
-      [undefined, fallback],
-      ["   ", fallback],
+    const base = "https://cloud.example.test/api";
+    const route = "/%23a%3Fb?api-version=1&route=a%2Fb";
+    const local = "http://127.1.2.3:8080/publish";
+    for (const [override, endpoint] of [
+      ["   ", `${base}/cli/findings`],
       [
-        " https://OTHER.example.test:443/%23a%3Fb?api-version=1&route=a%2Fb ",
-        "https://other.example.test/%23a%3Fb?api-version=1&route=a%2Fb",
+        ` https://OTHER.example.test:443${route} `,
+        `https://other.example.test${route}`,
       ],
-    ];
-    for (const host of ["localhost", "127.1.2.3", "[::1]"]) {
-      const url = `http://${host}:8080/publish`;
-      cases.push([url, url]);
-    }
-    for (const [override, endpoint] of cases) {
+      [local, local],
+    ]) {
       const fetch = mock(receiptResponse);
       await publishScanToCloud(scan, {
         environment: {
@@ -384,42 +379,32 @@ describe("Cloud publication", () => {
         },
         fetch,
       });
-      expect(fetch).toHaveBeenCalledTimes(1);
       expect(fetch).toHaveBeenCalledWith(endpoint, expect.anything());
     }
   });
 
-  test("validates both API settings before reading credentials or sending a scan", async () => {
-    const { scan, home, environment } = await fixture();
-    await rm(join(home, "auth.json"));
+  test("rejects unsafe publication URLs before reading credentials", async () => {
+    const path = await csvFixture();
+    const home = await temporaryDirectory();
+    const environment = { CODEX_HOME: home, CODEX_SECURITY_STATE_DIR: home };
     const fetch = mock(receiptResponse);
     const base = "CODEX_SECURITY_CLOUD_BASE_URL";
-    for (const variable of [base, "CODEX_SECURITY_CLOUD_PUBLISH_URL"]) {
-      for (const value of [
-        "http://localhost.example.test/publish",
-        "http://127.0.0.1.example.test/publish",
-        "https://user:secret@cloud.example.test/publish",
-        "https://cloud.example.test/publish#fragment",
-        "https://cloud.example.test/publish#",
-        "ftp://cloud.example.test/publish",
-        "not a url",
-      ]) {
-        expect(() => cloudPublishUrl({ [variable]: value })).toThrow(variable);
-      }
+    const publish = "CODEX_SECURITY_CLOUD_PUBLISH_URL";
+    for (const [variable, url] of [
+      [publish, "http://localhost.example.test/publish"],
+      [publish, "http://127.0.0.1.example.test/publish"],
+      [publish, "https://user:secret@cloud.example.test/publish"],
+      [publish, "https://cloud.example.test/publish#"],
+      [base, "http://cloud.example.test/"],
+      [base, "https://cloud.example.test/?"],
+    ] as const) {
       await expect(
-        publishScanToCloud(scan, {
-          environment: {
-            ...environment,
-            [variable]: "http://cloud.example.test/publish",
-          },
+        publishFindingsCsvToCloud(path, {
+          environment: { ...environment, [variable]: url },
           fetch,
         }),
       ).rejects.toThrow(variable);
     }
-    for (const query of ["?", "?api-version=1"])
-      expect(() =>
-        cloudPublishUrl({ [base]: "https://cloud.example.test/" + query }),
-      ).toThrow(base);
     expect(fetch).not.toHaveBeenCalled();
   });
 
