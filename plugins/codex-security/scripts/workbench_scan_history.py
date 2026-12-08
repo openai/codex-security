@@ -437,6 +437,11 @@ def scan_with_progress(connection: sqlite3.Connection, scan_id: str) -> sqlite3.
     ).fetchone()
 
 
+def activity_timestamp_key(value: str) -> tuple[bool, int | Fraction | None, str]:
+    instant = _timestamp_ns(value)
+    return instant is not None, instant, value
+
+
 def scan_summary(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "completedAt": row["completed_at"],
@@ -471,11 +476,7 @@ def scan_summary(row: sqlite3.Row) -> dict[str, Any]:
         "targetPath": row["target_path"],
         "targetRevision": row["target_revision"],
         "targetSummary": row["target_summary"],
-        "updatedAt": max(
-            row["updated_at"],
-            row["progress_updated_at"],
-            key=lambda value: (timestamp_key(value), value),
-        ),
+        "updatedAt": max(row["updated_at"], row["progress_updated_at"], key=activity_timestamp_key),
         **(
             {"warnings": json.loads(row["completion_warnings_json"])}
             if row["completion_warnings_json"] != "[]"
@@ -1253,7 +1254,7 @@ def finding_relations(
 
 
 def finding_management_updated_at(connection: sqlite3.Connection, scan_id: str) -> str | None:
-    return connection.execute(
+    timestamps = connection.execute(
         """
         SELECT MAX(updated_at)
         FROM (
@@ -1267,9 +1268,12 @@ def finding_management_updated_at(connection: sqlite3.Connection, scan_id: str) 
             JOIN finding_occurrences AS occurrences ON occurrences.id = remediation.occurrence_id
             WHERE occurrences.scan_id = ?
         )
+        -- At fixed precision, UTC timestamps sort chronologically as text.
+        GROUP BY CASE WHEN updated_at GLOB '*T*Z' THEN length(updated_at) ELSE updated_at END
         """,
         (scan_id, scan_id),
-    ).fetchone()[0]
+    )
+    return max((row[0] for row in timestamps), key=activity_timestamp_key, default=None)
 
 
 def finding_triage_result(connection: sqlite3.Connection, occurrence_id: str) -> dict[str, Any]:

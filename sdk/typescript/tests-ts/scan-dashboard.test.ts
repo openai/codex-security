@@ -777,33 +777,52 @@ test("concurrent components combine costs but isolate activity, session details 
   dashboard.updateComponent({
     ...receipts[0]!,
     status: "completed",
-    findingCount: 3,
+    findingCount: 1,
     scanId: "scan-api",
   });
   dashboard.showComponents("Combining duplicate findings");
   expect(frame()).toContain("1 complete · 1 running · 1 queued");
-  expect(frame()).toContain("3 findings before deduplication");
+  expect(frame()).toContain("1 finding before deduplication");
+  send("\u001B[A\rd");
+  expect(frame()).toContain("Complete · 1 finding before deduplication");
   dashboard.finishComponents({
     total: 3,
     completed: 2,
     failed: 1,
     planPath: "/synthetic/plan.json",
     sourceFindingCount: 3,
-    findingCount: 2,
+    findingCount: 1,
     deduplication: {
       status: "failed",
       confirmedGroups: 1,
       uncertainPairs: 0,
     },
   });
-  expect(frame()).toContain("3 findings → 2 groups · matching failed");
+  expect(frame()).toContain("3 findings → 1 group (matching failed)");
   expect(frame()).toContain("Finished with errors");
 
   send(escape, "\u0003");
   expect(t.interrupt).toHaveBeenCalledTimes(1);
 });
 
-test("End selects a failed component beyond the viewport with a safely displayed name", () => {
+test("component dashboard explains why the cost limit kept findings separate", () => {
+  using t = terminal({ presentation: "components" }, 100, 14);
+  t.dashboard.setComponents(components(["api", "ui"]));
+  t.dashboard.finishComponents({
+    total: 2,
+    completed: 2,
+    failed: 0,
+    planPath: "/synthetic/plan.json",
+    sourceFindingCount: 2,
+    findingCount: 2,
+    deduplication: { status: "skipped", confirmedGroups: 0, uncertainPairs: 0 },
+  });
+  expect(t.frame()).toContain(
+    "2 findings → 2 groups (matching skipped under total cost limit)",
+  );
+});
+
+test("component navigation pages through the viewport and opens the selected worker", () => {
   using t = terminal({ presentation: "components" }, 80, 14);
   const receipts = components(
     Array.from({ length: 20 }, (_, i) => "Component\u0085" + i),
@@ -814,6 +833,21 @@ test("End selects a failed component beyond the viewport with a safely displayed
     status: "failed",
     error: "Credential unavailable",
   });
+  const pageSize = t.frame().match(/Component \d+/gu)!.length;
+  expect(pageSize).toBeGreaterThan(1);
+  for (const [key, index] of [
+    ["\u001B[6~", pageSize],
+    ["\u001B[6~", 2 * pageSize],
+    ["\u001B[5~", pageSize],
+    ["\u001B[A", pageSize - 1],
+    ["\u001B[H", 0],
+  ] as const) {
+    t.send(key, "\r");
+    expect(t.frame().match(/juice-shop  ·  Component (\d+)/u)?.[1]).toBe(
+      String(index),
+    );
+    t.send("b");
+  }
   t.send("\u001B[F");
   expect(t.frame()).toContain("Component 19");
   expect(t.frame()).not.toContain("Component 0 ");

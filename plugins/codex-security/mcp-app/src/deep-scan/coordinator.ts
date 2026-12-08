@@ -3,8 +3,8 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { basename, dirname, join, relative, sep } from "node:path";
 import {
+  createWorkerUsageReceipt,
   writeWorkerUsageReceipt,
-  type WorkerUsageReceipt,
 } from "./usage-receipt.js";
 import { mergeBatch } from "./iteration.js";
 import { setTimeout as delay } from "node:timers/promises";
@@ -921,21 +921,10 @@ export class DeepScanCoordinator {
     const signal = this.abortController.signal;
     const startedAt = new Date(this.clock.now()).toISOString();
     const attemptId = randomUUID();
-    const receipt: WorkerUsageReceipt = {
-      schemaVersion: 1,
-      source: "codex_sdk",
-      usageScope: "thread_cumulative",
-      scanId,
-      workerId: attemptId,
-      kind: "compare",
-      attemptId,
-      attempt: 1,
-      resumed: false,
+    const receipt = createWorkerUsageReceipt(
+      { scanId, workerId: attemptId, kind: "compare", attemptId, attempt: 1 },
       startedAt,
-      observedAt: startedAt,
-      outcome: "running",
-      usage: null,
-    };
+    );
     const persist = async () => {
       if (!workerUsageDirectory) return;
       receipt.observedAt = new Date(this.clock.now()).toISOString();
