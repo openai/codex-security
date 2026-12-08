@@ -295,6 +295,9 @@ comparisons, and deduplication preserve that selection. Relative helper paths an
 `auth.cwd` resolve from `CODEX_HOME` (default `~/.codex`). Comparisons and reviews
 also honor the selected command provider in that home's `config.toml`.
 
+Add `--dry-run` to check a file profile's model, provider and credential source.
+If the filename is wrong, the scan can still select the defaults.
+
 For OrcaRouter, save this profile in `$CODEX_HOME/orcarouter.config.toml`
 (default `~/.codex/orcarouter.config.toml`), then run
 `codex-security scan . --codex 'profile="orcarouter"'`. Sign in to the 1Password CLI and
@@ -316,18 +319,11 @@ args = ["read", "op://Private/OrcaRouter/credential"]
 
 This profile was tested up to the outgoing Responses request using a local service.
 
-For Standard Compute, copy its manual Codex configuration into
-`$CODEX_HOME/standardcompute.config.toml` (default `~/.codex/standardcompute.config.toml`).
-Add `web_search = "disabled"` above `[model_providers.standardcompute]` to
-match the vendor's launcher and export `STANDARD_COMPUTE_API_KEY`. [Standard Compute manual configuration](https://docs.standardcompute.com/agents/codex#manual-configuration)
-
-```bash
-codex-security scan . --codex "profile='standardcompute'" --dry-run --json
-```
-
-With the vendor's routing model, both `modelProvider` and `model` should be
-`standardcompute` and `authentication.source` should be `STANDARD_COMPUTE_API_KEY`.
-Remove `--dry-run` to scan.
+For Standard Compute, save its manual Codex configuration in
+`$CODEX_HOME/standardcompute.config.toml` and add `web_search = "disabled"` at
+the top to match its launcher. Export `STANDARD_COMPUTE_API_KEY` and run
+`codex-security scan . --codex "profile='standardcompute'"`.
+[Standard Compute manual configuration](https://docs.standardcompute.com/agents/codex#manual-configuration)
 
 For other providers, set their key and select a model the provider supports:
 
