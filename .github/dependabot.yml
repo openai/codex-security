@@ -61,6 +61,11 @@ updates:
     directories:
       - /
       - "/.github/actions/*"
+      - /examples/github-actions
+      - /github-action/examples
+    ignore:
+      # Keep REPLACE_WITH_REVIEWED_COMMIT in the copyable action examples.
+      - dependency-name: openai/codex-security
     schedule:
       interval: cron
       cronjob: "0 9 * * *"
