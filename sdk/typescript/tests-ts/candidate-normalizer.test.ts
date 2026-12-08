@@ -68,75 +68,43 @@ function invoke(
   extra: string[] = [],
   env = process.env,
 ) {
-  return spawnSync(
-    node,
-    [
-      helper,
-      "normalize-candidates",
-      "--input",
-      ...inputs,
-      "--out",
-      f.output,
-      "--repo-root",
-      f.repo,
-      "--in-scope-files",
-      f.scope,
-      ...extra,
-    ],
-    {
-      encoding: "utf8",
-      env,
-      cwd: f.root,
-      maxBuffer: Infinity,
-    },
-  );
+  return spawnSync(node, [helper, ...normalizerArgs(f, inputs), ...extra], {
+    encoding: "utf8",
+    env,
+    cwd: f.root,
+    maxBuffer: Infinity,
+  });
+}
+function normalizerArgs(f: Fixture, inputs: string[]) {
+  return [
+    "normalize-candidates",
+    "--input",
+    ...inputs,
+    "--out",
+    f.output,
+    "--repo-root",
+    f.repo,
+    "--in-scope-files",
+    f.scope,
+  ];
 }
 function ledger(f: Fixture): Row[] {
   return parseJsonLines<Row>(readFileSync(f.output, "utf8"));
 }
-type SpawnOutput = string | Uint8Array | null | undefined;
-type SpawnResult = Pick<
-  SpawnSyncReturns<string | Uint8Array>,
-  "status" | "signal" | "error"
-> & {
-  stdout?: SpawnOutput;
-  stderr?: SpawnOutput;
-};
-function expectStatus(result: SpawnResult, expected: number): void {
-  if (result.status === expected) {
-    expect(result.status).toBe(expected);
-    return;
-  }
-  const formatOutput = (value: SpawnOutput): string | null =>
-    value == null
-      ? null
-      : typeof value === "string"
-        ? value
-        : Buffer.from(
-            value.buffer,
-            value.byteOffset,
-            value.byteLength,
-          ).toString("utf8");
-  const error = result.error;
-  const code =
-    error == null ? undefined : (error as NodeJS.ErrnoException).code;
-  const diagnostics = JSON.stringify(
-    {
-      status: result.status,
-      signal: result.signal,
-      error:
-        error == null
-          ? null
-          : code
-            ? `${error.name} (${code}): ${error.message}`
-            : `${error.name}: ${error.message}`,
-      stdout: formatOutput(result.stdout),
-      stderr: formatOutput(result.stderr),
-    },
-    null,
-    2,
-  );
-  expect(result.status, diagnostics).toBe(expected);
+function expectStatus(result: SpawnSyncReturns<string>, expected: number) {
+  const { status, signal, stdout = null, stderr = null } = result;
+  const error: NodeJS.ErrnoException | undefined = result.error;
+  const diagnostics =
+    status === expected
+      ? undefined
+      : JSON.stringify({
+          status,
+          signal,
+          error: error ? { code: error.code, message: error.message } : null,
+          stdout,
+          stderr,
+        });
+  expect(status, diagnostics).toBe(expected);
 }
 afterEach(roots.cleanup);
 
@@ -183,18 +151,7 @@ require("node:module").syncBuiltinESMExports();
       });
       const result = spawnSync(
         join(PLUGIN_ROOT, "scripts", "launch_codex_security_mcp"),
-        [
-          "--helper",
-          "normalize-candidates",
-          "--input",
-          ...inputs,
-          "--out",
-          f.output,
-          "--repo-root",
-          f.repo,
-          "--in-scope-files",
-          f.scope,
-        ],
+        ["--helper", ...normalizerArgs(f, inputs)],
         {
           cwd: f.root,
           env: { ...process.env, CODEX_MCP_NODE_PATH: node },
@@ -710,21 +667,17 @@ require("node:module").syncBuiltinESMExports();
     expect(JSON.parse(readFileSync(join(f.root, "-"), "utf8"))).toHaveProperty(
       "candidate_id",
     );
-    expectStatus(
-      spawnSync(node, [helper, "normalize-candidates", "--help"], {
+    const cli = (args: string[]) =>
+      spawnSync(node, [helper, "normalize-candidates", ...args], {
         encoding: "utf8",
-      }),
-      0,
-    );
+      });
+    expectStatus(cli(["--help"]), 0);
     for (const args of [
       [],
       ["--input"],
       ["--unknown", input],
       ["--allow-missing-in-scope=true"],
     ])
-      expectStatus(
-        spawnSync(node, [helper, "normalize-candidates", ...args]),
-        2,
-      );
+      expectStatus(cli(args), 2);
   });
 });
