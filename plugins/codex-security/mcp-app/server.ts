@@ -527,7 +527,10 @@ const targetCollectionFiltersSchema = {
   targetId: requiredText.max(256).optional(),
 };
 const findingsPageSchema = {
-  occurrenceHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  occurrenceHash: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
   sort: z.enum(["severity_asc", "severity_desc"]).optional(),
   ...collectionPageSchema,
   ...findingCollectionFiltersSchema,
@@ -541,14 +544,18 @@ const globalFindingsPageSchema = {
 };
 const scanListSchema = {
   scanId: z.string().uuid().optional(),
-  sort: z.enum(["started_desc", "started_asc", "name_desc", "name_asc"]).optional(),
+  sort: z
+    .enum(["started_desc", "started_asc", "name_desc", "name_asc"])
+    .optional(),
   ...collectionPageSchema,
   ...targetCollectionFiltersSchema,
   mode: z.enum(["diff", "standard", "deep"]).optional(),
   status: z.enum(["running", "complete", "failed", "canceled"]).optional(),
 };
 const repositoryListSchema = {
-  sort: z.enum(["updated_desc", "updated_asc", "name_desc", "name_asc"]).optional(),
+  sort: z
+    .enum(["updated_desc", "updated_asc", "name_desc", "name_asc"])
+    .optional(),
   ...collectionPageSchema,
   ...targetCollectionFiltersSchema,
   status: z.enum(["scanned", "not_scanned", "open_findings"]).optional(),
