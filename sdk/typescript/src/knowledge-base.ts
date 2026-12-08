@@ -390,7 +390,10 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       }
       return decodeXml(fallback ?? "");
     };
-    const isEnabled = (value: string) => !["0", "false", "off"].includes(value);
+    const isEnabled = (attributes: Record<string, string>, wordOnly = false) =>
+      !["0", "false", "off"].includes(
+        wordAttribute(attributes, "val", wordOnly).trim(),
+      );
     const append = (value: string) => {
       if (ignoredDepth > 0) return;
       const field = fields.at(-1);
@@ -438,16 +441,14 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       }
       if (localName === "sdt") placeholders.push(false);
       else if (localName === "showingPlcHdr" && placeholders.length)
-        placeholders[placeholders.length - 1] = isEnabled(
-          wordAttribute(attributes, "val"),
-        );
+        placeholders[placeholders.length - 1] = isEnabled(attributes);
       const run = elements.at(-3);
       if (
         wordName === "vanish" &&
         parent?.wordName === "rPr" &&
         run?.wordName === "r"
       )
-        run.hidden = isEnabled(wordAttribute(attributes, "val", true).trim());
+        run.hidden = isEnabled(attributes, true);
       if (localName === "txbxContent") {
         // Text boxes have their own field boundaries.
         stories.push({ text, fields });
