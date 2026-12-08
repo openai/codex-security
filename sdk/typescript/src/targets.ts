@@ -1095,15 +1095,19 @@ export async function gitProtectionRoots(
   return [...new Set(roots.filter((root): root is string => root !== null))];
 }
 
-async function walkGitMarkers(
+export async function walkGitMarkers(
   path: string,
   signal: AbortSignal | undefined,
   search: "nearest" | "outermost",
+  encoding: "utf8" | "latin1" = "utf8",
 ): Promise<string | null> {
   let root: string | null = null;
   for (const current of pathAncestors(path)) {
     try {
-      await abortable(() => lstat(join(current, ".git")), signal);
+      const marker = join(current, ".git");
+      const name =
+        encoding === "latin1" ? Buffer.from(marker, encoding) : marker;
+      await abortable(() => lstat(name), signal);
       if (search === "nearest") return current;
       root = current;
     } catch (error) {

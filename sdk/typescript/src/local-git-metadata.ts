@@ -19,6 +19,7 @@ import {
   nullIfMissingPath,
   pathAncestors,
   unavailableGitMarkerPath,
+  walkGitMarkers,
 } from "./targets.js";
 
 function readIfPresent<T>(read: () => Promise<T>, signal?: AbortSignal) {
@@ -99,8 +100,8 @@ async function metadataPointer(
       signal,
     );
     const root =
-      parent && (await gitMarkerRoot(sourcePath(parent), signal, "outermost"));
-    if (root) fetchSources.add(gitPath(root));
+      parent && (await walkGitMarkers(parent, signal, "outermost", encoding));
+    if (root) fetchSources.add(root);
   }
   return resolved;
 }
