@@ -2144,8 +2144,10 @@ async function runCodexSkillProcess(
         const routed = mergeCodexOverrides(resolved.overrides, adapter.config);
         args = [
           ...args,
-          "--config",
-          "features.incremental_tools=false",
+          ...Object.entries(adapter.overrides).flatMap(([key, value]) => [
+            "--config",
+            `${key}=${inlineToml(value)}`,
+          ]),
           "--config",
           ...modelProviderConfigOverride(routed),
         ];

@@ -33,6 +33,7 @@ export interface ProviderProfile {
   name: string;
   path: string;
   environment?: Record<string, string>;
+  overrides?: Record<string, boolean>;
   cleanup(): Promise<void>;
 }
 
@@ -130,7 +131,10 @@ export async function createProviderProfile(
   return {
     name,
     path,
-    ...(adapter && { environment: adapter.environment }),
+    ...(adapter && {
+      environment: adapter.environment,
+      overrides: adapter.overrides,
+    }),
     cleanup: async () => {
       try {
         await adapter?.close();

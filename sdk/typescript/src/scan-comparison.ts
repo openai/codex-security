@@ -699,6 +699,7 @@ async function startReadOnlyCodexThread(
         options.signal,
       );
       codexOptions.configOverrides = permissions.configOverrides;
+      codexOptions.config = { ...codexOptions.config, ...profile.overrides };
       requestedPermissionProfile = permissions.permissionProfileId;
     }
     if (

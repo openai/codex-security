@@ -3,6 +3,7 @@ import { writeSession } from "./support/usage-rollout.js";
 import { DEFAULT_DEPENDENCIES } from "../src/api.js";
 import { resolveCodexCommand } from "../src/runtime.js";
 import { nativeRequest } from "./support/native-request.js";
+import { modelCatalog } from "./support/native-skill.js";
 import {
   codexFactory,
   codexWithStream,
@@ -907,6 +908,82 @@ test("standard scans do not require Deep Scan plugin capabilities", async () => 
   }
 });
 
+async function xaiDiscoveryProbe(
+  repository: string,
+  catalogPath: string,
+  resume: boolean,
+) {
+  const undici = await import("undici/index.js");
+  const fetch = mock(
+    async (_url: URL, _options: { headers: HeadersInit; body: string }) =>
+      new Response(
+        'data: {"type":"response.completed","response":{"id":"synthetic","output":[]}}\n\n',
+        {
+          headers: { "content-type": "text/event-stream" },
+        },
+      ),
+  );
+  mock.module("undici/index.js", () => ({ ...undici, fetch }));
+  const { CodexSdkWorkerExecutor } = await import(workerExecutorUrl);
+  const promptPath = join(repository, "prompt");
+  await writeFile(promptPath, "Inspect the synthetic source.");
+  const catalog = JSON.parse(await readFile(modelCatalog, "utf8"));
+  Object.assign(catalog.models[0], {
+    slug: "grok-test",
+    use_responses_lite: resume,
+  });
+  await writeFile(catalogPath, JSON.stringify(catalog));
+  let threadId: string | undefined;
+  return async (environment: Record<string, string>) => {
+    const resumeThreadId = resume ? threadId : undefined;
+    // Lite sends an incremental declaration on resume if the profile fails
+    // to disable incremental_tools when the model catalog changes.
+    if (resumeThreadId) {
+      catalog.models[0].shell_type = "shell_command";
+      await writeFile(catalogPath, JSON.stringify(catalog));
+    }
+    // The child must take the bypass and key from this scan's worker snapshot.
+    Object.assign(process.env, environment, {
+      CODEX_CLI_PATH: resolveCodexCommand({}).command,
+      NO_PROXY: "coordinator.invalid",
+      no_proxy: "coordinator.invalid",
+      HTTP_PROXY: "http://127.0.0.1:1",
+      http_proxy: "http://127.0.0.1:1",
+      XAI_API_KEY: "coordinator-key",
+    });
+    const worker = new CodexSdkWorkerExecutor({
+      model: "grok-test",
+      parentSandbox: { filesystemDenies: [] },
+    });
+    const result = await worker.run({
+      kind: "discovery",
+      workingDirectory: repository,
+      promptPath,
+      subagents: 1,
+      resumeThreadId,
+      signal: AbortSignal.timeout(20_000),
+    });
+    expect(result.threadId).toBeTruthy();
+    if (resumeThreadId) expect(result.threadId).toBe(resumeThreadId);
+    threadId = result.threadId;
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const [url, options] = fetch.mock.calls[0]!;
+    expect(url.href).toBe("https://api.x.ai/v1/responses?version=preview");
+    expect(new Headers(options.headers).get("authorization")).toBe(
+      "Bearer synthetic-xai-key",
+    );
+    const { tools } = JSON.parse(options.body);
+    const hasTool = (name: string) =>
+      tools.some(
+        (tool: { type: string; name: string }) =>
+          tool.type === "function" && tool.name.includes(name),
+      );
+    expect(hasTool("spawn_agent")).toBe(true);
+    expect(hasTool("command")).toBe(Boolean(resumeThreadId));
+    fetch.mockClear();
+  };
+}
+
 test.each([
   ["root", "openai", "rerun"],
   ["profile", "openai", "resume"],
@@ -916,11 +993,24 @@ test.each([
 ] as const)(
   "Deep workers inherit the %s %s endpoint across %s",
   async (selection, provider, command) => {
+    if (
+      provider === "xai" &&
+      runTestInSubprocess(
+        import.meta.path,
+        `Deep workers inherit the ${selection} ${provider} endpoint across ${command}`,
+      )
+    )
+      return;
     const root = await temporaryDirectory();
     const repository = join(root, "repository");
     const scan = join(root, "scan");
     await mkdir(repository);
     await mkdir(scan, { mode: 0o700 });
+    const catalogPath = join(root, "catalog.json");
+    const probe =
+      provider === "xai"
+        ? await xaiDiscoveryProbe(repository, catalogPath, command === "resume")
+        : undefined;
     const endpoint =
       provider === "xai"
         ? "https://api.x.ai/v1"
@@ -932,6 +1022,10 @@ test.each([
             chatgpt_base_url: "https://account.example.test",
           }
         : {
+            ...(probe && {
+              model_catalog_json: catalogPath,
+              features: { incremental_tools: true },
+            }),
             model_provider: provider,
             model_providers: {
               [provider]: {
@@ -975,36 +1069,25 @@ test.each([
           resolvePluginPython: async () => "/managed/python",
           repositoryRevision: async () => "deadbeef",
           createCodex: async (options) => {
-            const worker = await workerRuntimeSettings(options.env!);
-            const profile = worker.nativeProfile
-              ? await readProviderProfile(
-                  options.env!["CODEX_HOME"]!,
-                  worker.nativeProfile,
-                )
-              : {};
-            const expected = structuredClone(routing);
-            if (provider === "xai") {
-              expect(worker.nativeProfile).toBe(options.nativeProfile);
+            if (probe) {
+              await probe(options.env!);
+              expect(options.config?.["features.incremental_tools"]).toBe(
+                false,
+              );
               expect(options.env!["NO_PROXY"]).toBe(
                 "example.invalid,127.0.0.1",
               );
-              expect(worker.environment).toMatchObject({
-                NO_PROXY: options.env!["NO_PROXY"],
-                XAI_API_KEY: environment.XAI_API_KEY,
-              });
-              const url = (
-                profile["model_providers"] as Record<
-                  string,
-                  { base_url: string }
-                >
-              )[provider]!.base_url;
-              expect(new URL(url).hostname).toBe("127.0.0.1");
-              (expected["model_providers"] as Record<string, JsonObject>)[
-                provider
-              ]!["base_url"] = url;
+            } else {
+              const worker = await workerRuntimeSettings(options.env!);
+              const profile = worker.nativeProfile
+                ? await readProviderProfile(
+                    options.env!["CODEX_HOME"]!,
+                    worker.nativeProfile,
+                  )
+                : {};
+              expect({ ...worker.config, ...profile }).toMatchObject(routing);
+              expect({ ...options.config, ...profile }).toMatchObject(routing);
             }
-            expect({ ...worker.config, ...profile }).toMatchObject(expected);
-            expect({ ...options.config, ...profile }).toMatchObject(expected);
             if (command === "resume")
               await writeSession(
                 options.env!["CODEX_HOME"]!,
