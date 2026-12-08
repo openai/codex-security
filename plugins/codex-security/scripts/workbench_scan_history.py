@@ -519,6 +519,10 @@ def list_scans(
 
             connection.create_function("in_worktree", 1, in_worktree)
             worktree_order = "in_worktree(scans.target_path) DESC,"
+            if args.status is None:
+                # Latest logs use the start instant. SQLite's julianday rounds to milliseconds.
+                connection.create_collation("scan_start", _compare_scan_starts)
+                worktree_order += " scans.started_at COLLATE scan_start DESC,"
     if args is not None and args.scan_root:
         scan_root = str(Path(args.scan_root).expanduser().resolve())
         prefix = scan_root.rstrip(os.sep) + os.sep
@@ -561,16 +565,11 @@ def list_scans(
     pagination = "LIMIT ? OFFSET ?" if paginated else ""
     if limit is not None:
         values.extend((limit + 1, args.offset))
-    start_order = ""
-    if getattr(args, "newest_start_first", False):
-        # SQLite's julianday rounds starts within the same millisecond.
-        connection.create_collation("scan_start", _compare_scan_starts)
-        start_order = "scans.started_at COLLATE scan_start DESC,"
     rows = connection.execute(
         f"""
         {SCAN_SUMMARY_QUERY}
         {where}
-        ORDER BY {worktree_order} {start_order}
+        ORDER BY {worktree_order}
             CASE WHEN scans.status = 'running' AND scans.canceled_at IS NULL THEN 0 ELSE 1 END,
             MAX(julianday(upper(scans.updated_at)), julianday(upper(progress.updated_at))) DESC,
             julianday(upper(scans.started_at)) DESC,

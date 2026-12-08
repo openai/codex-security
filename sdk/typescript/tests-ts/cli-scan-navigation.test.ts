@@ -66,9 +66,6 @@ async function history(root: string, status = "failed") {
         );
         if (!args.includes("--prefer-worktree"))
           return { scans: [{ scanId: "newer-sibling-scan" }] };
-        expect(args.includes("--newest-start-first")).toBe(
-          !args.includes("complete"),
-        );
         return {
           scans: args.includes("complete") ? [completed] : [latest, completed],
         };

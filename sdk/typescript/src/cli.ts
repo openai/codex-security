@@ -2835,7 +2835,6 @@ export async function main(
       workbenchArgs("list-scans", {
         repository: dependencies.currentDirectory(),
         preferWorktree: options.preferWorktree,
-        newestStartFirst: status === "any",
         status: status === "complete" ? "complete" : undefined,
         limit: String(count),
       }),

@@ -295,17 +295,18 @@ def test_scan_list_returns_lightweight_running_first_summaries(workbench_api, in
     assert "findings" not in scans[0]
 
 
-def test_latest_start_precedes_running_status_before_pagination(workbench_api, indexed_collections):
-    connection, _ = indexed_collections
-    connection.executemany(
-        "UPDATE scans SET status = ?, started_at = ? WHERE id = ?",
-        [
-            ("running", "2026-08-10T12:00:00.000001+02:00", SCAN_IDS[0]),
-            ("failed", "2026-08-10T10:00:00.000002Z", SCAN_IDS[1]),
-        ],
+def test_latest_logs_use_start_time_before_pagination(workbench_api, indexed_collections):
+    db, targets = indexed_collections
+    db.execute(
+        "UPDATE scans SET status = 'running', started_at = ? WHERE id = ?",
+        ("2026-08-10T12:00:00.000001+02:00", SCAN_IDS[0]),
+    )
+    db.execute(
+        "UPDATE scans SET target_id = ?, target_path = ?, status = 'failed', started_at = ? WHERE id = ?",
+        (stable_target_id(targets[0]), str(targets[0]), "2026-08-10T10:00:00.000002Z", SCAN_IDS[1]),
     )
     query = workbench_api["scan_history"].list_scans
-    page = query(connection, query_args(newest_start_first=True, limit=1))
+    page = query(db, query_args(repository=str(targets[0]), prefer_worktree=True, limit=1))
     assert page["scans"][0]["scanId"] == SCAN_IDS[1]
 
 
