@@ -49,6 +49,7 @@ import {
 import type { ScanMode } from "./targets.js";
 import {
   scanPhaseLabel,
+  formatScanProgressCount,
   scanProgressCount,
   type ScanProgress,
 } from "./worker-progress.js";
@@ -976,7 +977,9 @@ export class ScanDashboard {
       .map(({ receipt, dashboard }) => {
         const progress =
           dashboard.#componentReviews ??
-          formatComponentProgress(dashboard.#files);
+          (dashboard.#files === null
+            ? "—"
+            : formatScanProgressCount(dashboard.#files, "component"));
         const status =
           receipt.status === "started"
             ? dashboard.#stage
@@ -1744,15 +1747,6 @@ function styleLine(
 
 function formatCount(value: number): string {
   return value.toLocaleString("en-US");
-}
-
-function formatComponentProgress(progress: ScanProgress | null): string {
-  if (progress === null) return "—";
-  const { label, completed, total } = scanProgressCount(progress);
-  if (total === 0) return "0 files";
-  const reviewed =
-    label === "files" && completed === 0 ? "—" : formatCount(completed);
-  return `${reviewed}/${formatCount(total)} ${label}`;
 }
 
 function budgetBar(cost: number, limit: number): string {
