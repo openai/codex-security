@@ -1,7 +1,5 @@
 /** @internal */
-export function isSafeNonNegativeInteger(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
+export { isSafeNonNegativeInteger } from "./token-usage.js";
 
 /** @internal */
 export function isNonEmptyString(value: unknown): value is string {
