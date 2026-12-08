@@ -25,6 +25,7 @@ import {
   resolve,
   sep,
 } from "node:path";
+import { decodeUtf8 } from "../helpers/utf8.ts";
 import {
   isWithin,
   resolveTrustedExecutable,
@@ -368,10 +369,7 @@ export function sourceFileScopes(
 }
 
 async function checkoutRealpath(path: string) {
-  const bytes = await realpath(path, { encoding: "buffer" });
-  if (!isUtf8(bytes))
-    throw new Error("A resolved checkout path was not UTF-8.");
-  return bytes.toString();
+  return decodeUtf8(await realpath(path, { encoding: "buffer" }));
 }
 
 async function checkoutTarget(root: string, requested: string) {
@@ -531,17 +529,16 @@ export function localProvider(
 
   async function grep(
     args: string[],
-    cwd: string,
     signal: AbortSignal,
+    mode: "grep" | "files",
     input?: number | number[] | FileHandle,
-    mode: "grep" | "files" = "grep",
   ) {
     const rg = await tool("rg");
     if (!rg) throw new Error("ripgrep is unavailable.");
     return invoke(
       rg,
       ["--no-config", "--threads", "1", "--fixed-strings", ...args],
-      cwd,
+      tmpdir(),
       signal,
       mode,
       input,
@@ -598,14 +595,8 @@ export function localProvider(
       const { paths: visible } = decodePaths(list.stdout);
       return names.filter((file) => visible.has(file));
     }
-    const rg = await tool("rg");
-    if (!rg) return [];
-    const list = await invoke(
-      rg,
+    const list = await grep(
       [
-        "--no-config",
-        "--threads",
-        "1",
         "--files",
         "--max-depth",
         "1",
@@ -618,9 +609,8 @@ export function localProvider(
         "--",
         ...new Set(paths.map((file) => dirname(file))),
       ],
-      tmpdir(),
       signal,
-      "list",
+      "files",
     );
     const { paths: visible } = decodePaths(list.stdout);
     return paths.filter((file) => visible.has(file)).map(toRelative);
@@ -706,8 +696,8 @@ export function localProvider(
           for (const { path, handle } of inputs) {
             const match = await grep(
               ["--count-matches", "--max-count", "1", ...searchArgs, "--", "-"],
-              tmpdir(),
               signal,
+              "grep",
               fromStart ? handle : handle.fd,
             );
             if (match.truncated)
@@ -722,10 +712,9 @@ export function localProvider(
           try {
             const match = await grep(
               ["--files-with-matches", "--null", ...searchArgs, "--", ...names],
-              tmpdir(),
               signal,
-              inputs.map(({ handle }) => handle.fd),
               "files",
+              inputs.map(({ handle }) => handle.fd),
             );
             if (match.truncated)
               reason ??= "Tracked ignored file search did not finish.";
@@ -1242,9 +1231,7 @@ export function localProvider(
                     "--",
                     path,
                   ],
-                  tmpdir(),
                   signal,
-                  undefined,
                   "files",
                 );
             const { paths: matched, reason: invalidPath } = decodePaths(stdout);
