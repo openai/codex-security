@@ -1,9 +1,9 @@
-import assert from "node:assert/strict";
 import { errorMonitor } from "node:events";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { resolving } from "./support/promises.js";
 import { parseJsonLines } from "./support/json.js";
 import { startRpc } from "../scripts/fixtures/package-rpc.mjs";
+import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import {
   chmod,
