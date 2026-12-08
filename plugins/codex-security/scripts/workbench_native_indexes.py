@@ -122,22 +122,15 @@ def _completed_scans(
         if scan_scope is not None
         else ("1", ())
     )
-    generation_column = "scans.repository_generation" if identities.supports_generation else "NULL"
-    launch_kind_column = "scans.launch_kind" if "launch_kind" in identities.scan_columns else "NULL"
-    completion_column = (
-        "scans.completion_sequence" if "completion_sequence" in identities.scan_columns else "NULL"
-    )
-    completed_at_column = (
-        "scans.completed_at" if "completed_at" in identities.scan_columns else "NULL"
+    optional = ("repository_generation", "launch_kind", "completed_at", "completion_sequence")
+    optional_columns = ", ".join(
+        f"scans.{column}" if column in identities.scan_columns else f"NULL AS {column}"
+        for column in optional
     )
     return sorted(
         connection.execute(
             f"""
-            SELECT scans.target_id, scans.id, scans.started_at,
-                {generation_column} AS repository_generation,
-                {launch_kind_column} AS launch_kind,
-                {completed_at_column} AS completed_at,
-                {completion_column} AS completion_sequence
+            SELECT scans.target_id, scans.id, scans.started_at, {optional_columns}
             FROM scans
             JOIN security_targets AS targets ON targets.id = scans.target_id
             WHERE scans.status = 'complete' AND {target_filter}
@@ -157,13 +150,10 @@ def scan_finding_summary(
     identities = RepositoryIdentityCache(connection)
     scope = identities.scope_for_scan(scan)
     scan_id = scan["id"]
-    order = scan_history._scan_completion_order(scan)
-    history = [
-        row
-        for row in _completed_scans(connection, identities, scope)
-        if scan_history._scan_completion_order(row) <= order
-    ]
-    if not history or history[-1]["id"] != scan_id:
+    history = _completed_scans(connection, identities, scope)
+    while history and history[-1]["id"] != scan_id:
+        history.pop()
+    if not history:
         raise SystemExit("The scan is not a completed scan in this repository.")
     previous_id = history[-2]["id"] if len(history) > 1 else None
     cached = connection.execute(

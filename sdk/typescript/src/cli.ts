@@ -13867,14 +13867,9 @@ function currentSeverityCounts(
       ? groups.get(finding.findingId)
       : finding;
     if (!group) continue;
-    const { level } = finding.severity;
     const previous = levels.get(group);
-    if (
-      !previous ||
-      SCAN_SEVERITIES.indexOf(level) < SCAN_SEVERITIES.indexOf(previous)
-    ) {
-      levels.set(group, level);
-    }
+    if (!previous || meetsSeverity(finding, previous))
+      levels.set(group, finding.severity.level);
   }
   const counts: Partial<Record<SeverityLevel, number>> = {};
   for (const level of levels.values()) counts[level] = (counts[level] ?? 0) + 1;
