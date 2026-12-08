@@ -30,39 +30,47 @@ DISPOSITION_LABELS = {
 }
 WRITEUP_REPORT_PATH_RE = re.compile(r"^findings/([a-z0-9][a-z0-9._-]*)/\1\.md$")
 INLINE_CODE_RE = r"(?<!`)`[^`\n]+`(?!`)"
-ENTITY_AMP_RE = r"&(?=(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);)"
-WWW_LINK_RE = r"(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
+ENTITY_AMP_RE = re.compile(r"&(?=(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);)")
+WWW_LINK_RE = re.compile(r"(?<![^\s*_~(])(?i:www)\.[^\s<>]+")
 
 
 class ReportProjectionError(ValueError):
     """Raised when a canonical scan cannot be projected into a valid report."""
 
 
+def _string_field(record: Any, key: str) -> str | None:
+    value = record.get(key) if isinstance(record, dict) else None
+    return value if isinstance(value, str) and value.strip() else None
+
+
 def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
     """Return nonblank authored content for a Markdown model, otherwise None."""
-    content = model.get("content")
-    if model.get("format") == "markdown" and isinstance(content, str) and content.strip():
-        return content
-    return None
+    return _string_field(model, "content") if model.get("format") == "markdown" else None
 
 
 def _autolink_ampersands(value: str) -> set[int]:
-    if "&" not in value:
-        return set()
-    urls = list(re.finditer(WWW_LINK_RE, value))
+    positions = set()
+    if "&" not in value or not ENTITY_AMP_RE.search(value):
+        return positions
     # Preserve protocol-relative and fuzzy links without a domain/TLD table.
     for match in re.finditer(r"[^\s<>]+", value):
         token = match[0]
+        if "&" not in token:
+            continue
         dot = token.split("/", 1)[0].find(".")
         if "//" in token or (dot >= 0 and re.search(r"[/?#]", token[dot + 1 :])):
-            urls.append(match)
-    return {url.start() + amp.start() for url in urls for amp in re.finditer(ENTITY_AMP_RE, url[0])}
+            url = match
+        else:
+            url = WWW_LINK_RE.search(value, *match.span())
+        if url is not None:
+            positions.update(amp.start() for amp in ENTITY_AMP_RE.finditer(value, *url.span()))
+    return positions
 
 
 def _escape_markdown(value: str) -> str:
     # GFM autolinks preserve backslashes literally, even inside query strings.
     literal_ampersands = _autolink_ampersands(value)
-    punctuation = r"[\\`*_\[\]<>]|" + ENTITY_AMP_RE
+    punctuation = r"[\\`*_\[\]<>]|" + ENTITY_AMP_RE.pattern
     pattern = f"(?P<code>{INLINE_CODE_RE})|{punctuation}"
 
     def escape(match: re.Match[str]) -> str:
@@ -101,18 +109,13 @@ def _path_label(value: str, *, ensure_ascii: bool = False) -> str:
 
 def _path_text(value: str, *, ensure_ascii: bool = False) -> str:
     label = _path_label(value, ensure_ascii=ensure_ascii)
-    if label != value or re.search(ENTITY_AMP_RE, value):
+    if label != value or ENTITY_AMP_RE.search(value):
         return _inline_code(label)
     return re.sub(r"([\\`*_\[\]<>])", r"\\\1", value)
 
 
 def _cell(value: Any) -> str:
     return _text(value, "none").replace("|", "\\|")
-
-
-def _string_field(record: Any, key: str) -> str | None:
-    value = record.get(key) if isinstance(record, dict) else None
-    return value if isinstance(value, str) and value.strip() else None
 
 
 def _deep_report_id(finding: dict[str, Any]) -> str:
@@ -233,13 +236,7 @@ def code_evidence_rows(*catalogs: Any) -> Iterator[dict[str, Any]]:
     """Yield evidence objects with nonblank code in their original order."""
     for items in catalogs:
         if isinstance(items, list):
-            yield from (
-                item
-                for item in items
-                if isinstance(item, dict)
-                and isinstance(item.get("code"), str)
-                and item["code"].strip()
-            )
+            yield from (item for item in items if _string_field(item, "code"))
 
 
 def embedded_code_evidence(section: dict[str, Any]) -> Iterator[dict[str, Any]]:
@@ -271,6 +268,12 @@ def _section_code_evidence(
     return list(unique.values())
 
 
+def _summary_record(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    return {"summary": value} if isinstance(value, str) else {}
+
+
 def merged_root_cause(value: dict[str, Any]) -> tuple[str | None, Any]:
     """Return the first recorded root-cause field name and its merged detail, or (None, None) if absent."""
     keys = [key for key in ("rootCause", "root_cause") if key in value]
@@ -279,13 +282,7 @@ def merged_root_cause(value: dict[str, Any]) -> tuple[str | None, Any]:
     if len(keys) == 1:
         detail = value[keys[0]]
         return keys[0], detail if isinstance(detail, (str, dict)) else None
-    details: list[dict[str, Any]] = []
-    for key in keys:
-        detail = value[key]
-        if isinstance(detail, str):
-            details.append({"summary": detail})
-        elif isinstance(detail, dict):
-            details.append(detail)
+    details = [_summary_record(value[key]) for key in keys if isinstance(value[key], (str, dict))]
     if not details:
         return keys[0], None
 
@@ -340,8 +337,7 @@ def merged_root_cause(value: dict[str, Any]) -> tuple[str | None, Any]:
     for detail in details:
         if code is not None and detail.get("code") != code:
             continue
-        language = detail.get("language")
-        if isinstance(language, str) and language.strip():
+        if language := _string_field(detail, "language"):
             merged["language"] = language
             break
     return keys[0], merged
@@ -351,10 +347,8 @@ def _root_cause_code_evidence(
     finding: dict[str, Any], root_cause: dict[str, Any], catalog: dict[str, dict[str, Any]]
 ) -> list[dict[str, Any]]:
     evidence = _section_code_evidence(catalog, root_cause)
-    legacy_code = root_cause.get("code")
-    if not isinstance(legacy_code, str) or not legacy_code.strip():
-        return evidence
-    if any(item["code"] == legacy_code for item in evidence):
+    legacy_code = _string_field(root_cause, "code")
+    if legacy_code is None or any(item["code"] == legacy_code for item in evidence):
         return evidence
     root_location = next(
         (
@@ -544,12 +538,6 @@ def _finding_header(number: int, finding: dict[str, Any]) -> list[str]:
     ]
 
 
-def _summary_record(value: Any) -> dict[str, Any]:
-    if isinstance(value, dict):
-        return value
-    return {"summary": value} if isinstance(value, str) else {}
-
-
 def _assessment_rows(assessment: dict[str, Any], *keys: str) -> list[str]:
     return [
         f"- **{key.capitalize()}:** {value}"
@@ -636,9 +624,8 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
         lines.extend(_bullet_section(f"{label}:", _strings(validation.get(key))))
     lines.extend(["", "#### Dataflow", "", dataflow_summary])
     lines.extend(_bullet_section("Attack steps:", _strings(attack_path.get("steps"))))
-    for label, key in (("Source", "source"), ("Sink", "sink"), ("Outcome", "outcome")):
-        if dataflow.get(key):
-            lines.extend(["", f"- **{label}:** {_text(dataflow[key], 'not recorded')}"])
+    for row in _assessment_rows(dataflow, "source", "sink", "outcome"):
+        lines.extend(["", row])
     lines.extend(
         _bullet_section("Transformations:", [_text(value, "") for value in transformations])
     )
