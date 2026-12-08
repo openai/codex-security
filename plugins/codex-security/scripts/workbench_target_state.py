@@ -476,6 +476,26 @@ def _identity_for_history(
     return replace(identity, previous_value=None, previous_device=None)
 
 
+def _checkout_history(
+    connection: sqlite3.Connection, target_id: str, target_path: str, columns: set[str]
+) -> list[sqlite3.Row]:
+    """Read generation and owner evidence together, including on pre-migration schemas."""
+    fields = (
+        "repository_generation",
+        "target_device",
+        "target_inode",
+        "target_volume_uuid",
+        "started_at",
+        "created_at",
+        "target_revision",
+    )
+    projection = ", ".join(field if field in columns else f"NULL AS {field}" for field in fields)
+    return connection.execute(
+        f"SELECT {projection} FROM scans WHERE target_id = ? OR target_path = ?",
+        (target_id, target_path),
+    ).fetchall()
+
+
 def _inspect_repository_target(
     connection: sqlite3.Connection,
     target_id: str,
@@ -517,56 +537,25 @@ def _inspect_repository_target(
     generation_predates_history = False
     ownership_matches = True
     if {"target_id", "target_path"} <= scan_columns:
-        recorded_generations = (
-            {
-                row[0]
-                for row in connection.execute(
-                    "SELECT DISTINCT repository_generation FROM scans "
-                    "WHERE (target_id = ? OR target_path = ?) AND repository_generation IS NOT NULL",
-                    (target_id, target_path),
-                )
-            }
-            if "repository_generation" in scan_columns
-            else set()
-        )
+        scans = _checkout_history(connection, target_id, target_path, scan_columns)
+        historical_scan = bool(scans)
+        recorded_generations = {scan["repository_generation"] for scan in scans}
+        recorded_generations.discard(None)
         generation_conflict = bool(recorded_generations) and (
             repository is None
             or recorded_generations not in ({repository.value}, {repository.previous_value})
         )
         if not {"target_device", "target_inode"} <= scan_columns:
-            historical_scan = (
-                connection.execute(
-                    "SELECT 1 FROM scans WHERE target_id = ? OR target_path = ? LIMIT 1",
-                    (target_id, target_path),
-                ).fetchone()
-                is not None
-            )
             strict_owner_matches = not historical_scan
             generation_predates_history = repository is not None and not historical_scan
         else:
             strict_owner_matches = True
-            timestamps = (
-                ", started_at, created_at" if {"started_at", "created_at"} <= scan_columns else ""
-            )
-            revisions = ", target_revision" if "target_revision" in scan_columns else ""
-            volume = "target_volume_uuid" if "target_volume_uuid" in scan_columns else "NULL"
-            scans = connection.execute(
-                f"""
-                SELECT {volume} AS volume, target_device, target_inode{timestamps}{revisions} FROM scans
-                WHERE target_id = ? OR target_path = ?
-                """,
-                (target_id, target_path),
-            ).fetchall()
-            git_scans = [
-                scan
-                for scan in scans
-                if "target_revision" not in scan.keys() or scan["target_revision"] != "unversioned"
-            ]
+            timestamps = {"started_at", "created_at"} <= scan_columns
+            git_scans = [scan for scan in scans if scan["target_revision"] != "unversioned"]
             generation_predates_history = repository is not None and _repository_predates_history(
                 repository, git_scans
             )
             for scan in scans:
-                historical_scan = True
                 device, inode = scan["target_device"], scan["target_inode"]
                 if device is None and inode is None:
                     strict_owner_matches = False
@@ -576,7 +565,7 @@ def _inspect_repository_target(
                     strict_owner_matches = False
                     continue
                 recorded_owner = True
-                expected_uuid = scan["volume"]
+                expected_uuid = scan["target_volume_uuid"]
                 if (
                     expected_uuid is None
                     and repository
@@ -632,7 +621,7 @@ def _inspect_repository_target(
                 ownership_matches = ownership_matches and all(
                     _volume_existed_at(target_volume[1], scan["created_at"] if timestamps else "")
                     for scan in git_scans
-                    if scan["volume"] is None
+                    if scan["target_volume_uuid"] is None
                 )
         ownership_matches = ownership_matches and not generation_conflict
     previous_generation = None
