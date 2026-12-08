@@ -36,10 +36,8 @@ export async function bundledPluginRoot(): Promise<string> {
   );
 }
 
-export async function contractHelper() {
-  return (
-    await import(
-      pathToFileURL(join(await bundledPluginRoot(), "mcp/helpers.mjs")).href
-    )
-  ).default;
+export async function contractHelper(bundledRoot?: string) {
+  const root = bundledRoot ?? (await bundledPluginRoot());
+  return (await import(pathToFileURL(join(root, "mcp/helpers.mjs")).href))
+    .default;
 }
