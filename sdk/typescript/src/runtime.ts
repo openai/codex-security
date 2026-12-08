@@ -1007,6 +1007,32 @@ export function requireOutputOutsideRepositories(
     requireOutputOutsideRepository(repository, outputDirectory, pathKind);
 }
 
+export async function resolveTrustedStateDirectory(
+  path: string,
+  roots: readonly string[],
+  { create = false, privateDirectory = false } = {},
+): Promise<string> {
+  const check = (location: string) =>
+    requireOutputOutsideRepositories(roots, location, "state");
+  check(path);
+  await validateDirectoryLinks(path, check, create ? "create" : "existing");
+  const prepared = create
+    ? await prepareScanRegistrationOutput(path, "state", undefined, check, true)
+    : await validatePreparedOutputDir(path, check, true);
+  // Creation may have traversed a link added in a previously missing component.
+  if (create && prepared !== path)
+    await validateDirectoryLinks(path, check, "existing");
+  if (process.platform !== "win32") {
+    const metadata = await lstat(prepared);
+    if (privateDirectory) requirePrivateOutputDirectory(metadata, prepared);
+    else if (metadata.mode & 0o022)
+      throw new CodexSecurityError(
+        "State directory is writable by other users.",
+      );
+  }
+  return prepared;
+}
+
 /** Check where the scan will create state and default artifacts without creating them. */
 export async function checkScanStorage(
   stateDirectory: string,
@@ -1368,6 +1394,7 @@ function outputInspectionError(
 export async function validateDirectoryLinks(
   requested: string,
   validateLocation: (path: string) => void,
+  trustedAncestry?: "existing" | "create",
 ): Promise<void> {
   const directories = [dirname(requested)];
   const visited = new Set<string>();
@@ -1375,9 +1402,14 @@ export async function validateDirectoryLinks(
     let directory = directories.pop()!;
     while (dirname(directory) !== directory && !visited.has(directory)) {
       visited.add(directory);
-      if (
-        (await lstat(directory).catch(nullIfMissingFileError))?.isSymbolicLink()
-      ) {
+      const lookup = lstat(directory);
+      const entry =
+        trustedAncestry === "existing"
+          ? await lookup
+          : await lookup.catch(nullIfMissingFileError);
+      if (entry && trustedAncestry && process.platform !== "win32")
+        requireTrustedOutputAncestor(entry, directory);
+      if (entry?.isSymbolicLink()) {
         const parent = await realpath(
           await resolveParentTraversal(dirname(directory)),
         );
@@ -1784,6 +1816,8 @@ export function requireTrustedOutputAncestor(
       `Scan output parent must have a trusted owner: ${path}`,
     );
   }
+  // Link replacement depends on its owner and the containing directory's permissions.
+  if ((metadata.mode & constants.S_IFMT) === constants.S_IFLNK) return;
   if ((metadata.mode & 0o022) === 0) return;
   if ((metadata.mode & 0o1000) === 0) {
     throw new OutputDirectoryError(

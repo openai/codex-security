@@ -1,5 +1,5 @@
 import { hash } from "node:crypto";
-import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import { join, posix, sep } from "node:path";
 import { CodexSecurityError } from "./errors.js";
 import {
@@ -14,13 +14,13 @@ import {
 import type { ExternalFinding } from "./external-findings.js";
 import { repositoryUrlKey } from "./external-import-contract.js";
 import { commandGitProtectionRoots } from "./local-git-metadata.js";
-import { writeAtomicJson } from "./publication-state.js";
-import { isRecord } from "./record.js";
+import { readTrustedStateFile, writeAtomicJson } from "./publication-state.js";
+import { asRecord, isRecord } from "./record.js";
 import {
   canonicalizeModelSafePath,
   codexSecurityStateDirectory,
+  resolveTrustedStateDirectory,
   requireOutputOutsideRepositories,
-  validatePreparedOutputDir,
 } from "./runtime.js";
 import {
   readScannerJson,
@@ -258,9 +258,6 @@ export async function resolveScannerDefaults(
       environment,
       signal,
     );
-    const validate = (path: string) =>
-      requireOutputOutsideRepositories(protectedRoot, path, "runtime");
-    validate(await canonicalizeModelSafePath(state));
     const branch =
       root && !inferred
         ? await gitOutput(
@@ -288,35 +285,33 @@ export async function resolveScannerDefaults(
         inferred,
       ]),
     );
-    const path = join(state, id + ".json");
-    if (rememberSource && sourceKey)
+    const mapping = async (create = false) =>
+      join(
+        await resolveTrustedStateDirectory(state, protectedRoot, { create }),
+        id + ".json",
+      );
+    if (rememberSource && sourceKey) {
+      const location = await canonicalizeModelSafePath(state);
+      requireOutputOutsideRepositories(protectedRoot, location, "state");
       return {
         ...options,
         sourceKey,
         async remember() {
           signal?.throwIfAborted();
-          await mkdir(state, { recursive: true, mode: 0o700 });
-          await validatePreparedOutputDir(state, validate, true);
-          await writeAtomicJson(path, { sourceKey });
+          await writeAtomicJson(await mapping(true), { sourceKey });
         },
       };
-    await validatePreparedOutputDir(state, validate, true);
-    const metadata = await lstat(path).catch(nullIfMissingFile);
-    if (metadata) {
-      if (!metadata.isFile())
-        throw new CodexSecurityError(
-          "Expected a regular scanner source mapping file.",
-        );
-      const saved: unknown = JSON.parse(await readFile(path, "utf8"));
-      if (
-        !isRecord(saved) ||
-        typeof saved["sourceKey"] !== "string" ||
-        !saved["sourceKey"].trim()
-      )
+    }
+    const path = await mapping();
+    const entry = await lstat(path, { bigint: true }).catch(nullIfMissingFile);
+    if (entry) {
+      const saved = await readTrustedStateFile(path, entry);
+      const key = text(asRecord(JSON.parse(saved))?.["sourceKey"]);
+      if (!key)
         throw new CodexSecurityError(
           "Invalid saved scanner source. Pass --source-key to override it.",
         );
-      return { ...options, sourceKey: saved["sourceKey"] };
+      return { ...options, sourceKey: key };
     }
   }
   if (inferred) return { ...options, sourceKey: inferred };
