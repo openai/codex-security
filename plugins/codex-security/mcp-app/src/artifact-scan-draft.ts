@@ -175,59 +175,44 @@ export function scanDraftToolResponse(
   }: ScanDraftResult,
   input: ScanDraftInput,
 ) {
-  const assigned = (
-    rows: { id?: string }[],
-    normalized: { id?: string }[],
-    saved: { id: string }[],
+  const receiptRows = <Row extends { id?: string }>(
+    rows: Row[],
+    normalized: Row[],
+    saved: Row[],
+    retain: (row: Row) => boolean = () => true,
   ) => {
     const savedIds = new Set(saved.map(({ id }) => id));
-    return normalized.flatMap(({ id }, index) =>
-      id !== undefined && id !== rows[index]!.id && savedIds.has(id)
-        ? [{ index, id }]
-        : [],
-    );
-  };
-  const omitted = <Row extends { id?: string }>(
-    saved: Row[],
-    submitted: Row[],
-  ) => {
-    if (!saved.length) return [];
-    const submittedById = new Map(submitted.map((row) => [row.id, row]));
-    return saved.filter(
-      (row) => !isDeepStrictEqual(submittedById.get(row.id), row),
-    );
+    const submittedById = new Map(normalized.map((row) => [row.id, row]));
+    return {
+      assigned: normalized.flatMap(({ id }, index) =>
+        id !== undefined && id !== rows[index]!.id && savedIds.has(id)
+          ? [{ index, id }]
+          : [],
+      ),
+      retained: saved.filter(
+        (row) =>
+          retain(row) && !isDeepStrictEqual(submittedById.get(row.id), row),
+      ),
+    };
   };
   const { surfaces, deferred } = input.reviewState;
-  const normalizedSurfaces =
-    observation?.surfaces ?? normalizeSurfaces(surfaces);
-  const savedSurfaces =
-    reviewState.surfaces as (DraftCoverage["surfaces"][number] & {
-      id: string;
-    })[];
-  const assignedSurfaces = assigned(
-    surfaces,
-    normalizedSurfaces,
-    savedSurfaces,
-  );
-  const retainedSurfaces = omitted(
-    savedSurfaces.filter((row) => row.disposition === "needs_follow_up"),
-    normalizedSurfaces,
-  );
-  const savedDeferred =
-    reviewState.deferred as (DraftCoverage["deferred"][number] & {
-      id: string;
-    })[];
-  const normalizedDeferred =
-    observation?.deferred ?? normalizeDeferred(deferred);
-  const assignedDeferred = assigned(
-    deferred,
-    normalizedDeferred,
-    savedDeferred,
-  );
-  const retainedDeferred = omitted(savedDeferred, normalizedDeferred);
+  const saved = reviewState as Pick<DraftCoverage, "surfaces" | "deferred">;
+  const { assigned: assignedSurfaces, retained: retainedSurfaces } =
+    receiptRows(
+      surfaces,
+      observation?.surfaces ?? normalizeSurfaces(surfaces),
+      saved.surfaces,
+      (row) => row.disposition === "needs_follow_up",
+    );
+  const { assigned: assignedDeferred, retained: retainedDeferred } =
+    receiptRows(
+      deferred,
+      observation?.deferred ?? normalizeDeferred(deferred),
+      saved.deferred,
+    );
   return {
     ...receipt,
-    deferredCount: savedDeferred.length,
+    deferredCount: saved.deferred.length,
     ...(retainedSurfaces.length ? { retainedSurfaces } : {}),
     ...(retainedDeferred.length ? { retainedDeferred } : {}),
     ...(assignedSurfaces.length ? { assignedSurfaces } : {}),
@@ -867,10 +852,9 @@ async function preserveScanDraft(
   );
   const savedSources = [...current, ...archived];
   const sources = savedSources.map(({ input }) => input);
-  const observation = assignCoverageIds(
-    submitted,
-    sources.map((source) => source.reviewState),
-  );
+  const observation = sources.length
+    ? assignCoverageIds(submitted, sources)
+    : input;
   input = observation;
   let result = structuredClone(input);
   const archivedReceipts = new Map<
@@ -3270,53 +3254,55 @@ function buildCoverage(
 
 function assignCoverageIds(
   input: ScanDraftInput,
-  saved: DraftCoverage[] = [],
+  saved: ScanDraftInput[] = [],
 ): ScanDraftInput {
   const { surfaces, deferred } = input.reviewState;
   return {
     ...input,
     reviewState: {
       ...input.reviewState,
-      surfaces: normalizeSurfaces(
-        surfaces,
-        saved.flatMap((state) => state.surfaces),
-      ),
-      deferred: normalizeDeferred(
-        deferred,
-        saved.flatMap((state) => state.deferred),
-      ),
+      surfaces: normalizeSurfaces(surfaces, saved),
+      deferred: normalizeDeferred(deferred, saved),
     },
   };
 }
 
-function coverageIdGenerator(
+function coverageIdAllocator(
   type: "surface" | "deferred",
-  saved: JsonObject[],
-  reserved: (id: string) => boolean,
+  saved: ScanDraftInput[],
+  reserved: (id: string, preferred?: string) => boolean,
 ) {
+  const issued = new Set<string>();
+  const taken = (id: string, preferred?: string) =>
+    issued.has(id) || reserved(id, preferred);
   // Older drafts hashed JSON in writer order. Reuse generated identities
   // and their collision suffixes for equivalent authored content.
   const key = (row: JsonObject) =>
     canonicalJson(type === "surface" ? authoredSurface(row) : row);
-  const historical = new Map<string, Set<string>>();
-  const pattern =
-    type === "surface"
-      ? /^surface-[0-9a-f]{16}(?:-[0-9]+)?$/u
-      : /^deferred-[0-9a-f]{16}(?:-[0-9]+)?$/u;
-  for (const { id, ...row } of saved) {
-    if (typeof id !== "string" || !pattern.test(id)) continue;
-    const signature = key(row);
-    const ids = historical.get(signature) ?? new Set<string>();
-    ids.add(id);
-    historical.set(signature, ids);
-  }
-  return (row: JsonObject) => {
-    if (historical.size) {
+  const indexHistory = () => {
+    const index = new Map<string, Set<string>>();
+    const pattern = new RegExp(`^${type}-[0-9a-f]{16}(?:-[0-9]+)?$`, "u");
+    const field = type === "surface" ? "surfaces" : "deferred";
+    for (const draft of saved) {
+      for (const { id, ...row } of draft.reviewState[field]) {
+        if (typeof id !== "string" || !pattern.test(id)) continue;
+        const signature = key(row);
+        const ids = index.get(signature) ?? new Set<string>();
+        ids.add(id);
+        index.set(signature, ids);
+      }
+    }
+    return index;
+  };
+  let historical: Map<string, Set<string>> | undefined;
+  const generate = (row: JsonObject) => {
+    if (saved.length) historical ??= indexHistory();
+    if (historical?.size) {
       const ids = historical.get(key(row));
       if (ids)
         for (const id of ids) {
           ids.delete(id);
-          if (!reserved(id)) return id;
+          if (!taken(id)) return id;
         }
     }
     const digest = createHash("sha256")
@@ -3324,71 +3310,52 @@ function coverageIdGenerator(
       .digest("hex");
     return `${type}-${digest.slice(0, 16)}`;
   };
+  return (row: JsonObject, supplied: unknown) => {
+    const preferred = typeof supplied === "string" ? supplied : undefined;
+    const base = preferred ?? generate(row);
+    let id = base;
+    for (let suffix = 2; taken(id, preferred); suffix++)
+      id = `${base}-${suffix}`;
+    issued.add(id);
+    return id;
+  };
 }
 
 function normalizeSurfaces(
   surfaces: DraftCoverage["surfaces"],
-  saved: JsonObject[] = [],
+  saved: ScanDraftInput[] = [],
 ): DraftCoverage["surfaces"] {
-  const reservedSurfaceIds = new Set(surfaces.flatMap(coverageIds));
-  const surfaceIds = new Set<string>();
-  const generate = coverageIdGenerator(
+  const reserved = new Set(surfaces.flatMap(coverageIds));
+  const allocate = coverageIdAllocator(
     "surface",
     saved,
-    (id) => surfaceIds.has(id) || reservedSurfaceIds.has(id),
+    (id, preferred) => id !== preferred && reserved.has(id),
   );
-  return surfaces.map((surface) => {
-    const explicitId = typeof surface.id === "string";
-    const baseId = explicitId ? (surface.id as string) : generate(surface);
-    let id = baseId;
-    if (surfaceIds.has(id) || (!explicitId && reservedSurfaceIds.has(id))) {
-      let suffix = 2;
-      do {
-        id = `${baseId}-${suffix}`;
-        suffix += 1;
-      } while (surfaceIds.has(id) || reservedSurfaceIds.has(id));
-    }
-    surfaceIds.add(id);
-    return { ...surface, id, receiptRefs: surface.receiptRefs ?? [] };
-  });
+  return surfaces.map((row) => ({
+    ...row,
+    id: allocate(row, row.id),
+    receiptRefs: row.receiptRefs ?? [],
+  }));
 }
 
 function normalizeDeferred(
   rows: DraftCoverage["deferred"],
-  saved: JsonObject[] = [],
+  saved: ScanDraftInput[] = [],
 ): DraftCoverage["deferred"] {
   // Reserve later owned identities before deriving any earlier missing ones.
-  const ids = new Set(
-    rows.flatMap((item) => (typeof item.id === "string" ? [item.id] : [])),
-  );
-  const reservedCandidateIds = new Set(
-    rows.flatMap((item) =>
-      typeof item.candidateId === "string" ? [item.candidateId] : [],
-    ),
-  );
-  const generate = coverageIdGenerator(
+  const explicit = new Set(rows.map((row) => row.id));
+  const candidates = new Set(rows.map((row) => row.candidateId));
+  const allocate = coverageIdAllocator(
     "deferred",
     saved,
-    (id) => ids.has(id) || reservedCandidateIds.has(id),
+    (id, candidate) =>
+      explicit.has(id) || (candidate === undefined && candidates.has(id)),
   );
-  return rows.map((item) => {
-    if (typeof item.id === "string") return item;
-
-    const candidateId = item.candidateId;
-    const baseId =
-      typeof candidateId === "string" ? candidateId : generate(item);
-    let id = baseId;
-    let suffix = 2;
-    while (
-      ids.has(id) ||
-      (typeof candidateId !== "string" && reservedCandidateIds.has(id))
-    ) {
-      id = `${baseId}-${suffix}`;
-      suffix += 1;
-    }
-    ids.add(id);
-    return { ...item, id };
-  });
+  return rows.map((row) =>
+    typeof row.id === "string"
+      ? row
+      : { ...row, id: allocate(row, row.candidateId) },
+  );
 }
 
 function coverageMode(context: ArtifactContext, contract: JsonObject): string {
