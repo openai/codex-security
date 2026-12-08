@@ -18,26 +18,6 @@ const CYBERSECURITY_POLICY_REFUSAL_MESSAGES = new Set([
   "This request was blocked due to a misalignment policy violation.",
 ]);
 
-/** Interpret the error attached to a completed native parent turn. */
-export function parentPolicyRefusal(error: unknown): string | undefined {
-  const { codex_error_info: code, message } = asRecord(error) ?? {};
-  if (typeof message !== "string") return;
-  if (
-    code === "cyber_policy" ||
-    code === "bio_policy" ||
-    code === "misalignment_policy_violation"
-  )
-    return message;
-  if (code != null && code !== "invalid_prompt" && code !== "other") return;
-  const reason = message.replace(/^Error running remote compact task: /, "");
-  if (
-    CYBERSECURITY_POLICY_REFUSAL_MESSAGES.has(reason) ||
-    reason === "This content was flagged for possible biological risk." ||
-    reason === "The input was rejected by the content policy."
-  )
-    return message;
-}
-
 /** A confirmed terminal worker failure that stops the scan without retries. */
 export class DeepScanNonRetryableError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -67,6 +47,27 @@ export function codexWorkerTurnError(message: string): Error {
     return new DeepScanNonRetryableError(message);
   }
   return new Error(message);
+}
+
+/** Interpret the error attached to a completed native parent turn. */
+export function parentPolicyRefusal(error: unknown): string | undefined {
+  const { codex_error_info: code, message } = asRecord(error) ?? {};
+  if (typeof message !== "string") return;
+  if (
+    code === "cyber_policy" ||
+    code === "bio_policy" ||
+    code === "misalignment_policy_violation"
+  )
+    return message;
+  if (code != null && code !== "invalid_prompt" && code !== "other") return;
+  const reason = message.replace(/^Error running remote compact task: /, "");
+  if (
+    CYBERSECURITY_POLICY_REFUSAL_MESSAGES.has(reason) ||
+    reason === "This content was flagged for possible biological risk." ||
+    reason === "Content policy violation" ||
+    reason === "The input was rejected by the content policy."
+  )
+    return message;
 }
 
 /** A store read confirmed that this coordinator no longer owns the scan. */
