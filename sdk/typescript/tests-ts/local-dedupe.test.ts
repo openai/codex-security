@@ -225,8 +225,8 @@ test("a custom embedding model receives the finding as text, and a model switch 
       });
     },
   });
-  for (const model of ["first", "first", "second"])
-    await f.dedupe(
+  const run = (model: string, dimensions = "3") =>
+    f.dedupe(
       { embedding: undefined },
       {
         environment: {
@@ -234,11 +234,16 @@ test("a custom embedding model receives the finding as text, and a model switch 
           OPENAI_API_KEY: "synthetic-key",
           CODEX_SECURITY_EMBEDDINGS_URL: String(server.url),
           CODEX_SECURITY_EMBEDDINGS_MODEL: model,
-          CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: "3",
+          CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: dimensions,
         },
         reviewer: emptyNeighborhoodReviewer(),
       },
     );
+  for (const model of ["first", "first", "second"]) await run(model);
+  const error = "CODEX_SECURITY_EMBEDDINGS_MODEL";
+  await expect(run("")).rejects.toThrow(error);
+  await expect(run("first", "")).rejects.toThrow(error);
+  await expect(run("first", "0")).rejects.toThrow(error);
   expect(requests).toEqual(
     ["first", "second"].map((model) => ({
       model,
@@ -246,22 +251,6 @@ test("a custom embedding model receives the finding as text, and a model switch 
       input: [f.anchor],
     })),
   );
-});
-
-test("a custom embedding model needs its vector length", () => {
-  for (const [model, size] of [
-    ["demo", ""],
-    ["", "3"],
-    ["demo", "0"],
-  ]) {
-    const env = {
-      CODEX_SECURITY_EMBEDDINGS_MODEL: model,
-      CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: size,
-    };
-    expect(
-      () => new LocalDeduplication(env, { repositoryId: "demo" }, "."),
-    ).toThrow("CODEX_SECURITY_EMBEDDINGS_MODEL");
-  }
 });
 
 test("directory dedupe recovers from throttling and a lost connection, then reuses the measured embedding", async () => {

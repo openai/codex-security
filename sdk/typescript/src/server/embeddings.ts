@@ -19,7 +19,7 @@ export interface FindingEmbedder {
 /** One embedding batch, separate from scan model-token accounting. */
 export interface EmbeddingUsageObservation {
   model: string;
-  /** Number of tokenized inputs in this batch, including chunks of long findings. */
+  /** Number of inputs in this batch, including chunks of long findings. */
   inputCount: number;
   /** Provider-reported input tokens; null means the response did not supply them. */
   inputTokens: number | null;
@@ -35,6 +35,11 @@ export type EmbeddingUsageObserver = (
 interface Chunk {
   findingIndex: number;
   input: number[] | string;
+}
+
+function* tokenChunks(tokens: number[]) {
+  for (let start = 0; start < tokens.length; start += MAX_INPUT_TOKENS)
+    yield tokens.slice(start, start + MAX_INPUT_TOKENS);
 }
 
 export class OpenAiFindingEmbedder implements FindingEmbedder {
@@ -59,18 +64,6 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
     this.encode = custom ? undefined : createEmbeddingEncoder();
   }
 
-  private *inputs(finding: Finding) {
-    const json = JSON.stringify(finding);
-    // The remote provider owns tokenization for a custom model.
-    if (!this.encode) {
-      yield json;
-      return;
-    }
-    const tokens = this.encode(json);
-    for (let start = 0; start < tokens.length; start += MAX_INPUT_TOKENS)
-      yield tokens.slice(start, start + MAX_INPUT_TOKENS);
-  }
-
   async embed(findings: readonly Finding[]): Promise<FindingEmbedding[]> {
     if (findings.length === 0) return [];
     if (!this.apiKey) {
@@ -84,7 +77,9 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
     let chunks: Chunk[] = [];
     let requestTokens = 0;
     for (const [findingIndex, finding] of findings.entries()) {
-      for (const input of this.inputs(finding)) {
+      const json = JSON.stringify(finding);
+      const inputs = this.encode ? tokenChunks(this.encode(json)) : [json];
+      for (const input of inputs) {
         // UTF-8 bytes bound the token count for byte-level tokenizers.
         const size =
           typeof input === "string" ? Buffer.byteLength(input) : input.length;
