@@ -40,12 +40,10 @@ import type {
   DeepScanConfig,
 } from "./types.js";
 import {
-  awaitExecutableCheck,
-  bindCodexExecutable,
+  createCodexExecutableLookup,
   environmentVariable,
   snapshotWorkerEnvironment,
   verifyBoundCodexExecutable,
-  type BoundCodexExecutable,
 } from "./worker-executable.js";
 export { resolveCodexPath } from "./worker-executable.js";
 
@@ -83,11 +81,7 @@ interface CodexSdkWorkerRuntimeSettings {
 
 export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
   private runtimeSettings?: Promise<CodexSdkWorkerRuntimeSettings>;
-  // Each live coordinator keeps the executable selected for its first worker.
-  private codexExecutable?: {
-    signal: AbortSignal;
-    promise: Promise<BoundCodexExecutable>;
-  };
+  private readonly getCodexExecutable = createCodexExecutableLookup();
   private parentCyberAccessProgram?: Promise<CyberAccessProgram | undefined>;
   private pluginVersion?: Promise<string | undefined>;
 
@@ -117,36 +111,6 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       schema,
     });
     return turn.finalResponse;
-  }
-
-  private async getCodexExecutable(
-    environment: NodeJS.ProcessEnv,
-    cwd: string,
-    signal: AbortSignal,
-  ): Promise<BoundCodexExecutable> {
-    while (true) {
-      signal.throwIfAborted();
-      const binding = (this.codexExecutable ??= {
-        signal,
-        promise: bindCodexExecutable(environment, cwd, signal).catch(
-          (error) => {
-            // An unsuccessful snapshot has not pinned an executable yet.
-            if (this.codexExecutable === binding)
-              this.codexExecutable = undefined;
-            throw error;
-          },
-        ),
-      });
-      try {
-        const executable = await awaitExecutableCheck(binding.promise, signal);
-        signal.throwIfAborted();
-        return executable;
-      } catch (error) {
-        signal.throwIfAborted();
-        // Another worker's cancellation does not cancel this caller's first lookup.
-        if (!binding.signal.aborted) throw error;
-      }
-    }
   }
 
   private async runTurn(

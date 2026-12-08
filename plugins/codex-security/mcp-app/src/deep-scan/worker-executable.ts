@@ -29,6 +29,31 @@ export interface BoundCodexExecutable {
   readonly sha256?: string;
 }
 
+/** Keep the first successful executable binding for one coordinator. */
+export function createCodexExecutableLookup() {
+  let binding: Promise<BoundCodexExecutable | undefined> | undefined;
+  return async (
+    environment: NodeJS.ProcessEnv,
+    cwd: string,
+    signal: AbortSignal,
+  ) => {
+    while (true) {
+      signal.throwIfAborted();
+      binding ??= bindCodexExecutable(environment, cwd, signal).catch(
+        (error) => {
+          binding = undefined;
+          if (!signal.aborted) throw error;
+          // A waiting worker can restart the canceled lookup with its own settings.
+          return undefined;
+        },
+      );
+      const executable = await awaitExecutableCheck(binding, signal);
+      signal.throwIfAborted();
+      if (executable) return executable;
+    }
+  };
+}
+
 export async function bindCodexExecutable(
   env: NodeJS.ProcessEnv,
   originalCwd: string,
@@ -125,7 +150,7 @@ function sameCodexExecutableFile(
 }
 
 // Both stat and a canceled digest stream can wait for a pending filesystem call.
-export async function awaitExecutableCheck<T>(
+async function awaitExecutableCheck<T>(
   check: Promise<T>,
   signal?: AbortSignal,
 ): Promise<T> {
