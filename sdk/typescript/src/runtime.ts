@@ -1074,6 +1074,20 @@ export async function preparePersistentOutputRoot(
   return root;
 }
 
+async function bundledWorkbenchStateDirectory(
+  options: Omit<WorkbenchCommandOptions, "python">,
+): Promise<string | undefined> {
+  if (!(await sameFile(options.pluginRoot, await bundledPluginRoot()))) return;
+  const state =
+    options.stateDirectory ?? codexSecurityStateDirectory(options.environment);
+  const path = await realpath(state, { encoding: "buffer" }).catch(
+    nullIfMissingFileError,
+  );
+  // Python can open state directories whose resolved POSIX names contain raw bytes.
+  if (path && !isUtf8(path)) return;
+  return path?.toString() ?? state;
+}
+
 const WORKBENCH_ARGUMENTS_PROGRAM = String.raw`
 import json, sys
 sys.argv[2:] = json.loads(sys.stdin.buffer.readline())
@@ -1101,37 +1115,6 @@ else:
     runpy.run_path(sys.argv[0], run_name="__main__")
 `;
 
-export async function setScanThread(
-  workbench: typeof runWorkbench,
-  options: Parameters<typeof runWorkbench>[0],
-  binding: {
-    scanId: string;
-    threadId: string;
-    timeBudgetStartedAt?: string | undefined;
-  },
-): Promise<JsonObject> {
-  const command = "set-scan-thread";
-  const python = () => workbench(options, workbenchArgs(command, binding));
-  if (
-    process.versions["bun"] ||
-    !(await sameFile(options.pluginRoot, await bundledPluginRoot()))
-  )
-    return python();
-
-  const state =
-    options.stateDirectory ?? codexSecurityStateDirectory(options.environment);
-  const path = await realpath(state, { encoding: "buffer" }).catch(
-    nullIfMissingFileError,
-  );
-  // Python can open state directories whose resolved POSIX names contain raw bytes.
-  if (path && !isUtf8(path)) return python();
-  return workbench(
-    { ...options, stateDirectory: path?.toString() ?? state },
-    [command],
-    JSON.stringify(binding),
-  );
-}
-
 export async function runWorkbench(
   options: Omit<WorkbenchCommandOptions, "python"> & { python?: string },
   args: readonly string[],
@@ -1149,9 +1132,6 @@ export async function runWorkbench(
     registrationHandshake = false,
   ): Promise<string> => {
     const native =
-      (arguments_[0] === "set-scan-thread" &&
-        arguments_.length === 1 &&
-        input !== undefined) ||
       nativeLocalDedupe ||
       [
         "database-info",
@@ -1168,7 +1148,10 @@ export async function runWorkbench(
         "dashboard",
         "severity-classification",
         "read-severity-classification",
-      ].includes(arguments_[0] ?? "");
+      ].includes(arguments_[0] ?? "") ||
+      (arguments_[0] === "set-scan-thread" &&
+        arguments_.length === 1 &&
+        input !== undefined);
     const node =
       native && process.versions["bun"]
         ? await resolveTrustedExecutable("node", options.environment, [
@@ -1306,6 +1289,28 @@ export async function runWorkbench(
     );
   }
   return result as JsonObject;
+}
+
+export async function setScanThread(
+  workbench: typeof runWorkbench,
+  options: Parameters<typeof runWorkbench>[0],
+  binding: {
+    scanId: string;
+    threadId: string;
+    timeBudgetStartedAt?: string | undefined;
+  },
+): Promise<JsonObject> {
+  const command = "set-scan-thread";
+  const stateDirectory = process.versions["bun"]
+    ? undefined
+    : await bundledWorkbenchStateDirectory(options);
+  return stateDirectory === undefined
+    ? workbench(options, workbenchArgs(command, binding))
+    : workbench(
+        { ...options, stateDirectory },
+        [command],
+        JSON.stringify(binding),
+      );
 }
 
 export async function resolveScanOutputPath(
