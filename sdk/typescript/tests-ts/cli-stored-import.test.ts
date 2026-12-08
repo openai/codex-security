@@ -19,6 +19,7 @@ async function fixture(
   local: Awaited<ReturnType<typeof localFindingsFixture>>,
   provider: "tenzai" | "opengrep" | "github" = "tenzai",
   report: unknown = [finding],
+  saveExit = 0,
 ) {
   const cloud = await publication(report, remote);
   cloud.state.mediaType = SCANNER_IMPORT_MEDIA_TYPE;
@@ -39,20 +40,23 @@ async function fixture(
     return JSON.parse(cli.stdout.text());
   }
   const save = () =>
-    run([
-      "findings",
-      "import",
-      cloud.file,
-      "--repository",
-      ".",
-      "--provider",
-      provider,
-      "--source-key",
-      sourceKey,
-      "--source-repository-url",
-      remote,
-      "--yes",
-    ]);
+    run(
+      [
+        "findings",
+        "import",
+        cloud.file,
+        "--repository",
+        ".",
+        "--provider",
+        provider,
+        "--source-key",
+        sourceKey,
+        "--source-repository-url",
+        remote,
+        "--yes",
+      ],
+      saveExit,
+    );
   const saved = await save();
   expect(saved.importId).toEqual(expect.any(String));
   const publish = [
@@ -284,5 +288,24 @@ test("implicit scanner and repository still require a reviewed source and explic
   expect((await run([...upload, "--dry-run"])).destination.id).toBe(
     "repo-example",
   );
+  expect(cloud.posts).toHaveLength(0);
+});
+
+test("stored uploads report both reader and Cloud exclusions when no rows can publish", async () => {
+  await using local = await localFindingsFixture({ remote });
+  const huge = { ...finding, description: "x".repeat(65_537) };
+  const { run, publish, cloud } = await fixture(
+    local,
+    "tenzai",
+    [huge, { ...finding, name: "", id: "invalid" }],
+    1,
+  );
+  const failure = await run([...publish, "--dry-run"], 2);
+  expect(failure).toMatchObject({
+    read: 2,
+    ready: 0,
+    report: { testId: finding.testId },
+    excluded: [{ position: 1 }, { position: 2 }],
+  });
   expect(cloud.posts).toHaveLength(0);
 });

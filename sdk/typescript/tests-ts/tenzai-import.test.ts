@@ -1,8 +1,6 @@
 import { expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
 import exampleFindings from "../../../examples/tenzai/findings.json";
 import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
-import { prepareStoredFindingsPublication } from "../src/stored-findings-publication.js";
 import { readTenzaiFindings } from "../src/tenzai-findings.js";
 import { localReportFixture } from "./external-findings-local-helpers.js";
 import {
@@ -167,41 +165,6 @@ test("Tenzai Cloud verifies the retained Test and repository before sending evid
     /selected Cloud repository/,
   );
   expect(cloud.posts).toHaveLength(0);
-});
-
-test("stored Tenzai findings publish using their verified Git remote after the export is removed", async () => {
-  const cloud = await cloudFixture();
-  await using local = await checkout();
-  await local.writeJson([finding]);
-  await (await local.prepare()).import();
-  const [row] = await local.read();
-  await rm(local.file);
-  const prepare = () =>
-    prepareStoredFindingsPublication(
-      {
-        repository: local.repository,
-        findings: [{ id: row!.id, version: row!.version }],
-      },
-      options,
-      {
-        fetch: cloud.deps.fetch,
-        environment: {
-          ...local.environment,
-          CODEX_HOME: cloud.environment.CODEX_HOME,
-        },
-      },
-    );
-  cloud.state.repositoryUrl = "https://github.com/example/other";
-  await expect(prepare()).rejects.toThrow(/selected Cloud repository/);
-  cloud.state.repositoryUrl = repositoryUrl;
-  const { groups, excluded } = await prepare();
-  expect(excluded).toEqual([]);
-  expect(cloud.posts).toHaveLength(0);
-  const [group] = groups;
-  expect((await group!.publish(group!.reviewId)).verified).toBe(1);
-  expect(cloud.reports.get(finding.id)?.evidence.source_data).toEqual(
-    row!.evidence.source_data,
-  );
 });
 
 test("Tenzai verifies the declared checkout even for empty reports and normalized replay", async () => {
