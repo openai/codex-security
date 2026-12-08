@@ -105,6 +105,7 @@ test.each(routes)(
       caller,
       { codexOverrides: overrides },
       {
+        canRunDirectDeepScan: () => true,
         environment,
         prepareRuntime: async () => ({
           ...preparedRuntime(home),

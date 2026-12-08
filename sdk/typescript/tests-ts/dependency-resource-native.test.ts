@@ -10,7 +10,11 @@ import {
   agentAnswer,
 } from "./support/dependency-cli-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
-import { loopbackModel, responseStream } from "./support/loopback-model.js";
+import {
+  loopbackCodexEnvironment,
+  loopbackModel,
+  responseStream,
+} from "./support/loopback-model.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 
 const bytes = "private fixture frame\n".repeat(10_000);
@@ -179,13 +183,8 @@ async function checkNativeResource() {
     ["--config", config, "--report-file", reportPath, "--json"],
     {
       environment: {
-        PATH: process.env["PATH"],
-        SystemRoot: process.env["SystemRoot"],
-        HOME: home.path,
-        USERPROFILE: home.path,
-        CODEX_HOME: home.path,
+        ...loopbackCodexEnvironment(home.path),
         CODEX_SECURITY_STATE_DIR: join(home.path, "state"),
-        NO_PROXY: "127.0.0.1",
       },
       onCodex: (args, output, env, prompt) => {
         expect(args.join(" ")).not.toContain("synthetic-private-value");

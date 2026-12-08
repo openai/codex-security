@@ -8,7 +8,7 @@ import { delimiter, dirname, join } from "node:path";
 import { afterEach, expect, mock, test } from "bun:test";
 import { parse as parseToml } from "smol-toml";
 import { copyCompletedScan, PLUGIN_ROOT } from "./plugin-root.js";
-import { prepareScanCaller } from "./support/scan-launch.js";
+import { observeDeepRoute, prepareScanCaller } from "./support/scan-launch.js";
 import { CodexSecurity, DEFAULT_DEPENDENCIES } from "../src/api.js";
 import { runWorkbench } from "../src/runtime.js";
 import {
@@ -70,22 +70,17 @@ test(
           delay((nativeTestTimeoutMs || 30_000) / 4, false, { ref: false }),
         ]);
       if (index !== 1) return responseStream(index, "done");
-      function save(
-        item: typeof finding & { identity?: typeof identity },
-        complete: boolean,
-      ) {
-        const draft = {
-          scanId,
-          findings: [item],
-          reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
-          complete,
-        };
-        const call =
-          "tools.mcp__cs_artifacts__record_codex_security_scan_draft";
-        return "text(await " + call + "(" + JSON.stringify(draft) + "));";
-      }
       // The final worker revision drops the identity from its checkpoint.
       const first = { ...finding, identity, summary: "Initial observation." };
+      const reviewState = {
+        surfaces: [],
+        explicitExclusions: [],
+        deferred: [],
+      };
+      const drafts = [
+        { scanId, findings: [first], reviewState, complete: false },
+        { scanId, findings: [finding], reviewState, complete: true },
+      ];
       return responseStream(
         index,
         [
@@ -94,7 +89,9 @@ test(
             name: "exec",
             namespace: "functions",
             call_id: "draft",
-            input: save(first, false) + save(finding, true),
+            input: `for (const draft of ${JSON.stringify(drafts)}) {
+              text(await tools.mcp__cs_artifacts__record_codex_security_scan_draft(draft));
+            }`,
           },
         ],
         {
@@ -304,90 +301,52 @@ test("returns the workbench's final rendering when it replaces the draft during 
 });
 
 test("Bun Deep Scans retain the parent route and managed Node configuration", async () => {
-  const { root, repo: repository, home: codexHome, scanDir } = await caller();
-  const inheritedTools = join(root, "operator-tools");
+  const paths = await caller();
+  const inheritedTools = join(paths.root, "operator-tools");
   await mkdir(inheritedTools);
-  const runtimeEnvironment = { XDG_CACHE_HOME: join(root, "managed-cache") };
+  const cache = join(paths.root, "managed-cache");
   const environment = {
+    ...paths.environment,
     PATH: inheritedTools,
-    ...runtimeEnvironment,
+    XDG_CACHE_HOME: cache,
     CODEX_API_KEY: "synthetic-bun-scan-key",
   };
   const postScanPrompt = "Read the completed scan in a code-mode cell.";
-  const followUp = mock(async (_prompt: string) => ({
-    events: completedEvents("owner"),
-  }));
-  const codeMode = { direct_only_tool_namespaces: ["caller_tools"] };
-  const parentTurn = mock(async (prompt: string) => {
-    expect(prompt).toContain("start_codex_security_deep_scan");
-    async function* events() {
-      yield { type: "thread.started", thread_id: "owner" };
-      throw new Error("parent route reached");
-    }
-    return { events: events() };
-  });
-  await using client = new TestClient(
+  const model = { model: "gpt-6.1-sol", model_reasoning_effort: "high" };
+  const features = {
+    code_mode: { direct_only_tool_namespaces: ["caller_tools"] },
+  };
+  const parent = await observeDeepRoute(
+    paths,
+    { codexOverrides: { ...model, features } },
     {
-      codexOverrides: {
-        model: "gpt-6.1-sol",
-        model_reasoning_effort: "high",
-        features: { code_mode: codeMode },
-      },
-    },
-    {
-      ...scanRuntimeDependencies(codexHome, scanDir),
-      environment: {
-        ...environment,
-        CODEX_SECURITY_STATE_DIR: join(root, "state"),
-      },
+      environment,
       prepareRuntime: async () => ({
-        ...preparedRuntime(codexHome),
+        ...preparedRuntime(paths.home),
         environment,
       }),
-      createCodex: (options) => {
-        expect(options.env).toMatchObject(runtimeEnvironment);
-        expect(options.env?.["PATH"]?.split(delimiter)).toContain(
-          inheritedTools,
-        );
-        expect(options.config).toMatchObject({
-          model: "gpt-6.1-sol",
-          model_reasoning_effort: "high",
-        });
-        return {
-          startThread: (threadOptions) => {
-            expect(threadOptions.workingDirectory).toBe(scanDir);
-            return { id: null, runStreamed: parentTurn };
-          },
-          resumeThread: (id, threadOptions) => {
-            expect(id).toBe("owner");
-            expect(threadOptions.workingDirectory).toBe(scanDir);
-            expect(options.config?.["features"]).toMatchObject({
-              code_mode: codeMode,
-            });
-            expect(options.configOverrides?.join("\n")).not.toContain(
-              "direct_only_tool_namespaces",
-            );
-            return { id, runStreamed: followUp };
-          },
-        };
-      },
-      runDeepScan: async function* () {
-        throw new Error("unexpected direct engine");
-      },
     },
+    { postScanPrompt },
   );
-  await expect(
-    client.run(repository, {
-      mode: "deep",
-      postScanPrompt,
-    }),
-  ).rejects.toThrow("parent route reached");
-  expect(parentTurn).toHaveBeenCalledTimes(1);
-  expect(followUp).toHaveBeenCalledTimes(1);
-  expect(followUp).toHaveBeenCalledWith(
-    postScanPrompt,
-    expect.objectContaining({ signal: expect.any(AbortSignal) }),
+  expect(parent.route).toBe("parent");
+  expect(parent.prompt).toContain("start_codex_security_deep_scan");
+  expect(parent.followUps).toMatchObject([
+    {
+      id: "owner",
+      prompt: postScanPrompt,
+      turn: { signal: expect.any(AbortSignal) },
+      codex: { config: { features } },
+    },
+  ]);
+  expect(parent.followUps[0]!.codex.configOverrides?.join("\n")).not.toContain(
+    "direct_only_tool_namespaces",
   );
+  for (const { cwd, codex } of [parent, ...parent.followUps]) {
+    expect(cwd).toBe(paths.scanDir);
+    expect(codex.env?.["XDG_CACHE_HOME"]).toBe(cache);
+    expect(codex.env?.["PATH"]?.split(delimiter)).toContain(inheritedTools);
+    expect(codex.config).toMatchObject(model);
+  }
 });
 
 test("Node runs the direct Deep Scan contracts", async () => {

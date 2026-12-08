@@ -1,30 +1,17 @@
-// Keep background marketplace and model discovery traffic local too.
-const loopbackEnvironment = {
-  GIT_ALLOW_PROTOCOL: "file",
-  HTTPS_PROXY: "http://127.0.0.1:1",
-  HTTP_PROXY: "http://127.0.0.1:1",
-  NO_PROXY: "127.0.0.1",
-};
+import { definedEnvironment } from "../../src/codex-sdk-environment.js";
 
 export function loopbackCodexEnvironment(home: string) {
-  const environment: Record<string, string> = {};
-  for (const name of [
-    "PATH",
-    "SystemRoot",
-    "ComSpec",
-    "TEMP",
-    "TMP",
-    "TMPDIR",
-  ]) {
-    const value = process.env[name];
-    if (value !== undefined) environment[name] = value;
-  }
+  const { PATH, SystemRoot, ComSpec, TEMP, TMP, TMPDIR } = process.env;
   return {
-    ...environment,
-    ...loopbackEnvironment,
+    ...definedEnvironment({ PATH, SystemRoot, ComSpec, TEMP, TMP, TMPDIR }),
     HOME: home,
     USERPROFILE: home,
     CODEX_HOME: home,
+    // Keep background marketplace and model discovery traffic local too.
+    GIT_ALLOW_PROTOCOL: "file",
+    HTTPS_PROXY: "http://127.0.0.1:1",
+    HTTP_PROXY: "http://127.0.0.1:1",
+    NO_PROXY: "127.0.0.1",
   };
 }
 

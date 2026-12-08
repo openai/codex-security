@@ -279,6 +279,7 @@ test.each([
       },
     },
     {
+      canRunDirectDeepScan: () => true,
       environment: {
         CODEX_API_KEY: "synthetic-routing-key",
         CODEX_SECURITY_STATE_DIR: join(root, "state"),

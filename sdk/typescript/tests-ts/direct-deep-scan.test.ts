@@ -20,6 +20,7 @@ afterEach(cleanup);
 
 async function fixture() {
   const root = await temporaryDirectory();
+  const repository = await temporaryDirectory();
   const pluginRoot = join(root, "plugin");
   const home = join(root, "home");
   await mkdir(home, { mode: 0o700 });
@@ -37,7 +38,7 @@ async function fixture() {
     await mkdir(scanDir);
     return {
       preflightCommand: { command: "/synthetic/codex" },
-      repository: root,
+      repository,
       pluginRoot,
       scanDir,
       scanId: name,
@@ -93,12 +94,8 @@ test("concurrent scans isolate the engine credentials, request and worker snapsh
   );
   const turns = await Promise.all(
     prepared.map(async (options) => {
-      const {
-        scanId: name,
-        scanDir,
-        codexOptions: { env },
-      } = options;
-      const baseline = { ...env };
+      const { scanId: name, scanDir, codexOptions } = options;
+      const baseline = { ...codexOptions.env };
       const events = await Array.fromAsync(runDeepScan(options));
       const actual = JSON.parse(
         await readFile(join(scanDir, "received.json"), "utf8"),
@@ -133,7 +130,7 @@ test("concurrent scans isolate the engine credentials, request and worker snapsh
           await realpath(actual.node),
           await realpath(process.execPath),
         );
-      assert.deepEqual(env, baseline);
+      assert.deepEqual(codexOptions.env, baseline);
       assert.deepEqual(
         events.map((event) => event.type),
         ["thread.started", "turn.completed"],
