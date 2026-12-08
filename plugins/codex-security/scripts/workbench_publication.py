@@ -356,17 +356,16 @@ def export_findings(
     db.verify_manifest_binding(scan, manifest)
     manifest_digest = db.published_manifest_digest(scan_dir, manifest)
     db.pin_legacy_manifest_digest(connection, scan["id"], manifest_digest)
-    if args.format == "json":
-        path = db.artifact_path(scan_dir, db.ARTIFACTS["findings"], required=True)
-    elif args.format == "sarif":
+    if args.format == "sarif":
         try:
             write_sarif_projection(scan_dir)
         except ContractError as exc:
             raise SystemExit(str(exc)) from exc
-        path = db.artifact_path(scan_dir, EXPORT_PATHS["sarif"], required=True)
-    else:
-        path = write_csv_export(db, connection, scan, findings_document)
+    elif args.format == "csv":
+        write_csv_export(scan_dir, connection, scan, findings_document)
     del findings_document
+    relative = db.ARTIFACTS["findings"] if args.format == "json" else EXPORT_PATHS[args.format]
+    path = db.artifact_path(scan_dir, relative, required=True)
     return {
         "export": {"format": args.format, "path": str(path)},
         "scan": db.scan_result(connection, scan),
@@ -375,13 +374,12 @@ def export_findings(
 
 
 def write_csv_export(
-    db: Any,
+    scan_dir: Path,
     connection: sqlite3.Connection,
     scan: sqlite3.Row,
     findings_document: dict[str, Any],
-) -> Path:
-    """Write indexed findings to exports/findings.csv, adding candidate IDs for Deep Scans, and return its path."""
-    scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
+) -> None:
+    """Write indexed findings to CSV, adding candidate IDs for Deep Scans."""
     output = io.StringIO(newline="")
     writer = csv.writer(output)
     deep_scan = scan["mode"] == "deep"
@@ -404,11 +402,10 @@ def write_csv_export(
         values["path"] = row["relative_path"]
         values["candidate_id"] = candidate_ids_by_occurrence.get(row["occurrence_id"])
         writer.writerow(csv_cell(values[column]) for column in columns)
-    relative = EXPORT_PATHS["csv"]
     try:
         write_export_output(
             scan_dir,
-            scan_dir / relative,
+            scan_dir / EXPORT_PATHS["csv"],
             "csv",
             output.getvalue().encode("utf-8"),
         )
@@ -418,7 +415,6 @@ def write_csv_export(
         raise SystemExit(
             "exports: expected a regular directory inside the scan directory."
         ) from exc
-    return db.artifact_path(scan_dir, relative, required=True)
 
 
 def finding_export_rows(connection: sqlite3.Connection, scan_id: str) -> sqlite3.Cursor:

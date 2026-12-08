@@ -17,7 +17,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path, PurePosixPath
@@ -2719,16 +2719,16 @@ def scan_result(
         "SELECT kind, path FROM scan_artifacts WHERE scan_id = ? AND typeof(path) = 'text'",
         (scan["id"],),
     )
-    scan_dir = Path(scan["scan_dir"])
-    paths = {kind: Path(path) for kind, path in artifact_rows if kind in ARTIFACTS}
-    paths["sarifReport"] = scan_dir / EXPORT_PATHS["sarif"]
     artifacts = {}
-    for kind, candidate in paths.items():
-        try:
-            open_scan_local_file(scan_dir, candidate.relative_to(scan_dir).as_posix()).close()
-        except (OSError, SystemExit, ValueError):
-            continue
-        artifacts[kind] = str(candidate)
+    with suppress(SystemExit):
+        scan_dir = require_canonical_scan_directory(Path(scan["scan_dir"]))
+        paths = {kind: Path(path) for kind, path in artifact_rows if kind in ARTIFACTS}
+        paths["sarifReport"] = scan_dir / EXPORT_PATHS["sarif"]
+        for kind, path in paths.items():
+            if path.is_relative_to(scan_dir) and scan_local_regular_file(
+                scan_dir, path.relative_to(scan_dir).as_posix()
+            ):
+                artifacts[kind] = str(path)
     model_fields = saved_results.threat_model_fields(_WORKBENCH_DB_CONTEXT, scan)
     if path := model_fields.get("threatModelPath"):
         artifacts["threatModel"] = path
@@ -3052,17 +3052,10 @@ def scan_local_regular_file(scan_dir: Path, relative_path: str) -> bool:
     try:
         if len(relative_path.encode("utf-8")) > FINDING_LOCATION_PATH_BYTES:
             return False
-        descriptor = open_scan_local_file_descriptor(
-            scan_dir,
-            relative_path,
-            f"finding artifact {relative_path}",
-        )
-    except (ContractError, OSError, UnicodeEncodeError):
+        os.close(open_scan_local_file_descriptor(scan_dir, relative_path, "scan artifact"))
+        return True
+    except (ContractError, OSError, ValueError):
         return False
-    try:
-        return stat.S_ISREG(os.fstat(descriptor).st_mode)
-    finally:
-        os.close(descriptor)
 
 
 def read_finding_details(value: str) -> dict[str, Any]:
