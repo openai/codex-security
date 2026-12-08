@@ -145,6 +145,23 @@ def test_damaged_checkout_does_not_supply_ignored_content(tmp_path, damage, diag
 
 
 @pytest.mark.cross_platform
+@pytest.mark.parametrize("scope", [".", "entry"])
+def test_directory_replacing_tracked_file_respects_ignore_rules(tmp_path, scope):
+    git(tmp_path, "init", "-q")
+    replacement = tmp_path / "entry"
+    replacement.touch()
+    git(tmp_path, "add", "entry")
+    replacement.unlink()
+    replacement.mkdir()
+    (tmp_path / ".git" / "info" / "exclude").write_text("cache.ignored\n")
+    (replacement / "cache.ignored").touch()
+    with pytest.raises(ValueError, match="target is empty"):
+        check_targets(tmp_path, [scope], [])
+    (replacement / "source.py").touch()
+    check_targets(tmp_path, [scope], [])
+
+
+@pytest.mark.cross_platform
 def test_deinitialized_gitlink_can_supply_ordinary_files(tmp_path, monkeypatch):
     git(tmp_path, "init", "-q")
     nested = tmp_path / "nested"

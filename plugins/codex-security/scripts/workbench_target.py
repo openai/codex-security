@@ -927,7 +927,12 @@ def git_submodule_entries(target: Path) -> tuple[tuple[Path, str], ...]:
     staged = git_bytes(repository, "ls-files", "--stage", "-z", "--", pathspec)
     if staged is None:
         raise SystemExit("Could not inspect Git submodules in the selected working tree.")
-    entries = []
+    return tuple(
+        (target / path.relative_to(pathspec), revision) for path, revision in _gitlinks(staged)
+    )
+
+
+def _gitlinks(staged: bytes) -> Iterator[tuple[Path, str]]:
     for record in (item for item in staged.split(b"\0") if item):
         try:
             metadata, raw_path = record.split(b"\t", 1)
@@ -936,11 +941,8 @@ def git_submodule_entries(target: Path) -> tuple[tuple[Path, str], ...]:
             raise SystemExit(
                 "Could not inspect Git submodules in the selected working tree."
             ) from exc
-        if mode != b"160000":
-            continue
-        relative_path = Path(os.fsdecode(raw_path)).relative_to(pathspec)
-        entries.append((target / relative_path, object_id.decode("ascii")))
-    return tuple(entries)
+        if mode == b"160000":
+            yield Path(os.fsdecode(raw_path)), object_id.decode("ascii")
 
 
 def require_clean_submodule_worktrees(target: Path) -> None:
@@ -1289,6 +1291,23 @@ def _iter_git_directory_paths(
                     continue
             if onerror is not None:
                 _check_nested_worktree(path)
+                if entry[:1] != b"?":
+                    # Git already lists eligible children of a directory replacing an indexed
+                    # file. Only a gitlink hides its children from the outer listing.
+                    staged = git_command(
+                        repository,
+                        "ls-files",
+                        "--stage",
+                        "-z",
+                        "--",
+                        relative.as_posix(),
+                        text=False,
+                    )
+                    if staged.returncode:
+                        query_error("Could not inspect the indexed directory.", staged.stderr)
+                        continue
+                    if not any(link == relative for link, _ in _gitlinks(staged.stdout)):
+                        continue
             yield from _source_directory_paths(path, onerror=onerror)
         except OSError as exc:
             entry_error(exc)
