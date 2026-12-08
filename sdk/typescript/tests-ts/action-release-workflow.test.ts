@@ -128,7 +128,7 @@ function fixture(includeAction = true) {
         },
       },
       "action-rebuild": {
-        outputs: { "distribution-artifact": "43", "distribution-attempt": "2" },
+        outputs: { "distribution-artifact": "43" },
       },
     },
   };
@@ -246,42 +246,25 @@ test("verifies and independently rebuilds read-only, then promotes exact identif
 
 test("rejects empty, multiple or nonnumeric Action artifact identifiers before downloading", () => {
   const release = fixture();
+  const requirePayload = (env = {}) =>
+    release.run(
+      "action",
+      "Require the exact Action handoff artifact and digest",
+      env,
+    );
   for (const value of ["", "1,2", "invalid", "0"]) {
-    expect(
-      release.run(
-        "action-rebuild",
-        "Require the verified runtime lock artifact ID",
-        { ARTIFACT_ID: value },
-      ).status,
-    ).not.toBe(0);
-    expect(
-      release.run(
-        "action",
-        "Require the exact Action handoff artifact and digest",
-        { REBUILT_ARTIFACT_ID: value },
-      ).status,
-    ).not.toBe(0);
-    expect(
-      release.run(
-        "action",
-        "Require the exact Action handoff artifact and digest",
-        { REBUILD_ATTEMPT: value },
-      ).status,
-    ).not.toBe(0);
+    const lock = release.run(
+      "action-rebuild",
+      "Require the verified runtime lock artifact ID",
+      {
+        ARTIFACT_ID: value,
+      },
+    );
+    expect(lock.status).not.toBe(0);
+    expect(requirePayload({ REBUILT_ARTIFACT_ID: value }).status).not.toBe(0);
   }
-  expect(
-    release.run(
-      "action",
-      "Require the exact Action handoff artifact and digest",
-      { VERIFIED_DIGEST: "" },
-    ).status,
-  ).not.toBe(0);
-  expect(
-    release.run(
-      "action",
-      "Require the exact Action handoff artifact and digest",
-    ).status,
-  ).toBe(0);
+  expect(requirePayload({ VERIFIED_DIGEST: "" }).status).not.toBe(0);
+  expect(requirePayload().status).toBe(0);
 });
 
 test("the workflow promotes the exact distribution verified by the read-only job", () => {
@@ -299,18 +282,20 @@ test("the workflow promotes the exact distribution verified by the read-only job
   const packaged = release.run(
     "action-rebuild",
     "Package independently rebuilt Action distribution",
+    { GITHUB_RUN_ATTEMPT: "3" },
   );
   expect(packaged.status, packaged.stderr).toBe(0);
   const artifactDir = join(release.directory, "action-rebuilt-distribution");
   mkdirSync(artifactDir);
   copyFileSync(
-    join(release.directory, "action-distribution-2.json"),
-    join(artifactDir, "action-distribution-2.json"),
+    join(release.directory, "action-distribution-3.json"),
+    join(artifactDir, "action-distribution-3.json"),
   );
   release.write(action + "dist/index.cjs", "unpromoted checkout bytes");
   const promoted = release.run(
     "action",
     "Promote matching Action distribution",
+    { GITHUB_RUN_ATTEMPT: "4" },
   );
   expect(promoted.status, promoted.stderr).toBe(0);
   expect(release.read(action + "dist/index.cjs")).toBe("dist/index.cjs");

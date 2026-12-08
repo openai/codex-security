@@ -498,7 +498,6 @@ jobs:
       contents: read
     outputs:
       distribution-artifact: ${{ steps.rebuilt-distribution.outputs.artifact-id }}
-      distribution-attempt: ${{ steps.distribution-payload.outputs.attempt }}
     env:
       RELEASE_VERSION: ${{ needs.release.outputs.version }}
       RELEASE_SHA: ${{ needs.release.outputs.sha }}
@@ -545,11 +544,9 @@ jobs:
         run: npm run check-dist
 
       - name: Package independently rebuilt Action distribution
-        id: distribution-payload
         run: |
           node automation/github-action/scripts/promote.mjs record \
             "$GITHUB_WORKSPACE/release-source/github-action" "$RUNNER_TEMP/action-distribution-$GITHUB_RUN_ATTEMPT.json"
-          printf 'attempt=%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
       - name: Save independently rebuilt Action distribution
         id: rebuilt-distribution
@@ -573,7 +570,6 @@ jobs:
       RELEASE_SHA: ${{ needs.release.outputs.sha }}
       CLI_INTEGRITY: ${{ needs.release.outputs.integrity }}
       VERIFIED_RUN_ATTEMPT: ${{ needs.action-verify.outputs.verified-attempt }}
-      REBUILD_ATTEMPT: ${{ needs.action-rebuild.outputs.distribution-attempt }}
       VERIFIED_DIGEST: ${{ needs.action-verify.outputs.distribution-digest }}
 
     steps:
@@ -587,7 +583,6 @@ jobs:
           REBUILT_ARTIFACT_ID: ${{ needs.action-rebuild.outputs.distribution-artifact }}
         run: |
           [[ "$REBUILT_ARTIFACT_ID" =~ ^[1-9][0-9]*$ &&
-             "$REBUILD_ATTEMPT" =~ ^[1-9][0-9]*$ &&
              "$VERIFIED_DIGEST" =~ ^[a-f0-9]{64}$ ]]
 
       - name: Download independently rebuilt Action distribution
@@ -599,10 +594,12 @@ jobs:
           skip-decompress: true
           digest-mismatch: error
 
+      # The immutable artifact ID selects one payload even on a retry.
+      # The promotion command accepts exactly one file and verifies its digest.
       - name: Promote matching Action distribution
         run: |
           node automation/github-action/scripts/promote.mjs promote \
-            "$VERIFIED_DIGEST" "$RUNNER_TEMP/action-rebuilt-distribution/action-distribution-$REBUILD_ATTEMPT.json" \
+            "$VERIFIED_DIGEST" "$RUNNER_TEMP/action-rebuilt-distribution"/action-distribution-*.json \
             "$GITHUB_WORKSPACE/release-source/github-action"
 
       - name: Commit and verify release metadata
