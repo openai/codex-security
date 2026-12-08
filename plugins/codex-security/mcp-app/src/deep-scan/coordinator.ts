@@ -945,8 +945,8 @@ export class DeepScanCoordinator {
             receipt.threadId = id;
             await persist();
           },
-          onUsage: async (usage, turnId) => {
-            receipt.usage = usage;
+          onUsage: async (fields, turnId) => {
+            Object.assign(receipt, fields);
             receipt.turnId = turnId;
             await persist();
           },

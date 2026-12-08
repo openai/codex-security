@@ -1160,9 +1160,12 @@ def finalize_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace
                 completed_turn_id=args.turn_id,
             )
             if usage["coverage"] == "unavailable":
-                if not usage.get("accountRateLimits"):
+                if "token_usage_overflow" in usage.get("warnings", []):
+                    usage["completion"] = completion
+                elif usage.get("accountRateLimits"):
+                    usage = {**stored["usage"], "accountRateLimits": usage["accountRateLimits"]}
+                else:
                     return scan_context(connection, scan_id)
-                usage = {**stored["usage"], "accountRateLimits": usage["accountRateLimits"]}
             else:
                 if args.turn_status != "completed":
                     if usage["coverage"] == "complete":

@@ -3254,6 +3254,49 @@ describe("live scan cost tracking", () => {
     return { workerReceipts: { directory, scanId }, save };
   }
 
+  test.each(["worker", undefined])(
+    "the Deep Scan worker preserves counter overflow for thread %p",
+    async (worker) => {
+      const home = await codexHome();
+      const { workerReceipts } = await receiptStore(home);
+      await writeSession(home, scanThreadId, basicUsage(100, 10));
+      if (worker) await writeSession(home, worker, basicUsage(200, 20));
+      const writer = await import(
+        new URL(
+          "../../../plugins/codex-security/mcp-app/src/deep-scan/usage-receipt.ts",
+          import.meta.url,
+        ).href
+      );
+      const receipt = writer.createWorkerUsageReceipt(
+        {
+          scanId: workerReceipts.scanId,
+          workerId: "worker",
+          kind: "discovery",
+          attemptId: "attempt",
+          attempt: 1,
+        },
+        new Date().toISOString(),
+        worker,
+      );
+      await writer.writeWorkerUsageReceipt(workerReceipts.directory, {
+        ...receipt,
+        ...writer.workerUsageFields(basicUsage(Number.MAX_SAFE_INTEGER + 1, 0)),
+      });
+
+      const tracker = costTracker(home, { workerReceipts });
+      tracker.start(scanThreadId);
+      expect(await tracker.stop()).toMatchObject({
+        cost: null,
+        measurement: {
+          coverage: "partial",
+          missingThreadCount: 1,
+          usage: { total_tokens: 110 },
+          warnings: ["token_usage_overflow"],
+        },
+      });
+    },
+  );
+
   test.each(["SDK", "worker"])(
     "an overflowed %s receipt invalidates a stale rollout",
     async (kind) => {

@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from snapshot_sqlite import readonly_sqlite_uri
@@ -111,16 +111,28 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     merged: dict[str, Any] = {}
     latest_coverage: dict[str, Any] | None = None
     rate_limits: dict[str, dict[str, Any]] = {}
+    overflow_observation = None
+    for observation in observations:
+        usage = observation.get("usage")
+        if not isinstance(usage, dict):
+            continue
+        if "token_usage_overflow" in usage.get("warnings", []):
+            overflow_observation = observation
+        for snapshot in usage.get("accountRateLimits", []):
+            key = snapshot["limitId"]
+            if key not in rate_limits or snapshot["observedAt"] >= rate_limits[key]["observedAt"]:
+                rate_limits[key] = snapshot
+
+    # Callers supply stored measurements before fresh ones. Even an earlier
+    # partial subtotal can include another worker whose latest receipt overflowed.
+    if overflow_observation is not None:
+        observations = (overflow_observation,)
     for observation in observations:
         if isinstance(observation.get("cost"), dict):
             merged["cost"] = observation["cost"]
         usage = observation.get("usage")
         if not isinstance(usage, dict):
             continue
-        for snapshot in usage.get("accountRateLimits", []):
-            key = snapshot["limitId"]
-            if key not in rate_limits or snapshot["observedAt"] >= rate_limits[key]["observedAt"]:
-                rate_limits[key] = snapshot
         previous = merged.get("usage")
         if previous is None or _usage_quality(usage) >= _usage_quality(previous):
             merged["usage"] = usage
@@ -382,6 +394,10 @@ def collect_scan_usage(
 
     runtime_receipts_used = False
     for receipt_thread_id, receipt in receipts.items():
+        if receipt == "overflow":
+            measured_threads.pop(receipt_thread_id, None)
+            missing_thread_ids.add(receipt_thread_id)
+            continue
         native = measured_threads.get(receipt_thread_id)
         extends_native = native is None or receipt.tokens["totalTokens"] > native["totalTokens"]
         if native is None or _token_quality(receipt.tokens) > _token_quality(native):
@@ -462,7 +478,7 @@ def _worker_usage_receipts(
     started_at: datetime,
     completed_at: datetime,
     warnings: set[str],
-) -> tuple[dict[str, RolloutUsage], set[str], set[str]]:
+) -> tuple[dict[str, RolloutUsage | Literal["overflow"]], set[str], set[str]]:
     if scan["mode"] != "deep":
         return {}, set(), set()
     directory = worker_usage_directory(scan["id"])
@@ -474,7 +490,7 @@ def _worker_usage_receipts(
     except (OSError, RuntimeError, ValueError):
         warnings.add("worker_usage_receipt_unavailable")
         return {}, {"worker-receipts"}, {"worker-receipts"}
-    receipts: dict[str, RolloutUsage] = {}
+    receipts: dict[str, RolloutUsage | Literal["overflow"]] = {}
     missing: set[str] = set()
     attempts: set[str] = set()
     scope: set[str] = set()
@@ -502,16 +518,22 @@ def _worker_usage_receipts(
                 continue
             attempts.add(attempt_id)
             scope.add(f"worker-attempt:{attempt_id}")
+            overflowed = receipt.get("usageOverflow") is True
+            if overflowed:
+                warnings.add("token_usage_overflow")
             thread_id = receipt.get("threadId")
             if not isinstance(thread_id, str) or not thread_id:
                 missing.add(f"worker-attempt:{attempt_id}")
                 continue
             scope.add(f"thread:{thread_id}")
+            previous = receipts.get(thread_id)
+            if overflowed or previous == "overflow":
+                receipts[thread_id] = "overflow"
+                continue
             tokens = _usage_counts(receipt.get("usage"))
             if tokens is None:
                 missing.add(thread_id)
                 continue
-            previous = receipts.get(thread_id)
             if previous is None or _usage_quality(tokens, observed_at=observed) > _usage_quality(
                 previous.tokens, observed_at=previous.tokens_updated_at
             ):

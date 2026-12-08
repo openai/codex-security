@@ -16,18 +16,6 @@ export function isSafeNonNegativeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-export function normalizeTokenUsage(
-  value: Record<string, unknown>,
-): ScanTokenUsage | null {
-  const counters = parseTokenCounters(value);
-  if (counters === null || counters === "overflow") return null;
-  // Worker receipts retain individually exact counters for SDK reconciliation.
-  return {
-    ...counters,
-    total_tokens: counters.input_tokens + counters.output_tokens,
-  };
-}
-
 export type TokenCounters = Omit<ScanTokenUsage, "total_tokens">;
 
 export function parseTokenCounters(

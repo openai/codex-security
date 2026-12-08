@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
 
-const { workerTokenUsage } = await importSource(
+const { workerUsageFields } = await importSource(
   "src/deep-scan/usage-receipt.ts",
 );
 const usage = { input_tokens: 10, cached_input_tokens: 2, output_tokens: 3 };
@@ -23,7 +23,10 @@ test("worker receipts distinguish defaulted, measured and legacy cache writes", 
       false,
     ],
   ] as const) {
-    const receipt = workerTokenUsage({ ...usage, ...writes }, defaulted);
+    const { usage: receipt } = workerUsageFields(
+      { ...usage, ...writes },
+      defaulted,
+    );
     assert.equal(receipt.cache_write_input_tokens, expected);
     assert.equal(receipt.cache_write_input_tokens_reported, reported);
   }
@@ -31,7 +34,7 @@ test("worker receipts distinguish defaulted, measured and legacy cache writes", 
 
 test("a worker drops impossible usage before publishing its receipt", () => {
   assert.equal(
-    workerTokenUsage({ ...usage, cache_write_input_tokens: 9 }),
+    workerUsageFields({ ...usage, cache_write_input_tokens: 9 }).usage,
     null,
   );
 });

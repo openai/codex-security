@@ -329,7 +329,7 @@ type SessionUsage = ReturnType<typeof createSessionUsage> & {
 
 type WorkerReceipt = {
   threadId: string | null;
-  usage: ScanTokenUsage | null;
+  usage: ReturnType<typeof parseTokenUsage>;
 };
 
 function sessionObservation<T>(
@@ -2299,16 +2299,10 @@ export class ScanCostTracker {
   }
 
   public recordUsage(usage: unknown, threadId = this.#threadId): void {
-    if (threadId !== null) {
-      this.#receipts.set(threadId, this.#readReceipt(threadId, usage));
-    }
-  }
-
-  #readReceipt(threadId: string | null, value: unknown) {
-    const usage = parseTokenUsage(value);
-    if (usage !== "overflow") return usage;
-    if (threadId !== null) this.#overflowedThreads.add(threadId);
-    return null;
+    if (threadId === null) return;
+    const parsed = parseTokenUsage(usage);
+    if (parsed === "overflow") this.#overflowedThreads.add(threadId);
+    this.#receipts.set(threadId, parsed === "overflow" ? null : parsed);
   }
 
   public start(threadId: string): void {
@@ -2503,7 +2497,7 @@ export class ScanCostTracker {
     const workerReceipts = await readWorkerReceipts(
       this.#options.workerReceipts,
       this.#workerReceipts,
-      (threadId, usage) => this.#readReceipt(threadId, usage),
+      this.#overflowedThreads,
     );
     collectionErrors.push(...workerReceipts.errors);
     // A known thread without a receipt has unknown usage, not zero.
@@ -2775,7 +2769,8 @@ export class ScanCostTracker {
     // A cumulative total from an earlier receipt or archive cannot cover a
     // later, inexact total for the same thread.
     for (const thread of this.#overflowedThreads) usages.set(thread, null);
-    let overflowed = this.#overflowedThreads.size > 0;
+    let overflowed =
+      this.#overflowedThreads.size > 0 || workerReceipts.overflowed;
     for (const [threadId, session] of legacyCoverage) {
       if (session.legacyCoverage === "missing") {
         incomplete.add(threadId);
@@ -3220,18 +3215,14 @@ export class ScanCostTracker {
 async function readWorkerReceipts(
   store: ScanCostTrackerOptions["workerReceipts"],
   retained: Map<string, WorkerReceipt>,
-  readUsage: (threadId: string | null, usage: unknown) => ScanTokenUsage | null,
-): Promise<{
-  usages: Map<string, ScanTokenUsage | null>;
-  unknownAttempts: number;
-  attemptIds: Set<string>;
-  errors: unknown[];
-}> {
+  overflowedThreads: Set<string>,
+) {
   const usages = new Map<string, ScanTokenUsage | null>();
   const attempts = new Set<string>();
   const result = {
     usages,
     unknownAttempts: 0,
+    overflowed: false,
     attemptIds: attempts,
     errors: [] as unknown[],
   };
@@ -3273,7 +3264,11 @@ async function readWorkerReceipts(
         typeof receipt["threadId"] === "string" ? receipt["threadId"] : null;
       retained.set(receipt["attemptId"], {
         threadId,
-        usage: readUsage(threadId, receipt["usage"]),
+        usage:
+          receipt["usageOverflow"] === true ||
+          retained.get(receipt["attemptId"])?.usage === "overflow"
+            ? "overflow"
+            : parseTokenUsage(receipt["usage"]),
       });
     }
   } catch (error) {
@@ -3283,6 +3278,10 @@ async function readWorkerReceipts(
   // Keep attempts separate so a worker's initial unknown identity can resolve.
   for (const [attemptId, { threadId, usage }] of retained) {
     attempts.add(attemptId);
+    if (usage === "overflow") {
+      result.overflowed = true;
+      if (threadId !== null) overflowedThreads.add(threadId);
+    }
     if (threadId === null) {
       result.unknownAttempts += 1;
       continue;
@@ -3292,6 +3291,7 @@ async function readWorkerReceipts(
     usages.set(
       threadId,
       usage !== null &&
+        usage !== "overflow" &&
         (existing === null ||
           usage.total_tokens > existing.total_tokens ||
           (usage.total_tokens === existing.total_tokens &&

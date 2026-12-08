@@ -38,7 +38,7 @@ import {
   isExecutableFile,
 } from "../executable-path.js";
 import { writePrivateFile } from "./artifacts.js";
-import { workerTokenUsage } from "./usage-receipt.js";
+import { workerUsageFields } from "./usage-receipt.js";
 import {
   classifyCodexWorkerError,
   codexWorkerTurnError,
@@ -468,7 +468,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       // The pinned SDK defaults missing cache writes to zero; native profiles
       // preserve field presence before defaulting in our profile adapter.
       const readUsage = (value: unknown) =>
-        workerTokenUsage(value, runtimeSettings.nativeProfile === undefined);
+        workerUsageFields(value, runtimeSettings.nativeProfile === undefined);
       const threadOptions = {
         ...(this.modelSettings.model
           ? { model: this.modelSettings.model }
@@ -565,7 +565,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           finalResponse: turn.finalResponse,
           threadId: turn.threadId ?? thread.id ?? undefined,
           ...(turnId === undefined ? {} : { turnId }),
-          usage: readUsage(turn.usage),
+          ...readUsage(turn.usage),
           ...(diagnostics.length > 0 ? { diagnostics } : {}),
         };
       } finally {
