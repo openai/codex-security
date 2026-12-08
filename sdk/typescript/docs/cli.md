@@ -656,6 +656,15 @@ Standard mode runs discovery and validation for the selected scope. Deep mode
 uses repeated discovery workers, then combines and validates their findings.
 Deep scans support repository and path targets.
 
+The terminal summary counts open findings confirmed by this scan and shows
+their current severities. When the CLI can compare this scan with the
+preceding completed scan of the repository, it uses saved identities and
+matches to count findings that are new since that scan or persist across
+both. It also reports uncertain matches when present. If an open finding
+from the previous scan was in scope and went unobserved this time, a second
+line reports how many such findings remain in `findings list`. Use
+`scans compare BEFORE AFTER` to inspect the pair.
+
 `--path` selects files or directories. Repeat `--exclude-path` to exclude literal
 repository-relative files or directories, including all descendants of a directory.
 Exclusions take precedence over `--path`, also apply to diff and Deep scans, and

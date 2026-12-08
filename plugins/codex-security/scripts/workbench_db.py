@@ -3251,6 +3251,7 @@ def main(*, before_archive: Callable[[], None] | None = None) -> None:
                 deferred=args.command
                 in {
                     "get-scan",
+                    "scan-finding-summary",
                     "read-scan-usage",
                     "list-scans",
                     "database-info",
@@ -3349,6 +3350,15 @@ def main(*, before_archive: Callable[[], None] | None = None) -> None:
                 backfill_finding_details=backfill_legacy_finding_details,
                 read_coverage=coverage_for_comparison,
             )
+        elif args.command == "scan-finding-summary":
+            with connection:
+                connection.execute("BEGIN")
+                result = native_indexes.scan_finding_summary(
+                    connection,
+                    require_scan(connection, args.scan_id),
+                    coverage_summary_for_history,
+                    coverage_for_comparison,
+                )
         elif args.command == "get-scan-recipe":
             result = scan_history.scan_recipe(require_scan(connection, args.scan_id))
         elif args.command == "get-cli-scan-resume":

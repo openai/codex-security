@@ -214,6 +214,7 @@ import {
 import { reviewSqliteHome } from "./deduplication/codex-review.js";
 import {
   ScanResult,
+  scanFindingSummarySchema,
   type RepositoryFinding,
   type TurnResultMetadata,
   type ScanResultOptions,
@@ -418,6 +419,8 @@ const scanLifecycleSchema = z.object({
 export type ScanLifecycle = Readonly<z.infer<typeof scanLifecycleSchema>>;
 
 export interface ScanOptions extends ScanSettings {
+  /** @internal Request the CLI completion summary from this scan's workbench. */
+  includeFindingSummary?: boolean;
   /** @internal A bounded batch omits unmetered model calls after the scan. */
   skipFindingMatching?: boolean;
   /** Explicit policy for the initial scan and its workers. */
@@ -940,6 +943,7 @@ export class CodexSecurity {
           target: options.target ?? "repository",
           mode: options.mode ?? DEFAULT_SCAN_MODE,
           workflowId: undefined,
+          includeFindingSummary: undefined,
           severityRubric: undefined,
           rubricPath: undefined,
           signal: undefined,
@@ -962,6 +966,7 @@ export class CodexSecurity {
       | "turnResult"
       | "sarifPath"
       | "repositoryFindings"
+      | "findingSummary"
       | "ownerSuggestionsPath"
       | "ownerSuggestionsError"
     >;
@@ -1017,6 +1022,7 @@ export class CodexSecurity {
         turnResult: result.turnResult,
         sarifPath: result.sarifPath,
         repositoryFindings: result.repositoryFindings,
+        findingSummary: result.findingSummary,
         ownerSuggestionsPath: result.ownerSuggestionsPath,
         ownerSuggestionsError: result.ownerSuggestionsError,
       };
@@ -4162,10 +4168,12 @@ export class CodexSecurity {
           });
         }
         if (previousFindings !== undefined || options.skipFindingMatching) {
-          result.repositoryFindings = (await listRepositoryFindings(
+          await attachRepositoryFindings(
+            result,
             runWorkbench,
             targetId,
-          )) as RepositoryFinding[] | undefined;
+            options.includeFindingSummary,
+          );
         }
       } catch (error) {
         notifyObserver(
@@ -5718,10 +5726,12 @@ export class CodexSecurity {
         local.protectedRoot,
       );
       // Stable fixture identities are indexed by complete-scan without model matching.
-      result.repositoryFindings = (await listRepositoryFindings(
+      await attachRepositoryFindings(
+        result,
         (args) => workbench(workbenchOptions, args),
         targetId,
-      )) as RepositoryFinding[] | undefined;
+        options.includeFindingSummary,
+      );
       return result;
     } catch (error) {
       if (activeScan !== undefined) {
@@ -5988,6 +5998,29 @@ export class CodexSecurity {
 
   #requireOpen(): void {
     if (this.#closed) throw new CodexSecurityError("CodexSecurity is closed.");
+  }
+}
+
+async function attachRepositoryFindings(
+  result: ScanResult,
+  workbench: (args: readonly string[]) => Promise<JsonObject>,
+  targetId: string,
+  includeSummary?: boolean,
+): Promise<void> {
+  result.repositoryFindings = (await listRepositoryFindings(
+    workbench,
+    targetId,
+  )) as RepositoryFinding[] | undefined;
+  if (!includeSummary || result.repositoryFindings === undefined) return;
+  try {
+    const summary = await workbench([
+      "scan-finding-summary",
+      "--scan-id",
+      result.manifest.scan.id,
+    ]);
+    result.findingSummary = scanFindingSummarySchema.parse(summary);
+  } catch {
+    // A custom plugin may predate the summary query. Current findings are still available.
   }
 }
 

@@ -272,6 +272,7 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     set_scan_cost_limit.add_argument("--max-cost-usd", required=True, type=float)
 
     add_command("get-scan-recipe", "--scan-id")
+    add_command("scan-finding-summary", "--scan-id")
 
     get_cli_scan_resume = add_command("get-cli-scan-resume", "--scan-id")
     get_cli_scan_resume.add_argument("--allow-unavailable", action="store_true")

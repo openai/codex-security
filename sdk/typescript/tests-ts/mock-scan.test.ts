@@ -92,7 +92,19 @@ test("mock scans seal real artifacts and index shared and unique findings withou
       },
       onScanStarted: () => callbacks.push("started"),
     });
-    const second = await client.run(repository, { mock: true });
+    const second = await client.run(repository, {
+      mock: true,
+      includeFindingSummary: true,
+    });
+    expect(first.findingSummary).toBeUndefined();
+    expect(second.findingSummary).toMatchObject({
+      previousScanId: first.manifest.scan.id,
+      new: 4,
+      persisting: 8,
+      notObserved: 4,
+      unknown: 0,
+    });
+    expect(second.toJSON()).not.toHaveProperty("findingSummary");
     expect(callbacks).toEqual(["registered", "started"]);
     const launch = {
       scanId: first.manifest.scan.id,
@@ -244,6 +256,7 @@ test("mock scans preserve output protection and archive existing completed resul
     const outputDir = join(root, "results");
     const firstOptions = {
       mock: true,
+      includeFindingSummary: true,
       outputDir,
       target: ["example.ts"],
       workflowId: "synthetic-archived-workflow",
@@ -270,6 +283,8 @@ test("mock scans preserve output protection and archive existing completed resul
     expect(first.manifest.scan.scope.includePaths).toEqual(["example.ts"]);
     const resumed = await client.run(repository, firstOptions);
     expect(resumed.manifest).toEqual(first.manifest);
+    expect(first.findingSummary?.previousScanId).toBeNull();
+    expect(resumed.findingSummary).toEqual(first.findingSummary);
     expect(resumed.scanDir).toBe(archive);
     expect(resumed.sarifPath).toBe(join(archive, "exports", "results.sarif"));
   } finally {

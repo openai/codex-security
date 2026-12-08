@@ -901,7 +901,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
       );
       expect(await Bun.file(join(root, "hijacked")).exists()).toBe(false);
       expect(commit.status, commit.stderr).toBe(exit);
-      expect(commit.stderr).toContain(`1 (1 ${severity})`);
+      expect(commit.stderr).toContain(`1 confirmed; 1 ${severity}`);
       expect(JSON.parse(await readFile(record, "utf8"))).toEqual({
         launcher: [
           await realpath(process.execPath),
@@ -3285,7 +3285,7 @@ command="synthetic-auth"`,
       [
         `  REPORT    ${result.reportPath}`,
         "",
-        "  FINDINGS  1 (1 high)",
+        "  FINDINGS  1 confirmed; 1 high",
         "  SCOPE     repository: .",
         "  ELAPSED   6m 37s",
         "  TOKENS    unavailable uncached input, 200 cache reads, unavailable cache writes, 30 output, 1,280 total",
@@ -3315,7 +3315,9 @@ command="synthetic-auth"`,
         expect(stderr.text()).toContain(
           `\u001B[4m${result.reportPath}\u001B[0m`,
         );
-        expect(stderr.text()).toContain("\u001B[33m1 (1 medium)\u001B[0m");
+        expect(stderr.text()).toContain(
+          "\u001B[33m1 confirmed; 1 medium\u001B[0m",
+        );
       } else {
         expect(stderr.text()).toContain(`  REPORT    ${result.reportPath}`);
         expect(stderr.text()).not.toContain("\u001B[1;36mREPORT");
@@ -3583,7 +3585,7 @@ command="synthetic-auth"`,
       "Running scan: reviewing files | Workers: 4/6 | Files: 3/8 | Tokens: unavailable uncached input, 200 cache reads, unavailable cache writes, 30 output, 1,280 total | Cost: $0.00625–$0.014675",
     );
     expect(stderr.text()).toContain(
-      "FINDINGS  4 (1 critical, 2 high, 1 informational)",
+      "FINDINGS  4 confirmed; 1 critical, 2 high, 1 informational",
     );
 
     expect(stderr.text()).toContain("ELAPSED   1s");
@@ -3803,7 +3805,7 @@ command="synthetic-auth"`,
       "Worker delegation unavailable during file review; continuing without delegated workers.",
     );
     expect(stdout.text()).toBe("");
-    expect(stderr.text()).toContain("FINDINGS  0\n");
+    expect(stderr.text()).toContain("FINDINGS  0 confirmed\n");
   });
 
   test("validates a dry run without starting a scan", async () => {

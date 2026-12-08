@@ -45,9 +45,12 @@ from workbench_validation import timestamp_key
 
 def reads_missing_history(args: argparse.Namespace, path: Path) -> bool:
     """Select an in-memory database only for history reads on a fresh profile."""
-    if args.command not in {"list-scans", "list-repositories", "list-global-findings"} and not (
-        args.command == "get-scan" and not (args.request_id or args.action_token)
-    ):
+    if args.command not in {
+        "list-scans",
+        "list-repositories",
+        "list-global-findings",
+        "scan-finding-summary",
+    } and not (args.command == "get-scan" and not (args.request_id or args.action_token)):
         return False
     try:
         path.lstat()
@@ -808,6 +811,53 @@ def _known_finding_groups(links: list[sqlite3.Row], scan_ids: set[str]) -> list[
     return sorted(sorted(group) for group in groups.values() if len(group) > 1)
 
 
+def uncertainty_reasons(matches: dict[str, Any] | None) -> dict[str, str]:
+    return {
+        match[f"{side}OccurrenceId"]: match["reason"]
+        for match in (matches or {}).get("uncertain", [])
+        for side in ("before", "after")
+    }
+
+
+def most_severe_occurrence(rows: list[sqlite3.Row]) -> sqlite3.Row:
+    return min(rows, key=lambda row: SEVERITY_ORDER[row["severity"]])
+
+
+def comparison_status(
+    previous_rows: list[sqlite3.Row],
+    current_rows: list[sqlite3.Row],
+    uncertain: dict[str, str],
+    after: sqlite3.Row,
+    coverage: dict[str, Any],
+) -> tuple[str, str | None]:
+    """Classify one matched identity using the two scans' occurrences and the later scope."""
+    if previous_rows and current_rows:
+        if any(
+            row["triage_status"] == "closed" and row["close_reason"] == "already_fixed"
+            for row in previous_rows
+        ) and any(row["triage_status"] == "open" for row in current_rows):
+            return "reopened", None
+        return "persisting", None
+    for row in current_rows or previous_rows:
+        if row["id"] in uncertain:
+            return "unknown", uncertain[row["id"]]
+    if current_rows:
+        return "new", None
+    if not all(
+        scan_covers_path(
+            after, target_id=after["target_id"], path=row["relative_path"], coverage=coverage
+        )
+        for row in previous_rows
+    ):
+        return "unknown", "The affected path was excluded or outside the later scope."
+    if all(
+        row["triage_status"] == "closed" and row["close_reason"] == "already_fixed"
+        for row in previous_rows
+    ):
+        return "resolved", None
+    return "not_observed", "Not observed in the later scan; remediation has not been verified."
+
+
 def compare_scans(
     connection: sqlite3.Connection,
     args: argparse.Namespace,
@@ -855,15 +905,7 @@ def compare_scans(
     occurrences = before_findings | after_findings
     aliases = _confirmed_finding_aliases(connection, occurrences)
     groups = _finding_groups(before_findings, after_findings, saved_matches, aliases)
-    uncertain = (
-        {
-            (side, match[f"{side}OccurrenceId"]): match["reason"]
-            for match in matches.get("uncertain", [])
-            for side in ("before", "after")
-        }
-        if matches is not None
-        else {}
-    )
+    uncertain = uncertainty_reasons(matches)
     findings: list[dict[str, Any]] = []
     summary = {
         status: 0
@@ -871,59 +913,20 @@ def compare_scans(
     }
 
     for previous_rows, current_rows, match_reason in groups:
-        selected_rows = current_rows or previous_rows
-        selected = min(selected_rows, key=lambda row: SEVERITY_ORDER[row["severity"]])
+        selected = most_severe_occurrence(current_rows or previous_rows)
         item = {
             "findingId": selected["finding_id"],
             "path": selected["relative_path"],
             "severity": selected["severity"],
             "title": selected["title"],
         }
-        side = "after" if current_rows else "before"
-        uncertain_reason = next(
-            (
-                uncertain[(side, row["id"])]
-                for row in selected_rows
-                if (side, row["id"]) in uncertain
-            ),
-            None,
+        status, reason = comparison_status(
+            previous_rows, current_rows, uncertain, after, after_coverage
         )
-        if previous_rows and current_rows:
-            status = (
-                "reopened"
-                if any(
-                    row["triage_status"] == "closed" and row["close_reason"] == "already_fixed"
-                    for row in previous_rows
-                )
-                and any(row["triage_status"] == "open" for row in current_rows)
-                else "persisting"
-            )
-            if match_reason is not None:
-                item["matchReason"] = match_reason
-        elif uncertain_reason is not None:
-            status = "unknown"
-            item["reason"] = uncertain_reason
-        elif current_rows:
-            status = "new"
-        elif not all(
-            scan_covers_path(
-                after,
-                target_id=after["target_id"],
-                path=row["relative_path"],
-                coverage=after_coverage,
-            )
-            for row in previous_rows
-        ):
-            status = "unknown"
-            item["reason"] = "The affected path was excluded or outside the later scope."
-        elif all(
-            row["triage_status"] == "closed" and row["close_reason"] == "already_fixed"
-            for row in previous_rows
-        ):
-            status = "resolved"
-        else:
-            status = "not_observed"
-            item["reason"] = "Not observed in the later scan; remediation has not been verified."
+        if match_reason is not None:
+            item["matchReason"] = match_reason
+        if reason is not None:
+            item["reason"] = reason
         if len(previous_rows) == 1:
             item["beforeOccurrenceId"] = previous_rows[0]["id"]
         elif previous_rows:

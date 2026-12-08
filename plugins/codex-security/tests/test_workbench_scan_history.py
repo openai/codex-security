@@ -1052,6 +1052,85 @@ def test_cli_scan_comparison_tracks_stable_findings_without_copying_triage(tmp_p
         assert connection.execute("SELECT COUNT(*) FROM finding_occurrences").fetchone() == (2,)
 
 
+def finding_summary(state, scan):
+    return call_workbench(state, "scan-finding-summary", "--scan-id", scan["scanId"])
+
+
+def test_completion_summary_pins_comparison_and_open_inventory_to_selected_pair(tmp_path):
+    state, repo = empty_history_paths(tmp_path)
+    record = partial(create_cli_scan, state, tmp_path / "results")
+    oldest = record(repo, identity_anchor="older")
+    before = record(repo, identity_anchor="original", extra_anchors=("missed", "dismissed"))
+    other = tmp_path / "other"
+    other.mkdir()
+    record(other)
+    current = record(
+        repo, identity_anchor="renamed", extra_anchors=("duplicate", "fresh", "dismissed")
+    )
+    inputs = compare_scan_pair(state, before, current, "--include-matching-inputs")[
+        "matchingInputs"
+    ]
+    previous_ids = {r["identity"]["anchor"]: r["occurrenceId"] for r in inputs["before"]}
+    current_ids = {r["identity"]["anchor"]: r["occurrenceId"] for r in inputs["after"]}
+    save_scan_matches(
+        state,
+        before,
+        current,
+        confirmed_match(
+            previous_ids["original"], [current_ids["renamed"], current_ids["duplicate"]]
+        ),
+    )
+    close_finding(state, previous_ids["dismissed"], "false_positive", "Path is contained.")
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        db.execute(
+            "UPDATE scans SET started_at='2000-01-01T00:00:00Z' WHERE id=?", (current["scanId"],)
+        )
+        db.execute(
+            "UPDATE finding_occurrences SET severity='critical' WHERE id=?",
+            (current_ids["duplicate"],),
+        )
+
+    expected = {
+        "previousScanId": before["scanId"],
+        "severities": {"critical": 1, "high": 1},
+        "new": 1,
+        "persisting": 1,
+        "unknown": 0,
+        "notObserved": 1,
+    }
+    assert finding_summary(state, oldest)["previousScanId"] is None
+    assert finding_summary(state, current) == expected
+    # A later completion links and dismisses the two unmatched identities.
+    future = record(repo, identity_anchor="fresh")
+    future_id = first_finding(state, future)["occurrenceId"]
+    save_scan_matches(state, before, future, confirmed_match(previous_ids["missed"], future_id))
+    close_finding(state, future_id, "false_positive", "Path is contained.")
+    assert finding_summary(state, current) == expected
+    assert finding_summary(state, future)["severities"] == {}
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        assert db.execute("SELECT COUNT(*) FROM scan_comparisons").fetchone() == (2,)
+
+
+def test_completion_summary_uses_saved_evidence_when_previous_artifact_is_unavailable(tmp_path):
+    state, repo = empty_history_paths(tmp_path)
+    record = partial(create_cli_scan, state, tmp_path / "results", repo)
+    before, after = record(), record(identity_anchor="renamed")
+    previous_id = first_finding(state, before)["occurrenceId"]
+    current_id = first_finding(state, after)["occurrenceId"]
+    assert finding_summary(state, after)["new"] == 1
+    # The matcher skips a pair if it cannot verify the prior finding document.
+    (Path(before["scanDir"]) / "findings.json").unlink()
+    summary = finding_summary(state, after)
+    assert summary["severities"] == {"high": 1}
+    assert summary["previousScanId"] is None
+    assert summary["new"] == summary["notObserved"] == 0
+    save_scan_matches(state, before, after, confirmed_match(previous_id, current_id))
+    assert finding_summary(state, after)["persisting"] == 1
+    empty = record(finding=False)
+    assert finding_summary(state, empty)["notObserved"] == 1
+    assert finding_summary(state, record(finding=False))["notObserved"] == 0
+
+
 def history_with_mixed_timestamps(tmp_path, anchors):
     state, repo = empty_history_paths(tmp_path)
     scans = sorted(
@@ -1509,6 +1588,17 @@ def test_only_distinct_scan_findings_can_be_saved_as_uncertain_matches(tmp_path)
     assert "knownSince" not in shown
     assert "knownScanIds" not in shown
 
+    summary = finding_summary(state, after)
+    assert summary["unknown"] == 1
+    assert summary["new"] == summary["persisting"] == summary["notObserved"] == 0
+    save_scan_matches(
+        state,
+        after,
+        before,
+        uncertain=({**uncertain, "beforeOccurrenceId": current, "afterOccurrenceId": previous},),
+    )
+    assert finding_summary(state, after) == summary
+
 
 def test_replacing_reverse_comparison_removes_only_that_link_and_preserves_triage(tmp_path):
     state, repo = empty_history_paths(tmp_path)
@@ -1734,6 +1824,10 @@ def test_missing_finding_stays_open_when_unobserved_or_out_of_scope(tmp_path):
         assert retained["confirmedInLatestScan"] is False
         (repository,) = call_workbench(state, "list-repositories")["repositories"]
         assert repository["openFindingsCount"] == 1
+
+    record(paths=["src"])
+    outside = record(paths=["tests"], finding=False)
+    assert finding_summary(state, outside)["notObserved"] == 0
 
 
 def test_cli_scan_reruns_reject_other_repository_parents(tmp_path: Path) -> None:
