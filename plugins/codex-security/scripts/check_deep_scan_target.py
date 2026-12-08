@@ -51,6 +51,8 @@ def check_selected_targets(root: Path, selections: list[str], file_paths: list[s
     # Every selection must be valid, even when another file or directory is usable.
     for selection in selections:
         check_path(selection)
+    if not files.isdisjoint(selections):
+        return
 
     failure = None
 
@@ -110,8 +112,6 @@ def check_selected_targets(root: Path, selections: list[str], file_paths: list[s
             if has_content(selection):
                 return
         except OSError as exc:
-            if selection in files:
-                raise
             record_error(exc)
     if failure is not None:
         raise failure

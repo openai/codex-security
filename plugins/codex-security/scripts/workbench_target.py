@@ -908,6 +908,8 @@ def git_worktree_context(target: Path) -> tuple[Path, str]:
 
 def _worktree_scope(target: Path, root: str, *, required: bool) -> tuple[Path, str]:
     repository = Path(root).resolve()
+    if str(target) == str(repository):
+        return repository, "."
     prefix = git_bytes(target, "rev-parse", "--show-prefix")
     if prefix is None:
         error = SystemExit if required else OSError
@@ -1284,11 +1286,11 @@ def _iter_git_directory_paths(
         try:
             nested_root = git_output(path, "rev-parse", "--show-toplevel")
             if nested_root is not None and Path(nested_root).samefile(path):
-                nested_paths = git_directory_paths(path, onerror=onerror)
-                if nested_paths is not None:
-                    nested_worktrees.add(identity)
-                    yield from nested_paths
-                    continue
+                nested_worktrees.add(identity)
+                yield from _iter_git_directory_paths(
+                    path, Path(nested_root).resolve(), ".", None, onerror
+                )
+                continue
             if onerror is not None:
                 _check_nested_worktree(path)
                 if entry[:1] != b"?":
