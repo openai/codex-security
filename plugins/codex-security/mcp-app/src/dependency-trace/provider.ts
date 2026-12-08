@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { spawn } from "node:child_process";
 import { webcrypto } from "node:crypto";
 import { constants } from "node:fs";
@@ -94,6 +95,25 @@ function nativeDiagnostics(stdout: string): string {
   return stdout;
 }
 
+// Git and rg write raw POSIX bytes in NUL-delimited lists. A replacement
+// character from lossy decoding could refer to a different worktree file.
+function decodePaths(bytes: Buffer, include?: (filename: string) => boolean) {
+  const paths = new Set<string>();
+  let reason: string | undefined;
+  let start = 0;
+  while (start < bytes.length) {
+    const end = bytes.indexOf(0, start);
+    if (end === -1) break;
+    const entry = bytes.subarray(start, end);
+    start = end + 1;
+    const path = entry.toString();
+    if (include && !include(basename(path))) continue;
+    if (isUtf8(entry)) paths.add(path);
+    else reason = "A discovered path was not UTF-8.";
+  }
+  return { paths, reason };
+}
+
 async function invoke(
   tool: TrustedExecutable,
   args: string[],
@@ -101,7 +121,7 @@ async function invoke(
   signal: AbortSignal,
   mode?: "grep" | "list" | "files",
   input?: number | number[] | FileHandle,
-): Promise<{ stdout: string; truncated: boolean; stderr?: string }> {
+): Promise<{ stdout: Buffer; truncated: boolean; stderr?: string }> {
   signal.throwIfAborted();
   const windows = process.platform === "win32";
   const fromStart =
@@ -219,7 +239,7 @@ async function invoke(
           .join("\n") || `Tool exited with status ${code}.`,
       );
     return {
-      stdout: Buffer.concat(output).toString(),
+      stdout: Buffer.concat(output),
       truncated,
       ...(!mode ? { stderr: Buffer.concat(errors).toString() } : {}),
     };
@@ -424,7 +444,7 @@ export async function findProjectReferences(
     let reason = truncated
       ? "Project reference output exceeded the byte limit."
       : undefined;
-    for (const row of stdout.split("\n").slice(0, -1)) {
+    for (const row of stdout.toString().split("\n").slice(0, -1)) {
       const { type, data } = JSON.parse(row);
       if (type !== "match") continue;
       if (
@@ -597,7 +617,7 @@ export function localProvider(
         signal,
         "list",
       );
-      const visible = new Set(list.stdout.split("\0").slice(0, -1));
+      const { paths: visible } = decodePaths(list.stdout);
       return paths.map(toRelative).filter((file) => visible.has(file));
     }
     const rg = await tool("rg");
@@ -624,7 +644,7 @@ export function localProvider(
       signal,
       "list",
     );
-    const visible = new Set(list.stdout.split("\0").slice(0, -1));
+    const { paths: visible } = decodePaths(list.stdout);
     return paths.filter((file) => visible.has(file)).map(toRelative);
   }
 
@@ -659,7 +679,7 @@ export function localProvider(
   }
 
   async function findTrackedIgnored(
-    list: Promise<{ stdout: string; truncated: boolean }>,
+    list: Promise<{ stdout: Buffer; truncated: boolean }>,
     dir: string,
     checkout: string,
     include: (filename: string) => boolean,
@@ -668,13 +688,11 @@ export function localProvider(
     signal: AbortSignal,
   ) {
     const { stdout, truncated } = await list;
-    const paths = stdout
-      .split("\0")
-      .slice(0, -1)
-      .filter((name) => include(basename(name)));
+    const listing = decodePaths(stdout, include);
+    const paths = [...listing.paths];
     let reason = truncated
       ? "Tracked ignored file listing did not finish."
-      : undefined;
+      : listing.reason;
     for (let offset = 0; offset < paths.length; offset += SOURCE_BATCH_SIZE) {
       const inputs: { path: string; handle: FileHandle }[] = [];
       try {
@@ -715,7 +733,7 @@ export function localProvider(
             );
             if (match.truncated)
               reason ??= "Tracked ignored file search did not finish.";
-            if (Number(match.stdout.trim()) > 0) files.add(path);
+            if (Number(match.stdout.toString().trim()) > 0) files.add(path);
           }
         }
         if (process.platform === "win32" || !inheritedDescriptors) {
@@ -732,7 +750,7 @@ export function localProvider(
             );
             if (match.truncated)
               reason ??= "Tracked ignored file search did not finish.";
-            const found = new Set(match.stdout.split("\0").slice(0, -1));
+            const { paths: found } = decodePaths(match.stdout);
             for (const [index, { path }] of inputs.entries())
               if (found.has(names[index])) files.add(path);
           } catch (error) {
@@ -778,7 +796,10 @@ export function localProvider(
           tmpdir(),
           signal,
         );
-        nativeVersion = JSON.stringify([executable.executable, stdout.trim()]);
+        nativeVersion = JSON.stringify([
+          executable.executable,
+          stdout.toString().trim(),
+        ]);
         return nativeVersion;
       })();
       versionProbes.set(signal, probe);
@@ -883,7 +904,7 @@ export function localProvider(
         directory,
         signal,
       );
-      const output = JSON.parse(stdout) as {
+      const output = JSON.parse(stdout.toString()) as {
         results: {
           path: string;
           check_id: string;
@@ -1178,7 +1199,7 @@ export function localProvider(
               gitGap = error.message;
               return undefined;
             });
-            ignoredRoot = Boolean(ignored?.stdout);
+            ignoredRoot = Boolean(ignored?.stdout.length);
           }
           // A symbol search only scans supported source. Dependency discovery
           // reads known manifests and can point to imports in source files.
@@ -1227,7 +1248,7 @@ export function localProvider(
                 "parsed",
               );
             const { stdout, truncated } = ignoredRoot
-              ? { stdout: "", truncated: false }
+              ? { stdout: Buffer.alloc(0), truncated: false }
               : await grep(
                   [
                     "--files-with-matches",
@@ -1247,7 +1268,7 @@ export function localProvider(
                   undefined,
                   "files",
                 );
-            const matched = new Set(stdout.split("\0").slice(0, -1));
+            const { paths: matched, reason: invalidPath } = decodePaths(stdout);
             let reason = truncated ? "File discovery did not finish." : gitGap;
             if (git && !reason) {
               ignoredFiles ??= trackedIgnoredFiles(
@@ -1278,7 +1299,7 @@ export function localProvider(
             }
             return {
               files: matched,
-              reason,
+              reason: reason ?? invalidPath,
             };
           }
           const [scan, leads] = await Promise.all([
