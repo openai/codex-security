@@ -30,16 +30,6 @@ function verifyIdentity(before: BigIntStats, after: BigIntStats) {
     throw new Error("Scan path changed while opening");
 }
 
-async function* readChunks(fd: number, nextBuffer: () => Buffer) {
-  const readChunk = promisify(read);
-  while (true) {
-    const buffer = nextBuffer();
-    const { bytesRead } = await readChunk(fd, { buffer });
-    if (!bytesRead) return;
-    yield buffer.subarray(0, bytesRead);
-  }
-}
-
 function heldFile(descriptor: number) {
   let fd: number | undefined = descriptor;
   return {
@@ -54,21 +44,26 @@ function heldFile(descriptor: number) {
     },
     async readAll() {
       if (fd === undefined) throw new Error("Scan file is closed");
+      const readChunk = promisify(read);
       const chunks: Buffer[] = [];
-      for await (const chunk of readChunks(fd, () =>
-        Buffer.allocUnsafe(64 * 1024),
-      )) {
-        chunks.push(chunk);
+      while (true) {
+        const buffer = Buffer.allocUnsafe(64 * 1024);
+        const { bytesRead } = await readChunk(fd, { buffer });
+        if (!bytesRead) return Buffer.concat(chunks);
+        chunks.push(buffer.subarray(0, bytesRead));
       }
-      return Buffer.concat(chunks);
     },
   };
 }
 
-export function openScanReadRoot(path: string, readable = false) {
-  const directoryFlags = readable
-    ? fileFlags | constants.O_DIRECTORY
-    : searchDirectoryFlags;
+export function openScanReadRoot(
+  path: string,
+  binding: "path" | "parent" = "path",
+) {
+  const directoryFlags =
+    binding === "parent"
+      ? fileFlags | constants.O_DIRECTORY
+      : searchDirectoryFlags;
   const bytes = fsPath(path);
   const root = metadata(path);
   if (!root.isDirectory()) throw new Error("Expected a scan directory");
@@ -126,7 +121,7 @@ export function openScanReadRoot(path: string, readable = false) {
 
   return {
     // The caller validates the portable relative path before opening it.
-    openFile(relativePath: string, binding: "path" | "parent" = "path") {
+    openFile(relativePath: string) {
       if (binding === "parent" && !linux) return null;
       const parents = [verify()];
       const parts = relativePath.split("/");
