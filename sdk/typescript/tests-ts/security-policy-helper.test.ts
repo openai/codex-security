@@ -426,7 +426,7 @@ linux(
     mkdirSync(scope, { recursive: true });
     writeFileSync(Buffer.concat([scope, Buffer.from("/SECURITY.md")]), "raw");
     write(root, "home-\ufffd/scope-\ufffd/SECURITY.md", "wrong");
-    const args = String.raw`
+    const script = String.raw`
     repo="$2/home-$(printf '\377')"
     scope="scope-$(printf '\376')"
     "$1" --helper resolve-security-md --repo "$repo" --scope "$scope" --out "out-$(printf '\375')" &&
@@ -434,12 +434,11 @@ linux(
   `;
     expect(
       success(
-        invoke(
-          "/bin/sh",
-          ["-c", args, "sh", launcher, root],
-          process.env,
-          root,
-        ),
+        spawnSync("/bin/sh", ["-s", "--", launcher, root], {
+          input: script,
+          encoding: "utf8",
+          cwd: root,
+        }),
       ),
     ).toBe("");
     const out = Buffer.concat([
