@@ -49,6 +49,7 @@ export async function resolveCompletedScan(
       workbenchArgs("list-scans", {
         repository: resolve(dependencies.currentDirectory()),
         status: "complete",
+        limit: 1,
       }),
     );
     const scans = history["scans"];
