@@ -1584,6 +1584,15 @@ def test_replacing_reverse_comparison_removes_only_that_link_and_preserves_triag
         ("git@[2001:db8::1]:project", "git@[2001:db8::1]:pro\tject", False),
         ("ssh://example.test/project.git", "ssh://example.test/project.git?", False),
         ("ssh://example.test/project.git", "ssh://example.test/project.git#", False),
+        ("git@host.test:project", "./local@host.test:project", False),
+        ("git@host.test:project", "ssh://other.test%2F@host.test/project", False),
+        ("git@host.test:project", "SSH://host.test/project", False),
+        ("git@host.test:project", "https://%68ost.test/project", False),
+        ("ssh://x/project", "x:project", os.name != "nt"),
+        ("ssh://ext/:project", "ext::project", False),
+        ("https://host.test/team@[::1]/repo", "ssh://host.test/team@[::1]/repo", False),
+        ("ssh://[::1]/team%2Fproject", "git@[::1]:team%2Fproject", False),
+        ("ssh://[::1]/team%2Fproject", "git@[::1]:team/project", True),
     ],
 )
 def test_explicit_clone_comparisons_require_a_shared_origin_with_or_without_birth_metadata(

@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 # Some plugin hosts launch Python with safe-path isolation enabled.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -327,18 +327,27 @@ def repository_origin(target: Path) -> tuple[str, str] | None:
     # Git can pass even a trailing ? or # literally to the SSH server.
     if remote is None or "?" in remote or "#" in remote:
         return None
+    ssh_url = remote.startswith("ssh://")
     # Parse bracketed SCP hosts as SSH authorities to keep the address colons intact.
     remote = re.sub(r"^((?:[^@/:\s]+@)?\[[^\]]+\]):", r"ssh://\1/", remote)
     if "://" in remote:
         # URL parsers strip tabs and newlines that Git passes literally in SSH paths.
-        url_prefix = re.match(r"^(?:https|ssh)://[^/\\\t\r\n]+/", remote, re.IGNORECASE)
+        url_prefix = re.match(r"^(?:https|ssh)://[^/\\\t\r\n]+/", remote)
         if url_prefix is None:
             return None
+        path = remote[url_prefix.end() :]
         try:
+            # Git decodes SSH URLs before splitting the host and path. SCP paths stay literal.
+            if ssh_url:
+                if "%" in url_prefix[0] or re.search(r"%(?![0-9a-fA-F]{2})", path):
+                    return None
+                path = unquote(path, errors="strict")
+                if "\0" in path:
+                    return None
             parsed = urlsplit(url_prefix[0])
             host = parsed.hostname
             port = parsed.port
-            if host is None:
+            if host is None or "%" in host:
                 return None
             if ":" in host:
                 host = f"[{ipaddress.IPv6Address(host)}]"
@@ -346,12 +355,21 @@ def repository_origin(target: Path) -> tuple[str, str] | None:
             return None
         if port is not None and port != {"https": 443, "ssh": 22}[parsed.scheme]:
             host = f"{host}:{port}"
-        path = remote[url_prefix.end() :]
     else:
         authority, separator, path = remote.partition(":")
-        if not separator:
+        # A slash before the colon names a local path. A doubled colon selects a Git helper.
+        if (
+            not separator
+            or "/" in authority
+            or "\\" in authority
+            or os.path.splitdrive(remote)[0]
+            or ("@" not in authority and path.startswith(":"))
+        ):
             return None
         host = authority.rsplit("@", 1)[-1]
+    # Git can treat @[ in an SSH path as the start of a bracketed host.
+    if "@[" in path and not remote.startswith("https://"):
+        return None
     path = path.strip("/").removesuffix(".git")
     return (host.lower(), path) if host and path else None
 
