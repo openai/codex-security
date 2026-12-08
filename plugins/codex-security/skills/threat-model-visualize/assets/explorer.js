@@ -74,6 +74,7 @@ function readHash() {
 function focusTarget() {
   const el = document.activeElement;
   if (!el) return null;
+  if (el.hasAttribute('data-panel')) return '#tab-' + state.tab;
   for (const key of ['data-scenario','data-step','data-node','data-control','data-control-inspect'])
     if (el.hasAttribute(key)) return '[' + key + '="' + CSS.escape(el.getAttribute(key)) + '"]';
   return el.id ? '#' + CSS.escape(el.id) : null;

@@ -138,7 +138,12 @@ test('inspector keyboard navigation preserves the selected route and detection b
     select.dispatchEvent(new Event('change', {bubbles: true}));
   })()`);
   assert.equal(await evaluate('document.querySelector("#route-select").value'), 'alternate-route');
-  await click('[data-panel="path"]');
+  await click('[data-panel="controls"]');
+  await evaluate(`new Promise(resolve => {
+    window.addEventListener('hashchange', () => resolve(), {once: true});
+    location.hash = '#scenario=H1&route=alternate-route';
+  })`);
+  assert.equal(await evaluate('document.activeElement.dataset.panel'), 'path');
   for (const [key, selected, modifiers = 0] of [
     ['ArrowLeft', 'path', 1], // Alt+Left belongs to the browser.
     ['ArrowRight', 'controls'], ['ArrowRight', 'path'],
