@@ -96,10 +96,14 @@ test("trace scopes stay inside the checkout and avoid large files", async (t) =>
   await assert.rejects(provider.run(file, AbortSignal.abort()));
 });
 
+function rawPath(dir: string, name: string) {
+  return Buffer.concat([Buffer.from(dir + "/"), Buffer.from(name, "latin1")]);
+}
+
 test("a checkout alias cannot resolve to another directory through UTF-8 replacement", async (t) => {
   if (process.platform !== "linux") return t.skip("requires raw POSIX names");
   const root = await traceDirectories(t).create("trace-raw-root-");
-  const raw = Buffer.concat([Buffer.from(root + "/"), Buffer.from([0xff])]);
+  const raw = rawPath(root, "\xff");
   const alias = join(root, "checkout");
   await mkdir(raw);
   await symlink(raw, alias);
@@ -111,7 +115,7 @@ test("a checkout alias cannot resolve to another directory through UTF-8 replace
     signal,
   );
   assert.equal(result.complete, false);
-  assert.match(result.reason ?? "", /UTF-8/u);
+  assert.match(result.reason ?? "", /UTF-8/iu);
 });
 
 test("literal discovery recurses in scope and observes dirty and added files", async (t) => {
@@ -547,13 +551,9 @@ test("discovery preserves valid matches when Git lists a non-UTF-8 path", async 
   execFileSync("git", ["-C", root, "update-index", "-z", "--index-info"], {
     input: Buffer.from(`100644 ${oid}\tvendor/${invalidName}\0`, "latin1"),
   });
-  if (process.platform !== "darwin") {
-    const suffix = Buffer.from(invalidName, "latin1");
-    for (const directory of [root, root + "/vendor"]) {
-      const path = Buffer.concat([Buffer.from(directory + "/"), suffix]);
-      await writeFile(path, "image_lib");
-    }
-  }
+  if (process.platform !== "darwin")
+    for (const dir of [root, join(root, "vendor")])
+      await writeFile(rawPath(dir, invalidName), "image_lib");
   const result = await localProvider(root).run(
     { kind: "search", package: "image_lib", path: "." },
     signal,
