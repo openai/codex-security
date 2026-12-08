@@ -2324,15 +2324,13 @@ function preserveSavedFindings(
       return matches.length === 0;
     }),
   );
+  const dispositionById = new Map<string, JsonObject>();
+  for (const disposition of dispositions)
+    for (const id of coverageIds(disposition))
+      if (!dispositionById.has(id)) dispositionById.set(id, disposition);
   for (const finding of saved) {
     const candidateId = findingCandidateId(finding);
-    const disposition =
-      candidateId === undefined
-        ? undefined
-        : dispositions.find(
-            (item) =>
-              item.candidateId === candidateId || item.id === candidateId,
-          );
+    const disposition = candidateId && dispositionById.get(candidateId);
     if (disposition) {
       disposition.finding ??= structuredClone(finding);
       continue;
