@@ -5103,7 +5103,8 @@ export async function main(
               ...context,
               args: { file },
               options: {
-                repository: checkout,
+                // The importer also protects the checkout containing a selected symlink.
+                repository,
                 provider: name === "github-advisories" ? "github" : name,
                 sourceKey,
                 sourceRepositoryUrl,

@@ -1,5 +1,5 @@
 import { expect, mock, test } from "bun:test";
-import { mkdir, writeFile } from "node:fs/promises";
+import { lstat, mkdir, symlink, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { main } from "../src/cli.js";
 import { listLocalExternalImports } from "../src/external-findings-local.js";
@@ -285,3 +285,23 @@ test.skipIf(process.platform === "win32").each([
     expect(await Bun.file(join(tools, marker)).exists()).toBe(true);
   },
 );
+
+test("collection keeps state outside the checkout containing the selected alias", async () => {
+  await using f = await setup();
+  await using other = await localFindingsFixture();
+  const alias = join(other.repository, "selected");
+  const state = join(other.repository, "state");
+  await symlink(f.repository, alias, "junction");
+  const args = ["github", "example/project", "--repository", alias, "--yes"];
+  const collector = { importGitHubAlerts: async () => [importedAlert()] };
+  expect((await f.collect(args, collector)).counts.created).toBe(1);
+  await f.collect(
+    args,
+    {
+      ...collector,
+      environment: { ...f.environment, CODEX_SECURITY_STATE_DIR: state },
+    },
+    2,
+  );
+  await expect(lstat(state)).rejects.toMatchObject({ code: "ENOENT" });
+});
