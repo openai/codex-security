@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isMain } from "../../sdk/typescript/scripts/is-main.mjs";
+import { readRepositoryApi } from "./repository-api.mjs";
 
 const successful = (job) =>
   job.status === "completed" && job.conclusion === "success";
@@ -180,22 +181,13 @@ if (isMain(import.meta.url)) {
     readFileSync(env.GITHUB_EVENT_PATH, "utf8"),
   );
   const sha = env.GITHUB_SHA;
-  function api(path) {
-    const endpoint = `repos/${env.GITHUB_REPOSITORY}/${path}`;
-    return JSON.parse(
-      execFileSync("gh", ["api", endpoint], {
-        encoding: "utf8",
-        maxBuffer: Infinity,
-      }),
-    );
-  }
   const input = {
     pr,
     sha,
     base: checkoutBase(pr, sha),
     runId: Number(env.GITHUB_RUN_ID),
     runAttempt: Number(env.GITHUB_RUN_ATTEMPT),
-    api,
+    api: readRepositoryApi,
   };
   if (process.argv[2] === "confirm-target")
     await confirmEdit(
