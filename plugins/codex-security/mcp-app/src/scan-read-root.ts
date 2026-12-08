@@ -59,14 +59,18 @@ function heldFile(descriptor: number) {
   };
 }
 
-export function openScanReadRoot(path: string, readable = false) {
-  const directoryFlags = readable
-    ? fileFlags | constants.O_DIRECTORY
-    : searchDirectoryFlags;
+export function openScanReadRoot(
+  path: string,
+  binding: "path" | "parent" = "path",
+) {
+  const directoryFlags =
+    binding === "parent"
+      ? fileFlags | constants.O_DIRECTORY
+      : searchDirectoryFlags;
   const bytes = fsPath(path);
   const root = metadata(path);
   if (!root.isDirectory()) throw new Error("Expected a scan directory");
-  if (readable) verifyCanonical();
+  if (binding === "parent") verifyCanonical();
   const rootFd = windows ? undefined : openSync(bytes, directoryFlags);
   let closed = false;
 
@@ -176,7 +180,7 @@ export function openScanReadRoot(path: string, readable = false) {
     },
     // The caller validates the relative path and keeps the root open until publication.
     prepareWrite(relativePath: string) {
-      if (!linux || !readable || closed)
+      if (!linux || binding !== "parent" || closed)
         throw new Error("Expected an open, readable Linux directory");
       verifyDescriptorPath(rootFd!, root);
       try {

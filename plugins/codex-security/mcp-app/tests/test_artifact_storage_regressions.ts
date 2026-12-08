@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import syncFs, { promises as fs } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
+import { syncBuiltinESMExports } from "node:module";
 import { test } from "node:test";
 
 import { applicationRoot } from "./build-server.ts";
