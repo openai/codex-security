@@ -115,11 +115,6 @@ const VALUE_LABELS: Record<string, string> = {
 
 const OUTPUT_FLAGS = ["format", "json", "filter-output", "full-output"];
 
-const INTEGRATION_HELP: Record<string, string> = {
-  completions: "Generate a shell completion script.",
-  ...integrationDescriptions,
-};
-
 const OUTPUT_GROUPS: readonly Group[] = [
   ["Help and version", ["help", "version"]],
   ["Output", OUTPUT_FLAGS],
@@ -428,7 +423,7 @@ export function formatCliHelp(
         ...row,
         description:
           title === "Integrations:"
-            ? (INTEGRATION_HELP[row.label] ?? row.description)
+            ? (integrationDescriptions[row.label] ?? row.description)
             : row.description,
         label:
           title === "Arguments:"

@@ -586,7 +586,13 @@ const EXPORT_DEFAULT_OUTPUTS = ARTIFACT_EXPORT_FILENAMES;
 const PROVIDER_OPTION = z
   .enum(["openai", "openrouter", "fireworks", "amazon-bedrock"])
   .optional()
-  .describe("Inference provider for scans.");
+  .describe("Override the configured provider (default: openai).");
+const SCAN_MODEL_OPTIONS = {
+  ...modelOptions(
+    `Model ID (OpenAI default: ${DEFAULT_SCAN_MODEL_CONFIGURATION.model}). Required when CLI or project settings select an external provider.`,
+  ).shape,
+  provider: PROVIDER_OPTION,
+};
 const positiveInteger = z.number().int().positive();
 
 const ARCHIVE_EXISTING_OPTION = optInFlag(
@@ -5643,12 +5649,7 @@ export async function main(
           ),
           maxTime: ScanSettingsSchema.shape.maxTimeMinutes,
           ...DEEP_SCAN_OPTION_SCHEMAS,
-          ...modelOptions(
-            `Model ID for the selected provider (OpenAI default: ${DEFAULT_SCAN_MODEL_CONFIGURATION.model}); set a model when selecting an external provider in CLI or project settings.`,
-          ).shape,
-          provider: PROVIDER_OPTION.describe(
-            "Override the configured provider; if omitted, use configured provider or openai.",
-          ),
+          ...SCAN_MODEL_OPTIONS,
           outputDir: optionalValue("--output-dir").describe(
             "New or empty artifact directory outside the enclosing Git worktree (default: Codex Security state; CODEX_SECURITY_STATE_DIR).",
           ),
@@ -6695,10 +6696,7 @@ export async function main(
           "Replace final validation with FILE for every standard scan.",
         ),
         postScanPromptFile: POST_SCAN_PROMPT_OPTION,
-        ...modelOptions(
-          `Model for each repository (OpenAI default: ${DEFAULT_SCAN_MODEL_CONFIGURATION.model}).`,
-        ).shape,
-        provider: PROVIDER_OPTION,
+        ...SCAN_MODEL_OPTIONS,
         maxAttempts: positiveInteger
           .default(1)
           .describe("Try each CSV row up to this many times per run"),

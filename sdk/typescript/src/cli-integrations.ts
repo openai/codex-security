@@ -31,11 +31,14 @@ function projectScope(options: {
   return options.noGlobal === true || options.scope === "project";
 }
 
-export const integrationDescriptions = {
+const descriptions = {
+  completions: "Generate a shell completion script.",
   skills:
     "Install or list generated CLI guidance for agents. The Codex Security plugin provides security workflow skills.",
   mcp: "Register the read-only info MCP server or check that it starts and lists tools.",
 };
+
+export const integrationDescriptions: Record<string, string> = descriptions;
 
 // Node's tokenizer rejects surplus positionals and missing values such as
 // --command --no-global before an installer can consume the scope switch.
@@ -116,7 +119,7 @@ function integrationGroups(
 
   const skills = Cli.create(prefix + "skills", {
     ...config,
-    description: integrationDescriptions.skills,
+    description: descriptions.skills,
     aliases: ["skill"],
   })
     .command("add", {
@@ -186,7 +189,7 @@ function integrationGroups(
     });
   const mcp = Cli.create(prefix + "mcp", {
     ...config,
-    description: integrationDescriptions.mcp,
+    description: descriptions.mcp,
   })
     .command("doctor", {
       description:
@@ -414,7 +417,7 @@ export async function serveIntegration(
     output.stdout?.(
       Help.formatRoot(`${cliName} ${group}`, {
         aliases: section === skills ? ["skill"] : [],
-        description: integrationDescriptions[group],
+        description: descriptions[group],
         commands: children,
       }) + "\n",
     );
