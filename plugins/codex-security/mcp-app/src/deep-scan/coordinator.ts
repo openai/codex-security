@@ -753,6 +753,7 @@ export class DeepScanCoordinator {
       scanId,
       phase: "discovery",
       handoffClaimToken: this.options.handoffClaimToken,
+      ...this.options.modelSettings,
     });
 
     this.logProgress(acceptedCount);

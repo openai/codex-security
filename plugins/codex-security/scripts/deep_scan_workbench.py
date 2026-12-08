@@ -706,22 +706,6 @@ def terminal_deep_scan_for_target_snapshot(
     ).fetchone()
 
 
-def save_deep_scan_model_settings(
-    connection: sqlite3.Connection, scan_id: str, args: argparse.Namespace
-) -> None:
-    model = optional_text(getattr(args, "model", None), maximum=200)
-    reasoning_effort = optional_text(getattr(args, "reasoning_effort", None), maximum=32)
-    if model is not None or reasoning_effort is not None:
-        connection.execute(
-            """
-            UPDATE scans
-            SET model = COALESCE(?, model), reasoning_effort = COALESCE(?, reasoning_effort)
-            WHERE id = ?
-            """,
-            (model, reasoning_effort, scan_id),
-        )
-
-
 def begin_deep_scan_for_scan(
     connection: sqlite3.Connection,
     scan_id: str,
@@ -788,11 +772,18 @@ def begin_deep_scan_for_scan(
     if scan["mode"] != "deep":
         raise SystemExit("Deep Scan orchestration requires a scan in deep mode.")
     existing = connection.execute(
-        "SELECT scan_id FROM deep_scan_runs WHERE scan_id = ?", (scan_id,)
+        "SELECT status, coordinator_generation FROM deep_scan_runs WHERE scan_id = ?", (scan_id,)
     ).fetchone()
     if args.join_only and existing is None and workspace["deep_scan_config_json"] is None:
         return {"newScanTarget": scan["target_path"]}
     if existing is not None:
+        if args.scan_id and resumable_interruption(existing, scan):
+            # Verify the checkout before taking the writer locks, then recheck the pause.
+            require_resume_target(scan)
+            with dependencies().scan_completion_lock(scan_id):
+                return claim_deep_scan_coordinator_locked(
+                    connection, args, scan_id, resume=existing["coordinator_generation"]
+                )
         return deep_scan_result(connection, scan_id, start_disposition="joined")
     workspace = dependencies().require_workspace(connection, scan["workspace_id"])
     configuration = effective_deep_scan_config(args, workspace)
@@ -813,7 +804,14 @@ def begin_deep_scan_for_scan(
             "SELECT 1 FROM deep_scan_runs WHERE scan_id = ?", (scan_id,)
         ).fetchone():
             return deep_scan_result(connection, scan_id, start_disposition="joined")
-        save_deep_scan_model_settings(connection, scan_id, args)
+        model = optional_text(args.model, maximum=200)
+        reasoning_effort = optional_text(args.reasoning_effort, maximum=32)
+        if model is not None or reasoning_effort is not None:
+            connection.execute(
+                "UPDATE scans SET model = COALESCE(?, model), "
+                "reasoning_effort = COALESCE(?, reasoning_effort) WHERE id = ?",
+                (model, reasoning_effort, scan_id),
+            )
         connection.execute(
             "UPDATE workspaces SET deep_scan_config_json = ? WHERE id = ? AND deep_scan_config_json IS NULL",
             (json.dumps(configuration), workspace["id"]),
@@ -1084,16 +1082,16 @@ def claim_deep_scan_coordinator(
     connection: sqlite3.Connection, args: argparse.Namespace
 ) -> dict[str, Any]:
     scan_id = require_uuid(args.scan_id, "scan-id")
-    if getattr(args, "resume_generation", None) is not None:
-        # Hash the immutable target identity before taking either writer lock.
-        scan, _ = require_owned_scan(connection, scan_id, args.thread_id)
-        require_resume_target(scan)
     with dependencies().scan_completion_lock(scan_id):
         return claim_deep_scan_coordinator_locked(connection, args, scan_id)
 
 
 def claim_deep_scan_coordinator_locked(
-    connection: sqlite3.Connection, args: argparse.Namespace, scan_id: str
+    connection: sqlite3.Connection,
+    args: argparse.Namespace,
+    scan_id: str,
+    *,
+    resume: int | None = None,
 ) -> dict[str, Any]:
     connection.execute("BEGIN IMMEDIATE")
     with connection:
@@ -1104,7 +1102,6 @@ def claim_deep_scan_coordinator_locked(
             error_message="Deep Scan orchestration is owned by another continuation.",
         )
         run = require_deep_scan_run(connection, scan_id)
-        resume = getattr(args, "resume_generation", None)
         generation = run["coordinator_generation"] + 1
         timestamp = dependencies().now()
         if resume is None:
@@ -1112,10 +1109,7 @@ def claim_deep_scan_coordinator_locked(
         if resume is not None:
             require_scan_checkout_owner(connection, scan)
             if run["coordinator_generation"] != resume or not resumable_interruption(run, scan):
-                return {
-                    **deep_scan_result(connection, scan_id),
-                    "coordinatorDisposition": "observing",
-                }
+                return deep_scan_result(connection, scan_id, start_disposition="joined")
             connection.execute(
                 "UPDATE deep_scan_runs SET status = 'running', error_message = NULL, "
                 "cancel_requested = 0 WHERE scan_id = ?",
@@ -1137,7 +1131,6 @@ def claim_deep_scan_coordinator_locked(
             adopted = run["coordinator_generation"] > 1 or run["phase"] != "setup"
             if adopted:
                 recover_expired_coordinator(connection, run, timestamp)
-            save_deep_scan_model_settings(connection, scan_id, args)
             disposition = "adopted" if adopted else "claimed"
 
         connection.execute(
@@ -1149,7 +1142,7 @@ def claim_deep_scan_coordinator_locked(
             (generation, timestamp, scan_id),
         )
         return {
-            **deep_scan_result(connection, scan_id),
+            **deep_scan_result(connection, scan_id, start_disposition="joined" if resume else None),
             "coordinatorDisposition": disposition,
         }
 

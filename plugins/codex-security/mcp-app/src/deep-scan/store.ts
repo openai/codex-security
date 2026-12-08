@@ -202,6 +202,12 @@ export class WorkbenchDeepScanStore {
       throw new ConcurrentDeepScanConfirmation(result.otherRunningDeepScans);
     const run = parseDeepScan(result);
     const startDisposition = result.startDisposition;
+    if (result.coordinatorDisposition === "adopted") {
+      this.coordinatorLeases.set(run.scanId, {
+        input: { ...input, scanId: run.scanId },
+        run,
+      });
+    }
     if (startDisposition !== "created" && startDisposition !== "joined") {
       throw new Error(
         "Codex Security workbench returned an invalid Deep Scan start disposition.",
@@ -245,10 +251,7 @@ export class WorkbenchDeepScanStore {
   }
 
   async claimCoordinator(
-    input: DeepScanCoordinatorLeaseInput & { resumeGeneration?: number } & Pick<
-        DeepScanRunState,
-        "model" | "reasoningEffort"
-      >,
+    input: DeepScanCoordinatorLeaseInput,
   ): Promise<DeepScanCoordinatorClaim> {
     const result = await this.enqueueWrite(
       workbenchArgs("claim-deep-scan-coordinator", {
@@ -256,9 +259,6 @@ export class WorkbenchDeepScanStore {
         threadId: input.threadId,
         coordinatorGeneration: this.coordinatorGeneration(input.scanId),
         claimToken: input.handoffClaimToken || undefined,
-        resumeGeneration: input.resumeGeneration,
-        model: input.model,
-        reasoningEffort: input.reasoningEffort,
       }),
     );
     const run = parseDeepScan(result);
@@ -428,6 +428,8 @@ export class WorkbenchDeepScanStore {
   async updateProgress(input: {
     scanId: string;
     handoffClaimToken?: string;
+    model?: string;
+    reasoningEffort?: string;
     phase?: "preflight" | "discovery";
     deepReviewPass?: number;
     reviewItemsTotal?: number;
@@ -439,6 +441,8 @@ export class WorkbenchDeepScanStore {
         coordinatorGeneration: this.coordinatorGeneration(input.scanId),
         claimToken: input.handoffClaimToken || undefined,
         phase: input.phase || undefined,
+        model: input.model,
+        reasoningEffort: input.reasoningEffort,
         deepReviewPass: input.deepReviewPass,
         reviewItemsTotal: input.reviewItemsTotal,
         reviewItemsCompleted: input.reviewItemsCompleted,

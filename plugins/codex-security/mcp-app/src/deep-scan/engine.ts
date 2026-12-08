@@ -33,7 +33,12 @@ export function startDeepScanEngine(options: {
 }) {
   const { run, runWorkbench, pluginRoot, threadId, handoffClaimToken } =
     options;
-  const { model, reasoningEffort } = run.resumeAvailable ? run : options;
+  // An explicit resume acquires its lease at begin and retains the original settings.
+  const { model, reasoningEffort } = options.store.coordinatorGeneration(
+    run.scanId,
+  )
+    ? run
+    : options;
   return startOrJoinDeepScanCoordinator({
     run,
     registry: options.registry,

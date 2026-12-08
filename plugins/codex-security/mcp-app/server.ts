@@ -1157,10 +1157,7 @@ export function createCodexSecurityServer(): McpServer {
             threadId,
           });
         }
-        const immediate =
-          hasScanId && begun.resumeAvailable
-            ? undefined
-            : deepScanTerminalResult(begun);
+        const immediate = deepScanTerminalResult(begun);
         if (immediate) {
           const coordinator = deepScanCoordinators.get(begun);
           return {

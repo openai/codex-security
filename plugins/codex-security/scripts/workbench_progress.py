@@ -300,7 +300,9 @@ def update_progress(
                 running = coordinator["status"] == "running"
                 if running or args.coordinator_generation is not None:
                     require_current_coordinator(coordinator, args)
-                if running and scan["recipe_json"] is None:
+                if running and scan["recipe_json"] is None and args.model_update:
+                    if args.phase and PHASES.index(args.phase) > PHASES.index("discovery"):
+                        raise SystemExit("Wait for Deep Scan discovery to finish before advancing.")
                     # Plugin worker settings belong to the coordinator lease.
                     model = reasoning_effort = None
         elif args.coordinator_generation is not None:

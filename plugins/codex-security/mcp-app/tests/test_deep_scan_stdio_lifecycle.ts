@@ -293,6 +293,11 @@ lifecycle(
       ),
       { code: "ENOENT" },
     );
+    const premature = await server.call("update_codex_security_scan_progress", {
+      scanId,
+      phase: "validation",
+    });
+    assert.match(toolError(premature), /Wait for Deep Scan discovery/);
     await server.success("update_codex_security_scan_progress", {
       scanId,
       phase: "discovery",

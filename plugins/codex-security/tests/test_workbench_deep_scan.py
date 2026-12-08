@@ -266,8 +266,8 @@ class DeepScan:
             "fail-deep-scan", "--deep-status", "usage_limit", "--message", message, *args
         )["deepScan"]
 
-    def resume(self, generation, check=True):
-        return self.claim("--resume-generation", str(generation), check=check)
+    def resume(self, check=True):
+        return self.command("begin-deep-scan", "--thread-id", "thread-deep-scan", check=check)
 
     def claim(self, *args, thread="thread-deep-scan", check=True):
         return self.command(
@@ -1899,10 +1899,11 @@ def test_repeated_usage_limit_refunds_only_unfinished_attempts(tmp_path):
         paused = deep.pause_for_quota("usage limit", generation)
         assert deep.pause_for_quota("usage limit", generation) == paused
         assert paused["resumeAvailable"]
+        reject("Only a running Deep Scan", deep.claim, "--coordinator-generation", str(generation))
         assert deep.command("complete-scan", "--thread-id", "thread-deep-scan", check=False)[
             "returncode"
         ]
-        resumed = deep.resume(generation)["deepScan"]
+        resumed = deep.resume()["deepScan"]
         generation += 1
         assert resumed["coordinatorGeneration"] == generation
         assert resumed["dispatchedCount"] == resumed["completionSequence"] == 1
@@ -1913,7 +1914,7 @@ def test_changed_target_blocks_quota_resume_and_still_allows_cancel(tmp_path):
     deep = start_target_scan(tmp_path)
     paused = deep.pause_for_quota("usage limit")
     (tmp_path / "target" / "changed.py").write_text("print('changed')\n")
-    reject("checkout revision or contents changed", deep.resume, paused["coordinatorGeneration"])
+    reject("checkout revision or contents changed", deep.resume)
     assert deep.read() == paused
     deep.command("cancel-scan", "--thread-id", "thread-deep-scan")
     assert deep.read()["status"] == "canceled"
@@ -1921,27 +1922,28 @@ def test_changed_target_blocks_quota_resume_and_still_allows_cancel(tmp_path):
 
 def test_concurrent_quota_resume_during_checkout_verification(tmp_path, monkeypatch, workbench_api):
     deep = start_target_scan(tmp_path)
-    paused = deep.pause_for_quota("first interruption")
-    generation = paused["coordinatorGeneration"]
+    deep.pause_for_quota("first interruption")
     module = load_script("deep_scan_workbench")
     module.configure(workbench_api["_WORKBENCH_DB_CONTEXT"])
 
     def concurrent_resume(scan):
-        run = deep.resume(generation)["deepScan"]
+        run = deep.resume()["deepScan"]
         deep.pause_for_quota("second interruption", run["coordinatorGeneration"])
 
     monkeypatch.setattr(module, "require_resume_target", concurrent_resume)
     with closing(deep.db()) as db:
         db.row_factory = sqlite3.Row
-        result = module.claim_deep_scan_coordinator(
+        result = module.begin_deep_scan_for_scan(
             db,
+            deep.id,
+            "thread-deep-scan",
             argparse.Namespace(
                 scan_id=deep.id,
                 thread_id="thread-deep-scan",
                 claim_token=None,
-                resume_generation=generation,
+                join_only=False,
             ),
         )
-    assert result["coordinatorDisposition"] == "observing"
+    assert result["startDisposition"] == "joined"
     assert result["deepScan"]["status"] == "interrupted"
     assert result["deepScan"]["error"] == "second interruption"

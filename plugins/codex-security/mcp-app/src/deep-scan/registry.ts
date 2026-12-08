@@ -163,7 +163,6 @@ export class DeepScanRemoteCoordinator {
               scanId: run.scanId,
               threadId,
               handoffClaimToken: options.handoffClaimToken,
-              ...options.modelSettings,
             });
           } catch (error) {
             if (!isTransientPersistenceError(error)) {
@@ -205,8 +204,7 @@ export async function startOrJoinDeepScanCoordinator(
   coordinator: DeepScanCoordinator | DeepScanRemoteCoordinator;
   joined: boolean;
 }> {
-  const resume = input.run.resumeAvailable;
-  const existing = !resume && input.registry.get(input.run);
+  const existing = input.registry.get(input.run);
   if (existing) return { coordinator: existing, joined: true };
   const threadId = input.options.threadId;
   if (!threadId) {
@@ -218,8 +216,6 @@ export async function startOrJoinDeepScanCoordinator(
     scanId: input.run.scanId,
     threadId,
     handoffClaimToken: input.options.handoffClaimToken,
-    resumeGeneration: resume ? input.run.coordinatorGeneration : undefined,
-    ...input.options.modelSettings,
   });
   if (!claim.acquired) {
     return {
