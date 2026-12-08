@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, unlink, type FileHandle } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
 import { z } from "zod";
@@ -155,8 +154,8 @@ interface WriteRolloutSessionOptions {
   startedAt: string;
   rootThreadIds: readonly string[];
   sessions: readonly ScanRolloutSession[];
-  expectedDirectory?: FileHandle;
-  stateDirectory?: string;
+  expectedDirectory: FileHandle;
+  stateDirectory: string;
   retainEvents?: boolean;
   signal?: AbortSignal;
   onWarning?: (message: string) => void;
@@ -165,23 +164,9 @@ interface WriteRolloutSessionOptions {
 export async function writeRolloutSessionIndex(
   options: WriteRolloutSessionOptions,
 ): Promise<string> {
-  if (options.expectedDirectory)
-    return writePinnedRolloutIndex(options, options.expectedDirectory);
-  const handle = await pinRolloutDirectory(options.scanDir);
-  try {
-    return await writePinnedRolloutIndex(options, handle);
-  } finally {
-    await handle.close();
-  }
-}
-
-async function writePinnedRolloutIndex(
-  options: WriteRolloutSessionOptions,
-  handle: FileHandle,
-): Promise<string> {
   const { scanDir, scanId, startedAt, rootThreadIds, sessions, retainEvents } =
     options;
-  const directory = await handle.stat({ bigint: true });
+  const directory = await options.expectedDirectory.stat({ bigint: true });
   if (!directory.isDirectory() || directory.ino === 0n)
     throw new CodexSecurityError("Cannot identify the scan output directory.");
   const identity = `${directory.dev}-${directory.ino}`;
@@ -193,9 +178,8 @@ async function writePinnedRolloutIndex(
   const path = join(root, ROLLOUT_SESSION_INDEX_RELATIVE_PATH);
   // Resume and terminal callbacks can overlap across SDK processes.
   // An archive can rename the scan directory while its exporter is paused.
-  const stateRoot = options.stateDirectory ?? tmpdir();
   const writerState = join(
-    stateRoot,
+    options.stateDirectory,
     `codex-rollout-writer-${process.getuid?.() ?? "user"}-${identity}`,
   );
   await mkdir(writerState, { recursive: true, mode: 0o700 });

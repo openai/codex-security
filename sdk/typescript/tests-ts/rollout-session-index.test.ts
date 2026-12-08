@@ -15,7 +15,7 @@ import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
   readRolloutSessionIndex,
   pinRolloutDirectory,
-  writeRolloutSessionIndex,
+  writeRolloutSessionIndex as publishIndex,
 } from "../src/rollout-session-index.js";
 import { prepareScanRegistrationOutput } from "../src/runtime.js";
 import { readJsonLines } from "./support/json.js";
@@ -30,6 +30,21 @@ const rootThreadIds = ["parent"];
 const startedAt = "2026-07-01T09:00:00.000Z";
 const invocation = { scanId, startedAt, rootThreadIds };
 const later = "2026-07-01T10:00:00.000Z";
+
+type PublishOptions = Parameters<typeof publishIndex>[0];
+async function writeRolloutSessionIndex(
+  options: Omit<PublishOptions, "expectedDirectory" | "stateDirectory"> & {
+    stateDirectory?: string;
+  },
+) {
+  await using expectedDirectory = await pinRolloutDirectory(options.scanDir);
+  return await publishIndex({
+    stateDirectory: options.scanDir,
+    ...options,
+    expectedDirectory,
+  });
+}
+
 function rows(threadId: string) {
   return [
     { type: "session_meta", payload: { id: threadId } },
@@ -244,7 +259,7 @@ test("a stale exporter leaves an empty replacement available for scan registrati
   await prepareScanRegistrationOutput(scanDir, "new-scan");
 
   await expect(
-    writeRolloutSessionIndex({
+    publishIndex({
       scanDir,
       stateDirectory: join(root, "state"),
       expectedDirectory,
