@@ -23,16 +23,17 @@ type Lockfile = { features: Record<string, Feature> };
 type PackageVersion = { name: string; created_at?: string };
 type Request = (url: string, init: RequestInit) => Promise<Response>;
 
-function featureMap(config: unknown) {
+function featureConfig<T>(config: { features?: Record<string, T> }) {
   if (!isRecord(config))
     throw new SyntaxError("expected a configuration object.");
   const { features = {} } = config;
   if (!isRecord(features)) throw new SyntaxError("features must be an object.");
-  return features;
+  return { features };
 }
 
 export function configuredFeatures(source: string): string[] {
-  return Object.keys(featureMap(JSON5.parse(source))).filter(
+  const { features } = featureConfig(JSON5.parse(source));
+  return Object.keys(features).filter(
     (name) =>
       !name.startsWith("./") &&
       !name.startsWith("../") &&
@@ -129,27 +130,22 @@ export async function configuredFeatureChanges(
       throw cause;
     }
   }
-  const lock = (value: unknown): Lockfile => ({
-    features: featureMap(value) as Lockfile["features"],
-  });
-  function baseline(path: string): Lockfile {
-    try {
-      return lock(previousLock(path));
-    } catch (error) {
-      // A malformed base cannot establish that any current digest was checked.
-      if (error instanceof SyntaxError) return { features: {} };
-      throw error;
-    }
-  }
   for (const directory of configurationDirectories) {
     const manifestPath = `${directory}/devcontainer.json`;
     const lockPath = `${directory}/devcontainer-lock.json`;
     const configured = await readConfig(manifestPath, configuredFeatures);
     const current = await readConfig(lockPath, (source) =>
-      lock(JSON.parse(source)),
+      featureConfig<Feature>(JSON.parse(source)),
     );
+    let previous: Lockfile;
+    try {
+      previous = featureConfig(previousLock(lockPath));
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      previous = { features: {} };
+    }
     const features = featuresToCheck(
-      baseline(lockPath),
+      previous,
       current,
       configured,
       changedPaths,

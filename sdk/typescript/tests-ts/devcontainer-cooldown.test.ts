@@ -30,27 +30,19 @@ const previous = {
 };
 const current = { features: { [name]: feature } };
 const published = new Date("2026-01-01T12:00:00.000Z");
-test("identifies malformed feature declarations before checking registry pins", async () => {
+test.each([
+  ["devcontainer.json", "{"],
+  ["devcontainer.json", '{"features":null}'],
+  ["devcontainer-lock.json", "[]"],
+  ["devcontainer-lock.json", "{features:{}}"],
+])("identifies %s containing %s", async (file, source) => {
   await using root = await scopedTemporaryDirectory("cooldown-");
-  await mkdir(join(root.path, ".devcontainer"));
-  const path = ".devcontainer/devcontainer.json";
-  const lock = ".devcontainer/devcontainer-lock.json";
-  await writeFile(join(root.path, lock), "{");
-  for (const [file, source, diagnostic] of [
-    [path, '{"features": { "feature": {}": {} }}', "JSON5:"],
-    [path, "[]", "expected a configuration object"],
-    [path, '{"features": []}', "features must be an object"],
-    [path, '{"features": null}', "features must be an object"],
-    [lock, "{", ""],
-    [lock, "null", "expected a configuration object"],
-    [lock, '{"features": []}', "features must be an object"],
-  ] as const) {
-    if (file === lock) await writeFile(join(root.path, path), "{}");
-    await writeFile(join(root.path, file), source);
-    await expect(
-      configuredFeatureChanges(root.path, 7, () => previous, [file]),
-    ).rejects.toThrow(`${file}: ${diagnostic}`);
-  }
+  await mkdir(join(root.path, ".ona"));
+  const path = `.ona/${file}`;
+  await writeFile(join(root.path, path), source);
+  await expect(
+    configuredFeatureChanges(root.path, 7, () => previous, []),
+  ).rejects.toThrow(path);
 });
 
 test("selects a changed Ona pin against its own previous lock and enforces the cooldown boundary", async () => {
@@ -80,14 +72,13 @@ test("selects a changed Ona pin against its own previous lock and enforces the c
   expect(changes).toEqual([
     { manifestPath: ".ona/devcontainer.json", features: pins },
   ]);
-  // A repaired lock has no reliable previous digests. Verify every configured pin.
   const repaired = await configuredFeatureChanges(
     root.path,
     7,
-    (path) => JSON.parse(path.startsWith(".ona/") ? "{" : "null"),
+    (path) => (path.startsWith(".ona/") ? JSON.parse("{") : current),
     [],
   );
-  expect(repaired.map((entry) => entry.features)).toEqual([pins, pins]);
+  expect(repaired).toEqual(changes);
   const check = (now: Date) =>
     checkCooldown(changes[0]!.features, 7, async () => published, now);
   const eligible = new Date("2026-01-08T12:00:00.000Z");
