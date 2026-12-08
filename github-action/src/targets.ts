@@ -77,8 +77,9 @@ export async function containedPath(repository: string, input: string): Promise<
 }
 
 export function originMatches(url: string, repository: string, serverUrl: string): boolean {
-  // URL normalizes backslashes and control characters before parsing the Git host.
-  if (/[\\\x00-\x20]/u.test(url)) return false;
+  // GitHub checkout names are ASCII. Escapes, queries and fragments can
+  // change Git's request even when URL resolves to the expected pathname.
+  if (/[^A-Za-z0-9_./:@-]/u.test(url)) return false;
   try {
     const host = new URL(serverUrl).hostname;
     const sshUser = host === 'github.com' ? 'git' : host.slice(0, -'.ghe.com'.length);
@@ -86,11 +87,14 @@ export function originMatches(url: string, repository: string, serverUrl: string
     if (!remote) return false;
     const parsed = remote.url;
     const ssh = parsed.protocol === 'ssh:';
-    // Git sends SSH path segments and any ? or # suffix to git-upload-pack.
-    if (ssh && !remote.scpStyle && url.replace(/^ssh:\/\/[^/?#]+/i, '') !== parsed.pathname)
-      return false;
+    if (!remote.scpStyle) {
+      // Git dispatches helpers by literal scheme and sends SSH paths verbatim.
+      const prefix = ssh ? `ssh://${sshUser}@` : 'https://';
+      if (!url.startsWith(prefix) || url.slice(url.indexOf('/', prefix.length)) !== parsed.pathname)
+        return false;
+    }
     const originHost = parsed.hostname.toLowerCase();
-    const matchesHost = originHost === host ||
+    const matchesHost = (originHost === host && (!parsed.port || (ssh && parsed.port === '22'))) ||
       (host === 'github.com' && ssh && originHost === 'ssh.github.com' && parsed.port === '443');
     return matchesHost && !parsed.password &&
       (ssh ? parsed.username === sshUser : parsed.protocol === 'https:' && !parsed.username) &&

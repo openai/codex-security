@@ -54605,7 +54605,7 @@ async function containedPath(repository, input) {
   return path6;
 }
 function originMatches(url2, repository, serverUrl) {
-  if (/[\\\x00-\x20]/u.test(url2)) return false;
+  if (/[^A-Za-z0-9_./:@-]/u.test(url2)) return false;
   try {
     const host = new URL(serverUrl).hostname;
     const sshUser = host === "github.com" ? "git" : host.slice(0, -".ghe.com".length);
@@ -54613,10 +54613,13 @@ function originMatches(url2, repository, serverUrl) {
     if (!remote) return false;
     const parsed = remote.url;
     const ssh = parsed.protocol === "ssh:";
-    if (ssh && !remote.scpStyle && url2.replace(/^ssh:\/\/[^/?#]+/i, "") !== parsed.pathname)
-      return false;
+    if (!remote.scpStyle) {
+      const prefix2 = ssh ? `ssh://${sshUser}@` : "https://";
+      if (!url2.startsWith(prefix2) || url2.slice(url2.indexOf("/", prefix2.length)) !== parsed.pathname)
+        return false;
+    }
     const originHost = parsed.hostname.toLowerCase();
-    const matchesHost = originHost === host || host === "github.com" && ssh && originHost === "ssh.github.com" && parsed.port === "443";
+    const matchesHost = originHost === host && (!parsed.port || ssh && parsed.port === "22") || host === "github.com" && ssh && originHost === "ssh.github.com" && parsed.port === "443";
     return matchesHost && !parsed.password && (ssh ? parsed.username === sshUser : parsed.protocol === "https:" && !parsed.username) && remote.path.replace(/\/$/, "").replace(/\.git$/, "").toLowerCase() === repository.toLowerCase();
   } catch {
     return false;
