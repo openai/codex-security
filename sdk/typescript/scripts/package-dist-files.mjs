@@ -257,6 +257,7 @@ const distModules = [
   "terminal-stream",
   "thread-source",
   "timestamps",
+  "token-usage",
   "trusted-executable",
   "value",
   "version",

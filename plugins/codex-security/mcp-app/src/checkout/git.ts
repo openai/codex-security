@@ -465,24 +465,30 @@ export async function gitOutput(
     signal,
   );
   throwIfAborted(signal);
+  const remoteUrl = args[0] === "remote" && args[1] === "get-url";
   const { stdout } = await execFile(
     command.executable,
     ["-c", "core.fsmonitor=false", "-C", workingDirectory, ...args],
     {
-      encoding,
+      encoding: remoteUrl ? "buffer" : encoding,
       signal,
       env: { ...command.environment, ...environment },
       maxBuffer: Infinity,
     },
   );
-  if (typeof stdout !== "string") return stdout;
+  if (encoding === "buffer") return stdout;
+  if (Buffer.isBuffer(stdout) && !isUtf8(stdout))
+    throw new Error(
+      "Configure a valid UTF-8 Git fetch URL before binding this checkout.",
+    );
   // Git writes remote URLs to binary stdout even on Windows. Only the final LF
   // is a delimiter; a preceding CR belongs to the configured URL.
-  const remoteUrl = args[0] === "remote" && args[1] === "get-url";
-  return stdout.replace(
-    process.platform === "win32" && !remoteUrl ? /\r?\n$/u : /\n$/u,
-    "",
-  );
+  return stdout
+    .toString()
+    .replace(
+      process.platform === "win32" && !remoteUrl ? /\r?\n$/u : /\n$/u,
+      "",
+    );
 }
 
 function unavailableGitMarkerPath(
@@ -519,7 +525,7 @@ export async function gitMarkerRoot(
   while (true) {
     try {
       const canonical = await abortable(() => realpath(candidate), signal);
-      current = (await lstat(canonical)).isDirectory()
+      current = (await abortable(() => lstat(canonical), signal)).isDirectory()
         ? canonical
         : dirname(canonical);
       break;
@@ -536,26 +542,33 @@ export async function gitMarkerRoot(
   return await walkGitMarkers(current, signal, search);
 }
 
+/** @internal Yield the path and each parent through the root. */
+export function* pathAncestors(path: string) {
+  for (;;) {
+    yield path;
+    const parent = dirname(path);
+    if (parent === path) return;
+    path = parent;
+  }
+}
+
 export async function walkGitMarkers(
-  current: string,
+  path: string,
   signal: AbortSignal | undefined,
   search: "nearest" | "outermost",
 ): Promise<string | null> {
   let root: string | null = null;
-  while (true) {
-    throwIfAborted(signal);
+  for (const current of pathAncestors(path)) {
     try {
-      await lstat(join(current, ".git"));
+      await abortable(() => lstat(join(current, ".git")), signal);
       if (search === "nearest") return current;
       root = current;
     } catch (error) {
       throwIfAborted(signal);
       if (!unavailableGitMarkerPath(error, search)) throw error;
     }
-    const parent = dirname(current);
-    if (parent === current) return root;
-    current = parent;
   }
+  return root;
 }
 
 export function isolatedGitEnvironment(

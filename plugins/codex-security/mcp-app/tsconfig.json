@@ -2,6 +2,9 @@
   "compilerOptions": {
     "module": "ESNext",
     "moduleResolution": "Bundler",
+    "paths": {
+      "#plugin-shared/*": ["./src/*.ts"]
+    },
     "noEmit": true,
     "resolveJsonModule": true,
     "skipLibCheck": true,

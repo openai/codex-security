@@ -1,486 +1,351 @@
 import { expect, test } from "bun:test";
 import { hash } from "node:crypto";
 import { dependencyRecordHash } from "../src/exploitability/attempt-store.js";
-import type { DependencyEvidenceRecord } from "../src/exploitability/evidence-sources.js";
 import {
   createDependencyLinkedResourceCapture,
   type LinkedDependencyEvidence,
 } from "../src/exploitability/linked-resources.js";
 
-const primary = "sample://capture/first",
-  next = "sample://capture/second";
-function link(uri: string, metadata: Record<string, unknown> = {}) {
-  return { type: "resource_link", name: "sample", uri, ...metadata };
-}
-function origin(
-  content: unknown[],
-  server = "measurements",
-  tool = "lookup",
-  failed = false,
-): DependencyEvidenceRecord {
-  return receipt({ content, ...(failed && { isError: true }) }, server, tool);
-}
+const primary = "sample://capture/first";
+const next = "sample://capture/second";
+const link = (uri: string) => ({ type: "resource_link", name: "sample", uri });
+const lookup = { content: [link(primary)] };
+const digest = (data: string | Buffer) => hash("sha256", data);
+
 function receipt(
   result: Record<string, unknown>,
-  server = "measurements",
+  server = "readings",
   tool = "lookup",
 ) {
-  const value = {
-    server,
-    tool,
-    arguments: {},
-    result,
-  };
-  return { ...value, sha256: dependencyRecordHash(value) };
+  const record = { server, tool, arguments: {}, result };
+  return { ...record, sha256: dependencyRecordHash(record) };
 }
+
 function capture() {
-  const records: LinkedDependencyEvidence[] = [],
-    diagnostics: string[] = [];
+  const records: LinkedDependencyEvidence[] = [];
+  const diagnostics: string[] = [];
   const follow = createDependencyLinkedResourceCapture({
     servers: {
-      measurements: {
-        enabled_tools: ["lookup", "blocked"],
+      readings: {
+        enabled_tools: ["lookup", "blocked", "read_mcp_resource"],
         disabled_tools: ["blocked"],
       },
       disabled: { enabled: false },
+      noResources: { disabled_tools: ["read_mcp_resource"] },
     },
-    onEvidence(r) {
-      records.push(r);
+    onEvidence: (receipt) => {
+      const { sha256, ...record } = receipt;
+      expect(sha256).toBe(dependencyRecordHash(record));
+      records.push(receipt);
     },
-    onDiagnostic(m) {
-      diagnostics.push(m);
-    },
+    onDiagnostic: (m) => diagnostics.push(m),
   });
   return { records, diagnostics, follow };
 }
 
-test("materializes large exact resources and follows typed page links on the same selected server", async () => {
+test("a JSON page links a binary receipt on the same server and a cycle closes after two reads", async () => {
   const { follow, records, diagnostics } = capture();
-  const binary = Buffer.from([0xff, 0, 0x7f]);
-  const page = JSON.stringify({
-    rows: ["x".repeat(240_000)],
+  const binaryDigest = digest(Buffer.from([255, 0, 127]));
+  const text = JSON.stringify({
+    label: "é",
     content: [
-      link(next, { _meta: { sha256: hash("sha256", binary) } }),
       link(primary),
+      { ...link(next), _meta: { sha256: binaryDigest } },
     ],
-    nextCursor: "opaque to host",
+    nextCursor: "opaque",
   });
-  const first = origin([
-    link(primary, {
-      size: Buffer.byteLength(page),
-      mimeType: "application/json",
-      _meta: { sha256: hash("sha256", page) },
-    }),
-    link(primary),
-  ]);
-  const outputs = [
-    { contents: [{ uri: primary, mimeType: "application/json", text: page }] },
-    {
-      contents: [
-        {
-          uri: next,
-          mimeType: "application/octet-stream",
-          blob: binary.toString("base64"),
-        },
-      ],
-    },
-  ];
-  const calls: [string, string][] = [];
-  const read = async (server: string, uri: string) => {
+  const first = receipt({
+    content: [
+      { type: "text", text: "See attached samples." },
+      {
+        ...link(primary),
+        mimeType: "application/json",
+        size: Buffer.byteLength(text),
+      },
+    ],
+  });
+  const calls: string[][] = [];
+  await follow(first, async (server, uri) => {
     calls.push([server, uri]);
-    return outputs[uri === primary ? 0 : 1];
-  };
-  await Promise.all([follow(first, read), follow(first, read)]);
-  await follow(first, read);
+    return {
+      contents: [uri === primary ? { uri, text } : { uri, blob: "/wB/" }],
+    };
+  });
   expect(calls).toEqual([
-    ["measurements", primary],
-    ["measurements", next],
+    ["readings", primary],
+    ["readings", next],
+  ]);
+  expect(records).toMatchObject([
+    { linkedFrom: first.sha256, contentSha256: [digest(text)] },
+    {
+      tool: "read_mcp_resource",
+      arguments: { server: "readings", uri: next },
+      result: { contents: [{ blob: "/wB/" }] },
+      linkedFrom: records[0]!.sha256,
+      contentSha256: [binaryDigest],
+    },
   ]);
   expect(diagnostics).toEqual([]);
-  expect(records).toHaveLength(2);
-  for (const [i, r] of records.entries()) {
-    const { sha256, ...bound } = r;
-    expect(sha256).toBe(dependencyRecordHash(bound));
-    expect(r.result).toBe(outputs[i]!);
-  }
-  expect(records[0]).toMatchObject({
-    tool: "read_mcp_resource",
-    arguments: { server: "measurements", uri: primary },
-    linkedFrom: first.sha256,
-    contentSha256: [hash("sha256", page)],
-  });
-  expect(records[1]).toMatchObject({
-    linkedFrom: records[0]!.sha256,
-    contentSha256: [hash("sha256", binary)],
-  });
 });
 
-test("ignores unselected or denied tools, failed receipts, text links and cursor-only pagination", async () => {
-  const { follow, records, diagnostics } = capture(),
-    calls: string[] = [];
+const format = "codex-security-graph-evidence/v1";
+const graph = JSON.stringify({
+  format,
+  frame_order: "root_first",
+  observations: [],
+});
+const descriptor = (uri: string, text = graph) => ({
+  graph_evidence: { format, uri, sha256: digest(text) },
+});
+const asText = (data: unknown) => ({
+  type: "text",
+  text: JSON.stringify(data),
+});
+
+test("only the selected tool's authentic, typed advertisements authorize a read", async () => {
+  const { follow, records, diagnostics } = capture();
+  const calls: string[] = [];
+  const ref = descriptor(next);
   const read = async (_server: string, uri: string) => {
     calls.push(uri);
-    return {
-      contents: [
-        {
-          uri,
-          mimeType: "application/json",
-          text: JSON.stringify({
-            nextCursor: "sensitive cursor",
-            entries: [link(next)],
-            url: next,
-          }),
-        },
-      ],
-    };
+    const text = JSON.stringify({
+      nextCursor: "sensitive",
+      entries: [link(next)],
+      url: next,
+    });
+    return { contents: [{ uri, mimeType: "application/json", text }] };
   };
   for (const source of [
-    origin([link(primary)], "other"),
-    origin([link(primary)], "disabled"),
-    origin([link(primary)], "measurements", "ignored"),
-    origin([link(primary)], "measurements", "blocked"),
-    origin([link(primary)], "measurements", "read_mcp_resource"),
-    origin([link(primary)], "measurements", "lookup", true),
-    origin([{ type: "text", text: JSON.stringify(link(next)) }]),
-    { ...origin([link(primary)]), sha256: "edited" },
+    receipt(lookup, "other"),
+    receipt(lookup, "disabled"),
+    receipt(lookup, "noResources"),
+    receipt(lookup, "readings", "ignored"),
+    receipt(lookup, "readings", "blocked"),
+    receipt(lookup, "readings", "read_mcp_resource"),
+    receipt({ ...lookup, isError: true }),
+    { ...receipt(lookup), sha256: "edited" },
+    receipt({
+      ...ref,
+      structuredContent: { nested: ref },
+      content: [asText(link(next)), { ...asText(ref), type: "image" }],
+    }),
   ])
     await follow(source, read);
   expect(calls).toEqual([]);
-  await follow(origin([link(primary)]), read);
+  await follow(receipt(lookup), read);
   expect(calls).toEqual([primary]);
   expect(records).toHaveLength(1);
   expect(diagnostics).toEqual([]);
 });
 
-test("refuses substituted resources, malformed blobs and invalid digests without publishing their contents", async () => {
-  const metadata = { _meta: { sha256: hash("sha256", "original") } };
+test("denies mismatched identities, forged integrity metadata and malformed encoding", async () => {
+  const part = { uri: primary, text: "ok" };
+  const valid = { contents: [part] };
   for (const response of [
-    { contents: [{ uri: next, text: "original" }] },
-    { server: "other", contents: [{ uri: primary, text: "original" }] },
-    { contents: [{ uri: primary, text: "altered private data" }] },
-    { contents: [{ uri: primary, blob: "malformed base64?" }] },
-    {
-      contents: [
-        { uri: primary, text: "original" },
-        { uri: next, text: "unlinked" },
-      ],
-    },
+    { ...valid, server: "other" },
+    { ...valid, originCallId: "other" },
+    { contents: [part, { uri: next, text: "" }] },
+    { contents: [{ ...part, size: 1 }] },
+    { contents: [{ ...part, _meta: { sha256: digest("no") } }] },
+    { contents: [{ uri: primary, blob: "b2s=?" }] },
   ]) {
     const { follow, records, diagnostics } = capture();
-    await follow(origin([link(primary, metadata)]), async () => response);
-    expect(records).toEqual([]);
+    await follow(receipt(lookup), async () => response, {
+      threadId: "root",
+      callId: "lookup",
+    });
+    expect(records, JSON.stringify(response)).toEqual([]);
     expect(diagnostics).toEqual([
-      "A linked MCP resource did not match its advertised URI, size or digest. Coverage is incomplete.",
+      expect.stringContaining("Coverage is incomplete"),
     ]);
   }
-  const { follow, records, diagnostics } = capture(),
-    source = origin([link(primary, metadata)]);
-  await follow(source, async () => {
-    throw new Error("confidential external diagnostic");
+});
+
+test("a failed read can retry and the warning excludes private server text", async () => {
+  const { follow, records, diagnostics } = capture();
+  const source = receipt({
+    content: [{ ...link(primary), _meta: { sha256: digest("original") } }],
   });
-  expect(diagnostics).toEqual([
-    "A selected MCP source could not return a linked resource. Coverage is incomplete.",
-  ]);
+  await follow(source, async () => {
+    throw new Error("confidential");
+  });
+  await follow(source, async () => ({
+    contents: [{ uri: primary, text: "confidential" }],
+  }));
   await follow(source, async () => ({
     contents: [{ uri: primary, text: "original" }],
   }));
-  expect(records).toHaveLength(1);
-});
-
-test("bounds advertised links and sizes and preserves completed captures when a later page cannot be read", async () => {
-  const { follow, records, diagnostics } = capture();
-  let calls = 0;
-  const links = Array.from({ length: 35 }, (_, i) =>
-    link("sample://capture/" + i),
-  );
-  await follow(
-    origin([link(primary, { size: 2 ** 32 }), ...links]),
-    async (_server, uri) => {
-      calls++;
-      return { contents: [{ uri, text: "ok" }] };
-    },
-  );
-  expect(calls).toBe(31);
-  expect(records).toHaveLength(31);
-  expect(diagnostics).toEqual([
-    "Linked MCP evidence exceeded the automatic capture budget. Coverage is incomplete.",
+  expect(diagnostics).toHaveLength(2);
+  expect(diagnostics.join()).not.toContain("confidential");
+  expect(records).toMatchObject([
+    { result: { contents: [{ text: "original" }] } },
   ]);
 });
 
-test("charges native response metadata against the byte budget, even on a rejected read", async () => {
+test("the host caps automatic links and skips reads larger than its byte budget", async () => {
   const { follow, records, diagnostics } = capture();
-  const issue = origin([
-    link(primary),
-    link(next),
-    link("sample://capture/unread"),
-  ]);
+  const links = Array.from({ length: 33 }, (_, i) => link("sample://" + i));
+  const content = [{ ...link(primary), size: 2 ** 32 }, ...links];
   const calls: string[] = [];
-  await follow(issue, async (_server, uri) => {
+  await follow(receipt({ content }), async (_server, uri) => {
     calls.push(uri);
-    if (uri === primary) return { contents: [{ uri, text: "first page" }] };
-    return {
-      server: "other",
-      _meta: { padding: "x".repeat(32 * 1024 * 1024) },
-    };
+    return { contents: [{ uri, text: "ok" }] };
+  });
+  expect(calls).toEqual(links.slice(0, 31).map((l) => l.uri));
+  expect(records).toHaveLength(31);
+  expect(diagnostics).toEqual([expect.stringMatching(/budget.*incomplete/i)]);
+});
+
+test("rejected native metadata consumes the remaining budget and preserves earlier pages", async () => {
+  const { follow, records, diagnostics } = capture();
+  const calls: string[] = [];
+  const content = [link(primary), link(next), link("sample://unread")];
+  await follow(receipt({ content }), async (_server, uri) => {
+    calls.push(uri);
+    return uri === primary
+      ? { contents: [{ uri, text: "x".repeat(1024) }] }
+      : {
+          server: "other",
+          _meta: { padding: "x".repeat(32 * 1024 * 1024 - 512) },
+        };
   });
   expect(calls).toEqual([primary, next]);
-  expect(records.map((r) => r.arguments)).toEqual([
-    { server: "measurements", uri: primary },
-  ]);
-  expect(diagnostics).toEqual([
-    "Linked MCP evidence exceeded the automatic capture budget. Coverage is incomplete.",
-  ]);
+  expect(records).toMatchObject([{ arguments: { uri: primary } }]);
+  expect(diagnostics).toEqual([expect.stringMatching(/budget.*incomplete/i)]);
 });
 
-const graphFormat = "codex-security-graph-evidence/v1";
-function graphPacket(uri: string, frameCount = 2) {
+test("three advertisements for one large graph produce one complete receipt", async () => {
+  const { follow, records, diagnostics } = capture();
   const text = JSON.stringify({
-    format: graphFormat,
+    format,
     frame_order: "root_first",
     observations: [
       {
-        id: "sample-a",
         kind: "sampled_stack",
-        scope: { service: "reader" },
-        frames: Array.from({ length: frameCount }, (_, i) => ({
-          kind: "function",
-          name: "handler_" + i,
-          scope: "module/".repeat(100),
-        })),
+        id: "sample",
+        scope: {},
+        frames: [{ kind: "function", name: "x".repeat(1_000_000) }],
       },
     ],
   });
-  const sha256 = hash("sha256", text);
-  return {
-    text,
-    sha256,
-    descriptor: { graph_evidence: { format: graphFormat, uri, sha256 } },
-  };
-}
-
-test("captures a large graph unchanged and coalesces its structured, JSON text and resource link advertisements", async () => {
-  const { follow, records, diagnostics } = capture(),
-    packet = graphPacket(primary, 2500);
-  expect(packet.text.length).toBeGreaterThan(1_000_000);
-  const response = { contents: [{ uri: primary, text: packet.text }] };
-  const first = receipt({
-    structuredContent: packet.descriptor,
-    content: [
-      link(primary),
-      { type: "text", text: JSON.stringify(packet.descriptor) },
-    ],
+  const ref = descriptor(primary, text);
+  const source = receipt({
+    structuredContent: ref,
+    content: [link(primary), asText(ref)],
   });
-  const requests: [string, string][] = [];
-  const read = async (server: string, uri: string) => {
-    requests.push([server, uri]);
-    return response;
-  };
-  await Promise.all([follow(first, read), follow(first, read)]);
-  expect(requests).toEqual([["measurements", primary]]);
-  expect(records).toHaveLength(1);
-  expect(records[0]!.result).toBe(response);
-  expect(records[0]!.contentSha256).toEqual([packet.sha256]);
-  expect(records[0]!.linkedFrom).toBe(first.sha256);
-  expect(diagnostics).toEqual([]);
-});
-
-test("follows graph descriptors only in structured or MCP JSON text, including links on resource pages", async () => {
-  const packet = graphPacket(next);
-  const envelopes = [
-    { structured_content: packet.descriptor },
-    { content: [{ type: "text", text: JSON.stringify(packet.descriptor) }] },
-  ];
-  for (const envelope of envelopes) {
-    const { follow, records, diagnostics } = capture(),
-      calls: string[] = [];
-    const first = origin([link(primary)]);
-    await follow(first, async (server, uri) => {
-      expect(server).toBe("measurements");
-      calls.push(uri);
-      return {
-        contents: [
-          {
-            uri,
-            mimeType: "application/json",
-            text:
-              uri === primary
-                ? JSON.stringify({
-                    ...envelope,
-                    nextCursor: "opaque",
-                    arbitrary: link("sample://other"),
-                  })
-                : packet.text,
-          },
-        ],
-      };
-    });
-    expect(calls).toEqual([primary, next]);
-    expect(records[1]!.linkedFrom).toBe(records[0]!.sha256);
-    expect(records[1]!.contentSha256).toEqual([packet.sha256]);
-    expect(diagnostics).toEqual([]);
-  }
-  const { follow, records, diagnostics } = capture();
   let reads = 0;
-  for (const envelope of [
-    packet.descriptor,
-    { structuredContent: { nested: packet.descriptor } },
-    { content: [{ type: "image", text: JSON.stringify(packet.descriptor) }] },
-    { content: [{ type: "text", text: JSON.stringify({ uri: next }) }] },
-  ])
-    await follow(receipt(envelope), async () => {
-      reads++;
-    });
-  expect(reads).toBe(0);
-  expect(records).toEqual([]);
+  const read = async () => {
+    reads++;
+    return { contents: [{ uri: primary, text }] };
+  };
+  await Promise.all([follow(source, read), follow(source, read)]);
+  await follow(source, read);
+  expect(reads).toBe(1);
+  expect(records).toMatchObject([
+    { contentSha256: [digest(text)], result: { contents: [{ text }] } },
+  ]);
   expect(diagnostics).toEqual([]);
 });
 
-test("rejects malformed graph descriptors and conflicts before reading", async () => {
-  const { descriptor } = graphPacket(primary);
-  for (const ref of [
-    { ...descriptor.graph_evidence, format: "unsupported" },
-    { ...descriptor.graph_evidence, sha256: "oops" },
-    { ...descriptor.graph_evidence, uri: "" },
-    { ...descriptor.graph_evidence, sha256: undefined },
+test("a snake-case descriptor on a page and a JSON text descriptor both select the pinned graph", async () => {
+  for (const page of [
+    { structured_content: descriptor(next) },
+    { content: [asText(descriptor(next))] },
   ]) {
     const { follow, records, diagnostics } = capture();
-    let reads = 0;
-    await follow(
-      receipt({ structuredContent: { graph_evidence: ref } }),
-      async () => {
-        reads++;
-      },
-    );
-    expect(reads).toBe(0);
-    expect(records).toEqual([]);
-    expect(diagnostics).toHaveLength(1);
-  }
-  const { follow, records, diagnostics } = capture();
-  let reads = 0;
-  await follow(
-    receipt({
-      structuredContent: descriptor,
-      content: [link(primary, { _meta: { sha256: "0".repeat(64) } })],
-    }),
-    async () => {
-      reads++;
-    },
-  );
-  expect(reads).toBe(0);
-  expect(records).toEqual([]);
-  expect(diagnostics).toHaveLength(1);
-});
-
-test("rejects altered, partial, multipart, binary and malformed graph responses as coverage gaps", async () => {
-  const packet = graphPacket(primary);
-  const cases = [
-    {
-      sourceText: packet.text,
-      contents: [{ uri: primary, text: packet.text + " " }],
-    },
-    { sourceText: packet.text, contents: [{ uri: next, text: packet.text }] },
-    {
-      sourceText: packet.text,
+    await follow(receipt(lookup), async (_server, uri) => ({
       contents: [
-        { uri: primary, text: packet.text, _meta: { truncated: true } },
-      ],
-    },
-    {
-      sourceText: packet.text,
-      contents: [
-        { uri: primary, text: packet.text },
-        { uri: primary, text: "" },
-      ],
-    },
-    {
-      sourceText: packet.text,
-      contents: [
-        { uri: primary, blob: Buffer.from(packet.text).toString("base64") },
-      ],
-    },
-    { sourceText: "{}", contents: [{ uri: primary, text: "{}" }] },
-    { sourceText: "not JSON", contents: [{ uri: primary, text: "not JSON" }] },
-  ];
-  for (const { sourceText, contents } of cases) {
-    const { follow, records, diagnostics } = capture();
-    const source = receipt({
-      content: [
-        link(primary),
         {
-          type: "text",
-          text: JSON.stringify({
-            graph_evidence: {
-              ...packet.descriptor.graph_evidence,
-              sha256: hash("sha256", sourceText),
-            },
-          }),
+          uri,
+          mimeType: "application/json",
+          text:
+            uri === primary
+              ? JSON.stringify({ ...page, nextCursor: "opaque" })
+              : graph,
         },
       ],
-    });
-    let reads = 0;
-    await follow(source, async () => {
-      reads++;
-      return { contents };
-    });
-    expect(reads).toBe(1);
-    expect(records).toEqual([]);
-    expect(diagnostics).toHaveLength(1);
-    expect(diagnostics[0]).toContain("Coverage is incomplete.");
+    }));
+    expect(records).toMatchObject([
+      { arguments: { uri: primary } },
+      { arguments: { uri: next } },
+    ]);
+    expect(records[1]!.linkedFrom).toBe(records[0]!.sha256);
+    expect(diagnostics).toEqual([]);
   }
 });
 
-test("distinguishes native calls for the same origin and URI while debouncing repeated delivery", async () => {
-  const { follow, records, diagnostics } = capture(),
-    first = origin([link(primary)]);
-  const returned = new Map([
-    ["first/call", "earlier snapshot"],
-    ["second/call", "later snapshot"],
-    ["first/another", "earlier snapshot"],
-  ]);
-  const reads: string[] = [];
-  async function run(threadId: string, callId: string) {
-    const invocation = { threadId, callId },
-      key = threadId + "/" + callId;
-    await follow(
-      first,
-      async (server, uri) => {
-        expect([server, uri]).toEqual(["measurements", primary]);
-        reads.push(key);
-        return { contents: [{ uri, text: returned.get(key) }] };
-      },
-      invocation,
-    );
-  }
-  await Promise.all([
-    run("first", "call"),
-    run("second", "call"),
-    run("first", "another"),
-    run("first", "call"),
-  ]);
-  await run("second", "call");
-  expect(reads.sort()).toEqual([...returned.keys()].sort());
-  expect(records).toHaveLength(3);
-  expect(new Set(records.map((r) => r.sha256)).size).toBe(3);
-  for (const { sha256, ...r } of records) {
-    const text = returned.get(r.originThreadId + "/" + r.originCallId)!;
-    expect(r.linkedFrom).toBe(first.sha256);
-    expect(r.result).toEqual({ contents: [{ uri: primary, text }] });
-    expect(r.contentSha256).toEqual([hash("sha256", text)]);
-    expect(sha256).toBe(dependencyRecordHash(r));
-  }
-  expect(diagnostics).toEqual([]);
-});
-
-test("refuses a native resource response attributed to another originating call", async () => {
+test("malformed or conflicting graph references fail before reading", async () => {
+  const ref = descriptor(primary);
   const { follow, records, diagnostics } = capture();
-  await follow(
-    origin([link(primary)]),
-    async () => ({
-      contents: [{ uri: primary, text: "different caller's snapshot" }],
-      originCallId: "unrelated-call",
-    }),
-    { threadId: "reader", callId: "requested-call" },
-  );
+  const invalid = [
+    { format: "old" },
+    { sha256: "oops" },
+    { sha256: undefined },
+    { uri: "" },
+  ].map((change) => ({
+    structuredContent: { graph_evidence: { ...ref.graph_evidence, ...change } },
+  }));
+  const conflict = {
+    structuredContent: ref,
+    content: [{ ...link(primary), _meta: { sha256: digest("other") } }],
+  };
+  let reads = 0;
+  for (const result of [...invalid, conflict])
+    await follow(receipt(result), async () => {
+      reads++;
+    });
+  expect(reads).toBe(0);
   expect(records).toEqual([]);
-  expect(diagnostics).toHaveLength(1);
+  expect(diagnostics).toHaveLength(5);
+});
+
+test("a graph pin restricts an earlier plain link to one exact, complete graph text", async () => {
+  const part = { uri: primary, text: graph };
+  for (const [advertised, contents] of [
+    [graph, [{ ...part, text: graph + " " }]],
+    [graph, [{ ...part, _meta: { truncated: true } }]],
+    [graph, [part, { ...part, text: "" }]],
+    [graph, [{ uri: primary, blob: Buffer.from(graph).toString("base64") }]],
+    ["{}", [{ ...part, text: "{}" }]],
+  ] as const) {
+    const { follow, records, diagnostics } = capture();
+    const source = receipt({
+      content: [link(primary), asText(descriptor(primary, advertised))],
+    });
+    await follow(source, async () => ({ contents }));
+    expect(records, JSON.stringify(contents)).toEqual([]);
+    expect(diagnostics).toEqual([
+      expect.stringContaining("Coverage is incomplete"),
+    ]);
+  }
+});
+
+test("repeated delivery shares a read only within the same thread and call", async () => {
+  const { follow, records } = capture();
+  const calls: string[] = [];
+  const attempt = (threadId: string, callId: string) =>
+    follow(
+      receipt(lookup),
+      async () => {
+        calls.push(threadId + "/" + callId);
+        return { contents: [{ uri: primary, text: threadId }] };
+      },
+      { threadId, callId },
+    );
+  await Promise.all([
+    attempt("a", "1"),
+    attempt("a", "1"),
+    attempt("b", "1"),
+    attempt("a", "2"),
+  ]);
+  await attempt("b", "1");
+  expect(calls.sort()).toEqual(["a/1", "a/2", "b/1"]);
+  expect(new Set(records.map((r) => r.sha256)).size).toBe(3);
+  for (const row of records)
+    expect(row.result["contents"]).toEqual([
+      { uri: primary, text: row.originThreadId },
+    ]);
+  expect(
+    records.map((r) => r.originThreadId + "/" + r.originCallId).sort(),
+  ).toEqual(calls);
 });

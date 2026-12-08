@@ -306,15 +306,14 @@ export async function collectGitOwnerEvidence(
   };
   const add = (item: Omit<OwnerEvidence, "id">) =>
     addOwnerEvidence(context, item);
-  for (const path of new Set(finding.locations.map(({ path }) => path))) {
+  const locationsByPath = Map.groupBy(finding.locations, ({ path }) => path);
+  for (const [path, matching] of locationsByPath) {
     const trackedPath = gitTreePath(path);
     if (!hasFile(trackedPath)) {
       context.limitations.push(`Not a regular file at HEAD: ${path}`);
       continue;
     }
-    const locations = stale
-      ? [{ path }]
-      : finding.locations.filter((location) => location.path === path);
+    const locations = stale ? [{ path }] : matching;
     const lineLocations = locations.filter(
       (location) => location.startLine !== undefined,
     );

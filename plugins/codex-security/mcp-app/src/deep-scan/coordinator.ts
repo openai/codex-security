@@ -3,8 +3,8 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { basename, dirname, join, relative, sep } from "node:path";
 import {
+  createWorkerUsageReceipt,
   writeWorkerUsageReceipt,
-  type WorkerUsageReceipt,
 } from "./usage-receipt.js";
 import { mergeBatch } from "./iteration.js";
 import { setTimeout as delay } from "node:timers/promises";
@@ -53,6 +53,8 @@ import type {
 } from "./types.js";
 
 const RETRY_DELAYS_MS = [60_000, 180_000, 540_000] as const;
+// Native Codex user-message limit, also used in sdk/typescript/src/codex-prompt.ts.
+const MAX_CODEX_INPUT_CHARACTERS = 1 << 20;
 const COORDINATOR_HEARTBEAT_INTERVAL_MS = 5_000;
 const DEFAULT_DISCOVERY_TIMEOUT_HOURS = 96;
 const NO_REVIEW_BEFORE_DEADLINE =
@@ -895,25 +897,26 @@ export class DeepScanCoordinator {
     const { executor } = this.options;
     if (!executor.compareFindings)
       throw new Error("No Deep Scan finding comparison executor");
+    // Split oversized comparisons before recording an attempt. Codex rejects
+    // these locally before a model turn can produce a usage receipt.
+    if (prompt.length > MAX_CODEX_INPUT_CHARACTERS) {
+      const characters = prompt[Symbol.iterator]().reduce(
+        (count) => count + 1,
+        0,
+      );
+      if (characters > MAX_CODEX_INPUT_CHARACTERS)
+        throw new Error(
+          `Input exceeds the maximum length of ${MAX_CODEX_INPUT_CHARACTERS} characters (actual ${characters})`,
+        );
+    }
     const { scanId, workerUsageDirectory } = this.state;
     const signal = this.abortController.signal;
     const startedAt = new Date(this.clock.now()).toISOString();
     const attemptId = randomUUID();
-    const receipt: WorkerUsageReceipt = {
-      schemaVersion: 1,
-      source: "codex_sdk",
-      usageScope: "thread_cumulative",
-      scanId,
-      workerId: attemptId,
-      kind: "compare",
-      attemptId,
-      attempt: 1,
-      resumed: false,
+    const receipt = createWorkerUsageReceipt(
+      { scanId, workerId: attemptId, kind: "compare", attemptId, attempt: 1 },
       startedAt,
-      observedAt: startedAt,
-      outcome: "running",
-      usage: null,
-    };
+    );
     const persist = async () => {
       if (!workerUsageDirectory) return;
       receipt.observedAt = new Date(this.clock.now()).toISOString();

@@ -15,6 +15,7 @@ import {
 } from "./shared/checkout/git.js";
 export {
   UNSUPPORTED_GIT_ENVIRONMENT,
+  pathAncestors,
   documentSourceRoot,
   normalizeRepository,
   resolveRepositoryPath,
@@ -221,15 +222,10 @@ export async function isGitMetadataDirectory(
       // Application folders can share these filenames without using Git's
       // config format. Missing or invalid declarations do not identify metadata.
       if (
-        error instanceof Error &&
-        "code" in error &&
-        (error.code === 1 ||
-          (error.code === 128 &&
-            "stderr" in error &&
-            typeof error.stderr === "string" &&
-            /fatal: bad (?:config line|numeric config value)/u.test(
-              error.stderr,
-            )))
+        (error instanceof Error && "code" in error && error.code === 1) ||
+        /fatal: bad (?:config line|numeric config value)/u.test(
+          gitFatalMessage(error),
+        )
       )
         return false;
       throw error;
@@ -251,12 +247,7 @@ export async function isGitMetadataDirectory(
   } catch (error) {
     throwIfAborted(signal);
     if (
-      error instanceof Error &&
-      "code" in error &&
-      error.code === 128 &&
-      "stderr" in error &&
-      typeof error.stderr === "string" &&
-      error.stderr.trimEnd() === `fatal: not a gitdir '${repository}'`
+      gitFatalMessage(error).trimEnd() === `fatal: not a gitdir '${repository}'`
     )
       return false;
     throw error;
@@ -517,6 +508,17 @@ export async function resolveGitRef(
       { cause: error },
     );
   }
+}
+
+/** Git reports fatal errors with exit status 128. */
+export function gitFatalMessage(error: unknown): string {
+  return error instanceof Error &&
+    "code" in error &&
+    error.code === 128 &&
+    "stderr" in error &&
+    typeof error.stderr === "string"
+    ? error.stderr
+    : "";
 }
 
 /** Read-only identity for matching saved history with an already selected host Git. */

@@ -10,15 +10,66 @@ import { packageSmokeTimeouts } from "./package-smoke-timeouts.mjs";
 const packageName = "@openai/codex-security";
 const { commandTimeoutMs, installTimeoutMs } = packageSmokeTimeouts();
 
-function run(command, args, options) {
+// The nested worker has an empty PATH and may not inherit ComSpec.
+function commandInterpreter(environment) {
+  return (
+    environment.ComSpec ??
+    process.env.ComSpec ??
+    join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe")
+  );
+}
+
+export { run as runSmokeCommand };
+
+function run(command, args, { capture, batch, ...options } = {}) {
+  if (process.platform === "win32" && batch) {
+    // Expand the quoted path once. CALL would expand it a second time.
+    options.env = {
+      ...options.env,
+      CODEX_SECURITY_SMOKE_LAUNCHER: command + ".cmd",
+    };
+    options.windowsVerbatimArguments = true;
+    command = commandInterpreter(options.env);
+    args = [
+      "/d",
+      "/v:off",
+      "/s",
+      "/c",
+      `""%CODEX_SECURITY_SMOKE_LAUNCHER%" ${batch}"`,
+    ];
+  }
   return execFileSync(command, args, {
     encoding: "utf8",
-    stdio: "pipe",
+    stdio: capture ? "pipe" : "inherit",
     timeout: commandTimeoutMs,
     killSignal: "SIGKILL",
     windowsHide: true,
     ...options,
   });
+}
+
+export async function verifyInstalledCli(consumer, env, name, version) {
+  const bin = join(consumer, "node_modules", ".bin", name);
+  if (
+    process.platform === "win32" &&
+    /[&^]/u.test(bin) &&
+    /^SET dp0=%~dp0$/imu.test(await readFile(bin + ".cmd", "utf8"))
+  ) {
+    throw new Error(
+      "npm's Windows CLI shim expands its directory without quotes. Set TEMP to a path without '&' or '^' and rerun the package smoke test.",
+    );
+  }
+  const cli = (argument) =>
+    run(bin, [argument], {
+      cwd: consumer,
+      env,
+      capture: true,
+      batch: argument,
+    });
+  assert.equal(cli("--version").trim(), version);
+  const help = cli("--help");
+  assert.match(help, /Usage: codex-security\b/u);
+  return help;
 }
 
 /**
@@ -46,24 +97,13 @@ export async function verifyInstalledPackage(
   console.log(
     `Checking ${packageName}@${manifest.version} on ${process.platform}/${process.arch}, Node ${process.version}.`,
   );
-  const options = { cwd: consumer, env: environment };
-  const shim = join(
+  const options = { cwd: consumer, env: environment, capture: true };
+  await verifyInstalledCli(
     consumer,
-    "node_modules",
-    ".bin",
-    process.platform === "win32" ? "codex-security.cmd" : "codex-security",
+    environment,
+    "codex-security",
+    manifest.version,
   );
-  function cli(argument) {
-    return process.platform === "win32"
-      ? run(
-          environment.ComSpec ?? "cmd.exe",
-          ["/d", "/s", "/c", `""${shim}" ${argument}"`],
-          { ...options, windowsVerbatimArguments: true },
-        )
-      : run(shim, [argument], options);
-  }
-  assert.equal(cli("--version").trim(), manifest.version);
-  assert.match(cli("--help"), /Usage: codex-security\b/u);
 
   // Resolve the public entrypoint from the consumer, without importing checkout code.
   const codex = JSON.parse(
@@ -93,53 +133,57 @@ export async function verifyInstalledPackage(
   );
 }
 
-/**
- * @param {string} pluginRoot
- * @param {NodeJS.ProcessEnv} environment
- */
-export async function verifyInstalledPlugin(pluginRoot, environment) {
+export async function installedMcpServer(pluginRoot) {
   const configuration = JSON.parse(
     await readFile(join(pluginRoot, ".mcp.json"), "utf8"),
   );
-  const server = configuration.mcpServers["codex-security"];
-  const launcher =
-    server.command === "node"
-      ? process.execPath
-      : join(pluginRoot, server.command);
-  const windowsLauncher =
-    process.platform === "win32" && server.command !== "node";
-  const initialized = run(
-    windowsLauncher ? (environment.ComSpec ?? "cmd.exe") : launcher,
-    windowsLauncher
-      ? ["/d", "/s", "/c", "call", `${launcher}.cmd`, ...server.args]
-      : server.args,
-    {
-      env: environment,
-      cwd: pluginRoot,
-      input: `${JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: {
-          protocolVersion: "2025-11-25",
-          capabilities: {},
-          clientInfo: { name: "published-install-smoke", version: "1.0.0" },
-        },
-      })}\n`,
-    },
-  );
+  return configuration.mcpServers["codex-security"];
+}
+
+export function assertScriptLauncher(server) {
+  assert.equal(server.command, "./scripts/launch_codex_security_mcp");
+  assert.deepEqual(server.args, ["--stdio"]);
+}
+
+export async function verifyInstalledPlugin(
+  pluginRoot,
+  environment,
+  server = undefined,
+) {
+  server ??= await installedMcpServer(pluginRoot);
+  const script = server.command !== "node";
+  if (script && process.platform === "win32") assertScriptLauncher(server);
+  const launcher = script ? join(pluginRoot, server.command) : process.execPath;
+  const initialized = run(launcher, server.args, {
+    batch: script ? "--stdio" : undefined,
+    capture: true,
+    env: environment,
+    cwd: pluginRoot,
+    input: `${JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-11-25",
+        capabilities: {},
+        clientInfo: { name: "published-install-smoke", version: "1.0.0" },
+      },
+    })}\n`,
+  });
   const response = JSON.parse(initialized.trim());
   assert.equal(response.id, 1);
   assert.equal(response.result.serverInfo.name, "codex-security");
 }
 
-async function smokePublishedPackage(version = "latest") {
-  const consumer = await mkdtemp(join(tmpdir(), "codex-security-published-"));
+export async function withInstalledConsumer(installArgs, check) {
+  const consumer = await mkdtemp(join(tmpdir(), "codex-security-package-"));
+  const cleanup = () =>
+    rm(consumer, { recursive: true, force: true, maxRetries: 10 });
   try {
     await writeFile(
       join(consumer, "package.json"),
       JSON.stringify({
-        name: "published-install-smoke",
+        name: "codex-security-package-smoke",
         private: true,
         type: "module",
       }),
@@ -154,16 +198,25 @@ async function smokePublishedPackage(version = "latest") {
         "--package-lock=false",
         "--no-audit",
         "--no-fund",
-        "--registry=https://registry.npmjs.org",
-        `${packageName}@${version}`,
+        ...installArgs,
       ],
-      {
-        cwd: consumer,
-        timeout: installTimeoutMs,
-        stdio: "inherit",
-      },
+      { cwd: consumer, timeout: installTimeoutMs },
     );
+    await check(consumer, npm);
+  } catch (error) {
+    await cleanup().catch(console.error);
+    throw error;
+  }
+  await cleanup();
+}
 
+if (isMain(import.meta.url)) {
+  const version = process.argv[2] ?? "latest";
+  const args = [
+    "--registry=https://registry.npmjs.org",
+    packageName + "@" + version,
+  ];
+  await withInstalledConsumer(args, async (consumer) => {
     const smokeHome = join(consumer, "home");
     await mkdir(smokeHome);
     await verifyInstalledPackage(
@@ -182,16 +235,5 @@ async function smokePublishedPackage(version = "latest") {
       },
       version,
     );
-  } finally {
-    await rm(consumer, {
-      recursive: true,
-      force: true,
-      maxRetries: 10,
-      retryDelay: 100,
-    });
-  }
-}
-
-if (isMain(import.meta.url)) {
-  await smokePublishedPackage(process.argv[2]);
+  });
 }

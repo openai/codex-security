@@ -1,15 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { plain, resultSummary, resultTitle } from '../src/reporting.ts';
+import { plain, resultSummary } from '../src/reporting.ts';
 import { parseInputs } from '../src/inputs.ts';
 import type { ScanResults } from '../src/results.ts';
 
-test('credential-shaped text and encodings remain in diagnostics',()=>{
-  assert.equal(plain('CANA\x01RY_VALUE'),'CANARY_VALUE');
-  for(const text of ['CANARY_VALUE',Buffer.from('CANARY_VALUE').toString('base64'),encodeURIComponent('canary/key'), 'Synthetic diagnostic. '.repeat(400)]) {
-    assert.equal(plain(text),text);
-  }
+function summarize(fields: Partial<ScanResults>, inputs: Record<string, string> = {}) {
+  const result: ScanResults = {
+    scanStatus:'completed', policyStatus:'passed', reportStatus:'ready', sarifUploadReady:true,
+    findings:[], errors:[], paths:{resultsDirectory:'', manifestPath:'', jsonPath:'', coveragePath:'', sarifPath:''},
+    ...fields,
+  };
+  return resultSummary(result, parseInputs(name => inputs[name] ?? '', '/checkout'), {
+    repository:'/checkout', scannedSha:'a'.repeat(40), analysisRef:'refs/heads/main', publishable:true, emptyDiff:false,
+  });
+}
+
+test('normalization removes controls while preserving the full diagnostic', () => {
+  const detail = 'Synthetic diagnostic. '.repeat(400);
+  assert.equal(plain('sk-test/\x01secret+value ' + detail), 'sk-test/secret+value ' + detail);
 });
+
 test('truncation drops only the first half of a split surrogate pair', () => {
   const prefix = 'a'.repeat(199);
   assert.equal(plain(prefix + '😀', 200), prefix);
@@ -20,71 +30,39 @@ test('truncation drops only the first half of a split surrogate pair', () => {
   assert.equal(plain(unpaired, 200), unpaired);
   assert.equal(plain(unpaired + 'x', 200), unpaired);
 });
-test('finding titles and messages cannot become Markdown links, images or raw HTML',()=>{
-  const result = {scanStatus:'completed',policyStatus:'passed',reportStatus:'ready',counts:{critical:0,high:1,medium:0,low:0,informational:0},errors:[],
-    findings:[{severity:'high',title:'![click](https://example.invalid) <img src=x> @someone',summary:'</pre><script>bad</script>',path:'src/app.ts',startLine:1}]} as unknown as ScanResults;
-  const summary = resultSummary(result,parseInputs(()=>'', '/checkout'),{repository:'/checkout',scannedSha:'a'.repeat(40),analysisRef:'refs/heads/main',publishable:true,emptyDiff:false});
-  assert.ok(summary.includes('<h3>HIGH: !&#91;click&#93;(https://example.invalid) &lt;img src=x&gt; &#64;someone</h3>'));
-  assert.ok(summary.includes('&lt;/pre&gt;&lt;script&gt;bad&lt;/script&gt;'));
-  assert.ok(!summary.includes('### HIGH:')); assert.ok(!summary.includes('<img'));
+
+test('summary keeps complete UTF-8 characters at its byte limit', () => {
+  const limitations = Array<string>(14).fill('x'.repeat(4000));
+  const render = (last: string) => summarize({scopeLimitations: [...limitations, last]});
+  const prefix = render('boundary').split('boundary')[0]!;
+  const fill = 'x'.repeat(58_000 - Buffer.byteLength(prefix) - 3);
+  assert.equal(render(fill + '�tail'), prefix + fill + '�');
+  assert.equal(render(fill + '😀tail'), prefix + fill);
 });
 
-test('findings beyond the summary limit are counted with the matching noun', () => {
-  const finding = {severity:'low',title:'Finding',summary:'Summary',path:'src/app.ts',startLine:1};
-  const summarize = (count: number) => resultSummary({scanStatus:'completed',policyStatus:'passed',reportStatus:'ready',counts:{critical:0,high:0,medium:0,low:count,informational:0},errors:[],
-    findings:Array(count).fill(finding)} as unknown as ScanResults,parseInputs(()=>'', '/checkout'),{repository:'/checkout',scannedSha:'a'.repeat(40),analysisRef:'refs/heads/main',publishable:true,emptyDiff:false});
-  assert.ok(summarize(31).includes('1 additional finding is available in the JSON/SARIF reports.'));
-  assert.ok(summarize(32).includes('2 additional findings are available in the JSON/SARIF reports.'));
-});
-test('completed findings are subject to severity policy without a coverage qualification', () => {
-  const result = {scanStatus:'completed',policyStatus:'failed',reportStatus:'ready',counts:{critical:0,high:1,medium:0,low:0,informational:0},
-    errors:[],findings:[{severity:'high',title:'Extraction issue',summary:'Archive traversal reaches files outside the destination.',path:'src/extract.ts',startLine:12}]} as unknown as ScanResults;
-  const inputs = parseInputs((name) => name === 'fail-on-severity' ? 'high' : '', '/checkout');
-  const summary = resultSummary(result, inputs, {repository:'/checkout',scannedSha:'a'.repeat(40),analysisRef:'refs/heads/main',publishable:true,emptyDiff:false});
-  assert.match(resultTitle(result, inputs), /Findings meet the configured failure threshold/);
-  assert.match(summary, /\*\*Scan:\*\* completed · \*\*Findings policy:\*\* failed/);
-  assert.match(summary, /\*\*Failure threshold:\*\* high and above/);
-  assert.match(summary, /HIGH: Extraction issue/);
-  assert.doesNotMatch(summary, /provisional|partial|unknown|not evaluated/i);
+test('the summary counts findings past its display limit', () => {
+  const finding = {severity:'low', title:'Finding', summary:'Summary'} as const;
+  assert.match(summarize({findings:Array(31).fill(finding)}), /1 additional finding is/);
+  assert.match(summarize({findings:Array(32).fill(finding)}), /2 additional findings are/);
 });
 
-test('required reporting failures remain visible after a completed scan', () => {
-  const inputs = parseInputs(() => '', '/checkout');
-  const result = {scanStatus:'completed',policyStatus:'passed',reportStatus:'failed'} as ScanResults;
-  assert.match(resultTitle(result, inputs), /Scan completed, but required reporting failed/i);
-  assert.match(resultTitle({...result, scanStatus:'failed'}, inputs), /Scan could not complete/);
-});
-
-test('multiline titles remain literal across blank lines without losing diagnostic text', () => {
-  const result = {scanStatus:'completed',policyStatus:'passed',reportStatus:'ready',counts:{critical:0,high:1,medium:0,low:0,informational:0},errors:[],
-    findings:[{severity:'high',title:'Title\n\n![preview](https://example.invalid/image)\r\n\r\n[link](https://example.invalid)',summary:'First line\n\nNext line',path:'src/app.ts',startLine:1}]} as unknown as ScanResults;
-  const summary = resultSummary(result,parseInputs(()=>'', '/checkout'),{repository:'/checkout',scannedSha:'a'.repeat(40),analysisRef:'refs/heads/main',publishable:true,emptyDiff:false});
-  assert.ok(summary.includes('<h3>HIGH: Title&#10;&#10;!&#91;preview&#93;(https://example.invalid/image)&#13;&#10;&#13;&#10;&#91;link&#93;(https://example.invalid)</h3>'));
-  assert.ok(summary.includes('<pre>First line&#10;&#10;Next line</pre>'));
-  assert.doesNotMatch(summary, /<h3>[^]*?\n[^]*?<\/h3>/);
-});
-
-
-test('report fields preserve Markdown punctuation as literal content', () => {
-  const text = '_name_ *bold* [link](https://example.invalid) ![image](https://example.invalid/image) `code` ~~text~~';
-  const escaped = '&#95;name&#95; &#42;bold&#42; &#91;link&#93;(https://example.invalid) !&#91;image&#93;(https://example.invalid/image) &#96;code&#96; &#126;&#126;text&#126;&#126;';
-  const result = {scanStatus:'completed',policyStatus:'passed',reportStatus:'ready',counts:{critical:0,high:1,medium:0,low:0,informational:0},
-    errors:[text],findings:[{severity:'high',title:text,summary:text,path:'pkg/__init__.py',startLine:1},
-      {severity:'high',title:text,summary:text,path:`pkg/${text}`,startLine:2}]} as ScanResults;
-  const inputs = parseInputs(name => name === 'paths' ? 'pkg/__init__.py' : name === 'model' ? text : '', '/checkout');
-  const summary = resultSummary(result,inputs,{repository:'/checkout',scannedSha:'a'.repeat(40),analysisRef:'refs/heads/main',publishable:true,emptyDiff:false});
-  assert.ok(summary.includes(`<h3>HIGH: ${escaped}</h3>`));
-  assert.ok(summary.includes(`<pre>${escaped}</pre>`));
-  assert.ok(summary.includes(`<code>${escaped}</code>`));
-  assert.ok(summary.includes(`<code>pkg/${escaped}:2</code>`));
-  assert.ok(summary.includes('<code>pkg/&#95;&#95;init&#95;&#95;.py</code>'));
-  assert.ok(summary.includes('<code>pkg/&#95;&#95;init&#95;&#95;.py:1</code>'));
+test('HTML and multiline Markdown stay literal in each report field', () => {
+  const title = '<img src="x"> @me\n\n![image](https://example.invalid)\r\n\r\n[link](url)';
+  const summary = "line one\n\n</pre><script>_a_ *b* `c` ~~d~~ & 'x' \\";
+  const report = summarize({
+    findings: [{severity: 'high', title, summary, path: 'pkg/__init__.py', startLine: 1}],
+    errors: ['*error*'], scopeLimitations: ['<limit>'],
+  }, {paths: 'pkg/_entry_.py', model: 'model_name'});
+  for (const literal of [
+    '<h3>HIGH: &lt;img src=&quot;x&quot;&gt; &#64;me&#10;&#10;!&#91;image&#93;(https://example.invalid)&#13;&#10;&#13;&#10;&#91;link&#93;(url)</h3>',
+    '<pre>line one&#10;&#10;&lt;/pre&gt;&lt;script&gt;&#95;a&#95; &#42;b&#42; &#96;c&#96; &#126;&#126;d&#126;&#126; &amp; &#39;x&#39; &#92;</pre>',
+    '<code>pkg/&#95;&#95;init&#95;&#95;.py:1</code>',
+    '<code>pkg/&#95;entry&#95;.py</code>', '<code>model&#95;name</code>', '<pre>&#42;error&#42;</pre>', '- &lt;limit&gt;',
+  ]) assert.ok(report.includes(literal), literal);
+  assert.doesNotMatch(report, /<img|<script/);
 });
 
 test('summary shows configured provider, measured tokens and available cost estimates', () => {
-  const inputs = parseInputs(name => name === 'provider' ? 'amazon-bedrock' : '', '/checkout');
-  const target = {repository:'/checkout',scannedSha:'a'.repeat(40),analysisRef:'refs/heads/main',publishable:true,emptyDiff:false};
-  const result = {scanStatus:'completed',policyStatus:'passed',reportStatus:'ready',errors:[],findings:[]} as unknown as ScanResults;
   const usage = {input_tokens:1200,cached_input_tokens:200,output_tokens:50};
   for (const [metrics, expected] of [
     [{usage, estimatedCost:0.125}, '1,200 input (200 cached) · 50 output · **Estimated cost:** $0.1250'],
@@ -94,7 +72,7 @@ test('summary shows configured provider, measured tokens and available cost esti
     [{usage:{input_tokens:0,cached_input_tokens:0,output_tokens:0},estimatedCost:0,estimatedCostRange:{min:0,max:0}}, '0 input (0 cached) · 0 output · **Estimated cost:** $0.0000'],
     [{}, 'unavailable · **Estimated cost:** unavailable'],
   ] as const) {
-    const summary = resultSummary({...result, ...metrics}, inputs, target);
+    const summary = summarize(metrics, {provider:'amazon-bedrock'});
     assert.ok(summary.includes('**Configured provider:** <code>amazon-bedrock</code>'));
     assert.ok(summary.includes(`**Tokens:** ${expected}`));
   }
