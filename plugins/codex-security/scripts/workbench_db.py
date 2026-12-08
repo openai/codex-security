@@ -135,7 +135,6 @@ from workbench_target import (
     git_command,
     git_output,
     git_revision,
-    git_submodule_entries,
     git_target_metadata,
     git_worktree_context,
     rejected_checkout_roots,
@@ -2301,7 +2300,6 @@ def require_reviewed_patch_applied(
         repository, pathspec = git_worktree_context(target)
         if git_dir is None:
             raise SystemExit("Could not inspect the selected Git working tree.")
-        excluded += tuple(path for path, _ in git_submodule_entries(target))
     with (
         tempfile.TemporaryDirectory(prefix="codex-security-remediation-") as temporary,
         ExitStack() as pins,
@@ -2321,7 +2319,9 @@ def require_reviewed_patch_applied(
             checkout = checkout_root
             junctions = copy_directory_excluding(target, checkout, excluded)
         else:
-            _, junctions = copy_git_worktree_files(target, checkout_root, excluded)
+            _, junctions = copy_git_worktree_files(
+                target, checkout_root, excluded, deinitialize_gitlinks=True
+            )
         short, replay_root = remediation_state.reverse_reviewed_patch(
             target,
             checkout_root,
@@ -2804,6 +2804,7 @@ def scan_result(
             scan["progress_updated_at"],
             review_updated_at,
             finding_management_updated_at(connection, scan["id"]) or "",
+            key=scan_history.activity_timestamp_key,
         ),
         "userContext": scan["user_context"],
         "warnings": json.loads(scan["completion_warnings_json"]),
