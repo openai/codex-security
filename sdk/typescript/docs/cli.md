@@ -1324,6 +1324,26 @@ Include custom provider definitions in the file so the scan
 can use them from its isolated Codex home. An absent file contributes no
 settings. Existing inline `profiles` tables still work.
 
+For API Route, set `API_ROUTE_API_KEY` in the scan environment and put the
+following settings in `review.config.toml`. Replace `<model-id>` with a model
+available to your key. Its route must support streaming Responses and
+namespaced tools, plus web search if enabled. See the
+[API Route specification](https://www.api-route.com/openapi.json).
+
+```toml
+model = "<model-id>"
+model_provider = "api-route"
+
+[model_providers.api-route]
+name = "API Route"
+base_url = "https://global.api-route.com/v1"
+wire_api = "responses"
+env_key = "API_ROUTE_API_KEY"
+```
+
+Verification covered a request to a local Responses endpoint. Scan completion
+through the hosted gateway remains unverified.
+
 Choose plugins with `--plugin-path`; native plugin and marketplace overrides are
 rejected. New and resumed Deep Scans require the current plugin's direct engine,
 worker provider snapshot, and isolated worker configuration capabilities. Update
@@ -2483,8 +2503,8 @@ With an omitted ID or the literal `latest`, `scans show` selects the latest comp
 selects the latest scan of any status. Both prefer a scan in the current
 worktree when one qualifies. After a successful scan followed by a
 failed or active scan, these defaults refer to different runs. Human output
-identifies the selected run, its saved start time when available, and its last
-update when that time differs. Use the full scan ID for both commands.
+identifies the selected run, its recorded start and finish times, and any
+distinct last update. Use the full scan ID for both commands.
 
 ```bash
 codex-security scans show SCAN_ID
