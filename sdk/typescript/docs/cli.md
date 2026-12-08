@@ -295,12 +295,6 @@ comparisons, and deduplication preserve that selection. Relative helper paths an
 `auth.cwd` resolve from `CODEX_HOME` (default `~/.codex`). Comparisons and reviews
 also honor the selected command provider in that home's `config.toml`.
 
-SDK callers select a file with `codexOverrides: { profile: "NAME" }`.
-`--dry-run --json` shows the selected `modelProvider`, `model` and
-`authentication.source`. To test streaming and namespaced tools on a small
-repository you can share, replace `--dry-run` with `--full-output`. Check for
-`completed` in `data.manifest.scan.status` and open `data.reportPath`.
-
 For OrcaRouter, save this profile in `$CODEX_HOME/orcarouter.config.toml`
 (default `~/.codex/orcarouter.config.toml`), then run
 `codex-security scan . --codex 'profile="orcarouter"'`. Sign in to the 1Password CLI and
@@ -322,25 +316,18 @@ args = ["read", "op://Private/OrcaRouter/credential"]
 
 This profile was tested up to the outgoing Responses request using a local service.
 
-For Standard Compute, save this profile in `$CODEX_HOME/standardcompute.config.toml`
-(default `~/.codex/standardcompute.config.toml`).
+For Standard Compute, copy its manual Codex configuration into
+`$CODEX_HOME/standardcompute.config.toml` (default `~/.codex/standardcompute.config.toml`).
+Add `web_search = "disabled"` above `[model_providers.standardcompute]` to
+match the vendor's launcher and export `STANDARD_COMPUTE_API_KEY`. [Standard Compute manual configuration](https://docs.standardcompute.com/agents/codex#manual-configuration)
 
-```toml
-model_provider = "standardcompute"
-model = "standardcompute"
-web_search = "disabled"
-
-[model_providers.standardcompute]
-name = "Standard Compute"
-base_url = "https://api.stdcmpt.com/v1"
-wire_api = "responses"
-env_key = "STANDARD_COMPUTE_API_KEY"
+```bash
+codex-security scan . --codex "profile='standardcompute'" --dry-run --json
 ```
 
-Set `STANDARD_COMPUTE_API_KEY` and run
-`codex-security scan . --codex 'profile="standardcompute"' --dry-run --json`.
-This profile completed a Standard scan with a local Responses fixture.
-Live completion remains unverified. [Standard Compute setup](https://docs.standardcompute.com/agents/codex)
+With the vendor's routing model, both `modelProvider` and `model` should be
+`standardcompute` and `authentication.source` should be `STANDARD_COMPUTE_API_KEY`.
+Remove `--dry-run` to scan.
 
 For other providers, set their key and select a model the provider supports:
 
