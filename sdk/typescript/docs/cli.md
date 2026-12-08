@@ -2595,11 +2595,11 @@ directory, set `CODEX_SECURITY_GIT` to the absolute path of a trusted Git
 executable outside the checkouts. If you use a system Python instead of the
 Codex managed runtime, set `PYTHON` to the absolute path of your interpreter.
 
-Saved scan logs retain the finishing turn, including its final response, and
-exclude later turns once the scan records a completion boundary. Older scans
-retain the full history of their attributed sessions and keep their existing
-worker-selection boundaries. This also applies to logs attached with
-`feedback --include-logs`.
+Running scans omit turns that ended before registration. After completion,
+saved logs keep the full launching and finishing turns, including the final
+response, and omit later turns. Older completed scans without a recorded log
+boundary retain the full history of their attributed sessions. The same
+boundaries apply to logs attached with `feedback --include-logs`.
 
 Codex may compress saved session logs to `.jsonl.zst`. Plain and compressed logs
 work on all supported Node.js versions, including logs, feedback attachments,
