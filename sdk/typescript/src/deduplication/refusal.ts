@@ -1,45 +1,23 @@
-export const transportErrorVariants = Object.freeze([
-  "httpConnectionFailed",
-  "responseStreamConnectionFailed",
-  "responseStreamDisconnected",
-  "responseTooManyFailedAttempts",
-] as const);
-
 /** Recognize policy blocks and explicit refusal responses, not ordinary review failures. */
 export function isReviewRefusal(
   message: string,
   codexErrorInfo?: unknown,
 ): boolean {
+  // A specific app-server code takes precedence over the provider's wording.
+  if (codexErrorInfo != null && codexErrorInfo !== "other")
+    return (
+      codexErrorInfo === "cyberPolicy" ||
+      codexErrorInfo === "bioPolicy" ||
+      codexErrorInfo === "misalignmentPolicyViolation"
+    );
+
+  const text = message.trim();
+  const reason = text.replace(/^Error running remote compact task: /u, "");
   if (
-    codexErrorInfo === "cyberPolicy" ||
-    codexErrorInfo === "bioPolicy" ||
-    codexErrorInfo === "misalignmentPolicyViolation"
+    reason === "This content was flagged for possible biological risk." ||
+    reason === "The input was rejected by the content policy."
   )
     return true;
-  if (
-    codexErrorInfo === "policyCapacityUnavailable" ||
-    codexErrorInfo === "flexUnavailable"
-  )
-    return false;
-  // Structured transport failures take precedence over fallback refusal wording.
-  if (
-    codexErrorInfo !== null &&
-    typeof codexErrorInfo === "object" &&
-    transportErrorVariants.some((variant) =>
-      Object.hasOwn(codexErrorInfo, variant),
-    )
-  )
-    return false;
-  const text = message.trim();
-  // Content policy blocks and older biological policy blocks can arrive as `other`.
-  if (codexErrorInfo == null || codexErrorInfo === "other") {
-    const reason = text.replace(/^Error running remote compact task: /u, "");
-    if (
-      reason === "This content was flagged for possible biological risk." ||
-      reason === "The input was rejected by the content policy."
-    )
-      return true;
-  }
   const policyRefusal =
     /\b(?:cybersecurity|cyber|content|safety)[ _-]*policy\s*:\s*(?:(?:this|the|your)\s+)?(?:request|review)\s+(?:(?:is|was|has been)\s+)?(?:refused|blocked)\b([\s\S]*)$/iu.exec(
       text,

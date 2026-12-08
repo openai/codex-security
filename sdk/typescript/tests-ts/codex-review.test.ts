@@ -453,7 +453,10 @@ test.each([
     "usageLimitExceeded",
     failedTurn("Rate limit exceeded", "usageLimitExceeded"),
   ],
-  ["rateLimitExceeded", failedTurn("Rate limit reached", "rateLimitExceeded")],
+  [
+    "rateLimitExceeded",
+    failedTurn("Too many requests for cyber_policy.", "rateLimitExceeded"),
+  ],
   [
     "policyCapacityUnavailable",
     failedTurn(flagged, "policyCapacityUnavailable"),
