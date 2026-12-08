@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { open, rename, writeFile } from "node:fs/promises";
+import { $ } from "bun";
+import { open, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { main } from "../src/cli.js";
@@ -12,10 +13,33 @@ import {
 } from "../src/scanner-import.js";
 import { dependencies } from "./cli-fixtures.js";
 import { localFindingsFixture } from "./external-findings-local-helpers.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest } from "./support/cli-run.js";
 import { githubDependabotAlert } from "./support/github-dependabot-fixtures.js";
 import { importedAlert } from "./support/github-import-fixtures.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+
+test.skipIf(process.platform !== "linux")(
+  "a piped report supplies both its source and its findings",
+  async () => {
+    await using local = await localFindingsFixture({
+      remote: "https://github.com/example/project",
+    });
+    const cli = join(import.meta.dir, "../src/cli.ts");
+    const pipe = 'cat | "$@" findings import /dev/stdin --dry-run --json';
+    const report = Buffer.from(JSON.stringify([githubDependabotAlert()]));
+    const preview =
+      await $`sh -c ${pipe} sh ${process.execPath} ${cli} < ${report}`
+        .cwd(local.repository)
+        .env(local.environment)
+        .json();
+    const key = "github.com/example/project/dependabot";
+    expect(preview).toMatchObject({
+      source: { source_key: key },
+      findings: [{ source_finding_id: key + "/1" }],
+    });
+  },
+);
 
 test("replacing an export after scanner detection cannot mix the source key and evidence", async () => {
   await using local = await localFindingsFixture({
@@ -81,22 +105,45 @@ test("a report snapshot is isolated from other preparations and released on fail
   expect(await later).toBe("replacement");
 });
 
-test("a remembered source remains bound to the selected path when the export is moved", async () => {
+test("the selected filename controls format checks and the remembered key follows its captured target", async () => {
   await using local = await localFindingsFixture();
-  const file = join(local.root, "export.json");
+  const file = join(local.root, "export.jsonl");
+  const alias =
+    process.platform === "win32" ? file : join(local.root, "link.json");
+  if (alias !== file) {
+    await symlink(file, alias);
+    await writeFile(file, "");
+    const { stderr } = await expectCliExit(
+      2,
+      ["findings", "import", alias, "--provider", "github", "--dry-run"],
+      dependencies({
+        currentDirectory: local.repository,
+        environment: local.environment,
+      }),
+    );
+    expect(stderr).toContain("blank");
+  }
   const moved = join(local.root, "moved.json");
-  await writeFile(file, JSON.stringify([importedAlert()]));
+  const contents = JSON.stringify([importedAlert()]);
+  await writeFile(file, contents);
   const settings = { environment: local.environment };
   const input = {
     file,
     checkout: local.repository,
     provider: "github" as const,
   };
-  await withScannerInput(file, async () => {
-    await readScannerBytes(file);
+  await withScannerInput(alias, async (sourcePath) => {
     await rename(file, moved);
+    await writeFile(file, "replacement");
+    expect(await readScannerText(alias)).toBe(contents);
     const saved = await resolveScannerDefaults(
-      { ...input, sourceKey: "chosen", rememberSource: true },
+      {
+        ...input,
+        file: alias,
+        sourcePath,
+        sourceKey: "chosen",
+        rememberSource: true,
+      },
       settings,
     );
     await saved.remember!();

@@ -1,7 +1,13 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { hash } from "node:crypto";
-import { readFile, type FileHandle } from "node:fs/promises";
-import { posix } from "node:path";
+import {
+  open,
+  readFile,
+  realpath,
+  stat,
+  type FileHandle,
+} from "node:fs/promises";
+import { isAbsolute, posix } from "node:path";
 import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
 import validSemver from "semver/functions/valid.js";
@@ -291,23 +297,37 @@ async function loadScannerInput(path: string | FileHandle) {
 type ScannerSnapshot = { read: typeof loadScannerInput };
 const activeReport = new AsyncLocalStorage<ScannerSnapshot>();
 
+// A pipe or unlinked descriptor can supply bytes without a persistent name.
+async function namedReportPath(path: string, file: FileHandle) {
+  const resolved = await realpath(path).catch(() => null);
+  if (!resolved || !isAbsolute(resolved)) return null;
+  const named = await stat(resolved, { bigint: true }).catch(() => null);
+  const opened = await file.stat({ bigint: true });
+  return named?.ino === opened.ino && named.dev === opened.dev
+    ? resolved
+    : null;
+}
+
 /** @internal Detect, infer the source and prepare evidence from the same export. */
 export async function withScannerInput<T>(
   path: string,
-  prepare: () => Promise<T>,
+  prepare: (sourcePath: string | null) => Promise<T>,
 ): Promise<T> {
+  const selected = await open(path, "r");
   let input: ReturnType<typeof loadScannerInput> | undefined;
   const snapshot: ScannerSnapshot = {
     read: (file) =>
       file === path
-        ? (input ??= loadScannerInput(file))
+        ? (input ??= loadScannerInput(selected))
         : loadScannerInput(file),
   };
   try {
-    return await activeReport.run(snapshot, prepare);
+    const sourcePath = await namedReportPath(path, selected);
+    return await activeReport.run(snapshot, prepare, sourcePath);
   } finally {
     // A detached task may retain the async context after preparation returns.
     snapshot.read = loadScannerInput;
+    await selected.close();
   }
 }
 
