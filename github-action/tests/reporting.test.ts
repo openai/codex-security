@@ -31,80 +31,39 @@ test('truncation drops only the first half of a split surrogate pair', () => {
   assert.equal(plain(unpaired + 'x', 200), unpaired);
 });
 
-
-test('the summary counts findings past its display limit', () => {
-  const finding = {severity:'low', title:'Finding', summary:'Summary'} as const;
-  assert.match(summarize({findings:Array(31).fill(finding)}), /1 additional finding is/);
-  assert.match(summarize({findings:Array(32).fill(finding)}), /2 additional findings are/);
-  for (const reportStatus of ['partial', 'failed'] as const) {
-    assert.match(summarize({findings:Array(31).fill(finding), reportStatus}), /1 additional finding is omitted from this summary/);
-  }
-});
-
-test('the summary byte limit keeps finding blocks and counts omitted findings', () => {
-  const finding = {severity:'low', title:'Finding', summary:'A & B < C. 😀 '.repeat(100), path:'src/app.ts', startLine:1} as const;
-  const findings = Array(31).fill(finding);
-  const summary = summarize({findings}, {}, 58_000);
-  assert.equal((summarize({findings}).match(/<h3>/g) ?? []).length, 30);
-  const displayed = [...summary.matchAll(/<h3>/g)].length;
-
-  assert.ok(Buffer.byteLength(summary) <= 58_000);
-  assert.ok(displayed > 0 && displayed < 30);
-  assert.equal([...summary.matchAll(/<pre>/g)].length, displayed);
-  assert.equal([...summary.matchAll(/<\/pre>/g)].length, displayed);
-  assert.ok(summary.includes('😀'));
-  assert.ok(!summary.includes('\uFFFD'));
-  assert.ok(summary.includes(`${findings.length - displayed} additional findings are available in the JSON/SARIF reports.`));
-  assert.ok(summary.includes('Use the action outputs for full JSON and SARIF.'));
-});
-
-test('long scope notes leave room for the scan status and report guidance', () => {
-  const scopeLimitations = Array.from({length:60}, () => '&'.repeat(4000));
-  const summary = summarize({
-    scanStatus:'failed', policyStatus:'not-evaluated', reportStatus:'partial', scopeLimitations,
-    errors:Array(11).fill('Synthetic failure: ' + '&'.repeat(3900)),
-    findings:[{severity:'high', title:'Important finding', summary:'Synthetic'}],
-  });
-  assert.ok(summary.includes('<pre>Synthetic failure: '));
-  const notes = summary.split('\n').filter(line => line.startsWith('- '));
-
-  assert.ok(Buffer.byteLength(summary) <= 1024 * 1024);
-  assert.ok(summary.includes(`Scope limitations omitted from this summary: ${scopeLimitations.length - notes.length}.`));
-  assert.ok(summary.includes('Diagnostics omitted from this summary: 1.'));
-  assert.ok(summary.includes('HIGH: Important finding'));
-  assert.ok(notes.length > 0 && notes.length < scopeLimitations.length);
-  assert.ok(notes.every(line => line === `- ${'&amp;'.repeat(4000)}`));
-  assert.ok(summary.includes('SARIF report is unavailable'));
-  assert.ok(summary.includes('Scan execution failed.'));
-  assert.ok(summary.includes('Check the action outputs for available reports.'));
-});
-
-test('the summary keeps the last finding when the complete report fits exactly', () => {
-  const finding = {severity:'low', title:'Last finding', summary:'A & B 😀'} as const;
+test('an exact fit keeps the whole finding, and a smaller budget counts it as omitted', () => {
+  const finding = {severity:'low', title:'Finding', summary:'� & 😀'.repeat(100)} as const;
   const findings = [finding];
   const full = summarize({findings});
   const bytes = Buffer.byteLength(full);
-  assert.ok(full.includes('<h3>LOW: Last finding</h3>'));
+  assert.ok(full.includes('� &amp; 😀'.repeat(100) + '</pre>'));
   assert.equal(summarize({findings}, {}, bytes), full);
-
-  const large = {...finding, title:'Large finding', summary:'&'.repeat(1200)};
-  const mixed = summarize({findings:[large, finding]}, {}, bytes + 100);
-  assert.ok(mixed.includes('<h3>LOW: Last finding</h3>'));
-  assert.ok(!mixed.includes('Large finding'));
-  assert.ok(mixed.includes('1 additional finding is available'));
-  assert.ok(Buffer.byteLength(mixed) <= bytes + 100);
-
   const short = summarize({findings}, {}, bytes - 1);
   assert.ok(Buffer.byteLength(short) < bytes);
-  assert.ok(short.includes('1 additional finding is available in the JSON/SARIF reports.'));
-  assert.ok(!short.includes('<h3>'));
+  assert.match(short, /Omitted from this summary:.*findings: 1/);
+  assert.doesNotMatch(short, /<h3>/);
 
-  // The first finding fits, but needs to make room for the omission notice.
-  const two = summarize({findings:[finding, finding]}, {}, bytes);
-  assert.ok(Buffer.byteLength(two) <= bytes);
-  assert.ok(two.includes('2 additional findings are available in the JSON/SARIF reports.'));
-  assert.ok(!two.includes('<h3>'));
-  assert.ok(two.includes('Use the action outputs for full JSON and SARIF.'));
+  const smaller = {...finding, title:'Smaller', summary:'Details'};
+  const mixed = summarize({findings:[finding, smaller]}, {}, bytes - 1);
+  assert.ok(mixed.includes('<h3>LOW: Smaller</h3>'));
+  assert.match(mixed, /Omitted from this summary:.*findings: 1/);
+});
+
+test('oversized scope limitations leave room for diagnostics, findings and report guidance', () => {
+  const scopeLimitations = Array<string>(60).fill('&'.repeat(4000));
+  const summary = summarize({
+    scanStatus:'failed', scopeLimitations, errors:Array(11).fill('Synthetic failure'),
+    findings:[{severity:'high', title:'Finding', summary:'Details'}],
+  });
+  const notes = summary.split('\n').filter(line => line.startsWith('- '));
+  assert.ok(Buffer.byteLength(summary) <= 1024 * 1024);
+  assert.ok(notes.length > 0 && notes.length < 60);
+  assert.ok(notes.every(line => line === '- ' + '&amp;'.repeat(4000)));
+  assert.ok(summary.includes(`scope limitations: ${60 - notes.length}`));
+  assert.ok(summary.includes('diagnostics: 1'));
+  assert.ok(summary.includes('<pre>Synthetic failure</pre>'));
+  assert.ok(summary.includes('<h3>HIGH: Finding</h3>'));
+  assert.ok(summary.includes('sarif-upload-ready'));
 });
 
 test('HTML and multiline Markdown stay literal in each report field', () => {

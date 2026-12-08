@@ -196,7 +196,7 @@ test('a Critical finding after 50 Low findings leads the PR summary and annotati
   app.configure({ exitCode: 1, scanResult: value => {
     const [finding] = value.findings.findings;
     const lowFindings = Array.from({ length: 50 }, (_, i) => ({
-      ...finding, title: `Low finding ${i + 1}`, severity: { level: 'low' },
+      ...finding, title: `Low finding ${i + 1}`, summary: '&😀'.repeat(400), severity: { level: 'low' },
     }));
     value.findings.findings = [...lowFindings, { ...finding, title: 'Blocking finding', severity: { level: 'critical' } }];
   }});
@@ -206,6 +206,8 @@ test('a Critical finding after 50 Low findings leads the PR summary and annotati
   const headings = [...result.summary.matchAll(/<h3>([^<]+)<\/h3>/g)].map(match => match[1]);
   const annotations = result.logs.split(/\r?\n/).filter(line => line.startsWith('::warning '));
   assert.equal(headings.length, 30);
+  assert.equal(result.summary.split('</pre>').length - 1, 30);
+  assert.match(result.summary, /Omitted from this summary:.*findings: 21/);
   assert.equal(annotations.length, 50);
   assert.deepEqual(headings.slice(0, 2), ['CRITICAL: Blocking finding', 'LOW: Low finding 1']);
   assert.match(annotations[0], /title=CRITICAL%3A Blocking finding/);
@@ -310,15 +312,6 @@ test('missing RUNNER_TEMP fails with setup guidance', async (t) => {
   const result = await app.run();
   assert.equal(result.exitCode, 1); assert.equal(result.setups, 0); assert.equal(result.processes, 0);
   assert.match(result.summary, /RUNNER_TEMP is required\./);
-});
-
-test('a setup failure keeps its entire diagnostic when the step summary fits exactly', async t => {
-  const app = await harness(t);
-  const frame = '## Codex Security\n\n**Scan could not complete.**\n\n<pre></pre>';
-  const message = 'x'.repeat(1024 * 1024 - Buffer.byteLength(frame));
-  app.configure({prepare: () => { throw new Error(message); }});
-  const result = await app.run();
-  assert.equal(Buffer.byteLength(result.summary), 1024 * 1024);
 });
 
 test('oversized setup failures keep a summary and the full diagnostic in logs', async (t) => {

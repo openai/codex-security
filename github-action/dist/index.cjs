@@ -63287,7 +63287,7 @@ var DocTypeReader = class {
     this.xmlVersion = xmlVersion;
   }
   readDocType(xmlData, i) {
-    const entities = /* @__PURE__ */ Object.create(null);
+    const entities2 = /* @__PURE__ */ Object.create(null);
     let entityCount = 0;
     if (xmlData[i + 3] === "O" && xmlData[i + 4] === "C" && xmlData[i + 5] === "T" && xmlData[i + 6] === "Y" && xmlData[i + 7] === "P" && xmlData[i + 8] === "E") {
       i = i + 9;
@@ -63317,7 +63317,7 @@ var DocTypeReader = class {
                   `Entity count (${entityCount + 1}) exceeds maximum allowed (${this.options.maxEntityCount})`
                 );
               }
-              entities[entityName] = val;
+              entities2[entityName] = val;
               entityCount++;
             }
           } else if (hasBody && hasSeq(xmlData, "!ELEMENT", i)) {
@@ -63358,7 +63358,7 @@ var DocTypeReader = class {
     } else {
       throw new Error(`Invalid Tag instead of DOCTYPE`);
     }
-    return { entities, i };
+    return { entities: entities2, i };
   }
   readEntityExp(xmlData, i) {
     i = skipWhitespace(xmlData, i);
@@ -65597,14 +65597,14 @@ var OrderedObjParser = class {
     this.entityExpansionCount = 0;
     this.currentExpandedLength = 0;
     this.doctypefound = false;
-    let namedEntities2 = { ...XML };
+    let namedEntities = { ...XML };
     if (this.options.entityDecoder) {
       this.entityDecoder = this.options.entityDecoder;
     } else {
-      if (typeof this.options.htmlEntities === "object") namedEntities2 = this.options.htmlEntities;
-      else if (this.options.htmlEntities === true) namedEntities2 = { ...COMMON_HTML, ...CURRENCY };
+      if (typeof this.options.htmlEntities === "object") namedEntities = this.options.htmlEntities;
+      else if (this.options.htmlEntities === true) namedEntities = { ...COMMON_HTML, ...CURRENCY };
       this.entityDecoder = new EntityDecoder({
-        namedEntities: { ...namedEntities2, ...externalEntities },
+        namedEntities: { ...namedEntities, ...externalEntities },
         numericAllowed: this.options.htmlEntities,
         limit: {
           maxTotalExpansions: this.options.processEntities.maxTotalExpansions,
@@ -98162,10 +98162,9 @@ function plain(value, limit) {
   const codePoint = text.codePointAt(prefix2.length - 1);
   return codePoint !== void 0 && codePoint > 65535 ? prefix2.slice(0, -1) : prefix2;
 }
-var namedEntities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
-function html(value, context6 = "inline") {
-  const pattern = context6 === "inline" ? /[&<>@"'\r\n\\`*_\[\]~]/g : /[&<>@]/g;
-  return value.replace(pattern, (character) => namedEntities[character] ?? `&#${character.charCodeAt(0)};`);
+var entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
+function html(value, pattern = /[&<>"'@\r\n\\`*_\[\]~]/g) {
+  return value.replace(pattern, (character) => entities[character] ?? `&#${character.charCodeAt(0)};`);
 }
 function resultTitle(result, inputs) {
   if (result.scanStatus !== "completed") return "Scan could not complete.";
@@ -98176,7 +98175,7 @@ function resultTitle(result, inputs) {
 }
 var STEP_SUMMARY_BYTES = 1024 * 1024;
 function failureSummary(message, maxBytes) {
-  const pre = (text) => `<pre>${html(text, "block")}</pre>`;
+  const pre = (text) => `<pre>${html(text, /[&<>@]/g)}</pre>`;
   if (message.length <= maxBytes) {
     const complete = pre(message);
     if (Buffer.byteLength(complete) <= maxBytes) return complete;
@@ -98204,17 +98203,14 @@ function resultSummary(result, inputs, target, artifactUrl, maxBytes = STEP_SUMM
     ...inputs.maxCost !== void 0 ? [`**Stop threshold:** $${inputs.maxCost} (estimated; in-flight requests can exceed it)`] : [],
     "Applicable root and nested SECURITY.md policy is discovered by the scanner."
   ];
-  const statusNotes = [];
   if (result.reportStatus === "partial" || result.paths.jsonPath && !result.paths.sarifPath)
-    statusNotes.push("SARIF report is unavailable; scan results and other reports are still available.");
-  if (result.scanStatus !== "completed") statusNotes.push("**Scan execution failed. Retained findings are shown below; absence of findings is inconclusive.**");
-  const ready = result.reportStatus === "ready";
-  const footer = (ready ? "Use the action outputs for full JSON and SARIF." : "Check the action outputs for available reports.") + " Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.";
-  const omittedFindings = (count) => `${count} additional ${count === 1 ? "finding is" : "findings are"} ${ready ? "available in the JSON/SARIF reports" : "omitted from this summary"}.`;
+    parts.push("SARIF report is unavailable; scan results and other reports are still available.");
+  if (result.scanStatus !== "completed") parts.push("**Scan execution failed. Retained findings are shown below; absence of findings is inconclusive.**");
+  const footer = "Check the action outputs for available reports. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.";
   const notes = result.scopeLimitations ?? [];
-  const omitted = { metadata: parts.length, diagnostics: result.errors.length, findings: result.findings.length, notes: notes.length };
+  const omitted = { metadata: parts.length, diagnostics: result.errors.length, findings: result.findings.length, "scope limitations": notes.length };
   const blocks2 = [];
-  let bytes = Buffer.byteLength([...statusNotes, footer].join("\n\n"));
+  let bytes = Buffer.byteLength(footer);
   function append(kind, text) {
     const size = Buffer.byteLength(text) + 2;
     if (bytes + size > maxBytes) return false;
@@ -98224,9 +98220,7 @@ function resultSummary(result, inputs, target, artifactUrl, maxBytes = STEP_SUMM
     return true;
   }
   for (const part of parts) append("metadata", part);
-  for (const error2 of result.errors.slice(0, 10)) {
-    append("diagnostics", `<pre>${esc(error2)}</pre>`);
-  }
+  for (const error2 of result.errors.slice(0, 10)) append("diagnostics", `<pre>${esc(error2)}</pre>`);
   for (const finding of result.findings.slice(0, 30)) {
     append("findings", `<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>
 
@@ -98235,22 +98229,20 @@ function resultSummary(result, inputs, target, artifactUrl, maxBytes = STEP_SUMM
 <pre>${esc(finding.summary, 1200)}</pre>`);
   }
   for (const [index, note] of notes.entries()) {
-    if (!append("notes", (index ? "" : "**Scope limitations**\n\n") + `- ${esc(note)}`)) break;
+    if (!append("scope limitations", (index ? "" : "**Scope limitations**\n\n") + `- ${esc(note)}`)) break;
   }
-  function notices() {
-    const messages = [];
-    if (omitted.findings) messages.push(omittedFindings(omitted.findings));
-    if (omitted.diagnostics) messages.push(`Diagnostics omitted from this summary: ${omitted.diagnostics}. See the action logs.`);
-    if (omitted.notes) messages.push(`Scope limitations omitted from this summary: ${omitted.notes}.`);
-    if (omitted.metadata) messages.push("Some scan metadata is omitted from this summary.");
-    return messages;
+  function notice2() {
+    const counts2 = Object.entries(omitted).filter(([, count]) => count > 0).map(([kind, count]) => `${kind}: ${count}`);
+    return counts2.length ? `**Omitted from this summary:** ${counts2.join(" \xB7 ")}
+
+` : "";
   }
-  while (blocks2.length && bytes + Buffer.byteLength([...notices(), ""].join("\n\n")) > maxBytes) {
+  while (blocks2.length && bytes + Buffer.byteLength(notice2()) > maxBytes) {
     const block = blocks2.pop();
     bytes -= block.size;
     omitted[block.kind]++;
   }
-  return [...statusNotes, ...blocks2.map((block) => block.text), ...notices(), footer].join("\n\n");
+  return [...blocks2.map((block) => block.text), notice2() + footer].join("\n\n");
 }
 function emitAnnotations(result) {
   for (const finding of result.findings.slice(0, 50)) {
