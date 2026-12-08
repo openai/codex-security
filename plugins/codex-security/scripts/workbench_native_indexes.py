@@ -112,24 +112,14 @@ _PREVIEW_COLUMNS = f"""
 """
 
 
-def finding_states(
-    identities: RepositoryIdentityCache,
-    scan_scope: RepositoryScanScope | None,
-    *,
-    details: bool = False,
-    triaged_only: bool = False,
-) -> Iterator[_FindingState]:
-    """Group matched occurrences and select their effective state after triage and rediscovery."""
-    connection = identities.connection
-    repository_group = identities.repository_group
-    target_filter, target_values = identities.scope_sql(scan_scope, "scans")
+def _matched_finding_aliases(identities, scan_scope):
     before_filter, before_values = identities.scope_sql(scan_scope, "before_scans")
     after_filter, after_values = identities.scope_sql(scan_scope, "after_scans")
     before_generation = identities.generation_sql("before_scans")
     after_generation = identities.generation_sql("after_scans")
     # Check the saved generations before inferring groups for legacy scans.
     # If either generation is missing, only the same target can share a match.
-    matches = connection.execute(
+    matches = identities.connection.execute(
         f"""
         SELECT before_scans.target_id AS before_target_id,
             after_scans.target_id AS after_target_id,
@@ -151,15 +141,27 @@ def finding_states(
         (*before_values, *after_values),
     )
 
-    aliases = scan_history._finding_aliases(
+    return scan_history._finding_aliases(
         (
-            (repository_group(match, "before_"), match["before_finding_id"]),
-            (repository_group(match, "after_"), match["after_finding_id"]),
+            (identities.repository_group(match, "before_"), match["before_finding_id"]),
+            (identities.repository_group(match, "after_"), match["after_finding_id"]),
         )
         for match in matches
     )
+
+
+def finding_states(
+    identities: RepositoryIdentityCache,
+    scan_scope: RepositoryScanScope | None,
+    *,
+    details: bool = False,
+    triaged_only: bool = False,
+) -> Iterator[_FindingState]:
+    """Group matched occurrences and select their effective state after triage and rediscovery."""
+    target_filter, target_values = identities.scope_sql(scan_scope, "scans")
+    aliases = _matched_finding_aliases(identities, scan_scope)
     grouped: dict[tuple[tuple[str, str], str], list[sqlite3.Row]] = {}
-    for row in connection.execute(
+    for row in identities.connection.execute(
         f"""
         SELECT
             {_PREVIEW_COLUMNS if details else ""}
@@ -179,7 +181,7 @@ def finding_states(
         """,
         target_values,
     ):
-        key = (repository_group(row), row["finding_id"])
+        key = (identities.repository_group(row), row["finding_id"])
         grouped.setdefault(aliases.get(key, key), []).append(row)
 
     groups = grouped.values()
