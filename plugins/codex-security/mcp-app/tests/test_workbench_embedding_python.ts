@@ -1,8 +1,11 @@
-import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { historicalTime, pythonUpgrade } from "./support/python-upgrade.ts";
-import { applyMigrations, migrations } from "../src/workbench/migrations.ts";
+import {
+  applyMigrations,
+  migrationsThrough,
+  openRaw,
+} from "./workbench-database-fixture.ts";
 
 const legacy = `
   INSERT INTO findings (id, fingerprint, rule_id, identity_anchor, created_at, updated_at)
@@ -28,11 +31,9 @@ const expected = [
 ];
 
 test("Node migrations separate cached local vectors from legacy service vectors", (t) => {
-  const db = new DatabaseSync(":memory:");
-  t.after(() => db.close());
+  const db = openRaw(t);
   for (const [version, seed] of seeds) {
-    const selected = migrations.filter((item) => item.version <= version);
-    applyMigrations(db, selected);
+    applyMigrations(db, migrationsThrough(version));
     db.exec(seed);
   }
   for (let pass = 0; pass < 2; pass++) {
