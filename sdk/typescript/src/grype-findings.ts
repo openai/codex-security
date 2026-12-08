@@ -1,5 +1,5 @@
 import { posix } from "node:path";
-import { CodexSecurityError, errorMessage } from "./errors.js";
+import { errorMessage } from "./errors.js";
 import type { ExternalFindings } from "./external-findings.js";
 import { validateExternalEvidence } from "./external-import-contract.js";
 import type { ExternalFindingEvidence } from "./external-import-models.js";
@@ -46,11 +46,7 @@ function parseMatch(
     (coordinate ? "maven" : null) ??
     text(artifact["language"]) ??
     text(artifact["type"]);
-  const { paths, coordinates } = artifactLocations(
-    artifact,
-    directory,
-    coordinate,
-  );
+  const { paths, coordinates } = locations(artifact, directory, coordinate);
   const architecture =
     text(artifact["architecture"]) ??
     URL.parse(purl ?? "")?.searchParams.get("arch") ??
@@ -115,7 +111,7 @@ function archiveSuffix(
   return "";
 }
 
-function artifactLocations(
+function locations(
   artifact: NativeRecord,
   directory: boolean,
   coordinate: string | null,
@@ -179,16 +175,13 @@ function combine(matches: Evidence[]) {
     ]),
   );
   const rows = [...byRank.keys()].sort().flatMap((key) => byRank.get(key)!);
-  const packages = new Map(
-    rows
-      .flatMap((row) => row.packages)
-      .map((pkg) => [JSON.stringify(pkg), pkg]),
-  );
+  const packages = rows.flatMap((row) => row.packages);
+  const unique = new Map(packages.map((pkg) => [JSON.stringify(pkg), pkg]));
   const first = rows[0]!;
   return {
     ...first,
     advisory_ids: [...new Set(rows.flatMap((row) => row.advisory_ids))],
-    packages: [...packages.values()],
+    packages: [...unique.values()],
     source_data: {
       ...first.source_data,
       additional_matches: rows.slice(1).map((row) => row.source_data.match),
@@ -200,10 +193,7 @@ function combine(matches: Evidence[]) {
  * records no source-control URL, so findings bind to the selected local checkout. */
 export function normalizeGrypeFindings(input: unknown): ExternalFindings {
   const document = record(input, "Grype report");
-  if (!Array.isArray(document["matches"]))
-    throw new CodexSecurityError(
-      "Expected a native `grype -o json` report with matches.",
-    );
+  const matches = array(document["matches"], "Grype matches");
   const version = text(asRecord(document["descriptor"])?.["version"]);
   const report = {
     format: grypeReportFormat,
@@ -215,14 +205,12 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
   // Keep those once in the report and copy only source identifiers to each finding.
   const target = asRecord(source?.["target"]);
   const { config, manifest, layers, ...identifiers } = target ?? {};
-  const findingSource = target ? { ...source, target: identifiers } : source;
-  const sourceData = {
-    ...report,
-    ...(findingSource && { source: findingSource }),
-  };
+  const sourceData: NativeRecord = { ...report };
+  if (source)
+    sourceData["source"] = target ? { ...source, target: identifiers } : source;
   const excluded: ExternalFindings["excluded"] = [];
   const groups = new Map<string, Evidence[]>();
-  for (const [index, match] of document["matches"].entries()) {
+  for (const [index, match] of matches.entries()) {
     let id: string | null = null;
     try {
       const row = parseMatch(match, directory, sourceData);
@@ -248,7 +236,7 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
     excluded,
     report: {
       ...report,
-      native_match_count: document["matches"].length,
+      native_match_count: matches.length,
       ...(source && { source: structuredClone(source) }),
     },
   };

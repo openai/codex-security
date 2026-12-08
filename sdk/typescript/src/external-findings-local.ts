@@ -52,12 +52,20 @@ import {
   localFindingRepositories,
   semgrepSarifRepositories,
   LOCAL_ONLY_PROVIDERS,
-  type LocalFindingProvider,
-  retainedLocalProvider,
 } from "./external-findings-read.js";
-import { tenableSourceRepository } from "./tenable-findings.js";
-import { crowdstrikeCheckout } from "./crowdstrike-findings.js";
-import { tenzaiSourceRepository } from "./tenzai-findings.js";
+import { grypeReportFormat } from "./grype-findings.js";
+import {
+  tenableReportFormat,
+  tenableSourceRepository,
+} from "./tenable-findings.js";
+import {
+  crowdstrikeCheckout,
+  crowdstrikeReportFormat,
+} from "./crowdstrike-findings.js";
+import {
+  tenzaiReportFormat,
+  tenzaiSourceRepository,
+} from "./tenzai-findings.js";
 import {
   guardianFindingRepository,
   guardianSelectionFormat,
@@ -954,7 +962,14 @@ export function distinctSourceRepositories(
 /** @internal Prepare evidence using settings captured by either local import entrypoint. */
 export async function prepareLocalImport(
   input: ExternalFindings & Partial<SnykIssuesFindings>,
-  options: NormalizedLocalImportOptions & { provider: LocalFindingProvider },
+  options: NormalizedLocalImportOptions &
+    (
+      | { provider: "grype" }
+      | { provider: "tenable" }
+      | { provider: "crowdstrike" }
+      | { provider: "tenzai" }
+      | { provider: Provider }
+    ),
   dependencies: LocalExternalImportDependencies,
   readerSources = distinctSourceRepositories(
     snapshotSourceRepositories(dependencies.sourceRepositories),
@@ -980,19 +995,26 @@ export async function prepareLocalImport(
     "local",
     options.provider,
   );
-  function checkFormat(format: unknown) {
-    const provider = retainedLocalProvider(format);
-    if (provider && options.provider !== provider)
+  for (const [provider, format] of [
+    ["grype", grypeReportFormat],
+    ["tenable", tenableReportFormat],
+    ["crowdstrike", crowdstrikeReportFormat],
+    ["tenzai", tenzaiReportFormat],
+  ] as const)
+    if (
+      options.provider !== provider &&
+      (current.report?.["format"] === format ||
+        current.findings.some(
+          (row) => row.evidence?.source_data?.["format"] === format,
+        ))
+    )
       throw new CodexSecurityError(
-        `Retained ${LOCAL_ONLY_PROVIDERS[provider].label} evidence requires the ${provider} provider.`,
+        `Retained ${LOCAL_ONLY_PROVIDERS[provider]} evidence requires the ${provider} provider.`,
       );
-  }
-  checkFormat(current.report?.["format"]);
   checkTrivyReportProvider(options.provider, current.report);
   let dependabotSource: string | undefined;
   validateFindingIds(current);
   for (const finding of current.findings) {
-    checkFormat(finding.evidence?.source_data?.["format"]);
     checkRetainedTrivyProvider(options.provider, finding, "local");
     if (options.provider !== "github") continue;
     const native = dependabotRepository(finding);
@@ -1032,7 +1054,7 @@ export async function prepareLocalImport(
     );
     if (!remotes?.some((remote) => hostedRepositoryMatches(source, remote)))
       throw new CodexSecurityError(
-        `${LOCAL_ONLY_PROVIDERS[provider].label}'s source repository must match a configured Git fetch remote of the selected checkout.`,
+        `${LOCAL_ONLY_PROVIDERS[provider]}'s source repository must match a configured Git fetch remote of the selected checkout.`,
       );
   };
   if (options.provider === "tenable") {
@@ -1093,10 +1115,9 @@ export async function prepareLocalImport(
     current.report,
     "local",
   );
-  const { provider } = options;
   const projected = current.findings.filter(
     (finding) =>
-      (provider !== "blackduck" &&
+      (options.provider !== "blackduck" &&
         projectedBlackDuckRepositoryUrl(finding, "local")) ||
       checkmarx.projections.has(finding),
   );
@@ -1105,12 +1126,15 @@ export async function prepareLocalImport(
     (mixed || normalizedSource ? current.findings : projected)
       .filter(
         ({ evidence }) =>
-          provider !== "endor" ||
+          options.provider !== "endor" ||
           isRecord(evidence.source_data?.["runContext"]),
       )
       .map(
         (finding) =>
-          [finding, localFindingRepositories(provider, finding)] as const,
+          [
+            finding,
+            localFindingRepositories(options.provider, finding),
+          ] as const,
       ),
   );
   const scoped = localRepositoryResolver(

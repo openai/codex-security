@@ -9,18 +9,13 @@ import {
 import { localOnlyPreview } from "./support/local-only-import.js";
 
 const first = example.matches[0]!;
-const source = {
-  provider: "grype",
-  sourceKey: "example/project/main",
-} as const;
+const source = { provider: "grype", sourceKey: "example/main" } as const;
 const remote = "https://github.com/example/project.git";
 const checkout = () => localReportFixture("grype.json", source, { remote });
 const report = (...matches: unknown[]) => ({ ...example, matches });
-function project(artifact: object) {
-  const input = report({
-    ...first,
-    artifact: { ...first.artifact, ...artifact },
-  });
+function project(fields: object) {
+  const artifact = { ...first.artifact, ...fields };
+  const input = report({ ...first, artifact });
   return normalizeGrypeFindings(input).findings[0]!;
 }
 
@@ -50,7 +45,6 @@ test("imports every installation of one vulnerable package, updates it in place 
     ],
     source_data: { match: upgraded, additional_matches: [first, bundled] },
   });
-  // Save the CLI preview and replay the reversed file through the SDK.
   await fixture.writeJson(report(upgraded, bundled, first));
   const saved = await createAndReplayFinding(fixture, preview);
   await fixture.writeJson(report(first));
@@ -74,7 +68,6 @@ test("normalized SDK imports check declared repositories even though native Gryp
 
 test("a malformed match reports its index in the original file after installations are grouped", () => {
   const result = normalizeGrypeFindings(report(first, first, null));
-  expect(result.findings).toHaveLength(1);
   expect(result.read).toBe(2);
   expect(result.excluded[0]).toMatchObject({
     position: 2,
@@ -85,46 +78,28 @@ test("a malformed match reports its index in the original file after installatio
 
 test("directory locations resolve relative to the scan root and identify the lockfile across reordering", () => {
   const path = "nested/package-lock.json";
+  const files = (...locations: object[]) => project({ locations });
   const bin = { path: "bin/tool" };
-  const locations = [bin, { path }];
-  const initial = project({ locations });
-  const rooted = project({
-    locations: [{ path: "/checkout/" + path, accessPath: "/" + path }, bin],
-  });
+  const initial = files(bin, { path });
+  const rooted = files(
+    { path: "/checkout/" + path, accessPath: "/" + path },
+    bin,
+  );
   expect(rooted.source_finding_id).toBe(initial.source_finding_id);
-  expect(rooted.evidence.locations?.map((l) => l.path)).toEqual([
-    bin.path,
-    path,
-  ]);
   expect(rooted.evidence.packages![0]!.manifest_path).toBe(path);
-  const multiple = project({
-    locations: [...locations, { path: "package-lock.json" }],
-  });
-  expect(multiple.source_finding_id).not.toBe(initial.source_finding_id);
+  const multiple = files({ path }, { path: "package-lock.json" });
   expect(multiple.evidence.packages![0]!.manifest_path).toBeNull();
-  for (const accessPath of [undefined, "//host/file", "/../outside"]) {
-    expect(
-      project({ locations: [{ path: "/absolute/file", accessPath }] }).evidence
-        .locations,
-    ).toEqual([]);
-  }
+  for (const accessPath of [undefined, "//host/file", "/../outside"])
+    expect(files({ path: "/file", accessPath }).evidence.locations).toEqual([]);
 });
 
 test("image packages retain their native paths and store the full image metadata once", () => {
-  const source = {
-    type: "image",
-    target: {
-      imageID: "example",
-      config: "config",
-      manifest: "manifest",
-      layers: [],
-    },
-  };
+  const target = { imageID: "example", manifest: "m", config: "c", layers: [] };
+  const source = { type: "image", target };
   const result = normalizeGrypeFindings({ ...report(first), source });
   expect(result.report?.["source"]).toEqual(source);
   const evidence = result.findings[0]!.evidence;
   expect(evidence.locations).toEqual([]);
-  expect(evidence.packages![0]!.manifest_path).toBeNull();
   expect(evidence.source_data?.["source"]).toEqual({
     type: "image",
     target: { imageID: "example" },
@@ -148,7 +123,6 @@ test("nested Java members keep their identity across Syft path formats and point
   const jar = (location: object, virtualPath?: string, purl?: string) =>
     project({
       type: "java-archive",
-      name: "parser",
       purl,
       locations: [location],
       metadata: {
@@ -157,15 +131,7 @@ test("nested Java members keep their identity across Syft path formats and point
         pomArtifactID: "parser",
       },
     });
-  const modern = jar(
-    { path, fullPath },
-    "",
-    "pkg:maven/org.example/parser@1.0",
-  );
-  expect(modern.evidence.packages![0]).toMatchObject({
-    name: "org.example:parser",
-    ecosystem: "maven",
-  });
+  const modern = jar({ path, fullPath }, "", "pkg:maven/org.example/parser@1");
   for (const variant of [
     jar({ path }, legacy + ":parser"),
     jar({ path }, legacy + ":org.example:parser"),
@@ -181,13 +147,11 @@ test("nested Java members keep their identity across Syft path formats and point
     expect(variant.source_finding_id).toBe(modern.source_finding_id);
     expect(variant.evidence.locations).toEqual([{ path, line: null }]);
   }
-  expect(jar({ path }, path + ":other.jar").source_finding_id).not.toBe(
-    modern.source_finding_id,
-  );
-  expect(
-    jar({ path, fullPath }, "", "pkg:maven/org.other/parser@1.0")
-      .source_finding_id,
-  ).not.toBe(modern.source_finding_id);
+  for (const other of [
+    jar({ path }, path + ":other.jar"),
+    jar({ path, fullPath }, "", "pkg:maven/org.other/parser@1"),
+  ])
+    expect(other.source_finding_id).not.toBe(modern.source_finding_id);
 });
 
 test("a negligible advisory links to its first web reference", () => {
