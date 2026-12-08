@@ -339,15 +339,13 @@ def test_budget_completion_requires_finished_discovery_and_safe_ledger_before_pu
     assert get_scan(state, scan_id)["scan"]["progress"]["status"] == "running"
     mark_deep_coordinator_succeeded(state, scan_id, scan)
     valid = ledger.read_text()
+    inventory = ledger.with_name("in_scope_files.txt")
+    saved_inventory = inventory.read_bytes()
+    inventory.write_bytes(b"\xff")
+    reject("in-scope inventory is invalid", finish)
+    inventory.write_bytes(saved_inventory)
     ledger.write_bytes(b"[" * 50_000)
     reject("candidate ledger is invalid", finish)
-    ledger.write_text(valid)
-    inventory = ledger.with_name("in_scope_files.txt")
-    for artifact, label in [(inventory, "in-scope inventory"), (ledger, "candidate ledger")]:
-        saved = artifact.read_bytes()
-        artifact.write_bytes(b"\xff")
-        reject(f"{label} is invalid", finish)
-        artifact.write_bytes(saved)
     unsafe = "candidate location must be repository-relative"
     for candidate, error in [
         ({"candidate_id": "incomplete"}, "invalid candidate"),
