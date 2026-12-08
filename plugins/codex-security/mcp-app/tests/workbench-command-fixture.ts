@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -71,14 +70,13 @@ export async function createWorkbenchFixture(t: TestContext) {
   const scanRoot = join(root, "scans");
   const config = join(root, "codex-home/codex-security/config.toml");
   const runWorkbench = createWorkbenchRunner(root);
-  const state = join(root, "state");
   return {
-    state,
     targetPath,
     scanRoot,
-    request: { targetPath, scanRoot, scope: ".", threadId: "owner" },
     openDatabase() {
-      return (database ??= new DatabaseSync(join(state, "workbench.sqlite3")));
+      return (database ??= new DatabaseSync(
+        join(root, "state", "workbench.sqlite3"),
+      ));
     },
     runWorkbench,
     command: (name: string, fields: WorkbenchFields, input?: string | Buffer) =>
@@ -95,27 +93,6 @@ export async function createWorkbenchFixture(t: TestContext) {
       });
       return { run, claim };
     },
-  };
-}
-
-export async function createWorkerFixture(
-  run: import("../src/deep-scan/types.js").DeepScanRunState,
-  label: string,
-  kind: "discovery" | "dedup",
-) {
-  const root = join(run.scanDir, "artifacts", "deep_discovery", label);
-  const artifactDir = join(root, "output");
-  const promptPath = join(root, "prompt.md");
-  await mkdir(artifactDir, { recursive: true });
-  await writeFile(promptPath, "fixture prompt\n");
-  return {
-    id: randomUUID(),
-    scanId: run.scanId,
-    kind,
-    artifactDir,
-    promptPath,
-    resultPath: join(artifactDir, "result.json"),
-    attempt: 1,
   };
 }
 

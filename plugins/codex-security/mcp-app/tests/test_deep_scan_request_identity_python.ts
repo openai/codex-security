@@ -10,18 +10,19 @@ const draft = "Review the draft document.";
 const final = "Review the final document.";
 
 async function savedRequest(t: TestContext, original: string | null) {
-  const {
-    request: owner,
-    command,
-    openDatabase,
-  } = await createWorkbenchFixture(t);
+  const { targetPath, scanRoot, command, openDatabase } =
+    await createWorkbenchFixture(t);
+  const owner = { targetPath, scanRoot, scope: ".", threadId: "owner" };
   const other = { ...owner, threadId: "other" };
   async function start(args: Record<string, string>, context?: string | null) {
     const input = context ?? undefined;
     const fields = { ...args, userContextStdin: input !== undefined };
-    const response = await command("begin-deep-scan", fields, input);
-    const { scanId, scanDir, userContext } = response.deepScan;
-    const disposition = response.startDisposition;
+    const { deepScan, startDisposition: disposition } = await command(
+      "begin-deep-scan",
+      fields,
+      input,
+    );
+    const { scanId, scanDir, userContext } = deepScan;
     return { scanId, scanDir, userContext, disposition };
   }
   async function create(args: Record<string, string>, input: string | null) {
