@@ -12,7 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { bundledPluginFiles } from "./plugin-contract.mjs";
 
 const packageRoot = resolve(import.meta.dirname, "..");
@@ -110,7 +110,7 @@ try {
   const digest = sha(await readFile(resolve(output)));
   await writeFile(
     `${resolve(output)}.sha256`,
-    `${digest}  ${resolve(output)}\n`,
+    `${digest}  ${basename(output)}\n`,
   );
   await writeFile(
     `${resolve(output)}.json`,
