@@ -1393,8 +1393,7 @@ export async function prepareScanArtifactRestorer(
 ): Promise<ScanArtifactRestorer> {
   let helperPath: string;
   let root: string;
-  let helper: ReturnType<typeof contractHelper>;
-  const loadHelper = () => (helper ??= contractHelper(root).catch(() => null));
+  const loadHelper = () => contractHelper(root).catch(() => null);
   let identity: [canonicalPath: string, dev: string, ino: string];
   async function run(args: string[], contents?: Uint8Array) {
     const setup = contents === undefined;
@@ -1447,9 +1446,8 @@ export async function prepareScanArtifactRestorer(
 
   return {
     async restore(relativePath, contents) {
-      const matches = await (
-        await loadHelper()
-      )
+      const reader = process.platform === "linux" ? await loadHelper() : null;
+      const matches = await reader
         ?.matchesSavedArtifact?.(identity, relativePath, contents)
         .catch(() => false);
       if (matches) return;
