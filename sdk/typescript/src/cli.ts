@@ -4280,9 +4280,18 @@ export async function main(
   });
   for (const verb of ["import", "upload"] as const) {
     const local = verb === "import";
-    const exampleRepository = local
-      ? "."
-      : "https://github.com/example/project";
+    const previewOptions = {
+      repository: local ? "." : "https://github.com/example/project",
+      dryRun: true,
+    };
+    const reportExample = {
+      args: { file: "selected-wiz.json" },
+      options: {
+        ...previewOptions,
+        provider: "wiz" as const,
+        sourceKey: "tenant/vulnerability-finding",
+      },
+    };
     findingFeedback.command(verb, {
       description: local
         ? "Save scanner evidence locally without contacting Cloud."
@@ -4296,28 +4305,12 @@ export async function main(
             },
             { suffix: "--import-id ID --repository REPO [options]" },
           ],
-      examples: [
-        {
-          args: { file: "selected-wiz.json" },
-          options: {
-            repository: exampleRepository,
-            provider: "wiz",
-            sourceKey: "tenant/vulnerability-finding",
-            dryRun: true,
-          },
-        },
-        ...(!local
-          ? [
-              {
-                options: {
-                  importId: "IMPORT_ID",
-                  repository: exampleRepository,
-                  dryRun: true,
-                },
-              },
-            ]
-          : []),
-      ],
+      examples: local
+        ? [reportExample]
+        : [
+            reportExample,
+            { options: { importId: "IMPORT_ID", ...previewOptions } },
+          ],
       hint:
         (local
           ? "Preview with --dry-run. Save the import ID to upload the same versions later with findings upload --import-id ID."
