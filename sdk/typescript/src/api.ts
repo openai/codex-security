@@ -1057,10 +1057,7 @@ export class CodexSecurity {
       try {
         assessment = await provider.validate(
           options.finding as string | Record<string, unknown>,
-          {
-            repositoryPath: options.repositoryPath,
-            signal,
-          },
+          { repositoryPath: options.repositoryPath, signal },
         );
       } catch (error) {
         assessment = unavailableAssessment(provider, error);

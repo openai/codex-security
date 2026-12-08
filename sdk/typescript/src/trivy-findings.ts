@@ -16,6 +16,7 @@ import {
   record,
   reportableScannerSeverity,
   requiredText,
+  SCP_PATH_PREFIX,
   stableId,
   strings,
   text,
@@ -218,11 +219,8 @@ function repositoryPath(value: unknown, directory = false): string | null {
   const candidate = nativeRepositoryPath(value, directory);
   if (!candidate) return null;
   const { path, portable } = candidate;
-  const firstComponent = portable.split("/", 1)[0]!;
-  const at = firstComponent.indexOf("@", 1);
-  const scpStyle = at !== -1 && firstComponent.indexOf(":", at + 2) !== -1;
   return (directory || (portable !== "." && !portable.endsWith("/"))) &&
-    !scpStyle &&
+    !SCP_PATH_PREFIX.test(portable) &&
     !/^[a-z][a-z\d+.-]*:\//iu.test(portable)
     ? path
     : null;

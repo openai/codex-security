@@ -65,20 +65,17 @@ describe("CodexSecurity finding validation", () => {
 
   test("dispatches the first finding and defers it when its provider throws synchronously", async () => {
     await using client = TestClient.withDependencies({});
-    const findings = ["First finding", "Second finding"];
+    let reads = 0;
     const validate = mock(throwing("provider unavailable"));
     const result = await client.validate({
       repositoryPath: await temporaryDirectory(),
       get finding() {
-        return findings.shift()!;
+        return `Finding ${++reads}`;
       },
-      validationProvider: {
-        name: "synthetic",
-        version: "1",
-        validate,
-      },
+      validationProvider: { name: "synthetic", version: "1", validate },
     });
-    expect(validate).toHaveBeenCalledWith("First finding", expect.anything());
+    expect(reads).toBe(1);
+    expect(validate).toHaveBeenCalledWith("Finding 1", expect.anything());
     expect(result).toMatchObject({
       disposition: "deferred",
       unavailable: "provider unavailable",
