@@ -35,7 +35,7 @@ import {
   semgrepPlatformSourceKey,
 } from "./semgrep-platform-findings.js";
 import { abortable, gitOutput, nullIfMissingFile } from "./targets.js";
-import { trivyRemoteKey, trivyRepositoryUrl } from "./trivy-findings.js";
+import { trivyRemoteKey, trivyReportRemotes } from "./trivy-findings.js";
 import { retainedTrivyReport } from "./trivy-import.js";
 
 interface Selection extends ExternalFindingsReaderOptions {
@@ -200,7 +200,8 @@ async function reportKey(selection: Selection): Promise<string | undefined> {
     case "trivy": {
       const header =
         report ?? (findings[0] && retainedTrivyReport(findings[0]));
-      const url = trivyRepositoryUrl(header);
+      // Preparation compares this primary remote with the artifact using the destination.
+      const [url] = trivyReportRemotes(header).urls;
       const metadata = isRecord(header) && header["Metadata"];
       const branch = isRecord(metadata) && text(metadata["Branch"]);
       // The reader has already required a scan root or corroborating whole-repo metadata.

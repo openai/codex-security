@@ -5548,14 +5548,17 @@ test("Trivy CLI keeps corroborated HTTP origins and refuses a report that omits 
     Metadata: { RepoURL: remote + ".git" },
   };
   const cloud = await trivyCloud(report, remote);
+  await using local = await localFindingsFixture();
+  const deps = { ...cloud.cliDeps, currentDirectory: () => local.repository };
   const args = [
     ...cloud.commandFor("trivy"),
+    "--remember-source",
     "--trivy-scan-root",
     ".",
     "--yes",
   ];
   const cli = createCliTest(main);
-  expect(await cli.runCli(args, cloud.cliDeps)).toBe(0);
+  expect(await cli.runCli(args, deps), cli.stderr.text()).toBe(0);
   const request = JSON.parse(cloud.posts[0]!);
   expect(request.source.provider).toBe("trivy");
   expect(request.items[0].evidence.source_data.report.Metadata).toEqual(
@@ -5567,7 +5570,7 @@ test("Trivy CLI keeps corroborated HTTP origins and refuses a report that omits 
     Metadata: { RepoURL: "ssh://git.example.test/example/project" },
   };
   await writeFile(cloud.file, JSON.stringify(missingUser));
-  expect(await cli.runCli(args, cloud.cliDeps)).toBe(2);
+  expect(await cli.runCli(args, deps)).toBe(2);
   expect(cli.stderr.text()).toContain("Trivy omitted the SSH user");
   expect(cloud.posts).toHaveLength(1);
 });
