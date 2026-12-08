@@ -642,12 +642,14 @@ describe("published GitHub and npm release history", () => {
         registryVersions: ["0.1.9", "0.1.11", "0.1.14", "0.1.15-beta.1"],
         githubReleaseTags: [
           "npm-v0.1.10",
+          "npm-v0.1.8",
           "npm-v0.1.14",
           "npm-v0.1.15-beta.1",
           "container-v99.0.0",
         ],
         // 11 was published on a different branch. 12 was tagged but never published.
         reachableTags: [
+          "npm-v0.1.8",
           "npm-v0.1.9",
           "npm-v0.1.10",
           "npm-v0.1.12",
