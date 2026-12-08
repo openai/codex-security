@@ -750,12 +750,16 @@ def _linked_finding_section(number: int, finding: dict[str, Any], report_path: s
     return lines
 
 
+def _path_list(paths: list[str]) -> str:
+    return ", ".join(map(_path_text, paths)) or "none"
+
+
 def _deferred_note(item: dict[str, Any]) -> str:
     reason = _text(item.get("reason"), "Deferred review requires follow-up.")
     unit = _text(item.get("id"), "unknown")
     prompt = f"Review deferred unit {unit} and close its stated proof gap."
     if paths := item.get("paths"):
-        prompt += f" Paths: {', '.join(map(_path_text, paths))}."
+        prompt += f" Paths: {_path_list(paths)}."
     if surfaces := item.get("surfaceIds"):
         prompt += f" Surfaces: {', '.join(_strings(surfaces))}."
     return f"{reason}\n  - Follow-up prompt: {prompt}"
@@ -817,12 +821,8 @@ def build_report_markdown(
             _, finding, _ = entry
             deep_finding_groups.setdefault(_deep_candidate_id(finding), []).append(entry)
     hardening_portfolio_path = _hardening_portfolio_path(scan)
-    include_paths = [
-        _path_text(path) for path in coverage.get("includePaths", scope.get("includePaths", []))
-    ]
-    exclude_paths = [
-        _path_text(path) for path in coverage.get("excludePaths", scope.get("excludePaths", []))
-    ]
+    include_paths = coverage.get("includePaths", scope.get("includePaths", []))
+    exclude_paths = coverage.get("excludePaths", scope.get("excludePaths", []))
     limitations = _strings(scope.get("limitations"))
     explicit_exclusions = coverage.get("explicitExclusions", [])
     lines = [
@@ -837,8 +837,8 @@ def build_report_markdown(
         "",
         f"- Scan mode: {coverage['mode']}",
         *_target_scope_lines(target),
-        f"- Included paths: {', '.join(include_paths) or 'none'}",
-        f"- Excluded paths: {', '.join(exclude_paths) or 'none'}",
+        f"- Included paths: {_path_list(include_paths)}",
+        f"- Excluded paths: {_path_list(exclude_paths)}",
     ]
     artifacts_reviewed = _strings(scope.get("artifactsReviewed"))
     if artifacts_reviewed:
