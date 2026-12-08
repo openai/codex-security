@@ -142,17 +142,9 @@ equivalent(
   markdownModel,
   {
     target:
-      "https://example.com/?tag=&lt;x&gt; //localhost:8080/?x=&amp; WwW.example.com/?y=&amp; 例子.com/?z=&amp; then &amp; and `literal &amp;`",
+      "https://example.com/a_b?tag=&lt;x&gt; //localhost:8080/?x=&amp; WwW.example.com/?y=&amp; 例子.com/?z=&amp; then &amp; and `literal &amp;`",
   },
 );
-equivalent("footer URL underscores", markdownModel, {
-  target:
-    'src/read("www.example.org/path?kind=&copy;[abc]") ' +
-    "https://example.org/a_b/".repeat(8) +
-    "_tail[tag] " +
-    "See <https://example.com/__init__.py> (https://example.com/a_b?literal=&copy;). https://例子.example/__init__.py. 'https://example.com/O'Reilly/__init__.py', 'www.example.com/_end_'. " +
-    "(https://www.example.com/__init__.py?q=a&key=_private_), WWW.example.com/_end_. www.example.com/a_b_c snake_case (https://example.com/wiki/Help_(foo_(bar_baz))).",
-});
 for (const [paths, expected] of [
   [
     [

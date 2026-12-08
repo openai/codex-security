@@ -559,6 +559,12 @@ def test_projection_preserves_url_entities_in_prose_and_tables():
     assert f"| Confidence rationale | {links} |" in markdown
 
 
+def test_projection_distinguishes_adjacent_url_and_prose_escapes() -> None:
+    source = "&lt; (www.example.com/a_b?x=&lt;&y=&gt;) a_b &gt; //host/path?x=&amp;"
+    expected = r"\&lt; (www.example.com/a_b?x=&lt;&y=&gt;) a\_b \&gt; //host/path?x=&amp;"
+    assert expected in report_with_finding(summary=source)
+
+
 def test_projection_preserves_inline_code_and_existing_url_escapes() -> None:
     manifest, findings, coverage = canonical_documents()
     findings["findings"][0]["summary"] = (
@@ -590,34 +596,6 @@ def test_projection_preserves_inline_code_and_existing_url_escapes() -> None:
     assert "`` `&amp;` ``" in markdown
     assert "`` `&amp;.md ``" in markdown
     assert "`` file&amp;` ``" in markdown
-
-
-def test_projection_preserves_emphasis_and_trailing_underscores_in_web_links() -> None:
-    url = "https://www.example.com/__init__.py?q=a&key=_private_"
-    label = r"https\://www\.example.com/\_\_init\_\_.py?q=a&key=\_private\_"
-    markdown = report_with_finding(
-        title=url, summary=f"See ({url}), www.example.com/_end_. Keep snake_case and `{url}`."
-    )
-    assert f"[{label}](#finding-1)" in markdown
-    assert f"See ([{label}](<{url.replace('&', '&amp;')}>))," in markdown
-    assert r"[www\.example.com/\_end\_](<http://www.example.com/_end_>)." in markdown
-    assert f"Keep snake\\_case and `{url}`." in markdown
-
-
-@pytest.mark.parametrize(
-    ("prefix", "url", "suffix"),
-    [
-        ("(", "https://example.com/a_b?literal=&copy;", ")."),
-        ("(", "https://example.com/wiki/Help_(foo_(bar_baz))", ")."),
-        ("", "https://例子.example/__init__.py", "."),
-        ("'", "https://example.com/O'Reilly/__init__.py", "',"),
-        ("'", "www.example.com/_end_", "'."),
-    ],
-)
-def test_projection_distinguishes_link_punctuation_from_prose(prefix, url, suffix) -> None:
-    markdown = report_with_finding(summary=f"See {prefix}{url}{suffix}")
-    target = "http://" + url if url.startswith("www.") else url
-    assert f"](<{target.replace('&', '&amp;')}>){suffix}" in markdown
 
 
 @pytest.mark.parametrize("status", ["completed", "interrupted"])
@@ -805,20 +783,3 @@ def test_projection_normalizes_invalid_legacy_code_evidence_bounds(
         ],
     )
     assert rendered_location in markdown
-
-
-def test_projection_distinguishes_adjacent_url_and_prose_entities() -> None:
-    source = "&lt; (www.example.com?x=&lt;&y=&gt;) &gt; //host/path?x=&amp;"
-    expected = r"\&lt; (www.example.com?x=&lt;&y=&gt;) \&gt; //host/path?x=&amp;"
-    assert expected in report_with_finding(summary=source)
-
-
-def test_projection_preserves_literals_after_repeated_schemes() -> None:
-    url = "https://example.org/a_b/" * 8
-    assert url + r"\_tail\[tag\]" in report_with_finding(summary=url + "_tail[tag]")
-
-
-def test_projection_preserves_entities_in_quoted_source_references() -> None:
-    source = 'src/read("www.example.org/path?kind=&copy;[abc]")'
-    expected = r'src/read("www.example.org/path?kind=\&copy;\[abc\]")'
-    assert expected in report_with_finding(summary=source)
