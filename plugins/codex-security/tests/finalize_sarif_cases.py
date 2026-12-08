@@ -47,6 +47,14 @@ class FinalizerSarifCases:
             evidence("template.html", 44, 45),
         ]
         finding["code_evidence"] = [evidence("legacy.py", 37, 39)]
+        finding["rootCause"] = {
+            "codeEvidence": [evidence("sink.py", 30), evidence("guard.py", 7, 9)],
+        }
+        finding["root_cause"] = {
+            "code_evidence": [
+                {"location": {"path": "older guard.py", "startLine": 8}, "code": "check()"}
+            ],
+        }
         run = FINALIZER.build_sarif(self.manifest, {"findings": [finding]})["runs"][0]
         (result,) = run["results"]
         self.assertEqual(
@@ -57,9 +65,12 @@ class FinalizerSarifCases:
                 ("./sink.py", 30, 30, "sink"),
                 ("template.html", 44, 45, "evidence:template.html"),
                 ("legacy.py", 37, 39, "evidence:legacy.py"),
+                ("guard.py", 7, 9, "evidence:guard.py"),
+                ("older%20guard.py", 8, 8, "evidence"),
             ],
         )
         self.assertNotIn("relatedLocations", result)
+        self.assertNotIn("check()", result["message"]["text"])
         self.assertNotIn("originalUriBaseIds", run)
         self.assertNotIn(
             "uriBaseId", result["locations"][0]["physicalLocation"]["artifactLocation"]

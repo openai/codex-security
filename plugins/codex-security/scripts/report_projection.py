@@ -750,6 +750,21 @@ def _linked_finding_section(number: int, finding: dict[str, Any], report_path: s
     return lines
 
 
+def _path_list(paths: list[str]) -> str:
+    return ", ".join(map(_path_text, paths)) or "none"
+
+
+def _deferred_note(item: dict[str, Any]) -> str:
+    reason = _text(item.get("reason"), "Deferred review requires follow-up.")
+    unit = _text(item.get("id"), "unknown")
+    prompt = f"Review deferred unit {unit} and close its stated proof gap."
+    if paths := item.get("paths"):
+        prompt += f" Paths: {_path_list(paths)}."
+    if surfaces := item.get("surfaceIds"):
+        prompt += f" Surfaces: {', '.join(_strings(surfaces))}."
+    return f"{reason}\n  - Follow-up prompt: {prompt}"
+
+
 def _has_distinct_model(reviews: object, canonical: dict[str, Any]) -> bool:
     return isinstance(reviews, list) and any(
         isinstance(review, dict)
@@ -806,12 +821,8 @@ def build_report_markdown(
             _, finding, _ = entry
             deep_finding_groups.setdefault(_deep_candidate_id(finding), []).append(entry)
     hardening_portfolio_path = _hardening_portfolio_path(scan)
-    include_paths = [
-        _path_text(path) for path in coverage.get("includePaths", scope.get("includePaths", []))
-    ]
-    exclude_paths = [
-        _path_text(path) for path in coverage.get("excludePaths", scope.get("excludePaths", []))
-    ]
+    include_paths = coverage.get("includePaths", scope.get("includePaths", []))
+    exclude_paths = coverage.get("excludePaths", scope.get("excludePaths", []))
     limitations = _strings(scope.get("limitations"))
     explicit_exclusions = coverage.get("explicitExclusions", [])
     lines = [
@@ -826,8 +837,8 @@ def build_report_markdown(
         "",
         f"- Scan mode: {coverage['mode']}",
         *_target_scope_lines(target),
-        f"- Included paths: {', '.join(include_paths) or 'none'}",
-        f"- Excluded paths: {', '.join(exclude_paths) or 'none'}",
+        f"- Included paths: {_path_list(include_paths)}",
+        f"- Excluded paths: {_path_list(exclude_paths)}",
     ]
     artifacts_reviewed = _strings(scope.get("artifactsReviewed"))
     if artifacts_reviewed:
@@ -1005,36 +1016,14 @@ def build_report_markdown(
                 )
                 + " |"
             )
-    open_questions = coverage.get("openQuestions", [])
-    deferred_questions = []
-    deferred = coverage.get("deferred", [])
+    deferred = coverage.get("deferred")
     if isinstance(deferred, list):
-        deferred_questions = [
-            {
-                "question": item.get("reason", "Deferred review requires follow-up."),
-                "followUpPrompt": " ".join(
-                    (
-                        f"Review deferred unit {item.get('id', 'unknown')} and close its stated proof gap.",
-                        f"Paths: {', '.join(item.get('paths', []))}." if item.get("paths") else "",
-                        (
-                            f"Surfaces: {', '.join(item.get('surfaceIds', []))}."
-                            if item.get("surfaceIds")
-                            else ""
-                        ),
-                    )
-                ).strip(),
-            }
-            for item in deferred
-            if isinstance(item, dict)
-        ]
-    for heading, questions in (
-        ("Deferred Requested Work", deferred_questions),
-        ("Open Questions And Follow Up", open_questions),
-    ):
-        if not isinstance(questions, list) or not questions:
-            continue
-        lines.extend(["", f"## {heading}", ""])
-        for question in questions:
+        notes = [_deferred_note(item) for item in deferred if isinstance(item, dict)]
+        lines.extend(_bullet_section("## Deferred Requested Work", notes))
+    open_questions = coverage.get("openQuestions", [])
+    if isinstance(open_questions, list) and open_questions:
+        lines.extend(["", "## Open Questions And Follow Up", ""])
+        for question in open_questions:
             if not isinstance(question, dict):
                 continue
             lines.append(f"- {_text(question.get('question'), 'Unspecified open question.')}")
