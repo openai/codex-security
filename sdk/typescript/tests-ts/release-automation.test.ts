@@ -478,7 +478,7 @@ gh() {
       echo "$PULLS" ;;
     "GET $issue/timeline?per_page=100")
       [[ "$2" == --paginate ]] || return 65
-      jq -r "$4" <<< "$EVENTS" ;;
+      jq -c '.[] | [.]' <<< "$EVENTS" ;;
     "GET $repo_labels/"*) [[ "$LABEL_EXISTS" == true ]] ;;
     "POST $repo_labels") LABEL_EXISTS=true; return 1 ;; # Concurrent creation.
     "DELETE $issue/labels/"*) echo "-\${endpoint##*/}" >> mutations ;;
@@ -2243,8 +2243,8 @@ PATH="$RUNNER_TEMP:$PATH" verify`,
     [
       "feat: manual category",
       [
-        ["bug", "reviewer"],
         ["enhancement", bot],
+        ["bug", "reviewer"],
       ],
       ["-enhancement"],
     ],

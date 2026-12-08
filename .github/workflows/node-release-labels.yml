@@ -88,37 +88,30 @@ jobs:
             exit 0
           fi
 
-          bot_labels=()
           if [[ -n "$categories" ]]; then
-            events="$(
-              gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/timeline?per_page=100" \
-                --paginate --jq '.[] | select(.event == "labeled") | [.label.name, .actor.login] | @tsv'
+            # Reconcile manual overrides before deciding which bot labels to remove.
+            ownership="$(
+              gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/timeline?per_page=100" --paginate |
+                jq -rn --arg categories "$categories" '
+                  reduce (inputs[] | select(.event == "labeled")) as $event
+                    ({}; .[$event.label.name] = $event.actor.login) |
+                  [($categories | split("\n")[]) as $name |
+                    {name: $name, automatic: (.[$name] == "github-actions[bot]")}] |
+                  sort_by(.automatic)[] | [.name, .automatic] | @tsv'
             )"
-            while IFS= read -r category; do
-              actor=""
-              while IFS=$'\t' read -r event_label event_actor; do
-                if [[ "$event_label" == "$category" ]]; then actor="$event_actor"; fi
-              done <<< "$events"
-              if [[ "$actor" == "github-actions[bot]" ]]; then
-                bot_labels+=("$category")
-              elif [[ "$category" != "skip-release-notes" || "$category" == "$label" ]]; then
-                echo "Preserving existing $category label."
+            while IFS=$'\t' read -r category automatic; do
+              if [[ "$automatic" == false ]]; then
+                if [[ "$category" != "skip-release-notes" || "$category" == "$label" ]]; then
+                  echo "Preserving existing $category label."
+                  label=""
+                fi
+              elif [[ "$category" == "$label" ]]; then
                 label=""
-              fi
-            done <<< "$categories"
-          fi
-
-          # Bash 3.2 treats an empty array as unset under nounset.
-          if (( ${#bot_labels[@]} )); then
-            for current_label in "${bot_labels[@]}"; do
-              if [[ "$current_label" != "$label" ]]; then
-                gh api --method DELETE \
-                  "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels/$current_label" \
-                  --silent
               else
-                label=""
+                gh api --method DELETE \
+                  "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels/$category" --silent
               fi
-            done
+            done <<< "$ownership"
           fi
 
           if [[ -z "$label" ]]; then
