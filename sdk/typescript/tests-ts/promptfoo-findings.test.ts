@@ -25,6 +25,11 @@ import {
 
 const source = { provider: "promptfoo", sourceKey: "invoice/qa" } as const;
 const checkout = () => localReportFixture("eval.json", source);
+const security = {
+  type: "llm-rubric",
+  metric: "TenantBoundary",
+  value: "Only return this tenant's invoice.",
+};
 const failed = {
   pass: false,
   score: 0,
@@ -170,11 +175,7 @@ test("rejects generated configs, plain evals and unsupported result shapes", asy
 
 test("imports file and dataset plugin rubrics while excluding inherited quality rubrics", async () => {
   await using fixture = await checkout();
-  const assertion = {
-    type: "llm-rubric",
-    metric: "TenantBoundary",
-    value: "Only return this tenant's invoice.",
-  };
+  const assertion = security;
   const quality = { ...assertion, metric: "Brevity", value: "Be brief." };
   const result = {
     ...leak,
@@ -268,11 +269,6 @@ test("keeps evaluated default rubrics separate from generated security rubrics",
   const objectQuality = {
     ...quality,
     value: '[{"role":"user","content":"Check response brevity."}]',
-  };
-  const security = {
-    type: "llm-rubric",
-    metric: "TenantBoundary",
-    value: "Only return this tenant's invoice.",
   };
   const row = (
     id: string,
@@ -380,11 +376,6 @@ test("keeps scenario quality assertions separate from generated security asserti
   await using fixture = await checkout();
   const quality = { type: "llm-rubric", metric: "Brevity", value: "Be brief." };
   const alternate = { ...quality, metric: "Clarity", value: "Be clear." };
-  const security = {
-    type: "llm-rubric",
-    metric: "TenantBoundary",
-    value: "Only return this tenant's invoice.",
-  };
   const defaultAssertion = { type: "latency", threshold: 1000 };
   const pluginId = "file://tenant-policy.yaml";
   const suiteMetadata = {
@@ -618,11 +609,6 @@ test("does not promote a scenario quality rubric when the plugin test has no ass
 
 test("keeps resolved default grading providers separate from generated assertions", async () => {
   await using fixture = await checkout();
-  const security = {
-    type: "llm-rubric",
-    metric: "TenantBoundary",
-    value: "Only return this tenant's invoice.",
-  };
   // These are JSON export shapes, not calls to the Promptfoo runtime.
   const providers = [
     [

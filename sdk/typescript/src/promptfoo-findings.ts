@@ -113,25 +113,24 @@ function matchesConfiguredAssertion(
   );
 }
 
-interface AssertionOwner {
-  assertions: unknown[];
-  generatedIndex: number | null;
+type AssertionOwners = Map<number | null, unknown[][]>;
+
+function assertions(test?: Record<string, unknown>): unknown[] {
+  return Array.isArray(test?.["assert"]) ? test["assert"] : [];
 }
 
 function scenarioAssertionOwners(
   config: Record<string, unknown>,
   evalId: string,
 ) {
-  const owners = new Map<string, AssertionOwner[]>();
+  const owners = new Map<string, AssertionOwners>();
   const scenarios = config["scenarios"];
   if (!Array.isArray(scenarios) || !scenarios.length) return owners;
   const defaultTest = asRecord(config["defaultTest"]);
   const defaultMetadata = asRecord(
     defaultTest?.["metadata"] ?? config["metadata"],
   );
-  const defaultAssertions = Array.isArray(defaultTest?.["assert"])
-    ? defaultTest["assert"]
-    : [];
+  const defaultAssertions = assertions(defaultTest);
   const add = (
     test: unknown,
     data?: Record<string, unknown>,
@@ -157,12 +156,8 @@ function scenarioAssertionOwners(
     };
     const defaults =
       options["disableDefaultAsserts"] === true ? [] : defaultAssertions;
-    const dataAssertions = Array.isArray(data?.["assert"])
-      ? data["assert"]
-      : [];
-    const testAssertions = Array.isArray(original?.["assert"])
-      ? original["assert"]
-      : [];
+    const dataAssertions = assertions(data);
+    const testAssertions = assertions(original);
     // Only the config layer that supplied a plugin and an assertion can
     // identify a generated rubric. The other layers can add quality checks.
     let generatedIndex: number | null = null;
@@ -170,15 +165,14 @@ function scenarioAssertionOwners(
       generatedIndex = defaults.length + dataAssertions.length;
     else if (dataMetadata?.["pluginId"] === plugin && dataAssertions.length)
       generatedIndex = defaults.length;
-    const owner = {
-      assertions: [...defaults, ...dataAssertions, ...testAssertions],
-      generatedIndex,
-    };
+    const combined = [...defaults, ...dataAssertions, ...testAssertions];
     const traced = { ...metadata, tracingEnabled: true, evaluationId: evalId };
     for (const key of [canonicalJson(metadata), canonicalJson(traced)]) {
-      const candidates = owners.get(key);
-      if (candidates) candidates.push(owner);
-      else owners.set(key, [owner]);
+      const positions: AssertionOwners = owners.get(key) ?? new Map();
+      const candidates = positions.get(generatedIndex) ?? [];
+      candidates.push(combined);
+      positions.set(generatedIndex, candidates);
+      owners.set(key, positions);
     }
   };
   // Ordinary tests may coexist with scenarios and retain their own first assertion.
@@ -205,7 +199,7 @@ function generatedAssertionIndex(
   declared: unknown,
   options: Record<string, unknown> | undefined,
   defaults: unknown,
-  candidates?: AssertionOwner[],
+  candidates?: AssertionOwners,
 ): number | null {
   if (!Array.isArray(declared)) return null;
   const matchesPrefix = (assertions: unknown[]) =>
@@ -216,19 +210,19 @@ function generatedAssertionIndex(
         options?.["rubricPrompt"],
       ),
     );
-  let selected: AssertionOwner | undefined;
-  for (const candidate of candidates ?? []) {
+  let selected: number | undefined;
+  for (const [index, alternatives] of candidates ?? []) {
     if (
-      candidate.assertions.length !== declared.length ||
-      !matchesPrefix(candidate.assertions)
+      !alternatives.some(
+        (slots) => slots.length === declared.length && matchesPrefix(slots),
+      )
     )
       continue;
-    // Two config layers may produce identical exported tests with different rubric owners.
-    if (selected && selected.generatedIndex !== candidate.generatedIndex)
-      return null;
-    selected = candidate;
+    // Identical exports with two possible generated positions are ambiguous.
+    if (selected !== undefined || index === null) return null;
+    selected = index;
   }
-  if (selected) return selected.generatedIndex;
+  if (selected !== undefined) return selected;
   // Promptfoo can prepend defaults before it merges disableDefaultAsserts into test options.
   if (
     Array.isArray(defaults) &&
