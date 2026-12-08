@@ -1,7 +1,7 @@
 import { errorMessage } from "../errors.js";
 import type { Finding } from "../models.js";
 import { VERSION } from "../version.js";
-import { encodeEmbedding } from "./embedding-tokenizer.js";
+import { createEmbeddingEncoder } from "./embedding-tokenizer.js";
 import { FindingsError } from "./errors.js";
 import type { FindingEmbedding } from "./storage.js";
 
@@ -11,6 +11,7 @@ export const EMBEDDINGS_URL = "https://api.openai.com/v1/embeddings";
 const MAX_INPUT_TOKENS = 8192;
 const MAX_REQUEST_TOKENS = 300_000;
 const MAX_REQUEST_INPUTS = 2048;
+let encode: ReturnType<typeof createEmbeddingEncoder> | undefined;
 
 export interface FindingEmbedder {
   embed(findings: readonly Finding[]): Promise<FindingEmbedding[]>;
@@ -64,8 +65,9 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
     );
     let chunks: Chunk[] = [];
     let requestTokens = 0;
+    encode ??= createEmbeddingEncoder();
     for (const [findingIndex, finding] of findings.entries()) {
-      const tokens = encodeEmbedding(JSON.stringify(finding));
+      const tokens = encode(JSON.stringify(finding));
       for (let start = 0; start < tokens.length; start += MAX_INPUT_TOKENS) {
         const chunk = tokens.slice(start, start + MAX_INPUT_TOKENS);
         if (
