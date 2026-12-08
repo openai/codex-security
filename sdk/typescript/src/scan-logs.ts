@@ -169,14 +169,14 @@ export async function readScanLogs(options: ScanLogOptions) {
       if (marker.index)
         originals.add(join(parent, name.slice(0, marker.index)));
     }
+    const workers = Array.from(
+      traversed,
+      (id) => logs.get(id)?.[0].workingDirectory,
+    );
     if (name.startsWith(".previous-")) {
       // A short archive has no readable source name. Only already-bound
       // sessions can supply a sibling whose complete filename matches its hash.
-      const boundCwds = [
-        root?.workingDirectory,
-        ...Array.from(traversed, (id) => logs.get(id)?.[0].workingDirectory),
-      ];
-      for (const cwd of boundCwds) {
+      for (const cwd of [root?.workingDirectory, ...workers]) {
         if (!cwd) continue;
         const path = relative(parent, cwd);
         const sibling = path.split(sep, 1)[0];
@@ -196,17 +196,25 @@ export async function readScanLogs(options: ScanLogOptions) {
       if (
         (root?.workingDirectory != null &&
           relative(original, root.workingDirectory) === "") ||
-        Array.from(traversed).some((threadId) => {
-          const cwd = logs.get(threadId)?.[0].workingDirectory;
-          return cwd != null && isScanArtifactDirectory(original, cwd);
-        })
+        workers.some(
+          (cwd) => cwd != null && isScanArtifactDirectory(original, cwd),
+        )
       )
         directories.push(original);
     }
+    // Infer workers at their recorded precision, keeping an explicit log cutoff exact.
+    const end = options.logCompletedAt ?? options.completedAt;
+    const precision = options.logCompletedAt == null ? "left" : "exact";
     for (const session of children.get(null) ?? []) {
+      const { timestamp, workingDirectory } = session;
+      if (session === root || timestamp === null || workingDirectory === null)
+        continue;
       if (
-        session !== root &&
-        belongsToScan(session, directories, startedAt, options)
+        compareTimestamps(timestamp, startedAt, "left") >= 0 &&
+        (end == null || compareTimestamps(timestamp, end, precision) < 0) &&
+        directories.some((dir) =>
+          isScanArtifactDirectory(dir, workingDirectory),
+        )
       ) {
         included.add(session.threadId);
         traversed.add(session.threadId);
@@ -263,29 +271,6 @@ export async function readScanLogs(options: ScanLogOptions) {
     })),
     events,
   };
-}
-
-function belongsToScan(
-  session: SessionLog,
-  directories: string[],
-  startedAt: string,
-  options: ScanLogOptions,
-): boolean {
-  const { timestamp, workingDirectory } = session;
-  if (timestamp === null || workingDirectory === null) return false;
-  // A worker's timestamp can omit sub-millisecond digits present in the scan window.
-  const subMilliseconds = /(?<=\.\d{3})\d+/u;
-  const width = timestamp.match(subMilliseconds)?.[0].length ?? 0;
-  const truncate = (digits: string) => digits.slice(0, width);
-  const start = startedAt.replace(subMilliseconds, truncate);
-  const end =
-    options.logCompletedAt ??
-    options.completedAt?.replace(subMilliseconds, truncate);
-  return (
-    compareTimestamps(timestamp, start) >= 0 &&
-    (end == null || compareTimestamps(timestamp, end) < 0) &&
-    directories.some((dir) => isScanArtifactDirectory(dir, workingDirectory))
-  );
 }
 
 // Prefer a longer copy only when it preserves every event in the earlier copy.
