@@ -88,6 +88,26 @@ test("accepts tracked Markdown blocks and natural breaks, ignoring untracked pro
   assert.equal(result.stderr, "");
 });
 
+test("fence indentation is relative to the containing Markdown block", (t) => {
+  const root = fixture(t, {
+    "top.md":
+      "~~~markdown\n    ~~~text\n    ~~~\nWrapped\nexample\n   ~~~\nWrapped\nprose.",
+    "list.md":
+      "- List:\nLazy continuation.\n\n    ~~~markdown\n      ~~~\n  Wrapped\n  example\n     ~~~\n  Wrapped\n  prose.",
+    "heading.md": "- List:\n# Heading\n\n    ~~~\nWrapped\nprose.",
+    "tab.md": "~~~\n\t~~~\nWrapped\nexample\n~~~\nWrapped\nprose.",
+  });
+  const result = runChecker("--plugin-root", root);
+  assert.equal(result.status, 1);
+  assert.deepEqual(
+    result.stderr
+      .trim()
+      .split("\n")
+      .map((line) => line.split(": ")[0]),
+    ["heading.md:5", "list.md:9", "tab.md:6", "top.md:7"],
+  );
+});
+
 test("checkout preserves LF source and launcher bytes with autocrlf", (t) => {
   const files = {
     ".gitattributes": readFileSync(

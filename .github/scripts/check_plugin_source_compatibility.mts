@@ -3,6 +3,7 @@
 
 import { spawnSync } from "node:child_process";
 import { lstatSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { basename, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -43,28 +44,46 @@ function isMarkdownBlock(line: string): boolean {
   );
 }
 
+// CI compiles the checker with the plugin toolchain. Local builds use the SDK.
+const require = createRequire(import.meta.url);
+const markdownPlugin = require.resolve("prettier/plugins/markdown", {
+  paths: [
+    resolve(import.meta.dirname, "../../plugins/codex-security/mcp-app"),
+    resolve(import.meta.dirname, "../../sdk/typescript"),
+  ],
+});
+const markdown = require(markdownPlugin).parsers.markdown;
+
+type MarkdownNode = {
+  type: string;
+  children?: MarkdownNode[];
+  position: { start: { line: number }; end: { line: number } };
+};
+
+function* codeLines(node: MarkdownNode): Generator<number> {
+  if (node.type === "code") {
+    const { start, end } = node.position;
+    for (let line = start.line; line <= end.line; line++) yield line;
+  }
+  for (const child of node.children ?? []) yield* codeLines(child);
+}
+
 function* hardWrappedLines(content: string): Generator<number> {
   const lines = content.split(
     /\r\n|[\n\r\v\f\u001c-\u001e\u0085\u2028\u2029]/u,
   );
-  let fence: string | undefined;
-  let inFrontmatter = content.startsWith("---\n");
+  if (content.startsWith("---\n")) {
+    const end = lines.findIndex(
+      (line, index) => index > 0 && line.trimEnd() === "---",
+    );
+    if (end === -1) return;
+    lines.fill("", 0, end + 1);
+  }
+  const code = new Set(codeLines(markdown.parse(lines.join("\n"))));
   for (let index = 0; index < lines.length - 1; index++) {
+    if (code.has(index + 1)) continue;
     const line = lines[index]!;
     const stripped = line.trim();
-    if (inFrontmatter) {
-      if (index > 0 && line.trimEnd() === "---") inFrontmatter = false;
-      continue;
-    }
-    const marker = /^(?:`{3,}(?=[^`]*$)|~{3,})/u.exec(stripped)?.[0];
-    if (fence) {
-      if (marker?.startsWith(fence) && marker === stripped) fence = undefined;
-      continue;
-    }
-    if (marker) {
-      fence = marker;
-      continue;
-    }
     const followingLine = lines[index + 1]!;
     if (!/[A-Za-z0-9]$/u.test(stripped)) continue;
     if (!/^[A-Za-z0-9`(]/u.test(followingLine.trimStart())) continue;
