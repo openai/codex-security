@@ -14,7 +14,25 @@ import { fixturePython } from "./support/python.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
 const exec = promisify(execFile);
-export const scripts = join(import.meta.dirname, "../../scripts");
+export const pluginRoot = join(import.meta.dirname, "../..");
+const scripts = join(pluginRoot, "scripts");
+const workbenchPath = join(scripts, "workbench_db.py");
+const interruptPublication = `
+import os, runpy, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import workbench_saved_results
+
+def interrupt_publication(*args, **kwargs):
+    raise OSError("Synthetic publication interruption.")
+
+workbench_saved_results._write_prepared_scan_finalization = interrupt_publication
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+`;
+
+export function isolatedScript(...args: string[]) {
+  return exec(fixturePython, ["-I", "-X", "utf8", ...args], { cwd: scripts });
+}
 
 export function createWorkbenchRunner(
   root: string,
@@ -26,25 +44,9 @@ export function createWorkbenchRunner(
     input?: string | Buffer,
     format: "json" | "text" = "json",
   ) => {
-    const workbenchPath = join(scripts, "workbench_db.py");
     const command = [workbenchPath, ...args];
-    if (interruptFinalization && args[0] === "fail-scan") {
-      command.unshift(
-        "-c",
-        `
-import os, runpy, sys
-sys.path.insert(0, os.path.dirname(sys.argv[1]))
-import workbench_saved_results
-
-def interrupt_publication(*args, **kwargs):
-    raise OSError("Synthetic publication interruption.")
-
-workbench_saved_results._write_prepared_scan_finalization = interrupt_publication
-sys.argv = sys.argv[1:]
-runpy.run_path(sys.argv[0], run_name="__main__")
-`,
-      );
-    }
+    if (interruptFinalization && args[0] === "fail-scan")
+      command.unshift("-c", interruptPublication);
     const execution = exec(fixturePython, command, {
       signal,
       env: {
