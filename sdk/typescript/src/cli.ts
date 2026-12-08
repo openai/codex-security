@@ -159,7 +159,7 @@ import {
   type ExternalPublicationProgress,
   type ExternalPublicationResult,
 } from "./external-findings-publish.js";
-import { prepareStoredFindingsPublication } from "./stored-findings-publication.js";
+import { prepareStoredImportPublication } from "./stored-findings-publication.js";
 import { prepareLocalExternalImport } from "./external-findings-import.js";
 import { continuumRowErrors } from "./private-finding-import.js";
 import {
@@ -4506,30 +4506,11 @@ export async function main(
                 throw new CodexSecurityError(
                   "--import-id cannot be combined with a file, --provider, --source-key or reader options.",
                 );
-              const { groups, excluded } =
-                await prepareStoredFindingsPublication(
-                  { repository: directory, importId },
-                  { repository: options.repository },
-                  cloudDependencies,
-                );
-              const [group] = groups;
-              if (!group)
-                throw new NoPublishableFindingsError({
-                  read: excluded.length,
-                  findings: [],
-                  excluded: excluded.map(
-                    ({ sourceFindingId, reason }, index) => ({
-                      position: index + 1,
-                      source_finding_id: sourceFindingId,
-                      reason,
-                    }),
-                  ),
-                });
-              // An import ID pins one provider and source key in one checkout.
-              if (groups.length !== 1)
-                throw new CodexSecurityError(
-                  "A saved import must contain exactly one source.",
-                );
+              const group = await prepareStoredImportPublication(
+                { repository: directory, importId },
+                { repository: options.repository },
+                cloudDependencies,
+              );
               prepared = {
                 preview: group.preview,
                 publish: () => group.publish(group.reviewId),
