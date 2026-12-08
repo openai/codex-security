@@ -1,5 +1,12 @@
+import { errorMonitor } from "node:events";
+import { writeSource } from "./support/shell.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { emptyPage } from "./support/linear-pagination.js";
+import {
+  copyPublicationScan,
+  publicationHistory,
+  seedPublicationScan,
+} from "./support/publication-history.js";
 import { resolving } from "./support/promises.js";
 import { parse as parseToml } from "smol-toml";
 import { afterEach, describe, expect, test, mock, spyOn } from "bun:test";
@@ -26,7 +33,12 @@ import { ContinuumValidationProvider } from "../src/continuum-validation-provide
 import { ScanResult } from "../src/index.js";
 import { creation } from "./support/continuum-validation-fixtures.js";
 import type { LinearClientFactory } from "../src/linear.js";
-import { capture, dependencies, type OnCodex } from "./cli-fixtures.js";
+import {
+  capture,
+  completePatch,
+  dependencies,
+  type OnCodex,
+} from "./cli-fixtures.js";
 import {
   temporaryDirectory,
   createTemporaryDirectories,
@@ -675,7 +687,7 @@ describe("scan and patch workflow", () => {
       });
       const failure = new Error("Synthetic patch output failure");
       const emitted = failOutput
-        ? new Promise<Error>((resolve) => stdout.once("error", resolve))
+        ? new Promise<Error>((resolve) => stdout.once(errorMonitor, resolve))
         : undefined;
       const stderr = capture();
       let patched = false;
@@ -2050,6 +2062,7 @@ describe("scan and patch workflow", () => {
       ["github", "create"],
       ["gitlab", "push"],
       ["gitlab", "create"],
+      ["gitlab", "lost create response"],
     ])(
       "resumes %s publication after %s fails without patching again",
       async (provider, failure) => {
@@ -2135,6 +2148,10 @@ describe("scan and patch workflow", () => {
             }
             created += 1;
             publishedUrl = url;
+            if (failure === "lost create response" && failOnce) {
+              failOnce = false;
+              throw new Error("Connection closed after creation");
+            }
             return url;
           },
         };
@@ -2148,7 +2165,7 @@ describe("scan and patch workflow", () => {
         expect(
           git("config", "--get", `branch.${branch}.codexSecurityPatchCommit`),
         ).toBe(commit);
-        if (failure === "create") {
+        if (failure !== "push") {
           expect(git("rev-parse", `origin/${branch}`)).toBe(commit);
         }
         await writeFile(join(repository, "unrelated.ts"), "later local work\n");
@@ -2168,6 +2185,7 @@ describe("scan and patch workflow", () => {
         expect(git("rev-parse", `origin/${branch}`)).toBe(commit);
         expect(git("diff", "--name-only")).toBe("unrelated.ts");
 
+        if (failure === "lost create response") expect(pushCalls).toBe(1);
         const pushes = pushCalls;
         const repeated = await runWorkflow(
           ["patch", "--resume-pr", branch],
@@ -3631,6 +3649,160 @@ describe("scan and patch workflow", () => {
       expect(outcome.stderr).not.toContain("\u001b");
     },
   );
+
+  test("patching an occurrence ID finds its owning scan and uses that checkout", async () => {
+    const root = await fixtures.create("saved-patch-");
+    const repository = join(root, "repository");
+    const scanId = crypto.randomUUID();
+    const { findings, workbench, databasePath } = await publicationHistory(
+      root,
+      scanId,
+    );
+    // Another checkout has a newer occurrence that sorts first in global history.
+    const newer = join(root, "other", "scan");
+    await copyPublicationScan(newer, crypto.randomUUID(), 1);
+    await seedPublicationScan(databasePath, newer, "2026-08-02T00:00:00Z");
+    initializePatchGit(repository);
+    const { occurrenceId, findingId } = findings[1]!;
+    const outcome = await runWorkflow(["patch", occurrenceId, "--json"], {
+      currentDirectory: root,
+      onWorkbench: workbench,
+      onRepositoryCommand: runGitRepositoryCommand,
+      readSavedFindings: async (id) => {
+        expect(id).toBe(scanId);
+        return findings;
+      },
+      onCodex: (_args, output) => {
+        expect(output!.appServer!.directory).toBe(repository);
+        const patched = completePatch(output);
+        writeSource(repository, patched.locations[0]!.path, "fixed\n");
+        expect(patched).toMatchObject({
+          occurrenceId,
+          findingId,
+        });
+        return 0;
+      },
+    });
+    expect(outcome.exitCode, outcome.stderr + outcome.stdout).toBe(0);
+    expect(JSON.parse(outcome.stdout)).toMatchObject({
+      scanId,
+      repository,
+      patches: [{ occurrenceId, status: "verified" }],
+    });
+  });
+
+  test("patches high findings from every page of the latest completed scan in this checkout", async () => {
+    const result = resultWithFindings(["high", "medium", "critical"]);
+    const findings = result.findings.findings as unknown as JsonObject[];
+    const directory = await fixtures.create("saved-patch-");
+    const validation = "Build the app and run the regression tests.\n";
+    const repository = join(directory, "repo");
+    await mkdir(repository);
+    initializePatchGit(repository);
+    let patched = 0;
+    const file = join(directory, "validation.md");
+    await writeFile(file, validation);
+    const assessment = mock(async () => patchRiskAssessment());
+    const outcome = await runWorkflow(
+      [
+        "patch",
+        "--scan",
+        "latest",
+        "--severity",
+        "high",
+        "--json",
+        "--validation-prompt-file",
+        "validation.md",
+        "--verification-mode",
+        "static",
+      ],
+      {
+        currentDirectory: directory,
+        onRepositoryCommand: runGitRepositoryCommand,
+        onCodex: async (_args, output) => {
+          expect(output!.appServer!.directory).toBe(repository);
+          expect(output!.appServer!.prompt).toContain(
+            JSON.stringify(validation),
+          );
+          expect(output!.appServer!.prompt).toContain(
+            "Verification mode: static",
+          );
+          await rm(file, { force: true });
+          const finding = completePatch(
+            output,
+            patched++
+              ? {
+                  status: "blocked",
+                  files: [],
+                  verification: undefined,
+                  reason: "Need confirmation.",
+                }
+              : {},
+          );
+          if (patched === 1)
+            writeSource(repository, finding.locations[0]!.path, "fixed\n");
+          return 0;
+        },
+        result,
+        onWorkbench: (args): JsonObject => {
+          switch (args[0]) {
+            case "list-scans":
+              expect(args).toEqual([
+                "list-scans",
+                "--repository",
+                directory,
+                "--status",
+                "complete",
+              ]);
+              return { scans: [{ scanId: "scan-complete" }] };
+            case "get-scan":
+              expect(args[args.indexOf("--scan-id") + 1]).toBe("scan-complete");
+              return {
+                scan: {
+                  scanId: "scan-complete",
+                  targetPath: repository,
+                  findings: [],
+                  findingsTruncated: true,
+                },
+              };
+            case "list-findings":
+              expect(args[args.indexOf("--scan-id") + 1]).toBe("scan-complete");
+              expect(args[args.indexOf("--status") + 1]).toBe("open");
+              if (!args.includes("--offset"))
+                return {
+                  findingsPage: {
+                    findings: findings.slice(0, 2),
+                    nextOffset: 2,
+                  },
+                };
+              expect(args[args.indexOf("--offset") + 1]).toBe("2");
+              return {
+                findingsPage: { findings: findings.slice(2), nextOffset: null },
+              };
+            default:
+              throw new Error(args.join(" "));
+          }
+        },
+      },
+      {
+        configure: (deps) => {
+          deps.assessPatchRisk = assessment;
+        },
+      },
+    );
+    expect(outcome.exitCode, outcome.stderr).toBe(1);
+    expect(assessment).not.toHaveBeenCalled();
+    const value = JSON.parse(outcome.stdout);
+    expect(value.patchRisk).toBeUndefined();
+    expect(value).toMatchObject({
+      scanId: "scan-complete",
+      repository,
+      patches: [
+        { occurrenceId: "occ_1", status: "verified" },
+        { occurrenceId: "occ_3", status: "blocked" },
+      ],
+    });
+  });
 
   test("resolves a finding identifier to its saved scan and checkout", async () => {
     const result = resultWithFindings(["high"]);
