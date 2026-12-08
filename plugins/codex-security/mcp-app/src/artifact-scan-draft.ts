@@ -6,7 +6,12 @@ import {
   validateRetainedCoverage,
   validateWorkerReport,
 } from "./coverage-publication.js";
-import { asRecord, isNonEmptyString, isRecord as isObject } from "./record.js";
+import {
+  asRecord,
+  canonicalJson,
+  isNonEmptyString,
+  isRecord as isObject,
+} from "./record.js";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { basename, dirname, join, posix, sep } from "node:path";
@@ -2750,7 +2755,7 @@ function coverageHasOutstandingWork(reviewState: JsonObject): boolean {
 function exactUnion<Value>(...groups: Value[][]): Value[] {
   const seen = new Set<string>();
   return groups.flat().filter((value) => {
-    const key = JSON.stringify(value);
+    const key = canonicalJson(value);
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
