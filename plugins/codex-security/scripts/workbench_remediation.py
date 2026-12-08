@@ -99,19 +99,18 @@ def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
             pending_file = git_header = True
             bare_files += 1
             remaining = 0
-        elif (pending_file or files) and (hunk := _HUNK_HEADER.match(line)):
-            git_header = False
-            files += pending_file
-            pending_file = False
-            remaining = 0
-            with suppress(ValueError):
-                remaining = _hunk_count(hunk[1]) + _hunk_count(hunk[2])
         elif remaining > 0:
-            additions += line.startswith(b"+")
-            deletions += line.startswith(b"-")
+            added, removed = line.startswith(b"+"), line.startswith(b"-")
+            additions += added
+            deletions += removed
             if not line.startswith(b"\\ "):
                 # Context consumes one line on each side of the hunk.
-                remaining -= 1 if line.startswith((b"+", b"-")) else 2
+                remaining -= 1 if added or removed else 2
+        elif (pending_file or files) and (hunk := _HUNK_HEADER.match(line)):
+            files += pending_file
+            pending_file = git_header = False
+            with suppress(ValueError):
+                remaining = _hunk_count(hunk[1]) + _hunk_count(hunk[2])
         elif line.startswith(b"--- "):
             old_headers += 1
             if not git_header:
