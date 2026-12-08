@@ -15,7 +15,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import workbench_saved_results as saved_results
-from deep_scan_config import MAX_TIME_HOURS, normalize_saved_counts, resolve_deep_scan_setup
+from deep_scan_config import MAX_TIME_HOURS, check_count_limits, resolve_deep_scan_setup
 from finalize_scan_contract import ContractError, open_scan_local_file_descriptor
 from workbench.handoff import require_current_continuation, require_tokenless_scan_owner
 from workbench.storage import (
@@ -534,8 +534,6 @@ def deep_scan_result(
     start_disposition: str | None = None,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {"deepScan": deep_scan_state(connection, scan_id)}
-    if start_disposition == "joined" and result["deepScan"]["status"] == "running":
-        normalize_saved_counts(result["deepScan"]["config"])
     if start_disposition is not None:
         result["startDisposition"] = start_disposition
         scan = dependencies().require_scan(connection, scan_id)
@@ -557,7 +555,7 @@ def effective_deep_scan_config(
     """Use persisted workspace settings when available, otherwise resolve the current launch configuration."""
     if workspace is not None and workspace["deep_scan_config_json"] is not None:
         saved = json.loads(workspace["deep_scan_config_json"])
-        normalize_saved_counts(saved["settings"])
+        check_count_limits(saved["settings"])
         return saved
     return resolve_deep_scan_setup(project_json=args.deep_scan_project_json)
 

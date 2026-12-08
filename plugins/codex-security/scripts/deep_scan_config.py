@@ -22,8 +22,6 @@ DEFAULT_STOP_AFTER_CONSECUTIVE_ERRORS = DEFAULTS["stopAfterConsecutiveErrors"]
 DEFAULT_MAX_DISCOVERY_RUNS = DEFAULTS["maxDiscoveryRuns"]
 DEFAULT_MAX_TIME_HOURS = DEFAULTS["maxTimeHours"]
 MAX_TIME_HOURS = 96
-# The SDK accepts the same counts only as JavaScript safe integers.
-MAX_SAFE_INTEGER = 2**53 - 1
 CONFIG_FIELDS = {
     "workers": "workers",
     "subagents": "subagents",
@@ -114,8 +112,9 @@ def resolve_deep_scan_setup(
         settings[name] = (
             require_positive_number(value, "deep_scan.max_time_hours")
             if name == "maxTimeHours"
-            else require_count(name, value)
+            else require_integer(value, f"deep_scan.{key}", minimum=0 if name == "subagents" else 1)
         )
+    check_count_limits(settings)
     return {
         "settings": settings,
         "sources": sources,
@@ -129,24 +128,27 @@ def resolve_deep_scan_setup(
     }
 
 
-def normalize_saved_counts(settings: dict[str, Any]) -> None:
-    """Validate counts before starting or rejoining a run created by an older plugin."""
-    for name, value in settings.items():
-        if name in CONFIG_FIELDS and name != "maxTimeHours":
-            settings[name] = require_count(name, value)
+def check_count_limits(settings: dict[str, int | float]) -> None:
+    """Keep resolved and persisted counts within the SDK's safe integer range."""
+    maximum = 2**53 - 1
+    for name, key in CONFIG_FIELDS.items():
+        if name != "maxTimeHours" and settings[name] > maximum:
+            raise SystemExit(f"deep_scan.{key} must be no greater than {maximum}.")
 
 
-def require_count(name: str, value: object) -> int:
-    """Accept integral floats and require a count within the SDK's safe integer range."""
-    label = f"deep_scan.{CONFIG_FIELDS[name]}"
-    minimum = 0 if name == "subagents" else 1
+def require_integer(value: object, label: str, *, minimum: int) -> int:
+    """Return an integer at least minimum, accepting integral floats and raising SystemExit for invalid counts."""
     if isinstance(value, float) and value.is_integer():
         value = int(value)
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-        qualifier = "a non-negative integer" if minimum == 0 else "a positive integer"
+        qualifier = (
+            "a non-negative integer"
+            if minimum == 0
+            else "a positive integer"
+            if minimum == 1
+            else f"an integer of at least {minimum}"
+        )
         raise SystemExit(f"{label} must be {qualifier}.")
-    if value > MAX_SAFE_INTEGER:
-        raise SystemExit(f"{label} must be no greater than {MAX_SAFE_INTEGER}.")
     return value
 
 
