@@ -6,6 +6,7 @@ import argparse
 import json
 import re
 import sys
+from collections.abc import Iterable, Iterator
 from itertools import islice
 from pathlib import Path
 from typing import Any
@@ -129,7 +130,7 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
                     section[assessment] = {assessment_key: assessment_value}
         core[key] = bounded_finding_section(section, maximum_bytes, priority_keys, reserved_fields)
 
-    evidence_key, evidence = merged_bounded_code_evidence(value)
+    evidence_key, evidence, more = split_code_evidence(value)
     if evidence_key is not None:
         core[evidence_key] = evidence
     for key in ("provenance", "evidence", "evidenceExcerpt"):
@@ -182,11 +183,21 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
         if all(key in projected_core for key in core):
             break
     ordered_guidance = dict(sorted(guidance.items(), key=lambda entry: bool(entry[1])))
-    return bounded_json_value(
+    preview = bounded_json_value(
         {**metadata, **projected_core, **ordered_guidance, **non_list_guidance},
         FINDING_DETAILS_PREVIEW_BYTES,
         max_depth=5,
     )
+    # Fill spare space with complete evidence rows after budgeting all other fields.
+    selected = preview.get(evidence_key)
+    if isinstance(selected, list) and len(selected) == FINDING_CODE_EVIDENCE_LIMIT:
+        remaining = FINDING_DETAILS_PREVIEW_BYTES - json_size(preview)
+        for row in more:
+            if bounded_json_value(row, remaining - 1, max_depth=3) != row:
+                break
+            selected.append(row)
+            remaining -= json_size(row) + 1
+    return preview
 
 
 def bounded_finding_section(
@@ -207,62 +218,49 @@ def bounded_finding_section(
     for key in (*priority_keys, *value):
         if key in value and key not in ordered:
             ordered[key] = value[key]
-    evidence_key, evidence = merged_bounded_code_evidence(ordered)
+    evidence_key, evidence, _ = split_code_evidence(ordered)
     if evidence_key is not None:
         ordered[evidence_key] = evidence
         ordered.pop("code_evidence" if evidence_key == "codeEvidence" else "codeEvidence", None)
     return bounded_json_value(ordered, maximum_bytes)
 
 
-def merged_bounded_code_evidence(value: dict[str, Any]) -> tuple[str | None, Any]:
-    """Return the preferred evidence key and the preview data to store under it.
-
-    Merge camelCase and snake_case catalogs by evidence ID, keeping the first
-    eligible snippet per ID. Return (None, None) if both keys are absent.
-    If neither value is a list, preserve the first supplied value.
-    """
-    evidence_keys = [key for key in ("codeEvidence", "code_evidence") if key in value]
-    if not evidence_keys:
-        return None, None
-    catalogs = [value[key] for key in evidence_keys if isinstance(value[key], list)]
+def split_code_evidence(
+    value: dict[str, Any],
+) -> tuple[str | None, Any, Iterable[dict[str, Any]]]:
+    """Split the merged catalogs into reserved snippets and the remaining rows."""
+    keys = [key for key in ("codeEvidence", "code_evidence") if key in value]
+    if not keys:
+        return None, None, ()
+    catalogs = [value[key] for key in keys if isinstance(value[key], list)]
     if not catalogs:
-        return evidence_keys[0], value[evidence_keys[0]]
-    bounded = {}
+        return keys[0], value[keys[0]], ()
+    rows = _preview_evidence_rows(catalogs)
+    return keys[0], list(islice(rows, FINDING_CODE_EVIDENCE_LIMIT)), rows
+
+
+def _preview_evidence_rows(catalogs: list[list[Any]]) -> Iterator[dict[str, Any]]:
+    seen = set()
     for item in code_evidence_rows(*catalogs):
-        if not isinstance(item.get("id"), str) or not item["id"].strip():
+        key = item.get("id")
+        if not isinstance(key, str) or not key.strip() or key in seen:
             continue
-        if item["id"] in bounded:
-            continue
-        if len(bounded) >= FINDING_CODE_EVIDENCE_LIMIT:
-            return evidence_keys[0], list(bounded.values())
-        evidence = dict(item)
-        for field in ("explanation", "label", "language", "path"):
-            if field in evidence and not isinstance(evidence[field], str):
-                evidence.pop(field)
-        if (
-            "role" in evidence
-            and evidence["role"] is not None
-            and not isinstance(evidence["role"], str)
-        ):
-            evidence.pop("role")
-        start_line = evidence.get("startLine")
-        if "startLine" in evidence and (
-            not isinstance(start_line, int) or isinstance(start_line, bool) or start_line < 1
-        ):
-            evidence.pop("startLine")
-        end_line = evidence.get("endLine")
-        if (
-            "endLine" in evidence
-            and end_line is not None
-            and (not isinstance(end_line, int) or isinstance(end_line, bool) or end_line < 1)
-        ):
-            evidence.pop("endLine")
-        evidence["code"] = bounded_json_text(
-            evidence["code"],
-            FINDING_CODE_EVIDENCE_SNIPPET_BYTES,
-        )
-        bounded[item["id"]] = evidence
-    return evidence_keys[0], list(bounded.values())
+        code = bounded_json_text(item["code"], FINDING_CODE_EVIDENCE_SNIPPET_BYTES)
+        if len(seen) >= FINDING_CODE_EVIDENCE_LIMIT and code != item["code"]:
+            return
+        seen.add(key)
+        evidence = {**item, "code": code}
+        for field in ("explanation", "label", "language", "path", "role"):
+            text = evidence.get(field)
+            if not isinstance(text, str) and not (field == "role" and text is None):
+                evidence.pop(field, None)
+        for field in ("startLine", "endLine"):
+            line = evidence.get(field)
+            if field == "endLine" and line is None:
+                continue
+            if not isinstance(line, int) or isinstance(line, bool) or line < 1:
+                evidence.pop(field, None)
+        yield evidence
 
 
 def json_size(value: Any) -> int:
