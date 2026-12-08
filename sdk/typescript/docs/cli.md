@@ -295,12 +295,6 @@ comparisons, and deduplication preserve that selection. Relative helper paths an
 `auth.cwd` resolve from `CODEX_HOME` (default `~/.codex`). Comparisons and reviews
 also honor the selected command provider in that home's `config.toml`.
 
-SDK callers select a file with `codexOverrides: { profile: "NAME" }`.
-`--dry-run --json` shows the selected `modelProvider`, `model` and
-`authentication.source`. To test streaming and namespaced tools on a small
-repository you can share, replace `--dry-run` with `--full-output`. Check for
-`completed` in `data.manifest.scan.status` and open `data.reportPath`.
-
 For OrcaRouter, save this profile in `$CODEX_HOME/orcarouter.config.toml`
 (default `~/.codex/orcarouter.config.toml`), then run
 `codex-security scan . --codex 'profile="orcarouter"'`. Sign in to the 1Password CLI and
@@ -332,31 +326,22 @@ export FIREWORKS_API_KEY="<your-fireworks-api-key>"
 codex-security scan . --provider fireworks --model accounts/fireworks/models/qwen3-235b-a22b
 ```
 
-For Morse, save this profile in `$CODEX_HOME/morse.config.toml`
-(default `~/.codex/morse.config.toml`).
-
-```toml
-model_provider = "morse"
-model = "moonshotai/kimi-k3.1-pro"
-web_search = "disabled"
-
-[model_providers.morse]
-name = "Morse"
-base_url = "https://inference.trymorse.ai/v1"
-wire_api = "responses"
-env_key = "MORSE_API_KEY"
-```
-
-Set `MORSE_API_KEY` and run
-`codex-security scan . --codex 'profile="morse"' --dry-run --json`.
-This profile completed a Standard scan with a local Responses fixture.
-Live completion remains unverified. [Morse setup](https://trymorse.ai/inference/docs/tools/codex)
-
 When CLI or project settings select an external provider, supply its model
 with `--model` or native configuration. A provider selected only by a native
 Codex profile file can use the default model. An explicit
 `--provider openai` selects OpenAI. Omit `--provider` to retain the configured
 provider.
+
+For Morse, copy the provider TOML from its Codex setup guide into
+`$CODEX_HOME/morse.config.toml` (default `~/.codex/morse.config.toml`) and
+export `MORSE_API_KEY`. [Morse Codex setup](https://trymorse.ai/inference/docs/tools/codex#set-up)
+
+```bash
+codex-security scan . --codex "profile='morse'" --dry-run --json
+```
+
+Check that `modelProvider` is `morse`, `model` matches the profile and
+`authentication.source` is `MORSE_API_KEY`. Remove `--dry-run` to scan.
 
 For Opper, save this profile in `$CODEX_HOME/opper.config.toml`
 (default `~/.codex/opper.config.toml`). Opper requires `web_search = "disabled"`.
