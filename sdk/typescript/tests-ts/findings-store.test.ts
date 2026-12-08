@@ -57,30 +57,17 @@ async function fixture() {
   return { environment, store: new SqliteFindingsStore(environment) };
 }
 
-async function seedLegacyFinding(
-  environment: NodeJS.ProcessEnv,
-  original: Finding,
-) {
-  const python = await resolvePluginPython({ environment });
-  const databasePath = databaseFile(environment);
-  await mkdir(dirname(databasePath));
-  function apply(body: string, finding: Finding) {
-    const script = `import json, sqlite3, sys
+const findingFixture = `import json, sqlite3, sys
 sys.path.insert(0, sys.argv[2])
 db = sqlite3.connect(sys.argv[1])
 db.row_factory = sqlite3.Row
-finding = json.load(sys.stdin)
-${body}`;
-    execNodePython(
-      python,
-      ["-X", "utf8", "-c", script, databasePath, join(PLUGIN_ROOT, "scripts")],
-      environment,
-      JSON.stringify(finding),
-    );
-  }
-
-  apply(
-    `from workbench_schema import MIGRATIONS, apply_migrations
+action, finding = json.load(sys.stdin)
+if action == "index":
+    from workbench_finding_index import index_findings
+    with db:
+        index_findings(db, "scan", {"findings": [finding]}, "2026-01-02T00:00:00Z")
+    sys.exit()
+from workbench_schema import MIGRATIONS, apply_migrations
 timestamp = "2026-01-01T00:00:00Z"
 apply_migrations(db, tuple(m for m in MIGRATIONS if m[0] <= 32), lambda: timestamp, lambda _: None)
 with db:
@@ -89,16 +76,26 @@ with db:
     db.execute("INSERT INTO scans (id, workspace_id, target_id, target_path, target_revision, scope, mode, scan_dir, status, phase, started_at, created_at, updated_at) VALUES ('scan', 'workspace', 'repository-history', '/synthetic/repository', 'revision', '.', 'standard', '/synthetic/output', 'complete', 'reporting', ?, ?, ?)", (timestamp, timestamp, timestamp))
     db.execute("INSERT INTO findings (id, fingerprint, rule_id, identity_anchor, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", (finding["findingId"], finding["fingerprints"]["primary"], finding["ruleId"], finding["identity"]["anchor"], timestamp, timestamp))
     db.execute("INSERT INTO finding_occurrences (id, finding_id, scan_id, title, summary, severity, confidence, remediation, details_json, created_at) VALUES (?, ?, 'scan', ?, ?, ?, ?, ?, ?, ?)", (finding["occurrenceId"], finding["findingId"], finding["title"], finding["summary"], finding["severity"]["level"], finding["confidence"]["level"], finding["remediation"], json.dumps(finding), timestamp))
-`,
-    original,
-  );
-  return (finding: Finding) =>
-    apply(
-      `from workbench_finding_index import index_findings
-with db:
-    index_findings(db, "scan", {"findings": [finding]}, "2026-01-02T00:00:00Z")`,
-      finding,
+`;
+
+async function seedLegacyFinding(
+  environment: NodeJS.ProcessEnv,
+  original: Finding,
+) {
+  const python = await resolvePluginPython({ environment });
+  const databasePath = databaseFile(environment);
+  const scripts = join(PLUGIN_ROOT, "scripts");
+  await mkdir(dirname(databasePath));
+  function apply(action: "seed" | "index", finding: Finding) {
+    execNodePython(
+      python,
+      ["-X", "utf8", "-c", findingFixture, databasePath, scripts],
+      environment,
+      JSON.stringify([action, finding]),
     );
+  }
+  apply("seed", original);
+  return (finding: Finding) => apply("index", finding);
 }
 
 test("concurrent initialization failures are retryable, and a command failure keeps the resolved database", async () => {
