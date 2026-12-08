@@ -98,13 +98,12 @@ export async function collectCheckmarxCommand(args: string[]) {
   let capture: string | undefined;
   try {
     const blocked = sourceBoundary(options.source);
-    const tool = await options.prepare(blocked);
-    if (interrupted) return interrupted;
     capture = createCapture(blocked);
     const work = join(capture, "work");
     fs.mkdirSync(fsPath(work), { mode: 0o700 });
-    const { args, env } = tool.invocation(work);
-    child = start(tool.command, args, env, blocked);
+    const tool = await options.prepare(blocked, work);
+    if (interrupted) return interrupted;
+    child = start(tool.command, tool.args, tool.env, blocked);
     await once(child, "close");
     const { exitCode: code, signalCode: signal } = child;
     if (interrupted) return interrupted;
