@@ -2242,17 +2242,9 @@ def test_macos_offline_migration_recovers_resume_and_rejoin_before_registration(
         repository = linked
     run = partial(call_workbench, state)
     prompt = partial(
-        run,
-        "start-prompt-only-scan",
-        "--thread-id",
-        "prompt",
-        "--target-path",
-        str(repository),
-        "--scope",
-        ".",
-        "--mode",
-        "standard",
+        start_prompt_only_scan, state, repository, tmp_path / "scans", run=call_workbench
     )
+    join = partial(prompt, extra_args=("--join-only",))
     with monkeypatch.context() as legacy:
         disable_volume_identity(legacy)
         cli = create_cli_scan(state, tmp_path / "results", repository, complete=False)["scanId"]
@@ -2280,11 +2272,11 @@ def test_macos_offline_migration_recovers_resume_and_rejoin_before_registration(
     monkeypatch.setattr(filesystem_identity, "volume_identity", volume_identity)
     with pytest.raises(SystemExit, match="checkout"):
         resume()
-    assert prompt("--join-only") == {"newScanTarget": str(repository)}
+    assert join() == {"newScanTarget": str(repository)}
 
     checkout_volume = ("ab" * 16, 1)
     assert resume()["threadId"] == "original"
-    assert prompt("--join-only")["scan"]["scanId"] == saved
+    assert join()["scan"]["scanId"] == saved
     assert prompt()["scan"]["scanId"] == saved
 
 
