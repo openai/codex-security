@@ -108,19 +108,17 @@ async function matchesPinnedExecutable(
 ) {
   const { path, identity, sha256 } = executable;
   let observedTime = identity.ctimeNs;
-  let digest = sha256;
   while (true) {
     signal?.throwIfAborted();
     const current = await codexExecutableIdentity(path);
     signal?.throwIfAborted();
-    if (!sameCodexExecutableFile(current, identity) || digest !== sha256)
-      return false;
+    if (!sameCodexExecutableFile(current, identity)) return false;
     if (current.ctimeNs === observedTime) return true;
     if (sha256 === undefined) return false;
     // Windows can advance change time on first execution without changing bytes.
     // Require the pinned digest and stable metadata on both sides of the read.
     observedTime = current.ctimeNs;
-    digest = await codexExecutableDigest(path, signal);
+    if ((await codexExecutableDigest(path, signal)) !== sha256) return false;
   }
 }
 
