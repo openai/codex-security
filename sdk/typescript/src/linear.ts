@@ -67,11 +67,6 @@ export async function importLinearIssues(options: {
     );
   }
 
-  const {
-    AuthenticationLinearError,
-    ForbiddenLinearError,
-    RatelimitedLinearError,
-  } = await import("@linear/sdk");
   const client = await createLinearClient(
     apiKey ? { apiKey } : { accessToken },
     options.linearClient,
@@ -146,13 +141,14 @@ export async function importLinearIssues(options: {
     return imports;
   } catch (error) {
     if (error instanceof CodexSecurityError) throw error;
+    const linear = await import("@linear/sdk");
     if (
-      error instanceof AuthenticationLinearError ||
-      error instanceof ForbiddenLinearError
+      error instanceof linear.AuthenticationLinearError ||
+      error instanceof linear.ForbiddenLinearError
     ) {
       throw new CodexSecurityError("Linear authentication failed.");
     }
-    if (error instanceof RatelimitedLinearError) {
+    if (error instanceof linear.RatelimitedLinearError) {
       throw new CodexSecurityError(
         "Linear request was rate limited. Wait and retry.",
       );
