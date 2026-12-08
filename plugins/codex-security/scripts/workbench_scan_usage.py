@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from finalize_scan_contract import parse_timestamp
 from snapshot_sqlite import readonly_sqlite_uri
 from workbench.storage import archive_source_directory, worker_usage_directory
 
@@ -1473,11 +1474,7 @@ def _timestamp(value: object) -> datetime | None:
     if not isinstance(value, str) or not value:
         return None
     try:
-        parsed = (
-            datetime.fromisoformat(value.removesuffix("Z") + "+00:00")
-            if value.endswith("Z")
-            else datetime.fromisoformat(value)
-        )
+        parsed = parse_timestamp(value)
         return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else None
     except (ValueError, OverflowError):
         return None
