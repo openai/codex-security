@@ -2,6 +2,7 @@ import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
   extendsSessionLog,
   firstSessionEvent,
+  type HeaderDamage,
   replayingSessionEvent,
   sessionEvents,
   sessionFiles,
@@ -92,9 +93,9 @@ export function readSavedScanLogs(
 
 type SessionLog = NonNullable<Awaited<ReturnType<typeof findScanSession>>>;
 
-async function* scanSessions(codexHome: string, directory = "sessions") {
-  for await (const path of sessionFiles(join(codexHome, directory), true)) {
-    const first = await firstSessionEvent(path);
+async function* scanSessions(directory: string, damage: HeaderDamage) {
+  for await (const path of sessionFiles(directory, true)) {
+    const first = await firstSessionEvent(path, damage);
     if (first?.["type"] !== "session_meta" || !isRecord(first["payload"]))
       continue;
     const metadata = first["payload"];
@@ -116,9 +117,14 @@ async function* scanSessions(codexHome: string, directory = "sessions") {
 }
 
 export async function findScanSession(codexHome: string, threadId: string) {
-  for await (const session of scanSessions(codexHome)) {
+  const damage: HeaderDamage = {};
+  for await (const session of scanSessions(
+    join(codexHome, "sessions"),
+    damage,
+  )) {
     if (session.threadId === threadId) return session;
   }
+  if (damage.error) throw damage.error;
   return null;
 }
 
@@ -129,6 +135,7 @@ export async function readScanLogs(options: ScanLogOptions) {
       ? [options.codexHome]
       : options.codexHome,
   );
+  const damage: HeaderDamage = {};
   if (options.scanDirectory !== undefined) {
     const home = await recordedScanCodexHome(
       options.scanDirectory,
@@ -139,7 +146,7 @@ export async function readScanLogs(options: ScanLogOptions) {
   // Recovered workers retain their original home; the parent can use the current home.
   for (const directory of ["sessions", "archived_sessions"]) {
     for (const home of homes) {
-      for await (const session of scanSessions(home, directory)) {
+      for await (const session of scanSessions(join(home, directory), damage)) {
         const copies = logs.get(session.threadId);
         if (copies === undefined) logs.set(session.threadId, [session]);
         else copies.push(session);
@@ -149,6 +156,7 @@ export async function readScanLogs(options: ScanLogOptions) {
 
   const root = options.threadId ? logs.get(options.threadId)?.[0] : undefined;
   if (root === undefined && !options.allowMissingRoot) {
+    if (damage.error) throw damage.error;
     throw new CodexSecurityError(
       `No saved session logs are available for scan ${options.scanId}.`,
     );
@@ -256,6 +264,9 @@ export async function readScanLogs(options: ScanLogOptions) {
       traversed.add(session.threadId);
     }
   }
+  // A damaged header might belong to a missing owner or registered worker.
+  if (damage.error && (!included.size || !included.isSubsetOf(logs)))
+    throw damage.error;
   const sessions: SessionLog[] = [];
   for (const threadId of included) {
     const copies = logs.get(threadId);
@@ -384,8 +395,9 @@ function belongsToScan(
   startedAt: number,
   options: ScanLogOptions,
 ): boolean {
+  const cwd = session.workingDirectory;
   if (
-    session.workingDirectory === null ||
+    cwd === null ||
     session.startedAt === null ||
     session.startedAt < startedAt
   ) {
@@ -396,12 +408,8 @@ function belongsToScan(
       ? compareTimestamps(session.timestamp, options.logCompletedAt) < 0
       : options.completedAt == null ||
         session.startedAt < Date.parse(options.completedAt);
-  if (!beforeCompletion) return false;
-
-  for (const directoryRoot of directories) {
-    if (isScanArtifactDirectory(directoryRoot, session.workingDirectory)) {
-      return true;
-    }
-  }
-  return false;
+  return (
+    beforeCompletion &&
+    directories.some((root) => isScanArtifactDirectory(root, cwd))
+  );
 }

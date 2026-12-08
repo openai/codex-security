@@ -6,7 +6,7 @@ import { createInterface } from "node:readline";
 import { pipeline } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import zlib from "node:zlib";
-import { isRecord } from "./record.js";
+import { asRecord, isRecord } from "./record.js";
 import { createZstdDecompress } from "./session-decompression.js";
 
 export async function* sessionFiles(
@@ -94,18 +94,21 @@ function sessionEvent(line: string): Record<string, unknown> | undefined {
   }
 }
 
-export async function firstSessionEvent(path: string) {
+export type HeaderDamage = { error?: unknown };
+
+export async function firstSessionEvent(path: string, damage?: HeaderDamage) {
   const line = await firstNativeSessionLine(path);
   if (line !== undefined) {
     const event = sessionEvent(line);
     if (event !== undefined) return event;
   }
   // Also handles metadata split across frames and malformed prefix lines.
-  for await (const event of sessionEvents(path)) return event;
+  for await (const event of sessionEvents(path, damage)) return event;
 }
 
 export async function* sessionEvents(
   path: string,
+  damage?: HeaderDamage,
 ): AsyncGenerator<Record<string, unknown>> {
   try {
     for await (const line of sessionLines(path)) {
@@ -113,7 +116,12 @@ export async function* sessionEvents(
       if (event !== undefined) yield event;
     }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    const code = asRecord(error)?.["code"];
+    if (code === "ENOENT") return;
+    // Only header lookup can defer an fzstd decoder error (numeric code).
+    if (!damage || !path.endsWith(".zst") || typeof code !== "number")
+      throw error;
+    damage.error ??= error;
   }
 }
 

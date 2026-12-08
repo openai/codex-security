@@ -10,13 +10,13 @@ import re
 import sqlite3
 import sys
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import workbench_saved_results as saved_results
-from deep_scan_config import resolve_deep_scan_setup
+from deep_scan_config import MAX_TIME_HOURS, resolve_deep_scan_setup
 from finalize_scan_contract import (
     ContractError,
     PreparedScanFinalization,
@@ -2830,10 +2830,34 @@ def concurrent_launch_confirmation(
 def other_running_deep_scans(
     connection: sqlite3.Connection, current_scan_id: str | None = None
 ) -> list[dict[str, str]]:
-    """List other running Deep Scans ordered by most recent update, with target paths and phases."""
+    """List competing Deep Scans, excluding idle preflights, ordered by most recent update."""
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=MAX_TIME_HOURS)
+
+    def idle_preflight(scan: sqlite3.Row) -> bool:
+        # Registration can outlive the process that started it. Allow the full scan
+        # duration for a pending launch, then check for activity from its coordinator.
+        if scan["phase"] != "preflight":
+            return False
+        try:
+            if _parse_timestamp(scan["updated_at"]) >= cutoff:
+                return False
+            run = connection.execute(
+                "SELECT scan_id, updated_at, coordinator_generation "
+                "FROM deep_scan_runs WHERE scan_id = ?",
+                (scan["id"],),
+            ).fetchone()
+            return run is None or (
+                _parse_timestamp(run["updated_at"]) < cutoff
+                and not coordinator_lease_is_live(connection, run, scan, now.isoformat())
+            )
+        except (ValueError, TypeError):
+            # Keep the warning if a legacy timestamp cannot establish inactivity.
+            return False
+
     rows = connection.execute(
         """
-        SELECT id, target_path, phase, started_at, updated_at
+        SELECT id, target_path, phase, started_at, updated_at, scan_dir
         FROM scans
         WHERE mode = 'deep' AND status = 'running' AND id IS NOT ?
         ORDER BY updated_at DESC, started_at DESC, id
@@ -2849,6 +2873,7 @@ def other_running_deep_scans(
             "updatedAt": row["updated_at"],
         }
         for row in rows
+        if not idle_preflight(row)
     ]
 
 

@@ -7,6 +7,7 @@ import { isSafeNonNegativeInteger as safeInteger } from "./value.js";
 import { isRecord } from "./record.js";
 import { isAbsolute } from "node:path";
 import {
+  DAYBREAK_FEATURES,
   EXTERNAL_CODEX_PROVIDERS,
   MODEL_FILE_SETTINGS,
   isExternalModelProvider,
@@ -15,7 +16,10 @@ import {
   type JsonObject,
 } from "./config.js";
 
-export function scanPreflightCodexConfig(config: JsonObject): JsonObject {
+export function scanPreflightCodexConfig(
+  config: JsonObject,
+  resolved = resolveCodexProfile(config),
+): JsonObject {
   const safeProfileName = (value: unknown): value is string =>
     safeString(value) && /^[A-Za-z0-9_-]+$/u.test(value);
   const capabilityFeatures = (value: unknown): JsonObject => {
@@ -25,9 +29,7 @@ export function scanPreflightCodexConfig(config: JsonObject): JsonObject {
       "goals",
       "multi_agent",
       "enable_fanout",
-      "cli_daybreak",
-      "api_key_cyber_access_programs",
-      "api_key_model_discovery",
+      ...DAYBREAK_FEATURES,
       "shell_tool",
       "unified_exec",
     ]) {
@@ -109,7 +111,6 @@ export function scanPreflightCodexConfig(config: JsonObject): JsonObject {
     }
     return result;
   };
-  const resolved = resolveCodexProfile(config);
   const result = executionConfig(
     safeProfileName(config["profile"]) ? config : resolved,
   );
@@ -129,9 +130,7 @@ export function scanPreflightCodexConfig(config: JsonObject): JsonObject {
   const resolvedFeatures = capabilityFeatures(resolved["features"]);
   for (const key of [
     "code_mode",
-    "cli_daybreak",
-    "api_key_cyber_access_programs",
-    "api_key_model_discovery",
+    ...DAYBREAK_FEATURES,
     "shell_tool",
     "unified_exec",
   ]) {

@@ -1,9 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { createGitRepository } from "../../sdk/typescript/scripts/release-pr.mjs";
 import {
   renderProgress,
@@ -118,6 +125,23 @@ function fixture(repo) {
     body: () => comments.find(({ id }) => id === 101)?.body,
   };
 }
+
+test("an incomplete job page stops polling and leaves the progress comment intact", async () => {
+  const f = fixture();
+  f.setRun(1, "node-release");
+  await f.update(1);
+  const previous = f.body();
+  const writes = f.writes.length;
+  f.responses[jobsPath(1)] = { total_count: 2, jobs: [job("verify")] };
+  f.responses[jobsPath(1, 2)] = { total_count: 2, jobs: [] };
+
+  await assert.rejects(
+    () => f.update(1),
+    /Incomplete GitHub job listing for run 1/,
+  );
+  assert.equal(f.body(), previous);
+  assert.equal(f.writes.length, writes);
+});
 
 test("ignores CI with no associated merged version bump on main", async () => {
   const f = fixture();
@@ -303,8 +327,14 @@ test("tracks protected container approval and failed reusable workflow jobs", as
   assert.doesNotMatch(f.body(), /## Automated release complete/u);
 });
 
-test("keeps one comment across CI, verification, and protected approval", async () => {
+test("keeps one bot comment across CI, verification and approval, preserving human comments", async () => {
   const f = fixture();
+  const human = {
+    id: 99,
+    user: { login: "maintainer" },
+    body: `${marker}\nMy notes`,
+  };
+  f.comments.push(human);
   f.setRun(1, "node-ci").path += "@main";
   await f.watch(1);
   assert.deepEqual(f.writes, []);
@@ -314,7 +344,7 @@ test("keeps one comment across CI, verification, and protected approval", async 
   f.jobs(2, [job("verify")]);
   f.approval(2, "npm");
   assert.equal((await f.update(2)).action, "updated");
-  assert.equal(f.comments.length, 1);
+  assert.equal(f.comments.length, 2);
   assert.match(f.body(), /Post-merge CI \| Passed/u);
   assert.match(f.body(), /Release verification \| Passed/u);
   assert.match(f.body(), /npm deployment \| Waiting for npm approval/u);
@@ -336,6 +366,7 @@ test("keeps one comment across CI, verification, and protected approval", async 
   );
   assert.equal((await f.update(2)).action, "unchanged");
   assert.equal(f.writes.length, 3);
+  assert.equal(human.body, `${marker}\nMy notes`);
 });
 
 test("tracks approval and completion of existing npm release verification", async () => {
@@ -561,20 +592,6 @@ test("late events cannot replace a newer run and reruns refresh the latest attem
   assert.match(f.body(), /Post-merge CI \| Running/u);
 });
 
-test("does not overwrite human comments containing the marker", async () => {
-  const f = fixture();
-  const human = {
-    id: 99,
-    user: { login: "maintainer" },
-    body: `${marker}\nMy notes`,
-  };
-  f.comments.push(human);
-  f.setRun(1, "node-ci");
-  await f.update(1);
-  assert.equal(f.comments.length, 2);
-  assert.equal(human.body, `${marker}\nMy notes`);
-});
-
 test("rejects workflow lookalikes and publication runs outside main or stable tags", async () => {
   for (const input of [
     run(1, "node-ci", { event: "pull_request" }),
@@ -597,4 +614,66 @@ test("rejects workflow lookalikes and publication runs outside main or stable ta
     await f.watch(input.id);
     assert.equal(f.writes.length, 0);
   }
+});
+
+test("the reporter emits the PR number that enables the workflow observer", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "release-progress-cli-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const output = join(root, "outputs");
+  writeFileSync(output, "");
+  const preload = join(root, "responses.mjs");
+  const f = fixture();
+  f.setRun(17, "node-release", { conclusion: "success" });
+  const dispatch = "actions/workflows/release-progress.yml/dispatches";
+  writeFileSync(
+    preload,
+    `
+const responses = ${JSON.stringify(f.responses)};
+globalThis.fetch = async (url, { method, body }) => {
+  const prefix = "https://api.github.com/repos/fixture/release/";
+  if (!url.startsWith(prefix)) throw new Error("Unexpected URL: " + url);
+  const path = url.slice(prefix.length);
+  if (method === "POST") {
+    console.log(JSON.stringify({ path, body: JSON.parse(body) }));
+    return Response.json({});
+  }
+  const data = responses[path] ?? responses[path.replace(/&page=1$/, "")];
+  if (method !== "GET" || !data) throw new Error("Unexpected request: " + url);
+  return Response.json(data);
+};
+`,
+  );
+  const execute = (watch) =>
+    execFileSync(
+      process.execPath,
+      [
+        "--import",
+        pathToFileURL(preload).href,
+        join(import.meta.dirname, "release-progress.mjs"),
+      ],
+      {
+        cwd: root,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GITHUB_REPOSITORY: "fixture/release",
+          GITHUB_OUTPUT: output,
+          RELEASE_PROGRESS_WATCH: watch,
+          RELEASE_RUN_ID: "17",
+          GH_TOKEN: "fixture",
+        },
+      },
+    );
+  const [comment, result] = execute()
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(comment.path, commentPath);
+  assert.ok(comment.body.body.startsWith(marker));
+  assert.deepEqual(result, { action: "created", pull: 42 });
+  assert.equal(readFileSync(output, "utf8"), "pull=42\n");
+  assert.deepEqual(JSON.parse(execute("true")), {
+    path: dispatch,
+    body: { ref: "main", inputs: { "run-id": "17" } },
+  });
 });
