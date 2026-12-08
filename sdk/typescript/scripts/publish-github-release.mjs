@@ -8,6 +8,7 @@ import {
 } from "../../../.github/actions/revalidate-release-tag/resolve-release-tag.cjs";
 import {
   composeReleaseNotes,
+  normalizeReleaseNotes,
   releaseHistory,
   resolveReleaseSummary,
   verifyGitHubRelease,
@@ -110,7 +111,7 @@ export function publishGitHubRelease(env, workspace, run = runCommand) {
   }
   if (existing?.body != null && typeof existing.body !== "string")
     throw new Error("Existing release notes must be a string.");
-  const existingNotes = (existing?.body ?? "").replace(/(?:\r?\n)+$/u, "");
+  const existingNotes = normalizeReleaseNotes(existing?.body ?? "");
   const notesArgs = [
     "api",
     "--method",
@@ -136,7 +137,7 @@ export function publishGitHubRelease(env, workspace, run = runCommand) {
     ["show", `${sha}:.github/release-notes.md`],
     "ignore",
   );
-  const generatedNotes = generated.body.replace(/(?:\r?\n)+$/u, "");
+  const generatedNotes = normalizeReleaseNotes(generated.body);
   if (generatedNotes.length === 0)
     throw new Error("Generated GitHub release notes must not be empty.");
   const notes = composeReleaseNotes(

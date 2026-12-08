@@ -492,29 +492,15 @@ gh() {
 
 describe("reviewed release note helpers", () => {
   const header = "<!-- release-version: 1.2.3 -->";
-  test("removes a matching version header and trailing newlines without flattening the notes", () => {
-    expect(
-      parseReviewedReleaseNotes(
-        "1.2.3",
-        `${header}\n## Highlights\n\nDetails\n\n`,
-      ),
-    ).toBe("## Highlights\n\nDetails");
-  });
-
-  test("validates a CRLF notes file without changing its Markdown structure", async () => {
-    const directory = directories.create("reviewed-release-notes-");
-    const notes = join(directory, "release-notes.md");
-    writeFileSync(notes, `${header}\r\n## Highlights\r\n\r\n- Item\r\n\r\n`);
-
-    const result = await runCommand("node", [
-      fileURLToPath(automationScript),
-      "validate-release-notes",
-      "1.2.3",
-      notes,
-    ]);
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toBe("## Highlights\n\n- Item");
-  });
+  test.each(["\n", "\r\n"])(
+    "retains Markdown structure with %j line endings",
+    (eol) => {
+      const notes = [header, "## Highlights", "", "Details", "", ""].join(eol);
+      expect(parseReviewedReleaseNotes("1.2.3", notes)).toBe(
+        "## Highlights\n\nDetails",
+      );
+    },
+  );
 
   test.each([
     "Reviewed summary",
@@ -561,7 +547,7 @@ describe("reviewed release note helpers", () => {
       resolveReleaseSummary(
         "1.2.3",
         "<!-- release-version: 1.2.2 -->\nWrong version",
-        "<!-- codex-security-release-summary:start -->\nHistorical summary\n<!-- codex-security-release-summary:end -->",
+        summaryBlock("Historical summary"),
       ),
     ).toThrow("Release notes must start with <!-- release-version: 1.2.3 -->");
   });
@@ -2000,13 +1986,13 @@ ${verify}`,
 
   test.each([
     {
-      existingNotes: "Generated\r\n",
-      generatedNotes: "Generated\n\n",
+      existingNotes: "Generated\nDetails\r\n",
+      generatedNotes: "Generated\r\nDetails\n\n",
       source: "legacy",
     },
     { existingNotes: "\ud800", generatedNotes: "\ufffd" },
     {
-      existingNotes: composed,
+      existingNotes: composed.replaceAll("\n", "\r\n"),
       latestTag: "npm-v0.1.2",
       registryVersions: ["0.1.2"],
     },

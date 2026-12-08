@@ -52,6 +52,11 @@ export function releaseVersion(packageJson) {
   return assertStableVersion(packageJson.version);
 }
 
+/** @param {string} notes */
+export function normalizeReleaseNotes(notes) {
+  return notes.replaceAll("\r\n", "\n").replace(/\n+$/u, "");
+}
+
 function hasReviewedText(value) {
   return !value.includes("\0") && /\S/u.test(value);
 }
@@ -61,20 +66,12 @@ function hasReviewedText(value) {
  * @param {string} notes
  */
 export function parseReviewedReleaseNotes(version, notes) {
-  const expectedHeader = `<!-- release-version: ${version} -->`;
-  const normalized =
-    typeof notes === "string"
-      ? notes.replaceAll("\r\n", "\n").replace(/\n+$/u, "")
-      : "";
-  const firstNewline = normalized.indexOf("\n");
-  const summary = normalized.slice(firstNewline + 1);
-  if (
-    firstNewline === -1 ||
-    normalized.slice(0, firstNewline) !== expectedHeader ||
-    !hasReviewedText(summary)
-  ) {
+  const header = `<!-- release-version: ${version} -->`;
+  const text = typeof notes === "string" ? normalizeReleaseNotes(notes) : "";
+  const summary = text.slice(header.length + 1);
+  if (!text.startsWith(`${header}\n`) || !hasReviewedText(summary)) {
     throw new Error(
-      `Release notes must start with ${expectedHeader} and include a reviewed summary.`,
+      `Release notes must start with ${header} and include a reviewed summary.`,
     );
   }
   return summary;
@@ -89,7 +86,7 @@ export function extractHistoricalReleaseSummary(notes) {
   const markers = [...notes.matchAll(/^[^\r\n]+$/gmu)].filter(
     ([line]) => line === releaseSummaryStart || line === releaseSummaryEnd,
   );
-  if (markers.length === 0 || markers[0]?.index !== 0) return null;
+  if (markers[0]?.index !== 0) return null;
 
   const [startMarker, endMarker] = markers;
   if (
@@ -124,10 +121,7 @@ export function resolveReleaseSummary(version, taggedNotes, existingNotes) {
   if (taggedNotes !== undefined) {
     return parseReviewedReleaseNotes(version, taggedNotes);
   }
-  if (existingNotes === undefined || existingNotes.length === 0) {
-    return null;
-  }
-  return extractHistoricalReleaseSummary(existingNotes);
+  return existingNotes ? extractHistoricalReleaseSummary(existingNotes) : null;
 }
 
 /**
@@ -135,21 +129,13 @@ export function resolveReleaseSummary(version, taggedNotes, existingNotes) {
  * @param {string | null} releaseSummary
  */
 export function composeReleaseNotes(generatedNotes, releaseSummary) {
-  if (releaseSummary === null || releaseSummary === "") {
-    return generatedNotes;
-  }
+  if (!releaseSummary) return generatedNotes;
   return [
-    releaseSummaryStart,
-    releaseSummary,
-    releaseSummaryEnd,
-    "",
-    "<details>",
-    "<summary>All changes</summary>",
-    "",
+    `${releaseSummaryStart}\n${releaseSummary}\n${releaseSummaryEnd}`,
+    "<details>\n<summary>All changes</summary>",
     generatedNotes,
-    "",
     "</details>",
-  ].join("\n");
+  ].join("\n\n");
 }
 
 /**
