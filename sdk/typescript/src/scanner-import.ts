@@ -288,11 +288,7 @@ async function loadScannerInput(path: string | FileHandle) {
   return { gzip, bytes: gzip ? await gunzipAsync(bytes) : bytes };
 }
 
-interface ScannerSnapshot {
-  path?: string;
-  input?: ReturnType<typeof loadScannerInput>;
-}
-
+type ScannerSnapshot = { read: typeof loadScannerInput };
 const activeReport = new AsyncLocalStorage<ScannerSnapshot>();
 
 /** @internal Detect, infer the source and prepare evidence from the same export. */
@@ -300,21 +296,24 @@ export async function withScannerInput<T>(
   path: string,
   prepare: () => Promise<T>,
 ): Promise<T> {
-  const snapshot: ScannerSnapshot = { path };
+  let input: ReturnType<typeof loadScannerInput> | undefined;
+  const snapshot: ScannerSnapshot = {
+    read: (file) =>
+      file === path
+        ? (input ??= loadScannerInput(file))
+        : loadScannerInput(file),
+  };
   try {
     return await activeReport.run(snapshot, prepare);
   } finally {
     // A detached task may retain the async context after preparation returns.
-    delete snapshot.path;
-    delete snapshot.input;
+    snapshot.read = loadScannerInput;
   }
 }
 
 function readScannerInput(path: string | FileHandle) {
-  const snapshot = activeReport.getStore();
-  if (snapshot && path === snapshot.path)
-    return (snapshot.input ??= loadScannerInput(path));
-  return loadScannerInput(path);
+  const read = activeReport.getStore()?.read ?? loadScannerInput;
+  return read(path);
 }
 
 export async function readScannerBytes(

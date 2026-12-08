@@ -4763,11 +4763,12 @@ export async function main(
                     ? "Provide a scanner report file."
                     : "Provide a report file or use --import-id.",
                 );
-              const requestedFile = resolveInputPath(args.file, directory);
               // Resolve aliases before reading so a replacement symlink cannot
               // move a remembered source to another file during preparation.
-              const report = await realpath(requestedFile);
-              const fileInput = await withScannerInput(report, async () => {
+              const report = await realpath(
+                resolveInputPath(args.file, directory),
+              );
+              const preparedFile = await withScannerInput(report, async () => {
                 options.provider ??= await detectScannerProvider(
                   report,
                   controller.signal,
@@ -4821,9 +4822,8 @@ export async function main(
                     options.provider === "crowdstrike" ? directory : undefined,
                 });
               });
-              if ("import" in fileInput) {
-                const prepared = fileInput;
-                const { preview } = prepared;
+              if ("import" in preparedFile) {
+                const { preview } = preparedFile;
                 const showPreview = () => {
                   showScannerReport(preview);
                   writeDiagnostic(
@@ -4851,7 +4851,7 @@ export async function main(
                   if (humanSummary) renderedOutput = "No findings stored.\n";
                   return { imported: false, preview };
                 }
-                const result = await prepared.import();
+                const result = await preparedFile.import();
                 if (result.importId && !result.excluded.length)
                   await saveSource();
                 if (result.excluded.length > 0) exitCode = 1;
@@ -4863,7 +4863,7 @@ export async function main(
                 else if (!structured) writeDiagnostic(summary);
                 return { ...result };
               }
-              prepared = fileInput;
+              prepared = preparedFile;
               reviewKey = report;
               evidenceLabel = `Evidence file: ${diagnosticValue(report)}`;
             }
