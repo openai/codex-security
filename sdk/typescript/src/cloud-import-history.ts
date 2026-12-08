@@ -41,15 +41,7 @@ export async function readCloudImportHistory(
     return response;
   }
 
-  async function page(
-    path: string,
-    query: Record<string, string>,
-    cursor?: string,
-  ) {
-    const params = new URLSearchParams({ ...query, limit: "100" });
-    if (cursor) params.set("page", cursor);
-    return (await get(`${path}?${params}`)).json();
-  }
+  const getJson = async (path: string) => (await get(path)).json();
   let selected: { id: string; connectorId: string; url: string } | undefined;
   if (repository !== undefined) {
     let scope: string | undefined;
@@ -64,10 +56,8 @@ export async function readCloudImportHistory(
     const { id, repo_connector_id: connectorId, url } = destination;
     selected = { id, connectorId, url };
     if (scope === "personal") {
-      const path = `/external${sourcePath(destination)}`;
-      const reports = importRows(async (cursor) =>
-        validateSourceReports(await page(path, {}, cursor)),
-      );
+      const path = `/external${sourcePath(destination)}?limit=100`;
+      const reports = importRows(path, getJson, validateSourceReports);
       const records = [];
       for await (const row of reports) {
         if (row.repo_id !== id || row.repo_connector_id !== connectorId)
@@ -100,9 +90,14 @@ export async function readCloudImportHistory(
     throw new CodexSecurityError(
       "This account does not advertise private import history.",
     );
-  const query = { context_version: context.context_version };
-  const jobs = importRows(async (cursor) =>
-    jobPage.parse(await page("/finding-imports/jobs", query, cursor)),
+  const query = new URLSearchParams({
+    context_version: context.context_version,
+    limit: "100",
+  });
+  const jobs = importRows(
+    `/finding-imports/jobs?${query}`,
+    getJson,
+    jobPage.parse,
   );
   const matching = [];
   for await (const job of jobs) {

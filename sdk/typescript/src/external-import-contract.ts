@@ -275,13 +275,15 @@ export function sourcePath(repository: ImportRepository): string {
 type Page<T> = { data: T[]; has_more: boolean; next: string | null };
 
 export async function* importRows<T>(
-  load: (cursor?: string) => Promise<Page<T>>,
+  firstPage: string,
+  request: (path: string) => Promise<unknown>,
+  parse: (data: unknown) => Page<T>,
   label = "import history",
 ) {
   const seen = new Set<string>();
-  let cursor: string | undefined;
+  let path = firstPage;
   for (;;) {
-    const page = await load(cursor);
+    const page = parse(await request(path));
     if (
       page.has_more !== (page.next !== null) ||
       (page.next !== null && (!page.next || seen.has(page.next)))
@@ -291,8 +293,8 @@ export async function* importRows<T>(
       );
     yield* page.data;
     if (page.next === null) return;
-    cursor = page.next;
-    seen.add(cursor);
+    seen.add(page.next);
+    path = `${firstPage}&page=${encodeURIComponent(page.next)}`;
   }
 }
 
@@ -314,10 +316,7 @@ export async function selectImportRepository(
   catalogKey = cloudRepositoryUrlKey,
 ) {
   const path = `/repositories?limit=20&repository=${encodeURIComponent(repository)}`;
-  const catalog = importRows(async (page) => {
-    const suffix = page ? `&page=${encodeURIComponent(page)}` : "";
-    return validateRepositories(await request(path + suffix));
-  }, "repository");
+  const catalog = importRows(path, request, validateRepositories, "repository");
   const matches = [];
   for await (const item of catalog)
     if (

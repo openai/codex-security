@@ -30,13 +30,18 @@ export const privateJobVersions: Partial<
 };
 const fileId = z.string().regex(/^aifile_[0-9a-f]{32}$/u);
 const sourceCheckpoint = z.string().min(1).optional();
-const contextSchema = z.object({
+const readContext = z.object({
   object: z.literal("security.finding_import_context"),
   context_version: z.string().min(1),
+  can_read: z.boolean(),
+});
+export const activityContext = readContext.extend({
+  native_activity_version: z.literal(1).optional(),
+});
+const contextSchema = readContext.extend({
   source_checkpoint: sourceCheckpoint,
   can_upload: z.boolean(),
   can_create_import_jobs: z.boolean(),
-  can_read: z.boolean(),
   formats: z.array(z.string()),
   limits: z.object({
     max_direct_file_bytes: z.int().positive(),
@@ -50,24 +55,10 @@ const fileSchema = z.object({
   sha256: z.string(),
   bytes: z.int().positive(),
 });
-const jobSchema = z.object({
+const jobSummary = z.object({
   object: z.literal("security.finding_import_job"),
   id: z.string().regex(/^import_[0-9a-f]{32}$/u),
-  request_id: z.uuid(),
   source: z.object({ provider: z.string(), source_key: z.string() }),
-  source_checkpoint: sourceCheckpoint.nullable(),
-  input: z.object({
-    type: z.literal("file"),
-    file_id: fileId,
-    format: privateFormat,
-  }),
-  default_targets: z.array(
-    z.object({
-      type: z.literal("repository"),
-      repo_id: z.string(),
-      repo_connector_id: z.string(),
-    }),
-  ),
   status: z.enum([
     "queued",
     "in_progress",
@@ -85,6 +76,23 @@ const jobSchema = z.object({
     error: z.int().nonnegative(),
     unprocessed: z.int().nonnegative(),
   }),
+});
+
+const jobSchema = jobSummary.extend({
+  request_id: z.uuid(),
+  source_checkpoint: sourceCheckpoint.nullable(),
+  input: z.object({
+    type: z.literal("file"),
+    file_id: fileId,
+    format: privateFormat,
+  }),
+  default_targets: z.array(
+    z.object({
+      type: z.literal("repository"),
+      repo_id: z.string(),
+      repo_connector_id: z.string(),
+    }),
+  ),
   poll_after_seconds: z.int().positive().nullable(),
   error: z.object({ message: z.string() }).nullable(),
 });
@@ -94,35 +102,20 @@ const jobSchema = z.object({
 export const jobPage = z.object({
   object: z.literal("page"),
   data: z.array(
-    jobSchema
-      .pick({
-        object: true,
-        id: true,
-        source: true,
-        status: true,
-        counts: true,
-      })
-      .extend({
-        created_at: z.int().nonnegative(),
-        default_targets: z.array(
-          z.object({
-            type: z.string(),
-            repo_id: z.string().optional(),
-            repo_connector_id: z.string().optional(),
-          }),
-        ),
-      }),
+    jobSummary.extend({
+      created_at: z.int().nonnegative(),
+      default_targets: z.array(
+        z.object({
+          type: z.string(),
+          repo_id: z.string().optional(),
+          repo_connector_id: z.string().optional(),
+        }),
+      ),
+    }),
   ),
   has_more: z.boolean(),
   next: z.string().min(1).nullable(),
 });
-export const activityContext = contextSchema
-  .pick({
-    object: true,
-    context_version: true,
-    can_read: true,
-  })
-  .extend({ native_activity_version: z.literal(1).optional() });
 
 export type PrivateImportContext = z.infer<typeof contextSchema>;
 export type PrivateImportJob = z.infer<typeof jobSchema>;
