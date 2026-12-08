@@ -18,7 +18,8 @@ import { bundledPluginFiles } from "./plugin-contract.mjs";
 const packageRoot = resolve(import.meta.dirname, "..");
 if (!process.argv[2])
   throw new Error(
-    "Usage: node scripts/build-host-bundle.mjs /absolute/output.tar.gz",
+    "Usage: node scripts/build-host-bundle.mjs /absolute/output.tar.gz\n" +
+      "Run sha256sum -c output.tar.gz.sha256 from the directory containing both files.",
   );
 const output = resolve(process.argv[2]);
 if (
@@ -105,7 +106,6 @@ try {
     "runtime.json",
   ]);
   const digest = sha(await readFile(output));
-  // Verify with sha256sum -c from the directory containing the archive.
   await writeFile(`${output}.sha256`, `${digest}  ${basename(output)}\n`);
   await writeFile(`${output}.json`, metadata);
   console.log(JSON.stringify({ bundle: output, sha256: digest, ...identity }));
