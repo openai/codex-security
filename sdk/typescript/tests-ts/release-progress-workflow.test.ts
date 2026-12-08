@@ -104,12 +104,15 @@ test("connects the coordinator's job names to their release stages", () => {
       { [stage]: finished },
       false,
     );
-  expect(render()).toContain("| GitHub Action | Waiting to publish |");
+  const waiting = render();
+  expect(waiting).toContain("| GitHub Action | Waiting to publish |");
+  expect(waiting).toContain("| Final release status | Running |");
   finished.push(
     completed(jobs["action"]!.name!),
     completed(`${jobs["container"]!.name} / ${verified}`),
-    completed(jobs["complete"]!.name!),
   );
+  expect(render()).toContain("| Final release status | Running |");
+  finished.push(completed(jobs["complete"]!.name!));
   const body = render();
   for (const row of [
     "Public npm package and provenance",

@@ -658,13 +658,13 @@ globalThis.fetch = async (url, { method, body }) => {
           ...process.env,
           GITHUB_REPOSITORY: "fixture/release",
           GITHUB_OUTPUT: output,
-          RELEASE_PROGRESS_WATCH: String(watch),
+          RELEASE_PROGRESS_WATCH: watch,
           RELEASE_RUN_ID: "17",
           GH_TOKEN: "fixture",
         },
       },
     );
-  const [comment, result] = execute(false)
+  const [comment, result] = execute()
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line));
@@ -672,7 +672,7 @@ globalThis.fetch = async (url, { method, body }) => {
   assert.ok(comment.body.body.startsWith(marker));
   assert.deepEqual(result, { action: "created", pull: 42 });
   assert.equal(readFileSync(output, "utf8"), "pull=42\n");
-  assert.deepEqual(JSON.parse(execute(true)), {
+  assert.deepEqual(JSON.parse(execute("true")), {
     path: dispatch,
     body: { ref: "main", inputs: { "run-id": "17" } },
   });
