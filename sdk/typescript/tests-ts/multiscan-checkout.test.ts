@@ -456,6 +456,24 @@ describe("multiscan", () => {
     expect(run).toHaveBeenCalledTimes(1);
   });
 
+  test("can retry immediately if cleanup of a stale lease fails", async () => {
+    const { paths } = await repositoryFixture("stale-cleanup");
+    const lock = join(paths.output, ".lock");
+    await mkdir(lock, { recursive: true });
+    await expire(lock);
+    const configured = options(paths, client(completeRun));
+    const error = new Error("Stale lease cleanup failed");
+    const remove = filesystem.rm;
+    using _remove = spyOn(filesystem, "rm").mockImplementation(
+      async (...args) => {
+        if (String(args[0]).startsWith(`${lock}.stale-`)) throw error;
+        return remove(...args);
+      },
+    );
+    await expect(runMultiscan(configured)).rejects.toBe(error);
+    expect(await runMultiscan(configured)).toMatchObject({ completed: 1 });
+  });
+
   test("failed owner publication removes only the directory it created", async () => {
     const { paths } = await repositoryFixture("race");
     const lock = join(paths.output, ".lock");

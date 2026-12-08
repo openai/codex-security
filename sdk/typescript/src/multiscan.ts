@@ -975,11 +975,8 @@ async function acquireLease(output: string): Promise<() => Promise<void>> {
     const existing = await inspectLock(path);
     if (!existing.stale) throw new Error(LOCK_BUSY_MESSAGE);
     const stale = await recoverLock(output, path, existing.owner);
-    try {
-      return await acquireLease(output);
-    } finally {
-      await rm(stale, { recursive: true, force: true });
-    }
+    await rm(stale, { recursive: true, force: true });
+    return acquireLease(output);
   }
   // Windows file IDs can exceed JavaScript's safe integer range.
   const createdLock = await lstat(path, { bigint: true });
