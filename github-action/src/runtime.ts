@@ -54,7 +54,6 @@ export interface Runtime {
   runnerPath?: string;
   runnerTrackingId?: string;
   runnerLibraryPath?: string;
-  env: (credentials: ScanCredentials) => NodeJS.ProcessEnv;
 }
 
 /** Deliberately construct a new environment: never copy process.env. */
@@ -290,7 +289,7 @@ export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
     // root so downstream upload-sarif remains usable after the post action.
     const resultsDirectory = await mkdtemp(join(tempRoot, 'codex-security-reports-'));
     await chmod(resultsDirectory, 0o700);
-    return { ...paths, nodePath, cliPath, resultsDirectory, env: (credentials) => runtimeEnvironment(paths, credentials) };
+    return { ...paths, nodePath, cliPath, resultsDirectory };
   } catch (error) {
     await cleanupRuntime(root, tempRoot);
     throw error;

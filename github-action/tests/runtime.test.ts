@@ -104,8 +104,6 @@ test('runtime installation accepts npm shell shims and uses the Action Node exec
   assert.equal(invocation.env.OPENAI_API_KEY, undefined);
   assert.equal(invocation.env.ACTIONS_RUNTIME_TOKEN, undefined);
   const credentials = scanCredentials('openai', {OPENAI_API_KEY:'synthetic-scan-key'});
-  assert.equal(runtime.env(credentials).PYTHON, 'python3');
-  assert.equal(runtime.env(credentials).CODEX_MCP_NODE_PATH, join(runtime.root, 'bin', 'node'));
   assert.equal(sandboxInvocation.command.command, join(runtime.root, 'probe-home', 'synthetic-codex'));
   assert.equal(sandboxInvocation.env.CODEX_HOME, join(runtime.root, 'probe-home'));
   assert.deepEqual(JSON.parse(sandboxInvocation.env.PROBE_CONFIG), {overrides:['analytics.enabled=false'], model:'example/model', provider:'openrouter'});
@@ -114,10 +112,13 @@ test('runtime installation accepts npm shell shims and uses the Action Node exec
   assert.equal(sandboxInvocation.env.ACTIONS_RUNTIME_TOKEN, undefined);
   process.env.RUNNER_TRACKING_ID = 'synthetic-later-job';
   process.env.LD_LIBRARY_PATH = '/synthetic-later-library';
-  assert.equal(runtime.env(credentials).RUNNER_TRACKING_ID, 'synthetic-first-job');
-  assert.equal(runtime.env(credentials).LD_LIBRARY_PATH, libraryPath);
+  const scanEnv = runtimeEnvironment(runtime, credentials);
+  assert.equal(scanEnv.PYTHON, 'python3');
+  assert.equal(scanEnv.CODEX_MCP_NODE_PATH, join(runtime.root, 'bin', 'node'));
+  assert.equal(scanEnv.RUNNER_TRACKING_ID, 'synthetic-first-job');
+  assert.equal(scanEnv.LD_LIBRARY_PATH, libraryPath);
   const child = await runProcess(join(runtime.root, 'bin', 'node'), ['-e', 'console.log(process.env.RUNNER_TRACKING_ID)'],
-    {cwd:root, env:{...runtime.env(credentials), RUNNER_TRACKING_ID:undefined}});
+    {cwd:root, env:{...scanEnv, RUNNER_TRACKING_ID:undefined}});
   assert.equal(child.exitCode, 0, child.stderr);
   assert.equal(child.stdout.trim(), 'synthetic-first-job');
   await cleanupRuntime(runtime.root, root);
@@ -144,7 +145,7 @@ test('uses selected runner files only for npm installation', async t => {
     assert.ok(invocation.args.includes('--ignore-scripts'));
     assert.equal(invocation.env.NODE_EXTRA_CA_CERTS, useRunnerNpmConfig ? caPath : undefined);
     assert.equal(invocation.env.NPM_TOKEN, undefined);
-    const scan = runtime.env(scanCredentials('openai', {OPENAI_API_KEY:'synthetic-scan-key'}));
+    const scan = runtimeEnvironment(runtime, scanCredentials('openai', {OPENAI_API_KEY:'synthetic-scan-key'}));
     for (const env of [sandboxInvocation.env, scan]) {
       assert.equal(env.NPM_CONFIG_USERCONFIG, undefined);
       assert.equal(env.NODE_EXTRA_CA_CERTS, undefined);
@@ -174,6 +175,18 @@ test('runner npm configuration rejects invalid paths', async t => {
     }), new RegExp(`${name} must be an absolute path to a readable regular file`));
     delete process.env[name];
   }
+});
+
+test('a failed CLI installation reports both npm streams and removes its partial runtime', async t => {
+  const root = await testDirectory(t);
+  await writeFile(join(root, 'npm'), '#!/bin/sh\necho "lock mismatch"\necho "install error" >&2\nexit 17\n', {mode: 0o755});
+  preserveEnvironment(t);
+  process.env.PATH = `${root}:${process.env.PATH}`;
+  await assert.rejects(setupRuntime({
+    actionRoot: fileURLToPath(new URL('../', import.meta.url)),
+    tempRoot: root, repository: root, provider: 'openai', model: '',
+  }), /exit 17.*install error.*lock mismatch/s);
+  assert.deepEqual(fs.readdirSync(root), ['npm']);
 });
 
 const host = {runnerEnvironment: 'github-hosted', imageOS: 'ubuntu24'};
@@ -366,7 +379,7 @@ test('per-scan runner settings distinguish supplied, empty and unset values', ()
   assert.equal(second.LD_LIBRARY_PATH, undefined);
 });
 
-test('each provider sees only its own credentials captured before the caller changed them', () => {
+test('each scanner child receives only its provider credentials captured before the caller changed them', async () => {
   const awsSources = [
     {AWS_ACCESS_KEY_ID:'access', AWS_SECRET_ACCESS_KEY:'secret', AWS_SESSION_TOKEN:'session', AWS_REGION:'us-east-2'},
     {AWS_BEARER_TOKEN_BEDROCK:'bearer', AWS_DEFAULT_REGION:'us-west-2'},
@@ -392,7 +405,10 @@ test('each provider sees only its own credentials captured before the caller cha
   assert.equal(install.CODEX_HOME, paths.codexHome);
   for (const name of Object.keys(source)) assert.equal(install[name], undefined, name);
   for (const [credentials, expected] of cases) {
-    const env = runtimeEnvironment(paths, credentials);
+    const result = await runProcess(process.execPath, ['-e', 'console.log(JSON.stringify(process.env))'],
+      {cwd: process.cwd(), env: runtimeEnvironment(paths, credentials)});
+    assert.equal(result.exitCode, 0, result.stderr);
+    const env: NodeJS.ProcessEnv = JSON.parse(result.stdout);
     const forwarded = Object.entries(env).filter(([name]) => name in source || name.startsWith('AWS_'));
     assert.deepEqual(Object.fromEntries(forwarded), expected);
     assert.equal(env.HOME, paths.home);

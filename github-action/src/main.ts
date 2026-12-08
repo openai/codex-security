@@ -114,7 +114,7 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
       let execution;
       try {
         execution = await deps.runProcess(runtime.nodePath, [runtime.cliPath, ...args], {
-          cwd: target.repository, env: inputs.dryRun ? runtimeEnvironment(runtime) : runtime.env(credentials),
+          cwd: target.repository, env: runtimeEnvironment(runtime, inputs.dryRun ? undefined : credentials),
           // Stream stderr with terminal controls escaped; structured stdout is consumed below.
           log: inputs.verbose ? core.info : undefined,
         });
