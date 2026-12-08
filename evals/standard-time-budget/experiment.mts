@@ -77,6 +77,7 @@ export async function snapshotEvaluator(directory = import.meta.dirname) {
     "fixtures.mts",
     "grade.mts",
     "summary.mts",
+    "../source-evidence.mts",
     "../secret-discovery/fixtures.mts",
     "../secret-discovery/runtime.mts",
   ]) {

@@ -43,6 +43,7 @@ test("evaluator provenance tracks implementation and shared helpers, not reports
     "fixtures.mts",
     "grade.mts",
     "summary.mts",
+    "../source-evidence.mts",
     "../secret-discovery/fixtures.mts",
     "../secret-discovery/runtime.mts",
   ];
