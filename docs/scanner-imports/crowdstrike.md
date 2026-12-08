@@ -70,6 +70,10 @@ cs findings upload "$report" --provider crowdstrike \
 ```
 
 The preview checks the Git fetch remote and the file hashes recorded by FCS.
+If a path includes a symlink, the file must resolve inside the scanned
+directory. For example, if you ran FCS from `infra`, Cloud rejects a link
+from `infra/main.tf` to `../shared/main.tf` even when the hash matches.
+
 For `main.tf` scanned from `infra`, Cloud uses `infra/main.tf` for the location
 and finding ID. With the same source key, scanning from the root gives that
 detection the same ID. Sibling directories have distinct IDs. Local findings

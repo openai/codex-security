@@ -5,6 +5,13 @@ import { pipeline, type Transform } from "node:stream";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { bundledPluginRoot } from "./runtime.js";
+import { parseJson } from "./value.js";
+import { asRecord } from "./record.js";
+
+export function parseSessionLine(line: string | undefined) {
+  if (!line?.trim()) return null;
+  return asRecord(parseJson(() => line));
+}
 
 /** Plain and cold compressed rollouts have the same newline-delimited format. */
 export async function* sessionLines(path: string): AsyncGenerator<string> {
