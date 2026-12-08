@@ -368,6 +368,7 @@ describe("saved scan logs", () => {
 
   test("indexes execution threads and exports their finishing turns without unrelated history", async () => {
     const home = await temporaryHome();
+    await writeFile(join(home, "archived_sessions"), "unlistable");
     await writeSession(home, "desktop-owner", [], { timestamp: at("000") });
     for (const [id, parent, created] of [
       ["sibling", "desktop-owner", "002"],

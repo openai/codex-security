@@ -3248,18 +3248,21 @@ async function readWorkerReceiptUsage(
   return result;
 }
 
-export async function* sessionFiles(directory: string): AsyncGenerator<string> {
+export async function* sessionFiles(
+  directory: string,
+  skipUnreadable = false,
+): AsyncGenerator<string> {
   let entries;
   try {
     entries = await readdir(directory, { withFileTypes: true });
   } catch (error) {
-    if (isMissingFile(error)) return;
+    if (skipUnreadable || isMissingFile(error)) return;
     throw error;
   }
   for (const entry of entries) {
     const path = join(directory, entry.name);
     if (entry.isDirectory()) {
-      yield* sessionFiles(path);
+      yield* sessionFiles(path, skipUnreadable);
     } else if (
       entry.isFile() &&
       (entry.name.endsWith(".jsonl") || entry.name.endsWith(".jsonl.zst"))

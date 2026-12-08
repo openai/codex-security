@@ -105,7 +105,7 @@ async function* scanSessions(
   damage: HeaderDamage,
   indexing = false,
 ) {
-  for await (const path of sessionFiles(directory)) {
+  for await (const path of sessionFiles(directory, indexing)) {
     const first = await firstSessionEvent(path, damage).catch((error) => {
       if (!indexing) throw error;
       return undefined;
