@@ -8,9 +8,14 @@ import {
 } from "../src/exploitability/check-output.js";
 import { synthesizeVulnerabilityResult } from "../src/exploitability/report/synthesis.js";
 import { renderDependencyReport } from "../src/exploitability/report/renderer.js";
-import { renderDependencyReportMarkdown } from "../src/exploitability/report/text.js";
+import {
+  renderDependencyReportMarkdown,
+  summarizeDependencyReport,
+} from "../src/exploitability/report/text.js";
+import { prepareDependencyReport } from "../src/exploitability/report/model.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import {
+  partialSearch,
   repositoryReport,
   repositoryBatch,
   reviewed,
@@ -19,6 +24,95 @@ import {
 } from "./support/dependency-report-fixtures.js";
 
 const signal = new AbortController().signal;
+
+const searchDetail = "Could not inspect src/__init__.py.";
+const startedAt = "2099-02-01T00:30:00Z";
+const search = partialSearch({
+  source: "Checkout trace graph",
+  tool: "trace_codex_security_code",
+  scope: ["searched=lib/__init__.py", "C:\\sample\\trace`copy.ts"],
+  startedAt,
+  details: [searchDetail, " quoted path "],
+  evidenceReferences: ["receipt:lookup", "", "<span>`ref"],
+});
+
+test("Markdown retains repository and stack searches separately from report limitations", () => {
+  const limitation = "The optional workspace was outside the review scope.";
+  const input = report([]);
+  input.limitations.push(limitation);
+  input.searches.push(search);
+  const raw = repositoryReport(input);
+  const stackDetail = "No scheduled-job stack was captured.";
+  raw.vulnerabilities[0]!.analyses.push({
+    analyzer: "stacks",
+    status: "complete",
+    coverage: {
+      assumptions: [],
+      dispositions: [],
+      limitations: [],
+      searches: [
+        {
+          ...search,
+          // Both analyzers may use the same source and tool.
+          result: "no_match",
+          completeness: "complete",
+          details: [stackDetail],
+        },
+      ],
+    },
+  });
+  const markdown = renderDependencyReportMarkdown(raw);
+  const sections = markdown.split(/^#{1,6} /mu);
+  const searches = sections.find((s) => s.includes(searchDetail));
+  const stacks = sections.find((s) => s.includes(stackDetail));
+  expect(searches).toMatch(/^[^\n]*\brepository\b/iu);
+  expect(stacks).toMatch(/^[^\n]*\bstacks\b/iu);
+  expect(searches).not.toContain(stackDetail);
+  expect(searches).toContain("`" + searchDetail + "`");
+  expect(searches).toContain("`  quoted path  `");
+  expect(searches).toContain("`trace_codex_security_code`");
+  expect(searches).toContain("`searched=lib/__init__.py`");
+  expect(searches).toContain("``C:\\sample\\trace`copy.ts``");
+  expect(searches).toContain('`receipt:lookup`, `""`, ``<span>`ref``');
+  expect(searches).toContain(startedAt);
+  expect(searches).toContain(search.finishedAt);
+  expect(searches).toContain(search.result);
+  expect(searches).toContain(search.completeness);
+  expect(searches).not.toContain(limitation);
+  expect(markdown).toContain(limitation);
+});
+
+test("failed synthesis retains completed searches and its reason when another analyzer was skipped", async () => {
+  const input = report([]);
+  input.searches.push(search);
+  const batch = repositoryBatch(input);
+  const reason = "Synthesis unavailable";
+  const output = await runPreparedAnalyzers(
+    [{ name: "repository", run: async () => batch }],
+    input.cve,
+    () => {},
+    signal,
+    {
+      skipped: ["stacks"],
+      async synthesize() {
+        throw new Error(reason);
+      },
+    },
+  );
+  const model = prepareDependencyReport(output);
+  expect(summarizeDependencyReport(model)).toContain(
+    "Investigation blocked · " + reason,
+  );
+  await using dir = await scopedTemporaryDirectory("blocked-search-");
+  for (const format of ["md", "json"] as const) {
+    const path = join(dir.path, "report." + format);
+    await writeDependencyReportFile(path, output, signal, format);
+    const saved = await readFile(path, "utf8");
+    expect(saved).toContain(reason);
+    expect(saved).toContain(searchDetail);
+    expect(saved).toContain("receipt:lookup");
+  }
+});
 
 test("a blocked analyzer preserves completed findings without publishing a complete report", async () => {
   await using dir = await scopedTemporaryDirectory("blocked-analyzer-");
