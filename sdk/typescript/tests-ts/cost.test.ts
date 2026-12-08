@@ -685,6 +685,7 @@ function nativeUsageRecord(
   };
 }
 
+const unsafeCounter = basicUsage(Number.MAX_SAFE_INTEGER + 1, 0);
 const maximum = basicUsage(Number.MAX_SAFE_INTEGER, 0);
 const inexact = basicUsage(Number.MAX_SAFE_INTEGER, 2);
 const overflowed = {
@@ -706,10 +707,7 @@ test.each([
     "native cumulative total",
     [nativeUsageRecord(scanThreadId, "a", {}, inexact)],
   ],
-  [
-    "unsafe field",
-    [legacyUsageRecord(basicUsage(Number.MAX_SAFE_INTEGER + 1, 0))],
-  ],
+  ["unsafe field", [legacyUsageRecord(unsafeCounter)]],
   [
     "response sum",
     [
@@ -752,14 +750,11 @@ async function forkCostTracker(
 ) {
   const home = await codexHome();
   await writeSession(home, scanThreadId, basicUsage(0, 0));
-  const [childMeta, parentMeta, , childStart] = ownershipRollout([]);
-  const path = await writeRollout(home, childUuid7Thread, [
-    childMeta,
-    parentMeta,
-    legacyUsageRecord(inherited),
-    childStart,
-    ...events,
-  ]);
+  const path = await writeRollout(
+    home,
+    childUuid7Thread,
+    ownershipRollout([], legacyUsageRecord(inherited), events),
+  );
   const tracker = costTracker(home);
   tracker.start(scanThreadId);
   return { home, path, tracker };
@@ -785,14 +780,12 @@ test.each([maximum, inexact])(
   },
 );
 
-const unsafeInput = Number.MAX_SAFE_INTEGER + 1;
-
 test.each([
   ["a smaller legacy snapshot", inexact, ownedSdkUsage],
   [
     "an unsafe input counter",
-    basicUsage(unsafeInput, 0),
-    basicUsage(unsafeInput + 60, 4),
+    unsafeCounter,
+    basicUsage(unsafeCounter.input_tokens + 60, 4),
   ],
 ] as const)(
   "a newer native total restores coverage after %s in an archived fork",
@@ -3281,7 +3274,7 @@ describe("live scan cost tracking", () => {
       );
       await writer.writeWorkerUsageReceipt(workerReceipts.directory, {
         ...receipt,
-        ...writer.workerUsageFields(basicUsage(Number.MAX_SAFE_INTEGER + 1, 0)),
+        ...writer.workerUsageFields(unsafeCounter),
       });
 
       const tracker = costTracker(home, { workerReceipts });
