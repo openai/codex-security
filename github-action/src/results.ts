@@ -48,7 +48,7 @@ export interface ScanResults {
 const REPORT_FILES = new Set(['scan-manifest.json', 'findings.json', 'coverage.json', 'exports/results.sarif']);
 
 /** Access only owned report files after the scanner exits; never follow links. */
-async function processReportFile(root: string, name: string, adapt?: (bytes: Buffer) => Buffer): Promise<Buffer> {
+async function processReportFile(root: string, name: string, adapt?: (bytes: Buffer) => Buffer | undefined): Promise<Buffer> {
   if (!REPORT_FILES.has(name)) throw new Error('Unsupported report filename.');
   const absoluteRoot = resolve(root);
   if (await realpath(absoluteRoot) !== absoluteRoot) throw new Error('Report root must be canonical and cannot contain symlinks.');
@@ -64,7 +64,13 @@ async function processReportFile(root: string, name: string, adapt?: (bytes: Buf
   const path = join(absoluteRoot, name);
   const before = await lstat(path);
   if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) throw new Error('Report must be a regular file without links.');
-  const file = await open(path, (adapt ? constants.O_RDWR : constants.O_RDONLY) | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const flags = constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  let writeDenied: Error | undefined;
+  const file = await open(path, flags | (adapt ? constants.O_RDWR : constants.O_RDONLY)).catch(error => {
+    if (!adapt || !['EACCES', 'EPERM', 'EROFS'].includes(error.code)) throw error;
+    writeDenied = error;
+    return open(path, flags | constants.O_RDONLY);
+  });
   try {
     const opened = await file.stat();
     if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== before.dev || opened.ino !== before.ino) throw new Error('Report changed while opening.');
@@ -72,8 +78,9 @@ async function processReportFile(root: string, name: string, adapt?: (bytes: Buf
     const after = await file.stat();
     if (bytes.length !== opened.size || after.size !== opened.size || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs ||
         await realpath(path) !== path) throw new Error('Report changed while reading.');
-    const prepared = adapt ? adapt(bytes) : bytes;
-    if (!prepared.equals(bytes)) {
+    const prepared = adapt?.(bytes);
+    if (prepared) {
+      if (writeDenied) throw writeDenied;
       let offset = 0;
       while (offset < prepared.length) {
         const { bytesWritten } = await file.write(prepared, offset, prepared.length - offset, offset);
@@ -82,7 +89,7 @@ async function processReportFile(root: string, name: string, adapt?: (bytes: Buf
       }
       await file.truncate(prepared.length);
     }
-    return prepared;
+    return prepared ?? bytes;
   } finally { await file.close(); }
 }
 
@@ -94,12 +101,21 @@ async function prepareSarif(root: string): Promise<void> {
   await processReportFile(root, 'exports/results.sarif', (bytes) => {
     const sarif: unknown = JSON.parse(bytes.toString('utf8'));
     assertSafeSarif(sarif);
-    // upload-sarif applies its category only when automationDetails is absent.
-    // The CLI's scan UUID must not override the workflow's stable scope category.
-    if (isRecord(sarif) && Array.isArray(sarif.runs)) {
-      for (const run of sarif.runs) if (isRecord(run)) delete run.automationDetails;
+    // Migrate older CLI scan IDs so upload-sarif can assign the workflow category.
+    if (!isRecord(sarif) || !Array.isArray(sarif.runs)) return;
+    let changed = false;
+    for (const run of sarif.runs) {
+      if (!isRecord(run) || run.automationDetails === undefined) continue;
+      const details = run.automationDetails;
+      if (isRecord(details) && typeof details.id === 'string') {
+        const properties = isRecord(run.properties) ? run.properties : {};
+        properties.codexSecurityScanId ??= details.id;
+        run.properties = properties;
+      }
+      delete run.automationDetails;
+      changed = true;
     }
-    return Buffer.from(JSON.stringify(sarif));
+    if (changed) return Buffer.from(JSON.stringify(sarif));
   });
 }
 
