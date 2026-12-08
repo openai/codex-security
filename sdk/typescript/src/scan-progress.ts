@@ -95,14 +95,18 @@ export class ScanProgressTracker {
   }
 
   public refresh(): Promise<void> {
-    if (this.#abortController.signal.aborted) return Promise.resolve();
-    return (this.#pending ??= this.#poll().finally(() => {
+    const { signal } = this.#abortController;
+    if (signal.aborted) return Promise.resolve();
+    if (this.#pending) return this.#pending;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.#pending = promise.finally(() => {
       this.#pending = null;
-    }));
+    });
+    resolve(this.#publishProgress(signal));
+    return this.#pending;
   }
 
-  async #poll(): Promise<void> {
-    const { signal } = this.#abortController;
+  async #publishProgress(signal: AbortSignal) {
     try {
       const result = await this.#options.read(signal);
       if (signal.aborted) return;

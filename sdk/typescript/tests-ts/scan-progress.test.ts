@@ -144,16 +144,18 @@ test("stopping from the saved progress observer prevents a subsequent Deep notif
 });
 
 test.each(["throws", "rejects"])(
-  "retries after the first progress read %s",
+  "shares a reentrant poll and retries after its reader %s",
   async (failure) => {
     const reason = new Error("workbench unavailable");
     const errors: unknown[] = [];
     const seen: string[] = [];
     let first = true;
+    let reentrant: Promise<void> | undefined;
     const tracker = new ScanProgressTracker({
       read() {
         if (!first) return Promise.resolve(response(state));
         first = false;
+        reentrant = tracker.refresh();
         if (failure === "throws") throw reason;
         return Promise.reject(reason);
       },
@@ -162,7 +164,9 @@ test.each(["throws", "rejects"])(
     });
     tracker.start();
     try {
-      await expect(tracker.refresh()).rejects.toBe(reason);
+      const poll = tracker.refresh();
+      await expect(poll).rejects.toBe(reason);
+      expect(reentrant).toBe(poll);
       await tracker.refresh();
       expect(errors).toEqual([reason]);
       expect(seen).toEqual(["discovery"]);
