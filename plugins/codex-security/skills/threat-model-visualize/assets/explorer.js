@@ -342,6 +342,12 @@ function exportMapSvg() {
   const c = inspected || blocker || continuing[0];
   const kinds = [...new Set([...roles.nodes.values()].map(role => role.kind))];
   clone.querySelector('#viewport').removeAttribute('transform');
+  for (const graphic of clone.querySelectorAll('[data-node],[data-control-inspect]')) {
+    graphic.removeAttribute('tabindex');
+    graphic.removeAttribute('style');
+    graphic.setAttribute('role', 'img');
+    graphic.setAttribute('aria-label', graphic.getAttribute('aria-label').replace(/^Inspect /, ''));
+  }
   const qualifiedCaption = control => `${ControlEffects.basis(control)} · ${ControlEffects.caption(control)}`;
   const foot = [s ? `${s.id}: ${s.title} · ${s.status}` : M.title,
     Array.isArray(M.overviewEdges) && !state.context ? 'Primary architecture connections remain visible; additional connections are available in the HTML.' : '',
