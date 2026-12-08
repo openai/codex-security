@@ -34,7 +34,7 @@ import {
   isBedrockProvider,
   isExternalModelProvider,
   validateScanCyberAccessProgram,
-  scanProviderEnvKey,
+  scanProviderAuth,
   loadCodexConfig,
   normalizeLegacyWindowsSandboxOverride,
   resolveCodexProfile,
@@ -595,7 +595,8 @@ export async function withReadOnlyCodex<T>(
     resolveCodexProfile(overrides ?? {})["windows"] === undefined
       ? (homeExecutionConfig["windows"] ?? DEFAULT_CODEX_CONFIG["windows"])
       : resolved["windows"];
-  const commandAuth = hasCommandAuth(providerConfig);
+  const { modelProvider, commandAuth, providerEnvKey } =
+    scanProviderAuth(providerConfig);
   if (
     commandAuth &&
     options.auth !== undefined &&
@@ -626,7 +627,6 @@ export async function withReadOnlyCodex<T>(
   delete sdkConfig["responses_api_metadata"];
   delete sdkConfig["default_permissions"];
   const providerSettings = commandAuth ? providerConfig : resolved;
-  const modelProvider = scanModelProvider(providerConfig);
   validateScanCyberAccessProgram(modelProvider, options.cyberAccessProgram);
   const effectiveFeatures = scanCyberAccessConfig(
     providerConfig,
@@ -634,7 +634,7 @@ export async function withReadOnlyCodex<T>(
   )["features"] as JsonObject | undefined;
   const nativeKey =
     !commandAuth && !isExternalModelProvider(modelProvider)
-      ? scanProviderEnvKey(providerConfig)
+      ? providerEnvKey
       : undefined;
   const environment = await comparisonEnvironment(
     source,

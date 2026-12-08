@@ -18,7 +18,7 @@ import {
   isBundledExecutable,
 } from "./codex-sdk-environment.js";
 import {
-  scanCyberFeatures,
+  DAYBREAK_FEATURES,
   CODEX_AUTH_CONFIG_KEYS,
   inlineToml,
   writeCodexConfig,
@@ -58,7 +58,7 @@ const networkFeatures = [
   "psp",
 ];
 const catalogFeatures = [
-  ...scanCyberFeatures,
+  ...DAYBREAK_FEATURES,
   "secret_auth_storage",
   ...networkFeatures,
 ];

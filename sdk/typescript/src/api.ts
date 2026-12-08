@@ -83,13 +83,13 @@ import {
   shellEnvironmentReference,
 } from "./codex-prompt.js";
 import {
-  CODEX_AUTH_CONFIG_KEYS,
+  codexAuthConfig,
+  DAYBREAK_FEATURES,
   EXTERNAL_CODEX_PROVIDERS,
   inlineToml,
   isBedrockProvider,
   isExternalModelProvider,
   validateScanCyberAccessProgram,
-  hasCommandAuth,
   mergedCodexConfig,
   resolveCodexProfile,
   resolveCommandAuthConfig,
@@ -98,12 +98,12 @@ import {
   scanApprovalPolicy,
   scanPricingContext,
   scanCyberAccessConfig,
-  scanCyberFeatures,
   scanModelConfiguration,
   scanModelProvider,
-  scanProviderEnvKey,
+  scanProviderAuth,
   splitCodexConfig,
   structuredCodexConfig,
+  hasCommandAuth,
   type CodexSecurityConfig,
   type JsonObject,
   type ScanModelConfiguration,
@@ -390,6 +390,7 @@ interface PreparedSession {
   runtime: PreparedRuntime;
   runtimeHome: string;
   effectiveConfig: JsonObject;
+  preflightConfig: JsonObject;
   sessionConfig: JsonObject;
   modelProvider: unknown;
   providerEnvKey?: string;
@@ -1818,7 +1819,8 @@ export class CodexSecurity {
       scanCodexHome(this.#dependencies.environment),
     );
     const model = scanModelConfiguration(configuration);
-    const modelProvider = scanModelProvider(configuration);
+    const { modelProvider, commandAuth, providerEnvKey } =
+      scanProviderAuth(configuration);
     validateScanCyberAccessProgram(modelProvider, options.cyberAccessProgram);
     validateScanCostLimit(
       options.maxCostUsd,
@@ -1851,9 +1853,9 @@ export class CodexSecurity {
         this.#dependencies.environment,
         options.auth,
         modelProvider,
-        hasCommandAuth(configuration),
+        commandAuth,
         true,
-        scanProviderEnvKey(configuration),
+        providerEnvKey,
       ),
       ...model,
       ...(typeof modelProvider === "string" ? { modelProvider } : {}),
@@ -2056,10 +2058,7 @@ export class CodexSecurity {
             );
       // The Windows sandbox creates directories for missing exact deny paths.
       if (runtime.configPath !== undefined)
-        await writeCodexConfig(
-          runtime.configPath,
-          scanPreflightCodexConfig(effectiveConfig),
-        );
+        await writeCodexConfig(runtime.configPath, session.preflightConfig);
       const policyFilesystem = policyFilesystemPermissions(
         [
           session.runtimeHome,
@@ -2441,6 +2440,7 @@ export class CodexSecurity {
         runtime,
         runtimeHome,
         effectiveConfig,
+        preflightConfig,
         modelProvider,
         pricingContext,
         authentication,
@@ -2788,7 +2788,6 @@ export class CodexSecurity {
         typeof profileName === "string" &&
         !(isRecord(inlineProfiles) && isRecord(inlineProfiles[profileName]));
       const overrides = this.config.codexOverrides ?? {};
-      const preflightConfig = scanPreflightCodexConfig(effectiveConfig);
       const recipeConfig: JsonObject = {
         ...(fileProfile
           ? scanPreflightCodexConfig(overrides)
@@ -5181,6 +5180,7 @@ export class CodexSecurity {
         approval_policy: "never",
         ...this.config.codexOverrides,
       };
+      const preflightConfig = scanPreflightCodexConfig(effectiveConfig);
       const runtimeHome = await createIsolatedHome(temporaryRoot, (path) =>
         requireOutputOutsideRepositories(protectedRoots, path, "runtime"),
       );
@@ -5210,7 +5210,8 @@ export class CodexSecurity {
         runtime,
         runtimeHome,
         effectiveConfig,
-        sessionConfig: scanPreflightCodexConfig(effectiveConfig),
+        preflightConfig,
+        sessionConfig: preflightConfig,
         modelProvider: "host",
         apiKey: null,
         scanEnvironment: environment,
@@ -5232,12 +5233,12 @@ export class CodexSecurity {
         ),
         scanCodexHome(this.#dependencies.environment),
       );
-      const commandAuth = hasCommandAuth(requestedConfig);
-      const modelProvider = scanModelProvider(requestedConfig);
+      const providerAuth = scanProviderAuth(requestedConfig);
+      const { modelProvider, commandAuth } = providerAuth;
       validateScanCyberAccessProgram(modelProvider, options.cyberAccessProgram);
       const providerEnvKey = commandAuth
         ? undefined
-        : scanProviderEnvKey(requestedConfig);
+        : providerAuth.providerEnvKey;
       let authentication = scanAuthentication(
         this.#dependencies.environment,
         options.auth,
@@ -5291,6 +5292,7 @@ export class CodexSecurity {
                   ),
                 options.auth,
                 requestedConfig,
+                providerAuth,
               );
         this.#requireOpen();
       } else if (this.#dependencies.prepareRuntime === undefined) {
@@ -5310,6 +5312,10 @@ export class CodexSecurity {
       );
       const approvalPolicy = scanApprovalPolicy(effectiveConfig);
       const resolvedConfig = resolveCodexProfile(effectiveConfig);
+      const preflightConfig = scanPreflightCodexConfig(
+        effectiveConfig,
+        resolvedConfig,
+      );
       const providers = resolvedConfig["model_providers"];
       const runtimeHome = await realpath(runtime.codexHome);
       requireOutputOutsideRepositories(protectedRoots, runtimeHome, "runtime");
@@ -5412,6 +5418,7 @@ export class CodexSecurity {
         toolRoots: protectedRoots,
         runtimeHome,
         effectiveConfig,
+        preflightConfig,
         sessionConfig,
         modelProvider,
         pricingContext: scanPricingContext(
@@ -5484,11 +5491,7 @@ export class CodexSecurity {
     mergedConfig: JsonObject,
   ): Promise<void> {
     throwIfAborted(signal);
-    const config = await preserveCodexSecurityPluginRegistration(
-      runtime.codexHome,
-      sharedCredentialCodexConfig(mergedConfig, runtime.codexHome),
-    );
-    await writeCredentialHomeConfig(runtime.codexHome, config);
+    await writeSharedCredentialConfig(runtime.codexHome, mergedConfig);
     runtime.plugin = await bootstrapPlugin(
       runtime.codexHome,
       runtime.plugin.pluginRoot,
@@ -5936,11 +5939,11 @@ export class CodexSecurity {
     validateLocation: (path: string) => void,
     auth: ScanAuthMode | undefined,
     requestedConfig: JsonObject,
+    providerAuth: ReturnType<typeof scanProviderAuth>,
   ): Promise<PreparedRuntime> {
-    const modelProvider = scanModelProvider(requestedConfig);
-    const providerEnvKey = scanProviderEnvKey(requestedConfig);
+    const { modelProvider, commandAuth, providerEnvKey } = providerAuth;
     const processEnvironment = selectedScanEnvironment(
-      hasCommandAuth(requestedConfig)
+      commandAuth
         ? withoutOpenAiApiKeys(this.#dependencies.environment)
         : this.#dependencies.environment,
       auth,
@@ -5965,11 +5968,7 @@ export class CodexSecurity {
           process.platform === "win32",
         );
       const ambientHome = scanCodexHome(processEnvironment);
-      const codexConfig = await preserveCodexSecurityPluginRegistration(
-        codexHome,
-        sharedCredentialCodexConfig(requestedConfig, codexHome),
-      );
-      await writeCredentialHomeConfig(codexHome, codexConfig);
+      await writeSharedCredentialConfig(codexHome, requestedConfig);
       const configPath = join(bootstrapWorkspace, "config-preflight.toml");
       throwIfAborted(signal);
       const codexCommand =
@@ -5994,7 +5993,7 @@ export class CodexSecurity {
           ? undefined
           : join(deepScanConfigDirectory, "deep-scan-config.toml");
       const credentialsAvailable =
-        hasCommandAuth(requestedConfig) ||
+        commandAuth ||
         providerEnvKey !== undefined ||
         isBedrockProvider(modelProvider)
           ? false
@@ -7089,17 +7088,23 @@ export function scanHelperEnvironment(
   auth: ScanAuthMode | undefined,
   config: JsonObject,
 ) {
-  const provider = scanModelProvider(config);
-  const key = scanProviderEnvKey(config);
+  const { modelProvider, commandAuth, providerEnvKey } =
+    scanProviderAuth(config);
   scanAuthentication(
     environment,
     auth,
-    provider,
-    hasCommandAuth(config),
+    modelProvider,
+    commandAuth,
     false,
-    key,
+    providerEnvKey,
   );
-  return selectedScanEnvironment(environment, auth, provider, key, config);
+  return selectedScanEnvironment(
+    environment,
+    auth,
+    modelProvider,
+    providerEnvKey,
+    config,
+  );
 }
 
 /** @internal */
@@ -7526,24 +7531,28 @@ function policyCodexConfig(config: JsonObject): JsonObject {
   };
 }
 
-function sharedCredentialCodexConfig(
-  config: JsonObject,
+async function writeSharedCredentialConfig(
   credentialHome: string,
-): JsonObject {
+  config: JsonObject,
+): Promise<void> {
   // Providers stay in private session profiles. Codex merges provider tables, so
   // persisting them here would mix credentials from concurrent scans.
   const shared: JsonObject = {
     approval_policy: scanApprovalPolicy(config),
     features: { plugins: true },
+    ...codexAuthConfig(resolveCodexProfile(config)),
   };
-  const resolved = resolveCodexProfile(config);
-  for (const key of CODEX_AUTH_CONFIG_KEYS) {
-    if (resolved[key] !== undefined) shared[key] = resolved[key];
-  }
-  return scanRuntimeCodexConfig(shared, credentialHome);
+  const updated = await preserveCodexSecurityPluginRegistration(
+    credentialHome,
+    scanRuntimeCodexConfig(shared, credentialHome),
+  );
+  await writeCredentialHomeConfig(credentialHome, updated);
 }
 
-export function scanPreflightCodexConfig(config: JsonObject): JsonObject {
+export function scanPreflightCodexConfig(
+  config: JsonObject,
+  resolved = resolveCodexProfile(config),
+): JsonObject {
   const safeString = (value: unknown): value is string =>
     typeof value === "string" &&
     value.length > 0 &&
@@ -7557,7 +7566,7 @@ export function scanPreflightCodexConfig(config: JsonObject): JsonObject {
       "goals",
       "multi_agent",
       "enable_fanout",
-      ...scanCyberFeatures,
+      ...DAYBREAK_FEATURES,
       "shell_tool",
       "unified_exec",
     ]) {
@@ -7648,7 +7657,6 @@ export function scanPreflightCodexConfig(config: JsonObject): JsonObject {
     }
     return result;
   };
-  const resolved = resolveCodexProfile(config);
   const result = executionConfig(
     safeProfileName(config["profile"]) ? config : resolved,
   );
@@ -7664,7 +7672,7 @@ export function scanPreflightCodexConfig(config: JsonObject): JsonObject {
   const resolvedFeatures = capabilityFeatures(resolved["features"]);
   for (const key of [
     "code_mode",
-    ...scanCyberFeatures,
+    ...DAYBREAK_FEATURES,
     "shell_tool",
     "unified_exec",
   ]) {
