@@ -2307,7 +2307,13 @@ def test_unmeasured_worker_still_contributes_the_latest_owned_account_snapshot(s
         ]
     )
     scan.write_rollout(
-        "child", [_allowance_event(latest, 69), _allowance_event(first, 6)], parent="scan-parent"
+        "child",
+        [
+            _allowance_event(latest, 69),
+            _allowance_event(first, 6),
+            _allowance_event(latest, 10**400),
+        ],
+        parent="scan-parent",
     )
     scan.write_rollout("unrelated", [_allowance_event(latest + timedelta(microseconds=1), 100)])
     usage = scan.complete()["scan"]["usage"]

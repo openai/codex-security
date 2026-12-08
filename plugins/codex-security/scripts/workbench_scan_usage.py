@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import re
 import sqlite3
@@ -1331,7 +1330,10 @@ def valid_account_rate_limit(value: object) -> bool:
         }:
             return False
         percent = window["usedPercent"]
-        if type(percent) not in (int, float) or not math.isfinite(percent):
+        if (
+            type(percent) not in (int, float)
+            or not -sys.float_info.max <= percent <= sys.float_info.max
+        ):
             return False
         if any(
             window[key] is not None and type(window[key]) is not int

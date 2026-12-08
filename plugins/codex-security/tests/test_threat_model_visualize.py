@@ -106,6 +106,11 @@ def test_graph_arrays_are_required_even_in_an_empty_view(model, field):
     reject(model, f"{field} must be a list")
 
 
+def test_oversized_integral_canvas_dimension_is_rejected(model):
+    model["canvas"]["width"] = 10**400
+    reject(model, "canvas.width: finite number required")
+
+
 def test_duplicate_ids_are_rejected(model):
     model["edges"].append(edge("ab"))
     reject(model, "edges: duplicate IDs")
