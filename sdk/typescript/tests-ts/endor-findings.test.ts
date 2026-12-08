@@ -110,15 +110,8 @@ test("Endor keeps its original projection for duplicate or malformed malware met
   }
 });
 
-test("recognizes empty Endor exports with omitted protobuf fields", () => {
+test("recognizes complete empty Endor responses including omitted protobuf objects", () => {
   const empty = { read: 0, findings: [], excluded: [] };
-  const driver = { name: "endorctl", semanticVersion: "v1.2.3" };
-  const run = { tool: { driver } };
-  const sarif = (...runs: unknown[]) =>
-    normalizeEndorFindings({ version: "2.1.0", runs });
-  expect(sarif(run)).toEqual(empty);
-  expect(() => sarif(...endorSarif().runs, run)).toThrow("runs[1].results");
-  expect(() => sarif({ ...run, results: null })).toThrow("runs[0].results");
   for (const list of [
     {},
     { objects: [], response: null },

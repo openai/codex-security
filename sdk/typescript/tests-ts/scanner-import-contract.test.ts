@@ -141,14 +141,15 @@ test("overlapping vendor IDs and advisories stay distinct on SQLite replay", asy
   });
 });
 
+const endorctl = { name: "endorctl", semanticVersion: "v1.2.3" };
 const sarifCases = [
-  ["endor", endorSarif],
-  ["semgrep", semgrepSarif],
-  ["snyk", snykSarif],
+  ["endor", endorSarif, [{ tool: { driver: endorctl } }]],
+  ["semgrep", semgrepSarif, []],
+  ["snyk", snykSarif, []],
 ] as const;
 test.each(sarifCases)(
-  "%s requires explicit SARIF results and verifies empty run provenance",
-  async (provider, fixture) => {
+  "%s distinguishes incomplete SARIF runs from empty imports and verifies their provenance",
+  async (provider, fixture, standaloneEmptyRuns) => {
     const report = fixture();
     const first = report.runs[0]!;
     const { results: _results, ...missing } = first;
@@ -166,12 +167,16 @@ test.each(sarifCases)(
       return readExternalFindings(path, options, "local");
     };
     expect((await read([])).findings).toMatchObject(emptySelection);
-    expect((await read([empty])).findings).toMatchObject(emptySelection);
+    for (const run of [empty, ...standaloneEmptyRuns])
+      expect((await read([run])).findings).toMatchObject(emptySelection);
     expect((await read([empty, first])).findings.findings).toHaveLength(1);
     await expect(read(null)).rejects.toThrow("must be an array");
-    const nullResults = { ...first, results: null };
-    for (const runs of [[missing], [first, missing], [nullResults]])
-      await expect(read(runs)).rejects.toThrow("results must be an array");
+    await expect(read([missing])).rejects.toThrow("runs[0].results");
+    for (const run of [missing, ...standaloneEmptyRuns]) {
+      const nullResults = { ...run, results: null };
+      await expect(read([nullResults])).rejects.toThrow("runs[0].results");
+      await expect(read([first, run])).rejects.toThrow("runs[1].results");
+    }
     await expect(
       read([
         first,
