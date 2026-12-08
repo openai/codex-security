@@ -126,22 +126,21 @@ for (const [example, reports] of [
   [manifest.example, [findings]],
   [legacyManifest, [legacyFindings, coverage]],
 ] as const) {
-  for (const kind of [
-    "git_revision",
-    "git_worktree",
-    "git_diff",
-    "directory_snapshot",
-  ]) {
+  const digest = `codex-security-snapshot/v1:sha256:${"a".repeat(64)}`;
+  for (const [kind, field, value] of [
+    ["git_revision", "revision", ""],
+    ["git_worktree", "snapshotDigest", digest],
+    ["git_diff", "snapshotDigest", digest],
+    ["directory_snapshot", "snapshotDigest", digest],
+  ] as const) {
     const document = structuredClone(example);
-    document.scan.target.kind = kind;
-    const field = kind === "git_revision" ? "revision" : "snapshotDigest";
-    delete document.scan.target[field];
+    const target = document.scan.target;
+    target.kind = kind;
+    delete target[field];
     rejects(manifest.validate, document, field);
-    delete document.scan.target.revision;
-    delete document.scan.target.snapshotDigest;
-    if (kind === "git_revision") document.scan.target.revision = "";
-    else
-      document.scan.target.snapshotDigest = `codex-security-snapshot/v1:sha256:${"a".repeat(64)}`;
+    delete target.revision;
+    delete target.snapshotDigest;
+    target[field] = value;
     accepts(manifest.validate, document);
   }
 
@@ -266,14 +265,14 @@ const validateDraft = ajv.getSchema(join("tools", "scan-draft.schema.json"))!;
 const { findingId, occurrenceId, fingerprints, ...draftFinding } =
   legacyFindings.example.findings[0];
 
+const draft = workerDraft([draftFinding], {
+  reviewState: {
+    surfaces: [{ label: "HTTP responses", disposition: "reported" }],
+    explicitExclusions: [{ pattern: "docs/", reason: "Docs." }],
+    deferred: [],
+  },
+});
 test("drafts require the review state and all core finding fields", () => {
-  const draft = workerDraft([draftFinding], {
-    reviewState: {
-      surfaces: [{ label: "HTTP responses", disposition: "reported" }],
-      explicitExclusions: [{ pattern: "docs/", reason: "Docs." }],
-      deferred: [],
-    },
-  });
   accepts(validateDraft, draft);
   const { reviewState, ...withoutReview } = draft;
   rejects(validateDraft, withoutReview, "reviewState");
@@ -304,7 +303,7 @@ test("draft and persisted code evidence require code, explanation and a nonempty
   const { explanation, ...withoutExplanation } = entry;
   for (const [validate, original] of [
     [findings.validate, legacyFindings.example],
-    [validateDraft, workerDraft([draftFinding])],
+    [validateDraft, draft],
   ] as const) {
     const document = structuredClone(original);
     document.findings[0].codeEvidence = [entry];
