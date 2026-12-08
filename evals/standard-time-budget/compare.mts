@@ -31,12 +31,10 @@ async function loadRun(directory: string) {
   for (const run of runs) {
     const { pair, variant } = run;
     assert(
-      Number.isSafeInteger(pair) &&
-        pair > 0 &&
-        pair <= config.pairs &&
-        (variant === "baseline" || variant === "time-aware"),
-      "Invalid saved attempt.",
+      Number.isSafeInteger(pair) && pair > 0 && pair <= config.pairs,
+      "Invalid pair.",
     );
+    assert(variant === "baseline" || variant === "time-aware", "Invalid arm.");
     if (run.status === "failed") continue;
     assert.equal(run.status, "completed");
     const result = await json(`pair-${pair}-${variant}/result.json`);
@@ -48,13 +46,7 @@ async function loadRun(directory: string) {
     for (const { id, path, line, endLine, cwes } of cases) {
       assert(!index.has(id), `Duplicate case: ${id}`);
       assert(Object.hasOwn(source, path), `Missing source file for ${id}`);
-      index.set(id, {
-        path,
-        line,
-        endLine: endLine ?? line,
-        cwes: new Set(cwes),
-        fileSha256: source[path],
-      });
+      index.set(id, [path, source[path], line, endLine ?? line, new Set(cwes)]);
     }
     return index;
   }

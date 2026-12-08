@@ -1,4 +1,5 @@
 import { hash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -165,4 +166,82 @@ test("requires an explicit model and valid experiment sizes without imposing a c
     validateExperiment({ ...config, pairs: 100, budgetMinutes: 0.25 }),
     { ...config, pairs: 100, budgetMinutes: 0.25 },
   );
+});
+
+test("regrading shared cases exposes a release regression hidden by new cases", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "comparison-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const error = "Failed in /synthetic/run-2";
+  const runs = await runComparison({
+    prepared: preparedStub,
+    config: { ...config, pairs: 1 },
+    run: async (_, { variant }) => {
+      if (variant === "time-aware") throw new Error(error);
+      return result; // The original score missed all the saved findings.
+    },
+  });
+  const fixture = createFixture();
+  const { positives, controls, files } = fixture;
+  const [lost, kept] = positives;
+  const [shared, extra, moved, reclassified, edited] = controls;
+  const save = (side: string, found: typeof positives) => {
+    const findings = found.map(({ id, path, line, cwes }) => {
+      const location = { path, startLine: line };
+      const code = files[path].split("\n")[line - 1];
+      return {
+        title: id,
+        locations: [location],
+        taxonomy: { cwe: [cwes[0]] },
+        codeEvidence: [{ ...location, role: "root_control", code }],
+      };
+    });
+    const source = Object.fromEntries(
+      Object.entries(files).map(([path, text]) => [path, hash("sha256", text)]),
+    );
+    return writeFixture(join(root, side), {
+      files: {
+        "fixture.json": JSON.stringify(fixture),
+        "experiment.json": JSON.stringify({ ...config, evaluator: {}, source }),
+        "runs.json": JSON.stringify(runs),
+        "pair-1-baseline/result.json": JSON.stringify({ findings }),
+      },
+    });
+  };
+
+  fixture.positives = positives.slice(0, 4);
+  fixture.controls = [shared, moved, reclassified, edited];
+  await save("before", [lost, kept, shared]);
+  fixture.positives = positives.slice(0, 7);
+  fixture.controls = controls;
+  moved.line++;
+  reclassified.cwes = ["CWE-20"];
+  files[edited.path] += "\n";
+  await save("after", [kept, ...positives.slice(4, 7), extra]);
+
+  const script = join(import.meta.dirname, "compare.mts");
+  const { corpus, arms } = JSON.parse(
+    execFileSync(
+      process.execPath,
+      ["--experimental-strip-types", script, "before", "after"],
+      { cwd: root, encoding: "utf8" },
+    ),
+  );
+  const { reference, candidate, comparableRecallDelta } = arms.baseline;
+  assert.deepEqual(corpus.controls.changed, [
+    moved.id,
+    reclassified.id,
+    edited.id,
+  ]);
+  assert.ok(candidate.meanRecall > reference.meanRecall);
+  assert.equal(comparableRecallDelta, -0.25);
+  assert.equal(candidate.caseRecall[lost.id], 0);
+  assert.deepEqual(candidate.comparableHitsPerRun, [{ pair: 1, hits: 1 }]);
+  assert.equal(reference.comparableSafeControlFindings, 1);
+  assert.equal(candidate.comparableSafeControlFindings, 0);
+  assert.equal(candidate.usage.total_tokens, null);
+  assert.equal(candidate.usage.missingUsageRuns, 1);
+  const failed = arms["time-aware"];
+  assert.equal(failed.comparableRecallDelta, null);
+  assert.equal(failed.reference.missing, 1);
+  assert.deepEqual(failed.reference.failures, [{ pair: 1, error }]);
 });
