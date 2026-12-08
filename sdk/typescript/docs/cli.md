@@ -759,8 +759,8 @@ by default. To write results to stdout, use `--format` with `toon`, `json`,
 `yaml`, or `jsonl`. `--json` is shorthand for `--format json`. To choose the
 format of an artifact from a saved scan, use [`export --export-format`](#export-findings).
 
-The `--format`, `--filter-output`, `--token-limit`, and `--token-offset`
-options accept either `--option value` or `--option=value`.
+The `--format`, `--token-limit`, and `--token-offset` options accept either
+`--option value` or `--option=value`.
 `--headless` uses plain progress and skips interactive questions. Select `--auth`
 when a particular credential source is needed.
 
@@ -796,8 +796,6 @@ represent the current checkout. Retained sealed results remain available under
 `data`, including their manifest, findings, review summary, scan directory, and report
 path. Unsealed or invalid artifacts are not included. This also applies to
 `scans rerun` and `scans resume`.
-For `scans rerun` and `scans resume`, `--filter-output` applies to retained `data`;
-selecting an unavailable field can return `null` or omit `data`.
 
 Saved-scan setup failures use the same output shape with
 `SCAN_REPLAY_UNAVAILABLE` for `scans rerun` (including when no completed scan is
@@ -2540,6 +2538,11 @@ scan ID. The handoff uses that run's registration receipt without querying scan
 history. Inspect its saved status before choosing resume or rerun, and supply
 the original custom prompt files for reruns. Structured history and log output
 and command selection defaults are unchanged.
+
+With `scans rerun` and `scans resume`, use `--json --filter-output findings`
+or `--json --filter-output=findings` to print only the findings. If the scan
+fails, the filter applies to retained `data`. Selecting an unavailable field
+can return `null` or omit `data`.
 
 Without an ID, rerun selects the latest completed scan in the current worktree.
 If only a related checkout has a completed scan, rerun shows its ID, path, and
