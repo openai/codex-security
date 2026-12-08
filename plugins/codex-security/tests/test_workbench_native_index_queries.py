@@ -295,33 +295,18 @@ def test_scan_list_returns_lightweight_running_first_summaries(workbench_api, in
     assert "findings" not in scans[0]
 
 
-def test_newest_started_scan_can_be_selected_ahead_of_an_older_running_scan(
-    workbench_api, indexed_collections
-):
-    connection, targets = indexed_collections
-    history = workbench_api["scan_history"]
-    target_id = stable_target_id(targets[0])
-    connection.execute(
-        "UPDATE scans SET status = 'running', started_at = ?, updated_at = ? WHERE id = ?",
-        ("2026-08-10T12:00:00.000001+02:00", "2026-08-10T14:00:00Z", SCAN_IDS[0]),
+def test_latest_start_precedes_running_status_before_pagination(workbench_api, indexed_collections):
+    connection, _ = indexed_collections
+    connection.executemany(
+        "UPDATE scans SET status = ?, started_at = ? WHERE id = ?",
+        [
+            ("running", "2026-08-10T12:00:00.000001+02:00", SCAN_IDS[0]),
+            ("failed", "2026-08-10T10:00:00.000002Z", SCAN_IDS[1]),
+        ],
     )
-    connection.execute(
-        "UPDATE scans SET target_id = ?, target_path = ?, status = 'failed', "
-        "started_at = ?, updated_at = ? WHERE id = ?",
-        (
-            target_id,
-            str(targets[0]),
-            "2026-08-10T10:00:00.000002Z",
-            "2026-08-10T12:01:00Z",
-            SCAN_IDS[1],
-        ),
-    )
-    filters = {"repository": str(targets[0]), "prefer_worktree": True, "limit": 1}
-    catalog = history.list_scans(connection, query_args(**filters))
-    latest = history.list_scans(connection, query_args(**filters, newest_start_first=True))
-
-    assert catalog["scans"][0]["scanId"] == SCAN_IDS[0]
-    assert latest["scans"][0]["scanId"] == SCAN_IDS[1]
+    query = workbench_api["scan_history"].list_scans
+    page = query(connection, query_args(newest_start_first=True, limit=1))
+    assert page["scans"][0]["scanId"] == SCAN_IDS[1]
 
 
 @pytest.mark.parametrize(

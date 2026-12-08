@@ -440,6 +440,13 @@ def activity_timestamp_key(value: str) -> tuple[bool, int | Fraction | None, str
     return instant is not None, instant, value
 
 
+def _compare_scan_starts(left: str, right: str) -> int:
+    # Ignore the spelling so equal start instants fall through to the catalog order.
+    first = activity_timestamp_key(left)[:2]
+    second = activity_timestamp_key(right)[:2]
+    return (first > second) - (first < second)
+
+
 def scan_summary(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "completedAt": row["completed_at"],
@@ -481,14 +488,6 @@ def scan_summary(row: sqlite3.Row) -> dict[str, Any]:
             else {}
         ),
     }
-
-
-def _compare_scan_starts(left: str, right: str) -> int:
-    first = _timestamp_ns(left)
-    second = _timestamp_ns(right)
-    if first is None or second is None:
-        return (first is not None) - (second is not None)
-    return (first > second) - (first < second)
 
 
 def list_scans(
@@ -562,21 +561,20 @@ def list_scans(
     pagination = "LIMIT ? OFFSET ?" if paginated else ""
     if limit is not None:
         values.extend((limit + 1, args.offset))
+    start_order = ""
     if getattr(args, "newest_start_first", False):
         # SQLite's julianday rounds starts within the same millisecond.
         connection.create_collation("scan_start", _compare_scan_starts)
-        order = "scans.started_at COLLATE scan_start DESC"
-    else:
-        order = """
-            CASE WHEN scans.status = 'running' AND scans.canceled_at IS NULL THEN 0 ELSE 1 END,
-            MAX(julianday(upper(scans.updated_at)), julianday(upper(progress.updated_at))) DESC,
-            julianday(upper(scans.started_at)) DESC
-        """
+        start_order = "scans.started_at COLLATE scan_start DESC,"
     rows = connection.execute(
         f"""
         {SCAN_SUMMARY_QUERY}
         {where}
-        ORDER BY {worktree_order} {order}, scans.id
+        ORDER BY {worktree_order} {start_order}
+            CASE WHEN scans.status = 'running' AND scans.canceled_at IS NULL THEN 0 ELSE 1 END,
+            MAX(julianday(upper(scans.updated_at)), julianday(upper(progress.updated_at))) DESC,
+            julianday(upper(scans.started_at)) DESC,
+            scans.id
         {pagination}
         """,
         values,
