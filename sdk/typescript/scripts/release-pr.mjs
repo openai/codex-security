@@ -876,12 +876,14 @@ export function createGitHubClient(
   sleep = delay,
 ) {
   const apiRoot = `https://api.github.com/repos/${repository}/`;
+  const [owner, name] = repository.split("/");
   async function responseFor(method, path, body, reviewQuery = false) {
     const read = method === "GET" || reviewQuery;
     const url = reviewQuery
       ? "https://api.github.com/graphql"
       : `${apiRoot}${path}`;
     for (let retry = 0; ; retry += 1) {
+      const canRetry = read && retry < 2;
       const retryDelay = 1000 * 2 ** retry;
       let response;
       try {
@@ -899,7 +901,7 @@ export function createGitHubClient(
           return { data: await response.json(), headers: response.headers };
         }
       } catch (error) {
-        if (!read || retry >= 2 || error instanceof SyntaxError) throw error;
+        if (!canRetry || error instanceof SyntaxError) throw error;
         await sleep(retryDelay);
         continue;
       }
@@ -908,8 +910,7 @@ export function createGitHubClient(
         ? Number(retryAfter) * 1000
         : Date.parse(retryAfter ?? "") - Date.now() || 0;
       if (
-        read &&
-        retry < 2 &&
+        canRetry &&
         [500, 502, 503, 504].includes(response.status) &&
         minimumDelay <= retryDelay
       ) {
@@ -927,13 +928,12 @@ export function createGitHubClient(
   }
   return {
     repository,
-    owner: repository.split("/")[0],
+    owner,
     repositoryUrl: `https://github.com/${repository}`,
     async request(method, path, body) {
       return (await responseFor(method, path, body)).data;
     },
     async releaseReviewPage(number, branch, after, openAfter) {
-      const [owner, name] = repository.split("/");
       const { data: result } = await responseFor(
         "POST",
         "graphql",
