@@ -416,18 +416,14 @@ model before starting a scan.
 
 ### Hugging Face Inference Providers through a local gateway
 
-Codex Security uses namespaced tools to save scan results. The published
-Hugging Face Responses schema accepts function and MCP declarations. CLIProxyAPI
-translates Codex’s Responses requests into Chat Completions for the Hugging Face
-router and restores the namespace when a model calls a tool.
-[Responses schema](https://github.com/huggingface/responses.js/blob/8789c35b6c04021767366f09fc3031eb31cbe2ee/src/schemas.ts#L219-L232)
+The [Hugging Face Responses schema](https://github.com/huggingface/responses.js/blob/8789c35b6c04021767366f09fc3031eb31cbe2ee/src/schemas.ts#L219-L232)
+rejects Codex's namespaced scan tools. [CLIProxyAPI v8.1.18](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.18)
+translates them to Chat Completions functions and restores the namespace on calls.
 
-Install CLIProxyAPI v8.1.18. Outside the scanned checkout, save the following
-as a private YAML file readable only by the gateway user. Choose a private
-gateway client key and supply a Hub token with **Make calls to Inference
-Providers** permission. Choose a model and provider that support streaming
-tool calls. Use the same model ID in both configurations.
-[Gateway release](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.18) · [Hugging Face model routing](https://huggingface.co/docs/inference-providers/integrations/codex)
+Save this YAML outside the checkout, readable only by the gateway user. Use a
+private client key and a Hub token with **Make calls to Inference Providers**
+permission. In both files, specify the same [model and provider](https://huggingface.co/docs/inference-providers/integrations/codex)
+with streaming tool support.
 
 ```yaml
 config-version: 8
@@ -463,13 +459,14 @@ base_url = "http://127.0.0.1:8317/v1"
 env_key = "CODEX_API_KEY"
 ```
 
-In the scanning process, set `CODEX_API_KEY` to the gateway client key. For
-the CLI, run `codex-security scan . --codex 'profile="huggingface"'`. For the
-SDK, use `new CodexSecurity({ codexOverrides: { profile: "huggingface" } })`.
+Set `CODEX_API_KEY` to the gateway client key. Run
+`codex-security scan . --codex 'profile="huggingface"' --dry-run --json`.
+A missing profile can select the defaults. Confirm `modelProvider` is
+`huggingface` before removing `--dry-run`. For the SDK, use
+`new CodexSecurity({ codexOverrides: { profile: "huggingface" } })`.
 
-A Standard scan using bundled Codex 0.174.0 and a synthetic Chat Completions
-endpoint wrote its draft and sealed the manifest. Hosted inference and Deep Scan
-through this gateway remain unverified.
+Standard scans completed against a synthetic upstream. Hosted inference and
+Deep Scan through the gateway remain unverified.
 
 ### Amazon Bedrock
 
