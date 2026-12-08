@@ -1341,68 +1341,52 @@ posix(
   },
 );
 
-test("latest matches bracketed IPv6 clone origins and distinguishes ports", async () => {
-  const f = await workspace(true);
-  const clone = cloneWithOrigins(
-    f.repository,
-    "https://[2001:db8::1:444]/project.git",
-    "git@[2001:0db8:0:0:0:0:1:444]:project",
-  );
-  const [local, other] = await f.complete([f.repository, clone]);
-  expect(await f.select("latest")).toBe(other!.scanId);
-  for (const remote of [
-    "https://[2001:db8::1]:444/project.git",
-    "https://[2001:db8::1:444]\\@elsewhere.test/project.git",
-    "ssh://[2001:db8::1:444]/project.git?",
-    "ssh://[2001:db8::1:444]/project.git#",
-  ]) {
-    setOrigin(clone, remote);
-    expect(await f.select("latest")).toBe(local!.scanId);
-  }
-});
+const ipv6 = "https://[2001:db8::1:444]/project.git";
+const scp = "git@host.test:project";
+const ipv4 = "https://127.1/team/project";
+const escaped = "ssh://[::1]/team%2Fproject";
 
-test("latest distinguishes local paths and follows Git's SSH URL escaping", async () => {
-  const f = await workspace(true);
-  const clone = cloneWithOrigins(
-    f.repository,
-    "git@host.test:project",
-    "./local@host.test:project",
-  );
-  const [local, other] = await f.complete([f.repository, clone]);
-  expect(await f.select("latest")).toBe(local!.scanId);
-  for (const remote of [
-    "ssh://other.test%2F@host.test/project",
-    "SSH://host.test/project",
-    "https://%68ost.test/project",
-  ]) {
-    setOrigin(clone, remote);
-    expect(await f.select("latest")).toBe(local!.scanId);
-  }
-  setOrigin(f.repository, "ssh://ext/:project");
-  setOrigin(clone, "ext::project");
-  expect(await f.select("latest")).toBe(local!.scanId);
-  setOrigin(f.repository, "https://host.test/team@[::1]/project");
-  setOrigin(clone, "ssh://host.test/team@[::1]/project");
-  expect(await f.select("latest")).toBe(local!.scanId);
-  setOrigin(f.repository, "ssh://[::1]/team%2Fproject");
-  setOrigin(clone, "git@[::1]:team%2Fproject");
-  expect(await f.select("latest")).toBe(local!.scanId);
-  setOrigin(clone, "git@[::1]:team/project");
-  expect(await f.select("latest")).toBe(other!.scanId);
-});
-
-test("latest preserves literal host aliases across HTTPS and SCP", async () => {
-  const f = await workspace(true);
-  const clone = cloneWithOrigins(
-    f.repository,
-    "https://127.1/team/project",
-    "git@127.1:team/project.git",
-  );
-  const [local, other] = await f.complete([f.repository, clone]);
-  expect(await f.select("latest")).toBe(other!.scanId);
-  setOrigin(clone, "git@127.0.0.1:team/project.git");
-  expect(await f.select("latest")).toBe(local!.scanId);
-});
+for (const [name, pairs] of Object.entries({
+  "bracketed IPv6 hosts and ports": [
+    [ipv6, "git@[2001:0db8:0:0:0:0:1:444]:project", true],
+    [ipv6, "https://[2001:db8::1]:444/project.git", false],
+    [ipv6, "https://[2001:db8::1:444]\\@elsewhere.test/project.git", false],
+    [ipv6, "ssh://[2001:db8::1:444]/project.git?", false],
+    [ipv6, "ssh://[2001:db8::1:444]/project.git#", false],
+  ],
+  "Git transports and local paths": [
+    [scp, "./local@host.test:project", false],
+    [scp, "ssh://other.test%2F@host.test/project", false],
+    [scp, "SSH://host.test/project", false],
+    [scp, "https://%68ost.test/project", false],
+    ["ssh://x/project", "x:project", process.platform !== "win32"],
+    ["ssh://ext/:project", "ext::project", false],
+  ],
+  "host aliases and SSH path escaping": [
+    [ipv4, "git@127.1:team/project.git", true],
+    [ipv4, "git@127.0.0.1:team/project.git", false],
+    [
+      "https://host.test/team@[::1]/project",
+      "ssh://host.test/team@[::1]/project",
+      false,
+    ],
+    [escaped, "git@[::1]:team%2Fproject", false],
+    [escaped, "git@[::1]:team/project", true],
+  ],
+} as const)) {
+  test("latest compares clone origins using " + name, async () => {
+    const f = await workspace(true);
+    const clone = cloneWithOrigins(f.repository, pairs[0][0], pairs[0][1]);
+    const [local, other] = await f.complete([f.repository, clone]);
+    for (const [source, remote, matches] of pairs) {
+      setOrigin(f.repository, source);
+      setOrigin(clone, remote);
+      expect(await f.select("latest"), remote).toBe(
+        matches ? other!.scanId : local!.scanId,
+      );
+    }
+  });
+}
 
 test("latest enforces component scope across linked worktrees and same-origin clones", async () => {
   const f = await workspace(true);
