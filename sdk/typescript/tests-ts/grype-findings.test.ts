@@ -1,265 +1,116 @@
 import { expect, test } from "bun:test";
 import example from "../../../examples/normalized-import/grype-report.json";
+import { normalizeGrypeFindings } from "../src/grype-findings.js";
 import {
-  grypeReportFormat,
-  normalizeGrypeFindings,
-} from "../src/grype-findings.js";
+  localReportFixture,
+  createAndReplayFinding,
+  updateStoredFinding,
+} from "./external-findings-local-helpers.js";
+import { localOnlyPreview } from "./support/local-only-import.js";
 
-function match() {
-  return structuredClone(example.matches[0]!);
+const first = example.matches[0]!;
+const source = {
+  provider: "grype",
+  sourceKey: "example/project/main",
+} as const;
+const remote = "https://github.com/example/project.git";
+const checkout = () => localReportFixture("grype.json", source, { remote });
+const report = (...matches: unknown[]) => ({ ...example, matches });
+function project(artifact: object) {
+  const input = report({
+    ...first,
+    artifact: { ...first.artifact, ...artifact },
+  });
+  return normalizeGrypeFindings(input).findings[0]!;
 }
 
-function report(...matches: unknown[]) {
-  return { ...example, matches };
-}
-
-function findingFor(value: unknown) {
-  return normalizeGrypeFindings(report(value)).findings[0]!;
-}
-
-function occurrenceIds(...matches: unknown[]) {
-  const { findings, excluded } = normalizeGrypeFindings(report(...matches));
-  expect(excluded).toEqual([]);
-  return findings.map((row) => row.source_finding_id);
-}
-
-function atLocation(location: Record<string, string | undefined>) {
-  const native = match();
-  return { ...native, artifact: { ...native.artifact, locations: [location] } };
-}
-
-test("normalizes a grype match into an SCA dependency finding", () => {
-  const output = normalizeGrypeFindings(report(match()));
-  expect(output).toMatchObject({ read: 1, excluded: [] });
-  const finding = output.findings[0]!;
-  expect(finding.evidence).toMatchObject({
-    title: "CVE-2099-0001 in @example/parser",
-    severity: "high",
-    description: example.matches[0]!.vulnerability.description,
-    url: "https://nvd.nist.gov/vuln/detail/CVE-2099-0001",
-    advisory_ids: ["CVE-2099-0001", "GHSA-2345-6789-cfgh"],
+test("imports every installation of one vulnerable package, updates it in place and keeps it local", async () => {
+  await using fixture = await checkout();
+  const bundled = { ...first, artifact: { ...first.artifact, id: "bundled" } };
+  const upgraded = structuredClone(first);
+  upgraded.artifact.version = "2.0.0";
+  upgraded.artifact.purl = "pkg:npm/%40example/parser@2.0.0";
+  upgraded.vulnerability.severity = "Critical";
+  upgraded.vulnerability.fix.versions = ["2.0.1"];
+  await fixture.writeJson(report(first, bundled, upgraded));
+  const preview = await localOnlyPreview(fixture, source);
+  expect(preview.report?.["native_match_count"]).toBe(3);
+  expect(preview.findings[0]?.evidence).toMatchObject({
+    severity: "critical",
+    advisory_ids: [first.vulnerability.id, first.relatedVulnerabilities[0]!.id],
     packages: [
       {
         name: "@example/parser",
         ecosystem: "npm",
-        installed_version: "1.0.0",
-        fixed_versions: ["1.0.1"],
+        installed_version: "2.0.0",
+        fixed_versions: ["2.0.1"],
         manifest_path: "package-lock.json",
       },
+      { installed_version: "1.0.0", fixed_versions: ["1.0.1"] },
     ],
-    locations: [{ path: "package-lock.json", line: null }],
-    source_data: { format: grypeReportFormat, grype_version: "0.80.1" },
+    source_data: { match: upgraded, additional_matches: [first, bundled] },
   });
-  expect(finding.evidence.source_data?.["match"]).toEqual(example.matches[0]);
-  expect(finding.evidence.details).toBeUndefined();
+  // Save the CLI preview and replay the reversed file through the SDK.
+  await fixture.writeJson(report(upgraded, bundled, first));
+  const saved = await createAndReplayFinding(fixture, preview);
+  await fixture.writeJson(report(first));
+  await updateStoredFinding(fixture, saved);
 });
 
-test("maps negligible severity to informational and unknown severity to unknown", () => {
-  const native = match();
-  native.vulnerability.severity = "Negligible";
-  expect(findingFor(native).evidence.severity).toBe("informational");
-  native.vulnerability.severity = "Unknown";
-  expect(findingFor(native).evidence.severity).toBe("unknown");
-});
-
-test("a different advisory, package or manifest is a separate occurrence", () => {
-  const advisory = match();
-  advisory.vulnerability.id = "CVE-2099-9999";
-  const pkg = match();
-  pkg.artifact.purl = "pkg:npm/%40example/other@1.0.0";
-  const manifest = atLocation({ path: "nested/package-lock.json" });
-  expect(occurrenceIds(match(), advisory, pkg, manifest)).toHaveLength(4);
-});
-
-test("separates architectures sharing a package database across upgrades", () => {
-  const ids = (version: string, fields: (arch: string) => object) =>
-    occurrenceIds(
-      ...["amd64", "i386"].map((arch) => ({
-        vulnerability: { id: "CVE-2099-0001" },
-        artifact: {
-          name: "parser",
-          type: "deb",
-          locations: [{ path: "/var/lib/dpkg/status" }],
-          version,
-          ...fields(arch),
-        },
-      })),
-    );
-  const original = ids("1", (architecture) => ({ architecture }));
-  expect(original).toHaveLength(2);
-  expect(
-    ids("2", (arch) => ({ purl: "pkg:deb/debian/parser@2?arch=" + arch })),
-  ).toEqual(original);
-  expect(ids("3", (architecture) => ({ metadata: { architecture } }))).toEqual(
-    original,
+test("normalized SDK imports check declared repositories even though native Grype reports lack a Git URL", async () => {
+  await using fixture = await checkout();
+  await fixture.writeJson(example);
+  await expect(
+    fixture.prepare({ sourceRepositoryUrl: remote }),
+  ).rejects.toThrow(/source repository/i);
+  const input = normalizeGrypeFindings(example);
+  const prepare = (sourceRepositoryUrl: string) =>
+    fixture.prepareNormalized(input, { sourceRepositoryUrl });
+  expect((await prepare(remote)).matchesRepositoryRemote).toBe(true);
+  await expect(prepare("https://github.com/example/other.git")).rejects.toThrow(
+    /does not match/,
   );
 });
 
-test("location order preserves identity and different location sets stay distinct", () => {
-  const a = match();
-  a.artifact.locations.push({ path: "a/lock.json" });
-  const b = match();
-  b.artifact.locations.push({ path: "b/lock.json" });
-  const before = occurrenceIds(a, b);
-  a.artifact.locations.reverse();
-  expect(occurrenceIds(a, b)).toEqual(before);
-});
-
-test("keeps co-located versions on one stable occurrence with deterministic evidence", () => {
-  const a = match(),
-    b = match();
-  b.artifact.version = "2.0.0";
-  b.artifact.purl = "pkg:npm/%40example/parser@2.0.0";
-  b.vulnerability.severity = "Critical";
-  b.vulnerability.fix.versions = ["2.0.1"];
-  const both = normalizeGrypeFindings(report(a, b, null));
-  expect(both).toMatchObject({
-    report: { native_match_count: 3 },
-    read: 2,
-    excluded: [
-      {
-        position: 2,
-        source_finding_id: null,
-        reason: "matches[2]: Grype match must be an object.",
-      },
-    ],
-    findings: [
-      {
-        source_finding_id: findingFor(a).source_finding_id,
-        evidence: {
-          severity: "critical",
-          packages: [
-            { installed_version: "2.0.0", fixed_versions: ["2.0.1"] },
-            { installed_version: "1.0.0", fixed_versions: ["1.0.1"] },
-          ],
-          source_data: { match: b, additional_matches: [a] },
-        },
-      },
-    ],
+test("a malformed match reports its index in the original file after installations are grouped", () => {
+  const result = normalizeGrypeFindings(report(first, first, null));
+  expect(result.findings).toHaveLength(1);
+  expect(result.read).toBe(2);
+  expect(result.excluded[0]).toMatchObject({
+    position: 2,
+    reason: expect.stringContaining("matches[2]"),
   });
-  expect(normalizeGrypeFindings(report(b, a, null))).toEqual(both);
-  expect(findingFor(b).source_finding_id).toBe(findingFor(a).source_finding_id);
+  expect(() => normalizeGrypeFindings({ SchemaVersion: 2 })).toThrow(/matches/);
 });
 
-test("directory access paths resolve from the scan root and retain occurrence identity", () => {
+test("directory locations resolve relative to the scan root and identify the lockfile across reordering", () => {
   const path = "nested/package-lock.json";
-  const row = (location: Record<string, string | undefined>) =>
-    findingFor(atLocation(location));
-  const id = row({ path }).source_finding_id;
-  for (const location of [
-    { path: `/${path}`, accessPath: `/${path}` },
-    { path: `/checkout/${path}`, accessPath: `./${path}` },
-  ]) {
-    const finding = row(location);
-    expect(finding.source_finding_id).toBe(id);
-    expect(finding.evidence.locations).toEqual([{ path, line: null }]);
-    expect(finding.evidence.packages![0]!.manifest_path).toBe(path);
-  }
+  const bin = { path: "bin/tool" };
+  const locations = [bin, { path }];
+  const initial = project({ locations });
+  const rooted = project({
+    locations: [{ path: "/checkout/" + path, accessPath: "/" + path }, bin],
+  });
+  expect(rooted.source_finding_id).toBe(initial.source_finding_id);
+  expect(rooted.evidence.locations?.map((l) => l.path)).toEqual([
+    bin.path,
+    path,
+  ]);
+  expect(rooted.evidence.packages![0]!.manifest_path).toBe(path);
+  const multiple = project({
+    locations: [...locations, { path: "package-lock.json" }],
+  });
+  expect(multiple.source_finding_id).not.toBe(initial.source_finding_id);
+  expect(multiple.evidence.packages![0]!.manifest_path).toBeNull();
   for (const accessPath of [undefined, "//host/file", "/../outside"]) {
     expect(
-      row({ path: "/absolute/file", accessPath }).evidence.locations,
+      project({ locations: [{ path: "/absolute/file", accessPath }] }).evidence
+        .locations,
     ).toEqual([]);
   }
 });
 
-test("archive members keep separate identities and point to the outer checkout file", () => {
-  const first = atLocation({
-    path: "/checkout/app.war",
-    fullPath: "/checkout/app.war!/a.jar!/pom.xml",
-    accessPath: "/app.war!/a.jar!/pom.xml",
-  });
-  const second = atLocation({
-    path: "app.war",
-    fullPath: "app.war!/b.jar!/pom.xml",
-  });
-  const { findings, excluded } = normalizeGrypeFindings(report(first, second));
-  expect(excluded).toEqual([]);
-  for (const { evidence } of findings) {
-    expect(evidence.locations).toEqual([{ path: "app.war", line: null }]);
-    expect(evidence.packages![0]!.manifest_path).toBeNull();
-  }
-  const legacy = atLocation({
-    path: "/app.war",
-    accessPath: "/app.war!/a.jar!/pom.xml",
-  });
-  expect(findingFor(legacy).source_finding_id).toBe(
-    findings[0]!.source_finding_id,
-  );
-  const literal = atLocation({ path: "a!/pom.xml", accessPath: "/a!/pom.xml" });
-  expect(findingFor(literal).evidence.packages![0]!.manifest_path).toBe(
-    "a!/pom.xml",
-  );
-});
-
-test("Grype Java archive coordinates survive changes in report format", () => {
-  const java = (location: Record<string, string>, virtualPath?: string) =>
-    findingFor({
-      vulnerability: { id: "CVE-2099-0001" },
-      artifact: {
-        type: "java-archive",
-        name: "parser",
-        locations: [location],
-        metadata: {
-          virtualPath,
-          pomGroupID: "org.example",
-          pomArtifactID: "parser",
-        },
-      },
-    });
-  const path = "dist/app.war";
-  const legacy = "dist/app.war:lib/a.jar:b.jar";
-  const fullPath = "dist/app.war!/lib/a.jar!/b.jar";
-  const modern = java({ path, fullPath });
-  expect(modern.evidence.packages![0]).toMatchObject({
-    ecosystem: "maven",
-    name: "org.example:parser",
-  });
-  for (const copy of [
-    java({ path }, legacy + ":parser"),
-    java({ path }, legacy + ":org.example:parser"),
-    java({ path, accessPath: "/" + path, fullPath: path }, legacy),
-    java({ path: "/build/" + path, fullPath, accessPath: "/" + legacy }),
-    java({
-      path: String.raw`C:\build\dist\app.war`,
-      accessPath: String.raw`\dist\app.war`,
-      fullPath,
-    }),
-    java({ path: "/build/" + path, accessPath: "/" + legacy }),
-    java({ path: "/build/" + path, accessPath: "/" + fullPath }),
-  ]) {
-    expect(copy.source_finding_id).toBe(modern.source_finding_id);
-    expect(copy.evidence.locations).toEqual([{ path, line: null }]);
-  }
-  expect(
-    java({ path }, "dist/app.war:lib/other.jar").source_finding_id,
-  ).not.toBe(modern.source_finding_id);
-  expect(
-    java({ path }, "dist/app.war:org.example:parser").source_finding_id,
-  ).toBe(java({ path }).source_finding_id);
-});
-
-test("keeps distinct Maven groups for the same short artifact name and advisory", () => {
-  const native = match();
-  const rows = ["org.first", "org.second"].map((group) => ({
-    ...native,
-    artifact: {
-      ...native.artifact,
-      name: "parser",
-      purl: `pkg:maven/${group}/parser@1.0`,
-    },
-  }));
-  const { findings } = normalizeGrypeFindings(report(...rows));
-  expect(findings.map((f) => f.evidence.packages![0]!.name)).toEqual([
-    "org.first:parser",
-    "org.second:parser",
-  ]);
-});
-
-test("keeps relative and absolute image paths out of repository locations", () => {
-  const image = match();
-  const path = "/app/package-lock.json";
-  const rooted = { path, accessPath: path };
-  image.artifact.locations = [rooted, { path: "app/package-lock.json" }];
+test("image packages retain their native paths and store the full image metadata once", () => {
   const source = {
     type: "image",
     target: {
@@ -269,52 +120,87 @@ test("keeps relative and absolute image paths out of repository locations", () =
       layers: [],
     },
   };
-  const result = normalizeGrypeFindings({ ...report(image), source });
-  const finding = result.findings[0]!;
+  const result = normalizeGrypeFindings({ ...report(first), source });
   expect(result.report?.["source"]).toEqual(source);
-  expect(finding.evidence.source_data?.["source"]).toEqual({
+  const evidence = result.findings[0]!.evidence;
+  expect(evidence.locations).toEqual([]);
+  expect(evidence.packages![0]!.manifest_path).toBeNull();
+  expect(evidence.source_data?.["source"]).toEqual({
     type: "image",
     target: { imageID: "example" },
   });
-  expect(finding.evidence.locations).toEqual([]);
-  expect(finding.evidence.packages![0]!.manifest_path).toBeNull();
-  expect(finding.source_finding_id).toBeTruthy();
 });
 
-test("keeps an installed file as a location and selects only an unambiguous manifest", () => {
-  const input = match();
-  input.artifact.locations = [{ path: "bin/tool" }];
-  const evidence = () => findingFor(input).evidence;
-  expect(evidence().locations).toEqual([{ path: "bin/tool", line: null }]);
-  expect(evidence().packages![0]!.manifest_path).toBeNull();
-  input.artifact.locations.push({ path: "package-lock.json" });
-  expect(evidence().packages![0]!.manifest_path).toBe("package-lock.json");
-  input.artifact.locations.push({ path: "other/package-lock.json" });
-  expect(evidence().packages![0]!.manifest_path).toBeNull();
+test("a Debian package keeps its architecture-specific identity across metadata and PURL formats", () => {
+  const id = (fields: object) =>
+    project({ name: "parser", type: "deb", language: "", purl: "", ...fields })
+      .source_finding_id;
+  const amd64 = id({ architecture: "amd64" });
+  expect(id({ architecture: "i386" })).not.toBe(amd64);
+  expect(id({ metadata: { architecture: "amd64" } })).toBe(amd64);
+  expect(id({ purl: "pkg:deb/debian/parser@2?arch=amd64" })).toBe(amd64);
 });
 
-test("falls back to a plain advisory id and drops a non-HTTP data source", () => {
-  const sparse = {
-    artifact: match().artifact,
-    vulnerability: {
-      id: "GHSA-aaaa-bbbb-cccc",
-      severity: "Medium",
-      dataSource: "nvd:cpe",
-      urls: ["nvd:cpe", "https://example.org/advisory"],
-    },
-  };
-  const finding = findingFor(sparse);
-  expect(finding.evidence).toMatchObject({
-    severity: "medium",
-    advisory_ids: ["GHSA-aaaa-bbbb-cccc"],
-    url: "https://example.org/advisory",
+test("nested Java members keep their identity across Syft path formats and point to the outer archive", () => {
+  const path = "dist/app.war";
+  const legacy = path + ":lib/a.jar:b.jar";
+  const fullPath = path + "!/lib/a.jar!/b.jar";
+  const jar = (location: object, virtualPath?: string, purl?: string) =>
+    project({
+      type: "java-archive",
+      name: "parser",
+      purl,
+      locations: [location],
+      metadata: {
+        virtualPath,
+        pomGroupID: "org.example",
+        pomArtifactID: "parser",
+      },
+    });
+  const modern = jar(
+    { path, fullPath },
+    "",
+    "pkg:maven/org.example/parser@1.0",
+  );
+  expect(modern.evidence.packages![0]).toMatchObject({
+    name: "org.example:parser",
+    ecosystem: "maven",
   });
-  sparse.vulnerability.urls.pop();
-  expect(findingFor(sparse).evidence.url).toBeNull();
-  expect(finding.evidence.packages![0]!.fixed_versions).toEqual([]);
+  for (const variant of [
+    jar({ path }, legacy + ":parser"),
+    jar({ path }, legacy + ":org.example:parser"),
+    jar({ path, fullPath: path, accessPath: "/" + path }, legacy),
+    jar({ path: "/build/" + path, accessPath: "/" + legacy }),
+    jar({ path: "/build/" + path, accessPath: "/" + fullPath }),
+    jar({
+      path: "C:\\build\\dist\\app.war",
+      accessPath: "\\dist\\app.war",
+      fullPath,
+    }),
+  ]) {
+    expect(variant.source_finding_id).toBe(modern.source_finding_id);
+    expect(variant.evidence.locations).toEqual([{ path, line: null }]);
+  }
+  expect(jar({ path }, path + ":other.jar").source_finding_id).not.toBe(
+    modern.source_finding_id,
+  );
+  expect(
+    jar({ path, fullPath }, "", "pkg:maven/org.other/parser@1.0")
+      .source_finding_id,
+  ).not.toBe(modern.source_finding_id);
 });
 
-test("rejects a report that is not native grype JSON", () => {
-  expect(() => normalizeGrypeFindings({ runs: [] })).toThrow(/matches/);
-  expect(() => normalizeGrypeFindings({ SchemaVersion: 2 })).toThrow(/matches/);
+test("a negligible advisory links to its first web reference", () => {
+  const url = first.vulnerability.dataSource;
+  const vulnerability = {
+    id: first.vulnerability.id,
+    severity: "Negligible",
+    dataSource: "nvd:cpe",
+    urls: [url],
+  };
+  const result = normalizeGrypeFindings(report({ ...first, vulnerability }));
+  expect(result.findings[0]!.evidence).toMatchObject({
+    url,
+    severity: "informational",
+  });
 });

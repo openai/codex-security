@@ -381,7 +381,6 @@ export {
 } from "./stored-findings-publication.js";
 export { readTenableFindings } from "./tenable-findings.js";
 export { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
-export { normalizeGrypeFindings, readGrypeFindings } from "./grype-findings.js";
 export { readTenzaiFindings } from "./tenzai-findings.js";
 export {
   normalizeOpenGrepFindings,
@@ -397,6 +396,7 @@ export {
   normalizeVeracodeFindings,
   readVeracodeFindings,
 } from "./veracode-findings.js";
+export { normalizeGrypeFindings, readGrypeFindings } from "./grype-findings.js";
 export { normalizeTrivyFindings, readTrivyFindings } from "./trivy-findings.js";
 export {
   normalizeBlackDuckFindings,

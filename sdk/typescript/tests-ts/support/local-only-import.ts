@@ -41,7 +41,6 @@ export async function localOnlyPreview(
     environment,
   }: Awaited<ReturnType<typeof localReportFixture>>,
   source: Source,
-  count = 1,
 ): Promise<ExternalFindings> {
   const { provider, sourceKey, sourceRepositoryUrl } = source;
   const cli = createCliTest(main);
@@ -67,10 +66,10 @@ export async function localOnlyPreview(
   expect(preview).toMatchObject({
     dryRun: true,
     source: { provider, source_key: sourceKey },
-    read: count,
+    read: 1,
     excluded: [],
   });
-  expect(preview.findings).toHaveLength(count);
+  expect(preview.findings).toHaveLength(1);
 
   const unexpected = mock(async () => {
     throw new Error("Unexpected Cloud access");
@@ -92,7 +91,7 @@ export async function localOnlyPreview(
   // Either the report or one retained native row is sufficient to detect relabeling.
   for (const input of [
     { ...empty, report: preview.report },
-    { read: count, findings: preview.findings, excluded: [] },
+    { read: 1, findings: preview.findings, excluded: [] },
   ])
     await expect(
       prepareNormalizedExternalPublication(

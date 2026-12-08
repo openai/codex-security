@@ -68,6 +68,10 @@ function parseMatch(
     "Grype relatedVulnerabilities",
   ).map((value) => record(value, "Grype related vulnerability")["id"]);
   const severity = text(vulnerability["severity"])?.toLowerCase();
+  const urls = [
+    text(vulnerability["dataSource"]),
+    ...strings(vulnerability["urls"]),
+  ];
   return {
     id,
     evidence: {
@@ -76,7 +80,7 @@ function parseMatch(
         severity === "negligible" ? "informational" : severity,
       ),
       description: text(vulnerability["description"]),
-      url: advisoryUrl(vulnerability),
+      url: urls.find((url) => url && /^https?:\/\//iu.test(url)) ?? null,
       locations: paths.map((path) => ({ path, line: null })),
       advisory_ids: [...new Set([advisory, ...strings(related)])],
       packages: [
@@ -161,35 +165,20 @@ function artifactLocations(
   return { paths: [...paths].sort(), coordinates: [...coordinates].sort() };
 }
 
-function advisoryUrl(vulnerability: NativeRecord): string | null {
-  return (
-    [text(vulnerability["dataSource"]), ...strings(vulnerability["urls"])].find(
-      (url) => url && /^https?:\/\//iu.test(url),
-    ) ?? null
-  );
-}
-
 type Evidence = ReturnType<typeof parseMatch>["evidence"];
 const severityOrder = [...SCAN_SEVERITIES, "unknown"];
 
 function combine(matches: Evidence[]) {
   if (matches.length === 1) return matches[0]!;
-  // Grype can emit several installations in one lockfile. Keep the highest
-  // severity in the summary and preserve native evidence in a stable order.
-  const rows = matches
-    .map((row) => ({
-      row,
-      severity: severityOrder.indexOf(row.severity),
-      key: canonicalJson([
-        row.packages[0]!.installed_version,
-        row.source_data.match,
-      ]),
-    }))
-    .sort(
-      (a, b) =>
-        a.severity - b.severity || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
-    )
-    .map(({ row }) => row);
+  // Rank by severity then break ties deterministically across reordered exports.
+  const byRank = Map.groupBy(matches, (row) =>
+    canonicalJson([
+      severityOrder.indexOf(row.severity),
+      row.packages[0]!.installed_version,
+      row.source_data.match,
+    ]),
+  );
+  const rows = [...byRank.keys()].sort().flatMap((key) => byRank.get(key)!);
   const packages = new Map(
     rows
       .flatMap((row) => row.packages)
@@ -231,16 +220,7 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
     ...report,
     ...(findingSource && { source: findingSource }),
   };
-  const result: ExternalFindings = {
-    read: 0,
-    findings: [],
-    excluded: [],
-    report: {
-      ...report,
-      native_match_count: document["matches"].length,
-      ...(source && { source: structuredClone(source) }),
-    },
-  };
+  const excluded: ExternalFindings["excluded"] = [];
   const groups = new Map<string, Evidence[]>();
   for (const [index, match] of document["matches"].entries()) {
     let id: string | null = null;
@@ -250,21 +230,28 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
       validateExternalEvidence(row.evidence, "local");
       const group = groups.get(id);
       if (group) group.push(row.evidence);
-      else {
-        groups.set(id, [row.evidence]);
-        result.read++;
-      }
+      else groups.set(id, [row.evidence]);
     } catch (error) {
-      result.excluded.push({
-        position: ++result.read,
+      excluded.push({
+        position: groups.size + excluded.length + 1,
         source_finding_id: id,
         reason: `matches[${index}]: ${errorMessage(error)}`,
       });
     }
   }
-  for (const [id, matches] of groups)
-    result.findings.push({ source_finding_id: id, evidence: combine(matches) });
-  return result;
+  return {
+    read: groups.size + excluded.length,
+    findings: Array.from(groups, ([id, rows]) => ({
+      source_finding_id: id,
+      evidence: combine(rows),
+    })),
+    excluded,
+    report: {
+      ...report,
+      native_match_count: document["matches"].length,
+      ...(source && { source: structuredClone(source) }),
+    },
+  };
 }
 
 export const readGrypeFindings = scannerJsonReader(normalizeGrypeFindings);
