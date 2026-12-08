@@ -31,7 +31,7 @@ export function isReviewRefusal(
   )
     return false;
   const text = message.trim();
-  // Older hosts report these native refusals without a specific code.
+  // Content policy blocks and older biological policy blocks can arrive as `other`.
   if (codexErrorInfo == null || codexErrorInfo === "other") {
     const reason = text.replace(/^Error running remote compact task: /u, "");
     if (

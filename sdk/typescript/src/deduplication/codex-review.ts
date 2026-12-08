@@ -74,30 +74,6 @@ class ReviewAttemptError extends Error {
   }
 }
 
-function refusalError(message: string): ReviewAttemptError {
-  return new ReviewAttemptError(
-    "refusal",
-    message,
-    "The model refused the deduplication review.",
-  );
-}
-
-function nativeReviewFailure(
-  category: "transport" | "model",
-  message: string,
-  info: unknown,
-): ReviewAttemptError {
-  if (isReviewRefusal(message, info)) return refusalError(message);
-  return new ReviewAttemptError(
-    category,
-    message,
-    category === "transport"
-      ? "Codex rejected the review request."
-      : "Codex review turn failed.",
-    transientCodexError(info),
-  );
-}
-
 interface Message {
   id?: string | number;
   method?: string;
@@ -575,16 +551,14 @@ export class CodexReviewRunner {
                   accepted: success && reportedFailure === undefined,
                 },
               });
-              if (reportedFailure !== undefined) {
-                const detail = `Required review check could not be completed: ${reportedFailure}`;
-                if (isReviewRefusal(reportedFailure))
-                  throw refusalError(detail);
+              if (reportedFailure !== undefined)
                 throw new ReviewAttemptError(
-                  "model",
-                  detail,
-                  "A required review check could not be completed.",
+                  isReviewRefusal(reportedFailure) ? "refusal" : "model",
+                  `Required review check could not be completed: ${reportedFailure}`,
+                  isReviewRefusal(reportedFailure)
+                    ? "The model refused the deduplication review."
+                    : "A required review check could not be completed.",
                 );
-              }
             } else {
               send({
                 id: message.id,
@@ -592,10 +566,18 @@ export class CodexReviewRunner {
               });
             }
           } else if (message.error !== undefined) {
-            throw nativeReviewFailure(
-              "transport",
-              message.error.message ?? "Codex rejected the review request",
+            const refused = isReviewRefusal(
+              message.error.message,
               message.error.data?.codexErrorInfo,
+            );
+            throw new ReviewAttemptError(
+              refused ? "refusal" : "transport",
+              message.error?.message ?? "Codex rejected the review request",
+              refused
+                ? "The model refused the deduplication review."
+                : "Codex rejected the review request.",
+              !refused &&
+                transientCodexError(message.error.data?.codexErrorInfo),
             );
           } else if (message.id === 1) {
             send({ method: "initialized" });
@@ -645,16 +627,30 @@ export class CodexReviewRunner {
             params.turn?.id === turnId
           ) {
             if (params.turn.status !== "completed") {
-              throw nativeReviewFailure(
-                "model",
+              const reason =
                 params.turn.error?.message ??
-                  `Codex review turn ${params.turn.status}`,
+                `Codex review turn ${params.turn.status}`;
+              const refused = isReviewRefusal(
+                reason,
                 params.turn.error?.codexErrorInfo,
+              );
+              throw new ReviewAttemptError(
+                refused ? "refusal" : "model",
+                reason,
+                refused
+                  ? "The model refused the deduplication review."
+                  : "Codex review turn failed.",
+                !refused &&
+                  transientCodexError(params.turn.error?.codexErrorInfo),
               );
             }
             if (accepted === undefined) {
               if (finalResponse && isReviewRefusal(finalResponse))
-                throw refusalError(finalResponse);
+                throw new ReviewAttemptError(
+                  "refusal",
+                  finalResponse,
+                  "The model refused the deduplication review.",
+                );
               if (turns === 1) {
                 state.attempts++;
                 startTurn(missingSubmissionPrompt(validationFailure));
