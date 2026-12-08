@@ -52,11 +52,9 @@ import {
   localFindingRepositories,
   semgrepSarifRepositories,
   LOCAL_ONLY_PROVIDERS,
-  LOCAL_REPORT_FORMATS,
+  isLocalOnly,
+  type LocalFindingProvider,
 } from "./external-findings-read.js";
-import { tenableSourceRepository } from "./tenable-findings.js";
-import { crowdstrikeCheckout } from "./crowdstrike-findings.js";
-import { tenzaiSourceRepository } from "./tenzai-findings.js";
 import {
   guardianFindingRepository,
   guardianSelectionFormat,
@@ -938,13 +936,7 @@ export function distinctSourceRepositories(
 /** @internal Prepare evidence using settings captured by either local import entrypoint. */
 export async function prepareLocalImport(
   input: ExternalFindings & Partial<SnykIssuesFindings>,
-  options: NormalizedLocalImportOptions &
-    (
-      | { provider: "tenable" }
-      | { provider: "crowdstrike" }
-      | { provider: "tenzai" }
-      | { provider: Provider }
-    ),
+  options: NormalizedLocalImportOptions & { provider: LocalFindingProvider },
   dependencies: LocalExternalImportDependencies,
   readerSources = distinctSourceRepositories(
     snapshotSourceRepositories(dependencies.sourceRepositories),
@@ -970,7 +962,9 @@ export async function prepareLocalImport(
     "local",
     options.provider,
   );
-  for (const { provider, name, format } of LOCAL_REPORT_FORMATS)
+  for (const [provider, { name, format }] of Object.entries(
+    LOCAL_ONLY_PROVIDERS,
+  ))
     if (
       options.provider !== provider &&
       (current.report?.["format"] === format ||
@@ -1004,49 +998,34 @@ export async function prepareLocalImport(
     dependabotSource = native;
   }
   const context = await localContext(options.repository, dependencies);
-  // Neither report records the checkout, so check the operator's URL against its remotes.
-  const requireFetchRemote = async (
-    source: ExternalSourceRepository,
-    provider: keyof typeof LOCAL_ONLY_PROVIDERS,
-  ) => {
-    const remotes = await hostedCheckoutRemotes(
-      context.repository,
-      context.options.protectedRoot,
-      context.options.environment,
-      dependencies.signal,
-    );
-    if (!remotes?.some((remote) => hostedRepositoryMatches(source, remote)))
-      throw new CodexSecurityError(
-        `${LOCAL_ONLY_PROVIDERS[provider].name}'s source repository must match a configured Git fetch remote of the selected checkout.`,
-      );
-  };
-  if (options.provider === "tenable" || options.provider === "tenzai") {
-    const sourceRepository =
-      options.provider === "tenable"
-        ? tenableSourceRepository
-        : tenzaiSourceRepository;
-    const source = sourceRepository(current, options.sourceRepositoryUrl, [
-      ...readerSources,
-      ...parsedSources,
-    ]);
-    await requireFetchRemote(source, options.provider);
-    return preparedLocalStorage(current, options, context, dependencies, true, {
-      sourceRepositories: [source],
-    });
-  }
-  if (options.provider === "crowdstrike") {
-    const source = await crowdstrikeCheckout(
+  const references = [...readerSources, ...parsedSources];
+  const { provider } = options;
+  if (isLocalOnly(provider)) {
+    const local = LOCAL_ONLY_PROVIDERS[provider];
+    const source = await local.checkout(
       current,
       options.sourceRepositoryUrl,
-      [...readerSources, ...parsedSources],
+      references,
       context.repository,
       dependencies.signal,
     );
-    // FCS scans plain directories; only a Git checkout has remotes to compare.
+    // FCS verifies individual file hashes and can scan a plain directory.
     const bound =
       source !== undefined &&
-      (await hasGitMetadata(context.repository, dependencies.signal));
-    if (bound) await requireFetchRemote(source, "crowdstrike");
+      (provider !== "crowdstrike" ||
+        (await hasGitMetadata(context.repository, dependencies.signal)));
+    if (bound) {
+      const remotes = await hostedCheckoutRemotes(
+        context.repository,
+        context.options.protectedRoot,
+        context.options.environment,
+        dependencies.signal,
+      );
+      if (!remotes?.some((remote) => hostedRepositoryMatches(source, remote)))
+        throw new CodexSecurityError(
+          `${local.name}'s source repository must match a configured Git fetch remote of the selected checkout.`,
+        );
+    }
     return preparedLocalStorage(
       current,
       options,
@@ -1058,22 +1037,21 @@ export async function prepareLocalImport(
   }
   const { repository, options: workbenchOptions } = context;
   const sources = new Map<string, ExternalSourceRepository>();
-  const references = [...readerSources, ...parsedSources];
   const inspector = inspectorReportRepository(
-    options.provider,
+    provider,
     current.findings,
     "local",
     options.inspectorProjectMap,
   );
   const checkmarx = checkmarxSelection(
-    options.provider,
+    provider,
     current.findings,
     current.report,
     "local",
   );
   const projected = current.findings.filter(
     (finding) =>
-      (options.provider !== "blackduck" &&
+      (provider !== "blackduck" &&
         projectedBlackDuckRepositoryUrl(finding, "local")) ||
       checkmarx.projections.has(finding),
   );
@@ -1082,19 +1060,16 @@ export async function prepareLocalImport(
     (mixed || normalizedSource ? current.findings : projected)
       .filter(
         ({ evidence }) =>
-          options.provider !== "endor" ||
+          provider !== "endor" ||
           isRecord(evidence.source_data?.["runContext"]),
       )
       .map(
         (finding) =>
-          [
-            finding,
-            localFindingRepositories(options.provider, finding),
-          ] as const,
+          [finding, localFindingRepositories(provider, finding)] as const,
       ),
   );
   const scoped = localRepositoryResolver(
-    options.provider,
+    provider,
     options.inspectorProjectMap
       ? []
       : [
@@ -1107,17 +1082,12 @@ export async function prepareLocalImport(
   const { platformFor, identify } = scoped;
   // A hint from an independent reader applies across projected rows. A native
   // GitHub asset in one row only identifies the platform of that row's claims.
-  const reader = localRepositoryResolver(options.provider, readerSources, true);
-  const nativeGitHub = localRepositoryResolver(
-    options.provider,
-    [],
-    true,
-    "github",
-  );
+  const reader = localRepositoryResolver(provider, readerSources, true);
+  const nativeGitHub = localRepositoryResolver(provider, [], true, "github");
   const sameRepositories = (urls: Iterable<string>) =>
     sameScannerRepositories(Array.from(urls, identify));
   const bound = blackDuckReportRepositories(
-    options.provider,
+    provider,
     current.findings,
     "local",
     sameRepositories,
@@ -1128,7 +1098,7 @@ export async function prepareLocalImport(
     continuumReportRepositories,
   ]) {
     for (const source of repositories(
-      options.provider,
+      provider,
       current.findings,
       "local",
       sameRepositories,
@@ -1141,12 +1111,12 @@ export async function prepareLocalImport(
   const hostedSources = new Map<string, ExternalSourceRepository>();
   const semgrepReportScope = semgrepPlatformReportScope(
     current,
-    options.provider,
+    provider,
     readerSources,
   );
   const semgrepPlatformRepositoryUrl = semgrepReportScope?.url;
   function addSemgrepSource(url: string) {
-    if (options.provider !== "semgrep")
+    if (provider !== "semgrep")
       throw new CodexSecurityError(
         "Use the semgrep provider for Semgrep Platform findings.",
       );
@@ -1162,7 +1132,7 @@ export async function prepareLocalImport(
     hostedSources.set(source.url, source);
   }
   function addGuardianSource(value: unknown) {
-    if (options.provider !== "semgrep")
+    if (provider !== "semgrep")
       throw new CodexSecurityError(
         "Use the semgrep provider for Guardian findings.",
       );
@@ -1181,11 +1151,9 @@ export async function prepareLocalImport(
     addSemgrepSource(semgrepPlatformRepositoryUrl);
   const known = new Set<string>(parsedSources.map(({ url }) => url));
   const hasPlatformEvidence =
-    options.provider === "semgrep" &&
+    provider === "semgrep" &&
     (semgrepReportScope !== undefined ||
-      current.findings.some((row) =>
-        isSemgrepPlatformEvidence(row, options.provider),
-      ));
+      current.findings.some((row) => isSemgrepPlatformEvidence(row, provider)));
   let hasOrdinaryRows = false;
   let ordinaryRowNeedsReferences = false;
   for (const finding of current.findings) {
@@ -1193,14 +1161,13 @@ export async function prepareLocalImport(
       bound.get(finding.source_finding_id) ?? checkmarxRepository(finding);
     const native = nativeSources.get(finding) ?? [];
     const sarif =
-      hasPlatformEvidence ||
-      (normalizedSource && options.provider === "semgrep")
+      hasPlatformEvidence || (normalizedSource && provider === "semgrep")
         ? semgrepSarifRepositories(finding)
         : [];
     if (normalizedSource) for (const source of sarif) known.add(source.url);
     const semgrep = semgrepPlatformFindingBinding(
       finding,
-      options.provider,
+      provider,
       readerSources,
       semgrepReportScope,
       [retained, ...native, ...sarif],
@@ -1211,11 +1178,11 @@ export async function prepareLocalImport(
       if (semgrep.migration) Object.assign(finding.evidence, semgrep.migration);
     }
     const { evidence } = finding;
-    if (options.provider === "armorcode") {
+    if (provider === "armorcode") {
       const nativeUrl = armorCodeRepositoryUrl(evidence.source_data, "local");
       if (nativeUrl) sources.set(nativeUrl, { url: nativeUrl });
     }
-    if (options.provider === "github") {
+    if (provider === "github") {
       const source = retainedGitHubRepository(
         finding,
         (url) => identify(url).key,
@@ -1271,7 +1238,7 @@ export async function prepareLocalImport(
         ...(url ? [url] : []),
       ];
       const rowResolver =
-        options.provider !== "wiz"
+        provider !== "wiz"
           ? scoped
           : native.some((source) => source.platform === "github")
             ? nativeGitHub
@@ -1301,7 +1268,7 @@ export async function prepareLocalImport(
   const ordinaryReferences = new Set<ExternalSourceRepository>();
   if (hostedReferences.size) {
     const { identify: ordinaryIdentity } = localRepositoryResolver(
-      options.provider,
+      provider,
       [...sources.values(), ...references],
       false,
     );
@@ -1363,7 +1330,7 @@ export async function prepareLocalImport(
         );
     }
   }
-  if (strictSources.size && options.provider !== "blackduck") {
+  if (strictSources.size && provider !== "blackduck") {
     const keys = new Set(
       Array.from(strictSources.keys(), (url) => identify(url).key),
     );
@@ -1377,19 +1344,12 @@ export async function prepareLocalImport(
       }
   }
   if (inspector) {
-    const platform =
-      inspector.platform === "github" ? "github" : options.provider;
-    const native = remoteRepository(
-      inspector.url,
-      options.provider,
-      true,
-      platform,
-    );
+    const platform = inspector.platform === "github" ? "github" : provider;
+    const native = remoteRepository(inspector.url, provider, true, platform);
     for (const url of sources.keys()) {
       if (
         !native ||
-        remoteRepository(url, options.provider, true, platform)?.key !==
-          native.key
+        remoteRepository(url, provider, true, platform)?.key !== native.key
       )
         throw new CodexSecurityError(
           `Imported repository ${JSON.stringify(url)} does not match the retained Inspector repository ${JSON.stringify(inspector.url)}.`,
@@ -1434,7 +1394,7 @@ export async function prepareLocalImport(
       strictSources.set(reportUrl, platformFor(source));
   }
   if (
-    ((options.provider === "checkmarx" || reportUrl) &&
+    ((provider === "checkmarx" || reportUrl) &&
       !sameRepositories(sources.keys())) ||
     (reportUrl &&
       hosted.some((source) => !semgrepReferenceMatches(source, reportUrl)))
@@ -1442,7 +1402,7 @@ export async function prepareLocalImport(
     throw new Error(
       "The retained Checkmarx report repository does not match the finding repository.",
     );
-  if (options.provider === "armorcode") {
+  if (provider === "armorcode") {
     if (options.sourceRepositoryUrl !== undefined) {
       const url = declaredScannerRepositoryUrl(
         options.sourceRepositoryUrl,
@@ -1457,13 +1417,13 @@ export async function prepareLocalImport(
       );
   }
   const sonarSources = sonarRepositoryUrls(
-    options.provider,
+    provider,
     current.findings,
     current.report,
     "local",
   );
   const manualSource =
-    options.provider === "sonar" && options.sourceRepositoryUrl
+    provider === "sonar" && options.sourceRepositoryUrl
       ? declaredScannerRepositoryUrl(
           options.sourceRepositoryUrl,
           "Sonar",
@@ -1480,7 +1440,7 @@ export async function prepareLocalImport(
         : "The retained Sonar repository does not match the other source repository claims.",
     );
   if (
-    options.provider === "blackduck" &&
+    provider === "blackduck" &&
     current.findings.length &&
     sources.size > 1 &&
     !sameScannerRepositories(Array.from(sources.keys(), identify))
@@ -1495,7 +1455,7 @@ export async function prepareLocalImport(
     });
   const snyk = snykRestImportRepository(
     current,
-    options.provider,
+    provider,
     [
       ...sources.keys(),
       ...(options.sourceRepositoryUrl === undefined
@@ -1511,7 +1471,7 @@ export async function prepareLocalImport(
     // Preserve reader display fields while validating their complete native evidence.
     for (const { evidence } of current.findings)
       validateExternalEvidence(structuredClone(evidence), "local");
-  } else if (options.provider === "snyk" && current.sourceRepositoryUrl) {
+  } else if (provider === "snyk" && current.sourceRepositoryUrl) {
     const declared = { url: current.sourceRepositoryUrl };
     const native = current.findings.flatMap((finding) =>
       localFindingRepositories("snyk", finding),
@@ -1539,20 +1499,20 @@ export async function prepareLocalImport(
   const ordinarySources = [...sources.values()];
   // A reader can identify the VCS for both a hosted project and an ordinary row.
   const { platformFor: loosePlatformFor } = localRepositoryResolver(
-    options.provider,
+    provider,
     [...ordinarySources, ...hostedReferences],
     false,
   );
   const selected = manualSource ? new URL(manualSource) : undefined;
   const matchesRepositoryRemote =
-    options.provider === "trivy"
+    provider === "trivy"
       ? await matchTrivyCheckout(
           repository,
           current,
           references,
           workbenchOptions,
         )
-      : await requireMatchingRepository(repository, options.provider, {
+      : await requireMatchingRepository(repository, provider, {
           ...workbenchOptions,
           signal: dependencies.signal,
           sources: ordinarySources,
@@ -1571,7 +1531,7 @@ export async function prepareLocalImport(
   let storedSources = [...references, ...ordinarySources, ...hosted];
   const [project] = hosted;
   if (
-    options.provider === "semgrep" &&
+    provider === "semgrep" &&
     !hasOrdinaryRows &&
     !ordinarySources.length &&
     hosted.length === 1 &&
