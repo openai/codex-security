@@ -101,10 +101,9 @@ resumable campaign. Scans read `SECURITY.md` guidance at the repository root
 and in components; you can also [draft or revise that guidance](#generate-securitymd).
 
 Some cybersecurity requests and protected findings require
-[Trusted Access for Cyber](https://chatgpt.com/cyber). Accounts with Daybreak
-access can [enable the Daybreak toggle](sdk/typescript/docs/cli.md#daybreak-opt-in)
-or [select a Cyber access program explicitly](sdk/typescript/docs/cli.md#select-a-cyber-access-program),
-which takes precedence over the toggle.
+[Trusted Access for Cyber](https://chatgpt.com/cyber). With bundled Codex, OpenAI
+scans request Daybreak Blue when the selected model advertises it for your
+credentials. See [Cyber access programs](sdk/typescript/docs/cli.md#select-a-cyber-access-program).
 
 ## TypeScript SDK
 
