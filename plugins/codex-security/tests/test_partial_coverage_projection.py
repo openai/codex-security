@@ -443,45 +443,32 @@ def test_missing_projection_keeps_surface_links_and_independent_reviews(
     assert "completeness" not in coverage
 
 
-@pytest.mark.parametrize("attempt", [1, 2])
-def test_previous_attempt_resolution_does_not_clear_current_gap(
-    publication_scan, attempt, stopped_coverage
+@pytest.mark.parametrize(
+    ("worker_attempt", "claimed_attempt", "pending_count"), [(1, 1, 0), (2, 1, 1), (1, True, 1)]
+)
+def test_parent_resolution_requires_matching_worker_attempt(
+    publication_scan, stopped_coverage, worker_attempt, claimed_attempt, pending_count
 ):
     scan = publication_scan()
-    result = scan.add_worker(attempt=attempt)
+    result = scan.add_worker(attempt=worker_attempt)
     worker_id = result.parent.name
     deferred = {"candidateId": "candidate-1", "reason": "Validate the current attempt."}
-    result.write_text(json.dumps(scan.worker_draft(completeness="partial", deferred=[deferred])))
-    original = result.read_bytes()
-    parent_path = scan.scan_dir / "coverage.json"
-    parent_path.write_text(
-        json.dumps(
-            {
-                **scan.coverage,
-                "reviews": [{"workerId": worker_id, "attempt": 1, "completeness": "complete"}],
-                "surfaces": [
-                    {
-                        "id": "resolved",
-                        "label": "Earlier disposition",
-                        "disposition": "rejected",
-                        "candidateId": "projected-candidate",
-                        "receiptRefs": [],
-                        "provenance": {
-                            "workerId": worker_id,
-                            "attempt": 1,
-                            "candidateId": "candidate-1",
-                        },
-                    }
-                ],
-            }
-        )
+    draft = scan.worker_draft(completeness="partial", deferred=[deferred])
+    write_result_draft(result, draft, mtime_ns=100)
+    surface = review_surface(
+        "resolved", "Parent disposition", "rejected", candidate_id=deferred["candidateId"]
     )
-    os.utime(result, ns=(100, 100))
-    os.utime(parent_path, ns=(200, 200))
+    rejection = projected_row(worker_id, surface, "surface-1")
+    rejection["provenance"]["attempt"] = claimed_attempt
+    parent_coverage(
+        scan,
+        mtime_ns=200,
+        surfaces=[rejection],
+        reviews=[{"workerId": worker_id, "attempt": 1, "completeness": "complete"}],
+    )
     coverage = stopped_coverage(scan)
     pending = [item for item in coverage["deferred"] if item.get("reason") == deferred["reason"]]
-    assert len(pending) == (0 if attempt == 1 else 1)
-    assert result.read_bytes() == original
+    assert len(pending) == pending_count
 
 
 @pytest.mark.parametrize("selected_checkpoint", [False, True])
@@ -1300,25 +1287,3 @@ def test_deferred_projection_preserves_each_referenced_source_surface(
         assert row["surfaceIds"] == [projected[task["surfaceIds"][0]]["id"]]
         assert row["provenance"]["workerId"] == worker_id
     assert result.read_bytes() == original
-
-
-def test_provenance_attempt_requires_non_boolean_integer():
-    from workbench import retained_coverage
-
-    accepted = {("worker-a", 1, "candidate-a")}
-    provenance = {
-        "workerId": "worker-a",
-        "candidateId": "candidate-a",
-    }
-    assert (
-        retained_coverage._worker_candidate_from_provenance(
-            None, {**provenance, "attempt": 1}, accepted
-        )
-        == ("worker-a", "candidate-a")
-    )
-    assert (
-        retained_coverage._worker_candidate_from_provenance(
-            None, {**provenance, "attempt": True}, accepted
-        )
-        is None
-    )
