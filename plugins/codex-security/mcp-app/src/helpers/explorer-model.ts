@@ -16,6 +16,7 @@ type Coverage = {
   missingEdge: string;
   requiredArrivals?: Set<number>;
 };
+type Source = Coverage & { order: number; routeIds: string[] };
 
 function fail(label: unknown, reason?: string): never {
   throw new Error(reason === undefined ? String(label) : `${label}: ${reason}`);
@@ -315,7 +316,7 @@ function readScenario(graph: Graph, scenario: Named) {
   const hasMode = alternatives || sourceMode === "combined";
   if (!hasMode && (actors.length > 1 || sourceMode !== undefined))
     fail(id, "multiple sources need explicit sourceMode");
-  const sources = new Map<string, Coverage & { routeIds: string[] }>();
+  const sources = new Map<string, Source>();
   for (const source of actors) {
     let related = edges;
     for (const field of ["relatedNodes", "relatedEdges"]) {
@@ -334,6 +335,7 @@ function readScenario(graph: Graph, scenario: Named) {
       if (field === "relatedEdges") related = new Set(ids);
     }
     sources.set(source.id, {
+      order: sources.size,
       routeIds: refs(source, "routeIds"),
       edges: related,
       missingEdge: `effect edge is outside source ${source.id}`,
@@ -376,19 +378,16 @@ function effectCoverage(scenario: Scenario, control: Item): Coverage[] {
     );
   const chosen = select(control, "routeIds", routes);
   if (!isRecord(control.effect) || control.effect.edge === undefined) return [];
-  if (!base) {
-    const views = Array.from(sources.values());
-    if (!selected) return views;
-    const included = new Set(selected);
-    return views.filter((view) => included.has(view));
-  }
-  const allowed = selected?.every((s) => s.routeIds.length)
-    ? new Set(selected.flatMap((s) => s.routeIds))
-    : undefined;
-  const views: Coverage[] = [base];
-  for (const route of chosen ?? routes.values())
-    if (!allowed || allowed.has(route.id)) views.push(route);
-  return views;
+  // Report the first uncovered source in scenario order.
+  if (!base)
+    return selected?.sort((a, b) => a.order - b.order) ?? [...sources.values()];
+  if (!selected?.every((source) => source.routeIds.length))
+    return [base, ...(chosen ?? routes.values())];
+  const allowed = new Set(selected.flatMap((source) => source.routeIds));
+  const applicable = chosen
+    ? chosen.filter((route) => allowed.has(route.id))
+    : Array.from(allowed, (id) => routes.get(id)!);
+  return [base, ...applicable];
 }
 
 function select<T>(control: Item, field: string, entries: Map<string, T>) {
