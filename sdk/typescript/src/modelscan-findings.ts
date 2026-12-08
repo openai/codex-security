@@ -29,28 +29,28 @@ export const modelscanReportFormat = "modelscan-json/v1";
 type Issue = Record<string, unknown>;
 type ModelFile = { path: string; member: string | null };
 
-function sourcePath(value: unknown, separator: unknown) {
-  const path = text(value) ?? "";
-  return separator === "/" ? path : path.replaceAll("\\", "/");
-}
-
 function sourceUrl(url: unknown) {
   return declaredScannerRepositoryUrl(url, "ModelScan", "local");
 }
 
 async function checkoutEntry(checkout: string, path: string) {
   if (process.platform === "win32" && /[\\:]/u.test(path)) return;
-  const actual = await realpath(join(checkout, path)).catch(() => null);
-  if (actual && isWithin(checkout, actual)) return stat(actual);
+  const actual = await realpath(join(checkout, path));
+  if (isWithin(checkout, actual)) return stat(actual);
 }
 
 // ModelScan paths are relative to the directory input or the parent of a file input.
-async function modelLocator(
-  repository: string,
-  input: string,
-  separator: string,
-) {
+async function modelLocator(repository: string, summary: Issue) {
+  const absolute = requiredText(
+    summary["absolute_path"],
+    "ModelScan absolute_path",
+  );
+  function sourcePath(value: unknown) {
+    const path = text(value) ?? "";
+    return absolute.startsWith("/") ? path : path.replaceAll("\\", "/");
+  }
   const checkout = await realpath(repository);
+  const input = sourcePath(summary["input_path"]);
   if (!relativePath(input))
     throw new CodexSecurityError(
       "Run ModelScan from the checkout root with a relative --path.",
@@ -64,7 +64,7 @@ async function modelLocator(
   const root = entry.isFile() ? posix.dirname(path) : path;
   return async (issue: Issue) => {
     // ModelScan writes archive:member. Either component may itself contain colons.
-    const name = sourcePath(issue["source"], separator);
+    const name = sourcePath(issue["source"]);
     if (/^[a-z]:/iu.test(name)) return;
     let file: ModelFile | undefined;
     for (const { index } of name.matchAll(/:|$/gu)) {
@@ -73,12 +73,20 @@ async function modelLocator(
       if (!relativePath(part)) break;
       const candidate = posix.join(root, part);
       if (entry.isFile() && candidate !== path) continue;
-      if (!(await checkoutEntry(checkout, candidate))?.isFile()) continue;
+      try {
+        if (!(await checkoutEntry(checkout, candidate))?.isFile()) continue;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENAMETOOLONG") break;
+        if (code === "ENOENT" || code === "ENOTDIR") continue;
+        throw error;
+      }
       if (file)
         throw new CodexSecurityError(
           "Ambiguous ModelScan archive source: " + JSON.stringify(name),
         );
       file = { path: candidate, member: name.slice(index + 1) || null };
+      if (entry.isFile() || process.platform === "win32") break;
     }
     if (!file)
       throw new CodexSecurityError(
@@ -122,20 +130,12 @@ export async function readModelScanFindings(
     );
   const document = record(await readScannerJson(path), "ModelScan report");
   const summary = record(document["summary"], "ModelScan summary");
-  const separator = requiredText(
-    summary["absolute_path"],
-    "ModelScan absolute_path",
-  ).startsWith("/")
-    ? "/"
-    : "\\";
-  const input_path = sourcePath(summary["input_path"], separator);
-  const locate = await modelLocator(repository, input_path, separator);
+  const locate = await modelLocator(repository, summary);
   const scope = {
     format: modelscanReportFormat,
     repositoryUrl,
     modelscan_version: text(summary["modelscan_version"]),
-    input_path,
-    separator,
+    input_path: summary["input_path"],
   };
   const issues = array(document["issues"], "ModelScan issues").map((issue) =>
     record(issue, "ModelScan issue"),
