@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 from test_workbench_native_index_queries import query_args
+from test_workbench_scan_history import change_repository_metadata, simulate_legacy_macos
 from test_workbench_scan_history_queries import add_occurrence, link
 from workbench_test_support import (
     add_detached_worktree,
@@ -769,12 +770,7 @@ def test_apfs_restore_cannot_inherit_a_generation_older_than_the_volume(
     linked,
     monkeypatch,
 ):
-    import workbench_target_state as state
-    from test_workbench_scan_history import change_repository_metadata
-
-    monkeypatch.setattr(state, "sys", Namespace(platform="darwin"))
-    monkeypatch.setattr(state, "_repository_birth_time_ns", lambda *_: 1)
-    monkeypatch.setattr(state.filesystem, "volume_identity", lambda _: None)
+    set_volume = simulate_legacy_macos(monkeypatch)
     first, second = register(linked), register(repository)
     later = "2030-01-01T00:00:00.000000001Z"
     workbench_db.execute("UPDATE scans SET created_at=?", (later,))
@@ -785,7 +781,7 @@ def test_apfs_restore_cannot_inherit_a_generation_older_than_the_volume(
     if history in ("renumbered", "missing-device"):
         change_repository_metadata(monkeypatch, tmp_path, "device")
     volume = ("ab" * 16, 1_893_456_000_000_000_001)
-    monkeypatch.setattr(state.filesystem, "volume_identity", lambda _: volume)
+    set_volume(lambda _: volume)
     assert second in listed(workbench_db, repository)
 
     workbench_db.execute("UPDATE scans SET created_at=? WHERE id=?", (earliest, first))
@@ -800,12 +796,7 @@ def test_apfs_restore_cannot_inherit_a_generation_older_than_the_volume(
 def test_legacy_volume_upgrade_includes_target_bound_peers(
     target_bound, tmp_path, workbench_db, register, repository, linked, monkeypatch
 ):
-    import workbench_target_state as state
-    from test_workbench_scan_history import change_repository_metadata
-
-    monkeypatch.setattr(state, "sys", Namespace(platform="darwin"))
-    monkeypatch.setattr(state, "_repository_birth_time_ns", lambda *_: 1)
-    monkeypatch.setattr(state.filesystem, "volume_identity", lambda _: None)
+    set_volume = simulate_legacy_macos(monkeypatch)
     first, peer = register(repository), register(linked)
     for name, scan in [("first", first), ("peer", peer)]:
         if target_bound in (name, "both"):
@@ -813,7 +804,7 @@ def test_legacy_volume_upgrade_includes_target_bound_peers(
     workbench_db.commit()
 
     change_repository_metadata(monkeypatch, tmp_path, "device")
-    monkeypatch.setattr(state.filesystem, "volume_identity", lambda _: ("ab" * 16, 1))
+    set_volume(lambda _: ("ab" * 16, 1))
     offline = linked.rename(tmp_path / "offline")
     assert first in listed(workbench_db, repository)
     register(repository)

@@ -2197,28 +2197,20 @@ def test_darwin_volume_uuid_matches_diskutil_for_nested_path(tmp_path):
     assert filesystem_identity.volume_identity(tmp_path / "missing") is None
 
 
-@pytest.mark.native_macos
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS volume identity")
-def test_cli_resume_checks_the_recorded_volume_after_a_remount(tmp_path, monkeypatch):
-    _, linked, _ = linked_checkouts(tmp_path)
-    state = tmp_path / "state"
-    scan_id = create_cli_scan(state, tmp_path / "results", linked, complete=False)["scanId"]
-    scan_command(state, "set-scan-thread", scan_id, "--thread-id", "original-thread")
-    with sqlite3.connect(state / "workbench.sqlite3") as db:
-        db.execute(
-            "UPDATE scans SET target_device=target_device+1, target_volume_uuid=?", ("ab" * 16,)
-        )
-    monkeypatch.setattr(filesystem_identity, "volume_uuid", lambda path: "ab" * 16)
-    resume = partial(call_workbench, state, "get-cli-scan-resume", "--scan-id", scan_id)
-    assert resume()["threadId"] == "original-thread"
-    monkeypatch.setattr(filesystem_identity, "volume_uuid", lambda path: "cd" * 16)
-    with pytest.raises(SystemExit, match="checkout"):
-        resume()
-
-
 def disable_volume_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     """Use device-based Darwin identities for fixtures that predate UUID support."""
     monkeypatch.setattr(filesystem_identity, "volume_identity", lambda _: None)
+
+
+def simulate_legacy_macos(monkeypatch):
+    import workbench_schema as schema
+    import workbench_target_state as target_state
+
+    monkeypatch.setattr(schema, "sys", Namespace(platform="darwin"))
+    monkeypatch.setattr(target_state, "sys", Namespace(platform="darwin"))
+    monkeypatch.setattr(target_state, "_repository_birth_time_ns", lambda *_: 1)
+    disable_volume_identity(monkeypatch)
+    return partial(monkeypatch.setattr, filesystem_identity, "volume_identity")
 
 
 @pytest.mark.native_macos
@@ -2227,12 +2219,7 @@ def disable_volume_identity(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_macos_offline_migration_recovers_resume_and_rejoin_before_registration(
     tmp_path, monkeypatch, device
 ):
-    import workbench_schema as schema
-    import workbench_target_state as target_state
-
-    monkeypatch.setattr(schema, "sys", Namespace(platform="darwin"))
-    monkeypatch.setattr(target_state, "sys", Namespace(platform="darwin"))
-    monkeypatch.setattr(target_state, "_repository_birth_time_ns", lambda *_: 1)
+    set_volume = simulate_legacy_macos(monkeypatch)
     repository, state = tmp_path / "repository", tmp_path / "state"
     initialize_git_repository(repository)
     if device == "separate":
@@ -2245,11 +2232,9 @@ def test_macos_offline_migration_recovers_resume_and_rejoin_before_registration(
         start_prompt_only_scan, state, repository, tmp_path / "scans", run=call_workbench
     )
     join = partial(prompt, extra_args=("--join-only",))
-    with monkeypatch.context() as legacy:
-        disable_volume_identity(legacy)
-        cli = create_cli_scan(state, tmp_path / "results", repository, complete=False)["scanId"]
-        run("set-scan-thread", "--scan-id", cli, "--thread-id", "original")
-        saved = prompt()["scan"]["scanId"]
+    cli = create_cli_scan(state, tmp_path / "results", repository, complete=False)["scanId"]
+    run("set-scan-thread", "--scan-id", cli, "--thread-id", "original")
+    saved = prompt()["scan"]["scanId"]
     with sqlite3.connect(state / "workbench.sqlite3") as db:
         db.execute("ALTER TABLE scans DROP COLUMN target_volume_uuid")
         db.execute(
@@ -2269,7 +2254,7 @@ def test_macos_offline_migration_recovers_resume_and_rejoin_before_registration(
             return "cd" * 16, 1
         return checkout_volume
 
-    monkeypatch.setattr(filesystem_identity, "volume_identity", volume_identity)
+    set_volume(volume_identity)
     with pytest.raises(SystemExit, match="checkout"):
         resume()
     assert join() == {"newScanTarget": str(repository)}
@@ -2278,6 +2263,14 @@ def test_macos_offline_migration_recovers_resume_and_rejoin_before_registration(
     assert resume()["threadId"] == "original"
     assert join()["scan"]["scanId"] == saved
     assert prompt()["scan"]["scanId"] == saved
+
+    # Registration backfills the UUID of the original CLI scan.
+    create_cli_scan(state, tmp_path / "results", repository, complete=False)
+    change_repository_metadata(monkeypatch, repository, "device")
+    assert resume()["threadId"] == "original"
+    checkout_volume = ("ef" * 16, 1)
+    with pytest.raises(SystemExit, match="checkout"):
+        resume()
 
 
 @pytest.mark.native_macos

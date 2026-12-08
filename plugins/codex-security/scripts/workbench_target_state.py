@@ -397,7 +397,6 @@ class RepositoryTargetState:
     repository: GitRepositoryIdentity | None = None
     ownership_matches: bool = False
     strict_owner_matches: bool = False
-    generation_predates_history: bool = False
     has_historical_scans: bool = False
     missing: bool = False
     previous_generation: str | None = None
@@ -417,13 +416,9 @@ class RepositoryTargetState:
             return None
         if self.stored_identity is None:
             # Checkout ownership and repository age cannot identify an older Git generation.
-            return (
-                self.live_identity
-                if self.strict_owner_matches
-                and self.generation_predates_history
-                and not self.has_historical_scans
-                else None
-            )
+            if self.strict_owner_matches and not self.has_historical_scans:
+                return self.live_identity
+            return None
         return self.live_identity if self.live_identity == self.stored_identity else None
 
     def require_owner(self) -> None:
@@ -540,77 +535,59 @@ def _inspect_repository_target(
     scan_columns: set[str] | None = None,
 ) -> RepositoryTargetState:
     target = Path(target_path)
+    state = RepositoryTargetState(target_id, target_path, stored_identity)
     try:
-        resolved_path = str(target.resolve())
+        state = replace(state, resolved_path=str(target.resolve()))
     except (OSError, RuntimeError):
-        return RepositoryTargetState(target_id, target_path, stored_identity)
+        return state
     try:
         metadata = target.stat()
     except (FileNotFoundError, NotADirectoryError):
-        return RepositoryTargetState(
-            target_id,
-            target_path,
-            stored_identity,
-            resolved_path=resolved_path,
-            ownership_matches=True,
-            missing=True,
-        )
+        return replace(state, ownership_matches=True, missing=True)
     except OSError:
-        return RepositoryTargetState(
-            target_id, target_path, stored_identity, resolved_path=resolved_path
-        )
+        return state
     if scan_columns is None:
         scan_columns = {row["name"] for row in connection.execute("PRAGMA table_info(scans)")}
     repository = _identity_for_history(connection, target, stored_identity, scan_columns)
     target_volume = filesystem.volume_identity(target)
     target_uuid = target_volume[0] if target_volume else None
-    historical_scan = False
-    strict_owner_matches = False
-    generation_predates_history = False
-    ownership_matches = True
-    if {"target_id", "target_path"} <= scan_columns:
-        scans = _checkout_history(connection, target_id, target_path, scan_columns)
-        historical_scan = bool(scans)
-        generations = {scan["repository_generation"] for scan in scans} - {None}
-        scans_match_current = repository is not None and generations == {repository.value}
-        scans_match_previous = repository is not None and generations == {repository.previous_value}
-        ownership_matches = not generations or scans_match_current or scans_match_previous
-        if not {"target_device", "target_inode"} <= scan_columns:
-            strict_owner_matches = not historical_scan
-            generation_predates_history = repository is not None and not historical_scan
-        else:
-            timestamps = {"started_at", "created_at"} <= scan_columns
-            git_scans = [scan for scan in scans if scan["target_revision"] != "unversioned"]
-            generation_predates_history = repository is not None and _repository_predates_history(
-                repository, git_scans
-            )
-            stored_matches = repository is not None and repository.matches_stored(
-                stored_identity, scans_match_current=scans_match_current
-            )
-            verified = stored_matches or scans_match_current or scans_match_previous
-            previous = None
-            if repository and (generations or {stored_identity}) == {repository.previous_value}:
-                previous = repository
-            owners = {_scan_owner_status(scan, metadata, target_uuid, previous) for scan in scans}
-            strict_owner_matches = owners <= {"matched"}
-            allowed = {"matched", "missing"}
-            if sys.platform == "linux":
-                allowed.add("different_device")
-            if verified and repository.relative_path != ".":
-                allowed.update(("different_device", "different_inode"))
-            ownership_matches = ownership_matches and owners <= allowed
-            if stored_identity is not None and (not stored_matches or owners == {"missing"}):
-                ownership_matches = False
-            if repository and scans and not verified and not generation_predates_history:
-                ownership_matches = False
+    has_paths = {"target_id", "target_path"} <= scan_columns
+    scans = _checkout_history(connection, target_id, target_path, scan_columns) if has_paths else []
+    generations = {scan["repository_generation"] for scan in scans} - {None}
+    scans_match_current = repository is not None and generations == {repository.value}
+    scans_match_previous = repository is not None and generations == {repository.previous_value}
+    ownership_matches = not generations or scans_match_current or scans_match_previous
+    strict_owner_matches = has_paths and not scans
+    if has_paths and {"target_device", "target_inode"} <= scan_columns:
+        timestamps = {"started_at", "created_at"} <= scan_columns
+        git_scans = [scan for scan in scans if scan["target_revision"] != "unversioned"]
+        stored_matches = repository is not None and repository.matches_stored(
+            stored_identity, scans_match_current=scans_match_current
+        )
+        verified = stored_matches or scans_match_current or scans_match_previous
+        previous = None
+        if repository and (generations or {stored_identity}) == {repository.previous_value}:
+            previous = repository
+        owners = {_scan_owner_status(scan, metadata, target_uuid, previous) for scan in scans}
+        strict_owner_matches = owners <= {"matched"}
+        allowed = {"matched", "missing"}
+        if sys.platform == "linux":
+            allowed.add("different_device")
+        if verified and repository.relative_path != ".":
+            allowed.update(("different_device", "different_inode"))
+        ownership_matches = ownership_matches and owners <= allowed
+        if stored_identity is not None and (not stored_matches or owners == {"missing"}):
+            ownership_matches = False
+        if repository and not verified and not _repository_predates_history(repository, git_scans):
+            ownership_matches = False
 
-            # A linked checkout can be restored separately from its Git metadata.
-            if target_volume and repository and target_uuid != repository.common_volume_uuid:
-                ownership_matches = ownership_matches and all(
-                    _existed_at(target_volume[1], scan["created_at"] if timestamps else "")
-                    for scan in git_scans
-                    if scan["target_volume_uuid"] is None
-                )
+        # A linked checkout can be restored separately from its Git metadata.
+        if target_volume and repository and target_uuid != repository.common_volume_uuid:
+            ownership_matches = ownership_matches and all(
+                _existed_at(target_volume[1], scan["created_at"] if timestamps else "")
+                for scan in git_scans
+                if scan["target_volume_uuid"] is None
+            )
     previous_generation = None
     if (
         ownership_matches
@@ -626,17 +603,13 @@ def _inspect_repository_target(
         is not None
     ):
         previous_generation = repository.previous_value
-    return RepositoryTargetState(
-        target_id,
-        target_path,
-        stored_identity,
-        resolved_path,
-        metadata,
-        repository,
-        ownership_matches,
-        strict_owner_matches,
-        generation_predates_history,
-        historical_scan,
+    return replace(
+        state,
+        metadata=metadata,
+        repository=repository,
+        ownership_matches=ownership_matches,
+        strict_owner_matches=strict_owner_matches,
+        has_historical_scans=bool(scans),
         previous_generation=previous_generation,
         target_volume_uuid=target_uuid if "target_volume_uuid" in scan_columns else None,
     )
