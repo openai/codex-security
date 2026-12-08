@@ -335,7 +335,7 @@ def repository_origin(target: Path) -> tuple[str, str] | None:
         if url_prefix is None:
             return None
         try:
-            parsed = urlsplit(remote)
+            parsed = urlsplit(url_prefix[0])
             host = parsed.hostname
             port = parsed.port
             if host is None:

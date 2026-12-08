@@ -1345,14 +1345,13 @@ test("latest matches bracketed IPv6 clone origins and distinguishes ports", asyn
   const f = await workspace(true);
   const clone = cloneWithOrigins(
     f.repository,
-    "https://[2001:db8::1]:444/project.git",
     "https://[2001:db8::1:444]/project.git",
+    "git@[2001:0db8:0:0:0:0:1:444]:project",
   );
   const [local, other] = await f.complete([f.repository, clone]);
-  expect(await f.select("latest")).toBe(local!.scanId);
-  setOrigin(f.repository, "git@[2001:0db8:0:0:0:0:1:444]:project");
   expect(await f.select("latest")).toBe(other!.scanId);
   for (const remote of [
+    "https://[2001:db8::1]:444/project.git",
     "https://[2001:db8::1:444]\\@elsewhere.test/project.git",
     "ssh://[2001:db8::1:444]/project.git?",
     "ssh://[2001:db8::1:444]/project.git#",
