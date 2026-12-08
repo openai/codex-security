@@ -44,18 +44,16 @@ async function loadRun(directory: string) {
   }
 
   function indexCases(cases: SourceCase[]) {
-    const index = new Map<string, SourceCase & { fileSha256: string }>();
-    for (const entry of cases) {
-      assert(!index.has(entry.id), `Duplicate case: ${entry.id}`);
-      assert(
-        Object.hasOwn(source, entry.path),
-        `Missing source file for ${entry.id}`,
-      );
-      index.set(entry.id, {
-        ...entry,
-        endLine: entry.endLine ?? entry.line,
-        cwes: [...new Set(entry.cwes)].sort(),
-        fileSha256: source[entry.path]!,
+    const index = new Map<string, object>();
+    for (const { id, path, line, endLine, cwes } of cases) {
+      assert(!index.has(id), `Duplicate case: ${id}`);
+      assert(Object.hasOwn(source, path), `Missing source file for ${id}`);
+      index.set(id, {
+        path,
+        line,
+        endLine: endLine ?? line,
+        cwes: new Set(cwes),
+        fileSha256: source[path],
       });
     }
     return index;
@@ -89,15 +87,19 @@ function diffEntries<T>(before: Map<string, T>, after: Map<string, T>) {
   return { comparable, added, removed, changed };
 }
 
-type Run = Awaited<ReturnType<typeof loadRun>>;
+const [referenceDir, candidateDir] = process.argv.slice(2);
+if (!referenceDir || !candidateDir || process.argv.length !== 4) {
+  throw new Error("Usage: compare.mts <reference-run-dir> <candidate-run-dir>");
+}
+const reference = await loadRun(referenceDir);
+const candidate = await loadRun(candidateDir);
+const positives = diffEntries(reference.positives, candidate.positives);
+const controls = diffEntries(reference.controls, candidate.controls);
+const sharedControls = new Set(controls.comparable);
 
-function summarize(
-  run: Run,
-  variant: Variant,
-  shared: { positives: string[]; controls: Set<string> },
-) {
+function summarize(run: typeof reference, variant: Variant) {
   const summary = run.arms[variant]!;
-  const found = new Map(shared.positives.map((id) => [id, 0]));
+  const found = new Map(positives.comparable.map((id) => [id, 0]));
   const failures = [];
   const comparableHitsPerRun = [];
   let total = 0;
@@ -108,20 +110,15 @@ function summarize(
       failures.push({ pair: attempt.pair, error: attempt.error });
       continue;
     }
-    let hits = 0;
-    for (const id of attempt.report.matchedIds) {
-      if (found.has(id)) {
-        found.set(id, found.get(id)! + 1);
-        hits++;
-      }
-    }
-    total += hits;
-    comparableHitsPerRun.push({ pair: attempt.pair, hits });
+    const hits = attempt.report.matchedIds.filter((id) => found.has(id));
+    for (const id of hits) found.set(id, found.get(id)! + 1);
+    total += hits.length;
+    comparableHitsPerRun.push({ pair: attempt.pair, hits: hits.length });
     for (const { controlIds } of attempt.report.safeControlDetails) {
-      if (controlIds.some((id) => shared.controls.has(id))) controlFindings++;
+      if (controlIds.some((id) => sharedControls.has(id))) controlFindings++;
     }
   }
-  const expected = shared.positives.length * summary.completed;
+  const expected = found.size * summary.completed;
   return {
     ...summary,
     missing: run.settings.pairs - summary.attempted,
@@ -129,7 +126,7 @@ function summarize(
     comparableHitsPerRun,
     comparableRecall: expected ? total / expected : null,
     comparableSafeControlFindings:
-      shared.controls.size && summary.completed ? controlFindings : null,
+      sharedControls.size && summary.completed ? controlFindings : null,
     caseRecall: Object.fromEntries(
       [...found].map(([id, count]) => [
         id,
@@ -139,49 +136,32 @@ function summarize(
   };
 }
 
-async function compare(reference: Run, candidate: Run) {
-  const positives = diffEntries(reference.positives, candidate.positives);
-  const controls = diffEntries(reference.controls, candidate.controls);
-  const shared = {
-    positives: positives.comparable,
-    controls: new Set(controls.comparable),
-  };
-  function compareArm(variant: Variant) {
-    const before = summarize(reference, variant, shared);
-    const after = summarize(candidate, variant, shared);
-    return {
-      reference: before,
-      candidate: after,
-      comparableRecallDelta:
-        before.comparableRecall === null || after.comparableRecall === null
-          ? null
-          : after.comparableRecall - before.comparableRecall,
-    };
-  }
+function compareArm(variant: Variant) {
+  const before = summarize(reference, variant);
+  const after = summarize(candidate, variant);
   return {
-    graderSha256: hashText(
-      await readFile(new URL("./grade.mts", import.meta.url)),
-    ),
-    reference: reference.settings,
-    candidate: candidate.settings,
-    corpus: {
-      positives,
-      controls,
-      sourceFiles: diffEntries(reference.files, candidate.files),
-    },
-    arms: {
-      baseline: compareArm("baseline"),
-      "time-aware": compareArm("time-aware"),
-    },
+    reference: before,
+    candidate: after,
+    comparableRecallDelta:
+      before.comparableRecall === null || after.comparableRecall === null
+        ? null
+        : after.comparableRecall - before.comparableRecall,
   };
 }
-
-const [reference, candidate] = process.argv.slice(2);
-if (!reference || !candidate || process.argv.length !== 4) {
-  throw new Error("Usage: compare.mts <reference-run-dir> <candidate-run-dir>");
-}
-const report = await compare(
-  await loadRun(reference),
-  await loadRun(candidate),
-);
+const report = {
+  graderSha256: hashText(
+    await readFile(new URL("./grade.mts", import.meta.url)),
+  ),
+  reference: reference.settings,
+  candidate: candidate.settings,
+  corpus: {
+    positives,
+    controls,
+    sourceFiles: diffEntries(reference.files, candidate.files),
+  },
+  arms: {
+    baseline: compareArm("baseline"),
+    "time-aware": compareArm("time-aware"),
+  },
+};
 console.log(JSON.stringify(report, null, 2));

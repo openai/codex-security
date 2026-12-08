@@ -17,18 +17,16 @@ async function save(directory: string, fixture: Fixture, found: SourceCase[]) {
     Object.entries(fixture.files).map(([path, text]) => [path, hashText(text)]),
   );
   const config = { model: "synthetic", pairs: 1, budgetMinutes: 5 };
-  const findings = found.map(({ id, path, line, cwes }) => ({
-    title: id,
-    taxonomy: { cwe: [cwes[0]!] },
-    locations: [{ path, startLine: line, role: "root_control" }],
-    codeEvidence: [
-      {
-        path,
-        startLine: line,
-        code: fixture.files[path]!.split("\n")[line - 1]!,
-      },
-    ],
-  }));
+  const findings = found.map(({ id, path, line, cwes }) => {
+    const location = { path, startLine: line };
+    const code = fixture.files[path]!.split("\n")[line - 1]!;
+    return {
+      title: id,
+      taxonomy: { cwe: [cwes[0]!] },
+      locations: [location],
+      codeEvidence: [{ ...location, role: "root_control", code }],
+    };
+  });
   const runs = await runComparison({
     config,
     prepared: { fixture, repo: directory, runtime: directory },
@@ -73,12 +71,14 @@ test("release comparison regrades saved findings and detects a decline masked by
   const added = fixture.positives.slice(4);
   const lost = shared[0]!;
   const controls = fixture.controls.slice(0, 1);
-  const referenceFixture = { ...fixture, positives: shared, controls };
   const addedControls = fixture.controls.slice(1, 3);
-  await save(reference, referenceFixture, [...shared.slice(0, 2), ...controls]);
+  await save(reference, { ...fixture, positives: shared, controls }, [
+    ...shared.slice(0, 2),
+    ...controls,
+  ]);
   await save(candidate, fixture, [shared[1]!, ...added, ...addedControls]);
   const { arms, corpus } = compare();
-  const { baseline } = arms;
+  const { baseline, "time-aware": failed } = arms;
   assert.equal(baseline.reference.meanRecall, 2 / 4);
   assert.equal(baseline.candidate.meanRecall, 4 / 7);
   assert.equal(baseline.comparableRecallDelta, -1 / 4);
@@ -97,15 +97,10 @@ test("release comparison regrades saved findings and detects a decline masked by
   assert.equal(baseline.candidate.safeControlFindings, 2);
   assert.equal(baseline.reference.comparableSafeControlFindings, 1);
   assert.equal(baseline.candidate.comparableSafeControlFindings, 0);
-  assert.equal(
-    arms["time-aware"].candidate.comparableSafeControlFindings,
-    null,
-  );
-  assert.equal(arms["time-aware"].comparableRecallDelta, null);
-  assert.equal(arms["time-aware"].reference.missing, 1);
-  assert.deepEqual(arms["time-aware"].reference.failures, [
-    { pair: 1, error: diagnostic },
-  ]);
+  assert.equal(failed.candidate.comparableSafeControlFindings, null);
+  assert.equal(failed.comparableRecallDelta, null);
+  assert.equal(failed.reference.missing, 1);
+  assert.deepEqual(failed.reference.failures, [{ pair: 1, error: diagnostic }]);
 
   fixture.files[lost.path] += "\n";
   shared[1]!.line++;
