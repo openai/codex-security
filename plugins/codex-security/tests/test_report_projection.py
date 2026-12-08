@@ -356,35 +356,25 @@ def test_projection_groups_deep_reports_by_candidate_id(mode):
         assert f'<a id="finding-{index}"></a>' in markdown
 
 
-@pytest.mark.parametrize("mode", ["deep_repository", "scoped_path"])
-def test_deep_reports_group_canonical_candidates_within_the_originating_worker(mode):
+def test_projection_groups_deep_candidates_within_the_originating_worker():
     manifest, findings, coverage = canonical_documents()
-    coverage["mode"] = mode
+    coverage["mode"] = "deep_repository"
     original = findings["findings"][0]
+    candidate = {"candidateId": "local"}
     findings["findings"] = [
-        {
-            **original,
-            "title": title,
-            "occurrenceId": f"occ-{index}",
-            "provenance": {"candidateId": "candidate-1", "sourceFindingIds": [source]},
-        }
-        for index, (source, title) in enumerate(
-            [
-                ("a:0", "Shared control"),
-                ("a:1", "Shared control"),
-                ("b:0", "Other control"),
-            ]
-        )
+        {**original, "occurrenceId": name, "provenance": provenance, "extensions": extensions}
+        for name, provenance, extensions in [
+            ("a1", {**candidate, "sourceFindingIds": ["a:0", "b:0"]}, {"candidateId": "old"}),
+            ("a2", {"sourceFindings": [{"id": "a:1", "finding": original}]}, candidate),
+            ("b1", {**candidate, "workerId": "b"}, {}),
+            ("b2", {**candidate, "sourceFindingIds": ["b:2"]}, {}),
+        ]
     ]
-    if mode == "deep_repository":
-        findings["findings"][0]["extensions"] = {"candidateId": "conflicting"}
-
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
-
     assert "| Reportable DSS findings | 2 |" in markdown
-    assert "| Report instances | 3 |" in markdown
-    assert "| Shared control | [occ-0](#finding-1)<br>[occ-1](#finding-2) |" in markdown
-    assert "| Other control | [occ-2](#finding-3) |" in markdown
+    assert "| Report instances | 4 |" in markdown
+    assert "| [a1](#finding-1)<br>[a2](#finding-2) |" in markdown
+    assert "| [b1](#finding-3)<br>[b2](#finding-4) |" in markdown
 
 
 def test_projection_uses_legacy_annotations_to_distinguish_reports_with_the_same_id():
@@ -413,7 +403,7 @@ def test_projection_keeps_standard_findings_table_unchanged() -> None:
     coverage["inventoryStrategy"] = "scoped_path"
     finding = findings["findings"][0]
     finding["title"] = "Parser boundary [SCAN-001-parser]"
-    finding["provenance"] = {"source": "local_plugin", "candidateId": "candidate-1"}
+    finding["provenance"] = {"candidateId": "parent", "sourceFindingIds": ["reviewer:0"]}
     finding["extensions"] = {"ledgerRowId": "SCAN-001-parser"}
 
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)

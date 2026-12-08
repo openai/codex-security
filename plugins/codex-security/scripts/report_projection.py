@@ -49,25 +49,10 @@ def _has_identity_text(value: Any) -> bool:
     )
 
 
-def _candidate_id_values(finding: dict[str, Any], include_report_ids: bool = True) -> Iterator[Any]:
-    if isinstance(provenance := finding.get("provenance"), dict):
-        yield provenance.get("candidateId")
-    if isinstance(extensions := finding.get("extensions"), dict):
-        yield extensions.get("candidateId")
-        if include_report_ids:
-            yield extensions.get("reportId")
-            yield extensions.get("ledgerRowId")
-
-
-def finding_candidate_id(finding: dict[str, Any], *, include_report_ids: bool = True) -> str | None:
-    return next(
-        (
-            value
-            for value in _candidate_id_values(finding, include_report_ids)
-            if _has_identity_text(value)
-        ),
-        None,
-    )
+def explicit_candidate_id_values(finding: dict[str, Any]) -> Iterator[Any]:
+    for field in ("provenance", "extensions"):
+        if isinstance(metadata := finding.get(field), dict):
+            yield metadata.get("candidateId")
 
 
 def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
@@ -164,30 +149,34 @@ def _deep_report_id(finding: dict[str, Any]) -> str:
 
 def _candidate_worker(finding: dict[str, Any]) -> str | None:
     provenance = finding.get("provenance")
-    if not isinstance(provenance, dict) or not _has_identity_text(provenance.get("candidateId")):
+    if not isinstance(provenance, dict):
         return None
-    # The reducer copies its representative from the first worker:index source.
-    sources = provenance.get("sourceFindingIds")
-    if isinstance(sources, list) and sources and isinstance(sources[0], str):
-        if match := re.fullmatch(r"(.+):[0-9]+", sources[0]):
+    # The reducer keeps the first worker:index source as its representative.
+    sources = provenance.get("sourceFindingIds") or provenance.get("sourceFindings")
+    if isinstance(sources, list) and sources:
+        first = sources[0]
+        source = first.get("id") if isinstance(first, dict) else first
+        if isinstance(source, str) and (match := re.fullmatch(r"(.+):[0-9]+", source)):
             return match[1]
     owner = provenance.get("workerId")
     return owner if _has_identity_text(owner) else None
 
 
 def _deep_candidate_key(finding: dict[str, Any]) -> tuple[str | None, str]:
-    candidate = finding_candidate_id(finding, include_report_ids=False)
-    return _candidate_worker(finding), candidate or _deep_report_id(finding)
+    for candidate in explicit_candidate_id_values(finding):
+        if _has_identity_text(candidate):
+            return _candidate_worker(finding), candidate
+    return None, _deep_report_id(finding)
 
 
 def _has_deep_child_metadata(finding: dict[str, Any]) -> bool:
     extensions = finding.get("extensions")
-    if isinstance(extensions, dict) and any(
-        _has_identity_text(extensions.get(field)) for field in ("candidateId", "reportId")
-    ):
-        return True
-    # Standard scoped scans also retain provenance.candidateId.
-    return _candidate_worker(finding) is not None
+    if not isinstance(extensions, dict):
+        return False
+    return any(
+        isinstance(extensions.get(field), str) and extensions[field].strip()
+        for field in ("candidateId", "reportId")
+    )
 
 
 def uses_deep_presentation(coverage: dict[str, Any], findings: list[dict[str, Any]]) -> bool:

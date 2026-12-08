@@ -41,8 +41,7 @@ from posix_scan_local_files import (
     descriptor_relative_writes_available as _descriptor_relative_writes_available,
 )
 from posix_scan_local_files import managed_fd, stage_write
-from report_projection import _candidate_id_values, finding_candidate_id
-from report_projection import _has_identity_text as _has_identity_text
+from report_projection import _has_identity_text
 from review_state import checkpoint_review_state, review_state, review_summary
 
 SCHEMA_VERSION = "1.0"
@@ -2834,6 +2833,19 @@ def csv_cell(value: Any) -> Any:
     ):
         return f"'{value}"
     return value
+
+
+def _candidate_id_values(finding: dict[str, Any]) -> Iterator[Any]:
+    yield from report_projection.explicit_candidate_id_values(finding)
+    if isinstance(extensions := finding.get("extensions"), dict):
+        yield extensions.get("reportId")
+        yield extensions.get("ledgerRowId")
+
+
+def finding_candidate_id(finding: dict[str, Any]) -> str | None:
+    return next(
+        (value for value in _candidate_id_values(finding) if _has_identity_text(value)), None
+    )
 
 
 def _csv_candidate_id(finding: dict[str, Any]) -> str | None:
