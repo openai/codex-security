@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from snapshot_sqlite import readonly_sqlite_uri
@@ -292,7 +292,7 @@ def collect_scan_usage(
     if started_at is None:
         return _unavailable_usage("scan_window_unavailable")
 
-    receipts, missing_receipts, attempts = _worker_usage_receipts(
+    receipts, missing_receipts, receipt_scope = _worker_usage_receipts(
         scan, started_at, stopped_at, warnings
     )
     state_database = _codex_state_database()
@@ -403,12 +403,9 @@ def collect_scan_usage(
                 tokens_updated_at = max(
                     tokens_updated_at or receipt.tokens_updated_at, receipt.tokens_updated_at
                 )
-    missing = missing_receipts.difference(
-        f"thread:{identity}" for identity in complete_native_thread_ids
-    )
+    missing = missing_receipts - _thread_scope(complete_native_thread_ids)
     if missing:
         warnings.add("worker_usage_unavailable")
-    missing.update(f"thread:{identity}" for identity in missing_thread_ids)
     if not accepted_thread_ids:
         return _unavailable_usage("scan_thread_unavailable", warnings=warnings)
     if not measured_threads:
@@ -435,14 +432,13 @@ def collect_scan_usage(
 
     if (completed_turn_id is not None or runtime_receipts_used) and tokens_updated_at is not None:
         stopped_at = max(stopped_at, tokens_updated_at)
+    missing.update(_thread_scope(missing_thread_ids))
     result: dict[str, Any] = {
         "coverage": "partial" if missing or warnings else "complete",
         "source": "codex_runtime" if runtime_receipts_used else "codex_rollout",
         **_empty_token_usage(),
         "threadCount": len(measured_threads),
-        "coverageScope": sorted(
-            attempts | missing | {f"thread:{identity}" for identity in measured_threads}
-        ),
+        "coverageScope": sorted(receipt_scope | missing | _thread_scope(measured_threads)),
         "byRole": by_role,
         "window": {"startedAt": started_at.isoformat(), "endedAt": stopped_at.isoformat()},
         "observedAt": observed_at.isoformat(),
@@ -459,12 +455,17 @@ def collect_scan_usage(
     return result
 
 
+def _thread_scope(threads: Iterable[str]) -> set[str]:
+    return {f"thread:{identity}" for identity in threads}
+
+
 def _worker_usage_receipts(
     scan: Mapping[str, Any],
     started_at: datetime,
     completed_at: datetime,
     warnings: set[str],
 ) -> tuple[dict[str, RolloutUsage], set[str], set[str]]:
+    """Return usage by thread, missing identities, and all receipt identities in scope."""
     if scan["mode"] != "deep":
         return {}, set(), set()
     directory = worker_usage_directory(scan["id"])
@@ -476,7 +477,7 @@ def _worker_usage_receipts(
         return {}, set(), set()
     except (OSError, RuntimeError, ValueError):
         warnings.add("worker_usage_receipt_unavailable")
-        return {}, {"worker-receipts"}, set()
+        return {}, {"worker-receipts"}, {"worker-receipts"}
     receipts: dict[str, RolloutUsage] = {}
     missing: set[str] = set()
     attempts: set[str] = set()
@@ -524,7 +525,7 @@ def _worker_usage_receipts(
             except OSError:
                 # The receipt warning and missing-attempt scope are already retained.
                 pass
-    return receipts, missing, attempts
+    return receipts, missing, attempts | missing | _thread_scope(receipts)
 
 
 def _thread_ids(*ids: str | None) -> list[str]:
