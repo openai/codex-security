@@ -15,20 +15,13 @@ export function artifactDiffSelection(
   const target = asRecord(context.targetContract?.diffTarget);
   if (!target)
     throw new Error(`${label}: the diff scan has no authoritative change set.`);
-  const { kind, baseRevision: base, headRevision: head } = target;
-  if (
-    (kind !== "working_tree" && kind !== "commit" && kind !== "range") ||
-    typeof base !== "string" ||
-    !base ||
-    typeof head !== "string" ||
-    !head
-  )
-    throw new Error(
-      `${label}: the diff scan has an invalid authoritative change set.`,
-    );
+  const invalid = `${label}: the diff scan has an invalid authoritative change set.`;
+  const { kind } = target;
+  if (kind !== "working_tree" && kind !== "commit" && kind !== "range")
+    throw new Error(invalid);
   return {
-    base,
-    head,
+    base: requireString(target.baseRevision, invalid),
+    head: requireString(target.headRevision, invalid),
     mode: kind === "working_tree" ? "local-patch" : "revisions",
   };
 }
