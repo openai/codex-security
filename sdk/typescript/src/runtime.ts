@@ -1130,18 +1130,8 @@ export async function runWorkbench(
     input?: string,
     registrationHandshake = false,
   ): Promise<string> => {
-    const reviewDirectory =
-      arguments_[0] === "finding-workflow" &&
-      !process.versions["bun"] &&
-      input !== undefined &&
-      ["get-review", "save-review"].includes(JSON.parse(input)?.action)
-        ? await bundledWorkbenchStateDirectory(options)
-        : undefined;
-    if (reviewDirectory !== undefined) arguments_ = ["finding-workflow-review"];
-    const preserveJson =
-      nativeLocalDedupe || arguments_[0] === "finding-workflow-review";
     const native =
-      preserveJson ||
+      nativeLocalDedupe ||
       [
         "database-info",
         "store-findings",
@@ -1155,6 +1145,7 @@ export async function runWorkbench(
         "store-dedupe-groups",
         "list-dedupe-groups",
         "dashboard",
+        "finding-workflow-review",
         "severity-classification",
         "read-severity-classification",
       ].includes(arguments_[0] ?? "");
@@ -1180,13 +1171,9 @@ export async function runWorkbench(
           signal: options.signal,
         }));
     const stateDirectory = native
-      ? (reviewDirectory ??
-        options.stateDirectory ??
+      ? (options.stateDirectory ??
         codexSecurityStateDirectory(options.environment))
       : undefined;
-    // Validate one JSON document before framing its unchanged source as payload.
-    if (preserveJson && reviewDirectory === undefined && input !== undefined)
-      JSON.parse(input);
     const result = await runCodexCommand(
       { command },
       native
@@ -1250,8 +1237,24 @@ export async function runWorkbench(
     }
     return result.stdout;
   };
+  let preserveJson = nativeLocalDedupe || args[0] === "finding-workflow-review";
   let stdout: string;
   try {
+    // Validate one JSON document before framing its unchanged source as payload.
+    if (preserveJson && input !== undefined) JSON.parse(input);
+    if (
+      args[0] === "finding-workflow" &&
+      !process.versions["bun"] &&
+      input !== undefined &&
+      ["get-review", "save-review"].includes(JSON.parse(input)?.action)
+    ) {
+      const stateDirectory = await bundledWorkbenchStateDirectory(options);
+      if (stateDirectory !== undefined) {
+        options = { ...options, stateDirectory };
+        args = ["finding-workflow-review"];
+        preserveJson = true;
+      }
+    }
     const registrationHandshake =
       signal !== undefined &&
       args[0] === "register-cli-scan" &&
