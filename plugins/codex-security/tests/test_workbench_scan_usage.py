@@ -2019,24 +2019,32 @@ def test_only_protected_receipts_for_this_scan_can_change_accounting(tmp_path, m
     assert ("worker_usage_receipt_unavailable" in foreign.get("warnings", [])) == (mode == "deep")
 
 
-@pytest.mark.parametrize("kind", ["symlink", "dangling", "dangling-parent", "file"])
-def test_inaccessible_worker_receipts_count_as_one_directory_gap(deep, kind) -> None:
-    directory = deep.receipts.parent if kind == "dangling-parent" else deep.receipts
-    directory.parent.mkdir(parents=True, exist_ok=True)
-    if kind == "file":
-        directory.touch()
+@pytest.mark.parametrize("blocker", ["dangling-parent", "file"])
+def test_saved_worker_usage_recovers_after_receipt_directory_failure(deep, blocker):
+    path = deep.receipts.parent if blocker == "dangling-parent" else deep.receipts
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if blocker == "file":
+        path.touch()
     else:
-        target = directory.parent if kind == "symlink" else directory.parent / "missing"
-        directory.symlink_to(target, target_is_directory=True)
-    deep.write_parent_rollout([_token_event(deep.started_at, 10, 2)])
-    measurement = deep.fail()["scan"]["usage"]
-    assert measurement["coverage"] == "partial"
-    assert measurement["coverageScope"] == ["thread:scan-parent", "worker-receipts"]
-    assert measurement["missingThreadCount"] == 1
-    assert measurement["warnings"] == [
-        "worker_usage_receipt_unavailable",
-        "worker_usage_unavailable",
-    ]
+        path.symlink_to(path.parent / "missing", target_is_directory=True)
+    deep.write_parent_rollout([_token_event(deep.started_at, 12)])
+    usage = deep.fail()["scan"]["usage"]
+    assert usage["coverage"] == "partial"
+    assert usage["totalTokens"] == 12
+    assert usage["missingThreadCount"] == 1
+    assert usage["coverageScope"] == ["thread:scan-parent", "worker-receipts"]
+
+    usage["coverageScope"].insert(1, "thread:worker-receipts")  # Legacy saved label.
+    path.unlink()
+    retry = deep.fail("--cost-json", json.dumps({"usage": usage}))["scan"]["usage"]
+    assert retry["coverageScope"] == ["thread:scan-parent", "worker-receipts"]
+    assert retry["coverage"] == "partial"
+    deep.receipt("worker", _tokens(100))
+    deep.write_rollout("worker", [_token_event(deep.started_at, 100)], parent="scan-parent")
+    recovered = deep.fail()["scan"]["usage"]
+    assert recovered["coverage"] == "complete"
+    assert recovered["totalTokens"] == 112
+    assert "worker-receipts" not in recovered["coverageScope"]
 
 
 def test_nested_invalid_receipt_preserves_measured_parent_usage(deep) -> None:

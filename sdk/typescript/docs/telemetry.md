@@ -153,7 +153,9 @@ additional model calls. Standalone owner suggestions, finding comparisons, and
 severity-review helpers do not contribute usage to these scan/component subtotals.
 
 When available, `coverageScope` identifies every discovered thread and worker
-attempt, including missing measurements. Saved reconciliation clears a known gap
+attempt, including missing measurements. If the workbench cannot list a deep
+scan's worker receipts, a single `worker-receipts` entry marks the gap until a
+later observation identifies worker attempts. Saved reconciliation clears a known gap
 only when newer complete evidence covers that entire scope. A newer observation
 that does not encompass the retained scope leaves the maximum reported subtotal
 partial, even when both observations individually report complete. The

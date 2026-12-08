@@ -53,16 +53,6 @@ class RolloutUsage:
     rate_limits: dict[str, dict[str, Any]]
 
 
-def _normalize_receipt_scope(usage: Any) -> Any:
-    # Older measurements labeled an unreadable receipt directory as both
-    # a gap and a missing thread. Preserve the gap and its accounting.
-    scope = usage.get("coverageScope") if isinstance(usage, dict) else None
-    duplicate = "thread:worker-receipts"
-    if isinstance(scope, list) and "worker-receipts" in scope and duplicate in scope:
-        return {**usage, "coverageScope": [label for label in scope if label != duplicate]}
-    return usage
-
-
 def stored_scan_cost_fields(value: str | None) -> dict[str, Any]:
     """Project measured usage without changing the existing legacy cost contract."""
 
@@ -73,8 +63,13 @@ def stored_scan_cost_fields(value: str | None) -> dict[str, Any]:
         return {}
     if "usage" not in stored:
         return {"cost": stored}
+    usage = stored["usage"]
+    scope = usage.get("coverageScope") if isinstance(usage, dict) else None
+    # Older measurements also reported the receipt directory as a missing thread.
+    if isinstance(scope, list) and "worker-receipts" in scope and "thread:worker-receipts" in scope:
+        scope.remove("thread:worker-receipts")
     return {
-        "usage": _normalize_receipt_scope(stored["usage"]),
+        "usage": usage,
         **({"cost": stored["cost"]} if isinstance(stored.get("cost"), dict) else {}),
     }
 
@@ -124,7 +119,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     for observation in observations:
         if isinstance(observation.get("cost"), dict):
             merged["cost"] = observation["cost"]
-        usage = _normalize_receipt_scope(observation.get("usage"))
+        usage = observation.get("usage")
         if not isinstance(usage, dict):
             continue
         for snapshot in usage.get("accountRateLimits", []):
@@ -204,6 +199,10 @@ def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) ->
         previous, observed = observed, previous
     previous_scope = previous.get("coverageScope")
     observed_scope = observed.get("coverageScope")
+    if previous_scope and "worker-receipts" in previous_scope and observed_scope:
+        # A discovered worker attempt replaces the gap left by a failed directory listing.
+        if any(label.startswith("worker-attempt:") for label in observed_scope):
+            previous_scope = set(previous_scope) - {"worker-receipts"}
     covers_previous = (
         previous_scope is not None
         and observed_scope is not None
@@ -455,9 +454,9 @@ def collect_scan_usage(
         _add_token_usage(result, role)
     if tokens_updated_at is not None:
         result["tokensUpdatedAt"] = tokens_updated_at.isoformat()
-    # Receipt gaps already have scope labels, and some also identify missing threads.
-    if missing_thread_ids or unresolved_receipts:
-        result["missingThreadCount"] = len(missing_thread_ids | unresolved_receipts)
+    missing = missing_thread_ids | unresolved_receipts
+    if missing:
+        result["missingThreadCount"] = len(missing)
     if warnings:
         result["warnings"] = sorted(warnings)
     return result
