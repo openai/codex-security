@@ -147,37 +147,62 @@ export function registerWorkerExecutableFirstLaunchTests() {
     assert.equal(stat.mock.callCount(), 0);
   });
 
-  test("cancellation during a Windows digest closes its content stream", async (t) => {
-    const { bind, file, write, controller } = await fixture(t);
-    await write(initial.repeat(32768));
-    let stream: fs.ReadStream | undefined;
-    const create = fs.createReadStream;
-    const mock = t.mock.method(
-      fs,
-      "createReadStream",
-      (...args: Parameters<typeof create>) => {
-        const result = create(...args);
-        if (args[0] === file) {
-          stream = result;
-          result.once("data", () =>
-            controller.abort(new Error("scan stopped during read")),
-          );
-        }
-        return result;
-      },
-    );
-    t.after(() => {
-      mock.mock.restore();
+  for (const phase of ["binding", "verification"])
+    test(`Windows ${phase} cancels while a digest read is pending`, async (t) => {
+      const { bind, verify, changeTime, file, write, controller } =
+        await fixture(t);
+      await write(initial.repeat(32768));
+      const pin = phase === "verification" ? await bind() : undefined;
+      if (pin) changeTime(() => pin.identity.ctimeNs + 1n);
+      let stream: fs.ReadStream | undefined;
+      let pending = false;
+      const create = fs.createReadStream;
+      const mock = t.mock.method(
+        fs,
+        "createReadStream",
+        (...args: Parameters<typeof create>) => {
+          if (args[0] !== file || typeof args[1] === "string")
+            return create(...args);
+          stream = create(file, {
+            ...args[1],
+            fs: {
+              open: fs.open,
+              close: fs.close,
+              read(fd, buffer, offset, length, position, done) {
+                fs.read(fd, buffer, offset, length, position, (...result) => {
+                  // Node delays the stream's close until this read completes.
+                  pending = true;
+                  controller.abort(new Error("scan stopped during read"));
+                  setImmediate(() => {
+                    pending = false;
+                    done(...result);
+                  });
+                });
+              },
+            },
+          });
+          return stream;
+        },
+      );
+      t.after(() => {
+        mock.mock.restore();
+        syncBuiltinESMExports();
+      });
       syncBuiltinESMExports();
+      await assert.rejects(
+        pin ? verify(pin) : bind(),
+        (error) => error === controller.signal.reason,
+      );
+      assert.ok(
+        pending,
+        "worker must stop waiting before the read callback returns",
+      );
+      assert.ok(stream);
+      assert.equal(stream.destroyed, true);
+      if (!stream.closed)
+        await new Promise<void>((resolve) => stream!.once("close", resolve));
+      assert.ok(stream.bytesRead < Buffer.byteLength(initial) * 32768);
     });
-    syncBuiltinESMExports();
-    await assert.rejects(bind(), (error) => error === controller.signal.reason);
-    assert.ok(stream);
-    if (!stream.closed)
-      await new Promise<void>((resolve) => stream!.once("close", resolve));
-    assert.equal(stream.destroyed, true);
-    assert.ok(stream.bytesRead < Buffer.byteLength(initial) * 32768);
-  });
 
   test("Windows honors cancellation while retrying an unstable digest", async (t) => {
     const { bind, verify, controller, changeTime } = await fixture(t);

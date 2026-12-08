@@ -41,11 +41,16 @@ export async function bindCodexExecutable(
     process.arch,
     originalCwd,
   );
-  const identity = await codexExecutableIdentity(path, signal);
+  return awaitExecutableCheck(pinExecutable(path, signal), signal);
+}
+
+async function pinExecutable(path: string, signal?: AbortSignal) {
+  const identity = await codexExecutableIdentity(path);
   signal?.throwIfAborted();
   if (process.platform !== "win32") return { path, identity };
   const sha256 = await codexExecutableDigest(path, signal);
-  const after = await codexExecutableIdentity(path, signal);
+  signal?.throwIfAborted();
+  const after = await codexExecutableIdentity(path);
   signal?.throwIfAborted();
   if (
     !sameCodexExecutableFile(after, identity) ||
@@ -59,28 +64,39 @@ export async function verifyBoundCodexExecutable(
   executable: BoundCodexExecutable,
   signal?: AbortSignal,
 ): Promise<void> {
+  try {
+    const matches = await awaitExecutableCheck(
+      matchesPinnedExecutable(executable, signal),
+      signal,
+    );
+    if (matches) return;
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw codexExecutableChangedError(executable.path, error);
+  }
+  throw codexExecutableChangedError(executable.path);
+}
+
+async function matchesPinnedExecutable(
+  executable: BoundCodexExecutable,
+  signal?: AbortSignal,
+) {
   const { path, identity, sha256 } = executable;
   let observedTime = identity.ctimeNs;
   let digest = sha256;
-  try {
-    while (true) {
-      signal?.throwIfAborted();
-      const current = await codexExecutableIdentity(path, signal);
-      signal?.throwIfAborted();
-      if (!sameCodexExecutableFile(current, identity) || digest !== sha256)
-        break;
-      if (current.ctimeNs === observedTime) return;
-      if (sha256 === undefined) break;
-      // Windows can advance change time on first execution without changing bytes.
-      // Require the pinned digest and stable metadata on both sides of the read.
-      observedTime = current.ctimeNs;
-      digest = await codexExecutableDigest(path, signal);
-    }
-  } catch (error) {
+  while (true) {
     signal?.throwIfAborted();
-    throw codexExecutableChangedError(path, error);
+    const current = await codexExecutableIdentity(path);
+    signal?.throwIfAborted();
+    if (!sameCodexExecutableFile(current, identity) || digest !== sha256)
+      return false;
+    if (current.ctimeNs === observedTime) return true;
+    if (sha256 === undefined) return false;
+    // Windows can advance change time on first execution without changing bytes.
+    // Require the pinned digest and stable metadata on both sides of the read.
+    observedTime = current.ctimeNs;
+    digest = await codexExecutableDigest(path, signal);
   }
-  throw codexExecutableChangedError(path);
 }
 
 async function codexExecutableDigest(
@@ -89,16 +105,10 @@ async function codexExecutableDigest(
 ): Promise<string> {
   signal?.throwIfAborted();
   const digest = createHash("sha256");
-  try {
-    for await (const bytes of createReadStream(path, { signal })) {
-      signal?.throwIfAborted();
-      digest.update(bytes);
-    }
-  } catch (error) {
+  for await (const bytes of createReadStream(path, { signal })) {
     signal?.throwIfAborted();
-    throw error;
+    digest.update(bytes);
   }
-  signal?.throwIfAborted();
   return digest.digest("hex");
 }
 
@@ -114,7 +124,7 @@ function sameCodexExecutableFile(
   );
 }
 
-// A caller can stop waiting for shared work or a filesystem stat that cannot be canceled.
+// Both stat and a canceled digest stream can wait for a pending filesystem call.
 export async function awaitExecutableCheck<T>(
   check: Promise<T>,
   signal?: AbortSignal,
@@ -131,14 +141,8 @@ export async function awaitExecutableCheck<T>(
   }
 }
 
-async function codexExecutableIdentity(
-  path: string,
-  signal?: AbortSignal,
-): Promise<BigIntStats> {
-  const metadata = await awaitExecutableCheck(
-    fs.stat(path, { bigint: true }),
-    signal,
-  );
+async function codexExecutableIdentity(path: string): Promise<BigIntStats> {
+  const metadata = await fs.stat(path, { bigint: true });
   if (!metadata.isFile() || metadata.size === 0n) {
     throw new Error("Codex executable is not a non-empty file.");
   }
