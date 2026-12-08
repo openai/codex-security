@@ -1,4 +1,4 @@
-import { classifyNativeTurnFailure } from "../../../scripts/codex_session.mjs";
+import { CYBERSECURITY_POLICY_REFUSAL_MESSAGES } from "../../../scripts/codex_session.mjs";
 import { asRecord } from "../record.js";
 import type { DeepScanRunState } from "./types.js";
 
@@ -24,9 +24,9 @@ const USAGE_LIMIT_MESSAGES = new Set([
 
 // Classify only terminal turn failures; diagnostics can contain arbitrary output.
 export function codexWorkerTurnError(message: string): Error {
-  const { reason, refused } = classifyNativeTurnFailure(message);
+  const reason = message.replace(/^Error running remote compact task: /, "");
   if (
-    refused ||
+    CYBERSECURITY_POLICY_REFUSAL_MESSAGES.has(message) ||
     USAGE_LIMIT_MESSAGES.has(reason) ||
     reason.startsWith("You’ve hit your usage limit.") ||
     reason.startsWith("You’ve hit your usage limit for ")

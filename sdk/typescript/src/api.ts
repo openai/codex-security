@@ -6330,11 +6330,12 @@ async function readCodexTurn(options: {
   usage: unknown;
   lastStreamError: string | null;
 }> {
-  const { readCodexSessionTurn, classifyNativeTurnFailure } = await import(
-    pathToFileURL(
-      join(await bundledPluginRoot(), "scripts", "codex_session.mjs"),
-    ).href
-  );
+  const { readCodexSessionTurn, CYBERSECURITY_POLICY_REFUSAL_MESSAGES } =
+    await import(
+      pathToFileURL(
+        join(await bundledPluginRoot(), "scripts", "codex_session.mjs"),
+      ).href
+    );
   async function* transportEvents() {
     try {
       yield* options.events;
@@ -6356,7 +6357,7 @@ async function readCodexTurn(options: {
           ? event["message"]
           : undefined;
       if (typeof message === "string") {
-        const { refused } = classifyNativeTurnFailure(message);
+        const refused = CYBERSECURITY_POLICY_REFUSAL_MESSAGES.has(message);
         if (failed || refused)
           options.onTurnStatus?.("failed", message, refused);
       }

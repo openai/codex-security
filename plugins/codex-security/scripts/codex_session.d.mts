@@ -11,7 +11,4 @@ export function readCodexSessionTurn<Event extends { type: string }>(options: {
   lastStreamError: string | null;
 }>;
 
-export function classifyNativeTurnFailure(message: string): {
-  reason: string;
-  refused: boolean;
-};
+export const CYBERSECURITY_POLICY_REFUSAL_MESSAGES: ReadonlySet<string>;
