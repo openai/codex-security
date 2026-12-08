@@ -39,6 +39,15 @@ export const severityReviewInstructions = [
   "Preserve the supplied findingId exactly. Return only the requested JSON object.",
 ].join("\n\n");
 
+export function matchesDisposition(
+  { decision, level, rubricLabel }: SeverityDecision,
+  source: "rubric" | "existing-severity",
+) {
+  const assessed = decision === "assessed";
+  if (assessed !== (level !== null)) return false;
+  return source !== "rubric" || assessed === (rubricLabel !== null);
+}
+
 /** Validate the model's answer against the assigned report, not just its JSON shape. */
 export function parseSeverityDecision(
   value: unknown,
@@ -48,9 +57,7 @@ export function parseSeverityDecision(
     const decision = severityDecisionSchema.parse(value);
     if (
       decision.findingId !== findingId ||
-      (decision.decision === "assessed"
-        ? decision.level === null || decision.rubricLabel === null
-        : decision.level !== null || decision.rubricLabel !== null)
+      !matchesDisposition(decision, "rubric")
     ) {
       throw new Error(
         "Invalid finding identity or classification disposition.",
