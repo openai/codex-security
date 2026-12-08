@@ -61,30 +61,27 @@ async function confirmTarget({ pr, sha, base, api }) {
 }
 
 export function realSource(page, run) {
-  const required = ["ci", "classify changes"];
-  const jobs = page.jobs.filter((job) => required.includes(job.name));
-  if (
-    page.total_count !== page.jobs.length ||
-    jobs.length !== required.length ||
-    new Set(jobs.map((j) => j.name)).size !== required.length ||
-    !jobs.every(
-      (job) =>
-        job.run_id === run.id && job.run_attempt === 1 && successful(job),
-    )
-  )
-    return false;
-  return jobs
-    .find((job) => job.name === "classify changes")
-    .steps.some(
-      (step) => step.name === "Select required checks" && successful(step),
+  if (page.total_count !== page.jobs.length) return false;
+  return ["ci", "classify changes"].every((name) => {
+    const matches = page.jobs.filter((job) => job.name === name);
+    if (matches.length !== 1) return false;
+    const [job] = matches;
+    if (job.run_id !== run.id || job.run_attempt !== 1 || !successful(job))
+      return false;
+    return (
+      name === "ci" ||
+      job.steps.some(
+        (step) => step.name === "Select required checks" && successful(step),
+      )
     );
+  });
 }
 
 function sourceCandidate(runs, { pr, sha, base }) {
   const target = `PR #${pr.number} → ${pr.base.ref}`;
   const source = `Source CI · ${target}`;
   const edit = `PR edit CI · ${target}`;
-  function identified(run) {
+  function identified(run, index) {
     const refs = run.referenced_workflows;
     return (
       run.event === "pull_request" &&
@@ -95,16 +92,11 @@ function sourceCandidate(runs, { pr, sha, base }) {
       refs.every(
         (ref) => ref.sha === sha && ref.ref === `refs/pull/${pr.number}/merge`,
       ) &&
-      [source, edit].includes(run.display_title)
+      run.display_title === (index === 0 ? source : edit)
     );
   }
   if (!runs.length || !runs.every(identified)) return "full";
   const [first, ...later] = runs; // Oldest first.
-  if (
-    first.display_title !== source ||
-    later.some((r) => r.display_title !== edit)
-  )
-    return "full";
   if (runs.some((r) => r.status !== "completed")) return "pending";
   if (runs.every(successful)) return first;
   if (
