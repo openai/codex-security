@@ -387,3 +387,30 @@ test("a late graph pin withholds invalid snapshots and their descendants until a
     contents: [{ uri: primary, text: graph }],
   });
 });
+
+test("uses a surviving page to bind shared results after a late invalidation", async () => {
+  const { follow, records, diagnostics } = capture();
+  const child = "sample://capture/child";
+  const nested = "sample://capture/nested";
+  const pages: Record<string, unknown> = {
+    [primary]: { content: [link(child)] },
+    [next]: { ...descriptor(primary), content: [link(child)] },
+    [child]: { content: [link(nested)] },
+    [nested]: { content: [link(child)] },
+  };
+  const first = receipt({ content: [link(primary), link(next)] });
+  await follow(first, async (_server, uri) => ({
+    contents: [
+      { uri, text: JSON.stringify(pages[uri]), mimeType: "application/json" },
+    ],
+  }));
+  expect(diagnostics).toHaveLength(1);
+  expect(records.map((r) => r.arguments)).toEqual(
+    [next, child, nested].map((uri) => ({ server: "readings", uri })),
+  );
+  expect(records.map((r) => r.linkedFrom)).toEqual([
+    first.sha256,
+    records[0]!.sha256,
+    records[1]!.sha256,
+  ]);
+});
