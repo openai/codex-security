@@ -6,7 +6,7 @@ import { checkoutBase } from "./verify-pr-source.mjs";
 const documentation =
   /^(?:README\.md|CONTRIBUTING\.md|CODE_OF_CONDUCT\.md|docs\/.*\.md|github-action\/README\.md|docker\/README\.md)$/;
 const ordinarySource =
-  /^(?:sdk\/typescript\/(?:src|tests-ts)|plugins\/codex-security\/mcp-app\/(?:src|tests))\/.*\.ts$/;
+  /^(?:sdk\/typescript\/src|plugins\/codex-security\/mcp-app\/(?:src|tests))\/.*\.ts$/;
 const pythonTest = /^plugins\/codex-security\/tests\/test_[^/]*\.py$/;
 const sdkTest = /^sdk\/typescript\/tests-ts\/.*\.m?ts$/;
 const actionFiles =
@@ -27,6 +27,7 @@ const packagedDocs = new Set(
 );
 const isDocumentation = (path) =>
   documentation.test(path) || packagedDocs.has(path);
+const isSource = (path) => ordinarySource.test(path) || sdkTest.test(path);
 
 function scopeFor(paths, { event, baseChanged, modifiedOnly }) {
   if (event !== "pull_request" || baseChanged || !paths.length) return "full";
@@ -39,8 +40,7 @@ function scopeFor(paths, { event, baseChanged, modifiedOnly }) {
   }
   if (paths.every((path) => actionFiles.test(path))) return "action";
   if (paths.every((path) => evalFiles.test(path))) return "evals";
-  if (paths.every((path) => sdkTest.test(path))) return "sdk-tests";
-  if (paths.every((path) => ordinarySource.test(path) || isDocumentation(path)))
+  if (paths.every((path) => isSource(path) || isDocumentation(path)))
     return "source";
   return "full";
 }
@@ -74,7 +74,9 @@ export function selectChecks(paths, options) {
   const pythonTestsOnly = scope === "python-tests";
   const allUbuntuVersions = full || pythonTestsOnly;
   const source = full || scope === "source";
-  const sdkTests = source || scope === "sdk-tests";
+  const sdkTestsOnly =
+    scope === "source" && paths.every((path) => sdkTest.test(path));
+  const sourceBeyondSdkTests = source && !sdkTestsOnly;
   const action =
     full ||
     paths.some(
@@ -108,29 +110,29 @@ export function selectChecks(paths, options) {
       markers: "cross_platform or native_windows",
     },
   ];
-  const build = sdkTests || pythonTestsOnly || scope === "action";
-  const plugin = source || pythonTestsOnly;
+  const build = source || pythonTestsOnly || scope === "action";
+  const plugin = sourceBeyondSdkTests || pythonTestsOnly;
   return {
     required: {
       "static-checks": true,
       package: build,
       compatibility: build,
-      test: sdkTests,
-      "windows-test": sdkTests,
-      "container-validate": source,
+      test: source,
+      "windows-test": source,
+      "container-validate": sourceBeyondSdkTests,
       mcp: plugin,
       "plugin-host": plugin,
       "plugin-source": plugin,
       "workflow-quality": full || pythonTestsOnly,
       "action-ci": action,
       "eval-contracts":
-        source ||
+        sourceBeyondSdkTests ||
         scope === "evals" ||
         paths.includes("sdk/typescript/tests-ts/codex-dependency-pins.test.ts"),
     },
     "compatibility-matrix": {
       include:
-        scope === "action" || scope === "sdk-tests"
+        scope === "action" || sdkTestsOnly
           ? [{ os: "ubuntu-latest", node: "24" }]
           : compatibility,
     },

@@ -240,8 +240,11 @@ test("ordinary source and helper changes retain the reduced version matrices", (
 });
 
 test("SDK test-only PRs skip independent suites and retain any changed eval input", () => {
-  const helper = "sdk/typescript/tests-ts/support/test-subprocess.ts";
-  const paths = [helper, "sdk/typescript/tests-ts/support/cli-logs-large.mts"];
+  const paths = [
+    "sdk/typescript/tests-ts/skeleton.test.ts",
+    "sdk/typescript/tests-ts/support/test-subprocess.ts",
+    "sdk/typescript/tests-ts/support/cli-logs-large.mts",
+  ];
   const sdk = {
     ...regularSource,
     required: required(...sdkJobs, "eval-contracts"),
@@ -253,7 +256,7 @@ test("SDK test-only PRs skip independent suites and retain any changed eval inpu
     sdk,
   );
   for (const other of ["README.md", "sdk/typescript/src/api.ts"]) {
-    assert.deepEqual(select([helper, other]), regularSource, other);
+    assert.deepEqual(select([...paths, other]), regularSource, other);
   }
   for (const options of [
     { event: "push" },
