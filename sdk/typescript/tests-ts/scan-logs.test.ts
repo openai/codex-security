@@ -474,6 +474,16 @@ describe("rollout capture", () => {
       );
     }
     await write("child", "003", rows, { parent: "root" });
+    await write(
+      "mixed",
+      "003",
+      [
+        task("004", "task_started", "first", "unrelated"),
+        task("005", "task_started", "unbound"),
+        activity("ambiguous", "006"),
+      ],
+      { parent: "root" },
+    );
     const sessions = await read({ rootPrompt: "scan" });
     expect(callIds(await retainedEvents(...sessions))).toEqual([
       "spawned",

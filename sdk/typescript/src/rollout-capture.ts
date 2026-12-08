@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Text } from "./contract-values.js";
 import { isDeepStrictEqual } from "node:util";
 import { workerUsageReceipts } from "./cost.js";
 import { CodexSecurityError } from "./errors.js";
@@ -11,63 +11,67 @@ import {
   type SessionLog,
   type RolloutWindow,
 } from "./scan-logs.js";
+import { sessionStartedAt } from "./scan-sessions.js";
 import { compareTimestamps } from "./timestamps.js";
-import { isSafeNonNegativeInteger } from "./value.js";
-
-// A plain-text SDK request carries no media or text annotations.
-// Both native text parts and legacy user messages store these in lists.
-function plainUserText(
-  record: Record<string, unknown>,
-  field: "text" | "message",
-) {
-  const text = record[field];
-  if (
-    typeof text !== "string" ||
-    Object.values(record).some((v) => Array.isArray(v) && v.length)
-  )
-    return null;
-  return text;
-}
-
-function userText(content: unknown, type: string): string | null {
-  if (!Array.isArray(content) || content.length !== 1) return null;
-  const part = asRecord(content[0]);
-  return part?.["type"] === type ? plainUserText(part, "text") : null;
-}
+import { isNonEmptyString, isSafeNonNegativeInteger } from "./value.js";
 
 const workerTag = /\n\nWorker attempt ID: [0-9a-f-]{36}$/u;
 
-function hasWorkerTag(message: Record<string, unknown>) {
-  const text = message["message"];
-  if (typeof text === "string" && workerTag.test(text)) return true;
-  const parts = message["content"];
-  return (
-    Array.isArray(parts) &&
-    parts.some((part: unknown) => {
-      const text = asRecord(part)?.["text"];
-      return typeof text === "string" && workerTag.test(text);
-    })
-  );
+function userInput(
+  message: Record<string, unknown>,
+  kind?: "text" | "input_text",
+) {
+  const parts = kind ? message["content"] : [message];
+  const field = kind ? "text" : "message";
+  if (!Array.isArray(parts)) return { text: null, tagged: false };
+  // The submitted SDK prompt is one plain part without attachments or annotations.
+  const part = parts.length === 1 ? asRecord(parts[0]) : undefined;
+  const text = part?.[field];
+  const plain =
+    part &&
+    typeof text === "string" &&
+    (!kind || part["type"] === kind) &&
+    !Object.values(part).some((v) => Array.isArray(v) && v.length);
+  // Even an annotated part can signal a worker with a missing receipt.
+  const tagged = parts.some((value: unknown) => {
+    const text = asRecord(value)?.[field];
+    return typeof text === "string" && workerTag.test(text);
+  });
+  return { text: plain ? text : null, tagged };
 }
 
 function workerInputProof(text: string | null, worker?: WorkerTurns) {
   if (!text || !worker?.inputs.size) return;
-  const proof = worker.inputs.get(
-    createHash("sha256").update(text).digest("hex"),
-  );
+  const proof = worker.inputs.get(sha256Text(text));
   return proof && text.endsWith(`\n\nWorker attempt ID: ${proof.attemptId}`)
     ? proof
     : undefined;
 }
 
-interface TurnMatch {
-  count: number;
-  windows: Map<string | undefined, RolloutWindow | undefined>;
-  inputs: Map<string, string | null>;
+interface Turn extends RolloutWindow {
+  id: string | undefined;
+  phase: "waiting" | "setup" | "active";
+  // Several turns can share a thread only when each has its own binding.
+  bound: boolean;
+  attemptId?: string;
 }
 
-function newTurnMatch(): TurnMatch {
-  return { count: 0, windows: new Map(), inputs: new Map() };
+function ownsChild(
+  turns: Turn[],
+  createdAt: string | null,
+  startedAt: string,
+  parentId: unknown,
+) {
+  if (parentId !== undefined)
+    return turns.some(
+      (t) => t.id === parentId && inRolloutWindow(startedAt, t),
+    );
+  // A spawn known by timing alone is ambiguous at either boundary.
+  return turns.some(
+    (t) =>
+      inRolloutWindow(createdAt, t) &&
+      compareTimestamps(createdAt, t.startedAt) > 0,
+  );
 }
 
 interface WorkerInputReceipt extends RolloutWindow {
@@ -77,48 +81,40 @@ interface WorkerInputReceipt extends RolloutWindow {
 interface WorkerTurns {
   ids: Set<string>;
   inputs: Map<string, WorkerInputReceipt>;
-  requiresProof: boolean;
 }
 
 interface CaptureWindow extends RolloutWindow {
   cutoffUnfinishedTurns?: boolean;
 }
 
-// A root thread can be reused. Only its exact submitted input opens a retained
-// turn. Workers without receipted turns need a fresh session and one in-window turn.
+// The coordinator is bound by its submitted prompt. Workers can be bound
+// by receipts or by native parent-turn IDs, including repeated follow-ups.
 async function* retainedTurnEvents(
   session: SessionLog,
   window: CaptureWindow,
-  prompt: string | undefined,
-  match: TurnMatch,
+  selected: Turn[],
+  prompt?: string,
   worker?: WorkerTurns,
+  parent?: Turn[],
 ) {
-  type Turn = {
-    id: string | undefined;
-    phase: "waiting" | "setup" | "active" | "receipt";
-    window: RolloutWindow;
-  };
   let turn: Turn | undefined;
   let sawStart = false;
-  const begin = (selected: Turn, phase: Turn["phase"]) => {
-    selected.phase = phase;
-    match.count++;
-    match.windows.set(selected.id, selected.window);
+  let tasks = 0;
+  const seenInputs = new Set<string>();
+  const begin = (candidate: Turn) => {
+    candidate.phase = "setup";
+    selected.push(candidate);
   };
   const finish = (timestamp: unknown) => {
-    if (turn && turn.phase !== "waiting") {
-      // An undated boundary cannot tell us when a child was spawned.
-      if (
-        typeof timestamp !== "string" ||
-        !Number.isFinite(Date.parse(timestamp))
-      )
-        match.windows.set(turn.id, undefined);
-      else if (compareTimestamps(timestamp, turn.window.completedAt) < 0)
-        turn.window.completedAt = timestamp;
-    }
+    if (!turn) return;
+    // An undated boundary supplies no window for inferring child ownership.
+    if (typeof timestamp !== "string" || sessionStartedAt(timestamp) === null)
+      turn.completedAt = turn.startedAt;
+    else if (compareTimestamps(timestamp, turn.completedAt) < 0)
+      turn.completedAt = timestamp;
     turn = undefined;
   };
-  for await (const event of ownSessionEvents(session, true)) {
+  for await (const event of ownSessionEvents(session, { verify: true })) {
     const payload = event["payload"];
     if (!isRecord(payload)) continue;
     const type = event["type"];
@@ -128,16 +124,24 @@ async function* retainedTurnEvents(
       finish(timestamp);
       sawStart = true;
       if (!inRolloutWindow(timestamp, window)) continue;
-      const id =
-        (typeof payload["turn_id"] === "string" && payload["turn_id"]) ||
-        undefined;
+      tasks++;
+      const id = isNonEmptyString(payload["turn_id"])
+        ? payload["turn_id"]
+        : undefined;
+      const parentId = asRecord(payload["turn_attribution"])?.[
+        "parent_turn_id"
+      ];
+      if (parent && !ownsChild(parent, session.timestamp, timestamp, parentId))
+        continue;
       turn = {
         id,
+        startedAt: timestamp,
+        completedAt: window.completedAt,
         phase: "waiting",
-        window: { startedAt: timestamp, completedAt: window.completedAt },
+        bound: !!(id && (worker || (parent && parentId))),
       };
       if (prompt === undefined && (!worker || (id && worker.ids.has(id))))
-        begin(turn, "setup");
+        begin(turn);
     }
     if (
       type === "session_meta" ||
@@ -147,8 +151,8 @@ async function* retainedTurnEvents(
         payload["turn_id"] !== turn.id) ||
       ("thread_id" in payload && payload["thread_id"] !== session.threadId) ||
       (turn &&
-        (turn.phase === "receipt" || window.cutoffUnfinishedTurns) &&
-        !inRolloutWindow(timestamp, turn.window))
+        (turn.attemptId || window.cutoffUnfinishedTurns) &&
+        !inRolloutWindow(timestamp, turn))
     )
       finish(timestamp);
     const metadata =
@@ -173,24 +177,21 @@ async function* retainedTurnEvents(
       task === "item_started" || task === "item_completed"
         ? asRecord(payload["item"])
         : undefined;
-    let input: string | null | undefined;
-    if (item?.["type"] === "UserMessage")
-      input = userText(item["content"], "text");
-    else if (task === "user_message") input = plainUserText(payload, "message");
+    let input: ReturnType<typeof userInput> | undefined;
+    if (item?.["type"] === "UserMessage") input = userInput(item, "text");
+    else if (task === "user_message") input = userInput(payload);
     else if (type === "response_item" && payload["role"] === "user") {
-      input = userText(payload["content"], "input_text");
+      input = userInput(payload, "input_text");
       // Codex injects the selected skill after the submitted UserMessage.
       const source = asRecord(
         payload["internal_chat_message_metadata_passthrough"],
       );
       const kinds = source?.["content_item_kinds"];
       if (
-        input !== null &&
+        input.text !== null &&
         turn?.id &&
         source?.["turn_id"] === turn.id &&
-        Array.isArray(kinds) &&
-        kinds.length === 1 &&
-        kinds[0] === "skills.selected_skill_instructions"
+        isDeepStrictEqual(kinds, ["skills.selected_skill_instructions"])
       )
         continue;
     }
@@ -198,52 +199,53 @@ async function* retainedTurnEvents(
     if (input !== undefined) {
       // Several user-role setup records can precede the native submitted
       // item. Further input after that item (or a reply) is a steer.
-      if (turn?.phase === "active" || turn?.phase === "receipt")
-        finish(timestamp);
-      if (input === prompt) {
-        if (
-          turn?.phase === "waiting" &&
-          inRolloutWindow(timestamp, turn.window)
-        ) {
-          turn.window.startedAt = timestamp;
-          begin(turn, "setup");
+      if (turn?.phase === "active") finish(timestamp);
+      if (input.text === prompt) {
+        if (turn?.phase === "waiting" && inRolloutWindow(timestamp, turn)) {
+          turn.startedAt = timestamp;
+          begin(turn);
         } else if (!sawStart && inRolloutWindow(timestamp, window)) {
           // Direct Deep Scan injects one known user item without starting a model turn.
-          match.count++;
-          match.windows.set(undefined, undefined);
+          selected.push({
+            id: undefined,
+            phase: "active",
+            startedAt: timestamp,
+            completedAt: timestamp,
+            bound: false,
+          });
           yield event;
         }
         if (turn?.phase === "setup") yield event;
       } else if (prompt !== undefined) {
         if (turn?.phase === "setup") finish(timestamp);
-      } else if (!worker && hasWorkerTag(item ?? payload)) {
+      } else if (!worker && input.tagged) {
         // A missing receipt must not permit fallback to a tagged request.
-        match.windows.clear();
+        selected.length = 0;
         return;
       }
       const proof =
-        task === "item_completed" && workerInputProof(input, worker);
+        task === "item_completed" && workerInputProof(input.text, worker);
       if (proof) {
         // Reject a replay anywhere in this thread, even outside the receipt window.
-        if (match.inputs.has(proof.attemptId)) {
-          match.windows.clear();
+        if (seenInputs.has(proof.attemptId)) {
+          selected.length = 0;
           return;
         }
-        match.inputs.set(proof.attemptId, null);
+        seenInputs.add(proof.attemptId);
         if (
           turn?.phase === "waiting" &&
           turn.id &&
           payload["thread_id"] === session.threadId &&
           payload["turn_id"] === turn.id &&
-          inRolloutWindow(turn.window.startedAt, proof) &&
+          inRolloutWindow(turn.startedAt, proof) &&
           inRolloutWindow(timestamp, proof) &&
-          inRolloutWindow(timestamp, turn.window)
+          inRolloutWindow(timestamp, turn)
         ) {
-          match.inputs.set(proof.attemptId, turn.id);
-          turn.window.startedAt = timestamp;
+          turn.attemptId = proof.attemptId;
+          turn.startedAt = timestamp;
           if (compareTimestamps(proof.completedAt, window.completedAt) < 0)
-            turn.window.completedAt = proof.completedAt;
-          begin(turn, "receipt");
+            turn.completedAt = proof.completedAt;
+          begin(turn);
         }
       }
       if (task === "item_completed" || task === "user_message") {
@@ -269,6 +271,9 @@ async function* retainedTurnEvents(
     if (turn.phase !== "waiting") yield event;
     if (task === "task_complete" || task === "turn_aborted") finish(timestamp);
   }
+  // Count even rejected tasks before allowing a timing-only worker match.
+  const candidates = prompt === undefined ? tasks : selected.length;
+  if (candidates > 1 && selected.some((t) => !t.bound)) selected.length = 0;
 }
 
 export interface ScanRolloutSession {
@@ -281,9 +286,8 @@ export interface ScanRolloutSession {
 async function readWorkerTurns(
   store: { directory: string; scanId: string } | undefined,
   window: RolloutWindow,
-  registered: Set<string>,
 ) {
-  const workerTurns = new Map<string, WorkerTurns>();
+  const workerTurns = new Map<string, WorkerTurns | undefined>();
   if (!store) return workerTurns;
   try {
     for await (const [attemptId, receipt] of workerUsageReceipts(store)) {
@@ -291,26 +295,31 @@ async function readWorkerTurns(
       const kind = receipt["kind"];
       if (
         (kind !== "compare" && kind !== "discovery") ||
-        typeof threadId !== "string" ||
+        !isNonEmptyString(threadId) ||
         !inRolloutWindow(receipt["startedAt"], window)
       )
         continue;
-      // A comparison receipt identifies a standalone session. Discovery retries
-      // also need proof of the individual turns in a reused thread.
-      registered.add(threadId);
-      if (kind === "compare") continue;
-      const previous = workerTurns.get(threadId);
-      const worker = previous ?? {
+      if (kind === "compare") {
+        if (!workerTurns.has(threadId)) workerTurns.set(threadId, undefined);
+        continue;
+      }
+      const nativeId = receipt["turnId"];
+      // A standalone legacy worker has only a thread binding. Once a second
+      // attempt or an input digest exists, require proof for each turn.
+      if (
+        !workerTurns.has(threadId) &&
+        !nativeId &&
+        !receipt["resumed"] &&
+        !("inputSha256" in receipt)
+      ) {
+        workerTurns.set(threadId, undefined);
+        continue;
+      }
+      const worker = workerTurns.get(threadId) ?? {
         ids: new Set<string>(),
         inputs: new Map<string, WorkerInputReceipt>(),
-        requiresProof: false,
       };
-      worker.requiresProof ||=
-        previous !== undefined ||
-        receipt["resumed"] === true ||
-        "inputSha256" in receipt;
-      const nativeId = receipt["turnId"];
-      if (typeof nativeId === "string" && nativeId) worker.ids.add(nativeId);
+      if (isNonEmptyString(nativeId)) worker.ids.add(nativeId);
       else if (
         typeof receipt["inputSha256"] === "string" &&
         typeof receipt["observedAt"] === "string" &&
@@ -340,29 +349,26 @@ export async function scanRolloutSessions(
     workerReceipts?: { directory: string; scanId: string };
   },
 ) {
+  const workers = await readWorkerTurns(options.workerReceipts, options);
   const registered = new Set([
     options.rootThreadId,
     ...(options.executionThreadIds ?? []),
+    ...workers.keys(),
   ]);
-  const workerTurns = await readWorkerTurns(
-    options.workerReceipts,
-    options,
-    registered,
-  );
-  const sessions = await selectSessionCopies(
+  const rootThreadIds = [...registered];
+  const byId = await selectSessionCopies(
     {
       scanId: options.rootThreadId,
-      executionThreadIds: [...registered],
+      executionThreadIds: rootThreadIds,
       codexHome: options.codexHome,
       allowMissingRoot: true,
     },
     options,
   );
   type Capture = {
-    match: TurnMatch;
-    events(match: TurnMatch): AsyncIterable<Record<string, unknown>>;
+    turns: Turn[];
+    events(selected: Turn[]): ReturnType<typeof retainedTurnEvents>;
   };
-  const byId = new Map(sessions.map((copies) => [copies[0].threadId, copies]));
   const captures = new Map<string, Promise<Capture | null>>();
   function capture(id: string) {
     const inspection = captures.get(id) ?? inspect(id);
@@ -375,53 +381,32 @@ export async function scanRolloutSessions(
     const session = await completeSession(copies);
     const { timestamp, parentThreadId } = session;
     const prompt = id === options.rootThreadId ? options.rootPrompt : undefined;
-    const worker = prompt === undefined ? workerTurns.get(id) : undefined;
-    // A retry receipt prevents the single-turn fallback even if only one
-    // task survives in the rollout and no receipt has a native turn ID.
-    const proofs =
-      worker && (worker.requiresProof || worker.ids.size) ? worker : undefined;
-    if (
-      prompt === undefined &&
-      !proofs &&
-      !inRolloutWindow(session.timestamp, options)
-    )
+    const worker = prompt === undefined ? workers.get(id) : undefined;
+    if (prompt === undefined && !worker && !inRolloutWindow(timestamp, options))
       return null;
+    let parent: Turn[] | undefined;
     if (!registered.has(id)) {
-      const parent = parentThreadId && (await capture(parentThreadId));
-      // Spawn metadata names a parent thread, not its turn. Creation at the
-      // very same clock tick as either boundary cannot prove ownership.
-      if (
-        !timestamp ||
-        !parent ||
-        !parent.match.windows
-          .values()
-          .some(
-            (window) =>
-              window !== undefined &&
-              compareTimestamps(timestamp, window.startedAt) > 0 &&
-              compareTimestamps(timestamp, window.completedAt) < 0,
-          )
-      )
-        return null;
+      parent = parentThreadId
+        ? (await capture(parentThreadId))?.turns
+        : undefined;
+      if (!parent) return null;
     }
     const window =
       timestamp && compareTimestamps(timestamp, options.startedAt) > 0
         ? { ...options, startedAt: timestamp }
         : options;
-    const events = (match: TurnMatch) =>
-      retainedTurnEvents(session, window, prompt, match, proofs);
-    const match = newTurnMatch();
+    const events = (selected: Turn[]) =>
+      retainedTurnEvents(session, window, selected, prompt, worker, parent);
+    const turns: Turn[] = [];
     // Establish uniqueness without keeping whole rollouts in memory.
-    for await (const _ of events(match)) {
+    for await (const _ of events(turns)) {
       /* drain */
     }
-    // Only worker receipts can identify several distinct turns in one thread.
-    return match.windows.size > 0 &&
-      match.count === (proofs ? match.windows.size : 1)
-      ? { match, events }
-      : null;
+    if (!turns.length || new Set(turns.map((t) => t.id)).size !== turns.length)
+      return null;
+    return { turns, events };
   }
-  const available = sessions.map<ScanRolloutSession>(
+  const available = [...byId.values()].map<ScanRolloutSession>(
     ([{ threadId, parentThreadId }]) => ({
       attribution: registered.has(threadId) ? "recorded" : "inferred",
       threadId,
@@ -433,14 +418,14 @@ export async function scanRolloutSessions(
       async *events() {
         const selected = await capture(threadId);
         if (!selected) return;
-        const match = newTurnMatch();
-        yield* selected.events(match);
-        if (!isDeepStrictEqual(match, selected.match))
+        const turns: Turn[] = [];
+        yield* selected.events(turns);
+        if (!isDeepStrictEqual(turns, selected.turns))
           throw new CodexSecurityError(
             "The selected rollout turn changed before export.",
           );
       },
     }),
   );
-  return { rootThreadIds: [...registered], sessions: available };
+  return { rootThreadIds, sessions: available };
 }
