@@ -4436,9 +4436,18 @@ export async function main(
   });
   for (const verb of ["import", "upload"] as const) {
     const local = verb === "import";
-    const exampleRepository = local
-      ? "."
-      : "https://github.com/example/project";
+    const previewOptions = {
+      repository: local ? "." : "https://github.com/example/project",
+      dryRun: true,
+    };
+    const reportExample = {
+      args: { file: "selected-wiz.json" },
+      options: {
+        ...previewOptions,
+        provider: "wiz" as const,
+        sourceKey: "tenant/vulnerability-finding",
+      },
+    };
     findingFeedback.command(verb, {
       description: local
         ? "Save scanner evidence locally without contacting Cloud."
@@ -4452,28 +4461,12 @@ export async function main(
             },
             { suffix: "--import-id ID --repository REPO [options]" },
           ],
-      examples: [
-        {
-          args: { file: "selected-wiz.json" },
-          options: {
-            repository: exampleRepository,
-            provider: "wiz",
-            sourceKey: "tenant/vulnerability-finding",
-            dryRun: true,
-          },
-        },
-        ...(!local
-          ? [
-              {
-                options: {
-                  importId: "IMPORT_ID",
-                  repository: exampleRepository,
-                  dryRun: true,
-                },
-              },
-            ]
-          : []),
-      ],
+      examples: local
+        ? [reportExample]
+        : [
+            reportExample,
+            { options: { importId: "IMPORT_ID", ...previewOptions } },
+          ],
       hint:
         (local
           ? "Preview with --dry-run. Save the import ID to upload the same versions later with findings upload --import-id ID."
@@ -4602,6 +4595,14 @@ export async function main(
             if (excluded)
               action += ` and skip ${formatItemCount(excluded, "excluded record")}`;
             return prompt.confirm(`${action}?`, false, controller.signal);
+          };
+          const showFindingSample = (
+            findings: LocalExternalImportPreview["findings"],
+          ) => {
+            for (const finding of findings.slice(0, 5))
+              writeDiagnostic(
+                `  ${diagnosticValue(finding.source_finding_id)} [${finding.evidence.severity}] ${diagnosticValue(finding.evidence.title)}\n`,
+              );
           };
           const showScannerReport = (
             preview: LocalExternalImportPreview | ExternalPublicationPreview,
@@ -4749,10 +4750,7 @@ export async function main(
                     `Local repository: ${diagnosticValue(preview.repository)}\nSource: ${preview.source.provider} / ${diagnosticValue(preview.source.source_key)}\nRead: ${preview.read}  Ready: ${preview.findings.length}  Excluded: ${preview.excluded.length}\n`,
                   );
                   showExclusions(preview.excluded);
-                  for (const finding of preview.findings.slice(0, 5))
-                    writeDiagnostic(
-                      `  ${diagnosticValue(finding.source_finding_id)} [${finding.evidence.severity}] ${diagnosticValue(finding.evidence.title)}\n`,
-                    );
+                  showFindingSample(preview.findings);
                   writeDiagnostic(
                     `Evidence file: ${diagnosticValue(report)}\nImported evidence remains not assessed by Codex.\nUse --dry-run --format json to inspect all normalized findings and complete evidence before storing them.\n`,
                   );
@@ -4822,10 +4820,7 @@ export async function main(
               writeDiagnostic(
                 `Severities: ${[...severities].map(([severity, count]) => `${severity}: ${count}`).join("  ")}\n`,
               );
-              for (const finding of preview.findings.slice(0, 5))
-                writeDiagnostic(
-                  `  ${diagnosticValue(finding.source_finding_id)} [${finding.evidence.severity}] ${diagnosticValue(finding.evidence.title)}\n`,
-                );
+              showFindingSample(preview.findings);
               if (preview.findings.length > 5)
                 writeDiagnostic(
                   `Showing 5 of ${preview.findings.length} findings.\n`,
