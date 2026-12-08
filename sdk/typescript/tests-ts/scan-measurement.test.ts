@@ -7,6 +7,21 @@ import {
 
 const usage = { input_tokens: 10, output_tokens: 2 };
 
+test("combined usage retains its newest observation through delayed reconciliation", () => {
+  const model = "synthetic-unpriced-model";
+  const base = measurementFromUsage(usage, model);
+  const older = { ...base, observedAt: "2026-11-20T13:15:25.000001+01:00" };
+  const newer = { ...base, observedAt: "2026-11-20T12:15:25.000002Z" };
+
+  for (const stages of [
+    [older, newer],
+    [newer, older],
+  ]) {
+    const combined = combineMeasurements(stages, model);
+    expect(measuredScanCost(combined)?.usage.observedAt).toBe(newer.observedAt);
+  }
+});
+
 test("disjoint stage measurements retain the union of known coverage scopes", () => {
   const first = {
     ...measurementFromUsage(usage, "synthetic-unpriced-model"),

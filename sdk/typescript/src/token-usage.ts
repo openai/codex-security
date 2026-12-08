@@ -1,0 +1,86 @@
+/* Generated from plugin token-usage.ts. Run `pnpm generate:models`. */
+import { isRecord } from "./record.js";
+
+export interface ScanTokenUsage {
+  input_tokens: number;
+  cached_input_tokens: number;
+  cache_write_input_tokens: number;
+  cache_write_input_tokens_reported?: boolean;
+  output_tokens: number;
+  reasoning_output_tokens: number;
+  total_tokens: number;
+}
+
+/** @internal */
+export function isSafeNonNegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+export function normalizeTokenUsage(
+  value: Record<string, unknown>,
+): ScanTokenUsage | null {
+  const counters = parseTokenCounters(value);
+  if (counters === null || counters === "overflow") return null;
+  // Worker receipts retain individually exact counters for SDK reconciliation.
+  return {
+    ...counters,
+    total_tokens: counters.input_tokens + counters.output_tokens,
+  };
+}
+
+export type TokenCounters = Omit<ScanTokenUsage, "total_tokens">;
+
+export function parseTokenCounters(
+  value: unknown,
+): TokenCounters | "overflow" | null {
+  if (!isRecord(value)) return null;
+  const input = value["input_tokens"];
+  const cached = value["cached_input_tokens"] ?? 0;
+  const canonicalCacheWrite = value["cache_write_input_tokens"];
+  const legacyCacheWrite = value["cache_write_tokens"];
+  const cacheWrite = canonicalCacheWrite ?? legacyCacheWrite ?? 0;
+  const output = value["output_tokens"];
+  const reasoning = value["reasoning_output_tokens"] ?? 0;
+  if (
+    !isSafeNonNegativeInteger(input) ||
+    !isSafeNonNegativeInteger(cached) ||
+    !isSafeNonNegativeInteger(cacheWrite) ||
+    !isSafeNonNegativeInteger(output) ||
+    !isSafeNonNegativeInteger(reasoning)
+  ) {
+    if (
+      [input, cached, cacheWrite, output, reasoning].some(
+        (n) => typeof n === "number" && n > Number.MAX_SAFE_INTEGER,
+      )
+    )
+      return "overflow";
+    return null;
+  }
+  if (cached + cacheWrite > input || reasoning > output) {
+    if (
+      !Number.isSafeInteger(cached + cacheWrite) ||
+      !Number.isSafeInteger(input + output)
+    )
+      return "overflow";
+    return null;
+  }
+  // Some legacy rollouts store zero as a placeholder alongside the write count.
+  const hasPlaceholderZero =
+    canonicalCacheWrite === 0 &&
+    isSafeNonNegativeInteger(legacyCacheWrite) &&
+    legacyCacheWrite > 0 &&
+    cached + legacyCacheWrite <= input;
+  return {
+    input_tokens: input,
+    cached_input_tokens: cached,
+    cache_write_input_tokens: hasPlaceholderZero
+      ? legacyCacheWrite
+      : cacheWrite,
+    ...(value["cache_write_input_tokens_reported"] === false ||
+    (canonicalCacheWrite == null && legacyCacheWrite == null)
+      ? { cache_write_input_tokens_reported: false }
+      : {}),
+    output_tokens: output,
+    reasoning_output_tokens: reasoning,
+  };
+}

@@ -329,7 +329,7 @@ test("waits for an exact anchor when a redacted command repeats an older output"
 });
 
 test.each([
-  ["inspect", true],
+  ["inspect \\\n files", true],
   ["redacted", false],
 ] as const)(
   "matches colliding truncated outputs by command identity (%s)",
@@ -338,7 +338,7 @@ test.each([
     const current = scanProgress("validation", 1, 8);
     const later = scanProgress("reporting", 1, 8);
     await appendRecords(parent, [
-      nativeCommand("inspect", persistedCommandOutput),
+      nativeCommand(["inspect", "files"], persistedCommandOutput),
       nativeCommand("report", progressText(later)),
       nativeCommand("other", persistedCommandOutput),
       nativeMessage("Finished the batch."),
