@@ -145,9 +145,10 @@ export async function createProviderProfile(
     await requireSecureCredentialHome(home, { metadata });
   }
   const path = join(home, `${name}.config.${options.replay ? "json" : "toml"}`);
+  const cleanup = () => rm(path, { force: true });
   if (options.replay) {
     await writePrivateConfig(path, JSON.stringify(config));
-    return { name, path, cleanup: () => rm(path, { force: true }) };
+    return { name, path, cleanup };
   }
 
   const settings = resolveCodexProfile(config);
@@ -165,17 +166,9 @@ export async function createProviderProfile(
   return {
     name,
     path,
-    ...(adapter && {
-      environment: adapter.environment,
-      overrides: adapter.overrides,
-    }),
-    cleanup: async () => {
-      try {
-        await adapter?.close();
-      } finally {
-        await rm(path, { force: true });
-      }
-    },
+    environment: adapter?.environment,
+    overrides: adapter?.overrides,
+    cleanup: adapter ? () => adapter.close().finally(cleanup) : cleanup,
   };
 }
 

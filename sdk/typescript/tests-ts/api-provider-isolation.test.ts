@@ -919,9 +919,7 @@ async function xaiDiscoveryProbe(
     async (_url: URL, _options: { headers: HeadersInit; body: string }) =>
       new Response(
         'data: {"type":"response.completed","response":{"id":"synthetic","output":[]}}\n\n',
-        {
-          headers: { "content-type": "text/event-stream" },
-        },
+        { headers: { "content-type": "text/event-stream" } },
       ),
   );
   mock.module("undici/index.js", () => ({ ...undici, fetch }));
@@ -1031,12 +1029,8 @@ test.each([
             model_provider: provider,
             model_providers: {
               [provider]: {
-                ...(provider === "xai"
-                  ? {
-                      name: "xAI",
-                      wire_api: "responses",
-                      env_key: "XAI_API_KEY",
-                    }
+                ...(probe
+                  ? { name: "xAI", env_key: "XAI_API_KEY" }
                   : OPENROUTER_CODEX_PROVIDER),
                 base_url: endpoint,
                 query_params: { version: "preview" },
@@ -1079,29 +1073,32 @@ test.each([
           resolvePluginPython: async () => "/managed/python",
           repositoryRevision: async () => "deadbeef",
           createCodex: async (options) => {
-            if (probe) {
-              await probe(options.env!);
-              expect(options.config?.["features.incremental_tools"]).toBe(
-                false,
+            const worker = await workerRuntimeSettings(options.env!);
+            const profile = worker.nativeProfile
+              ? await readProviderProfile(
+                  options.env!["CODEX_HOME"]!,
+                  worker.nativeProfile,
+                )
+              : {};
+            for (const config of [worker.config, options.config]) {
+              const launched = { ...config, ...profile };
+              expect(launched).toMatchObject(
+                probe
+                  ? {
+                      model_provider: provider,
+                      "features.incremental_tools": false,
+                    }
+                  : inference,
               );
+              expect(launched["chatgpt_base_url"]).toBe(
+                auth === "chatgpt" ? chatgpt_base_url : undefined,
+              );
+            }
+            if (probe) {
               expect(options.env!["NO_PROXY"]).toBe(
                 "example.invalid,127.0.0.1",
               );
-            } else {
-              const worker = await workerRuntimeSettings(options.env!);
-              const profile = worker.nativeProfile
-                ? await readProviderProfile(
-                    options.env!["CODEX_HOME"]!,
-                    worker.nativeProfile,
-                  )
-                : {};
-              for (const config of [worker.config, options.config]) {
-                const launched = { ...config, ...profile };
-                expect(launched).toMatchObject(inference);
-                expect(launched["chatgpt_base_url"]).toBe(
-                  auth === "chatgpt" ? chatgpt_base_url : undefined,
-                );
-              }
+              await probe(options.env!);
             }
             if (command === "resume")
               await writeSession(

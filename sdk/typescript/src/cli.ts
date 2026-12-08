@@ -17,6 +17,7 @@ import type {
 import type { DependencyAgentRequest } from "./exploitability/cli.js";
 import { investigationSkill } from "./exploitability/instructions.js";
 import {
+  preflightConfigOverrides,
   providerPreflightCommand,
   restoreProviderProfile,
   withCodexPreflightLock,
@@ -2143,14 +2144,12 @@ async function runCodexSkillProcess(
       adapter = await startXaiAdapter(resolved.config, selected, provider);
       if (adapter) {
         const routed = mergeCodexOverrides(resolved.overrides, adapter.config);
+        const overrides = await preflightConfigOverrides(adapter.overrides);
         args = [
           ...args,
-          ...Object.entries(adapter.overrides).flatMap(([key, value]) => [
-            "--config",
-            `${key}=${inlineToml(value)}`,
-          ]),
-          "--config",
-          ...modelProviderConfigOverride(routed),
+          ...overrides
+            .concat(modelProviderConfigOverride(routed))
+            .flatMap((value) => ["--config", value]),
         ];
         selected = { ...selected, ...adapter.environment };
       }

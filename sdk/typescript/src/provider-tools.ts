@@ -33,6 +33,11 @@ function identity({ name, type, namespace }: Item) {
   return { name, namespace, custom, message, alias, key };
 }
 
+function isCall(item: unknown): item is Item {
+  const type = asRecord(item)?.["type"];
+  return type === "function_call" || type === "custom_tool_call";
+}
+
 function requirePlaintext(args: unknown) {
   if (args != null && !(Array.isArray(args) && args.length === 0)) {
     throw new Error("Provider supports only plaintext collaboration messages.");
@@ -44,7 +49,7 @@ function replayInput(raw: unknown): unknown {
   const value = { ...raw };
   delete value["internal_chat_message_metadata_passthrough"];
   const { type } = value;
-  if (type === "function_call" || type === "custom_tool_call") {
+  if (isCall(value)) {
     const tool = identity(value);
     if (tool.message) {
       requirePlaintext(value["encrypted_function_args"]);
@@ -145,11 +150,10 @@ export function translateXaiRequest(request: Item) {
   let catalog = Array.isArray(declared) ? declared : [];
   const body = { ...request };
   if (Array.isArray(input)) {
-    const history: unknown[] = [];
-    for (const [index, item] of input.entries()) {
-      if (!isRecord(item) || item["type"] !== "additional_tools") {
-        history.push(replayInput(item));
-      } else if (!Array.isArray(declared)) {
+    body["input"] = input.flatMap((item: unknown, index) => {
+      if (!isRecord(item) || item["type"] !== "additional_tools")
+        return [replayInput(item)];
+      if (!Array.isArray(declared)) {
         // Only a complete prefix can stand in for the top-level catalog.
         if (index !== 0 || !Array.isArray(item["tools"]))
           throw new Error(
@@ -157,8 +161,8 @@ export function translateXaiRequest(request: Item) {
           );
         catalog = item["tools"];
       }
-    }
-    body["input"] = history;
+      return [];
+    });
   }
   const flattened = tools(catalog);
   body["tools"] = flattened;
@@ -173,7 +177,6 @@ export function translateXaiRequest(request: Item) {
   if (flattened.length === 0) delete body["tool_choice"];
   function restore(value: Item, calls?: Map<string, Item>) {
     const { type, namespace, name } = value;
-    if (type !== "function_call" && type !== "custom_tool_call") return value;
     if (type !== "function_call" || namespace != null)
       throw new Error("Expected a flattened function call from the provider.");
     if (calls && value["status"] != null && value["status"] !== "completed")
@@ -230,16 +233,17 @@ export function translateXaiRequest(request: Item) {
         const streamed = new Map<string, Item>();
         const validated = pending.filter((frame) => {
           const item = frame["item"];
-          if (!isRecord(item)) return true;
+          if (!isCall(item)) return true;
           const done = frame["type"] === "response.output_item.done";
           frame["item"] = restore(item, done ? streamed : undefined);
           return frame["item"] !== undefined;
         });
         const items = response["output"];
-        if (Array.isArray(items) && items.length) {
+        if (items !== undefined) {
+          if (!Array.isArray(items)) throw new Error("Invalid xAI output.");
           const final = new Map<string, Item>();
           response["output"] = items.flatMap((item: unknown) =>
-            isRecord(item) ? (restore(item, final) ?? []) : [item],
+            isCall(item) ? (restore(item, final) ?? []) : [item],
           );
           if (!isDeepStrictEqual(streamed, final))
             throw new Error(
@@ -258,12 +262,7 @@ export function translateXaiRequest(request: Item) {
         yield event;
         return;
       }
-      if (
-        pending.length ||
-        (isRecord(item) &&
-          (item["type"] === "function_call" ||
-            item["type"] === "custom_tool_call"))
-      ) {
+      if (pending.length || isCall(item)) {
         pending.push(event);
         yield null;
       } else yield event;

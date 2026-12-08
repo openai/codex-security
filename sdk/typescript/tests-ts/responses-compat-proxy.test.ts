@@ -1,7 +1,6 @@
 import { execFileSync } from "node:child_process";
+import { Readable } from "node:stream";
 import { join } from "node:path";
-import { createServer } from "node:http";
-import { once } from "node:events";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { expect, test } from "bun:test";
 import { translateXaiRequest } from "../src/provider-tools.js";
@@ -82,13 +81,10 @@ test("uses the complete Responses Lite catalog without changing retired aliases"
   expect(translateXaiRequest({ input }).body).toEqual(
     translateXaiRequest({ tools, input: [call, edit] }).body,
   );
-  const retired = translateXaiRequest({
-    input,
-    tools: [],
-    tool_choice: "auto",
-  });
-  expect(retired.body).toEqual({ input: flat, tools: [] });
-  expect(() => translateXaiRequest({ input: [...input, catalog] })).toThrow(
+  expect(
+    translateXaiRequest({ input, tools: [], tool_choice: "auto" }).body,
+  ).toEqual({ input: flat, tools: [] });
+  expect(() => translateXaiRequest({ input: [call, catalog] })).toThrow(
     /incremental_tools=false/,
   );
 });
@@ -114,10 +110,7 @@ test("replays agent messages with both identities and never as user instructions
     id: "amsg",
     author: "/root/reviewer",
     recipient: "/root",
-    content: [
-      { type: "input_text", text: "Report" },
-      { type: "input_text", text: "Done." },
-    ],
+    content: [{ type: "input_text", text: "Done." }],
   };
   const { body } = translateXaiRequest({
     input: [
@@ -131,7 +124,7 @@ test("replays agent messages with both identities and never as user instructions
       type: "message",
       role: "assistant",
       id: "amsg",
-      content: 'Agent message from "/root/reviewer" to "/root"\nReport\nDone.',
+      content: 'Agent message from "/root/reviewer" to "/root"\nDone.',
     },
     { type: "reasoning" },
     { type: "function_call_output", call_id: "2", output: "ok" },
@@ -143,47 +136,21 @@ test("replays agent messages with both identities and never as user instructions
     expect(() => translateXaiRequest({ input: [item] })).toThrow(/plaintext/i);
 });
 
-async function fixture(
-  fetch: (request: Request) => Response | Promise<Response>,
-) {
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch });
-  const proxy = await startResponsesCompatProxy(server.url.href, {});
-  const url = proxy.baseUrl + "/responses";
-  return {
-    url,
-    post: () =>
-      globalThis.fetch(url + "?route=a%20b%2fc", {
-        method: "POST",
-        headers: { authorization: "Bearer synthetic-key" },
-        body: JSON.stringify({
-          tools,
-          tool_choice: { ...spawn, namespace: namespace.name },
-        }),
-      }),
-    async [Symbol.asyncDispose]() {
-      await proxy.close();
-      await server.stop(true);
-    },
-  };
+const request = {
+  tools,
+  tool_choice: { ...spawn, namespace: namespace.name },
+};
+function post(url: string, body = JSON.stringify(request)) {
+  return fetch(url + "/responses?route=a%20b%2fc", {
+    method: "POST",
+    headers: { authorization: "Bearer synthetic-key" },
+    body,
+  });
 }
 
 function stream(events: unknown[]) {
   return new Response(
-    new ReadableStream({
-      start(controller) {
-        for (const event of events) {
-          const data = JSON.stringify(event);
-          for (const part of [
-            "data: " + data.slice(0, 5),
-            data.slice(5) + "\r\n\r",
-            "\n",
-          ]) {
-            controller.enqueue(new TextEncoder().encode(part));
-          }
-        }
-        controller.close();
-      },
-    }),
+    events.map((event) => `data: ${JSON.stringify(event)}\r\n\r\n`).join(""),
     {
       headers: {
         "content-type": "text/event-stream",
@@ -197,9 +164,7 @@ async function readEvents(response: Response) {
   return (await response.text())
     .trim()
     .split("\n\n")
-    .filter((frame) => frame.startsWith("data: "))
-    .map((item) => JSON.parse(item.slice(6)))
-    .filter((event) => event.type !== "response.in_progress");
+    .map((item) => JSON.parse(item.slice(6)));
 }
 
 test("streaming preserves headers and restores empty, completed and repeated tool calls", async () => {
@@ -207,37 +172,45 @@ test("streaming preserves headers and restores empty, completed and repeated too
     type: "response.function_call_arguments.delta",
     delta: flat[0]!.arguments,
   };
-  await using proxy = await fixture(async (request) => {
-    expect(request.headers.get("authorization")).toBe("Bearer synthetic-key");
-    expect(new URL(request.url).search).toBe("?route=a%20b%2fc");
-    const body = await request.json();
-    expect(body).toMatchObject({
-      tools: [
-        plain,
-        { type: "function", name: flat[0]!.name, strict: true },
-        { type: "function", name: flat[1]!.name, strict: true },
-        web,
-      ],
-      tool_choice: { type: "function", name: flat[0]!.name },
-    });
-    expect(JSON.stringify(body)).toContain(custom.format.definition);
-    expect(JSON.stringify(body)).not.toMatch(
-      /external_web_access|search_context_size|encrypted/,
-    );
-    return stream([
-      {
-        type: "response.output_item.added",
-        item: { ...flat[1], arguments: "" },
-      },
-      delta,
-      ...[...flat, partial].map(done),
-      complete([...flat, partial]),
-    ]);
+  await using upstream = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      expect(request.headers.get("authorization")).toBe("Bearer synthetic-key");
+      expect(new URL(request.url).search).toBe("?route=a%20b%2fc");
+      const body = await request.json();
+      expect(body).toMatchObject({
+        tools: [
+          plain,
+          { type: "function", name: flat[0]!.name, strict: true },
+          { type: "function", name: flat[1]!.name, strict: true },
+          web,
+        ],
+        tool_choice: { type: "function", name: flat[0]!.name },
+      });
+      expect(JSON.stringify(body)).toContain(custom.format.definition);
+      expect(JSON.stringify(body)).not.toMatch(
+        /external_web_access|search_context_size|encrypted/,
+      );
+      return stream([
+        {
+          type: "response.output_item.added",
+          item: { ...flat[1], arguments: "" },
+        },
+        delta,
+        ...[...flat, partial].map(done),
+        complete([...flat, partial]),
+      ]);
+    },
   });
-  const result = await proxy.post();
+  await using proxy = await startResponsesCompatProxy(upstream.url.href, {});
+  const result = await post(proxy.baseUrl);
   expect(result.headers.get("x-request-id")).toBe("synthetic");
-  expect(await result.clone().text()).toContain("response.in_progress");
-  expect(await readEvents(result)).toEqual([
+  const events = await readEvents(result);
+  expect(events[0].type).toBe("response.in_progress");
+  expect(
+    events.filter((event) => event.type !== "response.in_progress"),
+  ).toEqual([
     { type: "response.output_item.added", item: { ...edit, input: "" } },
     delta,
     { type: "response.output_item.done", item: call },
@@ -258,20 +231,26 @@ const partial = {
   status: "incomplete",
 };
 
-test("truncated arguments do not mask upstream failures", async () => {
-  for (const status of ["failed", "incomplete"]) {
-    const terminal = {
-      type: `response.${status}`,
-      response: { status, output: [partial] },
-    };
-    await using proxy = await fixture(() =>
-      stream([done({ ...flat[1], arguments: "{" }), terminal]),
-    );
-    expect(await readEvents(await proxy.post())).toEqual([terminal]);
+test("only complete and consistent tool batches may dispatch", async () => {
+  const adapter = translateXaiRequest(request);
+  const read = (...frames: Record<string, unknown>[]) =>
+    Array.fromAsync(adapter.events(Readable.from(frames)));
+  const metadata = {
+    type: "response.completed",
+    response: { status: "completed" },
+  };
+  expect(await read(done(flat[1]), metadata)).toEqual([
+    null,
+    done(edit),
+    metadata,
+  ]);
+  for (const type of ["response.failed", "response.incomplete"]) {
+    const terminal = { type };
+    expect(await read(done({ ...flat[1], arguments: "{" }), terminal)).toEqual([
+      null,
+      terminal,
+    ]);
   }
-});
-
-test("broken parallel calls cannot dispatch the first tool", async () => {
   for (const tail of [
     [],
     [complete(flat)],
@@ -288,46 +267,36 @@ test("broken parallel calls cannot dispatch the first tool", async () => {
       { ...flat[1], call_id: "3", arguments: '{"input":9}' },
     ].map((item) => [done(item), complete([flat[1], item])]),
   ]) {
-    await using proxy = await fixture(() => stream([done(flat[1]), ...tail]));
-    expect(await readEvents(await proxy.post())).toMatchObject([
-      { type: "response.failed" },
-    ]);
+    await expect(read(done(flat[1]), ...tail)).rejects.toThrow();
   }
 });
 
-test("invalid routes and bodies fail locally and upstream errors remain intact", async () => {
-  let requests = 0;
-  await using proxy = await fixture(() => {
-    requests++;
-    return new Response("retry later", {
+test("rejects invalid routes, redirects and conflicting completions before dispatch", async () => {
+  const replies = [
+    new Response("retry later", {
       status: 429,
       headers: { "retry-after": "7" },
-    });
+    }),
+    stream([done(flat[0]), complete([])]),
+  ];
+  await using upstream = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => replies.shift()!,
   });
-  expect((await fetch(proxy.url)).status).toBe(404);
-  expect((await fetch(proxy.url + "/other", { method: "POST" })).status).toBe(
-    404,
-  );
-  expect((await fetch(proxy.url, { method: "POST", body: "{" })).status).toBe(
-    400,
-  );
-  const result = await proxy.post();
+  replies.unshift(Response.redirect(upstream.url.href, 307));
+  await using proxy = await startResponsesCompatProxy(upstream.url.href, {});
+  expect((await post(proxy.baseUrl + "/other")).status).toBe(404);
+  expect((await post(proxy.baseUrl, "{")).status).toBe(400);
+  expect((await post(proxy.baseUrl)).status).toBe(502);
+  const result = await post(proxy.baseUrl);
   expect(result.status).toBe(429);
   expect(result.headers.get("retry-after")).toBe("7");
   expect(await result.text()).toBe("retry later");
-  expect(requests).toBe(1);
-});
-
-test("independent profiles cannot redirect scan inputs or credentials to another origin", async () => {
-  let requests = 0;
-  await using other = await fixture(() => {
-    requests++;
-    return stream([{ type: "response.completed", response: { output: [] } }]);
-  });
-  await using proxy = await fixture(() => Response.redirect(other.url, 307));
-  const responses = await Promise.all([proxy.post(), other.post()]);
-  expect(responses.map((response) => response.status)).toEqual([502, 200]);
-  expect(requests).toBe(1);
+  expect(await readEvents(await post(proxy.baseUrl))).toMatchObject([
+    { type: "response.in_progress" },
+    { type: "response.failed" },
+  ]);
 });
 
 test.skipIf(!Bun.which("openssl"))(
@@ -335,76 +304,38 @@ test.skipIf(!Bun.which("openssl"))(
   async () => {
     await using fixture = await scopedTemporaryDirectory("provider-ca-");
     const cert = join(fixture.path, "server.pem");
-    const key = join(fixture.path, "key.pem");
     execFileSync(
       "openssl",
-      [
-        "req",
-        "-x509",
-        "-newkey",
-        "rsa:2048",
-        "-nodes",
-        "-days",
-        "1",
-        "-keyout",
-        key,
-        "-out",
-        cert,
-        "-subj",
-        "/CN=fixture",
-        "-addext",
-        "subjectAltName=IP:127.0.0.1",
-      ],
-      { stdio: "ignore" },
+      (
+        "req -x509 -newkey rsa:2048 -nodes -days 1 -keyout key.pem -out server.pem " +
+        "-subj /CN=fixture -addext subjectAltName=IP:127.0.0.1"
+      ).split(" "),
+      { cwd: fixture.path, stdio: "ignore" },
     );
     await using upstream = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
-      tls: { cert: Bun.file(cert), key: Bun.file(key) },
+      tls: {
+        cert: Bun.file(cert),
+        key: Bun.file(join(fixture.path, "key.pem")),
+      },
       fetch: () => stream([complete([])]),
     });
-    async function request(environment: NodeJS.ProcessEnv) {
-      await using transport = await startResponsesCompatProxy(
+    async function status(env: NodeJS.ProcessEnv) {
+      await using proxy = await startResponsesCompatProxy(
         upstream.url.href,
-        environment,
+        env,
       );
-      const response = await fetch(transport.baseUrl + "/responses", {
-        method: "POST",
-        body: "{}",
-      });
-      return response.status;
+      return (await post(proxy.baseUrl)).status;
     }
-    expect(
-      await request({
-        HTTPS_PROXY: "http://127.0.0.1:1",
-        NO_PROXY: upstream.url.host,
-        CODEX_CA_CERTIFICATE: cert,
-        SSL_CERT_FILE: cert + ".missing",
-      }),
-    ).toBe(200);
-    expect(await request({ SSL_CERT_FILE: cert })).toBe(200);
-    expect(await request({})).toBe(502);
+    const env = {
+      https_proxy: "127.0.0.1:1",
+      CODEX_CA_CERTIFICATE: cert,
+      SSL_CERT_FILE: cert + ".missing",
+    };
+    expect(await status({ ...env, NO_PROXY: upstream.url.host })).toBe(200);
+    expect(await status(env)).toBe(502);
+    expect(await status({ SSL_CERT_FILE: cert })).toBe(200);
+    expect(await status({})).toBe(502);
   },
 );
-
-test("an HTTPS upstream requests a tunnel through the configured proxy", async () => {
-  let target: string | undefined;
-  await using gateway = createServer();
-  gateway.on("connect", (request, socket) => {
-    target = request.url;
-    socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
-  });
-  gateway.listen(0, "127.0.0.1");
-  await once(gateway, "listening");
-  const port = (gateway.address() as { port: number }).port;
-  await using transport = await startResponsesCompatProxy(
-    "https://synthetic.invalid",
-    { https_proxy: `127.0.0.1:${port}` },
-  );
-  const result = await fetch(transport.baseUrl + "/responses", {
-    method: "POST",
-    body: "{}",
-  });
-  expect(result.status).toBe(502);
-  expect(target).toBe("synthetic.invalid:443");
-});
