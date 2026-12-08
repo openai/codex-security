@@ -314,12 +314,6 @@ async function runInstalledSdk(pluginRoot, executable) {
     join(pluginRoot, ".codex-plugin/plugin.json"),
   );
   const owner = "package-sdk-owner";
-  const sessions = join(f.home, "sessions");
-  await mkdir(sessions, { recursive: true });
-  await writeFile(
-    join(sessions, "rollout.jsonl"),
-    JSON.stringify({ type: "session_meta", payload: { id: owner } }) + "\n",
-  );
   let scanId;
   const client = new sdk.CodexSecurity(
     { pythonPath: f.env.PYTHON },
@@ -363,18 +357,16 @@ async function runInstalledSdk(pluginRoot, executable) {
     });
     const { targetId, displayName, snapshotDigest } =
       result.manifest.scan.target;
-    await assertExecutions(f, scanId, {
+    const workerIds = await assertExecutions(f, scanId, {
       kind: "directory_snapshot",
       targetId,
       displayName,
       snapshotDigest,
     });
     assert.equal(result.threadId, owner);
-    const index = await sdk.readRolloutSessionIndex(
-      join(f.directory, "output"),
-      scanId,
-    );
-    assert.ok(index?.sessions.some((session) => session.threadId === owner));
+    const index = await sdk.readRolloutSessionIndex(result.scanDir, scanId);
+    for (const threadId of [owner, ...workerIds])
+      assert.ok(index.rootThreadIds.includes(threadId), threadId);
     assert.equal(result.manifest.scan.status, "completed");
     assert.ok(result.manifest.scan.artifacts.length);
     assert.equal(result.manifest.scan.id, scanId);
@@ -432,4 +424,5 @@ async function assertExecutions(f, scanId, expectedTarget = {}) {
     );
     assert.ok(execution.args.includes('approval_policy="never"'));
   }
+  return workers.map((worker) => worker.threadId);
 }
