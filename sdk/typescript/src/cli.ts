@@ -3160,6 +3160,15 @@ export async function main(
           ? await readLocalImportHistory(repository, {
               ...evidenceEnvironment,
               signal: controller.signal,
+            }).catch((error: unknown) => {
+              // The default directory (e.g. the user's home) can contain the workbench itself.
+              if (
+                cloud &&
+                args.path === undefined &&
+                error instanceof OutputInsideProtectedRootError
+              )
+                return [];
+              throw error;
             })
           : [];
         if (cloud) {

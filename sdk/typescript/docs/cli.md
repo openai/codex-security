@@ -1929,7 +1929,10 @@ cs findings export --import-id IMPORT_ID > saved-evidence.json
 
 `cs findings imports` stays offline by default. Add `--cloud` to see the
 signed-in account’s activity alongside saved batches from this checkout.
-Cloud reads work without a local import or a Git checkout.
+Cloud reads work without a local import or a Git checkout. If the current
+directory contains the workbench (for example, your home directory), the
+command shows Cloud activity only. Pass a checkout path to include its local
+imports.
 
 ```sh
 cs findings imports --cloud

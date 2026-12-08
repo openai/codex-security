@@ -188,6 +188,14 @@ test("Cloud receipts are scoped to the approved account, host and exact reposito
   expect(result.cloud.jobs.map((j: { id: string }) => j.id)).toEqual([
     job("a").id,
   ]);
+  // The default directory contains the populated state directory, like a user's home.
+  const fromHome = JSON.parse(
+    await run(["--cloud", "--repository", repository]),
+  );
+  expect(fromHome.imports).toEqual([]);
+  expect(fromHome.cloud).toEqual(result.cloud);
+  expect(await run([], 2)).toContain("protected scan root");
+  expect(await run([f.root, "--cloud"], 2)).toContain("protected scan root");
 });
 test("personal Cloud history returns current source records and rejects mismatched connectors", async () => {
   const { f, run, serve } = await setup();
