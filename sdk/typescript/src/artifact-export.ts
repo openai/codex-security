@@ -227,14 +227,13 @@ export async function writeThreatModel(
 }
 
 export interface ModelPathOptions extends HelperOptions {
-  manifest?: ScanManifest;
   bundled?: boolean;
 }
 
 /** Read the current document path without making an optional projection required. */
 export async function readThreatModelPath(
   directory: string,
-  options: ModelPathOptions = {},
+  options: ModelPathOptions & { manifest?: ScanManifest } = {},
 ): Promise<string | null> {
   try {
     options.signal?.throwIfAborted();

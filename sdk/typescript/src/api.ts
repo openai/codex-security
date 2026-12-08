@@ -1001,11 +1001,8 @@ export class CodexSecurity {
           ...metadata,
           recordedCost: verified.recordedCost,
           threatModelPath: await readThreatModelPath(state.scanDir, {
+            ...this.#modelPathOptions(local.protectedRoot),
             manifest: contract.manifest,
-            ...this.#modelPathOptions(
-              this.config.pythonPath,
-              local.protectedRoot,
-            ),
             signal,
           }),
         });
@@ -2656,8 +2653,8 @@ export class CodexSecurity {
       const { model } = scanModelConfiguration(effectiveConfig);
       validateScanCostLimit(options.maxCostUsd, model, pricingContext);
       const modelPathOptions = this.#modelPathOptions(
-        session.python,
         protectedRoot,
+        session.python,
       );
       if (mode === "deep" && options.maxCostUsd !== undefined) {
         budgetRecovery = {
@@ -5514,8 +5511,8 @@ export class CodexSecurity {
   }
 
   #modelPathOptions(
-    pythonPath: string | undefined,
     protectedRoot: string,
+    pythonPath = this.config.pythonPath,
   ): ModelPathOptions {
     return {
       pythonPath,
@@ -5731,7 +5728,7 @@ export class CodexSecurity {
         },
         signal,
         true,
-        this.#modelPathOptions(python, local.protectedRoot),
+        this.#modelPathOptions(local.protectedRoot, python),
       );
       // Stable fixture identities are indexed by complete-scan without model matching.
       result.repositoryFindings = (await listRepositoryFindings(
@@ -6895,9 +6892,9 @@ async function collectResult(
     turnResult,
     sarifPath,
     threatModelPath: await readThreatModelPath(scanDir, {
+      ...modelPathOptions,
       manifest: contract.manifest,
       pluginRoot,
-      ...modelPathOptions,
       signal,
     }),
   });
