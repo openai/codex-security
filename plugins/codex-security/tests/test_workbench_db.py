@@ -344,6 +344,8 @@ def test_budget_completion_requires_finished_discovery_and_safe_ledger_before_pu
     inventory.write_bytes(b"\xff")
     reject("in-scope inventory is invalid", finish)
     inventory.write_bytes(saved_inventory)
+    ledger.write_text(valid.rstrip() + "\n\n{bad json")
+    reject("line 3 column 2", finish)
     ledger.write_bytes(b"[" * 50_000)
     reject("candidate ledger is invalid", finish)
     unsafe = "candidate location must be repository-relative"

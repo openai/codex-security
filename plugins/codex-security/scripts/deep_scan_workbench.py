@@ -310,24 +310,26 @@ def budget_exhausted_candidates(scan: sqlite3.Row, scan_dir: Path) -> list[dict[
 
     @contextmanager
     def read_input(key: str, name: str):
-        label = f"Canonical Deep Scan {name}"
         try:
             relative = Path(artifacts[key]).relative_to(scan_dir).as_posix()
-            descriptor = open_scan_local_file_descriptor(scan_dir, relative, label)
+            descriptor = open_scan_local_file_descriptor(scan_dir, relative, relative)
             with os.fdopen(descriptor, encoding="utf-8", newline="") as source:
                 yield source
         except (OSError, ValueError, RecursionError) as exc:
-            raise SystemExit(f"{label} is invalid: {exc}") from exc
+            reason = exc.__cause__ if isinstance(exc.__cause__, PermissionError) else exc
+            raise SystemExit(f"Canonical Deep Scan {name} is invalid: {reason}") from exc
 
     with read_input("inScopeFilesPath", "in-scope inventory") as source:
         lines = re.split(r"\r?\n", source.read())
         in_scope = {re.sub(r"^(?:\./)+", "", line) for line in lines if line}
     with read_input("candidateLedgerPath", "candidate ledger") as source:
-        candidates = [
-            json.loads(line, parse_constant=reject_non_finite_json)
-            for line in source
-            if line.strip()
-        ]
+        candidates = []
+        for number, line in enumerate(source, 1):
+            if line.strip():
+                try:
+                    candidates.append(json.loads(line, parse_constant=reject_non_finite_json))
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"{exc.msg}: line {number} column {exc.colno}") from exc
 
     candidate_ids: set[str] = set()
     for candidate in candidates:
