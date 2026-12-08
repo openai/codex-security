@@ -173,18 +173,22 @@ import { runWorkbench } from ${JSON.stringify(pathToFileURL(runtime).href)};
 const [python, pluginRoot, mode, ...args] = process.argv.slice(1);
 const node = process.execPath;
 const selected = mode === "configured" ? dirname(node) + sep + "." + sep + basename(node) : undefined;
-const environment = { ...process.env, PATH: "", EXPECTED_RUNTIME: selected ?? node };
-for (const key of Object.keys(environment))
-  if (key.toUpperCase() === "CODEX_MCP_NODE_PATH") delete environment[key];
+const environment = { ...process.env, EXPECTED_RUNTIME: selected ?? node };
 if (selected) environment.CODEX_MCP_NODE_PATH = selected;
 const usage = await runWorkbench({ python, pluginRoot, environment: Object.freeze(environment) }, args);
 console.log(JSON.stringify(usage));`;
+  const node = env.CODEX_MCP_NODE_PATH;
+  const childEnv: NodeJS.ProcessEnv = { ...env, PATH: "" };
+  for (const key of Object.keys(childEnv)) {
+    if (key.toUpperCase() === "CODEX_MCP_NODE_PATH") delete childEnv[key];
+    if (key.toUpperCase() === "PATH") childEnv[key] = "";
+  }
   const invoke = ["--input-type=module", "--eval", script, python()!, root];
   return async (mode: "automatic" | "configured") => {
     const { stdout } = await promisify(execFile)(
-      "node",
+      node,
       [...invoke, mode, ...readArgs],
-      { env },
+      { env: childEnv },
     );
     return JSON.parse(stdout);
   };
