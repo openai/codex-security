@@ -30,17 +30,23 @@ export function loopbackCodexEnvironment(home: string) {
 
 export function responseStream(
   index: number,
-  items: unknown[],
+  items: unknown[] | string,
   usage: Record<string, unknown> = {
     input_tokens: 2,
     output_tokens: 1,
     total_tokens: 3,
   },
 ) {
-  const response = {
-    id: "response-" + index,
-    usage,
-  };
+  const response = { id: "response-" + index, usage };
+  if (typeof items === "string")
+    items = [
+      {
+        type: "message",
+        role: "assistant",
+        id: "answer-" + index,
+        content: [{ type: "output_text", text: items }],
+      },
+    ];
   const events = [
     { type: "response.created", response },
     ...items.map((item) => ({ type: "response.output_item.done", item })),
@@ -58,11 +64,13 @@ export interface ModelRequest {
 }
 
 export function loopbackModel(
-  reply: (request: ModelRequest) => Promise<Response>,
+  reply: (request: ModelRequest) => Response | Promise<Response>,
+  routes: Record<string, (request: Request) => Promise<Response>> = {},
 ) {
   return Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
+    routes,
     async fetch(request) {
       const path = new URL(request.url).pathname;
       if (path === "/v1/models") return Response.json({ models: [] });

@@ -200,8 +200,8 @@ function isBundledExecutable(command: string): boolean {
   }
 }
 
-const bareNamespace = "codex_security";
-const prefixedNamespace = "mcp__codex_security";
+const bareNamespace = normalizedServerName(PLUGIN_NAME);
+const prefixedNamespace = `mcp__${bareNamespace}`;
 
 function* competingPeers(servers: Record<string, unknown>) {
   for (const [name, settings] of Object.entries(servers)) {
@@ -214,8 +214,13 @@ function* competingPeers(servers: Record<string, unknown>) {
     const normalized = normalizedServerName(name);
     if (normalized !== bareNamespace && normalized !== prefixedNamespace)
       continue;
-    const tools = settings["enabled_tools"];
-    if (!Array.isArray(tools) || tools.length) yield [name, settings] as const;
+    const enabled = settings["enabled_tools"];
+    if (Array.isArray(enabled) && !enabled.length) continue;
+    const disabled = settings["disabled_tools"];
+    const filtered =
+      Array.isArray(enabled) ||
+      (Array.isArray(disabled) && disabled.length > 0);
+    yield { name, filtered };
   }
 }
 
@@ -250,11 +255,7 @@ async function inspectFilteredPeers(
   if (!registrations || registrations.editable) return config;
   const { configured, peers } = registrations;
   const routing = { ...configured };
-  for (const [name, settings] of peers) {
-    const filtered = [
-      settings["enabled_tools"],
-      settings["disabled_tools"],
-    ].some((tools) => Array.isArray(tools) && tools.length > 0);
+  for (const { name, filtered } of peers) {
     if (filtered && (await hasEmptyCatalog(name))) {
       // This view is used only to select a namespace. Never change the peer's config.
       routing[name] = { enabled_tools: [] };
@@ -307,7 +308,7 @@ export function deepScanParentToolOverrides(
       enabled && (!Array.isArray(selected) || selected.includes(server));
     return omitPrefix || name.startsWith("mcp__") ? name : `mcp__${name}`;
   }
-  const occupied = new Set(Array.from(peers, ([server]) => namespace(server)));
+  const occupied = new Set(Array.from(peers, ({ name }) => namespace(name)));
   const current = namespace(owner);
   if (occupied.has(current)) {
     const excluded = isRecord(mode) ? mode["excluded_tool_namespaces"] : null;
@@ -333,7 +334,7 @@ export function deepScanParentToolOverrides(
       })}`,
     );
     required = [bareNamespace];
-  } else if (occupied.has(prefixedNamespace) || occupied.has(bareNamespace)) {
+  } else if (occupied.size) {
     required = [current];
   }
   if (!required.every((name) => direct.includes(name))) {

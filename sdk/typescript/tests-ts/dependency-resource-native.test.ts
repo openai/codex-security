@@ -10,7 +10,7 @@ import {
   agentAnswer,
 } from "./support/dependency-cli-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
-import { responseStream } from "./support/loopback-model.js";
+import { loopbackModel, responseStream } from "./support/loopback-model.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 
 const bytes = "private fixture frame\n".repeat(10_000);
@@ -103,19 +103,6 @@ function toolNames(request: string, server: string) {
   return namespace?.tools.map((tool: { name: string }) => tool.name) ?? [];
 }
 
-function modelReply(index: number, body: string) {
-  if (index === 1) return calls;
-  const text = agentAnswer(userPrompt(body));
-  return [
-    {
-      type: "message",
-      role: "assistant",
-      id: "answer",
-      content: [{ type: "output_text", text }],
-    },
-  ];
-}
-
 const nativeResource =
   "a reviewed CLI check saves the native linked resource without sending its bytes to the model";
 test(nativeResource, checkNativeResource, 30_000);
@@ -128,27 +115,28 @@ async function checkNativeResource() {
   await using repo = await scopedTemporaryDirectory("native-subject-");
   preparePackage(repo.path);
   const requests: string[] = [];
-  using server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    async fetch(request) {
-      if (request.method !== "POST") return new Response(null, { status: 405 });
-      const body = await request.text();
-      const path = new URL(request.url).pathname;
-      if (path === "/mcp") {
-        const { method, id, params } = JSON.parse(body);
+  using server = loopbackModel(
+    ({ body }) => {
+      const index = requests.push(body);
+      return responseStream(
+        index,
+        index === 1 ? calls : agentAnswer(userPrompt(body)),
+      );
+    },
+    {
+      "/mcp": async (request) => {
+        if (request.method !== "POST")
+          return new Response(null, { status: 405 });
+        const { method, id, params } = JSON.parse(await request.text());
         if (id === undefined) return new Response(null, { status: 202 });
         return Response.json({
           jsonrpc: "2.0",
           id,
           result: mcpReply(method, params),
         });
-      }
-      if (path !== "/v1/responses") return new Response(null, { status: 404 });
-      requests.push(body);
-      return responseStream(requests.length, modelReply(requests.length, body));
+      },
     },
-  });
+  );
   const config = join(home.path, "project.json");
   await Bun.write(
     join(home.path, "review.config.toml"),

@@ -69,15 +69,7 @@ test(
           Promise.all([running.promise, observed.promise]).then(() => true),
           delay((nativeTestTimeoutMs || 30_000) / 4, false, { ref: false }),
         ]);
-      if (index !== 1)
-        return responseStream(index, [
-          {
-            type: "message",
-            role: "assistant",
-            id: "answer-" + index,
-            content: [{ type: "output_text", text: "done" }],
-          },
-        ]);
+      if (index !== 1) return responseStream(index, "done");
       function save(
         item: typeof finding & { identity?: typeof identity },
         complete: boolean,
