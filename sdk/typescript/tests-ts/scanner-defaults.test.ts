@@ -1,5 +1,12 @@
 import { expect, test } from "bun:test";
-import { chmod, lstat, readdir, symlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  readdir,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import {
@@ -55,6 +62,38 @@ test("an implicit Cloud destination requires one unambiguous checkout binding", 
   f.git("remote", "remove", "origin");
   await expect(select()).rejects.toThrow("--repository");
 });
+
+test.skipIf(process.platform === "win32")(
+  "saved source discovery excludes Git from checkouts traversed by directory links",
+  async () => {
+    await using f = await fixture();
+    await using other = await localFindingsFixture();
+    const intermediate = join(other.repository, "link");
+    const checkout = join(f.root, "selected");
+    await symlink(f.repository, intermediate);
+    await symlink(intermediate, checkout);
+    const git = join(other.repository, "git");
+    await writeFile(git, '#!/bin/sh\n: > "$0.launched"\nexit 1\n', {
+      mode: 0o700,
+    });
+    await mkdir(join(f.stateDirectory, "scanner-sources"), {
+      recursive: true,
+      mode: 0o700,
+    });
+    await f.write([importedAlert()]);
+    const defaults = await resolveScannerDefaults(
+      { provider: "github", file: f.file, checkout },
+      {
+        environment: {
+          ...f.environment,
+          PATH: `${other.repository}:${process.env["PATH"]}`,
+        },
+      },
+    );
+    expect(await Bun.file(git + ".launched").exists()).toBe(false);
+    expect(defaults.sourceKey).toBe("github.com/example/project/code-scanning");
+  },
+);
 
 test("GitHub keys are stable across new exports and distinguish host, repository and family", async () => {
   await using f = await fixture();
