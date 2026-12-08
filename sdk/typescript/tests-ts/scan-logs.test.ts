@@ -278,6 +278,7 @@ describe("saved scan logs", () => {
     const deep = join(artifacts, "deep_discovery");
     const casing = (path: string) =>
       process.platform === "win32" ? path.toUpperCase() : path;
+    const completedAt = "2026-08-11T12:03:00.124Z";
     await writeSession(home, "parent", [], { cwd: original, timestamp: start });
     await writeSession(home, "worker", [], {
       cwd: casing(join(deep, "workers", "w", "output")),
@@ -286,11 +287,11 @@ describe("saved scan logs", () => {
     await writeSession(home, "child", [], { parent: "worker" });
     await writeSession(home, "reducer", [], {
       cwd: casing(artifacts),
-      timestamp: "2026-08-11T12:03:00.123500Z",
+      timestamp: during,
     });
     for (const [id, timestamp, cwd] of [
-      ["old", "2026-08-11T12:00:00.900100Z", artifacts],
-      ["replacement", during, artifacts],
+      ["old", before, artifacts],
+      ["replacement", completedAt, artifacts],
       ["malformed", "invalid", artifacts],
       ["unknown", undefined, artifacts],
       ["sibling", during, join(deep, "output")],
@@ -298,13 +299,12 @@ describe("saved scan logs", () => {
       ["unbound", during, join(home, "unrelated", "artifacts")],
     ] as const)
       await writeSession(home, id, [], { timestamp, cwd });
-    const logs = (name: string, cutoff: string | null = finish) =>
+    const logs = (name: string, cutoff: string | null = completedAt) =>
       readScanLogs({
         scanId: "scan",
         threadId: "parent",
         codexHome: home,
         scanDirectory: join(home, name),
-        startedAt: "2026-08-11T12:00:00.900400Z",
         completedAt: cutoff,
       });
     for (const name of ["results", archived, shortArchive])
@@ -343,10 +343,18 @@ describe("saved scan logs", () => {
     ).toEqual({ completedAt: null, logCompletedAt: null });
   });
 
-  test("a persisted boundary keeps the finishing turn through its reply, then excludes new turns and workers", async () => {
+  test("a persisted boundary keeps the launching and finishing turns and excludes other work", async () => {
     const home = await temporaryHome();
     const cwd = join(home, "artifacts");
+    const ended = (timestamp: string) => ({
+      type: "event_msg",
+      timestamp,
+      payload: { type: "task_complete" },
+    });
+    const earlier = [taskStarted("earlier", before), ended(before)];
     const finishing = [
+      taskStarted("launching", before),
+      ended(during),
       taskStarted("missing"),
       taskStarted("invalid", "invalid"),
       taskStarted("resumed", during),
@@ -356,9 +364,8 @@ describe("saved scan logs", () => {
       taskStarted("followup", finish),
       legacyMessage("private followup"),
     ];
-    await writeSession(home, "parent", [...finishing, ...followup], {
-      timestamp: before,
-    });
+    const history = [...earlier, ...finishing, ...followup];
+    await writeSession(home, "parent", history, { timestamp: before });
     await writeSession(home, "resumed", [], { timestamp: during, cwd });
     await writeSession(home, "replacement", [], { timestamp: finish, cwd });
     await writeSession(home, "recorded", [], { timestamp: later, cwd });
@@ -372,6 +379,7 @@ describe("saved scan logs", () => {
     });
     const scan = {
       ...parentScan(),
+      lifecycle: { startedAt: start },
       executionThreadIds: ["parent", "recorded"],
       mode: "deep",
       scanDir: home,
@@ -404,13 +412,13 @@ describe("saved scan logs", () => {
         "recorded",
         "resume-child",
       ]);
-      expect(parentEvents(legacy)).toEqual([...finishing, ...followup]);
+      expect(parentEvents(legacy)).toEqual(history);
     }
     const invalid = await readSavedScanLogs(
       { ...scan, logCompletedAt: "invalid" },
       home,
     );
-    expect(parentEvents(invalid)).toEqual([...finishing, ...followup]);
+    expect(parentEvents(invalid)).toEqual(history);
   });
 
   test("excludes inherited turns until the worker reaches its own starting second", async () => {

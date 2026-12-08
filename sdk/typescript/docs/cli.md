@@ -2556,8 +2556,9 @@ directory, set `CODEX_SECURITY_GIT` to the absolute path of a trusted Git
 executable outside the checkouts. If you use a system Python instead of the
 Codex managed runtime, set `PYTHON` to the absolute path of your interpreter.
 
-Saved scan logs retain the finishing turn, including its final response, and
-exclude later turns once the scan records a completion boundary. Older scans
+Once a scan records a completion boundary, saved logs keep the launching and
+finishing turns, including the final response. They omit turns that ended
+before the scan began and turns that started after it finished. Older scans
 retain the full history of their attributed sessions and keep their existing
 worker-selection boundaries. This also applies to logs attached with
 `feedback --include-logs`.

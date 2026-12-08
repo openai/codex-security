@@ -137,10 +137,13 @@ export async function readScanLogs(options: ScanLogOptions) {
     );
   }
 
-  const startsAfterCompletion = (timestamp: unknown) =>
-    typeof options.logCompletedAt === "string" &&
-    typeof timestamp === "string" &&
-    compareTimestamps(timestamp, options.logCompletedAt) >= 0;
+  const logEnd = options.logCompletedAt;
+  const recordedStart = sessionStartedAt(options.startedAt);
+  const logStart = sessionStartedAt(logEnd) === null ? null : recordedStart;
+  const compareToLogEnd = (timestamp: unknown) =>
+    typeof timestamp === "string" && logEnd != null
+      ? compareTimestamps(timestamp, logEnd)
+      : Number.NaN;
 
   const included = new Set([
     ...(options.threadId ? [options.threadId] : []),
@@ -158,9 +161,9 @@ export async function readScanLogs(options: ScanLogOptions) {
   // shared Desktop owner, whose unrelated child threads must stay excluded.
   const startedAt =
     options.startedAt === undefined && root && traversed.has(root.threadId)
-      ? root.timestamp
-      : options.startedAt;
-  if (options.scanDirectory && typeof startedAt === "string") {
+      ? root.startedAt
+      : recordedStart;
+  if (options.scanDirectory && startedAt !== null) {
     const directories = [options.scanDirectory];
     const name = basename(options.scanDirectory);
     const parent = dirname(options.scanDirectory);
@@ -202,19 +205,19 @@ export async function readScanLogs(options: ScanLogOptions) {
       )
         directories.push(original);
     }
-    // Infer workers at their recorded precision, keeping an explicit log cutoff exact.
-    const end = options.logCompletedAt ?? options.completedAt;
-    const precision = options.logCompletedAt == null ? "left" : "exact";
+    const legacyEnd =
+      options.completedAt == null ? Infinity : Date.parse(options.completedAt);
     for (const session of children.get(null) ?? []) {
-      const { timestamp, workingDirectory } = session;
-      if (session === root || timestamp === null || workingDirectory === null)
+      const { startedAt: time, workingDirectory: cwd } = session;
+      if (session === root || cwd === null || time === null || time < startedAt)
         continue;
+      const beforeEnd =
+        logEnd == null
+          ? time < legacyEnd
+          : compareToLogEnd(session.timestamp) < 0;
       if (
-        compareTimestamps(timestamp, startedAt, "left") >= 0 &&
-        (end == null || compareTimestamps(timestamp, end, precision) < 0) &&
-        directories.some((dir) =>
-          isScanArtifactDirectory(dir, workingDirectory),
-        )
+        beforeEnd &&
+        directories.some((dir) => isScanArtifactDirectory(dir, cwd))
       ) {
         included.add(session.threadId);
         traversed.add(session.threadId);
@@ -223,7 +226,7 @@ export async function readScanLogs(options: ScanLogOptions) {
   }
   for (const parentId of traversed) {
     for (const session of children.get(parentId) ?? []) {
-      if (startsAfterCompletion(session.timestamp)) continue;
+      if (compareToLogEnd(session.timestamp) >= 0) continue;
       included.add(session.threadId);
       traversed.add(session.threadId);
     }
@@ -239,25 +242,37 @@ export async function readScanLogs(options: ScanLogOptions) {
     sessions.push(session);
   }
   const events: Record<string, unknown>[] = [];
-  // Recorded completion can precede the scan turn's final response. Keep that
-  // turn's remaining events, then stop before a post-completion turn starts.
+  // A scan may begin and finish inside a turn. Keep both boundary turns.
   for (const session of sessions) {
     let replaying = false;
+    let turnStart: number | undefined;
     for await (const event of sessionEvents(session.path)) {
       const payload = event["payload"];
       if (event["type"] === "session_meta" && isRecord(payload)) {
         replaying = payload["id"] !== session.threadId;
       }
-      const taskStarted =
-        event["type"] === "event_msg" &&
-        isRecord(payload) &&
-        payload["type"] === "task_started";
+      const message =
+        event["type"] === "event_msg" && isRecord(payload) ? payload : null;
+      const taskStarted = message?.["type"] === "task_started";
       if (replaying) {
-        if (!taskStarted || !sessionOwnsTurn(session, payload)) continue;
+        if (!taskStarted || !sessionOwnsTurn(session, message)) continue;
         replaying = false;
       }
-      if (taskStarted && startsAfterCompletion(event["timestamp"])) break;
+      if (taskStarted) {
+        if (compareToLogEnd(event["timestamp"]) >= 0) break;
+        turnStart = events.length;
+      }
       events.push({ threadId: session.threadId, event });
+      if (
+        logStart !== null &&
+        turnStart !== undefined &&
+        (message?.["type"] === "task_complete" ||
+          message?.["type"] === "turn_aborted")
+      ) {
+        const end = sessionStartedAt(event["timestamp"]);
+        if (end !== null && end < logStart) events.length = turnStart;
+        turnStart = undefined;
+      }
     }
   }
 
