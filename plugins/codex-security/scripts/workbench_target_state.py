@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import hashlib
+import ipaddress
 import os
 import platform
 import re
@@ -325,6 +326,9 @@ def repository_origin(target: Path) -> tuple[str, str] | None:
     remote = git_output(target, "remote", "get-url", "origin")
     if remote is None:
         return None
+    # Parse bracketed SCP hosts as SSH authorities to keep the address colons intact.
+    if "?" not in remote and "#" not in remote:
+        remote = re.sub(r"^((?:[^@/:\s]+@)?\[[^\]]+\]):", r"ssh://\1/", remote)
     if "://" in remote:
         try:
             parsed = urlsplit(remote)
@@ -336,6 +340,11 @@ def repository_origin(target: Path) -> tuple[str, str] | None:
         if parsed.query or parsed.fragment:
             return None
         host = parsed.hostname
+        if ":" in host:
+            try:
+                host = f"[{ipaddress.IPv6Address(host)}]"
+            except ValueError:
+                return None
         if port is not None and port != {"https": 443, "ssh": 22}[parsed.scheme]:
             host = f"{host}:{port}"
         path = parsed.path
