@@ -336,17 +336,14 @@ def repository_origin(target: Path) -> tuple[str, str] | None:
             return None
         try:
             parsed = urlsplit(remote)
+            host = parsed.hostname
             port = parsed.port
+            if host is None:
+                return None
+            if ":" in host:
+                host = f"[{ipaddress.IPv6Address(host)}]"
         except ValueError:
             return None
-        if parsed.hostname is None:
-            return None
-        host = parsed.hostname
-        if ":" in host:
-            try:
-                host = f"[{ipaddress.IPv6Address(host)}]"
-            except ValueError:
-                return None
         if port is not None and port != {"https": 443, "ssh": 22}[parsed.scheme]:
             host = f"{host}:{port}"
         path = remote[url_prefix.end() :]

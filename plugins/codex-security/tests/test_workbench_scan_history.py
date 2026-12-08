@@ -1577,16 +1577,8 @@ def test_replacing_reverse_comparison_removes_only_that_link_and_preserves_triag
 @pytest.mark.parametrize(
     "origin, clone_origin, same_origin",
     [
-        (
-            "https://user:token@GITHUB.com/example/project.git",
-            "git@github.com:example/project",
-            True,
-        ),
-        (
-            "https://user:token@GITHUB.com/example/project.git",
-            "git@github.com:example/other",
-            False,
-        ),
+        ("https://user:token@HOST.test/team/repo.git", "git@host.test:team/repo", True),
+        ("https://user:token@HOST.test/team/repo.git", "git@host.test:team/other", False),
         ("https://[2001:db8::1]:444/project.git", "https://[2001:db8::1:444]/project.git", False),
         ("https://[2001:db8::1]/project.git", "git@[2001:0db8:0:0:0:0:0:1]:project", True),
         ("git@[2001:db8::1]:project", "git@[2001:db8::1]:pro\tject", False),

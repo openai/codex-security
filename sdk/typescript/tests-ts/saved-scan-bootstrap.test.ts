@@ -242,15 +242,12 @@ const origin = "https://example.test/team/components.git";
 function setOrigin(repository: string, url: string) {
   git(repository, "remote", "set-url", "origin", url);
 }
-function cloneWithOrigins(
-  repository: string,
-  clone: string,
-  source: string,
-  destination: string,
-) {
-  git(repository, "remote", "add", "origin", source);
-  git(repository, "clone", "--quiet", repository, clone);
-  setOrigin(clone, destination);
+function cloneWithOrigins(repo: string, sourceUrl: string, cloneUrl: string) {
+  const clone = join(dirname(repo), "clone");
+  git(repo, "remote", "add", "origin", sourceUrl);
+  git(repo, "clone", "--quiet", repo, clone);
+  setOrigin(clone, cloneUrl);
+  return clone;
 }
 async function commitComponents(repository: string, ...dirs: string[]) {
   for (const dir of dirs) {
@@ -1346,10 +1343,8 @@ posix(
 
 test("latest matches bracketed IPv6 clone origins and distinguishes ports", async () => {
   const f = await workspace(true);
-  const clone = join(f.root, "clone");
-  cloneWithOrigins(
+  const clone = cloneWithOrigins(
     f.repository,
-    clone,
     "https://[2001:db8::1]:444/project.git",
     "https://[2001:db8::1:444]/project.git",
   );
@@ -1373,10 +1368,8 @@ test("latest enforces component scope across linked worktrees and same-origin cl
   await commitComponents(f.repository, a, join(f.repository, "b"));
   const linked = join(f.root, "linked");
   addDetachedWorktree(f.repository, linked);
-  const clone = join(f.root, "clone");
-  cloneWithOrigins(
+  const clone = cloneWithOrigins(
     f.repository,
-    clone,
     origin,
     "git@example.test:team/components.git",
   );
