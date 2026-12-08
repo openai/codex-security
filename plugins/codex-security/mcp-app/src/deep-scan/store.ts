@@ -202,16 +202,16 @@ export class WorkbenchDeepScanStore {
       throw new ConcurrentDeepScanConfirmation(result.otherRunningDeepScans);
     const run = parseDeepScan(result);
     const startDisposition = result.startDisposition;
+    if (startDisposition !== "created" && startDisposition !== "joined") {
+      throw new Error(
+        "Codex Security workbench returned an invalid Deep Scan start disposition.",
+      );
+    }
     if (result.coordinatorDisposition === "adopted") {
       this.coordinatorLeases.set(run.scanId, {
         input: { ...input, scanId: run.scanId },
         run,
       });
-    }
-    if (startDisposition !== "created" && startDisposition !== "joined") {
-      throw new Error(
-        "Codex Security workbench returned an invalid Deep Scan start disposition.",
-      );
     }
     if (result.validationProviderConfiguration !== undefined) {
       const validationNotice = await bindValidationProviderConfiguration(

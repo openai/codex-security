@@ -48,16 +48,15 @@ const USAGE_LIMIT_MESSAGES = new Set([
 export function codexWorkerTurnError(message: string): Error {
   const reason = message.replace(/^Error running remote compact task: /, "");
   if (
-    reason.startsWith("You’ve hit your usage limit.") ||
-    reason.startsWith("You’ve hit your usage limit for ")
-  ) {
-    return new DeepScanUsageLimitError(message);
-  }
-  if (
     CYBERSECURITY_POLICY_REFUSAL_MESSAGES.has(message) ||
     USAGE_LIMIT_MESSAGES.has(reason)
   )
     return new DeepScanNonRetryableError(message);
+  if (
+    reason.startsWith("You’ve hit your usage limit.") ||
+    reason.startsWith("You’ve hit your usage limit for ")
+  )
+    return new DeepScanUsageLimitError(message);
   return new Error(message);
 }
 

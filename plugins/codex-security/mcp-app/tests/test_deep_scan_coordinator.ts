@@ -9,6 +9,7 @@ import {
   workerUsage,
 } from "./deep_scan_worker_usage_assertions.ts";
 import type {
+  CodexWorkerExecutor,
   DeepScanConfig,
   DeepScanRunState,
   DeepScanLogEvent,
@@ -1416,68 +1417,57 @@ async function testComparisonStopCondition(
   t: TestContext,
   mode: "quota" | "sdk-quota" | "deadline",
 ) {
-  const { fixture, store } = await coordinatorFixture({
-    workers: 2,
-    stopAfterNoNew: 3,
-    maxDiscoveryRuns: 2,
-  });
-  const worker = new FakeExecutor({ discoveryCandidateId: "candidate-1" });
+  const { fixture, store } = await coordinatorFixture(
+    twoRunConfig({ workers: 2 }),
+  );
+  let discoveries = 0;
   if (mode === "deadline") t.mock.timers.enable({ apis: ["setTimeout"] });
   let comparisons = 0;
   store.run.sdkOwnsCompletion = mode === "sdk-quota";
-  const start = () =>
-    runCoordinator(
-      fixture,
-      store,
-      {
-        async run(request) {
-          const result = await worker.run(request);
-          const resultPath = path.join(
-            request.artifactContext!.root,
-            "result.json",
-          );
-          const draft = await readJson(resultPath);
-          draft.findings[0].title = (
-            await promptContext(request.promptPath)
-          ).workerLabel;
-          await writeJson(resultPath, draft);
-          return result;
-        },
-        async compareFindings(_prompt, _cwd, signal) {
-          comparisons++;
-          if (mode !== "deadline" && comparisons === 1)
-            throw codexWorkerTurnError(
-              "You’ve hit your usage limit. Try again later.",
-            );
-          if (mode === "deadline") t.mock.timers.tick(500);
-          signal.throwIfAborted();
-          return JSON.stringify({
-            uncertain: [],
-            defects: [
-              {
-                path: "fixture.py",
-                operation: "query",
-                failure: "check",
-                reports: [0, 1].map((id) => ({ id, evidence: 0 })),
-              },
-            ],
-          });
-        },
-      },
-      {
-        run: store.run,
-        ...(mode === "deadline" && { discoveryTimeoutMs: 500 }),
-      },
-    );
-  let terminal = await start();
+  const executor: CodexWorkerExecutor = {
+    async run({ promptPath, workingDirectory }) {
+      discoveries++;
+      const label = await workerIdFromPrompt(promptPath);
+      const draft = standardScanDraft(store.run.scanId, "candidate-1", label);
+      draft.findings[0].title = label;
+      await writeJson(path.join(workingDirectory, "result.json"), draft);
+      return { threadId: randomUUID() };
+    },
+    async compareFindings(_prompt, _cwd, signal) {
+      comparisons++;
+      if (mode !== "deadline" && comparisons === 1)
+        throw codexWorkerTurnError(
+          "You’ve hit your usage limit. Try again later.",
+        );
+      if (mode === "deadline") t.mock.timers.tick(500);
+      signal.throwIfAborted();
+      return JSON.stringify({
+        uncertain: [],
+        defects: [
+          {
+            path: "fixture.py",
+            operation: "query",
+            failure: "check",
+            reports: [0, 1].map((id) => ({ id, evidence: 0 })),
+          },
+        ],
+      });
+    },
+  };
+  let terminal = await runCoordinator(fixture, store, executor, {
+    run: store.run,
+    ...(mode === "deadline" && { discoveryTimeoutMs: 500 }),
+  });
   if (mode === "quota") {
     assert.equal(terminal?.status, "interrupted");
     assert.equal(store.iterations.length, 0);
     store.run = { ...(await store.get()), status: "running", error: undefined };
-    terminal = await start();
+    terminal = await runCoordinator(fixture, store, executor, {
+      run: store.run,
+    });
   }
   assert.equal(comparisons, mode === "quota" ? 2 : 1);
-  assert.equal(worker.discoveryCalls, 2);
+  assert.equal(discoveries, 2);
   assert.equal(store.iterations.length, 1);
   assert.equal(store.iterations[0].workerIds.length, 2);
   assert.equal(
