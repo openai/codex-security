@@ -1075,13 +1075,16 @@ export async function preparePersistentOutputRoot(
 
 async function bundledWorkbenchStateDirectory(
   options: Omit<WorkbenchCommandOptions, "python">,
+  mode: "existing" | "create",
 ): Promise<string | undefined> {
   if (!(await sameFile(options.pluginRoot, await bundledPluginRoot()))) return;
   const state =
     options.stateDirectory ?? codexSecurityStateDirectory(options.environment);
-  const path = await realpath(state, { encoding: "buffer" }).catch(
-    nullIfMissingFileError,
-  );
+  const lookup = realpath(state, { encoding: "buffer" });
+  const path =
+    mode === "existing"
+      ? await lookup
+      : await lookup.catch(nullIfMissingFileError);
   // Python can open state directories whose resolved POSIX names contain raw bytes.
   if (path && !isUtf8(path)) return;
   return path?.toString() ?? state;
@@ -1248,7 +1251,10 @@ export async function runWorkbench(
       input !== undefined &&
       ["get-review", "save-review"].includes(JSON.parse(input)?.action)
     ) {
-      const stateDirectory = await bundledWorkbenchStateDirectory(options);
+      const stateDirectory = await bundledWorkbenchStateDirectory(
+        options,
+        "create",
+      );
       if (stateDirectory !== undefined) {
         options = { ...options, stateDirectory };
         args = ["finding-workflow-review"];
