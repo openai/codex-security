@@ -295,12 +295,6 @@ comparisons, and deduplication preserve that selection. Relative helper paths an
 `auth.cwd` resolve from `CODEX_HOME` (default `~/.codex`). Comparisons and reviews
 also honor the selected command provider in that home's `config.toml`.
 
-SDK callers select a file with `codexOverrides: { profile: "NAME" }`.
-`--dry-run --json` shows the selected `modelProvider`, `model` and
-`authentication.source`. To test streaming and namespaced tools on a small
-repository you can share, replace `--dry-run` with `--full-output`. Check for
-`completed` in `data.manifest.scan.status` and open `data.reportPath`.
-
 For OrcaRouter, save this profile in `$CODEX_HOME/orcarouter.config.toml`
 (default `~/.codex/orcarouter.config.toml`), then run
 `codex-security scan . --codex 'profile="orcarouter"'`. Sign in to the 1Password CLI and
@@ -338,25 +332,16 @@ Codex profile file can use the default model. An explicit
 `--provider openai` selects OpenAI. Omit `--provider` to retain the configured
 provider.
 
-For MartLLM, save this profile in `$CODEX_HOME/martllm.config.toml`
-(default `~/.codex/martllm.config.toml`).
+For MartLLM, save the TOML block from its manual Codex setup as
+`$CODEX_HOME/martllm.config.toml` (default `~/.codex/martllm.config.toml`)
+and set `MARTLLM_API_KEY`. [MartLLM setup](https://martllm.com/docs/codex#setup)
 
-```toml
-model_provider = "martllm"
-model = "deepseek/deepseek-v4.1-flash"
-web_search = "disabled"
-
-[model_providers.martllm]
-name = "MartLLM"
-base_url = "https://api.martllm.com/v1"
-wire_api = "responses"
-env_key = "MARTLLM_API_KEY"
-```
-
-Set `MARTLLM_API_KEY` and run
-`codex-security scan . --codex 'profile="martllm"' --dry-run --json`.
-This profile completed a Standard scan with a local Responses fixture.
-Live completion remains unverified. [MartLLM setup](https://martllm.com/docs/codex)
+Run `codex-security scan . --codex "profile='martllm'" --dry-run --json`.
+A missing file can pass preflight with scanner defaults. Before removing
+`--dry-run`, check that `modelProvider` and `model` match `model_provider`
+and `model` in the file and that `authentication.source` is `MARTLLM_API_KEY`.
+Verification covered a Standard scan with a local Responses fixture.
+Live MartLLM completion remains unverified.
 
 For Opper, save this profile in `$CODEX_HOME/opper.config.toml`
 (default `~/.codex/opper.config.toml`). Opper requires `web_search = "disabled"`.
