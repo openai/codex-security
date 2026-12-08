@@ -1754,17 +1754,12 @@ failed or interrupted attempt:
 
 Each nonempty committed line in `results.jsonl` must be a JSON object with a task
 ID from the manifest, a supported status, and a positive safe integer attempt
-number. Older recovery runs could record a failure as attempt zero before the
-first scan started. Resume validates that record and skips it when selecting
-a scan to recover. Each absolute output directory must name the corresponding
-`artifacts/<task-id>/attempt-<number>` under the selected campaign. Resume accepts
-a previous local parent alias that still resolves to the campaign. If you move
-the campaign, keep its original path accessible through a parent alias.
-An occupied checkout or knowledge base
-failure happens before scanning, so its receipt must have failed status and omit
-the policy verdict. Resume evaluates the campaign severity threshold against the sealed
-findings when reusing a completed scan. Optional receipt flags must be booleans, and a pending checkout
-cleanup must name `checkout` or `recovery-checkout`. If a line fails these checks,
+number. Resume recognizes a legacy attempt-zero failure following a pre-scan
+failure. Each absolute output directory must end in
+`artifacts/<task-id>/attempt-<number>`. If the campaign has moved, use
+`--recover` to inspect retained attempts at the selected location. Resume
+checks outcome flags and cleanup markers before using a receipt and applies
+the severity threshold to the sealed findings. If a line is invalid,
 the command reports its line number and preserves the ledger. Restore a complete
 ledger backup that includes every committed attempt, or start a separate campaign
 in a new `--output-dir`. If a repository exhausts its attempt numbers, starting

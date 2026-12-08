@@ -356,7 +356,12 @@ async function runCampaign(
     options,
     knowledgeByMode,
   );
-  const receipts = await readReceipts(ledger, tasks, options, saveManifest);
+  const receipts = await readReceipts(
+    ledger,
+    tasks,
+    options.recoverScan !== undefined,
+    saveManifest,
+  );
   const pending: MultiscanTask[] = [];
   const rejectedCompleted = new Set<string>();
   let completed = 0;
@@ -394,6 +399,19 @@ async function runCampaign(
       join(output, "artifacts", task.id),
     );
     const artifactOutput = join(artifactRoot, `attempt-${receipt.attempt}`);
+    const selectedArtifactOutput = join(
+      resolve(options.outputDir),
+      "artifacts",
+      task.id,
+      `attempt-${receipt.attempt}`,
+    );
+    if (
+      receipt.outputDir !== artifactOutput &&
+      receipt.outputDir !== selectedArtifactOutput
+    ) {
+      pending.push(task);
+      continue;
+    }
     const findings = await loadCompletedFindings(
       artifactOutput,
       await resumePluginRoot(),
@@ -1186,7 +1204,6 @@ async function prepareManifest(
 function recordReceipt(
   line: string,
   campaignTasks: ReadonlyMap<string, MultiscanTask>,
-  requireCampaignRoot: (root: string) => void,
   receipts: Map<string, MultiscanHistory>,
 ): void {
   const saved = JSON.parse(line);
@@ -1210,7 +1227,8 @@ function recordReceipt(
   const previous = receipts.get(id);
   // Older recovery used the prior scan number, or zero before the first scan.
   const legacyPreflightFailure =
-    previous?.scan === undefined &&
+    previous !== undefined &&
+    previous.scan === undefined &&
     saved.status === "failed" &&
     saved.attempt === 0 &&
     typeof saved.error === "string" &&
@@ -1232,7 +1250,6 @@ function recordReceipt(
     !saved.outputDir.endsWith(sep + suffix)
   )
     throw new Error("Expected outputDir to match the receipt task and attempt");
-  requireCampaignRoot(dirname(dirname(dirname(saved.outputDir))));
   if (
     saved.cleanupPending !== undefined &&
     saved.cleanupPending !== "checkout" &&
@@ -1275,21 +1292,9 @@ function recordReceipt(
 async function readReceipts(
   path: string,
   tasks: MultiscanTask[],
-  options: MultiscanOptions,
+  preserveInterrupted: boolean,
   saveManifest?: () => Promise<void>,
 ): Promise<Map<string, MultiscanHistory>> {
-  const root = dirname(path);
-  const aliases = new Set([root, resolve(options.outputDir)]);
-  function requireCampaignRoot(savedRoot: string): void {
-    if (aliases.has(savedRoot)) return;
-    // A previous run may have selected this campaign through a parent alias.
-    // Only resolve local paths supplied by the ledger.
-    const networkPath =
-      process.platform === "win32" && /^[\\/]{2}/u.test(savedRoot);
-    if (networkPath || realpathSync.native(savedRoot) !== root)
-      throw new Error("Expected outputDir to belong to the selected campaign");
-    aliases.add(savedRoot);
-  }
   const campaignTasks = new Map(
     tasks.map((task) => [task.id.toLowerCase(), task]),
   );
@@ -1301,7 +1306,7 @@ async function readReceipts(
   for (const [index, line] of lines.entries()) {
     if (!line) continue;
     try {
-      recordReceipt(line, campaignTasks, requireCampaignRoot, receipts);
+      recordReceipt(line, campaignTasks, receipts);
     } catch (cause) {
       throw new Error(
         `${path}:${index + 1}: ${errorMessage(cause)}. Restore a complete ledger backup that includes every committed attempt, or start a separate campaign in a new --output-dir.`,
@@ -1313,7 +1318,7 @@ async function readReceipts(
   await saveManifest?.();
   if (end < contents.length) {
     const partial = contents.subarray(end);
-    if (options.recoverScan) {
+    if (preserveInterrupted) {
       await writeFile(`${path}.interrupted-${randomUUID()}`, partial, {
         flag: "wx",
         mode: 0o600,

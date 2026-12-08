@@ -489,7 +489,6 @@ describe("multiscan", () => {
         { prompt: "different task" },
         { status: "pending" },
         { outputDir: undefined },
-        { outputDir: join(paths.root, "artifacts", "repo", "attempt-1") },
         { outputDir: join("artifacts", "repo", "attempt-1") },
         { outputDir: join(paths.output, "artifacts", "other", "attempt-1") },
         { outputDir: join(paths.output, "artifacts", "repo", "attempt-2") },
@@ -1048,6 +1047,9 @@ describe("multiscan", () => {
       attempt: 0,
       outputDir: join(dirname(scanDir), "attempt-0"),
     };
+    await writeFile(ledger, JSON.stringify(preflight) + "\n");
+    await expect(runMultiscan(configured)).rejects.toThrow(ledger + ":1:");
+    const occupied = { ...interrupted, checkoutOccupied: true };
     const denied = {
       ...interrupted,
       attempt: 2,
@@ -1056,7 +1058,7 @@ describe("multiscan", () => {
     };
     await writeFile(
       ledger,
-      [preflight, interrupted, denied]
+      [occupied, preflight, interrupted, denied]
         .map((row) => JSON.stringify(row) + "\n")
         .join(""),
     );

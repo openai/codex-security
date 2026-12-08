@@ -855,9 +855,6 @@ describe("multiscan", () => {
       skipped: 1,
       resultsPath: join(output, "results.jsonl"),
     });
-    expect(
-      await runMultiscan({ ...configured, outputDir: join(parent, "results") }),
-    ).toMatchObject({ completed: 1, skipped: 1 });
     expect(run).toHaveBeenCalledTimes(1);
   });
 });
