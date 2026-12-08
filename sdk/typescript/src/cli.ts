@@ -5038,14 +5038,23 @@ export async function main(
       type CollectorOptions = Parameters<typeof definition.run>[0]["options"];
       // Keep credentials, selectors, validation and pagination on the same path
       // as the raw collector. Output filtering applies only to the receipt.
-      const options = definition.options!.safeExtend({
-        ...localOptions.shape,
-        ...(name === "continuum" && {
-          sourceRepositoryUrl: fileOptions.sourceRepositoryUrl.describe(
-            "Verified repository URL for a single Continuum finding.",
-          ),
-        }),
-      });
+      const singleContinuumFinding = (options?: Record<string, unknown>) =>
+        name === "continuum" && options?.["findingId"] !== undefined;
+      const options = definition
+        .options!.safeExtend({
+          ...localOptions.shape,
+          ...(name === "continuum" && {
+            sourceRepositoryUrl: fileOptions.sourceRepositoryUrl.describe(
+              "Verified repository URL required with --finding-id.",
+            ),
+          }),
+        })
+        .refine(
+          (options) =>
+            !singleContinuumFinding(options) ||
+            options["sourceRepositoryUrl"] !== undefined,
+          { message: "--finding-id requires --source-repository-url." },
+        );
 
       collect.command<typeof name, Args, undefined, typeof options>(name, {
         args: definition.args,
@@ -5053,7 +5062,13 @@ export async function main(
         usage: definition.usage,
         examples: definition.examples?.map(({ args, options }) => ({
           args,
-          options: { ...options, dryRun: true },
+          options: {
+            ...options,
+            ...(singleContinuumFinding(options) && {
+              sourceRepositoryUrl: "https://github.com/example/project",
+            }),
+            dryRun: true,
+          },
         })),
         hint: "Use --dry-run to preview the selection. Confirm to store it locally, then use findings upload --import-id ID to upload it separately.",
         destructive: true,

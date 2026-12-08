@@ -1946,6 +1946,8 @@ project collections support both destinations. Choose the [Semgrep import method
 `cs findings collect` contacts the chosen provider, previews its findings
 and asks before saving them in this checkout. It never uploads to Cloud.
 The same provider selectors work on the raw `cs import` commands.
+For `cs findings collect continuum` with `--finding-id`, pass `--source-root`
+and the verified `--source-repository-url`. Only bulk exports include the URL.
 
 ```sh
 cs findings collect github example/project --github-alert 12 --dry-run
