@@ -214,6 +214,7 @@ export function projectConfigStarter(
   if (projectConfigExtension(path) === ".json")
     return `${JSON.stringify(hasSchema ? { $schema: schema } : {}, null, 2)}\n`;
   return [
+    ...(hasSchema ? [`# yaml-language-server: $schema=${schema}`] : []),
     "# This file is trusted like CLI options. Keep it outside untrusted inputs.",
     ...(hasSchema
       ? [`$schema: ${schema}`]

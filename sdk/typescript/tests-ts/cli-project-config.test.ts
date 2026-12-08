@@ -213,6 +213,11 @@ test.each(["yaml", "json"])(
     ).toBe(0);
 
     const selected = await readProjectConfig(path);
+    if (extension === "yaml") {
+      expect((await readFile(path, "utf8")).split("\n", 1)[0]).toBe(
+        `# yaml-language-server: $schema=${selected.input.$schema}`,
+      );
+    }
     const reference = new URL(selected.input.$schema!, pathToFileURL(path));
     expect(reference.hash).toBe("");
     expect(reference.search).toBe("");
