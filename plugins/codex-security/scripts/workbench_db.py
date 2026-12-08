@@ -16,7 +16,6 @@ import sys
 import tempfile
 import time
 import uuid
-from collections import deque
 from collections.abc import Callable
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timedelta, timezone
@@ -3013,17 +3012,14 @@ def finding_artifact_paths(scan_dir: Path, details: dict[str, Any]) -> list[str]
         or FINDING_WRITEUP_REPORT_PATH.fullmatch(report_path) is None
     ):
         return []
-    report_relative = PurePosixPath(report_path)
-    artifacts = []
-    if scan_local_regular_file(scan_dir, report_path):
-        artifacts.append(report_path)
+    artifacts = [report_path] if scan_local_regular_file(scan_dir, report_path) else []
 
-    # Append children behind their siblings so deep fixtures cannot crowd out a reproducer.
-    directories = deque([report_relative.parent / "poc"])
-    for _ in range(FINDING_ARTIFACT_DIRECTORIES_LIMIT):
-        if not directories:
-            break
-        directory = directories.popleft()
+    # Appending to the bounded list visits siblings before their descendants.
+    directories = [PurePosixPath(report_path).parent / "poc"]
+    visited = 0
+    while visited < len(directories):
+        directory = directories[visited]
+        visited += 1
         root = scan_dir / directory
         if os.path.islink(root):
             continue
