@@ -185,29 +185,29 @@ class _FindingInstances:
 
 def _ensure_finding_identities(findings: list[Any], *, deep: bool = False) -> _FindingInstances:
     """Assign draft identities and retain their reservations for subsequent recovery."""
-    anchors: dict[int, Any] = {}
+    pending = {}
     authored = set()
+    counts: Counter[bytes] = Counter()
     for index, finding in enumerate(findings):
         if not isinstance(finding, dict):
             continue
-        identity = finding.get("identity")
         if "identity" in finding:
             authored.add(_semantic_identity_key(finding))
-            anchors[index] = identity.get("anchor") if isinstance(identity, dict) else None
-            continue
-        candidate = _identity_candidate(finding)
-        anchors[index] = _semantic_identifier(
-            candidate or str(finding.get("title") or "finding"), f"finding-{index + 1}"
-        )
-    counts = Counter(
-        _digest([findings[index].get("ruleId"), anchor]) for index, anchor in anchors.items()
-    )
+            identity = finding["identity"]
+            anchor = identity.get("anchor") if isinstance(identity, dict) else None
+        else:
+            title = str(finding.get("title") or "finding")
+            anchor = _semantic_identifier(
+                _identity_candidate(finding) or title, f"finding-{index + 1}"
+            )
+        key = _encoded([finding.get("ruleId"), anchor])
+        counts[key] += 1
+        if "identity" not in finding:
+            pending.setdefault(id(finding), (index, anchor, key))
 
-    generated = {}
-    for index, anchor in anchors.items():
+    generated = []
+    for index, anchor, key in pending.values():
         finding = findings[index]
-        if "identity" in finding:
-            continue
         identity = {"anchor": anchor}
         extensions = finding.get("extensions")
         sibling = next(
@@ -219,20 +219,18 @@ def _ensure_finding_identities(findings: list[Any], *, deep: bool = False) -> _F
             ),
             None,
         )
-        if sibling or counts[_digest([finding.get("ruleId"), anchor])] > 1:
+        if sibling or counts[key] > 1:
             identity["instance"] = _semantic_identifier(
                 sibling or str(finding.get("title") or "finding"), f"finding-{index + 1}"
             )
         finding["identity"] = identity
-        generated[id(finding)] = finding
+        generated.append(finding)
 
-    instances = _FindingInstances(
-        authored | {_semantic_identity_key(f) for f in generated.values()}
-    )
+    instances = _FindingInstances(authored | {_semantic_identity_key(f) for f in generated})
     used = set()
-    for finding in findings if deep else generated.values():
+    for finding in findings if deep else generated:
         key = _semantic_identity_key(finding)
-        original = id(finding) not in generated
+        original = id(finding) not in pending
         if key in used or (not original and key in authored):
             key = instances.assign_suffix(finding, key, preserve=original)
         used.add(key)
