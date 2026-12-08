@@ -73,10 +73,11 @@ function enrich(sbom: Sbom, components: Components) {
   if (apks.length !== 1) throw new Error("Expected one local scanner APK");
   const apkId = apks[0]!.SPDXID;
   const install = "/usr/lib/codex-security";
+  const defaults = { filesAnalyzed: false, downloadLocation: "NOASSERTION" };
 
   function add(parentId: string | undefined, pkg: Package) {
     if (!parentId) throw new Error(`No containing package for ${pkg.name}`);
-    sbom.packages.push({ filesAnalyzed: false, ...pkg });
+    sbom.packages.push({ ...defaults, ...pkg });
     sbom.relationships.push({
       spdxElementId: parentId,
       relationshipType: "CONTAINS",
@@ -102,12 +103,10 @@ function enrich(sbom: Sbom, components: Components) {
   const scanner = npmIds.get(`${install}/node_modules/@openai/codex-security`);
   const { bundled_tokenizer: tokenizer = [] } = components;
   for (const [i, item] of tokenizer.entries()) {
-    const purl = stringField(item, "purl");
     const license = stringField(item.licenses[0].license, "id");
     add(scanner, {
       SPDXID: `SPDXRef-tokenizer-${i}`,
-      ...library(item, license, purl),
-      downloadLocation: "NOASSERTION",
+      ...library(item, license, stringField(item, "purl")),
       sourceInfo: "Bundled in the SDK embedding tokenizer.",
     });
   }
@@ -124,7 +123,6 @@ function enrich(sbom: Sbom, components: Components) {
     add(npmIds.get(parent), {
       SPDXID: `SPDXRef-native-${i}`,
       name: basename(path),
-      downloadLocation: "NOASSERTION",
       primaryPackagePurpose: "FILE",
       packageFileName: path,
       sourceInfo: stringField(item, "source"),
