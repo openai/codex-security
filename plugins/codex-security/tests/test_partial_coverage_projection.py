@@ -144,6 +144,35 @@ def test_parent_candidate_outcome_compares_headless_worker_chronology(
     assert all(path.read_bytes() == contents for path, contents in originals.items())
 
 
+@pytest.mark.parametrize("has_source", [False, True])
+@pytest.mark.parametrize("attempt", [1, True, 1.0], ids=["integer", "boolean", "float"])
+def test_recovery_links_deferred_to_saved_surface_only_for_integer_attempt(
+    publication_scan, stopped_coverage, attempt, has_source
+):
+    scan = publication_scan()
+    result = scan.add_worker()
+    worker_id = result.parent.name
+    source = review_surface("source-surface", "Saved boundary")
+    deferred = pending_review("pending", "Verify saved boundary.", source["id"])
+    draft = scan.worker_draft(
+        completeness="partial", surfaces=[source] if has_source else [], deferred=[deferred]
+    )
+    write_result_draft(result, draft, mtime_ns=300)
+    saved = projected_row(worker_id, source, "saved-surface")
+    saved["provenance"]["attempt"] = attempt
+    review = partial_review(worker_id, attempt)
+    parent_coverage(scan, mtime_ns=200, surfaces=[saved], reviews=[review])
+    coverage = stopped_coverage(scan)
+    fallback = projected_row(worker_id, source, "surface-1") if has_source else source
+    expected = saved if type(attempt) is int else fallback
+    pending = [
+        row["surfaceIds"] for row in coverage["deferred"] if row.get("reason") == deferred["reason"]
+    ]
+    assert pending == [[expected["id"]]]
+    reviews = [row for row in coverage["reviews"] if type(row["attempt"]) is int]
+    assert reviews == [partial_review(worker_id)]
+
+
 @pytest.mark.parametrize(
     ("parent_surfaces", "tagged_surface", "merge_state"),
     [
@@ -467,35 +496,6 @@ def test_parent_resolution_requires_matching_worker_attempt(
     task = projected_row(worker_id, deferred, "deferred-1", attempt=worker_attempt)
     assert pending == ([] if resolved else [task])
     assert all(type(row["provenance"]["attempt"]) is int for row in pending)
-
-
-@pytest.mark.parametrize("has_source", [False, True])
-@pytest.mark.parametrize("attempt", [1, True, 1.0], ids=["integer", "boolean", "float"])
-def test_recovery_links_deferred_to_saved_surface_only_for_integer_attempt(
-    publication_scan, stopped_coverage, attempt, has_source
-):
-    scan = publication_scan()
-    result = scan.add_worker()
-    worker_id = result.parent.name
-    source = review_surface("source-surface", "Saved boundary")
-    deferred = pending_review("pending", "Verify saved boundary.", source["id"])
-    draft = scan.worker_draft(
-        completeness="partial", surfaces=[source] if has_source else [], deferred=[deferred]
-    )
-    write_result_draft(result, draft, mtime_ns=300)
-    saved = projected_row(worker_id, source, "saved-surface")
-    saved["provenance"]["attempt"] = attempt
-    review = partial_review(worker_id, attempt)
-    parent_coverage(scan, mtime_ns=200, surfaces=[saved], reviews=[review])
-    coverage = stopped_coverage(scan)
-    fallback = projected_row(worker_id, source, "surface-1") if has_source else source
-    expected = saved if type(attempt) is int else fallback
-    pending = [
-        row["surfaceIds"] for row in coverage["deferred"] if row.get("reason") == deferred["reason"]
-    ]
-    assert pending == [[expected["id"]]]
-    reviews = [row for row in coverage["reviews"] if type(row["attempt"]) is int]
-    assert reviews == [partial_review(worker_id)]
 
 
 @pytest.mark.parametrize("selected_checkpoint", [False, True])
