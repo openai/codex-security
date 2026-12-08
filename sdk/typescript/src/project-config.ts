@@ -216,11 +216,16 @@ export function projectConfigStarter(
   if (projectConfigExtension(path) === ".json")
     return `${JSON.stringify({ $schema: schema }, null, 2)}\n`;
   return [
-    ...(schema ? [`# yaml-language-server: $schema=${schema}`] : []),
+    // Older YAML servers need a modeline but treat percent escapes as literal filenames.
+    ...(schema && !schema.includes("%")
+      ? [`# yaml-language-server: $schema=${schema}`]
+      : []),
     "# This file is trusted like CLI options. Keep it outside untrusted inputs.",
-    "{}",
+    schema ? `$schema: ${schema}` : "{}",
     "",
-    "# Replace {} with the settings you want to override. Defaults remain unpinned.",
+    schema
+      ? "# Uncomment the settings you want to override."
+      : "# Replace {} with the settings you want to override.",
     `# auth: ${DEFAULT_SCAN_AUTH}`,
     "# scan:",
     `#   mode: ${DEFAULT_SCAN_MODE}`,

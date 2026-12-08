@@ -181,9 +181,9 @@ test("init shows how to select a custom config and info reports the same preview
   expect(info.text()).not.toContain("codex.reasoning");
 });
 
-test.each(["yaml", "yml", "json"])(
-  "init preserves URI-sensitive directory names in the %s schema reference",
-  async (extension) => {
+test.each(["starter.yaml", "starter.json", "local.yml"])(
+  "init writes a usable project schema reference in %s",
+  async (file) => {
     const input = await fixture({});
     const workspace = join(
       input.root,
@@ -196,18 +196,21 @@ test.each(["yaml", "yml", "json"])(
     const schema = join(dir, "project-config.schema.json");
     const contents = '{"type":"object"}\n';
     await writeFile(schema, contents);
-    const path = join(input.configDirectory, `starter.${extension}`);
+    const local = file === "local.yml";
+    const path = join(local ? workspace : input.configDirectory, file);
 
     const args = ["init", path, "--json"];
     expect(await input.run(args, { currentDirectory: workspace })).toBe(0);
     const { input: config } = await readProjectConfig(path);
-    let hint = config.$schema;
-    if (extension !== "json") {
-      expect(config).toEqual({});
-      const yaml = await readFile(path, "utf8");
-      hint = /^# yaml-language-server: \$schema=(.+)/u.exec(yaml)?.[1];
-    }
-    const reference = new URL(hint!, pathToFileURL(path));
+    const reference = new URL(config.$schema!, pathToFileURL(path));
+    const starter = await readFile(path, "utf8");
+    if (local) {
+      expect(starter).toStartWith(
+        `# yaml-language-server: $schema=${config.$schema}\n`,
+      );
+      await writeFile(path, starter.replace("# auth:", "auth:"));
+      expect((await readProjectConfig(path)).input.auth).toBe("auto");
+    } else expect(starter).not.toContain("yaml-language-server");
     expect(await readFile(reference, "utf8")).toBe(contents);
     expect(reference.href).toBe(pathToFileURL(schema).href);
   },

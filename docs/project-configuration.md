@@ -54,7 +54,7 @@ codex-security info -c codex-security.yaml --json
 codex-security scan . -c codex-security.yaml --dry-run --json
 ```
 
-The init command prints a preview command using the file it created. On Windows the displayed command uses PowerShell syntax. A local installation adds an editor schema hint as a YAML comment or a JSON `$schema` property. Replace the YAML starter’s `{}` with your settings. The CLI always validates the file with its bundled schema.
+The init command prints a preview command using the file it created. On Windows the displayed command uses PowerShell syntax. A local installation adds a `$schema` property so you can uncomment YAML settings directly. For older YAML editors, the starter also includes a schema comment when the path needs no percent encoding. With a global installation, replace the empty mapping (`{}`) with your settings. The CLI always validates the file with its bundled schema.
 
 Check that the preview shows your intended repository and scope. To start the
 scan with those settings, keep the same file selection:
