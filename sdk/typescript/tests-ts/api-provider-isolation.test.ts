@@ -25,6 +25,7 @@ import { dirname, join } from "node:path";
 import { copyCredentialTestPlugin, PLUGIN_ROOT } from "./plugin-root.js";
 import { profileConfigOverrides } from "../../../plugins/codex-security/scripts/codex_profile.mjs";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
+import { chatGptTokens } from "./support/chatgpt-credentials.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
 const workerExecutorUrl = new URL(
@@ -908,12 +909,13 @@ test("standard scans do not require Deep Scan plugin capabilities", async () => 
 });
 
 test.each([
-  ["root", "openai", "rerun"],
-  ["profile", "openai", "resume"],
-  ["profile", "openrouter", "rerun"],
+  ["root", "openai", "rerun", "api-key"],
+  ["profile", "openai", "resume", "api-key"],
+  ["profile", "openai", "resume", "chatgpt"],
+  ["profile", "openrouter", "rerun", "api-key"],
 ] as const)(
-  "Deep workers inherit the %s %s endpoint across %s",
-  async (selection, provider, command) => {
+  "Deep workers inherit the %s %s endpoint across %s with %s auth",
+  async (selection, provider, command, auth) => {
     const root = await temporaryDirectory();
     const repository = join(root, "repository");
     const scan = join(root, "scan");
@@ -937,10 +939,18 @@ test.each([
             },
           };
     const environment = {
+      CODEX_HOME: join(root, "ambient"),
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
       OPENAI_API_KEY: "synthetic-openai-key",
       OPENROUTER_API_KEY: "synthetic-openrouter-key",
     };
+    await mkdir(environment.CODEX_HOME, { mode: 0o700 });
+    await writeFile(
+      join(environment.CODEX_HOME, "auth.json"),
+      JSON.stringify({ auth_mode: "chatgpt", tokens: chatGptTokens }),
+      { mode: 0o600 },
+    );
+    const { chatgpt_base_url, ...inference } = routing;
     let registration: JsonObject;
     const threadId = "11c6d280-0000-4400-8000-000000000001";
     const createSecurity = (config: CodexSecurityConfig) =>
@@ -969,8 +979,13 @@ test.each([
                   worker.nativeProfile,
                 )
               : {};
-            expect({ ...worker.config, ...profile }).toMatchObject(routing);
-            expect({ ...options.config, ...profile }).toMatchObject(routing);
+            for (const config of [worker.config, options.config]) {
+              const launched = { ...config, ...profile };
+              expect(launched).toMatchObject(inference);
+              expect(launched["chatgpt_base_url"]).toBe(
+                auth === "chatgpt" ? chatgpt_base_url : undefined,
+              );
+            }
             if (command === "resume")
               await writeSession(
                 options.env!["CODEX_HOME"]!,
@@ -993,7 +1008,7 @@ test.each([
             },
     });
     await expect(
-      client.run(repository, { mode: "deep", outputDir: scan }),
+      client.run(repository, { mode: "deep", outputDir: scan, auth }),
     ).rejects.toThrow("worker snapshot ready");
     expect(JSON.stringify(registration!["recipe"])).not.toContain(endpoint);
     const { runCli, stderr, stdout } = createCliTest(main);
