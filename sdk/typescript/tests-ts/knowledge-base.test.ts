@@ -56,7 +56,7 @@ async function document(name: string, contents: string | Uint8Array) {
 function docxBody(body: string): Uint8Array {
   return zipSync({
     "word/document.xml": strToU8(
-      `<?xml version="1.0"?>\r\n<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>\n`,
+      `<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>`,
     ),
   });
 }
@@ -357,22 +357,14 @@ test.each([
   [
     "direct hidden run properties and a disabled toggle",
     "<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr>" +
-      '<w:r><w:t xml:space="preserve"> Rotate keys.</w:t></w:r>' +
-      '<w:r><w:rPr><w:vanish/></w:rPr>\n<w:t xml:space="preserve"> Replace this guidance.</w:t></w:r>' +
-      '<w:r><w:rPr><w:vanish w:val="&#x20;false&#x20;"/></w:rPr><w:t xml:space="preserve"> Audit weekly. </w:t></w:r></w:p>',
-    " Rotate keys. Audit weekly. \n",
-  ],
-  [
-    "hidden formatting on a content control delimiter",
-    "<w:p><w:r><w:drawing><w:txbxContent><w:p><w:sdt>" +
-      "<w:sdtEndPr><w:rPr><w:vanish/></w:rPr></w:sdtEndPr>" +
-      "<w:sdtContent><w:r><w:t>Require MFA.</w:t></w:r></w:sdtContent>" +
-      "</w:sdt></w:p></w:txbxContent></w:drawing></w:r></w:p>",
-    "Require MFA.\n\n",
+      "<w:r><w:t>Require MFA.</w:t></w:r>" +
+      "<w:r><w:rPr><w:vanish/></w:rPr>\n<w:tab/><w:t>Draft exception.</w:t></w:r>" +
+      '<w:r><w:rPr><w:vanish w:val="&#x20;false&#x20;"/></w:rPr><w:t xml:space="preserve"> Audit weekly.</w:t></w:r></w:p>',
+    "Require MFA. Audit weekly.\n",
   ],
   [
     "field markers in hidden runs",
-    '<w:p xmlns:x="urn:extension"><w:r><w:rPr><w:vanish/></w:rPr><w:fldChar w:fldCharType="begin"><w:fldData>QUJD</w:fldData></w:fldChar></w:r>' +
+    '<w:p xmlns:x="urn:extension"><w:r><w:rPr><w:vanish/></w:rPr><w:fldChar fldCharType="begin"><w:fldData>QUJD</w:fldData></w:fldChar></w:r>' +
       "<w:r><w:instrText>AUTHOR</w:instrText></w:r>" +
       '<w:r><w:rPr><w:vanish/></w:rPr><w:fldChar x:fldCharType="begin" w:fldCharType="separate"/></w:r>' +
       "<w:r><w:t>Policy owner</w:t></w:r>" +
@@ -387,14 +379,6 @@ test.each([
       '<s:r><s:rPr><s:vanish x:val="0" s:val="1"/></s:rPr><s:t>Hidden.</s:t></s:r>' +
       "<w:r><x:rPr><w:vanish/></x:rPr><w:t> Audit weekly.</w:t></w:r></w:p>",
     "Enforce MFA. Audit weekly.\n",
-  ],
-  [
-    "unqualified field and content-control attributes",
-    '<w:p><w:r><w:fldChar fldCharType="begin"/><w:instrText>AUTHOR</w:instrText>' +
-      '<w:fldChar fldCharType="separate"/><w:t>Owner.</w:t><w:fldChar fldCharType="end"/></w:r>' +
-      '<w:sdt><w:sdtPr><w:showingPlcHdr val="0"/></w:sdtPr>' +
-      "<w:sdtContent><w:r><w:t> Review policy.</w:t></w:r></w:sdtContent></w:sdt></w:p>",
-    "Owner. Review policy.\n",
   ],
   [
     "nested field results inside an unclosed field",

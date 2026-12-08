@@ -390,10 +390,7 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       }
       return decodeXml(fallback ?? "");
     };
-    const enabled = (attributes: Record<string, string>, wordOnly = false) =>
-      !["0", "false", "off"].includes(
-        wordAttribute(attributes, "val", wordOnly).trim(),
-      );
+    const disabled = new Set(["0", "false", "off"]);
     const append = (value: string) => {
       if (ignoredDepth > 0) return;
       const field = fields.at(-1);
@@ -441,14 +438,16 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       }
       if (localName === "sdt") placeholders.push(false);
       else if (localName === "showingPlcHdr" && placeholders.length)
-        placeholders[placeholders.length - 1] = enabled(attributes);
+        placeholders[placeholders.length - 1] = !disabled.has(
+          wordAttribute(attributes, "val"),
+        );
       const run = elements.at(-3);
       if (
         wordName === "vanish" &&
         parent?.wordName === "rPr" &&
         run?.wordName === "r"
       )
-        run.hidden = enabled(attributes, true);
+        run.hidden = !disabled.has(wordAttribute(attributes, "val", true).trim());
       if (localName === "txbxContent") {
         // Text boxes have their own field boundaries.
         stories.push({ text, fields });
@@ -493,7 +492,7 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     // Word stores drawing positions and relative sizes as character data.
     const appendCharacters = (value: string) => {
       const element = elements.at(-1);
-      if (element && !element.layout && !element.hidden) append(value);
+      if (!element?.layout && !element?.hidden) append(value);
     };
     parser.on("text", (value) => appendCharacters(decodeXml(value)));
     parser.on("cdata", (value) =>

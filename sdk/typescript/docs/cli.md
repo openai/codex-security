@@ -718,6 +718,8 @@ canonical paths for shared documents and prompt files.
 
 For DOCX files, put guidance in the main document body (`word/document.xml`).
 Extraction reads that part and preserves ordinary and positional tabs between words.
+It skips text marked as hidden directly on a run (`w:vanish`). Text hidden
+through a style can still appear in the extracted context.
 
 Use `--output-dir DIR` to choose where a scan saves its results. The directory
 must be empty and outside the scanned directory and enclosing Git worktree.
