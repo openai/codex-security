@@ -2291,6 +2291,18 @@ test("Sonar replays the selected evidence locally and to Cloud without signing i
   expect(history.map((row) => row.version).sort()).toEqual([1, 3]);
 });
 
+test("Sonar uses the negotiated scanner routes for lookup, submission and readback", async () => {
+  const f = await fixture(sonarCapture(exampleRepository), exampleRepository);
+  f.state.mediaType = scannerMedia;
+  f.state.catalogHeaders[scopeHeader] = "personal";
+  const prepared = await f.prepareFile({
+    ...options,
+    provider: "sonar",
+    sourceRepositoryUrl: exampleRepository,
+  });
+  expect((await prepared.publish()).verified).toBe(1);
+});
+
 test("normalized Sonar publication checks retained bindings on preview and retry", async () => {
   const f = await fixture();
   const repository = f.state.repositoryUrl;
