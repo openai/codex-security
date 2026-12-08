@@ -822,6 +822,7 @@ def start_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict
                     "target and scope. Rejoin that scan instead of starting another one."
                 )
         if workspace["default_mode"] == "deep":
+            deep_scan.saved_deep_scan_setup(workspace)
             pending = deep_scan.concurrent_launch_confirmation(connection, confirmed)
             if pending:
                 if manages_transaction:
