@@ -88,9 +88,7 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
       }
       if (!process.env.RUNNER_TEMP) throw new Error('RUNNER_TEMP is required.');
       tempRoot = await realpath(process.env.RUNNER_TEMP);
-      const log = (message: string): void => {
-        for (const line of safeLogLines(message)) core.info(line);
-      };
+      const log = (message: string) => safeLogLines(message).forEach(core.info);
       log(`Preparing Codex Security ${SUPPORTED_CLI_VERSION}. Scope: ${inputs.scope}; mode: ${inputs.mode}; effort: ${inputs.effort}.`);
       const preparationStarted = performance.now();
       let timer = heartbeat('CLI preparation', preparationStarted);
