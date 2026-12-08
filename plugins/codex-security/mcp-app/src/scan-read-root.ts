@@ -33,7 +33,8 @@ function heldFile(descriptor: number) {
   return {
     read(buffer: Buffer) {
       if (fd === undefined) throw new Error("Scan file is closed");
-      return buffer.subarray(0, readSync(fd, buffer, 0, buffer.length, null));
+      const size = buffer.length;
+      return buffer.subarray(0, readSync(fd, buffer, 0, size, null));
     },
     close() {
       if (fd !== undefined) closeSync(fd);
