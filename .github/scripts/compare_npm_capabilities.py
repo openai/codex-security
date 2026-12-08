@@ -58,22 +58,12 @@ DEVICE_NAME = re.compile(
     re.IGNORECASE,
 )
 PATTERNS = {
-    "process-execution": re.compile(
-        r"(?:node:)?child_process|\b(?:Bun\.spawn|Deno\.Command)\b"
-    ),
-    "network": re.compile(
-        r"(?:node:)?(?:https?|http2|net|tls|dgram|dns)(?=['\"])|\b(?:fetch|WebSocket|XMLHttpRequest)\s*\("
-    ),
-    "filesystem": re.compile(
-        r"(?:node:)?fs(?:/promises)?(?=['\"])|\bDeno\.(?:read|write|open)\w*"
-    ),
-    "environment": re.compile(
-        r"\b(?:process|Bun)\.env(?:\.[A-Za-z_][A-Za-z0-9_]*)?|\bDeno\.env\b"
-    ),
-    "dynamic-code": re.compile(
-        r"\beval\s*\(|\bnew\s+Function\s*\(|(?:node:)?vm(?=['\"])|\bprocess\.dlopen\b"
-    ),
-    "dynamic-module": re.compile(r"\b(?:require|import)\s*\(\s*[^'\"\s)]"),
+    "process-execution": r"(?:node:)?child_process|\b(?:Bun\.spawn|Deno\.Command)\b",
+    "network": r"(?:node:)?(?:https?|http2|net|tls|dgram|dns)(?=['\"])|\b(?:fetch|WebSocket|XMLHttpRequest)\s*\(",
+    "filesystem": r"(?:node:)?fs(?:/promises)?(?=['\"])|\bDeno\.(?:read|write|open)\w*",
+    "environment": r"\b(?:process|Bun)\.env(?:\.[A-Za-z_][A-Za-z0-9_]*)?|\bDeno\.env\b",
+    "dynamic-code": r"\beval\s*\(|\bnew\s+Function\s*\(|(?:node:)?vm(?=['\"])|\bprocess\.dlopen\b",
+    "dynamic-module": r"\b(?:require|import)\s*\(\s*[^'\"\s)]",
 }
 
 
@@ -132,21 +122,17 @@ def header_number(field: bytes, *, required: bool = False) -> int:
     return int(field.strip(b"\x00 "), 8)
 
 
-def header_string(field: bytes) -> None:
-    if b"\x00" in field and any(field[field.index(b"\x00") :]):
-        raise ValueError("Noncanonical tar string padding")
-
-
 def validate_header(header: bytes) -> None:
     if header[257:263] != b"ustar\x00" or header[263:265] != b"00":
         raise ValueError("Unsupported tar header format")
-    header_string(header[:100])
     # node-tar uses the final 24 prefix bytes for optional atime/ctime fields.
     # Require a terminated prefix before that region so both parsers see the same path.
     prefix = header[345:475]
     if b"\x00" not in prefix or header[475]:
         raise ValueError("Ambiguous tar prefix")
-    header_string(prefix)
+    for field in (header[:100], prefix):
+        if b"\0" in field.rstrip(b"\0"):
+            raise ValueError("Noncanonical tar string padding")
     for field in (header[476:488], header[488:500]):
         header_number(field)
     if any(header[157:257]):
@@ -321,7 +307,7 @@ def file_capabilities(files: dict[str, memoryview]):
         for category, pattern in PATTERNS.items():
             previous = 0
             line = 1
-            for match in pattern.finditer(text):
+            for match in re.finditer(pattern, text):
                 line += text.count("\n", previous, match.start())
                 previous = match.start()
                 match_count += 1
@@ -340,26 +326,17 @@ def file_capabilities(files: dict[str, memoryview]):
     }
 
 
-def changed_map(old: dict, new: dict) -> dict:
-    return {
-        key: {"old": old.get(key), "new": new.get(key)}
-        for key in sorted(old.keys() | new.keys())
-        if old.get(key) != new.get(key)
-    }
-
-
 def capability_text(value: object) -> bool:
     return isinstance(value, str) and len(value) <= MAX_CAPABILITY_TEXT
 
 
+def bounded_strings(values) -> bool:
+    return len(values) <= MAX_CAPABILITY_ENTRIES and all(map(capability_text, values))
+
+
 def capability_map(value: object) -> dict:
-    if (
-        not isinstance(value, dict)
-        or len(value) > MAX_CAPABILITY_ENTRIES
-        or not all(
-            capability_text(key) and capability_text(item)
-            for key, item in value.items()
-        )
+    if not isinstance(value, dict) or not (
+        bounded_strings(value) and bounded_strings(value.values())
     ):
         raise ValueError("Malformed or oversized manifest capability map")
     return value
@@ -402,7 +379,7 @@ def normalized_commands(pairs) -> dict:
 
 
 def array_commands(entries: list[str]) -> dict:
-    if not all(capability_text(entry) for entry in entries):
+    if not bounded_strings(entries):
         raise ValueError("Malformed or oversized bin path")
 
     # npm takes the platform basename before resolving dot components.
@@ -421,7 +398,7 @@ def command_capabilities(manifest: dict, members: Iterable[str]) -> dict:
     bins = manifest.get("bin", "")
     if isinstance(bins, str):
         commands = normalized_commands([(manifest["name"], bins)])
-    elif isinstance(bins, list) and len(bins) <= MAX_CAPABILITY_ENTRIES:
+    elif isinstance(bins, list):
         commands = array_commands(bins)
     else:
         commands = normalized_commands(capability_map(bins).items())
@@ -462,12 +439,7 @@ def manifest_capabilities(manifest: dict, members: Iterable[str], files: dict) -
         lifecycle["install"] = "node-gyp rebuild"
     platform = {key: manifest[key] for key in ("os", "cpu", "libc") if key in manifest}
     for item in platform.values():
-        if not (
-            capability_text(item)
-            or isinstance(item, list)
-            and len(item) <= MAX_CAPABILITY_ENTRIES
-            and all(capability_text(value) for value in item)
-        ):
+        if not bounded_strings(item if isinstance(item, list) else [item]):
             raise ValueError("Malformed or oversized platform constraint")
     return {
         "lifecycle": lifecycle,
@@ -477,6 +449,13 @@ def manifest_capabilities(manifest: dict, members: Iterable[str], files: dict) -
         ),
         "platform": platform,
     }
+
+
+def map_changes(old: dict, new: dict):
+    for key in sorted(old.keys() | new.keys()):
+        before, after = old.get(key), new.get(key)
+        if before != after:
+            yield key, {"old": before, "new": after}
 
 
 def compare(old: dict, new: dict) -> dict:
@@ -495,27 +474,25 @@ def compare(old: dict, new: dict) -> dict:
             for kind, file, token in sorted(after.keys() - before.keys())
         ]
 
-    names = old["digests"].keys() | new["digests"].keys()
     changed_files = [
         {
             "file": name,
             "status": "added"
-            if name not in old["digests"]
+            if change["old"] is None
             else "removed"
-            if name not in new["digests"]
+            if change["new"] is None
             else "modified",
             "old_categories": sorted(old["categories"].get(name, ())),
             "new_categories": sorted(new["categories"].get(name, ())),
         }
-        for name in sorted(names)
-        if old["digests"].get(name) != new["digests"].get(name)
+        for name, change in map_changes(old["digests"], new["digests"])
     ]
     return {
         "package": old["name"],
         "old_version": old["version"],
         "new_version": new["version"],
         "manifest_changes": {
-            key: changed_map(old_caps[key], new_caps[key])
+            key: dict(map_changes(old_caps[key], new_caps[key]))
             for key in old_caps
             if old_caps[key] != new_caps[key]
         },
