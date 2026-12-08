@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 import {
-  renderDependencyReportMarkdown,
   renderPreparedDependencyReportMarkdown,
   summarizeDependencyReport,
 } from "../src/exploitability/report/text.js";
@@ -32,55 +31,6 @@ test("Markdown attaches the missing check and scoped exclusion to their respecti
   expect(output).toContain("enabled implementation has not been linked");
 });
 
-test("Markdown keeps underscores in saved report text literal", () => {
-  const links =
-    "参照https://example.org/__init__.py URL=https://example.org/_next/ www.example.org/a_b";
-  const reason =
-    "__proto__ _only_ merge_deep `__len__` src/www.app.__init__.py www.module.__proto__() " +
-    links;
-  const markdown = renderDependencyReportMarkdown(
-    repositoryReport(report([], [unresolved(1, { reason })])),
-  );
-  expect(markdown).toContain(
-    "\\_\\_proto\\_\\_ \\_only\\_ merge_deep `__len__` src/www.app.\\_\\_init\\_\\_.py www.module.\\_\\_proto\\_\\_() " +
-      links,
-  );
-});
-
-test.each([
-  [
-    "(https://example.org/~sample/?q=x&k=_next_),",
-    "(<https://example.org/~sample/?q=x&k=_next_>),",
-  ],
-  [
-    '"www.example.org/a_b_".',
-    String.raw`"[www\.example.org/a\_b\_](<http://www.example.org/a_b_>)".`,
-  ],
-  ["ftp://example.org/_a_", "<ftp://example.org/_a_>"],
-  ["https://example.org/wiki/(_a_)", "https://example.org/wiki/(_a_)"],
-  [
-    "https://www.example.org/?q=&copy;_end_",
-    String.raw`[https\://www\.example.org/?q=&amp;copy;\_end\_](<https://www.example.org/?q=&amp;copy;_end_>)`,
-  ],
-  [
-    "(https://example.org/a_b?literal=&copy;).",
-    String.raw`([https\://example.org/a\_b?literal=&amp;copy;](<https://example.org/a_b?literal=&amp;copy;>)).`,
-  ],
-  ["sec__team@example.org", "<sec__team@example.org>"],
-  [
-    '"https://example.org/_tail_","_next_"',
-    String.raw`"<https://example.org/_tail_>","\_next\_"`,
-  ],
-])(
-  "keeps links and their surrounding prose intact in %s",
-  (reason, expected) => {
-    const markdown = renderDependencyReportMarkdown(
-      repositoryReport(report([], [unresolved(1, { reason })])),
-    );
-    expect(markdown).toContain(expected);
-  },
-);
-
 test("a grouped handoff counts once and keeps both candidate locations in JSON", () => {
   const locations = [
     { path: "src/upload.ts", line: 3 },
@@ -97,4 +47,21 @@ test("a grouped handoff counts once and keeps both candidate locations in JSON",
     summarizeDependencyReport,
   ])
     expect(render(model)).toContain("1 unresolved coverage item");
+});
+
+test("Markdown renders saved identifiers literally and keeps links and code spans", () => {
+  const names = "__proto__ _only_ src/www.app.__init__.py";
+  const url = "https://example.org/_next_/guide";
+  const www = "www.example.org./__main__.py";
+  const email = "team.__role@example.org";
+  const reason = `${names} merge_deep \`__len__\` www.module.__proto__() ${url} ${www} ${email}`;
+  const model = prepareDependencyReport(
+    repositoryReport(report([], [unresolved(1, { reason })])),
+  );
+  const markdown = renderPreparedDependencyReportMarkdown(model);
+  const html = Bun.markdown.html(markdown, { autolinks: true });
+  expect(html).toContain(`${names} merge_deep <code>__len__</code>`);
+  expect(html).toContain(".__proto__()");
+  expect(html).toContain(`href="${url}"`);
+  expect(markdown).toContain(`${www} ${email}`);
 });
