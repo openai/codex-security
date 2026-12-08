@@ -1,16 +1,10 @@
-import {
-  copyFile,
-  mkdir,
-  readFile,
-  rm,
-  symlink,
-  writeFile,
-} from "node:fs/promises";
+import { symlinkSync } from "node:fs";
+import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { bunTestTimeout } from "../scripts/bun-test-timeout.mts";
 import { partitionTests, type TestTimings } from "../scripts/test-shards.mts";
-import { runCommand } from "./support/shell.js";
+import { runCommand, writeSource } from "./support/shell.js";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
 
 const node = Bun.which("node")!;
@@ -20,7 +14,8 @@ const defaultTimeoutMs = process.platform === "win32" ? "120000" : "30000";
 
 async function runner(timings: TestTimings = {}) {
   const root = join(await directories.create("sdk-shard-"), "sdk/typescript");
-  await mkdir(join(root, "scripts"), { recursive: true });
+  const scripts = join(root, "scripts");
+  await mkdir(scripts, { recursive: true });
   await mkdir(join(root, "tests-ts"));
   for (const name of [
     "run-ci-tests.mts",
@@ -29,27 +24,20 @@ async function runner(timings: TestTimings = {}) {
   ]) {
     await copyFile(
       new URL(`../scripts/${name}`, import.meta.url),
-      join(root, "scripts", name),
+      join(scripts, name),
     );
   }
-  await writeFile(
-    join(root, "scripts", "test-timings.json"),
-    JSON.stringify(timings),
-  );
+  await writeFile(join(scripts, "test-timings.json"), JSON.stringify(timings));
   const file = (name: string) => join(root, "tests-ts", name);
+  const runnerPath = join(scripts, "run-ci-tests.mts");
   const run = (
     selection: string,
-    options: string[] = [],
+    options: readonly string[] = [],
     environment: NodeJS.ProcessEnv = {},
   ) =>
     runCommand(
       node,
-      [
-        "--experimental-strip-types",
-        join(root, "scripts", "run-ci-tests.mts"),
-        selection,
-        ...options,
-      ],
+      ["--experimental-strip-types", runnerPath, selection, ...options],
       {
         timeout: 30_000,
         env: {
@@ -139,9 +127,8 @@ test("${name} timeout=" + process.env.CODEX_SECURITY_TEST_TIMEOUT_MS, () => {});
   const excluded = 'throw new Error("Unexpected test");';
   await writeFile(file("windows-machine-policy.test.ts"), excluded);
   const fixtures = file("fixtures.test.ts");
-  await mkdir(fixtures);
-  await writeFile(join(fixtures, "nested.test.ts"), excluded);
-  await symlink(fixtures, file("linked.test.ts"), "junction");
+  writeSource(fixtures, "nested.test.ts", excluded);
+  symlinkSync(fixtures, file("linked.test.ts"), "junction");
   for (const [shard, options, expected] of [
     [1, [], [`slow.test.ts timeout=${defaultTimeoutMs}`]],
     [
@@ -150,7 +137,7 @@ test("${name} timeout=" + process.env.CODEX_SECURITY_TEST_TIMEOUT_MS, () => {});
       ["fast.test.ts timeout=7000", "new.test.ts timeout=7000"],
     ],
   ] as const) {
-    const result = await run(`${shard}/2`, [...options], {
+    const result = await run(`${shard}/2`, options, {
       CODEX_SECURITY_TEST_TIMEOUT_MS: "1",
     });
     expect(result.status, result.stderr).toBe(0);
