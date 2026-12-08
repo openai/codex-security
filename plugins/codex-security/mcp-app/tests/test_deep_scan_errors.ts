@@ -37,7 +37,7 @@ test(function testNativeTurnFailureClassification() {
     "unexpected status 403 Forbidden: Denied, url: https://example.test/responses, auth error code: access_program_not_enabled",
     "unexpected status 403 Forbidden: The requested access program is not enabled., url: https://example.test/responses",
     '{"error":{"code":"invalid_access_program","message":"Invalid selection"}}',
-    '{"error":{"code":"unsupported_access_program"}}',
+    "unexpected status 403 Forbidden: Denied, auth error code: unsupported_access_program",
     "Quota exceeded. Check your plan and billing details.",
     "To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.",
     "Your workspace is out of credits. Add credits to continue.",

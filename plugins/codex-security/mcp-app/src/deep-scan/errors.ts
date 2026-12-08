@@ -50,16 +50,15 @@ function isAccessDenied(reason: string): boolean {
   } catch {
     // Codex can render a plain message or truncate the JSON body.
   }
+  if (forbidden && typeof code !== "string")
+    code = /, auth error code: (\w+)$/u.exec(reason)?.[1];
   return (
     code === "access_program_not_enabled" ||
     code === "invalid_access_program" ||
     code === "unsupported_access_program" ||
     body === "Your workspace inference hook blocked this request." ||
     body === "The requested access program is not enabled." ||
-    body === "The requested access program cannot be used with this model." ||
-    (forbidden !== null &&
-      typeof code !== "string" &&
-      reason.endsWith(", auth error code: access_program_not_enabled"))
+    body === "The requested access program cannot be used with this model."
   );
 }
 
@@ -67,8 +66,8 @@ function isAccessDenied(reason: string): boolean {
 export function codexWorkerTurnError(message: string): Error {
   const reason = message.replace(/^Error running remote compact task: /, "");
   if (
-    CYBERSECURITY_POLICY_REFUSAL_MESSAGES.has(message) ||
     isAccessDenied(reason) ||
+    CYBERSECURITY_POLICY_REFUSAL_MESSAGES.has(message) ||
     USAGE_LIMIT_MESSAGES.has(reason) ||
     reason.startsWith("You’ve hit your usage limit.") ||
     reason.startsWith("You’ve hit your usage limit for ")
