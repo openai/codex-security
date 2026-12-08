@@ -1,3 +1,4 @@
+import { join, sep } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { describe, expect, test } from "bun:test";
 import type { JsonObject } from "../src/config.js";
@@ -228,6 +229,37 @@ describe("scan history renderer", () => {
     }
   });
 
+  test.each([
+    [60, "repository"],
+    [100, "scanRoot"],
+  ] as const)(
+    "distinguishes same-named checkouts at %i columns in %s history",
+    (columns, filter) => {
+      const root = join(sep, "demo");
+      const paths = [
+        join(root, "first", "service"),
+        join(root, "second", "service"),
+        join(root, "other", "utility"),
+      ];
+      const scans = paths.map((targetPath, i) => ({
+        ...scan,
+        scanId: String(i + 1).repeat(36),
+        targetPath,
+        findingCount: i,
+        startedAt: "2026-07-24",
+      }));
+      const output = renderScanHistory({ scans }, "list", {
+        ...plain,
+        columns,
+        [filter]: filter === "repository" ? paths[0] : join(root, "results"),
+      });
+
+      expect(output).toContain(join("demo", "first", "service"));
+      expect(output).toContain(join("demo", "second", "service"));
+      expect(output).not.toContain(join("demo", "other", "utility"));
+    },
+  );
+
   test("shows a single source file in scope and one finding", () => {
     const scans = [{ ...scan, findingCount: 1, startedAt: "2026-07-24" }];
     const list = renderScanHistory({ scans }, "list", {
@@ -248,6 +280,7 @@ describe("scan history renderer", () => {
 
   test("shows truncated findings and saved configuration with distinct input digests", () => {
     const output = show({
+      lifecycle: { finishedAt: "2026-01-01T11:00:00Z" },
       updatedAt: "2026-01-01T12:00:00Z",
       parentScanId: "87654321-abcd",
       progress: {
@@ -291,6 +324,7 @@ describe("scan history renderer", () => {
       },
     });
     for (const text of [
+      "FINISHED  2026-01-01T11:00:00Z",
       "UPDATED  2026-01-01T12:00:00Z",
       "PARENT SCAN  87654321\n",
       "FINDINGS  1 of 75",
