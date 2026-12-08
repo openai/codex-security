@@ -35,7 +35,7 @@ function sourcePath(value: unknown, separator: unknown) {
 }
 
 // ModelScan resolves sources relative to the scanned directory or the parent of a scanned file.
-function scanScope(summary: Issue) {
+async function scanScope(summary: Issue, checkout?: string) {
   const absolute = requiredText(
     summary["absolute_path"],
     "ModelScan absolute_path",
@@ -47,39 +47,41 @@ function scanScope(summary: Issue) {
       "Run ModelScan from the checkout root with a relative --path.",
     );
   const path = posix.normalize(input).replace(/\/$/u, "");
-  const directory = sourcePath(absolute, separator).endsWith("/" + path);
+  const directory =
+    sourcePath(absolute, separator).endsWith("/" + path) &&
+    !(checkout && (await checkoutFile(checkout, path)));
   const root = directory ? path : posix.dirname(path);
   return { scan_root: root === "." ? "" : root, separator };
 }
 
-// ModelScan writes archive:member. Resolve the separator against actual files
-// when possible, because POSIX filenames and archive members can contain colons.
+async function checkoutFile(checkout: string, path: string) {
+  if (process.platform === "win32" && /[\\:]/u.test(path)) return false;
+  const actual = await realpath(join(checkout, path)).catch(() => null);
+  return actual && isWithin(checkout, actual) && (await stat(actual)).isFile();
+}
+
+// ModelScan writes archive:member. Either component may itself contain colons.
 async function modelFile(name: string, root: string, checkout?: string) {
-  if (!name || /^[a-z]:/iu.test(name)) return;
-  let file: (ModelFile & { present: boolean }) | undefined;
+  if (/^[a-z]:/iu.test(name)) return;
+  let file: ModelFile | undefined;
   for (const { index } of name.matchAll(/:|$/gu)) {
     const part = name.slice(0, index);
-    if (!(file ? relativePath(part) : repositoryFilePath(part))) break;
+    if (!part.includes(":") && !repositoryFilePath(part)) return;
+    if (!relativePath(part)) break;
     const path = posix.join(root, part);
-    if (process.platform === "win32" && path.includes("\\")) break;
-    let present = false;
-    if (checkout) {
-      try {
-        const actual = await realpath(join(checkout, path));
-        present = isWithin(checkout, actual) && (await stat(actual)).isFile();
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENAMETOOLONG" && file)
-          break;
-      }
-    }
-    if (present && file?.present)
+    if (checkout && !(await checkoutFile(checkout, path))) continue;
+    if (file)
       throw new CodexSecurityError(
         "Ambiguous ModelScan archive source: " + JSON.stringify(name),
       );
-    if (!file || present)
-      file = { path, member: name.slice(index + 1) || null, present };
+    file = { path, member: name.slice(index + 1) || null };
     if (!checkout || process.platform === "win32") break;
   }
+  if (!file)
+    throw new CodexSecurityError(
+      JSON.stringify(posix.join(root, name)) +
+        " is not in the selected ModelScan checkout.",
+    );
   return file;
 }
 
@@ -97,7 +99,7 @@ function issueId(issue: Issue, file?: ModelFile) {
   ]);
 }
 
-/** Read a saved ModelScan JSON report. A checkout disambiguates literal colons in filenames. */
+/** Resolve a saved ModelScan JSON report against the scanned checkout. */
 export async function readModelScanFindings(
   path: string,
   sourceRepositoryUrl: string,
@@ -106,26 +108,22 @@ export async function readModelScanFindings(
   const repositoryUrl = localScannerUrl(modelscan.label, [sourceRepositoryUrl]);
   const document = record(await readScannerJson(path), "ModelScan report");
   const summary = record(document["summary"], "ModelScan summary");
+  const checkout = repository && (await realpath(repository));
   const scope = {
     format: modelscan.format,
     repositoryUrl,
     modelscan_version: text(summary["modelscan_version"]),
-    ...scanScope(summary),
+    ...(await scanScope(summary, checkout)),
   };
   const issues = array(document["issues"], "ModelScan issues").map((issue) =>
     record(issue, "ModelScan issue"),
   );
-  const checkout = repository && (await realpath(repository));
   const rows = [];
   // Identical findings occur for repeated Keras Lambda layers.
   for (const group of Map.groupBy(issues, canonicalJson).values()) {
     const issue = group[0]!;
     const source = sourcePath(issue["source"], scope.separator);
-    const file = await modelFile(
-      source,
-      scope.scan_root,
-      source.includes(":") ? checkout : undefined,
-    );
+    const file = await modelFile(source, scope.scan_root, checkout);
     rows.push({ issue, file, occurrences: group.length });
   }
   return normalizeRecords(
@@ -169,13 +167,9 @@ async function modelscanCheckout({
     const issue = record(data["issue"], "ModelScan retained issue");
     const source = sourcePath(issue["source"], report["separator"]);
     const file = await modelFile(source, root, checkout);
-    if (!file?.present)
-      throw new CodexSecurityError(
-        JSON.stringify(file?.path ?? issue["source"]) +
-          " is not in the selected ModelScan checkout.",
-      );
     const { locations, details } = evidence;
     if (
+      !file ||
       data["scan_root"] !== root ||
       data["separator"] !== report["separator"] ||
       id !== issueId(issue, file) ||

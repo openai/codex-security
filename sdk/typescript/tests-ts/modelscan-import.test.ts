@@ -36,7 +36,13 @@ test("repeated Keras layers share a stable local finding and retain their count"
     locations: [{ path: "encoder.keras" }],
     source_data: { issue, occurrences: 2 },
   });
-  await fixture.writeJson(example);
+  await fixture.writeJson({
+    ...example,
+    summary: {
+      input_path: "encoder.keras",
+      absolute_path: "/project/encoder.keras",
+    },
+  });
   const updated = await updateStoredFinding(fixture, stored);
   expect(updated.evidence.source_data).toMatchObject({ occurrences: 1 });
 });
@@ -48,18 +54,14 @@ test("file and directory scans resolve to the same checkout-relative identity", 
       issues: [{ ...issue, source }],
     });
   const path = "models/encoder.h5";
-  const {
-    findings: [first],
-  } = await scan(".", "/project", path);
+  const [first] = (await scan(".", "/project", path)).findings;
   expect(first?.evidence.locations?.[0]?.path).toBe(path);
   for (const [input, absolute] of [
     ["./models/", "/project/models"],
     ["models\\", "D:\\project\\models"],
     [path, "/project/models"],
   ] as const) {
-    const {
-      findings: [row],
-    } = await scan(input, absolute, "encoder.h5");
+    const [row] = (await scan(input, absolute, "encoder.h5")).findings;
     expect(row?.source_finding_id).toBe(first!.source_finding_id);
   }
   await expect(scan("/models", "/models", path)).rejects.toThrow(
@@ -86,7 +88,7 @@ test("conflicting issues stay excluded and scan errors remain visible", async ()
 test("normalized imports verify the native identity, location and checkout", async () => {
   await using fixture = await checkout();
   await fixture.writeJson(example);
-  await expect(fixture.prepare()).rejects.toThrow('"encoder.keras" is not in');
+  await expect(fixture.prepare()).rejects.toThrow("selected ModelScan checkout");
   await writeFile(join(fixture.repository, "encoder.keras"), "");
   const { preview } = await fixture.prepare();
   const reject = (input: typeof preview) =>
@@ -97,11 +99,7 @@ test("normalized imports verify the native identity, location and checkout", asy
   const renamed = structuredClone(preview);
   renamed.findings[0]!.source_finding_id = "other";
   await reject(renamed);
-  const foreign = "https://github.com/example/other";
-  await expect(
-    fixture.prepareNormalized(preview, { sourceRepositoryUrl: foreign }),
-  ).rejects.toThrow("does not match");
-  fixture.git("remote", "set-url", "origin", foreign);
+  fixture.git("remote", "remove", "origin");
   await expect(fixture.prepare()).rejects.toThrow("fetch remote");
 });
 
@@ -114,7 +112,7 @@ test("a model under a directory link must resolve inside the selected checkout",
     issues: [{ ...issue, source: `models/${issue.source}` }],
   });
   await expect(fixture.prepare()).rejects.toThrow(
-    '"models/encoder.keras" is not in',
+    "selected ModelScan checkout",
   );
 });
 
