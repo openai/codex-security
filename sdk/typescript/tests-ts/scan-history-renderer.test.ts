@@ -234,6 +234,7 @@ describe("scan history renderer", () => {
 
   test.each([
     [60, "repository"],
+    [96, "repository"],
     [100, "repository"],
     [100, "scanRoot"],
   ] as const)(
@@ -257,9 +258,12 @@ describe("scan history renderer", () => {
       expect(output).toContain("utility");
       expect(output).not.toContain(other);
       if (filter === "repository") {
-        expect(list(linked)).toContain(linked);
-        expect(list(other)).toContain("utility");
-        expect(list(current)).not.toContain("REPOSITORY");
+        expect(list(linked, other)).toContain(linked);
+        const single = list(linked, linked);
+        expect(single.split(linked)).toHaveLength(2);
+        expect(single.includes("FINDINGS STATUS")).toBe(columns >= 80);
+        expect(list(other)).toContain(other);
+        expect(list(current)).not.toContain(current);
       }
     },
   );

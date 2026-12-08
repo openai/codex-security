@@ -1276,11 +1276,10 @@ CodexSecurity.prototype.run = async (repository, options) => {
     const stdout = await historyOutput(["list", "/demo/local"], deps);
     expect(stdout).toContain("CODEX SECURITY");
     expect(stdout).toContain("SCAN HISTORY");
-    expect(stdout).toMatch(/recent .*RUNNING/);
-    expect(stdout).toContain("completed");
+    expect(stdout).toMatch(/recent\n.*local.*RUNNING/);
+    expect(stdout).toMatch(/completed\n.*sibling.*COMPLETE/);
     expect(stdout).toContain("local  ·  9 scans  ·  latest: 8 findings");
-    expect(stdout).toMatch(/SCAN +DATE +MODE +FINDINGS +STATUS/);
-    expect(stdout).toMatch(/failed .*FAILED/);
+    expect(stdout).toMatch(/failed\n.*local.*FAILED/);
     for (const id of [
       deepId,
       standardId,
@@ -1290,14 +1289,14 @@ CodexSecurity.prototype.run = async (repository, options) => {
       "no-thread",
     ])
       expect(stdout).toMatch(
-        new RegExp(id + " .*RUNNING\\n +Last activity: " + cutoff),
+        new RegExp(id + "\n.*RUNNING\\n +Last activity: " + cutoff),
       );
     expect(stdout.match(/Last activity:/g)).toHaveLength(6);
     expect(stdout.match(/codex-security scans resume.*/g)).toEqual([
       `codex-security scans resume ${deepId}`,
       `codex-security scans resume ${standardId}`,
     ]);
-    expect(stdout).not.toMatch(/sibling|internal-id|private\/results|\x1b/);
+    expect(stdout).not.toMatch(/internal-id|private\/results|\x1b/);
   });
 
   test.each([

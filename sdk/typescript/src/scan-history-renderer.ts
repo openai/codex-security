@@ -210,31 +210,31 @@ export function renderScanHistory(
 
   if (command === "list") {
     const scans = result["scans"] as JsonObject[];
-    const root =
-      options.scanRoot ?? options.repository ?? scans[0]?.["targetPath"];
-    const repository = basename(String(root ?? ""));
     const latest = scans.find(
       (scan) => (scan["progress"] as JsonObject)["status"] === "complete",
     )?.["findingCount"];
     const repositoryPaths = new Set(
       scans.map((scan) => String(scan["targetPath"])),
     );
-    // Even a single result can come from a different linked worktree.
-    if (options.repository) repositoryPaths.add(options.repository);
-    const showRepository = repositoryPaths.size > 1;
-    const wide = width >= (showRepository ? 97 : 80);
+    const [target] = repositoryPaths;
+    const root = options.scanRoot ?? options.repository ?? target ?? "";
+    const multipleRepositories = repositoryPaths.size > 1;
+    if (multipleRepositories && options.repository)
+      repositoryPaths.add(options.repository);
+    const wide = width >= (multipleRepositories ? 97 : 80);
     const repositoryLabel = (path: string): string => {
       const name = basename(clean(path));
-      return wide && showRepository ? fitCell(name, 18, "") : name;
+      return wide && multipleRepositories ? fitCell(name, 18, "") : name;
     };
     const repositoriesByLabel = Map.groupBy(repositoryPaths, repositoryLabel);
     lines.push(
-      `  ${strong(clean(repository))}  ${accent("·")}  ${scans.length} ${scans.length === 1 ? "scan" : "scans"}${latest === undefined ? "" : `  ${accent("·")}  latest: ${clean(latest)} finding${latest === 1 ? "" : "s"}`}`,
-      "",
+      `  ${strong(clean(basename(root)))}  ${accent("·")}  ${scans.length} ${scans.length === 1 ? "scan" : "scans"}${latest === undefined ? "" : `  ${accent("·")}  latest: ${clean(latest)} finding${latest === 1 ? "" : "s"}`}`,
     );
+    if (!multipleRepositories && target && target !== root) wrap([target], 4);
+    lines.push("");
     if (wide) {
       lines.push(
-        `  ${strong("SCAN".padEnd(36))} ${strong("DATE".padEnd(10))} ${strong("MODE".padEnd(8))}${showRepository ? ` ${strong("REPOSITORY".padEnd(18))}` : ""} ${strong("FINDINGS")} ${strong("STATUS")}`,
+        `  ${strong("SCAN".padEnd(36))} ${strong("DATE".padEnd(10))} ${strong("MODE".padEnd(8))}${multipleRepositories ? ` ${strong("REPOSITORY".padEnd(18))}` : ""} ${strong("FINDINGS")} ${strong("STATUS")}`,
       );
     }
     for (const scan of scans) {
@@ -252,7 +252,7 @@ export function renderScanHistory(
       const ambiguous = repositoriesByLabel.get(label)!.length > 1;
       if (wide) {
         lines.push(
-          `  ${clean(scan["scanId"]).padEnd(36)} ${started.padEnd(10)} ${clean(scan["mode"]).padEnd(8)}${showRepository ? ` ${label}` : ""} ${findings.padEnd(8)} ${statusLabel}`,
+          `  ${clean(scan["scanId"]).padEnd(36)} ${started.padEnd(10)} ${clean(scan["mode"]).padEnd(8)}${multipleRepositories ? ` ${label}` : ""} ${findings.padEnd(8)} ${statusLabel}`,
         );
         if (ambiguous) wrap([repositoryPath], 4);
       } else {
@@ -260,7 +260,7 @@ export function renderScanHistory(
         const separator = `  ${accent("·")}  `;
         const summary = `${findings} finding${scan["findingCount"] === 1 ? "" : "s"}${separator}${statusLabel}`;
         const scanRepository = ambiguous ? clean(repositoryPath) : label;
-        const location = showRepository ? scanRepository + separator : "";
+        const location = multipleRepositories ? scanRepository + separator : "";
         const line = `    ${started}${separator}${location}${summary}`;
         if (location && stringWidth(line) > width) {
           lines.push(`    ${started}${separator}${summary}`);
