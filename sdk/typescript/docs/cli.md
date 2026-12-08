@@ -752,11 +752,18 @@ rewriting their contents. Older unfinished drafts must be updated to the current
 schema or completed with their original CLI/plugin version.
 
 Completed scans print progress and summaries to stderr and leave stdout empty
-unless explicit output options are selected. `--json` aliases `--format json`;
+by default. To write results to stdout, use `--format` with `toon`, `json`,
+`yaml`, or `jsonl`. `--json` is shorthand for `--format json`. To choose the
+format of an artifact from a saved scan, use [`export --export-format`](#export-findings).
+
+The `--format`, `--filter-output`, `--token-limit`, and `--token-offset`
+options accept either `--option value` or `--option=value`.
 `--headless` uses plain progress and skips interactive questions. Select `--auth`
-when a particular credential source is needed. `scan` argument and execution
-failures, and `scans rerun` and `scans resume` execution failures with JSON or
-JSONL output produce:
+when a particular credential source is needed.
+
+With JSON or JSONL output, `scan` argument and execution failures use the
+following format. Execution failures in `scans rerun` and `scans resume`
+use the same format.
 
 ```json
 { "status": "failed", "code": "SCAN_FAILED", "message": "..." }
@@ -772,8 +779,14 @@ For `scan` and `scan import`, `--no-json`, `--no-full-output` and
 Repeating a positive switch enables it again. `--no-json` leaves `--format json`
 and the `scan import --json FILE` input syntax unchanged.
 
-JSON token windows return the excerpt as a JSON string. With `--full-output`, the
-excerpt is in `data` and failure diagnostics remain in `error`.
+`--token-limit` and `--token-offset` take nonnegative integers and select a
+text view of the formatted result. Truncated JSON and JSONL views are returned
+as a JSON string containing the excerpt and its token range. With
+`--full-output`, the excerpt is in `data` and `meta.nextOffset` identifies
+the next page when more tokens are available. `--token-count` returns the
+estimated size instead. A failed full-output JSON or JSONL response always
+retains its error code and message. If the failure carries result data,
+`--token-count` reports its size in `meta.tokenCount`.
 
 If the scan target changed, the error explains that the results no longer
 represent the current checkout. Retained sealed results remain available under
@@ -3174,20 +3187,6 @@ completion include `scan import` alongside `scan [repository]`. Generate a
 completion script with `completions bash|fish|nushell|zsh`; add `--json` to return
 it as a JSON string. When an omitted command or subcommand displays help, `--json`
 returns the menu text, or puts it in `data` with `--full-output`.
-
-Scan output supports `--format toon|json|yaml|jsonl` and `--full-output`. The
-existing `--format`, `--filter-output`, `--token-limit`, and `--token-offset`
-options accept either
-`--option value` or `--option=value`.
-
-`--token-limit` and `--token-offset` take nonnegative integers and select a
-text view of the formatted result. Truncated JSON and JSONL views are returned
-as a JSON string containing the excerpt and its token range. With
-`--full-output`, the excerpt is in `data` and `meta.nextOffset` identifies
-the next page when more tokens are available. `--token-count` returns the
-estimated size instead. A failed full-output JSON or JSONL response always
-retains its error code and message. If the failure carries result data,
-`--token-count` reports its size in `meta.tokenCount`.
 
 `skills add` syncs generated CLI command guidance; it does not install the full
 Codex Security plugin. `mcp add` registers the CLI as an MCP server, exposing
