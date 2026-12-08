@@ -98,7 +98,7 @@ function nativeDiagnostics(stdout: string): string {
 // Git and rg write raw POSIX bytes in NUL-delimited lists. A replacement
 // character from lossy decoding could refer to a different worktree file.
 function decodePaths(bytes: Buffer, include?: (filename: string) => boolean) {
-  const paths: string[] = [];
+  const paths = new Set<string>();
   let reason: string | undefined;
   let start = 0;
   while (start < bytes.length) {
@@ -108,7 +108,7 @@ function decodePaths(bytes: Buffer, include?: (filename: string) => boolean) {
     start = end + 1;
     const path = entry.toString();
     if (include && !include(basename(path))) continue;
-    if (isUtf8(entry)) paths.push(path);
+    if (isUtf8(entry)) paths.add(path);
     else reason = "A discovered path was not UTF-8.";
   }
   return { paths, reason };
@@ -606,7 +606,7 @@ export function localProvider(
         signal,
         "list",
       );
-      const visible = new Set(decodePaths(list.stdout).paths);
+      const { paths: visible } = decodePaths(list.stdout);
       return paths.map(toRelative).filter((file) => visible.has(file));
     }
     const rg = await tool("rg");
@@ -633,7 +633,7 @@ export function localProvider(
       signal,
       "list",
     );
-    const visible = new Set(decodePaths(list.stdout).paths);
+    const { paths: visible } = decodePaths(list.stdout);
     return paths.filter((file) => visible.has(file)).map(toRelative);
   }
 
@@ -677,10 +677,11 @@ export function localProvider(
     signal: AbortSignal,
   ) {
     const { stdout, truncated } = await list;
-    const { paths, reason: invalidPath } = decodePaths(stdout, include);
+    const listing = decodePaths(stdout, include);
+    const paths = [...listing.paths];
     let reason = truncated
       ? "Tracked ignored file listing did not finish."
-      : invalidPath;
+      : listing.reason;
     for (let offset = 0; offset < paths.length; offset += SOURCE_BATCH_SIZE) {
       const inputs: { path: string; handle: FileHandle }[] = [];
       try {
@@ -738,7 +739,7 @@ export function localProvider(
             );
             if (match.truncated)
               reason ??= "Tracked ignored file search did not finish.";
-            const found = new Set(decodePaths(match.stdout).paths);
+            const { paths: found } = decodePaths(match.stdout);
             for (const [index, { path }] of inputs.entries())
               if (found.has(names[index])) files.add(path);
           } catch (error) {
@@ -1256,8 +1257,7 @@ export function localProvider(
                   undefined,
                   "files",
                 );
-            const { paths, reason: invalidPath } = decodePaths(stdout);
-            const matched = new Set(paths);
+            const { paths: matched, reason: invalidPath } = decodePaths(stdout);
             let reason = truncated ? "File discovery did not finish." : gitGap;
             if (git && !reason) {
               ignoredFiles ??= trackedIgnoredFiles(
