@@ -257,18 +257,20 @@ def _indexed_findings(
 
     findings = []
     for occurrences in finding_groups:
-        latest = max(
-            occurrences,
-            key=lambda row: (timestamp_key(row["created_at"]), row["occurrence_id"]),
-        )
         # Keep triage and history group-wide even when inspecting an older occurrence.
-        selected = latest
+        selected = None
         if occurrence_id is not None:
             selected = next(
                 (row for row in occurrences if row["occurrence_id"] == occurrence_id), None
             )
             if selected is None:
                 continue
+        latest = max(
+            occurrences,
+            key=lambda row: (timestamp_key(row["created_at"]), row["occurrence_id"]),
+        )
+        if selected is None:
+            selected = latest
         decision = max(
             (row for row in occurrences if row["decision_status"] is not None),
             key=lambda row: (timestamp_key(row["decision_updated_at"]), row["occurrence_id"]),
@@ -325,6 +327,8 @@ def _indexed_findings(
                 ),
             }
         )
+        if occurrence_id is not None:
+            break
 
     findings.sort(key=lambda finding: finding["occurrence_id"])
     findings.sort(
