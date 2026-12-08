@@ -813,6 +813,12 @@ function publicationIssueUrl(value: string | undefined): string | undefined {
   return value;
 }
 
+function createIsolatedRuntimeHome(protectedRoots: string[]) {
+  return createIsolatedHome(undefined, (path) =>
+    requireOutputOutsideRepositories(protectedRoots, path, "runtime"),
+  );
+}
+
 function renderImportedFindings(
   repository: string,
   findings: readonly StoredExternalFinding[],
@@ -1832,13 +1838,10 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
     const workspace =
       pluginPath === undefined
         ? undefined
-        : await createIsolatedHome(undefined, (path) =>
-            requireOutputOutsideRepositories(
-              [...protectedRoots, ...gitProtectedRoots],
-              path,
-              "runtime",
-            ),
-          );
+        : await createIsolatedRuntimeHome([
+            ...protectedRoots,
+            ...gitProtectedRoots,
+          ]);
     try {
       return await runWorkbench(
         {
@@ -2119,9 +2122,7 @@ async function runCodexSkillProcess(
             output.signal,
           )),
         ];
-        stackHome = await createIsolatedHome(undefined, (path) =>
-          requireOutputOutsideRepositories(protectedRoots, path, "runtime"),
-        );
+        stackHome = await createIsolatedRuntimeHome(protectedRoots);
         credentialConfig = ambientConfig;
         selected = { ...selected, CODEX_HOME: stackHome };
         args = [
@@ -4588,6 +4589,14 @@ export async function main(
               action += ` and skip ${formatItemCount(excluded, "excluded record")}`;
             return prompt.confirm(`${action}?`, false, controller.signal);
           };
+          const showFindingSample = (
+            findings: LocalExternalImportPreview["findings"],
+          ) => {
+            for (const finding of findings.slice(0, 5))
+              writeDiagnostic(
+                `  ${diagnosticValue(finding.source_finding_id)} [${finding.evidence.severity}] ${diagnosticValue(finding.evidence.title)}\n`,
+              );
+          };
           const showScannerReport = (
             preview: LocalExternalImportPreview | ExternalPublicationPreview,
           ) => {
@@ -4791,10 +4800,7 @@ export async function main(
                     `Local repository: ${diagnosticValue(preview.repository)}\nSource: ${preview.source.provider} / ${diagnosticValue(preview.source.source_key)}\nRead: ${preview.read}  Ready: ${preview.findings.length}  Excluded: ${preview.excluded.length}\n`,
                   );
                   showExclusions(preview.excluded);
-                  for (const finding of preview.findings.slice(0, 5))
-                    writeDiagnostic(
-                      `  ${diagnosticValue(finding.source_finding_id)} [${finding.evidence.severity}] ${diagnosticValue(finding.evidence.title)}\n`,
-                    );
+                  showFindingSample(preview.findings);
                   writeDiagnostic(
                     `${collector ? `Collected from: ${collector}` : `Evidence file: ${diagnosticValue(report)}`}\nThese findings are not assessed by Codex. Use --dry-run --json for full evidence.\n`,
                   );
@@ -4858,10 +4864,7 @@ export async function main(
               writeDiagnostic(
                 `Severities: ${[...severities].map(([severity, count]) => `${severity}: ${count}`).join("  ")}\n`,
               );
-              for (const finding of preview.findings.slice(0, 5))
-                writeDiagnostic(
-                  `  ${diagnosticValue(finding.source_finding_id)} [${finding.evidence.severity}] ${diagnosticValue(finding.evidence.title)}\n`,
-                );
+              showFindingSample(preview.findings);
               if (preview.findings.length > 5)
                 writeDiagnostic(
                   `Showing 5 of ${preview.findings.length} findings.\n`,
@@ -5132,9 +5135,7 @@ export async function main(
               { cwd },
             )),
           ];
-          const directory = await createIsolatedHome(undefined, (path) =>
-            requireOutputOutsideRepositories(roots, path, "runtime"),
-          );
+          const directory = await createIsolatedRuntimeHome(roots);
           try {
             const file = join(directory, "report.json");
             await writeFile(file, JSON.stringify(capture), {

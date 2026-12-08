@@ -89,11 +89,17 @@ test("saved collector scopes use the same source on replay and change across pro
       null,
     ]),
   );
-  await f.write(snykRestFixture());
+  // Native scope is available before the destination supplies its SCM references.
+  const url = "https://git.example.test/Example/Project";
+  const rest = snykRestFixture("open-source", { sourceRepositoryUrl: url });
+  const project = JSON.parse(rest.projectJson);
+  project.attributes.origin = "cli";
+  project.relationships.target.data.attributes.url =
+    "git@git.example.test:example/project.git";
+  await f.write({ ...rest, projectJson: JSON.stringify(project) });
   const snyk = await f.resolve("snyk");
   await f.write(snykRestFixture("code"));
   expect((await f.resolve("snyk")).sourceKey).not.toBe(snyk.sourceKey);
-  const url = "https://git.example.test/Example/Project";
   const semgrep = (ref: string) => ({
     format: "semgrep-platform-selection/v1",
     deployment: "demo",
