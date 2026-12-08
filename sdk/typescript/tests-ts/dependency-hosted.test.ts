@@ -598,8 +598,9 @@ test("draft exports stay editable and finalization seals the reviewed revision",
       ],
     });
   await submit(handler.reason, 0);
-  const reportPath = join(dir.path, "draft.json");
-  const draft = await run(["draft", "--json", "--report-file", reportPath]);
+  const filename = " draft.json";
+  const reportPath = join(repo, filename);
+  const draft = await run(["draft", "--json", "--report-file", filename]);
   expect(JSON.parse(await readFile(reportPath, "utf8"))).toEqual(draft.report);
   const issue = draft.report.vulnerabilities[0];
   expect(issue.findings[0]).toMatchObject({
