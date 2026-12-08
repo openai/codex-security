@@ -22,7 +22,12 @@ import {
   requireOutputOutsideRepositories,
   validatePreparedOutputDir,
 } from "./runtime.js";
-import { sarifRunRepositories, stableId, text } from "./scanner-import.js";
+import {
+  readScannerJson,
+  sarifRunRepositories,
+  stableId,
+  text,
+} from "./scanner-import.js";
 import { validScannerRepositoryUrl } from "./scanner-repository-url.js";
 import { readSemgrepReport } from "./semgrep-findings.js";
 import {
@@ -153,8 +158,11 @@ function singleScope(findings: ExternalFinding[], pattern: RegExp) {
 /** Reuse validated reader identities and preserve collection scope across replay and retries. */
 async function reportKey(selection: Selection): Promise<string | undefined> {
   const { provider, file } = selection;
-  if (!["github", "sonar", "snyk", "continuum", "trivy"].includes(provider))
-    return;
+  if (provider === "snyk") {
+    const { snykRestSourceKey } = await import("./snyk-rest-findings.js");
+    return snykRestSourceKey(await readScannerJson(file));
+  }
+  if (!["github", "sonar", "continuum", "trivy"].includes(provider)) return;
   const { findings: parsed } = await readExternalFindings(
     file,
     selection,
@@ -175,18 +183,6 @@ async function reportKey(selection: Selection): Promise<string | undefined> {
           report["project"],
           report["branch"] ?? null,
           report["pullRequest"] ?? null,
-        ]);
-      break;
-    }
-    case "snyk": {
-      const scope =
-        "snykRestContext" in parsed ? parsed.snykRestContext : undefined;
-      if (isRecord(scope))
-        return stableId("snyk-rest", [
-          scope["apiOrigin"],
-          scope["organizationId"],
-          scope["projectId"],
-          scope["product"],
         ]);
       break;
     }
