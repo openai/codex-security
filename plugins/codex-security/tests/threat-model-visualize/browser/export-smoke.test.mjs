@@ -146,15 +146,14 @@ test('inspector keyboard navigation preserves the selected route and detection b
   ]) {
     for (const type of ['keyDown', 'keyUp'])
       await send('Input.dispatchKeyEvent', {type, key, code: key, modifiers});
-    assert.equal(await evaluate('document.activeElement.dataset.panel'), selected, key);
     const tabs = await evaluate(`[...document.querySelectorAll('[role=tab]')].map(tab => {
       const panel = document.getElementById(tab.getAttribute('aria-controls'));
-      return {id: tab.dataset.panel, tabIndex: tab.tabIndex, selected: tab.ariaSelected,
-        hidden: panel.hidden, labelled: panel.getAttribute('aria-labelledby') === tab.id};
+      return {id: tab.dataset.panel, focused: tab === document.activeElement, tabIndex: tab.tabIndex,
+        selected: tab.ariaSelected, hidden: panel.hidden, labelled: panel.getAttribute('aria-labelledby') === tab.id};
     })`);
     assert.deepEqual(tabs, ['path', 'controls'].map(id => ({
-      id, tabIndex: id === selected ? 0 : -1, selected: String(id === selected),
-      hidden: id !== selected, labelled: true,
+      id, focused: id === selected, tabIndex: id === selected ? 0 : -1,
+      selected: String(id === selected), hidden: id !== selected, labelled: true,
     })), key);
   }
   await click('[data-control="audit"]');
