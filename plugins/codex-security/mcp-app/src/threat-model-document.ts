@@ -1,4 +1,4 @@
-import { type ArtifactContext, optionalString } from "./artifact-context.js";
+import type { ArtifactContext } from "./artifact-context.js";
 import {
   artifactDestination,
   readArtifactJsonObject,
@@ -48,7 +48,6 @@ async function writeCurrentThreatModelDocument(
       "threat model document",
     );
     const target = asRecord(document?.target);
-    const diff = target?.kind === "git_diff" ? target : undefined;
     const snapshotDigest =
       target?.snapshotDigest ??
       asRecord(context.targetContract?.target)?.requiredSnapshotDigest;
@@ -61,9 +60,9 @@ async function writeCurrentThreatModelDocument(
         source: context.layout,
         scanId: context.scanId,
         target: context.repoRoot,
-        baseRevision: optionalString(diff?.baseRevision),
-        revision: optionalString(diff?.headRevision) ?? context.targetRevision,
-        snapshotDigest: optionalString(snapshotDigest),
+        revision: context.targetRevision,
+        snapshotDigest:
+          typeof snapshotDigest === "string" ? snapshotDigest : undefined,
         status: context.status ?? "running",
         provisional: context.status !== "complete",
         scanScope: includePaths && { includePaths, excludePaths },

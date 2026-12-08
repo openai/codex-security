@@ -156,7 +156,7 @@ function requireString(value: unknown, message: string): string {
   return result;
 }
 
-export function optionalString(value: unknown): string | undefined {
+function optionalString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value : undefined;
 }
 

@@ -191,31 +191,44 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
         self.assertEqual((self.scan_dir / "scan-manifest.json").read_bytes(), before)
         self.assertFalse((self.scan_dir / "threatmodel.md").exists())
 
-    def test_finalization_preserves_diff_summary_and_revisions(self) -> None:
+    def test_finalization_preserves_markdown_summary_and_embeds_it_in_report(self) -> None:
         body = "# Existing threat model\n\n## Assumptions\n\nPrivate inputs stay isolated.\n"
-        scan = self.manifest["scan"]
         model = {"summary": body}
-        scan["threatModel"] = model
-        scan["target"].pop("revision")
-        scan["target"].update(kind="git_diff", baseRevision="base", headRevision="head")
+        self.manifest["scan"]["threatModel"] = model
         self.write_sealed_scan()
         self.assertEqual(self.read_json("scan-manifest.json")["scan"]["threatModel"], model)
-        path = self.scan_dir / "threatmodel.md"
-        document = path.read_bytes()
-        self.assertIn(body.encode(), document)
-        self.assertIn(b"- Diff base: base\n- Revision: head\n", document)
-        path.write_bytes(document.replace(b"- Diff base: base\n", b""))
-        description = FINALIZER.describe_threat_model(self.scan_dir)
-        self.assertEqual(description["path"], str(path))
-        self.assertEqual(description["provenance"]["baseRevision"], "base")
-        self.assertEqual(description["provenance"]["revision"], "head")
-        self.assertEqual(FINALIZER.build_threat_model_export(self.scan_dir), document)
-        path.write_bytes(document.replace(b"Diff base: base", b"Diff base: other"))
-        self.assertIsNone(FINALIZER.describe_threat_model(self.scan_dir)["path"])
+        self.assertIn(body, (self.scan_dir / "threatmodel.md").read_text(encoding="utf-8"))
         report = (self.scan_dir / "report.md").read_text(encoding="utf-8")
         self.assertIn("Private inputs stay isolated.", report)
         self.assertIn("Existing threat model", report)
         self.assertNotIn("\n# Existing threat model\n", report)
+
+    def test_diff_export_recognizes_only_current_and_exact_legacy_documents(self) -> None:
+        scan = self.manifest["scan"]
+        scan["threatModel"] = {"summary": "Service boundaries."}
+        target = scan["target"]
+        target.pop("revision")
+        target.update(kind="git_diff", baseRevision="base", headRevision="head")
+        path = self.scan_dir / "threatmodel.md"
+        revisions = b"- Diff base: base\n- Revision: head\n"
+        for fields, old_revision in [({}, "head"), ({"revision": "old"}, "old")]:
+            scan["target"] = target | fields
+            self.write_sealed_scan()
+            document = path.read_bytes()
+            self.assertIn(revisions, document)
+            legacy = document.replace(revisions, f"- Revision: {old_revision}\n".encode())
+            path.write_bytes(legacy)
+            description = FINALIZER.describe_threat_model(self.scan_dir)
+            self.assertEqual(description["path"], str(path))
+            self.assertEqual(description["provenance"]["baseRevision"], "base")
+            self.assertEqual(description["provenance"]["revision"], "head")
+            self.assertEqual(FINALIZER.build_threat_model_export(self.scan_dir), document)
+            for stale in (
+                document.replace(b"Diff base: base", b"Diff base: other"),
+                legacy.replace(b"Service boundaries.", b"Stale model."),
+            ):
+                path.write_bytes(stale)
+                self.assertIsNone(FINALIZER.describe_threat_model(self.scan_dir)["path"])
 
     def test_missing_threat_model_does_not_create_placeholder(self) -> None:
         self.write_sealed_scan()
