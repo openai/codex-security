@@ -48,7 +48,7 @@ def receipt_for(validated: dict, **fields) -> dict:
 def issues(workbench_api, monkeypatch, tmp_path):
     monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(tmp_path / "state"))
 
-    def invoke(scan_dir, action="record", *, destination=LINEAR, **fields):
+    def invoke(scan_dir, action, *, destination=LINEAR, **fields):
         return workbench_api["publication"].finding_issues(
             workbench_api["_WORKBENCH_PUBLICATION_CONTEXT"],
             {
@@ -272,7 +272,7 @@ def test_issue_tracks_occurrences_of_one_finding_per_destination(tmp_path, issue
     ("request_fields", "receipt_fields", "message"),
     [
         ({"action": {"action": "record"}}, {}, "require inspect, prepare, or record action"),
-        ({"destination": {"type": ["jira"]}}, {}, "destination"),
+        ({"destination": {**LINEAR, "type": ["linear"]}}, {}, "finding issue destination"),
         ({"expectedScanId": "other"}, {}, "selected scan identifier"),
         ({"findingIds": ["other"]}, {}, "finding IDs must belong to the sealed scan"),
         ({}, {"occurrenceId": "other"}, "receipt does not belong"),
@@ -284,15 +284,15 @@ def test_invalid_request_is_rejected_before_creating_state(
     tmp_path, source, issues, request_fields, receipt_fields, message
 ) -> None:
     scan_dir, validated = source
+    payload = {"action": "record", **request_fields}
     with pytest.raises(SystemExit, match=message):
-        issues(scan_dir, **request_fields, receipts=[receipt_for(validated, **receipt_fields)])
+        issues(scan_dir, **payload, receipts=[receipt_for(validated, **receipt_fields)])
     assert not (tmp_path / "state").exists()
 
 
 def test_damaged_seal_is_rejected_before_creating_state(tmp_path, source, issues) -> None:
     scan_dir, validated = source
-    state = tmp_path / "state"
     (scan_dir / "findings.json").write_text("{}")
     with pytest.raises(SystemExit, match="source validation failed"):
         issues(scan_dir, "record", receipts=[receipt_for(validated)])
-    assert not state.exists()
+    assert not (tmp_path / "state").exists()

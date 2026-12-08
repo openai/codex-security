@@ -172,11 +172,8 @@ def validate_issue_receipts(receipts: Any, selected: dict[str, str]) -> list[dic
 
 
 def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
-    if not isinstance(payload, dict) or payload.get("action") not in (
-        "inspect",
-        "prepare",
-        "record",
-    ):
+    action = payload.get("action") if isinstance(payload, dict) else None
+    if action not in ("inspect", "prepare", "record"):
         raise SystemExit("Finding issues require inspect, prepare, or record action.")
     if not isinstance(payload.get("scanDirectory"), str):
         raise SystemExit("Finding issues require a sealed scan directory.")
@@ -200,9 +197,7 @@ def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
         raise SystemExit("Selected finding IDs must belong to the sealed scan.")
     selected = {finding_id: available[finding_id] for finding_id in finding_ids}
     receipts = (
-        validate_issue_receipts(payload.get("receipts"), selected)
-        if payload["action"] == "record"
-        else []
+        validate_issue_receipts(payload.get("receipts"), selected) if action == "record" else []
     )
     result = {
         "scanId": scan_id,
@@ -212,7 +207,7 @@ def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
         "receipts": [],
     }
     path = db.database_path()
-    if payload["action"] == "inspect" or require_history:
+    if action == "inspect" or require_history:
         try:
             path.stat()
         except FileNotFoundError:
@@ -225,7 +220,7 @@ def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
             return result
         except PermissionError:
             pass  # Let SQLite report the open failure used by the host's state fallback.
-    if payload["action"] == "inspect":
+    if action == "inspect":
         try:
             connection = sqlite3.connect(readonly_sqlite_uri(path), uri=True, timeout=5)
         except sqlite3.OperationalError as exc:
@@ -236,15 +231,15 @@ def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
     else:
         connection = db.connect()
     with closing(connection):
-        connection.execute("BEGIN" if payload["action"] == "inspect" else "BEGIN IMMEDIATE")
+        connection.execute("BEGIN" if action == "inspect" else "BEGIN IMMEDIATE")
         with connection:
             if require_history:
                 verify_publication_history(db, connection, scan_id, validated["scanDir"], findings)
-            if payload["action"] == "inspect":
+            if action == "inspect":
                 result["receipts"] = inspect_issue_receipts(
                     connection, payload["destination"], key, list(selected)
                 )
-            elif payload["action"] == "record":
+            elif action == "record":
                 timestamp = db.now()
                 for receipt in receipts:
                     conflicting = connection.execute(
