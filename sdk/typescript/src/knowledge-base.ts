@@ -373,8 +373,6 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     let documentElement = false;
     let ignoredDepth = 0;
     let instructionText = false;
-    // Paragraph properties list tab stops as w:tab elements inside w:tabs.
-    let tabStops = false;
     // Content controls mark unfilled prompt text with w:showingPlcHdr.
     const placeholders: boolean[] = [];
     const local = (name: string) => name.slice(name.lastIndexOf(":") + 1);
@@ -428,6 +426,8 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       });
       if (
         ignoredDepth > 0 ||
+        // Paragraph tab stops use w:tab elements inside w:tabs.
+        localName === "tabs" ||
         localName === "del" ||
         localName === "delText" ||
         localName === "delInstrText" ||
@@ -464,8 +464,7 @@ function extractDocx(path: string, bytes: Uint8Array): string {
           fields.at(-1)!.instructions = false;
         else if (type === "end") finishField(true);
       } else if (localName === "br" || localName === "cr") append("\n");
-      else if (localName === "tabs") tabStops = true;
-      else if (localName === "tab" && !tabStops) append("\t");
+      else if (localName === "tab" || localName === "ptab") append("\t");
       else if (localName === "noBreakHyphen") append("-");
     });
     parser.on("closetag", ({ name, attributes, isSelfClosing }) => {
@@ -489,7 +488,6 @@ function extractDocx(path: string, bytes: Uint8Array): string {
         append(content);
       }
       if (localName === "instrText") instructionText = false;
-      if (localName === "tabs") tabStops = false;
       if (!isSelfClosing && localName === "p") append("\n");
     });
     // Word stores drawing positions and relative sizes as character data.
