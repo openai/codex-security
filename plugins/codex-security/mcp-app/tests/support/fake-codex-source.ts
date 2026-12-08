@@ -29,6 +29,7 @@ const launch = {
   configPath: env.CODEX_SECURITY_CONFIG_PATH,
   cacheDirectory: env.XDG_CACHE_HOME,
   temporaryEnvironment: pick('TEMP', 'TMP'),
+  installerEnvironment: pick('NPM_CONFIG_USERCONFIG', 'NODE_EXTRA_CA_CERTS'),
   providerKey: env.SYNTHETIC_GATEWAY_KEY,
   providerHeaders: pick('SYNTHETIC_HEADER_VALUE', 'OPENROUTER_API_KEY', 'FIREWORKS_API_KEY'),
   gitEnvironment: pick('PATH', 'HOME', 'NODE_OPTIONS', 'NODE_DEBUG', 'NODE_EXTRA_CA_CERTS',
