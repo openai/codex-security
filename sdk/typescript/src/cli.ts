@@ -236,7 +236,6 @@ import {
   EXTERNAL_CODEX_PROVIDERS,
   isExternalModelProvider,
   mergeCodexOverrides,
-  hasCommandAuth,
   inlineToml,
   quoteTomlString,
   modelProviderConfigOverride,
@@ -250,7 +249,8 @@ import {
   scanModel,
   scanModelConfiguration,
   scanModelProvider,
-  scanProviderEnvKey,
+  scanProviderAuth,
+  DAYBREAK_FEATURES,
   writeCodexConfig,
   type CodexSecurityConfig,
   type ExternalModelProvider,
@@ -538,11 +538,6 @@ const SKILL_CONFIG_OPTIONS = MODEL_OPTIONS.extend({
   codex: repeatedValue("--codex").describe(SKILL_CODEX_OVERRIDE_DESCRIPTION),
 });
 type SkillConfiguration = z.infer<typeof SKILL_CONFIG_OPTIONS>;
-const DAYBREAK_FEATURES = [
-  "cli_daybreak",
-  "api_key_cyber_access_programs",
-  "api_key_model_discovery",
-] as const;
 const CODEX_OVERRIDE_DESCRIPTION = `Repeat TOML KEY=VALUE; e.g. --codex "model_reasoning_effort='high'". Prefer --effort for reasoning effort.`;
 const RUNTIME_OPTION_SCHEMAS = runtimeOptions(optionValue);
 
@@ -12156,17 +12151,19 @@ async function chooseInteractiveAuthentication(
   dependencies: CliDependencies,
 ): Promise<ScanAuthMode | undefined> {
   const { auth, config, signal } = options;
+  if (errorOutput.isTTY !== true) return auth;
+  const { modelProvider, commandAuth, providerEnvKey } =
+    scanProviderAuth(config);
   if (
-    errorOutput.isTTY !== true ||
-    hasCommandAuth(config) ||
-    scanProviderEnvKey(config) !== undefined ||
+    commandAuth ||
+    providerEnvKey !== undefined ||
     (auth !== undefined && auth !== "auto")
   )
     return auth;
   const authentication = scanAuthentication(
     dependencies.environment,
     auth,
-    scanModelProvider(config),
+    modelProvider,
   );
   if (authentication.method !== "api_key") return auth;
   const prompt =
@@ -12330,9 +12327,7 @@ async function executeScan(
   let security: ReturnType<CliDependencies["createSecurity"]> | null = null;
   let result: ScanResult | null = null;
   let preflight: ScanPreflight | null = null;
-  let effectiveModel = DEFAULT_SCAN_MODEL_CONFIGURATION.model;
-  let effectiveReasoningEffort =
-    DEFAULT_SCAN_MODEL_CONFIGURATION.reasoningEffort;
+  let effectiveModel = DEFAULT_SCAN_MODEL_CONFIGURATION;
   let providerOptions: SkillRunOptions = { provider: "openai" };
   let patchOtel: JsonObject | undefined;
   let auth: ScanAuthMode | undefined = arguments_.auth;
@@ -12382,10 +12377,13 @@ async function executeScan(
             scanCodexHome(dependencies.environment),
           )
         : { ...DEFAULT_CODEX_CONFIG, ...config.codexOverrides };
-    ({ model: effectiveModel, reasoningEffort: effectiveReasoningEffort } =
-      scanModelConfiguration(effectiveConfiguration));
+    effectiveModel = scanModelConfiguration(effectiveConfiguration);
     resolvedConfiguration = resolveCodexProfile(effectiveConfiguration);
-    const provider = scanModelProvider(effectiveConfiguration);
+    const {
+      modelProvider: provider,
+      commandAuth,
+      providerEnvKey,
+    } = scanProviderAuth(effectiveConfiguration, resolvedConfiguration);
     const otel = resolvedConfiguration["otel"];
     if (isJsonObject(otel)) patchOtel = otel;
     auth =
@@ -12422,9 +12420,9 @@ async function executeScan(
           dependencies.environment,
           auth,
           provider,
-          hasCommandAuth(effectiveConfiguration),
+          commandAuth,
           arguments_.dryRun,
-          scanProviderEnvKey(effectiveConfiguration),
+          providerEnvKey,
         );
     diagnostic("scan.configuration", {
       cli_version: VERSION,
@@ -12448,8 +12446,8 @@ async function executeScan(
         typeof selectedProfileName === "string"
           ? selectedProfileName
           : undefined,
-      model: effectiveModel,
-      reasoning_effort: effectiveReasoningEffort,
+      model: effectiveModel.model,
+      reasoning_effort: effectiveModel.reasoningEffort,
     });
     progress = new Progress(
       errorOutput,
@@ -12464,7 +12462,7 @@ async function executeScan(
         repository: resolveCliPath(directory, repository),
         mode: arguments_.mode,
         showCost,
-        model: scanModelConfiguration(effectiveConfiguration),
+        model: effectiveModel,
         pricingContext: scanPricingContext(
           effectiveConfiguration,
           dependencies.environment,
@@ -13249,8 +13247,8 @@ async function executeScan(
   if (preflight !== null) {
     const effectivePreflight: ScanPreflight = {
       ...preflight,
-      model: effectiveModel,
-      reasoningEffort: effectiveReasoningEffort,
+      model: effectiveModel.model,
+      reasoningEffort: effectiveModel.reasoningEffort,
     };
     progress?.stage(
       effectivePreflight.mode === "deep"
@@ -13452,8 +13450,8 @@ async function executeScan(
         selected,
         {
           codex: [
-            `model=${quoteTomlString(effectiveModel)}`,
-            `model_reasoning_effort=${quoteTomlString(effectiveReasoningEffort)}`,
+            `model=${quoteTomlString(effectiveModel.model)}`,
+            `model_reasoning_effort=${quoteTomlString(effectiveModel.reasoningEffort)}`,
             `daybreak=${inlineToml(resolvedConfiguration["daybreak"] ?? false)}`,
             ...(isJsonObject(analytics) && analytics["enabled"] !== undefined
               ? [`analytics.enabled=${JSON.stringify(analytics["enabled"])}`]
