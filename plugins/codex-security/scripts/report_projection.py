@@ -4,38 +4,14 @@
 from __future__ import annotations
 
 import argparse
-import html
 import json
 import re
 from collections import Counter
 from collections.abc import Iterator
+from html import escape
 from itertools import chain
 from typing import Any
 
-_HTML_EXPORT_STYLE = """
-:root { color-scheme: light dark; }
-body { font: 15px/1.45 system-ui, sans-serif; margin: 1.5rem auto; max-width: 72rem;
-  padding: 0 1rem; overflow-wrap: anywhere; }
-h1 { font-size: 1.5rem; margin: 0 0 .35rem; }
-table { border-collapse: collapse; width: 100%; margin: 1rem 0 2rem; }
-th, td { border-bottom: 1px solid #ccc; text-align: left; padding: .45rem .5rem;
-  vertical-align: top; }
-th { font-size: .8rem; letter-spacing: .04em; text-transform: uppercase; }
-.sev { display: inline-block; border-radius: .25rem; font-size: .75rem;
-  font-weight: 600; padding: .1rem .45rem; text-transform: uppercase; color: white; }
-.critical { background: #7f1d1d; }
-.high { background: #b91c1c; }
-.medium { background: #b45309; }
-.low { background: #1d4ed8; }
-.informational { background: #4b5563; }
-.finding { border-top: 1px solid #ccc; margin: 1.5rem 0; padding-top: 1rem; }
-.finding h2 { font-size: 1.1rem; }
-dl { display: grid; gap: .25rem 1rem; grid-template-columns: max-content 1fr; }
-dt { font-weight: 600; }
-dd { margin: 0; white-space: pre-wrap; }
-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .9em; }
-a { color: inherit; }
-""".strip()
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "informational": 4}
 CONFIDENCE_ORDER = {"high": 0, "medium": 1, "low": 2}
 REPORTABLE_SEVERITIES = {"critical", "high", "medium", "low"}
@@ -94,8 +70,12 @@ def _escape_markdown(value: str) -> str:
     return re.sub(pattern, escape, value)
 
 
+def _plain_text(value: Any, fallback: str) -> str:
+    return value if isinstance(value, str) and value.strip() else fallback
+
+
 def _text(value: Any, fallback: str) -> str:
-    candidate = value if isinstance(value, str) and value.strip() else fallback
+    candidate = _plain_text(value, fallback)
     normalized = " ".join(candidate.split())
     if re.match(r"^(?:#{1,6}\s|[-*+]\s|>\s|```|~~~|\d+[.)]\s|\|)", normalized):
         normalized = f"Text: {normalized}"
@@ -435,8 +415,10 @@ def _code_evidence_location(item: dict[str, Any]) -> str:
     location = item.get("location")
     if isinstance(location, str):
         return " ".join(location.split())
-    if isinstance(location, dict):
-        item = location
+    return _location_label(location if isinstance(location, dict) else item)
+
+
+def _location_label(item: dict[str, Any]) -> str:
     path = item.get("path")
     start = item.get("startLine")
     end = item.get("endLine")
@@ -492,8 +474,11 @@ def review_warnings(manifest: dict[str, Any], coverage: dict[str, Any]) -> list[
     return [*reasons, *warnings]
 
 
-def _empty_findings_message(scan: dict[str, Any], note: str = "") -> str:
-    if scan.get("status") in {"failed", "canceled", "interrupted"}:
+def _findings_notice(scan: dict[str, Any], findings: list, note: str = "") -> str:
+    stopped = scan.get("status") in ("failed", "canceled", "interrupted")
+    if findings:
+        return "The scan stopped early. These findings reflect a partial review." if stopped else ""
+    if stopped:
         message = note or "No findings were retained before the scan stopped."
         return message + " The scan did not complete. No vulnerability conclusion can be drawn."
     return note or "No findings were reported."
@@ -511,16 +496,14 @@ def primary_first_locations(finding: dict[str, Any]) -> list[dict[str, Any]]:
     return [primary, *(location for location in finding["locations"] if location is not primary)]
 
 
-def _line_suffix(location: dict[str, Any]) -> str:
-    start = location["startLine"]
-    end = location.get("endLine", start)
-    return f":{start}" if end == start else f":{start}-{end}"
-
-
 def _locations(finding: dict[str, Any]) -> str:
-    return ", ".join(
-        _path_text(location["path"]) + _line_suffix(location) for location in finding["locations"]
-    )
+    rendered = []
+    for location in finding["locations"]:
+        start = location["startLine"]
+        end = location.get("endLine", start)
+        suffix = f":{start}" if end == start else f":{start}-{end}"
+        rendered.append(f"{_path_text(location['path'])}{suffix}")
+    return ", ".join(rendered)
 
 
 def _finding_sort_key(finding: dict[str, Any]) -> tuple[int, str, str]:
@@ -531,55 +514,38 @@ def _finding_sort_key(finding: dict[str, Any]) -> tuple[int, str, str]:
     )
 
 
-def _plain_text(value: Any, fallback: str = "") -> str:
-    return value if isinstance(value, str) and value.strip() else fallback
-
-
-def _scope_fields(
+def _review_scope(
     scan: dict[str, Any], coverage: dict[str, Any], *, markdown: bool = False
-) -> Iterator[tuple[str, str]]:
+) -> tuple[dict[str, str], list[str]]:
     text = _text if markdown else _plain_text
     path = _path_text if markdown else _path_label
-    scope = scan.get("scope", {})
-
-    def field(key: str) -> str:
-        return text(scan["target"].get(key), "")
-
-    yield "Scan mode", coverage["mode"]
-    yield "Target kind", field("kind") or "not recorded"
-    yield "Target ID", field("targetId") or "not recorded"
-    base, head = field("baseRevision"), field("headRevision")
-    if base or head:
-        yield "Revision range", f"{base or 'unknown'}...{head or 'unknown'}"
-    if revision := field("revision"):
-        yield "Revision", revision
-    if digest := field("snapshotDigest"):
-        yield "Snapshot digest", digest
+    target, scope = scan["target"], scan["scope"]
+    base = text(target.get("baseRevision"), "")
+    head = text(target.get("headRevision"), "")
+    fields = {
+        "Scan mode": coverage["mode"],
+        "Target kind": text(target.get("kind"), "not recorded"),
+        "Target ID": text(target.get("targetId"), "not recorded"),
+        "Revision range": f"{base or 'unknown'}...{head or 'unknown'}" if base or head else "",
+        "Revision": text(target.get("revision"), ""),
+        "Snapshot digest": text(target.get("snapshotDigest"), ""),
+    }
     for label, key in (("Included paths", "includePaths"), ("Excluded paths", "excludePaths")):
         paths = coverage.get(key, scope.get(key, []))
-        yield label, ", ".join(path(item) for item in paths) or "none"
-    artifacts = [text(item, "") for item in _string_values(scope.get("artifactsReviewed"))]
-    if reviewed := ", ".join(filter(None, artifacts)):
-        yield "Artifacts reviewed", reviewed
-    if context := text(scope.get("context"), ""):
-        yield "Scan context", context
+        fields[label] = ", ".join(map(path, paths)) or "none"
 
+    def values(key: str) -> list[str]:
+        return [value for item in _string_values(scope.get(key)) if (value := text(item, ""))]
 
-def _scope_limitations(
-    scan: dict[str, Any], coverage: dict[str, Any], *, markdown: bool = False
-) -> list[str]:
-    text = _text if markdown else _plain_text
-    limitations = [
-        value
-        for item in _string_values(scan.get("scope", {}).get("limitations"))
-        if (value := text(item, ""))
-    ]
-    for exclusion in coverage.get("explicitExclusions", []):
-        if isinstance(exclusion, dict):
-            pattern = text(exclusion.get("pattern"), "unspecified")
-            reason = text(exclusion.get("reason"), "reason not recorded")
+    fields["Artifacts reviewed"] = ", ".join(values("artifactsReviewed"))
+    fields["Scan context"] = text(scope.get("context"), "")
+    limitations = values("limitations")
+    for item in coverage.get("explicitExclusions", []):
+        if isinstance(item, dict):
+            pattern = text(item.get("pattern"), "unspecified")
+            reason = text(item.get("reason"), "reason not recorded")
             limitations.append(f"Excluded {pattern}: {reason}")
-    return limitations
+    return {label: value for label, value in fields.items() if value}, limitations
 
 
 def _surface_notes(surface: dict[str, Any]) -> str:
@@ -908,6 +874,7 @@ def build_report_markdown(
             _, finding, _ = entry
             deep_finding_groups.setdefault(_deep_candidate_id(finding), []).append(entry)
     hardening_portfolio_path = _hardening_portfolio_path(scan)
+    fields, limitations = _review_scope(scan, coverage, markdown=True)
     lines = [
         f"# Security Review: {_text(target['displayName'], 'Unknown target')}",
         "",
@@ -918,9 +885,8 @@ def build_report_markdown(
             "The scan was configured for the include paths and exclusions listed below.",
         ),
         "",
-        *(f"- {label}: {value}" for label, value in _scope_fields(scan, coverage, markdown=True)),
+        *(f"- {label}: {value}" for label, value in fields.items()),
     ]
-    limitations = _scope_limitations(scan, coverage, markdown=True)
     lines.extend(_bullet_section("Limitations and exclusions:", limitations))
     summary_count_lines = (
         [
@@ -988,10 +954,10 @@ def build_report_markdown(
             f"This report omits details for {informational_count} informational {noun}. "
             "See `findings.json` or export the findings as SARIF or CSV."
         )
-    stopped = scan.get("status") in ("failed", "canceled", "interrupted")
+    notice = _findings_notice(scan, findings, informational_note)
     if findings:
-        if stopped:
-            lines.extend(["The scan stopped early. These findings reflect a partial review.", ""])
+        if notice:
+            lines.extend([notice, ""])
         if informational_note:
             lines.extend([informational_note, ""])
         if deep_presentation:
@@ -1036,7 +1002,7 @@ def build_report_markdown(
                 lines.extend(["", *_finding_section(number, finding)])
     else:
         heading = "### No reportable findings" if informational_note else "### No findings"
-        lines.extend([heading, "", _empty_findings_message(scan, informational_note)])
+        lines.extend([heading, "", notice])
     if hardening_portfolio_path is not None:
         lines.extend(
             [
@@ -1095,86 +1061,77 @@ def build_report_markdown(
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _html_fields(fields: list[tuple[str, str]]) -> str:
-    return "".join(f"<dt>{label}</dt><dd>{html.escape(value)}</dd>" for label, value in fields)
+_HTML_STYLE = """
+:root { color-scheme: light dark }
+body { font: 1rem/1.5 Inter, system-ui, sans-serif; max-width: 56rem; margin: 2rem auto;
+  padding: 0 1rem; overflow-wrap: anywhere }
+h1 { line-height: 1.2; margin: 0 }
+details { padding: .8rem 0; border-top: 1px solid #8886 }
+summary { cursor: pointer; font-weight: 600 }
+summary code { display: block; font-weight: normal; margin-top: .3rem }
+summary span { padding: .15rem .45rem; border-radius: .25rem; color: white;
+  background: #4b5563; text-transform: uppercase; font-size: .8rem }
+.critical { background: #7f1d1d } .high { background: #b91c1c }
+.medium { background: #99470b } .low { background: #1d4ed8 }
+dl { display: grid; grid-template-columns: minmax(6rem, 22%) 1fr; gap: .5rem 1rem }
+dt { font-weight: 600 }
+dd { margin: 0 }
+code, dd, li { white-space: pre-wrap }
+@media print { details::details-content { content-visibility: visible } }
+"""
+
+
+def _html_fields(fields: dict[str, str]) -> str:
+    rows = (f"<dt>{label}</dt><dd>{escape(value)}</dd>" for label, value in fields.items() if value)
+    return "<dl>" + "".join(rows) + "</dl>"
 
 
 def build_html_projection(
     manifest: dict[str, Any], findings: dict[str, Any], coverage: dict[str, Any]
 ) -> bytes:
     """Render a standalone HTML export from a validated, sealed scan."""
-    escape = html.escape
     scan = manifest["scan"]
-    heading = "Codex Security findings — " + escape(scan["target"]["displayName"])
+    target = escape(scan["target"]["displayName"])
     items = sorted(findings["findings"], key=_finding_sort_key)
-    summary = "1 finding" if len(items) == 1 else f"{len(items)} findings"
-    if items:
-        summary += f" · {_level_mix(items, 'severity', SEVERITY_ORDER)}"
-        if scan["status"] != "completed":
-            summary += ". The scan stopped before completing its review."
-    meta = " · ".join(escape(scan[key]) for key in ("id", "status", "completedAt"))
-    fields = list(_scope_fields(scan, coverage))
-    if scope_summary := scan["scope"].get("summary"):
-        fields.append(("Scope", scope_summary))
-    if limitations := _scope_limitations(scan, coverage):
-        fields.append(("Limitations and exclusions", "\n".join(limitations)))
-    note = "This sealed snapshot excludes triage status and detailed review coverage."
-    if "review" in scan and "reviewState" not in scan and "coverageRef" not in scan:
-        note += " The compact seal omits details of deferred review."
-    rows: list[str] = []
-    details: list[str] = []
-    for index, finding in enumerate(items, start=1):
-        locations = [
-            f"<code>{escape(_path_label(loc['path']) + _line_suffix(loc))}</code>"
-            for loc in primary_first_locations(finding)
-        ]
-        location_label = "Location" if len(locations) == 1 else "Locations"
-        severity = escape(finding["severity"]["level"])
-        badge = f'<span class="sev {severity}">{severity}</span>'
-        title = escape(finding["title"])
-        rows.append(
-            f'<tr><td>{badge}</td><td><a href="#finding-{index}">{title}</a></td>'
-            f"<td>{locations[0]}</td></tr>"
-        )
-        description = [
-            ("Finding ID", finding["findingId"]),
-            ("Occurrence ID", finding["occurrenceId"]),
-            ("Summary", finding["summary"]),
-            ("Remediation", finding["remediation"]),
-        ]
-        details.append(
-            f'<article class="finding" id="finding-{index}"><h2>{title}</h2>'
-            f"<dl><dt>Severity</dt><dd>{badge}</dd><dt>{location_label}</dt><dd>{'<br>'.join(locations)}</dd>"
-            f"{_html_fields(description)}</dl></article>"
-        )
-    if not items:
-        rows.append(f'<tr><td colspan="3">{_empty_findings_message(scan)}</td></tr>')
-    warnings = "".join(
-        f"<li>{escape(message)}</li>"
-        for message in dict.fromkeys(review_warnings(manifest, coverage))
-    )
+    fields, warnings = _review_scope(scan, coverage)
+    fields["Scope"] = scan["scope"].get("summary", "")
+    warnings.extend(review_warnings(manifest, coverage))
+    parts = [
+        '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width, initial-scale=1">',
+        f"<title>Codex Security findings — {target}</title><style>{_HTML_STYLE}</style>",
+        f"</head><body><main><header>Codex Security<h1>{target}</h1>",
+        f"<p>{escape(scan['id'])} · {escape(scan['status'])} · {escape(scan['completedAt'])}</p>",
+        f"<details><summary>Scan scope</summary>{_html_fields(fields)}</details></header>",
+    ]
     if warnings:
-        warnings = f"<aside><h2>Review warnings</h2><ul>{warnings}</ul></aside>"
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{heading}</title>
-<style>{_HTML_EXPORT_STYLE}</style>
-</head>
-<body>
-<header><h1>{heading}</h1><p>{meta}</p><dl>{_html_fields(fields)}</dl>
-<p>{note}</p><p>{summary}</p></header>
-{warnings}
-<table>
-<thead><tr><th>Severity</th><th>Finding</th><th>Location</th></tr></thead>
-<tbody>{"".join(rows)}</tbody>
-</table>
-{"".join(details)}
-</body>
-</html>
-""".encode("utf-8")
+        parts.append("<h2>Review limitations</h2><ul>")
+        parts.extend(f"<li>{escape(message)}</li>" for message in dict.fromkeys(warnings))
+        parts.append("</ul>")
+    parts.append(f"<h2>Finding records ({len(items)})</h2>")
+    if notice := _findings_notice(scan, items):
+        parts.append(f"<p>{notice}</p>")
+    for finding in items:
+        severity = escape(finding["severity"]["level"])
+        primary, *others = primary_first_locations(finding)
+        fields = {
+            "Summary": finding["summary"],
+            "Remediation": finding["remediation"],
+            "Other locations": "\n".join(map(_location_label, others)),
+            "Finding ID": finding["findingId"],
+            "Occurrence ID": finding["occurrenceId"],
+        }
+        parts.append(
+            f"<details{' open' if len(items) == 1 else ''}><summary>"
+            f'<span class="{severity}">{severity}</span> {escape(finding["title"])}'
+            f"<code>{escape(_location_label(primary))}</code></summary>"
+            f"{_html_fields(fields)}</details>"
+        )
+    parts.append("<p>See the workbench for current triage and the scan report for review coverage.")
+    if "review" in scan and "reviewState" not in scan and "coverageRef" not in scan:
+        parts.append("The compact seal omits details of deferred review.")
+    parts.append("</p></main></body></html>\n")
+    return "\n".join(parts).encode("utf-8")
 
 
 def generate_report_markdown(
