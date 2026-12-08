@@ -687,27 +687,23 @@ def test_adoption_recovers_the_ledger_selected_before_a_reducer_crash(
     assert not backup_path.exists()
 
 
-@pytest.mark.parametrize("dangling", [False, True])
-@pytest.mark.parametrize("linked", ["directory", "snapshot", "backup", "ledger"])
-def test_adoption_preserves_the_interrupted_publication_until_its_files_are_restored(
-    tmp_path, linked, dangling
-):
+def test_adoption_preserves_the_interrupted_publication_until_its_files_are_restored(tmp_path):
     deep, _, _, ledger, snapshot, backup = seed_interrupted_publication(tmp_path)
     ledger.write_bytes(b"draft")
     backup.write_bytes(b"previous")
-    files = {"directory": ledger.parent, "snapshot": snapshot, "backup": backup, "ledger": ledger}
-    entry = files[linked]
-    saved = entry.rename(tmp_path / "saved")
-    entry.symlink_to(
-        tmp_path / "missing" if dangling else saved, target_is_directory=saved.is_dir()
-    )
     deep.expire()
 
-    assert "inside the scan directory" in deep.claim(check=False)["stderr"]
-    entry.unlink()
-    saved.rename(entry)
-    assert ledger.read_bytes() == snapshot.read_bytes() == b"draft"
-    assert backup.read_bytes() == b"previous"
+    for entry in (ledger.parent, ledger, backup, snapshot.parent, snapshot):
+        saved = entry.rename(tmp_path / "saved")
+        entry.symlink_to(saved, target_is_directory=saved.is_dir())
+        assert "inside the scan directory" in deep.claim(check=False)["stderr"], entry
+        saved = saved.rename(tmp_path / "moved")
+        assert "inside the scan directory" in deep.claim(check=False)["stderr"], entry
+        entry.unlink()
+        saved.rename(entry)
+        assert ledger.read_bytes() == snapshot.read_bytes() == b"draft"
+        assert backup.read_bytes() == b"previous"
+
     assert deep.claim()["coordinatorDisposition"] == "adopted"
     assert ledger.read_bytes() == b"previous"
 

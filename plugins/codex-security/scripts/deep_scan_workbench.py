@@ -293,7 +293,7 @@ def publication_matches_snapshot(publication: Path, snapshot: Path) -> bool:
                     return False
                 if not published_chunk:
                     return True
-    except OSError:
+    except FileNotFoundError:
         return False
 
 
@@ -1190,15 +1190,28 @@ def recover_expired_coordinator(
     )
 
 
+def publication_file_exists(scan: sqlite3.Row, path: Path, label: str) -> bool:
+    """Allow a missing publication file only under a canonical scan-local directory."""
+    for entry in (path, *path.parents):
+        try:
+            entry.lstat()
+        except FileNotFoundError:
+            continue
+        kind = "file" if entry == path else "directory"
+        deep_scan_path(scan, str(entry), label, kind=kind)
+        return entry == path
+    return False
+
+
 def recover_candidate_ledger_publication(connection: sqlite3.Connection, scan_id: str) -> None:
     """Reconcile ledger backups with reducer snapshots after an interrupted publication."""
     scan = dependencies().require_scan(connection, scan_id)
     ledger = Path(scan["scan_dir"]) / "artifacts" / "02_discovery" / "candidate_ledger.jsonl"
-    if not os.path.lexists(ledger.parent):
+    installed = publication_file_exists(scan, ledger, "Candidate ledger")
+    if not ledger.parent.exists():
         return
-    deep_scan_output_path(scan, str(ledger), "Candidate ledger")
-    backups = list(ledger.parent.glob(f".{ledger.name}.*.backup"))
-    if not backups and not ledger.exists():
+    backups = [path for path in ledger.parent.iterdir() if path.match(f".{ledger.name}.*.backup")]
+    if not installed and not backups:
         return
     for backup in backups:
         deep_scan_path(scan, str(backup), "Candidate ledger backup", kind="file")
@@ -1215,12 +1228,12 @@ def recover_candidate_ledger_publication(connection: sqlite3.Connection, scan_id
     )
     for reducer in reducers:
         snapshot = Path(reducer["artifact_dir"]) / "canonical" / ledger.name
-        if not os.path.lexists(snapshot):
+        if not publication_file_exists(scan, snapshot, "Candidate ledger snapshot"):
             continue
-        deep_scan_path(scan, str(snapshot), "Candidate ledger snapshot", kind="file")
-        published = publication_matches_snapshot(ledger, snapshot)
         interrupted = reducer["status"] != "succeeded"
-        if not published and not (interrupted and backups and not ledger.exists()):
+        if installed and not publication_matches_snapshot(ledger, snapshot):
+            continue
+        if not installed and not interrupted:
             continue
         if interrupted:
             if backups:
