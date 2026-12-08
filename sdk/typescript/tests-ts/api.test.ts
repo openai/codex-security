@@ -425,7 +425,10 @@ describe("CodexSecurity orchestration", () => {
         runWorkbench: async (_options, args, input): Promise<JsonObject> => {
           if (args[0] === "register-cli-scan")
             return { ...mockScanRegistration(args, input), startedAt };
-          if (args[0] === "cancel-scan") return { results: saved };
+          if (args[0] === "cancel-scan")
+            return {
+              results: { ...saved, canceledAt: "2026-01-01T12:02:00Z" },
+            };
           if (args[0] === "complete-scan" || args[0] === "fail-scan")
             return { scan: saved };
           return mockWorkbench(args, input);

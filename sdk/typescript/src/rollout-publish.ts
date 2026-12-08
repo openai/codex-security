@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { constants, fstatSync, readSync } from "node:fs";
 import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
+import { json } from "node:stream/consumers";
 import {
   tryAcquireScanFileLock,
   requirePrivateOutputDirectory,
@@ -10,12 +11,14 @@ import {
 import {
   mergeRolloutPublication,
   ROLLOUT_PUBLISH_BUSY,
+  type ByteRange,
+  type Publication,
 } from "./rollout-session-index.js";
 
 // Load the runtime in the SDK directory before entering the scan output.
 // Relative writes stay rooted here even after an archive reuses the old path.
 const expected = fstatSync(3, { bigint: true });
-process.chdir(process.argv[2]);
+process.chdir(process.argv[2]!);
 // Match the parent’s handle lookup. Windows path and handle lookups can
 // report different volume serial widths for the same directory.
 const cwd = await open(".", constants.O_RDONLY);
@@ -33,7 +36,7 @@ for (const name of ["artifacts", "rollout-sessions"]) {
   try {
     await mkdir(name, { mode: 0o700 });
   } catch (error) {
-    if (error.code !== "EEXIST") throw error;
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   }
   const selected = await lstat(name, { bigint: true });
   if (!selected.isDirectory() || selected.ino === 0n)
@@ -46,46 +49,41 @@ for (const name of ["artifacts", "rollout-sessions"]) {
     requireTrustedRolloutArtifacts(scan, await lstat("."), name);
 }
 requirePrivateOutputDirectory(await lstat("."), ".");
-process.stdin.setEncoding("utf8");
-let input = "";
-for await (const chunk of process.stdin) input += chunk;
-const publication = JSON.parse(input);
+
+const created: string[] = [];
+const buffer = Buffer.alloc(64 * 1024);
+async function create(path: string, data: string | ByteRange) {
+  const file = await open(path, "wx", 0o600);
+  created.push(path);
+  try {
+    if (typeof data === "string") return await file.writeFile(data);
+    let position = data.start;
+    while (position < data.end) {
+      const length = Math.min(buffer.length, data.end - position);
+      const n = readSync(4, buffer, 0, length, position);
+      if (!n) throw new Error("Incomplete rollout event input.");
+      await file.writeFile(buffer.subarray(0, n));
+      position += n;
+    }
+  } finally {
+    await file.close();
+  }
+}
+
+const publication = (await json(process.stdin)) as Publication;
 // The publisher may outlive its caller. Hold the lock here from reading
 // the latest index through its atomic replacement.
 const release = await tryAcquireScanFileLock(".writer.sqlite3");
 if (!release) process.exit(ROLLOUT_PUBLISH_BUSY);
-const created = [];
-const temporary = `.index-${randomUUID()}.tmp`;
 try {
   const { pending, contents } = await mergeRolloutPublication(publication);
-  const buffer = Buffer.alloc(64 * 1024);
-  for (const { filename, start, end } of pending) {
-    const file = await open(filename, "wx", 0o600);
-    created.push(filename);
-    try {
-      let position = start;
-      while (position < end) {
-        const n = readSync(
-          4,
-          buffer,
-          0,
-          Math.min(buffer.length, end - position),
-          position,
-        );
-        if (!n) throw new Error("Incomplete rollout event input.");
-        await file.writeFile(buffer.subarray(0, n));
-        position += n;
-      }
-    } finally {
-      await file.close();
-    }
-  }
-  const index = await open(temporary, "wx", 0o600);
-  created.push(temporary);
-  await index.writeFile(contents).finally(() => index.close());
+  for (const segment of pending) await create(segment.filename, segment);
+  const temporary = `.index-${randomUUID()}.tmp`;
+  await create(temporary, contents);
   await rename(temporary, "index.json");
-  created.length = 0;
+} catch (error) {
+  await Promise.all(created.map((path) => rm(path, { force: true })));
+  throw error;
 } finally {
   release();
-  await Promise.all(created.map((path) => rm(path, { force: true })));
 }

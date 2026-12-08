@@ -173,9 +173,9 @@ interface WriteRolloutSessionOptions extends RolloutInvocation {
 }
 
 export const ROLLOUT_PUBLISH_BUSY = 75;
-type ByteRange = { start: number; end: number };
+export type ByteRange = { start: number; end: number };
 type StagedSession = Omit<ScanRolloutSession, "events"> & { range?: ByteRange };
-type Publication = RolloutInvocation & { sessions: StagedSession[] };
+export type Publication = RolloutInvocation & { sessions: StagedSession[] };
 
 function hasSegment(
   entry: RolloutSessionIndex["sessions"][number] | undefined,

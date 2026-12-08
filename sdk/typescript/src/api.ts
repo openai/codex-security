@@ -4279,7 +4279,7 @@ export class CodexSecurity {
       return result;
     } catch (error) {
       // A disconnected stream can leave the scan running without a terminal event.
-      turnEndedAt ??= new Date().toISOString();
+      if (scanTurnStatus !== null) turnEndedAt ??= new Date().toISOString();
       // Capture who stopped the scan before cleanup can fire another signal.
       const callerCancellation =
         callerSignal.aborted && Object.is(signal.reason, callerSignal.reason)
