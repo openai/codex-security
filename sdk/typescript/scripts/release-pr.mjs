@@ -322,6 +322,26 @@ export function readVersionHistory(repo, mainSha) {
   return { baseVersion, baseCommit, packageText };
 }
 
+async function recentMergedPulls(github, commits) {
+  const wanted = new Set(commits);
+  const found = new Map();
+  // A page is worthwhile while it can replace multiple commit lookups.
+  for (let page = 1; wanted.size - found.size > 1; page++) {
+    const pulls = await github.request(
+      "GET",
+      `pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100&page=${page}`,
+    );
+    const previousCount = found.size;
+    for (const pull of pulls) {
+      const sha = pull.merge_commit_sha;
+      if (pull.merged_at && wanted.has(sha))
+        found.set(sha, found.has(sha) ? null : pull);
+    }
+    if (found.size === previousCount || pulls.length < 100) break;
+  }
+  return found;
+}
+
 export async function readReleaseHistory(repo, mainSha, github) {
   const { baseVersion, baseCommit, packageText } = readVersionHistory(
     repo,
@@ -333,12 +353,15 @@ export async function readReleaseHistory(repo, mainSha, github) {
     .split("\n")
     .filter(Boolean);
   const changes = new Map();
+  const recent = await recentMergedPulls(github, commits);
   for (const sha of commits) {
     const body = repo.git("show", "-s", "--format=%B", sha);
-    const pulls = await github.list(`commits/${sha}/pulls?per_page=100`);
-    const pull = pulls.find(
-      (candidate) => candidate.merged_at && candidate.base.ref === "main",
-    );
+    // Resolve ambiguous merges, earlier commits in a rebase, and direct pushes individually.
+    const pull =
+      recent.get(sha) ??
+      (await github.list(`commits/${sha}/pulls?per_page=100`)).find(
+        (candidate) => candidate.merged_at && candidate.base.ref === "main",
+      );
     const change = {
       sha,
       number: pull?.number ?? null,
