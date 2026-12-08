@@ -46,17 +46,11 @@ const writers = ["workspace", "prompt", "headless", "deep", "cli"].map(
 );
 
 function runFixture(...args: string[]) {
-  return execNodePython(python()!, [fixture, scripts, ...args], process.env);
+  execNodePython(python()!, [fixture, scripts, ...args], process.env);
 }
 
 for (const [scenario, name] of [...Object.entries(scenarios), ...writers]) {
-  test(
-    name,
-    () => {
-      runFixture(scenario);
-    },
-    timeout,
-  );
+  test(name, () => runFixture(scenario), timeout);
 }
 
 test(
@@ -86,6 +80,7 @@ test(
     });
 
     const original = snapshot();
+    expect(original.history.at(-1)?.["version"]).toBe(42);
     db.prepare(
       "INSERT INTO schema_migrations VALUES (43, 'unrelated migration', ?)",
     ).run(timestamp);
@@ -97,9 +92,9 @@ test(
 
     migrate("upgrade");
     const upgraded = snapshot();
-    expect(
-      upgraded.history.filter((row) => Number(row["version"]) < 43),
-    ).toEqual(original.history);
+    expect(upgraded.history.slice(0, original.history.length)).toEqual(
+      original.history,
+    );
     const names = new Map(
       upgraded.history.map((row) => [row["version"], row["name"]]),
     );

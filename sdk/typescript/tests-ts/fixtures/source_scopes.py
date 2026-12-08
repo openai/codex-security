@@ -24,7 +24,6 @@ os.environ.pop("GIT_REPLACE_REF_BASE", None)
 sys.path.insert(0, sys.argv[1])
 
 if sys.argv[2] == "migrate":
-    from contextlib import nullcontext
     from unittest import TestCase
 
     from workbench_schema import MIGRATIONS, apply_migrations
