@@ -466,6 +466,7 @@ import {
   projectScopeTarget,
   configurationSources,
   projectConfigStarter,
+  resolveConfigParent,
   type ConfigurationSource,
   type ScopeProvenanceKey,
   type ProjectConfigProvenance,
@@ -8120,7 +8121,7 @@ export async function main(
         let preview: string | undefined;
         try {
           const directory = dependencies.currentDirectory();
-          const path = await resolveParentTraversal(
+          const path = await resolveConfigParent(
             resolveInputPath(args.file ?? "codex-security.yaml", directory),
           );
           preview = `${PREVIEW_LABEL}: ${projectPreviewCommand(directory, path)}`;

@@ -148,8 +148,7 @@ test.each([undefined, "settings/starter.json", "link/../starter.json"])(
   "init writes a valid unpinned starter and refuses overwrites: %s",
   async (file) => {
     const { root, repository } = await fixture({});
-    if (file === "link/../starter.json")
-      await symlink(join(repository, "src"), join(root, "link"), "junction");
+    await symlink(join(repository, "src"), join(root, "link"), "junction");
     const args = ["init", ...(file === undefined ? [] : [file]), "--json"];
     const output = captureCli(main, "stdout");
     const deps = dependencies({
