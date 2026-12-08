@@ -60,14 +60,19 @@ describe("offline artifact export", () => {
           settleWrite = callback;
           controller.abort();
         },
+        destroy(cause, callback) {
+          setImmediate(() => callback(cause));
+        },
       });
       const args = { scanDir, ...json, signal: controller.signal };
       await expect(runArtifactExport(args, output)).rejects.toMatchObject({
         name: "AbortError",
       });
       expect(output.destroyed).toBe(false);
+      const closed = new Promise((resolve) => output.once("close", resolve));
       settleWrite(error);
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (error) await closed;
+      else await new Promise<void>((resolve) => setImmediate(resolve));
       expect(output.listenerCount("error")).toBe(0);
       output.destroy();
     },
