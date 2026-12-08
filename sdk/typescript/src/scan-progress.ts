@@ -236,8 +236,7 @@ export function createScanProgressReporter(
     if (
       filesTotal === null ||
       progress.filesTotal > filesTotal ||
-      (source?.inventory !== true &&
-        progress.filesCompleted < reviewedFileCount)
+      (!inventory && progress.filesCompleted < reviewedFileCount)
     ) {
       if (liveEvent !== undefined) tracker.deferParentInventory(liveEvent);
       return;

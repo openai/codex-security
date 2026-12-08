@@ -218,7 +218,7 @@ export type ParentProgressSource =
       reconciled?: false;
       inventory?: never;
     }
-  | { reconciled: true; inventory?: true; worker?: true };
+  | { reconciled: true; inventory?: boolean; worker?: boolean };
 
 interface ParentProgressMarker {
   progress: ScanProgress;
@@ -2226,19 +2226,17 @@ export class ScanCostTracker {
       live: displaySource?.live,
       source: displaySource?.source,
       markerIndex: displaySource?.markerIndex,
-      ...(displaySource?.position === undefined
-        ? {}
-        : {
-            position: displaySource.position,
-          }),
+      ...(displaySource?.position !== undefined && {
+        position: displaySource.position,
+      }),
     };
     if (duplicate) return inventoryWitness;
     this.#options.onProgress?.(progress, {
       reconciled: true,
-      ...(displaySource?.owner === "worker" ? { worker: true } : {}),
+      worker: displaySource?.owner === "worker",
       // Recovered prefix scope can invalidate coverage even when a later
       // inventory restores the same total. Synchronize the API's count too.
-      ...(inventoryReconciled ? { inventory: true } : {}),
+      inventory: inventoryReconciled,
     });
     return inventoryWitness;
   }
