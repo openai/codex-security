@@ -82,6 +82,7 @@ const scripts = [
   "sdk/typescript/scripts/smoke-published-package.mjs",
   ".github/scripts/invoice-desk-source.mjs",
   ".github/scripts/select-ci-checks.mjs",
+  ".github/scripts/verify-pr-source.mjs",
   ciGate,
   target,
   ...standalone,
