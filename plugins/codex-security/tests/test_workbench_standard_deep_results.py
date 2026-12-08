@@ -2238,6 +2238,22 @@ def write_saved_parent(scan_dir: Path, draft: dict, modified: int) -> None:
     os.utime(scan_dir / "coverage.json", ns=(modified, modified))
 
 
+def test_frozen_parent_keeps_pending_work_from_an_identical_selected_checkpoint(tmp_path):
+    pending, _ = review_drafts(REVIEW_SCAN)
+    task = pending["coverage"]["deferred"][0]
+    write_saved_parent(tmp_path, pending, 300)
+    pending["reviewState"] = pending.pop("coverage")
+    checkpoint = write_frozen_source(tmp_path / "checkpoints", pending, mtime_ns=100)
+    select_checkpoint(tmp_path, checkpoint, mtime_ns=200)
+
+    first = merge_interrupted(workbench_saved_results, tmp_path, REVIEW_SCAN, review_binding())
+    replay = replay_saved_results(
+        workbench_saved_results, first, tmp_path, REVIEW_SCAN, review_binding()
+    )
+    assert first[2]["deferred"].count(task) == 1
+    assert replay[2] == first[2]
+
+
 @pytest.mark.parametrize("reopened", [False, True])
 def test_frozen_parent_retains_identical_latest_observation(tmp_path: Path, reopened: bool) -> None:
     pending, closed = review_drafts(REVIEW_SCAN)

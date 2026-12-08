@@ -516,7 +516,10 @@ def merge_saved_results(
         model_draft["complete"] = False
     if frozen_source_digests is not None and "canonical" in parent_context:
         canonical = parent_context["canonical"]
-        parent = drafts_by_path[canonical]
+        # The same payload can have a later parent observation. Superseding a
+        # checkpoint row by object identity must leave that parent row intact.
+        source = drafts_by_path[canonical]
+        parent = {**source, "reviewState": copy.deepcopy(source["reviewState"])}
         parent_model_source = canonical
         parent_modified = int(
             parent_context.get("canonicalObservedAtNs", source_order[canonical][1])
