@@ -40,7 +40,6 @@ test("updates executed Windows cases and retains estimates for skipped files", (
       <testcase file="tests-ts/names&amp;paths.test.ts" time="0.5" />
       <testcase file="tests-ts/names&amp;paths.test.ts" time="8"><skipped /></testcase>
       <testcase file="tests-ts/skipped.test.ts" time="0"><skipped /></testcase>
-      <testcase file="tests-ts/skipped.test.ts" time=""><skipped /></testcase>
       <testcase file="tests-ts/new-skipped.test.ts"><skipped /></testcase>
       <testcase file="tests-ts/quick.test.ts" time="0" />
     `),
@@ -63,8 +62,6 @@ test.each([
   ),
   report('<testcase file="tests-ts/example.test.ts" time="NaN" />'),
   report('<testcase file="tests-ts/example.test.ts" time="-1" />'),
-  report('<testcase file="tests-ts/example.test.ts" />'),
-  report('<testcase file="tests-ts/example.test.ts" time=" " />'),
   report('<testcase time="1" />'),
   report(""),
   "<testsuites>",

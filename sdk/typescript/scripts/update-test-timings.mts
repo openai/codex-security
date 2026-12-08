@@ -1,6 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { format } from "prettier";
 import { SaxesParser } from "saxes";
 import type { TestTimings } from "./test-shards.mts";
 
@@ -13,7 +14,7 @@ export function updateTestTimings(
   for (const report of reports) {
     const totals = new Map<string, number>();
     let sawTestcase = false;
-    let skipped = false;
+    let current: { file: string; seconds: number } | undefined;
     const parser = new SaxesParser({ xmlns: false });
     parser.on("opentag", ({ name, attributes }) => {
       if (
@@ -26,21 +27,23 @@ export function updateTestTimings(
           "Use successful JUnit reports to refresh test timings.",
         );
       }
-      if (name === "testcase") skipped = false;
-      if (name === "skipped") skipped = true;
-    });
-    parser.on("closetag", ({ name, attributes }) => {
+      if (name === "skipped") current = undefined;
       if (name !== "testcase") return;
       sawTestcase = true;
       const file = attributes["file"]?.replaceAll("\\", "/").split("/").at(-1);
-      const time = attributes["time"]?.trim();
-      const seconds = Number(time || (skipped ? 0 : NaN));
+      const seconds = Number(attributes["time"] ?? 0);
       if (!file || !Number.isFinite(seconds) || seconds < 0) {
         throw new Error(
           "JUnit testcase needs a file and a nonnegative duration.",
         );
       }
-      if (!skipped) totals.set(file, (totals.get(file) ?? 0) + seconds);
+      current = { file, seconds };
+    });
+    parser.on("closetag", ({ name }) => {
+      if (name !== "testcase" || !current) return;
+      const { file, seconds } = current;
+      totals.set(file, (totals.get(file) ?? 0) + seconds);
+      current = undefined;
     });
     parser.write(report).close();
     if (!sawTestcase) throw new Error("JUnit report contains no test cases.");
@@ -90,5 +93,8 @@ if (
     paths.map((path) => readFile(path, "utf8")),
   );
   const updated = updateTestTimings(previous, platform, reports);
-  await writeFile(target, `${JSON.stringify(updated, null, 2)}\n`);
+  await writeFile(
+    target,
+    await format(JSON.stringify(updated), { parser: "json" }),
+  );
 }
