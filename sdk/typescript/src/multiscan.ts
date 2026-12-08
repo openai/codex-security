@@ -350,12 +350,13 @@ async function runCampaign(
       knowledgeByMode[mode] = { failure: { error } };
     }
   }
-  const receipts = await openCampaignLedger(
-    ledger,
+  const saveManifest = await prepareManifest(
+    join(output, "manifest.json"),
     tasks,
     options,
     knowledgeByMode,
   );
+  const receipts = await readReceipts(ledger, tasks, options, saveManifest);
   const pending: MultiscanTask[] = [];
   const rejectedCompleted = new Set<string>();
   let completed = 0;
@@ -529,7 +530,7 @@ async function runCampaign(
           },
         };
         let threatModelPath: string | null | undefined;
-        let budgetFailure: "reservation" | "scan" | undefined;
+        let exhaustedBudget = false;
         let requiresRecovery = false;
         let knowledgeBaseFailure = false;
         let checkoutOccupied = false;
@@ -708,11 +709,11 @@ async function runCampaign(
           // Recovery retains its resumable attempt and checkout; SDK telemetry records cancellation.
           if (options.signal?.aborted && options.recoverScan !== undefined)
             options.signal.throwIfAborted();
-          if (pool && !reservation) budgetFailure = "reservation";
+          if (pool && !reservation) exhaustedBudget = true;
           if (error instanceof ScanCostLimitExceededError) {
             cost = error.cost;
             reservation?.record(cost);
-            budgetFailure = "scan";
+            exhaustedBudget = true;
           }
           requiresRecovery = error instanceof OutputDirectoryNotEmptyError;
           failure = requiresRecovery
@@ -758,9 +759,7 @@ async function runCampaign(
               : {}),
           ...(knowledgeBaseFailure ? { knowledgeBaseFailure: true } : {}),
           ...(checkoutOccupied ? { checkoutOccupied: true } : {}),
-          ...(budgetFailure === "reservation"
-            ? { reservationDenied: true }
-            : {}),
+          ...(pool && !reservation ? { reservationDenied: true } : {}),
           ...(runWarnings.length === 0 ? {} : { warnings: runWarnings }),
           policyFailed: attemptPolicyFailed,
         };
@@ -788,7 +787,7 @@ async function runCampaign(
           break;
         }
         if (
-          budgetFailure !== undefined ||
+          exhaustedBudget ||
           attemptedResume ||
           requiresRecovery ||
           checkoutOccupied
@@ -1273,18 +1272,12 @@ function recordReceipt(
   });
 }
 
-async function openCampaignLedger(
+async function readReceipts(
   path: string,
   tasks: MultiscanTask[],
   options: MultiscanOptions,
-  knowledgeByMode: MultiscanKnowledge,
+  saveManifest?: () => Promise<void>,
 ): Promise<Map<string, MultiscanHistory>> {
-  const saveManifest = await prepareManifest(
-    join(dirname(path), "manifest.json"),
-    tasks,
-    options,
-    knowledgeByMode,
-  );
   const root = dirname(path);
   const aliases = new Set([root, resolve(options.outputDir)]);
   function requireCampaignRoot(savedRoot: string): void {
@@ -1316,8 +1309,7 @@ async function openCampaignLedger(
       );
     }
   }
-  // Bind repaired inputs only once every committed receipt is valid. An
-  // incompatible manifest must likewise leave the interrupted tail intact.
+  // Bind repaired inputs only once every committed receipt is valid.
   await saveManifest?.();
   if (end < contents.length) {
     const partial = contents.subarray(end);

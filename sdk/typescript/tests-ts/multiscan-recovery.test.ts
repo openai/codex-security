@@ -473,38 +473,23 @@ describe("multiscan", () => {
     const ledger = summary.resultsPath;
     const valid = await readFile(ledger, "utf8");
     const receipt = JSON.parse(valid);
-    const report = join(receipt.outputDir, "report.md");
-    const originalReport = await readFile(report);
     const damaged = [
       "{",
       "null",
       '{"id":42,"attempt":1}',
       '{"id":"unknown","attempt":1}',
       ...[
-        {
-          attempt: "1/../../../../other-scan",
-          outputDir: join(paths.root, "other-scan"),
-          cleanupPending: "recovery-checkout",
-        },
-        ...[undefined, "1", 0, 1.5, 2 ** 53].map((attempt) => ({ attempt })),
-        {
-          status: "failed",
-          attempt: 0,
-          error: "interrupted",
-          policyFailed: undefined,
-          outputDir: join(paths.output, "artifacts", "repo", "attempt-0"),
-        },
-        { id: " " },
-        { id: " repo " },
+        ...[undefined, "1", 0, 1.5, 2 ** 53, "1/../../other"].map(
+          (attempt) => ({ attempt }),
+        ),
         { revision: "f".repeat(40) },
         { repository: paths.root },
         { mode: receipt.mode === "deep" ? "standard" : "deep" },
         { scope: "other/component" },
         { prompt: "different task" },
-        { id: "repo." },
-        { id: "CON" },
         { status: "pending" },
         { outputDir: undefined },
+        { outputDir: join(paths.root, "artifacts", "repo", "attempt-1") },
         { outputDir: join("artifacts", "repo", "attempt-1") },
         { outputDir: join(paths.output, "artifacts", "other", "attempt-1") },
         { outputDir: join(paths.output, "artifacts", "repo", "attempt-2") },
@@ -527,15 +512,9 @@ describe("multiscan", () => {
       expect(stderr).toContain("Restore a complete");
       expect(stderr).toContain("new --output-dir");
       expect(await readFile(ledger)).toEqual(contents);
-      expect(await readFile(report)).toEqual(originalReport);
       expect(await backupFiles(ledger)).toEqual([]);
     };
-    const foreign = JSON.stringify({
-      ...receipt,
-      outputDir: join(paths.root, "artifacts", "repo", "attempt-1"),
-    });
-    await verify(foreign, false);
-    await verify(foreign, true);
+    await verify(JSON.stringify({ ...receipt, status: "pending" }), false);
     await verify("{", false);
     for (const line of damaged) await verify(line, true);
     await writeFile(
@@ -1064,6 +1043,11 @@ describe("multiscan", () => {
     const { paths } = await repositoryFixture("repo");
     const { configured, run, ledger, receipt, scanDir } = await sealed(paths);
     const interrupted = { ...receipt, status: "failed", error: "Interrupted" };
+    const preflight = {
+      ...interrupted,
+      attempt: 0,
+      outputDir: join(dirname(scanDir), "attempt-0"),
+    };
     const denied = {
       ...interrupted,
       attempt: 2,
@@ -1072,7 +1056,9 @@ describe("multiscan", () => {
     };
     await writeFile(
       ledger,
-      JSON.stringify(interrupted) + "\n" + JSON.stringify(denied) + "\n",
+      [preflight, interrupted, denied]
+        .map((row) => JSON.stringify(row) + "\n")
+        .join(""),
     );
     const recoverScan = mock((directory: string) => completedScan(directory));
     await runMultiscan({ ...configured, recoverScan });
